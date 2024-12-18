@@ -56,6 +56,7 @@ use crate::{
     client::{ApiV2NoPrefixCodec, ClusterClient, ClusterClientOptions, ClusterTxnClient, RefStore},
     keyspace::{ClusterKeyspaceClient, KeyspaceManager},
     scheduler::Scheduler,
+    tikv_bin::wait_tikv_worker_healthy,
     txn::{lock_resolver::LockResolver, txn_file::TxnFileHelper},
 };
 
@@ -91,6 +92,7 @@ pub struct ServerCluster {
     confs: HashMap<u16 /* node_id */, TikvConfig>,
     keyspace_manager: KeyspaceManager,
     nodes_count: usize,
+    tikv_worker_configs: HashMap<u16 /* idx */, cloud_worker::Config>,
     tikv_workers: HashMap<u16 /* idx */, CloudWorker>,
     schema_manager: Option<CloudWorker>,
 }
@@ -135,6 +137,7 @@ impl ServerCluster {
             confs: Default::default(),
             keyspace_manager: Default::default(),
             nodes_count,
+            tikv_worker_configs: Default::default(),
             tikv_workers: Default::default(),
             schema_manager: None,
         };
@@ -723,12 +726,15 @@ impl ServerCluster {
             .collect()
     }
 
-    pub fn start_tikv_workers(&mut self, workers_cnt: usize, opts: TikvWorkerOptions) {
-        assert!(
-            self.tikv_workers.is_empty(),
-            "start tikv workers more than once is not supported"
-        );
-        let tikv_config = self.confs.iter().next().unwrap().1;
+    pub fn generate_tikv_worker_configs(&mut self, workers_cnt: usize, opts: TikvWorkerOptions) {
+        if !self.tikv_worker_configs.is_empty() {
+            assert_eq!(self.tikv_worker_configs.len(), workers_cnt);
+            return;
+        }
+
+        let (_, tikv_config) = self.confs.iter().next().unwrap_or_else(|| {
+            panic!("no tikv config found");
+        });
         for _ in 0..workers_cnt {
             let idx = TIKV_WORKER_IDX_ALLOCATOR.fetch_add(1, Relaxed);
 
@@ -763,14 +769,41 @@ impl ServerCluster {
                 ..Default::default()
             };
 
-            let mut worker = CloudWorker::new(
-                tikv_worker_conf,
-                None,
-                opts.threads_cnt,
-                self.get_pure_pd_client(),
-            );
+            self.tikv_worker_configs.insert(idx, tikv_worker_conf);
+        }
+    }
+
+    pub fn tikv_worker_configs(&self) -> &HashMap<u16 /* idx */, cloud_worker::Config> {
+        &self.tikv_worker_configs
+    }
+
+    pub fn start_tikv_workers(&mut self, workers_cnt: usize, opts: TikvWorkerOptions) {
+        assert!(
+            self.tikv_workers.is_empty(),
+            "start tikv workers more than once is not supported"
+        );
+
+        let threads_cnt = opts.threads_cnt;
+        self.generate_tikv_worker_configs(workers_cnt, opts);
+
+        for (&idx, conf) in &self.tikv_worker_configs {
+            let mut worker =
+                CloudWorker::new(conf.clone(), None, threads_cnt, self.get_pure_pd_client());
             worker.start();
             self.tikv_workers.insert(idx, worker);
+        }
+    }
+
+    pub async fn tikv_workers_must_healthy(&self, timeout: Duration) {
+        for ep in self.tikv_worker_endpoints() {
+            wait_tikv_worker_healthy(ep.clone(), self.security_mgr.clone(), timeout)
+                .await
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "tikv-worker: wait healthy timeout: endpoint {}, err {:?}",
+                        ep, err
+                    );
+                })
         }
     }
 

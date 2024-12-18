@@ -10,8 +10,11 @@ use kvengine::{dfs::DFSConfig, table::sstable::BlockCacheType};
 use rand::prelude::*;
 use security::SecurityConfig;
 use test_cloud_server::{
-    cluster::try_wait, must_wait, oss::prepare_dfs, tidb::*, tikv_server::TikvServers,
-    tikv_worker_cop_url, ServerCluster,
+    must_wait,
+    oss::prepare_dfs,
+    tidb::*,
+    tikv_bin::{TikvServers, TikvWorkers},
+    tikv_worker_cop_url, ServerCluster, TikvWorkerOptions,
 };
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
@@ -25,61 +28,13 @@ use tikv_util::{
 use crate::{
     test_columnar::{prepare_columnar, run_columnar_workload},
     test_jepsen::*,
-    test_tidb::{
-        check_tpc_binary, connect_tidb, prepare_tidb_cluster, prepare_tpcc, spawn_restart_tso_svc,
-        spawn_tpcc, stop_schedulers, verify_cluster,
-    },
+    test_tidb::*,
+    test_txn_file::{TXN_CHUNK_MAX_SIZE, TXN_FILE_MIN_SIZE},
     test_unique::*,
     *,
 };
 
-const REGION_SIZE: ReadableSize = ReadableSize::mb(1);
-// TiDB has records with 200kb+ size (see "mysql.stats_history"), so set bucket
-// size to 256kb.
-const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(256);
-
-// Test on only one keyspace to simulate a heavy tenant. Scenes of multiple
-// keyspaces are covered by test_random_all.
-const INITIAL_KEYSPACE_COUNT: usize = 1;
-const NODES_COUNT: usize = 4;
 const ESTIMATED_UPGRADE_DURATION: Duration = Duration::from_secs(60); // Estimated duration for rolling upgrade.
-
-const TIKV_WORKERS_COUNT: usize = 2;
-
-const TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
-const TIDB_LOG_LEVEL: &str = "info";
-
-const TIFLASH_SWITCH_ENV_KEY: &str = "USE_TIFLASH";
-const TIFLASH_SERVER_COUNT: usize = 1;
-const TIFLASH_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
-
-const TIKV_SERVER_BIN_ENV_KEY: &str = "TIKV_SERVER_BIN";
-
-const TPC_WORKLOAD_SWITCH_ENV_KEY: &str = "TPC_WORKLOAD";
-const TPC_BIN_ENV_KEY: &str = "TPC_BIN";
-
-const TPCC_RUN_DURATION: Duration = Duration::from_secs(10); // Duration of each TPCC run.
-const TPCC_WORKLOAD_CONCURRENCY: usize = 1;
-
-const JEPSEN_WORKLOAD_SWITCH_ENV_KEY: &str = "JEPSEN_WORKLOAD";
-const JEPSEN_WORKLOAD_USE_TXN_FILE_ENV_KEY: &str = "JEPSEN_TXN_FILE";
-const JEPSEN_WORKLOAD_KEYSPACE: u32 = 1; // Keyspace starts from 1.
-
-const UNIQUE_WORKLOAD_SWITCH_ENV_KEY: &str = "UNIQUE_WORKLOAD";
-const UNIQUE_WORKLOAD_KEYSPACE: u32 = 1; // Keyspace starts from 1.
-
-const COLUMNAR_WORKLOAD_SWITCH_ENV_KEY: &str = "COLUMNAR_WORKLOAD";
-const COLUMNAR_WORKLOAD_KEYSPACE: u32 = 1;
-
-const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
-
-const ENABLE_INNER_KEY_OFF_RATIO: f64 = 0.8; // 80% chance to enable inner key offset.
-
-const ENABLE_GLOBAL_TXN_FILE_RATIO: f64 = 0.8; // 80% chance enable txn file globally.
-const ENABLE_GLOBAL_TXN_FILE_ENV_KEY: &str = "GLOBAL_TXN_FILE";
-
-const USE_REMOTE_COP_ENV_KEY: &str = "USE_REMOTE_COP";
-
 const EVICT_LEADERS_TIMEOUT: Duration = Duration::from_secs(30);
 const WAIT_STORE_STATE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -122,7 +77,7 @@ fn test_random_upgrade() {
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("oss_");
     let security_conf = new_security_config();
     let tc = prepare_tidb_cluster(&security_conf);
-    let (mut cluster, tikv_servers) = prepare_cluster(
+    let (mut cluster, tikv_servers, tikv_workers) = prepare_cluster(
         &dfs_config,
         &security_conf,
         NODES_COUNT,
@@ -139,13 +94,18 @@ fn test_random_upgrade() {
 
     let start_tidb = {
         let tc = tc.clone();
-        // TODO: start tikv-worker to enable txn file.
+        let tikv_worker_addr = tikv_workers.endpoints().pop().unwrap();
         runtime.spawn(async move {
             tc.start_tidb(
                 INITIAL_KEYSPACE_COUNT as u16,
                 TIDB_HEALTHY_TIMEOUT,
                 TIDB_LOG_LEVEL,
-                StartTidbOptions::default(),
+                StartTidbOptions {
+                    tikv_worker_addr,
+                    txn_chunk_max_size: TXN_CHUNK_MAX_SIZE as u64,
+                    txn_file_min_mutation_size: Some(TXN_FILE_MIN_SIZE as u64),
+                    tiflash_compute_mode: columnar_switch_on,
+                },
             )
             .await
         })
@@ -283,7 +243,15 @@ fn test_random_upgrade() {
         sleep(Duration::from_secs(1));
     }
 
-    // Rolling upgrade.
+    // Upgrade tikv-workers.
+    // TODO: rolling upgrade.
+    block_on(tikv_workers.must_all_healthy(Duration::from_secs(10)));
+    tikv_workers.stop_all();
+    cluster.start_tikv_workers(TIKV_WORKERS_COUNT, TikvWorkerOptions::default());
+    block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(10)));
+    info!("tikv-worker: upgrade finished");
+
+    // Rolling upgrade tikv-servers.
     let nodes = tikv_servers.get_all_nodes();
     for node_id in nodes {
         let conf = cluster.get_node_config(node_id);
@@ -336,7 +304,7 @@ fn test_random_upgrade() {
             },
         );
     }
-    info!("upgrade: finished");
+    info!("tikv-server: upgrade finished");
 
     // After upgrade.
     let start_time = Instant::now();
@@ -432,6 +400,12 @@ fn prepare_tikv_servers(
     )
 }
 
+fn prepare_tikv_workers(working_path: PathBuf, security_conf: &SecurityConfig) -> TikvWorkers {
+    let tikv_worker_bin =
+        std::env::var(TIKV_WORKER_BIN_ENV_KEY).expect("env TIKV_WORKER_BIN is not set");
+    TikvWorkers::new(PathBuf::from(tikv_worker_bin), working_path, security_conf)
+}
+
 fn prepare_cluster(
     dfs_config: &DFSConfig,
     security_conf: &SecurityConfig,
@@ -442,7 +416,7 @@ fn prepare_cluster(
     enable_schema_manager: bool,
     block_cache_type: BlockCacheType,
     tc: &TidbCluster,
-) -> (ServerCluster, TikvServers) {
+) -> (ServerCluster, TikvServers, TikvWorkers) {
     let mut rng = thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
     let dfs_config = Arc::new(dfs_config.clone());
@@ -491,6 +465,7 @@ fn prepare_cluster(
     let pd_wrapper = PdWrapper::new_real(tc.pd.endpoints(), security_conf);
     let mut cluster = ServerCluster::new_opt(vec![], |_, _| {}, pd_wrapper);
 
+    // Start tikv-servers.
     let mut tikv_servers = prepare_tikv_servers(
         cluster.data_dir().to_path_buf(),
         tc.data_path().to_path_buf(),
@@ -500,13 +475,23 @@ fn prepare_cluster(
     for node_id in nodes {
         tikv_servers.start_node(node_id, update_conf_fn);
     }
-    block_on(tikv_servers.must_all_healthy());
-
-    // TODO: start tikv workers.
-
+    block_on(tikv_servers.must_all_healthy(Duration::from_secs(10)));
     for (node_id, conf) in tikv_servers.configs() {
         cluster.update_node_config(*node_id, conf.clone());
     }
+
+    // Start tikv-workers.
+    cluster.generate_tikv_worker_configs(
+        TIKV_WORKERS_COUNT,
+        TikvWorkerOptions {
+            cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
+            cop_block_cache_type: block_cache_type,
+            ..Default::default()
+        },
+    );
+    let mut tikv_workers = prepare_tikv_workers(tc.data_path().to_path_buf(), &security_conf);
+    tikv_workers.start_all(cluster.tikv_worker_configs());
+    block_on(tikv_workers.must_all_healthy(Duration::from_secs(10)));
 
     if enable_schema_manager {
         cluster.start_schema_manager();
@@ -542,5 +527,5 @@ fn prepare_cluster(
     // TODO: scatter regions.
     // TODO: restart cluster with inner key offset enabled
 
-    (cluster, tikv_servers)
+    (cluster, tikv_servers, tikv_workers)
 }

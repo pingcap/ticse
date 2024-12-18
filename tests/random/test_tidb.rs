@@ -35,20 +35,20 @@ use crate::{
     *,
 };
 
-const REGION_SIZE: ReadableSize = ReadableSize::mb(1);
+pub(crate) const REGION_SIZE: ReadableSize = ReadableSize::mb(1);
 // TiDB has records with 200kb+ size (see "mysql.stats_history"), so set bucket
 // size to 256kb.
-const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(256);
+pub(crate) const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(256);
 // Ref: https://docs.pingcap.com/tidb/stable/pd-configuration-file#split-merge-interval
 const SPLIT_MERGE_INTERVAL: ReadableDuration = ReadableDuration::secs(10);
 
 // Test on only one keyspace to simulate a heavy tenant. Scenes of multiple
 // keyspaces are covered by test_random_all.
-const INITIAL_KEYSPACE_COUNT: usize = 1;
-const NODES_COUNT: usize = 4;
+pub(crate) const INITIAL_KEYSPACE_COUNT: usize = 1;
+pub(crate) const NODES_COUNT: usize = 4;
 const TEST_DURATION: Duration = Duration::from_secs(120); // Test for longer as TiDB bootstrap may cost 30s+.
 
-const TIKV_WORKERS_COUNT: usize = 2;
+pub(crate) const TIKV_WORKERS_COUNT: usize = 2;
 
 const PD_COUNT: usize = 1;
 const PD_BIN_ENV_KEY: &str = "PD_BIN";
@@ -62,41 +62,44 @@ const TIDB_PORT_ENV_KEY: &str = "TIDB_PORT";
 const TIDB_PORT_DEFAULT: u16 = 4000;
 const TIDB_STATUS_PORT_ENV_KEY: &str = "TIDB_STATUS_PORT";
 const TIDB_STATUS_PORT_DEFAULT: u16 = 10080;
-const TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
-const TIDB_LOG_LEVEL: &str = "info";
+pub(crate) const TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const TIDB_LOG_LEVEL: &str = "info";
 
-const TIFLASH_SWITCH_ENV_KEY: &str = "USE_TIFLASH";
-const TIFLASH_BIN_ENV_KEY: &str = "TIFLASH_BIN";
-const TIFLASH_SERVER_COUNT: usize = 1;
-const TIFLASH_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const TIKV_SERVER_BIN_ENV_KEY: &str = "TIKV_SERVER_BIN";
+pub(crate) const TIKV_WORKER_BIN_ENV_KEY: &str = "TIKV_WORKER_BIN";
 
-const TPC_WORKLOAD_SWITCH_ENV_KEY: &str = "TPC_WORKLOAD";
-const TPC_BIN_ENV_KEY: &str = "TPC_BIN";
+pub(crate) const TIFLASH_SWITCH_ENV_KEY: &str = "USE_TIFLASH";
+pub(crate) const TIFLASH_BIN_ENV_KEY: &str = "TIFLASH_BIN";
+pub(crate) const TIFLASH_SERVER_COUNT: usize = 1;
+pub(crate) const TIFLASH_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
+
+pub(crate) const TPC_WORKLOAD_SWITCH_ENV_KEY: &str = "TPC_WORKLOAD";
+pub(crate) const TPC_BIN_ENV_KEY: &str = "TPC_BIN";
 const TPCC_WAREHOUSES: usize = 2;
 const TPCC_MAX_PROCS: usize = 1;
 const TPCC_THREADS: usize = 4; // Number of threads for each TPCC workload.
-const TPCC_RUN_DURATION: Duration = Duration::from_secs(10); // Duration of each TPCC run.
-const TPCC_WORKLOAD_CONCURRENCY: usize = 1;
+pub(crate) const TPCC_RUN_DURATION: Duration = Duration::from_secs(10); // Duration of each TPCC run.
+pub(crate) const TPCC_WORKLOAD_CONCURRENCY: usize = 1;
 
-const JEPSEN_WORKLOAD_SWITCH_ENV_KEY: &str = "JEPSEN_WORKLOAD";
-const JEPSEN_WORKLOAD_USE_TXN_FILE_ENV_KEY: &str = "JEPSEN_TXN_FILE";
-const JEPSEN_WORKLOAD_KEYSPACE: u32 = 1; // Keyspace starts from 1.
+pub(crate) const JEPSEN_WORKLOAD_SWITCH_ENV_KEY: &str = "JEPSEN_WORKLOAD";
+pub(crate) const JEPSEN_WORKLOAD_USE_TXN_FILE_ENV_KEY: &str = "JEPSEN_TXN_FILE";
+pub(crate) const JEPSEN_WORKLOAD_KEYSPACE: u32 = 1; // Keyspace starts from 1.
 
-const UNIQUE_WORKLOAD_SWITCH_ENV_KEY: &str = "UNIQUE_WORKLOAD";
-const UNIQUE_WORKLOAD_KEYSPACE: u32 = 1; // Keyspace starts from 1.
+pub(crate) const UNIQUE_WORKLOAD_SWITCH_ENV_KEY: &str = "UNIQUE_WORKLOAD";
+pub(crate) const UNIQUE_WORKLOAD_KEYSPACE: u32 = 1; // Keyspace starts from 1.
 
-const COLUMNAR_WORKLOAD_SWITCH_ENV_KEY: &str = "COLUMNAR_WORKLOAD";
-const COLUMNAR_WORKLOAD_KEYSPACE: u32 = 1;
+pub(crate) const COLUMNAR_WORKLOAD_SWITCH_ENV_KEY: &str = "COLUMNAR_WORKLOAD";
+pub(crate) const COLUMNAR_WORKLOAD_KEYSPACE: u32 = 1;
 
-const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 
-const ENABLE_INNER_KEY_OFF_RATIO: f64 = 0.8; // 80% chance to enable inner key offset.
+pub(crate) const ENABLE_INNER_KEY_OFF_RATIO: f64 = 0.8; // 80% chance to enable inner key offset.
 
-const ENABLE_GLOBAL_TXN_FILE_RATIO: f64 = 0.8; // 80% chance enable txn file globally.
-const ENABLE_GLOBAL_TXN_FILE_ENV_KEY: &str = "GLOBAL_TXN_FILE";
+pub(crate) const ENABLE_GLOBAL_TXN_FILE_RATIO: f64 = 0.8; // 80% chance enable txn file globally.
+pub(crate) const ENABLE_GLOBAL_TXN_FILE_ENV_KEY: &str = "GLOBAL_TXN_FILE";
 
-const USE_REMOTE_COP_ENV_KEY: &str = "USE_REMOTE_COP";
-const COP_BLOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(16); // Small size to make eviction more frequent.
+pub(crate) const USE_REMOTE_COP_ENV_KEY: &str = "USE_REMOTE_COP";
+pub(crate) const COP_BLOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(16); // Small size to make eviction more frequent.
 
 #[test]
 fn test_random_with_tidb() {
