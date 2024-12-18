@@ -1492,8 +1492,7 @@ impl Applier {
         let region_id = self.region_id();
         self.mem_table_state.get_or_insert_with(|| {
             let shard = engine.get_shard(region_id).unwrap();
-            let size = shard.get_writable_mem_table_size();
-            MemTableState::new(size)
+            MemTableState::new(shard.get_writable_mem_table_size())
         })
     }
 
