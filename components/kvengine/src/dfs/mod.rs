@@ -5,16 +5,17 @@ mod metrics;
 mod s3;
 
 use std::{
-    fmt::Debug,
-    io,
-    io::{BufReader, Read, Write},
+    any::Any,
+    convert::TryFrom,
+    fmt::{Debug, Display, Formatter},
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
     ops::Deref,
     path::{Path, PathBuf},
     result,
     sync::{
         atomic,
         atomic::{AtomicBool, AtomicU64},
-        Arc, Mutex,
+        Arc,
     },
     time::Duration,
 };
@@ -24,14 +25,25 @@ use bytes::Bytes;
 pub use config::Config as DFSConfig;
 use file_system;
 use metrics::*;
+use moka::future::ConcurrentCacheExt;
 pub use s3::*;
 use thiserror::Error;
 use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 
+use crate::{
+    table::{
+        blobtable::blobtable::BlobTable,
+        columnar::{ColumnarFileFooter, SchemaFileFooter},
+        sstable::{L0Table, SsTable},
+        TxnChunk,
+    },
+    IoContext,
+};
+
 // DFS represents a distributed file system.
 #[async_trait]
-pub trait Dfs: Sync + Send {
+pub trait Dfs: Any + Sync + Send {
     /// read_file reads the whole file to memory.
     /// It can be used by remote compaction server that doesn't have local disk.
     async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes>;
@@ -52,9 +64,6 @@ pub trait Dfs: Sync + Send {
 
     /// get_runtime gets the tokio runtime for the DFS.
     fn get_runtime(&self) -> &tokio::runtime::Runtime;
-
-    /// set read/write delay for test.
-    fn set_delay(&self, _delay: Duration) {}
 }
 
 const REMOVE_DELAY: Duration = Duration::from_secs(90);
@@ -63,7 +72,6 @@ pub struct InMemFs {
     files: dashmap::DashMap<u64, Bytes>,
     pending_remove: dashmap::DashMap<u64, Instant>,
     runtime: tokio::runtime::Runtime,
-    delay: Arc<Mutex<Duration>>,
 }
 
 impl Default for InMemFs {
@@ -82,30 +90,20 @@ impl InMemFs {
                 .enable_all()
                 .build()
                 .unwrap(),
-            delay: Arc::new(Mutex::new(Duration::default())),
         }
-    }
-
-    fn get_delay(&self) -> Duration {
-        let guard = self.delay.lock().unwrap();
-        *guard
     }
 }
 
 #[async_trait]
 impl Dfs for InMemFs {
-    async fn read_file(&self, file_id: u64, _opts: Options) -> Result<Bytes> {
-        let delay = self.get_delay();
-        tokio::time::sleep(delay).await;
+    async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes> {
         if let Some(file) = self.files.get(&file_id).as_deref() {
-            return Ok(file.clone());
+            return Ok(file.slice(opts.start_off as usize..));
         }
         Err(Error::NotExists(file_id))
     }
 
     async fn create(&self, file_id: u64, data: Bytes, _opts: Options) -> Result<()> {
-        let delay = self.get_delay();
-        tokio::time::sleep(delay).await;
         self.files.insert(file_id, data);
         Ok(())
     }
@@ -134,19 +132,77 @@ impl Dfs for InMemFs {
     fn get_runtime(&self) -> &Runtime {
         &self.runtime
     }
+}
 
-    fn set_delay(&self, delay: Duration) {
-        let mut guard = self.delay.lock().unwrap();
-        *guard = delay;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum FileType {
+    Sst = 0,
+    TxnChunk = 1,
+    Schema = 2,
+    Columnar = 3,
+    Blob = 4,
+    VectorIndex = 5,
+}
+
+impl FileType {
+    pub fn from_u8(t: u8) -> Option<FileType> {
+        match t {
+            0 => Some(FileType::Sst),
+            1 => Some(FileType::TxnChunk),
+            2 => Some(FileType::Schema),
+            3 => Some(FileType::Columnar),
+            4 => Some(FileType::Blob),
+            5 => Some(FileType::VectorIndex),
+            _ => None,
+        }
+    }
+
+    pub fn suffix(&self) -> &'static str {
+        match self {
+            FileType::Sst => "sst",
+            FileType::TxnChunk => "txn",
+            FileType::Schema => "schema",
+            FileType::Columnar => "col",
+            FileType::Blob => "blob",
+            FileType::VectorIndex => "vec",
+        }
+    }
+
+    pub fn footer_size(&self) -> usize {
+        match self {
+            FileType::Sst => std::cmp::max(SsTable::footer_size(), L0Table::footer_size()),
+            FileType::TxnChunk => TxnChunk::footer_size(),
+            FileType::Schema => SchemaFileFooter::footer_size(),
+            FileType::Columnar => ColumnarFileFooter::compute_size(),
+            FileType::Blob => BlobTable::footer_size(),
+            FileType::VectorIndex => unimplemented!(), // TODO
+        }
     }
 }
 
-#[derive(Clone, Copy)]
-pub enum FileType {
-    Sst,
-    TxnChunk,
-    Schema,
-    Columnar,
+impl Display for FileType {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.suffix())
+    }
+}
+
+impl TryFrom<&str> for FileType {
+    type Error = String;
+
+    fn try_from(value: &str) -> std::result::Result<Self, Self::Error> {
+        Ok(match value {
+            "sst" => FileType::Sst,
+            "txn" => FileType::TxnChunk,
+            "schema" => FileType::Schema,
+            "col" => FileType::Columnar,
+            "blob" => FileType::Blob,
+            "vec" => FileType::VectorIndex,
+            _ => {
+                return Err(format!("invalid suffix: {value}"));
+            }
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -158,7 +214,7 @@ pub struct CacheFs {
 impl CacheFs {
     pub fn new(cache_size: u64, s3_fs: Arc<S3Fs>) -> Self {
         let builder = moka::future::CacheBuilder::new(cache_size);
-        let builder = builder.time_to_idle(Duration::from_secs(3600));
+        // Do not set TTL to make the memory usage stable over time.
         let builder = builder.weigher(|_, v: &Bytes| v.len() as u32);
         let cache = builder.build();
         Self { cache, s3_fs }
@@ -172,11 +228,20 @@ impl CacheFs {
             .cache
             .try_get_with(file_id, async move {
                 cache_miss_clone.store(true, atomic::Ordering::Relaxed);
-                s3_fs.read_file(file_id, opts).await
+                let full_range_opts = Options {
+                    file_type: opts.file_type,
+                    shard_id: opts.shard_id,
+                    shard_ver: opts.shard_ver,
+                    start_off: 0,
+                };
+                s3_fs.read_file(file_id, full_range_opts).await
             })
             .await
             .map_err(|e| e.as_ref().clone())?;
         if cache_miss.load(atomic::Ordering::Acquire) {
+            // In case the CacheFS exceeds its capacity, we explicitly sync it when new
+            // entry is added.
+            self.cache.sync();
             KVENGINE_CACHEFS_REQ_COUNTER_VEC
                 .with_label_values(&["miss"])
                 .inc();
@@ -185,15 +250,18 @@ impl CacheFs {
                 .with_label_values(&["hit"])
                 .inc();
         }
-        Ok(file)
+        Ok(file.slice(opts.start_off as usize..))
     }
 }
 
 #[async_trait]
 impl Dfs for CacheFs {
+    /// Note: `CacheFs` will cache the whole object, even if `read_file` just
+    /// read part of it.
     async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes> {
         self.read_file_inner(file_id, opts).await
     }
+
     async fn create(&self, _file_id: u64, _data: Bytes, _opts: Options) -> Result<()> {
         panic!("Do not call");
     }
@@ -230,6 +298,9 @@ impl LocalFs {
     pub fn local_columnar_file_path(&self, file_id: u64) -> PathBuf {
         self.dir.join(self.columnar_filename(file_id))
     }
+    pub fn local_vector_index_file_path(&self, file_id: u64) -> PathBuf {
+        self.dir.join(self.vector_index_filename(file_id))
+    }
     pub fn sst_filename(&self, file_id: u64) -> PathBuf {
         PathBuf::from(format!("{:016x}.sst", file_id))
     }
@@ -238,6 +309,9 @@ impl LocalFs {
     }
     pub fn columnar_filename(&self, file_id: u64) -> PathBuf {
         PathBuf::from(format!("{:016x}.col", file_id))
+    }
+    pub fn vector_index_filename(&self, file_id: u64) -> PathBuf {
+        PathBuf::from(format!("{:016x}.vec", file_id))
     }
     pub fn tmp_file_path(&self, file_id: u64) -> PathBuf {
         let tmp_id = self
@@ -260,6 +334,8 @@ impl LocalFs {
             FileType::TxnChunk => self.local_txn_chunk_path(file_id),
             FileType::Schema => self.local_schema_file_path(file_id),
             FileType::Columnar => self.local_columnar_file_path(file_id),
+            FileType::Blob => self.local_blob_file_path(file_id),
+            FileType::VectorIndex => self.local_vector_index_file_path(file_id),
         }
     }
 }
@@ -302,10 +378,14 @@ impl LocalFsCore {
 impl Dfs for LocalFs {
     async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes> {
         let local_file_name = self.local_file_path(file_id, opts.file_type);
-        let fd = std::fs::File::open(local_file_name)?;
+        let mut fd = std::fs::File::open(local_file_name).dfs_ctx(file_id, "open")?;
+        if opts.start_off > 0 {
+            fd.seek(SeekFrom::Start(opts.start_off))
+                .dfs_ctx(file_id, "seek")?;
+        }
         let mut reader = BufReader::new(fd);
         let mut buf = Vec::new();
-        reader.read_to_end(&mut buf)?;
+        reader.read_to_end(&mut buf).dfs_ctx(file_id, "read")?;
         KVENGINE_DFS_THROUGHPUT_VEC
             .with_label_values(&["read"])
             .inc_by(buf.len() as u64);
@@ -354,6 +434,7 @@ pub struct Options {
     pub file_type: FileType,
     pub shard_id: u64,
     pub shard_ver: u64,
+    pub start_off: u64,
 }
 
 impl Default for Options {
@@ -362,25 +443,26 @@ impl Default for Options {
             file_type: FileType::Sst,
             shard_id: 0,
             shard_ver: 0,
+            start_off: 0,
         }
     }
 }
 
 impl Options {
-    pub fn with_shard(&self, shard_id: u64, shard_ver: u64) -> Self {
-        Self {
-            file_type: self.file_type,
-            shard_id,
-            shard_ver,
-        }
+    pub fn with_shard(mut self, shard_id: u64, shard_ver: u64) -> Self {
+        self.shard_id = shard_id;
+        self.shard_ver = shard_ver;
+        self
     }
 
-    pub fn with_type(&self, file_type: FileType) -> Self {
-        Self {
-            file_type,
-            shard_id: self.shard_id,
-            shard_ver: self.shard_ver,
-        }
+    pub fn with_type(mut self, file_type: FileType) -> Self {
+        self.file_type = file_type;
+        self
+    }
+
+    pub fn with_start_off(mut self, start_off: u64) -> Self {
+        self.start_off = start_off;
+        self
     }
 }
 
@@ -400,12 +482,21 @@ pub enum Error {
     Other(String),
     #[error("The specified key {0} does not exist.")]
     NoSuchKey(String),
+    #[error("hyper error {0}")]
+    Hyper(String),
 }
 
 impl From<io::Error> for Error {
     #[inline]
     fn from(e: io::Error) -> Error {
         Error::Io(e.to_string())
+    }
+}
+
+impl From<hyper::Error> for Error {
+    #[inline]
+    fn from(e: hyper::Error) -> Error {
+        Error::Hyper(e.to_string())
     }
 }
 

@@ -54,7 +54,11 @@ use file_system::{
 use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
 use grpcio_health::HealthService;
-use kvengine::{dfs::Dfs, txn_chunk_manager::TxnChunkManager};
+use kvengine::{
+    dfs::Dfs,
+    table::sstable::BlockCache,
+    txn_chunk_manager::{with_pool_size, TxnChunkManager, TxnChunkManagerConfig},
+};
 use kvproto::{
     debugpb::create_debug, diagnosticspb::create_diagnostics, import_sstpb::create_import_sst,
 };
@@ -151,9 +155,12 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
 
     let master_key = runtime.block_on(security_config.new_master_key());
 
-    let txn_chunk_mgr = TxnChunkManager::new_in_mem(
+    let txn_chunk_mgr = TxnChunkManager::new(
+        None,
         tikv.dfs.clone(),
-        tikv.config.kvengine.txn_file_worker_pool_size.unwrap_or(8),
+        BlockCache::None,
+        with_pool_size(tikv.config.kvengine.txn_file_worker_pool_size.unwrap_or(8)),
+        TxnChunkManagerConfig::default(),
     );
 
     let proxy_config_str = serde_json::to_string(&tikv.proxy_config).unwrap_or_default();
@@ -170,6 +177,7 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
         proxy_config_str,
         Some(tikv.pd_client.clone()),
         txn_chunk_mgr.clone(),
+        &tikv.store_path,
     );
 
     let proxy_ref = &proxy;
@@ -284,9 +292,12 @@ fn run_impl_only_for_decryption<CER: ConfiguredRaftEngine, F: KvFormat>(
     let tikv = TiKvServer::<CER>::init(config, proxy_config, engine_store_server_helper_ptr);
     let runtime = tikv.dfs.get_runtime();
 
-    let txn_chunk_mgr = TxnChunkManager::new_in_mem(
+    let txn_chunk_mgr = TxnChunkManager::new(
+        None,
         tikv.dfs.clone(),
-        tikv.config.kvengine.txn_file_worker_pool_size.unwrap_or(8),
+        BlockCache::None,
+        with_pool_size(tikv.config.kvengine.txn_file_worker_pool_size.unwrap_or(8)),
+        TxnChunkManagerConfig::default(),
     );
 
     let master_key = runtime.block_on(security_config.new_master_key());
@@ -300,6 +311,7 @@ fn run_impl_only_for_decryption<CER: ConfiguredRaftEngine, F: KvFormat>(
         proxy_config_str,
         Some(tikv.pd_client.clone()),
         txn_chunk_mgr,
+        &tikv.store_path,
     );
 
     let proxy_ref = &proxy;
@@ -456,12 +468,7 @@ impl<CER: ConfiguredRaftEngine> TiKvServer<CER> {
         engine_store_server_helper: isize,
         master_key: MasterKey,
     ) -> (Engines<TiFlashEngine, CER>, Arc<EnginesResourceInfo>) {
-        let block_cache = self
-            .config
-            .storage
-            .block_cache
-            .build_shared_cache()
-            .unwrap();
+        let block_cache = self.config.storage.block_cache.build_shared_cache();
         let env = self
             .config
             .build_shared_rocks_env(self.encryption_key_manager.clone(), get_io_rate_limiter())
@@ -1787,7 +1794,7 @@ pub trait ConfiguredRaftEngine: RaftEngine {
         _: &TikvConfig,
         _: &Arc<Env>,
         _: &Option<Arc<DataKeyManager>>,
-        _: &Cache,
+        _: &Option<Cache>, // Use Option for compatibility
     ) -> (Self, Option<Arc<RocksStatistics>>);
     fn as_rocks_engine(&self) -> Option<&RocksEngine> {
         None
@@ -1800,16 +1807,12 @@ pub trait ConfiguredRaftEngine: RaftEngine {
     }
 }
 
-fn as_option_ref<T>(value: &T) -> &Option<T> {
-    unsafe { std::mem::transmute::<&T, &Option<T>>(value) }
-}
-
 impl ConfiguredRaftEngine for engine_rocks::RocksEngine {
     fn build(
         config: &TikvConfig,
         env: &Arc<Env>,
         key_manager: &Option<Arc<DataKeyManager>>,
-        block_cache: &Cache,
+        block_cache: &Option<Cache>,
     ) -> (Self, Option<Arc<RocksStatistics>>) {
         let mut raft_data_state_machine = RaftDataStateMachine::new(
             &config.storage.data_dir,
@@ -1822,7 +1825,7 @@ impl ConfiguredRaftEngine for engine_rocks::RocksEngine {
         let config_raftdb = &config.raftdb;
         let statistics = Arc::new(RocksStatistics::new_titan());
         let raft_db_opts = config_raftdb.build_opt();
-        let raft_cf_opts = config_raftdb.build_cf_opts(as_option_ref(block_cache));
+        let raft_cf_opts = config_raftdb.build_cf_opts(block_cache);
         let raftdb = engine_rocks::util::new_engine_opt(raft_db_path, raft_db_opts, raft_cf_opts)
             .expect("failed to open raftdb");
 
@@ -1859,7 +1862,7 @@ impl ConfiguredRaftEngine for RaftLogEngine {
         config: &TikvConfig,
         env: &Arc<Env>,
         key_manager: &Option<Arc<DataKeyManager>>,
-        block_cache: &Cache,
+        block_cache: &Option<Cache>,
     ) -> (Self, Option<Arc<RocksStatistics>>) {
         let mut raft_data_state_machine = RaftDataStateMachine::new(
             &config.storage.data_dir,
@@ -1876,7 +1879,7 @@ impl ConfiguredRaftEngine for RaftLogEngine {
         if should_dump {
             let config_raftdb = &config.raftdb;
             let raft_db_opts = config_raftdb.build_opt();
-            let raft_cf_opts = config_raftdb.build_cf_opts(as_option_ref(block_cache));
+            let raft_cf_opts = config_raftdb.build_cf_opts(block_cache);
             let raftdb = engine_rocks::util::new_engine_opt(
                 &config.raft_store.raftdb_path,
                 raft_db_opts,
@@ -1897,7 +1900,7 @@ impl ConfiguredRaftEngine for PSLogEngine {
         _config: &TikvConfig,
         _env: &Arc<Env>,
         _key_manager: &Option<Arc<DataKeyManager>>,
-        _block_cache: &Cache,
+        _block_cache: &Option<Cache>,
     ) -> (Self, Option<Arc<RocksStatistics>>) {
         // create a dummy file in raft engine dir to pass initial config check
         let raft_engine_path = _config.raft_engine.config().dir + "/ps_engine";

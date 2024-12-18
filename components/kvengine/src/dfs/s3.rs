@@ -1,6 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    convert::TryFrom,
     fmt::{Debug, Formatter},
     ops::{Deref, DerefMut},
     sync::Arc,
@@ -13,7 +14,7 @@ use bytes::{Buf, Bytes};
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
 use farmhash::fingerprint64;
 use futures::StreamExt;
-use http::StatusCode;
+use http::{header::CONTENT_RANGE, StatusCode};
 use hyper_tls::HttpsConnector;
 use regex::Regex;
 use rusoto_core::{
@@ -29,7 +30,7 @@ use rusoto_s3::{
 use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
 
-use crate::dfs::{self, metrics::*, Dfs, Error, FileType, Options};
+use crate::dfs::{self, config::Config, metrics::*, Dfs, Error, FileType, Options};
 
 const MAX_RETRY_COUNT: u32 = 9;
 const RETRY_SLEEP_MS: u64 = 500;
@@ -65,6 +66,17 @@ impl S3Fs {
             endpoint, key_id, secret_key, region, bucket, prefix,
         ));
         Self { core }
+    }
+
+    pub fn new_from_config(conf: Config) -> Self {
+        Self::new(
+            conf.prefix,
+            conf.s3_endpoint,
+            conf.s3_key_id,
+            conf.s3_secret_key,
+            conf.s3_region,
+            conf.s3_bucket,
+        )
     }
 
     #[cfg(any(test, feature = "testexport"))]
@@ -189,6 +201,9 @@ impl S3FsCore {
             FileType::Sst => {
                 format!("{}/{:02x}/{:016x}.sst", self.prefix, idx, file_id)
             }
+            FileType::Blob => {
+                format!("{}/blob/{:02x}/{:016x}.blob", self.prefix, idx, file_id)
+            }
             FileType::TxnChunk => {
                 format!("{}/txn/{:02x}/{:016x}.txn", self.prefix, idx, file_id)
             }
@@ -197,6 +212,9 @@ impl S3FsCore {
             }
             FileType::Columnar => {
                 format!("{}/col/{:02x}/{:016x}.col", self.prefix, idx, file_id)
+            }
+            FileType::VectorIndex => {
+                format!("{}/vec/{:02x}/{:016x}.vec", self.prefix, idx, file_id)
             }
         }
     }
@@ -217,22 +235,40 @@ impl S3FsCore {
         suffix.to_string()
     }
 
-    pub fn parse_file_id(&self, key: &str) -> u64 {
-        let end_idx = key.len() - 4;
-        let start_idx = end_idx - 16;
-        let file_part = &key[start_idx..end_idx];
-        u64::from_str_radix(file_part, 16).unwrap()
+    // Try to parse the sst file id from file key.
+    // Note: do NOT use in performance critical path as regex is used.
+    pub fn try_parse_all_file_id(&self, key: &str) -> Option<(u64, FileType)> {
+        self.try_parse_sst_file_id(key)
+            .or_else(|| self.try_parse_other_file_id(key))
     }
 
-    // Try to parse the sst file id from file key.
     // Expected file key format: "/{prefix}/{idx}/{file_id}.sst".
-    // Note: do NOT use in performance critical path as regex is used.
-    pub fn try_parse_file_id(&self, key: &str) -> Option<u64> {
+    pub fn try_parse_sst_file_id(&self, key: &str) -> Option<(u64, FileType)> {
+        if !key.ends_with(".sst") {
+            return None;
+        }
+
         lazy_static::lazy_static! {
             static ref RE: Regex = Regex::new(r"/[0-9a-f]{2}/([0-9a-f]{16})\.sst$").unwrap();
         }
         let caps = RE.captures(key)?;
-        Some(u64::from_str_radix(&caps[1], 16).unwrap())
+        Some((u64::from_str_radix(&caps[1], 16).unwrap(), FileType::Sst))
+    }
+
+    // Expected file key format:
+    // "/{prefix}/{file_type}/{idx}/{file_id}.{file_type}".
+    pub fn try_parse_other_file_id(&self, key: &str) -> Option<(u64, FileType)> {
+        lazy_static::lazy_static! {
+            static ref RE: Regex = Regex::new(r"/(?<subdir>[a-z]+)/[0-9a-f]{2}/(?<fileid>[0-9a-f]{16})\.(?<filetype>[a-z]+)$").unwrap();
+        }
+        let caps = RE.captures(key)?;
+
+        if caps["filetype"] != caps["subdir"] {
+            return None;
+        }
+        let file_type = FileType::try_from(&caps["filetype"]).ok()?;
+        let file_id = u64::from_str_radix(&caps["fileid"], 16).ok()?;
+        Some((file_id, file_type))
     }
 
     fn is_err_retryable<T>(&self, rustoto_err: &RusotoError<T>) -> bool {
@@ -309,8 +345,8 @@ impl S3FsCore {
             req.set_params(params);
             let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
             if result.is_ok() {
-                let response = result.unwrap();
-                let body_res = self.read_body(response).await;
+                let mut response = result.unwrap();
+                let body_res = self.read_body(&mut response).await;
                 if body_res.is_ok() {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
@@ -358,8 +394,8 @@ impl S3FsCore {
             req.set_params(params);
             let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
             if result.is_ok() {
-                let response = result.unwrap();
-                let body_res = self.read_body(response).await;
+                let mut response = result.unwrap();
+                let body_res = self.read_body(&mut response).await;
                 if body_res.is_ok() {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
@@ -399,8 +435,8 @@ impl S3FsCore {
                 .dispatch(req, GetObjectTaggingError::from_response)
                 .await;
             if result.is_ok() {
-                let resp = result.unwrap();
-                let body_res = self.read_body(resp).await;
+                let mut resp = result.unwrap();
+                let body_res = self.read_body(&mut resp).await;
                 if body_res.is_ok() {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
@@ -499,7 +535,7 @@ impl S3FsCore {
         Ok(Response { resp })
     }
 
-    async fn read_body(&self, mut resp: Response) -> Result<Bytes, HttpDispatchError> {
+    async fn read_body(&self, resp: &mut Response) -> Result<Bytes, HttpDispatchError> {
         let cap = resp
             .headers
             .remove("Content-Length")
@@ -522,6 +558,17 @@ impl S3FsCore {
         file_name: String,
         opts: GetObjectOptions,
     ) -> crate::dfs::Result<Bytes> {
+        let (data, _) = self.get_object_ext(key, file_name, opts, false).await?;
+        Ok(data)
+    }
+
+    pub async fn get_object_ext(
+        &self,
+        key: String,
+        file_name: String,
+        opts: GetObjectOptions,
+        need_complete_length: bool,
+    ) -> crate::dfs::Result<(Bytes, Option<u64> /* complete_length */)> {
         let mut retry_cnt = 0;
         let start_time = Instant::now_coarse();
         loop {
@@ -532,8 +579,8 @@ impl S3FsCore {
             let mut result = self.dispatch(req, GetObjectError::from_response).await;
 
             if result.is_ok() {
-                let resp = result.unwrap();
-                let body = self.read_body(resp).await;
+                let mut resp = result.unwrap();
+                let body = self.read_body(&mut resp).await;
                 match body {
                     Ok(data) => {
                         info!(
@@ -543,13 +590,24 @@ impl S3FsCore {
                             start_time.saturating_elapsed(),
                             retry_cnt
                         );
+
+                        let complete_length = if need_complete_length {
+                            if opts.is_full_range() {
+                                Some(data.len() as u64)
+                            } else {
+                                parse_content_range(resp.headers.get(CONTENT_RANGE))
+                            }
+                        } else {
+                            None
+                        };
+
                         KVENGINE_DFS_THROUGHPUT_VEC
                             .with_label_values(&["read"])
                             .inc_by(data.len() as u64);
                         KVENGINE_DFS_LATENCY_VEC
                             .with_label_values(&["read"])
                             .observe(start_time.saturating_elapsed().as_millis() as f64);
-                        return Ok(data);
+                        return Ok((data, complete_length));
                     }
                     Err(err) => result = Err(err.into()),
                 }
@@ -809,10 +867,7 @@ impl S3FsCore {
 
 impl ObjectStorage for S3Fs {
     fn put_objects(&self, objects: Vec<(String, Bytes)>) -> Result<(), String> {
-        let runtime = self.get_runtime();
-        let len = objects.len();
-        let mut handles = Vec::with_capacity(len);
-        for (key, data) in objects {
+        let put_object = |key: String, data: Bytes| {
             let full_key = format!("{}/{}", self.prefix, key);
             let fs = self.clone();
             let checksum = if self.is_on_aws() {
@@ -820,7 +875,7 @@ impl ObjectStorage for S3Fs {
             } else {
                 None
             };
-            handles.push(runtime.spawn(async move {
+            async move {
                 fs.put_object_with_options(
                     full_key,
                     data,
@@ -831,7 +886,20 @@ impl ObjectStorage for S3Fs {
                 )
                 .await
                 .map_err(|err| format!("put {} failed {:?}", &key, err))
-            }));
+            }
+        };
+
+        let runtime = self.get_runtime();
+        let len = objects.len();
+
+        if len == 1 {
+            let (key, data) = objects.into_iter().next().unwrap();
+            return runtime.block_on(put_object(key, data));
+        }
+
+        let mut handles = Vec::with_capacity(len);
+        for (key, data) in objects {
+            handles.push(runtime.spawn(put_object(key, data)));
         }
 
         let errs: Vec<_> = runtime
@@ -900,8 +968,11 @@ impl Dfs for S3Fs {
     async fn read_file(&self, file_id: u64, opts: Options) -> crate::dfs::Result<Bytes> {
         self.get_object(
             self.file_key(file_id, opts.file_type),
-            file_id.to_string(),
-            GetObjectOptions::default(),
+            format!("{}.{}", file_id, opts.file_type.suffix()),
+            GetObjectOptions {
+                start_off: Some(opts.start_off),
+                end_off: None,
+            },
         )
         .await
     }
@@ -918,7 +989,7 @@ impl Dfs for S3Fs {
         self.put_object_with_options(
             self.file_key(file_id, opts.file_type),
             data,
-            file_id.to_string(),
+            format!("{}.{}", file_id, opts.file_type.suffix()),
             None,
             Some(STORAGE_CLASS_INTELLIGENT_TIERING),
             checksum,
@@ -1086,6 +1157,25 @@ impl Debug for Response {
     }
 }
 
+/// Ref: https://www.rfc-editor.org/rfc/rfc9110.html#section-14.4, Content-Range
+///
+/// Examples:
+///
+/// - bytes 0-499/1234
+/// - bytes 42-1233/*
+/// - bytes */1234 (when response with 416 Range Not Satisfiable)
+fn parse_content_range<S: AsRef<str>>(content_range: Option<S>) -> Option<u64> {
+    let content_range = content_range?;
+    let content_range = content_range.as_ref();
+    if content_range.starts_with("bytes ") {
+        let parts: Vec<&str> = content_range.split('/').collect();
+        if parts.len() == 2 {
+            return parts[1].parse::<u64>().ok();
+        }
+    }
+    None
+}
+
 #[cfg(any(test, feature = "testexport"))]
 pub mod test_util {
     use std::str;
@@ -1121,7 +1211,10 @@ mod tests {
     use super::*;
     use crate::{
         dfs::test_util::new_test_s3fs,
-        table::sstable::{new_filename, File, LocalFile},
+        table::{
+            file::{File, LocalFile},
+            sstable::new_filename,
+        },
     };
 
     #[test]
@@ -1256,7 +1349,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_sst_file() {
+    fn test_parse_file_id() {
         let s3fs = new_test_s3fs(b"abcdefgh");
 
         let file_key = s3fs.file_key(random(), FileType::Sst);
@@ -1267,14 +1360,50 @@ mod tests {
 
         for file_id in [0, 42, 0x1_0000_0000, 0xffff_ffff_ffff_ffff] {
             let file_key = s3fs.file_key(file_id, FileType::Sst);
-            assert_eq!(s3fs.try_parse_file_id(&file_key), Some(file_id));
+            assert_eq!(
+                s3fs.try_parse_sst_file_id(&file_key),
+                Some((file_id, FileType::Sst))
+            );
+            assert_eq!(
+                s3fs.try_parse_all_file_id(&file_key),
+                Some((file_id, FileType::Sst))
+            );
+        }
+
+        for file_type in [
+            FileType::Blob,
+            FileType::TxnChunk,
+            FileType::Schema,
+            FileType::Columnar,
+            FileType::VectorIndex,
+        ] {
+            for file_key in [
+                "".to_string(),
+                "cse/0000000000000001/e00000001/0000000000800000_00000000008e9000.wal".to_string(),
+                s3fs.file_key(42, file_type),
+            ] {
+                assert_eq!(s3fs.try_parse_sst_file_id(&file_key), None);
+            }
+
+            for file_id in [0, 42, 0x1_0000_0000, 0xffff_ffff_ffff_ffff] {
+                let file_key = s3fs.file_key(file_id, file_type);
+                assert_eq!(
+                    s3fs.try_parse_other_file_id(&file_key),
+                    Some((file_id, file_type))
+                );
+                assert_eq!(
+                    s3fs.try_parse_all_file_id(&file_key),
+                    Some((file_id, file_type))
+                );
+            }
         }
 
         for file_key in [
-            "",
-            "cse/0000000000000001/e00000001/0000000000800000_00000000008e9000.wal",
+            "".to_string(),
+            "cse/0000000000000001/e00000001/0000000000800000_00000000008e9000.wal".to_string(),
+            s3fs.file_key(42, FileType::Sst),
         ] {
-            assert_eq!(s3fs.try_parse_file_id(file_key), None);
+            assert_eq!(s3fs.try_parse_other_file_id(&file_key), None);
         }
     }
 
@@ -1291,5 +1420,20 @@ mod tests {
             tagging_deleted.tag_set.tag,
             Tagging::from_url_encoded("deleted=true").tag_set.tag
         );
+    }
+
+    #[test]
+    fn test_parse_content_range() {
+        let cases = [
+            (None, None),
+            (Some(""), None),
+            (Some("bytes"), None),
+            (Some("bytes 0-499/1234"), Some(1234)),
+            (Some("bytes 42-1233/*"), None),
+            (Some("bytes */1234"), Some(1234)),
+        ];
+        for (content_range, expected) in cases {
+            assert_eq!(parse_content_range(content_range), expected);
+        }
     }
 }

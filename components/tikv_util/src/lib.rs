@@ -18,6 +18,7 @@ use std::{
     convert::AsRef,
     env, fs,
     fs::File,
+    future::Future,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{
@@ -33,6 +34,7 @@ use nix::{
     unistd::{fork, ForkResult},
 };
 use rand::rngs::ThreadRng;
+use tokio::task_local;
 
 use crate::sys::thread::StdThreadBuildWrapper;
 
@@ -143,6 +145,23 @@ pub fn get_panic_region_count<P: AsRef<Path>>(file_path: P) -> u64 {
     let data = fs::read(file_path).unwrap_or_default();
     let str = String::from_utf8_lossy(&data);
     str.parse::<u64>().unwrap_or_default()
+}
+
+task_local! {
+    static TASK_CURRENT_REGION: std::cell::Cell<u64>;
+}
+
+pub async fn init_task_local<F: Future>(f: F) -> F::Output {
+    TASK_CURRENT_REGION
+        .scope(std::cell::Cell::<u64>::new(0), f)
+        .await
+}
+
+pub fn init_task_local_sync<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    TASK_CURRENT_REGION.sync_scope(std::cell::Cell::<u64>::new(0), f)
 }
 
 pub const NO_LIMIT: u64 = u64::MAX;

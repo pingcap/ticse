@@ -184,9 +184,13 @@ impl<EK: KvEngine> Runner<EK> {
                 let range1 = Range::new(&[], &start_key);
                 let range2 = Range::new(&end_key, keys::DATA_MAX_KEY);
                 for r in [range1, range2] {
-                    if let Err(e) =
-                        tablet.compact_range(Some(r.start_key), Some(r.end_key), false, 1)
-                    {
+                    if let Err(e) = tablet.compact_range(
+                        "", // just for compile
+                        Some(r.start_key),
+                        Some(r.end_key),
+                        false,
+                        1,
+                    ) {
                         if e.to_string().contains("Manual compaction paused") {
                             info!(
                                 logger,

@@ -172,6 +172,12 @@ pub fn encode_row(ctx: &mut EvalContext, row: Vec<Datum>, col_ids: &[i64]) -> Re
     datum::encode_value(ctx, &values)
 }
 
+pub fn encode_row_key_prefix(table_id: i64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(PREFIX_LEN);
+    key.append_table_record_prefix(table_id).unwrap();
+    key
+}
+
 /// `encode_row_key` encodes the table id and record handle into a byte array.
 pub fn encode_row_key(table_id: i64, handle: i64) -> Vec<u8> {
     let mut key = Vec::with_capacity(RECORD_ROW_KEY_LEN);
@@ -182,6 +188,13 @@ pub fn encode_row_key(table_id: i64, handle: i64) -> Vec<u8> {
 }
 
 pub fn encode_common_handle_for_test(table_id: i64, handle: &[u8]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(PREFIX_LEN + handle.len());
+    key.append_table_record_prefix(table_id).unwrap();
+    key.extend(handle);
+    key
+}
+
+pub fn encode_common_handle_row_key(table_id: i64, handle: &[u8]) -> Vec<u8> {
     let mut key = Vec::with_capacity(PREFIX_LEN + handle.len());
     key.append_table_record_prefix(table_id).unwrap();
     key.extend(handle);

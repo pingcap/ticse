@@ -7,13 +7,19 @@ edition = "2018"
 publish = false
 
 [features]
+default = ["is_sync", "is_async"]
 protobuf-codec = ["protobuf/bytes"]
 testexport = []
+is_sync = ["maybe-async/is_sync"]
+is_async = ["maybe-async/is_async"]
 
 [dependencies]
 api_version = { path = "../api_version" }
+arrow-buffer = "53.1.0"
+async-recursion = "1.1"
 async-trait = "0.1"
 aws = { path = "../cloud/aws" }
+backtrace = "0.3"
 base64 = "0.13"
 bincode = "1.3"
 bstr = "0.2"
@@ -21,9 +27,11 @@ bytemuck = "1.14.3"
 byteorder = "1.2"
 bytes = "1.0"
 cloud_encryption = { workspace = true }
+codec = { workspace = true }
 collections = { path = "../collections" }
 crc32c = { workspace = true }
 crc32fast = "1.4.0"
+crossbeam = "0.8"
 dashmap = "4.0"
 dyn-clone = "1.0"
 engine_panic = { path = "../engine_panic" }
@@ -41,19 +49,25 @@ hyper = "0.14"
 hyper-rustls = "0.24.2"
 hyper-tls = "0.5"
 itertools = "0.10"
+keys = { workspace = true }
 kvenginepb = { path = "../kvenginepb", default-features = false }
 kvproto = { workspace = true }
 lazy_static = "1.3"
 libc = "0.2"
 log_wrappers = { path = "../log_wrappers" }
 lz4 = "1.24"
+maybe-async = { workspace = true }
+memmap2 = "0.9"
 moka = { workspace = true }
+nix = "0.24"
 num_cpus = "1"
 prometheus = { version = "0.13", features = ["nightly"] }
 prometheus-static-metric = "0.5"
 protobuf = "2.8"
 quick-xml = { version = "0.23.1", features = ["serialize"] }
+quick_cache = "0.6.9"
 rand = "0.8"
+recovery = { workspace = true }
 regex = "1"
 rusoto_core = "0.46.0"
 rusoto_credential = "0.46.0"
@@ -69,6 +83,7 @@ slog = { version = "2.3", features = [
 ] }
 slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
 slog-term = "2.4"
+sysinfo = "0.26"
 thiserror = "1.0"
 tidb_query_common = { path = "../tidb_query_common", default-features = false }
 tidb_query_datatype = { path = "../tidb_query_datatype", default-features = false }
@@ -80,6 +95,7 @@ tokio = { version = "1.5", features = ["full"] }
 tracker = { path = "../tracker" }
 txn_types = { path = "../txn_types", default-features = false }
 url = "2"
+usearch = "2.13"
 # xorf = { version = "0.8", features = ["serde"] }
 xorf = { git = "https://github.com/youjiali1995/xorf", branch = "0.8.0-custom-serde", features = [
     "serde",
@@ -92,6 +108,9 @@ package = "rocksdb"
 features = ["encryption"]
 
 [dev-dependencies]
+anyhow = "1.0.26"
 proptest = "1.4"
+rstest = "0.18"
 tempfile = "3"
 test_util = { workspace = true }
+zipf = "7.0"

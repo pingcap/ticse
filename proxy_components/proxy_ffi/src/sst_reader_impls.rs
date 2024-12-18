@@ -9,14 +9,17 @@ use protobuf::Message;
 
 use super::{
     interfaces_ffi::{
-        BaseBuffView, ColumnFamilyType, RaftStoreProxyPtr, RawVoidPtr, RustStrWithViewVec,
-        SSTReaderInterfaces, SSTReaderPtr, SSTView,
+        BaseBuffView, ColumnFamilyType, ColumnarReaderErrorType, RaftStoreProxyPtr, RawVoidPtr,
+        RustStrWithViewVec, SSTReaderInterfaces, SSTReaderPtr, SSTView,
     },
     CloudSstReader,
 };
 use crate::{
-    build_from_vec_string,
-    interfaces_ffi::{EngineIteratorSeekType, SSTFormatKind},
+    build_from_string, build_from_vec_string,
+    interfaces_ffi::{
+        ColumnarReaderPtr, EngineIteratorSeekType, RawRustPtr, RustStrWithView, SSTFormatKind,
+    },
+    CloudColumnarReader, RawRustPtrType,
 };
 
 #[allow(clippy::clone_on_copy)]
@@ -70,6 +73,120 @@ impl Clone for SSTView {
             path: self.path.clone(),
         }
     }
+}
+
+impl ColumnarReaderPtr {
+    unsafe fn as_mut(&mut self) -> &mut CloudColumnarReader {
+        &mut *(self.inner.ptr as *mut CloudColumnarReader)
+    }
+}
+
+impl From<RawVoidPtr> for ColumnarReaderPtr {
+    fn from(pre: RawVoidPtr) -> Self {
+        let inner = RawRustPtr {
+            ptr: pre,
+            type_: RawRustPtrType::ColumnarReader.into(),
+        };
+        Self {
+            inner,
+            error: Default::default(),
+            error_type: ColumnarReaderErrorType::OK,
+        }
+    }
+}
+
+impl From<crate::Error> for ColumnarReaderPtr {
+    fn from(error: crate::Error) -> Self {
+        let inner = RawRustPtr {
+            ptr: std::ptr::null_mut() as RawVoidPtr,
+            type_: RawRustPtrType::None.into(),
+        };
+        match error {
+            crate::Error::RegionError(err) => Self {
+                inner,
+                error: build_from_string(err.write_to_bytes().unwrap()),
+                error_type: ColumnarReaderErrorType::RegionError,
+            },
+            crate::Error::KeyIsLocked(lock_info) => Self {
+                inner,
+                error: build_from_string(lock_info.write_to_bytes().unwrap()),
+                error_type: ColumnarReaderErrorType::LockedError,
+            },
+            crate::Error::PdClientError(pd_error) => Self {
+                inner,
+                error: build_from_string(pd_error.to_string().as_bytes().to_vec()),
+                error_type: ColumnarReaderErrorType::PdClientError,
+            },
+            crate::Error::Other(err) => Self {
+                inner,
+                error: build_from_string(err.as_bytes().to_vec()),
+                error_type: ColumnarReaderErrorType::Other,
+            },
+        }
+    }
+}
+
+// #[allow(clippy::clone_on_copy)]
+// impl Clone for ColumnarReaderPtr {
+//     fn clone(&self) -> ColumnarReaderPtr {
+//         ColumnarReaderPtr {
+//             inner: self.inner.clone(),
+//             error: self.error.clone(),
+//             error_type: self.error_type.clone(),
+//         }
+//     }
+// }
+
+pub unsafe extern "C" fn ffi_make_columnar_reader(
+    shard_id: u64,
+    shard_ver: u64,
+    start_ts: u64,
+    columns: BaseBuffView, // columns is a serialized TableInfo message
+    proxy_ptr: RaftStoreProxyPtr,
+) -> ColumnarReaderPtr {
+    let cols = columns.to_slice();
+    let mut cols_pb = tipb::TableInfo::default();
+    cols_pb.merge_from_bytes(cols).unwrap();
+    let table_id = cols_pb.get_table_id();
+    let columns = cols_pb.take_columns();
+    let cloud_helper = &proxy_ptr.as_ref().cloud_helper;
+    let master_key = proxy_ptr.as_ref().master_key.clone();
+    let reader = cloud_helper.make_columnar_reader(
+        shard_id,
+        shard_ver,
+        table_id,
+        start_ts,
+        columns.as_slice(),
+        master_key,
+    );
+
+    let ptr = match reader {
+        Ok(reader) => Box::into_raw(Box::new(reader)) as RawVoidPtr,
+        Err(err) => return err.into(),
+    };
+    ptr.into()
+}
+
+pub unsafe extern "C" fn ffi_read_block(mut reader: ColumnarReaderPtr, limit: u64) -> u64 {
+    reader.as_mut().ffi_read_block(limit as usize).unwrap() as u64
+}
+
+pub unsafe extern "C" fn ffi_read_handle(mut reader: ColumnarReaderPtr) -> RustStrWithView {
+    let buf = reader.as_mut().ffi_read_handle();
+    build_from_string(buf)
+}
+
+pub unsafe extern "C" fn ffi_read_version(mut reader: ColumnarReaderPtr) -> RustStrWithView {
+    let buf = reader.as_mut().ffi_read_version();
+    build_from_string(buf)
+}
+
+pub unsafe extern "C" fn ffi_read_column(
+    mut reader: ColumnarReaderPtr,
+    col_id: i64,
+) -> RustStrWithView {
+    let buf = reader.as_mut().ffi_read_column(col_id);
+    build_from_string(buf)
 }
 
 pub unsafe extern "C" fn ffi_make_sst_reader(

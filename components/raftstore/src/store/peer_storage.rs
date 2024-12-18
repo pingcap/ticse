@@ -22,7 +22,11 @@ use engine_traits::{Engines, KvEngine, Mutable, Peekable, RaftEngine, RaftLogBat
 use fail::fail_point;
 use into_other::into_other;
 use keys::{self, enc_end_key, enc_start_key};
-use kvengine::{get_shard_property, util::TxnFileLocks, ShardMeta, ENCRYPTION_KEY, TXN_FILE_REF};
+use kvengine::{
+    get_shard_property,
+    util::{TxnFileLocks, TxnFileRefPropertyHelper},
+    ENCRYPTION_KEY, TXN_FILE_REF,
+};
 use kvenginepb::TxnFileRefs;
 use kvproto::{
     metapb::{self, Region},
@@ -42,7 +46,12 @@ use tikv_util::{
 };
 use txn_types::Key;
 
-use super::{metrics::*, worker::RegionTask, SnapEntry, SnapKey, SnapManager};
+use super::{
+    metrics::*,
+    util::{marshal_txn_file_locks, unmarshal_txn_file_locks},
+    worker::RegionTask,
+    SnapEntry, SnapKey, SnapManager,
+};
 use crate::{
     store::{
         async_io::{read::ReadTask, write::WriteTask},
@@ -681,15 +690,12 @@ where
         let shard_ver = change_set.get_shard_ver();
         let encryption_key =
             get_shard_property(ENCRYPTION_KEY, change_set.get_snapshot().get_properties());
-        let mut txn_file_refs = TxnFileRefs::new();
         let txn_file_ref_data =
             get_shard_property(TXN_FILE_REF, change_set.get_snapshot().get_properties());
-        if txn_file_ref_data.is_some() && !txn_file_ref_data.as_ref().unwrap().is_empty() {
-            txn_file_refs
-                .merge_from_bytes(&txn_file_ref_data.unwrap())
-                .unwrap();
-        }
-        self.txn_file_locks = TxnFileLocks::from_lock_txn_file_refs(&txn_file_refs);
+        self.txn_file_locks =
+            TxnFileRefPropertyHelper::from_property(txn_file_ref_data.map(|v| Bytes::from(v)))
+                .unwrap()
+                .into_txn_file_locks(change_set.get_snapshot().get_data_sequence());
         self.shard_ver = shard_ver;
 
         if task.raft_wb.is_none() {
@@ -1280,7 +1286,7 @@ pub fn write_peer_txn_file_locks<T: Mutable>(
     kv_wb.put_cf(
         CF_RAFT,
         &keys::region_txn_file_locks_key(region_id),
-        locks.marshall().chunk(),
+        marshal_txn_file_locks(locks).chunk(),
     )?;
     Ok(())
 }
@@ -1291,7 +1297,7 @@ where
 {
     kv_engine
         .get_value_cf(CF_RAFT, &keys::region_txn_file_locks_key(region_id))
-        .map(|db_v| db_v.map(|v| TxnFileLocks::unmarshall(Bytes::from(v.to_vec()))))
+        .map(|db_v| db_v.map(|v| unmarshal_txn_file_locks(Bytes::from(v.to_vec()))))
         .unwrap()
         .unwrap_or_default()
 }

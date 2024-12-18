@@ -39,6 +39,7 @@ use pd_client::{
     BucketStat, Error, FeatureGate, Key, PdClient, PdFuture, RegionInfo, RegionStat, Result,
 };
 use raft::eraftpb::ConfChangeType;
+use security::{GetSecurityManager, SecurityManager};
 use tikv_util::{
     store::{check_key_in_region, find_peer, find_peer_by_id, is_learner, new_peer, QueryStats},
     time::{Instant, UnixSecs},
@@ -1517,6 +1518,12 @@ impl TestPdClient {
 
     pub fn get_buckets(&self, region_id: u64) -> Option<BucketStat> {
         self.cluster.rl().buckets.get(&region_id).cloned()
+    }
+}
+
+impl GetSecurityManager for TestPdClient {
+    fn get_security_mgr(&self) -> Arc<SecurityManager> {
+        unimplemented!()
     }
 }
 

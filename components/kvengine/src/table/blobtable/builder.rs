@@ -1,14 +1,15 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{mem, ops::Deref, slice};
+use std::{mem, ops::Deref};
 
 use byteorder::{ByteOrder, LittleEndian};
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use cloud_encryption::EncryptionKey;
 
 use super::BlobRef;
 use crate::table::{
-    sstable::{LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION},
-    ChecksumType, InnerKey, Value,
+    sstable::PROP_KEY_ENCRYPTION_VER, ChecksumType, InnerKey, Value, LZ4_COMPRESSION,
+    NO_COMPRESSION, ZSTD_COMPRESSION,
 };
 
 pub type ValueLength = u32; // Max value length is 4GB
@@ -51,6 +52,7 @@ pub const PROP_KEY_SMALLEST: &str = "smallest_key";
 #[derive(Default, Clone, Copy)]
 pub struct BlobFooter {
     pub properties_offset: u32,
+    pub padding: u32,
     pub version: u64,
     pub total_blob_size: u64,
     pub compression_type: u8,
@@ -75,14 +77,34 @@ impl BlobFooter {
         table_size - BLOB_TABLE_FOOTER_SIZE - self.properties_offset as usize
     }
 
-    pub fn unmarshal(&mut self, data: &[u8]) {
-        let footer_ptr = data.as_ptr() as *const BlobFooter;
-        *self = unsafe { *footer_ptr };
+    pub fn unmarshal(&mut self, mut data: &[u8]) {
+        self.properties_offset = data.get_u32_le();
+        self.padding = data.get_u32_le();
+        self.version = data.get_u64_le();
+        self.total_blob_size = data.get_u64_le();
+        self.compression_type = data.get_u8();
+        self.checksum_type = data.get_u8();
+        self.blob_format_version = data.get_u16_le();
+        self.compression_lvl = data.get_i32_le();
+        self.min_blob_size = data.get_u32_le();
+        self.magic = data.get_u32_le();
     }
 
-    pub fn marshal(&self) -> &[u8] {
-        let footer_ptr = self as *const BlobFooter as *const u8;
-        unsafe { slice::from_raw_parts(footer_ptr, BLOB_TABLE_FOOTER_SIZE) }
+    pub fn marshal(&self, buf: &mut BytesMut) {
+        buf.put_u32_le(self.properties_offset);
+        buf.put_u32_le(self.padding);
+        buf.put_u64_le(self.version);
+        buf.put_u64_le(self.total_blob_size);
+        buf.put_u8(self.compression_type);
+        buf.put_u8(self.checksum_type);
+        buf.put_u16_le(self.blob_format_version);
+        buf.put_i32_le(self.compression_lvl);
+        buf.put_u32_le(self.min_blob_size);
+        buf.put_u32_le(self.magic);
+    }
+
+    pub fn is_match(&self) -> bool {
+        self.magic == BLOB_MAGIC_NUMBER
     }
 }
 
@@ -119,10 +141,18 @@ pub struct BlobTableBuilder {
     total_blob_size: u64,
     smallest_key: Vec<u8>,
     biggest_key: Vec<u8>,
+    encryption_key: Option<EncryptionKey>,
+    compressed_buf: Vec<u8>,
 }
 
 impl BlobTableBuilder {
-    pub fn new(fid: u64, compression_tp: u8, compression_lvl: i32, min_blob_size: u32) -> Self {
+    pub fn new(
+        fid: u64,
+        compression_tp: u8,
+        compression_lvl: i32,
+        min_blob_size: u32,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Self {
         Self {
             fid,
             buf: vec![],
@@ -133,6 +163,8 @@ impl BlobTableBuilder {
             total_blob_size: 0,
             smallest_key: vec![],
             biggest_key: vec![],
+            encryption_key,
+            compressed_buf: vec![],
         }
     }
 
@@ -143,6 +175,7 @@ impl BlobTableBuilder {
         self.smallest_key.clear();
         self.biggest_key.clear();
         self.smallest_key.clear();
+        self.compressed_buf.clear();
     }
 
     pub fn add_blob(
@@ -150,6 +183,7 @@ impl BlobTableBuilder {
         inner_key: InnerKey<'_>,
         blob: &[u8],
         already_compressed: Option<ValueLength>,
+        need_encrypt: bool,
     ) -> BlobRef {
         let key = inner_key.deref();
         assert!(blob.len() <= ValueLength::max_value() as usize);
@@ -167,41 +201,55 @@ impl BlobTableBuilder {
         let begin_off = self.buf.len();
         self.buf.resize(self.buf.len() + BLOB_ENTRY_META_SIZE, 0);
         let mut original_len = blob.len() as ValueLength;
-        let compressed_len = if let Some(len) = already_compressed {
-            self.buf.extend_from_slice(blob);
+
+        let compressed_blob = if let Some(len) = already_compressed {
             original_len = len;
-            blob.len() as ValueLength
+            blob
         } else {
             match self.compression_tp {
-                NO_COMPRESSION => {
-                    self.buf.extend_from_slice(blob);
-                    blob.len() as ValueLength
+                NO_COMPRESSION => blob,
+                LZ4_COMPRESSION => {
+                    self.compressed_buf.clear();
+                    let _ = Self::compress_lz4(blob, &mut self.compressed_buf);
+                    &self.compressed_buf
                 }
-                LZ4_COMPRESSION => Self::compress_lz4(blob, &mut self.buf) as ValueLength,
                 ZSTD_COMPRESSION => {
-                    Self::compress_zstd(blob, self.compression_lvl, &mut self.buf) as ValueLength
+                    self.compressed_buf.clear();
+                    let _ =
+                        Self::compress_zstd(blob, self.compression_lvl, &mut self.compressed_buf);
+                    &self.compressed_buf
                 }
                 _ => panic!("unexpected compression type {}", self.compression_tp),
             }
         };
+        if let Some(encryption_key) = &self.encryption_key {
+            if need_encrypt {
+                encryption_key.encrypt(compressed_blob, self.fid, begin_off as u32, &mut self.buf);
+            } else {
+                self.buf.extend_from_slice(compressed_blob);
+            }
+        } else {
+            self.buf.extend_from_slice(compressed_blob);
+        }
+        let data_len = self.buf.len() - begin_off - BLOB_ENTRY_VALUE_OFFSET;
         let checksum = ChecksumType::from(self.checksum_tp)
             .checksum(&self.buf[(begin_off + BLOB_ENTRY_VALUE_OFFSET)..]);
         let slice = self.buf.as_mut_slice();
         LittleEndian::write_u32(&mut slice[begin_off..], checksum); // put checksum at the reserved place.
         LittleEndian::write_u32(
             &mut slice[begin_off + BLOB_ENTRY_LENGTH_OFFSET..],
-            compressed_len as ValueLength,
+            data_len as ValueLength,
         ); // put compressed length at the reserved place.
         BlobRef::new(
             self.fid,
             begin_off as BlobOffset,
-            compressed_len,
+            data_len as u32,
             original_len,
         )
     }
 
     pub fn add(&mut self, key: InnerKey<'_>, value: &Value) -> BlobRef {
-        self.add_blob(key, value.get_value(), None)
+        self.add_blob(key, value.get_value(), None, true)
     }
 
     fn compress_lz4(uncompressed: &[u8], compressed_buf: &mut Vec<u8>) -> usize {
@@ -259,9 +307,17 @@ impl BlobTableBuilder {
         let properties_offset = buf.len();
         BlobTableBuilder::add_property(&mut buf, PROP_KEY_SMALLEST.as_bytes(), &self.smallest_key);
         BlobTableBuilder::add_property(&mut buf, PROP_KEY_BIGGEST.as_bytes(), &self.biggest_key);
+        if let Some(encryption_key) = &self.encryption_key {
+            BlobTableBuilder::add_property(
+                &mut buf,
+                PROP_KEY_ENCRYPTION_VER.as_bytes(),
+                &encryption_key.current_ver.to_le_bytes(),
+            )
+        }
 
         let mut footer = BlobFooter::default();
         footer.properties_offset = properties_offset as u32;
+        footer.version = BLOB_FORMAT_V1 as u64;
         footer.total_blob_size = self.total_blob_size;
         footer.compression_type = self.compression_tp;
         footer.checksum_type = self.checksum_tp;
@@ -269,7 +325,7 @@ impl BlobTableBuilder {
         footer.compression_lvl = self.compression_lvl;
         footer.min_blob_size = self.min_blob_size;
         footer.magic = BLOB_MAGIC_NUMBER;
-        buf.extend_from_slice(footer.marshal());
+        footer.marshal(&mut buf);
         buf.freeze()
     }
 

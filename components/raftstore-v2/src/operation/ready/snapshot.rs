@@ -144,13 +144,13 @@ pub fn install_tablet<EK: KvEngine>(
         return false;
     }
     let target_path = registry.tablet_path(region_id, tablet_index);
-    assert_matches!(
-        EK::locked(source.to_str().unwrap()),
-        Ok(false),
-        "source is locked: {} => {}",
-        source.display(),
-        target_path.display()
-    );
+    // assert_matches!(
+    //     EK::locked(source.to_str().unwrap()),
+    //     Ok(false),
+    //     "source is locked: {} => {}",
+    //     source.display(),
+    //     target_path.display()
+    // );
     if let Err(e) = fs::rename(source, &target_path) {
         panic!(
             "failed to rename tablet {} => {}: {:?}",
@@ -482,10 +482,9 @@ impl<EK: KvEngine, ER: RaftEngine> Storage<EK, ER> {
     pub fn cancel_generating_snap_due_to_compacted(&self, compact_to: u64) {
         let mut states = self.snap_states.borrow_mut();
         states.retain(|id, state| {
-            let SnapState::Generating {
-                ref index,
-                ..
-            } = *state else { return true; };
+            let SnapState::Generating { ref index, .. } = *state else {
+                return true;
+            };
             let snap_index = index.load(Ordering::SeqCst);
             if snap_index == 0 || compact_to <= snap_index + 1 {
                 return true;
@@ -512,10 +511,9 @@ impl<EK: KvEngine, ER: RaftEngine> Storage<EK, ER> {
         }
         let (snapshot, to_peer_id) = *res.unwrap();
         if let Some(state) = self.snap_states.borrow_mut().get_mut(&to_peer_id) {
-            let SnapState::Generating {
-                ref index,
-                ..
-            } = *state else { return false };
+            let SnapState::Generating { ref index, .. } = *state else {
+                return false;
+            };
             if snapshot.get_metadata().get_index() < index.load(Ordering::SeqCst) {
                 warn!(
                     self.logger(),

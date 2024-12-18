@@ -6,29 +6,35 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
 use kvenginepb::L0Create;
-use moka::sync::SegmentedCache;
 
 use super::*;
 use crate::{
     max_ts_by_cf,
-    table::{blobtable::BlobRef, table::Result, ChecksumType, Error, InnerKey, TableExt, Value},
+    table::{
+        blobtable::BlobRef, file::File, table::Result, BoundedDataSet, ChecksumType, DataBound,
+        Error, InnerKey, Value, NO_COMPRESSION,
+    },
     LOCK_CF, NUM_CFS, WRITE_CF,
 };
 
 const L0_FOOTER_SIZE: usize = std::mem::size_of::<L0Footer>();
 
 #[derive(Default, Clone)]
-struct L0Footer {
+pub struct L0Footer {
     version: u64,
     num_cfs: u32,
     magic: u32,
 }
 
 impl L0Footer {
-    fn unmarshal(&mut self, bin: &[u8]) {
+    pub fn unmarshal(&mut self, bin: &[u8]) {
         self.version = LittleEndian::read_u64(bin);
         self.num_cfs = LittleEndian::read_u32(&bin[8..]);
         self.magic = LittleEndian::read_u32(&bin[12..]);
+    }
+
+    pub fn is_match(&self) -> bool {
+        self.magic == MAGIC_NUMBER || self.magic == MAGIC_NUMBER_SPLIT_L0
     }
 }
 
@@ -49,7 +55,7 @@ impl L0Table {
     /// Would return `None` only when `ignore_lock` is `true`.
     pub fn new(
         file: Arc<dyn File>,
-        cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        cache: BlockCache,
         ignore_lock: bool,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Option<Self>> {
@@ -57,6 +63,10 @@ impl L0Table {
         Ok(core.map(|core| Self {
             core: Arc::new(core),
         }))
+    }
+
+    pub const fn footer_size() -> usize {
+        L0_FOOTER_SIZE
     }
 }
 
@@ -75,13 +85,13 @@ pub struct L0TableCore {
 impl L0TableCore {
     pub fn new(
         file: Arc<dyn File>,
-        cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        cache: BlockCache,
         ignore_lock: bool,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Option<Self>> {
         let footer_off = file.size() - L0_FOOTER_SIZE as u64;
         let mut footer = L0Footer::default();
-        let footer_buf = file.read(footer_off, L0_FOOTER_SIZE)?;
+        let footer_buf = file.read_footer(L0_FOOTER_SIZE)?;
         footer.unmarshal(footer_buf.chunk());
         if footer.magic == MAGIC_NUMBER_SPLIT_L0 {
             return Self::new_write_cf_l0(file, cache, encryption_key);
@@ -145,10 +155,10 @@ impl L0TableCore {
 
     fn new_write_cf_l0(
         file: Arc<dyn File>,
-        cache: Option<SegmentedCache<BlockCacheKey, Bytes>>,
+        cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Option<Self>> {
-        let tbl = SsTable::new(file.clone(), cache, false, encryption_key)?;
+        let tbl = SsTable::new(file.clone(), cache, encryption_key)?;
         let entries = tbl.entries as u64;
         let kv_size = tbl.kv_size;
         let mut footer = L0Footer::default();
@@ -253,14 +263,14 @@ impl L0TableCore {
         self.footer.version
     }
 
-    pub fn has_data_in_range(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
-        if self.smallest() >= end || self.biggest() < start {
+    pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> bool {
+        if !self.data_bound().overlap_bound(bound) {
             return false;
         }
         self.cfs
             .iter()
             .filter_map(|t| t.as_ref())
-            .any(|t| t.has_overlap(start, end, false))
+            .any(|t| t.has_overlap(bound))
     }
 
     pub fn total_blob_size(&self) -> u64 {
@@ -269,6 +279,12 @@ impl L0TableCore {
 
     pub fn is_write_cf_only(&self) -> bool {
         self.footer.magic == MAGIC_NUMBER_SPLIT_L0
+    }
+}
+
+impl BoundedDataSet for L0TableCore {
+    fn data_bound(&self) -> DataBound<'_> {
+        DataBound::new(self.smallest(), self.biggest(), true)
     }
 }
 
@@ -286,6 +302,7 @@ impl L0Builder {
         version: u64,
         checksum_type: ChecksumType,
         encryption_key: Option<EncryptionKey>,
+        prepend_keyspace_id: Option<u32>,
     ) -> Self {
         let mut builders = Vec::with_capacity(4);
         for _ in 0..NUM_CFS {
@@ -296,6 +313,7 @@ impl L0Builder {
                 0,
                 checksum_type,
                 encryption_key.clone(),
+                prepend_keyspace_id,
             );
             builders.push(builder);
         }

@@ -91,6 +91,14 @@ enum class RaftstoreVer : uint8_t {
   V2,
 };
 
+enum class ColumnarReaderErrorType : uint8_t {
+  OK = 0,
+  RegionError,
+  LockedError,
+  PdClientError,
+  Other,
+};
+
 using RawCppPtrType = uint32_t;
 using RawRustPtrType = uint32_t;
 
@@ -182,6 +190,12 @@ struct RustStrWithView {
   RawRustPtr inner;
 };
 
+struct ColumnarReaderPtr {
+  RawRustPtr inner;
+  RustStrWithView error;
+  ColumnarReaderErrorType error_type;
+};
+
 struct RustStrWithViewVec {
   // It is a view of something inside `inner`.
   const BaseBuffView *buffs;
@@ -209,6 +223,12 @@ struct SSTReaderInterfaces {
 struct CloudStorageEngineInterfaces {
   bool (*fn_get_keyspace_encryption)(RaftStoreProxyPtr, uint32_t);
   RawCppStringPtr (*fn_get_master_key)(RaftStoreProxyPtr);
+  ColumnarReaderPtr (*fn_get_columnar_reader)(uint64_t, uint64_t, uint64_t,
+                                              BaseBuffView, RaftStoreProxyPtr);
+  uint64_t (*fn_read_block)(ColumnarReaderPtr, uint64_t);
+  RustStrWithView (*fn_read_handle)(ColumnarReaderPtr);
+  RustStrWithView (*fn_read_version)(ColumnarReaderPtr);
+  RustStrWithView (*fn_read_column)(ColumnarReaderPtr, int64_t);
 };
 
 enum class MsgPBType : uint32_t {

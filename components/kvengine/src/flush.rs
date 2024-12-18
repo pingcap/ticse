@@ -1,7 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     iter::Iterator as StdIterator,
     mem,
     ops::Deref,
@@ -11,7 +11,7 @@ use bytes::{Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
 use fail::fail_point;
 use kvenginepb as pb;
-use kvenginepb::L0Create;
+use kvenginepb::{L0Create, SchemaMeta};
 use tikv_util::{
     info, mpsc,
     time::{monotonic_raw_now, timespec_to_ns},
@@ -20,11 +20,8 @@ use tikv_util::{
 
 use crate::{
     table::{
-        memtable,
-        memtable::CfTable,
-        sstable,
-        sstable::{Builder, NO_COMPRESSION},
-        InnerKey, TableExt,
+        memtable, memtable::CfTable, sstable, sstable::Builder, BoundedDataSet, InnerKey,
+        NO_COMPRESSION,
     },
     util::TxnFileRefPropertyHelper,
     *,
@@ -100,6 +97,7 @@ pub(crate) struct InitialFlush {
     pub(crate) base_version: u64,
     pub(crate) data_sequence: u64,
     pub(crate) shard_data: ShardData,
+    pub(crate) columnar_snap_version: u64,
     pub(crate) max_ts: u64,
     pub(crate) properties: Option<kvenginepb::Properties>,
 }
@@ -191,11 +189,12 @@ impl Engine {
         let flush = task.initial.take().unwrap();
         let tag = ShardTag::new(self.get_engine_id(), task.id_ver);
         info!(
-            "{} initial flush {} mem-tables, base_version {}, data_sequence {}",
+            "{} initial flush {} mem-tables, base_version {}, data_sequence {}, columnar_snap_version {}",
             tag,
             flush.mem_tbls.len(),
             flush.base_version,
-            flush.data_sequence
+            flush.data_sequence,
+            flush.columnar_snap_version
         );
         let mut cs = new_change_set(task.id_ver.id, task.id_ver.ver);
         let initial_flush = cs.mut_initial_flush();
@@ -220,15 +219,17 @@ impl Engine {
             }
             initial_flush.set_properties(filtered_props);
         }
+        let mut l0_ids = HashSet::new();
         for l0 in &flush.shard_data.l0_tbls {
             if task.table_double_overbound(l0.smallest(), l0.biggest())
-                && !l0.has_data_in_range(task.inner_start(), task.inner_end())
+                && !l0.has_data_in_bound(task.range.data_bound())
             {
                 // only double overbound tables may not have any data in the shard range.
                 continue;
             }
             let mut l0_create = L0Create::new();
             l0_create.set_id(l0.id());
+            l0_ids.insert(l0.id());
             l0_create.set_smallest(l0.smallest().to_vec());
             l0_create.set_biggest(l0.biggest().to_vec());
             initial_flush.mut_l0_creates().push(l0_create);
@@ -236,7 +237,7 @@ impl Engine {
         flush.shard_data.for_each_level(|cf, lvl| {
             for tbl in lvl.tables.iter() {
                 if task.table_double_overbound(tbl.smallest(), tbl.biggest())
-                    && !tbl.has_overlap(task.inner_start(), task.inner_end(), false)
+                    && !tbl.has_overlap(task.range.data_bound())
                 {
                     // only double overbound tables may not have any data in the shard range.
                     continue;
@@ -247,10 +248,12 @@ impl Engine {
                 tbl_create.set_level(lvl.level as u32);
                 tbl_create.set_smallest(tbl.smallest().to_vec());
                 tbl_create.set_biggest(tbl.biggest().to_vec());
+                tbl_create.set_meta_offset(tbl.meta_offset());
                 initial_flush.mut_table_creates().push(tbl_create);
             }
             false
         });
+
         for blob in flush.shard_data.blob_tbl_map.values() {
             let mut blob_create = pb::BlobCreate::new();
             blob_create.set_id(blob.id());
@@ -258,6 +261,66 @@ impl Engine {
             blob_create.set_biggest(blob.biggest_key().to_vec());
             initial_flush.mut_blob_creates().push(blob_create);
         }
+        if let Some(schema_file) = &flush.shard_data.schema_file {
+            // After split, the schema file may not overlap the schema file anymore.
+            if schema_file.overlap(
+                &task.range.outer_start,
+                &task.range.outer_end,
+                task.range.keyspace_id,
+            ) {
+                let mut schema_meta = SchemaMeta::new();
+                schema_meta.set_file_id(schema_file.get_file_id());
+                schema_meta.set_version(schema_file.get_version());
+                schema_meta.set_keyspace_id(schema_file.get_keyspace_id());
+                initial_flush.set_schema_meta(schema_meta);
+                // Filter out the unconverted_l0s not in the l0s created in this flush.
+                let unconverted_l0s = flush
+                    .shard_data
+                    .col_levels
+                    .unconverted_l0s
+                    .iter()
+                    .filter_map(|l0| {
+                        if l0_ids.contains(&l0.id()) {
+                            Some(l0.id())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                initial_flush.set_unconverted_l0s(unconverted_l0s);
+
+                flush.shard_data.for_each_columnar_level(|cl| {
+                    for col_file in cl.files.iter() {
+                        // TODO: check col_file has_overlap with task.range to avoid useless flush.
+                        let mut tbl = pb::ColumnarCreate::new();
+                        tbl.set_id(col_file.id());
+                        tbl.set_level(cl.level as u32);
+                        tbl.set_smallest(col_file.get_smallest().to_vec());
+                        tbl.set_biggest(col_file.get_biggest().to_vec());
+                        tbl.set_meta_offset(col_file.get_meta_offset());
+                        initial_flush.mut_columnar_creates().push(tbl);
+                    }
+                    false
+                });
+            }
+        }
+        initial_flush.set_columnar_snap_version(flush.columnar_snap_version);
+        for vec_idx in flush.shard_data.vector_indexes.get_all() {
+            let mut vec_idx_pb = pb::VectorIndex::new();
+            vec_idx_pb.set_table_id(vec_idx_pb.table_id);
+            vec_idx_pb.set_index_id(vec_idx_pb.index_id);
+            vec_idx_pb.set_col_id(vec_idx_pb.col_id);
+            for vec_idx_file in &vec_idx.files {
+                let mut vec_idx_file_pb = pb::VectorIndexFile::new();
+                vec_idx_file_pb.set_id(vec_idx_file.file_id());
+                vec_idx_file_pb.set_smallest(vec_idx_file.smallest().to_vec());
+                vec_idx_file_pb.set_biggest(vec_idx_file.biggest().to_vec());
+                vec_idx_file_pb.set_snap_version(vec_idx_file.snap_version());
+                vec_idx_pb.mut_files().push(vec_idx_file_pb);
+            }
+            initial_flush.mut_vector_indexes().push(vec_idx_pb);
+        }
+
         let (tx, rx) = mpsc::unbounded();
         let mut send_cnt = 0;
         for m in &flush.mem_tbls {
@@ -271,6 +334,9 @@ impl Engine {
         for _ in 0..send_cnt {
             match rx.recv().unwrap() {
                 Ok(l0_create) => {
+                    if initial_flush.has_schema_meta() {
+                        initial_flush.mut_unconverted_l0s().push(l0_create.get_id());
+                    }
                     initial_flush.mut_l0_creates().push(l0_create);
                 }
                 Err(err) => {
@@ -308,6 +374,7 @@ impl Engine {
                 0,
                 checksum_type,
                 task.encryption_key.clone(),
+                task.range.prepend_keyspace_id(),
             );
             write_cf_builder.set_l0_version(m.get_version());
             let mut it = m.get_cf(WRITE_CF).new_iterator(false);
@@ -347,6 +414,7 @@ impl Engine {
             m.get_version(),
             checksum_type,
             task.encryption_key.clone(),
+            task.range.prepend_keyspace_id(),
         );
         for cf in l0_builder_start_cf..NUM_CFS {
             let skl = m.get_cf(cf);
@@ -423,8 +491,9 @@ impl Engine {
 }
 
 pub(crate) enum FlushMsg {
-    /// Task is send when trigger_flush is called.
-    Task(Box<FlushTask>),
+    /// Tasks is send when trigger_flush is called.
+    /// Flush tasks must be in ascending order by version of mem tables.
+    Tasks(Vec<FlushTask>),
 
     /// Result is sent from the background flush thread when a flush task is
     /// finished.
@@ -455,11 +524,13 @@ impl FlushWorker {
     fn run(&mut self) {
         while let Ok(msg) = self.receiver.recv() {
             match msg {
-                FlushMsg::Task(task) => {
-                    let task_manager = self.get_shard_task_manager(task.id_ver.id);
-                    if task_manager.enqueue_task(&task) {
-                        let term = task_manager.term;
-                        self.spawn_flush_task(*task, term);
+                FlushMsg::Tasks(tasks) => {
+                    for task in tasks {
+                        let task_manager = self.get_shard_task_manager(task.id_ver.id);
+                        if task_manager.enqueue_task(&task) {
+                            let term = task_manager.term;
+                            self.spawn_flush_task(task, term);
+                        }
                     }
                 }
                 FlushMsg::Result(res) => {
@@ -556,6 +627,12 @@ impl ShardTaskManager {
 
     fn enqueue_task(&mut self, task: &FlushTask) -> bool {
         if task.table_version() <= self.last_enqueued_table_version() {
+            debug!("{} flush task dropped", task.id_ver;
+                "task.table_version" => task.table_version(),
+                "last_task" => self.task_queue.back().map(|t| t.table_version()),
+                "notified" => self.notified.as_ref().map(|cs| change_set_table_version(cs)),
+                "committed" => self.committed_table_version,
+            );
             return false;
         }
         self.task_queue.push_back(task.clone());
@@ -647,7 +724,7 @@ pub(crate) fn change_set_table_version(cs: &kvenginepb::ChangeSet) -> u64 {
 pub(crate) fn clear_finished_txn_files(tag: &ShardTag, v: Vec<u8>, version: u64) -> Vec<u8> {
     let mut prop = TxnFileRefPropertyHelper::from_property(Some(Bytes::from(v))).unwrap();
     prop.clear_finished(version);
-    info!("{} flush mem-table: clear finished txn files", tag; "prop" => ?prop, "version" => version);
+    debug!("{} flush mem-table: clear finished txn files", tag; "prop" => ?prop, "version" => version);
     prop.marshall()
 }
 

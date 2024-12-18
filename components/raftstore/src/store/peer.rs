@@ -3031,9 +3031,13 @@ where
         // merge txn file ref
         let txn_file_locks = ps.mut_txn_file_locks();
         if txn_file_ref.is_locked() {
-            txn_file_locks.insert(txn_file_ref.start_ts, txn_file_ref.get_lock_val_prefix());
+            txn_file_locks.insert(
+                entry.index,
+                txn_file_ref.start_ts,
+                txn_file_ref.get_lock_val_prefix(),
+            );
         } else {
-            let existed = txn_file_locks.remove(txn_file_ref.start_ts);
+            let existed = txn_file_locks.remove(entry.index, txn_file_ref.start_ts);
             debug_assert!(
                 existed,
                 "{} unexpected txn not existed, wb_ref {:?}, log_index {}, locks {:?}",

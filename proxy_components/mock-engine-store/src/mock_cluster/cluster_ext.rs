@@ -1,6 +1,9 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::{atomic::AtomicU8, Arc, Mutex};
+use std::{
+    path::PathBuf,
+    sync::{atomic::AtomicU8, Arc, Mutex},
+};
 
 use collections::HashMap;
 use encryption::DataKeyManager;

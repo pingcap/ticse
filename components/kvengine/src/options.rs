@@ -2,6 +2,7 @@
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
+use async_trait::async_trait;
 use dyn_clone::DynClone;
 
 use self::config::{
@@ -13,7 +14,7 @@ use crate::{
         DEFAULT_COMPACTION_REQUEST_VERSION, DEFAULT_COMPACTION_TOMBS_COUNT,
         DEFAULT_COMPACTION_TOMBS_RATIO,
     },
-    table::{blobtable, sstable},
+    table::{blobtable, columnar, sstable, vector_index::VectorIndexBuildOptions},
     *,
 };
 
@@ -36,6 +37,10 @@ pub struct Options {
     pub table_builder_options: sstable::TableBuilderOptions,
 
     pub blob_table_build_options: blobtable::builder::BlobTableBuildOptions,
+
+    pub columnar_build_options: columnar::ColumnarTableBuildOptions,
+
+    pub vector_index_build_options: VectorIndexBuildOptions,
 
     pub remote_compactor_addr: String,
 
@@ -84,6 +89,8 @@ impl Default for Options {
             num_compactors: 3,
             table_builder_options: Default::default(),
             blob_table_build_options: Default::default(),
+            columnar_build_options: Default::default(),
+            vector_index_build_options: Default::default(),
             remote_compactor_addr: Default::default(),
             recovery_concurrency: Default::default(),
             preparation_concurrency: Default::default(),
@@ -153,9 +160,12 @@ impl From<&FlowControlOptions> for limiter::LimiterOptions {
     }
 }
 
+#[async_trait]
 pub trait IdAllocator: Sync + Send {
     // alloc_id returns the last id, and last_id - count is valid.
     fn alloc_id(&self, count: usize) -> Result<Vec<u64>>;
+
+    async fn alloc_id_async(&self, count: usize) -> Result<Vec<u64>>;
 }
 
 pub trait RecoverHandler: Clone + Send {

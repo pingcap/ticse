@@ -1,8 +1,9 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::Ordering::*, ops::Deref};
+use std::{cmp::Ordering::*, iter::Iterator as _, mem, ops::Deref};
 
 use bytes::{Buf, Bytes};
+use proptest::prelude::*;
 use rand::Rng;
 
 use super::table::*;
@@ -18,16 +19,15 @@ struct SimpleIterator {
     ver_idx: usize,
 }
 
-#[allow(dead_code)]
 impl SimpleIterator {
-    fn new(keys: Vec<&'static str>, vals: Vec<&'static str>, reversed: bool) -> Self {
+    fn new(keys: Vec<&'static str>, vals: Vec<&'static str>, reversed: bool, version: u64) -> Self {
         let length = keys.len();
         let mut ks: Vec<Bytes> = vec![];
         let mut vs = vec![];
         let mut latest_off = vec![];
         for i in 0..length {
             ks.push(Bytes::from(keys[i]));
-            let val = Value::encode_buf(0, &[], 0, vals[i].as_bytes());
+            let val = Value::encode_buf(0, &[], version, vals[i].as_bytes());
             vs.push(val);
             latest_off.push(i);
         }
@@ -50,7 +50,7 @@ impl SimpleIterator {
         for i in 0..100 {
             last_offs.push(keys.len());
             let key = Bytes::from(format!("key{:03}", i));
-            for j in (min_ver..=max_ver).rev() {
+            for j in (min_ver..max_ver).rev() {
                 keys.push(key.clone());
                 let val = Value::encode_buf(0, &[], j, key.chunk());
                 vals.push(val);
@@ -85,7 +85,7 @@ impl Iterator for SimpleIterator {
     }
 
     fn next_version(&mut self) -> bool {
-        let mut next_entry_off = self.latest_offsets.len();
+        let mut next_entry_off = self.keys.len();
         if self.idx + 1 < self.latest_offsets.len() as i32 {
             next_entry_off = self.latest_offsets[self.idx as usize + 1];
         }
@@ -130,7 +130,6 @@ impl Iterator for SimpleIterator {
     }
 }
 
-#[allow(dead_code)]
 fn get_all(mut it: Box<dyn Iterator>) -> (Vec<Bytes>, Vec<Bytes>) {
     let mut keys = vec![];
     let mut vals = vec![];
@@ -147,7 +146,7 @@ fn get_all(mut it: Box<dyn Iterator>) -> (Vec<Bytes>, Vec<Bytes>) {
 fn test_simple_iterator() {
     let keys = vec!["1", "2", "3"];
     let vals = vec!["v1", "v2", "v3"];
-    let mut it = Box::new(SimpleIterator::new(keys.clone(), vals.clone(), false));
+    let mut it = Box::new(SimpleIterator::new(keys.clone(), vals.clone(), false, 1));
     it.rewind();
     let (n_keys, n_vals) = get_all(it);
     for i in 0..keys.len() {
@@ -160,7 +159,7 @@ fn test_simple_iterator() {
 fn test_merge_single() {
     let keys = vec!["1", "2", "3"];
     let vals = vec!["v1", "v2", "v3"];
-    let it = SimpleIterator::new(keys.clone(), vals.clone(), false);
+    let it = SimpleIterator::new(keys.clone(), vals.clone(), false, 1);
     let mut merge_it = new_merge_iterator(vec![Box::new(it)], false);
     merge_it.rewind();
     let (n_keys, n_vals) = get_all(merge_it);
@@ -174,7 +173,7 @@ fn test_merge_single() {
 fn test_merge_single_resversed() {
     let keys = vec!["1", "2", "3"];
     let vals = vec!["v1", "v2", "v3"];
-    let it = SimpleIterator::new(keys.clone(), vals.clone(), true);
+    let it = SimpleIterator::new(keys.clone(), vals.clone(), true, 1);
     let mut merge_it = new_merge_iterator(vec![Box::new(it)], true);
     merge_it.rewind();
     let (n_keys, n_vals) = get_all(merge_it);
@@ -191,21 +190,24 @@ fn test_merge_more() {
         vec!["1", "3", "7"],
         vec!["a1", "a3", "a7"],
         false,
+        10,
     ));
     let it2 = Box::new(SimpleIterator::new(
         vec!["2", "3", "5"],
         vec!["b2", "b3", "b5"],
         false,
+        9,
     ));
-    let it3 = Box::new(SimpleIterator::new(vec!["1"], vec!["c1"], false));
+    let it3 = Box::new(SimpleIterator::new(vec!["1"], vec!["c1"], false, 8));
     let it4 = Box::new(SimpleIterator::new(
         vec!["1", "7", "9"],
         vec!["d1", "d7", "d9"],
         false,
+        7,
     ));
     let mut merge_it = new_merge_iterator(vec![it1, it2, it3, it4], false);
-    let expected_keys = vec!["1", "2", "3", "5", "7", "9"];
-    let expected_vals = vec!["a1", "b2", "a3", "b5", "a7", "d9"];
+    let expected_keys = ["1", "2", "3", "5", "7", "9"];
+    let expected_vals = ["a1", "b2", "a3", "b5", "a7", "d9"];
     merge_it.rewind();
     let (keys, vals) = get_all(merge_it);
     for i in 0..expected_keys.len() {
@@ -218,7 +220,7 @@ fn test_merge_more() {
 fn test_merge_iterator_nested() {
     let keys = vec!["1", "2", "3"];
     let vals = vec!["v1", "v2", "v3"];
-    let it = Box::new(SimpleIterator::new(keys.clone(), vals.clone(), false));
+    let it = Box::new(SimpleIterator::new(keys.clone(), vals.clone(), false, 1));
     let merge1 = new_merge_iterator(vec![it], false);
     let mut merge2 = new_merge_iterator(vec![merge1], false);
     merge2.rewind();
@@ -235,23 +237,26 @@ fn test_merge_iterator_seek() {
         vec!["1", "3", "7"],
         vec!["a1", "a3", "a7"],
         false,
+        9,
     ));
     let it2 = Box::new(SimpleIterator::new(
         vec!["2", "3", "5"],
         vec!["b2", "b3", "b5"],
         false,
+        8,
     ));
-    let it3 = Box::new(SimpleIterator::new(vec!["1"], vec!["c1"], false));
+    let it3 = Box::new(SimpleIterator::new(vec!["1"], vec!["c1"], false, 7));
     let it4 = Box::new(SimpleIterator::new(
         vec!["1", "7", "9"],
         vec!["d1", "d7", "d9"],
         false,
+        6,
     ));
     let mut merge_it = new_merge_iterator(vec![it1, it2, it3, it4], false);
     merge_it.seek(InnerKey::from_inner_buf("4".as_bytes()));
     let (keys, vals) = get_all(merge_it);
-    let expected_keys = vec!["5", "7", "9"];
-    let expected_vals = vec!["b5", "a7", "d9"];
+    let expected_keys = ["5", "7", "9"];
+    let expected_vals = ["b5", "a7", "d9"];
     for i in 0..expected_keys.len() {
         assert_eq!(expected_keys[i].as_bytes(), keys[i]);
         assert_eq!(expected_vals[i].as_bytes(), vals[i]);
@@ -264,23 +269,26 @@ fn test_merge_iterator_seek_reversed() {
         vec!["1", "3", "7"],
         vec!["a1", "a3", "a7"],
         true,
+        9,
     ));
     let it2 = Box::new(SimpleIterator::new(
         vec!["2", "3", "5"],
         vec!["b2", "b3", "b5"],
         true,
+        8,
     ));
-    let it3 = Box::new(SimpleIterator::new(vec!["1"], vec!["c1"], true));
+    let it3 = Box::new(SimpleIterator::new(vec!["1"], vec!["c1"], true, 7));
     let it4 = Box::new(SimpleIterator::new(
         vec!["1", "7", "9"],
         vec!["d1", "d7", "d9"],
         true,
+        6,
     ));
     let mut merge_it = new_merge_iterator(vec![it1, it2, it3, it4], true);
     merge_it.seek(InnerKey::from_inner_buf("5".as_bytes()));
     let (keys, vals) = get_all(merge_it);
-    let expected_keys = vec!["5", "3", "2", "1"];
-    let expected_vals = vec!["b5", "a3", "b2", "a1"];
+    let expected_keys = ["5", "3", "2", "1"];
+    let expected_vals = ["b5", "a3", "b2", "a1"];
     for i in 0..expected_keys.len() {
         assert_eq!(expected_keys[i].as_bytes(), keys[i]);
         assert_eq!(expected_vals[i].as_bytes(), vals[i]);
@@ -293,17 +301,20 @@ fn test_merge_iterator_seek_invalid() {
         vec!["1", "3", "7"],
         vec!["a1", "a3", "a7"],
         false,
+        9,
     ));
     let it2 = Box::new(SimpleIterator::new(
         vec!["2", "3", "5"],
         vec!["b2", "b3", "b5"],
         false,
+        8,
     ));
-    let it3 = Box::new(SimpleIterator::new(vec!["1"], vec!["c1"], false));
+    let it3 = Box::new(SimpleIterator::new(vec!["1"], vec!["c1"], false, 7));
     let it4 = Box::new(SimpleIterator::new(
         vec!["1", "7", "9"],
         vec!["d1", "d7", "d9"],
         false,
+        6,
     ));
     let mut merge_it = new_merge_iterator(vec![it1, it2, it3, it4], false);
     merge_it.seek(InnerKey::from_inner_buf("f".as_bytes()));
@@ -316,17 +327,20 @@ fn test_merge_iterator_seek_invalid_reversed() {
         vec!["1", "3", "7"],
         vec!["a1", "a3", "a7"],
         true,
+        9,
     ));
     let it2 = Box::new(SimpleIterator::new(
         vec!["2", "3", "5"],
         vec!["b2", "b3", "b5"],
         true,
+        8,
     ));
-    let it3 = Box::new(SimpleIterator::new(vec!["1"], vec!["c1"], true));
+    let it3 = Box::new(SimpleIterator::new(vec!["1"], vec!["c1"], true, 7));
     let it4 = Box::new(SimpleIterator::new(
         vec!["1", "7", "9"],
         vec!["d1", "d7", "d9"],
         true,
+        6,
     ));
     let mut merge_it = new_merge_iterator(vec![it1, it2, it3, it4], true);
     merge_it.seek(InnerKey::from_inner_buf("0".as_bytes()));
@@ -339,9 +353,10 @@ fn merge_iterator_duplicated() {
         vec!["0", "1", "2"],
         vec!["0", "1", "2"],
         false,
+        9,
     ));
-    let it2 = Box::new(SimpleIterator::new(vec!["1"], vec!["1"], false));
-    let it3 = Box::new(SimpleIterator::new(vec!["2"], vec!["2"], false));
+    let it2 = Box::new(SimpleIterator::new(vec!["1"], vec!["1"], false, 8));
+    let it3 = Box::new(SimpleIterator::new(vec!["2"], vec!["2"], false, 7));
     let mut merge_it = new_merge_iterator(vec![it1, it2, it3], false);
     merge_it.rewind();
     let mut cnt = 0;
@@ -389,6 +404,123 @@ fn test_multi_version_merge_iterator() {
     }
 }
 
+prop_compose! {
+    fn arb_keys(max_iters_count: usize, max_keys_count: usize, max_versions_count: usize)
+    (iters_count in 2..=max_iters_count, versions_count in 1..=max_versions_count)
+    (
+        iters_count in Just(iters_count),
+        keys in prop::collection::vec(0..max_keys_count, versions_count),
+        keys_pos in prop::collection::vec(0..iters_count, versions_count),
+    ) -> (usize, Vec<usize>, Vec<usize>) {
+        (iters_count, keys, keys_pos)
+    }
+}
+proptest! {
+    #[test]
+    fn test_multi_version_merge_iterator_rnd((iters_count, keys, keys_pos) in arb_keys(2, 5, 10), reversed in any::<bool>()) {
+        // println!("iters_count: {}, keys: {:?}, keys_pos: {:?}, reversed: {}", iters_count, keys, keys_pos, reversed);
+
+        let i_to_key = |i| format!("{i:04}");
+        let i_to_val = |i, ver| format!("{i:04}-{ver:04}");
+
+        let versions_count = keys.len();
+
+        let mut iters_data = Vec::with_capacity(iters_count);
+        let mut iters_last_offs = Vec::with_capacity(iters_count);
+        let mut iters_keys = Vec::with_capacity(iters_count);
+        let mut iters_vals = Vec::with_capacity(iters_count);
+        for _ in 0..iters_count {
+            iters_data.push(vec![]);
+            iters_last_offs.push(vec![]);
+            iters_keys.push(vec![]);
+            iters_vals.push(vec![]);
+        }
+
+        for (idx, (k, pos)) in keys.into_iter().zip(keys_pos.into_iter()).enumerate() {
+            let ver = versions_count - idx;
+            let key = i_to_key(k);
+            let val = i_to_val(k, ver);
+            let value = Value::encode_buf(0, &[], ver as u64, val.as_bytes());
+            iters_data[pos].push((Bytes::from(key), value))
+        }
+        for (pos, mut iter_data) in iters_data.into_iter().enumerate() {
+            // Must be stable sort.
+            iter_data.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let mut prev_key = None;
+            for (key, value) in iter_data {
+                let same_key = prev_key.as_ref().is_some_and(|x| x == &key);
+                if !same_key {
+                    iters_last_offs[pos].push(iters_keys[pos].len());
+                    prev_key = Some(key.clone());
+                }
+                iters_keys[pos].push(key);
+                iters_vals[pos].push(value);
+            }
+        }
+
+
+        let mut iters: Vec<Box<dyn Iterator>> = Vec::with_capacity(iters_count);
+        for _ in 0..iters_count {
+            let mut iter = SimpleIterator {
+                keys: iters_keys.pop().unwrap(),
+                vals: iters_vals.pop().unwrap(),
+                idx: 0,
+                reversed,
+                latest_offsets: iters_last_offs.pop().unwrap(),
+                ver_idx: 0,
+            };
+            println!("iter {:?}", iter);
+            iter.rewind();
+            while iter.valid() {
+                println!("{:?}: {}", iter.key(), iter.value().version);
+                while iter.next_version() {
+                    println!("ver: {:?}: {}", iter.key(), iter.value().version);
+                }
+                iter.next();
+            }
+            iters.push(Box::new(iter));
+        }
+
+        let mut merge_it = new_merge_iterator(iters, reversed);
+        merge_it.rewind();
+
+        let mut keys = Vec::with_capacity(versions_count);
+        let mut vers = Vec::with_capacity(versions_count);
+        while merge_it.valid() {
+            keys.push(merge_it.key().to_vec());
+
+            let mut cur_ver = merge_it.value().version;
+            vers.push(cur_ver);
+
+            while merge_it.next_version() {
+                let key = merge_it.key();
+                prop_assert_eq!(keys.last().unwrap().as_slice(), key.deref());
+
+                let prev_ver = mem::replace(&mut cur_ver, merge_it.value().version);
+                prop_assert!(prev_ver > cur_ver);
+                vers.push(cur_ver);
+            }
+            merge_it.next();
+        }
+
+        let keys_is_sorted = keys.is_sorted_by(|a, b| {
+            let r = a.cmp(b);
+            Some(if reversed {
+                r.reverse()
+            } else {
+                r
+            })
+        });
+        prop_assert!(keys_is_sorted);
+
+        prop_assert_eq!(vers.len(), versions_count);
+        vers.sort();
+        let expected_vers = (1..=versions_count as u64).collect::<Vec<_>>();
+        prop_assert_eq!(vers, expected_vers);
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -397,11 +529,9 @@ mod tests {
     use super::*;
     use crate::table::{
         blobtable::{blobtable::BlobTable, builder::BlobTableBuilder, BlobRef},
+        file::InMemFile,
         sstable::{
-            file::InMemFile,
-            sstable::{
-                get_test_key, new_table_builder_for_test, new_test_cache, SsTable, TEST_ID_ALLOC,
-            },
+            get_test_key, new_table_builder_for_test, new_test_cache, SsTable, TEST_ID_ALLOC,
         },
         Iterator,
     };
@@ -428,7 +558,7 @@ mod tests {
         assert!(v.is_blob_ref());
         let blob_ref = v.get_blob_ref();
         assert_eq!(bt.id(), blob_ref.fid);
-        bt.get(&blob_ref)
+        bt.get(&blob_ref, &mut vec![], None)
     }
 
     #[cfg(test)]
@@ -447,12 +577,10 @@ mod tests {
         kvs: &Vec<(String, String)>,
         load_filter: bool,
     ) -> (SsTable, BlobTable) {
-        use crate::table::sstable::NO_COMPRESSION;
-
         let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let blob_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let mut sst_builder = new_table_builder_for_test(sst_fid);
-        let mut blob_builder = BlobTableBuilder::new(blob_fid, NO_COMPRESSION, 0, 0);
+        let mut blob_builder = BlobTableBuilder::new(blob_fid, NO_COMPRESSION, 0, 0, None);
         let meta = 0u8;
 
         for (k, v) in kvs {

@@ -14,6 +14,15 @@ impl<T> UnwrapExternCFunc<T> for std::option::Option<T> {
     }
 }
 
+impl Default for BaseBuffView {
+    fn default() -> Self {
+        Self {
+            data: std::ptr::null(),
+            len: 0,
+        }
+    }
+}
+
 impl From<&[u8]> for BaseBuffView {
     fn from(s: &[u8]) -> Self {
         let ptr = s.as_ptr() as *const _;

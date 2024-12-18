@@ -1,8 +1,15 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-#![feature(hash_drain_filter)]
+#![feature(hash_extract_if)]
 #![feature(is_sorted)]
+#![feature(core_intrinsics)]
+#![feature(extract_if)]
+#![feature(assert_matches)]
+#![feature(cell_update)]
+#![allow(clippy::diverging_sub_expression)]
+#![allow(internal_features)]
 #![cfg_attr(test, feature(test))]
+
 #[cfg(test)]
 extern crate test;
 
@@ -14,13 +21,16 @@ pub use config::{
     Config as KvEngineConfig, PerKeyspaceConfig as KvEnginePerKeyspaceConfig,
     MEM_TABLE_MAX_SIZE as KV_ENGINE_MEM_TABLE_MAX_SIZE,
 };
+pub mod context;
 pub mod dfs;
 pub mod engine;
 pub mod engine_trait;
 mod error;
 pub mod flush;
+pub mod ia;
 pub mod limiter;
 pub mod meta;
+mod metrics;
 pub mod mvcc;
 pub mod options;
 pub mod prepare;
@@ -41,7 +51,6 @@ extern crate slog_global;
 #[allow(unused_extern_crates)]
 extern crate tikv_alloc;
 
-mod metrics;
 #[cfg(test)]
 mod tests;
 
@@ -67,5 +76,7 @@ pub use write::*;
 pub const NUM_CFS: usize = 3;
 pub const CF_LEVELS: [usize; NUM_CFS] = [3, 2, 1];
 const CF_MANAGED: [bool; NUM_CFS] = [true, false, true];
+
+pub const COLUMNAR_LEVELS: usize = 3;
 
 pub const WRITE_CF_BOTTOM_LEVEL: u32 = 3;

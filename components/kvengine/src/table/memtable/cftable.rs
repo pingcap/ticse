@@ -12,7 +12,7 @@ use std::{
 
 use super::{Arena, SkipList};
 use crate::{
-    table::{memtable::skl_ext::SkipListExt, InnerKey, TxnFile},
+    table::{memtable::skl_ext::SkipListExt, DataBound, TxnFile},
     EXTRA_CF, NUM_CFS, WRITE_CF,
 };
 
@@ -59,9 +59,10 @@ impl CfTable {
         }
     }
 
-    pub fn add_write_cf_txn_files(&self, txn_file: TxnFile) -> Self {
+    #[must_use]
+    pub fn add_write_cf_txn_files(&self, txn_files: &[TxnFile]) -> Self {
         let mut tbls = self.core.tbls.clone();
-        tbls[WRITE_CF] = tbls[WRITE_CF].add_txn_file(txn_file);
+        tbls[WRITE_CF] = tbls[WRITE_CF].add_txn_files(txn_files);
         let arena = self.core.arena.clone();
         let ver = AtomicU64::new(self.ver.load(Ordering::Acquire));
         let force_switch = AtomicBool::new(self.force_switch.load(Ordering::Acquire));
@@ -149,15 +150,15 @@ impl CfTableCore {
         self.force_switch.load(Ordering::Acquire)
     }
 
-    pub fn has_data_in_range(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
+    pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> bool {
         if self.is_empty() {
             return false;
         }
         for cf in 0..NUM_CFS {
             let tbl = &self.tbls[cf];
             let mut iter = tbl.new_iterator(false);
-            iter.seek(start);
-            if iter.valid() && iter.key() < end {
+            iter.seek(bound.lower_bound);
+            if iter.valid() && !bound.less_than_key(iter.key()) {
                 return true;
             }
         }

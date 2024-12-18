@@ -27,7 +27,7 @@ use kvproto::{
     pdpb::{self, Member},
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
 };
-use security::SecurityManager;
+use security::{GetSecurityManager, SecurityManager};
 use tikv_util::{
     box_err, debug, error, info, thd_name, time::Instant, timer::GLOBAL_TIMER_HANDLE, warn, Either,
     HandyRwLock,
@@ -49,6 +49,12 @@ pub struct RpcClient {
     cluster_id: u64,
     pd_client: Arc<Client>,
     monitor: Arc<ThreadPool<TaskCell>>,
+}
+
+impl GetSecurityManager for RpcClient {
+    fn get_security_mgr(&self) -> Arc<SecurityManager> {
+        self.pd_client.inner.rl().security_mgr.clone()
+    }
 }
 
 impl RpcClient {

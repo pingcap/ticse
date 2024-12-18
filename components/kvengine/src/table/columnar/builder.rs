@@ -3,8 +3,9 @@
 use std::cmp::max;
 
 use bytes::{Buf, BufMut};
+use cloud_encryption::EncryptionKey;
 use tidb_query_datatype::{
-    codec::table::{encode_common_handle_for_test, encode_row_key},
+    codec::table::{encode_common_handle_row_key, encode_row_key},
     Collation, FieldTypeFlag, FieldTypeTp,
 };
 use tipb::ColumnInfo;
@@ -13,10 +14,10 @@ use crate::table::{
     add_property,
     columnar::columnar::{
         compress_pack, get_unsigned, Block, ColumnBuffer, ColumnMeta, ColumnarFileFooter, Schema,
-        COLUMNAR_MAGIC, HANDLE_COL_ID, TXN_ID_COL_ID, VERSION_COL_ID,
+        COLUMNAR_MAGIC, HANDLE_COL_ID, VERSION_COL_ID,
     },
-    sstable::LZ4_COMPRESSION,
-    ChecksumType,
+    sstable::PROP_KEY_ENCRYPTION_VER,
+    ChecksumType, LZ4_COMPRESSION,
 };
 
 pub const PACK_MAX_ROW_COUNT: usize = 8192;
@@ -34,15 +35,6 @@ pub fn new_version_column_info() -> ColumnInfo {
     col_info.set_column_id(VERSION_COL_ID as i64);
     col_info.set_tp(FieldTypeTp::LongLong as i32);
     let flag = FieldTypeFlag::UNSIGNED.bits();
-    col_info.set_flag(flag as i32);
-    col_info
-}
-
-pub fn new_txn_id_column_info() -> ColumnInfo {
-    let mut col_info = ColumnInfo::new();
-    col_info.set_column_id(TXN_ID_COL_ID as i64);
-    col_info.set_tp(FieldTypeTp::LongLong as i32);
-    let flag = FieldTypeFlag::UNSIGNED.bits() | FieldTypeFlag::NOT_NULL.bits();
     col_info.set_flag(flag as i32);
     col_info
 }
@@ -68,50 +60,63 @@ pub struct ColumnarFileBuilder {
     pub file_id: u64,
     snap_version: Option<u64>,
     tables: Vec<ColumnarTableBuilder>,
+    pub(crate) estimated_size: usize,
+    pub(crate) smallest: Vec<u8>,
+    pub(crate) biggest: Vec<u8>,
+    encryption_key: Option<EncryptionKey>,
 }
 
 #[derive(Debug)]
-pub(crate) struct TableOffset {
-    pub(crate) table_id: i64,
-    pub(crate) offset: u32,
-    pub(crate) index_offset: u32,
-    pub(crate) end_offset: u32,
+pub(crate) struct TableOffsets {
+    pub(crate) table_ids: Vec<i64>,
+    pub(crate) packs_offsets: Vec<u32>,
+    pub(crate) index_offsets: Vec<u32>,
 }
 
-impl TableOffset {
-    fn new(table_id: i64, offset: usize, data_sizes: DataSizeTuple) -> Self {
-        let index_offset = offset + data_sizes.packs_data_size;
-        let end_offset = index_offset + data_sizes.index_size;
+impl TableOffsets {
+    fn new() -> Self {
         Self {
-            table_id,
-            offset: offset as u32,
-            index_offset: index_offset as u32,
-            end_offset: end_offset as u32,
+            table_ids: vec![],
+            packs_offsets: vec![0],
+            index_offsets: vec![0],
         }
     }
 
-    pub(crate) fn parse(mut buf: &[u8]) -> Self {
-        let table_id = buf.get_i64_le();
-        let offset = buf.get_u32_le();
-        let index_offset = buf.get_u32_le();
-        let end_offset = buf.get_u32_le();
-        TableOffset {
-            table_id,
-            offset,
-            index_offset,
-            end_offset,
-        }
+    fn push(&mut self, table_id: i64, packs_end_offset: usize, index_end_offset: usize) {
+        self.table_ids.push(table_id);
+        self.packs_offsets.push(packs_end_offset as u32);
+        self.index_offsets.push(index_end_offset as u32);
     }
 
-    pub(crate) fn compute_size() -> usize {
-        20
+    pub(crate) fn parse(mut buf: &[u8], num_tables: u32) -> Self {
+        let mut table_offsets = TableOffsets::new();
+        for _ in 0..num_tables {
+            let table_id = buf.get_i64_le();
+            let packs_offset = buf.get_u32_le();
+            let index_offset = buf.get_u32_le();
+            table_offsets.push(table_id, packs_offset as usize, index_offset as usize);
+        }
+        table_offsets
+    }
+
+    pub(crate) fn compute_size(num_tables: usize) -> usize {
+        num_tables * 16
     }
 
     pub(crate) fn write_to(&self, buf: &mut Vec<u8>) {
-        buf.put_i64_le(self.table_id);
-        buf.put_u32_le(self.offset);
-        buf.put_u32_le(self.index_offset);
-        buf.put_u32_le(self.end_offset);
+        for i in 0..self.table_ids.len() {
+            buf.put_i64_le(self.table_ids[i]);
+            buf.put_u32_le(self.packs_offsets[i + 1]);
+            buf.put_u32_le(self.index_offsets[i + 1]);
+        }
+    }
+
+    pub(crate) fn get_index_range(&self, i: usize) -> (u32, u32) {
+        (self.index_offsets[i], self.index_offsets[i + 1])
+    }
+
+    pub(crate) fn index_offset(&self) -> u32 {
+        *self.packs_offsets.last().unwrap()
     }
 }
 
@@ -140,37 +145,60 @@ impl Default for ColumnarTableBuildOptions {
 
 #[allow(dead_code)]
 impl ColumnarFileBuilder {
-    pub fn new(file_id: u64, snap_version: Option<u64>) -> Self {
+    pub fn new(
+        file_id: u64,
+        snap_version: Option<u64>,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Self {
         ColumnarFileBuilder {
             file_id,
             snap_version,
+            estimated_size: 0,
             tables: vec![],
+            smallest: vec![],
+            biggest: vec![],
+            encryption_key,
         }
     }
 
     pub fn add_table(&mut self, table: ColumnarTableBuilder) {
+        self.estimated_size += table.get_estimated_size();
         self.tables.push(table);
     }
 
-    pub fn build(&mut self) -> Vec<u8> {
+    pub fn build(&mut self) -> (Vec<u8>, usize) {
+        if self.tables.is_empty() {
+            return (vec![], 0);
+        }
         self.tables
             .sort_by(|a, b| a.schema.table_id.cmp(&b.schema.table_id));
-        let mut tables_offsets = vec![];
-        let mut total_size = 0;
+
         let mut max_version = 0;
+        let mut packs_total_size = 0;
+        let mut index_total_size = 0;
+        let mut tables_offsets = TableOffsets::new();
         for table in &mut self.tables {
             table.finish_table();
             max_version = max_version.max(table.max_version);
             let table_size = table.compute_size();
-            let sum_table_size = table_size.packs_data_size + table_size.index_size;
-            let table_offset = TableOffset::new(table.schema.table_id, total_size, table_size);
-            tables_offsets.push(table_offset);
-            total_size += sum_table_size;
+            packs_total_size += table_size.packs_data_size;
+            index_total_size += table_size.index_size;
+            tables_offsets.push(table.schema.table_id, packs_total_size, index_total_size);
         }
         let mut property_buf = vec![];
         let (smallest, biggest) = self.build_smallest_biggest();
-        add_property(&mut property_buf, PROP_KEY_SMALLEST.as_bytes(), &smallest);
-        add_property(&mut property_buf, PROP_KEY_BIGGEST.as_bytes(), &biggest);
+        self.smallest = smallest;
+        self.biggest = biggest;
+        add_property(
+            &mut property_buf,
+            PROP_KEY_SMALLEST.as_bytes(),
+            &self.smallest,
+        );
+        add_property(
+            &mut property_buf,
+            PROP_KEY_BIGGEST.as_bytes(),
+            &self.biggest,
+        );
         add_property(
             &mut property_buf,
             PROP_KEY_MAX_VERSION.as_bytes(),
@@ -183,17 +211,27 @@ impl ColumnarFileBuilder {
                 &snap_version.to_le_bytes(),
             );
         }
-        total_size += property_buf.len();
-        total_size += tables_offsets.len() * TableOffset::compute_size();
-        total_size += ColumnarFileFooter::compute_size();
-        let mut file_buffer = Vec::with_capacity(total_size);
+        if let Some(encryption_key) = &self.encryption_key {
+            add_property(
+                &mut property_buf,
+                PROP_KEY_ENCRYPTION_VER.as_bytes(),
+                &encryption_key.current_ver.to_le_bytes(),
+            );
+        }
+        let file_total_size = packs_total_size
+            + index_total_size
+            + property_buf.len()
+            + TableOffsets::compute_size(self.tables.len())
+            + ColumnarFileFooter::compute_size();
+        let mut file_buffer = Vec::with_capacity(file_total_size);
         for tbl in &mut self.tables {
-            tbl.build(&mut file_buffer);
+            tbl.build_packs(&mut file_buffer);
+        }
+        for tbl in &mut self.tables {
+            tbl.build_index(&mut file_buffer);
         }
         file_buffer.extend_from_slice(&property_buf);
-        for table_offset in &tables_offsets {
-            table_offset.write_to(&mut file_buffer);
-        }
+        tables_offsets.write_to(&mut file_buffer);
         let footer = ColumnarFileFooter {
             number_tables: self.tables.len() as u32,
             properties_size: property_buf.len() as u32,
@@ -204,7 +242,7 @@ impl ColumnarFileBuilder {
         };
         footer.write_to(&mut file_buffer);
         debug_assert_eq!(file_buffer.capacity(), file_buffer.len());
-        file_buffer
+        (file_buffer, packs_total_size)
     }
 
     fn build_smallest_biggest(&self) -> (Vec<u8>, Vec<u8>) {
@@ -216,7 +254,7 @@ impl ColumnarFileBuilder {
             let smallest_int_handle = smallest_handle.get_i64_le();
             encode_row_key(smallest_table_id, smallest_int_handle)
         } else {
-            encode_common_handle_for_test(smallest_table_id, smallest_handle)
+            encode_common_handle_row_key(smallest_table_id, smallest_handle)
         };
         let last_table = self.tables.last().unwrap();
         let biggest_table_id = last_table.schema.table_id;
@@ -226,9 +264,19 @@ impl ColumnarFileBuilder {
             let biggest_int_handle = biggest_handle.get_i64_le();
             encode_row_key(biggest_table_id, biggest_int_handle)
         } else {
-            encode_common_handle_for_test(biggest_table_id, biggest_handle)
+            encode_common_handle_row_key(biggest_table_id, biggest_handle)
         };
         (smallest_key, biggest_key)
+    }
+
+    pub(crate) fn num_tables(&self) -> usize {
+        self.tables.len()
+    }
+
+    pub(crate) fn reset(&mut self, id: u64) {
+        self.file_id = id;
+        self.estimated_size = 0;
+        self.tables.clear();
     }
 }
 
@@ -236,16 +284,23 @@ pub struct ColumnarTableBuilder {
     schema: Schema,
     handle_builder: ColumnarColumnBuilder,
     version_builder: ColumnarColumnBuilder,
-    txn_id_builder: ColumnarColumnBuilder,
     column_builders: Vec<ColumnarColumnBuilder>,
     compressed_handle_index: Vec<u8>,
     properties: Vec<u8>,
     max_version: u64,
+    encryption_key: Option<EncryptionKey>,
+    file_id: u64, // Used for encryption
 }
 
 #[allow(dead_code)]
 impl ColumnarTableBuilder {
-    pub fn new(schema: Schema, opts: ColumnarTableBuildOptions, need_min_max: bool) -> Self {
+    pub fn new(
+        schema: Schema,
+        opts: ColumnarTableBuildOptions,
+        need_min_max: bool,
+        encryption_key: Option<EncryptionKey>,
+        file_id: u64,
+    ) -> Self {
         let pack_max_row_count = opts.pack_max_row_count;
         let pack_max_size = opts.pack_max_size;
         let mut column_builders = vec![];
@@ -267,33 +322,26 @@ impl ColumnarTableBuilder {
             pack_max_size,
             false,
         );
-        let txn_id_col = schema.txn_id_column.as_ref().unwrap().clone();
-        let txn_id_builder =
-            ColumnarColumnBuilder::new(txn_id_col, pack_max_row_count, pack_max_size, false);
         Self {
             schema,
             handle_builder,
             version_builder,
-            txn_id_builder,
             column_builders,
             compressed_handle_index: vec![],
             properties: vec![],
             max_version: 0,
+            encryption_key,
+            file_id,
         }
     }
 
-    pub(crate) fn add_block(&mut self, block: &Block) {
-        self.append_block(block, 0, block.handles.length());
-    }
-
-    fn append_block(&mut self, block: &Block, start_offset: usize, end_offset: usize) {
-        self.handle_builder
+    pub(crate) fn append_block(&mut self, block: &Block, start_offset: usize) -> usize {
+        let mut end_offset = block.length();
+        end_offset = self
+            .handle_builder
             .append_handle(&block.handles, start_offset, end_offset);
         self.version_builder
             .append(&block.versions, start_offset, end_offset);
-        let txn_id_buf = block.txn_ids.as_ref().unwrap();
-        self.txn_id_builder
-            .append(txn_id_buf, start_offset, end_offset);
         for (i, col_buf) in block.columns.iter().enumerate() {
             let col_builder = &mut self.column_builders[i];
             col_builder.append(col_buf, start_offset, end_offset);
@@ -301,6 +349,7 @@ impl ColumnarTableBuilder {
         for i in start_offset..end_offset {
             self.max_version = max(self.max_version, block.versions.get_version(i))
         }
+        end_offset
     }
 
     fn finish_table(&mut self) {
@@ -322,7 +371,6 @@ impl ColumnarTableBuilder {
         };
         self.compressed_handle_index = self.handle_builder.build_handle_index();
         self.version_builder.finish_pack();
-        self.txn_id_builder.finish_pack();
         for col_builder in &mut self.column_builders {
             col_builder.finish_pack();
         }
@@ -338,12 +386,13 @@ impl ColumnarTableBuilder {
 
     pub(crate) fn compute_size(&self) -> DataSizeTuple {
         let mut total_size = DataSizeTuple::default();
+        if self.handle_builder.row_count == 0 {
+            return total_size;
+        }
         let handle_col_size = self.handle_builder.compute_size();
         total_size.add(handle_col_size);
         let version_col_size = self.version_builder.compute_size();
         total_size.add(version_col_size);
-        let txn_id_col_size = self.txn_id_builder.compute_size();
-        total_size.add(txn_id_col_size);
         for col_builder in &self.column_builders {
             let col_size = col_builder.compute_size();
             total_size.add(col_size);
@@ -355,14 +404,17 @@ impl ColumnarTableBuilder {
         total_size
     }
 
-    pub(crate) fn build(&mut self, output_buf: &mut Vec<u8>) {
-        // pack data part:
+    pub(crate) fn build_packs(&mut self, output_buf: &mut Vec<u8>) {
         self.handle_builder
             .col_meta
             .pack_offsets
             .update_base(output_buf.len() as u32);
         for pack in &self.handle_builder.compressed_packs {
-            output_buf.extend_from_slice(pack);
+            if let Some(encryption_key) = &self.encryption_key {
+                encryption_key.encrypt(pack, self.file_id, output_buf.len() as u32, output_buf);
+            } else {
+                output_buf.extend_from_slice(pack);
+            }
         }
 
         self.version_builder
@@ -370,15 +422,11 @@ impl ColumnarTableBuilder {
             .pack_offsets
             .update_base(output_buf.len() as u32);
         for pack in &self.version_builder.compressed_packs {
-            output_buf.extend_from_slice(pack);
-        }
-
-        self.txn_id_builder
-            .col_meta
-            .pack_offsets
-            .update_base(output_buf.len() as u32);
-        for pack in &self.txn_id_builder.compressed_packs {
-            output_buf.extend_from_slice(pack);
+            if let Some(encryption_key) = &self.encryption_key {
+                encryption_key.encrypt(pack, self.file_id, output_buf.len() as u32, output_buf);
+            } else {
+                output_buf.extend_from_slice(pack);
+            }
         }
 
         for column in &mut self.column_builders {
@@ -387,16 +435,20 @@ impl ColumnarTableBuilder {
                 .pack_offsets
                 .update_base(output_buf.len() as u32);
             for pack in &column.compressed_packs {
-                output_buf.extend_from_slice(pack);
+                if let Some(encryption_key) = &self.encryption_key {
+                    encryption_key.encrypt(pack, self.file_id, output_buf.len() as u32, output_buf);
+                } else {
+                    output_buf.extend_from_slice(pack);
+                }
             }
         }
+    }
 
-        // index part:
+    pub(crate) fn build_index(&mut self, output_buf: &mut Vec<u8>) {
         let num_columns = self.column_builders.len() as u32 + 3;
         output_buf.put_u32_le(num_columns);
         self.handle_builder.col_meta.write_to(output_buf);
         self.version_builder.col_meta.write_to(output_buf);
-        self.txn_id_builder.col_meta.write_to(output_buf);
         for column in &mut self.column_builders {
             column.col_meta.write_to(output_buf);
         }
@@ -404,6 +456,15 @@ impl ColumnarTableBuilder {
         output_buf.extend_from_slice(&self.compressed_handle_index);
         output_buf.put_u32_le(self.properties.len() as u32);
         output_buf.extend_from_slice(&self.properties);
+    }
+
+    pub(crate) fn get_estimated_size(&self) -> usize {
+        let mut estimated_size =
+            self.handle_builder.estimated_size + self.version_builder.estimated_size;
+        for cb in &self.column_builders {
+            estimated_size += cb.estimated_size;
+        }
+        estimated_size
     }
 }
 
@@ -489,7 +550,7 @@ impl ColumnarColumnBuilder {
         input: &ColumnBuffer,
         row_offset: usize,
         row_end_off: usize,
-    ) {
+    ) -> usize {
         debug_assert!(self.is_handle);
         for i in row_offset..row_end_off {
             let handle = input.get_not_null_value(i);
@@ -498,11 +559,13 @@ impl ColumnarColumnBuilder {
                 let last_handle = self.pack_buffer.get_not_null_value(current_length - 1);
                 if last_handle != handle {
                     self.finish_pack();
+                    return i;
                 }
             }
             self.pack_buffer.push_value(handle);
             self.row_count += 1;
         }
+        row_end_off
     }
 
     fn finish_pack(&mut self) {
@@ -565,7 +628,7 @@ impl ColumnarColumnBuilder {
     }
 
     fn compute_min_max(&self) -> Option<(Vec<u8>, Vec<u8>)> {
-        let tp = FieldTypeTp::from_u8(self.col_meta.col_info.get_tp() as u8).unwrap();
+        let tp = FieldTypeTp::from_i32(self.col_meta.col_info.get_tp()).unwrap();
         let is_unsigned = get_unsigned(&self.col_meta.col_info);
         if self.pack_buffer.nullable && self.pack_buffer.nulls.iter().all(|&x| x == 1) {
             return None;

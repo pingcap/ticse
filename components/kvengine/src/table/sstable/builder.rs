@@ -1,7 +1,8 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{convert::TryFrom, mem, ops::Deref, slice};
+use std::{convert::TryFrom, mem, ops::Deref};
 
+use api_version::ApiV2;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
 use cloud_encryption::EncryptionKey;
@@ -10,7 +11,8 @@ use xorf::BinaryFuse8;
 
 use super::super::table::Value;
 use crate::table::{
-    blobtable::BlobRef, ChecksumType, InnerKey, BIT_HAS_OLD_VERSION, VALUE_VERSION_LEN,
+    blobtable::BlobRef, ChecksumType, InnerKey, BIT_HAS_OLD_VERSION, LZ4_COMPRESSION,
+    NO_COMPRESSION, VALUE_VERSION_LEN, ZSTD_COMPRESSION,
 };
 pub const PROP_KEY_SMALLEST: &str = "smallest";
 pub const PROP_KEY_BIGGEST: &str = "biggest";
@@ -25,9 +27,6 @@ pub const PROP_KEY_L0_VERSION: &str = "l0_ver";
 pub const AUX_INDEX_BINARY_FUSE8: u32 = 1;
 pub const INDEX_FORMAT_V1: u32 = 1;
 pub const BLOCK_FORMAT_V1: u32 = 1;
-pub const NO_COMPRESSION: u8 = 0;
-pub const LZ4_COMPRESSION: u8 = 1;
-pub const ZSTD_COMPRESSION: u8 = 2;
 pub const TABLE_FORMAT_V1: u16 = 1;
 pub const MAGIC_NUMBER: u32 = 2940551257;
 pub const MAGIC_NUMBER_SPLIT_L0: u32 = 2940551258;
@@ -131,6 +130,10 @@ pub struct Builder {
     total_blob_size: u64,
     encryption_key: Option<EncryptionKey>,
     l0_version: u64,
+    // If the shard's keyspace > 0 && inner_key_offset == 0, prepend_keyspace_id is set for the
+    // builder to build table with keyspace_id prefix for old version tikv to read during
+    // upgrading.
+    prepend_keyspace_id: Option<u32>,
 }
 
 impl Builder {
@@ -142,6 +145,7 @@ impl Builder {
         compression_lvl: i32,
         checksum_type: ChecksumType,
         encryption_key: Option<EncryptionKey>,
+        prepend_keyspace_id: Option<u32>,
     ) -> Self {
         let mut x = Self::default();
         x.sst_fid = sst_fid;
@@ -152,6 +156,7 @@ impl Builder {
         x.old_builder.compression_tp = compression_tp;
         x.old_builder.compression_lvl = compression_lvl;
         x.encryption_key = encryption_key;
+        x.prepend_keyspace_id = prepend_keyspace_id;
         x
     }
 
@@ -181,7 +186,14 @@ impl Builder {
     }
 
     pub fn add(&mut self, inner_key: InnerKey<'_>, val: &Value, blob_ref: Option<BlobRef>) {
-        let key = inner_key.deref();
+        let mut prepend_key_buf;
+        let key = if let Some(keyspace_id) = self.prepend_keyspace_id {
+            prepend_key_buf = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+            prepend_key_buf.extend_from_slice(inner_key.deref());
+            &prepend_key_buf
+        } else {
+            inner_key.deref()
+        };
         if self.block_builder.same_last_key(key) {
             self.block_builder
                 .set_last_entry_old_ver_if_zero(val.version);
@@ -315,10 +327,11 @@ impl Builder {
         } else {
             MAGIC_NUMBER
         };
-        data_buf.extend_from_slice(footer.marshal());
+        footer.marshal(data_buf);
 
         BuildResult {
             id: self.sst_fid,
+            meta_offset: footer.index_offset,
             smallest: self.smallest.clone(),
             biggest: self.biggest.clone(),
         }
@@ -404,7 +417,7 @@ impl Builder {
 pub const FOOTER_SIZE: usize = mem::size_of::<Footer>();
 
 #[repr(C)]
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Debug)]
 pub struct Footer {
     pub old_data_offset: u32,
     pub index_offset: u32,
@@ -442,14 +455,41 @@ impl Footer {
         table_size - self.properties_offset as usize - FOOTER_SIZE
     }
 
-    pub fn unmarshal(&mut self, data: &[u8]) {
-        let footer_ptr = data.as_ptr() as *const Footer;
-        *self = unsafe { *footer_ptr };
+    pub fn unmarshal(&mut self, mut data: &[u8]) {
+        self.old_data_offset = data.get_u32_le();
+        self.index_offset = data.get_u32_le();
+        self.old_index_offset = data.get_u32_le();
+        self.aux_index_offset = data.get_u32_le();
+        self.properties_offset = data.get_u32_le();
+        self.compression_type = data.get_u8();
+        self.checksum_type = data.get_u8();
+        self.table_format_version = data.get_u16_le();
+        self.magic = data.get_u32_le();
     }
 
-    pub fn marshal(&self) -> &[u8] {
-        let footer_ptr = self as *const Footer as *const u8;
-        unsafe { slice::from_raw_parts(footer_ptr, FOOTER_SIZE) }
+    pub fn marshal(&self, buf: &mut Vec<u8>) {
+        buf.put_u32_le(self.old_data_offset);
+        buf.put_u32_le(self.index_offset);
+        buf.put_u32_le(self.old_index_offset);
+        buf.put_u32_le(self.aux_index_offset);
+        buf.put_u32_le(self.properties_offset);
+        buf.put_u8(self.compression_type);
+        buf.put_u8(self.checksum_type);
+        buf.put_u16_le(self.table_format_version);
+        buf.put_u32_le(self.magic);
+    }
+
+    /// Note:
+    ///
+    /// - As L0 tables also use the same value of magic, L1+ SST tables should
+    ///   be checked first when detecting SST type.
+    ///
+    /// - The correctness depends on the `table_format_version` field, which is
+    ///   not very reliable as it's overlapped with `num_cfs` field of L0
+    ///   footer.
+    pub fn is_match(&self) -> bool {
+        (self.magic == MAGIC_NUMBER || self.magic == MAGIC_NUMBER_SPLIT_L0)
+            && self.table_format_version == TABLE_FORMAT_V1
     }
 }
 
@@ -542,10 +582,7 @@ impl BlockBuilder {
         let entry_size = /*key_suffix length in bytes*/ 2 + key.len() + encoded_size;
         self.block.entry_sizes.push(entry_size as u32);
         self.block.kv_size += entry_size;
-        if self.block.tmp_keys.length() % 64 == 0 {
-            // Do not need to recalculate common prefix for each entry.
-            self.block.common_prefix_len = self.get_block_common_prefix_len();
-        }
+        self.block.common_prefix_len = self.get_block_common_prefix_len();
     }
 
     fn need_finish_block(&self, target_block_size: usize) -> bool {
@@ -722,6 +759,7 @@ impl BlockAddress {
 
 pub struct BuildResult {
     pub id: u64,
+    pub meta_offset: u32,
     pub smallest: Vec<u8>,
     pub biggest: Vec<u8>,
 }

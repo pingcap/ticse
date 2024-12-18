@@ -3,10 +3,14 @@
 use std::{
     collections::HashMap,
     fs,
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     iter::Iterator,
+    os::unix::fs::MetadataExt,
     path::PathBuf,
-    sync::{atomic::Ordering::Relaxed, Arc},
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc,
+    },
 };
 
 use bytes::{Buf, Bytes};
@@ -23,19 +27,14 @@ use crate::{
     error::IoContext,
     metrics::ENGINE_LEVEL_WRITE_VEC,
     table::{
-        columnar::schema_file::SchemaFile,
-        sstable::{InMemFile, LocalFile},
-        table::TableExt,
+        columnar::SchemaFile,
+        file::{InMemFile, LocalFile},
+        BoundedDataSet,
     },
     EngineCore, *,
 };
 
-pub const BLOB_LEVEL: u32 = 1 << 31;
 pub const LOAD_FILE_CONCURRENCY: usize = 8;
-
-pub fn is_blob_file(flags: u32) -> bool {
-    flags == BLOB_LEVEL
-}
 
 impl EngineCore {
     pub fn prepare_change_set(
@@ -79,22 +78,36 @@ impl EngineCore {
             for t in cs.get_destroy_range().get_table_creates() {
                 ids.insert(t.id, FileMeta::from_table(t));
             }
+            for col in cs.get_destroy_range().get_columnar_creates() {
+                ids.insert(col.id, FileMeta::from_columnar_table(col));
+            }
         }
         if cs.has_truncate_ts() {
             for t in cs.get_truncate_ts().get_table_creates() {
                 ids.insert(t.id, FileMeta::from_table(t));
+            }
+            for col in cs.get_truncate_ts().get_columnar_creates() {
+                ids.insert(col.id, FileMeta::from_columnar_table(col));
             }
         }
         if cs.has_trim_over_bound() {
             for t in cs.get_trim_over_bound().get_table_creates() {
                 ids.insert(t.id, FileMeta::from_table(t));
             }
+            for col in cs.get_trim_over_bound().get_columnar_creates() {
+                ids.insert(col.id, FileMeta::from_columnar_table(col));
+            }
         }
         if cs.has_snapshot() {
             snap = Some(cs.get_snapshot());
         }
         if cs.has_initial_flush() {
-            self.collect_snap_ids(cs.get_initial_flush(), &mut ids);
+            let snap = cs.get_initial_flush();
+            self.collect_snap_ids(snap, &mut ids);
+            // Load schema file when prepare initial_flush
+            if snap.has_schema_meta() {
+                schema_meta = Some(snap.get_schema_meta());
+            }
         }
         if cs.has_restore_shard() {
             snap = Some(cs.get_restore_shard());
@@ -123,10 +136,25 @@ impl EngineCore {
         if cs.has_update_schema_meta() {
             schema_meta = Some(cs.get_update_schema_meta());
         }
+        if cs.has_columnar_compaction() {
+            let columnar_comp = cs.get_columnar_compaction();
+            for tbl in columnar_comp.get_columnar_change().get_columnar_creates() {
+                ids.insert(tbl.get_id(), FileMeta::from_columnar_table(tbl));
+            }
+        }
+        if cs.has_update_vector_index() {
+            let update_vec_idx = cs.get_update_vector_index();
+            for vec_idx_file in update_vec_idx.get_added() {
+                ids.insert(
+                    vec_idx_file.get_id(),
+                    FileMeta::from_vector_index_file(vec_idx_file),
+                );
+            }
+        }
         let mut encryption_key = encryption_key;
         if let Some(snap) = snap {
             self.collect_snap_ids(snap, &mut ids);
-            lock_txn_file_refs.extend(collect_snap_lock_txn_file_refs(snap).into_iter());
+            lock_txn_file_refs.extend(collect_snap_lock_txn_file_refs(snap));
             encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
                 .map(|v| self.master_key.decrypt_encryption_key(&v).unwrap());
             if snap.has_schema_meta() {
@@ -136,7 +164,8 @@ impl EngineCore {
         if let Some(schema_meta) = schema_meta {
             let schema_file_id = schema_meta.get_file_id();
             if schema_file_id == 0 {
-                schema_file = Some(SchemaFile::new_tombstone(schema_meta.get_version()));
+                // Set schema_file to None if schema file id is 0, no need to mark tombstone.
+                schema_file = None;
             } else {
                 schema_file = Some(
                     self.fs
@@ -153,7 +182,7 @@ impl EngineCore {
                 "ids" => ?ids.keys(),
             );
             cs.unloaded_tables = ids
-                .drain_filter(|_, tb| !table_filter(cs.shard_id, tb)) // !table_filter: table will not load
+                .extract_if(|_, tb| !table_filter(cs.shard_id, tb)) // !table_filter: table will not load
                 .collect();
         }
 
@@ -198,6 +227,17 @@ impl EngineCore {
         for ln in snap.get_table_creates() {
             ids.insert(ln.id, FileMeta::from_table(ln));
         }
+        for col in snap.get_columnar_creates() {
+            ids.insert(col.id, FileMeta::from_columnar_table(col));
+        }
+        for vec_idx in snap.get_vector_indexes() {
+            for vec_idx_file in vec_idx.get_files() {
+                ids.insert(
+                    vec_idx_file.id,
+                    FileMeta::from_vector_index_file(vec_idx_file),
+                );
+            }
+        }
     }
 
     fn load_tables_by_ids(
@@ -213,22 +253,23 @@ impl EngineCore {
         let runtime = self.fs.get_runtime();
         let opts = dfs::Options::default().with_shard(shard_id, shard_ver);
         let mut msg_count = 0;
-        for (&id, tb) in ids {
-            if tb.is_blob_file() {
-                if let Ok(file) = self.open_blob_table_file(id) {
-                    cs.add_file(id, file, tb, self.cache.clone(), encryption_key.clone())?;
-                    continue;
-                }
-            } else if let Ok(file) = self.open_sstable_file(id) {
-                cs.add_file(id, file, tb, self.cache.clone(), encryption_key.clone())?;
+        for (&id, fm) in ids {
+            if let Ok(local_file) = self.open_local_file(id, fm.file_type) {
+                cs.add_file(
+                    id,
+                    Arc::new(local_file),
+                    fm,
+                    self.cache.clone(),
+                    encryption_key.clone(),
+                )?;
                 continue;
             }
             let fs = self.fs.clone();
             let tx = result_tx.clone();
-            let file_meta = tb.clone();
+            let fm = fm.clone();
             runtime.spawn(async move {
-                let res = fs.read_file(id, opts).await;
-                let _ = tx.send(res.map(|data| (id, file_meta, data)));
+                let res = fs.read_file(id, opts.with_type(fm.file_type)).await;
+                let _ = tx.send(res.map(|data| (id, fm, data)));
             });
             if msg_count < LOAD_FILE_CONCURRENCY {
                 msg_count += 1;
@@ -251,19 +292,15 @@ impl EngineCore {
     ) -> Result<()> {
         let (id, meta, data) = result_tx.recv().unwrap()?;
         let data_len = data.len();
-        let start = Instant::now();
-        self.write_local_file(id, data, use_direct_io, &meta)?;
-        info!(
-            "write local file {} takes {:?}",
+        self.write_local_file(id, data, use_direct_io, meta.file_type)?;
+        let file = self.open_local_file(id, meta.file_type)?;
+        cs.add_file(
             id,
-            start.saturating_elapsed()
-        );
-        let file = if meta.is_blob_file() {
-            self.open_blob_table_file(id)?
-        } else {
-            self.open_sstable_file(id)?
-        };
-        cs.add_file(id, file, &meta, self.cache.clone(), encryption_key)?;
+            Arc::new(file),
+            &meta,
+            self.cache.clone(),
+            encryption_key,
+        )?;
         ENGINE_LEVEL_WRITE_VEC
             .with_label_values(&[&meta.get_level().to_string()])
             .inc_by(data_len as u64);
@@ -279,11 +316,12 @@ impl EngineCore {
         let shard = self.shards.get(&shard_id).unwrap();
         let mut cs = ChangeSet::new(kvenginepb::ChangeSet::default());
         let data = shard.get_data();
+        let mut builder = ShardDataBuilder::new(data.clone());
 
         let load_tables = data
             .unloaded_tbls
             .iter()
-            .filter(|&(_, tbl)| shard.overlap_table(tbl.smallest(), tbl.biggest()))
+            .filter(|&(_, tbl)| shard.overlap_bound(tbl.data_bound()))
             .map(|(id, tbl)| (*id, tbl.clone()))
             .collect();
         info!("{} load_unloaded_tables: {:?}", shard.tag(), load_tables);
@@ -299,17 +337,10 @@ impl EngineCore {
 
         // level 0
         let mut new_l0s = data.l0_tbls.clone();
-        for (_, tbl) in cs.l0_tables.drain() {
-            new_l0s.push(tbl);
-        }
-        new_l0s.sort_by(|a, b| b.version().cmp(&a.version()));
-
         // blob
         let mut new_blob_tbl_map = data.blob_tbl_map.as_ref().clone();
-        for (id, tbl) in cs.blob_tables.drain() {
-            new_blob_tbl_map.insert(id, tbl);
-        }
-
+        // columnar
+        let mut new_columnar_levels = data.col_levels.clone();
         // level n
         let mut scf_builders = vec![];
         for cf in 0..NUM_CFS {
@@ -324,33 +355,51 @@ impl EngineCore {
                 }
             }
         }
-        for (id, tbl) in load_tables
-            .into_iter()
-            .filter(|(_, tbl)| tbl.get_level() > 0 && !tbl.is_blob_file())
-        {
-            let sst = cs.ln_tables.get(&id).unwrap();
-            let scf = &mut scf_builders.as_mut_slice()[tbl.get_cf() as usize];
-            scf.add_table(sst.clone(), tbl.get_level() as usize);
+        // vector index
+        let mut new_vec_indexes = data.vector_indexes.clone();
+        for (id, tbl) in load_tables.into_iter() {
+            match tbl.file_type {
+                FileType::Sst => {
+                    if tbl.level == 0 {
+                        let l0 = cs.l0_tables.get(&id).unwrap().clone();
+                        new_l0s.push(l0);
+                    } else {
+                        let sst = cs.ln_tables.get(&id).unwrap().clone();
+                        let scf = &mut scf_builders.as_mut_slice()[tbl.get_cf() as usize];
+                        scf.add_table(sst, tbl.get_level() as usize);
+                    }
+                }
+                FileType::Columnar => {
+                    let col_file = cs.col_files.get(&id).unwrap().clone();
+                    new_columnar_levels.add_file(tbl.level as usize, col_file);
+                }
+                FileType::Blob => {
+                    let blob_file = cs.blob_tables.get(&id).unwrap().clone();
+                    new_blob_tbl_map.insert(id, blob_file);
+                }
+                FileType::TxnChunk | FileType::Schema => unreachable!("not supported"),
+                FileType::VectorIndex => {
+                    let vec_idx_file = cs.vec_index_files.get(&id).unwrap().clone();
+                    new_vec_indexes.add_index_file(vec_idx_file);
+                }
+            }
         }
+        new_l0s.sort_by(|a, b| b.version().cmp(&a.version()));
         let mut scfs = [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)];
         for cf in 0..NUM_CFS {
             let scf = &mut scf_builders.as_mut_slice()[cf];
             scfs[cf] = scf.build();
         }
+        new_columnar_levels.sort();
+        new_vec_indexes.sort();
 
-        let new_data = ShardData::new(
-            data.range.clone(),
-            data.mem_tbls.clone(),
-            new_l0s,
-            Arc::new(new_blob_tbl_map),
-            scfs,
-            HashMap::new(),
-            data.lock_txn_files.clone(),
-            data.limiter.clone(),
-            data.update_counter + 1,
-            data.schema_file.clone(),
-        );
-        shard.set_data(new_data);
+        builder.set_l0_tbls(new_l0s);
+        builder.set_blob_tbls(new_blob_tbl_map);
+        builder.set_cfs(scfs);
+        builder.set_unloaded_tbls(HashMap::new());
+        builder.set_columnar_levels(new_columnar_levels);
+        builder.set_vector_indexes(new_vec_indexes);
+        shard.set_data(builder.build());
         Ok(())
     }
 
@@ -359,14 +408,10 @@ impl EngineCore {
         id: u64,
         data: Bytes,
         use_direct_io: bool,
-        meta: &FileMeta,
+        file_type: FileType,
     ) -> Result<()> {
-        let local_file_name = if meta.is_blob_file() {
-            self.local_blob_file_path(id)
-        } else {
-            self.local_sst_file_path(id)
-        };
-
+        let start = Instant::now();
+        let local_file_name = self.local_file_path(id, file_type);
         let tmp_file_name = self.tmp_file_path(id);
         if use_direct_io {
             let mut writer =
@@ -390,25 +435,54 @@ impl EngineCore {
             file.sync_data()
                 .table_ctx(id, "write_local_file.sync_tmp")?;
         }
-        std::fs::rename(&tmp_file_name, local_file_name)
-            .table_ctx(id, "write_local_file.rename")?;
+        std::fs::rename(tmp_file_name, local_file_name).table_ctx(id, "write_local_file.rename")?;
+        info!(
+            "write local file {} size: {} takes {:?}",
+            id,
+            data.len(),
+            start.saturating_elapsed()
+        );
         Ok(())
     }
 
-    fn open_sstable_file(&self, id: u64) -> Result<LocalFile> {
+    pub fn write_local_file_if_not_exists(
+        &self,
+        id: u64,
+        data: Bytes,
+        file_type: FileType,
+    ) -> Result<()> {
+        let file_path = self.local_file_path(id, file_type);
         let _guard = self.lock_file(id);
-        Ok(LocalFile::open(
-            id,
-            self.local_sst_file_path(id).as_path(),
-            self.loaded.load(Relaxed),
-        )?)
+        if !file_path.exists() {
+            self.write_local_file(id, data, false, file_type)?;
+        } else {
+            let meta = file_path.metadata().table_ctx(id, "metadata")?;
+            if meta.size() != data.len() as u64 {
+                return Err(table::Error::InvalidFileSize.into());
+            }
+        }
+        Ok(())
     }
 
-    fn open_blob_table_file(&self, id: u64) -> Result<LocalFile> {
+    pub fn read_local_file(&self, id: u64, file_type: FileType, start_off: u64) -> Result<Bytes> {
         let _guard = self.lock_file(id);
+        let path = self.local_file_path(id, file_type);
+        let mut f = fs::File::open(path).table_ctx(id, "read_local_file.open")?;
+        if start_off > 0 {
+            f.seek(SeekFrom::Start(start_off))
+                .table_ctx(id, "read_local_file.seek")?;
+        }
+        let mut data = vec![];
+        f.read_to_end(&mut data).table_ctx(id, "read_local_file")?;
+        Ok(data.into())
+    }
+
+    fn open_local_file(&self, id: u64, file_type: FileType) -> Result<LocalFile> {
+        let _guard = self.lock_file(id);
+        let path = self.local_file_path(id, file_type);
         Ok(LocalFile::open(
             id,
-            self.local_blob_file_path(id).as_path(),
+            path.as_path(),
             self.loaded.load(Relaxed),
         )?)
     }
@@ -448,6 +522,17 @@ impl EngineCore {
         Ok(schema_file)
     }
 
+    pub(crate) fn local_file_path(&self, file_id: u64, file_type: FileType) -> PathBuf {
+        match file_type {
+            FileType::Sst => self.local_sst_file_path(file_id),
+            FileType::Blob => self.local_blob_file_path(file_id),
+            FileType::Schema => self.local_schema_file_path(file_id),
+            FileType::Columnar => self.local_columnar_file_path(file_id),
+            FileType::TxnChunk => panic!("TxnChunk files are managed by TxnChunkManager"),
+            FileType::VectorIndex => self.local_vector_index_file_path(file_id),
+        }
+    }
+
     pub(crate) fn local_sst_file_path(&self, file_id: u64) -> PathBuf {
         self.opts.local_dir.join(new_sst_filename(file_id))
     }
@@ -460,10 +545,19 @@ impl EngineCore {
         self.opts.local_dir.join(new_schema_filename(file_id))
     }
 
+    pub(crate) fn local_columnar_file_path(&self, file_id: u64) -> PathBuf {
+        self.opts.local_dir.join(new_columnar_filename(file_id))
+    }
+
+    pub(crate) fn local_vector_index_file_path(&self, file_id: u64) -> PathBuf {
+        self.opts.local_dir.join(new_vector_index_filename(file_id))
+    }
+
     fn tmp_file_path(&self, file_id: u64) -> PathBuf {
-        let tmp_id = self
-            .tmp_file_id
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        lazy_static::lazy_static! {
+            static ref TMP_FILE_ID: AtomicU64 = AtomicU64::default();
+        }
+        let tmp_id = TMP_FILE_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.opts.local_dir.join(new_tmp_filename(file_id, tmp_id))
     }
 }

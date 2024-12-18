@@ -16,8 +16,10 @@ use std::{
 };
 
 use api_version::{ApiV2, KeyMode, KvFormat};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use collections::HashSet;
 use engine_traits::KvEngine;
+use kvengine::util::TxnFileLocks;
 use kvproto::{
     kvrpcpb::{self, KeyRange, LeaderInfo},
     metapb::{self, Peer, PeerRole, Region, RegionEpoch},
@@ -34,7 +36,7 @@ use raft::{
 use raft_proto::ConfChangeI;
 use tikv_util::{
     box_err,
-    codec::number::{decode_u64, NumberEncoder},
+    codec::number::{decode_u64, NumberEncoder, U32_SIZE, U64_SIZE},
     debug, info,
     store::{find_peer_by_id, region},
     time::monotonic_raw_now,
@@ -122,8 +124,7 @@ pub fn is_vote_msg(msg: &eraftpb::Message) -> bool {
 /// peer or not.
 // There could be two cases:
 // 1. Target peer already exists but has not established communication with leader yet
-// 2. Target peer is added newly due to member change or region split, but it's not
-//    created yet
+// 2. Target peer is added newly due to member change or region split, but it's not created yet
 // For both cases the region start key and end key are attached in RequestVote and
 // Heartbeat message for the store of that peer to check whether to create a new peer
 // when receiving these messages, or just to wait for a pending region split to perform
@@ -1242,7 +1243,9 @@ impl RegionReadProgress {
     }
 
     pub fn notify_advance_resolved_ts(&self) {
-        if let Ok(core) = self.core.try_lock() && let Some(advance_notify) = &core.advance_notify {
+        if let Ok(core) = self.core.try_lock()
+            && let Some(advance_notify) = &core.advance_notify
+        {
             advance_notify.notify_waiters();
         }
     }
@@ -1763,6 +1766,34 @@ pub(crate) fn get_keyspace_id(start: &[u8], end: &[u8]) -> Option<u32> {
         return None;
     }
     Some(ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(start)))
+}
+
+pub(crate) fn marshal_txn_file_locks(locks: TxnFileLocks) -> Bytes {
+    let size = locks
+        .get_locks()
+        .values()
+        .map(|lock| U64_SIZE /* start_ts */ + U32_SIZE /* lock_len */ + lock.len())
+        .sum();
+    let mut buf = BytesMut::with_capacity(size);
+    for (&ts, lock) in locks.get_locks().iter() {
+        buf.put_u64(ts);
+        buf.put_u32(lock.len() as u32);
+        buf.put(lock.as_ref());
+    }
+    buf.freeze()
+}
+
+pub(crate) fn unmarshal_txn_file_locks(mut buf: Bytes) -> TxnFileLocks {
+    let mut locks = HashMap::default();
+    while buf.has_remaining() {
+        debug_assert!(buf.remaining() >= U64_SIZE + U32_SIZE, "buf: {:?}", buf);
+        let start_ts = buf.get_u64();
+        let lock_len = buf.get_u32() as usize;
+        debug_assert!(buf.remaining() >= lock_len, "buf: {:?}", buf);
+        let lock = buf.split_to(lock_len);
+        locks.insert(start_ts, lock);
+    }
+    TxnFileLocks::new(locks)
 }
 
 #[cfg(test)]

@@ -13,21 +13,21 @@ pub mod root {
         pub type RawCppStringPtr = *mut root::DB::RawCppString;
         pub use raftstore::coprocessor::ColumnFamilyType;
         // #[repr(u8)]
-        // #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        // #[derive(Debug, Clone, Hash, PartialEq, Eq)]
         // pub enum ColumnFamilyType {
         //     Lock = 0,
         //     Write = 1,
         //     Default = 2,
         // }
         #[repr(u8)]
-        #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        #[derive(Debug, Clone, Hash, PartialEq, Eq)]
         pub enum FileEncryptionRes {
             Disabled = 0,
             Ok = 1,
             Error = 2,
         }
         #[repr(u8)]
-        #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        #[derive(Debug, Clone, Hash, PartialEq, Eq)]
         pub enum EncryptionMethod {
             Unknown = 0,
             Plaintext = 1,
@@ -51,21 +51,21 @@ pub mod root {
             _unused: [u8; 0],
         }
         #[repr(u32)]
-        #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        #[derive(Debug, Clone, Hash, PartialEq, Eq)]
         pub enum SpecialCppPtrType {
             None = 0,
             TupleOfRawCppPtr = 1,
             ArrayOfRawCppPtr = 2,
         }
         #[repr(u32)]
-        #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        #[derive(Debug, Clone, Hash, PartialEq, Eq)]
         pub enum EngineStoreApplyRes {
             None = 0,
             Persist = 1,
             NotFound = 2,
         }
         #[repr(u8)]
-        #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
         pub enum WriteCmdType {
             Put = 0,
             Del = 1,
@@ -110,27 +110,27 @@ pub mod root {
             pub engine_keys_read: u64,
         }
         #[repr(u16)]
-        #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        #[derive(Debug, Clone, Hash, PartialEq, Eq)]
         pub enum SSTFormatKind {
             KIND_SST = 0,
             KIND_TABLET = 1,
         }
         #[repr(u16)]
-        #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        #[derive(Debug, Clone, Hash, PartialEq, Eq)]
         pub enum EngineIteratorSeekType {
             Key = 0,
             First = 1,
             Last = 2,
         }
         #[repr(u8)]
-        #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        #[derive(Debug, Clone, Hash, PartialEq, Eq)]
         pub enum RaftProxyStatus {
             Idle = 0,
             Running = 1,
             Stopped = 2,
         }
         #[repr(u8)]
-        #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        #[derive(Debug, Clone, Hash, PartialEq, Eq)]
         pub enum EngineStoreServerStatus {
             Idle = 0,
             Running = 1,
@@ -138,11 +138,20 @@ pub mod root {
             Terminated = 3,
         }
         #[repr(u8)]
-        #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        #[derive(Debug, Clone, Hash, PartialEq, Eq)]
         pub enum RaftstoreVer {
             Uncertain = 0,
             V1 = 1,
             V2 = 2,
+        }
+        #[repr(u8)]
+        #[derive(Debug, Clone, Hash, PartialEq, Eq)]
+        pub enum ColumnarReaderErrorType {
+            OK = 0,
+            RegionError = 1,
+            LockedError = 2,
+            PdClientError = 3,
+            Other = 4,
         }
         pub type RawCppPtrType = u32;
         pub type RawRustPtrType = u32;
@@ -193,7 +202,7 @@ pub mod root {
             pub type_: root::DB::RawCppPtrType,
         }
         #[repr(u8)]
-        #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        #[derive(Debug, Clone, Hash, PartialEq, Eq)]
         pub enum HttpRequestStatus {
             Ok = 0,
             ErrorParam = 1,
@@ -238,6 +247,13 @@ pub mod root {
         pub struct RustStrWithView {
             pub buff: root::DB::BaseBuffView,
             pub inner: root::DB::RawRustPtr,
+        }
+        #[repr(C)]
+        #[derive(Debug)]
+        pub struct ColumnarReaderPtr {
+            pub inner: root::DB::RawRustPtr,
+            pub error: root::DB::RustStrWithView,
+            pub error_type: root::DB::ColumnarReaderErrorType,
         }
         #[repr(C)]
         #[derive(Debug)]
@@ -323,23 +339,51 @@ pub mod root {
                     arg1: root::DB::RaftStoreProxyPtr,
                 ) -> root::DB::RawCppStringPtr,
             >,
+            pub fn_get_columnar_reader: ::std::option::Option<
+                unsafe extern "C" fn(
+                    arg1: u64,
+                    arg2: u64,
+                    arg3: u64,
+                    arg4: root::DB::BaseBuffView,
+                    arg5: root::DB::RaftStoreProxyPtr,
+                ) -> root::DB::ColumnarReaderPtr,
+            >,
+            pub fn_read_block: ::std::option::Option<
+                unsafe extern "C" fn(arg1: root::DB::ColumnarReaderPtr, arg2: u64) -> u64,
+            >,
+            pub fn_read_handle: ::std::option::Option<
+                unsafe extern "C" fn(
+                    arg1: root::DB::ColumnarReaderPtr,
+                ) -> root::DB::RustStrWithView,
+            >,
+            pub fn_read_version: ::std::option::Option<
+                unsafe extern "C" fn(
+                    arg1: root::DB::ColumnarReaderPtr,
+                ) -> root::DB::RustStrWithView,
+            >,
+            pub fn_read_column: ::std::option::Option<
+                unsafe extern "C" fn(
+                    arg1: root::DB::ColumnarReaderPtr,
+                    arg2: i64,
+                ) -> root::DB::RustStrWithView,
+            >,
         }
         #[repr(u32)]
-        #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        #[derive(Debug, Clone, Hash, PartialEq, Eq)]
         pub enum MsgPBType {
             ReadIndexResponse = 0,
             ServerInfoResponse = 1,
             RegionLocalState = 2,
         }
         #[repr(u32)]
-        #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        #[derive(Debug, Clone, Hash, PartialEq, Eq)]
         pub enum KVGetStatus {
             Ok = 0,
             Error = 1,
             NotFound = 2,
         }
         #[repr(u32)]
-        #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        #[derive(Debug, Clone, Hash, PartialEq, Eq)]
         pub enum FastAddPeerStatus {
             Ok = 0,
             WaitForData = 1,
@@ -350,7 +394,7 @@ pub mod root {
             Canceled = 6,
         }
         #[repr(u8)]
-        #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        #[derive(Debug, Clone, Hash, PartialEq, Eq)]
         pub enum PrehandledSnapshotType {
             None = 0,
             Legacy = 1,
@@ -368,14 +412,14 @@ pub mod root {
             pub txn_file_ref: root::DB::CppStrWithView,
         }
         #[repr(u32)]
-        #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        #[derive(Debug, Clone, Hash, PartialEq, Eq)]
         pub enum FapSnapshotState {
             NotFound = 0,
             Persisted = 1,
             Other = 2,
         }
         #[repr(u64)]
-        #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        #[derive(Debug, Clone, Hash, PartialEq, Eq)]
         pub enum ConfigJsonType {
             ProxyConfigAddressed = 1,
         }
@@ -564,7 +608,7 @@ pub mod root {
             >,
         }
         #[repr(u64)]
-        #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+        #[derive(Debug, Clone, Hash, PartialEq, Eq)]
         pub enum ReportThreadAllocateInfoType {
             Reset = 0,
             Remove = 1,
@@ -794,7 +838,7 @@ pub mod root {
                 arg3: root::DB::RawVoidPtr,
             ) -> u32;
         }
-        pub const RAFT_STORE_PROXY_VERSION: u64 = 17674394132346307134;
+        pub const RAFT_STORE_PROXY_VERSION: u64 = 11908098650925691710;
         pub const RAFT_STORE_PROXY_MAGIC_NUMBER: u32 = 324508639;
     }
 }

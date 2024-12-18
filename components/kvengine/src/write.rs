@@ -19,24 +19,31 @@ pub struct WriteBatch {
     properties: HashMap<String, BytesMut>,
     sequence: u64,
     switch_mem_table: bool,
-    inner_key_off: usize,
 }
 
-impl WriteBatch {
-    pub fn new(shard_id: u64, inner_key_off: usize) -> Self {
+impl Default for WriteBatch {
+    fn default() -> Self {
         let cf_batches = [
             memtable::WriteBatch::new(),
             memtable::WriteBatch::new(),
             memtable::WriteBatch::new(),
         ];
         Self {
-            shard_id,
+            shard_id: 0,
             cf_batches,
             properties: HashMap::new(),
-            sequence: 1,
+            sequence: 0,
             switch_mem_table: false,
-            inner_key_off,
         }
+    }
+}
+
+impl WriteBatch {
+    #[cfg(test)]
+    pub(crate) fn new(shard_id: u64) -> Self {
+        let mut wb = Self::default();
+        wb.shard_id = shard_id;
+        wb
     }
 
     pub fn put(
@@ -49,7 +56,7 @@ impl WriteBatch {
         version: u64,
     ) {
         self.validate_version(cf, version);
-        let inner_key = InnerKey::from_outer_key(key, self.inner_key_off);
+        let inner_key = InnerKey::from_outer_key(key);
         self.get_cf_mut(cf)
             .put(inner_key, meta, user_meta, version, val);
     }
@@ -66,7 +73,7 @@ impl WriteBatch {
 
     pub fn delete(&mut self, cf: usize, key: &[u8], version: u64) {
         self.validate_version(cf, version);
-        let inner_key = InnerKey::from_outer_key(key, self.inner_key_off);
+        let inner_key = InnerKey::from_outer_key(key);
         self.get_cf_mut(cf)
             .put(inner_key, table::BIT_DELETE, &[], version, &[]);
     }
@@ -95,10 +102,11 @@ impl WriteBatch {
         num
     }
 
-    pub fn reset(&mut self) {
+    pub fn reset(&mut self, shard_id: u64) {
         for wb in &mut self.cf_batches {
             wb.reset();
         }
+        self.shard_id = shard_id;
         self.sequence = 0;
         self.properties.clear();
         self.switch_mem_table = false;
@@ -131,18 +139,9 @@ impl Engine {
         let mut new_mem_tbls = Vec::with_capacity(data.mem_tbls.len() + 1);
         new_mem_tbls.push(new_tbl);
         new_mem_tbls.extend_from_slice(data.mem_tbls.as_slice());
-        let new_data = ShardData::new(
-            data.range.clone(),
-            new_mem_tbls,
-            data.l0_tbls.clone(),
-            data.blob_tbl_map.clone(),
-            data.cfs.clone(),
-            data.unloaded_tbls.clone(),
-            data.lock_txn_files.clone(),
-            data.limiter.clone(),
-            data.update_counter + 1,
-            data.schema_file.clone(),
-        );
+        let mut builder = ShardDataBuilder::new(data.clone());
+        builder.set_mem_tbls(new_mem_tbls);
+        let new_data = builder.build();
         new_data.refresh_for_limiter(&shard.tag());
         shard.set_data(new_data);
         info!(
@@ -186,12 +185,11 @@ impl Engine {
                     // Use property value, other than merged del_prefixes, to make switch mem-table
                     // determined. As shard.get_del_prefixes() among peers may not be the same.
                     let prefix = v.chunk();
-                    let mut del_prefixes =
-                        DeletePrefixes::new_with_inner_key_off(shard.inner_key_off);
+                    let mut del_prefixes = DeletePrefixes::new_with_keyspace_id(shard.keyspace_id);
                     del_prefixes.merge_prefix_in_place(prefix);
                     if del_prefixes
-                        .inner_delete_ranges()
-                        .any(|(start, end)| mem_tbl.has_data_in_range(start, end))
+                        .inner_delete_bounds()
+                        .any(|bound| mem_tbl.has_data_in_bound(bound))
                     {
                         info!(
                             "{} kvengine::write set_switch_mem_table for del_prefixes, prefix {:?}",
@@ -239,10 +237,7 @@ impl Engine {
                     shard.properties.set(k.as_str(), v.chunk());
                 }
                 TXN_FILE_REF => {
-                    let need_switch = self.write_txn_file_ref(&shard, v.chunk());
-                    if need_switch {
-                        wb.set_switch_mem_table();
-                    }
+                    self.write_txn_file_ref(&shard, v.chunk());
                     need_refresh_shard_states = true;
 
                     data = shard.get_data();
@@ -269,7 +264,7 @@ impl Engine {
         }
     }
 
-    fn write_txn_file_ref(&self, shard: &Shard, v: &[u8]) -> bool {
+    fn write_txn_file_ref(&self, shard: &Shard, v: &[u8]) {
         let mut txn_file_refs = TxnFileRefs::new();
         txn_file_refs.merge_from_bytes(v).unwrap();
         debug_assert_eq!(txn_file_refs.txn_file_refs.len(), 1);
@@ -279,7 +274,7 @@ impl Engine {
 
         let txn_file = self
             .txn_chunk_mgr
-            .load_txn_file_from_ref(shard.id, shard.ver, &txn_file_ref, None)
+            .load_txn_file_from_ref(shard.id, shard.ver, &txn_file_ref, true, None)
             .unwrap();
 
         let (is_commit, is_rollback) = Self::merge_txn_file_ref(shard, txn_file_ref);
@@ -292,22 +287,12 @@ impl Engine {
         if is_commit {
             mem_tbls[0] = old_data
                 .get_writable_mem_table()
-                .add_write_cf_txn_files(txn_file);
+                .add_write_cf_txn_files(&[txn_file]);
         }
-        let data = ShardData::new(
-            old_data.range.clone(),
-            mem_tbls,
-            old_data.l0_tbls.clone(),
-            old_data.blob_tbl_map.clone(),
-            old_data.cfs.clone(),
-            old_data.unloaded_tbls.clone(),
-            lock_txn_files,
-            old_data.limiter.clone(),
-            old_data.update_counter + 1,
-            old_data.schema_file.clone(),
-        );
-        shard.set_data(data);
-        is_commit
+        let mut builder = ShardDataBuilder::new(old_data);
+        builder.set_mem_tbls(mem_tbls);
+        builder.set_lock_txn_files(lock_txn_files);
+        shard.set_data(builder.build());
     }
 
     fn merge_txn_file_ref(
@@ -319,7 +304,7 @@ impl Engine {
             TxnFileRefPropertyHelper::from_property(shard.get_property(TXN_FILE_REF)).unwrap();
         let (is_commit, is_rollback) = prop.merge_txn_file_ref(&tag, &wb_ref);
         shard.properties.set(TXN_FILE_REF, &prop.marshall());
-        info!("{} merge txn file ref", tag; "wb_ref" => ?wb_ref, "prop" => ?prop);
+        debug!("{} merge txn file ref", tag; "wb_ref" => ?wb_ref, "prop" => ?prop);
         (is_commit, is_rollback)
     }
 

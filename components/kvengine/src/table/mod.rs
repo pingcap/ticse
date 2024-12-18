@@ -2,12 +2,16 @@
 
 pub mod blobtable;
 pub mod columnar;
+pub mod file;
 pub mod memtable;
 pub mod merge_iterator;
 pub mod sstable;
 pub mod table;
-mod tests;
 pub mod txn_file;
+pub mod vector_index;
+
+#[cfg(test)]
+mod tests;
 
 pub use merge_iterator::*;
 pub use table::*;
