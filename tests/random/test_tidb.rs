@@ -144,9 +144,6 @@ fn test_random_with_tidb() {
     let pd_ctl = Arc::new(cluster.get_pd_control().unwrap());
     let keyspace_manager = cluster.keyspace_manager().clone();
 
-    let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).expect("env TPC_BIN is not set");
-    check_tpc_binary(&tpc_bin);
-
     let start_tidb = {
         let tc = tc.clone();
         let tikv_worker_addr = cluster.tikv_worker_endpoints().pop().unwrap();
@@ -206,6 +203,9 @@ fn test_random_with_tidb() {
 
     let mut prepare_tasks = vec![];
     if tpc_switch_on {
+        let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).expect("env TPC_BIN is not set");
+        check_tpc_binary(&tpc_bin);
+
         let all_keyspaces = keyspace_manager.get_all_keyspaces();
         prepare_tasks.push(runtime.spawn(prepare_tpcc(
             tc.clone(),
@@ -242,6 +242,7 @@ fn test_random_with_tidb() {
 
     let mut async_handles = vec![];
     if tpc_switch_on {
+        let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).unwrap();
         for tpc_idx in 0..TPCC_WORKLOAD_CONCURRENCY {
             async_handles.push(spawn_tpcc(
                 tc.clone(),
@@ -528,7 +529,7 @@ fn prepare_cluster(
     cluster
 }
 
-async fn stop_schedulers(pd_ctl: Arc<pd_control::PdControl>) {
+pub(crate) async fn stop_schedulers(pd_ctl: Arc<pd_control::PdControl>) {
     // Pause all schedulers to make stats stable.
     pd_ctl
         .pause_or_resume_scheduler("all", Duration::MAX)
@@ -594,7 +595,11 @@ async fn stop_schedulers(pd_ctl: Arc<pd_control::PdControl>) {
 }
 
 // TODO: merge to `verify_cluster` in `test_all.rs`.
-async fn verify_cluster(cluster: &mut ServerCluster, tpc_switch_on: bool, jepsen_switch_on: bool) {
+pub(crate) async fn verify_cluster(
+    cluster: &mut ServerCluster,
+    tpc_switch_on: bool,
+    jepsen_switch_on: bool,
+) {
     // Check statistics.
     // Check after verify data, to ensure that PD heartbeat have updated region
     // stats.
@@ -773,7 +778,7 @@ fn check_jepsen() {
     );
 }
 
-fn spawn_restart_tso_svc(
+pub(crate) fn spawn_restart_tso_svc(
     tc: TidbCluster,
     restart_interval: Duration,
     timeout: Duration,
@@ -807,7 +812,7 @@ fn spawn_restart_tso_svc(
     tokio::spawn(task)
 }
 
-async fn connect_tidb(
+pub(crate) async fn connect_tidb(
     tc: &TidbCluster,
     keyspace_manager: &KeyspaceManager,
     keyspace_id: u32,

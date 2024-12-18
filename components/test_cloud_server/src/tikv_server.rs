@@ -1,19 +1,27 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::{fs, process};
-use std::process::Command;
-use std::sync::Arc;
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    fs,
+    path::PathBuf,
+    process,
+    process::{Command, ExitStatus},
+    sync::Arc,
+    time::Duration,
+};
+
 use dashmap::DashMap;
 use hyper::Method;
-use serde_derive::Deserialize;
+use nix::sys::signal::Signal;
 use security::{RestfulClient, SecurityConfig, SecurityManager};
 use tikv::config::TikvConfig;
 use tikv_util::{box_err, info};
-use crate::{new_test_config, try_wait_result_async};
-use crate::tidb::check_binary;
+
+use crate::{
+    new_test_config,
+    tidb::{check_binary, send_signal_to_child},
+    try_wait_result_async,
+};
 
 pub struct TikvServers {
     bin_path: PathBuf,
@@ -26,8 +34,12 @@ pub struct TikvServers {
 }
 
 impl TikvServers {
-    pub fn new(bin_path: PathBuf, data_path: PathBuf, working_path: PathBuf, nodes_count: usize,
-               security_conf: &SecurityConfig,
+    pub fn new(
+        bin_path: PathBuf,
+        data_path: PathBuf,
+        working_path: PathBuf,
+        nodes_count: usize,
+        security_conf: &SecurityConfig,
     ) -> Self {
         check_binary("tikv_server", &bin_path);
         let security_mgr = Arc::new(SecurityManager::new(security_conf).unwrap());
@@ -42,11 +54,14 @@ impl TikvServers {
         }
     }
 
+    pub fn configs(&self) -> &HashMap<u16 /* node_id */, TikvConfig> {
+        &self.confs
+    }
+
     pub fn start_node<F>(&mut self, node_id: u16, update_conf: F)
     where
         F: Fn(u16, &mut TikvConfig),
     {
-
         let mut config = if let Some(config) = self.confs.remove(&node_id) {
             config
         } else {
@@ -71,7 +86,13 @@ impl TikvServers {
         assert!(old.is_none(), "tikv-{} already started", node_id);
     }
 
-    fn get_all_nodes(&self) -> Vec<u16> {
+    pub fn stop_node(&self, node_id: u16) -> ExitStatus {
+        let (_, mut child) = self.children.remove(&node_id).unwrap();
+        send_signal_to_child(&child, Signal::SIGTERM).unwrap();
+        child.wait().unwrap()
+    }
+
+    pub fn get_all_nodes(&self) -> Vec<u16> {
         self.children.iter().map(|r| *r.key()).collect()
     }
 
@@ -92,14 +113,14 @@ impl TikvServers {
                             let err = Err(format!("check TiKV status failed: {err:?}"));
                             info!("{err:?}");
                             err
-                        },
+                        }
                     }
                 })
             },
             timeout.as_secs() as usize,
         )
-            .await
-            .unwrap_or_else(|err| panic!("wait TiKV-{} healthy timeout: {:?}", node_id, err));
+        .await
+        .unwrap_or_else(|err| panic!("wait TiKV-{} healthy timeout: {:?}", node_id, err));
         info!("TiKV-{node_id} is ready");
     }
 

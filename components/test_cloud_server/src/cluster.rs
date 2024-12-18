@@ -120,6 +120,7 @@ impl ServerCluster {
             .tempdir()
             .unwrap();
         let pd_client = pd_wrapper.client();
+        let nodes_count = nodes.len();
         let mut cluster = Self {
             servers: HashMap::new(),
             tmp_dir,
@@ -133,15 +134,22 @@ impl ServerCluster {
             schedule_lock: Arc::new(DashMap::new()),
             confs: Default::default(),
             keyspace_manager: Default::default(),
-            nodes_count: nodes.len(),
+            nodes_count,
             tikv_workers: Default::default(),
             schema_manager: None,
         };
         for node_id in nodes {
             cluster.start_node(node_id, &update_conf);
         }
-        cluster.wait_pd_region_min_count(1);
+        if nodes_count > 0 {
+            // When there is no node, PD will not bootstrap.
+            cluster.wait_pd_region_min_count(1);
+        }
         cluster
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        self.tmp_dir.path()
     }
 
     pub fn get_dfs(&self) -> Option<Arc<dyn Dfs>> {
@@ -243,6 +251,10 @@ impl ServerCluster {
 
     pub fn get_node_config(&self, node_id: u16) -> &TikvConfig {
         self.confs.get(&node_id).unwrap()
+    }
+
+    pub fn update_node_config(&mut self, node_id: u16, conf: TikvConfig) {
+        self.confs.insert(node_id, conf);
     }
 
     pub fn stop(&mut self) {
@@ -383,9 +395,17 @@ impl ServerCluster {
                 .count();
             if voter_count >= replica_cnt {
                 let all_applied_snapshot = region_info.get_peers().iter().all(|peer| {
-                    let node_id = self.get_server_node_id(peer.store_id);
-                    let kv = self.get_kvengine(node_id);
-                    kv.get_shard_with_ver(region_id, region_ver).is_ok()
+                    match self.get_server_node_id(peer.store_id) {
+                        Some(node_id) => {
+                            let kv = self.get_kvengine(node_id);
+                            kv.get_shard_with_ver(region_id, region_ver).is_ok()
+                        }
+                        None => {
+                            // Skip to check shard version when the store is not in cluster.
+                            // It means that the store is stopped or start externally.
+                            true
+                        }
+                    }
                 });
                 if all_applied_snapshot {
                     return;
@@ -465,13 +485,13 @@ impl ServerCluster {
         panic!("kvengine is not empty");
     }
 
-    fn get_server_node_id(&self, store_id: u64) -> u16 {
+    fn get_server_node_id(&self, store_id: u64) -> Option<u16> {
         for (node_id, server) in &self.servers {
             if server.get_store_id() == store_id {
-                return *node_id;
+                return Some(*node_id);
             }
         }
-        panic!("server not found");
+        None
     }
 
     pub fn new_client(&self) -> ClusterClient {
