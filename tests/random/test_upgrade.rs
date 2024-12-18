@@ -470,7 +470,7 @@ fn prepare_cluster(
         cluster.data_dir().to_path_buf(),
         tc.data_path().to_path_buf(),
         NODES_COUNT,
-        &security_conf,
+        security_conf,
     );
     for node_id in nodes {
         tikv_servers.start_node(node_id, update_conf_fn);
@@ -489,7 +489,7 @@ fn prepare_cluster(
             ..Default::default()
         },
     );
-    let mut tikv_workers = prepare_tikv_workers(tc.data_path().to_path_buf(), &security_conf);
+    let mut tikv_workers = prepare_tikv_workers(tc.data_path().to_path_buf(), security_conf);
     tikv_workers.start_all(cluster.tikv_worker_configs());
     block_on(tikv_workers.must_all_healthy(Duration::from_secs(10)));
 
