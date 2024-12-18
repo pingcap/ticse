@@ -1178,10 +1178,14 @@ impl Shard {
         SnapAccess::new(self)
     }
 
-    pub fn get_writable_mem_table_size_and_skip_list_entries(&self) -> (u64, usize) {
+    pub fn get_writable_mem_table_size(&self) -> u64 {
         let guard = self.data.read().unwrap();
         let mem_tbl = &guard.mem_tbls[0];
-        (mem_tbl.size(), mem_tbl.skip_list_entries())
+        let mut size = mem_tbl.size();
+        if guard.prepend_keyspace_id().is_some() {
+            size += (mem_tbl.skip_list_entries() * KEYSPACE_PREFIX_LEN) as u64;
+        }
+        size
     }
 
     pub fn has_over_bound_data(&self) -> bool {
@@ -2649,7 +2653,7 @@ impl ShardRange {
         [self.keyspace_prefix(), inner_key.deref()].concat()
     }
 
-    pub(crate) fn prepend_keyspace_id(&self) -> Option<u32> {
+    pub fn prepend_keyspace_id(&self) -> Option<u32> {
         (self.keyspace_id > 0 && self.inner_key_off == 0).then_some(self.keyspace_id)
     }
 }
