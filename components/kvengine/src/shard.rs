@@ -2653,7 +2653,7 @@ impl ShardRange {
         [self.keyspace_prefix(), inner_key.deref()].concat()
     }
 
-    pub fn prepend_keyspace_id(&self) -> Option<u32> {
+    pub(crate) fn prepend_keyspace_id(&self) -> Option<u32> {
         (self.keyspace_id > 0 && self.inner_key_off == 0).then_some(self.keyspace_id)
     }
 }
