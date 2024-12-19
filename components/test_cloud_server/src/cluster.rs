@@ -73,7 +73,7 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 #[allow(dead_code)]
 pub struct ServerCluster {
     servers: HashMap<u16 /* node_id */, TikvServer>,
-    tmp_dir: PathBuf,
+    tmp_dir: TempDir,
     env: Arc<Environment>,
     pd_client: Arc<dyn PdClientExt>,
     pd: PdWrapper,
@@ -113,8 +113,7 @@ impl ServerCluster {
         let tmp_dir = tempfile::Builder::new()
             .prefix("cluster_")
             .tempdir()
-            .unwrap()
-            .into_path();
+            .unwrap();
         let pd_client = pd_wrapper.client();
         let nodes_count = nodes.len();
         let mut cluster = Self {
@@ -146,8 +145,7 @@ impl ServerCluster {
     }
 
     pub fn data_dir(&self) -> &Path {
-        // self.tmp_dir.path()
-        &self.tmp_dir
+        self.tmp_dir.path()
     }
 
     pub fn get_dfs(&self) -> Option<Arc<dyn Dfs>> {
@@ -183,7 +181,7 @@ impl ServerCluster {
         let mut config = if let Some(config) = self.confs.remove(&node_id) {
             config
         } else {
-            new_test_config(&self.tmp_dir, node_id, self.nodes_count)
+            new_test_config(self.tmp_dir.path(), node_id, self.nodes_count)
         };
         update_conf(node_id, &mut config);
         self.confs.insert(node_id, config.clone());
@@ -400,7 +398,7 @@ impl ServerCluster {
                             kv.get_shard_with_ver(region_id, region_ver).is_ok()
                         }
                         None => {
-                            // Skip to check shard version when the store is not in cluster.
+                            // Skip to check shard version when the store is not existed.
                             // It means that the store is stopped or start externally.
                             true
                         }
@@ -727,7 +725,7 @@ impl ServerCluster {
             panic!("no tikv config found");
         });
         for idx in worker_ids {
-            let data_dir = self.tmp_dir.join(format!("worker-{idx}"));
+            let data_dir = self.tmp_dir.path().join(format!("worker-{idx}"));
             std::fs::create_dir_all(&data_dir)
                 .unwrap_or_else(|e| panic!("create dir {:?} failed: {:?}", data_dir, e));
 

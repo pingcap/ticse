@@ -31,7 +31,7 @@ show_help() {
 	echo "  --path-with-suffix                     Add git commit and timestamp to the path as suffix"
 	echo "  --test         <all/with_tidb/upgrade> Set the name of test case to run"
 	echo "  --tidb-version <v6.6.0/v7.1.0/...>     Set the version of TiDB for \"with_tidb\" test"
-	echo "  --tikv-version <git_hash>              Set the version of TiKV for \"upgrade\" test"
+	echo "  --tikv-version <git_hash>              Set the version of old TiKV for \"upgrade\" test"
 	echo "  --no-rebuild-image                     Do NOT rebuild the testing Docker image"
 	echo "  --keep-tmp-on-error                    Keep temporary data on error for debugging"
 	echo "  --memory-profile                       Enable memory profiling"

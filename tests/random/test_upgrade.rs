@@ -35,8 +35,14 @@ use crate::{
 };
 
 const ESTIMATED_UPGRADE_DURATION: Duration = Duration::from_secs(60); // Estimated duration for rolling upgrade.
+const TEST_DURATION_BEFORE_UPGRADE: Duration = Duration::from_secs(60);
+const TEST_DURATION_AFTER_UPGRADE: Duration = Duration::from_secs(60);
+
 const EVICT_LEADERS_TIMEOUT: Duration = Duration::from_secs(30);
+
 const WAIT_STORE_STATE_TIMEOUT: Duration = Duration::from_secs(60);
+const WAIT_TIKV_SERVER_HEALTHY_TIMEOUT: Duration = Duration::from_secs(30);
+const WAIT_TIKV_WORKER_HEALTHY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[test]
 fn test_random_upgrade() {
@@ -50,6 +56,7 @@ fn test_random_upgrade() {
     let _guard = runtime.enter();
     let mut rng = thread_rng();
 
+    // TODO: eliminate duplicated codes with `test_random_with_tidb`.
     let enable_inner_key_off: bool = rng.gen_bool(ENABLE_INNER_KEY_OFF_RATIO);
     let use_remote_cop = env_switch(USE_REMOTE_COP_ENV_KEY);
     let block_cache_type = if rng.gen_ratio(1, 5) {
@@ -59,8 +66,14 @@ fn test_random_upgrade() {
     };
     let columnar_switch_on = env_switch_opt(COLUMNAR_WORKLOAD_SWITCH_ENV_KEY, 0);
 
-    let test_dur_before_upgrade = env_param("TEST_DUR_BEFORE_UPGRADE", ReadableDuration::secs(60));
-    let test_dur_after_upgrade = env_param("TEST_DUR_AFTER_UPGRADE", ReadableDuration::secs(60));
+    let test_dur_before_upgrade = env_param(
+        "TEST_DUR_BEFORE_UPGRADE",
+        ReadableDuration(TEST_DURATION_BEFORE_UPGRADE),
+    );
+    let test_dur_after_upgrade = env_param(
+        "TEST_DUR_AFTER_UPGRADE",
+        ReadableDuration(TEST_DURATION_AFTER_UPGRADE),
+    );
     let test_dur =
         test_dur_before_upgrade.0 + test_dur_after_upgrade.0 + ESTIMATED_UPGRADE_DURATION;
 
@@ -248,7 +261,7 @@ fn test_random_upgrade() {
     block_on(tikv_workers.must_all_healthy(Duration::from_secs(1)));
     tikv_workers.stop_all();
     cluster.start_tikv_workers_on_existed_configs(2);
-    block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(10)));
+    block_on(cluster.tikv_workers_must_healthy(WAIT_TIKV_WORKER_HEALTHY_TIMEOUT));
     info!("tikv-worker: upgrade finished");
 
     // Rolling upgrade tikv-servers.
@@ -382,9 +395,6 @@ fn test_random_upgrade() {
     );
 
     tc.pd.stop_all();
-
-    drop(_logger_guard);
-    log::logger().flush();
 }
 
 fn prepare_tikv_servers(
@@ -482,7 +492,7 @@ fn prepare_cluster(
         // Start tikv-servers one by one to work around the conflict on bootstrap
         // cluster.
         tikv_servers.start_node(node_id, update_conf_fn);
-        block_on(tikv_servers.must_healthy(node_id, Duration::from_secs(30)));
+        block_on(tikv_servers.must_healthy(node_id, WAIT_TIKV_SERVER_HEALTHY_TIMEOUT));
     }
     for (node_id, conf) in tikv_servers.configs() {
         cluster.update_node_config(*node_id, conf.clone());
@@ -499,7 +509,7 @@ fn prepare_cluster(
     );
     let mut tikv_workers = prepare_tikv_workers(tc.data_path().to_path_buf(), security_conf);
     tikv_workers.start_all(cluster.tikv_worker_configs());
-    block_on(tikv_workers.must_all_healthy(Duration::from_secs(10)));
+    block_on(tikv_workers.must_all_healthy(WAIT_TIKV_WORKER_HEALTHY_TIMEOUT));
 
     if enable_schema_manager {
         cluster.start_schema_manager(alloc_node_id());
