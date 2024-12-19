@@ -432,46 +432,30 @@ fn test_random_upgrade() {
     cluster.stop();
 
     // Statistics.
-    let total_write_count = WRITE_COUNTER.load(Ordering::SeqCst);
     let total_keyspace_count = KEYSPACE_COUNTER.load(Ordering::SeqCst);
-    let total_table_count = TABLE_COUNTER.load(Ordering::SeqCst);
-    let total_drop_table_count = DROP_TABLE_COUNTER.load(Ordering::SeqCst);
-    let total_merge_count = MERGE_COUNTER.load(Ordering::SeqCst);
-    let total_move_count = MOVE_COUNTER.load(Ordering::SeqCst);
-    let total_transfer_count = TRANSFER_COUNTER.load(Ordering::SeqCst);
     let total_node_restart = NODE_RESTART_COUNTER.load(Ordering::SeqCst);
-    let total_backup_count = BACKUP_COUNTER.load(Ordering::SeqCst);
-    let total_restore_count = RESTORE_COUNTER.load(Ordering::SeqCst);
-    let total_load_data_count = LOAD_DATA_COUNTER.load(Ordering::SeqCst);
-    let total_manual_major_compact = MANUAL_MAJOR_COMPACT_COUNTER.load(Ordering::SeqCst);
-    let total_gc_resolved_locks = GC_ADVANCE_SAFE_POINT_COUNTER.load(Ordering::SeqCst);
     let total_tpcc_txns = TPCC_COUNTER.load(Ordering::SeqCst);
     let total_jepsen_bank = JEPSEN_BANK_TXN_COUNTER.load(Ordering::SeqCst);
     let total_jepsen_bank_retry = JEPSEN_BANK_TXN_RETRY_COUNTER.load(Ordering::SeqCst);
     let total_unique_workload = UNIQUE_WORKLOAD_TXN_COUNTER.load(Ordering::SeqCst);
     let total_unique_conflict = UNIQUE_WORKLOAD_CONFLICT_COUNTER.load(Ordering::SeqCst);
     let region_number = pd_client.get_regions_number();
+
+    let rfstore_propose_switch_mem_table =
+        rfstore::store::metrics::STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER.get();
+    assert!(rfstore_propose_switch_mem_table > 0);
+
     info!(
-        "TEST SUCCEED: write {}, keyspace {}, table {}, drop table {}, region {}, merge {}, move {}, transfer {}, node restart {}, backup {}, restore {}, load_data {}, manual_major_compact {}, gc {}, tpcc {}, jepsen_bank {} (retry {}), unique_workload {} (conflict {})",
-        total_write_count,
+        "TEST SUCCEED: keyspace {}, region {}, node restart {}, tpcc {}, jepsen_bank {} (retry {}), unique_workload {} (conflict {})",
         total_keyspace_count,
-        total_table_count,
-        total_drop_table_count,
         region_number,
-        total_merge_count,
-        total_move_count,
-        total_transfer_count,
         total_node_restart,
-        total_backup_count,
-        total_restore_count,
-        total_load_data_count,
-        total_manual_major_compact,
-        total_gc_resolved_locks,
         total_tpcc_txns,
         total_jepsen_bank,
         total_jepsen_bank_retry,
         total_unique_workload,
-        total_unique_conflict,
+        total_unique_conflict;
+        "rfstore_propose_switch_mem_table" => rfstore_propose_switch_mem_table,
     );
 
     tc.pd.stop_all();
