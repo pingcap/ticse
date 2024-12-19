@@ -35,10 +35,10 @@ use crate::{
     *,
 };
 
-const ESTIMATED_UPGRADE_DURATION: Duration = Duration::from_secs(60); // Estimated duration for rolling upgrade.
+const TIKV_STORE_UPGRADE_DOWNGRADE_INTERVAL: Duration = Duration::from_secs(10); // Interval between upgrade/downgrade TiKV stores.
 const TEST_DURATION_BEFORE_UPGRADE: Duration = Duration::from_secs(60);
 const TEST_DURATION_AFTER_UPGRADE: Duration = Duration::from_secs(60);
-const TEST_DURATION_AFTER_DOWNGRADE: Duration = Duration::from_secs(30);
+const TEST_DURATION_AFTER_DOWNGRADE: Duration = Duration::from_secs(60);
 
 const EVICT_LEADERS_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -80,10 +80,13 @@ fn test_random_upgrade() {
         "TEST_DUR_AFTER_DOWNGRADE",
         ReadableDuration(TEST_DURATION_AFTER_DOWNGRADE),
     );
+    // +2 for estimated extra time for upgrade and downgrade.
+    let dur_upgrade_downgrade =
+        TIKV_STORE_UPGRADE_DOWNGRADE_INTERVAL * (NODES_COUNT as u32 + 2) * 2;
     let test_dur = test_dur_before_upgrade.0
         + test_dur_after_upgrade.0
         + test_dur_after_downgrade.0
-        + ESTIMATED_UPGRADE_DURATION;
+        + dur_upgrade_downgrade;
 
     let evict_leader_switch = rng.gen_ratio(1, 5);
 
@@ -261,22 +264,6 @@ fn test_random_upgrade() {
         test_dur,
     ));
 
-    // Before upgrade.
-    let start_time = Instant::now();
-    while start_time.saturating_elapsed() < test_dur_before_upgrade.0 {
-        sleep(Duration::from_secs(1));
-    }
-
-    // Upgrade tikv-workers.
-    // TODO: rolling upgrade.
-    {
-        block_on(tikv_workers.must_all_healthy(Duration::from_secs(1)));
-        tikv_workers.stop_all();
-        cluster.start_tikv_workers_on_existed_configs(2);
-        block_on(cluster.tikv_workers_must_healthy(WAIT_TIKV_WORKER_HEALTHY_TIMEOUT));
-        info!("tikv-worker: upgrade finished");
-    }
-
     let must_wait_store_down = |ctx: &str, store_id: u64| {
         must_wait_store_state(
             ctx,
@@ -296,11 +283,31 @@ fn test_random_upgrade() {
         );
     };
 
+    // Before upgrade.
+    let start_time = Instant::now();
+    while start_time.saturating_elapsed() < test_dur_before_upgrade.0 {
+        sleep(Duration::from_secs(1));
+    }
+
+    // Upgrade tikv-workers.
+    // TODO: rolling upgrade.
+    {
+        block_on(tikv_workers.must_all_healthy(Duration::from_secs(1)));
+        tikv_workers.stop_all();
+        cluster.start_tikv_workers_on_existed_configs(2);
+        block_on(cluster.tikv_workers_must_healthy(WAIT_TIKV_WORKER_HEALTHY_TIMEOUT));
+        info!("tikv-worker: upgrade finished");
+    }
+
     // Rolling upgrade tikv-servers.
     {
         block_on(tikv_servers.must_all_healthy(Duration::from_secs(1)));
         let nodes = tikv_servers.get_all_nodes();
         for node_id in nodes {
+            // Sleep first to have longer test duration for different version between
+            // tikv-server & tikv-worker.
+            std::thread::sleep(TIKV_STORE_UPGRADE_DOWNGRADE_INTERVAL);
+
             let conf = cluster.get_node_config(node_id);
             let store = block_on(pd_ctl.find_store_by_status_address(&conf.server.status_addr))
                 .unwrap()
@@ -357,6 +364,8 @@ fn test_random_upgrade() {
     {
         let nodes = cluster.get_nodes();
         for node_id in nodes {
+            std::thread::sleep(TIKV_STORE_UPGRADE_DOWNGRADE_INTERVAL);
+
             let store_id = cluster.get_store_id(node_id);
 
             if evict_leader_switch {
