@@ -780,6 +780,12 @@ impl ServerCluster {
         }
     }
 
+    pub fn stop_tikv_workers(&mut self) {
+        for (_, child) in self.tikv_workers.drain() {
+            child.shutdown();
+        }
+    }
+
     pub async fn tikv_workers_must_healthy(&self, timeout: Duration) {
         for ep in self.tikv_worker_endpoints() {
             wait_tikv_worker_healthy(ep.clone(), self.security_mgr.clone(), timeout)
