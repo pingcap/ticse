@@ -584,11 +584,12 @@ impl S3FsCore {
                 match body {
                     Ok(data) => {
                         info!(
-                            "read file {}, size {}, takes {:?}, retry {}",
+                            "read file {}, size {}, takes {:?}, retry {}, header {:?}",
                             &file_name,
                             data.len(),
                             start_time.saturating_elapsed(),
-                            retry_cnt
+                            retry_cnt,
+                            resp.headers,
                         );
 
                         let complete_length = if need_complete_length {
