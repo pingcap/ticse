@@ -19,7 +19,7 @@ use kvengine::{
 use proptest::prelude::*;
 use rand::prelude::*;
 use rstest::rstest;
-use test_cloud_server::{oss::prepare_dfs, try_wait};
+use test_cloud_server::oss::prepare_dfs;
 use test_util::init_log_for_test;
 use tikv_util::{debug, info};
 
@@ -321,87 +321,6 @@ fn test_abnormal_local_file() {
             // Read can handle local segment not found by retry to get from remote.
             let seg = ia_file.multi_read_async(0, user_data.len()).await.unwrap();
             assert_eq!(seg, user_data);
-        }
-    });
-
-    oss.shutdown();
-}
-
-#[test]
-fn test_local_store_fd_cache() {
-    init_log_for_test();
-
-    let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
-    let temp_dir = temp_dir.path();
-    let local_path = temp_dir.join("ia");
-
-    let s3fs = S3Fs::new_from_config(dfs_conf);
-    let _s3fs = s3fs.clone();
-
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let rt = runtime.handle().clone();
-    runtime.block_on(async move {
-        let file_id = 42;
-        let file_type = FileType::Sst;
-        let (file_data, user_data, table_meta_off) =
-            make_sstable(file_id, BLOCK_SIZE, 10, 7, 5, false);
-        s3fs.put_object(
-            s3fs.file_key(file_id, file_type),
-            file_data,
-            format!("{}.{}", file_id, file_type.suffix()),
-        )
-        .await
-        .unwrap();
-
-        let ia_cap = IaCapacity::MemoryAndDiskCap(0.into(), local_path.clone(), 100000.into());
-        let options = IaManagerOptionsBuilder::default()
-            .capacity(ia_cap)
-            .segment_size(SEGMENT_SIZE)
-            .freq_update_interval(FREQ_UPDATE_INTERVAL)
-            .build()
-            .unwrap();
-        let mgr = IaManager::new(options, s3fs.clone(), rt).await.unwrap();
-
-        {
-            let table_meta_data =
-                IaFile::prepare_table_meta(file_id, file_type, table_meta_off, &local_path, &s3fs)
-                    .await
-                    .unwrap();
-            let table_meta_file = InMemFile::new(file_id, table_meta_data);
-            let ia_file =
-                IaFile::open(file_id, file_type, Arc::new(table_meta_file), mgr.clone()).unwrap();
-            let seg = ia_file.multi_read_async(0, user_data.len()).await.unwrap();
-            assert_eq!(seg, user_data);
-        }
-
-        {
-            let main_store = LocalFileStore::new(local_path.clone(), 2_usize);
-            let key = &FileSegmentIdent {
-                file_id,
-                start_off: 0,
-                end_off: 66,
-            }
-            .local_filename();
-            let synced = try_wait(
-                || main_store.read(file_id, key, 0, 10).unwrap().is_some(),
-                5,
-            );
-            assert!(synced);
-            let (hit, miss) = main_store.fd_cache_stats();
-            assert_eq!(hit, 0);
-            assert_eq!(miss, 1);
-            main_store.read(file_id, key, 10, 20).unwrap();
-            let (hit, miss) = main_store.fd_cache_stats();
-            assert_eq!(hit, 1);
-            assert_eq!(miss, 1);
-            main_store.read(file_id, key, 20, 30).unwrap();
-            let (hit, miss) = main_store.fd_cache_stats();
-            assert_eq!(hit, 2);
-            assert_eq!(miss, 1);
-            main_store.read(file_id, key, 30, 40).unwrap();
-            let (hit, miss) = main_store.fd_cache_stats();
-            assert_eq!(hit, 3);
-            assert_eq!(miss, 1);
         }
     });
 

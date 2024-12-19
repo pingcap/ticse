@@ -3,7 +3,6 @@
 use std::{
     collections::HashMap,
     io::{Read, Seek, SeekFrom},
-    num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -15,8 +14,7 @@ use std::{
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use dashmap::DashMap;
-use lru::LruCache;
-use parking_lot::Mutex;
+use quick_cache::sync::Cache;
 use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration};
 use tokio::io::AsyncWriteExt;
 
@@ -81,73 +79,15 @@ macro_rules! try_some {
     }};
 }
 
-pub struct FdCache {
-    cache: Arc<Mutex<LruCache<String, Arc<std::fs::File>>>>,
-    cache_hit: AtomicU64,
-    cache_miss: AtomicU64,
-}
-
-impl FdCache {
-    pub fn new(capacity: NonZeroUsize) -> Self {
-        Self {
-            cache: Arc::new(Mutex::new(LruCache::new(capacity))),
-            cache_hit: AtomicU64::new(0),
-            cache_miss: AtomicU64::new(0),
-        }
-    }
-
-    pub fn get_or_insert(
-        &self,
-        file_id: u64,
-        key: &str,
-        path: &PathBuf,
-    ) -> Result<Option<Arc<std::fs::File>>> {
-        {
-            // Try to get from cache with lock.
-            let mut cache = self.cache.lock();
-            if let Some(f) = cache.get(key) {
-                self.cache_hit
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Ok(Some(f.clone()));
-            }
-        }
-
-        // First open the file and then insert it to the cache with lock.
-        let file = try_open!(path).table_ctx(file_id, format!("open.{key}"))?;
-        let arc_file = Arc::new(file);
-        let mut cache = self.cache.lock();
-        cache.put(key.to_owned(), arc_file.clone());
-        self.cache_miss
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(Some(arc_file))
-    }
-
-    pub fn pop(&self, key: &str) {
-        let mut cache = self.cache.lock();
-        cache.pop(key);
-    }
-
-    pub fn stats(&self) -> (u64, u64) {
-        (
-            self.cache_hit.load(std::sync::atomic::Ordering::Relaxed),
-            self.cache_miss.load(std::sync::atomic::Ordering::Relaxed),
-        )
-    }
-}
-
 pub struct LocalFileStore {
     dir: PathBuf,
-    fd_cache: FdCache,
+    fd_cache: Arc<Cache<String, Arc<std::fs::File>>>,
 }
 
 impl LocalFileStore {
     pub fn new(dir: PathBuf, fd_cache_capacity: usize) -> Self {
-        let fd_cache = FdCache::new(NonZeroUsize::new(fd_cache_capacity).unwrap());
+        let fd_cache = Arc::new(Cache::new(fd_cache_capacity));
         Self { dir, fd_cache }
-    }
-
-    pub fn fd_cache_stats(&self) -> (u64, u64) {
-        self.fd_cache.stats()
     }
 }
 
@@ -204,9 +144,18 @@ impl LocalStore for LocalFileStore {
     }
 
     fn read_at(&self, file_id: u64, key: &str, buf: &mut [u8], offset: u64) -> Result<Option<()>> {
-        let path = self.dir.join(key);
-        debug!("FileDataStore.read_at"; "file_id" => file_id, "key" => key, "path" => ?path);
-        let mut f = try_some!(self.fd_cache.get_or_insert(file_id, key, &path)?);
+        let mut f = if let Some(f) = self.fd_cache.get(key) {
+            debug!("FileDataStore.read_at cache hit"; "file_id" => file_id, "key" => key);
+            f.clone()
+        } else {
+            let path = self.dir.join(key);
+            debug!("FileDataStore.read_at cache miss"; "file_id" => file_id, "key" => key, "path" => ?path);
+            let f = try_open!(path).table_ctx(file_id, format!("open.{key}"))?;
+            let arc_f = Arc::new(f);
+            self.fd_cache.insert(key.to_owned(), arc_f.clone());
+            arc_f
+        };
+
         if offset > 0 {
             f.seek(SeekFrom::Start(offset))
                 .table_ctx(file_id, format!("seek.{key}"))?;
@@ -224,7 +173,7 @@ impl LocalStore for LocalFileStore {
 
     fn remove(&self, file_id: u64, key: &str) -> Result<Option<()>> {
         let path = self.dir.join(key);
-        self.fd_cache.pop(key);
+        self.fd_cache.remove(key);
         try_fs!(std::fs::remove_file(path)).table_ctx(file_id, format!("remove.{key}"))?;
         Ok(Some(()))
     }
@@ -301,7 +250,7 @@ impl LocalStore for LocalMemoryStore {
 const IA_SEGMENT_SIZE_DEF: i64 = 1 << 20; // 1MiB
 const IA_FREQ_UPDATE_INTERVAL_DEF: Duration = Duration::from_secs(60);
 const IA_DFS_CONCURRENCY_DEF: usize = 32;
-const IA_FD_CACHE_CAPACITY_DEF: usize = 1024;
+const IA_FD_CACHE_CAPACITY_DEF: usize = 102400; // 100k
 
 const MAIN_QUEUE_CAPACITY_FACTOR: i64 = 10; // Main queue is 10x larger than small queue.
 

@@ -82,7 +82,7 @@ pub struct IaManagerOptions {
 
     pub dfs_concurrency: usize,
 
-    // The capacity of the file descriptor lru cache.
+    // The capacity of the file descriptor cache.
     pub fd_cache_capacity: usize,
 }
 
