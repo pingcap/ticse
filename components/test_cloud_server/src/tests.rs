@@ -572,7 +572,7 @@ fn test_tikv_worker() {
         },
         pd_wrapper,
     );
-    cluster.start_tikv_workers(2, TikvWorkerOptions::default());
+    cluster.start_tikv_workers(alloc_node_id_vec(2), TikvWorkerOptions::default());
     let mut client = cluster.new_client();
     let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
     client.split_keyspace(keyspace_id);

@@ -3,13 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{
-        atomic::{
-            AtomicU16,
-            Ordering::{self, Relaxed},
-        },
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     thread::sleep,
     time::Duration,
 };
@@ -61,7 +55,6 @@ use crate::{
 };
 
 const REGION_MEM_LIMIT_RATIO: f64 = 0.2;
-static TIKV_WORKER_IDX_ALLOCATOR: AtomicU16 = AtomicU16::new(0);
 const TIKV_WORKER_UPDATE_INTERVAL: ReadableDuration = ReadableDuration::secs(10);
 
 const TXN_CHUNK_MGR_GC_INTERVAL: ReadableDuration = ReadableDuration::secs(10);
@@ -80,7 +73,7 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 #[allow(dead_code)]
 pub struct ServerCluster {
     servers: HashMap<u16 /* node_id */, TikvServer>,
-    tmp_dir: TempDir,
+    tmp_dir: PathBuf,
     env: Arc<Environment>,
     pd_client: Arc<dyn PdClientExt>,
     pd: PdWrapper,
@@ -120,7 +113,8 @@ impl ServerCluster {
         let tmp_dir = tempfile::Builder::new()
             .prefix("cluster_")
             .tempdir()
-            .unwrap();
+            .unwrap()
+            .into_path();
         let pd_client = pd_wrapper.client();
         let nodes_count = nodes.len();
         let mut cluster = Self {
@@ -152,7 +146,8 @@ impl ServerCluster {
     }
 
     pub fn data_dir(&self) -> &Path {
-        self.tmp_dir.path()
+        // self.tmp_dir.path()
+        &self.tmp_dir
     }
 
     pub fn get_dfs(&self) -> Option<Arc<dyn Dfs>> {
@@ -188,7 +183,7 @@ impl ServerCluster {
         let mut config = if let Some(config) = self.confs.remove(&node_id) {
             config
         } else {
-            new_test_config(self.tmp_dir.path(), node_id, self.nodes_count)
+            new_test_config(&self.tmp_dir, node_id, self.nodes_count)
         };
         update_conf(node_id, &mut config);
         self.confs.insert(node_id, config.clone());
@@ -389,6 +384,7 @@ impl ServerCluster {
                     continue;
                 }
             };
+            info!("wait region replicated"; "region" => ?region_info);
             let region_id = region_info.id;
             let region_ver = region_info.get_region_epoch().version;
             let voter_count = region_info
@@ -726,19 +722,12 @@ impl ServerCluster {
             .collect()
     }
 
-    pub fn generate_tikv_worker_configs(&mut self, workers_cnt: usize, opts: TikvWorkerOptions) {
-        if !self.tikv_worker_configs.is_empty() {
-            assert_eq!(self.tikv_worker_configs.len(), workers_cnt);
-            return;
-        }
-
+    pub fn generate_tikv_worker_configs(&mut self, worker_ids: Vec<u16>, opts: TikvWorkerOptions) {
         let (_, tikv_config) = self.confs.iter().next().unwrap_or_else(|| {
             panic!("no tikv config found");
         });
-        for _ in 0..workers_cnt {
-            let idx = TIKV_WORKER_IDX_ALLOCATOR.fetch_add(1, Relaxed);
-
-            let data_dir = self.tmp_dir.path().join(format!("worker-{idx}"));
+        for idx in worker_ids {
+            let data_dir = self.tmp_dir.join(format!("worker-{idx}"));
             std::fs::create_dir_all(&data_dir)
                 .unwrap_or_else(|e| panic!("create dir {:?} failed: {:?}", data_dir, e));
 
@@ -777,20 +766,19 @@ impl ServerCluster {
         &self.tikv_worker_configs
     }
 
-    pub fn start_tikv_workers(&mut self, workers_cnt: usize, opts: TikvWorkerOptions) {
-        assert!(
-            self.tikv_workers.is_empty(),
-            "start tikv workers more than once is not supported"
-        );
-
+    pub fn start_tikv_workers(&mut self, worker_ids: Vec<u16>, opts: TikvWorkerOptions) {
         let threads_cnt = opts.threads_cnt;
-        self.generate_tikv_worker_configs(workers_cnt, opts);
+        self.generate_tikv_worker_configs(worker_ids, opts);
+        self.start_tikv_workers_on_existed_configs(threads_cnt);
+    }
 
+    pub fn start_tikv_workers_on_existed_configs(&mut self, threads_cnt: usize) {
         for (&idx, conf) in &self.tikv_worker_configs {
             let mut worker =
                 CloudWorker::new(conf.clone(), None, threads_cnt, self.get_pure_pd_client());
             worker.start();
-            self.tikv_workers.insert(idx, worker);
+            let prev = self.tikv_workers.insert(idx, worker);
+            assert!(prev.is_none());
         }
     }
 
@@ -807,11 +795,10 @@ impl ServerCluster {
         }
     }
 
-    pub fn start_schema_manager(&mut self) {
+    pub fn start_schema_manager(&mut self, worker_idx: u16) {
         let tikv_config = self.confs.iter().next().unwrap().1;
-        let idx = TIKV_WORKER_IDX_ALLOCATOR.fetch_add(1, Ordering::Relaxed);
         let worker_config = cloud_worker::Config {
-            addr: tikv_worker_addr(idx),
+            addr: tikv_worker_addr(worker_idx),
             cop_addr: "".to_string(),
             pd: pd_client::Config::new(self.pd_endpoints().to_vec()),
             security: tikv_config.security.clone(),

@@ -245,13 +245,14 @@ fn test_random_upgrade() {
 
     // Upgrade tikv-workers.
     // TODO: rolling upgrade.
-    block_on(tikv_workers.must_all_healthy(Duration::from_secs(10)));
+    block_on(tikv_workers.must_all_healthy(Duration::from_secs(1)));
     tikv_workers.stop_all();
-    cluster.start_tikv_workers(TIKV_WORKERS_COUNT, TikvWorkerOptions::default());
+    cluster.start_tikv_workers_on_existed_configs(2);
     block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(10)));
     info!("tikv-worker: upgrade finished");
 
     // Rolling upgrade tikv-servers.
+    block_on(tikv_servers.must_all_healthy(Duration::from_secs(1)));
     let nodes = tikv_servers.get_all_nodes();
     for node_id in nodes {
         let conf = cluster.get_node_config(node_id);
@@ -381,6 +382,9 @@ fn test_random_upgrade() {
     );
 
     tc.pd.stop_all();
+
+    drop(_logger_guard);
+    log::logger().flush();
 }
 
 fn prepare_tikv_servers(
@@ -419,9 +423,11 @@ fn prepare_cluster(
 ) -> (ServerCluster, TikvServers, TikvWorkers) {
     let mut rng = thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
+    let tikv_worker_nodes = alloc_node_id_vec(TIKV_WORKERS_COUNT);
     let dfs_config = Arc::new(dfs_config.clone());
     let cpu_cores = SysQuota::cpu_cores_quota() as usize;
-    let update_conf_fn = |node_id: u16, conf: &mut TikvConfig| {
+    let update_conf_fn = |_node_id: u16, conf: &mut TikvConfig| {
+        let mut rng = thread_rng();
         conf.dfs = (*dfs_config).clone();
         conf.enable_inner_key_offset = enable_inner_key_off;
         conf.security = security_conf.clone();
@@ -441,8 +447,7 @@ fn prepare_cluster(
         conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(16);
 
         conf.rfengine.target_file_size = ReadableSize::mb(8);
-        conf.rfengine.batch_compression_threshold =
-            ReadableSize::kb(rand::thread_rng().gen_range(0..2));
+        conf.rfengine.batch_compression_threshold = ReadableSize::kb(rng.gen_range(0..2));
         conf.rfengine.lightweight_backup = true;
         conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(512);
         conf.rfengine.dfs_worker_memory_limit = (conf.rfengine.target_file_size * 8).into();
@@ -455,7 +460,8 @@ fn prepare_cluster(
         conf.storage.scheduler_worker_pool_size = cpu_cores;
 
         if use_remote_cop {
-            let cop_worker_url = tikv_worker_cop_url(node_id % TIKV_WORKERS_COUNT as u16);
+            let tikv_worker_idx = *tikv_worker_nodes.choose(&mut rng).unwrap();
+            let cop_worker_url = tikv_worker_cop_url(tikv_worker_idx);
             conf.kvengine.remote_worker_addr = cop_worker_url.clone();
             conf.kvengine.remote_coprocessor_addr = cop_worker_url;
             conf.kvengine.remote_coprocessor_min_blocks_size = 1024 * 1024;
@@ -473,16 +479,18 @@ fn prepare_cluster(
         security_conf,
     );
     for node_id in nodes {
+        // Start tikv-servers one by one to work around the conflict on bootstrap
+        // cluster.
         tikv_servers.start_node(node_id, update_conf_fn);
+        block_on(tikv_servers.must_healthy(node_id, Duration::from_secs(30)));
     }
-    block_on(tikv_servers.must_all_healthy(Duration::from_secs(10)));
     for (node_id, conf) in tikv_servers.configs() {
         cluster.update_node_config(*node_id, conf.clone());
     }
 
     // Start tikv-workers.
     cluster.generate_tikv_worker_configs(
-        TIKV_WORKERS_COUNT,
+        tikv_worker_nodes,
         TikvWorkerOptions {
             cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
             cop_block_cache_type: block_cache_type,
@@ -494,7 +502,7 @@ fn prepare_cluster(
     block_on(tikv_workers.must_all_healthy(Duration::from_secs(10)));
 
     if enable_schema_manager {
-        cluster.start_schema_manager();
+        cluster.start_schema_manager(alloc_node_id());
     }
     cluster.wait_region_replicated(&[], 3);
 

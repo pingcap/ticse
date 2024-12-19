@@ -121,6 +121,7 @@ kvenginepb = { workspace = true }
 kvproto = { workspace = true }
 libc = "0.2"
 load_data = { path = "../components/load_data" }
+log = { version = "0.4", features = ["max_level_trace", "release_max_level_debug"] }
 log_wrappers = { workspace = true }
 more-asserts = "0.2"
 native_br = { workspace = true }

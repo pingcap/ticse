@@ -432,9 +432,11 @@ fn prepare_cluster(
 ) -> ServerCluster {
     let mut rng = rand::thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
+    let tikv_worker_nodes = alloc_node_id_vec(TIKV_WORKERS_COUNT);
     let dfs_config = Arc::new(dfs_config.clone());
     let cpu_cores = SysQuota::cpu_cores_quota() as usize;
-    let update_conf_fn = move |node_id: u16, conf: &mut TikvConfig| {
+    let update_conf_fn = |_node_id: u16, conf: &mut TikvConfig| {
+        let mut rng = thread_rng();
         conf.dfs = (*dfs_config).clone();
         conf.enable_inner_key_offset = enable_inner_key_off;
         conf.security = security_conf.clone();
@@ -454,8 +456,7 @@ fn prepare_cluster(
         conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(16);
 
         conf.rfengine.target_file_size = ReadableSize::mb(8);
-        conf.rfengine.batch_compression_threshold =
-            ReadableSize::kb(rand::thread_rng().gen_range(0..2));
+        conf.rfengine.batch_compression_threshold = ReadableSize::kb(rng.gen_range(0..2));
         conf.rfengine.lightweight_backup = true;
         conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(512);
         conf.rfengine.dfs_worker_memory_limit = (conf.rfengine.target_file_size * 8).into();
@@ -468,7 +469,8 @@ fn prepare_cluster(
         conf.storage.scheduler_worker_pool_size = cpu_cores;
 
         if use_remote_cop {
-            let cop_worker_url = tikv_worker_cop_url(node_id % TIKV_WORKERS_COUNT as u16);
+            let tikv_worker_idx = *tikv_worker_nodes.choose(&mut rng).unwrap();
+            let cop_worker_url = tikv_worker_cop_url(tikv_worker_idx);
             conf.kvengine.remote_worker_addr = cop_worker_url.clone();
             conf.kvengine.remote_coprocessor_addr = cop_worker_url;
             conf.kvengine.remote_coprocessor_min_blocks_size = 1024 * 1024;
@@ -481,7 +483,7 @@ fn prepare_cluster(
     };
     let mut cluster = ServerCluster::new_opt(nodes, update_conf_fn, pd_wrapper);
     cluster.start_tikv_workers(
-        TIKV_WORKERS_COUNT,
+        tikv_worker_nodes,
         TikvWorkerOptions {
             cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
             cop_block_cache_type: block_cache_type,
@@ -489,7 +491,7 @@ fn prepare_cluster(
         },
     );
     if enable_schema_manager {
-        cluster.start_schema_manager();
+        cluster.start_schema_manager(alloc_node_id());
     }
     cluster.wait_region_replicated(&[], 3);
 

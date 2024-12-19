@@ -8373,6 +8373,7 @@ dependencies = [
  "lazy_static",
  "libc 0.2.161",
  "load_data",
+ "log",
  "log_wrappers",
  "more-asserts",
  "native_br",
