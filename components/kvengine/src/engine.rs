@@ -31,10 +31,7 @@ use crate::{
     apply::ChangeSet,
     config::PerKeyspaceConfig,
     context::IaCtx,
-    ia::{
-        manager::IaManager,
-        util::{IaCapacity, IaManagerOptionsBuilder},
-    },
+    ia::manager::IaManager,
     limiter::StoreLimiter,
     meta::ShardMeta,
     table::{
@@ -126,24 +123,15 @@ impl Engine {
             with_pool_size(opts.txn_file_worker_pool_size),
             TxnChunkManagerConfig::default(),
         );
-        let ia_ctx = if !opts.ia_mem_cap.is_zero() && !opts.ia_disk_cap.is_zero() {
+        let ia_ctx = if !opts.ia.mem_cap.is_zero() && !opts.ia.disk_cap.is_zero() {
             let ia_path = opts.local_dir.join("ia");
             let segment_path = ia_path.join("segment");
             std::fs::create_dir_all(&segment_path).unwrap();
-            let cap = IaCapacity::MemoryAndDiskCap(opts.ia_mem_cap, segment_path, opts.ia_disk_cap);
-            let opts = IaManagerOptionsBuilder::default()
-                .capacity(cap)
-                .segment_size(opts.ia_segment_size)
-                .freq_update_interval(opts.ia_freq_update_interval.0)
-                .build()
-                .unwrap();
-            let ia_mgr = fs
-                .get_runtime()
-                .block_on(IaManager::new(
-                    opts,
-                    fs.clone(),
-                    fs.get_runtime().handle().clone(),
-                ))
+            let opts = opts.ia.to_manager_options(segment_path).unwrap();
+            let runtime = fs.get_runtime();
+            let rt = runtime.handle().clone();
+            let ia_mgr = runtime
+                .block_on(IaManager::new(opts, fs.clone(), rt))
                 .unwrap();
             let meta_path = ia_path.join("meta");
             std::fs::create_dir_all(&meta_path).unwrap();
