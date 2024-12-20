@@ -29,6 +29,7 @@ use tikv_util::{
 };
 use tipb::{AnalyzeReq, AnalyzeType, ChecksumRequest, ChecksumScanOn, DagRequest, ExecType};
 use tokio::sync::Semaphore;
+use kvengine::context::{IaCtx, SnapCtx};
 use txn_types::Lock;
 
 use crate::{
@@ -1155,7 +1156,16 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     Ok(resp)
 }
 
-// async fn prefetch_ia_segments
+async fn prefetch_ia_segments<S: 'static + Snapshot>(ctx: &SnapCtx, snap: S, ranges: &[coppb::KeyRange]) {
+    let Some(snap_access) = snap.get_kvengine_snap() else { return; };
+    let IaCtx::Enabled(ia_mgr, _) = &ctx.ia_ctx else { return; };
+
+    let mut async_tables = vec![];
+    for ran in ranges {
+        async_tables.push(snap_access.get_overlap_async_tables((ran.get_start(), ran.get_end())));
+    }
+
+}
 
 macro_rules! make_error_response_common {
     ($resp:expr, $tag:expr, $e:expr) => {{

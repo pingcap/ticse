@@ -1532,19 +1532,19 @@ impl SnapAccessCore {
     }
 
     // TODO: Return columnar tables
-    pub fn get_overlap_async_tables(&self, range: (Bytes, Bytes)) -> Vec<SsTable> {
+    pub fn get_overlap_async_tables(&self, outer_range: (&[u8], &[u8])) -> Vec<SsTable> {
         if self.is_sync() {
             return vec![];
         }
 
-        let start_key = InnerKey::from_outer_key(&range.0);
-        let end_key = InnerKey::from_outer_end_key(&range.1);
+        let start_key = InnerKey::from_outer_key(outer_range.0);
+        let end_key = InnerKey::from_outer_end_key(outer_range.1);
         let bound = DataBound::new(start_key, end_key, false);
 
         let mut tables = vec![];
-        for l in &self.data.cfs[WRITE_CF].levels {
-            let (left, right) = bound.get_overlap_data_sets(&l.tables);
-            for t in &l.tables[left..right] {
+        for lh in &self.data.cfs[WRITE_CF].levels {
+            let (left, right) = bound.get_overlap_data_sets(&lh.tables);
+            for t in &lh.tables[left..right] {
                 if !t.is_sync() {
                     tables.push(t.clone());
                 }
