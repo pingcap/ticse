@@ -9,10 +9,7 @@ use kvengine::{
         ia_file::{table_meta_file_local_path, IaFile},
         manager::IaManager,
         types::{FileSegmentData, FileSegmentIdent},
-        util::{
-            test_util::verify_local_segments, IaCapacity, IaManagerOptionsBuilder, LocalFileStore,
-            LocalStore,
-        },
+        util::{IaCapacity, IaManagerOptionsBuilder, LocalFileStore, LocalStore},
     },
     table::{file::InMemFile, sstable, ChecksumType, InnerKey, Value, NO_COMPRESSION},
 };
@@ -67,7 +64,8 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
         .freq_update_interval(Duration::ZERO)
         .build()
         .unwrap();
-    let (small_cap, main_cap) = (options.small_queue.cap, options.main_queue.cap);
+    // let (small_cap, main_cap) = (options.small_queue.cap,
+    // options.main_queue.cap);
 
     let rt = runtime.handle().clone();
     let (mgr, user_data, ia_file) = runtime.block_on(async move {
