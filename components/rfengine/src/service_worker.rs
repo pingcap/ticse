@@ -98,7 +98,7 @@ impl ServiceWorker {
             .spawn_wrapper(move || compact_worker.run())
             .unwrap();
         let compact_worker_handle = WorkerHandle {
-            task_sender: compact_worker_tx,
+            task_sender: compact_worker_tx.clone(),
             handle: Some(handle),
         };
 
@@ -110,21 +110,8 @@ impl ServiceWorker {
                 engine_id.clone(),
                 healthy.clone(),
                 dfs_worker_rx,
+                compact_worker_tx,
             );
-            let need_snapshot = dfs_worker
-                .init()
-                .map_err(|err| {
-                    // Disable lightweight backup if init failed.
-                    error!("dfs worker init failed, set unhealthy"; "err" => ?err);
-                    healthy.set_unhealthy();
-                })
-                .unwrap_or_default();
-            if need_snapshot {
-                compact_worker_handle
-                    .task_sender
-                    .send(Task::Snapshot)
-                    .unwrap();
-            }
             let handle = std::thread::Builder::new()
                 .name(DFS_WORKER_THREAD_NAME.to_string())
                 .spawn_wrapper(move || dfs_worker.run())
@@ -320,7 +307,10 @@ impl ServiceWorker {
         join_handle.join().unwrap();
     }
 
-    fn handle_backup(&mut self, task: BackupTask) {
+    fn handle_backup(&mut self, mut task: BackupTask) {
+        if let Some(async_writer) = self.async_wal_writer.as_ref() {
+            task.file_off = async_writer.file_off;
+        }
         if task.config.lightweight {
             self.lightweight_backup(task);
         } else {
@@ -353,7 +343,7 @@ impl ServiceWorker {
         let mut backup_meta = StoreBackupMeta::default();
         backup_meta.set_store_id(self.engine_id.load(Ordering::SeqCst));
         backup_meta.set_epoch(async_writer.epoch_id);
-        backup_meta.set_offset(async_writer.file_off);
+        backup_meta.set_offset(task.file_off);
 
         backup_callback(task, Ok(backup_meta), "light_success", Instant::now());
     }

@@ -14,12 +14,12 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
 use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
 use slog_global::*;
-use tikv_util::mpsc::Receiver;
+use tikv_util::mpsc::{Receiver, Sender};
 
 use crate::{
     compress_lz4, decompress_lz4, get_integral_wal_chunks, last_wal_chunk_file_key,
     metrics::RFENGINE_DFS_WORKER_HEALTHY_GAUGE, parse_wal_chunk_key, wal_chunk_file_key,
-    wal_chunk_file_prefix, wal_file_name, Error, Result,
+    wal_chunk_file_prefix, wal_file_name, worker::Task, Error, Result,
 };
 
 #[derive(Debug)]
@@ -60,6 +60,7 @@ pub(crate) struct ObjectStorageWorker {
     config: LightweightBackupConfig,
     engine_id: Arc<AtomicU64>,
     task_rx: Receiver<ObjectStorageTask>,
+    compact_worker_tx: Sender<Task>,
     buf: Vec<u8>,
     async_wal_file: Option<fs::File>,
     epoch_id: u32,
@@ -78,6 +79,7 @@ impl ObjectStorageWorker {
         engine_id: Arc<AtomicU64>,
         dfs_worker_healthy: Healthy,
         task_rx: Receiver<ObjectStorageTask>,
+        compact_worker_tx: Sender<Task>,
     ) -> Self {
         info!("dfs worker config: {:?}", config);
         let dfs_config = config.dfs_config.clone();
@@ -89,6 +91,7 @@ impl ObjectStorageWorker {
             epoch_id,
             engine_id,
             task_rx,
+            compact_worker_tx,
             buf: Vec::with_capacity(wal_chunk_target_file_size),
             async_wal_file: None,
             chunk_id: 1,
@@ -173,6 +176,19 @@ impl ObjectStorageWorker {
     }
 
     pub(crate) fn run(&mut self) {
+        match self.init() {
+            Ok(need_snapshot) => {
+                if need_snapshot {
+                    // Send task to compact worker to trigger a snapshot.
+                    self.compact_worker_tx.send(Task::Snapshot).unwrap();
+                }
+            }
+            Err(err) => {
+                // Disable lightweight backup if init failed.
+                error!("dfs worker init failed, set unhealthy"; "err" => ?err);
+                self.healthy.set_unhealthy();
+            }
+        }
         while let Ok(task) = self.task_rx.recv() {
             // If dfs worker is unhealthy, skip handle some tasks and downgrade to disable
             // lightweight backup.
@@ -616,6 +632,7 @@ mod tests {
     #[test]
     fn test_wal_chunk_integrity() {
         let (_, rx) = tikv_util::mpsc::unbounded();
+        let (tx, _) = tikv_util::mpsc::unbounded();
         let dfs_config = kvengine::dfs::DFSConfig::default();
         let mut worker = ObjectStorageWorker::new(
             LightweightBackupConfig::new(
@@ -631,6 +648,7 @@ mod tests {
             Arc::new(AtomicU64::new(1)),
             Healthy::default(),
             rx,
+            tx,
         );
 
         let mut origin_data = vec![];
