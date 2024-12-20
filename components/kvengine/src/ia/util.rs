@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    io::{Read, Seek, SeekFrom},
+    os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -89,24 +89,6 @@ impl LocalFileStore {
         let fd_cache = Arc::new(Cache::new(fd_cache_capacity));
         Self { dir, fd_cache }
     }
-
-    fn read_with_cache(&self, file_id: u64, key: &str, buf: &mut [u8]) -> Result<Option<()>> {
-        let mut f = if let Some(f) = self.fd_cache.get(key) {
-            debug!("FileDataStore.read_at cache hit"; "file_id" => file_id, "key" => key);
-            f.clone()
-        } else {
-            let path = self.dir.join(key);
-            debug!("FileDataStore.read_at cache miss"; "file_id" => file_id, "key" => key, "path" => ?path);
-            let f = try_open!(path).table_ctx(file_id, format!("open.{key}"))?;
-            let arc_f = Arc::new(f);
-            self.fd_cache.insert(key.to_owned(), arc_f.clone());
-            arc_f
-        };
-
-        f.read_exact(buf)
-            .table_ctx(file_id, format!("read_exact.{key}"))?;
-        Ok(Some(()))
-    }
 }
 
 #[async_trait]
@@ -162,16 +144,20 @@ impl LocalStore for LocalFileStore {
     }
 
     fn read_at(&self, file_id: u64, key: &str, buf: &mut [u8], offset: u64) -> Result<Option<()>> {
-        if offset == 0 {
-            return self.read_with_cache(file_id, key, buf);
-        }
+        let f = if let Some(f) = self.fd_cache.get(key) {
+            debug!("FileDataStore.read_at cache hit"; "file_id" => file_id, "key" => key);
+            f.clone()
+        } else {
+            let path = self.dir.join(key);
+            debug!("FileDataStore.read_at cache miss"; "file_id" => file_id, "key" => key, "path" => ?path);
+            let f = try_open!(path).table_ctx(file_id, format!("open.{key}"))?;
+            let arc_f = Arc::new(f);
+            self.fd_cache.insert(key.to_owned(), arc_f.clone());
+            arc_f
+        };
 
-        let path = self.dir.join(key);
-        debug!("FileDataStore.read_at"; "file_id" => file_id, "key" => key, "path" => ?path);
-        let mut f = try_open!(&path).table_ctx(file_id, format!("open.{key}"))?;
-        f.seek(SeekFrom::Start(offset))
-            .table_ctx(file_id, format!("seek.{key}"))?;
-        f.read_exact(buf)
+        // FIXME: remove extra ctx fields.
+        f.read_exact_at(buf, offset)
             .table_ctx(file_id, format!("read_exact.{key}.{offset}.{}", buf.len()))?;
         Ok(Some(()))
     }
