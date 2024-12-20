@@ -49,14 +49,14 @@ const MAX_WAL_CHUNK_SIZE: u64 = 128 * 1024 * 1024;
 const MAX_SNAPSHOT_SIZE: u64 = 4500 * 1024 * 1024; // 4.5 GiB
 
 pub(crate) struct WorkerHandle {
-    pub(crate) task_sender: Sender<Task>,
+    pub(crate) task_sender: Sender<CompactTask>,
     pub(crate) handle: Option<JoinHandle<()>>,
 }
 
-pub(crate) struct Worker {
+pub(crate) struct CompactWorker {
     dir: PathBuf,
     manifest: Manifest,
-    task_rx: Receiver<Task>,
+    task_rx: Receiver<CompactTask>,
     snap_task_handle: Option<JoinHandle<std::result::Result<u32, String>>>,
     buf: Vec<u8>,
     compacted_epoch: Arc<AtomicU32>,
@@ -68,10 +68,10 @@ pub(crate) struct Worker {
     healthy: Healthy,
 }
 
-impl Worker {
+impl CompactWorker {
     pub(crate) fn new(
         dir: PathBuf,
-        task_rx: Receiver<Task>,
+        task_rx: Receiver<CompactTask>,
         manifest: Manifest,
         compacted_epoch: Arc<AtomicU32>,
         lightweight_backup_cfg: Option<&LightweightBackupConfig>,
@@ -106,12 +106,12 @@ impl Worker {
     pub(crate) fn run(&mut self) {
         while let Ok(task) = self.task_rx.recv() {
             match task {
-                Task::Compact { epoch_id } => self.handle_compact(epoch_id),
-                Task::HeavyBackup(task) => self.handle_heavy_backup(task),
-                Task::Snapshot => {
+                CompactTask::Compact { epoch_id } => self.handle_compact(epoch_id),
+                CompactTask::HeavyBackup(task) => self.handle_heavy_backup(task),
+                CompactTask::Snapshot => {
                     self.handle_snapshot();
                 }
-                Task::Close => {
+                CompactTask::Close => {
                     self.handle_close();
                     return;
                 }
@@ -693,7 +693,7 @@ pub(crate) fn wal_file_name(dir: &Path, epoch_id: u32) -> PathBuf {
     dir.join(format!("{}.wal", idx))
 }
 
-pub(crate) enum Task {
+pub(crate) enum CompactTask {
     Compact { epoch_id: u32 },
     HeavyBackup(BackupTask),
     Close,
@@ -886,7 +886,7 @@ mod tests {
         raft_log_file_name, region_state_key, store_raft_log_file_key,
         test_util::{get_txn_endkey_prefix, get_txn_startkey_prefix, init_logger},
         write_batch::PeerBatch,
-        RfEngine, RfEngineConfig, WalWriter, Worker, WriterType,
+        CompactWorker, RfEngine, RfEngineConfig, WalWriter, WriterType,
     };
 
     const RANDOM_STR_MAX_LEN: usize = 1024;
@@ -929,7 +929,7 @@ mod tests {
         let (_, rx) = tikv_util::mpsc::unbounded();
         let engine_id = 999;
         let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
-        let mut worker = Worker::new(
+        let mut worker = CompactWorker::new(
             tmp_path.to_path_buf(),
             rx,
             manifest,
@@ -1024,7 +1024,7 @@ mod tests {
     }
 
     fn generate_rlog_files(
-        worker: &mut Worker,
+        worker: &mut CompactWorker,
         raft_logs: &mut RaftLogs,
         peer_id: u64,
         region_id: u64,
@@ -1057,7 +1057,7 @@ mod tests {
         let (_, rx) = tikv_util::mpsc::unbounded();
         let engine_id = 1999;
         let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
-        let mut worker = Worker::new(
+        let mut worker = CompactWorker::new(
             tmp_path.to_path_buf(),
             rx,
             manifest,
@@ -1174,9 +1174,9 @@ mod tests {
     fn test_get_keyspace_id_from_peer() {
         init_logger();
         let mut peer_meta = rfenginepb::PeerMeta::default();
-        assert_eq!(Worker::get_keyspace_id_from_peer(1, &peer_meta), 0);
+        assert_eq!(CompactWorker::get_keyspace_id_from_peer(1, &peer_meta), 0);
         write_keyspace_state(&mut peer_meta, 100);
         write_keyspace_state(&mut peer_meta, 200);
-        assert_eq!(Worker::get_keyspace_id_from_peer(1, &peer_meta), 200);
+        assert_eq!(CompactWorker::get_keyspace_id_from_peer(1, &peer_meta), 200);
     }
 }

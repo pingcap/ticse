@@ -22,10 +22,10 @@ use tikv_util::{
 };
 
 use crate::{
+    compact_worker::{backup_callback, wal_file_name, CompactTask, CompactWorker, WorkerHandle},
     dfs_worker::{Healthy, LightweightBackupConfig, ObjectStorageTask, ObjectStorageWorker},
     log_batch::RaftLogBlock,
     manifest::Manifest,
-    worker::{backup_callback, wal_file_name, Task, Worker, WorkerHandle},
     writer::WalWriter,
     BackupTask, Error,
 };
@@ -84,7 +84,7 @@ impl ServiceWorker {
         });
         let engine_id = manifest.engine_id.clone();
         let (compact_worker_tx, compact_rx) = tikv_util::mpsc::unbounded();
-        let mut compact_worker = Worker::new(
+        let mut compact_worker = CompactWorker::new(
             dir.clone(),
             compact_rx,
             manifest,
@@ -281,7 +281,7 @@ impl ServiceWorker {
         }
         self.compact_worker_handle
             .task_sender
-            .send(Task::Compact { epoch_id })
+            .send(CompactTask::Compact { epoch_id })
             .unwrap();
     }
 
@@ -301,7 +301,7 @@ impl ServiceWorker {
         }
         self.compact_worker_handle
             .task_sender
-            .send(Task::Close)
+            .send(CompactTask::Close)
             .unwrap();
         let join_handle = self.compact_worker_handle.handle.take().unwrap();
         join_handle.join().unwrap();
@@ -316,7 +316,7 @@ impl ServiceWorker {
         } else {
             self.compact_worker_handle
                 .task_sender
-                .send(Task::HeavyBackup(task))
+                .send(CompactTask::HeavyBackup(task))
                 .unwrap();
         }
     }

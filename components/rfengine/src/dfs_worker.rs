@@ -17,9 +17,9 @@ use slog_global::*;
 use tikv_util::mpsc::{Receiver, Sender};
 
 use crate::{
-    compress_lz4, decompress_lz4, get_integral_wal_chunks, last_wal_chunk_file_key,
-    metrics::RFENGINE_DFS_WORKER_HEALTHY_GAUGE, parse_wal_chunk_key, wal_chunk_file_key,
-    wal_chunk_file_prefix, wal_file_name, worker::Task, Error, Result,
+    compact_worker::CompactTask, compress_lz4, decompress_lz4, get_integral_wal_chunks,
+    last_wal_chunk_file_key, metrics::RFENGINE_DFS_WORKER_HEALTHY_GAUGE, parse_wal_chunk_key,
+    wal_chunk_file_key, wal_chunk_file_prefix, wal_file_name, Error, Result,
 };
 
 #[derive(Debug)]
@@ -60,7 +60,7 @@ pub(crate) struct ObjectStorageWorker {
     config: LightweightBackupConfig,
     engine_id: Arc<AtomicU64>,
     task_rx: Receiver<ObjectStorageTask>,
-    compact_worker_tx: Sender<Task>,
+    compact_worker_tx: Sender<CompactTask>,
     buf: Vec<u8>,
     async_wal_file: Option<fs::File>,
     epoch_id: u32,
@@ -79,7 +79,7 @@ impl ObjectStorageWorker {
         engine_id: Arc<AtomicU64>,
         dfs_worker_healthy: Healthy,
         task_rx: Receiver<ObjectStorageTask>,
-        compact_worker_tx: Sender<Task>,
+        compact_worker_tx: Sender<CompactTask>,
     ) -> Self {
         info!("dfs worker config: {:?}", config);
         let dfs_config = config.dfs_config.clone();
@@ -180,7 +180,7 @@ impl ObjectStorageWorker {
             Ok(need_snapshot) => {
                 if need_snapshot {
                     // Send task to compact worker to trigger a snapshot.
-                    self.compact_worker_tx.send(Task::Snapshot).unwrap();
+                    self.compact_worker_tx.send(CompactTask::Snapshot).unwrap();
                 }
             }
             Err(err) => {
