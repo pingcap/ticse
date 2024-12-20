@@ -3280,7 +3280,6 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
- "sysinfo",
  "tempfile",
  "test_util",
  "thiserror",

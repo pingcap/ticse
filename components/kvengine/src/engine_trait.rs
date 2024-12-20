@@ -364,11 +364,11 @@ impl FlowControlFactorsExt for Engine {
 pub struct EngineReporter;
 
 impl StatisticsReporter<Engine> for EngineReporter {
-    fn new(name: &str) -> Self {
+    fn new(_name: &str) -> Self {
         panic!()
     }
 
-    fn collect(&mut self, engine: &Engine) {
+    fn collect(&mut self, _engine: &Engine) {
         panic!()
     }
 
@@ -380,7 +380,7 @@ impl StatisticsReporter<Engine> for EngineReporter {
 impl MiscExt for Engine {
     type StatisticsReporter = EngineReporter;
 
-    fn flush_cfs(&self, _cfs: &[&str], _wait: bool) -> TraitsResult<()> {
+    fn flush_cfs(&self, _cf: &[&str], _wait: bool) -> TraitsResult<()> {
         panic!()
     }
 
@@ -390,8 +390,8 @@ impl MiscExt for Engine {
 
     fn get_sst_key_ranges(
         &self,
-        cf: &str,
-        level: usize,
+        _cf: &str,
+        _level: usize,
     ) -> engine_traits::Result<Vec<(Vec<u8>, Vec<u8>)>> {
         panic!()
     }
@@ -470,7 +470,7 @@ impl MiscExt for Engine {
         panic!()
     }
 
-    fn locked(path: &str) -> TraitsResult<bool> {
+    fn locked(_path: &str) -> TraitsResult<bool> {
         panic!()
     }
 

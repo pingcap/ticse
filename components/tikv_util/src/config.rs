@@ -15,6 +15,7 @@ use std::{
     time::Duration,
 };
 
+use num_traits::Zero;
 use online_config::ConfigValue;
 use serde::{
     de::{self, Unexpected, Visitor},
@@ -23,7 +24,10 @@ use serde::{
 use thiserror::Error;
 
 use super::time::Instant;
-use crate::slow_log;
+use crate::{
+    slow_log,
+    sys::{disk::get_disk_capacity, SysQuota},
+};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -252,6 +256,145 @@ impl<'de> Deserialize<'de> for ReadableSize {
         }
 
         deserializer.deserialize_any(SizeVisitor)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AbsoluteOrPercentSize {
+    Abs(ReadableSize),
+    Percent(f64),
+}
+
+impl Default for AbsoluteOrPercentSize {
+    fn default() -> Self {
+        Self::Abs(ReadableSize(0))
+    }
+}
+
+impl Serialize for AbsoluteOrPercentSize {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Abs(size) => size.serialize(serializer),
+            Self::Percent(percent) => serializer.serialize_str(&format!("{percent}%")),
+        }
+    }
+}
+
+impl FromStr for AbsoluteOrPercentSize {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<AbsoluteOrPercentSize, String> {
+        let size_str = s.trim();
+        if size_str.is_empty() {
+            return Err(format!("{:?} is not a valid absolute or percent size.", s));
+        }
+
+        if let Some(percent_str) = size_str.strip_suffix('%') {
+            let Ok(percent) = percent_str.parse::<f64>() else {
+                return Err(format!("{:?} is not a valid percent.", s));
+            };
+            Ok(AbsoluteOrPercentSize::Percent(percent))
+        } else {
+            let size = ReadableSize::from_str(s)?;
+            Ok(AbsoluteOrPercentSize::Abs(size))
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AbsoluteOrPercentSize {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct SizeVisitor;
+
+        impl<'de> Visitor<'de> for SizeVisitor {
+            type Value = AbsoluteOrPercentSize;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("valid absolute or percent size")
+            }
+
+            fn visit_i64<E>(self, size: i64) -> Result<AbsoluteOrPercentSize, E>
+            where
+                E: de::Error,
+            {
+                if size >= 0 {
+                    self.visit_u64(size as u64)
+                } else {
+                    Err(E::invalid_value(Unexpected::Signed(size), &self))
+                }
+            }
+
+            fn visit_u64<E>(self, size: u64) -> Result<AbsoluteOrPercentSize, E>
+            where
+                E: de::Error,
+            {
+                Ok(AbsoluteOrPercentSize::Abs(ReadableSize(size)))
+            }
+
+            fn visit_str<E>(self, size_str: &str) -> Result<AbsoluteOrPercentSize, E>
+            where
+                E: de::Error,
+            {
+                size_str.parse().map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_any(SizeVisitor)
+    }
+}
+
+impl AbsoluteOrPercentSize {
+    pub fn absolute(&self, total: u64) -> u64 {
+        match self {
+            Self::Abs(size) => size.0,
+            Self::Percent(percent) => (total as f64 * percent / 100.0) as u64,
+        }
+    }
+
+    pub fn is_zero(&self) -> bool {
+        match self {
+            Self::Abs(size) => size.0 == 0,
+            Self::Percent(percent) => percent.is_zero(),
+        }
+    }
+
+    /// Consider as config of memory size, i.e. absolute memory size, or percent
+    /// of total memory.
+    pub fn as_memory_size(&self) -> u64 {
+        match self {
+            Self::Abs(size) => size.0,
+            Self::Percent(_) => self.absolute(SysQuota::memory_limit_in_bytes()),
+        }
+    }
+
+    pub fn as_disk_size(&self, path: &Path) -> std::io::Result<u64> {
+        match self {
+            Self::Abs(size) => Ok(size.0),
+            Self::Percent(_) => Ok(self.absolute(get_disk_capacity(path)?)),
+        }
+    }
+}
+
+impl From<ReadableSize> for AbsoluteOrPercentSize {
+    fn from(s: ReadableSize) -> Self {
+        Self::Abs(s)
+    }
+}
+
+impl From<u64> for AbsoluteOrPercentSize {
+    fn from(s: u64) -> Self {
+        Self::from(ReadableSize(s))
+    }
+}
+
+impl From<f64> for AbsoluteOrPercentSize {
+    fn from(percent: f64) -> Self {
+        Self::Percent(percent)
     }
 }
 
