@@ -13,6 +13,7 @@ use std::{
 use bytes::Bytes;
 use dashmap::mapref::entry::Entry;
 use tikv_util::time::Instant;
+use tokio::sync::Semaphore;
 
 use crate::{
     dfs,
@@ -78,6 +79,11 @@ pub struct IaManagerOptions {
     /// Used to handle the scene that a single request touch multiple slice of a
     /// segment and increase the freq unexpectedly.
     pub freq_update_interval: Duration,
+
+    pub dfs_concurrency: usize,
+
+    // The capacity of the file descriptor cache.
+    pub fd_cache_capacity: usize,
 }
 
 impl IaManagerOptions {
@@ -111,7 +117,7 @@ impl IaManager {
         );
 
         info!("create IA manager"; "opts" => ?opts);
-        let main_store = new_local_store(opts.main_queue.path);
+        let main_store = new_local_store(opts.main_queue.path, opts.fd_cache_capacity);
         let segments = Arc::new(LocalSegmentMap::default());
         let segment_data_ctx = SegmentDataContext {
             segments: segments.clone(),
@@ -127,6 +133,8 @@ impl IaManager {
             segment_data_ctx,
         );
 
+        let dfs_concurrency = Arc::new(Semaphore::new(opts.dfs_concurrency));
+
         let core = Arc::new(IaManagerCore {
             segment_size: opts.segment_size,
             fs,
@@ -136,6 +144,7 @@ impl IaManager {
             fifo,
             cache_hit_counter: Default::default(),
             cache_miss_counter: Default::default(),
+            dfs_concurrency,
         });
 
         let mgr = Self { core };
@@ -156,6 +165,8 @@ pub struct IaManagerCore {
     fifo: S3FifoHandle,
     cache_hit_counter: AtomicU64,
     cache_miss_counter: AtomicU64,
+
+    dfs_concurrency: Arc<Semaphore>,
 }
 
 impl IaManagerCore {
@@ -252,7 +263,9 @@ impl IaManagerCore {
         ident: &FileSegmentIdent,
         ftype: FileType,
     ) -> Result<Bytes> {
-        // TODO: rate limit
+        let _permit = self.dfs_concurrency.acquire().await.map_err(|err| {
+            Error::IaMgr(format!("acquire DFS concurrency permit failed: {:?}", err))
+        })?;
 
         let opts = dfs::Options::default()
             .with_type(ftype)
