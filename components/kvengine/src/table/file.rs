@@ -15,6 +15,7 @@ use bytes::Bytes;
 use memmap2::Mmap;
 
 use crate::{error::IoContext, table::table};
+use crate::dfs::FileType;
 
 // 30 minutes idle file would be closed.
 const FILE_TTL: u64 = 30 * 60;
@@ -81,6 +82,10 @@ pub trait File: Sync + Send {
     }
 
     fn mmap(&self) -> table::Result<MmapData>;
+
+    fn prefetch(&self, _start_off: u64, _end_off: u64, _ftype: FileType, _keyspace_id: u32, _deadline: tikv_util::deadline::Deadline) -> table::Result<Vec<tokio::task::JoinHandle<table::Result<()>>>> {
+        Ok(vec![])
+    }
 }
 
 pub enum MmapData {

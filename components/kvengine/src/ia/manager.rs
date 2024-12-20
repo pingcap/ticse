@@ -15,7 +15,7 @@ use dashmap::mapref::entry::Entry;
 use engine_traits::GetObjectOptions;
 use tikv_util::time::Instant;
 use tokio::sync::Semaphore;
-
+use tikv_util::deadline::Deadline;
 use crate::{
     dfs::{Dfs, FileType, S3Fs},
     ia::{
@@ -30,22 +30,39 @@ use crate::{
     try_some,
 };
 
-pub(crate) struct ReadAt<'a> {
-    buf: &'a mut [u8],
-    offset: u64,
+pub(crate) enum ReadAt<'a> {
+    Buf {
+        buf: &'a mut [u8],
+        offset: u64,
+    },
+    /// `Null` request the specified range of data but do not actually read it. It is used to prefetch data from remote.
+    Null {
+        start_off: u64,
+        end_off: u64,
+    }
 }
 
 impl<'a> ReadAt<'a> {
     pub(crate) fn new(buf: &'a mut [u8], offset: u64) -> Self {
-        Self { buf, offset }
+        Self::Buf { buf, offset }
+    }
+
+    pub(crate) fn new_null(start_off: u64, end_off: u64) -> Self {
+        Self::Null { start_off, end_off }
     }
 
     pub(crate) fn start_off(&self) -> u64 {
-        self.offset
+        match self {
+            Self::Buf { offset, .. } => *offset,
+            Self::Null { start_off, .. } => *start_off,
+        }
     }
 
     pub(crate) fn end_off(&self) -> u64 {
-        self.offset + self.buf.len() as u64
+        match self {
+            Self::Buf { buf, offset } => *offset + buf.len() as u64,
+            Self::Null { end_off, .. } => *end_off,
+        }
     }
 
     fn read_from_segment_bytes(&mut self, ident: &FileSegmentIdent, seg_data: &Bytes) {
@@ -53,9 +70,11 @@ impl<'a> ReadAt<'a> {
         debug_assert!(
             start_off < end_off && ident.start_off <= start_off && end_off <= ident.end_off
         );
-        let seg_slice = seg_data
-            .slice((start_off - ident.start_off) as usize..(end_off - ident.start_off) as usize);
-        self.buf.copy_from_slice(&seg_slice);
+        if let Self::Buf { buf, .. } = self {
+            let seg_slice = seg_data
+                .slice((start_off - ident.start_off) as usize..(end_off - ident.start_off) as usize);
+            buf.copy_from_slice(&seg_slice);
+        }
     }
 }
 
@@ -303,12 +322,30 @@ impl IaManagerCore {
         read_at: &mut ReadAt<'_>,
     ) -> Result<Option<()>> {
         debug!("read segment from local"; "ident" => %ident);
-        self.main_store.read_at(
-            ident.file_id,
-            &ident.local_filename(),
-            read_at.buf,
-            read_at.offset - ident.start_off,
-        )
+        match read_at {
+            ReadAt::Buf { buf, offset } => {
+                self.main_store.read_at(
+                    ident.file_id,
+                    &ident.local_filename(),
+                    *buf,
+                    *offset - ident.start_off,
+                )
+            }
+            ReadAt::Null {..} => {
+                self.main_store.exists(ident.file_id, &ident.local_filename()).map(|x| x.then_some(()))
+            }
+        }
+    }
+
+    pub async fn prefetch_segment(
+        &self,
+        ident: FileSegmentIdent,
+        ftype: FileType,
+        keyspace_id: u32,
+        deadline: Deadline,
+    ) -> Result<()> {
+        let read_at = ReadAt::new_null(ident.start_off, ident.end_off);
+        self.read_segment(ident, ftype, read_at).await
     }
 
     pub fn cache_hit_rate(&self) -> f64 {

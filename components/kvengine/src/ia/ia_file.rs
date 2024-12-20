@@ -9,7 +9,7 @@ use std::{
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use log_wrappers::Value as LogValue;
-
+use tikv_util::deadline::Deadline;
 use crate::{
     dfs,
     dfs::FileType,
@@ -26,6 +26,7 @@ use crate::{
         Error, Result,
     },
 };
+use crate::table::table;
 
 const TABLE_META_LOCAL_FILE_SUFFIX: &str = ".meta";
 
@@ -302,6 +303,22 @@ impl File for IaFile {
 
     fn mmap(&self) -> Result<MmapData> {
         unimplemented!()
+    }
+
+    fn prefetch(&self, start_off: u64, end_off: u64, ftype: FileType, keyspace_id: u32, deadline: Deadline) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
+        let mut tasks = vec![];
+        let mut off = start_off;
+        while off < end_off {
+            let ident = self.align_to_segment(off, off + 1)?;
+            off = ident.end_off;
+
+            let mgr = self.mgr.clone();
+            let task = async move {
+                mgr.prefetch_segment(ident, ftype, keyspace_id, deadline).await
+            };
+            tasks.push(tokio::spawn(task));
+        }
+        Ok(tasks)
     }
 }
 

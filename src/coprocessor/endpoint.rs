@@ -1160,9 +1160,11 @@ async fn prefetch_ia_segments<S: 'static + Snapshot>(ctx: &SnapCtx, snap: S, ran
     let Some(snap_access) = snap.get_kvengine_snap() else { return; };
     let IaCtx::Enabled(ia_mgr, _) = &ctx.ia_ctx else { return; };
 
-    let mut async_tables = vec![];
+    let mut tasks = vec![];
     for ran in ranges {
-        async_tables.push(snap_access.get_overlap_async_tables((ran.get_start(), ran.get_end())));
+        for t in snap_access.get_overlap_async_tables((ran.get_start(), ran.get_end())) {
+            tasks.extend_from_slice(&t.prefetch_ia_segments()?);
+        }
     }
 
 }

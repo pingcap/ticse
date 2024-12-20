@@ -43,6 +43,8 @@ pub trait LocalStore: Send + Sync {
     fn read(&self, file_id: u64, key: &str, start_off: u64, end_off: u64) -> Result<Option<Bytes>>;
 
     fn remove(&self, file_id: u64, key: &str) -> Result<Option<()>>;
+
+    fn exists(&self, file_id: u64, key: &str) -> Result<bool>;
 }
 
 pub fn new_local_store(path: Option<PathBuf>, fd_cache_capacity: usize) -> Arc<dyn LocalStore> {
@@ -174,6 +176,10 @@ impl LocalStore for LocalFileStore {
         try_fs!(std::fs::remove_file(path)).table_ctx(file_id, format!("remove.{key}"))?;
         Ok(Some(()))
     }
+
+    fn exists(&self, file_id: u64, key: &str) -> Result<bool> {
+        self.dir.join(key).try_exists().table_ctx(file_id, format!("exists.{key}"))
+    }
 }
 
 #[derive(Default)]
@@ -241,6 +247,10 @@ impl LocalStore for LocalMemoryStore {
 
     fn remove(&self, _file_id: u64, key: &str) -> Result<Option<()>> {
         Ok(self.m.remove(key).map(|_| ()))
+    }
+
+    fn exists(&self, _file_id: u64, key: &str) -> Result<bool> {
+        Ok(self.m.contains_key(key))
     }
 }
 

@@ -15,7 +15,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
 use moka::sync::SegmentedCache;
 use xorf::{BinaryFuse8, Filter};
-
+use tikv_util::deadline::Deadline;
 use super::{builder::*, iterator::TableIterator};
 use crate::{
     next_version, next_version_async,
@@ -26,6 +26,7 @@ use crate::{
     },
     IoContext,
 };
+use crate::dfs::FileType;
 
 // higher level ttl is longer than lower level.
 const IDX_TTL_LEVELS: [u64; 4] = [60 * 8, 60 * 4, 60 * 2, 60];
@@ -189,6 +190,28 @@ impl SsTable {
 
     pub fn is_sync(&self) -> bool {
         self.file.is_sync()
+    }
+
+    pub fn prefetch_ia_segments(&self, outer_ranges: &[(&[u8], &[u8])], keyspace_id: u32, deadline: Deadline) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
+        if self.file.is_sync() {
+            return Ok(vec![]);
+        }
+
+        let mut tasks = vec![];
+        for ran in outer_ranges {
+            let start_key = InnerKey::from_outer_key(&ran.0);
+            let end_key = InnerKey::from_outer_end_key(ran.1);
+
+            let idx = self.load_index();
+            let first_block = idx.seek_block(start_key);
+            let start_off = idx.get_block_addr(first_block).curr_off as u64;
+            let last_block_exclusive = idx.seek_block_bigger_or_equal(end_key);
+            let end_off = idx.get_block_addr(last_block_exclusive).curr_off as u64;
+
+            tasks.extend_from_slice(&self.file.prefetch(start_off, end_off, FileType::Sst, keyspace_id, deadline)?);
+        }
+
+        Ok(tasks)
     }
 }
 
