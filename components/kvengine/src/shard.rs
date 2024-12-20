@@ -29,7 +29,8 @@ use crate::{
         self,
         blobtable::blobtable::BlobTable,
         columnar::{
-            ColumnarLevel, ColumnarLevels, SchemaFile, VectorIndexDef, UNSPECIFIED_STORAGE_CLASS,
+            ColumnarLevel, ColumnarLevels, SchemaFile, VectorIndexDef, IA_STORAGE_CLASS,
+            UNSPECIFIED_STORAGE_CLASS,
         },
         file::InMemFile,
         memtable::{self, CfTable},
@@ -49,7 +50,6 @@ pub(crate) struct ShardPendingOperations {
     pub(crate) trim_over_bound: bool,
     pub(crate) manual_major_compaction: bool,
     pub(crate) storage_class: u8,
-    pub(crate) last_storage_class: u8,
 }
 
 impl ShardPendingOperations {
@@ -60,7 +60,6 @@ impl ShardPendingOperations {
             trim_over_bound: false,
             manual_major_compaction: false,
             storage_class: UNSPECIFIED_STORAGE_CLASS,
-            last_storage_class: UNSPECIFIED_STORAGE_CLASS,
         }
     }
 }
@@ -147,7 +146,11 @@ pub const STORAGE_CLASS_KEY: &str = "_storage_class";
 pub fn is_property_need_initial_flush(key: &str) -> bool {
     matches!(
         key,
-        INGEST_ID_KEY | TRIM_OVER_BOUND | MANUAL_MAJOR_COMPACTION | TXN_FILE_REF
+        INGEST_ID_KEY
+            | TRIM_OVER_BOUND
+            | MANUAL_MAJOR_COMPACTION
+            | TXN_FILE_REF
+            | STORAGE_CLASS_KEY
     )
 }
 
@@ -701,7 +704,6 @@ impl Shard {
             }
             STORAGE_CLASS_KEY => {
                 let mut pending_ops = self.pending_ops.write().unwrap();
-                pending_ops.last_storage_class = pending_ops.storage_class;
                 if !val.is_empty() {
                     pending_ops.storage_class = val[0];
                 } else {
@@ -735,6 +737,13 @@ impl Shard {
         data.get_all_sst_files()
     }
 
+    // return STANDARD ids, IA ids
+    pub fn get_local_sst_files(&self) -> (Vec<u64>, Vec<u64>) {
+        let use_ia = self.use_ia();
+        let data = self.get_data();
+        data.get_local_sst_files(use_ia)
+    }
+
     pub fn get_txn_chunks(&self) -> Vec<u64> {
         let data = self.get_data();
         data.get_txn_chunks()
@@ -743,6 +752,18 @@ impl Shard {
     pub fn get_all_col_files(&self) -> Vec<u64> {
         let data = self.get_data();
         data.get_all_col_files()
+    }
+
+    // return STANDARD ids, IA ids
+    pub fn get_local_col_files(&self) -> (Vec<u64>, Vec<u64>) {
+        let use_ia = self.use_ia();
+        let data = self.get_data();
+        let ids = data.get_all_col_files();
+        if use_ia {
+            (Vec::default(), ids)
+        } else {
+            (ids, Vec::default())
+        }
     }
 
     pub fn get_all_vec_idx_files(&self) -> Vec<u64> {
@@ -1206,22 +1227,12 @@ impl Shard {
         self.pending_ops.read().unwrap().manual_major_compaction
     }
 
+    pub fn use_ia(&self) -> bool {
+        self.get_storage_class() == IA_STORAGE_CLASS
+    }
+
     pub fn get_storage_class(&self) -> u8 {
         self.pending_ops.read().unwrap().storage_class
-    }
-
-    pub fn get_last_storage_class(&self) -> u8 {
-        self.pending_ops.read().unwrap().last_storage_class
-    }
-
-    pub fn switching_storage_class(&self) -> bool {
-        let pending_ops = self.pending_ops.read().unwrap();
-        pending_ops.storage_class != pending_ops.last_storage_class
-    }
-
-    pub fn reset_last_storage_class(&self) {
-        let mut pending_ops = self.pending_ops.write().unwrap();
-        pending_ops.last_storage_class = pending_ops.storage_class;
     }
 
     pub fn data_all_persisted(&self) -> bool {
@@ -1563,6 +1574,33 @@ impl ShardDataCore {
         });
         files.sort_unstable();
         files
+    }
+
+    // return STANDARD ids, IA ids
+    pub(crate) fn get_local_sst_files(&self, use_ia: bool) -> (Vec<u64>, Vec<u64>) {
+        let mut files = Vec::new();
+        let mut ia_files = Vec::new();
+        for l0 in &self.l0_tbls {
+            files.push(l0.id());
+        }
+        for blob_tbl_id in self.blob_tbl_map.keys() {
+            files.push(*blob_tbl_id);
+        }
+        self.for_each_level(|cf, lh| {
+            if cf != WRITE_CF || !use_ia {
+                for tbl in lh.tables.iter() {
+                    files.push(tbl.id())
+                }
+            } else {
+                for tbl in lh.tables.iter() {
+                    ia_files.push(tbl.id())
+                }
+            }
+            false
+        });
+        files.sort_unstable();
+        ia_files.sort_unstable();
+        (files, ia_files)
     }
 
     pub(crate) fn get_txn_chunks(&self) -> Vec<u64> {

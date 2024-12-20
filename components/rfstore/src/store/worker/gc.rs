@@ -31,9 +31,11 @@ impl Display for GcTask {
 #[derive(Default)]
 pub struct CollectFileIds {
     pub sst_file_ids: HashSet<u64>,
+    pub sst_ia_file_ids: HashSet<u64>,
     pub blacklist_file_ids: Arc<HashSet<u64>>,
     pub txn_chunk_ids: HashSet<u64>,
     pub col_file_ids: HashSet<u64>,
+    pub col_ia_file_ids: HashSet<u64>,
     pub schema_file_ids: HashSet<u64>,
     pub vec_idx_file_ids: HashSet<u64>,
 }
@@ -88,15 +90,15 @@ impl GcRunner {
         collect_file_ids.blacklist_file_ids = self.kv.get_files_in_blacklist();
         for &id_ver in &shard_id_vers {
             let shard = self.kv.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
-            collect_file_ids
-                .sst_file_ids
-                .extend(shard.get_all_sst_files());
+            let (sst_file_ids, sst_ia_file_ids) = shard.get_local_sst_files();
+            collect_file_ids.sst_file_ids.extend(sst_file_ids);
+            collect_file_ids.sst_ia_file_ids.extend(sst_ia_file_ids);
             collect_file_ids
                 .txn_chunk_ids
                 .extend(shard.get_txn_chunks());
-            collect_file_ids
-                .col_file_ids
-                .extend(shard.get_all_col_files());
+            let (col_file_ids, col_ia_file_ids) = shard.get_local_col_files();
+            collect_file_ids.col_file_ids.extend(col_file_ids);
+            collect_file_ids.col_ia_file_ids.extend(col_ia_file_ids);
             shard
                 .get_schema_file()
                 .map(|f| collect_file_ids.schema_file_ids.insert(f.get_file_id()));
@@ -125,9 +127,11 @@ impl GcRunner {
     fn remove_garbage_files(&self, collect_file_ids: &CollectFileIds) -> kvengine::Result<()> {
         let CollectFileIds {
             sst_file_ids,
+            sst_ia_file_ids,
             blacklist_file_ids,
             txn_chunk_ids,
             col_file_ids,
+            col_ia_file_ids,
             schema_file_ids,
             ..
         } = collect_file_ids;
@@ -136,9 +140,14 @@ impl GcRunner {
         for e in entries {
             let entry = e.ctx("gc.entry")?;
             let path = entry.path();
-            if path.is_dir() && path.file_name() == Some(OsStr::new("txn")) {
-                self.remove_kv_garbage_txn_files(path, txn_chunk_ids)?;
-                continue;
+            if path.is_dir() {
+                if path.file_name() == Some(OsStr::new("txn")) {
+                    self.remove_kv_garbage_txn_files(path, txn_chunk_ids)?;
+                    continue;
+                } else if path.file_name() == Some(OsStr::new("ia")) {
+                    self.remove_garbage_ia_files(path, sst_ia_file_ids, col_ia_file_ids)?;
+                    continue;
+                }
             }
             let path_str = path.to_str().unwrap();
             if path_str.ends_with(".tmp") {
@@ -257,6 +266,79 @@ impl GcRunner {
                     }
                 } else {
                     warn!("failed to parse txn file id {:?}", path);
+                }
+            } else {
+                warn!("unexpected file {:?}", path);
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_garbage_ia_files(
+        &self,
+        ia_path: PathBuf,
+        sst_ia_file_ids: &HashSet<u64>,
+        col_ia_file_ids: &HashSet<u64>,
+    ) -> kvengine::Result<()> {
+        let entries = fs::read_dir(ia_path.as_path()).ctx("gc.ia.read_dir")?;
+        for e in entries {
+            let entry = e.ctx("gc.ia.entry")?;
+            let path = entry.path();
+            if path.is_dir() {
+                if path.file_name() == Some(OsStr::new("meta")) {
+                    self.remove_garbage_ia_meta_files(path, sst_ia_file_ids, col_ia_file_ids)?;
+                    continue;
+                } else if path.file_name() == Some(OsStr::new("segment")) {
+                    continue;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_garbage_ia_meta_files(
+        &self,
+        meta_path: PathBuf,
+        sst_meta_file_ids: &HashSet<u64>,
+        col_meta_file_ids: &HashSet<u64>,
+    ) -> kvengine::Result<()> {
+        let store_id = self.kv.get_engine_id();
+        let entries = fs::read_dir(meta_path.as_path()).ctx("gc.ia.meta.read_dir")?;
+        for e in entries {
+            let entry = e.ctx("gc.ia.meta.entry")?;
+            let path = entry.path();
+            if path.is_dir() {
+                continue;
+            }
+            let path_str = path.to_str().unwrap();
+            if path_str.ends_with(".tmp") {
+                let meta = entry
+                    .metadata()
+                    .with_ctx(|| format!("gc.ia.tmp.metadata: {path_str}"))?;
+                if !self.is_old_file(meta) {
+                    continue;
+                }
+                Self::remove_file(store_id, &path)
+                    .with_ctx(|| format!("gc.ia.tmp.remove_file: {path_str}"))?;
+            } else if path_str.ends_with(".sst.meta") {
+                let id = Self::parse_file_id(&path, ".sst.meta".len())?;
+                if !sst_meta_file_ids.contains(&id) {
+                    let _guard = self.kv.lock_file(id);
+                    let meta = fs::metadata(&path).table_ctx(id, "gc.sst.meta.metadata")?;
+                    if self.is_old_file(meta) {
+                        Self::remove_file(store_id, &path)
+                            .table_ctx(id, "gc.sst.meta.remove_file")?;
+                    }
+                }
+            } else if path_str.ends_with(".col.meta") {
+                let id = Self::parse_file_id(&path, ".col.meta".len())?;
+                if !col_meta_file_ids.contains(&id) {
+                    let _guard = self.kv.lock_file(id);
+                    let meta = fs::metadata(&path).table_ctx(id, "gc.col.meta.metadata")?;
+                    if self.is_old_file(meta) {
+                        Self::remove_file(store_id, &path)
+                            .table_ctx(id, "gc.col.meta.remove_file")?;
+                    }
                 }
             } else {
                 warn!("unexpected file {:?}", path);

@@ -83,6 +83,8 @@ pub(crate) enum ApplyMsg {
     PrepareChangeSet {
         cs: kvenginepb::ChangeSet,
         encryption_key: Option<EncryptionKey>,
+        reload_snap: Option<kvenginepb::Snapshot>,
+        use_ia: bool,
     },
     PrepareMerge,
     PrepareCommitMerge {

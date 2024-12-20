@@ -894,14 +894,42 @@ impl EngineCore {
     }
 
     fn apply_update_schema_meta(&self, shard: &Shard, cs: &ChangeSet) {
-        let old_data = shard.get_data();
-        let mut builder = ShardDataBuilder::new(old_data);
+        let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_schema_file(cs.schema_file.clone());
-        shard.set_data(builder.build());
         if !cs.get_property_key().is_empty() {
             assert_eq!(cs.get_property_key(), STORAGE_CLASS_KEY);
             shard.set_property(STORAGE_CLASS_KEY, cs.get_property_value());
+            if !cs.ln_tables.is_empty() || !cs.col_files.is_empty() {
+                let old_data = shard.get_data();
+                if !cs.ln_tables.is_empty() {
+                    let mut scf_builder = ShardCfBuilder::new(WRITE_CF);
+                    for level in &old_data.cfs[WRITE_CF].levels {
+                        for old_tbl in level.tables.as_ref() {
+                            let new_tbl = cs.ln_tables.get(&old_tbl.id()).unwrap().clone();
+                            scf_builder.add_table(new_tbl, level.level);
+                        }
+                    }
+                    let new_cf = scf_builder.build();
+                    let mut new_cfs = old_data.cfs.clone();
+                    new_cfs[WRITE_CF] = new_cf;
+                    builder.set_cfs(new_cfs);
+                }
+                if !cs.col_files.is_empty() {
+                    let mut new_col_levels = old_data.col_levels.clone();
+                    new_col_levels.levels.clear();
+                    for level in &old_data.col_levels.levels {
+                        for old_col_file in &level.files {
+                            let new_col_file =
+                                cs.col_files.get(&old_col_file.id()).unwrap().clone();
+                            new_col_levels.add_file(level.level, new_col_file);
+                        }
+                    }
+                    new_col_levels.sort();
+                    builder.set_columnar_levels(new_col_levels);
+                }
+            }
         }
+        shard.set_data(builder.build());
     }
 
     fn apply_columnar_compaction(&self, shard: &Shard, cs: &ChangeSet) {
