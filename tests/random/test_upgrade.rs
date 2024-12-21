@@ -440,6 +440,9 @@ fn test_random_upgrade() {
     info!("stopping cluster");
     cluster.stop();
 
+    let region_number = pd_client.get_regions_number();
+    tc.pd.stop_all();
+
     // Statistics.
     let total_keyspace_count = KEYSPACE_COUNTER.load(Ordering::SeqCst);
     let total_node_restart = NODE_RESTART_COUNTER.load(Ordering::SeqCst);
@@ -448,14 +451,13 @@ fn test_random_upgrade() {
     let total_jepsen_bank_retry = JEPSEN_BANK_TXN_RETRY_COUNTER.load(Ordering::SeqCst);
     let total_unique_workload = UNIQUE_WORKLOAD_TXN_COUNTER.load(Ordering::SeqCst);
     let total_unique_conflict = UNIQUE_WORKLOAD_CONFLICT_COUNTER.load(Ordering::SeqCst);
-    let region_number = pd_client.get_regions_number();
 
     let rfstore_propose_switch_mem_table =
         rfstore::store::metrics::STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER.get();
     assert!(rfstore_propose_switch_mem_table > 0);
 
-    info!(
-        "TEST SUCCEED: keyspace {}, region {}, node restart {}, tpcc {}, jepsen_bank {} (retry {}), unique_workload {} (conflict {})",
+    println!(
+        "TEST SUCCEED: keyspace {}, region {}, node restart {}, tpcc {}, jepsen_bank {} (retry {}), unique_workload {} (conflict {}), rfstore_propose_switch_mem_table {}",
         total_keyspace_count,
         region_number,
         total_node_restart,
@@ -463,11 +465,9 @@ fn test_random_upgrade() {
         total_jepsen_bank,
         total_jepsen_bank_retry,
         total_unique_workload,
-        total_unique_conflict;
-        "rfstore_propose_switch_mem_table" => rfstore_propose_switch_mem_table,
+        total_unique_conflict,
+        rfstore_propose_switch_mem_table,
     );
-
-    tc.pd.stop_all();
 }
 
 fn prepare_tikv_servers(

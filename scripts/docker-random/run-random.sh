@@ -117,7 +117,7 @@ for i in $(seq -w 1 100000); do
     fi
 
     LOG="$LOG_PATH"/logs/random_"$TESTNAME"_"$i"_"$DOCKER_ID".log
-    /random/random-bin test_random_"$TESTNAME" >"$LOG" 2>&1 || true
+    /random/random-bin test_random_"$TESTNAME" >"$LOG" 2>&1 -- --nocapture || true
     if grep -q 'TEST SUCCEED' "$LOG"; then
         grep 'TEST SUCCEED' "$LOG"
         rm "$LOG"
