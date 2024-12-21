@@ -26,6 +26,7 @@ use crate::{
         Error, Result,
     },
 };
+use crate::table::file::PrefetchTasks;
 use crate::table::table;
 
 const TABLE_META_LOCAL_FILE_SUFFIX: &str = ".meta";
@@ -305,7 +306,7 @@ impl File for IaFile {
         unimplemented!()
     }
 
-    fn prefetch(&self, start_off: u64, end_off: u64, ftype: FileType, keyspace_id: u32, deadline: Deadline) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
+    fn prefetch(&self, start_off: u64, end_off: u64, ftype: FileType, keyspace_id: u32, deadline: Deadline) -> Result<PrefetchTasks> {
         let mut tasks = vec![];
         let mut off = start_off;
         while off < end_off {

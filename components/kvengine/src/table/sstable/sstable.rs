@@ -192,26 +192,21 @@ impl SsTable {
         self.file.is_sync()
     }
 
-    pub fn prefetch_ia_segments(&self, outer_ranges: &[(&[u8], &[u8])], keyspace_id: u32, deadline: Deadline) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
+    pub fn prefetch_ia_segments(&self, data_bound: DataBound, keyspace_id: u32, deadline: Deadline) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
         if self.file.is_sync() {
             return Ok(vec![]);
         }
 
-        let mut tasks = vec![];
-        for ran in outer_ranges {
-            let start_key = InnerKey::from_outer_key(&ran.0);
-            let end_key = InnerKey::from_outer_end_key(ran.1);
+        let idx = self.load_index();
+        let (first_block, exclusive_last_block) = idx.seek_overlap_blocks(data_bound);
+        let start_off = idx.get_block_addr(first_block).curr_off as u64;
+        let end_off = if exclusive_last_block < idx.num_blocks() {
+            idx.get_block_addr(exclusive_last_block).curr_off as u64
+        } else {
+            self.start_off + self.footer.data_len() as u64
+        };
 
-            let idx = self.load_index();
-            let first_block = idx.seek_block(start_key);
-            let start_off = idx.get_block_addr(first_block).curr_off as u64;
-            let last_block_exclusive = idx.seek_block_bigger_or_equal(end_key);
-            let end_off = idx.get_block_addr(last_block_exclusive).curr_off as u64;
-
-            tasks.extend_from_slice(&self.file.prefetch(start_off, end_off, FileType::Sst, keyspace_id, deadline)?);
-        }
-
-        Ok(tasks)
+        self.file.prefetch(start_off, end_off, FileType::Sst, keyspace_id, deadline)
     }
 }
 
@@ -366,6 +361,16 @@ impl SsTableCore {
 
     pub fn has_open_file(&self) -> bool {
         self.file.is_open()
+    }
+
+    // Can accept `block_pos` equals to number of blocks. Then it returns the end offset of last block.
+    fn get_block_start_off(&self, idx: &Index, block_pos: usize) -> u64 {
+        if block_pos < idx.num_blocks() {
+            idx.get_block_addr(block_pos).curr_off as u64
+        } else {
+            debug_assert_eq!(block_pos, idx.num_blocks(), "{:?}", self);
+            self.start_off + self.footer.data_len() as u64
+        }
     }
 
     #[maybe_async::both]
@@ -709,6 +714,16 @@ impl Index {
             }
             Ordering::Greater => self.num_blocks(),
         }
+    }
+
+    pub fn seek_overlap_blocks(&self, data_bound: DataBound) -> (usize /* first_block_idx */, usize /* exclusive_last_block_idx */) {
+        let first_idx = self.seek_block(data_bound.upper_bound).saturating_sub(1);
+        let last_exclusive_idx = if data_bound.upper_inclusive {
+            self.seek_block(data_bound.upper_bound)
+        } else {
+            self.seek_block_bigger_or_equal(data_bound.upper_bound)
+        };
+        (first_idx, last_exclusive_idx)
     }
 
     fn block_diff_key(&self, i: usize) -> &[u8] {

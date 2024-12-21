@@ -30,6 +30,7 @@ use tikv_util::{
 use tipb::{AnalyzeReq, AnalyzeType, ChecksumRequest, ChecksumScanOn, DagRequest, ExecType};
 use tokio::sync::Semaphore;
 use kvengine::context::{IaCtx, SnapCtx};
+use kvengine::table::file::PrefetchTasks;
 use txn_types::Lock;
 
 use crate::{
@@ -1156,17 +1157,21 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     Ok(resp)
 }
 
-async fn prefetch_ia_segments<S: 'static + Snapshot>(ctx: &SnapCtx, snap: S, ranges: &[coppb::KeyRange]) {
-    let Some(snap_access) = snap.get_kvengine_snap() else { return; };
-    let IaCtx::Enabled(ia_mgr, _) = &ctx.ia_ctx else { return; };
+async fn prefetch_ia_segments<S: 'static + Snapshot>(ctx: &SnapCtx, snap: S, ranges: &[coppb::KeyRange], deadline: Deadline) -> Result<Vec<PrefetchTasks>> {
+    if snap.is_sync() {
+        return Ok(vec![]);
+    }
+    let Some(snap_access) = snap.get_kvengine_snap() else { return Ok(vec![]); };
+    let IaCtx::Enabled(ia_mgr, _) = &ctx.ia_ctx else { return Ok(vec![]); };
 
-    let mut tasks = vec![];
+    let mut range_tasks = Vec::with_capacity(ranges.len());
     for ran in ranges {
-        for t in snap_access.get_overlap_async_tables((ran.get_start(), ran.get_end())) {
-            tasks.extend_from_slice(&t.prefetch_ia_segments()?);
+        let tasks = snap_access.prefetch_ia_segments((ran.get_start(), ran.get_end()))?;
+        if !tasks.is_empty() {
+            range_tasks.push(tasks);
         }
     }
-
+    Ok(range_tasks)
 }
 
 macro_rules! make_error_response_common {

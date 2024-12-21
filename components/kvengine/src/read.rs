@@ -43,6 +43,7 @@ use crate::{
     txn_chunk_manager::TxnChunkManager,
     *,
 };
+use crate::table::file::PrefetchTasks;
 use crate::table::sstable::SsTable;
 
 /// Mem data format V1: format_ver,skls_data
@@ -1531,19 +1532,23 @@ impl SnapAccessCore {
         self.is_sync
     }
 
-    // TODO: Return columnar tables
-    pub fn get_overlap_async_tables(&self, outer_range: (&[u8], &[u8])) -> Vec<SsTable> {
-        if self.is_sync() {
-            return vec![];
-        }
-
+    // TODO: Support columnar tables
+    pub fn prefetch_ia_segments(&self, outer_range: (&[u8], &[u8])) -> Result<PrefetchTasks> {
         let start_key = InnerKey::from_outer_key(outer_range.0);
         let end_key = InnerKey::from_outer_end_key(outer_range.1);
-        let bound = DataBound::new(start_key, end_key, false);
+        let data_bound = DataBound::new(start_key, end_key, false);
+        let tables = self.get_overlap_async_tables(data_bound);
+        let mut tasks = vec![];
+        for t in tables {
+            tasks.extend_from_slice(&t.prefetch_ia_segments(data_bound)?);
+        }
+        Ok(tasks)
+    }
 
+    fn get_overlap_async_tables(&self, data_bound: DataBound<'_>) -> Vec<SsTable> {
         let mut tables = vec![];
         for lh in &self.data.cfs[WRITE_CF].levels {
-            let (left, right) = bound.get_overlap_data_sets(&lh.tables);
+            let (left, right) = data_bound.get_overlap_data_sets(&lh.tables);
             for t in &lh.tables[left..right] {
                 if !t.is_sync() {
                     tables.push(t.clone());
