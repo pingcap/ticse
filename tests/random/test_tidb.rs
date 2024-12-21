@@ -113,8 +113,8 @@ const PREPARE_ONLY_ENV_KEY: &str = "PREPARE_ONLY";
 
 #[test]
 fn test_random_with_tidb() {
-    let prepare_time = Instant::now_coarse();
     init_logger();
+    let prepare_time = Instant::now_coarse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(4)
@@ -328,7 +328,7 @@ fn test_random_with_tidb() {
         // Verify workloads
         if tpc_switch_on {
             info!("TPC-C check again");
-            let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).expect("env TPC_BIN is not set");
+            let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).unwrap();
             let all_keyspaces = keyspace_manager.get_all_keyspaces();
             prepare_tpcc(
                 tc.clone(),

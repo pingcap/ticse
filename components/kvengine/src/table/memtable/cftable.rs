@@ -126,7 +126,7 @@ impl CfTableCore {
         self.tbls.iter().map(|t| t.size() as u64).sum()
     }
 
-    #[allow(dead_code)]
+    #[cfg(feature = "debug-trace-mem-table")]
     pub fn txn_files_size(&self) -> u64 {
         self.tbls.iter().map(|t| t.txn_files_size() as u64).sum()
     }
