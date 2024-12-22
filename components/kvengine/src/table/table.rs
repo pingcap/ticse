@@ -928,9 +928,13 @@ mod tests {
     }
 
     #[test]
-    fn test_inner_key_debug() {
+    fn test_inner_key() {
         let buf = vec![128, 0, 255];
         let inner_key = InnerKey::from_inner_buf(&buf);
         assert_eq!(format!("{:?}", inner_key), "8000FF".to_string());
+
+        let buf = vec![0x78, 0, 0, 2];
+        let inner_key = InnerKey::from_outer_end_key(&buf);
+        assert_eq!(GLOBAL_SHARD_END_KEY, inner_key.deref());
     }
 }
