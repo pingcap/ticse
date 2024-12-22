@@ -109,8 +109,8 @@ impl TxnCtx {
             user_meta: txn_file_ref.user_meta.clone().into(),
             lock_val_prefix: txn_file_ref.lock_val_prefix.clone().into(),
             version,
-            lower_bound: OwnedInnerKey::new(Bytes::from(txn_file_ref.inner_lower_bound.clone())),
-            upper_bound: OwnedInnerKey::new(Bytes::from(txn_file_ref.inner_upper_bound.clone())),
+            lower_bound: InnerKey::from_outer_key(&txn_file_ref.inner_lower_bound).into(),
+            upper_bound: InnerKey::from_outer_end_key(&txn_file_ref.inner_upper_bound).into(),
         }
     }
 
