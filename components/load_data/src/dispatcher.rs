@@ -316,10 +316,6 @@ impl Dispatcher {
                 GET_SHARD_META_TIMEOUT,
             ))?;
             let snapshot = shard_meta.get_snapshot();
-            let mut prepend_keyspace_id = None;
-            if snapshot.inner_key_off == 0 {
-                prepend_keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&snapshot.outer_start)
-            }
             self.task_ctx.inner_key_off = Some(snapshot.inner_key_off as usize);
             self.task_ctx.outer_key_prefix =
                 first_key.slice(..snapshot.inner_key_off as usize).to_vec();
@@ -330,7 +326,6 @@ impl Dispatcher {
                         .decrypt_encryption_key(&exported_key)
                         .unwrap()
                 });
-            self.task_ctx.prepend_keyspace_id = prepend_keyspace_id;
         }
         Ok(())
     }
