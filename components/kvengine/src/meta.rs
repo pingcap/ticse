@@ -1262,30 +1262,19 @@ impl ShardMeta {
         debug_assert_eq!(cs.get_property_key(), STORAGE_CLASS_KEY);
         let mut snap = pb::Snapshot::new();
         for (k, v) in self.files.iter() {
-            match v.file_type {
-                FileType::Sst => {
-                    if v.get_level() > 0 && v.get_cf() as usize == WRITE_CF {
-                        let mut tbl = pb::TableCreate::new();
-                        tbl.set_id(*k);
-                        tbl.set_cf(v.cf as i32);
-                        tbl.set_level(v.get_level());
-                        tbl.set_smallest(v.smallest.to_vec());
-                        tbl.set_biggest(v.biggest.to_vec());
-                        tbl.set_meta_offset(v.table_meta_off);
-                        snap.mut_table_creates().push(tbl);
-                    }
-                }
-                FileType::Columnar => {
-                    let mut col_file = pb::ColumnarCreate::new();
-                    col_file.set_id(*k);
-                    col_file.set_level(v.get_level());
-                    col_file.set_meta_offset(v.table_meta_off);
-                    snap.mut_columnar_creates().push(col_file);
-                }
-                _ => {}
+            if v.file_type == FileType::Sst && v.get_level() > 0 && v.get_cf() as usize == WRITE_CF
+            {
+                let mut tbl = pb::TableCreate::new();
+                tbl.set_id(*k);
+                tbl.set_cf(v.cf as i32);
+                tbl.set_level(v.get_level());
+                tbl.set_smallest(v.smallest.to_vec());
+                tbl.set_biggest(v.biggest.to_vec());
+                tbl.set_meta_offset(v.table_meta_off);
+                snap.mut_table_creates().push(tbl);
             }
         }
-        if snap.table_creates.is_empty() && snap.columnar_creates.is_empty() {
+        if snap.table_creates.is_empty() {
             return None;
         }
         Some(snap)

@@ -756,18 +756,6 @@ impl Shard {
         data.get_all_col_files()
     }
 
-    // return STANDARD ids, IA ids
-    pub fn get_local_col_files(&self) -> (Vec<u64>, Vec<u64>) {
-        let use_ia = self.use_ia();
-        let data = self.get_data();
-        let ids = data.get_all_col_files();
-        if use_ia {
-            (Vec::default(), ids)
-        } else {
-            (ids, Vec::default())
-        }
-    }
-
     pub fn get_all_vec_idx_files(&self) -> Vec<u64> {
         let data = self.get_data();
         data.get_all_vec_idx_files()

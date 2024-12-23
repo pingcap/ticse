@@ -16,7 +16,8 @@ use kvproto::import_sstpb::SwitchMode;
 use sst_importer::SstImporter;
 use tikv_util::{error, info, warn, worker::Runnable};
 
-const COLUMNAR_FILE_SUFFIX: &str = ".col";
+const SST_META_FILE_SUFFIX: &str = ".sst.meta";
+const COLUMNAR_META_FILE_SUFFIX: &str = ".col.meta";
 const SCHEMA_FILE_SUFFIX: &str = ".schema";
 
 pub struct GcTask {}
@@ -35,7 +36,6 @@ pub struct CollectFileIds {
     pub blacklist_file_ids: Arc<HashSet<u64>>,
     pub txn_chunk_ids: HashSet<u64>,
     pub col_file_ids: HashSet<u64>,
-    pub col_ia_file_ids: HashSet<u64>,
     pub schema_file_ids: HashSet<u64>,
     pub vec_idx_file_ids: HashSet<u64>,
 }
@@ -96,9 +96,9 @@ impl GcRunner {
             collect_file_ids
                 .txn_chunk_ids
                 .extend(shard.get_txn_chunks());
-            let (col_file_ids, col_ia_file_ids) = shard.get_local_col_files();
-            collect_file_ids.col_file_ids.extend(col_file_ids);
-            collect_file_ids.col_ia_file_ids.extend(col_ia_file_ids);
+            collect_file_ids
+                .col_file_ids
+                .extend(shard.get_all_col_files());
             shard
                 .get_schema_file()
                 .map(|f| collect_file_ids.schema_file_ids.insert(f.get_file_id()));
@@ -131,7 +131,6 @@ impl GcRunner {
             blacklist_file_ids,
             txn_chunk_ids,
             col_file_ids,
-            col_ia_file_ids,
             schema_file_ids,
             ..
         } = collect_file_ids;
@@ -145,7 +144,7 @@ impl GcRunner {
                     self.remove_kv_garbage_txn_files(path, txn_chunk_ids)?;
                     continue;
                 } else if path.file_name() == Some(OsStr::new("ia")) {
-                    self.remove_garbage_ia_files(path, sst_ia_file_ids, col_ia_file_ids)?;
+                    self.remove_garbage_ia_files(path, sst_ia_file_ids, col_file_ids)?;
                     continue;
                 }
             }
@@ -169,19 +168,6 @@ impl GcRunner {
                     let meta = fs::metadata(&path).table_ctx(id, "gc.sst.metadata")?;
                     if self.is_old_file(meta) {
                         Self::remove_file(store_id, &path).table_ctx(id, "gc.sst.remove_file")?;
-                    }
-                }
-            } else if path_str.ends_with(COLUMNAR_FILE_SUFFIX) {
-                let id = Self::parse_file_id(&path, COLUMNAR_FILE_SUFFIX.len())?;
-                if !col_file_ids.contains(&id) {
-                    let _guard = self.kv.lock_file(id);
-                    if blacklist_file_ids.contains(&id) {
-                        continue;
-                    }
-
-                    let meta = fs::metadata(&path).table_ctx(id, "gc.col.metadata")?;
-                    if self.is_old_file(meta) {
-                        Self::remove_file(store_id, &path).table_ctx(id, "gc.col.remove_file")?;
                     }
                 }
             } else if path_str.ends_with(SCHEMA_FILE_SUFFIX) {
@@ -320,8 +306,8 @@ impl GcRunner {
                 }
                 Self::remove_file(store_id, &path)
                     .with_ctx(|| format!("gc.ia.tmp.remove_file: {path_str}"))?;
-            } else if path_str.ends_with(".sst.meta") {
-                let id = Self::parse_file_id(&path, ".sst.meta".len())?;
+            } else if path_str.ends_with(SST_META_FILE_SUFFIX) {
+                let id = Self::parse_file_id(&path, SST_META_FILE_SUFFIX.len())?;
                 if !sst_meta_file_ids.contains(&id) {
                     let _guard = self.kv.lock_file(id);
                     let meta = fs::metadata(&path).table_ctx(id, "gc.sst.meta.metadata")?;
@@ -330,8 +316,8 @@ impl GcRunner {
                             .table_ctx(id, "gc.sst.meta.remove_file")?;
                     }
                 }
-            } else if path_str.ends_with(".col.meta") {
-                let id = Self::parse_file_id(&path, ".col.meta".len())?;
+            } else if path_str.ends_with(COLUMNAR_META_FILE_SUFFIX) {
+                let id = Self::parse_file_id(&path, COLUMNAR_META_FILE_SUFFIX.len())?;
                 if !col_meta_file_ids.contains(&id) {
                     let _guard = self.kv.lock_file(id);
                     let meta = fs::metadata(&path).table_ctx(id, "gc.col.meta.metadata")?;
