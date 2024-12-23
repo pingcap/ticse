@@ -3,6 +3,7 @@
 use std::{
     cell::UnsafeCell,
     future::Future,
+    ops::Deref,
     ptr,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -47,7 +48,7 @@ const READ_POOL_THREAD_LOW_THRESHOLD: f64 = 0.7;
 const RUNNING_TASKS_PER_THREAD_THRESHOLD: i64 = 3;
 
 lazy_static::lazy_static! {
-    pub static ref RUNNING_TASKS: dashmap::DashSet<u64 /* cid */> = dashmap::DashSet::new();
+    pub static ref RUNNING_TASKS: dashmap::DashMap<u64 /* cid */, usize /* counter */> = dashmap::DashMap::new();
 }
 
 pub enum ReadPool {
@@ -174,7 +175,6 @@ impl ReadPoolHandle {
                 }
 
                 running_tasks.inc();
-                RUNNING_TASKS.insert(task_id);
                 let fixed_level = match priority {
                     CommandPri::High => Some(0),
                     CommandPri::Normal => None,
@@ -185,7 +185,6 @@ impl ReadPoolHandle {
                     TrackedFuture::new(async move {
                         f.await;
                         running_tasks.dec();
-                        RUNNING_TASKS.remove(&task_id);
                     }),
                     extras,
                 );
@@ -206,9 +205,30 @@ impl ReadPoolHandle {
                     return Err(ReadPoolError::UnifiedReadPoolFull);
                 }
                 running_tasks.inc();
+
+                RUNNING_TASKS
+                    .entry(task_id)
+                    .and_modify(|x| *x += 1)
+                    .or_insert(1);
                 let tracked = TrackedFuture::new(async move {
                     tikv_util::init_task_local(f).await;
                     running_tasks.dec();
+
+                    if let dashmap::mapref::entry::Entry::Occupied(mut entry) =
+                        RUNNING_TASKS.entry(task_id)
+                    {
+                        let count = entry.get_mut();
+                        *count -= 1;
+                        if *count == 0 {
+                            entry.remove();
+                        }
+                    } else {
+                        let running_tasks = RUNNING_TASKS.deref();
+                        panic!(
+                            "task_id {} not found in RUNNING_TASKS: {:?}",
+                            task_id, running_tasks
+                        );
+                    }
                 });
                 runtime.spawn(tracked);
             }
