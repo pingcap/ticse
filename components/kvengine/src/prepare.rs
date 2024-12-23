@@ -274,7 +274,12 @@ impl EngineCore {
         let opts = dfs::Options::default().with_shard(shard_id, shard_ver);
         let mut msg_count = 0;
         for (&id, fm) in ids {
-            let ia_ctx = if use_ia && fm.can_use_ia() {
+            let use_ia_file = if fm.can_use_ia() {
+                fm.file_type == FileType::Columnar || use_ia
+            } else {
+                false
+            };
+            let ia_ctx = if use_ia_file {
                 self.ia_ctx.clone()
             } else {
                 if let Ok(local_file) = self.open_local_file(id, fm.file_type) {
