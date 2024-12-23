@@ -401,7 +401,7 @@ impl ObjectStorageWorker {
         );
         let fs = self.s3fs.clone();
         let healthy = self.healthy.clone();
-        let acquired = self.memory_limiter.acquire(chunk.len());
+        let acquired = self.memory_limiter.acquire(chunk.len())?;
         self.s3fs.get_runtime().spawn_blocking(move || {
             if let Err(err) = fs.put_objects(vec![(file_key, Bytes::from(chunk))]) {
                 error!("{} put wal chunk failed", store_id, ; "err" => ?err);
