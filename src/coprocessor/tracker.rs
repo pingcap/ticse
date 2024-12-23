@@ -252,6 +252,7 @@ impl<E: Engine> Tracker<E> {
                     .unwrap_or_default()
             });
 
+            let source_stmt = self.req_ctx.context.get_source_stmt();
             with_tls_tracker(|tracker| {
                 let mut req_tag = ResourceGroupTag::new();
                 req_tag
