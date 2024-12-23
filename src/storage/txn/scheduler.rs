@@ -252,7 +252,7 @@ struct SchedulerInner<L: LockManager> {
     task_slots: Vec<CachePadded<Mutex<HashMap<u64, TaskContext>>>>,
 
     // cmd id generator
-    id_alloc: CachePadded<AtomicU64>,
+    _id_alloc: CachePadded<AtomicU64>,
 
     // write concurrency control
     latches: GlobalLatches,
@@ -301,7 +301,11 @@ impl<L: LockManager> SchedulerInner<L> {
     /// Generates the next command ID.
     #[inline]
     fn gen_id(&self) -> u64 {
-        let id = self.id_alloc.fetch_add(1, Ordering::Relaxed);
+        lazy_static::lazy_static! {
+            static ref ID_ALLOC: CachePadded<AtomicU64> = CachePadded::new(AtomicU64::new(0));
+        }
+
+        let id = ID_ALLOC.fetch_add(1, Ordering::Relaxed);
         id + 1
     }
 
@@ -445,7 +449,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
         let inner = Arc::new(SchedulerInner {
             task_slots,
-            id_alloc: AtomicU64::new(0).into(),
+            _id_alloc: AtomicU64::new(0).into(),
             latches: GlobalLatches::new(config.scheduler_concurrency),
             engine: engine.get_kvengine(),
             running_write_bytes: AtomicUsize::new(0).into(),
