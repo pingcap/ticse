@@ -49,7 +49,7 @@ const SPLIT_MERGE_INTERVAL: ReadableDuration = ReadableDuration::secs(10);
 // keyspaces are covered by test_random_all.
 pub(crate) const INITIAL_KEYSPACE_COUNT: usize = 1;
 pub(crate) const NODES_COUNT: usize = 4;
-const TEST_DURATION: Duration = Duration::from_secs(3 * 60); // Recommend to be 10x longer than TIDB_GC_INTERVAL.
+const TEST_DURATION: Duration = Duration::from_secs(10 * 60); // Recommend to be 10x longer than TIDB_GC_INTERVAL.
 
 pub(crate) const TIKV_WORKERS_COUNT: usize = 2;
 
