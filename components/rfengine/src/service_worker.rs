@@ -141,11 +141,11 @@ impl ServiceWorker {
                 }
                 ServiceTask::Dump {
                     epoch_id,
-                    start_off: start_offset,
-                    end_off: end_offset,
+                    start_off,
+                    end_off,
                     callback,
                 } => {
-                    self.handle_dump(epoch_id, start_offset, end_offset, callback);
+                    self.handle_dump(epoch_id, start_off, end_off, callback);
                 }
                 ServiceTask::Backup(task) => {
                     self.handle_backup(task);
