@@ -9,7 +9,7 @@ use std::{
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use log_wrappers::Value as LogValue;
-use tikv_util::deadline::Deadline;
+
 use crate::{
     dfs,
     dfs::FileType,
@@ -20,14 +20,12 @@ use crate::{
     new_columnar_filename, new_sst_filename,
     table::{
         columnar::{ColumnarFileFooter, TableMeta, TableOffsets},
-        file::{File, MmapData},
+        file::{File, MmapData, PrefetchTasks},
         search, sstable,
         sstable::SsTable,
         Error, Result,
     },
 };
-use crate::table::file::PrefetchTasks;
-use crate::table::table;
 
 const TABLE_META_LOCAL_FILE_SUFFIX: &str = ".meta";
 
@@ -306,7 +304,13 @@ impl File for IaFile {
         unimplemented!()
     }
 
-    fn prefetch(&self, start_off: u64, end_off: u64, ftype: FileType, keyspace_id: u32, deadline: Deadline) -> Result<PrefetchTasks> {
+    fn prefetch(
+        &self,
+        start_off: u64,
+        end_off: u64,
+        ftype: FileType,
+        keyspace_id: u32,
+    ) -> Result<PrefetchTasks> {
         let mut tasks = vec![];
         let mut off = start_off;
         while off < end_off {
@@ -314,9 +318,8 @@ impl File for IaFile {
             off = ident.end_off;
 
             let mgr = self.mgr.clone();
-            let task = async move {
-                mgr.prefetch_segment(ident, ftype, keyspace_id, deadline).await
-            };
+            let _enter = mgr.enter_runtime();
+            let task = async move { mgr.prefetch_segment(ident, ftype, keyspace_id).await };
             tasks.push(tokio::spawn(task));
         }
         Ok(tasks)

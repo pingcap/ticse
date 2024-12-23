@@ -13,6 +13,7 @@ use concurrency_manager::ConcurrencyManager;
 use engine_traits::PerfLevel;
 use futures::{channel::mpsc, prelude::*};
 use futures_util::future::try_join_all;
+use kvengine::table;
 use kvproto::{
     coprocessor as coppb, errorpb, kvrpcpb,
     kvrpcpb::{ScanDetailV2, TimeDetail},
@@ -30,8 +31,6 @@ use tikv_util::{
 };
 use tipb::{AnalyzeReq, AnalyzeType, ChecksumRequest, ChecksumScanOn, DagRequest, ExecType};
 use tokio::sync::Semaphore;
-use kvengine::context::{IaCtx, SnapCtx};
-use kvengine::table::file::PrefetchTasks;
 use txn_types::Lock;
 
 use crate::{
@@ -1020,7 +1019,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
             );
             let data_version = snap.ext().get_data_version();
             let store = CloudStore::new(
-                snap,
+                snap.clone(),
                 start_ts,
                 req_ctx.bypass_locks.clone(),
                 !req_ctx.context.get_not_fill_cache(),
@@ -1029,7 +1028,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 0 => None,
                 i => Some(i),
             };
-            dag::DagHandlerBuilder::new(
+            let handler = dag::DagHandlerBuilder::new(
                 dag,
                 req_ctx.ranges.clone(),
                 store,
@@ -1041,7 +1040,10 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 quota_limiter,
             )
             .data_version(data_version)
-            .build::<F>()?
+            .build::<F>()?;
+
+            prefetch_ia_segments(snap, &req_ctx.ranges, req_ctx.deadline).await?;
+            handler
         }
         REQ_TYPE_ANALYZE => {
             let analyze = {
@@ -1158,28 +1160,43 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     Ok(resp)
 }
 
-async fn prefetch_ia_segments<S: 'static + Snapshot>(ctx: &SnapCtx, snap: S, ranges: &[coppb::KeyRange], deadline: Deadline) -> Result<()> {
+async fn prefetch_ia_segments<S: 'static + Snapshot>(
+    snap: S,
+    ranges: &[coppb::KeyRange],
+    deadline: Deadline,
+) -> Result<()> {
     if snap.is_sync() {
         return Ok(());
     }
-    let Some(snap_access) = snap.get_kvengine_snap() else { return Ok(()); };
-    let IaCtx::Enabled(ia_mgr, _) = &ctx.ia_ctx else { return Ok(()); };
+    let Some(snap_access) = snap.get_kvengine_snap() else {
+        return Ok(());
+    };
 
-    let mut range_tasks = Vec::with_capacity(ranges.len());
+    let mut range_tasks = vec![];
     for ran in ranges {
-        let tasks = snap_access.prefetch_ia_segments((ran.get_start(), ran.get_end())).map_err(|err| box_err!("prefetch segments failed: {:?}", err))?;
+        let tasks = snap_access
+            .prefetch_ia_segments((ran.get_start(), ran.get_end()))
+            .map_err(|err| -> Error { box_err!("prefetch segments failed: {:?}", err) })?;
         if !tasks.is_empty() {
-            range_tasks.push(tasks);
+            range_tasks.extend(tasks);
         }
     }
-    match tokio::time::timeout_at(deadline.to_tokio_instant(), try_join_all(&range_tasks)) {
-        Ok(res) => res.await.map_err(|err| box_err!("prefetch segments failed: {:?}", err))?,
-        Err(tokio::time::error::Elapsed) => {
-            range_tasks.iter().flatten().for_each(|t| t.abort());
-            return Err(Error::DeadlineExceeded);
+    let timeout = tokio::time::timeout_at(deadline.to_tokio_instant(), try_join_all(range_tasks));
+    match timeout.await {
+        Ok(res) => {
+            res.unwrap()
+                .into_iter()
+                .collect::<table::Result<Vec<_>>>()
+                .map_err(|err| -> Error { box_err!("prefetch segments failed: {:?}", err) })?;
+            Ok(())
+        }
+        Err(_) => {
+            // let tasks = timeout.into_inner();
+            // tasks.abort();
+            // range_tasks.iter().flatten().for_each(|t| t.abort());
+            Err(Error::DeadlineExceeded)
         }
     }
-    Ok(())
 }
 
 macro_rules! make_error_response_common {

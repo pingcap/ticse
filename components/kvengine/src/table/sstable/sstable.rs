@@ -15,9 +15,10 @@ use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
 use moka::sync::SegmentedCache;
 use xorf::{BinaryFuse8, Filter};
-use tikv_util::deadline::Deadline;
+
 use super::{builder::*, iterator::TableIterator};
 use crate::{
+    dfs::FileType,
     next_version, next_version_async,
     table::{
         file::{File, TtlCache},
@@ -26,7 +27,6 @@ use crate::{
     },
     IoContext,
 };
-use crate::dfs::FileType;
 
 // higher level ttl is longer than lower level.
 const IDX_TTL_LEVELS: [u64; 4] = [60 * 8, 60 * 4, 60 * 2, 60];
@@ -192,7 +192,11 @@ impl SsTable {
         self.file.is_sync()
     }
 
-    pub fn prefetch_ia_segments(&self, data_bound: DataBound, keyspace_id: u32, deadline: Deadline) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
+    pub fn prefetch_ia_segments(
+        &self,
+        data_bound: DataBound,
+        keyspace_id: u32,
+    ) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
         if self.file.is_sync() {
             return Ok(vec![]);
         }
@@ -203,10 +207,11 @@ impl SsTable {
         let end_off = if exclusive_last_block < idx.num_blocks() {
             idx.get_block_addr(exclusive_last_block).curr_off as u64
         } else {
-            self.start_off + self.footer.data_len() as u64
+            self.data_end_offset() as u64
         };
 
-        self.file.prefetch(start_off, end_off, FileType::Sst, keyspace_id, deadline)
+        self.file
+            .prefetch(start_off, end_off, FileType::Sst, keyspace_id)
     }
 }
 
@@ -361,16 +366,6 @@ impl SsTableCore {
 
     pub fn has_open_file(&self) -> bool {
         self.file.is_open()
-    }
-
-    // Can accept `block_pos` equals to number of blocks. Then it returns the end offset of last block.
-    fn get_block_start_off(&self, idx: &Index, block_pos: usize) -> u64 {
-        if block_pos < idx.num_blocks() {
-            idx.get_block_addr(block_pos).curr_off as u64
-        } else {
-            debug_assert_eq!(block_pos, idx.num_blocks(), "{:?}", self);
-            self.start_off + self.footer.data_len() as u64
-        }
     }
 
     #[maybe_async::both]
@@ -576,6 +571,10 @@ impl SsTableCore {
         (idx_in_mem + old_idx_in_mem) as u64
     }
 
+    fn data_end_offset(&self) -> u32 {
+        self.start_off as u32 + self.footer.data_len() as u32
+    }
+
     /// The offset of first table meta (index).
     #[inline]
     pub fn meta_offset(&self) -> u32 {
@@ -583,7 +582,7 @@ impl SsTableCore {
     }
 
     pub fn index_offset(&self) -> u32 {
-        self.footer.index_offset
+        self.start_off as u32 + self.footer.index_offset
     }
 
     fn filter_offset(&self) -> u32 {
@@ -716,7 +715,13 @@ impl Index {
         }
     }
 
-    pub fn seek_overlap_blocks(&self, data_bound: DataBound) -> (usize /* first_block_idx */, usize /* exclusive_last_block_idx */) {
+    pub fn seek_overlap_blocks(
+        &self,
+        data_bound: DataBound,
+    ) -> (
+        usize, // first_block_idx
+        usize, // exclusive_last_block_idx
+    ) {
         let first_idx = self.seek_block(data_bound.upper_bound).saturating_sub(1);
         let last_exclusive_idx = if data_bound.upper_inclusive {
             self.seek_block(data_bound.upper_bound)

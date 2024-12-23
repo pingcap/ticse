@@ -11,11 +11,11 @@ use std::{
 };
 
 use bytes::Bytes;
-use dashmap::mapref::entry::Entry;
+use dashmap::{mapref::entry::Entry, DashMap};
 use engine_traits::GetObjectOptions;
 use tikv_util::time::Instant;
 use tokio::sync::Semaphore;
-use tikv_util::deadline::Deadline;
+
 use crate::{
     dfs::{Dfs, FileType, S3Fs},
     ia::{
@@ -35,11 +35,12 @@ pub(crate) enum ReadAt<'a> {
         buf: &'a mut [u8],
         offset: u64,
     },
-    /// `Null` request the specified range of data but do not actually read it. It is used to prefetch data from remote.
+    /// `Null` request the specified range of data but do not actually read it.
+    /// It is used to prefetch data from remote.
     Null {
         start_off: u64,
         end_off: u64,
-    }
+    },
 }
 
 impl<'a> ReadAt<'a> {
@@ -71,8 +72,9 @@ impl<'a> ReadAt<'a> {
             start_off < end_off && ident.start_off <= start_off && end_off <= ident.end_off
         );
         if let Self::Buf { buf, .. } = self {
-            let seg_slice = seg_data
-                .slice((start_off - ident.start_off) as usize..(end_off - ident.start_off) as usize);
+            let seg_slice = seg_data.slice(
+                (start_off - ident.start_off) as usize..(end_off - ident.start_off) as usize,
+            );
             buf.copy_from_slice(&seg_slice);
         }
     }
@@ -100,6 +102,7 @@ pub struct IaManagerOptions {
     pub freq_update_interval: Duration,
 
     pub dfs_concurrency: usize,
+    pub dfs_keyspace_concurrency: usize,
 
     // The capacity of the file descriptor cache.
     pub fd_cache_capacity: usize,
@@ -148,7 +151,7 @@ impl IaManager {
             opts.main_queue.cap,
             opts.segment_size,
             opts.freq_update_interval,
-            runtime,
+            runtime.clone(),
             segment_data_ctx,
         );
 
@@ -157,6 +160,7 @@ impl IaManager {
         let core = Arc::new(IaManagerCore {
             segment_size: opts.segment_size,
             s3fs,
+            runtime,
             main_store,
             loading_segments: Default::default(),
             segments,
@@ -164,6 +168,8 @@ impl IaManager {
             cache_hit_counter: Default::default(),
             cache_miss_counter: Default::default(),
             dfs_concurrency,
+            keyspace_concurrency_limit: opts.dfs_keyspace_concurrency,
+            keyspace_concurrency: Default::default(),
         });
 
         let mgr = Self { core };
@@ -175,6 +181,7 @@ impl IaManager {
 pub struct IaManagerCore {
     segment_size: i64,
     s3fs: S3Fs,
+    runtime: tokio::runtime::Handle,
     main_store: Arc<dyn LocalStore>,
 
     loading_segments: GuardMap<FileSegmentIdent, ()>,
@@ -185,9 +192,15 @@ pub struct IaManagerCore {
     cache_miss_counter: AtomicU64,
 
     dfs_concurrency: Arc<Semaphore>,
+    keyspace_concurrency_limit: usize,
+    keyspace_concurrency: Arc<DashMap<u32 /* keyspace_id */, Arc<Semaphore>>>,
 }
 
 impl IaManagerCore {
+    pub(crate) fn enter_runtime(&self) -> tokio::runtime::EnterGuard {
+        self.runtime.enter()
+    }
+
     pub(crate) fn segment_size(&self) -> i64 {
         self.segment_size
     }
@@ -323,17 +336,16 @@ impl IaManagerCore {
     ) -> Result<Option<()>> {
         debug!("read segment from local"; "ident" => %ident);
         match read_at {
-            ReadAt::Buf { buf, offset } => {
-                self.main_store.read_at(
-                    ident.file_id,
-                    &ident.local_filename(),
-                    *buf,
-                    *offset - ident.start_off,
-                )
-            }
-            ReadAt::Null {..} => {
-                self.main_store.exists(ident.file_id, &ident.local_filename()).map(|x| x.then_some(()))
-            }
+            ReadAt::Buf { buf, offset } => self.main_store.read_at(
+                ident.file_id,
+                &ident.local_filename(),
+                *buf,
+                *offset - ident.start_off,
+            ),
+            ReadAt::Null { .. } => self
+                .main_store
+                .exists(ident.file_id, &ident.local_filename())
+                .map(|x| x.then_some(())),
         }
     }
 
@@ -342,8 +354,14 @@ impl IaManagerCore {
         ident: FileSegmentIdent,
         ftype: FileType,
         keyspace_id: u32,
-        deadline: Deadline,
     ) -> Result<()> {
+        let sem = self
+            .keyspace_concurrency
+            .entry(keyspace_id)
+            .or_insert_with(|| Arc::new(Semaphore::new(self.keyspace_concurrency_limit)))
+            .clone();
+        let _permit = sem.acquire_owned().await.unwrap();
+
         let read_at = ReadAt::new_null(ident.start_off, ident.end_off);
         self.read_segment(ident, ftype, read_at).await
     }

@@ -34,7 +34,9 @@ use crate::{
             ColumnarRowTableReader, ColumnarTableReader, Schema, SchemaBuf, SchemaFile,
             HANDLE_COL_ID,
         },
+        file::PrefetchTasks,
         memtable::{CfTable, Hint, SkipList, WriteBatch},
+        sstable::SsTable,
         table,
         vector_index::VectorItemsReader,
         AsyncMergeIterator, BoundedDataSet, DataBound, InnerKey, Iterator as TableIterator,
@@ -43,8 +45,6 @@ use crate::{
     txn_chunk_manager::TxnChunkManager,
     *,
 };
-use crate::table::file::PrefetchTasks;
-use crate::table::sstable::SsTable;
 
 /// Mem data format V1: format_ver,skls_data
 const MEM_DATA_FORMAT_V1: u32 = 1;
@@ -1534,13 +1534,16 @@ impl SnapAccessCore {
 
     // TODO: Support columnar tables
     pub fn prefetch_ia_segments(&self, outer_range: (&[u8], &[u8])) -> Result<PrefetchTasks> {
+        let keyspace_id = self.get_keyspace_id();
+
         let start_key = InnerKey::from_outer_key(outer_range.0);
         let end_key = InnerKey::from_outer_end_key(outer_range.1);
         let data_bound = DataBound::new(start_key, end_key, false);
-        let tables = self.get_overlap_async_tables(data_bound);
+
         let mut tasks = vec![];
+        let tables = self.get_overlap_async_tables(data_bound);
         for t in tables {
-            tasks.extend_from_slice(&t.prefetch_ia_segments(data_bound)?);
+            tasks.extend(t.prefetch_ia_segments(data_bound, keyspace_id)?);
         }
         Ok(tasks)
     }

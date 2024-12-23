@@ -13,9 +13,8 @@ use std::{
 
 use bytes::Bytes;
 use memmap2::Mmap;
-use tikv_util::deadline::Deadline;
-use crate::{error::IoContext, table::table};
-use crate::dfs::FileType;
+
+use crate::{dfs::FileType, error::IoContext, table::table};
 
 // 30 minutes idle file would be closed.
 const FILE_TTL: u64 = 30 * 60;
@@ -85,7 +84,13 @@ pub trait File: Sync + Send {
 
     fn mmap(&self) -> table::Result<MmapData>;
 
-    fn prefetch(&self, _start_off: u64, _end_off: u64, _ftype: FileType, _keyspace_id: u32, _deadline: Deadline) -> table::Result<PrefetchTasks> {
+    fn prefetch(
+        &self,
+        _start_off: u64,
+        _end_off: u64,
+        _ftype: FileType,
+        _keyspace_id: u32,
+    ) -> table::Result<PrefetchTasks> {
         Ok(vec![])
     }
 }
