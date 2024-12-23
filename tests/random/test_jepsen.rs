@@ -1,9 +1,10 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{fmt, sync::atomic::Ordering::Relaxed, time::Duration};
+use std::{fmt, ops::Deref, sync::atomic::Ordering::Relaxed, time::Duration};
 
 use anyhow::{bail, Context};
 use futures::future::join_all;
+use prometheus::core::Collector as _;
 use rand::prelude::*;
 use sqlx::{Connection, MySql, Row};
 use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster};
@@ -180,7 +181,7 @@ pub(crate) async fn run_jepsen_bank(
 
     let mut conn = sqlx::MySqlConnection::connect(&conn_string).await.unwrap();
     let mut retry = 0;
-    while retry <= 30 {
+    while retry <= 10 {
         retry += 1;
         let check = async {
             verify_bank_accounts(&conn_string, false)
@@ -203,6 +204,14 @@ pub(crate) async fn run_jepsen_bank(
         retry_or_panic!(check.await);
         return;
     }
+    let running_task_metrics = tikv::read_pool::metrics::UNIFIED_READ_POOL_RUNNING_TASKS
+        .deref()
+        .collect();
+    let running_tasks = tikv::read_pool::RUNNING_TASKS.deref();
+    info!(
+        "running tasks: {:?}, metrics: {:?}",
+        running_tasks, running_task_metrics
+    );
     panic!("jepsen_bank: final check retry limit exceeded");
 }
 

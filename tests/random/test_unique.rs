@@ -2,10 +2,11 @@
 
 //! Test for the scene that data have unique constraint.
 
-use std::{fmt, sync::atomic::Ordering::Relaxed, time::Duration};
+use std::{fmt, ops::Deref, sync::atomic::Ordering::Relaxed, time::Duration};
 
 use anyhow::{Context, Result};
 use futures::future::join_all;
+use prometheus::core::Collector as _;
 use rand::prelude::*;
 use sqlx::{Connection, MySql, Row};
 use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster};
@@ -235,7 +236,7 @@ pub(crate) async fn run_unique_workload(
     join_all(handles).await;
 
     let mut retry = 0;
-    while retry <= 30 {
+    while retry <= 10 {
         retry += 1;
         let check = async {
             verify_unique(&conn_string).await.context("verify")?;
@@ -247,6 +248,14 @@ pub(crate) async fn run_unique_workload(
         retry_or_panic!(check.await);
         return;
     }
+    let running_task_metrics = tikv::read_pool::metrics::UNIFIED_READ_POOL_RUNNING_TASKS
+        .deref()
+        .collect();
+    let running_tasks = tikv::read_pool::RUNNING_TASKS.deref();
+    info!(
+        "running tasks: {:?}, metrics: {:?}",
+        running_tasks, running_task_metrics
+    );
     panic!("unique: final check retry limit exceeded");
 }
 

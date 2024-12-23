@@ -46,6 +46,10 @@ const READ_POOL_THREAD_LOW_THRESHOLD: f64 = 0.7;
 // avg running tasks per-thread that indicates read-pool is busy
 const RUNNING_TASKS_PER_THREAD_THRESHOLD: i64 = 3;
 
+lazy_static::lazy_static! {
+    pub static ref RUNNING_TASKS: dashmap::DashSet<u64 /* cid */> = dashmap::DashSet::new();
+}
+
 pub enum ReadPool {
     FuturePools {
         read_pool_high: FuturePool,
@@ -170,6 +174,7 @@ impl ReadPoolHandle {
                 }
 
                 running_tasks.inc();
+                RUNNING_TASKS.insert(task_id);
                 let fixed_level = match priority {
                     CommandPri::High => Some(0),
                     CommandPri::Normal => None,
@@ -180,6 +185,7 @@ impl ReadPoolHandle {
                     TrackedFuture::new(async move {
                         f.await;
                         running_tasks.dec();
+                        RUNNING_TASKS.remove(&task_id);
                     }),
                     extras,
                 );
@@ -662,7 +668,7 @@ pub enum ReadPoolError {
     Canceled(#[from] oneshot::Canceled),
 }
 
-mod metrics {
+pub mod metrics {
     use prometheus::*;
 
     lazy_static! {
