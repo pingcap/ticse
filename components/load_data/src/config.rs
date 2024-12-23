@@ -1,6 +1,4 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
-use std::time::Duration;
-
 use kvengine::table::ChecksumType;
 use serde_derive::{Deserialize, Serialize};
 
