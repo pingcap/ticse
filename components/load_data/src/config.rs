@@ -13,7 +13,6 @@ const DEFAULT_SST_FILE_SIZE: usize = 48 * 1024 * 1024; // 48MB
 const DEFAULT_REGION_SIZE: usize = 750 * 1024 * 1024; // 750MB
 const DEFAULT_COARSE_SPLIT_SIZE: usize = 32 * 1024 * 1024 * 1024; // 32GB
 const DEFAULT_ENABLE_CHECKPOINT: bool = false;
-const DEFAULT_METRICS_GATHER_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
@@ -44,7 +43,6 @@ pub struct LoadDataConfig {
     pub enable_checkpoint: bool,
     pub rg_config: Option<ResourceGroupConfig>,
     pub checksum_type: ChecksumType,
-    pub metrics_gather_interval: Duration,
 }
 
 impl Default for LoadDataConfig {
@@ -61,7 +59,6 @@ impl Default for LoadDataConfig {
             enable_checkpoint: DEFAULT_ENABLE_CHECKPOINT,
             rg_config: None,
             checksum_type: ChecksumType::Crc32,
-            metrics_gather_interval: DEFAULT_METRICS_GATHER_INTERVAL,
         }
     }
 }

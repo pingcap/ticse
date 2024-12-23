@@ -115,7 +115,6 @@ impl LoadTaskScheduler {
         warn!("canceled {}", err);
         states.canceled = true;
         states.error = err.clone();
-        drop(states);
 
         let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
         checkpoint_guard
