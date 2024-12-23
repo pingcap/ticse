@@ -724,6 +724,9 @@ fn test_serde_custom_tikv_config() {
         },
         background_error_recovery_window: ReadableDuration::hours(1),
         low_space_threshold: AbsoluteOrPercentSize::Percent(10.),
+        max_ts_drift_allowance: ReadableDuration::secs(333),
+        max_ts_sync_interval: ReadableDuration::secs(44),
+        action_on_invalid_max_ts: "error".to_owned(),
     };
     value.coprocessor = CopConfig {
         split_region_on_table: false,

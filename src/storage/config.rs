@@ -2,7 +2,7 @@
 
 //! Storage configuration.
 
-use std::{cmp::max, error::Error};
+use std::{borrow::ToOwned, cmp::max, convert::TryFrom, error::Error};
 
 use engine_rocks::raw::{Cache, LRUCacheOptions, MemoryAllocator};
 use file_system::{IoPriority, IoRateLimitMode, IoRateLimiter, IoType};
@@ -37,6 +37,8 @@ const DEFAULT_RESERVED_RAFT_SPACE_GB: u64 = 1;
 
 pub const SOFT_STORE_MEM_LIMIT_RATE: f64 = 0.1;
 pub const HARD_STORE_MEM_LIMIT_RATE: f64 = 0.15;
+
+const DEFAULT_ACTION_ON_INVALID_MAX_TS: &str = "panic";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
@@ -73,6 +75,12 @@ pub struct Config {
     pub background_error_recovery_window: ReadableDuration,
     /// Interval to check TTL for all SSTs,
     pub ttl_check_poll_interval: ReadableDuration,
+    /// Maximum max_ts deviation allowed from PD timestamp
+    pub max_ts_drift_allowance: ReadableDuration,
+    /// How often to refresh the max_ts limit from PD
+    #[online_config(skip)]
+    pub max_ts_sync_interval: ReadableDuration,
+    pub action_on_invalid_max_ts: String,
     #[online_config(submodule)]
     pub flow_control: FlowControlConfig,
     #[online_config(submodule)]
@@ -103,6 +111,9 @@ impl Default for Config {
             block_cache: BlockCacheConfig::default(),
             io_rate_limit: IoRateLimitConfig::default(),
             background_error_recovery_window: ReadableDuration::hours(1),
+            max_ts_drift_allowance: ReadableDuration::secs(60),
+            max_ts_sync_interval: ReadableDuration::secs(15),
+            action_on_invalid_max_ts: DEFAULT_ACTION_ON_INVALID_MAX_TS.into(),
         }
     }
 }
@@ -145,6 +156,26 @@ impl Config {
         }
         self.flow_control.validate()?;
         self.io_rate_limit.validate()?;
+
+        if self.max_ts_drift_allowance <= self.max_ts_sync_interval {
+            let msg = format!(
+                "storage.max-ts-drift-allowance {:?} is smaller than or equal to storage.max-ts-sync-interval {:?}",
+                self.max_ts_drift_allowance, self.max_ts_sync_interval,
+            );
+            error!("{}", msg);
+            return Err(msg.into());
+        }
+
+        if let Err(e) = concurrency_manager::ActionOnInvalidMaxTs::try_from(
+            self.action_on_invalid_max_ts.as_str(),
+        ) {
+            error!(
+                "storage.action-on-invalid-max-ts is set to an invalid value {}, \
+                change to action panic",
+                self.action_on_invalid_max_ts,
+            );
+            return Err(e.into());
+        }
 
         Ok(())
     }

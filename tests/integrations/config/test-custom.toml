@@ -107,6 +107,9 @@ reserve-raft-space = "2GB"
 enable-ttl = true
 ttl-check-poll-interval = "0s"
 low-space-threshold = "10%"
+max-ts-drift-allowance = "333s"
+max-ts-sync-interval = "44s"
+action-on-invalid-max-ts = "error"
 
 [storage.block-cache]
 shared = true
