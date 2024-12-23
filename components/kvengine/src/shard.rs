@@ -310,7 +310,9 @@ impl Shard {
         for columnar in snap.get_columnar_creates() {
             ids.insert(columnar.id, FileMeta::from_columnar_table(columnar));
         }
-        if snap.has_schema_meta() {
+        // `file_id` in shard meta will set to `0` when the columnar replica was
+        // removed. We also need to check if the schema file is valid.
+        if snap.has_schema_meta() && snap.get_schema_meta().get_file_id() > 0 {
             ids.insert(
                 snap.get_schema_meta().get_file_id(),
                 FileMeta::from_schema_meta(),
@@ -1180,7 +1182,12 @@ impl Shard {
 
     pub fn get_writable_mem_table_size(&self) -> u64 {
         let guard = self.data.read().unwrap();
-        guard.mem_tbls[0].size()
+        let mem_tbl = &guard.mem_tbls[0];
+        let mut size = mem_tbl.size();
+        if guard.prepend_keyspace_id().is_some() {
+            size += (mem_tbl.skip_list_entries() * KEYSPACE_PREFIX_LEN) as u64;
+        }
+        size
     }
 
     pub fn has_over_bound_data(&self) -> bool {
@@ -2607,9 +2614,7 @@ impl BoundedDataSet for ShardRange {
 
 impl ShardRange {
     pub fn new(outer_start: &[u8], outer_end: &[u8], inner_key_off: usize) -> Self {
-        let keyspace_id = ApiV2::get_keyspace_prefix(outer_start)
-            .map(|prefix| ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(prefix)))
-            .unwrap_or_default();
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(outer_start).unwrap_or_default();
         Self {
             outer_start: Bytes::from(outer_start.to_vec()),
             outer_end: Bytes::from(outer_end.to_vec()),

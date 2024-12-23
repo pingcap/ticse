@@ -9,7 +9,7 @@ FROM hub-new.pingcap.net/kvaas/go-tpc:small-size as go-tpc
 
 FROM amazonlinux:2023.5.20241001.1
 RUN dnf update -y && dnf install -y \
-    procps \
+    procps-ng \
     binutils \
     jemalloc-devel \
     graphviz \
