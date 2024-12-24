@@ -282,6 +282,8 @@ pub struct ColumnMeta {
     // table level min-max, contains just two values, can be used to filter the whole file.
     pub(crate) min_max: Option<ColumnBuffer>,
     pub(crate) compressed_min_max_pack: Vec<u8>,
+    pub(crate) null_map: Vec<u8>,
+    pub(crate) compressed_null_map_pack: Vec<u8>,
 }
 
 impl ColumnMeta {
@@ -298,6 +300,8 @@ impl ColumnMeta {
             pack_offsets: PackOffsets::default(),
             min_max,
             compressed_min_max_pack: vec![],
+            null_map: vec![],
+            compressed_null_map_pack: vec![],
         }
     }
 
@@ -324,6 +328,16 @@ impl ColumnMeta {
         } else {
             None
         };
+        let null_map = if nullable {
+            let compressed_null_map_len = buf.get_u32_le() as usize;
+            let compressed_null_map = &buf[..compressed_null_map_len];
+            buf = &buf[compressed_null_map_len..];
+            let mut null_map = vec![];
+            decompress_pack(compressed_null_map, &mut null_map);
+            null_map
+        } else {
+            vec![]
+        };
         buf = &buf[4..]; // column props, currently not used.
         (
             Self {
@@ -333,6 +347,8 @@ impl ColumnMeta {
                 pack_offsets,
                 min_max: min_max_opt,
                 compressed_min_max_pack: vec![],
+                null_map,
+                compressed_null_map_pack: vec![],
             },
             buf,
         )
@@ -340,7 +356,8 @@ impl ColumnMeta {
 
     // num_packs(4) | pack_offsets | num_old_packs(4) | old_pack_offsets |
     // col_info_len(4) | col_info |
-    // min_max_idx_len(4) | min_max_idx | column_props_len(4) | column_props
+    // min_max_idx_len(4) | min_max_idx | [null_map_len(4) | null_map_idx]
+    // |column_props_len(4) | column_props
     pub(crate) fn write_to(&self, buf: &mut Vec<u8>) {
         self.pack_offsets.write_to(buf);
         let col_info_len = self.col_info.compute_size();
@@ -349,6 +366,10 @@ impl ColumnMeta {
         buf.extend_from_slice(&col_info_bin);
         buf.put_u32_le(self.compressed_min_max_pack.len() as u32);
         buf.extend_from_slice(&self.compressed_min_max_pack);
+        if self.nullable {
+            buf.put_u32_le(self.compressed_null_map_pack.len() as u32);
+            buf.extend_from_slice(&self.compressed_null_map_pack);
+        }
         buf.put_u32_le(0);
     }
 
@@ -356,8 +377,13 @@ impl ColumnMeta {
         let pack_offsets_len = 4 + self.pack_offsets.offsets.len() * 8;
         let col_info_len = 4 + self.col_info.compute_size() as usize;
         let min_max_idx_len = 4 + self.compressed_min_max_pack.len();
+        let null_map_idx_len = if self.nullable {
+            4 + self.compressed_null_map_pack.len()
+        } else {
+            0
+        };
         let column_props_len = 4;
-        pack_offsets_len + col_info_len + min_max_idx_len + column_props_len
+        pack_offsets_len + col_info_len + min_max_idx_len + null_map_idx_len + column_props_len
     }
 
     pub(crate) fn get_pack_offset(&self, pack_idx: usize) -> ((u32, u32), (u32, u32)) {
@@ -819,11 +845,6 @@ impl ColumnBuffer {
         self.data_buf.truncate(0);
         self.data_buf
             .extend_from_slice(&uncompressed_pack[..data_end_offset]);
-        uncompressed_pack = &uncompressed_pack[data_end_offset..];
-        if self.nullable {
-            self.nulls.truncate(0);
-            self.nulls.extend_from_slice(uncompressed_pack);
-        }
     }
 
     pub(crate) fn write_to(&self, buf: &mut Vec<u8>) {
@@ -835,7 +856,6 @@ impl ColumnBuffer {
             buf.extend_from_slice(bytemuck::cast_slice(&self.offsets));
         }
         buf.extend_from_slice(&self.data_buf);
-        buf.extend_from_slice(&self.nulls);
     }
 
     fn write_var_u64<B: BufMut>(buf: &mut B, mut value: u64) {

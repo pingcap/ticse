@@ -302,6 +302,13 @@ impl ColumnarColumnReader {
                 &mut self.decryption_buf,
             )
             .await?;
+        // fill nulls from null_map in ColumnMeta.
+        if self.col_meta.nullable {
+            self.pack_buffer.nulls.truncate(0);
+            self.pack_buffer.nulls.extend_from_slice(
+                &self.col_meta.null_map[pack_row_start as usize..pack_row_end as usize],
+            );
+        }
         self.pack_idx = pack_idx;
         self.pack_row_start = pack_row_start as usize;
         self.pack_row_end = pack_row_end as usize;
@@ -1701,7 +1708,7 @@ pub mod tests {
     #[test]
     fn test_columnar_builder() {
         init_log_for_test();
-        for common_handle in [true, true] {
+        for common_handle in [true, false] {
             let schema = new_schema(1, common_handle);
             let (file, ref_rows) = build_table(1, &schema, 100, 150, 100);
             let columnar_file = ColumnarFile::open(file).unwrap();

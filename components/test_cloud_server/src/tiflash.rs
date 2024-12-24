@@ -81,6 +81,7 @@ impl TiFlashServers {
             flash: FlashConfig {
                 service_addr: service_addr.clone(),
                 disaggregated_mode: role,
+                use_columnar: true,
                 proxy: ProxyConfig {
                     addr: format!("127.0.0.1:{}", TIFLASH_PROXY_PORT_BASE + idx),
                     status_addr: self.status_addr(idx),
@@ -226,6 +227,7 @@ struct FlashConfig {
     service_addr: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     disaggregated_mode: String,
+    use_columnar: bool,
     proxy: ProxyConfig,
 }
 

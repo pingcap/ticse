@@ -371,11 +371,13 @@ impl ColumnarTableBuilder {
         };
         self.compressed_handle_index = self.handle_builder.build_handle_index();
         self.version_builder.finish_pack();
+        self.version_builder.finish_null_map_pack();
         for col_builder in &mut self.column_builders {
             col_builder.finish_pack();
         }
         for col_builder in &mut self.column_builders {
             col_builder.finish_min_max_pack();
+            col_builder.finish_null_map_pack();
         }
         add_property(
             &mut self.properties,
@@ -596,6 +598,11 @@ impl ColumnarColumnBuilder {
         self.col_meta
             .pack_offsets
             .push(total_len + pack.len() as u32, self.row_count);
+        if self.col_meta.nullable {
+            self.col_meta
+                .null_map
+                .extend_from_slice(&self.pack_buffer.nulls);
+        }
         self.estimated_size += pack.len();
         self.compressed_packs.push(pack);
         self.pack_buffer.reset();
@@ -616,6 +623,15 @@ impl ColumnarColumnBuilder {
 
     fn compress_pack(&mut self) -> Vec<u8> {
         compress_pack(&self.uncompressed_buf, &mut self.compressed_buf)
+    }
+
+    fn finish_null_map_pack(&mut self) {
+        if self.col_meta.nullable {
+            self.uncompressed_buf.clear();
+            self.uncompressed_buf = std::mem::take(&mut self.col_meta.null_map);
+            let compressed_buf = self.compress_pack();
+            self.col_meta.compressed_null_map_pack = compressed_buf;
+        }
     }
 
     fn finish_min_max_pack(&mut self) {
