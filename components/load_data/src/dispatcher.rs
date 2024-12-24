@@ -1,6 +1,7 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 use std::{
     collections::{HashMap, HashSet},
+    fs,
     sync::{Arc, Mutex, RwLock},
 };
 
@@ -228,10 +229,13 @@ impl Dispatcher {
                     for sender in self.building_worker_senders.values() {
                         sender.send(BuildingWorkerMsg::Cleanup).unwrap();
                     }
+
                     self.checkpoint_store
                         .lock()
                         .unwrap()
                         .clean_checkpoint_data();
+                    let task_dir = self.ctx.dir.join(self.task_ctx.task_id.as_str());
+                    let _ = fs::remove_dir_all(task_dir);
 
                     let keyspace_id = self
                         .task_ctx
