@@ -197,7 +197,7 @@ pub struct IaManagerCore {
 }
 
 impl IaManagerCore {
-    pub fn enter_runtime(&self) -> tokio::runtime::EnterGuard {
+    pub fn enter_runtime(&self) -> tokio::runtime::EnterGuard<'_> {
         self.runtime.enter()
     }
 
@@ -341,7 +341,7 @@ impl IaManagerCore {
             ReadAt::Buf { buf, offset } => self.main_store.read_at(
                 ident.file_id,
                 &ident.local_filename(),
-                *buf,
+                buf,
                 *offset - ident.start_off,
             ),
             ReadAt::Null { .. } => self
@@ -381,7 +381,9 @@ impl IaManagerCore {
                 let sem = self
                     .dfs_keyspace_concurrency
                     .entry(keyspace_id)
-                    .or_insert_with(|| Arc::new(Semaphore::new(self.dfs_keyspace_concurrency_limit)))
+                    .or_insert_with(|| {
+                        Arc::new(Semaphore::new(self.dfs_keyspace_concurrency_limit))
+                    })
                     .clone();
                 Some(sem.acquire_owned().await.unwrap())
             }

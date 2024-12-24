@@ -192,7 +192,7 @@ impl SsTable {
         self.file.is_sync()
     }
 
-    pub fn get_remote_segments(&self, data_bound: DataBound) -> Result<Vec<FileSegmentIdent>> {
+    pub fn get_remote_segments(&self, data_bound: DataBound<'_>) -> Result<Vec<FileSegmentIdent>> {
         if self.file.is_sync() {
             return Ok(vec![]);
         }
@@ -712,7 +712,7 @@ impl Index {
 
     pub fn seek_overlap_blocks(
         &self,
-        data_bound: DataBound,
+        data_bound: DataBound<'_>,
     ) -> (
         usize, // first_block_idx
         usize, // exclusive_last_block_idx
