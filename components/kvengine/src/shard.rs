@@ -146,11 +146,7 @@ pub const STORAGE_CLASS_KEY: &str = "_storage_class";
 pub fn is_property_need_initial_flush(key: &str) -> bool {
     matches!(
         key,
-        INGEST_ID_KEY
-            | TRIM_OVER_BOUND
-            | MANUAL_MAJOR_COMPACTION
-            | TXN_FILE_REF
-            | STORAGE_CLASS_KEY
+        INGEST_ID_KEY | TRIM_OVER_BOUND | MANUAL_MAJOR_COMPACTION | TXN_FILE_REF
     )
 }
 
