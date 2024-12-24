@@ -18,6 +18,7 @@ use tikv_util::{error, info, warn, worker::Runnable};
 
 const SST_META_FILE_SUFFIX: &str = ".sst.meta";
 const COLUMNAR_META_FILE_SUFFIX: &str = ".col.meta";
+const COLUMNAR_FILE_SUFFIX: &str = ".col";
 const SCHEMA_FILE_SUFFIX: &str = ".schema";
 
 pub struct GcTask {}
@@ -38,6 +39,7 @@ pub struct CollectFileIds {
     pub col_file_ids: HashSet<u64>,
     pub schema_file_ids: HashSet<u64>,
     pub vec_idx_file_ids: HashSet<u64>,
+    pub is_ia_enabled: bool,
 }
 
 /// The GC worker periodically removes unused sst files to release storage
@@ -88,6 +90,7 @@ impl GcRunner {
         let mut collect_file_ids = CollectFileIds::default();
         let shard_id_vers = self.kv.get_all_shard_id_vers();
         collect_file_ids.blacklist_file_ids = self.kv.get_files_in_blacklist();
+        collect_file_ids.is_ia_enabled = self.kv.is_ia_enabled();
         for &id_ver in &shard_id_vers {
             let shard = self.kv.get_shard_with_ver(id_ver.id, id_ver.ver).ok()?;
             let (sst_file_ids, sst_ia_file_ids) = shard.get_local_sst_files();
@@ -132,6 +135,7 @@ impl GcRunner {
             txn_chunk_ids,
             col_file_ids,
             schema_file_ids,
+            is_ia_enabled,
             ..
         } = collect_file_ids;
         let store_id = self.kv.get_engine_id();
@@ -144,7 +148,14 @@ impl GcRunner {
                     self.remove_kv_garbage_txn_files(path, txn_chunk_ids)?;
                     continue;
                 } else if path.file_name() == Some(OsStr::new("ia")) {
-                    self.remove_garbage_ia_files(path, sst_ia_file_ids, col_file_ids)?;
+                    if *is_ia_enabled {
+                        self.remove_garbage_ia_files(
+                            path,
+                            blacklist_file_ids,
+                            sst_ia_file_ids,
+                            col_file_ids,
+                        )?;
+                    }
                     continue;
                 }
             }
@@ -168,6 +179,19 @@ impl GcRunner {
                     let meta = fs::metadata(&path).table_ctx(id, "gc.sst.metadata")?;
                     if self.is_old_file(meta) {
                         Self::remove_file(store_id, &path).table_ctx(id, "gc.sst.remove_file")?;
+                    }
+                }
+            } else if path_str.ends_with(COLUMNAR_FILE_SUFFIX) {
+                let id = Self::parse_file_id(&path, COLUMNAR_FILE_SUFFIX.len())?;
+                if *is_ia_enabled || !col_file_ids.contains(&id) {
+                    let _guard = self.kv.lock_file(id);
+                    if blacklist_file_ids.contains(&id) {
+                        continue;
+                    }
+
+                    let meta = fs::metadata(&path).table_ctx(id, "gc.col.metadata")?;
+                    if self.is_old_file(meta) {
+                        Self::remove_file(store_id, &path).table_ctx(id, "gc.col.remove_file")?;
                     }
                 }
             } else if path_str.ends_with(SCHEMA_FILE_SUFFIX) {
@@ -263,6 +287,7 @@ impl GcRunner {
     fn remove_garbage_ia_files(
         &self,
         ia_path: PathBuf,
+        blacklist_file_ids: &HashSet<u64>,
         sst_ia_file_ids: &HashSet<u64>,
         col_ia_file_ids: &HashSet<u64>,
     ) -> kvengine::Result<()> {
@@ -272,7 +297,12 @@ impl GcRunner {
             let path = entry.path();
             if path.is_dir() {
                 if path.file_name() == Some(OsStr::new("meta")) {
-                    self.remove_garbage_ia_meta_files(path, sst_ia_file_ids, col_ia_file_ids)?;
+                    self.remove_garbage_ia_meta_files(
+                        path,
+                        blacklist_file_ids,
+                        sst_ia_file_ids,
+                        col_ia_file_ids,
+                    )?;
                     continue;
                 } else if path.file_name() == Some(OsStr::new("segment")) {
                     continue;
@@ -285,6 +315,7 @@ impl GcRunner {
     fn remove_garbage_ia_meta_files(
         &self,
         meta_path: PathBuf,
+        blacklist_file_ids: &HashSet<u64>,
         sst_meta_file_ids: &HashSet<u64>,
         col_meta_file_ids: &HashSet<u64>,
     ) -> kvengine::Result<()> {
@@ -310,6 +341,9 @@ impl GcRunner {
                 let id = Self::parse_file_id(&path, SST_META_FILE_SUFFIX.len())?;
                 if !sst_meta_file_ids.contains(&id) {
                     let _guard = self.kv.lock_file(id);
+                    if blacklist_file_ids.contains(&id) {
+                        continue;
+                    }
                     let meta = fs::metadata(&path).table_ctx(id, "gc.sst.meta.metadata")?;
                     if self.is_old_file(meta) {
                         Self::remove_file(store_id, &path)
@@ -320,6 +354,9 @@ impl GcRunner {
                 let id = Self::parse_file_id(&path, COLUMNAR_META_FILE_SUFFIX.len())?;
                 if !col_meta_file_ids.contains(&id) {
                     let _guard = self.kv.lock_file(id);
+                    if blacklist_file_ids.contains(&id) {
+                        continue;
+                    }
                     let meta = fs::metadata(&path).table_ctx(id, "gc.col.meta.metadata")?;
                     if self.is_old_file(meta) {
                         Self::remove_file(store_id, &path)

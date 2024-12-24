@@ -27,7 +27,10 @@ use crate::{
     context::IaCtx,
     dfs::FileType,
     error::IoContext,
-    ia::{ia_file::IaFile, manager::IaManager},
+    ia::{
+        ia_file::{table_meta_file_local_path, IaFile},
+        manager::IaManager,
+    },
     metrics::ENGINE_LEVEL_WRITE_VEC,
     table::{
         columnar::{SchemaFile, IA_STORAGE_CLASS},
@@ -274,12 +277,38 @@ impl EngineCore {
         let opts = dfs::Options::default().with_shard(shard_id, shard_ver);
         let mut msg_count = 0;
         for (&id, fm) in ids {
-            let use_ia_file = if fm.can_use_ia() {
+            let fs = self.fs.clone();
+            let use_ia_file = if self.ia_ctx.is_enabled() && fm.can_use_ia() {
                 fm.file_type == FileType::Columnar || use_ia
             } else {
                 false
             };
             let ia_ctx = if use_ia_file {
+                match self.ia_ctx.clone() {
+                    IaCtx::Disabled => {
+                        unreachable!() // Checked before. It won't happen.
+                    }
+                    IaCtx::Enabled(ia_mgr, data_dir) => {
+                        let meta_file_path =
+                            table_meta_file_local_path(id, fm.file_type, data_dir.deref());
+                        if let Ok(table_meta_file) =
+                            self.open_local_file_with_file_path(id, meta_file_path)
+                        {
+                            if let Ok(ia_file) =
+                                IaFile::open(id, fm.file_type, Arc::new(table_meta_file), ia_mgr)
+                            {
+                                cs.add_file(
+                                    id,
+                                    Arc::new(ia_file),
+                                    fm,
+                                    self.cache.clone(),
+                                    encryption_key.clone(),
+                                )?;
+                                continue;
+                            }
+                        };
+                    }
+                };
                 self.ia_ctx.clone()
             } else {
                 if let Ok(local_file) = self.open_local_file(id, fm.file_type) {
@@ -294,7 +323,6 @@ impl EngineCore {
                 }
                 IaCtx::Disabled
             };
-            let fs = self.fs.clone();
             let tx = result_tx.clone();
             let fm = fm.clone();
             runtime.spawn(async move {
@@ -303,16 +331,14 @@ impl EngineCore {
                         .read_file(id, opts.with_type(fm.file_type))
                         .await
                         .map(|data| (data, None)),
-                    IaCtx::Enabled(ia_mgr, data_dir) => IaFile::prepare_table_meta(
-                        id,
-                        fm.file_type,
-                        fm.table_meta_off as u64,
-                        data_dir.deref(),
-                        fs.as_ref(),
-                    )
-                    .await
-                    .map(|data| (data, Some(ia_mgr)))
-                    .map_err(|err| dfs::Error::Other(err.to_string())),
+                    IaCtx::Enabled(ia_mgr, data_dir) => {
+                        let opts = dfs::Options::default()
+                            .with_type(fm.file_type)
+                            .with_start_off(fm.table_meta_off as u64);
+                        fs.read_file(id, opts)
+                            .await
+                            .map(|data| (data, Some((ia_mgr, data_dir))))
+                    }
                 };
                 let _ = tx.send(res.map(|(data, ia_mgr)| (id, fm, data, ia_mgr)));
             });
@@ -332,13 +358,18 @@ impl EngineCore {
         &self,
         cs: &mut ChangeSet,
         use_direct_io: bool,
-        result_tx: &Receiver<dfs::Result<(u64, FileMeta, Bytes, Option<IaManager>)>>,
+        result_tx: &Receiver<
+            dfs::Result<(u64, FileMeta, Bytes, Option<(IaManager, Arc<PathBuf>)>)>,
+        >,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<()> {
-        let (id, meta, data, ia_mgr) = result_tx.recv().unwrap()?;
+        let (id, meta, data, ia_ctx) = result_tx.recv().unwrap()?;
         let data_len = data.len();
-        let file = if let Some(ia_mgr) = ia_mgr {
-            let table_meta_file = Arc::new(InMemFile::new(id, data));
+        let file = if let Some((ia_mgr, data_dir)) = ia_ctx {
+            let meta_file_path = table_meta_file_local_path(id, meta.file_type, data_dir.deref());
+            self.write_local_file_with_file_path(id, data, use_direct_io, meta_file_path.clone())?;
+            let meta_file = self.open_local_file_with_file_path(id, meta_file_path)?;
+            let table_meta_file = Arc::new(meta_file);
             Arc::new(IaFile::open(id, meta.file_type, table_meta_file, ia_mgr)?) as _
         } else {
             self.write_local_file(id, data, use_direct_io, meta.file_type)?;
@@ -456,8 +487,18 @@ impl EngineCore {
         use_direct_io: bool,
         file_type: FileType,
     ) -> Result<()> {
-        let start = Instant::now();
         let local_file_name = self.local_file_path(id, file_type);
+        self.write_local_file_with_file_path(id, data, use_direct_io, local_file_name)
+    }
+
+    fn write_local_file_with_file_path(
+        &self,
+        id: u64,
+        data: Bytes,
+        use_direct_io: bool,
+        file_path: PathBuf,
+    ) -> Result<()> {
+        let start = Instant::now();
         let tmp_file_name = self.tmp_file_path(id);
         if use_direct_io {
             let mut writer =
@@ -481,7 +522,7 @@ impl EngineCore {
             file.sync_data()
                 .table_ctx(id, "write_local_file.sync_tmp")?;
         }
-        std::fs::rename(tmp_file_name, local_file_name).table_ctx(id, "write_local_file.rename")?;
+        std::fs::rename(tmp_file_name, file_path).table_ctx(id, "write_local_file.rename")?;
         info!(
             "write local file {} size: {} takes {:?}",
             id,
@@ -524,11 +565,15 @@ impl EngineCore {
     }
 
     fn open_local_file(&self, id: u64, file_type: FileType) -> Result<LocalFile> {
-        let _guard = self.lock_file(id);
         let path = self.local_file_path(id, file_type);
+        self.open_local_file_with_file_path(id, path)
+    }
+
+    fn open_local_file_with_file_path(&self, id: u64, file_path: PathBuf) -> Result<LocalFile> {
+        let _guard = self.lock_file(id);
         Ok(LocalFile::open(
             id,
-            path.as_path(),
+            file_path.as_path(),
             self.loaded.load(Relaxed),
         )?)
     }

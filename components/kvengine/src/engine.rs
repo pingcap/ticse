@@ -884,6 +884,10 @@ impl EngineCore {
         self.master_key.clone()
     }
 
+    pub fn is_ia_enabled(&self) -> bool {
+        self.ia_ctx.is_enabled()
+    }
+
     pub fn get_txn_chunk_manager(&self) -> TxnChunkManager {
         self.txn_chunk_mgr.clone()
     }
