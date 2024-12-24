@@ -20,7 +20,7 @@ use crate::{
     new_columnar_filename, new_sst_filename,
     table::{
         columnar::{ColumnarFileFooter, TableMeta, TableOffsets},
-        file::{File, MmapData, PrefetchTasks},
+        file::{File, MmapData},
         search, sstable,
         sstable::SsTable,
         Error, Result,
@@ -197,7 +197,9 @@ impl IaFile {
 
         let ident = self.align_to_segment(start_off, end_off)?;
         debug!("{} read range", self.id; "start" => start_off, "end" => end_off, "ident" => %ident);
-        self.mgr.read_segment(ident, self.ftype, read_at).await
+        self.mgr
+            .read_segment(ident, self.ftype, None, read_at)
+            .await
     }
 
     fn align_to_segment(&self, start_off: u64, end_off: u64) -> Result<FileSegmentIdent> {
@@ -304,25 +306,18 @@ impl File for IaFile {
         unimplemented!()
     }
 
-    fn prefetch(
-        &self,
-        start_off: u64,
-        end_off: u64,
-        ftype: FileType,
-        keyspace_id: u32,
-    ) -> Result<PrefetchTasks> {
-        let mut tasks = vec![];
+    fn get_remote_segments(&self, start_off: u64, end_off: u64) -> Result<Vec<FileSegmentIdent>> {
+        let mut segments = vec![];
         let mut off = start_off;
         while off < end_off {
             let ident = self.align_to_segment(off, off + 1)?;
             off = ident.end_off;
 
-            let mgr = self.mgr.clone();
-            let _enter = mgr.enter_runtime();
-            let task = async move { mgr.prefetch_segment(ident, ftype, keyspace_id).await };
-            tasks.push(tokio::spawn(task));
+            if !self.mgr.is_segment_cached(&ident)? {
+                segments.push(ident);
+            }
         }
-        Ok(tasks)
+        Ok(segments)
     }
 }
 

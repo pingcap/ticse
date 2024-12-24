@@ -322,7 +322,7 @@ impl Shard {
     }
 
     pub async fn from_change_set(
-        tag: String,
+        tag: &str,
         ctx: &SnapCtx,
         change_set: pb::ChangeSet,
         mut mem_tbls: Vec<CfTable>,
@@ -364,7 +364,7 @@ impl Shard {
             let fs = ctx.dfs.clone();
             let tx = result_tx.clone();
             let fm = fm.clone();
-            let tag = tag.clone();
+            let tag = tag.to_string();
             let ia_ctx = if fm.can_use_ia() {
                 ctx.ia_ctx.clone()
             } else {

@@ -12,8 +12,8 @@ use async_stream::try_stream;
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::PerfLevel;
 use futures::{channel::mpsc, prelude::*};
-use futures_util::future::try_join_all;
-use kvengine::table;
+use futures_util::future::{try_join_all, AbortHandle, Abortable};
+use kvengine::context::{IaCtx, SnapCtx};
 use kvproto::{
     coprocessor as coppb, errorpb, kvrpcpb,
     kvrpcpb::{ScanDetailV2, TimeDetail},
@@ -946,6 +946,8 @@ impl<E: Engine> Endpoint<E> {
 }
 
 pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
+    tag: &str,
+    snap_ctx: &SnapCtx,
     req: coppb::Request,
     peer: Option<String>,
     max_handle_duration: Duration,
@@ -955,6 +957,8 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
     let api_version = req.get_context().get_api_version();
     dispatch_api_version!(api_version, {
         parse_request_and_handle_remote_cop_impl::<S, API>(
+            tag,
+            snap_ctx,
             req,
             peer,
             max_handle_duration,
@@ -966,6 +970,8 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
 }
 
 pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: KvFormat>(
+    tag: &str,
+    snap_ctx: &SnapCtx,
     mut req: coppb::Request,
     peer: Option<String>,
     max_handle_duration: Duration,
@@ -1001,13 +1007,13 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
             if start_ts == 0 {
                 start_ts = dag.get_start_ts_fallback();
             }
-            let tag = if table_scan {
+            let req_tag = if table_scan {
                 ReqTag::select
             } else {
                 ReqTag::index
             };
             req_ctx = ReqContext::new(
-                tag,
+                req_tag,
                 context,
                 ranges,
                 max_handle_duration,
@@ -1042,7 +1048,8 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
             .data_version(data_version)
             .build::<F>()?;
 
-            prefetch_ia_segments(snap, &req_ctx.ranges, req_ctx.deadline).await?;
+            prefetch_ia_remote_segments(tag, snap_ctx, snap, &req_ctx.ranges, req_ctx.deadline)
+                .await?;
             handler
         }
         REQ_TYPE_ANALYZE => {
@@ -1160,7 +1167,9 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     Ok(resp)
 }
 
-async fn prefetch_ia_segments<S: 'static + Snapshot>(
+async fn prefetch_ia_remote_segments<S: 'static + Snapshot>(
+    tag: &str,
+    snap_ctx: &SnapCtx,
     snap: S,
     ranges: &[coppb::KeyRange],
     deadline: Deadline,
@@ -1171,30 +1180,58 @@ async fn prefetch_ia_segments<S: 'static + Snapshot>(
     let Some(snap_access) = snap.get_kvengine_snap() else {
         return Ok(());
     };
+    let IaCtx::Enabled(ia_mgr, _) = &snap_ctx.ia_ctx else {
+        debug_assert!(false, "IA must be enabled when snap is async");
+        return Ok(());
+    };
 
-    let mut range_tasks = vec![];
+    let mut segments = vec![];
     for ran in ranges {
-        let tasks = snap_access
-            .prefetch_ia_segments((ran.get_start(), ran.get_end()))
-            .map_err(|err| -> Error { box_err!("prefetch segments failed: {:?}", err) })?;
-        if !tasks.is_empty() {
-            range_tasks.extend(tasks);
-        }
+        let segs = snap_access
+            .get_ia_remote_segments((ran.get_start(), ran.get_end()))
+            .map_err(|err| -> Error {
+                error!("get remote segments failed"; "ran" => ?ran, "err" => ?err, "tag" => tag);
+                box_err!("get remote segments failed: {:?}", err)
+            })?;
+        segments.extend(segs);
     }
-    let timeout = tokio::time::timeout_at(deadline.to_tokio_instant(), try_join_all(range_tasks));
-    match timeout.await {
-        Ok(res) => {
-            res.unwrap()
-                .into_iter()
-                .collect::<table::Result<Vec<_>>>()
-                .map_err(|err| -> Error { box_err!("prefetch segments failed: {:?}", err) })?;
-            Ok(())
-        }
-        Err(_) => {
-            // let tasks = timeout.into_inner();
-            // tasks.abort();
-            // range_tasks.iter().flatten().for_each(|t| t.abort());
+
+    let _enter = ia_mgr.enter_runtime(); // To spawn tasks on runtime of `ia_mgr`.
+    let keyspace_id = snap_access.get_keyspace_id();
+    let mut tasks = vec![];
+    for (ident, ftype) in segments {
+        let tag = tag.to_string();
+        let mgr = ia_mgr.clone();
+        let task = async move {
+            mgr.prefetch_segment(ident.clone(), ftype, keyspace_id).map_err(|err| -> Error {
+                error!("prefetch segment failed"; "ident" => %ident, "ftype" => ?ftype, "err" => ?err, "tag" => &tag);
+                box_err!("prefetch segment failed: {}: {:?}", ident, err)
+            }).await
+        };
+        tasks.push(tokio::spawn(task));
+    }
+
+    let tasks: Vec<_> = tasks
+        .into_iter()
+        .map(|h| {
+            let (abort_handle, abort_registration) = AbortHandle::new_pair();
+            let task = Abortable::new(h, abort_registration);
+            (abort_handle, task)
+        })
+        .collect();
+    let (handles, tasks): (Vec<_>, Vec<_>) = tasks.into_iter().unzip();
+    tokio::select! {
+        _ = tokio::time::sleep_until(deadline.to_tokio_instant()) => {
+            handles.into_iter().for_each(|h| h.abort());
             Err(Error::DeadlineExceeded)
+        }
+        res = try_join_all(tasks) => {
+            let res = res.map_err(|err| -> Error { box_err!("{} prefetch: try join all failed: {:?}", tag, err)})?;
+            for r in res {
+                let r = r.map_err(|err| -> Error { box_err!("{} prefetch: join failed: {:?}", tag, err)})?;
+                r?;
+            }
+            Ok(())
         }
     }
 }

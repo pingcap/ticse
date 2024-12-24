@@ -236,7 +236,7 @@ async fn handle_remote_coprocessor(
     let use_cache_fs = matches!(req_type, REQ_TYPE_DAG if !ctx.ia_ctx.is_enabled());
     let snap_ctx = ctx.get_snap_ctx(use_cache_fs);
     let snap_access_res =
-        SnapAccess::construct_snapshot(tag.clone(), &snap_ctx, mem_data, snap_data).await;
+        SnapAccess::construct_snapshot(&tag, &snap_ctx, mem_data, snap_data).await;
     if let Err(err) = snap_access_res.as_ref() {
         let body = hyper::Body::from(format!("{:?}", err));
         return Ok(hyper::Response::builder().status(500).body(body).unwrap());
@@ -253,6 +253,8 @@ async fn handle_remote_coprocessor(
     let snap = RegionSnapshot::from_snapshot(snap_access);
     let process_start = Instant::now();
     let result = tikv::coprocessor::parse_request_and_handle_remote_cop(
+        &tag,
+        &snap_ctx,
         cop_req,
         None,
         Duration::from_secs(60),

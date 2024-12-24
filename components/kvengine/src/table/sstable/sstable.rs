@@ -18,7 +18,7 @@ use xorf::{BinaryFuse8, Filter};
 
 use super::{builder::*, iterator::TableIterator};
 use crate::{
-    dfs::FileType,
+    ia::types::FileSegmentIdent,
     next_version, next_version_async,
     table::{
         file::{File, TtlCache},
@@ -192,11 +192,7 @@ impl SsTable {
         self.file.is_sync()
     }
 
-    pub fn prefetch_ia_segments(
-        &self,
-        data_bound: DataBound,
-        keyspace_id: u32,
-    ) -> Result<Vec<tokio::task::JoinHandle<Result<()>>>> {
+    pub fn get_remote_segments(&self, data_bound: DataBound) -> Result<Vec<FileSegmentIdent>> {
         if self.file.is_sync() {
             return Ok(vec![]);
         }
@@ -210,8 +206,7 @@ impl SsTable {
             self.data_end_offset() as u64
         };
 
-        self.file
-            .prefetch(start_off, end_off, FileType::Sst, keyspace_id)
+        self.file.get_remote_segments(start_off, end_off)
     }
 }
 

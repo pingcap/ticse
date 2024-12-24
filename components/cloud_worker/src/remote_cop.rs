@@ -125,7 +125,7 @@ impl Tikv for CopService {
                 .await
                 .map_err(|e| tikv::coprocessor::Error::Other(format!("{:?}", e)))?;
             let snap_access = kvengine::SnapAccess::construct_snapshot(
-                tag,
+                &tag,
                 &snap_ctx,
                 &resp.take_mem_table_data(),
                 &resp.take_snapshot(),
@@ -134,6 +134,8 @@ impl Tikv for CopService {
             .map_err(|e| tikv::coprocessor::Error::Other(format!("{:?}", e)))?;
             let snapshot = rfstore::store::RegionSnapshot::from_snapshot(snap_access);
             parse_request_and_handle_remote_cop(
+                &tag,
+                &snap_ctx,
                 req,
                 peer,
                 max_handle_duration,

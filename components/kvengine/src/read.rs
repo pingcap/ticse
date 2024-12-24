@@ -26,6 +26,8 @@ use txn_types::Lock;
 
 use crate::{
     context::SnapCtx,
+    dfs::FileType,
+    ia::types::FileSegmentIdent,
     limiter::RegionLimiter,
     table::{
         blobtable::blobtable::BlobPrefetcher,
@@ -34,7 +36,6 @@ use crate::{
             ColumnarRowTableReader, ColumnarTableReader, Schema, SchemaBuf, SchemaFile,
             HANDLE_COL_ID,
         },
-        file::PrefetchTasks,
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         sstable::SsTable,
         table,
@@ -110,7 +111,7 @@ impl SnapAccess {
     }
 
     pub async fn from_change_set(
-        tag: String,
+        tag: &str,
         ctx: &SnapCtx,
         change_set: pb::ChangeSet,
         ignore_lock: bool,
@@ -122,7 +123,7 @@ impl SnapAccess {
     }
 
     async fn from_change_set_and_memtable_data(
-        tag: String,
+        tag: &str,
         ctx: &SnapCtx,
         change_set: pb::ChangeSet,
         mem_tbls: Vec<CfTable>,
@@ -133,7 +134,7 @@ impl SnapAccess {
     }
 
     pub async fn construct_snapshot<'a>(
-        tag: String,
+        tag: &str,
         ctx: &SnapCtx,
         mem_table_data: &[u8],
         snapshot: &[u8],
@@ -323,7 +324,7 @@ impl SnapAccessCore {
     }
 
     pub async fn from_change_set(
-        tag: String,
+        tag: &str,
         ctx: &SnapCtx,
         change_set: pb::ChangeSet,
         mem_tbls: Vec<CfTable>,
@@ -1532,20 +1533,23 @@ impl SnapAccessCore {
         self.is_sync
     }
 
+    /// Get IA segments which are in DFS. Used to prefetch in parallel.
     // TODO: Support columnar tables
-    pub fn prefetch_ia_segments(&self, outer_range: (&[u8], &[u8])) -> Result<PrefetchTasks> {
-        let keyspace_id = self.get_keyspace_id();
-
+    pub fn get_ia_remote_segments(
+        &self,
+        outer_range: (&[u8], &[u8]),
+    ) -> Result<Vec<(FileSegmentIdent, FileType)>> {
         let start_key = InnerKey::from_outer_key(outer_range.0);
         let end_key = InnerKey::from_outer_end_key(outer_range.1);
         let data_bound = DataBound::new(start_key, end_key, false);
 
-        let mut tasks = vec![];
+        let mut segments = vec![];
         let tables = self.get_overlap_async_tables(data_bound);
         for t in tables {
-            tasks.extend(t.prefetch_ia_segments(data_bound, keyspace_id)?);
+            let segs = t.get_remote_segments(data_bound)?;
+            segments.extend(segs.into_iter().map(|ident| (ident, FileType::Sst)));
         }
-        Ok(tasks)
+        Ok(segments)
     }
 
     fn get_overlap_async_tables(&self, data_bound: DataBound<'_>) -> Vec<SsTable> {
@@ -2034,7 +2038,7 @@ mod tests {
             cs.set_shard_ver(shard_ver);
             cs.set_snapshot(snap_pb);
             let snap_bin = cs.write_to_bytes().unwrap();
-            let remote_snap = block_on(SnapAccess::construct_snapshot("test".to_owned(), &snap_ctx, &mem_bin, &snap_bin)).unwrap();
+            let remote_snap = block_on(SnapAccess::construct_snapshot("test", &snap_ctx, &mem_bin, &snap_bin)).unwrap();
 
             let inner_ranges = inner_ranges.iter().map(|(start, end)| (start.as_ref(), end.as_ref())).collect::<Vec<_>>();
             let ref_store_in_ranges = ref_store.new_in_ranges(&inner_ranges);

@@ -2609,7 +2609,7 @@ impl<'a> DagTest<'a> {
         let tag = cloud_worker::get_cop_req_tag(&req);
         let f = tikv_util::init_task_local(async {
             let snap_access = SnapAccess::construct_snapshot(
-                tag,
+                &tag,
                 &self.snap_ctx,
                 &snapshot.memtable_rows,
                 &snapshot.cs,
@@ -2619,6 +2619,8 @@ impl<'a> DagTest<'a> {
             let snap = RegionSnapshot::from_snapshot(snap_access);
 
             tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
+                &tag,
+                &self.snap_ctx,
                 req,
                 None,
                 std::time::Duration::new(1, 0),
@@ -2639,7 +2641,7 @@ impl<'a> DagTest<'a> {
         let snapshot = self.fetch_snapshot(start_ts, key_ranges);
         let f = async {
             SnapAccess::construct_snapshot(
-                "snapshot".to_string(),
+                "snapshot",
                 &self.snap_ctx,
                 &snapshot.memtable_rows,
                 &snapshot.cs,

@@ -14,12 +14,10 @@ use std::{
 use bytes::Bytes;
 use memmap2::Mmap;
 
-use crate::{dfs::FileType, error::IoContext, table::table};
+use crate::{error::IoContext, ia::types::FileSegmentIdent, table::table};
 
 // 30 minutes idle file would be closed.
 const FILE_TTL: u64 = 30 * 60;
-
-pub type PrefetchTasks = Vec<tokio::task::JoinHandle<table::Result<()>>>;
 
 #[async_trait::async_trait]
 pub trait File: Sync + Send {
@@ -84,13 +82,15 @@ pub trait File: Sync + Send {
 
     fn mmap(&self) -> table::Result<MmapData>;
 
-    fn prefetch(
+    /// `get_remote_segments` returns the remote segments of the file. Used for
+    /// prefetching.
+    ///
+    /// Available for IA files only.
+    fn get_remote_segments(
         &self,
         _start_off: u64,
         _end_off: u64,
-        _ftype: FileType,
-        _keyspace_id: u32,
-    ) -> table::Result<PrefetchTasks> {
+    ) -> table::Result<Vec<FileSegmentIdent>> {
         Ok(vec![])
     }
 }

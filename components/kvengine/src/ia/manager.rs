@@ -14,7 +14,7 @@ use bytes::Bytes;
 use dashmap::{mapref::entry::Entry, DashMap};
 use engine_traits::GetObjectOptions;
 use tikv_util::time::Instant;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
     dfs::{Dfs, FileType, S3Fs},
@@ -168,8 +168,8 @@ impl IaManager {
             cache_hit_counter: Default::default(),
             cache_miss_counter: Default::default(),
             dfs_concurrency,
-            keyspace_concurrency_limit: opts.dfs_keyspace_concurrency,
-            keyspace_concurrency: Default::default(),
+            dfs_keyspace_concurrency_limit: opts.dfs_keyspace_concurrency,
+            dfs_keyspace_concurrency: Default::default(),
         });
 
         let mgr = Self { core };
@@ -192,12 +192,12 @@ pub struct IaManagerCore {
     cache_miss_counter: AtomicU64,
 
     dfs_concurrency: Arc<Semaphore>,
-    keyspace_concurrency_limit: usize,
-    keyspace_concurrency: Arc<DashMap<u32 /* keyspace_id */, Arc<Semaphore>>>,
+    dfs_keyspace_concurrency_limit: usize,
+    dfs_keyspace_concurrency: Arc<DashMap<u32 /* keyspace_id */, Arc<Semaphore>>>,
 }
 
 impl IaManagerCore {
-    pub(crate) fn enter_runtime(&self) -> tokio::runtime::EnterGuard {
+    pub fn enter_runtime(&self) -> tokio::runtime::EnterGuard {
         self.runtime.enter()
     }
 
@@ -232,6 +232,7 @@ impl IaManagerCore {
         &self,
         ident: FileSegmentIdent,
         ftype: FileType,
+        keyspace_id: Option<u32>,
         mut read_at: ReadAt<'_>,
     ) -> Result<()> {
         let (start_off, end_off) = (read_at.start_off(), read_at.end_off());
@@ -270,7 +271,9 @@ impl IaManagerCore {
                 return Ok(());
             }
 
-            let data = self.read_segment_from_remote(&ident, ftype).await?;
+            let data = self
+                .read_segment_from_remote(&ident, ftype, keyspace_id)
+                .await?;
             self.segments
                 .set_segment_data(ident.clone(), FileSegmentData::InMem(data.clone()));
 
@@ -293,10 +296,9 @@ impl IaManagerCore {
         &self,
         ident: &FileSegmentIdent,
         ftype: FileType,
+        keyspace_id: Option<u32>,
     ) -> Result<Bytes> {
-        let _permit = self.dfs_concurrency.acquire().await.map_err(|err| {
-            Error::IaMgr(format!("acquire DFS concurrency permit failed: {:?}", err))
-        })?;
+        let _permit = self.acquire_concurrency_permit(keyspace_id).await;
 
         let opts = GetObjectOptions {
             start_off: Some(ident.start_off),
@@ -349,21 +351,44 @@ impl IaManagerCore {
         }
     }
 
+    pub fn is_segment_cached(&self, ident: &FileSegmentIdent) -> Result<bool> {
+        Ok(match self.segments.get_segment(ident) {
+            Some(FileSegmentData::InMem(_)) => true,
+            Some(FileSegmentData::InStore) => self
+                .main_store
+                .exists(ident.file_id, &ident.local_filename())?,
+            None => false,
+        })
+    }
+
     pub async fn prefetch_segment(
         &self,
         ident: FileSegmentIdent,
         ftype: FileType,
         keyspace_id: u32,
     ) -> Result<()> {
-        let sem = self
-            .keyspace_concurrency
-            .entry(keyspace_id)
-            .or_insert_with(|| Arc::new(Semaphore::new(self.keyspace_concurrency_limit)))
-            .clone();
-        let _permit = sem.acquire_owned().await.unwrap();
-
         let read_at = ReadAt::new_null(ident.start_off, ident.end_off);
-        self.read_segment(ident, ftype, read_at).await
+        self.read_segment(ident, ftype, Some(keyspace_id), read_at)
+            .await
+    }
+
+    pub async fn acquire_concurrency_permit(
+        &self,
+        keyspace_id: Option<u32>,
+    ) -> (Option<OwnedSemaphorePermit>, OwnedSemaphorePermit) {
+        let ks_permit = match keyspace_id {
+            Some(keyspace_id) => {
+                let sem = self
+                    .dfs_keyspace_concurrency
+                    .entry(keyspace_id)
+                    .or_insert_with(|| Arc::new(Semaphore::new(self.dfs_keyspace_concurrency_limit)))
+                    .clone();
+                Some(sem.acquire_owned().await.unwrap())
+            }
+            None => None,
+        };
+        let global_permit = self.dfs_concurrency.clone().acquire_owned().await.unwrap();
+        (ks_permit, global_permit)
     }
 
     pub fn cache_hit_rate(&self) -> f64 {
