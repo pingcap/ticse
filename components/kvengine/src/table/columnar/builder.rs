@@ -644,48 +644,46 @@ impl ColumnarColumnBuilder {
         if self.pack_buffer.nullable && self.pack_buffer.nulls.iter().all(|&x| x == 1) {
             return None;
         }
-        if let Some(versions) = versions {
+        if let Some(versions) = &versions {
             if versions.nulls.iter().all(|&x| x == 1) {
                 return None;
             }
-        } else {
-            return None;
         }
         debug_assert!(self.pack_buffer.length() > 0);
         match tp {
             FieldTypeTp::Unspecified => {}
             FieldTypeTp::Float => {
                 return self
-                    .compute_min_max_fixed::<f32>()
+                    .compute_min_max_fixed::<f32>(versions)
                     .map(|(min, max)| (min.to_le_bytes().to_vec(), max.to_le_bytes().to_vec()));
             }
             FieldTypeTp::Double => {
                 return self
-                    .compute_min_max_fixed::<f64>()
+                    .compute_min_max_fixed::<f64>(versions)
                     .map(|(min, max)| (min.to_le_bytes().to_vec(), max.to_le_bytes().to_vec()));
             }
             FieldTypeTp::Null => {}
             FieldTypeTp::Tiny | FieldTypeTp::Short | FieldTypeTp::Int24 | FieldTypeTp::Long => {
                 return if is_unsigned {
-                    self.compute_min_max_fixed::<u32>()
+                    self.compute_min_max_fixed::<u32>(versions)
                         .map(|(min, max)| (min.to_le_bytes().to_vec(), max.to_le_bytes().to_vec()))
                 } else {
-                    self.compute_min_max_fixed::<i32>()
+                    self.compute_min_max_fixed::<i32>(versions)
                         .map(|(min, max)| (min.to_le_bytes().to_vec(), max.to_le_bytes().to_vec()))
                 };
             }
             FieldTypeTp::LongLong => {
                 return if is_unsigned {
-                    self.compute_min_max_fixed::<u64>()
+                    self.compute_min_max_fixed::<u64>(versions)
                         .map(|(min, max)| (min.to_le_bytes().to_vec(), max.to_le_bytes().to_vec()))
                 } else {
-                    self.compute_min_max_fixed::<i64>()
+                    self.compute_min_max_fixed::<i64>(versions)
                         .map(|(min, max)| (min.to_le_bytes().to_vec(), max.to_le_bytes().to_vec()))
                 };
             }
             FieldTypeTp::Duration | FieldTypeTp::Year => {
                 return self
-                    .compute_min_max_fixed::<i64>()
+                    .compute_min_max_fixed::<i64>(versions)
                     .map(|(min, max)| (min.to_le_bytes().to_vec(), max.to_le_bytes().to_vec()));
             }
             FieldTypeTp::Timestamp
@@ -695,7 +693,7 @@ impl ColumnarColumnBuilder {
             | FieldTypeTp::Bit
             | FieldTypeTp::Enum => {
                 return self
-                    .compute_min_max_fixed::<u64>()
+                    .compute_min_max_fixed::<u64>(versions)
                     .map(|(min, max)| (min.to_le_bytes().to_vec(), max.to_le_bytes().to_vec()));
             }
             FieldTypeTp::VarChar => {}
@@ -714,12 +712,18 @@ impl ColumnarColumnBuilder {
         None
     }
 
-    fn compute_min_max_fixed<T: bytemuck::AnyBitPattern + PartialOrd>(&self) -> Option<(T, T)> {
+    fn compute_min_max_fixed<T: bytemuck::AnyBitPattern + PartialOrd>(
+        &self,
+        versions: Option<&ColumnBuffer>,
+    ) -> Option<(T, T)> {
         let val_slice: &[T] = bytemuck::cast_slice(&self.pack_buffer.data_buf);
         let mut min_val = None;
         let mut max_val = None;
         for (i, val) in val_slice.iter().enumerate() {
-            if self.pack_buffer.nullable && self.pack_buffer.nulls[i] == 1 {
+            let is_deleted = versions.map_or(false, |v| v.nulls[i] == 1);
+            let is_null = self.pack_buffer.nullable && self.pack_buffer.nulls[i] == 1;
+            // Skip the deleted or null value.
+            if is_deleted || is_null {
                 continue;
             }
             if min_val.is_none() {
