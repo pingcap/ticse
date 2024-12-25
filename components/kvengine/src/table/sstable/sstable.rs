@@ -192,9 +192,12 @@ impl SsTable {
         self.file.is_sync()
     }
 
-    pub fn get_remote_segments(&self, data_bound: DataBound<'_>) -> Result<Vec<FileSegmentIdent>> {
+    pub fn get_remote_segments(
+        &self,
+        data_bound: DataBound<'_>,
+    ) -> Result<(Vec<FileSegmentIdent>, usize /* total_segments */)> {
         if self.file.is_sync() {
-            return Ok(vec![]);
+            return Ok((vec![], 0));
         }
 
         let idx = self.load_index();
@@ -717,7 +720,7 @@ impl Index {
         usize, // first_block_idx
         usize, // exclusive_last_block_idx
     ) {
-        let first_idx = self.seek_block(data_bound.upper_bound).saturating_sub(1);
+        let first_idx = self.seek_block(data_bound.lower_bound).saturating_sub(1);
         let last_exclusive_idx = if data_bound.upper_inclusive {
             self.seek_block(data_bound.upper_bound)
         } else {

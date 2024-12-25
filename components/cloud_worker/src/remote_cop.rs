@@ -14,16 +14,10 @@ use kvproto::{
     coprocessor::{DelegateRequest, Request, Response},
     tikvpb::{create_tikv, Tikv, TikvClient},
 };
-use tikv::coprocessor::{parse_request_and_handle_remote_cop, REQ_TYPE_DAG};
-use tikv_util::{deadline::Deadline, info, thd_name, time::Instant, warn};
+use tikv::coprocessor::parse_request_and_handle_remote_cop;
+use tikv_util::{info, thd_name, time::Instant, warn};
 
-use crate::{
-    metrics::{
-        REMOTE_COPR_PREFETCH_HISTOGRAM, REMOTE_COPR_REQ_HANDLE_HISTOGRAM,
-        REMOTE_COPR_SNAPSHOT_HISTOGRAM,
-    },
-    server::{get_cop_req_tag, Context},
-};
+use crate::server::{get_cop_req_tag, Context};
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -122,7 +116,6 @@ impl Tikv for CopService {
         delegate_req.set_ranges(key_ranges.into());
         delegate_req.set_start_ts(req.get_start_ts());
         let max_handle_duration = self.cfg.max_handle_duration;
-        let deadline = Deadline::from_now(max_handle_duration);
         let snap_ctx = self.ctx.get_snap_ctx(false);
         let quota_limiter = self.ctx.quota_limiter.clone();
         let peer = Some(ctx.peer());
@@ -144,18 +137,6 @@ impl Tikv for CopService {
             .await
             .map_err(|e| tikv::coprocessor::Error::Other(format!("{:?}", e)))?;
 
-            let prefetch_start = Instant::now_coarse();
-            if matches!(req.get_tp(), REQ_TYPE_DAG if snap_ctx.ia_ctx.is_enabled()) {
-                tikv::coprocessor::prefetch_ia_remote_segments(
-                    &tag,
-                    &snap_ctx,
-                    &snap_access,
-                    req.get_ranges(),
-                    deadline,
-                )
-                .await?;
-            }
-
             let snapshot = rfstore::store::RegionSnapshot::from_snapshot(snap_access);
             let process_start = Instant::now_coarse();
             let result = parse_request_and_handle_remote_cop(
@@ -171,13 +152,9 @@ impl Tikv for CopService {
                 let finish_time = Instant::now_coarse();
                 let schedule_dur = delegate_start.saturating_duration_since(handle_start);
                 let delegate_req_dur = snap_start.saturating_duration_since(delegate_start);
-                let snap_dur = prefetch_start.saturating_duration_since(snap_start);
-                let prefetch_dur = process_start.saturating_duration_since(prefetch_start);
+                let snap_dur = process_start.saturating_duration_since(snap_start);
                 let process_dur = finish_time.saturating_duration_since(process_start);
                 let handle_dur = finish_time.saturating_duration_since(handle_start);
-                REMOTE_COPR_SNAPSHOT_HISTOGRAM.observe(snap_dur.as_secs_f64());
-                REMOTE_COPR_PREFETCH_HISTOGRAM.observe(prefetch_dur.as_secs_f64());
-                REMOTE_COPR_REQ_HANDLE_HISTOGRAM.observe(handle_dur.as_secs_f64());
                 info!(
                     "finished remote cop service";
                     "tag" => tag,
@@ -186,7 +163,6 @@ impl Tikv for CopService {
                     "schedule_dur" => ?schedule_dur,
                     "delegate_req_dur" => ?delegate_req_dur,
                     "snap_dur" => ?snap_dur,
-                    "prefetch_dur" => ?prefetch_dur,
                     "process_dur" => ?process_dur,
                     "handle_dur" => ?handle_dur,
                 );

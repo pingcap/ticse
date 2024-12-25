@@ -1538,18 +1538,23 @@ impl SnapAccessCore {
     pub fn get_ia_remote_segments(
         &self,
         outer_range: (&[u8], &[u8]),
-    ) -> Result<Vec<(FileSegmentIdent, FileType)>> {
+    ) -> Result<(
+        Vec<(FileSegmentIdent, FileType)>,
+        usize, // total_segments
+    )> {
         let start_key = InnerKey::from_outer_key(outer_range.0);
         let end_key = InnerKey::from_outer_end_key(outer_range.1);
         let data_bound = DataBound::new(start_key, end_key, false);
 
         let mut segments = vec![];
+        let mut total_segments = 0;
         let tables = self.get_overlap_async_tables(data_bound);
         for t in tables {
-            let segs = t.get_remote_segments(data_bound)?;
+            let (segs, total) = t.get_remote_segments(data_bound)?;
             segments.extend(segs.into_iter().map(|ident| (ident, FileType::Sst)));
+            total_segments += total;
         }
-        Ok(segments)
+        Ok((segments, total_segments))
     }
 
     fn get_overlap_async_tables(&self, data_bound: DataBound<'_>) -> Vec<SsTable> {

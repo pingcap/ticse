@@ -198,7 +198,7 @@ impl IaFile {
         let ident = self.align_to_segment(start_off, end_off)?;
         debug!("{} read range", self.id; "start" => start_off, "end" => end_off, "ident" => %ident);
         self.mgr
-            .read_segment(ident, self.ftype, None, read_at)
+            .read_segment(ident, self.ftype, None, None, read_at)
             .await
     }
 
@@ -306,18 +306,24 @@ impl File for IaFile {
         unimplemented!()
     }
 
-    fn get_remote_segments(&self, start_off: u64, end_off: u64) -> Result<Vec<FileSegmentIdent>> {
+    fn get_remote_segments(
+        &self,
+        start_off: u64,
+        end_off: u64,
+    ) -> Result<(Vec<FileSegmentIdent>, usize /* total_segments */)> {
         let mut segments = vec![];
+        let mut total_segments = 0;
         let mut off = start_off;
         while off < end_off {
             let ident = self.align_to_segment(off, off + 1)?;
             off = ident.end_off;
 
-            if !self.mgr.is_segment_cached(&ident)? {
+            if !self.mgr.is_segment_cached(&ident) {
                 segments.push(ident);
             }
+            total_segments += 1;
         }
-        Ok(segments)
+        Ok((segments, total_segments))
     }
 }
 

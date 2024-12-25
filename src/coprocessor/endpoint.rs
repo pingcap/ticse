@@ -12,7 +12,7 @@ use async_stream::try_stream;
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::PerfLevel;
 use futures::{channel::mpsc, prelude::*};
-use futures_util::future::{try_join_all, AbortHandle, Abortable};
+use futures_util::future::try_join_all;
 use kvengine::{
     context::{IaCtx, SnapCtx},
     SnapAccess,
@@ -1166,26 +1166,33 @@ pub async fn prefetch_ia_remote_segments(
     snap_access: &SnapAccess,
     ranges: &[coppb::KeyRange],
     deadline: Deadline,
-) -> Result<()> {
+) -> Result<Option<f64> /* cache_hit */> {
     if snap_access.is_sync() {
-        return Ok(());
+        return Ok(None);
     }
     let IaCtx::Enabled(ia_mgr, _) = &snap_ctx.ia_ctx else {
         debug_assert!(false, "IA must be enabled when snap is async");
-        return Ok(());
+        return Ok(None);
     };
 
     let mut segments = vec![];
+    let mut total_segments = 0;
     for ran in ranges {
-        let segs = snap_access
+        let (segs, total) = snap_access
             .get_ia_remote_segments((ran.get_start(), ran.get_end()))
             .map_err(|err| -> Error {
-                error!("get remote segments failed"; "ran" => ?ran, "err" => ?err, "tag" => tag);
+                error!("{} get remote segments failed", tag; "range" => ?ran, "err" => ?err);
                 box_err!("get remote segments failed: {:?}", err)
             })?;
         segments.extend(segs);
+        total_segments += total;
+    }
+    if segments.is_empty() {
+        return Ok(Some(1.0));
     }
 
+    info!("{} prefetch remote segments", tag; "segments" => ?segments);
+    let prefetch_segments = segments.len();
     let _enter = ia_mgr.enter_runtime(); // To spawn tasks on runtime of `ia_mgr`.
     let keyspace_id = snap_access.get_keyspace_id();
     let mut tasks = vec![];
@@ -1193,36 +1200,30 @@ pub async fn prefetch_ia_remote_segments(
         let tag = tag.to_string();
         let mgr = ia_mgr.clone();
         let task = async move {
-            mgr.prefetch_segment(ident.clone(), ftype, keyspace_id).map_err(|err| -> Error {
-                error!("prefetch segment failed"; "ident" => %ident, "ftype" => ?ftype, "err" => ?err, "tag" => &tag);
-                box_err!("prefetch segment failed: {}: {:?}", ident, err)
+            mgr.prefetch_segment(ident.clone(), ftype, keyspace_id, deadline).map_err(|err| -> Error {
+                error!("{} prefetch segment failed", tag; "ident" => %ident, "ftype" => ?ftype, "err" => ?err);
+                if let kvengine::table::Error::DeadlineExceeded(_) = err {
+                    Error::DeadlineExceeded
+                } else {
+                    box_err!("prefetch segment failed: {}: {:?}", ident, err)
+                }
             }).await
         };
         tasks.push(tokio::spawn(task));
     }
 
-    let tasks: Vec<_> = tasks
-        .into_iter()
-        .map(|h| {
-            let (abort_handle, abort_registration) = AbortHandle::new_pair();
-            let task = Abortable::new(h, abort_registration);
-            (abort_handle, task)
-        })
-        .collect();
-    let (handles, tasks): (Vec<_>, Vec<_>) = tasks.into_iter().unzip();
-    tokio::select! {
-        _ = tokio::time::sleep_until(deadline.to_tokio_instant()) => {
-            handles.into_iter().for_each(|h| h.abort());
-            Err(Error::DeadlineExceeded)
+    match tokio::time::timeout_at(deadline.to_tokio_instant(), try_join_all(tasks)).await {
+        Ok(res) => {
+            let res = res.map_err(|err| -> Error {
+                box_err!("{} prefetch: join tasks failed: {:?}", tag, err)
+            })?;
+            res.into_iter().collect::<Result<()>>()?;
+            let cache_hit = (total_segments - prefetch_segments) as f64 / total_segments as f64;
+            info!("{} prefetch ia remote segments", tag;
+                "prefetch_segments" => prefetch_segments, "cache_hit" => cache_hit);
+            Ok(Some(cache_hit))
         }
-        res = try_join_all(tasks) => {
-            let res = res.map_err(|err| -> Error { box_err!("{} prefetch: try join all failed: {:?}", tag, err)})?;
-            for r in res {
-                let r = r.map_err(|err| -> Error { box_err!("{} prefetch: join failed: {:?}", tag, err)})?;
-                r?;
-            }
-            Ok(())
-        }
+        Err(_) => Err(Error::DeadlineExceeded),
     }
 }
 

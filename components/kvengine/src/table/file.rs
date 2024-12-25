@@ -90,8 +90,8 @@ pub trait File: Sync + Send {
         &self,
         _start_off: u64,
         _end_off: u64,
-    ) -> table::Result<Vec<FileSegmentIdent>> {
-        Ok(vec![])
+    ) -> table::Result<(Vec<FileSegmentIdent>, usize /* total_segments */)> {
+        Ok((vec![], 0))
     }
 }
 

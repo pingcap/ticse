@@ -13,7 +13,7 @@ use std::{
 use bytes::Bytes;
 use dashmap::{mapref::entry::Entry, DashMap};
 use engine_traits::GetObjectOptions;
-use tikv_util::time::Instant;
+use tikv_util::{deadline::Deadline, time::Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
@@ -233,6 +233,7 @@ impl IaManagerCore {
         ident: FileSegmentIdent,
         ftype: FileType,
         keyspace_id: Option<u32>,
+        deadline: Option<Deadline>,
         mut read_at: ReadAt<'_>,
     ) -> Result<()> {
         let (start_off, end_off) = (read_at.start_off(), read_at.end_off());
@@ -272,7 +273,7 @@ impl IaManagerCore {
             }
 
             let data = self
-                .read_segment_from_remote(&ident, ftype, keyspace_id)
+                .read_segment_from_remote(&ident, ftype, keyspace_id, deadline)
                 .await?;
             self.segments
                 .set_segment_data(ident.clone(), FileSegmentData::InMem(data.clone()));
@@ -297,8 +298,14 @@ impl IaManagerCore {
         ident: &FileSegmentIdent,
         ftype: FileType,
         keyspace_id: Option<u32>,
+        deadline: Option<Deadline>,
     ) -> Result<Bytes> {
         let _permit = self.acquire_concurrency_permit(keyspace_id).await;
+        if deadline.is_some_and(|d| d.check().is_err()) {
+            return Err(Error::DeadlineExceeded(format!(
+                "acquire concurrency permit timeout: {ident}"
+            )));
+        }
 
         let opts = GetObjectOptions {
             start_off: Some(ident.start_off),
@@ -351,14 +358,11 @@ impl IaManagerCore {
         }
     }
 
-    pub fn is_segment_cached(&self, ident: &FileSegmentIdent) -> Result<bool> {
-        Ok(match self.segments.get_segment(ident) {
-            Some(FileSegmentData::InMem(_)) => true,
-            Some(FileSegmentData::InStore) => self
-                .main_store
-                .exists(ident.file_id, &ident.local_filename())?,
-            None => false,
-        })
+    // Note: It's possible that the segment is of `SegmentData::InStore` but
+    // actually not in the store. In the condition this method will still return
+    // true.
+    pub fn is_segment_cached(&self, ident: &FileSegmentIdent) -> bool {
+        self.segments.get_segment(ident).is_some()
     }
 
     pub async fn prefetch_segment(
@@ -366,9 +370,10 @@ impl IaManagerCore {
         ident: FileSegmentIdent,
         ftype: FileType,
         keyspace_id: u32,
+        deadline: Deadline,
     ) -> Result<()> {
         let read_at = ReadAt::new_null(ident.start_off, ident.end_off);
-        self.read_segment(ident, ftype, Some(keyspace_id), read_at)
+        self.read_segment(ident, ftype, Some(keyspace_id), Some(deadline), read_at)
             .await
     }
 

@@ -46,12 +46,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
     load_data::{self, LoadDataManager},
-    metrics::{
-        REMOTE_ANALYZE_REQ_COUNTER, REMOTE_ANALYZE_RESP_SIZE, REMOTE_CHECKSUM_REQ_COUNTER,
-        REMOTE_CHECKSUM_RESP_SIZE, REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM,
-        REMOTE_COPR_DAG_REQ_COUNTER, REMOTE_COPR_DAG_RESP_SIZE, REMOTE_COPR_PREFETCH_HISTOGRAM,
-        REMOTE_COPR_REQ_HANDLE_HISTOGRAM, REMOTE_COPR_SNAPSHOT_HISTOGRAM,
-    },
+    metrics::*,
     native_br::{self, NativeBrManager},
     txn_chunk::{handle_txn_chunk, TxnChunkHandler},
     worker_limiter::WorkerLimiter,
@@ -249,7 +244,7 @@ async fn handle_remote_coprocessor(
 
     let prefetch_start = Instant::now_coarse();
     if matches!(req_type, REQ_TYPE_DAG if ctx.ia_ctx.is_enabled()) {
-        if let Err(err) = tikv::coprocessor::prefetch_ia_remote_segments(
+        match tikv::coprocessor::prefetch_ia_remote_segments(
             &tag,
             &snap_ctx,
             &snap_access,
@@ -258,9 +253,16 @@ async fn handle_remote_coprocessor(
         )
         .await
         {
-            error!("{} prefetch failed, error {:?}", tag, err);
-            let body = hyper::Body::from("prefetch segments failed");
-            return Ok(hyper::Response::builder().status(500).body(body).unwrap());
+            Ok(cache_hit) => {
+                if let Some(cache_hit) = cache_hit {
+                    REMOTE_COPR_PREFETCH_CACHE_HIT_PERCENT_HISTOGRAM.observe(cache_hit * 100.0);
+                }
+            }
+            Err(err) => {
+                error!("{} prefetch failed, error {:?}", tag, err);
+                let body = hyper::Body::from("prefetch segments failed");
+                return Ok(hyper::Response::builder().status(500).body(body).unwrap());
+            }
         }
         if deadline.check().is_err() {
             info!("prefetch timeout"; "tag" => tag);
