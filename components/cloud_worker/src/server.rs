@@ -243,7 +243,8 @@ async fn handle_remote_coprocessor(
     let snap_access = snap_access_res.unwrap();
 
     let prefetch_start = Instant::now_coarse();
-    if matches!(req_type, REQ_TYPE_DAG if ctx.ia_ctx.is_enabled()) {
+    // if matches!(req_type, REQ_TYPE_DAG if ctx.ia_ctx.is_enabled()) {
+    if ctx.ia_ctx.is_enabled() {
         match tikv::coprocessor::prefetch_ia_remote_segments(
             &tag,
             &snap_ctx,

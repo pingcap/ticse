@@ -204,7 +204,8 @@ impl ReadPoolHandle {
                 if priority != CommandPri::High && running_tasks.get() as usize >= *max_tasks {
                     // let metric = running_tasks.get();
                     // let running_tasks = RUNNING_TASKS.deref();
-                    // panic!("unified read pool is full: {}: {:?}", metric, running_tasks);
+                    // panic!("unified read pool is full: {}: {:?}", metric,
+                    // running_tasks);
                     // TODO: uncomment it when scheduler leak issue is fixed.
                     // return Err(ReadPoolError::UnifiedReadPoolFull);
                 }
