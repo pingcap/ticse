@@ -344,7 +344,12 @@ impl ColumnarTableBuilder {
             .append(&block.versions, None, start_offset, end_offset);
         for (i, col_buf) in block.columns.iter().enumerate() {
             let col_builder = &mut self.column_builders[i];
-            col_builder.append(col_buf, Some(&block.versions), start_offset, end_offset);
+            col_builder.append(
+                col_buf,
+                Some(self.version_builder.get_del_marks()),
+                start_offset,
+                end_offset,
+            );
         }
         for i in start_offset..end_offset {
             self.max_version = max(self.max_version, block.versions.get_version(i))
@@ -370,14 +375,13 @@ impl ColumnarTableBuilder {
             self.handle_builder.handle_index.push(next_handle);
         };
         self.compressed_handle_index = self.handle_builder.build_handle_index();
+        self.version_builder.finish_pack(None);
         for col_builder in &mut self.column_builders {
-            col_builder.finish_pack(Some(&self.version_builder.pack_buffer));
+            col_builder.finish_pack(Some(self.version_builder.get_del_marks()));
         }
         for col_builder in &mut self.column_builders {
             col_builder.finish_min_max_pack();
         }
-        // Finish version builder at last to keep the pack buffer valid.
-        self.version_builder.finish_pack(None);
         add_property(
             &mut self.properties,
             PROP_KEY_MAX_VERSION.as_bytes(),
@@ -482,6 +486,7 @@ pub struct ColumnarColumnBuilder {
     compressed_buf: Vec<u8>,
     compressed_packs: Vec<Vec<u8>>,
     estimated_size: usize,
+    del_marks: Vec<u8>, // Save the deleted marks if this is a version column.
 }
 
 #[derive(Default, Copy, Clone, Debug)]
@@ -521,13 +526,14 @@ impl ColumnarColumnBuilder {
             compressed_buf: vec![],
             compressed_packs: vec![],
             estimated_size: 0,
+            del_marks: vec![],
         }
     }
 
     pub(crate) fn append(
         &mut self,
         input: &ColumnBuffer,
-        versions: Option<&ColumnBuffer>,
+        del_marks: Option<&[u8]>,
         row_offset: usize,
         row_end_off: usize,
     ) {
@@ -542,11 +548,17 @@ impl ColumnarColumnBuilder {
             let current_end_offset = std::cmp::min(row_end_off, limited_end_offset);
             self.pack_buffer
                 .append(input, current_offset, current_end_offset);
+            // If this is a version column, push the del_marks to builder.
+            if self.is_version_builder() {
+                assert!(del_marks.is_none());
+                self.del_marks
+                    .extend_from_slice(&input.nulls[current_offset..current_end_offset]);
+            }
             self.row_count += (current_end_offset - current_offset) as u32;
             if self.pack_buffer.length() >= self.pack_max_row_count
                 || self.pack_buffer.data_size() >= self.pack_max_size
             {
-                self.finish_pack(versions);
+                self.finish_pack(del_marks);
             }
             current_offset = current_end_offset;
         }
@@ -575,7 +587,15 @@ impl ColumnarColumnBuilder {
         row_end_off
     }
 
-    fn finish_pack(&mut self, versions: Option<&ColumnBuffer>) {
+    pub(crate) fn get_del_marks(&self) -> &[u8] {
+        &self.del_marks
+    }
+
+    fn is_version_builder(&self) -> bool {
+        self.col_meta.col_info.get_column_id() == VERSION_COL_ID as i64
+    }
+
+    fn finish_pack(&mut self, del_marks: Option<&[u8]>) {
         let current_length = self.pack_buffer.length();
         if current_length == 0 {
             return;
@@ -588,11 +608,14 @@ impl ColumnarColumnBuilder {
             self.max_handle.extend_from_slice(last_handle);
         }
         self.fill_uncompressed_buf();
+        let (total_len, offset) = self.col_meta.pack_offsets.end_offset();
         if let Some(mut min_max) = self.col_meta.min_max.take() {
             let has_null =
                 self.pack_buffer.nullable && self.pack_buffer.nulls.iter().any(|&x| x == 1);
             min_max.push_has_null(has_null);
-            if let Some((min, max)) = self.compute_min_max(versions) {
+            if let Some((min, max)) = self
+                .compute_min_max(del_marks.map(|v| &v[offset as usize..self.row_count as usize]))
+            {
                 min_max.push_value(&min);
                 min_max.push_value(&max);
                 min_max.push_has_value(true);
@@ -604,7 +627,7 @@ impl ColumnarColumnBuilder {
             self.col_meta.min_max = Some(min_max);
         }
         let pack = self.compress_pack();
-        let (total_len, _) = self.col_meta.pack_offsets.end_offset();
+
         self.col_meta
             .pack_offsets
             .push(total_len + pack.len() as u32, self.row_count);
@@ -638,7 +661,7 @@ impl ColumnarColumnBuilder {
         }
     }
 
-    fn compute_min_max(&self, versions: Option<&ColumnBuffer>) -> Option<(Vec<u8>, Vec<u8>)> {
+    fn compute_min_max(&self, del_marks: Option<&[u8]>) -> Option<(Vec<u8>, Vec<u8>)> {
         let tp = FieldTypeTp::from_i32(self.col_meta.col_info.get_tp()).unwrap();
         let is_unsigned = get_unsigned(&self.col_meta.col_info);
         debug_assert!(self.pack_buffer.length() > 0);
@@ -646,36 +669,36 @@ impl ColumnarColumnBuilder {
             FieldTypeTp::Unspecified => {}
             FieldTypeTp::Float => {
                 return self
-                    .compute_min_max_fixed::<f32>(versions)
+                    .compute_min_max_fixed::<f32>(del_marks)
                     .map(|(min, max)| (min.to_le_bytes().to_vec(), max.to_le_bytes().to_vec()));
             }
             FieldTypeTp::Double => {
                 return self
-                    .compute_min_max_fixed::<f64>(versions)
+                    .compute_min_max_fixed::<f64>(del_marks)
                     .map(|(min, max)| (min.to_le_bytes().to_vec(), max.to_le_bytes().to_vec()));
             }
             FieldTypeTp::Null => {}
             FieldTypeTp::Tiny | FieldTypeTp::Short | FieldTypeTp::Int24 | FieldTypeTp::Long => {
                 return if is_unsigned {
-                    self.compute_min_max_fixed::<u32>(versions)
+                    self.compute_min_max_fixed::<u32>(del_marks)
                         .map(|(min, max)| (min.to_le_bytes().to_vec(), max.to_le_bytes().to_vec()))
                 } else {
-                    self.compute_min_max_fixed::<i32>(versions)
+                    self.compute_min_max_fixed::<i32>(del_marks)
                         .map(|(min, max)| (min.to_le_bytes().to_vec(), max.to_le_bytes().to_vec()))
                 };
             }
             FieldTypeTp::LongLong => {
                 return if is_unsigned {
-                    self.compute_min_max_fixed::<u64>(versions)
+                    self.compute_min_max_fixed::<u64>(del_marks)
                         .map(|(min, max)| (min.to_le_bytes().to_vec(), max.to_le_bytes().to_vec()))
                 } else {
-                    self.compute_min_max_fixed::<i64>(versions)
+                    self.compute_min_max_fixed::<i64>(del_marks)
                         .map(|(min, max)| (min.to_le_bytes().to_vec(), max.to_le_bytes().to_vec()))
                 };
             }
             FieldTypeTp::Duration | FieldTypeTp::Year => {
                 return self
-                    .compute_min_max_fixed::<i64>(versions)
+                    .compute_min_max_fixed::<i64>(del_marks)
                     .map(|(min, max)| (min.to_le_bytes().to_vec(), max.to_le_bytes().to_vec()));
             }
             FieldTypeTp::Timestamp
@@ -685,7 +708,7 @@ impl ColumnarColumnBuilder {
             | FieldTypeTp::Bit
             | FieldTypeTp::Enum => {
                 return self
-                    .compute_min_max_fixed::<u64>(versions)
+                    .compute_min_max_fixed::<u64>(del_marks)
                     .map(|(min, max)| (min.to_le_bytes().to_vec(), max.to_le_bytes().to_vec()));
             }
             FieldTypeTp::VarChar => {}
@@ -706,13 +729,13 @@ impl ColumnarColumnBuilder {
 
     fn compute_min_max_fixed<T: bytemuck::AnyBitPattern + PartialOrd>(
         &self,
-        versions: Option<&ColumnBuffer>,
+        del_marks: Option<&[u8]>,
     ) -> Option<(T, T)> {
         let val_slice: &[T] = bytemuck::cast_slice(&self.pack_buffer.data_buf);
         let mut min_val = None;
         let mut max_val = None;
         for (i, val) in val_slice.iter().enumerate() {
-            let is_deleted = versions.map_or(false, |v| v.nulls[i] == 1);
+            let is_deleted = del_marks.map_or(false, |v| v[i] == 1);
             let is_null = self.pack_buffer.nullable && self.pack_buffer.nulls[i] == 1;
             // Skip the deleted or null value.
             if is_deleted || is_null {
