@@ -1187,11 +1187,14 @@ pub async fn prefetch_ia_remote_segments(
         segments.extend(segs);
         total_segments += total;
     }
+
     if segments.is_empty() {
         return Ok(Some(1.0));
     }
-
+    segments.sort();
+    segments.dedup();
     info!("{} prefetch remote segments", tag; "segments" => ?segments);
+
     let prefetch_segments = segments.len();
     let _enter = ia_mgr.enter_runtime(); // To spawn tasks on runtime of `ia_mgr`.
     let keyspace_id = snap_access.get_keyspace_id();
