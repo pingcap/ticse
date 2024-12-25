@@ -201,6 +201,10 @@ impl IaManagerCore {
         self.runtime.enter()
     }
 
+    pub fn get_dfs(&self) -> &dyn Dfs {
+        &self.s3fs
+    }
+
     pub(crate) fn segment_size(&self) -> i64 {
         self.segment_size
     }

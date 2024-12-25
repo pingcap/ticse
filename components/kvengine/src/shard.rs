@@ -361,6 +361,7 @@ impl Shard {
                 }
             }
 
+            // TODO: Cache L0 tables in local disk when IA is enabled.
             let fs = ctx.dfs.clone();
             let tx = result_tx.clone();
             let fm = fm.clone();
@@ -382,7 +383,7 @@ impl Shard {
                         fm.file_type,
                         fm.table_meta_off as u64,
                         data_dir.deref(),
-                        fs.as_ref(),
+                        ia_mgr.get_dfs(),
                     )
                     .await
                     .map(|data| (data, Some(ia_mgr)))

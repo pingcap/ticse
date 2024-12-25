@@ -227,7 +227,7 @@ async fn handle_remote_coprocessor(
 
     let req_type = cop_req.get_tp();
     let snap_start = Instant::now_coarse();
-    let use_cache_fs = matches!(req_type, REQ_TYPE_DAG if !ctx.ia_ctx.is_enabled());
+    let use_cache_fs = matches!(req_type, REQ_TYPE_DAG);
     let snap_ctx = ctx.get_snap_ctx(use_cache_fs);
     let snap_access_res =
         SnapAccess::construct_snapshot(&tag, &snap_ctx, mem_data, snap_data).await;
