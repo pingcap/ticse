@@ -641,14 +641,6 @@ impl ColumnarColumnBuilder {
     fn compute_min_max(&self, versions: Option<&ColumnBuffer>) -> Option<(Vec<u8>, Vec<u8>)> {
         let tp = FieldTypeTp::from_i32(self.col_meta.col_info.get_tp()).unwrap();
         let is_unsigned = get_unsigned(&self.col_meta.col_info);
-        if self.pack_buffer.nullable && self.pack_buffer.nulls.iter().all(|&x| x == 1) {
-            return None;
-        }
-        if let Some(versions) = &versions {
-            if versions.nulls.iter().all(|&x| x == 1) {
-                return None;
-            }
-        }
         debug_assert!(self.pack_buffer.length() > 0);
         match tp {
             FieldTypeTp::Unspecified => {}
