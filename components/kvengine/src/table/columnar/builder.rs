@@ -340,11 +340,15 @@ impl ColumnarTableBuilder {
         end_offset = self
             .handle_builder
             .append_handle(&block.handles, start_offset, end_offset);
-        self.version_builder
-            .append(&block.versions, start_offset, end_offset);
+        self.version_builder.append(
+            &block.versions,
+            Some(&block.versions),
+            start_offset,
+            end_offset,
+        );
         for (i, col_buf) in block.columns.iter().enumerate() {
             let col_builder = &mut self.column_builders[i];
-            col_builder.append(col_buf, start_offset, end_offset);
+            col_builder.append(col_buf, Some(&block.versions), start_offset, end_offset);
         }
         for i in start_offset..end_offset {
             self.max_version = max(self.max_version, block.versions.get_version(i))
@@ -353,7 +357,7 @@ impl ColumnarTableBuilder {
     }
 
     fn finish_table(&mut self) {
-        self.handle_builder.finish_pack();
+        self.handle_builder.finish_pack(None);
         // handle index add the handle next to the max handle
         // to avoid out of range seek load the last pack.
         if self.handle_builder.col_meta.fixed_size > 0 {
@@ -370,15 +374,14 @@ impl ColumnarTableBuilder {
             self.handle_builder.handle_index.push(next_handle);
         };
         self.compressed_handle_index = self.handle_builder.build_handle_index();
-        self.version_builder.finish_pack();
-        self.version_builder.finish_null_map_pack();
         for col_builder in &mut self.column_builders {
-            col_builder.finish_pack();
+            col_builder.finish_pack(Some(&self.version_builder.pack_buffer));
         }
         for col_builder in &mut self.column_builders {
             col_builder.finish_min_max_pack();
-            col_builder.finish_null_map_pack();
         }
+        // Finish version builder at last to keep the pack buffer valid.
+        self.version_builder.finish_pack(None);
         add_property(
             &mut self.properties,
             PROP_KEY_MAX_VERSION.as_bytes(),
@@ -525,7 +528,13 @@ impl ColumnarColumnBuilder {
         }
     }
 
-    pub(crate) fn append(&mut self, input: &ColumnBuffer, row_offset: usize, row_end_off: usize) {
+    pub(crate) fn append(
+        &mut self,
+        input: &ColumnBuffer,
+        versions: Option<&ColumnBuffer>,
+        row_offset: usize,
+        row_end_off: usize,
+    ) {
         let mut current_offset = row_offset;
         while current_offset < row_end_off {
             let pack_remain = self.pack_max_row_count - self.pack_buffer.length();
@@ -541,7 +550,7 @@ impl ColumnarColumnBuilder {
             if self.pack_buffer.length() >= self.pack_max_row_count
                 || self.pack_buffer.data_size() >= self.pack_max_size
             {
-                self.finish_pack();
+                self.finish_pack(versions);
             }
             current_offset = current_end_offset;
         }
@@ -560,7 +569,7 @@ impl ColumnarColumnBuilder {
             if current_length >= self.pack_max_row_count {
                 let last_handle = self.pack_buffer.get_not_null_value(current_length - 1);
                 if last_handle != handle {
-                    self.finish_pack();
+                    self.finish_pack(None);
                     return i;
                 }
             }
@@ -570,7 +579,7 @@ impl ColumnarColumnBuilder {
         row_end_off
     }
 
-    fn finish_pack(&mut self) {
+    fn finish_pack(&mut self, versions: Option<&ColumnBuffer>) {
         let current_length = self.pack_buffer.length();
         if current_length == 0 {
             return;
@@ -584,12 +593,17 @@ impl ColumnarColumnBuilder {
         }
         self.fill_uncompressed_buf();
         if let Some(mut min_max) = self.col_meta.min_max.take() {
-            if let Some((min, max)) = self.compute_min_max() {
+            let has_null =
+                self.pack_buffer.nullable && self.pack_buffer.nulls.iter().any(|&x| x == 1);
+            min_max.push_has_null(has_null);
+            if let Some((min, max)) = self.compute_min_max(versions) {
                 min_max.push_value(&min);
                 min_max.push_value(&max);
+                min_max.push_has_value(true);
             } else {
                 min_max.push_null();
                 min_max.push_null();
+                min_max.push_has_value(false);
             }
             self.col_meta.min_max = Some(min_max);
         }
@@ -598,11 +612,6 @@ impl ColumnarColumnBuilder {
         self.col_meta
             .pack_offsets
             .push(total_len + pack.len() as u32, self.row_count);
-        if self.col_meta.nullable {
-            self.col_meta
-                .null_map
-                .extend_from_slice(&self.pack_buffer.nulls);
-        }
         self.estimated_size += pack.len();
         self.compressed_packs.push(pack);
         self.pack_buffer.reset();
@@ -625,26 +634,25 @@ impl ColumnarColumnBuilder {
         compress_pack(&self.uncompressed_buf, &mut self.compressed_buf)
     }
 
-    fn finish_null_map_pack(&mut self) {
-        if self.col_meta.nullable {
-            let compressed_buf = compress_pack(&self.col_meta.null_map, &mut self.compressed_buf);
-            self.col_meta.compressed_null_map_pack = compressed_buf;
-        }
-    }
-
     fn finish_min_max_pack(&mut self) {
-        if let Some(min_max_buf) = self.col_meta.min_max.take() {
-            self.pack_buffer = min_max_buf;
-            self.fill_uncompressed_buf();
+        if let Some(min_max) = self.col_meta.min_max.take() {
+            min_max.write_to(&mut self.uncompressed_buf);
             let compressed_buf = self.compress_pack();
             self.col_meta.compressed_min_max_pack = compressed_buf;
         }
     }
 
-    fn compute_min_max(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+    fn compute_min_max(&self, versions: Option<&ColumnBuffer>) -> Option<(Vec<u8>, Vec<u8>)> {
         let tp = FieldTypeTp::from_i32(self.col_meta.col_info.get_tp()).unwrap();
         let is_unsigned = get_unsigned(&self.col_meta.col_info);
         if self.pack_buffer.nullable && self.pack_buffer.nulls.iter().all(|&x| x == 1) {
+            return None;
+        }
+        if let Some(versions) = versions {
+            if versions.nulls.iter().all(|&x| x == 1) {
+                return None;
+            }
+        } else {
             return None;
         }
         debug_assert!(self.pack_buffer.length() > 0);

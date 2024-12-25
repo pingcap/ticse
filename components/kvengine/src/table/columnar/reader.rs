@@ -302,13 +302,6 @@ impl ColumnarColumnReader {
                 &mut self.decryption_buf,
             )
             .await?;
-        // fill nulls from null_map in ColumnMeta.
-        if self.col_meta.nullable {
-            self.pack_buffer.nulls.truncate(0);
-            self.pack_buffer.nulls.extend_from_slice(
-                &self.col_meta.null_map[pack_row_start as usize..pack_row_end as usize],
-            );
-        }
         self.pack_idx = pack_idx;
         self.pack_row_start = pack_row_start as usize;
         self.pack_row_end = pack_row_end as usize;
