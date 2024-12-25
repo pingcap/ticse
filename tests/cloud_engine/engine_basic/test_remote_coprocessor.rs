@@ -45,6 +45,7 @@ use tidb_query_datatype::{
 use tikv::coprocessor::{REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
+    deadline::Deadline,
     info,
     quota_limiter::QuotaLimiter,
 };
@@ -2616,11 +2617,22 @@ impl<'a> DagTest<'a> {
             )
             .await
             .unwrap();
+
+            if self.snap_ctx.ia_ctx.is_enabled() {
+                tikv::coprocessor::prefetch_ia_remote_segments(
+                    &tag,
+                    &self.snap_ctx,
+                    &snap_access,
+                    req.get_ranges(),
+                    Deadline::from_now(Duration::from_secs(60)),
+                )
+                .await
+                .unwrap();
+            }
+
             let snap = RegionSnapshot::from_snapshot(snap_access);
 
             tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
-                &tag,
-                &self.snap_ctx,
                 req,
                 None,
                 std::time::Duration::new(1, 0),

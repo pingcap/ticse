@@ -13,7 +13,10 @@ use concurrency_manager::ConcurrencyManager;
 use engine_traits::PerfLevel;
 use futures::{channel::mpsc, prelude::*};
 use futures_util::future::{try_join_all, AbortHandle, Abortable};
-use kvengine::context::{IaCtx, SnapCtx};
+use kvengine::{
+    context::{IaCtx, SnapCtx},
+    SnapAccess,
+};
 use kvproto::{
     coprocessor as coppb, errorpb, kvrpcpb,
     kvrpcpb::{ScanDetailV2, TimeDetail},
@@ -946,8 +949,6 @@ impl<E: Engine> Endpoint<E> {
 }
 
 pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
-    tag: &str,
-    snap_ctx: &SnapCtx,
     req: coppb::Request,
     peer: Option<String>,
     max_handle_duration: Duration,
@@ -957,8 +958,6 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
     let api_version = req.get_context().get_api_version();
     dispatch_api_version!(api_version, {
         parse_request_and_handle_remote_cop_impl::<S, API>(
-            tag,
-            snap_ctx,
             req,
             peer,
             max_handle_duration,
@@ -970,8 +969,6 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
 }
 
 pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: KvFormat>(
-    tag: &str,
-    snap_ctx: &SnapCtx,
     mut req: coppb::Request,
     peer: Option<String>,
     max_handle_duration: Duration,
@@ -1007,13 +1004,13 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
             if start_ts == 0 {
                 start_ts = dag.get_start_ts_fallback();
             }
-            let req_tag = if table_scan {
+            let tag = if table_scan {
                 ReqTag::select
             } else {
                 ReqTag::index
             };
             req_ctx = ReqContext::new(
-                req_tag,
+                tag,
                 context,
                 ranges,
                 max_handle_duration,
@@ -1025,7 +1022,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
             );
             let data_version = snap.ext().get_data_version();
             let store = CloudStore::new(
-                snap.clone(),
+                snap,
                 start_ts,
                 req_ctx.bypass_locks.clone(),
                 !req_ctx.context.get_not_fill_cache(),
@@ -1034,7 +1031,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 0 => None,
                 i => Some(i),
             };
-            let handler = dag::DagHandlerBuilder::new(
+            dag::DagHandlerBuilder::new(
                 dag,
                 req_ctx.ranges.clone(),
                 store,
@@ -1046,11 +1043,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 quota_limiter,
             )
             .data_version(data_version)
-            .build::<F>()?;
-
-            prefetch_ia_remote_segments(tag, snap_ctx, snap, &req_ctx.ranges, req_ctx.deadline)
-                .await?;
-            handler
+            .build::<F>()?
         }
         REQ_TYPE_ANALYZE => {
             let analyze = {
@@ -1167,19 +1160,16 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     Ok(resp)
 }
 
-async fn prefetch_ia_remote_segments<S: 'static + Snapshot>(
+pub async fn prefetch_ia_remote_segments(
     tag: &str,
     snap_ctx: &SnapCtx,
-    snap: S,
+    snap_access: &SnapAccess,
     ranges: &[coppb::KeyRange],
     deadline: Deadline,
 ) -> Result<()> {
-    if snap.is_sync() {
+    if snap_access.is_sync() {
         return Ok(());
     }
-    let Some(snap_access) = snap.get_kvengine_snap() else {
-        return Ok(());
-    };
     let IaCtx::Enabled(ia_mgr, _) = &snap_ctx.ia_ctx else {
         debug_assert!(false, "IA must be enabled when snap is async");
         return Ok(());
