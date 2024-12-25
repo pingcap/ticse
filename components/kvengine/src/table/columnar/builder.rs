@@ -340,12 +340,8 @@ impl ColumnarTableBuilder {
         end_offset = self
             .handle_builder
             .append_handle(&block.handles, start_offset, end_offset);
-        self.version_builder.append(
-            &block.versions,
-            Some(&block.versions),
-            start_offset,
-            end_offset,
-        );
+        self.version_builder
+            .append(&block.versions, None, start_offset, end_offset);
         for (i, col_buf) in block.columns.iter().enumerate() {
             let col_builder = &mut self.column_builders[i];
             col_builder.append(col_buf, Some(&block.versions), start_offset, end_offset);
