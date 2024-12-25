@@ -34,6 +34,7 @@ mod native_backup;
 mod replica_read;
 mod transaction;
 mod truncate_ts;
+mod merged_engine;
 
 static NODE_ALLOCATOR: AtomicU16 = AtomicU16::new(1);
 
