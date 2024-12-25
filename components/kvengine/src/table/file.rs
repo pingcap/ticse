@@ -83,9 +83,7 @@ pub trait File: Sync + Send {
     fn mmap(&self) -> table::Result<MmapData>;
 
     /// `get_remote_segments` returns the remote segments of the file. Used for
-    /// prefetching.
-    ///
-    /// Available for IA files only.
+    /// prefetching. Available for IA files only.
     fn get_remote_segments(
         &self,
         _start_off: u64,

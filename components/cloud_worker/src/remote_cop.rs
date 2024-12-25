@@ -136,8 +136,8 @@ impl Tikv for CopService {
             )
             .await
             .map_err(|e| tikv::coprocessor::Error::Other(format!("{:?}", e)))?;
-
             let snapshot = rfstore::store::RegionSnapshot::from_snapshot(snap_access);
+
             let process_start = Instant::now_coarse();
             let result = parse_request_and_handle_remote_cop(
                 req,
@@ -150,7 +150,7 @@ impl Tikv for CopService {
 
             if let Ok(response) = &result {
                 let finish_time = Instant::now_coarse();
-                let schedule_dur = delegate_start.saturating_duration_since(handle_start);
+                let wait_dur = delegate_start.saturating_duration_since(handle_start);
                 let delegate_req_dur = snap_start.saturating_duration_since(delegate_start);
                 let snap_dur = process_start.saturating_duration_since(snap_start);
                 let process_dur = finish_time.saturating_duration_since(process_start);
@@ -160,7 +160,7 @@ impl Tikv for CopService {
                     "tag" => tag,
                     "resp_size" => response.data.len(),
                     "max_handle_duration" => ?max_handle_duration,
-                    "schedule_dur" => ?schedule_dur,
+                    "wait_dur" => ?wait_dur,
                     "delegate_req_dur" => ?delegate_req_dur,
                     "snap_dur" => ?snap_dur,
                     "process_dur" => ?process_dur,

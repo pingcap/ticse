@@ -30,52 +30,36 @@ use crate::{
     try_some,
 };
 
-pub(crate) enum ReadAt<'a> {
-    Buf {
-        buf: &'a mut [u8],
-        offset: u64,
-    },
-    /// `Null` request the specified range of data but do not actually read it.
-    /// It is used to prefetch data from remote.
-    Null {
-        start_off: u64,
-        end_off: u64,
-    },
+/// `buf` can be empty, which means to request the specified range of data but
+/// do not actually read it. Used to prefetch segments from remote.
+pub(crate) struct ReadAt<'a> {
+    buf: &'a mut [u8],
+    offset: u64,
 }
 
 impl<'a> ReadAt<'a> {
     pub(crate) fn new(buf: &'a mut [u8], offset: u64) -> Self {
-        Self::Buf { buf, offset }
-    }
-
-    pub(crate) fn new_null(start_off: u64, end_off: u64) -> Self {
-        Self::Null { start_off, end_off }
+        Self { buf, offset }
     }
 
     pub(crate) fn start_off(&self) -> u64 {
-        match self {
-            Self::Buf { offset, .. } => *offset,
-            Self::Null { start_off, .. } => *start_off,
-        }
+        self.offset
     }
 
     pub(crate) fn end_off(&self) -> u64 {
-        match self {
-            Self::Buf { buf, offset } => *offset + buf.len() as u64,
-            Self::Null { end_off, .. } => *end_off,
-        }
+        self.offset + self.buf.len() as u64
     }
 
     fn read_from_segment_bytes(&mut self, ident: &FileSegmentIdent, seg_data: &Bytes) {
         let (start_off, end_off) = (self.start_off(), self.end_off());
         debug_assert!(
-            start_off < end_off && ident.start_off <= start_off && end_off <= ident.end_off
+            start_off <= end_off && ident.start_off <= start_off && end_off <= ident.end_off
         );
-        if let Self::Buf { buf, .. } = self {
+        if !self.buf.is_empty() {
             let seg_slice = seg_data.slice(
                 (start_off - ident.start_off) as usize..(end_off - ident.start_off) as usize,
             );
-            buf.copy_from_slice(&seg_slice);
+            self.buf.copy_from_slice(&seg_slice);
         }
     }
 }
@@ -241,7 +225,7 @@ impl IaManagerCore {
         mut read_at: ReadAt<'_>,
     ) -> Result<()> {
         let (start_off, end_off) = (read_at.start_off(), read_at.end_off());
-        if start_off >= end_off || start_off < ident.start_off || ident.end_off < end_off {
+        if start_off > end_off || start_off < ident.start_off || ident.end_off < end_off {
             debug_assert!(
                 false,
                 "invalid range, segment {:?}, range: {}-{}",
@@ -342,28 +326,26 @@ impl IaManagerCore {
         Ok(res)
     }
 
+    // Note: when `read_at.buf` is empty, the existence of segment is not checked.
     fn read_segment_from_local_store(
         &self,
         ident: &FileSegmentIdent,
         read_at: &mut ReadAt<'_>,
     ) -> Result<Option<()>> {
         debug!("read segment from local"; "ident" => %ident);
-        match read_at {
-            ReadAt::Buf { buf, offset } => self.main_store.read_at(
-                ident.file_id,
-                &ident.local_filename(),
-                buf,
-                *offset - ident.start_off,
-            ),
-            ReadAt::Null { .. } => self
-                .main_store
-                .exists(ident.file_id, &ident.local_filename())
-                .map(|x| x.then_some(())),
+        if read_at.buf.is_empty() {
+            return Ok(Some(()));
         }
+        self.main_store.read_at(
+            ident.file_id,
+            &ident.local_filename(),
+            read_at.buf,
+            read_at.offset - ident.start_off,
+        )
     }
 
     // Note: It's possible that the segment is of `SegmentData::InStore` but
-    // actually not in the store. In the condition this method will still return
+    // actually not existed. In such condition this method will still return
     // true.
     pub fn is_segment_cached(&self, ident: &FileSegmentIdent) -> bool {
         self.segments.get_segment(ident).is_some()
@@ -376,7 +358,8 @@ impl IaManagerCore {
         keyspace_id: u32,
         deadline: Deadline,
     ) -> Result<()> {
-        let read_at = ReadAt::new_null(ident.start_off, ident.end_off);
+        let mut buf: [u8; 0] = [];
+        let read_at = ReadAt::new(buf.as_mut_slice(), ident.start_off);
         self.read_segment(ident, ftype, Some(keyspace_id), Some(deadline), read_at)
             .await
     }
@@ -385,7 +368,7 @@ impl IaManagerCore {
         &self,
         keyspace_id: Option<u32>,
     ) -> (Option<OwnedSemaphorePermit>, OwnedSemaphorePermit) {
-        let ks_permit = match keyspace_id {
+        let keyspace_permit = match keyspace_id {
             Some(keyspace_id) => {
                 let sem = self
                     .dfs_keyspace_concurrency
@@ -399,7 +382,7 @@ impl IaManagerCore {
             None => None,
         };
         let global_permit = self.dfs_concurrency.clone().acquire_owned().await.unwrap();
-        (ks_permit, global_permit)
+        (keyspace_permit, global_permit)
     }
 
     pub fn cache_hit_rate(&self) -> f64 {
