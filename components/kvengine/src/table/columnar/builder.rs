@@ -627,9 +627,7 @@ impl ColumnarColumnBuilder {
 
     fn finish_null_map_pack(&mut self) {
         if self.col_meta.nullable {
-            self.uncompressed_buf.clear();
-            self.uncompressed_buf = std::mem::take(&mut self.col_meta.null_map);
-            let compressed_buf = self.compress_pack();
+            let compressed_buf = compress_pack(&self.col_meta.null_map, &mut self.compressed_buf);
             self.col_meta.compressed_null_map_pack = compressed_buf;
         }
     }
