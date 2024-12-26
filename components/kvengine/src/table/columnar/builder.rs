@@ -610,7 +610,7 @@ impl ColumnarColumnBuilder {
         self.fill_uncompressed_buf();
         let (total_len, offset) = self.col_meta.pack_offsets.end_offset();
         if let Some(mut min_max) = self.col_meta.min_max.take() {
-            let del_marks = del_marks.map(|v| &v[offset as usize..self.row_count as usize]);
+            let del_marks = &del_marks.unwrap()[offset as usize..self.row_count as usize];
             // If there is any null value and not deleted, we should set has_null to true.
             let has_null = self.pack_buffer.nullable
                 && self
@@ -618,7 +618,7 @@ impl ColumnarColumnBuilder {
                     .nulls
                     .iter()
                     .enumerate()
-                    .any(|(i, &x)| x == 1 && del_marks.map_or(true, |m| m[i] == 0));
+                    .any(|(i, &x)| x == 1 && del_marks[i] == 0);
             min_max.push_has_null(has_null);
             if let Some((min, max)) = self.compute_min_max(del_marks) {
                 min_max.push_value(&min);
@@ -666,7 +666,7 @@ impl ColumnarColumnBuilder {
         }
     }
 
-    fn compute_min_max(&self, del_marks: Option<&[u8]>) -> Option<(Vec<u8>, Vec<u8>)> {
+    fn compute_min_max(&self, del_marks: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
         let tp = FieldTypeTp::from_i32(self.col_meta.col_info.get_tp()).unwrap();
         let is_unsigned = get_unsigned(&self.col_meta.col_info);
         debug_assert!(self.pack_buffer.length() > 0);
@@ -734,13 +734,13 @@ impl ColumnarColumnBuilder {
 
     fn compute_min_max_fixed<T: bytemuck::AnyBitPattern + PartialOrd>(
         &self,
-        del_marks: Option<&[u8]>,
+        del_marks: &[u8],
     ) -> Option<(T, T)> {
         let val_slice: &[T] = bytemuck::cast_slice(&self.pack_buffer.data_buf);
         let mut min_val = None;
         let mut max_val = None;
         for (i, val) in val_slice.iter().enumerate() {
-            let is_deleted = del_marks.map_or(false, |v| v[i] == 1);
+            let is_deleted = del_marks[i] == 1;
             let is_null = self.pack_buffer.nullable && self.pack_buffer.nulls[i] == 1;
             // Skip the deleted or null value.
             if is_deleted || is_null {
