@@ -8,6 +8,7 @@ mod test_jepsen;
 mod test_load_data;
 mod test_native_br;
 mod test_tidb;
+mod test_tpc;
 mod test_txn_file;
 mod test_unique;
 mod test_upgrade;

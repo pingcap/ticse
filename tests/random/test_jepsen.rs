@@ -1,6 +1,10 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{fmt, sync::atomic::Ordering::Relaxed, time::Duration};
+use std::{
+    fmt,
+    sync::atomic::{Ordering, Ordering::Relaxed},
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use futures::future::join_all;
@@ -10,6 +14,7 @@ use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster};
 use tikv_util::{error, info, time::Instant};
 
 use crate::{
+    env_param,
     sql_util::{
         gen_padding, get_engine_hint, is_error_retryable, retry_or_panic,
         wait_tiflash_or_columnar_replicas_available, DEADLOCK_ERR_MSG, MAX_PADDING_SIZE,
@@ -302,4 +307,15 @@ where
         })
         .collect::<Vec<_>>();
     Ok(accounts)
+}
+
+pub(crate) fn check_jepsen() {
+    let jepsen_txns = JEPSEN_BANK_TXN_COUNTER.load(Ordering::Relaxed);
+    let threshold = env_param("JEPSEN_TXNS_THRESHOLD", 100);
+    assert!(
+        jepsen_txns >= threshold,
+        "Jepsen transactions are too few: {} (threshold: {})",
+        jepsen_txns,
+        threshold
+    );
 }
