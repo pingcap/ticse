@@ -610,12 +610,17 @@ impl ColumnarColumnBuilder {
         self.fill_uncompressed_buf();
         let (total_len, offset) = self.col_meta.pack_offsets.end_offset();
         if let Some(mut min_max) = self.col_meta.min_max.take() {
-            let has_null =
-                self.pack_buffer.nullable && self.pack_buffer.nulls.iter().any(|&x| x == 1);
+            let del_marks = del_marks.map(|v| &v[offset as usize..self.row_count as usize]);
+            // If there is any null value and not deleted, we should set has_null to true.
+            let has_null = self.pack_buffer.nullable
+                && self
+                    .pack_buffer
+                    .nulls
+                    .iter()
+                    .enumerate()
+                    .any(|(i, &x)| x == 1 && del_marks.map_or(true, |m| m[i] == 0));
             min_max.push_has_null(has_null);
-            if let Some((min, max)) = self
-                .compute_min_max(del_marks.map(|v| &v[offset as usize..self.row_count as usize]))
-            {
+            if let Some((min, max)) = self.compute_min_max(del_marks) {
                 min_max.push_value(&min);
                 min_max.push_value(&max);
                 min_max.push_has_value(true);
