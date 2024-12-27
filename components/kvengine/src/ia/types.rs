@@ -155,7 +155,7 @@ impl LocalSegmentMap {
     }
 
     #[inline]
-    pub(crate) fn iter(&self) -> dashmap::iter::Iter<FileSegmentIdent, FileSegmentData> {
+    pub(crate) fn iter(&self) -> dashmap::iter::Iter<'_, FileSegmentIdent, FileSegmentData> {
         self.core.iter()
     }
 }
