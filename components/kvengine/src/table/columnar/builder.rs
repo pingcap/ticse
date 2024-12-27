@@ -298,7 +298,6 @@ impl ColumnarTableBuilder {
     pub fn new(
         schema: Schema,
         opts: ColumnarTableBuildOptions,
-        need_min_max: bool,
         encryption_key: Option<EncryptionKey>,
         file_id: u64,
     ) -> Self {
@@ -310,7 +309,7 @@ impl ColumnarTableBuilder {
                 col_info.clone(),
                 pack_max_row_count,
                 pack_max_size,
-                need_min_max,
+                true,
             );
             column_builders.push(col_builder);
         }
