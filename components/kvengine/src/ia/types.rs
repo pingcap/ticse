@@ -79,9 +79,9 @@ impl fmt::Debug for FileSegmentData {
 }
 
 impl FileSegmentData {
-    pub fn memory_size(&self) -> usize {
+    pub fn memory_size(&self) -> i64 {
         match self {
-            Self::InMem(data) => data.len(),
+            Self::InMem(data) => data.len() as i64,
             Self::InStore => 0,
         }
     }
@@ -108,12 +108,11 @@ impl LocalSegmentMap {
         ident: FileSegmentIdent,
         segment_data: FileSegmentData,
     ) -> Option<FileSegmentData> {
-        let mut memory_delta = segment_data.memory_size() as i64;
+        let mut memory_delta = segment_data.memory_size();
         let prev = self.core.insert(ident, segment_data);
 
-        memory_delta -= prev.as_ref().map_or(0, |x| x.memory_size() as i64);
+        memory_delta -= prev.as_ref().map_or(0, |x| x.memory_size());
         ENGINE_IA_MANAGER_SEGMENTS_MEMORY_SIZE.add(memory_delta);
-
         prev
     }
 
@@ -131,9 +130,9 @@ impl LocalSegmentMap {
             Entry::Occupied(mut entry) => {
                 let prev = entry.get();
                 if is_match(prev, expected) {
-                    let mut memory_delta = -(prev.memory_size() as i64);
+                    let mut memory_delta = -prev.memory_size();
                     if let Some(segment_data) = segment_data {
-                        memory_delta += segment_data.memory_size() as i64;
+                        memory_delta += segment_data.memory_size();
                         entry.insert(segment_data);
                     } else {
                         entry.remove();
@@ -151,7 +150,7 @@ impl LocalSegmentMap {
     #[inline]
     pub(crate) fn remove(&self, ident: &FileSegmentIdent) -> Option<FileSegmentData> {
         let prev = self.core.remove(ident)?.1;
-        ENGINE_IA_MANAGER_SEGMENTS_MEMORY_SIZE.sub(prev.memory_size() as i64);
+        ENGINE_IA_MANAGER_SEGMENTS_MEMORY_SIZE.sub(prev.memory_size());
         Some(prev)
     }
 
