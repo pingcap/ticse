@@ -700,6 +700,10 @@ where
         self.kv_wb().count() as u64 - self.kv_wb_last_keys
     }
 
+    pub fn new_kv_wb(&self) -> EK::WriteBatch {
+        self.engine.write_batch()
+    }
+
     #[inline]
     pub fn kv_wb(&self) -> &EK::WriteBatch {
         &self.kv_wb
@@ -1057,6 +1061,8 @@ where
     denied_apply_entries: Option<Arc<std::collections::HashSet<(u64, u64)>>>,
     #[derivative(Debug = "ignore")]
     preprocess_wb: Option<EK::WriteBatch>,
+    #[derivative(Debug = "ignore")]
+    pending_kv_wb: Option<EK::WriteBatch>,
 }
 
 impl<EK> ApplyDelegate<EK>
@@ -1095,6 +1101,7 @@ where
             decryption_buf: vec![],
             denied_apply_entries: None,
             preprocess_wb: None,
+            pending_kv_wb: None,
         }
     }
 
@@ -1307,9 +1314,9 @@ where
             apply_ctx.host.on_empty_cmd(&self.region, index, term);
 
             // 1. When a peer become leader, it will send an empty entry.
-            // 2. When a leader tries to read index during transferring leader,
-            //    it will also propose an empty entry. But that entry will not contain
-            //    any associated callback. So no need to clear callback.
+            // 2. When a leader tries to read index during transferring leader, it will also
+            //    propose an empty entry. But that entry will not contain any associated
+            //    callback. So no need to clear callback.
             while let Some(mut cmd) = self.pending_cmds.pop_normal(u64::MAX, term - 1) {
                 if let Some(cb) = cmd.cb.take() {
                     apply_ctx
@@ -1440,13 +1447,42 @@ where
         apply_ctx
             .applied_batch
             .push(cmd_cb, cmd, &self.observe_info, self.region_id());
+
+        // Save the preprocess write batch to context without write_to_db, the
+        // preprocess_wb should be persist with the apply_state.
+        if self.preprocess_wb.is_some() {
+            debug!("process_raft_cmd merge preprocess write batch";
+                "region_id" => self.region_id(),
+                "peer_id" => self.id(),
+                "index" => index,
+            );
+            let preprocess_wb = self.preprocess_wb.take().unwrap();
+            if self.pending_kv_wb.is_none() {
+                self.pending_kv_wb = Some(preprocess_wb);
+            } else {
+                self.pending_kv_wb
+                    .as_mut()
+                    .unwrap()
+                    .merge(preprocess_wb)
+                    .unwrap();
+            }
+        }
+
+        // An observer shall prevent a write_apply_state here by not return true
+        // when `post_exec`.
         if should_write {
-            // An observer shall prevent a write_apply_state here by not return true
-            // when `post_exec`.
+            debug!("process_raft_cmd needs to write to engine";
+                "region_id" => self.region_id(),
+                "peer_id" => self.id(),
+                "index" => index,
+            );
+            // Merge the preprocess write batch with apply_state and persist to db.
+            let new_wb = apply_ctx.new_kv_wb();
             let wb = apply_ctx.kv_wb_mut();
-            if self.preprocess_wb.is_some() {
-                let preprocess_wb = self.preprocess_wb.take().unwrap();
-                wb.merge(preprocess_wb).unwrap();
+            if self.pending_kv_wb.is_some() {
+                let pending_kv_wb = self.pending_kv_wb.take().unwrap();
+                self.pending_kv_wb = Some(new_wb);
+                wb.merge(pending_kv_wb).unwrap();
             }
             self.write_apply_state(wb);
             apply_ctx.commit(self);
@@ -1604,8 +1640,18 @@ where
             &mut apply_ctx_info,
         );
 
+        debug!(
+            "apply_raft_cmd, region_id: {}, post_exec should_write: {}",
+            self.region_id(),
+            should_write
+        );
+
         // If the command is a `CompactLog` command, apply_state should be saved.
         if truncated_state.get_term() > 0 && first_index > 0 {
+            debug!(
+                "apply_raft_cmd, region_id: {}, has CompactLog, should_write: true",
+                self.region_id()
+            );
             should_write = true;
         }
 
@@ -4860,12 +4906,12 @@ where
                     // command may not read the writes of previous commands and break ACID. If
                     // it's still leader, there are two possibility that mailbox is closed:
                     // 1. The process is shutting down.
-                    // 2. The leader is destroyed. A leader won't propose to destroy itself, so
-                    //     it should either destroyed by older leaders or newer leaders. Leader
-                    //     won't respond to read until it has applied to current term, so no
-                    //     command will be proposed until command from older leaders have applied,
-                    //     which will then stop it from accepting proposals. If the command is
-                    //     proposed by new leader, then it won't be able to propose new proposals.
+                    // 2. The leader is destroyed. A leader won't propose to destroy itself, so it
+                    //    should either destroyed by older leaders or newer leaders. Leader won't
+                    //    respond to read until it has applied to current term, so no command will
+                    //    be proposed until command from older leaders have applied, which will then
+                    //    stop it from accepting proposals. If the command is proposed by new
+                    //    leader, then it won't be able to propose new proposals.
                     // So only shutdown needs to be checked here.
                     if !tikv_util::thread_group::is_shutdown(!cfg!(test)) {
                         for p in apply.cbs.drain(..) {
