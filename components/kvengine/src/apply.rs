@@ -737,12 +737,17 @@ impl EngineCore {
                 if new_tbl_create.cf as usize == cf {
                     let new_tbl = if is_move_down(comp) {
                         if comp.level == 0 {
-                            let old_l0 = data
-                                .l0_tbls
-                                .iter()
-                                .find(|l0| l0.id() == new_tbl_create.id)
-                                .unwrap();
-                            old_l0.get_cf(WRITE_CF).clone().unwrap()
+                            if let Some(tbl) = cs.ln_tables.get(&new_tbl_create.get_id()) {
+                                // reload sst for ia
+                                tbl.clone()
+                            } else {
+                                let old_l0 = data
+                                    .l0_tbls
+                                    .iter()
+                                    .find(|l0| l0.id() == new_tbl_create.id)
+                                    .unwrap();
+                                old_l0.get_cf(WRITE_CF).clone().unwrap()
+                            }
                         } else {
                             let old_top_level = old_scf.get_level(level - 1);
                             old_top_level.get_table_by_id(new_tbl_create.id).unwrap()

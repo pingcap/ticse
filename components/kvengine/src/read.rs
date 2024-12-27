@@ -304,6 +304,7 @@ impl SnapAccessCore {
         let meta_seq = shard.get_meta_sequence();
         let write_sequence = shard.get_write_sequence();
         let columnar_snap_version = shard.get_columnar_snap_version();
+        let is_sync = data.is_sync();
         Self {
             tag: shard.tag(),
             write_sequence,
@@ -316,7 +317,7 @@ impl SnapAccessCore {
             blob_table_prefetch_size: shard.opt.blob_prefetch_size,
             deleting_prefixes: shard.get_del_prefixes(),
             encryption_key: shard.encryption_key.clone(),
-            is_sync: shard.is_sync(),
+            is_sync,
         }
     }
 
