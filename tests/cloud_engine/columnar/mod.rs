@@ -354,6 +354,8 @@ fn test_sst_with_ia() {
 
     let mut client = cluster.new_client();
     let ctx = Mutex::new(EvalContext::default());
+
+    // Create WriteCF ln files
     client.put_kv(
         0..100,
         |i: usize| gen_row_key(keyspace_id, table_id, i),
@@ -384,6 +386,8 @@ fn test_sst_with_ia() {
         10,
         || "failed to get ln files".to_string(),
     );
+
+    // Change Standard files to IA
     let mut schema_buf = SchemaBuf::default();
     schema_buf.table_id = table_id;
     schema_buf.set_storage_class(IA_STORAGE_CLASS);
@@ -396,19 +400,25 @@ fn test_sst_with_ia() {
         .block_on(dfs.create(schema_file_id, schema_file_data.into(), opts))
         .unwrap();
     let status_addr = cluster.status_addr(node_id);
+    dfs.get_runtime().block_on(send_schema_file_request(
+        &status_addr,
+        keyspace_id,
+        schema_file_id,
+    ));
     assert!(kvengine.is_ia_enabled());
+
+    let mut ia_files_num = 0;
     must_wait(
         || {
-            dfs.get_runtime().block_on(send_schema_file_request(
-                &status_addr,
-                keyspace_id,
-                schema_file_id,
-            ));
             let all_id_vers = kvengine.get_all_shard_id_vers();
             for id_ver in all_id_vers {
                 if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
                     if shard.get_schema_file().is_some() && shard.use_ia() {
                         assert!(!shard.is_sync());
+                        for l in &shard.get_stats().cfs[0].levels {
+                            ia_files_num += l.num_tables;
+                        }
+                        assert!(ia_files_num > 0);
                         return true;
                     }
                 }
@@ -420,132 +430,84 @@ fn test_sst_with_ia() {
     );
     client.verify_data_with_ref_store();
 
+    // Create incremental IA files
+    client.put_kv(
+        200..300,
+        |i: usize| gen_row_key(keyspace_id, table_id, i),
+        |i: usize| gen_row_val(&ctx, i),
+    );
+    client.put_kv(
+        300..400,
+        |i: usize| gen_row_key(keyspace_id, table_id, i),
+        |i: usize| gen_row_val(&ctx, i),
+    );
+    must_wait(
+        || {
+            let all_id_vers = kvengine.get_all_shard_id_vers();
+            for id_ver in all_id_vers {
+                if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                    if shard.get_schema_file().is_some() && shard.use_ia() {
+                        assert!(!shard.is_sync());
+                        let mut new_ia_files_num = 0;
+                        for l in &shard.get_stats().cfs[0].levels {
+                            new_ia_files_num += l.num_tables;
+                        }
+                        if new_ia_files_num > ia_files_num {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        },
+        10,
+        || "failed to load new ia file".to_string(),
+    );
+    client.verify_data_with_ref_store();
+
+    // Change IA files to Standard
+    let mut schema_buf_1 = SchemaBuf::default();
+    schema_buf_1.table_id = table_id;
+    schema_buf_1.set_storage_class(STANDARD_STORAGE_CLASS);
+    let new_schemas: Vec<Schema> = vec![schema_buf_1.into()];
+    let new_schema_version = 11;
+    let new_schema_file_data = build_schema_file(keyspace_id, new_schema_version, new_schemas, 0);
+    let new_schema_file_id = 101;
+    dfs.get_runtime()
+        .block_on(dfs.create(new_schema_file_id, new_schema_file_data.into(), opts))
+        .unwrap();
+    dfs.get_runtime().block_on(send_schema_file_request(
+        &status_addr,
+        keyspace_id,
+        new_schema_file_id,
+    ));
+    must_wait(
+        || {
+            let all_id_vers = kvengine.get_all_shard_id_vers();
+            for id_ver in all_id_vers {
+                if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                    if shard.get_schema_file().is_some() && !shard.use_ia() {
+                        assert!(shard.is_sync());
+                        return true;
+                    }
+                }
+            }
+            false
+        },
+        10,
+        || "failed to reload standard file".to_string(),
+    );
+    client.verify_data_with_ref_store();
+
     cluster.stop();
     oss.shutdown();
 }
 
 #[test]
-fn test_covert_row_to_columnar() {
+fn test_covert_row_to_columnar_with_ia() {
     test_util::init_log_for_test();
     let node_id = alloc_node_id();
-    let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
-        conf.enable_inner_key_offset = true;
-        conf.kvengine
-            .columnar_table_build_options
-            .max_columnar_table_size = 1024;
-        conf.kvengine
-            .columnar_table_build_options
-            .pack_max_row_count = 9;
-    });
-    let dfs = cluster.get_dfs().unwrap();
-    let keyspace_id = 7;
-    let table_ids = dfs
-        .get_runtime()
-        .block_on(create_keyspace_and_split_tables(&mut cluster, keyspace_id));
-    let table_id = table_ids[1];
-    let schemas = build_schemas(vec![table_id]);
-    let schema = schemas[0].clone();
-    let schema_version = 10;
-    let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
-    let schema_file_id = 100;
-    let opts = dfs::Options::default().with_type(FileType::Schema);
-    dfs.get_runtime()
-        .block_on(dfs.create(schema_file_id, schema_file_data.into(), opts))
-        .unwrap();
-    let status_addr = cluster.status_addr(node_id);
-
-    let kvengine = cluster.get_kvengine(node_id);
-    must_wait(
-        || {
-            dfs.get_runtime().block_on(send_schema_file_request(
-                &status_addr,
-                keyspace_id,
-                schema_file_id,
-            ));
-            let all_id_vers = kvengine.get_all_shard_id_vers();
-            for id_ver in all_id_vers {
-                if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
-                    if shard.get_schema_file().is_some() {
-                        return true;
-                    }
-                }
-            }
-            false
-        },
-        10,
-        || "failed to build schema file".to_string(),
-    );
-    let mut client = cluster.new_client();
-    let ctx = Mutex::new(EvalContext::default());
-    client.put_kv(
-        0..100,
-        |i: usize| gen_row_key(keyspace_id, table_id, i),
-        |i: usize| gen_row_val(&ctx, i),
-    );
-    client.put_kv(
-        100..200,
-        |i: usize| gen_row_key(keyspace_id, table_id, i),
-        |i: usize| gen_row_val(&ctx, i),
-    );
-    let mut shard_id = None;
-    must_wait(
-        || {
-            let all_id_vers = kvengine.get_all_shard_id_vers();
-            for id_ver in all_id_vers {
-                if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
-                    let snap_version = shard.get_snap_version();
-                    let columnar_snap_version = shard.get_columnar_snap_version();
-                    if snap_version == columnar_snap_version {
-                        shard_id = Some(id_ver.id);
-                        return true;
-                    }
-                }
-            }
-            false
-        },
-        10,
-        || {
-            // dump shard info
-            let all_id_vers = kvengine.get_all_shard_id_vers();
-            for id_ver in all_id_vers {
-                if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
-                    let snap_version = shard.get_snap_version();
-                    let columnar_snap_version = shard.get_columnar_snap_version();
-                    info!(
-                        "shard: {:?}, snap_version: {}, columnar_snap_version: {}",
-                        id_ver, snap_version, columnar_snap_version
-                    );
-                }
-            }
-            "failed to build columnar file".to_string()
-        },
-    );
-    let shard_id = shard_id.unwrap();
-    let shard = kvengine.get_shard(shard_id).unwrap();
-    let snap_access = shard.new_snap_access();
-    let ts = client.get_ts().into_inner();
-    let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, ts)
-        .unwrap();
-    block_on(columnar_reader.set_int_handle_range(0, Some(190))).unwrap();
-    let mut block = columnar::Block::new(&schema);
-    let read_rows = block_on(columnar_reader.read_block(&mut block, 200)).unwrap();
-    assert_eq!(read_rows, 190);
-    for i in 0..read_rows {
-        let handle = block.get_handle_buf().get_int_handle_value(i);
-        assert_eq!(handle, i as i64);
-        let columns = block.get_columns();
-        assert_eq!(columns[0].get_not_null_value(i).get_i64_le(), i as i64);
-        let str_val = gen_str_val(i);
-        assert_eq!(columns[1].get_not_null_value(i), &str_val);
-    }
-}
-
-#[test]
-fn test_columnar_with_ia() {
-    test_util::init_log_for_test();
-    let node_id = alloc_node_id();
-    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_columnar_with_ia");
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_covert_row_to_columnar_with_ia");
 
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
         conf.enable_inner_key_offset = true;
@@ -621,7 +583,6 @@ fn test_columnar_with_ia() {
                     let snap_version = shard.get_snap_version();
                     let columnar_snap_version = shard.get_columnar_snap_version();
                     if snap_version == columnar_snap_version {
-                        assert!(!shard.is_sync());
                         shard_id = Some(id_ver.id);
                         return true;
                     }

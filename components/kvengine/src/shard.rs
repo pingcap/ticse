@@ -1841,7 +1841,7 @@ impl ShardDataCore {
     }
 
     pub(crate) fn is_sync(&self) -> bool {
-        self.cfs[WRITE_CF].is_sync() && self.col_levels.is_sync()
+        self.cfs[WRITE_CF].is_sync()
     }
 }
 

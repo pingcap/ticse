@@ -1359,13 +1359,4 @@ impl ColumnarLevels {
     pub(crate) fn retain(&mut self, f: impl Fn(&ColumnarFile) -> bool) {
         self.levels.iter_mut().for_each(|l| l.files.retain(&f));
     }
-
-    pub(crate) fn is_sync(&self) -> bool {
-        for l in &self.levels {
-            if !l.files.is_empty() {
-                return l.files[0].is_sync();
-            }
-        }
-        true
-    }
 }
