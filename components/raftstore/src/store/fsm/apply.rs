@@ -1479,7 +1479,7 @@ where
             // Merge the preprocess write batch with apply_state and persist to db.
             let new_wb = apply_ctx.new_kv_wb();
             let wb = apply_ctx.kv_wb_mut();
-            {
+            if self.pending_kv_wb.is_some() {
                 let pending_kv_wb = self.pending_kv_wb.take().unwrap();
                 self.pending_kv_wb = Some(new_wb);
                 wb.merge(pending_kv_wb).unwrap();
