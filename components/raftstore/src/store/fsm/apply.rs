@@ -1062,14 +1062,14 @@ where
     #[derivative(Debug = "ignore")]
     preprocess_wb: Option<EK::WriteBatch>,
     #[derivative(Debug = "ignore")]
-    pending_kv_wb: Arc<Mutex<EK::WriteBatch>>,
+    pending_kv_wb: Option<EK::WriteBatch>,
 }
 
 impl<EK> ApplyDelegate<EK>
 where
     EK: KvEngine,
 {
-    fn from_registration(reg: Registration<EK>) -> ApplyDelegate<EK> {
+    fn from_registration(reg: Registration) -> ApplyDelegate<EK> {
         ApplyDelegate {
             tag: format!("[region {}] {}", reg.region.get_id(), reg.id),
             peer: find_peer_by_id(&reg.region, reg.id).unwrap().clone(),
@@ -1101,7 +1101,7 @@ where
             decryption_buf: vec![],
             denied_apply_entries: None,
             preprocess_wb: None,
-            pending_kv_wb: reg.pending_kv_wb.clone(),
+            pending_kv_wb: None,
         }
     }
 
@@ -1457,8 +1457,15 @@ where
                 "index" => index,
             );
             let preprocess_wb = self.preprocess_wb.take().unwrap();
-            let mut pending_kv_wb = self.pending_kv_wb.lock().unwrap();
-            pending_kv_wb.merge(preprocess_wb).unwrap();
+            if self.pending_kv_wb.is_none() {
+                self.pending_kv_wb = Some(preprocess_wb);
+            } else {
+                self.pending_kv_wb
+                    .as_mut()
+                    .unwrap()
+                    .merge(preprocess_wb)
+                    .unwrap();
+            }
         }
 
         // An observer shall prevent a write_apply_state here by not return true
@@ -1473,8 +1480,8 @@ where
             let new_wb = apply_ctx.new_kv_wb();
             let wb = apply_ctx.kv_wb_mut();
             {
-                let mut pending_kv_wb_guard = self.pending_kv_wb.lock().unwrap();
-                let pending_kv_wb = mem::replace(&mut *pending_kv_wb_guard, new_wb);
+                let pending_kv_wb = self.pending_kv_wb.take().unwrap();
+                self.pending_kv_wb = Some(new_wb);
                 wb.merge(pending_kv_wb).unwrap();
             }
             self.write_apply_state(wb);
@@ -3658,7 +3665,7 @@ impl<C: WriteCallback, EK: KvEngine> Apply<C, EK> {
     }
 }
 
-pub struct Registration<EK: KvEngine> {
+pub struct Registration {
     pub id: u64,
     pub term: u64,
     pub apply_state: RaftApplyState,
@@ -3667,11 +3674,10 @@ pub struct Registration<EK: KvEngine> {
     pub pending_request_snapshot_count: Arc<AtomicUsize>,
     pub is_merging: bool,
     raft_engine: Box<dyn RaftEngineReadOnly>,
-    pub pending_kv_wb: Arc<Mutex<EK::WriteBatch>>,
 }
 
-impl<EK: KvEngine> Registration<EK> {
-    pub fn new<ER: RaftEngine>(peer: &Peer<EK, ER>) -> Registration<EK> {
+impl Registration {
+    pub fn new<EK: KvEngine, ER: RaftEngine>(peer: &Peer<EK, ER>) -> Registration {
         Registration {
             id: peer.peer_id(),
             term: peer.term(),
@@ -3681,7 +3687,6 @@ impl<EK: KvEngine> Registration<EK> {
             pending_request_snapshot_count: peer.pending_request_snapshot_count.clone(),
             is_merging: peer.pending_merge_state.is_some(),
             raft_engine: Box::new(peer.get_store().engines.raft.clone()),
-            pending_kv_wb: peer.get_store().pending_kv_wb.clone(),
         }
     }
 }
@@ -3864,7 +3869,7 @@ where
         start: Instant,
         apply: Apply<Callback<EK::Snapshot>, EK>,
     },
-    Registration(Registration<EK>),
+    Registration(Registration),
     LogsUpToDate(CatchUpLogs),
     Noop,
     Destroy(Destroy),
@@ -4028,9 +4033,7 @@ where
         ApplyFsm::from_registration(reg)
     }
 
-    fn from_registration(
-        reg: Registration<EK>,
-    ) -> (LooseBoundedSender<Msg<EK>>, Box<ApplyFsm<EK>>) {
+    fn from_registration(reg: Registration) -> (LooseBoundedSender<Msg<EK>>, Box<ApplyFsm<EK>>) {
         let (tx, rx) = loose_bounded(usize::MAX);
         let delegate = ApplyDelegate::from_registration(reg);
         (
@@ -4045,7 +4048,7 @@ where
 
     /// Handles peer registration. When a peer is created, it will register an
     /// apply delegate.
-    fn handle_registration(&mut self, reg: Registration<EK>) {
+    fn handle_registration(&mut self, reg: Registration) {
         info!(
             "re-register to apply delegates";
             "region_id" => self.delegate.region_id(),

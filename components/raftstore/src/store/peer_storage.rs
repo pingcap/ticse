@@ -271,7 +271,6 @@ where
 
     pub txn_file_locks: TxnFileLocks,
     pub shard_ver: u64, // shard_ver is 0 if the region shard_ver meta key not exists.
-    pub pending_kv_wb: Arc<Mutex<EK::WriteBatch>>,
 }
 
 impl<EK: KvEngine, ER: RaftEngine> Deref for PeerStorage<EK, ER> {
@@ -386,7 +385,6 @@ where
 
         let txn_file_locks = load_peer_txn_file_locks(&engines.kv, region.get_id());
         let shard_ver = load_peer_region_meta_version(&engines.kv, region.get_id());
-        let pending_kv_wb = Arc::new(Mutex::new(engines.kv.write_batch()));
 
         Ok(PeerStorage {
             engines,
@@ -401,7 +399,6 @@ where
             entry_storage,
             txn_file_locks,
             shard_ver,
-            pending_kv_wb,
         })
     }
 
