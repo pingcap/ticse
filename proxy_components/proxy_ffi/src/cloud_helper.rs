@@ -19,8 +19,9 @@ use kvengine::{
     context::{IaCtx, SnapCtx},
     dfs::{self, Dfs, S3Fs},
     ia::{
+        self,
         manager::IaManager,
-        util::{IaCapacity, IaManagerOptionsBuilder},
+        util::{IaCapacity, IaConfig, IaManagerOptionsBuilder},
     },
     table::{
         columnar::{
@@ -52,6 +53,7 @@ use tikv_util::{
         bytes::{encode_bytes, BytesEncoder},
         number::NumberEncoder,
     },
+    config::AbsoluteOrPercentSize,
     error, info,
     time::Instant,
 };
@@ -175,10 +177,11 @@ impl CloudHelper {
         txn_chunk_mgr: TxnChunkManager,
         pd_client: Option<Arc<dyn PdClient>>,
         data_dir: &PathBuf,
+        ia: &IaConfig,
     ) -> Self {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
-                .thread_name("columnar_reader")
+                .thread_name("cloud_helper")
                 .worker_threads(4)
                 .enable_all()
                 .build()
@@ -189,6 +192,7 @@ impl CloudHelper {
             dfs.clone(),
             runtime.clone(),
             local_path.clone(),
+            ia,
         ));
         let ia_ctx = IaCtx::Enabled(ia_mgr, local_path);
         Self {
@@ -407,13 +411,9 @@ async fn build_ia_mgr(
     dfs: Arc<dyn dfs::Dfs>,
     runtime: Arc<tokio::runtime::Runtime>,
     data_dir: Arc<PathBuf>,
+    ia: &IaConfig,
 ) -> IaManager {
-    let ia_cap = IaCapacity::MemoryAndDiskRatio(0.2, data_dir.to_path_buf(), 0.7);
-    let options = IaManagerOptionsBuilder::default()
-    .capacity(ia_cap)
-    .segment_size(1024 * 1024) /* 1MB */
-    .build()
-    .unwrap();
+    let options = ia.to_manager_options(data_dir.to_path_buf()).unwrap();
     let any: Arc<dyn Any + Send + Sync> = unsafe { std::mem::transmute(dfs) };
     let s3fs: Arc<S3Fs> = Arc::downcast(any).unwrap();
     let handle = runtime.handle().clone();

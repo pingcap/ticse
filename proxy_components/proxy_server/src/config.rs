@@ -5,13 +5,14 @@ use std::{collections::HashSet, fs, iter::FromIterator, path::Path};
 use engine_store_ffi::EngineStoreConfig;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use itertools::Itertools;
+use kvengine::ia::util::IaConfig;
 use online_config::OnlineConfig;
 use raftstore::store::util::Blacklist;
 use serde_derive::{Deserialize, Serialize};
 use serde_with::with_prefix;
 use tikv::config::{TikvConfig, LAST_CONFIG_FILE};
 use tikv_util::{
-    config::{ReadableDuration, ReadableSize},
+    config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     crit,
     sys::SysQuota,
 };
@@ -272,12 +273,18 @@ pub struct ProxyConfig {
 
     #[online_config(skip)]
     pub blacklist_file: String,
+
+    #[online_config(skip)]
+    pub ia: IaConfig,
 }
 
 /// We use custom default, in case of later non-ordinary config items.
 #[allow(clippy::derivable_impls)]
 impl Default for ProxyConfig {
     fn default() -> Self {
+        let mut ia = IaConfig::default();
+        ia.mem_cap = AbsoluteOrPercentSize::Percent(20.0);
+        ia.disk_cap = AbsoluteOrPercentSize::Percent(70.0);
         ProxyConfig {
             raft_store: RaftstoreConfig::default(),
             server: ServerConfig::default(),
@@ -290,6 +297,7 @@ impl Default for ProxyConfig {
             import: ImportConfig::default(),
             engine_store: EngineStoreConfig::default(),
             blacklist_file: "".to_owned(),
+            ia,
         }
     }
 }

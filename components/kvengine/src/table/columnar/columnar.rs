@@ -630,12 +630,13 @@ impl ColumnBuffer {
         }
     }
 
-    pub fn col_id(&self) -> i32 {
-        self.col_id
-    }
-
     pub fn data_size(&self) -> usize {
         self.data_buf.len()
+    }
+
+    // Used by proxy.
+    pub fn col_id(&self) -> i32 {
+        self.col_id
     }
 
     pub fn get_end_idx_in_size_limit(&self, from_idx: usize, size_limit: usize) -> usize {
@@ -897,6 +898,7 @@ impl ColumnBuffer {
         }
     }
 
+    // Used by proxy.
     pub fn serialize_for_tiflash(
         &self,
         buf: &mut Vec<u8>,

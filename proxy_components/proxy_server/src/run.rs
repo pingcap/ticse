@@ -178,6 +178,7 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
         Some(tikv.pd_client.clone()),
         txn_chunk_mgr.clone(),
         &tikv.store_path,
+        &tikv.proxy_config.ia,
     );
 
     let proxy_ref = &proxy;
@@ -312,6 +313,7 @@ fn run_impl_only_for_decryption<CER: ConfiguredRaftEngine, F: KvFormat>(
         Some(tikv.pd_client.clone()),
         txn_chunk_mgr,
         &tikv.store_path,
+        &tikv.proxy_config.ia,
     );
 
     let proxy_ref = &proxy;

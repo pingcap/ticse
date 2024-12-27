@@ -14,9 +14,8 @@ use std::{
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use dashmap::DashMap;
-use nix::NixPath;
-use sysinfo::{DiskExt, System as Sys, SystemExt};
-use tikv_util::sys::SysQuota;
+use quick_cache::sync::Cache;
+use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration};
 use tokio::io::AsyncWriteExt;
 
 use crate::{
@@ -46,9 +45,9 @@ pub trait LocalStore: Send + Sync {
     fn remove(&self, file_id: u64, key: &str) -> Result<Option<()>>;
 }
 
-pub fn new_local_store(path: Option<PathBuf>) -> Arc<dyn LocalStore> {
+pub fn new_local_store(path: Option<PathBuf>, fd_cache_capacity: usize) -> Arc<dyn LocalStore> {
     if let Some(path) = path {
-        Arc::new(LocalFileStore::new(path)) as _
+        Arc::new(LocalFileStore::new(path, fd_cache_capacity)) as _
     } else {
         Arc::new(LocalMemoryStore::default()) as _
     }
@@ -82,11 +81,13 @@ macro_rules! try_some {
 
 pub struct LocalFileStore {
     dir: PathBuf,
+    fd_cache: Arc<Cache<String, Arc<std::fs::File>>>,
 }
 
 impl LocalFileStore {
-    pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+    pub fn new(dir: PathBuf, fd_cache_capacity: usize) -> Self {
+        let fd_cache = Arc::new(Cache::new(fd_cache_capacity));
+        Self { dir, fd_cache }
     }
 }
 
@@ -143,9 +144,18 @@ impl LocalStore for LocalFileStore {
     }
 
     fn read_at(&self, file_id: u64, key: &str, buf: &mut [u8], offset: u64) -> Result<Option<()>> {
-        let path = self.dir.join(key);
-        debug!("FileDataStore.read_at"; "file_id" => file_id, "key" => key, "path" => ?path);
-        let mut f = try_open!(&path).table_ctx(file_id, format!("open.{key}"))?;
+        let mut f = if let Some(f) = self.fd_cache.get(key) {
+            debug!("FileDataStore.read_at cache hit"; "file_id" => file_id, "key" => key);
+            f.clone()
+        } else {
+            let path = self.dir.join(key);
+            debug!("FileDataStore.read_at cache miss"; "file_id" => file_id, "key" => key, "path" => ?path);
+            let f = try_open!(path).table_ctx(file_id, format!("open.{key}"))?;
+            let arc_f = Arc::new(f);
+            self.fd_cache.insert(key.to_owned(), arc_f.clone());
+            arc_f
+        };
+
         if offset > 0 {
             f.seek(SeekFrom::Start(offset))
                 .table_ctx(file_id, format!("seek.{key}"))?;
@@ -163,6 +173,7 @@ impl LocalStore for LocalFileStore {
 
     fn remove(&self, file_id: u64, key: &str) -> Result<Option<()>> {
         let path = self.dir.join(key);
+        self.fd_cache.remove(key);
         try_fs!(std::fs::remove_file(path)).table_ctx(file_id, format!("remove.{key}"))?;
         Ok(Some(()))
     }
@@ -236,8 +247,10 @@ impl LocalStore for LocalMemoryStore {
     }
 }
 
-pub const IA_SEGMENT_SIZE_DEF: i64 = 1 << 20; // 1MiB
-pub const IA_FREQ_UPDATE_INTERVAL_DEF: Duration = Duration::from_secs(60);
+const IA_SEGMENT_SIZE_DEF: i64 = 1 << 20; // 1MiB
+const IA_FREQ_UPDATE_INTERVAL_DEF: Duration = Duration::from_secs(60);
+const IA_DFS_CONCURRENCY_DEF: usize = 32;
+const IA_FD_CACHE_CAPACITY_DEF: usize = 102400; // 100k
 
 const MAIN_QUEUE_CAPACITY_FACTOR: i64 = 10; // Main queue is 10x larger than small queue.
 
@@ -246,16 +259,18 @@ pub enum IaCapacity {
         small_queue: QueueOptions,
         main_queue: QueueOptions,
     },
-    MemoryRatio(f64),
-    MemoryCap(i64),
+    MemoryCap(AbsoluteOrPercentSize),
     /// Small queue in memory & main queue in disk.
-    MemoryAndDiskRatio(f64 /* mem_ratio */, PathBuf, f64 /* disk_ratio */),
-    MemoryAndDiskCap(i64 /* mem_cap */, PathBuf, i64 /* disk_ratio */),
+    MemoryAndDiskCap(
+        AbsoluteOrPercentSize, // mem_cap
+        PathBuf,
+        AbsoluteOrPercentSize, // disk_cap
+    ),
 }
 
 impl Default for IaCapacity {
     fn default() -> Self {
-        IaCapacity::MemoryRatio(0.2)
+        IaCapacity::MemoryCap(AbsoluteOrPercentSize::Percent(20.0))
     }
 }
 
@@ -269,37 +284,26 @@ impl IaCapacity {
                 options.small_queue = small_queue;
                 options.main_queue = main_queue;
             }
-            IaCapacity::MemoryRatio(ratio) => {
-                let mem_cap = (SysQuota::memory_limit_in_bytes() as f64 * ratio) as i64;
-                Self::set_options_by_mem_cap(mem_cap, options);
-            }
             IaCapacity::MemoryCap(cap) => {
-                Self::set_options_by_mem_cap(cap, options);
-            }
-            IaCapacity::MemoryAndDiskRatio(mem_ratio, local_dir, disk_ratio) => {
-                let mem_cap = (SysQuota::memory_limit_in_bytes() as f64 * mem_ratio) as i64;
+                let mem_cap = cap.as_memory_size() as i64;
                 options.small_queue.path = None;
-                options.small_queue.cap = mem_cap;
-
-                let disk_cap = (get_disk_capacity(&local_dir)? as f64 * disk_ratio) as i64;
-                options.main_queue.path = Some(local_dir);
-                options.main_queue.cap = disk_cap;
+                options.small_queue.cap = mem_cap / MAIN_QUEUE_CAPACITY_FACTOR;
+                options.main_queue.path = None;
+                options.main_queue.cap = mem_cap - options.small_queue.cap;
             }
             IaCapacity::MemoryAndDiskCap(mem_cap, local_dir, disk_cap) => {
+                let mem_cap = mem_cap.as_memory_size();
                 options.small_queue.path = None;
-                options.small_queue.cap = mem_cap;
+                options.small_queue.cap = mem_cap as i64;
+
+                let disk_cap = disk_cap
+                    .as_disk_size(&local_dir)
+                    .map_err(|err| Error::Io(format!("get disk capacity failed: {err:?}")))?;
                 options.main_queue.path = Some(local_dir);
-                options.main_queue.cap = disk_cap;
+                options.main_queue.cap = disk_cap as i64;
             }
         }
         Ok(())
-    }
-
-    fn set_options_by_mem_cap(mem_cap: i64, options: &mut IaManagerOptions) {
-        options.small_queue.path = None;
-        options.small_queue.cap = mem_cap / MAIN_QUEUE_CAPACITY_FACTOR;
-        options.main_queue.path = None;
-        options.main_queue.cap = mem_cap - options.small_queue.cap;
     }
 
     #[cfg(any(test, feature = "testexport"))]
@@ -316,10 +320,10 @@ impl IaCapacity {
                     *path = parent.join(&path);
                 }
             }
-            IaCapacity::MemoryAndDiskRatio(_, dir, _) | IaCapacity::MemoryAndDiskCap(_, dir, _) => {
+            IaCapacity::MemoryAndDiskCap(_, dir, _) => {
                 *dir = parent.join(&dir);
             }
-            IaCapacity::MemoryCap(..) | IaCapacity::MemoryRatio(..) => {}
+            IaCapacity::MemoryCap(..) => {}
         }
     }
 }
@@ -329,6 +333,8 @@ pub struct IaManagerOptionsBuilder {
     capacity: Option<IaCapacity>,
     segment_size: Option<i64>,
     freq_update_interval: Option<Duration>,
+    dfs_concurrency: Option<usize>,
+    fd_cache_capacity: Option<usize>,
 }
 
 impl IaManagerOptionsBuilder {
@@ -347,6 +353,16 @@ impl IaManagerOptionsBuilder {
         self
     }
 
+    pub fn dfs_concurrency(mut self, concurrency: usize) -> Self {
+        self.dfs_concurrency = Some(concurrency);
+        self
+    }
+
+    pub fn fd_cache_capacity(mut self, capacity: usize) -> Self {
+        self.fd_cache_capacity = Some(capacity);
+        self
+    }
+
     pub fn build(mut self) -> Result<IaManagerOptions> {
         let mut options = IaManagerOptions::default();
 
@@ -357,26 +373,51 @@ impl IaManagerOptionsBuilder {
         options.freq_update_interval = self
             .freq_update_interval
             .unwrap_or(IA_FREQ_UPDATE_INTERVAL_DEF);
+        options.dfs_concurrency = self.dfs_concurrency.unwrap_or(IA_DFS_CONCURRENCY_DEF);
+        options.fd_cache_capacity = self.fd_cache_capacity.unwrap_or(IA_FD_CACHE_CAPACITY_DEF);
 
         Ok(options)
     }
 }
 
-fn get_disk_capacity(dir: &Path) -> Result<u64> {
-    let sys = Sys::new_all();
-    // find the mounted disk of the data dir.
-    let mut data_disk = None;
-    let mut mount_point_len = 0;
-    for disk in sys.disks() {
-        let mp = disk.mount_point();
-        if dir.starts_with(mp) && mp.len() > mount_point_len {
-            data_disk = Some(disk);
-            mount_point_len = mp.len();
+/// The config of IA (Infrequent Access) which use memory for small queue and
+/// disk for main queue.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct IaConfig {
+    pub mem_cap: AbsoluteOrPercentSize,
+    pub disk_cap: AbsoluteOrPercentSize,
+    pub segment_size: i64,
+    pub freq_update_interval: ReadableDuration,
+    pub dfs_concurrency: usize,
+    pub fd_cache_capacity: usize,
+}
+
+impl Default for IaConfig {
+    fn default() -> Self {
+        Self {
+            mem_cap: Default::default(),
+            disk_cap: Default::default(),
+            segment_size: IA_SEGMENT_SIZE_DEF,
+            freq_update_interval: ReadableDuration(IA_FREQ_UPDATE_INTERVAL_DEF),
+            dfs_concurrency: IA_DFS_CONCURRENCY_DEF,
+            fd_cache_capacity: IA_FD_CACHE_CAPACITY_DEF,
         }
     }
-    data_disk
-        .map(|disk| disk.total_space())
-        .ok_or_else(|| Error::Io(format!("Unable to find disk for dir: {:?}", dir)))
+}
+
+impl IaConfig {
+    pub fn to_manager_options(&self, data_path: PathBuf) -> Result<IaManagerOptions> {
+        let cap = IaCapacity::MemoryAndDiskCap(self.mem_cap, data_path, self.disk_cap);
+        IaManagerOptionsBuilder::default()
+            .capacity(cap)
+            .segment_size(self.segment_size)
+            .freq_update_interval(self.freq_update_interval.0)
+            .dfs_concurrency(self.dfs_concurrency)
+            .fd_cache_capacity(self.fd_cache_capacity)
+            .build()
+    }
 }
 
 #[cfg(any(test, feature = "testexport"))]
@@ -472,13 +513,17 @@ mod tests {
     fn test_ia_capacity() {
         let mut options = IaManagerOptions::default();
 
-        let ia_cap = IaCapacity::MemoryRatio(0.2);
+        let ia_cap = IaCapacity::MemoryCap(AbsoluteOrPercentSize::Percent(20.0));
         ia_cap.build_options(&mut options).unwrap();
-        println!("options for MemoryRatio(0.2): {:?}", options);
+        println!("options for MemoryCap(20%): {:?}", options);
 
         let temp_dir = TempDir::new().unwrap();
-        let ia_cap = IaCapacity::MemoryAndDiskRatio(0.1, temp_dir.path().to_path_buf(), 0.1);
+        let ia_cap = IaCapacity::MemoryAndDiskCap(
+            AbsoluteOrPercentSize::Percent(10.0),
+            temp_dir.path().to_path_buf(),
+            AbsoluteOrPercentSize::Percent(10.0),
+        );
         ia_cap.build_options(&mut options).unwrap();
-        println!("options for DiskRatio(0.1): {:?}", options);
+        println!("options for MemoryAndDiskCap(10%+10%): {:?}", options);
     }
 }
