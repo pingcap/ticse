@@ -9,7 +9,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, TryRecvError},
-        Arc,
+        Arc, Mutex,
     },
     u64,
 };
@@ -271,6 +271,7 @@ where
 
     pub txn_file_locks: TxnFileLocks,
     pub shard_ver: u64, // shard_ver is 0 if the region shard_ver meta key not exists.
+    pub pending_kv_wb: Arc<Mutex<EK::WriteBatch>>,
 }
 
 impl<EK: KvEngine, ER: RaftEngine> Deref for PeerStorage<EK, ER> {
@@ -385,6 +386,7 @@ where
 
         let txn_file_locks = load_peer_txn_file_locks(&engines.kv, region.get_id());
         let shard_ver = load_peer_region_meta_version(&engines.kv, region.get_id());
+        let pending_kv_wb = Arc::new(Mutex::new(engines.kv.write_batch()));
 
         Ok(PeerStorage {
             engines,
@@ -399,6 +401,7 @@ where
             entry_storage,
             txn_file_locks,
             shard_ver,
+            pending_kv_wb,
         })
     }
 
@@ -1283,6 +1286,7 @@ pub fn write_peer_txn_file_locks<T: Mutable>(
     region_id: u64,
     locks: TxnFileLocks,
 ) -> Result<()> {
+    debug!("write_peer_txn_file_locks"; "region_id" => region_id, "locks" => ?locks);
     kv_wb.put_cf(
         CF_RAFT,
         &keys::region_txn_file_locks_key(region_id),
@@ -1295,11 +1299,13 @@ pub fn load_peer_txn_file_locks<E>(kv_engine: &E, region_id: u64) -> TxnFileLock
 where
     E: KvEngine,
 {
-    kv_engine
+    let locks = kv_engine
         .get_value_cf(CF_RAFT, &keys::region_txn_file_locks_key(region_id))
         .map(|db_v| db_v.map(|v| unmarshal_txn_file_locks(Bytes::from(v.to_vec()))))
         .unwrap()
-        .unwrap_or_default()
+        .unwrap_or_default();
+    debug!("load_peer_txn_file_locks"; "region_id" => region_id, "locks" => ?locks);
+    locks
 }
 
 pub fn write_peer_region_meta_version<T: Mutable>(
