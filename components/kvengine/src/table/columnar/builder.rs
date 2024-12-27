@@ -654,27 +654,17 @@ impl ColumnarColumnBuilder {
         debug_assert!(self.pack_buffer.length() > 0);
         match tp {
             FieldTypeTp::Unspecified => {}
-            FieldTypeTp::Float => {
-                return self
-                    .compute_min_max_fixed::<f32>(del_marks)
-                    .map(|(min, max)| (min.to_le_bytes().to_vec(), max.to_le_bytes().to_vec()));
-            }
-            FieldTypeTp::Double => {
+            FieldTypeTp::Float | FieldTypeTp::Double => {
                 return self
                     .compute_min_max_fixed::<f64>(del_marks)
                     .map(|(min, max)| (min.to_le_bytes().to_vec(), max.to_le_bytes().to_vec()));
             }
             FieldTypeTp::Null => {}
-            FieldTypeTp::Tiny | FieldTypeTp::Short | FieldTypeTp::Int24 | FieldTypeTp::Long => {
-                return if is_unsigned {
-                    self.compute_min_max_fixed::<u32>(del_marks)
-                        .map(|(min, max)| (min.to_le_bytes().to_vec(), max.to_le_bytes().to_vec()))
-                } else {
-                    self.compute_min_max_fixed::<i32>(del_marks)
-                        .map(|(min, max)| (min.to_le_bytes().to_vec(), max.to_le_bytes().to_vec()))
-                };
-            }
-            FieldTypeTp::LongLong => {
+            FieldTypeTp::Tiny
+            | FieldTypeTp::Short
+            | FieldTypeTp::Int24
+            | FieldTypeTp::Long
+            | FieldTypeTp::LongLong => {
                 return if is_unsigned {
                     self.compute_min_max_fixed::<u64>(del_marks)
                         .map(|(min, max)| (min.to_le_bytes().to_vec(), max.to_le_bytes().to_vec()))
