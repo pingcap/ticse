@@ -1632,13 +1632,8 @@ pub mod tests {
             let mut opts = ColumnarTableBuildOptions::default();
             opts.pack_max_row_count = 8;
             opts.pack_max_size = 256;
-            let mut table_builder = ColumnarTableBuilder::new(
-                schema.clone(),
-                opts,
-                true,
-                encryption_key.clone(),
-                file_id,
-            );
+            let mut table_builder =
+                ColumnarTableBuilder::new(schema.clone(), opts, encryption_key.clone(), file_id);
             block_on(row_tbl_reader.seek(&tables_ref_rows[i][0].handle)).unwrap();
             let mut append_rows = 0;
             let mut block_off = 0;
@@ -1701,7 +1696,7 @@ pub mod tests {
     #[test]
     fn test_columnar_builder() {
         init_log_for_test();
-        for common_handle in [true, true] {
+        for common_handle in [true, false] {
             let schema = new_schema(1, common_handle);
             let (file, ref_rows) = build_table(1, &schema, 100, 150, 100);
             let columnar_file = ColumnarFile::open(file).unwrap();
