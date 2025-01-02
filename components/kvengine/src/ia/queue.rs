@@ -158,7 +158,6 @@ impl fmt::Debug for FifoTask {
 }
 
 struct S3Fifo {
-    // items: HashMap<FileSegmentIdent, Rc<RefCell<FileSegmentQueueInfo>>>,
     small_queue: Queue,
     main_queue: Queue,
     ghost_queue: Vec<Option<FileSegmentIdent>>,
@@ -244,7 +243,9 @@ impl S3Fifo {
 
     fn read(&mut self, ident: &FileSegmentIdent, insert_main: bool) -> Result<QueueItemPos> {
         debug!("fifo.read"; "ident" => %ident);
-        if self.small_queue.capacity() > 0 && ident.size() > self.small_queue.capacity() as u64 {
+        let small_queue_cap = self.small_queue.capacity();
+        if small_queue_cap > 0 && ident.size() > small_queue_cap as u64 {
+            debug_assert!(false, "too large item: {:?} > {}", ident, small_queue_cap);
             return Err(Error::IaMgr(format!(
                 "too large item, ident: {:?}, size: {}",
                 ident,
@@ -254,7 +255,7 @@ impl S3Fifo {
         let pos = if let Some((queue_item, pos)) = self.get_item_ref(ident) {
             queue_item.access(self.freq_update_interval);
             pos
-        } else if insert_main || self.small_queue.capacity() == 0 || self.is_in_ghost(ident) {
+        } else if insert_main || small_queue_cap == 0 || self.is_in_ghost(ident) {
             self.insert_main(ident.clone());
             QueueItemPos::Main
         } else {
@@ -293,10 +294,13 @@ impl S3Fifo {
     fn insert_main(&mut self, ident: FileSegmentIdent) {
         debug!("fifo.insert_main"; "ident" => %ident);
 
-        self.main_queue.push(ident.clone());
-        self.move_item_to_store(ident.clone());
-
-        self.evict_main(&ident);
+        let current = self.move_item_to_store(ident.clone());
+        if current.is_some() {
+            self.main_queue.push(ident.clone());
+            self.evict_main(&ident);
+        } else {
+            warn!("insert main: skip, segment data is not cached"; "ident" => %ident);
+        }
     }
 
     fn evict_main(&mut self, ident: &FileSegmentIdent) {
@@ -360,10 +364,12 @@ impl S3Fifo {
         });
     }
 
-    fn move_item_to_store(&self, ident: FileSegmentIdent) {
-        match self.segment_data_ctx.get_segment_data(&ident) {
+    // Return current segment data before move.
+    fn move_item_to_store(&self, ident: FileSegmentIdent) -> Option<FileSegmentData> {
+        let segment_data = self.segment_data_ctx.get_segment_data(&ident);
+        match &segment_data {
             Some(FileSegmentData::InMem(bytes)) => {
-                self.spawn_save_to_main_store(ident, bytes);
+                self.spawn_save_to_main_store(ident, bytes.clone());
             }
             Some(FileSegmentData::InStore) => {
                 debug!("move item: skip, already in main store"; "ident" => %ident);
@@ -372,6 +378,7 @@ impl S3Fifo {
                 warn!("move item: skip, not cached"; "ident" => %ident);
             }
         }
+        segment_data
     }
 
     fn spawn_save_to_main_store(&self, ident: FileSegmentIdent, bytes: Bytes) {
