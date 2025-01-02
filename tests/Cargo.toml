@@ -96,6 +96,8 @@ mem-profiling = ["tikv/mem-profiling"]
 sse = ["tikv/sse"]
 portable = ["tikv/portable"]
 
+debug-trace-ia-segments = ["kvengine/debug-trace-ia-segments"]
+
 [dependencies]
 api_version = { workspace = true }
 async-trait = "0.1"

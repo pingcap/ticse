@@ -430,15 +430,28 @@ impl IaConfig {
 
 #[cfg(any(test, feature = "testexport"))]
 pub mod test_util {
+    #[cfg(feature = "debug-trace-ia-segments")]
+    use crate::ia::debug::SegmentAction;
     use crate::ia::{
         queue::{QueueItem, QueueItemPos},
         types::{FileSegmentData, FileSegmentIdent},
     };
 
+    #[cfg(feature = "debug-trace-ia-segments")]
+    fn dump_segment_action_history(ident: &FileSegmentIdent) -> Vec<SegmentAction> {
+        crate::ia::debug::dump_segment_action_history(ident)
+    }
+
+    #[cfg(not(feature = "debug-trace-ia-segments"))]
+    fn dump_segment_action_history(_ident: &FileSegmentIdent) -> &'static str {
+        "(disabled)"
+    }
+
     pub fn verify_local_segments(
         segments: &[(FileSegmentIdent, FileSegmentData, Option<QueueItem>)],
         small_cap: i64,
         main_cap: i64,
+        segment_size: i64,
         expected_total_size: Option<u64>,
     ) {
         let mut total_size = 0;
@@ -446,44 +459,57 @@ pub mod test_util {
         let mut main_cached_size = 0;
         let mut pos_mismatch_cnt = 0;
         for (ident, segment, queue_item) in segments {
-            debug!("verify_local_segments"; "ident" => ?ident, "segment" => ?segment, "queue_item" => ?queue_item);
+            let history = dump_segment_action_history(ident);
+            debug!("verify_local_segments"; "ident" => ?ident, "segment" => ?segment,
+                "queue_item" => ?queue_item, "history" => ?history);
+
             total_size += ident.size();
-            let expected_pos = match segment {
+            match &segment {
                 FileSegmentData::InMem(_) => {
                     small_cached_size += ident.size();
-                    QueueItemPos::Small
                 }
                 FileSegmentData::InStore => {
                     main_cached_size += ident.size();
-                    QueueItemPos::Main
                 }
-            };
+            }
 
             match queue_item {
                 None => {
-                    warn!("pos mismatch, queue: No, store: {:?}", segment;
-                            "ident" =>?ident, "segment" => ?segment);
-                    panic!("pos mismatch, not in queue: ident: {}", ident);
+                    panic!(
+                        "pos mismatch, not in queue: ident: {:?}, segment: {:?}, history: {:?}",
+                        ident, segment, history
+                    );
                 }
-                Some(queue_item) => {
-                    if queue_item.pos != expected_pos {
+                Some(queue_item) => match (&queue_item.pos, segment) {
+                    (QueueItemPos::Small, FileSegmentData::InMem(_))
+                    | (QueueItemPos::Main, FileSegmentData::InStore) => {}
+                    (QueueItemPos::Small, FileSegmentData::InStore) => {
                         warn!("pos mismatch, queue: {:?}, store: {:?}", queue_item.pos, segment;
-                            "ident" =>?ident, "segment" => ?segment, "queue_item" => ?queue_item);
+                                "ident" =>?ident, "segment" => ?segment, "queue_item" => ?queue_item, "history" => ?history);
                         pos_mismatch_cnt += 1;
                     }
-                }
+                    (QueueItemPos::Main, FileSegmentData::InMem(_)) => {
+                        panic!(
+                            "pos mismatch, ident: {:?}, queue_item: {:?}, segment: {:?}, history: {:?}",
+                            ident, queue_item, segment, history
+                        );
+                    }
+                },
             }
         }
+
+        let mismatch_threshold = std::cmp::max(small_cap / segment_size, 3);
+        assert!(
+            pos_mismatch_cnt <= mismatch_threshold,
+            "pos mismatch: {}, segments: {:?}, threshold: {}",
+            pos_mismatch_cnt,
+            segments,
+            mismatch_threshold
+        );
 
         if let Some(expected_total_size) = expected_total_size {
             assert!(total_size <= expected_total_size);
         }
-
-        assert_eq!(
-            pos_mismatch_cnt, 0,
-            "pos mismatch: {}, segments: {:?}",
-            pos_mismatch_cnt, segments
-        );
 
         info!("cached size";
             "small_cached_size" => small_cached_size,

@@ -15,6 +15,8 @@ use std::{
 use bytes::Bytes;
 use tikv_util::{sys::thread::StdThreadBuildWrapper, time::UnixSecs};
 
+#[cfg(feature = "debug-trace-ia-segments")]
+use crate::ia::debug::*;
 use crate::{
     ia::{
         manager::SegmentDataContext,
@@ -266,6 +268,10 @@ impl S3Fifo {
     }
 
     fn insert_small(&mut self, ident: FileSegmentIdent) {
+        debug!("fifo.insert_small"; "ident" => %ident);
+        #[cfg(feature = "debug-trace-ia-segments")]
+        trace_segment_action(&ident, SegmentAction::InsertSmall);
+
         self.small_queue.push(ident.clone());
         self.evict_small(&ident);
     }
@@ -281,6 +287,9 @@ impl S3Fifo {
                 "tail" => %tail,
                 "queue_item" => ?queue_item,
                 "for" => %ident);
+            #[cfg(feature = "debug-trace-ia-segments")]
+            trace_segment_action(&tail, SegmentAction::EvictFromSmall);
+
             if queue_item.freq() > 1 {
                 // Item meta is cleared when move to main queue.
                 self.insert_main(tail.clone());
@@ -293,6 +302,8 @@ impl S3Fifo {
 
     fn insert_main(&mut self, ident: FileSegmentIdent) {
         debug!("fifo.insert_main"; "ident" => %ident);
+        #[cfg(feature = "debug-trace-ia-segments")]
+        trace_segment_action(&ident, SegmentAction::InsertMain);
 
         let current = self.move_item_to_store(ident.clone());
         if current.is_some() {
@@ -314,6 +325,9 @@ impl S3Fifo {
                 "tail" => %tail,
                 "queue_item" => ?queue_item,
                 "for" => %ident);
+            #[cfg(feature = "debug-trace-ia-segments")]
+            trace_segment_action(&tail, SegmentAction::EvictFromMain);
+
             self.evict_item(tail);
         }
     }
@@ -325,6 +339,9 @@ impl S3Fifo {
     }
 
     fn insert_ghost(&mut self, ident: FileSegmentIdent) {
+        #[cfg(feature = "debug-trace-ia-segments")]
+        trace_segment_action(&ident, SegmentAction::InsertGhost);
+
         let fingerprint = ident.fingerprint();
         let idx = fingerprint as usize % self.ghost_queue.len();
         self.ghost_queue[idx] = Some(ident);
@@ -348,7 +365,8 @@ impl S3Fifo {
         let task_counter = self.task_counter.clone();
         let ctx = self.segment_data_ctx.clone();
         self.runtime.spawn_blocking(move || {
-            match ctx.remove_from_main_store(&ident) {
+            let res = ctx.remove_from_main_store(&ident);
+            match &res {
                 Ok(Some(())) => {
                     debug!("remove from main store: done"; "ident" => %ident);
                 }
@@ -360,6 +378,10 @@ impl S3Fifo {
                     error!("remove from main store: failed"; "ident" => %ident, "err" => ?err);
                 }
             }
+
+            #[cfg(feature = "debug-trace-ia-segments")]
+            trace_segment_action(&ident, SegmentAction::RemoveFromMainStore(res));
+
             drop(task_counter);
         });
     }
@@ -373,9 +395,13 @@ impl S3Fifo {
             }
             Some(FileSegmentData::InStore) => {
                 debug!("move item: skip, already in main store"; "ident" => %ident);
+                #[cfg(feature = "debug-trace-ia-segments")]
+                trace_segment_action(&ident, SegmentAction::SkipMoveAlreadyInStore);
             }
             None => {
                 warn!("move item: skip, not cached"; "ident" => %ident);
+                #[cfg(feature = "debug-trace-ia-segments")]
+                trace_segment_action(&ident, SegmentAction::SkipMoveNotCached);
             }
         }
         segment_data
@@ -386,7 +412,8 @@ impl S3Fifo {
         let ctx = self.segment_data_ctx.clone();
         let task_tx = self.task_tx.clone();
         self.runtime.spawn(async move {
-            match ctx.save_to_main_store(&ident, bytes).await {
+            let res = ctx.save_to_main_store(&ident, bytes).await;
+            match &res {
                 Ok(()) => {
                     debug!("save to main store: done"; "ident" => %ident);
                 }
@@ -399,6 +426,10 @@ impl S3Fifo {
                     error!("save to main store: failed"; "ident" => %ident, "err" => ?err);
                 }
             }
+
+            #[cfg(feature = "debug-trace-ia-segments")]
+            trace_segment_action(&ident, SegmentAction::MoveToMainStore(res));
+
             // Hold the `task_counter` to help detecting there is another new task.
             if let Err(err) = task_tx.send(FifoTask::SavedToMainStore(ident.clone(), task_counter))
             {
@@ -408,10 +439,10 @@ impl S3Fifo {
     }
 
     fn post_move_item_to_store(&self, ident: FileSegmentIdent) {
-        match self
+        let res = self
             .segment_data_ctx
-            .set_segment_data_from_mem_to_store(ident.clone())
-        {
+            .set_segment_data_from_mem_to_store(ident.clone());
+        match &res {
             Ok(()) => {
                 debug!("post move item: done"; "ident" => %ident);
             }
@@ -422,9 +453,12 @@ impl S3Fifo {
             Err(None) => {
                 // Aggressively remove from main store, as disk usage is more important.
                 warn!("move item: skip, segment has been evicted"; "ident" => %ident);
-                self.spawn_remove_from_main_store(ident);
+                self.spawn_remove_from_main_store(ident.clone());
             }
         }
+
+        #[cfg(feature = "debug-trace-ia-segments")]
+        trace_segment_action(&ident, SegmentAction::PostMoveToMainStore(res));
     }
 }
 
