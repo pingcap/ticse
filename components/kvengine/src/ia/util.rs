@@ -447,17 +447,18 @@ pub mod test_util {
         "(disabled)"
     }
 
+    const SEGMENT_POS_MISMATCH_THRESHOLD: usize = 3;
+
     pub fn verify_local_segments(
         segments: &[(FileSegmentIdent, FileSegmentData, Option<QueueItem>)],
         small_cap: i64,
         main_cap: i64,
-        segment_size: i64,
         expected_total_size: Option<u64>,
     ) {
         let mut total_size = 0;
         let mut small_cached_size = 0;
         let mut main_cached_size = 0;
-        let mut pos_mismatch_cnt = 0;
+        let mut mismatch_segments = vec![];
         for (ident, segment, queue_item) in segments {
             let history = dump_segment_action_history(ident);
             debug!("verify_local_segments"; "ident" => ?ident, "segment" => ?segment,
@@ -484,9 +485,13 @@ pub mod test_util {
                     (QueueItemPos::Small, FileSegmentData::InMem(_))
                     | (QueueItemPos::Main, FileSegmentData::InStore) => {}
                     (QueueItemPos::Small, FileSegmentData::InStore) => {
+                        // Tolerate this case.
+                        // Happen when the movement to main store is delayed to execute after
+                        // another evict and insert to memory for the same segment.
+                        // See https://github.com/tidbcloud/cloud-storage-engine/issues/1993#issuecomment-2567583092.
                         warn!("pos mismatch, queue: {:?}, store: {:?}", queue_item.pos, segment;
                                 "ident" =>?ident, "segment" => ?segment, "queue_item" => ?queue_item, "history" => ?history);
-                        pos_mismatch_cnt += 1;
+                        mismatch_segments.push(ident.clone());
                     }
                     (QueueItemPos::Main, FileSegmentData::InMem(_)) => {
                         panic!(
@@ -498,13 +503,12 @@ pub mod test_util {
             }
         }
 
-        let mismatch_threshold = std::cmp::max(small_cap / segment_size, 3);
         assert!(
-            pos_mismatch_cnt <= mismatch_threshold,
-            "pos mismatch: {}, segments: {:?}, threshold: {}",
-            pos_mismatch_cnt,
+            mismatch_segments.len() <= SEGMENT_POS_MISMATCH_THRESHOLD,
+            "pos mismatch: {:?}, segments: {:?}, threshold: {}",
+            mismatch_segments,
             segments,
-            mismatch_threshold
+            SEGMENT_POS_MISMATCH_THRESHOLD
         );
 
         if let Some(expected_total_size) = expected_total_size {
@@ -526,8 +530,12 @@ pub mod test_util {
             small_cap,
             segments
         );
+        let mismatch_size = mismatch_segments
+            .iter()
+            .map(|ident| ident.size())
+            .sum::<u64>();
         assert!(
-            main_cached_size as i64 <= main_cap,
+            main_cached_size as i64 <= main_cap + mismatch_size as i64,
             "total_size: {}, main_cached_size: {}, main_cap: {}, segments: {:?}",
             total_size,
             main_cached_size,

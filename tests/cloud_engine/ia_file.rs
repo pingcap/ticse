@@ -123,13 +123,7 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
         mgr.flush_tasks(Duration::from_secs(60)).await.unwrap();
 
         let segments = mgr.get_local_segments().await;
-        verify_local_segments(
-            &segments,
-            small_cap,
-            main_cap,
-            SEGMENT_SIZE,
-            Some(user_data.len() as u64),
-        );
+        verify_local_segments(&segments, small_cap, main_cap, Some(user_data.len() as u64));
     });
 
     info!("cache hit rate: {}", mgr.cache_hit_rate());
