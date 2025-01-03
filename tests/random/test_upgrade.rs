@@ -66,7 +66,8 @@ fn test_random_upgrade() {
 
     let mut rng = thread_rng();
 
-    start_components(&cluster, &tc, &switches, &dfs_config, &runtime);
+    let tikv_worker_addr = tikv_workers.endpoints().pop().unwrap();
+    start_components(&tc, tikv_worker_addr, &switches, &dfs_config, &runtime);
     prepare_workloads(&tc, &keyspace_manager, &switches, &runtime);
     let running = Running::new_start();
     let async_handles =

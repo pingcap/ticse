@@ -130,7 +130,8 @@ fn test_random_with_tidb() {
     let pd_ctl = Arc::new(cluster.get_pd_control().unwrap());
     let keyspace_manager = cluster.keyspace_manager().clone();
 
-    start_components(&cluster, &tc, &switches, &dfs_config, &runtime);
+    let tikv_worker_addr = cluster.tikv_worker_endpoints().pop().unwrap();
+    start_components(&tc, tikv_worker_addr, &switches, &dfs_config, &runtime);
     prepare_workloads(&tc, &keyspace_manager, &switches, &runtime);
     let running = Running::new_start();
     let async_handles =
@@ -344,8 +345,8 @@ pub(crate) fn generate_update_conf_fn<'a>(
 }
 
 pub(crate) fn start_components(
-    cluster: &ServerCluster,
     tc: &TidbCluster,
+    tikv_worker_addr: String,
     switches: &Switches,
     dfs_config: &DFSConfig,
     runtime: &Runtime,
@@ -353,7 +354,6 @@ pub(crate) fn start_components(
     let start_tidb = {
         let tc = tc.clone();
         let columnar_switch_on = switches.columnar_switch_on;
-        let tikv_worker_addr = cluster.tikv_worker_endpoints().pop().unwrap();
         runtime.spawn(async move {
             tc.start_tidb(
                 INITIAL_KEYSPACE_COUNT as u16,
