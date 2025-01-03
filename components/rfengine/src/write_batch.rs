@@ -86,10 +86,6 @@ impl WriteBatch {
     pub fn get_region_peer_map(&self) -> HashMap<u64, u64> {
         self.peers.iter().map(|(k, v)| (v.region_id, *k)).collect()
     }
-
-    pub fn get_truncated_index(&self, peer_id: u64) -> Option<u64> {
-        self.peers.get(&peer_id).map(|p| p.truncated_idx)
-    }
 }
 
 /// `RegionBatch` is a batch of modifications in one region.
