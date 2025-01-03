@@ -234,7 +234,7 @@ fn prepare_cluster(
     let nodes = alloc_node_id_vec(nodes_count);
     let tikv_worker_nodes = alloc_node_id_vec(TIKV_WORKERS_COUNT);
     let update_conf_fn =
-        generate_update_conf_fn(&dfs_config, &security_conf, &tikv_worker_nodes, &switches);
+        generate_update_conf_fn(dfs_config, security_conf, &tikv_worker_nodes, switches);
     let pd_wrapper = match tc {
         Some(tc) => PdWrapper::new_real(tc.pd.endpoints(), security_conf),
         None => PdWrapper::new_test(1, security_conf, None),
@@ -397,7 +397,7 @@ pub(crate) fn prepare_workloads(
     if !switches.global_use_txn_file {
         runtime.block_on(async {
             for keyspace_id in keyspace_manager.get_all_keyspaces() {
-                let pool = connect_tidb(&tc, &keyspace_manager, keyspace_id).await;
+                let pool = connect_tidb(tc, keyspace_manager, keyspace_id).await;
                 sqlx::query("SET GLOBAL tidb_disable_txn_file = 'ON'")
                     .execute(&pool)
                     .await
