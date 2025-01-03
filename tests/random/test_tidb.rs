@@ -132,7 +132,9 @@ fn test_random_with_tidb() {
 
     start_components(&cluster, &tc, &switches, &dfs_config, &runtime);
     prepare_workloads(&tc, &keyspace_manager, &switches, &runtime);
-    let async_handles = start_workloads(&tc, &keyspace_manager, &switches, &runtime, TEST_DURATION);
+    let running = Running::new_start();
+    let async_handles =
+        start_workloads(&tc, &keyspace_manager, &switches, &runtime, running.clone());
 
     // Main loop.
     let start_time = Instant::now();
@@ -144,6 +146,7 @@ fn test_random_with_tidb() {
     // Finish.
     runtime.block_on(async {
         info!("test finished, stopping all workers");
+        running.stop();
         for handle in async_handles {
             handle.await.unwrap();
         }
@@ -451,7 +454,7 @@ pub(crate) fn start_workloads(
     keyspace_manager: &KeyspaceManager,
     switches: &Switches,
     runtime: &Runtime,
-    test_dur: Duration,
+    running: Running,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let mut async_handles = vec![];
     if switches.tpc_switch_on {
@@ -463,7 +466,7 @@ pub(crate) fn start_workloads(
                 &tpc_bin,
                 tpc_idx,
                 TPCC_RUN_DURATION,
-                test_dur,
+                running.clone(),
             ));
         }
     }
@@ -474,7 +477,7 @@ pub(crate) fn start_workloads(
             JEPSEN_WORKLOAD_KEYSPACE,
             switches.global_use_txn_file && switches.jepsen_use_txn_file,
             switches.tiflash_switch_on,
-            test_dur,
+            running.clone(),
         )));
     }
     if switches.unique_workload_switch_on {
@@ -483,7 +486,7 @@ pub(crate) fn start_workloads(
             keyspace_manager.clone(),
             UNIQUE_WORKLOAD_KEYSPACE,
             switches.global_use_txn_file,
-            test_dur,
+            running.clone(),
         )));
     }
     if switches.columnar_switch_on {
@@ -491,7 +494,7 @@ pub(crate) fn start_workloads(
             tc.clone(),
             keyspace_manager.clone(),
             COLUMNAR_WORKLOAD_KEYSPACE,
-            test_dur,
+            running.clone(),
         )));
     }
 
@@ -499,7 +502,7 @@ pub(crate) fn start_workloads(
     async_handles.push(spawn_restart_tso_svc(
         tc.clone(),
         Duration::from_secs(10),
-        test_dur,
+        running,
     ));
 
     async_handles
@@ -596,7 +599,7 @@ pub(crate) async fn verify_cluster(cluster: &mut ServerCluster, switches: &Switc
 pub(crate) fn spawn_restart_tso_svc(
     tc: TidbCluster,
     restart_interval: Duration,
-    timeout: Duration,
+    running: Running,
 ) -> tokio::task::JoinHandle<()> {
     let task = async move {
         let tso_svc_count = match tc.pd.mode() {
@@ -604,7 +607,7 @@ pub(crate) fn spawn_restart_tso_svc(
             PdServerMode::MicroServices { tso_count } => *tso_count,
         };
         let start_time = Instant::now_coarse();
-        while start_time.saturating_elapsed() < timeout {
+        while running.get() {
             let random = || {
                 let mut rng = rand::thread_rng();
                 let tso_svc_idx = rng.gen_range(0..tso_svc_count);
@@ -623,6 +626,7 @@ pub(crate) fn spawn_restart_tso_svc(
                 .await;
             tokio::time::sleep(loop_interval).await;
         }
+        info!("restart tso workload exit"; "dur" => ?start_time.saturating_elapsed());
     };
     tokio::spawn(task)
 }

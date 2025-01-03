@@ -46,15 +46,6 @@ fn test_random_upgrade() {
 
     let switches = Switches::from_env();
     let upgrade_switches = UpgradeTestSwitches::from_env();
-
-    // +2 for estimated extra time for upgrade and downgrade.
-    let dur_upgrade_downgrade =
-        TIKV_STORE_UPGRADE_DOWNGRADE_INTERVAL * (NODES_COUNT as u32 + 2) * 2;
-    let test_dur = upgrade_switches.test_dur_before_upgrade.0
-        + upgrade_switches.test_dur_after_upgrade.0
-        + upgrade_switches.test_dur_after_downgrade.0
-        + dur_upgrade_downgrade;
-
     info!("switches: {:?}, {:?}", switches, upgrade_switches);
 
     // Prepare.
@@ -77,7 +68,9 @@ fn test_random_upgrade() {
 
     start_components(&cluster, &tc, &switches, &dfs_config, &runtime);
     prepare_workloads(&tc, &keyspace_manager, &switches, &runtime);
-    let async_handles = start_workloads(&tc, &keyspace_manager, &switches, &runtime, test_dur);
+    let running = Running::new_start();
+    let async_handles =
+        start_workloads(&tc, &keyspace_manager, &switches, &runtime, running.clone());
 
     let must_wait_store_down = |ctx: &str, store_id: u64| {
         must_wait_store_state(
@@ -215,6 +208,7 @@ fn test_random_upgrade() {
 
     // Finish.
     info!("test finished, stopping all workers");
+    running.stop();
     block_on(futures::future::try_join_all(async_handles)).unwrap();
 
     // Start cluster again for `verify_cluster`.

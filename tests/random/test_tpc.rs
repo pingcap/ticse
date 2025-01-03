@@ -5,7 +5,7 @@ use std::{path::PathBuf, str::FromStr, sync::atomic::Ordering, time::Duration};
 use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster, tpc::Tpc};
 use tikv_util::{info, time::Instant};
 
-use crate::{env_param, TPCC_COUNTER};
+use crate::{env_param, Running, TPCC_COUNTER};
 
 const TPCC_WAREHOUSES: usize = 2;
 const TPCC_MAX_PROCS: usize = 1;
@@ -87,14 +87,14 @@ pub(crate) fn spawn_tpcc(
     tpc_bin: &str,
     tpc_idx: usize,
     run_duration: Duration,
-    timeout: Duration,
+    running: Running,
 ) -> tokio::task::JoinHandle<()> {
     let tpc_bin = PathBuf::from_str(tpc_bin).unwrap();
     tokio::spawn(async move {
         let db = db_name_by_tpc_idx(tpc_idx);
 
-        let start_time = Instant::now();
-        while start_time.saturating_elapsed() < timeout {
+        let start_time = Instant::now_coarse();
+        while running.get() {
             let random_keyspace = || {
                 let mut rng = rand::thread_rng();
                 keyspace_manager.get_zipf_random_keyspace(&mut rng)
@@ -135,6 +135,7 @@ pub(crate) fn spawn_tpcc(
                 tpc.check().await.unwrap();
             }
         }
+        info!("tpcc workload exit"; "dur" => ?start_time.saturating_elapsed());
     })
 }
 
