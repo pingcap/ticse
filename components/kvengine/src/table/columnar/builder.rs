@@ -539,17 +539,55 @@ impl ColumnarColumnBuilder {
         row_offset: usize,
         row_end_off: usize,
     ) {
-        let pack_remain = self.pack_max_row_count - self.pack_buffer.length();
-        let end_idx_in_length_limit = row_offset + pack_remain;
-        let pack_size_remain = self.pack_max_size - self.pack_buffer.data_size();
-        let end_idx_in_size_limit = input.get_end_idx_in_size_limit(row_offset, pack_size_remain);
-        let limited_end_offset = std::cmp::min(end_idx_in_length_limit, end_idx_in_size_limit);
-        let current_end_offset = std::cmp::min(row_end_off, limited_end_offset);
-        self.pack_buffer
-            .append(input, row_offset, current_end_offset);
-        self.row_count += (current_end_offset - row_offset) as u32;
+        // Ensure the fixed-size column has same pack index with handle column to use
+        // filter
+        if self.is_fixed() {
+            self.append_fixed(input, del_marks, finish_pack, row_offset, row_end_off);
+        } else {
+            self.append_var(input, del_marks, row_offset, row_end_off);
+        }
+    }
+
+    fn append_fixed(
+        &mut self,
+        input: &ColumnBuffer,
+        del_marks: Option<&[u8]>,
+        finish_pack: bool,
+        row_offset: usize,
+        row_end_off: usize,
+    ) {
+        self.pack_buffer.append(input, row_offset, row_end_off);
+        self.row_count += (row_end_off - row_offset) as u32;
         if finish_pack {
             self.finish_pack(del_marks);
+        }
+    }
+
+    fn append_var(
+        &mut self,
+        input: &ColumnBuffer,
+        del_marks: Option<&[u8]>,
+        row_offset: usize,
+        row_end_off: usize,
+    ) {
+        let mut current_offset = row_offset;
+        while current_offset < row_end_off {
+            let pack_remain = self.pack_max_row_count - self.pack_buffer.length();
+            let end_idx_in_length_limit = current_offset + pack_remain;
+            let pack_size_remain = self.pack_max_size - self.pack_buffer.data_size();
+            let end_idx_in_size_limit =
+                input.get_end_idx_in_size_limit(current_offset, pack_size_remain);
+            let limited_end_offset = std::cmp::min(end_idx_in_length_limit, end_idx_in_size_limit);
+            let current_end_offset = std::cmp::min(row_end_off, limited_end_offset);
+            self.pack_buffer
+                .append(input, current_offset, current_end_offset);
+            self.row_count += (current_end_offset - current_offset) as u32;
+            if self.pack_buffer.length() >= self.pack_max_row_count
+                || self.pack_buffer.data_size() >= self.pack_max_size
+            {
+                self.finish_pack(del_marks);
+            }
+            current_offset = current_end_offset;
         }
     }
 
@@ -745,5 +783,10 @@ impl ColumnarColumnBuilder {
             packs_data_size,
             index_size,
         }
+    }
+
+    #[inline]
+    fn is_fixed(&self) -> bool {
+        self.col_meta.fixed_size > 0
     }
 }
