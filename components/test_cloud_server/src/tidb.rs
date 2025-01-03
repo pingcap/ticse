@@ -105,6 +105,7 @@ impl PdServers {
                     .map(|i| keyspace_name_by_idx(i))
                     .collect(),
                 enable_global_safe_point_v2: true,
+                ..Default::default()
             },
             schedule: self.schedule_config.clone(),
             ..Default::default()
@@ -695,11 +696,22 @@ impl Default for PdReplicationConfig {
     }
 }
 
-#[derive(Default, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "kebab-case")]
 struct PdKeyspaceConfig {
     pre_alloc: Vec<String>,
     enable_global_safe_point_v2: bool,
+    disable_raw_kv_region_split: bool,
+}
+
+impl Default for PdKeyspaceConfig {
+    fn default() -> Self {
+        Self {
+            pre_alloc: vec![],
+            enable_global_safe_point_v2: true,
+            disable_raw_kv_region_split: true,
+        }
+    }
 }
 
 const PD_TSO_SVC_STATUS_PATH: &str = "status";

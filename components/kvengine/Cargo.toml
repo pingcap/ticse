@@ -15,6 +15,7 @@ is_async = ["maybe-async/is_async"]
 
 debug-trace-mem-table = []
 debug-trace-shard-data = []
+debug-trace-ia-segments = []
 
 [dependencies]
 api_version = { path = "../api_version" }
