@@ -208,7 +208,7 @@ impl ShardMeta {
             assert_eq!(fm.cf, cf as i8);
         }
         fm.level = level as u8;
-        fm.table_meta_off = meta_offset
+        fm.table_meta_off = meta_offset;
     }
 
     pub fn add_file(&mut self, id: u64, file_meta: FileMeta) {
