@@ -36,7 +36,8 @@ use crate::storage::{
 ///
 /// The second return value will also contains the previous value of the key if
 /// `need_old_value` is set, or `OldValue::Unspecified` otherwise.
-pub fn acquire_pessimistic_lock<S: Snapshot>(
+#[maybe_async::both]
+pub async fn acquire_pessimistic_lock<S: Snapshot>(
     txn: &mut MvccTxn,
     reader: &mut SnapshotReader<S>,
     key: Key,
@@ -79,7 +80,8 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
     // `load_old_value` doing repeated work.
     let mut need_load_value = need_value || (need_check_existence && need_old_value);
 
-    fn load_old_value<S: Snapshot>(
+    #[maybe_async::both]
+    async fn load_old_value<S: Snapshot>(
         need_old_value: bool,
         value_loaded: bool,
         val: Option<&Value>,
@@ -99,7 +101,9 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                 None => OldValue::None,
             })
         } else {
-            reader.get_old_value(key, for_update_ts, prev_write_loaded, prev_write)
+            reader
+                .get_old_value(key, for_update_ts, prev_write_loaded, prev_write)
+                .await
         }
     }
 
@@ -143,7 +147,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
             };
 
         if need_load_value || need_check_existence || should_not_exist {
-            let write = reader.get_write_with_commit_ts(&key, for_update_ts)?;
+            let write = reader.get_write_with_commit_ts(&key, for_update_ts).await?;
             if let Some((write, commit_ts)) = write {
                 // Here `get_write_with_commit_ts` returns only the latest PUT if it exists and
                 // is not deleted. It's still ok to pass it into `check_data_constraint`.
@@ -170,7 +174,8 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
             for_update_ts,
             prev_write_loaded,
             prev_write,
-        )?;
+        )
+        .await?;
 
         // Overwrite the lock with small for_update_ts
         if for_update_ts > lock.for_update_ts {
@@ -229,7 +234,7 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
         }
     }
 
-    if let Some((commit_ts, write)) = reader.seek_write(&key, TimeStamp::max())? {
+    if let Some((commit_ts, write)) = reader.seek_write(&key, TimeStamp::max()).await? {
         // Find a previous write.
         if need_old_value {
             prev_write = Some(write.clone());
@@ -323,9 +328,9 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
                 WriteType::Delete | WriteType::Put => None,
                 WriteType::Lock | WriteType::Rollback => {
                     if need_load_value {
-                        reader.get(&key, commit_ts.prev())?
+                        reader.get(&key, commit_ts.prev()).await?
                     } else {
-                        reader.get_write(&key, commit_ts.prev())?.map(|_| vec![])
+                        reader.get_write(&key, commit_ts.prev()).await?.map(|_| vec![])
                     }
                 }
             };
@@ -348,7 +353,8 @@ pub fn acquire_pessimistic_lock<S: Snapshot>(
         for_update_ts,
         prev_write_loaded,
         prev_write,
-    )?;
+    )
+    .await?;
     let lock = PessimisticLock {
         primary: primary.into(),
         start_ts: reader.start_ts,

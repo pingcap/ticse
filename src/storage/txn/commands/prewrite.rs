@@ -448,7 +448,8 @@ struct Prewriter<K: PrewriteKind> {
 
 impl<K: PrewriteKind> Prewriter<K> {
     /// Entry point for handling a prewrite by Prewriter.
-    fn process_write(
+    #[maybe_async::both]
+    async fn process_write(
         mut self,
         snapshot: impl Snapshot,
         mut context: WriteContext<'_, impl LockManager>,
@@ -466,7 +467,7 @@ impl<K: PrewriteKind> Prewriter<K> {
         // prewrite.
 
         let rows = self.mutations.len();
-        let res = self.prewrite(&mut txn, &mut reader, context.extra_op);
+        let res = self.prewrite(&mut txn, &mut reader, context.extra_op).await;
         let (locks, final_min_commit_ts) = res?;
 
         Ok(self.write_result(
@@ -499,7 +500,8 @@ impl<K: PrewriteKind> Prewriter<K> {
     /// iterates over the mutations in the prewrite and prewrites each one.
     /// It keeps track of any locks encountered and (if it's an async commit
     /// transaction) the min_commit_ts, these are returned by the method.
-    fn prewrite(
+    #[maybe_async::both]
+    async fn prewrite(
         &mut self,
         txn: &mut MvccTxn,
         reader: &mut SnapshotReader<impl Snapshot>,
@@ -542,13 +544,14 @@ impl<K: PrewriteKind> Prewriter<K> {
         // Note that this check cannot fully guarantee idempotence because an MVCC
         // GC can remove the old committed records, then we cannot determine
         // whether the transaction has been committed, so the error is still returned.
-        fn check_committed_record_on_err(
+        #[maybe_async::both]
+        async fn check_committed_record_on_err(
             prewrite_result: MvccResult<(TimeStamp, OldValue)>,
             txn: &mut MvccTxn,
             reader: &mut SnapshotReader<impl Snapshot>,
             key: &Key,
         ) -> Result<(Vec<std::result::Result<(), StorageError>>, TimeStamp)> {
-            match reader.get_txn_commit_record(key)? {
+            match reader.get_txn_commit_record(key).await? {
                 TxnCommitRecord::SingleRecord { commit_ts, write }
                     if write.write_type != WriteType::Rollback =>
                 {
@@ -609,16 +612,16 @@ impl<K: PrewriteKind> Prewriter<K> {
                     conflict_commit_ts,
                     ..
                 })) if conflict_commit_ts > start_ts => {
-                    return check_committed_record_on_err(prewrite_result, txn, reader, &key);
+                    return check_committed_record_on_err(prewrite_result, txn, reader, &key).await;
                 }
                 Err(MvccError(box MvccErrorInner::PessimisticLockNotFound { .. })) => {
-                    return check_committed_record_on_err(prewrite_result, txn, reader, &key);
+                    return check_committed_record_on_err(prewrite_result, txn, reader, &key).await;
                 }
                 Err(MvccError(box MvccErrorInner::CommitTsTooLarge { .. })) => {
                     // The prewrite might be a retry and the record may have been committed.
                     // So, we need to prevent the fallback to avoid duplicate commits.
                     if let Ok(res) =
-                        check_committed_record_on_err(prewrite_result, txn, reader, &key)
+                        check_committed_record_on_err(prewrite_result, txn, reader, &key).await
                     {
                         return Ok(res);
                     }
@@ -633,7 +636,7 @@ impl<K: PrewriteKind> Prewriter<K> {
                     final_min_commit_ts = TimeStamp::zero();
                 }
                 Err(MvccError(box MvccErrorInner::KeyIsLocked { .. })) => {
-                    match check_committed_record_on_err(prewrite_result, txn, reader, &key) {
+                    match check_committed_record_on_err(prewrite_result, txn, reader, &key).await {
                         Ok(res) => return Ok(res),
                         Err(e) => locks.push(Err(e.into())),
                     }
