@@ -415,7 +415,7 @@ fn test_covert_row_to_columnar() {
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, ts)
+        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts)
         .unwrap();
     block_on(columnar_reader.set_int_handle_range(0, Some(190))).unwrap();
     let mut block = columnar::Block::new(&schema);
@@ -737,7 +737,7 @@ fn test_region_merge_with_columnar() {
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, ts)
+        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts)
         .unwrap();
     block_on(columnar_reader.set_int_handle_range(0, Some(190))).unwrap();
     let mut block = columnar::Block::new(&schema);
@@ -891,7 +891,7 @@ fn test_columnar_ia_file() {
     assert!(schema_files.contains_key(&schema_file_id));
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, ts)
+        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts)
         .unwrap();
     block_on(columnar_reader.set_unbounded_handle_range()).unwrap();
     let mut block = columnar::Block::new(&schema);

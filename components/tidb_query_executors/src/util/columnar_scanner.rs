@@ -357,9 +357,11 @@ pub fn build_columnar_scanner(
             &start_handle,
             end_handle.as_deref(),
         )
-        .or_else(|| snap.new_columnar_mvcc_reader(table_id, table_scan.get_columns(), start_ts))
+        .or_else(|| {
+            snap.new_columnar_mvcc_reader(table_id, table_scan.get_columns(), None, start_ts)
+        })
     } else {
-        snap.new_columnar_mvcc_reader(table_id, table_scan.get_columns(), start_ts)
+        snap.new_columnar_mvcc_reader(table_id, table_scan.get_columns(), None, start_ts)
     }?;
     Some(Ok(ColumnarScanner::new(
         reader,

@@ -35,6 +35,7 @@ use tikv_util::codec::{
 };
 use tipb::ColumnInfo;
 
+use super::filter::{FilterOpResult, FilterOpResults, FilterOperator};
 use crate::table::{
     self,
     blobtable::blobtable::BlobTable,
@@ -71,10 +72,14 @@ impl ColumnarTableReader {
     pub fn new(
         columnar_file: &ColumnarFile,
         schema: Schema,
+        filter_op: Option<FilterOperator>,
         encryption_key: Option<EncryptionKey>,
     ) -> ColumnarTableReader {
         let table_meta = columnar_file.get_table(schema.table_id);
         debug_assert_eq!(table_meta.table_id, schema.table_id);
+        let packs_filter = filter_op
+            .as_ref()
+            .map(|op| Arc::new(op.rough_check(&table_meta)));
         let file = columnar_file.get_file();
         let encryption_ver = columnar_file.get_encryption_ver();
         let handle_reader = ColumnarColumnReader::new(
@@ -83,6 +88,7 @@ impl ColumnarTableReader {
             false,
             encryption_key.clone(),
             encryption_ver,
+            None,
         );
         let version_reader = ColumnarColumnReader::new(
             file.clone(),
@@ -90,6 +96,7 @@ impl ColumnarTableReader {
             false,
             encryption_key.clone(),
             encryption_ver,
+            None,
         );
         let columns_readers = schema
             .columns
@@ -103,6 +110,7 @@ impl ColumnarTableReader {
                         false,
                         encryption_key.clone(),
                         encryption_ver,
+                        packs_filter.clone(),
                     )
                 } else {
                     let col_meta = ColumnMeta::new(col.clone(), false);
@@ -112,6 +120,7 @@ impl ColumnarTableReader {
                         true,
                         encryption_key.clone(),
                         encryption_ver,
+                        packs_filter.clone(),
                     )
                 }
             })
@@ -178,6 +187,7 @@ pub(crate) struct ColumnarColumnReader {
     is_default_val: bool,
     default_val: Option<Vec<u8>>,
     decryption_buf: Vec<u8>,
+    packs_filter: Option<Arc<FilterOpResults>>,
 }
 
 impl ColumnarColumnReader {
@@ -187,6 +197,7 @@ impl ColumnarColumnReader {
         is_default_val: bool,
         encryption_key: Option<EncryptionKey>,
         encryption_ver: u32,
+        packs_filter: Option<Arc<FilterOpResults>>,
     ) -> ColumnarColumnReader {
         let pack_loader = PackLoader::new(file, encryption_key, encryption_ver);
         let pack_buffer = ColumnBuffer::new_from_col_info(&col_meta.col_info);
@@ -206,6 +217,7 @@ impl ColumnarColumnReader {
             is_default_val,
             default_val,
             decryption_buf: vec![],
+            packs_filter,
         }
     }
 
@@ -294,6 +306,17 @@ impl ColumnarColumnReader {
         }
         let ((pack_start, pack_row_start), (pack_end, pack_row_end)) =
             self.col_meta.get_pack_offset(pack_idx);
+        if let Some(packs_filter) = &self.packs_filter {
+            // If the pack is not support filter, result is Unknown, treat it as Some.
+            if packs_filter[pack_idx] == FilterOpResult::None {
+                self.pack_idx = pack_idx + 1;
+                self.pack_buffer.reset();
+                self.pack_row_start = pack_row_end as usize;
+                self.pack_row_end = pack_row_end as usize;
+                self.row_idx_in_pack = 0;
+                return Ok(());
+            }
+        }
         self.pack_loader
             .load_pack(
                 &mut self.pack_buffer,
@@ -1142,35 +1165,6 @@ impl ColumnarRowTableReader {
         Ok(())
     }
 
-    fn is_unsigned(col_info: &ColumnInfo) -> bool {
-        FieldTypeFlag::from_bits(col_info.get_flag() as u32)
-            .map(|f| f.contains(FieldTypeFlag::UNSIGNED))
-            .unwrap_or(false)
-    }
-
-    fn decode_decimal_as_int(col_info: &ColumnInfo, decimal: &Decimal) -> Vec<u8> {
-        let mut buf = vec![];
-        let mut decimal_str = decimal.to_string();
-        decimal_str.retain(|c| c != '.');
-        let prec = col_info.get_column_len();
-        if prec <= 9 {
-            let val = decimal_str.parse::<i32>().unwrap_or_default();
-            buf.extend_from_slice(&val.to_le_bytes());
-        } else if prec <= 18 {
-            let val = decimal_str.parse::<i64>().unwrap_or_default();
-            buf.extend_from_slice(&val.to_le_bytes());
-        } else if prec <= 38 {
-            let val = decimal_str.parse::<i128>().unwrap_or_default();
-            buf.extend_from_slice(&val.to_le_bytes());
-        } else if prec <= 65 {
-            let val = decimal_str.parse::<i256>().unwrap_or_default();
-            buf.extend_from_slice(&val.to_le_bytes());
-        } else {
-            panic!("unsupported precision: {}", prec);
-        }
-        buf
-    }
-
     fn push_col_buf_with_field_type(
         col_buf: &mut ColumnBuffer,
         col_info: &ColumnInfo,
@@ -1183,7 +1177,7 @@ impl ColumnarRowTableReader {
             | FieldTypeTp::Int24
             | FieldTypeTp::Long
             | FieldTypeTp::LongLong => {
-                if Self::is_unsigned(col_info) {
+                if is_unsigned(col_info) {
                     let v = decode_v2_u64(col_val).unwrap();
                     col_buf.push_value(&v.to_le_bytes());
                 } else {
@@ -1216,7 +1210,7 @@ impl ColumnarRowTableReader {
                 // Marshal decimal in TiFlash compatible format.
                 let mut val = col_val;
                 let decimal = val.read_decimal().unwrap();
-                col_buf.push_value(&Self::decode_decimal_as_int(col_info, &decimal));
+                col_buf.push_value(&decode_decimal_as_int(col_info, &decimal));
             }
             FieldTypeTp::Unspecified
             | FieldTypeTp::NewDate
@@ -1271,7 +1265,7 @@ impl ColumnarRowTableReader {
                 //
                 // Marshal decimal to TiFlash compatible format.
                 let decimal = datum.read_decimal().unwrap();
-                col_buf.push_value(&Self::decode_decimal_as_int(col_info, &decimal));
+                col_buf.push_value(&decode_decimal_as_int(col_info, &decimal));
             }
             JSON_FLAG | VECTOR_FLOAT32_FLAG | VAR_UINT_FLAG | VAR_INT_FLAG | COMPACT_BYTES_FLAG => {
                 unreachable!("invalid flag {} in common handle", flag)
@@ -1281,6 +1275,12 @@ impl ColumnarRowTableReader {
             }
         }
     }
+}
+
+pub fn is_unsigned(col_info: &ColumnInfo) -> bool {
+    FieldTypeFlag::from_bits(col_info.get_flag() as u32)
+        .map(|f| f.contains(FieldTypeFlag::UNSIGNED))
+        .unwrap_or(false)
 }
 
 #[async_trait]
@@ -1355,6 +1355,7 @@ impl ColumnarReader for ColumnarRowTableReader {
 
 pub struct ColumnarConcatReader {
     schema: Schema,
+    filter_op: Option<FilterOperator>,
     files: Vec<ColumnarFile>,
     reader: Option<ColumnarTableReader>,
     idx: usize,
@@ -1365,6 +1366,7 @@ impl ColumnarConcatReader {
     pub fn new(
         files: &[ColumnarFile],
         schema: Schema,
+        filter_op: Option<FilterOperator>,
         encryption_key: Option<EncryptionKey>,
     ) -> ColumnarConcatReader {
         let mut reader_files = vec![];
@@ -1375,6 +1377,7 @@ impl ColumnarConcatReader {
         }
         ColumnarConcatReader {
             schema,
+            filter_op,
             files: reader_files,
             reader: None,
             idx: 0,
@@ -1408,8 +1411,12 @@ impl ColumnarReader for ColumnarConcatReader {
             if file.get_biggest().deref() < row_key.as_slice() {
                 continue;
             }
-            let mut reader =
-                ColumnarTableReader::new(file, self.schema.clone(), self.encryption_key.clone());
+            let mut reader = ColumnarTableReader::new(
+                file,
+                self.schema.clone(),
+                self.filter_op.clone(),
+                self.encryption_key.clone(),
+            );
             reader.seek(handle).await?;
             self.reader = Some(reader);
             self.idx = i;
@@ -1431,6 +1438,7 @@ impl ColumnarReader for ColumnarConcatReader {
                     let mut reader = ColumnarTableReader::new(
                         file,
                         self.schema.clone(),
+                        self.filter_op.clone(),
                         self.encryption_key.clone(),
                     );
                     reader.seek(&[]).await?;
@@ -1442,6 +1450,29 @@ impl ColumnarReader for ColumnarConcatReader {
         }
         Ok(read_rows)
     }
+}
+
+pub fn decode_decimal_as_int(col_info: &ColumnInfo, decimal: &Decimal) -> Vec<u8> {
+    let mut buf = vec![];
+    let mut decimal_str = decimal.to_string();
+    decimal_str.retain(|c| c != '.');
+    let prec = col_info.get_column_len();
+    if prec <= 9 {
+        let val = decimal_str.parse::<i32>().unwrap_or_default();
+        buf.extend_from_slice(&val.to_le_bytes());
+    } else if prec <= 18 {
+        let val = decimal_str.parse::<i64>().unwrap_or_default();
+        buf.extend_from_slice(&val.to_le_bytes());
+    } else if prec <= 38 {
+        let val = decimal_str.parse::<i128>().unwrap_or_default();
+        buf.extend_from_slice(&val.to_le_bytes());
+    } else if prec <= 65 {
+        let val = decimal_str.parse::<i256>().unwrap_or_default();
+        buf.extend_from_slice(&val.to_le_bytes());
+    } else {
+        panic!("unsupported precision: {}", prec);
+    }
+    buf
 }
 
 #[cfg(test)]
@@ -1700,7 +1731,7 @@ pub mod tests {
             let schema = new_schema(1, common_handle);
             let (file, ref_rows) = build_table(1, &schema, 100, 150, 100);
             let columnar_file = ColumnarFile::open(file).unwrap();
-            let mut reader = ColumnarTableReader::new(&columnar_file, schema.clone(), None);
+            let mut reader = ColumnarTableReader::new(&columnar_file, schema.clone(), None, None);
             block_on(reader.seek(&0u64.to_le_bytes())).unwrap();
             let mut block = Block::new(&schema);
             block_on(reader.read(&mut block, 100)).unwrap();
@@ -1717,8 +1748,12 @@ pub mod tests {
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for file in files {
             let columnar_file = ColumnarFile::open(file.clone()).unwrap();
-            let reader =
-                ColumnarTableReader::new(&columnar_file, schema.clone(), encryption_key.clone());
+            let reader = ColumnarTableReader::new(
+                &columnar_file,
+                schema.clone(),
+                None,
+                encryption_key.clone(),
+            );
             readers.push(Box::new(reader));
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
@@ -1737,7 +1772,7 @@ pub mod tests {
             if !columnar_file.has_table(schema.table_id) {
                 continue;
             }
-            let reader = ColumnarTableReader::new(&columnar_file, schema.clone(), None);
+            let reader = ColumnarTableReader::new(&columnar_file, schema.clone(), None, None);
             readers.push(Box::new(reader));
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
@@ -1906,7 +1941,7 @@ pub mod tests {
                 let start_handle = rng.gen_range(90i64..170i64);
                 let end_handle = start_handle + rng.gen_range(1i64..200i64);
                 let mut block = Block::new(&schema);
-                let concat_reader = ColumnarConcatReader::new(&col_files, schema.clone(), None);
+                let concat_reader = ColumnarConcatReader::new(&col_files, schema.clone(), None, None);
                 let mut mvcc_reader = ColumnarMvccReader::new(Box::new(concat_reader), &schema, 100);
                 if common_handle {
                     let common_start_handle = i_to_common_handle(start_handle as i32);

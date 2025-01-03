@@ -249,7 +249,7 @@ pub struct SchemaManagerConfig {
     pub schema_refresh_threshold: u64,
     pub http_timeout: ReadableDuration,
     pub enabled: bool,
-    // `whiltelist_file` is a json file contains a list of keyspace_id.
+    // `whitelist_file` is a json file contains a list of keyspace_id.
     pub whitelist_file: Option<PathBuf>,
 }
 

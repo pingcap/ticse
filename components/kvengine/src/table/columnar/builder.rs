@@ -337,17 +337,22 @@ impl ColumnarTableBuilder {
     }
 
     pub(crate) fn append_block(&mut self, block: &Block, start_offset: usize) -> usize {
-        let mut end_offset = block.length();
-        end_offset = self
-            .handle_builder
-            .append_handle(&block.handles, start_offset, end_offset);
+        let (end_offset, finish_pack) =
+            self.handle_builder
+                .append_handle(&block.handles, start_offset, block.length());
         self.version_builder
-            .append(&block.versions, None, start_offset, end_offset);
+            .append(&block.versions, None, finish_pack, start_offset, end_offset);
         self.del_marks
             .extend_from_slice(&block.versions.nulls[start_offset..end_offset]);
         for (i, col_buf) in block.columns.iter().enumerate() {
             let col_builder = &mut self.column_builders[i];
-            col_builder.append(col_buf, Some(&self.del_marks), start_offset, end_offset);
+            col_builder.append(
+                col_buf,
+                Some(&self.del_marks),
+                finish_pack,
+                start_offset,
+                end_offset,
+            );
         }
         for i in start_offset..end_offset {
             self.max_version = max(self.max_version, block.versions.get_version(i))
@@ -530,27 +535,21 @@ impl ColumnarColumnBuilder {
         &mut self,
         input: &ColumnBuffer,
         del_marks: Option<&[u8]>,
+        finish_pack: bool,
         row_offset: usize,
         row_end_off: usize,
     ) {
-        let mut current_offset = row_offset;
-        while current_offset < row_end_off {
-            let pack_remain = self.pack_max_row_count - self.pack_buffer.length();
-            let end_idx_in_length_limit = current_offset + pack_remain;
-            let pack_size_remain = self.pack_max_size - self.pack_buffer.data_size();
-            let end_idx_in_size_limit =
-                input.get_end_idx_in_size_limit(current_offset, pack_size_remain);
-            let limited_end_offset = std::cmp::min(end_idx_in_length_limit, end_idx_in_size_limit);
-            let current_end_offset = std::cmp::min(row_end_off, limited_end_offset);
-            self.pack_buffer
-                .append(input, current_offset, current_end_offset);
-            self.row_count += (current_end_offset - current_offset) as u32;
-            if self.pack_buffer.length() >= self.pack_max_row_count
-                || self.pack_buffer.data_size() >= self.pack_max_size
-            {
-                self.finish_pack(del_marks);
-            }
-            current_offset = current_end_offset;
+        let pack_remain = self.pack_max_row_count - self.pack_buffer.length();
+        let end_idx_in_length_limit = row_offset + pack_remain;
+        let pack_size_remain = self.pack_max_size - self.pack_buffer.data_size();
+        let end_idx_in_size_limit = input.get_end_idx_in_size_limit(row_offset, pack_size_remain);
+        let limited_end_offset = std::cmp::min(end_idx_in_length_limit, end_idx_in_size_limit);
+        let current_end_offset = std::cmp::min(row_end_off, limited_end_offset);
+        self.pack_buffer
+            .append(input, row_offset, current_end_offset);
+        self.row_count += (current_end_offset - row_offset) as u32;
+        if finish_pack {
+            self.finish_pack(del_marks);
         }
     }
 
@@ -559,7 +558,7 @@ impl ColumnarColumnBuilder {
         input: &ColumnBuffer,
         row_offset: usize,
         row_end_off: usize,
-    ) -> usize {
+    ) -> (usize, bool /* finish pack */) {
         debug_assert!(self.is_handle);
         for i in row_offset..row_end_off {
             let handle = input.get_not_null_value(i);
@@ -568,13 +567,13 @@ impl ColumnarColumnBuilder {
                 let last_handle = self.pack_buffer.get_not_null_value(current_length - 1);
                 if last_handle != handle {
                     self.finish_pack(None);
-                    return i;
+                    return (i, true);
                 }
             }
             self.pack_buffer.push_value(handle);
             self.row_count += 1;
         }
-        row_end_off
+        (row_end_off, false)
     }
 
     fn finish_pack(&mut self, del_marks: Option<&[u8]>) {
