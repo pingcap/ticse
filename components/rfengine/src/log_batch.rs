@@ -116,7 +116,7 @@ impl RaftLogBlock {
     fn truncate_left(&mut self, truncated_idx: u64) -> RaftLogBlock {
         debug_assert!(
             self.first_index() <= truncated_idx && truncated_idx < self.last_index(),
-            "truncated_idx: {}, block: {:?}",
+            "truncate_left: invalid truncated_idx: {}, block: {:?}",
             truncated_idx,
             self,
         );
@@ -133,7 +133,7 @@ impl RaftLogBlock {
     fn truncate_right(&mut self, truncated_idx: u64) {
         debug_assert!(
             self.first_index() < truncated_idx && truncated_idx <= self.last_index(),
-            "truncated_idx: {}, block: {:?}",
+            "truncate_right: invalid truncated_idx: {}, block: {:?}",
             truncated_idx,
             self,
         );
