@@ -230,50 +230,8 @@ fn prepare_cluster(
     let mut rng = rand::thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
     let tikv_worker_nodes = alloc_node_id_vec(TIKV_WORKERS_COUNT);
-    let dfs_config = Arc::new(dfs_config.clone());
-    let cpu_cores = SysQuota::cpu_cores_quota() as usize;
-    let update_conf_fn = |_node_id: u16, conf: &mut TikvConfig| {
-        let mut rng = thread_rng();
-        conf.dfs = (*dfs_config).clone();
-        conf.enable_inner_key_offset = switches.enable_inner_key_off;
-        conf.security = security_conf.clone();
-
-        conf.coprocessor.region_split_size = REGION_SIZE;
-        conf.coprocessor.region_bucket_size = REGION_BUCKET_SIZE;
-
-        conf.raft_store.peer_stale_state_check_interval = ReadableDuration::secs(5);
-        conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(15);
-        conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(25);
-        conf.raft_store.split_region_check_tick_interval = ReadableDuration::millis(500);
-        conf.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(500);
-        conf.raft_store.pd_heartbeat_tick_interval = ReadableDuration::secs(5);
-        conf.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(500);
-
-        conf.rocksdb.writecf.block_size = ReadableSize::kb(4);
-        conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(16);
-
-        conf.rfengine.target_file_size = ReadableSize::mb(8);
-        conf.rfengine.batch_compression_threshold = ReadableSize::kb(rng.gen_range(0..2));
-        conf.rfengine.lightweight_backup = true;
-        conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(512);
-        conf.rfengine.dfs_worker_memory_limit = (conf.rfengine.target_file_size * 8).into();
-
-        conf.kvengine.compaction_tombs_count = 100;
-        conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
-        conf.kvengine.block_cache_type = switches.block_cache_type;
-
-        conf.storage.flow_control.enable = true;
-        conf.storage.scheduler_worker_pool_size = cpu_cores;
-
-        if switches.use_remote_cop {
-            let tikv_worker_idx = *tikv_worker_nodes.choose(&mut rng).unwrap();
-            let cop_worker_url = tikv_worker_cop_url(tikv_worker_idx);
-            conf.kvengine.remote_worker_addr = cop_worker_url.clone();
-            conf.kvengine.remote_coprocessor_addr = cop_worker_url;
-            conf.kvengine.remote_coprocessor_min_blocks_size = 1024 * 1024;
-        }
-    };
-
+    let update_conf_fn =
+        generate_update_conf_fn(&dfs_config, &security_conf, &tikv_worker_nodes, &switches);
     let pd_wrapper = match tc {
         Some(tc) => PdWrapper::new_real(tc.pd.endpoints(), security_conf),
         None => PdWrapper::new_test(1, security_conf, None),
@@ -329,6 +287,57 @@ fn prepare_cluster(
     // TODO: restart cluster with inner key offset enabled
 
     cluster
+}
+
+pub(crate) fn generate_update_conf_fn<'a>(
+    dfs_config: &'a DFSConfig,
+    security_conf: &'a SecurityConfig,
+    tikv_worker_nodes: &'a [u16],
+    switches: &'a Switches,
+) -> impl Fn(u16, &mut TikvConfig) + 'a {
+    let cpu_cores = SysQuota::cpu_cores_quota() as usize;
+
+    move |_node_id: u16, conf: &mut TikvConfig| {
+        let mut rng = thread_rng();
+        conf.dfs = dfs_config.clone();
+        conf.enable_inner_key_offset = switches.enable_inner_key_off;
+        conf.security = security_conf.clone();
+
+        conf.coprocessor.region_split_size = REGION_SIZE;
+        conf.coprocessor.region_bucket_size = REGION_BUCKET_SIZE;
+
+        conf.raft_store.peer_stale_state_check_interval = ReadableDuration::secs(5);
+        conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(15);
+        conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(25);
+        conf.raft_store.split_region_check_tick_interval = ReadableDuration::millis(500);
+        conf.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(500);
+        conf.raft_store.pd_heartbeat_tick_interval = ReadableDuration::secs(5);
+        conf.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(500);
+
+        conf.rocksdb.writecf.block_size = ReadableSize::kb(4);
+        conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(16);
+
+        conf.rfengine.target_file_size = ReadableSize::mb(8);
+        conf.rfengine.batch_compression_threshold = ReadableSize::kb(rng.gen_range(0..2));
+        conf.rfengine.lightweight_backup = true;
+        conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(512);
+        conf.rfengine.dfs_worker_memory_limit = (conf.rfengine.target_file_size * 8).into();
+
+        conf.kvengine.compaction_tombs_count = 100;
+        conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
+        conf.kvengine.block_cache_type = switches.block_cache_type;
+
+        conf.storage.flow_control.enable = true;
+        conf.storage.scheduler_worker_pool_size = cpu_cores;
+
+        if switches.use_remote_cop {
+            let tikv_worker_idx = *tikv_worker_nodes.choose(&mut rng).unwrap();
+            let cop_worker_url = tikv_worker_cop_url(tikv_worker_idx);
+            conf.kvengine.remote_worker_addr = cop_worker_url.clone();
+            conf.kvengine.remote_coprocessor_addr = cop_worker_url;
+            conf.kvengine.remote_coprocessor_min_blocks_size = 1024 * 1024;
+        }
+    }
 }
 
 pub(crate) fn start_components(

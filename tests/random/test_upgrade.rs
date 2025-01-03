@@ -15,16 +15,10 @@ use test_cloud_server::{
     oss::prepare_dfs,
     tidb::*,
     tikv_bin::{TikvServers, TikvWorkers},
-    tikv_worker_cop_url, ServerCluster, TikvWorkerOptions,
+    ServerCluster, TikvWorkerOptions,
 };
 use test_pd_client::PdWrapper;
-use tikv::config::TikvConfig;
-use tikv_util::{
-    config::{ReadableDuration, ReadableSize},
-    info,
-    sys::SysQuota,
-    time::Instant,
-};
+use tikv_util::{config::ReadableDuration, info, time::Instant};
 
 use crate::{test_tidb::*, *};
 
@@ -51,7 +45,7 @@ fn test_random_upgrade() {
     let _guard = runtime.enter();
 
     let switches = Switches::from_env();
-    let upgrade_switches = UpgradeTestSwitches::default();
+    let upgrade_switches = UpgradeTestSwitches::from_env();
 
     // +2 for estimated extra time for upgrade and downgrade.
     let dur_upgrade_downgrade =
@@ -109,6 +103,7 @@ fn test_random_upgrade() {
     while start_time.saturating_elapsed() < upgrade_switches.test_dur_before_upgrade.0 {
         sleep(Duration::from_secs(1));
     }
+    info!("before upgrade: finished"; "stats" => ?WorkloadStats::collect());
 
     // Upgrade tikv-workers.
     // TODO: rolling upgrade.
@@ -170,6 +165,7 @@ fn test_random_upgrade() {
         // Restart nodes.
         random_node_restart(&mut cluster);
     }
+    info!("after upgrade: finished"; "stats" => ?WorkloadStats::collect());
 
     // Downgrade tikv-workers.
     // TODO: rolling downgrade.
@@ -304,50 +300,8 @@ fn prepare_cluster(
     let mut rng = thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
     let tikv_worker_nodes = alloc_node_id_vec(TIKV_WORKERS_COUNT);
-    let dfs_config = Arc::new(dfs_config.clone());
-    let cpu_cores = SysQuota::cpu_cores_quota() as usize;
-    let update_conf_fn = |_node_id: u16, conf: &mut TikvConfig| {
-        let mut rng = thread_rng();
-        conf.dfs = (*dfs_config).clone();
-        conf.enable_inner_key_offset = switches.enable_inner_key_off;
-        conf.security = security_conf.clone();
-
-        conf.coprocessor.region_split_size = REGION_SIZE;
-        conf.coprocessor.region_bucket_size = REGION_BUCKET_SIZE;
-
-        conf.raft_store.peer_stale_state_check_interval = ReadableDuration::secs(5);
-        conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(15);
-        conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(25);
-        conf.raft_store.split_region_check_tick_interval = ReadableDuration::millis(500);
-        conf.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(500);
-        conf.raft_store.pd_heartbeat_tick_interval = ReadableDuration::secs(5);
-        conf.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(500);
-
-        conf.rocksdb.writecf.block_size = ReadableSize::kb(4);
-        conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(16);
-
-        conf.rfengine.target_file_size = ReadableSize::mb(8);
-        conf.rfengine.batch_compression_threshold = ReadableSize::kb(rng.gen_range(0..2));
-        conf.rfengine.lightweight_backup = true;
-        conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(512);
-        conf.rfengine.dfs_worker_memory_limit = (conf.rfengine.target_file_size * 8).into();
-
-        conf.kvengine.compaction_tombs_count = 100;
-        conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
-        conf.kvengine.block_cache_type = switches.block_cache_type;
-
-        conf.storage.flow_control.enable = true;
-        conf.storage.scheduler_worker_pool_size = cpu_cores;
-
-        if switches.use_remote_cop {
-            let tikv_worker_idx = *tikv_worker_nodes.choose(&mut rng).unwrap();
-            let cop_worker_url = tikv_worker_cop_url(tikv_worker_idx);
-            conf.kvengine.remote_worker_addr = cop_worker_url.clone();
-            conf.kvengine.remote_coprocessor_addr = cop_worker_url;
-            conf.kvengine.remote_coprocessor_min_blocks_size = 1024 * 1024;
-        }
-    };
-
+    let update_conf_fn =
+        generate_update_conf_fn(dfs_config, security_conf, &tikv_worker_nodes, switches);
     let pd_wrapper = PdWrapper::new_real(tc.pd.endpoints(), security_conf);
     let mut cluster = ServerCluster::new_opt(vec![], |_, _| {}, pd_wrapper);
 
@@ -361,7 +315,7 @@ fn prepare_cluster(
     for node_id in nodes {
         // Start tikv-servers one by one to work around the conflict on bootstrap
         // cluster.
-        tikv_servers.start_node(node_id, update_conf_fn);
+        tikv_servers.start_node(node_id, &update_conf_fn);
         block_on(tikv_servers.must_healthy(node_id, WAIT_TIKV_SERVER_HEALTHY_TIMEOUT));
     }
     for (node_id, conf) in tikv_servers.configs() {
@@ -370,7 +324,7 @@ fn prepare_cluster(
 
     // Start tikv-workers.
     cluster.generate_tikv_worker_configs(
-        tikv_worker_nodes,
+        tikv_worker_nodes.clone(),
         TikvWorkerOptions {
             cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
             cop_block_cache_type: switches.block_cache_type,
@@ -448,8 +402,8 @@ struct UpgradeTestSwitches {
     evict_leader_switch: bool,
 }
 
-impl Default for UpgradeTestSwitches {
-    fn default() -> Self {
+impl UpgradeTestSwitches {
+    fn from_env() -> Self {
         let mut rng = thread_rng();
 
         let test_dur_before_upgrade = env_param(
