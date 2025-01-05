@@ -204,8 +204,8 @@ fn test_random_with_tidb() {
     // Statistics.
     let stats = WorkloadStats::collect();
 
-    info!(
-        "TEST SUCCEED: elapsed {:?},{:?}, region_number {}, {:?}",
+    println!(
+        "TEST SUCCEED: elapsed {:?},{:?}, region {}, {:?}",
         prepare_time.saturating_elapsed(),
         start_time.saturating_elapsed(),
         region_number,
