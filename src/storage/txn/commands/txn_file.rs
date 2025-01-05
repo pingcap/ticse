@@ -679,17 +679,21 @@ impl TxnFileCommand {
         // See https://github.com/tidbcloud/cloud-storage-engine/issues/2182.
         if let Some(lock_txn_file) = snap_access.get_lock_txn_file(self.txn_file_ref.start_ts) {
             match &txn_status {
-                TxnStatus::RolledBack | TxnStatus::LockNotExist => {
-                    info!("process_check_txn_status: rollback txn file lock";
-                        "start_ts" => self.ts(), "lock" => ?lock_txn_file);
-                    self.set_committed_or_rolled_back(0);
-                }
                 TxnStatus::Committed { commit_ts } => {
                     info!("process_check_txn_status: commit txn file lock";
                         "start_ts" => self.ts(), "commit_ts" => commit_ts, "lock" => ?lock_txn_file);
                     self.set_committed_or_rolled_back(commit_ts.into_inner());
                 }
-                _ => unreachable!(),
+                TxnStatus::RolledBack => {
+                    info!("process_check_txn_status: rollback txn file lock"; "start_ts" => self.ts(), "lock" => ?lock_txn_file);
+                    self.set_committed_or_rolled_back(0);
+                }
+                TxnStatus::LockNotExist => {
+                    warn!("process_check_txn_status: lock may be lost"; "start_ts" => self.ts(), "lock" => ?lock_txn_file);
+                    debug_assert!(false, "lock may be lost");
+                    self.set_committed_or_rolled_back(0);
+                }
+                _ => unreachable!("unexpected txn status {:?}", txn_status),
             }
         }
 
