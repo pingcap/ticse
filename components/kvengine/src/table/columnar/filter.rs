@@ -198,8 +198,8 @@ fn parse_compare_expr(
             } else if i == 1 {
                 right_type = OperandType::Column;
             }
-        } else if is_not_null_literal_expr(expr) {
-            if let Some(val) = decode_literal_value(expr) {
+        } else if is_not_null_literal_expr(child) {
+            if let Some(val) = decode_literal_value(child) {
                 if i == 0 {
                     left_type = OperandType::Literal;
                 } else if i == 1 {
@@ -411,9 +411,9 @@ fn get_column_id(expr: &tipb::Expr, ctx: &ParseCtx) -> i64 {
 fn decode_literal_value(expr: &tipb::Expr) -> Option<Vec<u8>> {
     let mut val = expr.get_val();
     let res = match expr.get_tp() {
-        tipb::ExprType::Int64 => val.read_i64().unwrap().to_be_bytes().to_vec(),
-        tipb::ExprType::Uint64 => val.read_u64().unwrap().to_be_bytes().to_vec(),
-        tipb::ExprType::Float32 => (val.read_f32_le().unwrap() as f64).to_le_bytes().to_vec(),
+        tipb::ExprType::Int64 => val.read_i64().unwrap().to_le_bytes().to_vec(),
+        tipb::ExprType::Uint64 => val.read_u64().unwrap().to_le_bytes().to_vec(),
+        tipb::ExprType::Float32 => (val.read_f64().unwrap()).to_le_bytes().to_vec(),
         tipb::ExprType::Float64 => val.read_f64().unwrap().to_le_bytes().to_vec(),
         tipb::ExprType::String | tipb::ExprType::Bytes => val.to_vec(),
         tipb::ExprType::MysqlTime => val.read_u64().unwrap().to_le_bytes().to_vec(),
@@ -442,7 +442,7 @@ impl CompareOperator {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Debug)]
 pub enum FilterOpResult {
     Unknown,
     Some,
@@ -771,6 +771,7 @@ impl TableScanCtx {
         if children.is_empty() {
             return FilterOperator::default();
         }
+        debug!("to_filter_operator children: {:?}", children);
         FilterOperator::new(FilterType::And, children)
     }
 }

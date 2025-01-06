@@ -88,7 +88,7 @@ impl ColumnarTableReader {
             false,
             encryption_key.clone(),
             encryption_ver,
-            None,
+            packs_filter.clone(),
         );
         let version_reader = ColumnarColumnReader::new(
             file.clone(),
@@ -96,7 +96,7 @@ impl ColumnarTableReader {
             false,
             encryption_key.clone(),
             encryption_ver,
-            None,
+            packs_filter.clone(),
         );
         let columns_readers = schema
             .columns
@@ -226,7 +226,7 @@ impl ColumnarColumnReader {
             self.row_idx_in_pack = row_idx;
             return Ok(());
         }
-        if self.pack_row_start < row_idx && row_idx < self.pack_row_end {
+        if self.pack_row_start <= row_idx && row_idx < self.pack_row_end {
             self.row_idx_in_pack = row_idx - self.pack_row_start;
             return Ok(());
         }
@@ -240,7 +240,9 @@ impl ColumnarColumnReader {
             .pack_offsets
             .search_pack_idx(from_pack_idx, row_idx as u32);
         self.load_pack(pack_idx).await?;
-        self.row_idx_in_pack = row_idx - self.pack_row_start;
+        if row_idx >= self.pack_row_start {
+            self.row_idx_in_pack = row_idx - self.pack_row_start;
+        }
         Ok(())
     }
 
@@ -309,7 +311,7 @@ impl ColumnarColumnReader {
         if let Some(packs_filter) = &self.packs_filter {
             // If the pack is not support filter, result is Unknown, treat it as Some.
             if packs_filter[pack_idx] == FilterOpResult::None {
-                self.pack_idx = pack_idx + 1;
+                self.pack_idx = pack_idx;
                 self.pack_buffer.reset();
                 self.pack_row_start = pack_row_end as usize;
                 self.pack_row_end = pack_row_end as usize;
