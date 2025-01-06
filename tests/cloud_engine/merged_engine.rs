@@ -2,15 +2,12 @@
 
 use std::sync::Arc;
 
-use kvengine::{
-    dfs::{DFSConfig, S3Fs},
-    WRITE_CF,
-};
+use kvengine::{dfs::S3Fs, WRITE_CF};
 use merged_engine::{MergedEngine, MergedEngineConfig, MergedEngineContext};
 use native_br::{backup, backup::BackupType, common::send_request_to_store};
 use pd_client::PdClient;
 use security::GetSecurityManager;
-use test_cloud_server::{oss::ObjectStorageService, ServerCluster};
+use test_cloud_server::{oss::prepare_dfs, ServerCluster};
 use tikv::config::TikvConfig;
 use tikv_util::config::{ReadableDuration, ReadableSize};
 
@@ -19,24 +16,7 @@ use crate::alloc_node_id_vec;
 #[test]
 fn test_merged_engine() {
     test_util::init_log_for_test();
-    let base_dir = tempfile::Builder::new()
-        .prefix("test_merged_engine")
-        .tempdir()
-        .unwrap();
-
-    let oss_dir = base_dir.path().join("oss");
-    let mut oss = ObjectStorageService::new(oss_dir);
-    oss.start_server();
-    let dfs_conf = DFSConfig {
-        prefix: "merged_engine".to_string(),
-        s3_endpoint: format!("http://127.0.0.1:{}", oss.port()),
-        s3_key_id: "admin".to_string(),
-        s3_secret_key: "admin".to_string(),
-        s3_bucket: "merged_engine".to_string(),
-        s3_region: "local".to_string(),
-        zstd_compression_level: "3".to_string(),
-        ..Default::default()
-    };
+    let (base_dir, _oss, dfs_conf) = prepare_dfs("test_merged_engine");
     let node_ids = alloc_node_id_vec(3);
     let cluster = ServerCluster::new(node_ids.clone(), |_, conf: &mut TikvConfig| {
         conf.dfs = dfs_conf.clone();

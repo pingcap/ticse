@@ -334,6 +334,9 @@ impl MergedEngine {
                 err = Some(res.unwrap_err());
             }
         })?;
+        if let Some(err) = err {
+            return Err(err);
+        }
         self.raft.write(batch)?;
         let mut truncate_batch = rfengine::WriteBatch::new();
         for region_id in updated_regions {
