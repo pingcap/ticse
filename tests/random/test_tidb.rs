@@ -159,7 +159,7 @@ fn test_random_with_tidb() {
 
         info!("test finished, stopping all workers");
         running.stop();
-        runtime.block_on(futures::future::join_all(async_handles));
+        runtime.block_on(futures::future::try_join_all(async_handles)).unwrap();
     }
 
     // Finish.
