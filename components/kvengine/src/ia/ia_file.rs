@@ -32,7 +32,7 @@ use crate::{
     IoContext,
 };
 
-const TABLE_META_LOCAL_FILE_SUFFIX: &str = ".meta";
+const TABLE_META_LOCAL_FILE_SUFFIX: &str = "meta";
 
 #[derive(Clone)]
 pub struct IaFile {
@@ -255,10 +255,14 @@ impl IaFile {
         lazy_static::lazy_static! {
             static ref TMP_ID: AtomicU64 = AtomicU64::new(0);
         }
-        let tmp_path = local_path.with_extension(format!("{}.tmp", TMP_ID.fetch_add(1, Relaxed)));
+        let tmp_path = local_path.with_extension(format!(
+            "{}.{}.tmp",
+            TABLE_META_LOCAL_FILE_SUFFIX,
+            TMP_ID.fetch_add(1, Relaxed)
+        ));
         let mut f = tokio::fs::File::create(&tmp_path)
             .await
-            .table_ctx(file_id, format!("create_tmp.{tmp_path:?}"))?;
+            .table_ctx(file_id, "create_tmp")?;
         f.write_all(data).await.table_ctx(file_id, "write_tmp")?;
         f.sync_data().await.table_ctx(file_id, "sync_tmp")?;
         tokio::fs::rename(&tmp_path, local_path)
@@ -448,12 +452,12 @@ fn align_to_segment(
 pub fn table_meta_file_local_path(file_id: u64, file_type: FileType, data_dir: &Path) -> PathBuf {
     match file_type {
         FileType::Sst => data_dir.join(format!(
-            "{}{}",
+            "{}.{}",
             new_sst_filename(file_id).display(),
             TABLE_META_LOCAL_FILE_SUFFIX
         )),
         FileType::Columnar => data_dir.join(format!(
-            "{}{}",
+            "{}.{}",
             new_columnar_filename(file_id).display(),
             TABLE_META_LOCAL_FILE_SUFFIX
         )),

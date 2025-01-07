@@ -98,6 +98,8 @@ pub(crate) const ENABLE_GLOBAL_TXN_FILE_RATIO: f64 = 0.8; // 80% chance enable t
 pub(crate) const ENABLE_GLOBAL_TXN_FILE_ENV_KEY: &str = "GLOBAL_TXN_FILE";
 
 pub(crate) const USE_REMOTE_COP_ENV_KEY: &str = "USE_REMOTE_COP";
+pub(crate) const REMOTE_COP_MIN_BLOCK_SIZE_OPTIONS: [usize; 3] =
+    [64 * 1024, 512 * 1024, 1024 * 1024];
 pub(crate) const COP_BLOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(16); // Small size to make eviction more frequent.
 
 #[test]
@@ -667,9 +669,7 @@ impl Switches {
         let enable_inner_key_off: bool = rng.gen_bool(ENABLE_INNER_KEY_OFF_RATIO);
         // Random min block size to generate more or less workloads for cop workers.
         let remote_cop_min_block_size = env_switch(USE_REMOTE_COP_ENV_KEY) as usize
-            * (*[64 * 1024, 512 * 1024, 1024 * 1024]
-                .choose(&mut rng)
-                .unwrap());
+            * (*REMOTE_COP_MIN_BLOCK_SIZE_OPTIONS.choose(&mut rng).unwrap());
         let block_cache_type = if rng.gen_ratio(1, 5) {
             BlockCacheType::Moka
         } else {
