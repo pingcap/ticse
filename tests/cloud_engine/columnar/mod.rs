@@ -1002,7 +1002,7 @@ fn test_columnar_scan_with_filter() {
     block_on(columnar_reader.set_unbounded_handle_range()).unwrap();
     let mut block = columnar::Block::new(&schema);
     let read_rows = block_on(columnar_reader.read_block(&mut block, usize::MAX)).unwrap();
-    assert!(read_rows >= 100 && read_rows < 110);
+    (100..110).contains(&read_rows);
     for i in 0..read_rows {
         let handle = block.get_handle_buf().get_int_handle_value(i);
         assert_eq!(handle, i as i64);
@@ -1016,7 +1016,7 @@ fn test_columnar_scan_with_filter() {
 fn build_where_expr(cols: &[ColumnInfo], col_id: i64, val: i64) -> tipb::Expr {
     let mut col = tipb::Expr::default();
     col.set_tp(tipb::ExprType::ColumnRef);
-    let count_offset = test_coprocessor::offset_for_column(&cols, col_id);
+    let count_offset = test_coprocessor::offset_for_column(cols, col_id);
     col.mut_val().write_i64(count_offset).unwrap();
     col.mut_field_type()
         .as_mut_accessor()
