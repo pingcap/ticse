@@ -223,6 +223,7 @@ impl IaFile {
         let table_meta_data = match tokio::fs::read(&local_path).await {
             Ok(bytes) => {
                 if let Err(err) = filetime::set_file_mtime(&local_path, filetime::FileTime::now()) {
+                    debug_assert!(false, "{} set file mtime failed: {:?}", file_id, err);
                     warn!("{} prepare meta: set file mtime failed", file_id; "err" => ?err);
                 }
                 Bytes::from(bytes)
@@ -235,7 +236,7 @@ impl IaFile {
                     Error::IaMgr(format!("{} prepare meta: failed: {:?}", file_id, err))
                 })?;
                 if let Err(err) = Self::save_table_meta(file_id, &local_path, &bytes).await {
-                    debug_assert!(false, "{} prepare meta: write failed: {:?}", file_id, err);
+                    debug_assert!(false, "{} save table meta failed: {:?}", file_id, err);
                     warn!("{} prepare meta: write failed", file_id; "err" => ?err);
                 }
                 bytes
