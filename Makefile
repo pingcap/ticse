@@ -457,7 +457,7 @@ x-build-dist-debug:
 	bash scripts/run-cargo.sh
 
 test-cloud-engine:
-	cargo test \
+	cargo test --no-fail-fast \
 		-p kvengine -p rfstore -p rfengine \
 		-p cse-ctl -p tikv-worker -p cloud_worker \
 		-p test_cloud_server -p test_pd_client \
@@ -467,4 +467,4 @@ test-cloud-engine:
 
 test-cloud-engine-integration:
 	# --test-threads=2 to limit work loads for stability.
-	cargo test -p tests --test cloud_engine --test cloud_engine_failpoints -- --test-threads=2 --nocapture
+	cargo test --no-fail-fast -p tests --test cloud_engine --test cloud_engine_failpoints -- --test-threads=2
