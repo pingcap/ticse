@@ -81,12 +81,11 @@ while [[ $# -gt 0 ]]; do
 	--no-txn-file)
 		RUN_ARGS+=("--no-txn-file")
 		;;
+	--no-remote-cop)
+		RUN_ARGS+=("--no-remote-cop")
+		;;
 	--optimistic-txn-only)
 		RUN_ARGS+=("--optimistic-txn-only")
-		;;
-	--remote-cop-min-size)
-		RUN_ARGS+=("--remote-cop-min-size" "$2")
-		shift
 		;;
 	--no-tpc)
 		RUN_ARGS+=("--no-tpc")
