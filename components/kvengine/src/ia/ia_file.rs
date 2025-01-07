@@ -461,22 +461,6 @@ pub fn table_meta_file_local_path(file_id: u64, file_type: FileType, data_dir: &
     }
 }
 
-pub fn table_file_local_path(file_id: u64, file_type: FileType, data_dir: &Path) -> PathBuf {
-    match file_type {
-        FileType::Sst => data_dir.join(format!(
-            "{}{}",
-            new_sst_filename(file_id).display(),
-            TABLE_META_LOCAL_FILE_SUFFIX
-        )),
-        FileType::Columnar => data_dir.join(format!(
-            "{}{}",
-            new_columnar_filename(file_id).display(),
-            TABLE_META_LOCAL_FILE_SUFFIX
-        )),
-        _ => unimplemented!("file type not supported: {:?}", file_type),
-    }
-}
-
 #[cfg(any(test, feature = "testexport"))]
 impl IaFile {
     pub fn open_in_path(id: u64, ftype: FileType, data_dir: &Path, mgr: IaManager) -> Result<Self> {
