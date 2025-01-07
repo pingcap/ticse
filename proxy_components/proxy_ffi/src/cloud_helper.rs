@@ -18,15 +18,11 @@ use hyper::{Body, Request};
 use kvengine::{
     context::{IaCtx, SnapCtx},
     dfs::{self, Dfs, S3Fs},
-    ia::{
-        self,
-        manager::IaManager,
-        util::{IaCapacity, IaConfig, IaManagerOptionsBuilder},
-    },
+    ia::{manager::IaManager, util::IaConfig},
     table::{
         columnar::{
-            Block, ColumnarFilterReader, ColumnarMvccReader, Schema, SchemaBuf, SchemaFile,
-            GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
+            filter::TableScanCtx, Block, ColumnarFilterReader, ColumnarMvccReader, Schema,
+            SchemaBuf, SchemaFile, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
         },
         is_deleted,
         sstable::BlockCache,
@@ -40,7 +36,7 @@ use kvproto::{
     raft_serverpb::RegionLocalState,
 };
 use pd_client::PdClient;
-use protobuf::Message;
+use protobuf::{Message, RepeatedField};
 use security::SecurityManager;
 use thiserror::Error;
 use tidb_query_common::util::convert_to_prefix_next;
@@ -53,7 +49,6 @@ use tikv_util::{
         bytes::{encode_bytes, BytesEncoder},
         number::NumberEncoder,
     },
-    config::AbsoluteOrPercentSize,
     error, info,
     time::Instant,
 };
@@ -251,7 +246,7 @@ impl CloudHelper {
             let shard = self
                 .runtime
                 .block_on(Shard::from_change_set(
-                    format!("{:?}", id_ver),
+                    format!("{:?}", id_ver).as_str(),
                     &snap_ctx,
                     cs_pb,
                     vec![],
@@ -361,6 +356,8 @@ impl CloudHelper {
         table_id: i64,
         start_ts: u64,
         columns: &[ColumnInfo],
+        table_scan: tipb::Executor,
+        filter_conditions: RepeatedField<tipb::Expr>,
         master_key: Option<MasterKey>,
     ) -> Result<CloudColumnarReader, Error> {
         let runtime = self.runtime.clone();
@@ -370,6 +367,11 @@ impl CloudHelper {
         let txn_mgr = self.txn_chunk_mgr.clone();
         let master_key_clone = master_key.clone();
         let ia_ctx = self.ia_ctx.clone();
+        info!(
+            "make_columnar_reader, table_scan: {:?}, filter_conditions: {:?}",
+            table_scan, filter_conditions
+        );
+        let scan_ctx = TableScanCtx::new(table_scan, filter_conditions);
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         let start = Instant::now_coarse();
         self.runtime.spawn_blocking(move || {
@@ -388,16 +390,18 @@ impl CloudHelper {
             tx.send(snap).unwrap();
         });
         match rx.recv() {
-            Ok(Ok(snap)) => match CloudColumnarReader::new(snap, table_id, columns, start_ts) {
-                Ok(reader) => {
-                    info!("make columnar reader"; "shard_id" => shard_id, "shard_ver" => shard_ver, "table_id" => table_id, "cost" => start.saturating_elapsed_secs());
-                    Ok(reader)
+            Ok(Ok(snap)) => {
+                match CloudColumnarReader::new(snap, table_id, columns, &scan_ctx, start_ts) {
+                    Ok(reader) => {
+                        info!("make columnar reader"; "shard_id" => shard_id, "shard_ver" => shard_ver, "table_id" => table_id, "cost" => start.saturating_elapsed_secs());
+                        Ok(reader)
+                    }
+                    Err(err) => {
+                        error!("failed to make columnar reader"; "err" => ?err);
+                        Err(err)
+                    }
                 }
-                Err(err) => {
-                    error!("failed to make columnar reader"; "err" => ?err);
-                    Err(err)
-                }
-            },
+            }
             Ok(Err(e)) => Err(e),
             Err(e) => {
                 error!("failed to recv"; "err" => e.to_string());
@@ -505,7 +509,7 @@ async fn request_snapshot_from_leader(
                     for_columnar: true,
                 };
                 return Ok(SnapAccess::construct_snapshot(
-                    tag,
+                    tag.as_str(),
                     &snap_ctx,
                     delegate_resp.get_mem_table_data(),
                     delegate_resp.get_snapshot(),
@@ -722,10 +726,11 @@ impl CloudColumnarReader {
         snap_access: SnapAccess,
         table_id: i64,
         columns: &[ColumnInfo],
+        scan_ctx: &TableScanCtx,
         start_ts: u64,
     ) -> Result<Self, crate::Error> {
         let mvcc_reader = snap_access
-            .new_columnar_mvcc_reader(table_id, columns, start_ts)
+            .new_columnar_mvcc_reader(table_id, columns, Some(scan_ctx), start_ts)
             .ok_or(crate::Error::Other("no columnar available".to_string()))?;
         let is_common_handle = mvcc_reader.get_schema().is_common_handle();
         let schema_file = snap_access.get_schema_file().unwrap();

@@ -5,7 +5,7 @@ use encryption::DataKeyManager;
 use engine_rocks::{get_env, RocksSstIterator, RocksSstReader};
 use engine_traits::{IterOptions, Iterator, RefIterable, SstReader};
 use kvengine::{LOCK_CF, WRITE_CF};
-use protobuf::Message;
+use protobuf::{parse_from_bytes, Message, RepeatedField};
 
 use super::{
     interfaces_ffi::{
@@ -142,6 +142,8 @@ pub unsafe extern "C" fn ffi_make_columnar_reader(
     shard_ver: u64,
     start_ts: u64,
     columns: BaseBuffView, // columns is a serialized TableInfo message
+    table_scan: BaseBuffView,
+    filter_conditions: BaseBuffView,
     proxy_ptr: RaftStoreProxyPtr,
 ) -> ColumnarReaderPtr {
     let cols = columns.to_slice();
@@ -149,6 +151,21 @@ pub unsafe extern "C" fn ffi_make_columnar_reader(
     cols_pb.merge_from_bytes(cols).unwrap();
     let table_id = cols_pb.get_table_id();
     let columns = cols_pb.take_columns();
+    let mut table_scan_pb = tipb::Executor::default();
+    table_scan_pb
+        .merge_from_bytes(table_scan.to_slice())
+        .unwrap();
+    let filter_conditions_bytes = filter_conditions.to_slice();
+    let mut filter_conditions_pb = RepeatedField::<tipb::Expr>::default();
+    let mut offset = 0;
+
+    while offset < filter_conditions_bytes.len() {
+        let expr = parse_from_bytes::<tipb::Expr>(&filter_conditions_bytes[offset..])
+            .expect("Failed to parse tipb::Expr");
+        offset += expr.compute_size() as usize;
+        filter_conditions_pb.push(expr);
+    }
+
     let cloud_helper = &proxy_ptr.as_ref().cloud_helper;
     let master_key = proxy_ptr.as_ref().master_key.clone();
     let reader = cloud_helper.make_columnar_reader(
@@ -157,6 +174,8 @@ pub unsafe extern "C" fn ffi_make_columnar_reader(
         table_id,
         start_ts,
         columns.as_slice(),
+        table_scan_pb,
+        filter_conditions_pb,
         master_key,
     );
 

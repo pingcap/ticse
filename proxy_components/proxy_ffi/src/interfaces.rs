@@ -345,7 +345,9 @@ pub mod root {
                     arg2: u64,
                     arg3: u64,
                     arg4: root::DB::BaseBuffView,
-                    arg5: root::DB::RaftStoreProxyPtr,
+                    arg5: root::DB::BaseBuffView,
+                    arg6: root::DB::BaseBuffView,
+                    arg7: root::DB::RaftStoreProxyPtr,
                 ) -> root::DB::ColumnarReaderPtr,
             >,
             pub fn_read_block: ::std::option::Option<
@@ -838,7 +840,7 @@ pub mod root {
                 arg3: root::DB::RawVoidPtr,
             ) -> u32;
         }
-        pub const RAFT_STORE_PROXY_VERSION: u64 = 11908098650925691710;
+        pub const RAFT_STORE_PROXY_VERSION: u64 = 6397396926074115195;
         pub const RAFT_STORE_PROXY_MAGIC_NUMBER: u32 = 324508639;
     }
 }
