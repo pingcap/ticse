@@ -463,8 +463,11 @@ test-cloud-engine:
 		-p test_cloud_server -p test_pd_client \
 		-p native_br -p load_data -p cloud_encryption \
 		-p cloud_server -p pd_client \
-		--tests
+		--tests \
+		-- -Zunstable-options --report-time
 
 test-cloud-engine-integration:
 	# --test-threads=2 to limit work loads for stability.
-	cargo test --no-fail-fast -p tests --test cloud_engine --test cloud_engine_failpoints -- --test-threads=2
+	cargo test --no-fail-fast -p tests \
+		--test cloud_engine --test cloud_engine_failpoints \
+		-- --test-threads=2 -Zunstable-options --report-time
