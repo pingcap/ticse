@@ -258,7 +258,7 @@ impl IaFile {
         let tmp_path = local_path.with_extension(format!("{}.tmp", TMP_ID.fetch_add(1, Relaxed)));
         let mut f = tokio::fs::File::create(&tmp_path)
             .await
-            .table_ctx(file_id, "create_tmp")?;
+            .table_ctx(file_id, format!("create_tmp.{tmp_path:?}"))?;
         f.write_all(data).await.table_ctx(file_id, "write_tmp")?;
         f.sync_data().await.table_ctx(file_id, "sync_tmp")?;
         tokio::fs::rename(&tmp_path, local_path)
