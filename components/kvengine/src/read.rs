@@ -848,6 +848,7 @@ impl SnapAccessCore {
             l0.set_id(v.id());
             l0.set_smallest(v.smallest().to_vec());
             l0.set_biggest(v.biggest().to_vec());
+            l0.set_size(v.size());
             snap.mut_l0_creates().push(l0);
             l0_ids.insert(v.id());
         }
@@ -891,6 +892,7 @@ impl SnapAccessCore {
                 tbl.set_level(lh.level as u32);
                 tbl.set_smallest(v.smallest().to_vec());
                 tbl.set_biggest(v.biggest().to_vec());
+                tbl.set_size(v.size());
                 tbl.set_meta_offset(v.meta_offset());
                 snap.mut_table_creates().push(tbl);
             }
@@ -918,6 +920,7 @@ impl SnapAccessCore {
                 tbl.set_level(cl.level as u32);
                 tbl.set_smallest(col_file.get_smallest().to_vec());
                 tbl.set_biggest(col_file.get_biggest().to_vec());
+                tbl.set_size(col_file.size());
                 tbl.set_meta_offset(col_file.get_meta_offset());
                 snap.mut_columnar_creates().push(tbl);
             }
@@ -1845,6 +1848,8 @@ mod tests {
                         tbl_create.level = level;
                         tbl_create.smallest = tbl.smallest().to_vec();
                         tbl_create.biggest = tbl.biggest().to_vec();
+                        tbl_create.size = tbl.size();
+                        tbl_create.meta_offset = tbl.meta_offset();
                         kvs.truncate(0);
                         cs.ln_tables.insert(tbl.id(), tbl.clone());
                         snap.mut_table_creates().push(tbl_create);

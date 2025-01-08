@@ -646,6 +646,7 @@ impl EngineCore {
                         l0_create.set_id(id);
                         l0_create.set_smallest(res.smallest);
                         l0_create.set_biggest(res.biggest);
+                        l0_create.set_size(buf.len() as u64);
                         ingest_files.mut_l0_creates().push(l0_create);
                     } else {
                         let mut tbl_create = kvenginepb::TableCreate::new();
@@ -654,6 +655,7 @@ impl EngineCore {
                         tbl_create.set_level(level);
                         tbl_create.set_smallest(res.smallest);
                         tbl_create.set_biggest(res.biggest);
+                        tbl_create.set_size(buf.len() as u64);
                         tbl_create.set_meta_offset(res.meta_offset);
                         ingest_files.mut_table_creates().push(tbl_create);
                     }

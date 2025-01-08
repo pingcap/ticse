@@ -1239,6 +1239,7 @@ impl Engine {
             table_create.set_cf(WRITE_CF as i32);
             table_create.set_smallest(l0_write_cf_tbl.smallest().to_vec());
             table_create.set_biggest(l0_write_cf_tbl.biggest().to_vec());
+            table_create.set_size(l0_write_cf_tbl.size());
             table_create.set_meta_offset(l0_write_cf_tbl.meta_offset());
             move_down_l0s.push(table_create);
         }
@@ -1395,6 +1396,7 @@ impl Engine {
                     tbl_create.set_level(level as u32 + 1);
                     tbl_create.set_smallest(top_tbl.smallest().to_vec());
                     tbl_create.set_biggest(top_tbl.biggest().to_vec());
+                    tbl_create.set_size(top_tbl.size());
                     tbl_create.set_meta_offset(top_tbl.meta_offset());
                     tbl_create
                 })
@@ -2564,6 +2566,7 @@ fn compact_destroy_range(
             let res = builder.finish(0, &mut buf);
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
+        let size = data.len() as u64;
         let tx = tx.clone();
         let dfs_clone = dfs.clone();
         dfs.get_runtime().spawn(async move {
@@ -2575,6 +2578,7 @@ fn compact_destroy_range(
         create.set_cf(cf);
         create.set_smallest(smallest);
         create.set_biggest(biggest);
+        create.set_size(size);
         create.set_meta_offset(meta_offset);
         creates.push(create);
 
@@ -2823,7 +2827,7 @@ fn compact_truncate_ts(
             let res = builder.finish(0, &mut buf);
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
-
+        let size = data.len() as u64;
         let tx = tx.clone();
         let dfs_clone = dfs.clone();
         dfs.get_runtime().spawn(async move {
@@ -2836,6 +2840,7 @@ fn compact_truncate_ts(
         create.set_cf(cf);
         create.set_smallest(smallest);
         create.set_biggest(biggest);
+        create.set_size(size);
         create.set_meta_offset(meta_offset);
         creates.push(create);
 
@@ -3075,6 +3080,7 @@ fn compact_trim_over_bound(
             let res = builder.finish(0, &mut buf);
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
+        let size = data.len() as u64;
         let tx = tx.clone();
         let dfs_clone = dfs.clone();
         dfs.get_runtime().spawn(async move {
@@ -3087,6 +3093,7 @@ fn compact_trim_over_bound(
         create.set_cf(cf);
         create.set_smallest(smallest);
         create.set_biggest(biggest);
+        create.set_size(size);
         create.set_meta_offset(meta_offset);
         creates.push(create);
 
@@ -3301,6 +3308,7 @@ fn persist_sst(
     tbl_create.set_level(target_lvl);
     tbl_create.set_smallest(res.smallest);
     tbl_create.set_biggest(res.biggest);
+    tbl_create.set_size(buf.len() as u64);
     tbl_create.set_meta_offset(res.meta_offset);
 
     let fs_clone = fs.clone();
@@ -3354,6 +3362,7 @@ fn persist_columnar_file(
     columnar_create.set_smallest(builder.smallest.clone());
     columnar_create.set_biggest(builder.biggest.clone());
     columnar_create.set_level(target_lvl);
+    columnar_create.set_size(buf.len() as u64);
     columnar_create.set_meta_offset(meta_offset as u32);
     let fs_clone = fs.clone();
     fs.get_runtime().spawn(async move {
