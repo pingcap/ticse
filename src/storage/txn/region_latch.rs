@@ -234,7 +234,7 @@ mod tests {
 
     #[test]
     fn test_region_latch_txn_file() {
-        let kb = KeyBuilder::new(KEYSPACE_ID, true, "t_");
+        let kb = KeyBuilder::new(KEYSPACE_ID, "t_");
         let global_latches = GlobalLatches::new(1024);
 
         let mut normal_lock = make_normal_lock(&kb.i_to_key(20), 999);

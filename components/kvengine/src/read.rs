@@ -1970,7 +1970,7 @@ mod tests {
             let shard_id = 1;
             let shard_ver = 10;
 
-            let kb = KeyBuilder::new(KEYSPACE_ID, enable_inner_key_off, "t_");
+            let kb = KeyBuilder::new(KEYSPACE_ID, "t_");
             let dfs: Arc<dyn crate::dfs::Dfs> = Arc::new(InMemFs::new());
             let txn_chunk_manager = TxnChunkManager::new(None, dfs.clone(), BlockCache::None, with_pool_size(2), TxnChunkManagerConfig::default());
 

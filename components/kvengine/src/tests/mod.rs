@@ -132,7 +132,7 @@ fn new_test_engine_opt(
         applier.run();
     });
     let keyspace_id = if enable_inner_key_off { 1 } else { 0 };
-    let key_builder = KeyBuilder::new(keyspace_id, enable_inner_key_off, key_prefix);
+    let key_builder = KeyBuilder::new(keyspace_id, key_prefix);
     (
         TestEngine {
             engine,
