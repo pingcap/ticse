@@ -96,6 +96,7 @@ impl ShardMeta {
             id: cs.shard_id,
             ver: cs.shard_ver,
             range: ShardRange::from_snap(snap),
+            inner_key_off: snap.inner_key_off as usize,
             seq: cs.sequence,
             properties,
             base_version: snap.base_version,
