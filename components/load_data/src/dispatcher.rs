@@ -324,7 +324,7 @@ impl Dispatcher {
             ))?;
             let snapshot = shard_meta.get_snapshot();
             let keyspace_id = self.task_ctx.keyspace_id.unwrap_or_default();
-            self.task_ctx.outer_key_prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+            self.task_ctx.outer_key_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
             self.task_ctx.inner_key_off = Some(self.task_ctx.outer_key_prefix.len());
             self.task_ctx.encryption_key =
                 get_shard_property(ENCRYPTION_KEY, snapshot.get_properties()).map(|exported_key| {
