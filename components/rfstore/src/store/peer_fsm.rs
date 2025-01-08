@@ -1875,6 +1875,8 @@ impl<'a> PeerMsgHandler<'a> {
             self.ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
                 cs: change_set,
                 encryption_key: self.peer.encryption_key.clone(),
+                reload_snap: None,
+                use_ia: false, // reset by snapshot
             });
         }
     }

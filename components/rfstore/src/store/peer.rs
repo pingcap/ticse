@@ -1944,6 +1944,12 @@ impl<'a> PreprocessRef<'a> {
             "region" => tag,
             "max_ts" => shard_meta.max_ts,
         );
+        let reload_snap = if cs.has_update_schema_meta() && !cs.get_property_key().is_empty() {
+            shard_meta.collect_files_for_storage_class(&cs)
+        } else {
+            None
+        };
+        let use_ia = shard_meta.use_ia();
         ctx.raft_wb.set_state(
             peer_id,
             region_id,
@@ -1958,6 +1964,8 @@ impl<'a> PreprocessRef<'a> {
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
             cs,
             encryption_key: self.encryption_key.clone(),
+            reload_snap,
+            use_ia,
         });
         Ok(())
     }
