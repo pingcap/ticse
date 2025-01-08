@@ -341,8 +341,8 @@ impl MinMaxIndex {
         if self.has_value_marks[pack_idx] == 0 {
             return false;
         }
-        let min = self.min_max.get_not_null_value(pack_idx);
-        let max = self.min_max.get_not_null_value(pack_idx + 1);
+        let min = self.min_max.get_not_null_value(pack_idx * 2);
+        let max = self.min_max.get_not_null_value(pack_idx * 2 + 1);
         // value >= min && value <= max
         field_cmp(value, min, field_type, is_unsigned) >= std::cmp::Ordering::Equal
             && field_cmp(value, max, field_type, is_unsigned) <= std::cmp::Ordering::Equal
@@ -358,7 +358,7 @@ impl MinMaxIndex {
         if self.has_value_marks[pack_idx] == 0 {
             return false;
         }
-        let min = self.min_max.get_not_null_value(pack_idx);
+        let min = self.min_max.get_not_null_value(pack_idx * 2);
         // value > min
         field_cmp(value, min, field_type, is_unsigned) == std::cmp::Ordering::Greater
     }
@@ -373,7 +373,7 @@ impl MinMaxIndex {
         if self.has_value_marks[pack_idx] == 0 {
             return false;
         }
-        let min = self.min_max.get_not_null_value(pack_idx);
+        let min = self.min_max.get_not_null_value(pack_idx * 2);
         // value >= min
         field_cmp(value, min, field_type, is_unsigned) >= std::cmp::Ordering::Equal
     }
@@ -388,7 +388,7 @@ impl MinMaxIndex {
         if self.has_value_marks[pack_idx] == 0 {
             return false;
         }
-        let max = self.min_max.get_not_null_value(pack_idx + 1);
+        let max = self.min_max.get_not_null_value(pack_idx * 2 + 1);
         // value < max
         field_cmp(value, max, field_type, is_unsigned) == std::cmp::Ordering::Less
     }
@@ -403,7 +403,7 @@ impl MinMaxIndex {
         if self.has_value_marks[pack_idx] == 0 {
             return false;
         }
-        let max = self.min_max.get_not_null_value(pack_idx + 1);
+        let max = self.min_max.get_not_null_value(pack_idx * 2 + 1);
         // value <= max
         field_cmp(value, max, field_type, is_unsigned) <= std::cmp::Ordering::Equal
     }
