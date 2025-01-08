@@ -1763,7 +1763,6 @@ pub fn build_ingest_files(
         table_create.set_level(WRITE_CF_BOTTOM_LEVEL);
         table_create.set_smallest(sst_meta.smallest.clone());
         table_create.set_biggest(sst_meta.biggest.clone());
-        table_create.set_size(sst_meta.size as u64);
         table_create.set_meta_offset(sst_meta.meta_offset);
         table_creates.push(table_create);
     }

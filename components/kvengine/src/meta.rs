@@ -190,7 +190,7 @@ impl ShardMeta {
         }
     }
 
-    fn move_down_file(&mut self, id: u64, cf: i32, level: u32, size: u64, meta_offset: u32) {
+    fn move_down_file(&mut self, id: u64, cf: i32, level: u32, meta_offset: u32) {
         let fm = self.files.get_mut(&id).unwrap();
         assert_eq!(
             fm.get_level() + 1,
@@ -205,7 +205,7 @@ impl ShardMeta {
             assert_eq!(fm.cf, cf as i8);
         }
         fm.level = level as u8;
-        fm.size = size;
+        fm.l0_size = 0;
         fm.table_meta_off = meta_offset;
     }
 
@@ -599,7 +599,7 @@ impl ShardMeta {
     fn apply_compaction(&mut self, comp: &pb::Compaction) {
         if is_move_down(comp) {
             for tbl in comp.get_table_creates() {
-                self.move_down_file(tbl.id, tbl.cf, tbl.level, tbl.size, tbl.meta_offset);
+                self.move_down_file(tbl.id, tbl.cf, tbl.level, tbl.meta_offset);
             }
             return;
         }
@@ -959,7 +959,7 @@ impl ShardMeta {
                         l0.set_id(*k);
                         l0.set_smallest(v.smallest.to_vec());
                         l0.set_biggest(v.biggest.to_vec());
-                        l0.set_size(v.size);
+                        l0.set_size(v.l0_size);
                         snap.mut_l0_creates().push(l0);
                     } else {
                         let mut tbl = pb::TableCreate::new();
@@ -968,7 +968,6 @@ impl ShardMeta {
                         tbl.set_level(v.get_level());
                         tbl.set_smallest(v.smallest.to_vec());
                         tbl.set_biggest(v.biggest.to_vec());
-                        tbl.set_size(v.size);
                         tbl.set_meta_offset(v.table_meta_off);
                         snap.mut_table_creates().push(tbl);
                     }
@@ -978,7 +977,6 @@ impl ShardMeta {
                     let mut col_file = pb::ColumnarCreate::new();
                     col_file.set_id(*k);
                     col_file.set_level(v.get_level());
-                    col_file.set_size(v.size);
                     col_file.set_meta_offset(v.table_meta_off);
                     snap.mut_columnar_creates().push(col_file);
                 }
@@ -1270,7 +1268,9 @@ pub struct FileMeta {
     pub file_type: FileType,
     pub smallest: Bytes,
     pub biggest: Bytes,
-    pub size: u64,
+
+    // Available ONLY for SST level 0.
+    pub l0_size: u32,
 
     // Available ONLY for SST (level 1+) & Columnar.
     pub table_meta_off: u32,
@@ -1283,7 +1283,7 @@ impl FileMeta {
         file_type: FileType,
         smallest: &[u8],
         biggest: &[u8],
-        size: u64,
+        l0_size: u32,
         table_meta_off: u32,
     ) -> Self {
         Self {
@@ -1292,7 +1292,7 @@ impl FileMeta {
             file_type,
             smallest: Bytes::copy_from_slice(smallest),
             biggest: Bytes::copy_from_slice(biggest),
-            size,
+            l0_size,
             table_meta_off,
         }
     }
@@ -1344,7 +1344,7 @@ impl FileMeta {
             FileType::Sst,
             table.get_smallest(),
             table.get_biggest(),
-            table.size,
+            0,
             table.meta_offset,
         )
     }
@@ -1356,7 +1356,7 @@ impl FileMeta {
             FileType::Columnar,
             table.get_smallest(),
             table.get_biggest(),
-            table.size,
+            0,
             table.meta_offset,
         )
     }

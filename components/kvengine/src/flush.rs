@@ -232,7 +232,7 @@ impl Engine {
             l0_ids.insert(l0.id());
             l0_create.set_smallest(l0.smallest().to_vec());
             l0_create.set_biggest(l0.biggest().to_vec());
-            l0_create.set_size(l0.size());
+            l0_create.set_size(l0.size() as u32);
             initial_flush.mut_l0_creates().push(l0_create);
         }
         flush.shard_data.for_each_level(|cf, lvl| {
@@ -249,7 +249,6 @@ impl Engine {
                 tbl_create.set_level(lvl.level as u32);
                 tbl_create.set_smallest(tbl.smallest().to_vec());
                 tbl_create.set_biggest(tbl.biggest().to_vec());
-                tbl_create.set_size(tbl.size());
                 tbl_create.set_meta_offset(tbl.meta_offset());
                 initial_flush.mut_table_creates().push(tbl_create);
             }
@@ -299,7 +298,6 @@ impl Engine {
                         tbl.set_level(cl.level as u32);
                         tbl.set_smallest(col_file.get_smallest().to_vec());
                         tbl.set_biggest(col_file.get_biggest().to_vec());
-                        tbl.set_size(col_file.size());
                         tbl.set_meta_offset(col_file.get_meta_offset());
                         initial_flush.mut_columnar_creates().push(tbl);
                     }
@@ -465,7 +463,7 @@ impl Engine {
         l0_create.set_id(res.id);
         l0_create.set_smallest(mem::take(&mut res.smallest));
         l0_create.set_biggest(mem::take(&mut res.biggest));
-        l0_create.set_size(data_buf.len() as u64);
+        l0_create.set_size(data_buf.len() as u32);
         (l0_create, data_buf.into())
     }
 
