@@ -519,192 +519,118 @@ impl FilterOperator {
         table_meta: &TableMeta,
     ) -> FilterOpResult {
         match self.op {
-            FilterType::And => {
-                let mut res = FilterOpResult::Some;
-                for child in &self.children {
-                    res = res & child.rough_check_pack(pack_idx, table_meta);
-                }
-                res
-            }
-            FilterType::Or => {
-                let mut res = FilterOpResult::None;
-                for child in &self.children {
-                    res = res | child.rough_check_pack(pack_idx, table_meta);
-                }
-                res
-            }
-            FilterType::Not => {
-                let child = &self.children[0];
-                !child.rough_check_pack(pack_idx, table_meta)
-            }
-            FilterType::Equal => {
-                assert!(self.compare.is_some());
-                let compare = self.compare.as_ref().unwrap();
-                let col_meta = table_meta.columns.get(&(compare.col_id as i32)).unwrap();
-                if let Some(min_max) = &col_meta.min_max {
-                    if min_max.check_equal(
-                        pack_idx,
-                        &compare.values[0],
-                        col_meta.col_info.tp(),
-                        is_unsigned(&col_meta.col_info),
-                    ) {
-                        FilterOpResult::Some
-                    } else {
-                        FilterOpResult::None
-                    }
-                } else {
-                    // load pack if has no min-max
-                    FilterOpResult::Some
-                }
-            }
-            FilterType::NotEqual => {
-                assert!(self.compare.is_some());
-                let compare = self.compare.as_ref().unwrap();
-                let col_meta = table_meta.columns.get(&(compare.col_id as i32)).unwrap();
-                if let Some(min_max) = &col_meta.min_max {
-                    if min_max.check_equal(
-                        pack_idx,
-                        &compare.values[0],
-                        col_meta.col_info.tp(),
-                        is_unsigned(&col_meta.col_info),
-                    ) {
-                        FilterOpResult::None
-                    } else {
-                        FilterOpResult::Some
-                    }
-                } else {
-                    FilterOpResult::Some
-                }
-            }
-            FilterType::Less => {
-                assert!(self.compare.is_some());
-                let compare = self.compare.as_ref().unwrap();
-                let col_meta = table_meta.columns.get(&(compare.col_id as i32)).unwrap();
-                if let Some(min_max) = &col_meta.min_max {
-                    if min_max.check_less(
-                        pack_idx,
-                        &compare.values[0],
-                        col_meta.col_info.tp(),
-                        is_unsigned(&col_meta.col_info),
-                    ) {
-                        FilterOpResult::Some
-                    } else {
-                        FilterOpResult::None
-                    }
-                } else {
-                    FilterOpResult::Some
-                }
-            }
-            FilterType::LessEqual => {
-                assert!(self.compare.is_some());
-                let compare = self.compare.as_ref().unwrap();
-                let col_meta = table_meta.columns.get(&(compare.col_id as i32)).unwrap();
-                if let Some(min_max) = &col_meta.min_max {
-                    if min_max.check_less_equal(
-                        pack_idx,
-                        &compare.values[0],
-                        col_meta.col_info.tp(),
-                        is_unsigned(&col_meta.col_info),
-                    ) {
-                        FilterOpResult::Some
-                    } else {
-                        FilterOpResult::None
-                    }
-                } else {
-                    FilterOpResult::Some
-                }
-            }
-            FilterType::Greater => {
-                assert!(self.compare.is_some());
-                let compare = self.compare.as_ref().unwrap();
-                let col_meta = table_meta.columns.get(&(compare.col_id as i32)).unwrap();
-                if let Some(min_max) = &col_meta.min_max {
-                    if min_max.check_greater(
-                        pack_idx,
-                        &compare.values[0],
-                        col_meta.col_info.tp(),
-                        is_unsigned(&col_meta.col_info),
-                    ) {
-                        FilterOpResult::Some
-                    } else {
-                        FilterOpResult::None
-                    }
-                } else {
-                    FilterOpResult::Some
-                }
-            }
-            FilterType::GreaterEqual => {
-                assert!(self.compare.is_some());
-                let compare = self.compare.as_ref().unwrap();
-                let col_meta = table_meta.columns.get(&(compare.col_id as i32)).unwrap();
-                if let Some(min_max) = &col_meta.min_max {
-                    if min_max.check_greater_equal(
-                        pack_idx,
-                        &compare.values[0],
-                        col_meta.col_info.tp(),
-                        is_unsigned(&col_meta.col_info),
-                    ) {
-                        FilterOpResult::Some
-                    } else {
-                        FilterOpResult::None
-                    }
-                } else {
-                    FilterOpResult::Some
-                }
-            }
-            FilterType::In => {
-                assert!(self.compare.is_some());
-                let compare = self.compare.as_ref().unwrap();
-                let col_meta = table_meta.columns.get(&(compare.col_id as i32)).unwrap();
-                if let Some(min_max) = &col_meta.min_max {
-                    if min_max.check_in(
-                        pack_idx,
-                        &compare.values,
-                        col_meta.col_info.tp(),
-                        is_unsigned(&col_meta.col_info),
-                    ) {
-                        FilterOpResult::Some
-                    } else {
-                        FilterOpResult::None
-                    }
-                } else {
-                    FilterOpResult::Some
-                }
-            }
-            FilterType::NotIn => {
-                assert!(self.compare.is_some());
-                let compare = self.compare.as_ref().unwrap();
-                let col_meta = table_meta.columns.get(&(compare.col_id as i32)).unwrap();
-                if let Some(min_max) = &col_meta.min_max {
-                    if min_max.check_not_in(
-                        pack_idx,
-                        &compare.values,
-                        col_meta.col_info.tp(),
-                        is_unsigned(&col_meta.col_info),
-                    ) {
-                        FilterOpResult::Some
-                    } else {
-                        FilterOpResult::None
-                    }
-                } else {
-                    FilterOpResult::Some
-                }
-            }
-            FilterType::IsNull => {
-                assert!(self.compare.is_some());
-                let compare = self.compare.as_ref().unwrap();
-                let col_meta = table_meta.columns.get(&(compare.col_id as i32)).unwrap();
-                if let Some(min_max) = &col_meta.min_max {
-                    if min_max.check_is_null(pack_idx) {
-                        FilterOpResult::Some
-                    } else {
-                        FilterOpResult::None
-                    }
-                } else {
-                    FilterOpResult::Some
-                }
-            }
+            FilterType::And => self.handle_logical_and(pack_idx, table_meta),
+            FilterType::Or => self.handle_logical_or(pack_idx, table_meta),
+            FilterType::Not => self.handle_logical_not(pack_idx, table_meta),
+            FilterType::Equal
+            | FilterType::NotEqual
+            | FilterType::Less
+            | FilterType::LessEqual
+            | FilterType::Greater
+            | FilterType::GreaterEqual
+            | FilterType::In
+            | FilterType::NotIn
+            | FilterType::IsNull => self.handle_comparison(pack_idx, table_meta),
             _ => FilterOpResult::Unknown,
+        }
+    }
+
+    #[inline]
+    fn handle_logical_and(&self, pack_idx: usize, table_meta: &TableMeta) -> FilterOpResult {
+        self.children
+            .iter()
+            .fold(FilterOpResult::Some, |res, child| {
+                res & child.rough_check_pack(pack_idx, table_meta)
+            })
+    }
+
+    #[inline]
+    fn handle_logical_or(&self, pack_idx: usize, table_meta: &TableMeta) -> FilterOpResult {
+        self.children
+            .iter()
+            .fold(FilterOpResult::None, |res, child| {
+                res | child.rough_check_pack(pack_idx, table_meta)
+            })
+    }
+
+    #[inline]
+    fn handle_logical_not(&self, pack_idx: usize, table_meta: &TableMeta) -> FilterOpResult {
+        let child = &self.children[0];
+        !child.rough_check_pack(pack_idx, table_meta)
+    }
+
+    fn handle_comparison(&self, pack_idx: usize, table_meta: &TableMeta) -> FilterOpResult {
+        let compare = self
+            .compare
+            .as_ref()
+            .expect("operator must have compare data");
+        let col_meta = table_meta
+            .columns
+            .get(&(compare.col_id as i32))
+            .expect("column metadata must exist");
+
+        if let Some(min_max) = &col_meta.min_max {
+            let result = match self.op {
+                FilterType::Equal => min_max.check_equal(
+                    pack_idx,
+                    &compare.values[0],
+                    col_meta.col_info.tp(),
+                    is_unsigned(&col_meta.col_info),
+                ),
+                FilterType::NotEqual => !min_max.check_equal(
+                    pack_idx,
+                    &compare.values[0],
+                    col_meta.col_info.tp(),
+                    is_unsigned(&col_meta.col_info),
+                ),
+                FilterType::Less => min_max.check_less(
+                    pack_idx,
+                    &compare.values[0],
+                    col_meta.col_info.tp(),
+                    is_unsigned(&col_meta.col_info),
+                ),
+                FilterType::LessEqual => min_max.check_less_equal(
+                    pack_idx,
+                    &compare.values[0],
+                    col_meta.col_info.tp(),
+                    is_unsigned(&col_meta.col_info),
+                ),
+                FilterType::Greater => min_max.check_greater(
+                    pack_idx,
+                    &compare.values[0],
+                    col_meta.col_info.tp(),
+                    is_unsigned(&col_meta.col_info),
+                ),
+                FilterType::GreaterEqual => min_max.check_greater_equal(
+                    pack_idx,
+                    &compare.values[0],
+                    col_meta.col_info.tp(),
+                    is_unsigned(&col_meta.col_info),
+                ),
+                FilterType::In => min_max.check_in(
+                    pack_idx,
+                    &compare.values,
+                    col_meta.col_info.tp(),
+                    is_unsigned(&col_meta.col_info),
+                ),
+                FilterType::NotIn => min_max.check_not_in(
+                    pack_idx,
+                    &compare.values,
+                    col_meta.col_info.tp(),
+                    is_unsigned(&col_meta.col_info),
+                ),
+                FilterType::IsNull => min_max.check_is_null(pack_idx),
+                _ => unreachable!("Invalid filter type for comparison"),
+            };
+
+            if result {
+                FilterOpResult::Some
+            } else {
+                FilterOpResult::None
+            }
+        } else {
+            // load pack if has no min-max
+            FilterOpResult::Some
         }
     }
 }
