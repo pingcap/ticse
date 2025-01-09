@@ -17,21 +17,25 @@ use tidb_query_datatype::{
     codec::{
         datum,
         datum::{
-            BYTES_FLAG, COMPACT_BYTES_FLAG, DECIMAL_FLAG, DURATION_FLAG, FLOAT_FLAG, INT_FLAG,
-            JSON_FLAG, NIL_FLAG, UINT_FLAG, VAR_INT_FLAG, VAR_UINT_FLAG, VECTOR_FLOAT32_FLAG,
+            decode, BYTES_FLAG, COMPACT_BYTES_FLAG, DECIMAL_FLAG, DURATION_FLAG, FLOAT_FLAG,
+            INT_FLAG, JSON_FLAG, NIL_FLAG, UINT_FLAG, VAR_INT_FLAG, VAR_UINT_FLAG,
+            VECTOR_FLOAT32_FLAG,
         },
-        mysql::{Decimal, DecimalDecoder},
-        row::v2::{decode_v2_i64, decode_v2_u64, RowSlice},
+        mysql::{Decimal, DecimalDecoder, VectorFloat32Encoder},
+        row::v2::{decode_v2_i64, decode_v2_u64, RowSlice, CODEC_VERSION},
         table::{
             decode_common_handle, decode_int_handle, encode_common_handle_row_key, encode_row_key,
             PREFIX_LEN,
         },
+        Datum,
     },
+    expr::EvalContext,
     FieldTypeFlag, FieldTypeTp,
 };
 use tikv_util::codec::{
     bytes::{decode_bytes, decode_compact_bytes},
     number::{decode_f64, decode_i64, decode_u64, decode_var_i64, decode_var_u64},
+    BytesSlice,
 };
 use tipb::ColumnInfo;
 
@@ -1101,7 +1105,51 @@ impl ColumnarRowTableReader {
         }
     }
 
-    fn decode_row_columns(&self, block: &mut Block, row_value: &[u8]) -> table::Result<()> {
+    fn decode_row_columns(
+        &self,
+        block: &mut Block,
+        row_value: &[u8],
+        ctx: &mut EvalContext,
+    ) -> table::Result<()> {
+        if row_value[0] == CODEC_VERSION {
+            self.decode_row_columns_v2(block, row_value)
+        } else {
+            self.decode_row_columns_v1(block, row_value, ctx)
+        }
+    }
+
+    fn decode_row_columns_v1(
+        &self,
+        block: &mut Block,
+        row_value: &[u8],
+        ctx: &mut EvalContext,
+    ) -> table::Result<()> {
+        let mut data: BytesSlice<'_> = row_value;
+        let datums = decode(&mut data).map_err(|e| table::Error::Other(e.to_string()))?;
+        let mut datums_map = HashMap::with_capacity(datums.len() / 2);
+        let mut datums_iter = datums.into_iter();
+        while let (Some(col_id), Some(data)) = (datums_iter.next(), datums_iter.next()) {
+            datums_map.insert(col_id.as_int().unwrap().unwrap(), data);
+        }
+        for (offset, col_info) in self.schema.columns.iter().enumerate() {
+            let col_id = col_info.get_column_id();
+            let col_buf = &mut block.columns[offset];
+            if datums_map.contains_key(&col_id) {
+                Self::push_col_buf_with_native_datum(
+                    col_buf,
+                    col_info,
+                    datums_map.get(&col_id).unwrap(),
+                    ctx,
+                );
+            } else {
+                col_buf.push_null();
+            }
+        }
+
+        Ok(())
+    }
+
+    fn decode_row_columns_v2(&self, block: &mut Block, row_value: &[u8]) -> table::Result<()> {
         let row_slice = RowSlice::from_bytes(row_value).unwrap();
         if self.check_schema {
             let row_max_col_id = row_slice.max_col_id();
@@ -1235,6 +1283,48 @@ impl ColumnarRowTableReader {
         }
     }
 
+    fn push_col_buf_with_native_datum(
+        col_buf: &mut ColumnBuffer,
+        col_info: &ColumnInfo,
+        datum: &Datum,
+        ctx: &mut EvalContext,
+    ) {
+        match datum {
+            Datum::I64(v) => {
+                col_buf.push_value(&v.to_le_bytes());
+            }
+            Datum::Dur(ref d) => {
+                col_buf.push_value(&d.to_nanos().to_le_bytes());
+            }
+            Datum::U64(v) => {
+                col_buf.push_value(&v.to_le_bytes());
+            }
+            Datum::Bytes(ref bs) => {
+                col_buf.push_value(bs);
+            }
+            Datum::Null => {
+                col_buf.push_null();
+            }
+            Datum::F64(v) => {
+                col_buf.push_value(&v.to_le_bytes());
+            }
+            Datum::Dec(ref d) => {
+                col_buf.push_value(&Self::decode_decimal_as_int(col_info, d));
+            }
+            Datum::Time(t) => {
+                col_buf.push_value(&t.to_packed_u64(ctx).unwrap().to_le_bytes());
+            }
+            Datum::VectorFloat32(ref v) => {
+                let mut buf = vec![];
+                buf.write_vector_float32(v.as_ref()).unwrap();
+                col_buf.push_value(&buf);
+            }
+            _ => {
+                warn!("unsupported datum type: {:?}", datum);
+            }
+        }
+    }
+
     fn push_col_buf_with_datum(
         col_buf: &mut ColumnBuffer,
         col_info: &ColumnInfo,
@@ -1300,6 +1390,7 @@ impl ColumnarReader for ColumnarRowTableReader {
     }
 
     async fn read(&mut self, block: &mut Block, limit: usize) -> table::Result<usize> {
+        let mut ctx = EvalContext::default();
         let mut read_rows = 0;
         while self.iter.valid() && read_rows < limit {
             let key = self.iter.key();
@@ -1327,7 +1418,7 @@ impl ColumnarReader for ColumnarRowTableReader {
                         }
                     }
                 } else {
-                    reader.decode_row_columns(block, row_value)?;
+                    reader.decode_row_columns(block, row_value, &mut ctx)?;
                 }
                 Ok(())
             };
