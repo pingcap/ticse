@@ -94,7 +94,6 @@ pub struct TaskContext {
     pub inner_key_off: Option<usize>,
     pub outer_key_prefix: Vec<u8>,
     pub encryption_key: Option<EncryptionKey>,
-    pub prepend_keyspace_id: Option<u32>,
     pub keyspace_id: Option<u32>,
 }
 

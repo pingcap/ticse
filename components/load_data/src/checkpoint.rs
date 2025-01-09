@@ -581,7 +581,6 @@ mod tests {
             inner_key_off: None,
             outer_key_prefix: vec![],
             encryption_key: None,
-            prepend_keyspace_id: None,
             keyspace_id: None,
         };
         let checkpoint_ctx = LoadDataCheckpointCtx::new(task_ctx);
@@ -680,6 +679,7 @@ mod tests {
             smallest: vec![1, 2, 3],
             biggest: vec![4, 5, 6],
             size: 3,
+            meta_offset: 0,
             uncompressed_size: 3,
             keys: 3,
         }];
@@ -810,7 +810,6 @@ mod tests {
             inner_key_off: None,
             outer_key_prefix: vec![],
             encryption_key: None,
-            prepend_keyspace_id: None,
             keyspace_id: None,
         };
 

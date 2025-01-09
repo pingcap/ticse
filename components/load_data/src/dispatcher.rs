@@ -1,6 +1,8 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 use std::{
     collections::{HashMap, HashSet},
+    fs,
+    path::PathBuf,
     sync::{Arc, Mutex, RwLock},
 };
 
@@ -35,6 +37,7 @@ pub struct Dispatcher {
     config: LoadDataConfig,
     ctx: LoadDataContext,
     task_ctx: TaskContext,
+    task_dir: PathBuf,
     kvpairs_worker_num: u64,
     building_worker_num: u64,
     scheduler: LoadTaskScheduler,
@@ -110,10 +113,12 @@ impl Dispatcher {
             thread_handle: None,
         };
 
+        let task_dir = ctx.dir.join(task_ctx.task_id.as_str());
         Self {
             config,
             ctx,
             task_ctx,
+            task_dir,
             kvpairs_worker_num: kvpairs_worker_nums,
             building_worker_num: building_worker_nums,
             scheduler,
@@ -230,6 +235,8 @@ impl Dispatcher {
                     for sender in self.building_worker_senders.values() {
                         sender.send(BuildingWorkerMsg::Cleanup).unwrap();
                     }
+
+                    let _ = fs::remove_dir_all(&self.task_dir);
                     self.checkpoint_store
                         .lock()
                         .unwrap()
@@ -282,8 +289,8 @@ impl Dispatcher {
                 let mut worker = KvPairsWorker::new(
                     worker_id,
                     self.config.clone(),
-                    self.ctx.clone(),
                     self.task_ctx.clone(),
+                    self.task_dir.clone(),
                     receiver,
                     self.scheduler.clone(),
                     self.checkpoint_store.clone(),
@@ -318,13 +325,9 @@ impl Dispatcher {
                 GET_SHARD_META_TIMEOUT,
             ))?;
             let snapshot = shard_meta.get_snapshot();
-            let mut prepend_keyspace_id = None;
-            if snapshot.inner_key_off == 0 {
-                prepend_keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&snapshot.outer_start)
-            }
-            self.task_ctx.inner_key_off = Some(snapshot.inner_key_off as usize);
-            self.task_ctx.outer_key_prefix =
-                first_key.slice(..snapshot.inner_key_off as usize).to_vec();
+            let keyspace_id = self.task_ctx.keyspace_id.unwrap_or_default();
+            self.task_ctx.outer_key_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+            self.task_ctx.inner_key_off = Some(self.task_ctx.outer_key_prefix.len());
             self.task_ctx.encryption_key =
                 get_shard_property(ENCRYPTION_KEY, snapshot.get_properties()).map(|exported_key| {
                     self.ctx
@@ -332,7 +335,6 @@ impl Dispatcher {
                         .decrypt_encryption_key(&exported_key)
                         .unwrap()
                 });
-            self.task_ctx.prepend_keyspace_id = prepend_keyspace_id;
         }
         Ok(())
     }
