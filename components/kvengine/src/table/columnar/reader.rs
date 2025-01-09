@@ -1129,7 +1129,11 @@ impl ColumnarRowTableReader {
         let mut datums_map = HashMap::with_capacity(datums.len() / 2);
         let mut datums_iter = datums.into_iter();
         while let (Some(col_id), Some(data)) = (datums_iter.next(), datums_iter.next()) {
-            datums_map.insert(col_id.as_int().unwrap().unwrap(), data);
+            if let Ok(Some(col_id)) = col_id.as_int() {
+                datums_map.insert(col_id, data);
+            } else {
+                return Err(table::Error::Other("invalid col id".to_string()));
+            }
         }
         for (offset, col_info) in self.schema.columns.iter().enumerate() {
             let col_id = col_info.get_column_id();
