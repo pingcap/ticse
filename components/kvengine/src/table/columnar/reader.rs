@@ -1141,6 +1141,8 @@ impl ColumnarRowTableReader {
                     datums_map.get(&col_id).unwrap(),
                     ctx,
                 );
+            } else if let Some(default_val) = &self.default_vals[offset] {
+                col_buf.push_value(default_val);
             } else {
                 col_buf.push_null();
             }
