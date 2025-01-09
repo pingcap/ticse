@@ -582,15 +582,21 @@ impl Engine {
             Some(CompactionPriority::DestroyRange) => self.destroy_range(&shard).transpose(),
             Some(CompactionPriority::TruncateTs) => self.truncate_ts(&shard).transpose(),
             Some(CompactionPriority::TrimOverBound) => self.trim_over_bound(&shard).transpose(),
-            Some(CompactionPriority::L0ToColumnar) => self.trigger_l0_to_columnar(&shard),
+            Some(CompactionPriority::L0ToColumnar) => {
+                // self.trigger_l0_to_columnar(&shard)
+                self.trigger_remove_columnar_compaction(&shard)
+            }
             Some(CompactionPriority::ColumnarL0 { .. }) => {
-                self.trigger_columnar_l0_compaction(&shard)
+                // self.trigger_columnar_l0_compaction(&shard)
+                self.trigger_remove_columnar_compaction(&shard)
             }
             Some(CompactionPriority::ColumnarL1 { .. }) => {
-                self.trigger_columnar_l1_compaction(&shard)
+                // self.trigger_columnar_l1_compaction(&shard)
+                self.trigger_remove_columnar_compaction(&shard)
             }
             Some(CompactionPriority::ColumnarMajor { .. }) => {
-                self.trigger_columnar_major_compaction(&shard)
+                // self.trigger_columnar_major_compaction(&shard)
+                self.trigger_remove_columnar_compaction(&shard)
             }
             Some(CompactionPriority::ColumnarClear) => {
                 self.trigger_remove_columnar_compaction(&shard)
