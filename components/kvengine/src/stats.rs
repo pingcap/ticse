@@ -473,6 +473,7 @@ impl super::Shard {
                 l0_table_size += l0_tbl.size() / 2;
                 partial_l0s += 1;
             }
+            let mut l0_keyspace_prefix_tables_counted = false;
             for cf in 0..NUM_CFS {
                 if let Some(cf_tbl) = l0_tbl.get_cf(cf) {
                     tbl_index_size += cf_tbl.index_size();
@@ -488,9 +489,10 @@ impl super::Shard {
                         if cf_tbl.has_open_file() {
                             open_files += 1;
                         }
-                        if cf_tbl.keyspace_id.is_some() {
-                            keyspace_prefix_tables += 1;
-                        }
+                    }
+                    if cf_tbl.keyspace_id.is_some() && !l0_keyspace_prefix_tables_counted {
+                        keyspace_prefix_tables += 1;
+                        l0_keyspace_prefix_tables_counted = true;
                     }
                     in_use_blob_size += cf_tbl.total_blob_size();
 

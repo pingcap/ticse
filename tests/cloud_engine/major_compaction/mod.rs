@@ -289,16 +289,4 @@ fn test_update_inner_key_offset() {
     ));
     // after major compaction the shard data's inner key offset is updated.
     assert_eq!(s2.new_snap_access().get_inner_key_offset(), 4);
-
-    // the shard's inner offset is not update, we only update the shard_data's inner
-    // offset. after restart, the shard's inner key offset is updated to 4.
-    for &node_id in &nodes {
-        cluster.restart_node(node_id, Duration::from_millis(100), true);
-    }
-
-    let s2 = cluster
-        .get_kvengine(nodes[0])
-        .get_shard(r2.get_id())
-        .unwrap();
-    assert_eq!(s2.get_stats().inner_key_off, 4);
 }

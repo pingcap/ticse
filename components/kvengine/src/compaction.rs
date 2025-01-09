@@ -737,7 +737,7 @@ impl Engine {
                     columnar_deletes.push(delete);
                 } else if del_prefixes.inner_delete_bounds().any(|bound| {
                     let start = bound.lower_bound.deref();
-                    match decode_table_id(bound.lower_bound.deref()) {
+                    match decode_table_id(start) {
                         Ok(table_id) => {
                             start.len() == TABLE_PREFIX_LEN + ID_LEN && t.has_table(table_id)
                         }
