@@ -1177,13 +1177,18 @@ impl ColumnarRowTableReader {
                 // TODO: for debug
                 if let Err(e) = Self::push_col_buf_with_field_type(col_buf, col_info, col_val) {
                     error!(
-                        "decode_row_columns_v2: {:?}, col_info col_id: {}, col_buf col_id: {}, tp: {}, offset: {}",
+                        "decode_row_columns_v2: {:?}, col_info col_id: {}, col_buf col_id: {}, tp: {}, offset: {}, val_len: {}",
                         e,
                         col_id,
                         col_buf.col_id,
                         col_info.get_tp(),
-                        offset
+                        offset,
+                        col_val.len()
                     );
+                } else if let Some(default_val) = &self.default_vals[offset] {
+                    col_buf.push_value(default_val);
+                } else {
+                    col_buf.push_null();
                 }
             } else if !self.is_int_handle && get_primary_key(col_info) {
                 // get value from common handle
@@ -1195,13 +1200,18 @@ impl ColumnarRowTableReader {
                         // TODO: for debug
                         if let Err(e) = Self::push_col_buf_with_datum(col_buf, col_info, datum) {
                             error!(
-                                "decode_row_columns_v2: {:?}, col_info col_id: {}, col_buf col_id: {}, tp: {}, offset: {}",
+                                "decode_row_columns_v2 pk: {:?}, col_info col_id: {}, col_buf col_id: {}, tp: {}, offset: {}, val_len: {}",
                                 e,
                                 col_id,
                                 col_buf.col_id,
                                 col_info.get_tp(),
-                                offset
+                                offset,
+                                datum.len()
                             );
+                        } else if let Some(default_val) = &self.default_vals[offset] {
+                            col_buf.push_value(default_val);
+                        } else {
+                            col_buf.push_null();
                         }
                         break;
                     }
