@@ -367,7 +367,7 @@ impl Shard {
             let tx = result_tx.clone();
             let fm = fm.clone();
             let tag = tag.to_string();
-            let ia_ctx = if fm.can_use_ia() || fm.can_cached_by_ia().is_some() {
+            let ia_ctx = if fm.can_use_ia() || fm.is_l0_sst_with_size() {
                 ctx.ia_ctx.clone()
             } else {
                 IaCtx::Disabled
@@ -469,9 +469,9 @@ impl Shard {
                     let table_meta_file = Arc::new(InMemFile::new(id, data));
                     let file = IaFile::open(id, fm.file_type, table_meta_file, ia_mgr.clone())?;
                     Ok(Arc::new(file) as _)
-                } else if let Some(size) = fm.can_cached_by_ia() {
+                } else if fm.is_l0_sst_with_size() {
                     // Cache the whole file as a segment.
-                    let ident = FileSegmentIdent::new(id, 0, size as u64);
+                    let ident = FileSegmentIdent::new(id, 0, fm.l0_size as u64);
                     ia_mgr
                         .get_segment_handle(ident, fm.file_type)
                         .await
