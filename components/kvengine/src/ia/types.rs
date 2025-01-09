@@ -20,6 +20,14 @@ pub struct FileSegmentIdent {
 }
 
 impl FileSegmentIdent {
+    pub fn new(file_id: u64, start_off: u64, end_off: u64) -> Self {
+        Self {
+            file_id,
+            start_off,
+            end_off,
+        }
+    }
+
     pub(crate) fn fingerprint(&self) -> u32 {
         let ptr = unsafe {
             std::slice::from_raw_parts(self as *const _ as *const u8, std::mem::size_of::<Self>())
@@ -232,6 +240,7 @@ impl fmt::Debug for SegmentHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SegmentHandle")
             .field("file_id", &self.0.id())
+            .field("size", &self.0.size())
             .finish()
     }
 }
@@ -240,6 +249,10 @@ impl SegmentHandle {
     pub fn from_bytes(file_id: u64, bytes: Bytes) -> Self {
         let f = InMemFile::new(file_id, bytes);
         Self(Arc::new(f))
+    }
+
+    pub fn into_inner(self) -> Arc<dyn table::file::File> {
+        self.0
     }
 }
 

@@ -37,6 +37,8 @@ pub(crate) struct ReadAt<'a> {
     buf: &'a mut [u8],
     offset: u64,
 
+    /// Get handle to keep underlying data available, even the segment is
+    /// evicted.
     need_segment_handle: bool,
     segment_handle: Option<SegmentHandle>,
 }
@@ -380,10 +382,9 @@ impl IaManagerCore {
         ftype: FileType,
         keyspace_id: u32,
         deadline: Deadline,
-        need_segment_handle: bool,
-    ) -> Result<Option<SegmentHandle>> {
+    ) -> Result<()> {
         let mut buf: [u8; 0] = [];
-        let mut read_at = ReadAt::new(buf.as_mut_slice(), ident.start_off, need_segment_handle);
+        let mut read_at = ReadAt::new(buf.as_mut_slice(), ident.start_off, false);
         self.read_segment(
             ident,
             ftype,
@@ -391,8 +392,21 @@ impl IaManagerCore {
             Some(deadline),
             &mut read_at,
         )
-        .await?;
-        Ok(read_at.segment_handle)
+        .await
+    }
+
+    pub async fn get_segment_handle(
+        &self,
+        ident: FileSegmentIdent,
+        ftype: FileType,
+    ) -> Result<SegmentHandle> {
+        let mut buf: [u8; 0] = [];
+        let mut read_at = ReadAt::new(buf.as_mut_slice(), ident.start_off, true);
+        self.read_segment(ident.clone(), ftype, None, None, &mut read_at)
+            .await?;
+        let handle = read_at.segment_handle.unwrap();
+        info!("get segment handle"; "ident" => ?ident, "ftype" => ?ftype, "handle" => ?handle);
+        Ok(handle)
     }
 
     pub async fn acquire_concurrency_permit(

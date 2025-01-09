@@ -1203,7 +1203,7 @@ pub async fn prefetch_ia_remote_segments(
         let tag = tag.to_string();
         let mgr = ia_mgr.clone();
         let task = async move {
-            mgr.prefetch_segment(ident.clone(), ftype, keyspace_id, deadline, false).map_err(|err| -> Error {
+            mgr.prefetch_segment(ident.clone(), ftype, keyspace_id, deadline).map_err(|err| -> Error {
                 error!("{} prefetch segment failed", tag; "ident" => %ident, "ftype" => ?ftype, "err" => ?err);
                 if let kvengine::table::Error::DeadlineExceeded(_) = err {
                     Error::DeadlineExceeded
@@ -1220,7 +1220,7 @@ pub async fn prefetch_ia_remote_segments(
             let res = res.map_err(|err| -> Error {
                 box_err!("{} prefetch: join tasks failed: {:?}", tag, err)
             })?;
-            res.into_iter().collect::<Result<Vec<_>>>()?;
+            res.into_iter().collect::<Result<()>>()?;
             let cache_hit = (total_segments - prefetch_segments) as f64 / total_segments as f64;
             info!("{} prefetch ia remote segments", tag;
                 "prefetch_segments" => prefetch_segments, "cache_hit" => cache_hit);
