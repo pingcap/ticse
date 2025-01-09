@@ -8,7 +8,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 #[cfg(feature = "debug-trace-ia-segments")]
 use crate::ia::debug::*;
-use crate::metrics::ENGINE_IA_MANAGER_SEGMENTS_MEMORY_SIZE;
+use crate::{metrics::ENGINE_IA_MANAGER_SEGMENTS_MEMORY_SIZE, table, table::file::InMemFile};
 
 /// The identifier of a file segment.
 #[repr(C)]
@@ -223,6 +223,29 @@ where
                 guard
             }
         }
+    }
+}
+
+pub struct SegmentHandle(Arc<dyn table::file::File>);
+
+impl fmt::Debug for SegmentHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SegmentHandle")
+            .field("file_id", &self.0.id())
+            .finish()
+    }
+}
+
+impl SegmentHandle {
+    pub fn from_bytes(file_id: u64, bytes: Bytes) -> Self {
+        let f = InMemFile::new(file_id, bytes);
+        Self(Arc::new(f))
+    }
+}
+
+impl From<table::file::LocalFile> for SegmentHandle {
+    fn from(f: table::file::LocalFile) -> Self {
+        Self(Arc::new(f))
     }
 }
 
