@@ -180,6 +180,7 @@ impl LocalSegmentMap {
         Some(prev)
     }
 
+    #[cfg(any(test, feature = "testexport"))]
     #[inline]
     pub(crate) fn iter(&self) -> dashmap::iter::Iter<'_, FileSegmentIdent, FileSegmentData> {
         self.core.iter()
