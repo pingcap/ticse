@@ -1174,7 +1174,17 @@ impl ColumnarRowTableReader {
             }
             if let Some((start, end)) = row_slice.search_in_non_null_ids(col_id).unwrap() {
                 let col_val = &values[start..end];
-                Self::push_col_buf_with_field_type(col_buf, col_info, col_val);
+                // TODO: for debug
+                if let Err(e) = Self::push_col_buf_with_field_type(col_buf, col_info, col_val) {
+                    error!(
+                        "decode_row_columns_v2: {:?}, col_info col_id: {}, col_buf col_id: {}, tp: {}, offset: {}",
+                        e,
+                        col_id,
+                        col_buf.col_id,
+                        col_info.get_tp(),
+                        offset
+                    );
+                }
             } else if !self.is_int_handle && get_primary_key(col_info) {
                 // get value from common handle
                 let mut common_handle =
@@ -1182,7 +1192,17 @@ impl ColumnarRowTableReader {
                 for &pk_col_id in &self.schema.pk_col_ids {
                     let (datum, remain) = datum::split_datum(common_handle, false).unwrap();
                     if pk_col_id == col_id {
-                        Self::push_col_buf_with_datum(col_buf, col_info, datum);
+                        // TODO: for debug
+                        if let Err(e) = Self::push_col_buf_with_datum(col_buf, col_info, datum) {
+                            error!(
+                                "decode_row_columns_v2: {:?}, col_info col_id: {}, col_buf col_id: {}, tp: {}, offset: {}",
+                                e,
+                                col_id,
+                                col_buf.col_id,
+                                col_info.get_tp(),
+                                offset
+                            );
+                        }
                         break;
                     }
                     common_handle = remain;
@@ -1229,8 +1249,10 @@ impl ColumnarRowTableReader {
         col_buf: &mut ColumnBuffer,
         col_info: &ColumnInfo,
         col_val: &[u8],
-    ) {
-        let ft = FieldTypeTp::from_i32(col_info.get_tp()).unwrap();
+    ) -> tidb_query_datatype::codec::Result<()> {
+        let ft = FieldTypeTp::from_i32(col_info.get_tp()).ok_or(
+            tidb_query_datatype::codec::Error::InvalidDataType("invalid field type".to_string()),
+        )?;
         match ft {
             FieldTypeTp::Tiny
             | FieldTypeTp::Short
@@ -1238,10 +1260,10 @@ impl ColumnarRowTableReader {
             | FieldTypeTp::Long
             | FieldTypeTp::LongLong => {
                 if Self::is_unsigned(col_info) {
-                    let v = decode_v2_u64(col_val).unwrap();
+                    let v = decode_v2_u64(col_val)?;
                     col_buf.push_value(&v.to_le_bytes());
                 } else {
-                    let v = decode_v2_i64(col_val).unwrap();
+                    let v = decode_v2_i64(col_val)?;
                     col_buf.push_value(&v.to_le_bytes());
                 }
             }
@@ -1251,16 +1273,16 @@ impl ColumnarRowTableReader {
             | FieldTypeTp::Enum
             | FieldTypeTp::Bit
             | FieldTypeTp::Set => {
-                let v = decode_v2_u64(col_val).unwrap();
+                let v = decode_v2_u64(col_val)?;
                 col_buf.push_value(&v.to_le_bytes());
             }
             FieldTypeTp::Year | FieldTypeTp::Duration => {
-                let v = decode_v2_i64(col_val).unwrap();
+                let v = decode_v2_i64(col_val)?;
                 col_buf.push_value(&v.to_le_bytes());
             }
             FieldTypeTp::Float | FieldTypeTp::Double => {
                 let mut val = col_val;
-                let v = decode_f64(&mut val).unwrap();
+                let v = decode_f64(&mut val)?;
                 col_buf.push_value(&v.to_le_bytes());
             }
             FieldTypeTp::Null => {
@@ -1269,7 +1291,7 @@ impl ColumnarRowTableReader {
             FieldTypeTp::NewDecimal => {
                 // Marshal decimal in TiFlash compatible format.
                 let mut val = col_val;
-                let decimal = val.read_decimal().unwrap();
+                let decimal = val.read_decimal()?;
                 col_buf.push_value(&Self::decode_decimal_as_int(col_info, &decimal));
             }
             FieldTypeTp::Unspecified
@@ -1287,6 +1309,7 @@ impl ColumnarRowTableReader {
                 col_buf.push_value(col_val);
             }
         }
+        Ok(())
     }
 
     fn push_col_buf_with_native_datum(
@@ -1335,26 +1358,26 @@ impl ColumnarRowTableReader {
         col_buf: &mut ColumnBuffer,
         col_info: &ColumnInfo,
         mut datum: &[u8],
-    ) {
+    ) -> tidb_query_datatype::codec::Result<()> {
         let flag = datum.get_u8();
         match flag {
             INT_FLAG | DURATION_FLAG => {
-                let v = decode_i64(&mut datum).unwrap();
+                let v = decode_i64(&mut datum)?;
                 col_buf.push_value(&v.to_le_bytes());
             }
             UINT_FLAG => {
-                let v = decode_u64(&mut datum).unwrap();
+                let v = decode_u64(&mut datum)?;
                 col_buf.push_value(&v.to_le_bytes());
             }
             BYTES_FLAG => {
-                let v = decode_bytes(&mut datum, false).unwrap();
+                let v = decode_bytes(&mut datum, false)?;
                 col_buf.push_value(&v);
             }
             NIL_FLAG => {
                 col_buf.push_null();
             }
             FLOAT_FLAG => {
-                let v = decode_f64(&mut datum).unwrap();
+                let v = decode_f64(&mut datum)?;
                 col_buf.push_value(&v.to_le_bytes());
             }
             DECIMAL_FLAG => {
@@ -1366,16 +1389,23 @@ impl ColumnarRowTableReader {
                 // col_buf.push_value(&buf);
                 //
                 // Marshal decimal to TiFlash compatible format.
-                let decimal = datum.read_decimal().unwrap();
+                let decimal = datum.read_decimal()?;
                 col_buf.push_value(&Self::decode_decimal_as_int(col_info, &decimal));
             }
             JSON_FLAG | VECTOR_FLOAT32_FLAG | VAR_UINT_FLAG | VAR_INT_FLAG | COMPACT_BYTES_FLAG => {
-                unreachable!("invalid flag {} in common handle", flag)
+                return Err(tidb_query_datatype::codec::Error::InvalidDataType(format!(
+                    "invalid flag {} in common handle",
+                    flag
+                )));
             }
             _ => {
-                unreachable!("unknown flag {} in common handle", flag)
+                return Err(tidb_query_datatype::codec::Error::InvalidDataType(format!(
+                    "unknown flag {} in common handle",
+                    flag
+                )));
             }
         }
+        Ok(())
     }
 }
 
