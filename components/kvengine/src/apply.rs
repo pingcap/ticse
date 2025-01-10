@@ -900,7 +900,6 @@ impl EngineCore {
 
     fn apply_update_schema_meta(&self, shard: &Shard, cs: &ChangeSet) {
         let mut builder = ShardDataBuilder::new(shard.get_data());
-        builder.set_schema_file(cs.schema_file.clone());
         if !cs.get_property_key().is_empty() {
             assert_eq!(cs.get_property_key(), STORAGE_CLASS_KEY);
             shard.set_property(STORAGE_CLASS_KEY, cs.get_property_value());
@@ -918,6 +917,10 @@ impl EngineCore {
                 new_cfs[WRITE_CF] = new_cf;
                 builder.set_cfs(new_cfs);
             }
+            self.finish_switching_storage_class();
+        } else {
+            builder.set_schema_file(cs.schema_file.clone());
+            shard.set_schema_checked(false);
         }
         shard.set_data(builder.build());
     }

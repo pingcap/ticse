@@ -114,6 +114,9 @@ pub struct Shard {
     // outdated_schema_ver is used to record the last schema outdated error in convert L0 to
     // columnar if the schema is not updated, we skip retrying the convert.
     pub(crate) outdated_schema_ver: AtomicI64,
+
+    pub(crate) schema_checked: AtomicBool,
+    pub(crate) schema_checking: AtomicBool,
 }
 
 // Note: when add new property, consider whether to add it to following process:
@@ -217,6 +220,8 @@ impl Shard {
             compaction_priority: RwLock::new(None),
             encryption_key,
             outdated_schema_ver: Default::default(),
+            schema_checked: Default::default(),
+            schema_checking: Default::default(),
         };
         {
             let mut pending_ops = shard.pending_ops.write().unwrap();
@@ -1229,6 +1234,22 @@ impl Shard {
         ShardTag::new(self.engine_id, IdVer::new(self.id, self.ver))
     }
 
+    pub fn get_schema_checked(&self) -> bool {
+        self.schema_checked.load(Acquire)
+    }
+
+    pub fn set_schema_checked(&self, schema_checked: bool) {
+        store_bool(&self.schema_checked, schema_checked);
+    }
+
+    pub fn get_schema_checking(&self) -> bool {
+        self.schema_checking.load(Acquire)
+    }
+
+    pub fn set_schema_checking(&self, schema_checking: bool) {
+        store_bool(&self.schema_checking, schema_checking);
+    }
+
     pub fn get_schema_file(&self) -> Option<SchemaFile> {
         self.data.read().unwrap().schema_file.clone()
     }
@@ -1855,6 +1876,11 @@ pub fn load_u64(ptr: &AtomicU64) -> u64 {
 
 pub fn store_bool(ptr: &AtomicBool, val: bool) {
     ptr.store(val, Release)
+}
+
+pub fn compare_exchange_bool(ptr: &AtomicBool, current: bool, new: bool) -> bool {
+    ptr.compare_exchange(current, new, Ordering::Acquire, Ordering::Relaxed)
+        .unwrap_or_else(|x| x)
 }
 
 pub fn load_bool(ptr: &AtomicBool) -> bool {
