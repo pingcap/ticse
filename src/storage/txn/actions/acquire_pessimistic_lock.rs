@@ -80,6 +80,7 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
     // `load_old_value` doing repeated work.
     let mut need_load_value = need_value || (need_check_existence && need_old_value);
 
+    #[allow(dead_code)]
     #[maybe_async::both]
     async fn load_old_value<S: Snapshot>(
         need_old_value: bool,

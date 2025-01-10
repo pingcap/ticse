@@ -448,6 +448,7 @@ struct Prewriter<K: PrewriteKind> {
 
 impl<K: PrewriteKind> Prewriter<K> {
     /// Entry point for handling a prewrite by Prewriter.
+    #[allow(dead_code)]
     #[maybe_async::both]
     async fn process_write(
         mut self,
@@ -500,6 +501,7 @@ impl<K: PrewriteKind> Prewriter<K> {
     /// iterates over the mutations in the prewrite and prewrites each one.
     /// It keeps track of any locks encountered and (if it's an async commit
     /// transaction) the min_commit_ts, these are returned by the method.
+    #[allow(dead_code)]
     #[maybe_async::both]
     async fn prewrite(
         &mut self,
@@ -544,6 +546,7 @@ impl<K: PrewriteKind> Prewriter<K> {
         // Note that this check cannot fully guarantee idempotence because an MVCC
         // GC can remove the old committed records, then we cannot determine
         // whether the transaction has been committed, so the error is still returned.
+        #[allow(dead_code)]
         #[maybe_async::both]
         async fn check_committed_record_on_err(
             prewrite_result: MvccResult<(TimeStamp, OldValue)>,

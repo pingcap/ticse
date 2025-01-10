@@ -15,6 +15,7 @@ use crate::storage::{
 // Check whether there's an overlapped write record, and then perform rollback.
 // The actual behavior to do the rollback differs according to whether there's
 // an overlapped write record.
+#[allow(dead_code)]
 #[maybe_async::both]
 pub async fn check_txn_status_lock_exists(
     txn: &mut MvccTxn,
