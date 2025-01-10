@@ -105,8 +105,8 @@ impl KvPairsWorker {
     pub fn new(
         worker_id: u64,
         config: LoadDataConfig,
-        ctx: LoadDataContext,
         task_ctx: TaskContext,
+        task_dir: PathBuf,
         receiver: Receiver<KvPairsWorkerMsg>,
         scheduler: LoadTaskScheduler,
         checkpoint: Arc<Mutex<LocalFileCheckpointStorage>>,
@@ -131,14 +131,10 @@ impl KvPairsWorker {
         drop(checkpoint_guard);
 
         let (file_tx, file_rx) = tikv_util::mpsc::unbounded();
-        let l0_data_dir = ctx
-            .dir
-            .join(task_ctx.task_id.as_str())
+        let l0_data_dir = task_dir
             .join(format!("worker-{}", worker_id))
             .join("l0-files");
-        let l1_data_dir = ctx
-            .dir
-            .join(task_ctx.task_id.as_str())
+        let l1_data_dir = task_dir
             .join(format!("worker-{}", worker_id))
             .join("l1-files");
 
@@ -239,18 +235,6 @@ impl KvPairsWorker {
                     }
                 }
                 KvPairsWorkerMsg::Cleanup => {
-                    if let Err(err) = fs::remove_dir_all(&self.l0_data_dir) {
-                        error!(
-                            "{} worker-{} failed to remove data dir {:?}, error {:?}",
-                            self.task_ctx.task_id, self.worker_id, self.l0_data_dir, err
-                        );
-                    }
-                    if let Err(err) = fs::remove_dir_all(&self.l1_data_dir) {
-                        error!(
-                            "{} worker-{} failed to remove data dir {:?}, error {:?}",
-                            self.task_ctx.task_id, self.worker_id, self.l1_data_dir, err
-                        );
-                    }
                     return;
                 }
             }
@@ -1411,7 +1395,6 @@ impl BuildingWorker {
         let um = UserMeta::new(self.task_ctx.start_ts, self.task_ctx.commit_ts);
         let mut val_buf = Value::encode_buf(0, &um.to_array(), self.task_ctx.commit_ts, &[]);
         let base_val_len = val_buf.len();
-        let prepend_keyspace_id = self.task_ctx.prepend_keyspace_id;
 
         self.ctx.runtime.spawn(async move {
             info!(
@@ -1425,7 +1408,6 @@ impl BuildingWorker {
                 ZSTD_COMPRESSION_LEVEL,
                 checksum_type,
                 encryption_key,
-                prepend_keyspace_id,
             );
             let mut entries = 0;
             let mut offset = 0;
@@ -1450,13 +1432,14 @@ impl BuildingWorker {
                 entries += 1;
             }
             batch.clear();
-            builder.finish(0, &mut batch);
+            let res = builder.finish(0, &mut batch);
             let data: Bytes = batch.into();
             let sst_meta = SstMeta {
                 id: file_id,
                 smallest: builder.get_smallest().to_vec(),
                 biggest: builder.get_biggest().to_vec(),
                 size: data.len(),
+                meta_offset: res.meta_offset,
                 uncompressed_size,
                 keys: entries,
             };

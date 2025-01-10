@@ -58,6 +58,7 @@ message MajorCompaction {
   repeated BlobCreate newBlobTables = 2;
   repeated uint64 oldBlobTables = 3;
   bool conflicted = 4;
+  bool update_inner_key_offset = 5;
 }
 
 message SchemaMeta {
@@ -113,6 +114,7 @@ message L0Create {
   uint64 ID = 1;
   bytes smallest = 2;
   bytes biggest = 3;
+  uint32 size = 4;
 }
 
 message BlobCreate {

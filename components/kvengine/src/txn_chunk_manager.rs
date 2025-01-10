@@ -460,12 +460,13 @@ impl TxnChunkManagerCore {
     ) -> Result<TxnFile> {
         let mut chunks = Vec::with_capacity(txn_file_ref.chunk_ids.len());
         for &chunk_id in &txn_file_ref.chunk_ids {
-            if !is_prepared {
-                self.prepare(chunk_id, encryption_key.clone())?;
-            }
-            let txn_chunk = self.get(chunk_id).ok_or_else(|| -> Error {
-                box_err!("txn chunk is not prepared, chunk_id {}", chunk_id)
-            })?;
+            let txn_chunk = if !is_prepared {
+                self.prepare(chunk_id, encryption_key.clone())?
+            } else {
+                self.get(chunk_id).ok_or_else(|| -> Error {
+                    box_err!("txn chunk is not prepared, chunk_id {}", chunk_id)
+                })?
+            };
             chunks.push(txn_chunk);
         }
         let txn_ctx = TxnCtx::from_txn_file_ref(txn_file_ref);
@@ -596,7 +597,7 @@ mod tests {
         let runtime = dfs.get_runtime();
         let opts = dfs::Options::default().with_type(FileType::TxnChunk);
         for chunk_id in 1u64..=6 {
-            let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 10, None, 0, true);
+            let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 10, None);
             for i in 0..100 {
                 let key = format!("{:02}/{:02}", chunk_id, i);
                 chunk_builder.add_entry(

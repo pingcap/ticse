@@ -33,6 +33,7 @@ pub struct ShardMeta {
     pub id: u64,
     pub ver: u64,
     pub range: ShardRange,
+    pub inner_key_off: usize,
 
     /// `seq` is the raft log index of the applied change set.
     ///
@@ -98,6 +99,7 @@ impl ShardMeta {
             id: cs.shard_id,
             ver: cs.shard_ver,
             range: ShardRange::from_snap(snap),
+            inner_key_off: snap.inner_key_off as usize,
             seq: cs.sequence,
             properties,
             base_version: snap.base_version,
@@ -171,22 +173,24 @@ impl ShardMeta {
         parent: Box<ShardMeta>,
         enable_inner_key_offset: bool,
     ) -> Self {
-        let range = if enable_inner_key_offset && is_whole_keyspace_range(start, end) {
-            ShardRange::new(start, end, KEYSPACE_PREFIX_LEN)
-        } else {
-            debug!(
-                "engine new_split";
-                "shard_id" => id,
-                "start_key" => format!("{:?}", start),
-                "end_key" => format!("{:?}", end),
-                "inner_key_off" => parent.range.inner_key_off
-            );
-            ShardRange::new(start, end, parent.range.inner_key_off)
-        };
+        let (range, inner_key_off) =
+            if enable_inner_key_offset && is_whole_keyspace_range(start, end) {
+                (ShardRange::new(start, end), KEYSPACE_PREFIX_LEN)
+            } else {
+                debug!(
+                    "engine new_split";
+                    "shard_id" => id,
+                    "start_key" => format!("{:?}", start),
+                    "end_key" => format!("{:?}", end),
+                    "inner_key_off" => parent.inner_key_off
+                );
+                (ShardRange::new(start, end), parent.inner_key_off)
+            };
         Self {
             id,
             ver,
             range,
+            inner_key_off,
             parent: Some(parent),
             properties: Properties::new().apply_pb(props),
             ..Default::default()
@@ -208,6 +212,7 @@ impl ShardMeta {
             assert_eq!(fm.cf, cf as i8);
         }
         fm.level = level as u8;
+        fm.l0_size = 0;
         fm.table_meta_off = meta_offset;
     }
 
@@ -638,6 +643,9 @@ impl ShardMeta {
         for create in comp.get_new_blob_tables() {
             self.add_file(create.get_id(), FileMeta::from_blob_table(create));
         }
+        if comp.update_inner_key_offset && self.range.keyspace_id > 0 && self.inner_key_off == 0 {
+            self.inner_key_off = KEYSPACE_PREFIX_LEN;
+        }
     }
 
     fn is_duplicated_table_change(&self, tc: &pb::TableChange) -> bool {
@@ -953,7 +961,7 @@ impl ShardMeta {
         let mut snap = pb::Snapshot::new();
         snap.set_outer_start(self.range.outer_start.to_vec());
         snap.set_outer_end(self.range.outer_end.to_vec());
-        snap.set_inner_key_off(self.range.inner_key_off as u32);
+        snap.set_inner_key_off(self.inner_key_off as u32);
         snap.set_properties(self.properties.to_pb(self.id));
         snap.set_base_version(self.base_version);
         snap.set_data_sequence(self.data_sequence);
@@ -967,6 +975,7 @@ impl ShardMeta {
                         l0.set_id(*k);
                         l0.set_smallest(v.smallest.to_vec());
                         l0.set_biggest(v.biggest.to_vec());
+                        l0.set_size(v.l0_size);
                         snap.mut_l0_creates().push(l0);
                     } else {
                         let mut tbl = pb::TableCreate::new();
@@ -1150,8 +1159,8 @@ impl ShardMeta {
 
             // `inner_key_off` will be different when merge regions of different keyspaces.
             if clear_target {
-                parent.range.inner_key_off = source.range.inner_key_off;
-                self.range.inner_key_off = source.range.inner_key_off;
+                parent.inner_key_off = source.inner_key_off;
+                self.inner_key_off = source.inner_key_off;
             }
 
             // merge DEL_PREFIXES_KEY from source if needed
@@ -1317,6 +1326,9 @@ pub struct FileMeta {
     pub smallest: Bytes,
     pub biggest: Bytes,
 
+    // Available ONLY for SST level 0.
+    pub l0_size: u32,
+
     // Available ONLY for SST (level 1+) & Columnar.
     pub table_meta_off: u32,
 }
@@ -1328,6 +1340,7 @@ impl FileMeta {
         file_type: FileType,
         smallest: &[u8],
         biggest: &[u8],
+        l0_size: u32,
         table_meta_off: u32,
     ) -> Self {
         Self {
@@ -1336,6 +1349,7 @@ impl FileMeta {
             file_type,
             smallest: Bytes::copy_from_slice(smallest),
             biggest: Bytes::copy_from_slice(biggest),
+            l0_size,
             table_meta_off,
         }
     }
@@ -1368,6 +1382,10 @@ impl FileMeta {
         }
     }
 
+    pub fn is_l0_sst_with_size(&self) -> bool {
+        self.file_type == FileType::Sst && self.level == 0 && self.l0_size > 0
+    }
+
     pub fn from_l0_table(table: &kvenginepb::L0Create) -> Self {
         Self::new(
             -1,
@@ -1375,6 +1393,7 @@ impl FileMeta {
             FileType::Sst,
             table.get_smallest(),
             table.get_biggest(),
+            table.size,
             0,
         )
     }
@@ -1386,6 +1405,7 @@ impl FileMeta {
             FileType::Sst,
             table.get_smallest(),
             table.get_biggest(),
+            0,
             table.meta_offset,
         )
     }
@@ -1397,6 +1417,7 @@ impl FileMeta {
             FileType::Columnar,
             table.get_smallest(),
             table.get_biggest(),
+            0,
             table.meta_offset,
         )
     }
@@ -1409,6 +1430,7 @@ impl FileMeta {
             table.get_smallest(),
             table.get_biggest(),
             0,
+            0,
         )
     }
 
@@ -1420,11 +1442,12 @@ impl FileMeta {
             vec_idx_file.get_smallest(),
             vec_idx_file.get_biggest(),
             0,
+            0,
         )
     }
 
     pub fn from_schema_meta() -> Self {
-        Self::new(0, 0, FileType::Schema, &[], &[], 0)
+        Self::new(0, 0, FileType::Schema, &[], &[], 0, 0)
     }
 }
 
@@ -1440,7 +1463,7 @@ impl BoundedDataSet for FileMeta {
 
 impl Default for FileMeta {
     fn default() -> Self {
-        Self::new(0, 0, FileType::Sst, b"", b"", 0)
+        Self::new(0, 0, FileType::Sst, b"", b"", 0, 0)
     }
 }
 
@@ -1518,13 +1541,13 @@ mod tests {
     fn test_delete_file_with_level() {
         let files = vec![
             // L0:
-            (1, FileMeta::new(0, 0, FileType::Sst, b"", b"", 0)),
+            (1, FileMeta::new(0, 0, FileType::Sst, b"", b"", 0, 0)),
             // L1:
-            (101, FileMeta::new(0, 1, FileType::Sst, b"", b"", 0)),
-            (102, FileMeta::new(0, 1, FileType::Sst, b"", b"", 0)),
+            (101, FileMeta::new(0, 1, FileType::Sst, b"", b"", 0, 0)),
+            (102, FileMeta::new(0, 1, FileType::Sst, b"", b"", 0, 0)),
             // L2:
-            (201, FileMeta::new(0, 2, FileType::Sst, b"", b"", 0)),
-            (202, FileMeta::new(0, 2, FileType::Sst, b"", b"", 0)),
+            (201, FileMeta::new(0, 2, FileType::Sst, b"", b"", 0, 0)),
+            (202, FileMeta::new(0, 2, FileType::Sst, b"", b"", 0, 0)),
         ];
 
         // comp_level, top_deletes, bottom_deletes, is_duplicated, result_files
@@ -1665,13 +1688,20 @@ mod tests {
     }
 
     fn test_table_overlap_helper(enable_inner_key_off: bool) {
-        let range = if enable_inner_key_off {
-            ShardRange::new(&[b'x', 2, 3, 4, 10], &[b'x', 2, 3, 4, 20], 4)
+        let (range, inner_key_off) = if enable_inner_key_off {
+            (
+                ShardRange::new(&[b'x', 2, 3, 4, 10], &[b'x', 2, 3, 4, 20]),
+                4,
+            )
         } else {
-            ShardRange::new(&[b'x', 2, 3, 4, 10], &[b'x', 2, 3, 4, 20], 0)
+            (
+                ShardRange::new(&[b'x', 2, 3, 4, 10], &[b'x', 2, 3, 4, 20]),
+                0,
+            )
         };
         let meta = ShardMeta {
             range,
+            inner_key_off,
             ..Default::default()
         };
 
@@ -1809,7 +1839,7 @@ mod tests {
                 let (smallest, biggest) = make_smallest_biggest(t);
                 meta.files.insert(
                     id as u64,
-                    FileMeta::new(WRITE_CF as i32, 3, FileType::Sst, &smallest, &biggest, 0),
+                    FileMeta::new(WRITE_CF as i32, 3, FileType::Sst, &smallest, &biggest, 0, 0),
                 );
             }
             meta
