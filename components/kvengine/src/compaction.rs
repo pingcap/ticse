@@ -4560,8 +4560,19 @@ async fn update_vector_index(
     }
     let buf = vec_builder.build()?;
     let file_id = id_allocator.alloc_id().await;
-    fs.create(file_id, buf.into(), opts.with_type(FileType::VectorIndex))
-        .await?;
+    // Dfs create must be called in the tokio runtime.
+    let (tx, rx) = mpsc::bounded(1);
+    let fs_clone = fs.clone();
+    fs.get_runtime().spawn(async move {
+        tx.send(
+            fs_clone
+                .create(file_id, buf.into(), opts.with_type(FileType::VectorIndex))
+                .await,
+        )
+        .unwrap();
+    });
+    rx.recv().unwrap()?;
+
     let mut vec_idx_file = pb::VectorIndexFile::new();
     vec_idx_file.id = file_id;
     vec_idx_file.snap_version = update_vec_idx.snap_version;
