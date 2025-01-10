@@ -51,6 +51,7 @@ pub struct Config {
     /// and try to alert monitoring systems, if there is any.
     pub abnormal_leader_missing_duration: ReadableDuration,
     pub peer_stale_state_check_interval: ReadableDuration,
+    pub peer_schema_check_interval: ReadableDuration,
 
     pub leader_transfer_max_log_lag: u64,
 
@@ -126,6 +127,7 @@ impl Default for Config {
             max_leader_missing_duration: ReadableDuration::hours(2),
             abnormal_leader_missing_duration: ReadableDuration::minutes(10),
             peer_stale_state_check_interval: ReadableDuration::minutes(5),
+            peer_schema_check_interval: ReadableDuration::secs(3),
             leader_transfer_max_log_lag: 512,
             raft_store_max_leader_lease: ReadableDuration::secs(9),
             renew_leader_lease_advance_duration: ReadableDuration::secs(0),

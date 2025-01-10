@@ -176,6 +176,7 @@ impl Engine {
             txn_chunk_mgr,
             ia_ctx,
             schema_files: Arc::new(DashMap::new()),
+            switching_storage_class: AtomicBool::new(false),
         };
         let en = Engine {
             core: Arc::new(core),
@@ -330,6 +331,7 @@ pub struct EngineCore {
     pub(crate) ia_ctx: IaCtx,
     pub(crate) files_in_blacklist: Arc<HashSet<u64>>,
     pub(crate) schema_files: Arc<DashMap<u64, SchemaFile>>,
+    pub(crate) switching_storage_class: AtomicBool,
 }
 
 impl Drop for EngineCore {
@@ -886,6 +888,14 @@ impl EngineCore {
 
     pub fn is_ia_enabled(&self) -> bool {
         self.ia_ctx.is_enabled()
+    }
+
+    pub fn try_to_switch_storage_class(&self) -> bool {
+        compare_exchange_bool(&self.switching_storage_class, false, true)
+    }
+
+    pub fn finish_switching_storage_class(&self) {
+        store_bool(&self.switching_storage_class, false);
     }
 
     pub fn get_txn_chunk_manager(&self) -> TxnChunkManager {

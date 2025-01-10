@@ -471,6 +471,12 @@ impl ShardMeta {
         if cs.has_update_schema_meta() {
             let schema_version = cs.get_update_schema_meta().get_version();
             if schema_version <= self.schema_file_ver {
+                if schema_version == self.schema_file_ver
+                    && !cs.property_value.is_empty()
+                    && self.get_storage_class() != *cs.property_value.first().unwrap()
+                {
+                    return false;
+                }
                 info!(
                     "{} skip duplicated update schema meta version {}",
                     self.tag(),
