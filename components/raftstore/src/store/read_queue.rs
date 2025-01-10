@@ -9,7 +9,6 @@ use kvproto::{
     raft_cmdpb::{self, RaftCmdRequest},
 };
 use protobuf::Message;
-<<<<<<< HEAD
 use tikv_util::{
     box_err,
     codec::number::{NumberEncoder, MAX_VAR_U64_LEN},
@@ -18,13 +17,6 @@ use tikv_util::{
     time::{duration_to_sec, monotonic_raw_now},
     MustConsumeVec,
 };
-=======
-use tikv_util::codec::number::{NumberEncoder, MAX_VAR_U64_LEN};
-use tikv_util::memory::HeapSize;
-use tikv_util::time::{duration_to_sec, monotonic_raw_now};
-use tikv_util::MustConsumeVec;
-use tikv_util::{box_err, debug, error};
->>>>>>> c7cbaf4d3... raftstore: ignore stale read states (#12300)
 use time::Timespec;
 use uuid::Uuid;
 
@@ -78,19 +70,11 @@ impl<C> ReadIndexRequest<C> {
         }
     }
 
-<<<<<<< HEAD
     pub fn cmds(&self) -> &[(RaftCmdRequest, C, Option<u64>)] {
         &self.cmds
     }
 
     pub fn take_cmds(&mut self) -> MustConsumeVec<(RaftCmdRequest, C, Option<u64>)> {
-=======
-    pub fn cmds(&self) -> &[(RaftCmdRequest, Callback<S>, Option<u64>)] {
-        &*self.cmds
-    }
-
-    pub fn take_cmds(&mut self) -> MustConsumeVec<(RaftCmdRequest, Callback<S>, Option<u64>)> {
->>>>>>> c7cbaf4d3... raftstore: ignore stale read states (#12300)
         self.cmds_heap_size = 0;
         self.cmds.take()
     }
@@ -226,7 +210,7 @@ impl<C: ErrorCallback> ReadIndexQueue<C> {
         None
     }
 
-    pub fn advance_leader_reads<T>(&mut self, tag: &str, states: T)
+    pub fn advance_leader_reads<T>(&mut self, states: T)
     where
         T: IntoIterator<Item = (Uuid, Option<LockInfo>, u64)>,
     {
@@ -242,11 +226,7 @@ impl<C: ErrorCallback> ReadIndexQueue<C> {
                 None => None,
             };
 
-<<<<<<< HEAD
             error!("{} unexpected uuid detected", &self.tag; "current_id" => ?invalid_id);
-=======
-            error!("{} unexpected uuid detected", tag; "current_id" => ?invalid_id);
->>>>>>> c7cbaf4d3... raftstore: ignore stale read states (#12300)
             let mut expect_id_track = vec![];
             for i in (0..self.ready_cnt).rev().take(10).rev() {
                 expect_id_track.push((i, self.reads.get(i).map(|r| (r.id, r.propose_time))));
@@ -261,11 +241,7 @@ impl<C: ErrorCallback> ReadIndexQueue<C> {
             error!("context around"; "expect_id_track" => ?expect_id_track, "actual_id_track" => ?actual_id_track);
             panic!(
                 "{} unexpected uuid detected {} != {:?} at {}",
-<<<<<<< HEAD
                 &self.tag, uuid, invalid_id, self.ready_cnt
-=======
-                tag, uuid, invalid_id, self.ready_cnt
->>>>>>> c7cbaf4d3... raftstore: ignore stale read states (#12300)
             );
         }
     }
@@ -609,7 +585,7 @@ mod tests {
 
         // After the peer becomes leader, `advance` could be called before
         // `clear_uncommitted_on_role_change`.
-        queue.advance_leader_reads("", vec![(id, None, 10)]);
+        queue.advance_leader_reads(vec![(id, None, 10)]);
         while let Some(mut read) = queue.pop_front() {
             read.cmds.clear();
         }
@@ -624,7 +600,7 @@ mod tests {
         );
         queue.push_back(req, true);
         let last_id = queue.reads.back().map(|t| t.id).unwrap();
-        queue.advance_leader_reads("", vec![(last_id, None, 10)]);
+        queue.advance_leader_reads(vec![(last_id, None, 10)]);
         assert_eq!(queue.ready_cnt, 1);
         while let Some(mut read) = queue.pop_front() {
             read.cmds.clear();
@@ -651,14 +627,9 @@ mod tests {
         );
         queue.push_back(req, true);
 
-<<<<<<< HEAD
         // Advance on leader, but the peer is not ready to handle it (e.g. it's in
         // merging).
         queue.advance_leader_reads(vec![(id, None, 10)]);
-=======
-        // Advance on leader, but the peer is not ready to handle it (e.g. it's in merging).
-        queue.advance_leader_reads("", vec![(id, None, 10)]);
->>>>>>> c7cbaf4d3... raftstore: ignore stale read states (#12300)
 
         // The leader steps down to follower, clear uncommitted reads.
         queue.clear_uncommitted_on_role_change(10);
@@ -675,7 +646,7 @@ mod tests {
         queue.push_back(req, true);
 
         // Advance on leader again, shouldn't panic.
-        queue.advance_leader_reads("", vec![(id_1, None, 10)]);
+        queue.advance_leader_reads(vec![(id_1, None, 10)]);
         while let Some(mut read) = queue.pop_front() {
             read.cmds.clear();
         }

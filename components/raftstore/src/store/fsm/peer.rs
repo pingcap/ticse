@@ -2532,11 +2532,7 @@ where
                 && (msg.get_message().get_from() == raft::INVALID_ID
                     || msg.get_message().get_from() == self.fsm.peer_id())
             {
-<<<<<<< HEAD
                 self.ctx.raft_metrics.message_dropped.stale_msg.inc();
-=======
-                self.ctx.raft_metrics.message_dropped.stale_msg += 1;
->>>>>>> c7cbaf4d3... raftstore: ignore stale read states (#12300)
                 return Ok(());
             }
             self.fsm.peer.step(self.ctx, msg.take_message())
