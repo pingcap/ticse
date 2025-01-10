@@ -237,7 +237,15 @@ impl CompactionClient {
         let req = &ctx.req;
         let mut remote_compactor = self.get_remote_compactor();
         if remote_compactor.remote_url.is_empty() {
-            local_compact(&ctx)
+            // Should not fallback to local if allow_fallback_local is false.
+            // The remote compaction retry failure may result to the remote_url is empty.
+            // By default, remote_url is empty and allow_fallback_local is true.
+            if self.allow_fallback_local {
+                local_compact(&ctx)
+            } else {
+                warn!("no remote compactor available and local compaction is not allowed");
+                Err(FallbackLocalCompactorDisabled)
+            }
         } else {
             let (tx, rx) = tikv_util::mpsc::bounded(1);
             let mut retry_cnt = 0;
