@@ -201,8 +201,12 @@ impl CompactionClient {
 
     pub fn get_remote_compactor(&self) -> RemoteCompactor {
         let mut remote_compactors = self.remote_compactors.lock().unwrap();
+        // `last_failure` is updated when there has only 1 compactor. We ignore the
+        // compactor when the compactor is not permanent and the last failure is
+        // less than the retry interval.
         if remote_compactors.remote_urls.is_empty()
-            || remote_compactors.last_failure.elapsed().le(&RETRY_INTERVAL)
+            || (remote_compactors.last_failure.elapsed().le(&RETRY_INTERVAL)
+                && !remote_compactors.remote_urls[0].permanent)
         {
             RemoteCompactor::default()
         } else {
@@ -237,15 +241,7 @@ impl CompactionClient {
         let req = &ctx.req;
         let mut remote_compactor = self.get_remote_compactor();
         if remote_compactor.remote_url.is_empty() {
-            // Should not fallback to local if allow_fallback_local is false.
-            // The remote compaction retry failure may result to the remote_url is empty.
-            // By default, remote_url is empty and allow_fallback_local is true.
-            if self.allow_fallback_local {
-                local_compact(&ctx)
-            } else {
-                warn!("no remote compactor available and local compaction is not allowed");
-                Err(FallbackLocalCompactorDisabled)
-            }
+            local_compact(&ctx)
         } else {
             let (tx, rx) = tikv_util::mpsc::bounded(1);
             let mut retry_cnt = 0;
