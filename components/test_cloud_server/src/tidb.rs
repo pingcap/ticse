@@ -732,6 +732,7 @@ struct TsoSvcStatus {
 #[serde(rename_all = "kebab-case")]
 struct TidbConfig {
     keyspace_name: String,
+    split_table: bool, // Set to false.
     disaggregated_tiflash: bool,
     use_autoscaler: bool,
     tikv_client: TikvClientConfig,

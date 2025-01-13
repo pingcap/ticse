@@ -342,11 +342,8 @@ fn prepare_cluster(
 
     let pd_control = tc.pd.get_pd_control();
     // Initial keyspaces have been created by `pre_alloc_keyspaces` of PD.
-    // Note: keyspaces allocation starts from 1.
-    let keyspace_names = (1..=initial_keyspace_count)
-        .map(|idx| TidbCluster::keyspace_name(idx as u16))
-        .collect::<Vec<_>>();
-    let keyspace_ids = must_wait_pre_alloc_keyspaces_enabled(&keyspace_names, &pd_control);
+    let (keyspace_ids, keyspace_names) =
+        get_pre_alloc_keyspaces(initial_keyspace_count, &pd_control);
 
     // TODO: create by API to be uniform with test PD.
     // TODO: enable encryption.
@@ -360,7 +357,6 @@ fn prepare_cluster(
     );
     KEYSPACE_COUNTER.store(initial_keyspace_count, Ordering::Relaxed);
 
-    // TODO: Pre-split regions to speed up TiDB start up.
     // TODO: scatter regions.
     // TODO: restart cluster with inner key offset enabled
 

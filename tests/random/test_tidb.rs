@@ -256,11 +256,8 @@ fn prepare_cluster(
 
     let pd_control = tc.pd.get_pd_control();
     // Initial keyspaces have been created by `pre_alloc_keyspaces` of PD.
-    // Note: keyspaces allocation starts from 1.
-    let keyspace_names = (1..=initial_keyspace_count)
-        .map(|idx| TidbCluster::keyspace_name(idx as u16))
-        .collect::<Vec<_>>();
-    let keyspace_ids = must_wait_pre_alloc_keyspaces_enabled(&keyspace_names, &pd_control);
+    let (keyspace_ids, keyspace_names) =
+        get_pre_alloc_keyspaces(initial_keyspace_count, &pd_control);
 
     // TODO: create by API to be uniform with test PD.
     // TODO: enable encryption.
@@ -274,7 +271,6 @@ fn prepare_cluster(
     );
     KEYSPACE_COUNTER.store(initial_keyspace_count, Ordering::Relaxed);
 
-    // TODO: Pre-split regions to speed up TiDB start up.
     // TODO: scatter regions.
     // TODO: restart cluster with inner key offset enabled
 
@@ -332,31 +328,23 @@ pub(crate) fn generate_update_conf_fn<'a>(
     }
 }
 
-// Wait for keyspace to be enabled. Otherwise, the regions of keyspaces may not
-// be split yet.
-pub(crate) fn must_wait_pre_alloc_keyspaces_enabled(
-    keyspace_names: &[String],
+pub(crate) fn get_pre_alloc_keyspaces(
+    initial_keyspace_count: usize,
     pd_control: &PdControl,
-) -> Vec<u32> /* keyspace_ids */ {
-    let mut keyspace_ids: Vec<u32> = vec![];
-    for name in keyspace_names {
-        let keyspace = try_wait_result(
-            || {
-                let keyspace = block_on(pd_control.get_keyspace_by_name(name)).unwrap();
-                if keyspace.state == "ENABLED" {
-                    Ok(keyspace)
-                } else {
-                    Err(keyspace)
-                }
-            },
-            30,
-        )
-        .unwrap_or_else(|err| {
-            panic!("keyspace not enabled: {}, {:?}", name, err);
-        });
-        keyspace_ids.push(keyspace.id);
+) -> (
+    Vec<u32>,    // keyspace_ids
+    Vec<String>, // keyspace_names
+) {
+    let mut ids = vec![];
+    let mut names = vec![];
+    // Note: keyspaces allocation starts from 1.
+    for idx in 1..=initial_keyspace_count {
+        let keyspace_name = TidbCluster::keyspace_name(idx as u16);
+        let keyspace = block_on(pd_control.get_keyspace_by_name(&keyspace_name)).unwrap();
+        ids.push(keyspace.id);
+        names.push(keyspace_name);
     }
-    keyspace_ids
+    (ids, names)
 }
 
 pub(crate) fn start_components(
