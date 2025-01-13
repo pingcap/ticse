@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use kvengine::dfs::DFSConfig;
+use kvengine::{dfs::DFSConfig, ShardStats};
 use pd_client::pd_control::{PdControl, StoreInfo};
 use rand::prelude::*;
 use security::SecurityConfig;
@@ -15,7 +15,7 @@ use test_cloud_server::{
     oss::prepare_dfs,
     tidb::*,
     tikv_bin::{TikvServers, TikvWorkers},
-    ServerCluster, TikvWorkerOptions,
+    MajorCompactionTarget, ServerCluster, TikvWorkerOptions,
 };
 use test_pd_client::PdWrapper;
 use tikv_util::{config::ReadableDuration, info, time::Instant};
@@ -29,6 +29,8 @@ const TEST_DURATION_AFTER_DOWNGRADE: Duration = Duration::from_secs(60);
 const TEST_DURATION_AFTER_UPDATE_CONFIGS: Duration = Duration::from_secs(60);
 
 const EVICT_LEADERS_TIMEOUT: Duration = Duration::from_secs(30);
+
+const WAIT_PREFIX_KEYSPACE_TABLES_COMPACTED_TIMEOUT: Duration = Duration::from_secs(120);
 
 const WAIT_STORE_STATE_TIMEOUT: Duration = Duration::from_secs(60);
 const WAIT_TIKV_SERVER_HEALTHY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -122,10 +124,19 @@ fn test_random_upgrade() {
         &upgrade_switches,
     );
 
+    let has_keyspace_prefix_tables =
+        |_, stats: &ShardStats| -> bool { stats.keyspace_prefix_tables > 0 };
+
+    if !switches.enable_inner_key_off {
+        let stats = cluster.find_shard_with_stats(has_keyspace_prefix_tables);
+        assert!(stats.is_some());
+    }
+
     // Enable `update_inner_key_offset`.
     update_tikv_servers_configs(
         &mut cluster,
         |_, conf| {
+            conf.enable_inner_key_offset = true;
             conf.kvengine.update_inner_key_offset = true;
         },
         pd_ctl.as_ref(),
@@ -134,7 +145,37 @@ fn test_random_upgrade() {
 
     // After update configs.
     let start_time = Instant::now();
-    while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_update_configs.0 {
+    while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_update_configs.0 / 2 {
+        sleep(Duration::from_secs(1));
+    }
+
+    // Trigger major compaction and wait for keyspace prefix tables compacted.
+    {
+        for keyspace_id in keyspace_manager.get_all_keyspaces() {
+            block_on(
+                cluster
+                    .request_major_compaction(MajorCompactionTarget::Keyspace(keyspace_id), true),
+            );
+        }
+
+        try_wait_result(
+            || match cluster.find_shard_with_stats(has_keyspace_prefix_tables) {
+                None => Ok(()),
+                Some(stats) => Err(stats),
+            },
+            WAIT_PREFIX_KEYSPACE_TABLES_COMPACTED_TIMEOUT.as_secs() as usize,
+        )
+        .unwrap_or_else(|stats| {
+            panic!(
+                "wait for keyspace prefix tables compacted timeout: {:?}",
+                stats
+            )
+        });
+    }
+
+    // After major compaction.
+    let start_time = Instant::now();
+    while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_update_configs.0 / 2 {
         sleep(Duration::from_secs(1));
     }
 

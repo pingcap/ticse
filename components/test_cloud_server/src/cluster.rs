@@ -3,17 +3,20 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    str::FromStr,
     sync::{Arc, Mutex},
     thread::sleep,
     time::Duration,
 };
 
 use anyhow::bail;
+use bstr::ByteSlice;
 use cloud_server::TikvServer;
 use cloud_worker::CloudWorker;
 use dashmap::DashMap;
-use futures::executor::block_on;
+use futures::{executor::block_on, future::try_join_all};
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
+use hyper::{http, Body, Request, Uri};
 use kvengine::{
     dfs::Dfs, ia::util::IaConfig, table::sstable::BlockCacheType,
     txn_chunk_manager::TxnChunkManagerConfig, ShardStats,
@@ -557,6 +560,24 @@ impl ServerCluster {
         stats
     }
 
+    pub fn find_shard_with_stats<F>(&self, mut f: F) -> Option<ShardStats>
+    where
+        F: FnMut(u64 /* store_id */, &ShardStats) -> bool, // found
+    {
+        for server in self.servers.values() {
+            let store_id = server.get_store_id();
+            let kv_engine = server.get_kv_engine();
+            for shard in kv_engine.get_all_shard_id_vers() {
+                if let Some(stats) = kv_engine.get_shard_stat_opt(shard.id) {
+                    if f(store_id, &stats) {
+                        return Some(stats);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn get_shard_stats(&self, shard_id: u64) -> RegionShardStats {
         let mut stats = RegionShardStats::new(shard_id);
         for server in self.servers.values() {
@@ -833,6 +854,44 @@ impl ServerCluster {
                 TxnFileHelper::new(max_chunk_size, endpoints, self.security_mgr.clone()).unwrap();
             Some(Arc::new(helper))
         }
+    }
+
+    pub async fn request_major_compaction(
+        &self,
+        target: MajorCompactionTarget,
+        permit_not_found: bool,
+    ) {
+        let prefix = "major_compact=true";
+        let query = match target {
+            MajorCompactionTarget::Keyspace(keyspace_id) => {
+                format!("{prefix}&keyspace_id={keyspace_id}")
+            }
+            MajorCompactionTarget::Region(region_id) => format!("{prefix}&region_id={region_id}"),
+            MajorCompactionTarget::Table(table_id) => format!("{prefix}&table_id={table_id}"),
+        };
+
+        let pd_client = self.get_pure_pd_client();
+        let stores = pd_client.get_all_stores(true).unwrap();
+        let mut handles = vec![];
+        for store in stores {
+            let uri = Uri::from_str(&format!(
+                "http://{}/major-compact?{}",
+                &store.status_address, query
+            ))
+            .unwrap();
+            let task = async move {
+                let req = Request::post(uri).body(Body::empty()).unwrap();
+                let client = hyper::Client::new();
+                let resp: http::Response<Body> = client.request(req).await.unwrap();
+                let status = resp.status();
+                let is_success = status.is_success()
+                    || (permit_not_found && resp.status() == http::StatusCode::NOT_FOUND);
+                let resp_data = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+                assert!(is_success, "request major compaction failed: {:?}: {}", status, resp_data.to_str_lossy().as_ref());
+            };
+            handles.push(tokio::spawn(task));
+        }
+        try_join_all(handles).await.unwrap();
     }
 }
 
@@ -1309,4 +1368,10 @@ impl RegionShardStats {
         }
         Ok(stats)
     }
+}
+
+pub enum MajorCompactionTarget {
+    Keyspace(u32),
+    Region(u64),
+    Table(i64),
 }
