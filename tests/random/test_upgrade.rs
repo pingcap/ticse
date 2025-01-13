@@ -360,13 +360,7 @@ fn prepare_cluster(
     );
     KEYSPACE_COUNTER.store(initial_keyspace_count, Ordering::Relaxed);
 
-    // Pre-split regions to speed up TiDB start up.
-    // As this process is different with prod env, we reserve a small probability to
-    // skip it.
-    if rng.gen_ratio(9, 10) {
-        pre_split_regions_for_keyspaces(&keyspace_ids, &tc.pd.get_client());
-    }
-
+    // TODO: Pre-split regions to speed up TiDB start up.
     // TODO: scatter regions.
     // TODO: restart cluster with inner key offset enabled
 

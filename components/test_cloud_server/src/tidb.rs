@@ -27,7 +27,7 @@ use tikv_util::{box_err, config::ReadableDuration, info, time::Instant, warn};
 
 use crate::{tiflash::TiFlashServers, try_wait, try_wait_result_async};
 
-// Set small update_interval to speed up recover new tso from legacy tso
+// Set small update_interval to speed up recover new tso from legacy tso.
 pub const PD_CLIENT_UPDATE_INTERVAL: ReadableDuration = ReadableDuration::secs(10);
 
 const TXN_CHUNK_WRITER_CONCURRENCY: u64 = 4;

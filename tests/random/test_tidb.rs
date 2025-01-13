@@ -15,13 +15,12 @@ use pd_client::{
 use rand::prelude::*;
 use security::SecurityConfig;
 use test_cloud_server::{
-    keyspace::make_row_key, must_wait, oss::prepare_dfs, tidb::*, tikv_worker_cop_url,
-    try_wait_async, ServerCluster, TikvWorkerOptions,
+    oss::prepare_dfs, tidb::*, tikv_worker_cop_url, try_wait_async, ServerCluster,
+    TikvWorkerOptions,
 };
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
 use tikv_util::{
-    codec::bytes::encode_bytes,
     config::{ReadableDuration, ReadableSize},
     info,
     sys::SysQuota,
@@ -52,13 +51,6 @@ pub(crate) const NODES_COUNT: usize = 4;
 const TEST_DURATION: Duration = Duration::from_secs(120); // Test for longer as TiDB bootstrap may cost 30s+.
 
 pub(crate) const TIKV_WORKERS_COUNT: usize = 2;
-
-const SPLIT_TABLE_REGIONS_TIMEOUT: Duration = Duration::from_secs(60);
-
-// Ref: https://github.com/tidbcloud/tidb-cse/blob/release-7.5-keyspace/pkg/ddl/constant.go, JobTable
-const TIDB_DDL_TABLE_ID_MAX: i64 = 0x0000FFFFFFFFFFFF;
-const TIDB_DDL_TABLE_ID_MIN: i64 = 0x0000FFFFFFFFFFFF - 6;
-const TIDB_SYS_TABLE_ID_COUNT: usize = 64; // It's not accurate, but enough for test.
 
 const PD_COUNT: usize = 1;
 const PD_BIN_ENV_KEY: &str = "PD_BIN";
@@ -282,13 +274,7 @@ fn prepare_cluster(
     );
     KEYSPACE_COUNTER.store(initial_keyspace_count, Ordering::Relaxed);
 
-    // Pre-split regions to speed up TiDB start up.
-    // As this process is different with prod env, we reserve a small probability to
-    // skip it.
-    if rng.gen_ratio(5, 10) {
-        pre_split_regions_for_keyspaces(&keyspace_ids, &tc.pd.get_client());
-    }
-
+    // TODO: Pre-split regions to speed up TiDB start up.
     // TODO: scatter regions.
     // TODO: restart cluster with inner key offset enabled
 
@@ -371,26 +357,6 @@ pub(crate) fn must_wait_pre_alloc_keyspaces_enabled(
         keyspace_ids.push(keyspace.id);
     }
     keyspace_ids
-}
-
-pub(crate) fn pre_split_regions_for_keyspaces(keyspace_ids: &[u32], pd_client: &dyn PdClient) {
-    for &keyspace_id in keyspace_ids {
-        // Most system table ids are even.
-        let table_ids = (TIDB_DDL_TABLE_ID_MIN..TIDB_DDL_TABLE_ID_MAX)
-            .chain((1..=TIDB_SYS_TABLE_ID_COUNT).map(|x| x as i64 * 2))
-            .collect::<Vec<_>>();
-        let table_keys = table_ids
-            .into_iter()
-            .map(|table_id| encode_bytes(&make_row_key(keyspace_id, table_id, &[])))
-            .collect::<Vec<_>>();
-        let start_time = Instant::now_coarse();
-        table_keys.chunks(32).for_each(|keys| {
-            if let Err(err) = block_on(pd_client.split_regions_with_retry(keys.to_vec(), SPLIT_TABLE_REGIONS_TIMEOUT)) {
-                warn!("pre-split system table regions failed"; "keyspace" => keyspace_id, "keys" => ?keys, "err" => ?err);
-            }
-        });
-        info!("pre-split regions for system tables"; "keys" => ?table_keys, "takes" => ?start_time.saturating_elapsed());
-    }
 }
 
 pub(crate) fn start_components(

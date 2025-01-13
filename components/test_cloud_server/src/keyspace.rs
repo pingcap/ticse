@@ -697,7 +697,7 @@ const TABLE_PREFIX: &[u8] = b"t";
 const RECORD_PREFIX_SEP: &[u8] = b"_r";
 const INDEX_PREFIX_SEP: &[u8] = b"_i";
 
-pub fn make_key_ext(keyspace_id: u32, table_id: i64, sep: &[u8], user_key: &[u8]) -> Vec<u8> {
+pub fn make_table_key(keyspace_id: u32, table_id: i64, sep: &[u8], user_key: &[u8]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(
         4 + TABLE_PREFIX.len() + mem::size_of_val(&table_id) + sep.len() + user_key.len(),
     );
@@ -713,12 +713,12 @@ pub fn make_key_ext(keyspace_id: u32, table_id: i64, sep: &[u8], user_key: &[u8]
 
 #[inline]
 pub fn make_row_key(keyspace_id: u32, table_id: i64, user_key: &[u8]) -> Vec<u8> {
-    make_key_ext(keyspace_id, table_id, RECORD_PREFIX_SEP, user_key)
+    make_table_key(keyspace_id, table_id, RECORD_PREFIX_SEP, user_key)
 }
 
 #[inline]
 pub fn make_index_key(keyspace_id: u32, table_id: i64, user_key: &[u8]) -> Vec<u8> {
-    make_key_ext(keyspace_id, table_id, INDEX_PREFIX_SEP, user_key)
+    make_table_key(keyspace_id, table_id, INDEX_PREFIX_SEP, user_key)
 }
 
 #[derive(Clone)]
