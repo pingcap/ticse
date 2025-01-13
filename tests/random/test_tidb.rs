@@ -342,7 +342,7 @@ pub(crate) fn must_wait_pre_alloc_keyspaces_enabled(
     for name in keyspace_names {
         let keyspace = try_wait_result(
             || {
-                let keyspace = block_on(pd_control.get_keyspace_by_name(&name)).unwrap();
+                let keyspace = block_on(pd_control.get_keyspace_by_name(name)).unwrap();
                 if keyspace.state == "ENABLED" {
                     Ok(keyspace)
                 } else {
