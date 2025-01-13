@@ -369,7 +369,7 @@ fn prepare_cluster(
     // As this process is different with prod env, we reserve a small probability to
     // skip it.
     if rng.gen_ratio(9, 10) {
-        pre_split_regions_for_keyspaces(&keyspaces, cluster.get_pd_client().as_ref());
+        pre_split_regions_for_keyspaces(&keyspaces, cluster.get_pure_pd_client().as_ref());
     }
 
     // TODO: scatter regions.
