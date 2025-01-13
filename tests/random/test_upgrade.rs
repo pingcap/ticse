@@ -36,6 +36,10 @@ const WAIT_TIKV_WORKER_HEALTHY_TIMEOUT: Duration = Duration::from_secs(15);
 #[test]
 fn test_random_upgrade() {
     let _logger_guard = test_util::init_log_for_test_async();
+
+    let temp_dir = std::env::temp_dir();
+    tikv_util::set_panic_hook(false, temp_dir.to_str().unwrap()); // To prevent temp dirs from being dropped on error.
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(4)
@@ -360,6 +364,13 @@ fn prepare_cluster(
         Some(&mut rng),
     );
     KEYSPACE_COUNTER.store(initial_keyspace_count, Ordering::Relaxed);
+
+    // Pre-split regions to speed up TiDB start up.
+    // As this process is different with prod env, we reserve a small probability to
+    // skip it.
+    if rng.gen_ratio(9, 10) {
+        pre_split_regions_for_keyspaces(&keyspaces, cluster.get_pd_client().as_ref());
+    }
 
     // TODO: scatter regions.
     // TODO: restart cluster with inner key offset enabled
