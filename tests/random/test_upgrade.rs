@@ -7,7 +7,7 @@ use std::{
 };
 
 use kvengine::dfs::DFSConfig;
-use pd_client::pd_control::PdControl;
+use pd_client::pd_control::{PdControl, StoreInfo};
 use rand::prelude::*;
 use security::SecurityConfig;
 use test_cloud_server::{
@@ -26,12 +26,15 @@ const TIKV_STORE_UPGRADE_DOWNGRADE_INTERVAL: Duration = Duration::from_secs(10);
 const TEST_DURATION_BEFORE_UPGRADE: Duration = Duration::from_secs(60);
 const TEST_DURATION_AFTER_UPGRADE: Duration = Duration::from_secs(60);
 const TEST_DURATION_AFTER_DOWNGRADE: Duration = Duration::from_secs(60);
+const TEST_DURATION_AFTER_UPDATE_CONFIGS: Duration = Duration::from_secs(60);
 
 const EVICT_LEADERS_TIMEOUT: Duration = Duration::from_secs(30);
 
 const WAIT_STORE_STATE_TIMEOUT: Duration = Duration::from_secs(60);
 const WAIT_TIKV_SERVER_HEALTHY_TIMEOUT: Duration = Duration::from_secs(30);
 const WAIT_TIKV_WORKER_HEALTHY_TIMEOUT: Duration = Duration::from_secs(15);
+
+const TIKV_WORKER_THREADS_COUNT: usize = 2;
 
 #[test]
 fn test_random_upgrade() {
@@ -64,33 +67,12 @@ fn test_random_upgrade() {
     let pd_ctl = Arc::new(cluster.get_pd_control().unwrap());
     let keyspace_manager = cluster.keyspace_manager().clone();
 
-    let mut rng = thread_rng();
-
     let tikv_worker_addr = tikv_workers.endpoints().pop().unwrap();
     start_components(&tc, tikv_worker_addr, &switches, &dfs_config, &runtime);
     prepare_workloads(&tc, &keyspace_manager, &switches, &runtime);
     let running = Running::new_start();
     let async_handles =
         start_workloads(&tc, &keyspace_manager, &switches, &runtime, running.clone());
-
-    let must_wait_store_down = |ctx: &str, store_id: u64| {
-        must_wait_store_state(
-            ctx,
-            &pd_ctl,
-            store_id,
-            |store| store.store.state_name != "Up",
-            WAIT_STORE_STATE_TIMEOUT,
-        );
-    };
-    let must_wait_store_up = |ctx: &str, store_id: u64| {
-        must_wait_store_state(
-            ctx,
-            &pd_ctl,
-            store_id,
-            |store| store.store.state_name == "Up",
-            WAIT_STORE_STATE_TIMEOUT,
-        );
-    };
 
     // Before upgrade.
     let start_time = Instant::now();
@@ -99,59 +81,14 @@ fn test_random_upgrade() {
     }
     info!("before upgrade: finished"; "stats" => ?WorkloadStats::collect());
 
-    // Upgrade tikv-workers.
-    // TODO: rolling upgrade.
-    {
-        block_on(tikv_workers.must_all_healthy(Duration::from_secs(1)));
-        tikv_workers.stop_all();
-        cluster.start_tikv_workers_on_existed_configs(2);
-        block_on(cluster.tikv_workers_must_healthy(WAIT_TIKV_WORKER_HEALTHY_TIMEOUT));
-        info!("tikv-worker: upgrade finished");
-    }
-
-    // Rolling upgrade tikv-servers.
-    {
-        block_on(tikv_servers.must_all_healthy(Duration::from_secs(1)));
-        let nodes = tikv_servers.get_all_nodes();
-        for node_id in nodes {
-            // Sleep first to have longer test duration for different version between
-            // tikv-server & tikv-worker.
-            std::thread::sleep(TIKV_STORE_UPGRADE_DOWNGRADE_INTERVAL);
-
-            let conf = cluster.get_node_config(node_id);
-            let store = block_on(pd_ctl.find_store_by_status_address(&conf.server.status_addr))
-                .unwrap()
-                .unwrap();
-            let store_id = store.store.id;
-
-            if upgrade_switches.evict_leader_switch {
-                info!("upgrade: evict leader"; "node_id" => node_id, "store_id" => store_id, "store" => ?store);
-                let (store, scheduler_name) =
-                    block_on(pd_ctl.evict_store_leaders(store_id, EVICT_LEADERS_TIMEOUT)).unwrap();
-                if store.status.leader_count > 0 {
-                    warn!("upgrade: store still has leaders after evicting"; "node_id" => node_id, "store" => ?store);
-                }
-                block_on(pd_ctl.remove_scheduler(&scheduler_name)).unwrap();
-            }
-
-            info!("upgrade: stop old version"; "node_id" => node_id);
-            let exit_status = tikv_servers.stop_node(node_id);
-            if !exit_status.success() {
-                panic!(
-                    "tikv-server exit with error, node_id {}, exit_status {:?}",
-                    node_id, exit_status
-                );
-            }
-            must_wait_store_down("upgrade: wait for store is down", store_id);
-
-            info!("upgrade: start new version"; "node_id" => ?node_id);
-            cluster.start_node(node_id, |_, _| {});
-            let new_store_id = cluster.get_store_id(node_id);
-            assert_eq!(new_store_id, store_id);
-            must_wait_store_up("upgrade: wait for store is up", store_id);
-        }
-        info!("tikv-server: upgrade finished");
-    }
+    // Upgrade.
+    upgrade_workers(&tikv_workers, &mut cluster);
+    upgrade_tikv_servers(
+        &tikv_servers,
+        &mut cluster,
+        pd_ctl.as_ref(),
+        &upgrade_switches,
+    );
 
     // After upgrade.
     let start_time = Instant::now();
@@ -161,49 +98,43 @@ fn test_random_upgrade() {
     }
     info!("after upgrade: finished"; "stats" => ?WorkloadStats::collect());
 
-    // Downgrade tikv-workers.
-    // TODO: rolling downgrade.
-    {
-        block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(1)));
-        cluster.stop_tikv_workers();
-        tikv_workers.start_all(cluster.tikv_worker_configs());
-        block_on(tikv_workers.must_all_healthy(WAIT_TIKV_WORKER_HEALTHY_TIMEOUT));
-        info!("tikv-worker: downgrade finished");
-    }
-
-    // Rolling downgrade tikv-servers.
-    {
-        let nodes = cluster.get_nodes();
-        for node_id in nodes {
-            std::thread::sleep(TIKV_STORE_UPGRADE_DOWNGRADE_INTERVAL);
-
-            let store_id = cluster.get_store_id(node_id);
-
-            if upgrade_switches.evict_leader_switch {
-                let (store, scheduler_name) =
-                    block_on(pd_ctl.evict_store_leaders(store_id, EVICT_LEADERS_TIMEOUT)).unwrap();
-                if store.status.leader_count > 0 {
-                    warn!("downgrade: store still has leaders after evicting"; "node_id" => node_id, "store" => ?store);
-                }
-                block_on(pd_ctl.remove_scheduler(&scheduler_name)).unwrap();
-            }
-
-            let force = rng.gen_bool(0.2);
-            info!("downgrade: stop new version"; "node_id" => node_id, "force" => force);
-            cluster.stop_node_force(node_id, force);
-            must_wait_store_down("downgrade: wait for store is down", store_id);
-
-            info!("downgrade: start new version"; "node_id" => ?node_id);
-            tikv_servers.start_node(node_id, |_, _| {});
-            block_on(tikv_servers.must_healthy(node_id, WAIT_TIKV_SERVER_HEALTHY_TIMEOUT));
-            must_wait_store_up("downgrade: wait for store is up", store_id);
-        }
-        info!("tikv-server: downgrade finished");
-    }
+    // Downgrade.
+    downgrade_workers(&mut tikv_workers, &mut cluster);
+    downgrade_tikv_servers(
+        &mut tikv_servers,
+        &mut cluster,
+        pd_ctl.as_ref(),
+        &upgrade_switches,
+    );
 
     // After downgrade.
     let start_time = Instant::now();
     while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_downgrade.0 {
+        sleep(Duration::from_secs(1));
+    }
+
+    // Upgrade again.
+    upgrade_workers(&tikv_workers, &mut cluster);
+    upgrade_tikv_servers(
+        &tikv_servers,
+        &mut cluster,
+        pd_ctl.as_ref(),
+        &upgrade_switches,
+    );
+
+    // Enable `update_inner_key_offset`.
+    update_tikv_servers_configs(
+        &mut cluster,
+        |_, conf| {
+            conf.kvengine.update_inner_key_offset = true;
+        },
+        pd_ctl.as_ref(),
+        &upgrade_switches,
+    );
+
+    // After update configs.
+    let start_time = Instant::now();
+    while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_update_configs.0 {
         sleep(Duration::from_secs(1));
     }
 
@@ -213,26 +144,8 @@ fn test_random_upgrade() {
     block_on(futures::future::try_join_all(async_handles)).unwrap();
 
     // Start cluster again for `verify_cluster`.
-    {
-        block_on(tikv_servers.must_all_healthy(Duration::from_secs(1)));
-        let nodes = tikv_servers.get_all_nodes();
-        for node_id in nodes {
-            info!("final: stop old version"; "node_id" => node_id);
-            let exit_status = tikv_servers.stop_node(node_id);
-            if !exit_status.success() {
-                panic!(
-                    "tikv-server exit with error, node_id {}, exit_status {:?}",
-                    node_id, exit_status
-                );
-            }
-
-            info!("final: start new version"; "node_id" => ?node_id);
-            cluster.start_node(node_id, |_, _| {});
-            let store_id = cluster.get_store_id(node_id);
-            must_wait_store_up("final: wait for store is up", store_id);
-        }
-        info!("tikv-server: final startup finished");
-    }
+    // Uncomment if there is no `update_tikv_servers_configs`.
+    // start_cluster_for_verify(&tikv_servers, &mut cluster, pd_ctl.as_ref());
 
     runtime.block_on(async {
         // Make stats stable
@@ -367,13 +280,16 @@ fn prepare_cluster(
     (cluster, tikv_servers, tikv_workers)
 }
 
-fn must_wait_store_state<F>(
-    ctx: &str,
-    pd_ctl: &PdControl,
-    store_id: u64,
-    expect: F,
-    timeout: Duration,
-) where
+fn store_is_down(store: &StoreInfo) -> bool {
+    store.store.state_name != "Up"
+}
+
+fn store_is_up(store: &StoreInfo) -> bool {
+    store.store.state_name == "Up"
+}
+
+fn must_wait_store_state<F>(ctx: &str, pd_ctl: &PdControl, store_id: u64, expect: F)
+where
     F: Fn(&pd_client::pd_control::StoreInfo) -> bool,
 {
     must_wait(
@@ -381,7 +297,7 @@ fn must_wait_store_state<F>(
             let store = block_on(pd_ctl.get_store(store_id)).unwrap();
             expect(&store)
         },
-        timeout.as_secs() as usize,
+        WAIT_STORE_STATE_TIMEOUT.as_secs() as usize,
         || {
             let store = block_on(pd_ctl.get_store(store_id)).unwrap();
             format!("{ctx}: store state not match: {store:?}")
@@ -389,12 +305,204 @@ fn must_wait_store_state<F>(
     );
 }
 
+// TODO: rolling upgrade.
+fn upgrade_workers(tikv_workers: &TikvWorkers, cluster: &mut ServerCluster) {
+    block_on(tikv_workers.must_all_healthy(Duration::from_secs(1)));
+    tikv_workers.stop_all();
+    cluster.start_tikv_workers_on_existed_configs(TIKV_WORKER_THREADS_COUNT);
+    block_on(cluster.tikv_workers_must_healthy(WAIT_TIKV_WORKER_HEALTHY_TIMEOUT));
+    info!("tikv-worker: upgrade finished");
+}
+
+// TODO: rolling downgrade.
+fn downgrade_workers(tikv_workers: &mut TikvWorkers, cluster: &mut ServerCluster) {
+    block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(3)));
+    cluster.stop_tikv_workers();
+    tikv_workers.start_all(cluster.tikv_worker_configs());
+    block_on(tikv_workers.must_all_healthy(WAIT_TIKV_WORKER_HEALTHY_TIMEOUT));
+    info!("tikv-worker: downgrade finished");
+}
+
+fn upgrade_tikv_servers(
+    tikv_servers: &TikvServers,
+    cluster: &mut ServerCluster,
+    pd_ctl: &PdControl,
+    upgrade_switches: &UpgradeTestSwitches,
+) {
+    block_on(tikv_servers.must_all_healthy(Duration::from_secs(3)));
+    let nodes = tikv_servers.get_all_nodes();
+    for node_id in nodes {
+        // Sleep first to have longer test duration for different version between
+        // tikv-server & tikv-worker.
+        std::thread::sleep(TIKV_STORE_UPGRADE_DOWNGRADE_INTERVAL);
+
+        let conf = cluster.get_node_config(node_id);
+        let store = block_on(pd_ctl.find_store_by_status_address(&conf.server.status_addr))
+            .unwrap()
+            .unwrap();
+        let store_id = store.store.id;
+
+        if upgrade_switches.graceful_restart {
+            info!("upgrade: evict leader"; "node_id" => node_id, "store_id" => store_id, "store" => ?store);
+            let (store, scheduler_name) =
+                block_on(pd_ctl.evict_store_leaders(store_id, EVICT_LEADERS_TIMEOUT)).unwrap();
+            if store.status.leader_count > 0 {
+                warn!("upgrade: store still has leaders after evicting"; "node_id" => node_id, "store" => ?store);
+            }
+            block_on(pd_ctl.remove_scheduler(&scheduler_name)).unwrap();
+        }
+
+        info!("upgrade: stop old version"; "node_id" => node_id);
+        let exit_status = tikv_servers.stop_node(node_id);
+        if !exit_status.success() {
+            panic!(
+                "tikv-server exit with error, node_id {}, exit_status {:?}",
+                node_id, exit_status
+            );
+        }
+        must_wait_store_state(
+            "upgrade: wait for store is down",
+            pd_ctl,
+            store_id,
+            store_is_down,
+        );
+
+        info!("upgrade: start new version"; "node_id" => ?node_id);
+        cluster.start_node(node_id, |_, _| {});
+        let new_store_id = cluster.get_store_id(node_id);
+        assert_eq!(new_store_id, store_id);
+        must_wait_store_state(
+            "upgrade: wait for store is up",
+            pd_ctl,
+            store_id,
+            store_is_up,
+        );
+    }
+    info!("tikv-server: upgrade finished");
+}
+
+fn downgrade_tikv_servers(
+    tikv_servers: &mut TikvServers,
+    cluster: &mut ServerCluster,
+    pd_ctl: &PdControl,
+    upgrade_switches: &UpgradeTestSwitches,
+) {
+    let nodes = cluster.get_nodes();
+    for node_id in nodes {
+        std::thread::sleep(TIKV_STORE_UPGRADE_DOWNGRADE_INTERVAL);
+
+        let store_id = cluster.get_store_id(node_id);
+
+        if upgrade_switches.graceful_restart {
+            let (store, scheduler_name) =
+                block_on(pd_ctl.evict_store_leaders(store_id, EVICT_LEADERS_TIMEOUT)).unwrap();
+            if store.status.leader_count > 0 {
+                warn!("downgrade: store still has leaders after evicting"; "node_id" => node_id, "store" => ?store);
+            }
+            block_on(pd_ctl.remove_scheduler(&scheduler_name)).unwrap();
+        }
+
+        let force = !upgrade_switches.graceful_restart;
+        info!("downgrade: stop new version"; "node_id" => node_id, "force" => force);
+        cluster.stop_node_force(node_id, force);
+        must_wait_store_state(
+            "downgrade: wait for store is down",
+            pd_ctl,
+            store_id,
+            store_is_down,
+        );
+
+        info!("downgrade: start new version"; "node_id" => ?node_id);
+        tikv_servers.start_node(node_id, |_, _| {});
+        block_on(tikv_servers.must_healthy(node_id, WAIT_TIKV_SERVER_HEALTHY_TIMEOUT));
+        must_wait_store_state(
+            "downgrade: wait for store is up",
+            pd_ctl,
+            store_id,
+            store_is_up,
+        );
+    }
+    info!("tikv-server: downgrade finished");
+}
+
+fn update_tikv_servers_configs<F>(
+    cluster: &mut ServerCluster,
+    update_config: F,
+    pd_ctl: &PdControl,
+    upgrade_switches: &UpgradeTestSwitches,
+) where
+    F: Fn(u16, &mut TikvConfig),
+{
+    let nodes = cluster.get_nodes();
+    for node_id in nodes {
+        std::thread::sleep(TIKV_STORE_UPGRADE_DOWNGRADE_INTERVAL);
+
+        let store_id = cluster.get_store_id(node_id);
+
+        if upgrade_switches.graceful_restart {
+            let (store, scheduler_name) =
+                block_on(pd_ctl.evict_store_leaders(store_id, EVICT_LEADERS_TIMEOUT)).unwrap();
+            if store.status.leader_count > 0 {
+                warn!("update configs: store still has leaders after evicting"; "node_id" => node_id, "store" => ?store);
+            }
+            block_on(pd_ctl.remove_scheduler(&scheduler_name)).unwrap();
+        }
+
+        let force = !upgrade_switches.graceful_restart;
+        info!("update configs: stop node"; "node_id" => node_id, "force" => force);
+        cluster.stop_node_force(node_id, force);
+        must_wait_store_state(
+            "update configs: wait for store is down",
+            pd_ctl,
+            store_id,
+            store_is_down,
+        );
+
+        info!("update configs: start node"; "node_id" => ?node_id);
+        cluster.start_node(node_id, &update_config);
+        must_wait_store_state(
+            "update configs: wait for store is up",
+            pd_ctl,
+            store_id,
+            store_is_up,
+        );
+    }
+    info!("tikv-server: update configs finished");
+}
+
+#[allow(dead_code)]
+fn start_cluster_for_verify(
+    tikv_servers: &TikvServers,
+    cluster: &mut ServerCluster,
+    pd_ctl: &PdControl,
+) {
+    block_on(tikv_servers.must_all_healthy(Duration::from_secs(1)));
+    let nodes = tikv_servers.get_all_nodes();
+    for node_id in nodes {
+        info!("final: stop old version"; "node_id" => node_id);
+        let exit_status = tikv_servers.stop_node(node_id);
+        if !exit_status.success() {
+            panic!(
+                "tikv-server exit with error, node_id {}, exit_status {:?}",
+                node_id, exit_status
+            );
+        }
+
+        info!("final: start new version"; "node_id" => ?node_id);
+        cluster.start_node(node_id, |_, _| {});
+        let store_id = cluster.get_store_id(node_id);
+        must_wait_store_state("final: wait for store is up", pd_ctl, store_id, store_is_up);
+    }
+    info!("tikv-server: final startup finished");
+}
+
 #[derive(Debug)]
 struct UpgradeTestSwitches {
     test_dur_before_upgrade: ReadableDuration,
     test_dur_after_upgrade: ReadableDuration,
     test_dur_after_downgrade: ReadableDuration,
-    evict_leader_switch: bool,
+    test_dur_after_update_configs: ReadableDuration,
+    graceful_restart: bool,
 }
 
 impl UpgradeTestSwitches {
@@ -403,24 +511,29 @@ impl UpgradeTestSwitches {
 
         let test_dur_before_upgrade = env_param(
             "TEST_DUR_BEFORE_UPGRADE",
-            ReadableDuration(crate::test_upgrade::TEST_DURATION_BEFORE_UPGRADE),
+            ReadableDuration(TEST_DURATION_BEFORE_UPGRADE),
         );
         let test_dur_after_upgrade = env_param(
             "TEST_DUR_AFTER_UPGRADE",
-            ReadableDuration(crate::test_upgrade::TEST_DURATION_AFTER_UPGRADE),
+            ReadableDuration(TEST_DURATION_AFTER_UPGRADE),
         );
         let test_dur_after_downgrade = env_param(
             "TEST_DUR_AFTER_DOWNGRADE",
-            ReadableDuration(crate::test_upgrade::TEST_DURATION_AFTER_DOWNGRADE),
+            ReadableDuration(TEST_DURATION_AFTER_DOWNGRADE),
+        );
+        let test_dur_after_update_configs = env_param(
+            "TEST_DUR_AFTER_DOWNGRADE",
+            ReadableDuration(TEST_DURATION_AFTER_UPDATE_CONFIGS),
         );
 
-        let evict_leader_switch = rng.gen_ratio(1, 5);
+        let graceful_restart = rng.gen_ratio(1, 5);
 
         Self {
             test_dur_before_upgrade,
             test_dur_after_upgrade,
             test_dur_after_downgrade,
-            evict_leader_switch,
+            test_dur_after_update_configs,
+            graceful_restart,
         }
     }
 }
