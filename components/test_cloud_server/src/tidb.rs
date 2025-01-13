@@ -23,8 +23,8 @@ use pd_client::{
 use security::{RestfulClient, SecurityConfig, SecurityManager};
 use serde_derive::{Deserialize, Serialize};
 use tempfile::TempDir;
-use tikv_util::{box_err, config::ReadableDuration, info, warn};
-use tikv_util::time::Instant;
+use tikv_util::{box_err, config::ReadableDuration, info, time::Instant, warn};
+
 use crate::{tiflash::TiFlashServers, try_wait, try_wait_result_async};
 
 // Set small update_interval to speed up recover new tso from legacy tso
