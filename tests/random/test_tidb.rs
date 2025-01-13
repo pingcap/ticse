@@ -10,13 +10,13 @@ use std::{
 use kvengine::{dfs::DFSConfig, table::sstable::BlockCacheType};
 use pd_client::{
     pd_control,
-    pd_control::{OpKind, PdScheduleConfig},
+    pd_control::{OpKind, PdControl, PdScheduleConfig},
 };
 use rand::prelude::*;
 use security::SecurityConfig;
 use test_cloud_server::{
-    keyspace::make_row_key, oss::prepare_dfs, tidb::*, tikv_worker_cop_url, try_wait_async,
-    ServerCluster, TikvWorkerOptions,
+    keyspace::make_row_key, must_wait, oss::prepare_dfs, tidb::*, tikv_worker_cop_url,
+    try_wait_async, ServerCluster, TikvWorkerOptions,
 };
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
@@ -53,8 +53,8 @@ const TEST_DURATION: Duration = Duration::from_secs(120); // Test for longer as 
 
 pub(crate) const TIKV_WORKERS_COUNT: usize = 2;
 
-const SPLIT_KEYSPACE_REGIONS_TIMEOUT: Duration = Duration::from_secs(120);
 const SPLIT_TABLE_REGIONS_TIMEOUT: Duration = Duration::from_secs(60);
+
 // Ref: https://github.com/tidbcloud/tidb-cse/blob/release-7.5-keyspace/pkg/ddl/constant.go, JobTable
 const TIDB_DDL_TABLE_ID_MAX: i64 = 0x0000FFFFFFFFFFFF;
 const TIDB_DDL_TABLE_ID_MIN: i64 = 0x0000FFFFFFFFFFFF - 6;
@@ -135,7 +135,7 @@ fn test_random_with_tidb() {
         NODES_COUNT,
         INITIAL_KEYSPACE_COUNT,
         &switches,
-        Some(&tc),
+        &tc,
     );
     let pd_client = cluster.get_pd_client_ext();
     let pd_ctl = Arc::new(cluster.get_pd_control().unwrap());
@@ -240,18 +240,15 @@ fn prepare_cluster(
     nodes_count: usize,
     initial_keyspace_count: usize,
     switches: &Switches,
-    tc: Option<&TidbCluster>,
+    tc: &TidbCluster,
 ) -> ServerCluster {
     let mut rng = rand::thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
     let tikv_worker_nodes = alloc_node_id_vec(TIKV_WORKERS_COUNT);
     let update_conf_fn =
         generate_update_conf_fn(dfs_config, security_conf, &tikv_worker_nodes, switches);
-    let pd_wrapper = match tc {
-        Some(tc) => PdWrapper::new_real(tc.pd.endpoints(), security_conf),
-        None => PdWrapper::new_test(1, security_conf, None),
-    };
-    let mut cluster = ServerCluster::new_opt(nodes, update_conf_fn, pd_wrapper);
+    let pd = PdWrapper::new_real(tc.pd.endpoints(), security_conf, PD_CLIENT_UPDATE_INTERVAL);
+    let mut cluster = ServerCluster::new_opt(nodes, update_conf_fn, pd);
     cluster.start_tikv_workers(
         tikv_worker_nodes,
         TikvWorkerOptions {
@@ -265,31 +262,18 @@ fn prepare_cluster(
     }
     cluster.wait_region_replicated(&[], 3);
 
-    let mut keyspaces: Vec<u32> = vec![];
-    let mut keyspace_names: Vec<String> = vec![];
-    match tc {
-        Some(tc) => {
-            let pd_control = tc.pd.get_pd_control();
-
-            // Initial keyspaces have been created by `pre_alloc_keyspaces` of PD.
-            // Note: keyspaces allocation starts from 1.
-            for idx in 1..=initial_keyspace_count {
-                let keyspace_name = TidbCluster::keyspace_name(idx as u16);
-                let keyspace = block_on(pd_control.get_keyspace_by_name(&keyspace_name)).unwrap();
-                keyspaces.push(keyspace.id);
-                keyspace_names.push(keyspace_name);
-            }
-        }
-        None => {
-            // TODO
-            unimplemented!();
-        }
-    }
+    let pd_control = tc.pd.get_pd_control();
+    // Initial keyspaces have been created by `pre_alloc_keyspaces` of PD.
+    // Note: keyspaces allocation starts from 1.
+    let keyspace_names = (1..=initial_keyspace_count)
+        .map(|idx| TidbCluster::keyspace_name(idx as u16))
+        .collect::<Vec<_>>();
+    let keyspace_ids = must_wait_pre_alloc_keyspaces_enabled(&keyspace_names, &pd_control);
 
     // TODO: create by API to be uniform with test PD.
     // TODO: enable encryption.
     cluster.keyspace_manager().create_keyspaces(
-        &keyspaces,
+        &keyspace_ids,
         keyspace_names,
         DEFAULT_INNER_KEY_OFFSET,
         0,
@@ -301,8 +285,8 @@ fn prepare_cluster(
     // Pre-split regions to speed up TiDB start up.
     // As this process is different with prod env, we reserve a small probability to
     // skip it.
-    if rng.gen_ratio(9, 10) {
-        pre_split_regions_for_keyspaces(&keyspaces, cluster.get_pure_pd_client().as_ref());
+    if rng.gen_ratio(5, 10) {
+        pre_split_regions_for_keyspaces(&keyspace_ids, &tc.pd.get_client());
     }
 
     // TODO: scatter regions.
@@ -362,21 +346,34 @@ pub(crate) fn generate_update_conf_fn<'a>(
     }
 }
 
-pub(crate) fn pre_split_regions_for_keyspaces(keyspace_ids: &[u32], pd_client: &dyn PdClient) {
-    // PD split regions for pre-alloc keyspaces asynchronously. So if we want to
-    // pre-split regions for table, we need to split for keyspaces first.
-    let min = *keyspace_ids.iter().min().unwrap();
-    let max = *keyspace_ids.iter().max().unwrap();
-    let keyspace_keys = (min..=max + 1)
-        .map(|id| encode_bytes(&ApiV2::get_txn_keyspace_prefix(id)))
-        .collect::<Vec<_>>();
-    let start_time = Instant::now_coarse();
-    block_on(
-        pd_client.split_regions_with_retry(keyspace_keys.clone(), SPLIT_KEYSPACE_REGIONS_TIMEOUT),
-    )
-    .unwrap();
-    info!("pre split regions for keyspaces"; "keys" => ?keyspace_keys, "takes" => ?start_time.saturating_elapsed());
+// Wait for keyspace to be enabled. Otherwise, the regions of keyspaces may not
+// be split yet.
+pub(crate) fn must_wait_pre_alloc_keyspaces_enabled(
+    keyspace_names: &[String],
+    pd_control: &PdControl,
+) -> Vec<u32> /* keyspace_ids */ {
+    let mut keyspace_ids: Vec<u32> = vec![];
+    for name in keyspace_names {
+        let keyspace = try_wait_result(
+            || {
+                let keyspace = block_on(pd_control.get_keyspace_by_name(&name)).unwrap();
+                if keyspace.state == "ENABLED" {
+                    Ok(keyspace)
+                } else {
+                    Err(keyspace)
+                }
+            },
+            30,
+        )
+        .unwrap_or_else(|err| {
+            panic!("keyspace not enabled: {}, {:?}", name, err);
+        });
+        keyspace_ids.push(keyspace.id);
+    }
+    keyspace_ids
+}
 
+pub(crate) fn pre_split_regions_for_keyspaces(keyspace_ids: &[u32], pd_client: &dyn PdClient) {
     for &keyspace_id in keyspace_ids {
         // Most system table ids are even.
         let table_ids = (TIDB_DDL_TABLE_ID_MIN..TIDB_DDL_TABLE_ID_MAX)
@@ -389,10 +386,10 @@ pub(crate) fn pre_split_regions_for_keyspaces(keyspace_ids: &[u32], pd_client: &
         let start_time = Instant::now_coarse();
         table_keys.chunks(32).for_each(|keys| {
             if let Err(err) = block_on(pd_client.split_regions_with_retry(keys.to_vec(), SPLIT_TABLE_REGIONS_TIMEOUT)) {
-                warn!("pre split table regions failed"; "keyspace" => keyspace_id, "keys" => ?keys, "err" => ?err);
+                warn!("pre-split system table regions failed"; "keyspace" => keyspace_id, "keys" => ?keys, "err" => ?err);
             }
         });
-        info!("pre split regions for system tables"; "keys" => ?table_keys, "takes" => ?start_time.saturating_elapsed());
+        info!("pre-split regions for system tables"; "keys" => ?table_keys, "takes" => ?start_time.saturating_elapsed());
     }
 }
 

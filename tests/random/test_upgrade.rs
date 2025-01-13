@@ -301,7 +301,8 @@ fn prepare_cluster(
     let tikv_worker_nodes = alloc_node_id_vec(TIKV_WORKERS_COUNT);
     let update_conf_fn =
         generate_update_conf_fn(dfs_config, security_conf, &tikv_worker_nodes, switches);
-    let pd_wrapper = PdWrapper::new_real(tc.pd.endpoints(), security_conf);
+    let pd_wrapper =
+        PdWrapper::new_real(tc.pd.endpoints(), security_conf, PD_CLIENT_UPDATE_INTERVAL);
     let mut cluster = ServerCluster::new_opt(vec![], |_, _| {}, pd_wrapper);
 
     // Start tikv-servers.
@@ -339,24 +340,18 @@ fn prepare_cluster(
     }
     cluster.wait_region_replicated(&[], 3);
 
-    let mut keyspaces: Vec<u32> = vec![];
-    let mut keyspace_names: Vec<String> = vec![];
-
     let pd_control = tc.pd.get_pd_control();
-
     // Initial keyspaces have been created by `pre_alloc_keyspaces` of PD.
     // Note: keyspaces allocation starts from 1.
-    for idx in 1..=initial_keyspace_count {
-        let keyspace_name = TidbCluster::keyspace_name(idx as u16);
-        let keyspace = block_on(pd_control.get_keyspace_by_name(&keyspace_name)).unwrap();
-        keyspaces.push(keyspace.id);
-        keyspace_names.push(keyspace_name);
-    }
+    let keyspace_names = (1..=initial_keyspace_count)
+        .map(|idx| TidbCluster::keyspace_name(idx as u16))
+        .collect::<Vec<_>>();
+    let keyspace_ids = must_wait_pre_alloc_keyspaces_enabled(&keyspace_names, &pd_control);
 
     // TODO: create by API to be uniform with test PD.
     // TODO: enable encryption.
     cluster.keyspace_manager().create_keyspaces(
-        &keyspaces,
+        &keyspace_ids,
         keyspace_names,
         DEFAULT_INNER_KEY_OFFSET,
         0,
@@ -369,7 +364,7 @@ fn prepare_cluster(
     // As this process is different with prod env, we reserve a small probability to
     // skip it.
     if rng.gen_ratio(9, 10) {
-        pre_split_regions_for_keyspaces(&keyspaces, cluster.get_pure_pd_client().as_ref());
+        pre_split_regions_for_keyspaces(&keyspace_ids, &tc.pd.get_client());
     }
 
     // TODO: scatter regions.
