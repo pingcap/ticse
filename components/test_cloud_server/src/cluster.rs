@@ -856,11 +856,7 @@ impl ServerCluster {
         }
     }
 
-    pub async fn request_major_compaction(
-        &self,
-        target: MajorCompactionTarget,
-        permit_not_found: bool,
-    ) {
+    pub fn request_major_compaction(&self, target: MajorCompactionTarget, permit_not_found: bool) {
         let prefix = "major_compact=true";
         let query = match target {
             MajorCompactionTarget::Keyspace(keyspace_id) => {
@@ -887,11 +883,16 @@ impl ServerCluster {
                 let is_success = status.is_success()
                     || (permit_not_found && resp.status() == http::StatusCode::NOT_FOUND);
                 let resp_data = hyper::body::to_bytes(resp.into_body()).await.unwrap();
-                assert!(is_success, "request major compaction failed: {:?}: {}", status, resp_data.to_str_lossy().as_ref());
+                assert!(
+                    is_success,
+                    "request major compaction failed: {:?}: {}",
+                    status,
+                    resp_data.to_str_lossy().as_ref()
+                );
             };
             handles.push(tokio::spawn(task));
         }
-        try_join_all(handles).await.unwrap();
+        block_on(try_join_all(handles)).unwrap();
     }
 }
 

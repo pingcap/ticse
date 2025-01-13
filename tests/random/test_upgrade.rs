@@ -152,10 +152,7 @@ fn test_random_upgrade() {
     // Trigger major compaction and wait for keyspace prefix tables compacted.
     {
         for keyspace_id in keyspace_manager.get_all_keyspaces() {
-            block_on(
-                cluster
-                    .request_major_compaction(MajorCompactionTarget::Keyspace(keyspace_id), true),
-            );
+            cluster.request_major_compaction(MajorCompactionTarget::Keyspace(keyspace_id), true);
         }
 
         try_wait_result(
