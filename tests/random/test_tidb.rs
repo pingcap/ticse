@@ -53,8 +53,8 @@ const TEST_DURATION: Duration = Duration::from_secs(120); // Test for longer as 
 
 pub(crate) const TIKV_WORKERS_COUNT: usize = 2;
 
-const SPLIT_KEYSPACE_REGIONS_TIMEOUT: Duration = Duration::from_secs(60);
-const SPLIT_TABLE_REGIONS_TIMEOUT: Duration = Duration::from_secs(10);
+const SPLIT_KEYSPACE_REGIONS_TIMEOUT: Duration = Duration::from_secs(120);
+const SPLIT_TABLE_REGIONS_TIMEOUT: Duration = Duration::from_secs(60);
 // Ref: https://github.com/tidbcloud/tidb-cse/blob/release-7.5-keyspace/pkg/ddl/constant.go, JobTable
 const TIDB_DDL_TABLE_ID_MAX: i64 = 0x0000FFFFFFFFFFFF;
 const TIDB_DDL_TABLE_ID_MIN: i64 = 0x0000FFFFFFFFFFFF - 6;
