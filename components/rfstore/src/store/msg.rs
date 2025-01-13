@@ -434,6 +434,10 @@ pub enum CasualMessage {
         major_compact: bool,
         callback: Callback,
     },
+    RFLogUploadProgress {
+        region_epoch: metapb::RegionEpoch,
+        uploaded_index: u64,
+    },
 }
 
 impl fmt::Debug for CasualMessage {
@@ -469,6 +473,9 @@ impl fmt::Debug for CasualMessage {
             }
             CasualMessage::MajorCompact { major_compact, .. } => {
                 write!(fmt, "major compact {:?}", major_compact)
+            }
+            CasualMessage::RFLogUploadProgress { uploaded_index, .. } => {
+                write!(fmt, "upload raft log progress to {}", uploaded_index)
             }
         }
     }

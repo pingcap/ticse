@@ -25,7 +25,7 @@ use kvproto::{
     pdpb::CheckPolicy,
     raft_cmdpb::{
         AdminCmdType, AdminRequest, CmdType, RaftCmdRequest, RaftCmdResponse, RaftRequestHeader,
-        Request, StatusCmdType, StatusResponse,
+        Request, RfLogUploadProgressRequest, StatusCmdType, StatusResponse,
     },
     raft_serverpb::{ExtraMessageType, PeerState, RaftMessage},
 };
@@ -276,6 +276,10 @@ impl<'a> PeerMsgHandler<'a> {
                 major_compact,
                 callback,
             } => self.on_manual_major_compact(major_compact, callback),
+            CasualMessage::RFLogUploadProgress {
+                region_epoch,
+                uploaded_index,
+            } => self.on_rflog_upload_progress(&region_epoch, uploaded_index),
         }
     }
 
@@ -1441,6 +1445,25 @@ impl<'a> PeerMsgHandler<'a> {
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
         self.propose_raft_command(cmd, callback, None);
+    }
+
+    fn on_rflog_upload_progress(&mut self, epoch: &metapb::RegionEpoch, progress: u64) {
+        if !self.peer.is_leader() {
+            // Send detach message to rflog_uploader.
+            return;
+        }
+
+        if !util::is_epoch_stale(self.region().get_region_epoch(), epoch) {
+            return;
+        }
+
+        let mut cmd = self.new_raft_cmd_request();
+        let mut reqeust = Request::default();
+        request.set_cmd_type(CmdType::RfLogUploadProgress);
+        let mut upload_progress = RfLogUploadProgressRequest::default();
+        upload_progress.set_uploaded_log_index(progress);
+        cmd.set_upload_progress(upload_progress);
+        self.propose_raft_command(cmd, Callback::None, None);
     }
 
     fn trigger_trim_over_bound(&mut self, shard_ver: u64, parameter: TrimOverBoundParameter) {

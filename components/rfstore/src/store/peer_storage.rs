@@ -658,6 +658,7 @@ pub fn write_initial_raft_state(
         term: RAFT_INIT_LOG_TERM,
         commit: RAFT_INIT_LOG_INDEX,
         last_preprocessed_index: RAFT_INIT_LOG_INDEX,
+        uploaded_index: RAFT_INIT_LOG_INDEX,
     };
     raft_wb.set_state(
         peer_id,

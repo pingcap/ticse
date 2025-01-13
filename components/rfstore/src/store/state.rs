@@ -49,16 +49,20 @@ pub struct RaftState {
     /// not be preprocessed, so we record `last_preprocessed_index` to replay to
     /// it.
     pub(crate) last_preprocessed_index: u64,
+
+    /// `uploaded_index` is the last index that has been uploaded to the remote.
+    pub(crate) uploaded_index: u64,
 }
 
 impl RaftState {
     pub(crate) fn marshal(&self) -> Bytes {
-        let mut buf = BytesMut::with_capacity(40);
+        let mut buf = BytesMut::with_capacity(48);
         buf.put_u64_le(self.term);
         buf.put_u64_le(self.vote);
         buf.put_u64_le(self.commit);
         buf.put_u64_le(self.last_index);
         buf.put_u64_le(self.last_preprocessed_index);
+        buf.put_u64_le(self.uploaded_index);
         buf.freeze()
     }
 
@@ -68,6 +72,7 @@ impl RaftState {
         self.commit = data.get_u64_le();
         self.last_index = data.get_u64_le();
         self.last_preprocessed_index = data.get_u64_le();
+        self.uploaded_index = data.get_u64_le();
     }
 
     pub fn get_hard_state(&self) -> eraftpb::HardState {

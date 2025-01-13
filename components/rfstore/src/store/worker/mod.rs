@@ -2,6 +2,7 @@
 
 mod gc;
 mod pd;
+mod rflog_uploader;
 
 pub use self::{
     gc::{GcRunner, GcTask},

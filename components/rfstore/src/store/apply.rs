@@ -22,11 +22,9 @@ use kvengine::{
 };
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use kvproto::{
-    metapb,
-    metapb::{PeerRole, Region},
+    metapb::{self, PeerRole, Region},
     raft_cmdpb::{
-        AdminCmdType, AdminRequest, AdminResponse, BatchSplitRequest, BatchSplitResponse,
-        ChangePeerRequest, RaftCmdRequest, RaftCmdResponse, RaftRequestHeader, RaftResponseHeader,
+        AdminCmdType, AdminRequest, AdminResponse, BatchSplitRequest, BatchSplitResponse, ChangePeerRequest, RaftCmdRequest, RaftCmdResponse, RaftRequestHeader, RaftResponseHeader, Request, Response, RfLogUploadProgressResponse
     },
 };
 use pd_client::{new_bucket_write_stats, BucketStat};
@@ -736,16 +734,53 @@ impl Applier {
                 return (err_resp(err, ctx.exec_log_term), ApplyResult::None);
             }
         }
+
+        // All Admin requests like ChangePeer(like leaner promoted to follower), Split are handled in this block.
         if req.has_admin_request() {
             return match self.exec_admin_cmd(ctx, req) {
                 Ok((resp, result)) => (resp, result),
                 Err(e) => (err_resp(e, ctx.exec_log_term), ApplyResult::None),
             };
         }
+
+        // Only raflog uploaded progress request is handled here.
+        if req.has_requests() {
+            let requests = req.get_requests();
+            let mut responses = RepeatedField::new();
+            for req in requests {
+                let mut resp = self.exec_raft_request(ctx, req);
+                responses.push(resp);
+            }
+            let mut resp = RaftCmdResponse::default();
+            resp.set_responses(responses);
+            return (resp, ApplyResult::None);
+        }
+
+        // All regular prewrite/commit/1pc are handled here.
         let custom = rlog::get_custom_log(req).unwrap();
         match self.exec_custom_log(ctx, &custom) {
             Ok((resp, result)) => (resp, result),
             Err(e) => (err_resp(e, ctx.exec_log_term), ApplyResult::None),
+        }
+    }
+
+    fn exec_raft_request(&mut self, ctx: &mut ApplyContext, req: &Request) -> Response {
+        match req.get_cmd_type() {
+            AdminCmdType::RfLogUploadProgress => {
+                ctx.
+                
+                req.get_upload_progress().uploaded_log_index;
+
+                let mut response = Response::default();
+                response.set_cmd_type(req.get_cmd_type());
+                response.set_upload_progress(RfLogUploadProgressResponse::default());
+                response
+            }
+            _ => {
+                let mut resp = Response::default();
+                resp.set_cmd_type(req.get_cmd_type());
+                resp
+            }
         }
     }
 
