@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use api_version::ApiV2;
+use api_version::{api_v2::TXN_KEY_PREFIX, ApiV2};
 use async_stream::stream;
 use bytes::{Buf, BufMut, BytesMut};
 use collections::HashMap;
@@ -1679,7 +1679,7 @@ impl StatusServer {
             };
             // If keyspace_id is 0, clear all columnar data of all shards.
             let (start, end) = if keyspace_id == 0 {
-                (vec![], GLOBAL_SHARD_END_KEY.to_vec())
+                (vec![TXN_KEY_PREFIX], GLOBAL_SHARD_END_KEY.to_vec())
             } else {
                 ApiV2::get_txn_keyspace_range(keyspace_id as u32)
             };
