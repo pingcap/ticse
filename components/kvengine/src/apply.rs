@@ -344,7 +344,7 @@ impl EngineCore {
             let mut col_levels = old_data.col_levels.clone();
             if old_data.schema_file.is_some()
                 && shard.get_columnar_snap_version() > 0
-                && self.opts.ignore_columnar_table_load
+                && !self.opts.ignore_columnar_table_load
             {
                 col_levels.unconverted_l0s.extend_from_slice(l0s.as_slice());
             }
