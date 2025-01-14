@@ -248,7 +248,8 @@ fn prepare_tikv_servers(
     nodes_count: usize,
     security_conf: &SecurityConfig,
 ) -> TikvServers {
-    let tikv_server_bin = std::env::var(env_key).expect(&format!("env {env_key} is not set"));
+    let tikv_server_bin =
+        std::env::var(env_key).unwrap_or_else(|_| panic!("env {} is not set", env_key));
     TikvServers::new(
         tag,
         PathBuf::from(tikv_server_bin),
@@ -265,7 +266,8 @@ fn prepare_tikv_workers(
     working_path: PathBuf,
     security_conf: &SecurityConfig,
 ) -> TikvWorkers {
-    let tikv_worker_bin = std::env::var(env_key).expect(&format!("env {env_key} is not set"));
+    let tikv_worker_bin =
+        std::env::var(env_key).unwrap_or_else(|_| panic!("env {} is not set", env_key));
     TikvWorkers::new(
         tag,
         PathBuf::from(tikv_worker_bin),
@@ -412,8 +414,8 @@ where
 
 // TODO: rolling switch.
 fn switch_workers_version(
-    mut from: Workers,
-    mut to: Workers,
+    mut from: Workers<'_>,
+    mut to: Workers<'_>,
     confs: &HashMap<u16 /* idx */, cloud_worker::Config>,
 ) {
     from.stop_all();
@@ -422,8 +424,8 @@ fn switch_workers_version(
 }
 
 fn switch_tikv_servers_version<F>(
-    mut from: Servers,
-    mut to: Servers,
+    mut from: Servers<'_>,
+    mut to: Servers<'_>,
     update_conf: F,
     configs: &HashMap<u16, TikvConfig>,
     pd_ctl: &PdControl,
