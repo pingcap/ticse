@@ -67,8 +67,10 @@ const TIDB_STATUS_PORT_DEFAULT: u16 = 10080;
 pub(crate) const TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(600); // TODO: improve the efficiency of TiDB start up.
 pub(crate) const TIDB_LOG_LEVEL: &str = "info";
 
-pub(crate) const TIKV_SERVER_BIN_ENV_KEY: &str = "TIKV_SERVER_BIN";
-pub(crate) const TIKV_WORKER_BIN_ENV_KEY: &str = "TIKV_WORKER_BIN";
+pub(crate) const TIKV_SERVER_BIN_OLD_ENV_KEY: &str = "TIKV_SERVER_BIN_OLD";
+pub(crate) const TIKV_WORKER_BIN_OLD_ENV_KEY: &str = "TIKV_WORKER_BIN_OLD";
+pub(crate) const TIKV_SERVER_BIN_NEW_ENV_KEY: &str = "TIKV_SERVER_BIN_NEW";
+pub(crate) const TIKV_WORKER_BIN_NEW_ENV_KEY: &str = "TIKV_WORKER_BIN_NEW";
 
 pub(crate) const TIFLASH_SWITCH_ENV_KEY: &str = "USE_TIFLASH";
 pub(crate) const TIFLASH_BIN_ENV_KEY: &str = "TIFLASH_BIN";

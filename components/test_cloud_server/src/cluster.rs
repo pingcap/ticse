@@ -186,11 +186,11 @@ impl ServerCluster {
             new_test_config(self.tmp_dir.path(), node_id, self.nodes_count)
         };
         update_conf(node_id, &mut config);
+        let pd_client = self.pd.new_client(); // Different nodes must not share PD client.
+        config.server.cluster_id = pd_client.get_cluster_id().unwrap();
         self.confs.insert(node_id, config.clone());
 
         std::fs::create_dir_all(&config.storage.data_dir).unwrap();
-        let pd_client = self.pd.new_client(); // Different nodes must not share PD client.
-        config.server.cluster_id = pd_client.get_cluster_id().unwrap();
         let dfs = self
             .dfs
             .get_or_insert_with(|| Self::prepare_dfs(&config, pd_client.clone()));
@@ -249,6 +249,10 @@ impl ServerCluster {
 
     pub fn get_node_config(&self, node_id: u16) -> &TikvConfig {
         self.confs.get(&node_id).unwrap()
+    }
+
+    pub fn get_node_configs(&self) -> &HashMap<u16, TikvConfig> {
+        &self.confs
     }
 
     pub fn update_node_config(&mut self, node_id: u16, conf: TikvConfig) {
