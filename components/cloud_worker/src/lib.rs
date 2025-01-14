@@ -275,6 +275,7 @@ fn start_server(
         let schema_manager = SchemaManager::new(
             ctx.clone(),
             security_mgr.clone(),
+            config.security.clone(),
             config.schema_manager.clone(),
             config.pd.endpoints.as_ref(),
         );
@@ -376,7 +377,7 @@ fn create_ia_ctx(
 
         let rt = runtime.clone();
         let ia_mgr = runtime
-            .block_on(IaManager::new(opts, s3fs.clone(), rt))
+            .block_on(IaManager::new(opts, Arc::new(s3fs.clone()), rt))
             .map_err(|err| format!("create IA manager failed: {err:?}"))?;
 
         let meta_path = ia_path.join("meta");

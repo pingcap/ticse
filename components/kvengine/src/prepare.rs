@@ -5,7 +5,7 @@ use std::{
     fs,
     io::{Read, Seek, SeekFrom, Write},
     iter::Iterator,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{FileExt, MetadataExt},
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -45,6 +45,7 @@ impl EngineCore {
         encryption_key: Option<EncryptionKey>, /* encryption_key will be ignored if cs is
                                                 * snapshot or restore_shard */
     ) -> Result<ChangeSet> {
+        let ignore_columnar = self.opts.ignore_columnar_table_load;
         let mut ids: HashMap<u64, FileMeta> = HashMap::new();
         let mut lock_txn_file_refs: Vec<TxnFileRef> = vec![];
         let mut schema_file = None;
@@ -166,7 +167,7 @@ impl EngineCore {
             if schema_file_id == 0 {
                 // Set schema_file to None if schema file id is 0, no need to mark tombstone.
                 schema_file = None;
-            } else {
+            } else if !ignore_columnar {
                 schema_file = Some(
                     self.fs
                         .get_runtime()
@@ -184,6 +185,13 @@ impl EngineCore {
             cs.unloaded_tables = ids
                 .extract_if(|_, tb| !table_filter(cs.shard_id, tb)) // !table_filter: table will not load
                 .collect();
+        }
+
+        if ignore_columnar {
+            ids.retain(|_, meta| {
+                meta.file_type != FileType::Columnar && meta.file_type != FileType::VectorIndex
+            });
+            schema_file = None;
         }
 
         info!(
@@ -464,17 +472,29 @@ impl EngineCore {
         Ok(())
     }
 
-    pub fn read_local_file(&self, id: u64, file_type: FileType, start_off: u64) -> Result<Bytes> {
+    pub fn read_local_file(
+        &self,
+        id: u64,
+        file_type: FileType,
+        start_off: u64,
+        end_off: Option<u64>,
+    ) -> Result<Bytes> {
         let _guard = self.lock_file(id);
         let path = self.local_file_path(id, file_type);
         let mut f = fs::File::open(path).table_ctx(id, "read_local_file.open")?;
-        if start_off > 0 {
-            f.seek(SeekFrom::Start(start_off))
-                .table_ctx(id, "read_local_file.seek")?;
+        if let Some(end_off) = end_off {
+            let mut buf = vec![0; (end_off - start_off) as usize];
+            f.read_at(&mut buf, start_off).dfs_ctx(id, "read")?;
+            Ok(buf.into())
+        } else {
+            if start_off > 0 {
+                f.seek(SeekFrom::Start(start_off))
+                    .table_ctx(id, "read_local_file.seek")?;
+            }
+            let mut data = vec![];
+            f.read_to_end(&mut data).table_ctx(id, "read_local_file")?;
+            Ok(data.into())
         }
-        let mut data = vec![];
-        f.read_to_end(&mut data).table_ctx(id, "read_local_file")?;
-        Ok(data.into())
     }
 
     fn open_local_file(&self, id: u64, file_type: FileType) -> Result<LocalFile> {

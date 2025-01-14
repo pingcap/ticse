@@ -2072,6 +2072,16 @@ impl<'a> PreprocessRef<'a> {
                 })?;
             return Err(Error::KeyErrors(key_errs));
         }
+        if let Some(kv) = ctx.kv {
+            if kv.opts.ignore_columnar_table_load && shard_meta.schema_file_id > 0 {
+                return Err(Error::Other(box_err!(
+                    "{} preprocess_pending_splits denied, ignore_columnar_table_load with schema_file_id: {}",
+                    tag,
+                    shard_meta.schema_file_id
+                )));
+            }
+        }
+
         let regions = split_gen_new_region_metas(
             self.store_id(),
             self.get_preprocessed_region(),
@@ -2215,6 +2225,7 @@ impl<'a> PreprocessRef<'a> {
             return;
         }
         if !shard_meta.unconverted_l0s.is_empty() {
+            // Error response is returned by `exec_admin_cmd`, so do not return error here.
             warn!(
                 "{} preprocess_prepare_merge denied, unconverted l0s : {:?}",
                 tag, shard_meta.unconverted_l0s
