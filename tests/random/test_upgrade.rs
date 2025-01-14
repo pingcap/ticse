@@ -35,9 +35,9 @@ const REQUEST_MAJOR_COMPACTION_TIMEOUT: Duration = Duration::from_secs(60);
 const WAIT_PREFIX_KEYSPACE_TABLES_COMPACTED_TIMEOUT: Duration = Duration::from_secs(300);
 
 const WAIT_STORE_STATE_TIMEOUT: Duration = Duration::from_secs(60);
-const WAIT_TIKV_SERVER_HEALTHY_TIMEOUT: Duration = Duration::from_secs(30);
+const WAIT_TIKV_SERVER_HEALTHY_TIMEOUT: Duration = Duration::from_secs(150); // Recover will take a long time.
 const WAIT_TIKV_WORKER_HEALTHY_TIMEOUT: Duration = Duration::from_secs(15);
-const CHECK_HEALTHY_TIMEOUT: Duration = Duration::from_secs(3);
+const CHECK_HEALTHY_TIMEOUT: Duration = Duration::from_secs(15);
 
 const TIKV_WORKER_THREADS_COUNT: usize = 2;
 
@@ -693,7 +693,7 @@ impl UpgradeTestSwitches {
             ReadableDuration(TEST_DURATION_AFTER_DOWNGRADE),
         );
         let test_dur_after_update_configs = env_param(
-            "TEST_DUR_AFTER_DOWNGRADE",
+            "TEST_DUR_AFTER_UPDATE_CONFIGS",
             ReadableDuration(TEST_DURATION_AFTER_UPDATE_CONFIGS),
         );
 

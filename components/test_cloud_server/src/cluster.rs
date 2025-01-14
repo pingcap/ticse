@@ -281,7 +281,7 @@ impl ServerCluster {
     // the case wal chunk recovery.
     pub fn stop_node_force(&mut self, node_id: u16, force: bool) {
         if let Some(node) = self.servers.remove(&node_id) {
-            let store_id = self.get_store_id(node_id);
+            let store_id = node.get_store_id();
             info!("node stopping"; "node" => node_id, "store" => store_id, "force" => force);
             let start_time = Instant::now_coarse();
             node.force_stop(force);
