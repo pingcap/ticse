@@ -30,7 +30,8 @@ const TEST_DURATION_AFTER_UPDATE_CONFIGS: Duration = Duration::from_secs(60);
 
 const EVICT_LEADERS_TIMEOUT: Duration = Duration::from_secs(30);
 
-const WAIT_PREFIX_KEYSPACE_TABLES_COMPACTED_TIMEOUT: Duration = Duration::from_secs(120);
+const REQUEST_MAJOR_COMPACTION_TIMEOUT: Duration = Duration::from_secs(60);
+const WAIT_PREFIX_KEYSPACE_TABLES_COMPACTED_TIMEOUT: Duration = Duration::from_secs(300);
 
 const WAIT_STORE_STATE_TIMEOUT: Duration = Duration::from_secs(60);
 const WAIT_TIKV_SERVER_HEALTHY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -83,7 +84,7 @@ fn test_random_upgrade() {
     // Before upgrade.
     let start_time = Instant::now();
     while start_time.saturating_elapsed() < upgrade_switches.test_dur_before_upgrade.0 {
-        sleep(Duration::from_secs(1));
+        random_tikv_servers_restart(&mut tikv_servers);
     }
     info!("before upgrade: finished"; "stats" => ?WorkloadStats::collect());
 
@@ -99,7 +100,6 @@ fn test_random_upgrade() {
     // After upgrade.
     let start_time = Instant::now();
     while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_upgrade.0 {
-        // Restart nodes.
         random_node_restart(&mut cluster);
     }
     info!("after upgrade: finished"; "stats" => ?WorkloadStats::collect());
@@ -116,7 +116,7 @@ fn test_random_upgrade() {
     // After downgrade.
     let start_time = Instant::now();
     while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_downgrade.0 {
-        sleep(Duration::from_secs(1));
+        random_tikv_servers_restart(&mut tikv_servers);
     }
 
     // Upgrade again.
@@ -150,34 +150,26 @@ fn test_random_upgrade() {
     // After update configs.
     let start_time = Instant::now();
     while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_update_configs.0 / 2 {
-        sleep(Duration::from_secs(1));
+        random_node_restart(&mut cluster);
     }
 
     // Trigger major compaction and wait for keyspace prefix tables compacted.
     {
         for keyspace_id in keyspace_manager.get_all_keyspaces() {
-            cluster.request_major_compaction(MajorCompactionTarget::Keyspace(keyspace_id), true);
+            cluster.request_major_compaction(
+                MajorCompactionTarget::Keyspace(keyspace_id),
+                true,
+                REQUEST_MAJOR_COMPACTION_TIMEOUT,
+            );
         }
 
-        try_wait_result(
-            || match cluster.find_shard_with_stats(has_keyspace_prefix_tables) {
-                None => Ok(()),
-                Some(stats) => Err(stats),
-            },
-            WAIT_PREFIX_KEYSPACE_TABLES_COMPACTED_TIMEOUT.as_secs() as usize,
-        )
-        .unwrap_or_else(|stats| {
-            panic!(
-                "wait for keyspace prefix tables compacted timeout: {:?}",
-                stats
-            )
-        });
+        wait_for_keyspace_prefix_tables_compacted_and_retry(&cluster);
     }
 
     // After major compaction.
     let start_time = Instant::now();
     while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_update_configs.0 / 2 {
-        sleep(Duration::from_secs(1));
+        random_node_restart(&mut cluster);
     }
 
     // Finish.
@@ -387,7 +379,7 @@ fn upgrade_tikv_servers(
         }
 
         info!("upgrade: stop old version"; "node_id" => node_id);
-        let exit_status = tikv_servers.stop_node(node_id);
+        let exit_status = tikv_servers.stop_node(node_id, false);
         if !exit_status.success() {
             panic!(
                 "tikv-server exit with error, node_id {}, exit_status {:?}",
@@ -514,7 +506,7 @@ fn start_cluster_for_verify(
     let nodes = tikv_servers.get_all_nodes();
     for node_id in nodes {
         info!("final: stop old version"; "node_id" => node_id);
-        let exit_status = tikv_servers.stop_node(node_id);
+        let exit_status = tikv_servers.stop_node(node_id, false);
         if !exit_status.success() {
             panic!(
                 "tikv-server exit with error, node_id {}, exit_status {:?}",
@@ -528,6 +520,65 @@ fn start_cluster_for_verify(
         must_wait_store_state("final: wait for store is up", pd_ctl, store_id, store_is_up);
     }
     info!("tikv-server: final startup finished");
+}
+
+fn random_tikv_servers_restart(tikv_servers: &mut TikvServers) {
+    let mut rng = thread_rng();
+
+    // Ref: random::random_node_start
+    sleep(Duration::from_secs(rng.gen_range(3..17)));
+
+    let node_id = tikv_servers.random_restart_node(&mut rng).unwrap();
+    block_on(tikv_servers.must_healthy(node_id, WAIT_TIKV_SERVER_HEALTHY_TIMEOUT));
+    NODE_RESTART_COUNTER.fetch_add(1, Ordering::Relaxed);
+}
+
+fn wait_for_keyspace_prefix_tables_compacted_and_retry(cluster: &ServerCluster) {
+    let mut last_retry_time = Instant::now_coarse();
+    let mut keyspace_prefix_regions = vec![];
+
+    let has_keyspace_prefix_tables =
+        |_, stats: &ShardStats| -> bool { stats.keyspace_prefix_tables > 0 };
+
+    try_wait_result(
+        || {
+            if last_retry_time.saturating_elapsed() > Duration::from_secs(10) {
+                let mut get_keyspace_prefix_regions = |_, stats: &ShardStats| -> bool {
+                    if stats.keyspace_prefix_tables > 0 {
+                        keyspace_prefix_regions.push(stats.id);
+                    }
+                    false
+                };
+                cluster.find_shard_with_stats(&mut get_keyspace_prefix_regions);
+                if keyspace_prefix_regions.is_empty() {
+                    return Ok(());
+                }
+                keyspace_prefix_regions.sort_unstable();
+                keyspace_prefix_regions.dedup();
+
+                for region_id in keyspace_prefix_regions.drain(..) {
+                    cluster.request_major_compaction(
+                        MajorCompactionTarget::Region(region_id),
+                        true,
+                        REQUEST_MAJOR_COMPACTION_TIMEOUT,
+                    );
+                }
+                last_retry_time = Instant::now_coarse();
+            }
+
+            match cluster.find_shard_with_stats(has_keyspace_prefix_tables) {
+                None => Ok(()),
+                Some(stats) => Err(stats),
+            }
+        },
+        WAIT_PREFIX_KEYSPACE_TABLES_COMPACTED_TIMEOUT.as_secs() as usize,
+    )
+    .unwrap_or_else(|stats| {
+        panic!(
+            "wait for keyspace prefix tables compacted timeout: {:?}",
+            stats
+        )
+    });
 }
 
 #[derive(Debug)]

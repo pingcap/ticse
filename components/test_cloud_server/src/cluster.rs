@@ -3,7 +3,6 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    str::FromStr,
     sync::{Arc, Mutex},
     thread::sleep,
     time::Duration,
@@ -16,7 +15,7 @@ use cloud_worker::CloudWorker;
 use dashmap::DashMap;
 use futures::{executor::block_on, future::try_join_all};
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
-use hyper::{http, Body, Request, Uri};
+use hyper::{http, Body, Request};
 use kvengine::{
     dfs::Dfs, ia::util::IaConfig, table::sstable::BlockCacheType,
     txn_chunk_manager::TxnChunkManagerConfig, ShardStats,
@@ -24,7 +23,7 @@ use kvengine::{
 use kvproto::{
     kvrpcpb::{Mutation, Op},
     metapb,
-    metapb::PeerRole,
+    metapb::{PeerRole, Store},
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse, RaftRequestHeader},
 };
 use log_wrappers::Value;
@@ -856,43 +855,87 @@ impl ServerCluster {
         }
     }
 
-    pub fn request_major_compaction(&self, target: MajorCompactionTarget, permit_not_found: bool) {
+    pub fn request_major_compaction(
+        &self,
+        target: MajorCompactionTarget,
+        permit_not_found: bool,
+        timeout: Duration,
+    ) {
         let prefix = "major_compact=true";
-        let query = match target {
+        let query = match &target {
             MajorCompactionTarget::Keyspace(keyspace_id) => {
-                format!("{prefix}&keyspace_id={keyspace_id}")
+                format!("{prefix}&keyspace_id={}", *keyspace_id)
             }
-            MajorCompactionTarget::Region(region_id) => format!("{prefix}&region_id={region_id}"),
-            MajorCompactionTarget::Table(table_id) => format!("{prefix}&table_id={table_id}"),
+            MajorCompactionTarget::Region(region_id) => {
+                format!("{prefix}&region_id={}", *region_id)
+            }
+            MajorCompactionTarget::Table {
+                keyspace_id,
+                table_id,
+            } => format!(
+                "{prefix}&keyspace_id={}&table_id={}",
+                *keyspace_id, *table_id
+            ),
         };
 
         let pd_client = self.get_pure_pd_client();
         let stores = pd_client.get_all_stores(true).unwrap();
         let mut handles = vec![];
         for store in stores {
-            let uri = Uri::from_str(&format!(
-                "http://{}/major-compact?{}",
-                &store.status_address, query
-            ))
-            .unwrap();
-            let task = async move {
-                let req = Request::post(uri).body(Body::empty()).unwrap();
-                let client = hyper::Client::new();
-                let resp: http::Response<Body> = client.request(req).await.unwrap();
-                let status = resp.status();
-                let is_success = status.is_success()
-                    || (permit_not_found && resp.status() == http::StatusCode::NOT_FOUND);
-                let resp_data = hyper::body::to_bytes(resp.into_body()).await.unwrap();
-                assert!(
-                    is_success,
-                    "request major compaction failed: {:?}: {}",
-                    status,
-                    resp_data.to_str_lossy().as_ref()
-                );
-            };
-            handles.push(tokio::spawn(task));
+            let security_mgr = self.security_mgr.clone();
+            handles.push(tokio::spawn(Self::request_major_compaction_on_store(
+                security_mgr,
+                store,
+                query.clone(),
+                permit_not_found,
+                timeout,
+            )));
         }
         block_on(try_join_all(handles)).unwrap();
+    }
+
+    async fn request_major_compaction_on_store(
+        security_mgr: Arc<SecurityManager>,
+        store: Store,
+        query: String,
+        permit_not_found: bool,
+        timeout: Duration,
+    ) {
+        let store_id = store.id;
+        let uri = security_mgr
+            .build_uri(format!("{}/major-compact?{}", &store.status_address, query))
+            .unwrap();
+        try_wait_result_async(
+            || {
+                let query = query.to_string();
+                let uri = uri.clone();
+                let client = security_mgr.http_client(hyper::Client::builder()).unwrap();
+                Box::pin(async move {
+                    let req = Request::post(uri).body(Body::empty()).unwrap();
+                    let resp = client.request(req).await.map_err(|err| {
+                        warn!("request major compaction failed"; "query" => query, "store" => store_id, "err" => ?err);
+                        err
+                    })?;
+                    let status = resp.status();
+                    let is_success = status.is_success()
+                        || (permit_not_found && resp.status() == http::StatusCode::NOT_FOUND);
+                    let resp_data = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+                    assert!(
+                        is_success,
+                        "request major compaction failed: store {}, {:?}: {}",
+                        store_id,
+                        status,
+                        resp_data.to_str_lossy().as_ref()
+                    );
+                    Ok(())
+                })
+            },
+            timeout.as_secs() as usize,
+        )
+        .await
+        .unwrap_or_else(|err: hyper::Error| {
+            panic!("request major compaction failed: {:?}: {:?}", query, err);
+        });
     }
 }
 
@@ -1374,5 +1417,5 @@ impl RegionShardStats {
 pub enum MajorCompactionTarget {
     Keyspace(u32),
     Region(u64),
-    Table(i64),
+    Table { keyspace_id: u32, table_id: i64 },
 }

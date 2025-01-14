@@ -15,6 +15,7 @@ use std::{
 use dashmap::DashMap;
 use hyper::Method;
 use nix::sys::signal::Signal;
+use rand::prelude::*;
 use security::{RestfulClient, SecurityConfig, SecurityManager};
 use tikv::config::TikvConfig;
 use tikv_util::{box_err, info, warn};
@@ -90,12 +91,36 @@ impl TikvServers {
         assert!(old.is_none(), "tikv-server {} already started", node_id);
     }
 
-    pub fn stop_node(&self, node_id: u16) -> ExitStatus {
+    pub fn stop_node(&self, node_id: u16, force: bool) -> ExitStatus {
         let (_, mut child) = self.children.remove(&node_id).unwrap();
-        send_signal_to_child(&child, Signal::SIGTERM).unwrap();
+        let signal = if force {
+            Signal::SIGKILL
+        } else {
+            Signal::SIGTERM
+        };
+        send_signal_to_child(&child, signal).unwrap();
         let exit_status = child.wait().unwrap();
-        info!("tikv-server: stopped"; "node_id" => node_id, "exit_status" => ?exit_status);
+        info!("tikv-server: stopped"; "node_id" => node_id, "force" => force, "exit_status" => ?exit_status);
         exit_status
+    }
+
+    pub fn random_restart_node(
+        &mut self,
+        rng: &mut ThreadRng,
+    ) -> std::result::Result<u16, ExitStatus> {
+        let node_id = *self.get_all_nodes().choose(rng).unwrap();
+        let stop_sec = rng.gen_range(0..3);
+        let force = rng.gen();
+
+        let exit_status = self.stop_node(node_id, force);
+        if !exit_status.success() {
+            return Err(exit_status);
+        }
+
+        std::thread::sleep(Duration::from_secs(stop_sec));
+
+        self.start_node(node_id, |_, _| {});
+        Ok(node_id)
     }
 
     pub fn get_all_nodes(&self) -> Vec<u16> {
