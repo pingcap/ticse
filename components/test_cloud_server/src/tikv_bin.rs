@@ -18,7 +18,7 @@ use nix::sys::signal::Signal;
 use rand::prelude::*;
 use security::{RestfulClient, SecurityConfig, SecurityManager};
 use tikv::config::TikvConfig;
-use tikv_util::{box_err, info, warn};
+use tikv_util::{box_err, info, time::Instant, warn};
 
 use crate::{
     new_test_config,
