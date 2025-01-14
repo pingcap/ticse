@@ -1109,10 +1109,11 @@ impl ColumnarRowTableReader {
         &self,
         block: &mut Block,
         row_value: &[u8],
+        key: Vec<u8>,
         ctx: &mut EvalContext,
     ) -> table::Result<()> {
         if row_value[0] == CODEC_VERSION {
-            self.decode_row_columns_v2(block, row_value)
+            self.decode_row_columns_v2(block, row_value, key)
         } else {
             self.decode_row_columns_v1(block, row_value, ctx)
         }
@@ -1155,7 +1156,12 @@ impl ColumnarRowTableReader {
         Ok(())
     }
 
-    fn decode_row_columns_v2(&self, block: &mut Block, row_value: &[u8]) -> table::Result<()> {
+    fn decode_row_columns_v2(
+        &self,
+        block: &mut Block,
+        row_value: &[u8],
+        key: Vec<u8>,
+    ) -> table::Result<()> {
         let row_slice = RowSlice::from_bytes(row_value).unwrap();
         if self.check_schema {
             let row_max_col_id = row_slice.max_col_id();
@@ -1168,6 +1174,7 @@ impl ColumnarRowTableReader {
         for (offset, col_info) in self.schema.columns.iter().enumerate() {
             let col_id = col_info.get_column_id();
             let col_buf = &mut block.columns[offset];
+            assert_eq!(col_buf.col_id as i64, col_id);
             if row_slice.search_in_null_ids(col_id) {
                 col_buf.push_null();
                 continue;
@@ -1177,18 +1184,21 @@ impl ColumnarRowTableReader {
                 // TODO: for debug
                 if let Err(e) = Self::push_col_buf_with_field_type(col_buf, col_info, col_val) {
                     error!(
-                        "decode_row_columns_v2: {:?}, col_info col_id: {}, col_buf col_id: {}, tp: {}, offset: {}, val_len: {}",
+                        "decode_row_columns_v2: {:?}, col_info col_id: {}, col_buf col_id: {}, tp: {}, offset: {}, val_len: {}, key: {:?}, schema: {:?}",
                         e,
                         col_id,
                         col_buf.col_id,
                         col_info.get_tp(),
                         offset,
-                        col_val.len()
+                        col_val.len(),
+                        key,
+                        self.schema
                     );
-                } else if let Some(default_val) = &self.default_vals[offset] {
-                    col_buf.push_value(default_val);
-                } else {
-                    col_buf.push_null();
+                    if let Some(default_val) = &self.default_vals[offset] {
+                        col_buf.push_value(default_val);
+                    } else {
+                        col_buf.push_null();
+                    }
                 }
             } else if !self.is_int_handle && get_primary_key(col_info) {
                 // get value from common handle
@@ -1200,18 +1210,21 @@ impl ColumnarRowTableReader {
                         // TODO: for debug
                         if let Err(e) = Self::push_col_buf_with_datum(col_buf, col_info, datum) {
                             error!(
-                                "decode_row_columns_v2 pk: {:?}, col_info col_id: {}, col_buf col_id: {}, tp: {}, offset: {}, val_len: {}",
+                                "decode_row_columns_v2 pk: {:?}, col_info col_id: {}, col_buf col_id: {}, tp: {}, offset: {}, val_len: {}, key: {:?}, schema: {:?}",
                                 e,
                                 col_id,
                                 col_buf.col_id,
                                 col_info.get_tp(),
                                 offset,
-                                datum.len()
+                                datum.len(),
+                                key,
+                                self.schema
                             );
-                        } else if let Some(default_val) = &self.default_vals[offset] {
-                            col_buf.push_value(default_val);
-                        } else {
-                            col_buf.push_null();
+                            if let Some(default_val) = &self.default_vals[offset] {
+                                col_buf.push_value(default_val);
+                            } else {
+                                col_buf.push_null();
+                            }
                         }
                         break;
                     }
@@ -1452,22 +1465,24 @@ impl ColumnarReader for ColumnarRowTableReader {
             }
             let value = self.iter.value();
             let version = value.version;
-            let mut handle_row_value = |reader: &mut Self, row_value: &[u8]| -> table::Result<()> {
-                let is_deleted = row_value.is_empty();
-                block.versions.push_version(version, is_deleted);
-                if is_deleted {
-                    for col in &mut block.columns {
-                        if col.nullable {
-                            col.push_null();
-                        } else {
-                            col.push_zero();
+            let mut handle_row_value =
+                |reader: &mut Self, row_value: &[u8], key: Vec<u8>| -> table::Result<()> {
+                    let is_deleted = row_value.is_empty();
+                    block.versions.push_version(version, is_deleted);
+                    if is_deleted {
+                        for col in &mut block.columns {
+                            if col.nullable {
+                                col.push_null();
+                            } else {
+                                col.push_zero();
+                            }
                         }
+                    } else {
+                        reader.decode_row_columns(block, row_value, key, &mut ctx)?;
                     }
-                } else {
-                    reader.decode_row_columns(block, row_value, &mut ctx)?;
-                }
-                Ok(())
-            };
+                    Ok(())
+                };
+            let key = key.deref().to_vec();
             if value.is_blob_ref() {
                 let blob_ref = value.get_blob_ref();
                 let blob_tbl = self.blob_tbls.as_ref().unwrap().get(&blob_ref.fid).unwrap();
@@ -1478,10 +1493,10 @@ impl ColumnarReader for ColumnarRowTableReader {
                         self.encryption_key.clone(),
                     )
                     .unwrap();
-                handle_row_value(self, &row_value)?
+                handle_row_value(self, &row_value, key)?
             } else {
                 let row_value = value.get_value();
-                handle_row_value(self, row_value)?
+                handle_row_value(self, row_value, key)?
             };
             read_rows += 1;
             self.iter.next_all_version();
