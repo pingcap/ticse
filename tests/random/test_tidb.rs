@@ -64,7 +64,7 @@ const TIDB_PORT_ENV_KEY: &str = "TIDB_PORT";
 const TIDB_PORT_DEFAULT: u16 = 4000;
 const TIDB_STATUS_PORT_ENV_KEY: &str = "TIDB_STATUS_PORT";
 const TIDB_STATUS_PORT_DEFAULT: u16 = 10080;
-pub(crate) const TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(600); // TODO: improve the efficiency of TiDB start up.
+pub(crate) const TIDB_HEALTHY_TIMEOUT_DEF: ReadableDuration = ReadableDuration::secs(120);
 pub(crate) const TIDB_LOG_LEVEL: &str = "info";
 
 pub(crate) const TIKV_SERVER_BIN_ENV_KEY: &str = "TIKV_SERVER_BIN";
@@ -356,11 +356,12 @@ pub(crate) fn start_components(
 ) {
     let start_tidb = {
         let tc = tc.clone();
+        let timeout = switches.tidb_healthy_timeout.0;
         let columnar_switch_on = switches.columnar_switch_on;
         runtime.spawn(async move {
             tc.start_tidb(
                 INITIAL_KEYSPACE_COUNT as u16,
-                TIDB_HEALTHY_TIMEOUT,
+                timeout,
                 TIDB_LOG_LEVEL,
                 StartTidbOptions {
                     tikv_worker_addr,
@@ -661,6 +662,7 @@ pub(crate) struct Switches {
     pub jepsen_use_txn_file: bool,
     pub unique_workload_switch_on: bool,
     pub global_use_txn_file: bool,
+    pub tidb_healthy_timeout: ReadableDuration,
 }
 
 impl Switches {
@@ -686,6 +688,8 @@ impl Switches {
         let global_use_txn_file = env_switch(ENABLE_GLOBAL_TXN_FILE_ENV_KEY);
         let global_use_txn_file = global_use_txn_file && rng.gen_bool(ENABLE_GLOBAL_TXN_FILE_RATIO);
 
+        let tidb_healthy_timeout = env_param("TIDB_HEALTHY_TIMEOUT", TIDB_HEALTHY_TIMEOUT_DEF);
+
         Self {
             enable_inner_key_off,
             remote_cop_min_block_size,
@@ -697,6 +701,7 @@ impl Switches {
             jepsen_use_txn_file,
             unique_workload_switch_on,
             global_use_txn_file,
+            tidb_healthy_timeout,
         }
     }
 }

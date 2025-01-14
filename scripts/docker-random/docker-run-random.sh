@@ -111,6 +111,10 @@ while [[ $# -gt 0 ]]; do
 	--columnar-workload)
 		RUN_ARGS+=("--columnar-workload")
 		;;
+	--tidb-healthy-timeout)
+		RUN_ARGS+=("--tidb-healthy-timeout" "$2")
+		shift
+		;;
 	--help)
 		show_help
 		exit 0
