@@ -113,7 +113,8 @@ impl TikvServers {
         let force = rng.gen();
 
         let exit_status = self.stop_node(node_id, force);
-        if !exit_status.success() {
+        // The exit status of force kill must be 9.
+        if !force && !exit_status.success() {
             return Err(exit_status);
         }
 

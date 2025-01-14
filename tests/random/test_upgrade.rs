@@ -82,7 +82,7 @@ fn test_random_upgrade() {
         start_workloads(&tc, &keyspace_manager, &switches, &runtime, running.clone());
 
     // Before upgrade.
-    let start_time = Instant::now();
+    let start_time = Instant::now_coarse();
     while start_time.saturating_elapsed() < upgrade_switches.test_dur_before_upgrade.0 {
         random_tikv_servers_restart(&mut tikv_servers);
     }
@@ -98,7 +98,7 @@ fn test_random_upgrade() {
     );
 
     // After upgrade.
-    let start_time = Instant::now();
+    let start_time = Instant::now_coarse();
     while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_upgrade.0 {
         random_node_restart(&mut cluster);
     }
@@ -114,7 +114,7 @@ fn test_random_upgrade() {
     );
 
     // After downgrade.
-    let start_time = Instant::now();
+    let start_time = Instant::now_coarse();
     while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_downgrade.0 {
         random_tikv_servers_restart(&mut tikv_servers);
     }
@@ -148,13 +148,14 @@ fn test_random_upgrade() {
     );
 
     // After update configs.
-    let start_time = Instant::now();
+    let start_time = Instant::now_coarse();
     while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_update_configs.0 / 2 {
         random_node_restart(&mut cluster);
     }
 
     // Trigger major compaction and wait for keyspace prefix tables compacted.
     {
+        let start_time = Instant::now_coarse();
         for keyspace_id in keyspace_manager.get_all_keyspaces() {
             cluster.request_major_compaction(
                 MajorCompactionTarget::Keyspace(keyspace_id),
@@ -164,10 +165,11 @@ fn test_random_upgrade() {
         }
 
         wait_for_keyspace_prefix_tables_compacted_and_retry(&cluster);
+        info!("major compaction: finished"; "takes" => ?start_time.saturating_elapsed());
     }
 
     // After major compaction.
-    let start_time = Instant::now();
+    let start_time = Instant::now_coarse();
     while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_update_configs.0 / 2 {
         random_node_restart(&mut cluster);
     }
@@ -556,6 +558,7 @@ fn wait_for_keyspace_prefix_tables_compacted_and_retry(cluster: &ServerCluster) 
                 keyspace_prefix_regions.sort_unstable();
                 keyspace_prefix_regions.dedup();
 
+                info!("wait for keyspace prefix tables compacted: retry"; "regions" => ?keyspace_prefix_regions);
                 for region_id in keyspace_prefix_regions.drain(..) {
                     cluster.request_major_compaction(
                         MajorCompactionTarget::Region(region_id),
