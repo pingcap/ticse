@@ -109,9 +109,11 @@ impl TikvServers {
         } else {
             Signal::SIGTERM
         };
+        info!("tikv-server: stopping"; "node_id" => node_id, "force" => force);
+        let start_time = Instant::now_coarse();
         send_signal_to_child(&child, signal).unwrap();
         let exit_status = child.wait().unwrap();
-        info!("tikv-server: stopped"; "node_id" => node_id, "force" => force, "exit_status" => ?exit_status);
+        info!("tikv-server: stopped"; "node_id" => node_id, "exit_status" => ?exit_status, "takes" => ?start_time.saturation_elapsed());
         exit_status
     }
 

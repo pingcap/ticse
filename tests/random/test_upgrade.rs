@@ -136,6 +136,7 @@ fn test_random_upgrade() {
     while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_downgrade.0 {
         random_tikv_servers_restart(&old_tikv_servers);
     }
+    info!("after downgrade: finished"; "stats" => ?WorkloadStats::collect());
 
     // Upgrade again.
     switch_workers_version(
@@ -152,14 +153,6 @@ fn test_random_upgrade() {
         &upgrade_switches,
     );
 
-    let has_keyspace_prefix_tables =
-        |_, stats: &ShardStats| -> bool { stats.keyspace_prefix_tables > 0 };
-
-    if !switches.enable_inner_key_off {
-        let stats = cluster.find_shard_with_stats(has_keyspace_prefix_tables);
-        assert!(stats.is_some());
-    }
-
     // Enable `update_inner_key_offset`.
     switch_tikv_servers_version(
         Servers::TikvServers(&new_tikv_servers),
@@ -173,11 +166,21 @@ fn test_random_upgrade() {
         &upgrade_switches,
     );
 
+    if !switches.enable_inner_key_off {
+        let stats = cluster.find_shard_with_stats(|_, stats| stats.keyspace_prefix_tables > 0);
+        assert!(
+            stats.is_some(),
+            "no keyspace prefix tables found, stats: {:?}",
+            cluster.get_data_stats()
+        );
+    }
+
     // After update configs.
     let start_time = Instant::now_coarse();
     while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_update_configs.0 / 2 {
         random_node_restart(&mut cluster);
     }
+    info!("after update configs: finished"; "stats" => ?WorkloadStats::collect());
 
     // Trigger major compaction and wait for keyspace prefix tables compacted.
     {
@@ -199,6 +202,7 @@ fn test_random_upgrade() {
     while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_update_configs.0 / 2 {
         random_node_restart(&mut cluster);
     }
+    info!("after major compaction: finished"; "stats" => ?WorkloadStats::collect());
 
     // Finish.
     info!("test finished, stopping all workers");
@@ -442,34 +446,34 @@ fn switch_tikv_servers_version<F>(
         let store_id = store.store.id;
 
         if upgrade_switches.graceful_restart {
-            info!("upgrade: evict leader"; "node_id" => node_id, "store_id" => store_id, "store" => ?store);
+            info!("switch version: evict leader"; "node_id" => node_id, "store_id" => store_id, "store" => ?store);
             let (store, scheduler_name) =
                 block_on(pd_ctl.evict_store_leaders(store_id, EVICT_LEADERS_TIMEOUT)).unwrap();
             if store.status.leader_count > 0 {
-                warn!("upgrade: store still has leaders after evicting"; "node_id" => node_id, "store" => ?store);
+                warn!("switch version: store still has leaders after evicting"; "node_id" => node_id, "store" => ?store);
             }
             block_on(pd_ctl.remove_scheduler(&scheduler_name)).unwrap();
         }
 
-        info!("upgrade: stop server"; "node_id" => node_id, "from" => from.tag());
+        info!("switch version: stop server"; "node_id" => node_id, "from" => from.tag());
         from.stop_node(node_id, false);
         must_wait_store_state(
-            "upgrade: wait for store is down",
+            "switch version: wait for store is down",
             pd_ctl,
             store_id,
             store_is_down,
         );
 
-        info!("upgrade: start server"; "node_id" => ?node_id, "to" => to.tag());
+        info!("switch version: start server"; "node_id" => ?node_id, "to" => to.tag());
         to.start_node(node_id, store_id, &update_conf);
         must_wait_store_state(
-            "upgrade: wait for store is up",
+            "switch version: wait for store is up",
             pd_ctl,
             store_id,
             store_is_up,
         );
     }
-    info!("tikv-server: upgrade finished");
+    info!("tikv-server: switch version finished"; "from" => from.tag(), "to" => to.tag());
 }
 
 enum Workers<'a> {

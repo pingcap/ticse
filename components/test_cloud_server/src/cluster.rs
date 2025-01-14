@@ -277,24 +277,24 @@ impl ServerCluster {
         }
     }
 
-    // Stop node without flush rfengine dfs worker if force is true.
+    // Stop node without flush rfengine dfs worker if force is true. Used to cover
+    // the case wal chunk recovery.
     pub fn stop_node_force(&mut self, node_id: u16, force: bool) {
         if let Some(node) = self.servers.remove(&node_id) {
-            // Force stop node to cover the case wal chunk recovery.
+            let store_id = self.get_store_id(node_id);
+            info!("node stopping"; "node" => node_id, "store" => store_id, "force" => force);
+            let start_time = Instant::now_coarse();
             node.force_stop(force);
+            info!("node stopped"; "node" => node_id, "takes" => ?start_time.saturating_elapsed());
         }
     }
 
     pub fn restart_node(&mut self, node_id: u16, stop_dur: Duration, force: bool) {
-        let store_id = self.get_store_id(node_id);
         self.stop_node_force(node_id, force);
-        info!(
-            "node stopped"; "node" => node_id, "store" => store_id, "force" => force,
-        );
 
         std::thread::sleep(stop_dur);
         self.start_node(node_id, |_, _| {});
-        info!("node restarted"; "node" => node_id, "store" => store_id);
+        info!("node restarted"; "node" => node_id);
     }
 
     pub fn get_kvengine(&self, node_id: u16) -> kvengine::Engine {
