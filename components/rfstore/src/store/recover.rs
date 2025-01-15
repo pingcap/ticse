@@ -242,7 +242,7 @@ impl kvengine::RecoverHandler for RecoverHandler {
                         let cs = engine.prepare_change_set(
                             cs,
                             false,
-                            meta.use_ia(),
+                            meta.shard_use_ia(),
                             None,
                             None,
                             encryption_key.clone(),

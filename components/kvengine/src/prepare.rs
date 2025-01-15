@@ -47,8 +47,9 @@ impl EngineCore {
         &self,
         cs: kvenginepb::ChangeSet,
         use_direct_io: bool,
-        use_ia: bool,
-        reload_snap: Option<kvenginepb::Snapshot>,
+        shard_use_ia: bool, // The shard_use_ia means shard's storage class is IA.
+        reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
+                             * need to be reloaded. */
         table_filter: Option<LoadTableFilterFn>,
         encryption_key: Option<EncryptionKey>, /* encryption_key will be ignored if cs is
                                                 * snapshot or restore_shard */
@@ -80,7 +81,7 @@ impl EngineCore {
                 for bt in comp.get_blob_tables() {
                     ids.insert(bt.get_id(), FileMeta::from_blob_table(bt));
                 }
-            } else if comp.level == 0 && use_ia {
+            } else if comp.level == 0 && shard_use_ia {
                 for tbl in &comp.table_creates {
                     ids.insert(tbl.id, FileMeta::from_table(tbl));
                 }
@@ -147,9 +148,9 @@ impl EngineCore {
         }
         if cs.has_update_schema_meta() {
             schema_meta = Some(cs.get_update_schema_meta());
-            if let Some(reload_snap) = &reload_snap {
-                self.collect_snap_ids(reload_snap, &mut ids);
-            }
+        }
+        if let Some(reload_snap) = &reload_snap {
+            self.collect_snap_ids(reload_snap, &mut ids);
         }
         if cs.has_columnar_compaction() {
             let columnar_comp = cs.get_columnar_compaction();
@@ -167,13 +168,13 @@ impl EngineCore {
             }
         }
         let mut encryption_key = encryption_key;
-        let mut use_ia = use_ia;
+        let mut shard_use_ia = shard_use_ia;
         if let Some(snap) = snap {
             self.collect_snap_ids(snap, &mut ids);
             lock_txn_file_refs.extend(collect_snap_lock_txn_file_refs(snap));
             encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
                 .map(|v| self.master_key.decrypt_encryption_key(&v).unwrap());
-            use_ia = get_shard_property(STORAGE_CLASS_KEY, snap.get_properties())
+            shard_use_ia = get_shard_property(STORAGE_CLASS_KEY, snap.get_properties())
                 .map(|v| {
                     if !v.is_empty() {
                         v[0] == IA_STORAGE_CLASS
@@ -222,7 +223,7 @@ impl EngineCore {
             &ids,
             &mut cs,
             use_direct_io,
-            use_ia,
+            shard_use_ia,
             encryption_key.clone(),
         )?;
 
@@ -273,7 +274,7 @@ impl EngineCore {
         ids: &HashMap<u64, FileMeta>,
         cs: &mut ChangeSet,
         use_direct_io: bool,
-        use_ia: bool,
+        shard_use_ia: bool,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<()> {
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(ids.len());
@@ -282,11 +283,7 @@ impl EngineCore {
         let mut msg_count = 0;
         for (&id, fm) in ids {
             let fs = self.fs.clone();
-            let use_ia_file = if self.ia_ctx.is_enabled() && fm.can_use_ia() {
-                fm.file_type == FileType::Columnar || use_ia
-            } else {
-                false
-            };
+            let use_ia_file = self.ia_ctx.is_enabled() && fm.use_ia(shard_use_ia);
             let ia_ctx = if use_ia_file {
                 match self.ia_ctx.clone() {
                     IaCtx::Disabled => {

@@ -289,6 +289,9 @@ impl EngineCore {
         } else if cs.has_update_schema_meta() {
             self.apply_update_schema_meta(&shard, &cs);
         }
+        if !cs.get_property_key().is_empty() && cs.get_property_key() == STORAGE_CLASS_KEY {
+            self.apply_update_storage_class(&shard, &cs)
+        }
         debug!("{} finished applying change set: {:?}", shard.tag(), cs);
 
         // Get shard again as version may be changed after change set applied.
@@ -900,30 +903,31 @@ impl EngineCore {
     }
 
     fn apply_update_schema_meta(&self, shard: &Shard, cs: &ChangeSet) {
-        let mut builder = ShardDataBuilder::new(shard.get_data());
-        if !cs.get_property_key().is_empty() {
-            assert_eq!(cs.get_property_key(), STORAGE_CLASS_KEY);
-            shard.set_property(STORAGE_CLASS_KEY, cs.get_property_value());
-            if !cs.ln_tables.is_empty() {
-                let old_data = shard.get_data();
-                let mut scf_builder = ShardCfBuilder::new(WRITE_CF);
-                for level in &old_data.cfs[WRITE_CF].levels {
-                    for old_tbl in level.tables.as_ref() {
-                        let new_tbl = cs.ln_tables.get(&old_tbl.id()).unwrap().clone();
-                        scf_builder.add_table(new_tbl, level.level);
-                    }
-                }
-                let new_cf = scf_builder.build();
-                let mut new_cfs = old_data.cfs.clone();
-                new_cfs[WRITE_CF] = new_cf;
-                builder.set_cfs(new_cfs);
-            }
-            self.finish_switching_storage_class();
-        } else {
-            builder.set_schema_file(cs.schema_file.clone());
-            shard.set_schema_checked(false);
-        }
+        let old_data = shard.get_data();
+        let mut builder = ShardDataBuilder::new(old_data);
+        builder.set_schema_file(cs.schema_file.clone());
         shard.set_data(builder.build());
+    }
+
+    fn apply_update_storage_class(&self, shard: &Shard, cs: &ChangeSet) {
+        assert_eq!(cs.get_property_key(), STORAGE_CLASS_KEY);
+        shard.set_property(STORAGE_CLASS_KEY, cs.get_property_value());
+        if !cs.ln_tables.is_empty() {
+            let old_data = shard.get_data();
+            let mut scf_builder = ShardCfBuilder::new(WRITE_CF);
+            for level in &old_data.cfs[WRITE_CF].levels {
+                for old_tbl in level.tables.as_ref() {
+                    let new_tbl = cs.ln_tables.get(&old_tbl.id()).unwrap().clone();
+                    scf_builder.add_table(new_tbl, level.level);
+                }
+            }
+            let new_cf = scf_builder.build();
+            let mut new_cfs = old_data.cfs.clone();
+            new_cfs[WRITE_CF] = new_cf;
+            let mut builder = ShardDataBuilder::new(old_data);
+            builder.set_cfs(new_cfs);
+            shard.set_data(builder.build());
+        }
     }
 
     fn apply_columnar_compaction(&self, shard: &Shard, cs: &ChangeSet) {

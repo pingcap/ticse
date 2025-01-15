@@ -58,7 +58,7 @@ use crate::{
         MsgApplyResult, MsgRegistration, PdTask, PeerMsg, PersistReady, RaftApplyState,
         RaftCommand, RaftContext, SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker,
         TrimOverBoundParameter, PEER_TICK_CHECK_STALE_STATE, PEER_TICK_PD_HEARTBEAT,
-        PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_SCHEMA_CHECK, PEER_TICK_SPLIT_CHECK,
+        PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_SPLIT_CHECK,
         PEER_TICK_SWITCH_MEM_TABLE_CHECK,
     },
     DiscardReason, Error, RaftStoreRouter, Result, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG,
@@ -362,9 +362,6 @@ impl<'a> PeerMsgHandler<'a> {
         if self.ticker.is_on_tick(PEER_TICK_CHECK_STALE_STATE) {
             self.on_check_peer_stale_state_tick();
         }
-        if self.ticker.is_on_tick(PEER_TICK_SCHEMA_CHECK) {
-            self.on_schema_check_tick();
-        }
     }
 
     fn start(&mut self) {
@@ -374,7 +371,6 @@ impl<'a> PeerMsgHandler<'a> {
         self.ticker.schedule(PEER_TICK_SWITCH_MEM_TABLE_CHECK);
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
         self.ticker.schedule(PEER_TICK_CHECK_STALE_STATE);
-        self.ticker.schedule(PEER_TICK_SCHEMA_CHECK);
     }
 
     fn on_significant_msg(&mut self, msg: SignificantMsg) {
@@ -1217,6 +1213,7 @@ impl<'a> PeerMsgHandler<'a> {
             if !shard.get_initial_flushed() {
                 return false;
             }
+            self.check_schema(&shard);
             // When Lightning or BR is importing data to TiKV, their ingest-request may fail
             // because of region-epoch not matched. So we hope TiKV do not check
             // region size and split region during importing.
@@ -1587,30 +1584,25 @@ impl<'a> PeerMsgHandler<'a> {
         self.propose_change_set(change_set);
     }
 
-    fn on_schema_check_tick(&mut self) {
-        self.ticker.schedule(PEER_TICK_SCHEMA_CHECK);
-        if !self.peer.is_leader() {
-            return;
-        }
+    fn check_schema(&mut self, shard: &Arc<Shard>) {
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
         if shard_meta.schema_file_id == 0 {
             return;
         }
-        if let Some(shard) = self.ctx.global.engines.kv.get_shard(self.region_id()) {
-            if !shard.get_initial_flushed() {
+        if let Some(schema_file) = shard.get_schema_file() {
+            if shard_meta.schema_file_ver != schema_file.get_version() {
                 return;
             }
-            if shard.get_schema_file().is_some() {
-                if shard.get_schema_checked() || shard.get_schema_checking() {
-                    return;
-                }
-                shard.set_schema_checking(true);
+            if shard.get_checked_schema_ver() >= schema_file.get_version() {
+                return;
+            }
+            if !self.ctx.global.schema_scheduler.is_busy() {
                 let task = SchemaTask::StorageClass {
                     region: self.region().clone(),
                     peer: self.peer.peer.clone(),
+                    schema_version: schema_file.get_version(),
                 };
                 if let Err(e) = self.ctx.global.schema_scheduler.schedule(task) {
-                    shard.set_schema_checking(false);
                     error!("check schema failed";
                         "region_id" => self.region_id(),
                         "err" => ?e
@@ -1848,7 +1840,7 @@ impl<'a> PeerMsgHandler<'a> {
                 cs: change_set,
                 encryption_key: self.peer.encryption_key.clone(),
                 reload_snap: None,
-                use_ia: false, // reset by snapshot
+                shard_use_ia: false, // reset by snapshot
             });
         }
     }

@@ -123,22 +123,7 @@ impl Engine {
             with_pool_size(opts.txn_file_worker_pool_size),
             TxnChunkManagerConfig::default(),
         );
-        let ia_ctx = if !opts.ia.mem_cap.is_zero() && !opts.ia.disk_cap.is_zero() {
-            let ia_path = opts.local_dir.join("ia");
-            let segment_path = ia_path.join("segment");
-            std::fs::create_dir_all(&segment_path).unwrap();
-            let opts = opts.ia.to_manager_options(segment_path).unwrap();
-            let runtime = fs.get_runtime();
-            let rt = runtime.handle().clone();
-            let ia_mgr = runtime
-                .block_on(IaManager::new(opts, fs.clone(), rt))
-                .unwrap();
-            let meta_path = ia_path.join("meta");
-            std::fs::create_dir_all(&meta_path).unwrap();
-            IaCtx::Enabled(ia_mgr, Arc::new(meta_path))
-        } else {
-            IaCtx::Disabled
-        };
+        let ia_ctx = create_ia_ctx(opts.clone(), fs.clone());
         let (metas, files_in_blacklist) =
             tikv_util::init_task_local_sync(|| EngineCore::read_meta(meta_iter))?;
         let core = EngineCore {
@@ -176,7 +161,6 @@ impl Engine {
             txn_chunk_mgr,
             ia_ctx,
             schema_files: Arc::new(DashMap::new()),
-            switching_storage_class: AtomicBool::new(false),
         };
         let en = Engine {
             core: Arc::new(core),
@@ -331,7 +315,6 @@ pub struct EngineCore {
     pub(crate) ia_ctx: IaCtx,
     pub(crate) files_in_blacklist: Arc<HashSet<u64>>,
     pub(crate) schema_files: Arc<DashMap<u64, SchemaFile>>,
-    pub(crate) switching_storage_class: AtomicBool,
 }
 
 impl Drop for EngineCore {
@@ -386,7 +369,7 @@ impl EngineCore {
         let change_set = self.prepare_change_set(
             meta.to_change_set(),
             false,
-            meta.use_ia(),
+            meta.shard_use_ia(),
             None,
             table_filter,
             None,
@@ -408,7 +391,7 @@ impl EngineCore {
         let change_set = self.prepare_change_set(
             meta.to_change_set(),
             false,
-            meta.use_ia(),
+            meta.shard_use_ia(),
             None,
             table_filter,
             None,
@@ -890,14 +873,6 @@ impl EngineCore {
         self.ia_ctx.is_enabled()
     }
 
-    pub fn try_to_switch_storage_class(&self) -> bool {
-        compare_exchange_bool(&self.switching_storage_class, false, true)
-    }
-
-    pub fn finish_switching_storage_class(&self) {
-        store_bool(&self.switching_storage_class, false);
-    }
-
     pub fn get_txn_chunk_manager(&self) -> TxnChunkManager {
         self.txn_chunk_mgr.clone()
     }
@@ -1014,5 +989,27 @@ fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
         for txn_file in txn_files {
             txn_file.expire_ttl_cache();
         }
+    }
+}
+
+fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>) -> IaCtx {
+    if !opts.ia.mem_cap.is_zero() && !opts.ia.disk_cap.is_zero() {
+        let ia_path = opts.local_dir.join("ia");
+        let segment_path = ia_path.join("segment");
+        std::fs::create_dir_all(&segment_path).unwrap();
+        let opts = opts.ia.to_manager_options(segment_path).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("ia")
+            .build()
+            .unwrap();
+        let rt = runtime.handle().clone();
+        let ia_mgr = runtime.block_on(IaManager::new(opts, fs, rt)).unwrap();
+        let meta_path = ia_path.join("meta");
+        std::fs::create_dir_all(&meta_path).unwrap();
+        IaCtx::Enabled(ia_mgr, Arc::new(meta_path))
+    } else {
+        IaCtx::Disabled
     }
 }

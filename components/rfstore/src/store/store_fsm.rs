@@ -49,7 +49,7 @@ use tikv_util::{
     store::{find_peer, is_learner},
     sys::thread::StdThreadBuildWrapper,
     warn,
-    worker::{LazyWorker, Scheduler},
+    worker::{Builder, LazyWorker, Scheduler},
     RingQueue,
 };
 use time::Timespec;
@@ -129,7 +129,12 @@ impl RaftBatchSystem {
         gc_worker.start(gc_runner);
         let gc_scheduler = gc_worker.scheduler();
 
-        let mut schema_worker = LazyWorker::new("schema-worker");
+        let schema_worker_name = "schema-worker";
+        let mut schema_worker = Builder::new(schema_worker_name)
+            .thread_count(1)
+            .pending_capacity(1)
+            .create()
+            .lazy_build(schema_worker_name);
         let schema_runner =
             SchemaRunner::new(meta.get_id(), engines.kv.clone(), self.router.clone());
         schema_worker.start(schema_runner);

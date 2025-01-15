@@ -295,10 +295,6 @@ impl ShardMeta {
             self.schema_file_id = sm.get_file_id();
             self.schema_file_ver = sm.get_version();
             assert_eq!(self.schema_restore_ver, sm.get_restore_version());
-            if !cs.get_property_key().is_empty() {
-                assert_eq!(cs.get_property_key(), STORAGE_CLASS_KEY);
-                self.set_property(STORAGE_CLASS_KEY, cs.get_property_value());
-            }
             return;
         }
         if cs.has_columnar_compaction() {
@@ -471,12 +467,6 @@ impl ShardMeta {
         if cs.has_update_schema_meta() {
             let schema_version = cs.get_update_schema_meta().get_version();
             if schema_version <= self.schema_file_ver {
-                if schema_version == self.schema_file_ver
-                    && !cs.property_value.is_empty()
-                    && self.get_storage_class() != *cs.property_value.first().unwrap()
-                {
-                    return false;
-                }
                 info!(
                     "{} skip duplicated update schema meta version {}",
                     self.tag(),
@@ -484,6 +474,9 @@ impl ShardMeta {
                 );
                 return true;
             }
+        }
+        if !cs.get_property_key().is_empty() && cs.get_property_key() == STORAGE_CLASS_KEY {
+            return self.get_storage_class() == *cs.property_value.first().unwrap();
         }
         false
     }
@@ -1274,7 +1267,6 @@ impl ShardMeta {
         &mut self,
         cs: &kvenginepb::ChangeSet,
     ) -> Option<pb::Snapshot> {
-        debug_assert!(cs.has_update_schema_meta());
         debug_assert_eq!(cs.get_property_key(), STORAGE_CLASS_KEY);
         let mut snap = pb::Snapshot::new();
         for (k, v) in self.files.iter() {
@@ -1295,7 +1287,8 @@ impl ShardMeta {
         }
         Some(snap)
     }
-    pub fn use_ia(&self) -> bool {
+
+    pub fn shard_use_ia(&self) -> bool {
         self.get_storage_class() == IA_STORAGE_CLASS
     }
 
@@ -1377,6 +1370,14 @@ impl FileMeta {
     pub fn can_use_ia(&self) -> bool {
         match self.file_type {
             FileType::Sst if (self.cf as usize == WRITE_CF && self.level > 0) => true,
+            FileType::Columnar => true,
+            _ => false,
+        }
+    }
+
+    pub fn use_ia(&self, shard_use_ia: bool) -> bool {
+        match self.file_type {
+            FileType::Sst => shard_use_ia && (self.cf as usize == WRITE_CF && self.level > 0),
             FileType::Columnar => true,
             _ => false,
         }
