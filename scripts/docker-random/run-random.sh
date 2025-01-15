@@ -30,6 +30,9 @@ COLUMNAR_WORKLOAD=0
 
 UPGRADE_TEST_DURATION="60s"
 
+# Temp use
+export UPDATE_INNER_KEY_OFFSET=0
+
 while [ $# -gt 0 ]; do
     case "$1" in
     --keep-tmp-on-error)
