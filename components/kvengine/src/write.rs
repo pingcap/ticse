@@ -166,7 +166,8 @@ impl Engine {
         mem_table.set_properties(props);
     }
 
-    pub fn write(&self, wb: &mut WriteBatch) -> u64 {
+    // `_custom_log` is for debug trace only.
+    pub fn write(&self, wb: &mut WriteBatch, _custom_log: &[u8]) -> u64 {
         let shard = self.get_shard(wb.shard_id).unwrap_or_else(|| {
             let tag = ShardTag::new(self.get_engine_id(), IdVer::new(wb.shard_id, 0));
             panic!("{} unable to get shard", tag);
@@ -269,11 +270,18 @@ impl Engine {
             self.refresh_shard_states(&shard);
         }
         store_u64(&shard.write_sequence, wb.sequence);
+
         let mut size = mem_tbl.size();
         let skip_list_entries = mem_tbl.skip_list_entries();
         if data.prepend_keyspace_id().is_some() {
             size += (skip_list_entries * KEYSPACE_PREFIX_LEN) as u64;
         }
+
+        #[cfg(feature = "debug-trace-mem-table")]
+        if !self.opts.for_restore {
+            debug::trace_write_mem_table(&shard, &mem_tbl, size, wb.sequence, _custom_log);
+        }
+
         if wb.switch_mem_table || size > self.opts.max_mem_table_size {
             self.switch_mem_table(&shard, version, false);
             if let Err(err) = self.trigger_flush(&shard) {
