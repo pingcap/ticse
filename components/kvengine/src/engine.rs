@@ -369,7 +369,7 @@ impl EngineCore {
         let change_set = self.prepare_change_set(
             meta.to_change_set(),
             false,
-            meta.shard_use_ia(),
+            meta.use_ia(),
             None,
             table_filter,
             None,
@@ -391,7 +391,7 @@ impl EngineCore {
         let change_set = self.prepare_change_set(
             meta.to_change_set(),
             false,
-            meta.shard_use_ia(),
+            meta.use_ia(),
             None,
             table_filter,
             None,

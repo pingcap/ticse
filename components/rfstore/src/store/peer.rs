@@ -1957,7 +1957,7 @@ impl<'a> PreprocessRef<'a> {
             } else {
                 None
             };
-        let shard_use_ia = shard_meta.shard_use_ia();
+        let shard_use_ia = shard_meta.use_ia();
         ctx.raft_wb.set_state(
             peer_id,
             region_id,
