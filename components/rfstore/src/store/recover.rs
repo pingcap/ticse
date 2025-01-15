@@ -243,7 +243,7 @@ impl RecoverHandler {
                         let cs = ctx.engine.prepare_change_set(
                             cs,
                             false,
-                            meta.shard_use_ia(),
+                            meta.use_ia(),
                             None,
                             None,
                             encryption_key.clone(),

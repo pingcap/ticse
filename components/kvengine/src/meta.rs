@@ -1307,7 +1307,7 @@ impl ShardMeta {
         Some(snap)
     }
 
-    pub fn shard_use_ia(&self) -> bool {
+    pub fn use_ia(&self) -> bool {
         self.get_storage_class() == IA_STORAGE_CLASS
     }
 
