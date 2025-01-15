@@ -84,6 +84,9 @@ pub struct Options {
 
     /// Enable IA by setting `ia.mem_cap > 0 && ia.disk_cap > 0`.
     pub ia: IaConfig,
+    /// Ignore columnar table load and ingest when start kvengine. This is used
+    /// for clear columnar replica in all shards when encounter critical issue.
+    pub ignore_columnar_table_load: bool,
 }
 
 impl Default for Options {
@@ -116,6 +119,7 @@ impl Default for Options {
             flow_control: Default::default(),
             txn_file_worker_pool_size: 16,
             ia: Default::default(),
+            ignore_columnar_table_load: false,
         }
     }
 }
