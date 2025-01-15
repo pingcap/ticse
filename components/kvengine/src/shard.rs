@@ -1337,10 +1337,6 @@ impl Shard {
     pub(crate) fn set_outdated_schema_ver(&self, ver: i64) {
         self.outdated_schema_ver.store(ver, Ordering::Release);
     }
-
-    pub fn is_sync(&self) -> bool {
-        self.get_data().is_sync()
-    }
 }
 
 impl BoundedDataSet for Shard {
