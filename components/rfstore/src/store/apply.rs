@@ -1476,9 +1476,9 @@ impl Applier {
         ctx: &mut ApplyContext,
         cs: kvenginepb::ChangeSet,
         encryption_key: Option<EncryptionKey>,
-        reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the files that need to
-                                                    * be reloaded */
-        use_ia: bool,
+        reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
+                                                    * need to be reloaded. */
+        shard_use_ia: bool, // The shard_use_ia means shard's storage class is IA.
     ) {
         if cs.has_ingest_files() {
             self.paused_apply_queue
@@ -1498,7 +1498,7 @@ impl Applier {
             let res = engine.prepare_change_set(
                 cs,
                 !is_leader,
-                use_ia,
+                shard_use_ia,
                 reload_snap,
                 None,
                 encryption_key,
@@ -1749,9 +1749,9 @@ impl Applier {
                 cs,
                 encryption_key,
                 reload_snap,
-                use_ia,
+                shard_use_ia,
             } => {
-                self.handle_prepare_change_set(ctx, cs, encryption_key, reload_snap, use_ia);
+                self.handle_prepare_change_set(ctx, cs, encryption_key, reload_snap, shard_use_ia);
             }
             ApplyMsg::ApplyChangeSet(cs) => {
                 self.handle_apply_change_set(ctx, cs);
