@@ -142,4 +142,12 @@ fn test_merged_engine() {
             assert_eq!(item.get_value(), val.as_slice());
         }
     }
+    let merged_raft = merged_engine.get_raft();
+    let region_peers = merged_raft.get_region_peer_map();
+    for (region_id, _) in region_peers {
+        if let Some(progress) = merged_engine.get_region_progress(region_id) {
+            let truncated_index = merged_raft.get_truncated_index(region_id).unwrap();
+            assert_eq!(progress.truncated_index, truncated_index);
+        }
+    }
 }

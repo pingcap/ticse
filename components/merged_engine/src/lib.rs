@@ -62,11 +62,11 @@ pub struct MergedEngineConfig {
 }
 
 #[derive(Clone, Copy, Default, Debug)]
-struct RegionProgress {
-    leader_store: u64,
-    leader_peer: u64,
-    commit_index: u64,
-    truncated_index: u64,
+pub struct RegionProgress {
+    pub leader_store: u64,
+    pub leader_peer: u64,
+    pub commit_index: u64,
+    pub truncated_index: u64,
 }
 
 pub struct MergedEngine {
@@ -274,6 +274,14 @@ impl MergedEngine {
         self.kv.clone()
     }
 
+    pub fn get_raft(&self) -> RfEngine {
+        self.raft.clone()
+    }
+
+    pub fn get_region_progress(&self, region_id: u64) -> Option<RegionProgress> {
+        self.region_progresses.get(&region_id).cloned()
+    }
+
     pub fn update_wal(
         &mut self,
         store_id: u64,
@@ -351,6 +359,20 @@ impl MergedEngine {
         };
         let updated_regions: Vec<u64> = self.updated_regions.iter().copied().collect();
         self.sync_merged_for_regions(&mut ctx, &updated_regions)?;
+        let mut raft_wb = rfengine::WriteBatch::new();
+        for updated_region in updated_regions {
+            let progress = self.region_progresses.get(&updated_region).unwrap();
+            if let Some(truncated) = self.raft.get_truncated_index(updated_region) {
+                if progress.truncated_index > truncated {
+                    raft_wb.truncate_raft_log(
+                        updated_region,
+                        updated_region,
+                        progress.truncated_index,
+                    );
+                }
+            }
+        }
+        self.raft.write(raft_wb)?;
         Ok(())
     }
 
