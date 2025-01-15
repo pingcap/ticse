@@ -1475,9 +1475,9 @@ impl Applier {
         &mut self,
         ctx: &mut ApplyContext,
         cs: kvenginepb::ChangeSet,
-        encryption_key: Option<EncryptionKey>, /* The snap contains the files that need to be
-                                                * reloaded */
-        reload_snap: Option<kvenginepb::Snapshot>,
+        encryption_key: Option<EncryptionKey>,
+        reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the files that need to
+                                                    * be reloaded */
         use_ia: bool,
     ) {
         if cs.has_ingest_files() {
