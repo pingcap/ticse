@@ -68,10 +68,6 @@ impl TikvServers {
         &self.confs
     }
 
-    pub fn update_node_config(&self, node_id: u16, conf: TikvConfig) {
-        self.confs.insert(node_id, conf);
-    }
-
     pub fn start_node<F>(&self, node_id: u16, update_conf: F)
     where
         F: Fn(u16, &mut TikvConfig),

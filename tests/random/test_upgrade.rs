@@ -1,6 +1,7 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    cell::RefCell,
     collections::HashMap,
     path::PathBuf,
     sync::{atomic::Ordering, Arc},
@@ -23,7 +24,7 @@ use tikv_util::{config::ReadableDuration, info, time::Instant};
 
 use crate::{test_tidb::*, *};
 
-const TIKV_STORE_UPGRADE_DOWNGRADE_INTERVAL: Duration = Duration::from_secs(10); // Interval between upgrade/downgrade TiKV stores.
+const TIKV_STORE_RESTART_INTERVAL: Duration = Duration::from_secs(10); // Interval between restarting TiKV stores.
 const TEST_DURATION_BEFORE_UPGRADE: Duration = Duration::from_secs(60);
 const TEST_DURATION_AFTER_UPGRADE: Duration = Duration::from_secs(60);
 const TEST_DURATION_AFTER_DOWNGRADE: Duration = Duration::from_secs(60);
@@ -64,20 +65,19 @@ fn test_random_upgrade() {
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("oss_");
     let security_conf = new_security_config();
     let tc = prepare_tidb_cluster(&security_conf);
-    let (mut cluster, old_tikv_servers, old_tikv_workers, new_tikv_servers, new_tikv_workers) =
-        prepare_cluster(
-            &dfs_config,
-            &security_conf,
-            NODES_COUNT,
-            INITIAL_KEYSPACE_COUNT,
-            &switches,
-            &tc,
-        );
+    let (cluster, tikv_servers, tikv_workers) = prepare_cluster(
+        &dfs_config,
+        &security_conf,
+        NODES_COUNT,
+        INITIAL_KEYSPACE_COUNT,
+        &switches,
+        &tc,
+    );
     let pd_client = cluster.get_pd_client_ext();
     let pd_ctl = Arc::new(cluster.get_pd_control().unwrap());
     let keyspace_manager = cluster.keyspace_manager().clone();
 
-    let tikv_worker_addr = old_tikv_workers.endpoints().pop().unwrap();
+    let tikv_worker_addr = tikv_workers.endpoints().pop().unwrap();
     start_components(&tc, tikv_worker_addr, &switches, &dfs_config, &runtime);
     prepare_workloads(&tc, &keyspace_manager, &switches, &runtime);
     let running = Running::new_start();
@@ -90,22 +90,22 @@ fn test_random_upgrade() {
     // Before upgrade.
     let start_time = Instant::now_coarse();
     while start_time.saturating_elapsed() < upgrade_switches.test_dur_before_upgrade.0 {
-        random_tikv_servers_restart(&old_tikv_servers);
+        random_tikv_servers_restart(&tikv_servers);
     }
     info!("before upgrade: finished"; "stats" => ?WorkloadStats::collect());
 
+    let cluster = RefCell::new(cluster);
+
     // Upgrade.
     switch_workers_version(
-        Workers::TikvWorkers(&old_tikv_workers),
-        Workers::TikvWorkers(&new_tikv_workers),
+        Workers::TikvWorkers(&tikv_workers),
+        Workers::ServerCluster(&cluster),
         &worker_configs,
     );
     switch_tikv_servers_version(
-        Servers::TikvServers(&old_tikv_servers),
-        Servers::TikvServers(&new_tikv_servers),
-        |_, conf| {
-            conf.enable_inner_key_offset = true;
-        },
+        Servers::TikvServers(&tikv_servers),
+        Servers::ServerCluster(&cluster),
+        |_, _| {},
         &server_configs,
         pd_ctl.as_ref(),
         &upgrade_switches,
@@ -114,22 +114,20 @@ fn test_random_upgrade() {
     // After upgrade.
     let start_time = Instant::now_coarse();
     while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_upgrade.0 {
-        random_tikv_servers_restart(&new_tikv_servers);
+        random_node_restart(&mut cluster.borrow_mut());
     }
     info!("after upgrade: finished"; "stats" => ?WorkloadStats::collect());
 
     // Downgrade.
     switch_workers_version(
-        Workers::TikvWorkers(&new_tikv_workers),
-        Workers::TikvWorkers(&old_tikv_workers),
+        Workers::ServerCluster(&cluster),
+        Workers::TikvWorkers(&tikv_workers),
         &worker_configs,
     );
     switch_tikv_servers_version(
-        Servers::TikvServers(&new_tikv_servers),
-        Servers::TikvServers(&old_tikv_servers),
-        |_, conf| {
-            conf.enable_inner_key_offset = true;
-        },
+        Servers::ServerCluster(&cluster),
+        Servers::TikvServers(&tikv_servers),
+        |_, _| {},
         &server_configs,
         pd_ctl.as_ref(),
         &upgrade_switches,
@@ -138,22 +136,20 @@ fn test_random_upgrade() {
     // After downgrade.
     let start_time = Instant::now_coarse();
     while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_downgrade.0 {
-        random_tikv_servers_restart(&old_tikv_servers);
+        random_tikv_servers_restart(&tikv_servers);
     }
     info!("after downgrade: finished"; "stats" => ?WorkloadStats::collect());
 
     // Upgrade again.
     switch_workers_version(
-        Workers::TikvWorkers(&old_tikv_workers),
-        Workers::TikvWorkers(&new_tikv_workers),
+        Workers::TikvWorkers(&tikv_workers),
+        Workers::ServerCluster(&cluster),
         &worker_configs,
     );
     switch_tikv_servers_version(
-        Servers::TikvServers(&old_tikv_servers),
-        Servers::TikvServers(&new_tikv_servers),
-        |_, conf| {
-            conf.enable_inner_key_offset = true;
-        },
+        Servers::TikvServers(&tikv_servers),
+        Servers::ServerCluster(&cluster),
+        |_, _| {},
         &server_configs,
         pd_ctl.as_ref(),
         &upgrade_switches,
@@ -161,8 +157,8 @@ fn test_random_upgrade() {
 
     // Enable `update_inner_key_offset`.
     switch_tikv_servers_version(
-        Servers::TikvServers(&new_tikv_servers),
-        Servers::ServerCluster(&mut cluster),
+        Servers::ServerCluster(&cluster),
+        Servers::ServerCluster(&cluster),
         |_, conf| {
             conf.enable_inner_key_offset = true;
             conf.kvengine.update_inner_key_offset = upgrade_switches.update_inner_key_offset;
@@ -171,6 +167,8 @@ fn test_random_upgrade() {
         pd_ctl.as_ref(),
         &upgrade_switches,
     );
+
+    let mut cluster = cluster.into_inner();
 
     if !switches.enable_inner_key_off {
         let stats = cluster.find_shard_with_stats(|_, stats| stats.keyspace_prefix_tables > 0);
@@ -219,7 +217,7 @@ fn test_random_upgrade() {
     block_on(futures::future::try_join_all(async_handles)).unwrap();
 
     // Start cluster again for `verify_cluster`.
-    // Uncomment if there is no `update_tikv_servers_configs`.
+    // Uncomment if `ServerCluster` is NOT up.
     // start_cluster_for_verify(&tikv_servers, &mut cluster, pd_ctl.as_ref());
 
     runtime.block_on(async {
@@ -292,13 +290,7 @@ fn prepare_cluster(
     initial_keyspace_count: usize,
     switches: &Switches,
     tc: &TidbCluster,
-) -> (
-    ServerCluster,
-    TikvServers, // old_tikv_servers
-    TikvWorkers, // old_tikv_workers
-    TikvServers, // new_tikv_servers
-    TikvWorkers, // new_tikv_workers
-) {
+) -> (ServerCluster, TikvServers, TikvWorkers) {
     let mut rng = thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
     let tikv_worker_nodes = alloc_node_id_vec(TIKV_WORKERS_COUNT);
@@ -309,17 +301,9 @@ fn prepare_cluster(
     let mut cluster = ServerCluster::new_opt(vec![], |_, _| {}, pd_wrapper);
 
     // Start tikv-servers.
-    let old_tikv_servers = prepare_tikv_servers(
-        "old_tikv_servers".to_string(),
-        TIKV_SERVER_BIN_OLD_ENV_KEY,
-        cluster.data_dir().to_path_buf(),
-        tc.data_path().to_path_buf(),
-        nodes_count,
-        security_conf,
-    );
-    let new_tikv_servers = prepare_tikv_servers(
-        "new_tikv_servers".to_string(),
-        TIKV_SERVER_BIN_NEW_ENV_KEY,
+    let tikv_servers = prepare_tikv_servers(
+        "tikv_servers".to_string(),
+        TIKV_SERVER_BIN_ENV_KEY,
         cluster.data_dir().to_path_buf(),
         tc.data_path().to_path_buf(),
         nodes_count,
@@ -328,14 +312,13 @@ fn prepare_cluster(
     for node_id in nodes {
         // Start tikv-servers one by one to work around the conflict on bootstrap
         // cluster.
-        old_tikv_servers.start_node(node_id, &update_conf_fn);
-        block_on(old_tikv_servers.must_healthy(node_id, WAIT_TIKV_SERVER_HEALTHY_TIMEOUT));
+        tikv_servers.start_node(node_id, &update_conf_fn);
+        block_on(tikv_servers.must_healthy(node_id, WAIT_TIKV_SERVER_HEALTHY_TIMEOUT));
     }
-    for r in old_tikv_servers.configs() {
-        let node_id = *r.key();
-        let conf = r.value();
+    for node in tikv_servers.configs() {
+        let node_id = *node.key();
+        let conf = node.value();
         cluster.update_node_config(node_id, conf.clone());
-        new_tikv_servers.update_node_config(node_id, conf.clone());
     }
 
     // Start tikv-workers.
@@ -347,20 +330,14 @@ fn prepare_cluster(
             ..Default::default()
         },
     );
-    let old_tikv_workers = prepare_tikv_workers(
-        "old_tikv_workers".to_string(),
-        TIKV_WORKER_BIN_OLD_ENV_KEY,
+    let tikv_workers = prepare_tikv_workers(
+        "tikv_workers".to_string(),
+        TIKV_WORKER_BIN_ENV_KEY,
         tc.data_path().to_path_buf(),
         security_conf,
     );
-    let new_tikv_workers = prepare_tikv_workers(
-        "new_tikv_workers".to_string(),
-        TIKV_WORKER_BIN_NEW_ENV_KEY,
-        tc.data_path().to_path_buf(),
-        security_conf,
-    );
-    old_tikv_workers.start_all(cluster.tikv_worker_configs());
-    block_on(old_tikv_workers.must_all_healthy(WAIT_TIKV_WORKER_HEALTHY_TIMEOUT));
+    tikv_workers.start_all(cluster.tikv_worker_configs());
+    block_on(tikv_workers.must_all_healthy(WAIT_TIKV_WORKER_HEALTHY_TIMEOUT));
 
     if switches.columnar_switch_on {
         cluster.start_schema_manager(alloc_node_id());
@@ -387,13 +364,7 @@ fn prepare_cluster(
     // TODO: scatter regions.
     // TODO: restart cluster with inner key offset enabled
 
-    (
-        cluster,
-        old_tikv_servers,
-        old_tikv_workers,
-        new_tikv_servers,
-        new_tikv_workers,
-    )
+    (cluster, tikv_servers, tikv_workers)
 }
 
 fn store_is_down(store: &StoreInfo) -> bool {
@@ -423,8 +394,8 @@ where
 
 // TODO: rolling switch.
 fn switch_workers_version(
-    mut from: Workers<'_>,
-    mut to: Workers<'_>,
+    from: Workers<'_>,
+    to: Workers<'_>,
     confs: &HashMap<u16 /* idx */, cloud_worker::Config>,
 ) {
     from.stop_all();
@@ -433,8 +404,8 @@ fn switch_workers_version(
 }
 
 fn switch_tikv_servers_version<F>(
-    mut from: Servers<'_>,
-    mut to: Servers<'_>,
+    from: Servers<'_>,
+    to: Servers<'_>,
     update_conf: F,
     configs: &HashMap<u16, TikvConfig>,
     pd_ctl: &PdControl,
@@ -442,13 +413,13 @@ fn switch_tikv_servers_version<F>(
 ) where
     F: Fn(u16, &mut TikvConfig),
 {
-    block_on(from.must_all_healthy(Duration::from_secs(3)));
+    block_on(from.must_all_healthy(CHECK_HEALTHY_TIMEOUT));
     let nodes = from.get_all_nodes();
     assert_eq!(nodes.len(), NODES_COUNT);
     for node_id in nodes {
         // Sleep first to have longer test duration for different version between
         // tikv-server & tikv-worker.
-        std::thread::sleep(TIKV_STORE_UPGRADE_DOWNGRADE_INTERVAL);
+        std::thread::sleep(TIKV_STORE_RESTART_INTERVAL);
 
         let conf = configs.get(&node_id).unwrap();
         let store = block_on(pd_ctl.find_store_by_status_address(&conf.server.status_addr))
@@ -489,8 +460,7 @@ fn switch_tikv_servers_version<F>(
 
 enum Workers<'a> {
     TikvWorkers(&'a TikvWorkers),
-    #[allow(dead_code)]
-    ServerCluster(&'a mut ServerCluster),
+    ServerCluster(&'a RefCell<ServerCluster>),
 }
 
 impl<'a> Workers<'a> {
@@ -501,26 +471,28 @@ impl<'a> Workers<'a> {
         }
     }
 
-    fn stop_all(&mut self) {
+    fn stop_all(&self) {
         match self {
             Self::TikvWorkers(workers) => {
                 block_on(workers.must_all_healthy(CHECK_HEALTHY_TIMEOUT));
                 workers.stop_all();
             }
             Self::ServerCluster(cluster) => {
+                let mut cluster = cluster.borrow_mut();
                 block_on(cluster.tikv_workers_must_healthy(CHECK_HEALTHY_TIMEOUT));
                 cluster.stop_tikv_workers();
             }
         }
     }
 
-    fn start_all(&mut self, confs: &HashMap<u16 /* idx */, cloud_worker::Config>) {
+    fn start_all(&self, confs: &HashMap<u16 /* idx */, cloud_worker::Config>) {
         match self {
             Self::TikvWorkers(workers) => {
                 workers.start_all(confs);
                 block_on(workers.must_all_healthy(WAIT_TIKV_WORKER_HEALTHY_TIMEOUT));
             }
             Self::ServerCluster(cluster) => {
+                let mut cluster = cluster.borrow_mut();
                 cluster.start_tikv_workers_on_existed_configs(TIKV_WORKER_THREADS_COUNT);
                 block_on(cluster.tikv_workers_must_healthy(WAIT_TIKV_WORKER_HEALTHY_TIMEOUT));
             }
@@ -530,7 +502,7 @@ impl<'a> Workers<'a> {
 
 enum Servers<'a> {
     TikvServers(&'a TikvServers),
-    ServerCluster(&'a mut ServerCluster),
+    ServerCluster(&'a RefCell<ServerCluster>),
 }
 
 impl<'a> Servers<'a> {
@@ -541,7 +513,7 @@ impl<'a> Servers<'a> {
         }
     }
 
-    fn stop_node(&mut self, node_id: u16, force: bool) {
+    fn stop_node(&self, node_id: u16, force: bool) {
         match self {
             Self::TikvServers(servers) => {
                 let exit_status = servers.stop_node(node_id, force);
@@ -553,12 +525,12 @@ impl<'a> Servers<'a> {
                 }
             }
             Self::ServerCluster(cluster) => {
-                cluster.stop_node_force(node_id, force);
+                cluster.borrow_mut().stop_node_force(node_id, force);
             }
         }
     }
 
-    fn start_node<F>(&mut self, node_id: u16, store_id: u64, update_conf: F)
+    fn start_node<F>(&self, node_id: u16, store_id: u64, update_conf: F)
     where
         F: Fn(u16, &mut TikvConfig),
     {
@@ -568,6 +540,7 @@ impl<'a> Servers<'a> {
                 block_on(servers.must_healthy(node_id, WAIT_TIKV_SERVER_HEALTHY_TIMEOUT));
             }
             Self::ServerCluster(cluster) => {
+                let mut cluster = cluster.borrow_mut();
                 cluster.start_node(node_id, update_conf);
                 let new_store_id = cluster.get_store_id(node_id);
                 assert_eq!(new_store_id, store_id);
@@ -587,7 +560,7 @@ impl<'a> Servers<'a> {
     fn get_all_nodes(&self) -> Vec<u16> {
         match self {
             Self::TikvServers(servers) => servers.get_all_nodes(),
-            Self::ServerCluster(cluster) => cluster.get_nodes(),
+            Self::ServerCluster(cluster) => cluster.borrow().get_nodes(),
         }
     }
 }
@@ -598,7 +571,7 @@ fn start_cluster_for_verify(
     cluster: &mut ServerCluster,
     pd_ctl: &PdControl,
 ) {
-    block_on(tikv_servers.must_all_healthy(Duration::from_secs(1)));
+    block_on(tikv_servers.must_all_healthy(CHECK_HEALTHY_TIMEOUT));
     let nodes = tikv_servers.get_all_nodes();
     for node_id in nodes {
         info!("final: stop old version"; "node_id" => node_id);

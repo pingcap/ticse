@@ -69,10 +69,8 @@ pub(crate) const TIDB_LOG_LEVEL: &str = "info";
 pub(crate) const TIDB_GC_INTERVAL: &str = "60s";
 pub(crate) const TIDB_GC_LIFETIME: &str = "90s";
 
-pub(crate) const TIKV_SERVER_BIN_OLD_ENV_KEY: &str = "TIKV_SERVER_BIN_OLD";
-pub(crate) const TIKV_WORKER_BIN_OLD_ENV_KEY: &str = "TIKV_WORKER_BIN_OLD";
-pub(crate) const TIKV_SERVER_BIN_NEW_ENV_KEY: &str = "TIKV_SERVER_BIN_NEW";
-pub(crate) const TIKV_WORKER_BIN_NEW_ENV_KEY: &str = "TIKV_WORKER_BIN_NEW";
+pub(crate) const TIKV_SERVER_BIN_ENV_KEY: &str = "TIKV_SERVER_BIN";
+pub(crate) const TIKV_WORKER_BIN_ENV_KEY: &str = "TIKV_WORKER_BIN";
 
 pub(crate) const TIFLASH_SWITCH_ENV_KEY: &str = "USE_TIFLASH";
 pub(crate) const TIFLASH_BIN_ENV_KEY: &str = "TIFLASH_BIN";
