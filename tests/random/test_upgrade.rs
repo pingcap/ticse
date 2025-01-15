@@ -103,7 +103,9 @@ fn test_random_upgrade() {
     switch_tikv_servers_version(
         Servers::TikvServers(&old_tikv_servers),
         Servers::TikvServers(&new_tikv_servers),
-        |_, _| {},
+        |_, conf| {
+            conf.enable_inner_key_offset = true;
+        },
         &server_configs,
         pd_ctl.as_ref(),
         &upgrade_switches,
@@ -125,7 +127,9 @@ fn test_random_upgrade() {
     switch_tikv_servers_version(
         Servers::TikvServers(&new_tikv_servers),
         Servers::TikvServers(&old_tikv_servers),
-        |_, _| {},
+        |_, conf| {
+            conf.enable_inner_key_offset = true;
+        },
         &server_configs,
         pd_ctl.as_ref(),
         &upgrade_switches,
@@ -147,7 +151,9 @@ fn test_random_upgrade() {
     switch_tikv_servers_version(
         Servers::TikvServers(&old_tikv_servers),
         Servers::TikvServers(&new_tikv_servers),
-        |_, _| {},
+        |_, conf| {
+            conf.enable_inner_key_offset = true;
+        },
         &server_configs,
         pd_ctl.as_ref(),
         &upgrade_switches,
