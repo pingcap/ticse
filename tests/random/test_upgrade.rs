@@ -210,6 +210,87 @@ fn test_random_upgrade() {
     while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_downgrade.0 {
         sleep(Duration::from_secs(1));
     }
+    info!("after downgrade: finished"; "stats" => ?WorkloadStats::collect());
+
+    // Upgrade again.
+    switch_workers_version(
+        Workers::TikvWorkers(&old_tikv_workers),
+        Workers::TikvWorkers(&new_tikv_workers),
+        &worker_configs,
+    );
+    switch_tikv_servers_version(
+        Servers::TikvServers(&old_tikv_servers),
+        Servers::TikvServers(&new_tikv_servers),
+        |_, _| {},
+        &server_configs,
+        pd_ctl.as_ref(),
+        &upgrade_switches,
+    );
+
+    if upgrade_switches.update_inner_key_offset {
+        // Enable `update_inner_key_offset`.
+        switch_tikv_servers_version(
+            Servers::TikvServers(&new_tikv_servers),
+            Servers::ServerCluster(&mut cluster),
+            |_, conf| {
+                conf.enable_inner_key_offset = true;
+                conf.kvengine.update_inner_key_offset = true;
+            },
+            &server_configs,
+            pd_ctl.as_ref(),
+            &upgrade_switches,
+        );
+
+        if !switches.enable_inner_key_off {
+            let stats = cluster.find_shard_with_stats(|_, stats| stats.keyspace_prefix_tables > 0);
+            assert!(
+                stats.is_some(),
+                "no keyspace prefix tables found, stats: {:?}",
+                cluster.get_data_stats()
+            );
+        }
+
+        // After update configs.
+        let start_time = Instant::now_coarse();
+        while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_update_configs.0 / 2
+        {
+            random_node_restart(&mut cluster);
+        }
+        info!("after update configs: finished"; "stats" => ?WorkloadStats::collect());
+
+        // Trigger major compaction and wait for keyspace prefix tables compacted.
+        {
+            let start_time = Instant::now_coarse();
+            for keyspace_id in keyspace_manager.get_all_keyspaces() {
+                cluster.request_major_compaction(
+                    MajorCompactionTarget::Keyspace(keyspace_id),
+                    true,
+                    REQUEST_MAJOR_COMPACTION_TIMEOUT,
+                );
+            }
+
+            wait_for_keyspace_prefix_tables_compacted_and_retry(&cluster);
+            info!("major compaction: finished"; "takes" => ?start_time.saturating_elapsed());
+        }
+    } else {
+        switch_tikv_servers_version(
+            Servers::TikvServers(&new_tikv_servers),
+            Servers::ServerCluster(&mut cluster),
+            |_, conf| {
+                conf.enable_inner_key_offset = true;
+            },
+            &server_configs,
+            pd_ctl.as_ref(),
+            &upgrade_switches,
+        );
+    }
+
+    // Final workload.
+    let start_time = Instant::now_coarse();
+    while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_update_configs.0 / 2 {
+        random_node_restart(&mut cluster);
+    }
+    info!("final workload: finished"; "stats" => ?WorkloadStats::collect());
 
     // Finish.
     info!("test finished, stopping all workers");
