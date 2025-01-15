@@ -302,7 +302,6 @@ impl L0Builder {
         version: u64,
         checksum_type: ChecksumType,
         encryption_key: Option<EncryptionKey>,
-        prepend_keyspace_id: Option<u32>,
     ) -> Self {
         let mut builders = Vec::with_capacity(4);
         for _ in 0..NUM_CFS {
@@ -313,7 +312,6 @@ impl L0Builder {
                 0,
                 checksum_type,
                 encryption_key.clone(),
-                prepend_keyspace_id,
             );
             builders.push(builder);
         }
@@ -361,6 +359,7 @@ impl L0Builder {
         l0_create.set_id(self.fid);
         l0_create.set_smallest(smallest);
         l0_create.set_biggest(biggest);
+        l0_create.set_size(buf.len() as u32);
         (l0_create, buf.into())
     }
 
