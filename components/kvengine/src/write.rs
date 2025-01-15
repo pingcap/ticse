@@ -14,6 +14,7 @@ use crate::{
     *,
 };
 
+// IMPORTANT: Must be reset when adding new fields.
 pub struct WriteBatch {
     shard_id: u64,
     cf_batches: [memtable::WriteBatch; NUM_CFS],
@@ -117,6 +118,7 @@ impl WriteBatch {
         self.sequence = 0;
         self.properties.clear();
         self.switch_mem_table = false;
+        self.update_inner_key_offset = false;
     }
 
     pub fn get_cf_mut(&mut self, cf: usize) -> &mut memtable::WriteBatch {
