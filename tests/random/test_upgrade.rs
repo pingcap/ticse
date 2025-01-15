@@ -153,37 +153,36 @@ fn test_random_upgrade() {
         &upgrade_switches,
     );
 
-    if upgrade_switches.update_inner_key_offset {
-        // Enable `update_inner_key_offset`.
-        switch_tikv_servers_version(
-            Servers::TikvServers(&new_tikv_servers),
-            Servers::ServerCluster(&mut cluster),
-            |_, conf| {
-                conf.enable_inner_key_offset = true;
-                conf.kvengine.update_inner_key_offset = true;
-            },
-            &server_configs,
-            pd_ctl.as_ref(),
-            &upgrade_switches,
+    // Enable `update_inner_key_offset`.
+    switch_tikv_servers_version(
+        Servers::TikvServers(&new_tikv_servers),
+        Servers::ServerCluster(&mut cluster),
+        |_, conf| {
+            conf.enable_inner_key_offset = true;
+            conf.kvengine.update_inner_key_offset = upgrade_switches.update_inner_key_offset;
+        },
+        &server_configs,
+        pd_ctl.as_ref(),
+        &upgrade_switches,
+    );
+
+    if !switches.enable_inner_key_off {
+        let stats = cluster.find_shard_with_stats(|_, stats| stats.keyspace_prefix_tables > 0);
+        assert!(
+            stats.is_some(),
+            "no keyspace prefix tables found, stats: {:?}",
+            cluster.get_data_stats()
         );
+    }
 
-        if !switches.enable_inner_key_off {
-            let stats = cluster.find_shard_with_stats(|_, stats| stats.keyspace_prefix_tables > 0);
-            assert!(
-                stats.is_some(),
-                "no keyspace prefix tables found, stats: {:?}",
-                cluster.get_data_stats()
-            );
-        }
+    // After update configs.
+    let start_time = Instant::now_coarse();
+    while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_update_configs.0 / 2 {
+        random_node_restart(&mut cluster);
+    }
+    info!("after update configs: finished"; "stats" => ?WorkloadStats::collect());
 
-        // After update configs.
-        let start_time = Instant::now_coarse();
-        while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_update_configs.0 / 2
-        {
-            random_node_restart(&mut cluster);
-        }
-        info!("after update configs: finished"; "stats" => ?WorkloadStats::collect());
-
+    if upgrade_switches.update_inner_key_offset {
         // Trigger major compaction and wait for keyspace prefix tables compacted.
         {
             let start_time = Instant::now_coarse();
@@ -198,25 +197,15 @@ fn test_random_upgrade() {
             wait_for_keyspace_prefix_tables_compacted_and_retry(&cluster);
             info!("major compaction: finished"; "takes" => ?start_time.saturating_elapsed());
         }
-    } else {
-        switch_tikv_servers_version(
-            Servers::TikvServers(&new_tikv_servers),
-            Servers::ServerCluster(&mut cluster),
-            |_, conf| {
-                conf.enable_inner_key_offset = true;
-            },
-            &server_configs,
-            pd_ctl.as_ref(),
-            &upgrade_switches,
-        );
-    }
 
-    // Final workload.
-    let start_time = Instant::now_coarse();
-    while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_update_configs.0 / 2 {
-        random_node_restart(&mut cluster);
+        // After major compaction.
+        let start_time = Instant::now_coarse();
+        while start_time.saturating_elapsed() < upgrade_switches.test_dur_after_update_configs.0 / 2
+        {
+            random_node_restart(&mut cluster);
+        }
+        info!("major compaction: finished"; "stats" => ?WorkloadStats::collect());
     }
-    info!("final workload: finished"; "stats" => ?WorkloadStats::collect());
 
     // Finish.
     info!("test finished, stopping all workers");
