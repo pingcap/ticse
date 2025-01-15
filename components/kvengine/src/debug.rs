@@ -4,13 +4,13 @@
 // release build.
 #![cfg(all(debug_assertions, feature = "debug-trace-mem-table"))]
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crossbeam::queue::ArrayQueue;
 use dashmap::{mapref::entry::Entry, DashMap};
 use log_wrappers::hex_encode;
-use crate::Shard;
-use crate::table::memtable;
+
+use crate::{table::memtable, Shard};
 
 const RAFT_LOG_QUEUE_CAP: usize = 1024;
 
@@ -26,7 +26,6 @@ pub enum MemTableAction {
         store_id: u64,
         mem_tbl_ver: u64,
         mem_tbl_size: u64,
-        txn_files_size: u64,
     },
 }
 
@@ -35,30 +34,22 @@ impl MemTableAction {
         match (self, other) {
             (
                 Self::Write {
-                    mem_tbl_size: ma,
-                    txn_files_size: ta,
-                    ..
+                    mem_tbl_size: sa, ..
                 },
                 Self::Write {
-                    mem_tbl_size: mb,
-                    txn_files_size: tb,
-                    ..
+                    mem_tbl_size: sb, ..
                 },
-            ) => *ma == *mb && *ta == *tb,
+            ) => *sa == *sb,
             (
                 Self::Switch {
                     mem_tbl_ver: va,
-                    mem_tbl_size: ma,
-                    txn_files_size: ta,
                     ..
                 },
                 Self::Switch {
                     mem_tbl_ver: vb,
-                    mem_tbl_size: mb,
-                    txn_files_size: tb,
                     ..
                 },
-            ) => *va == *vb && *ma == *mb && *ta == *tb,
+            ) => *va == *vb,
             _ => false,
         }
     }
@@ -72,7 +63,7 @@ impl MemTableAction {
 }
 
 type MemTableMap =
-DashMap<u64 /* region_id */, Arc<DashMap<u64 /* log_idx */, MemTableAction>>>;
+    DashMap<u64 /* region_id */, Arc<DashMap<u64 /* log_idx */, MemTableAction>>>;
 
 struct RaftLog {
     region_id: u64,
@@ -83,9 +74,7 @@ struct RaftLog {
 
 pub struct Tracer {
     mem_tables: MemTableMap,
-
     raft_log_queue: ArrayQueue<RaftLog>,
-    raft_log_printer: Mutex<Option<fn(&[u8]) -> String>>,
 }
 
 impl Default for Tracer {
@@ -93,7 +82,6 @@ impl Default for Tracer {
         Self {
             mem_tables: Default::default(),
             raft_log_queue: ArrayQueue::new(RAFT_LOG_QUEUE_CAP),
-            raft_log_printer: Mutex::new(None),
         }
     }
 }
@@ -171,10 +159,6 @@ impl Tracer {
         actions
     }
 
-    pub fn set_raft_log_printer(&self, printer: fn(&[u8]) -> String) {
-        *self.raft_log_printer.lock().unwrap() = Some(printer);
-    }
-
     fn drain_raft_logs(&self, region_id: u64, log_idx: u64) -> Vec<RaftLog> {
         let mut res = vec![];
         while let Some(raft_log) = self.raft_log_queue.pop() {
@@ -189,17 +173,27 @@ impl Tracer {
 pub(crate) fn trace_write_mem_table(
     shard: &Shard,
     mem_tbl: &memtable::CfTable,
-    mem_tbl_size: usize,
+    mem_tbl_size: u64, // May not be equal to skl_size + txn_files_size.
     log_idx: u64,
     raft_log: &[u8],
 ) {
+    let (skl_size, txn_files_size) = mem_tbl.skl_and_txn_files_size();
     let action = MemTableAction::Write {
         store_id: shard.engine_id,
-        skl_size: mem_tbl.skl_size(),
-        mem_tbl_size: mem_tbl.size(),
-        txn_files_size: mem_tbl.txn_files_size(),
+        skl_size,
+        txn_files_size,
+        mem_tbl_size,
     };
     TRACER.trace_mem_table(shard.id, log_idx, action, raft_log);
+}
+
+pub(crate) fn trace_switch_mem_table(shard: &Shard, mem_tbl: &memtable::CfTable, log_idx: u64) {
+    let action = MemTableAction::Switch {
+        store_id: shard.engine_id,
+        mem_tbl_ver: mem_tbl.get_version(),
+        mem_tbl_size: mem_tbl.size(),
+    };
+    TRACER.trace_mem_table(shard.id, log_idx, action, &[]);
 }
 
 pub(crate) fn dump_mem_table_actions(region_id: u64) {

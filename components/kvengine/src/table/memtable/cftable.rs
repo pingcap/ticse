@@ -127,8 +127,15 @@ impl CfTableCore {
     }
 
     #[cfg(feature = "debug-trace-mem-table")]
-    pub fn skl_and_txn_files_size(&self) -> (usize, usize) {
-        self.tbls.iter().map(|t| (t.skl_size(), t.txn_files_size())).sum()
+    pub fn skl_and_txn_files_size(&self) -> (u64 /* skl_size */, u64 /* txn_files_size */) {
+        self.tbls
+            .iter()
+            .fold((0, 0), |(skl_size, txn_files_size), t| {
+                (
+                    skl_size + t.skl_size() as u64,
+                    txn_files_size + t.txn_files_size() as u64,
+                )
+            })
     }
 
     pub fn skip_list_entries(&self) -> usize {
