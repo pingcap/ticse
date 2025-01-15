@@ -21,7 +21,7 @@ use tidb_query_datatype::{
             INT_FLAG, JSON_FLAG, NIL_FLAG, UINT_FLAG, VAR_INT_FLAG, VAR_UINT_FLAG,
             VECTOR_FLOAT32_FLAG,
         },
-        mysql::{Decimal, DecimalDecoder, VectorFloat32Encoder},
+        mysql::{Decimal, DecimalDecoder, JsonEncoder, VectorFloat32Encoder},
         row::v2::{decode_v2_i64, decode_v2_u64, RowSlice, CODEC_VERSION},
         table::{
             decode_common_handle, decode_int_handle, encode_common_handle_row_key, encode_row_key,
@@ -1110,21 +1110,15 @@ impl ColumnarRowTableReader {
         block: &mut Block,
         row_value: &[u8],
         key: Vec<u8>,
-        ctx: &mut EvalContext,
     ) -> table::Result<()> {
         if row_value[0] == CODEC_VERSION {
             self.decode_row_columns_v2(block, row_value, key)
         } else {
-            self.decode_row_columns_v1(block, row_value, ctx)
+            self.decode_row_columns_v1(block, row_value)
         }
     }
 
-    fn decode_row_columns_v1(
-        &self,
-        block: &mut Block,
-        row_value: &[u8],
-        ctx: &mut EvalContext,
-    ) -> table::Result<()> {
+    fn decode_row_columns_v1(&self, block: &mut Block, row_value: &[u8]) -> table::Result<()> {
         let mut data: BytesSlice<'_> = row_value;
         let datums = decode(&mut data).map_err(|e| table::Error::Other(e.to_string()))?;
         let mut datums_map = HashMap::with_capacity(datums.len() / 2);
@@ -1144,7 +1138,6 @@ impl ColumnarRowTableReader {
                     col_buf,
                     col_info,
                     datums_map.get(&col_id).unwrap(),
-                    ctx,
                 );
             } else if let Some(default_val) = &self.default_vals[offset] {
                 col_buf.push_value(default_val);
@@ -1339,7 +1332,6 @@ impl ColumnarRowTableReader {
         col_buf: &mut ColumnBuffer,
         col_info: &ColumnInfo,
         datum: &Datum,
-        ctx: &mut EvalContext,
     ) {
         match datum {
             Datum::I64(v) => {
@@ -1363,12 +1355,14 @@ impl ColumnarRowTableReader {
             Datum::Dec(ref d) => {
                 col_buf.push_value(&Self::decode_decimal_as_int(col_info, d));
             }
-            Datum::Time(t) => {
-                col_buf.push_value(&t.to_packed_u64(ctx).unwrap().to_le_bytes());
-            }
             Datum::VectorFloat32(ref v) => {
                 let mut buf = vec![];
                 buf.write_vector_float32(v.as_ref()).unwrap();
+                col_buf.push_value(&buf);
+            }
+            Datum::Json(ref j) => {
+                let mut buf = vec![];
+                buf.write_json(j.as_ref()).unwrap();
                 col_buf.push_value(&buf);
             }
             _ => {
@@ -1449,7 +1443,6 @@ impl ColumnarReader for ColumnarRowTableReader {
     }
 
     async fn read(&mut self, block: &mut Block, limit: usize) -> table::Result<usize> {
-        let mut ctx = EvalContext::default();
         let mut read_rows = 0;
         while self.iter.valid() && read_rows < limit {
             let key = self.iter.key();
@@ -1478,7 +1471,7 @@ impl ColumnarReader for ColumnarRowTableReader {
                             }
                         }
                     } else {
-                        reader.decode_row_columns(block, row_value, key, &mut ctx)?;
+                        reader.decode_row_columns(block, row_value, key)?;
                     }
                     Ok(())
                 };
