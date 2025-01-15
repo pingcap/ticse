@@ -393,10 +393,8 @@ fn test_sst_with_ia() {
             for id_ver in all_id_vers {
                 if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
                     if shard.get_schema_file().is_some() && shard.use_ia() {
-                        assert!(!shard.is_sync());
-                        for l in &shard.get_stats().cfs[0].levels {
-                            ia_files_num += l.num_tables;
-                        }
+                        let (_, sst_ia_file_ids) = shard.get_local_sst_files();
+                        ia_files_num = sst_ia_file_ids.len();
                         assert!(ia_files_num > 0);
                         return true;
                     }
@@ -426,11 +424,8 @@ fn test_sst_with_ia() {
             for id_ver in all_id_vers {
                 if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
                     if shard.get_schema_file().is_some() && shard.use_ia() {
-                        assert!(!shard.is_sync());
-                        let mut new_ia_files_num = 0;
-                        for l in &shard.get_stats().cfs[0].levels {
-                            new_ia_files_num += l.num_tables;
-                        }
+                        let (_, sst_ia_file_ids) = shard.get_local_sst_files();
+                        let new_ia_files_num = sst_ia_file_ids.len();
                         if new_ia_files_num > ia_files_num {
                             return true;
                         }
@@ -466,7 +461,8 @@ fn test_sst_with_ia() {
             for id_ver in all_id_vers {
                 if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
                     if shard.get_schema_file().is_some() && !shard.use_ia() {
-                        assert!(shard.is_sync());
+                        let (_, sst_ia_file_ids) = shard.get_local_sst_files();
+                        assert!(sst_ia_file_ids.is_empty());
                         return true;
                     }
                 }
@@ -701,7 +697,8 @@ fn test_sst_and_columnar_with_ia() {
                     if stats.cfs[0].levels[0].num_tables > 0
                         && snap_version == columnar_snap_version
                     {
-                        assert!(!shard.is_sync());
+                        let (_, sst_ia_file_ids) = shard.get_local_sst_files();
+                        assert!(!sst_ia_file_ids.is_empty());
                         shard_id = Some(id_ver.id);
                         return true;
                     }

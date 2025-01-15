@@ -1627,6 +1627,7 @@ impl ShardDataCore {
                 }
             } else {
                 for tbl in lh.tables.iter() {
+                    assert!(!tbl.is_sync());
                     ia_files.push(tbl.id())
                 }
             }
