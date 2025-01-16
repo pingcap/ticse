@@ -435,7 +435,7 @@ impl Shard {
             Shard::new_for_ingest(0, &cs, Arc::new(Options::default()), &ctx.master_key);
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_mem_tbls(mem_tbls);
-        create_snapshot_tables(&mut builder, cs.get_snapshot(), &cs, ignore_lock);
+        create_snapshot_tables(&mut builder, cs.get_snapshot(), &cs, ignore_lock, false);
         builder.set_schema_file(cs.schema_file.clone());
         shard.id = cs.shard_id;
         shard.is_sync = is_sync;
@@ -1257,11 +1257,15 @@ impl Shard {
         !self.get_data().vector_indexes.is_empty()
     }
 
+    pub fn get_encryption_key(&self) -> Option<EncryptionKey> {
+        self.encryption_key.clone()
+    }
+
     pub(crate) fn ready_to_compact(&self) -> bool {
         self.is_active() && self.get_initial_flushed()
     }
 
-    pub(crate) fn add_parent_data(&self, parent: Arc<Shard>) {
+    pub fn add_parent_data(&self, parent: Arc<Shard>) {
         let shard_data = self.get_data();
         let parent_data = parent.get_data();
 

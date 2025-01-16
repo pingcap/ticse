@@ -2072,6 +2072,16 @@ impl<'a> PreprocessRef<'a> {
                 })?;
             return Err(Error::KeyErrors(key_errs));
         }
+        if let Some(kv) = ctx.kv {
+            if kv.opts.ignore_columnar_table_load && shard_meta.schema_file_id > 0 {
+                return Err(Error::Other(box_err!(
+                    "{} preprocess_pending_splits denied, ignore_columnar_table_load with schema_file_id: {}",
+                    tag,
+                    shard_meta.schema_file_id
+                )));
+            }
+        }
+
         let regions = split_gen_new_region_metas(
             self.store_id(),
             self.get_preprocessed_region(),
@@ -3851,7 +3861,7 @@ fn make_transfer_leader_response() -> RaftCmdResponse {
     resp
 }
 
-pub(crate) fn get_preprocess_cmd(entry: &eraftpb::Entry) -> Option<RaftCmdRequest> {
+pub fn get_preprocess_cmd(entry: &eraftpb::Entry) -> Option<RaftCmdRequest> {
     if entry.entry_type != eraftpb::EntryType::EntryNormal {
         return None;
     }
@@ -4017,7 +4027,7 @@ impl<'a> PreprocessRef<'a> {
     }
 
     pub fn write_raft_state(&mut self, ctx: &mut PreprocessContext<'_>) {
-        debug!("{} write raft state {:?}", self.tag(), self.raft_state);
+        info!("{} write raft state {:?}", self.tag(), self.raft_state);
         write_raft_state(
             ctx.raft_wb,
             self.peer_id(),
