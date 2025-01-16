@@ -197,7 +197,7 @@ pub struct LoadDataConfig {
 impl Default for LoadDataConfig {
     fn default() -> Self {
         Self {
-            enable_multi_threads: false,
+            enable_multi_threads: true,
             kvpairs_worker_num: DEFAULT_KVPAIRS_WORKER_NUM,
             building_worker_num: DEFAULT_BUILDING_WORKER_NUM,
             max_in_mem_size: DEFAULT_MAX_IN_MEM_SIZE,
