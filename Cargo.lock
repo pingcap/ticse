@@ -3853,6 +3853,7 @@ dependencies = [
 name = "kvengine"
 version = "0.0.1"
 dependencies = [
+ "aligned-vec",
  "anyhow",
  "api_version",
  "arrow-buffer",
@@ -4381,6 +4382,7 @@ dependencies = [
  "native_br",
  "pd_client",
  "protobuf",
+ "raft-proto",
  "resolved_ts",
  "rfengine",
  "rfenginepb",
