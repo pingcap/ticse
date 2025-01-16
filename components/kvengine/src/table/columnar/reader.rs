@@ -1129,7 +1129,7 @@ impl ColumnarRowTableReader {
             let col_id = col_info.get_column_id();
             let col_buf = &mut block.columns[offset];
             if datums_map.contains_key(&col_id) {
-                Self::push_col_buf_with_native_datum(
+                Self::push_col_buf_with_row_v1_datum(
                     col_buf,
                     col_info,
                     datums_map.get(&col_id).unwrap(),
@@ -1184,7 +1184,9 @@ impl ColumnarRowTableReader {
                 for &pk_col_id in &self.schema.pk_col_ids {
                     let (datum, remain) = datum::split_datum(common_handle, false).unwrap();
                     if pk_col_id == col_id {
-                        if let Err(e) = Self::push_col_buf_with_datum(col_buf, col_info, datum) {
+                        if let Err(e) =
+                            Self::push_col_buf_with_common_handle_datum(col_buf, col_info, datum)
+                        {
                             error!(
                                 "decode_row_columns_v2 pk: {:?}, col_info col_id: {}, col_buf col_id: {}, tp: {}, offset: {}, val_len: {}, schema: {:?}",
                                 e,
@@ -1306,7 +1308,7 @@ impl ColumnarRowTableReader {
         Ok(())
     }
 
-    fn push_col_buf_with_native_datum(
+    fn push_col_buf_with_row_v1_datum(
         col_buf: &mut ColumnBuffer,
         col_info: &ColumnInfo,
         datum: &Datum,
@@ -1344,12 +1346,12 @@ impl ColumnarRowTableReader {
                 col_buf.push_value(&buf);
             }
             _ => {
-                warn!("unsupported datum type: {:?}", datum);
+                panic!("unsupported datum type: {:?}", datum);
             }
         }
     }
 
-    fn push_col_buf_with_datum(
+    fn push_col_buf_with_common_handle_datum(
         col_buf: &mut ColumnBuffer,
         col_info: &ColumnInfo,
         mut datum: &[u8],
