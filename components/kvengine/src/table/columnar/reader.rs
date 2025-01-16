@@ -7,6 +7,7 @@ use std::{
     ops::Deref,
     sync::Arc,
 };
+
 use aligned_vec::{avec, AVec};
 use api_version::ApiV2;
 use arrow_buffer::i256;
