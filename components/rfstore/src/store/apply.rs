@@ -199,6 +199,18 @@ pub struct ApplyMsgs {
     pub(crate) msgs: Vec<ApplyMsg>,
 }
 
+impl ApplyMsgs {
+    pub fn get_last_change_set(&self) -> Option<kvenginepb::ChangeSet> {
+        let last = self.msgs.last()?;
+        match last {
+            ApplyMsg::PendingSplit(cs) => Some(cs.clone()),
+            ApplyMsg::PrepareCommitMerge { source, .. } => Some(source.clone()),
+            ApplyMsg::PrepareChangeSet { cs, .. } => Some(cs.clone()),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) struct ApplyBatch {
     pub(crate) applier: Arc<Mutex<Applier>>,
     pub(crate) msgs: Vec<ApplyMsg>,
@@ -726,7 +738,7 @@ impl Applier {
             }
             _ => panic!("unknown custom log type"),
         }
-        let mem_table_size = ctx.engine.write(wb);
+        let mem_table_size = ctx.engine.write(wb, cl.get_raw());
         if let Some(observer) = &mut observer {
             observer.on_apply(self.region_id(), log_index, wb);
         }
