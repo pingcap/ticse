@@ -248,7 +248,7 @@ impl TableMeta {
             }
             columns.insert(col.col_info.get_column_id() as i32, Arc::new(col));
         }
-        let mut uncompressed_buf = aligned_vec::AVec::new(4);
+        let mut uncompressed_buf = avec![];
         let compressed_handle_len = buf.get_u32_le() as usize;
         let compressed_handle_idx_buf = &buf[..compressed_handle_len];
         buf = &buf[compressed_handle_len..];
@@ -313,22 +313,22 @@ impl MinMaxIndex {
 
     pub(crate) fn parse(&mut self, mut buf: &[u8]) {
         let length = buf.get_u32_le() as usize;
+        self.min_max.reset();
+        buf = self.min_max.parse(buf);
         self.has_null_marks.clear();
         self.has_null_marks.extend_from_slice(&buf[..length]);
         buf = &buf[length..];
         self.has_value_marks.clear();
         self.has_value_marks.extend_from_slice(&buf[..length]);
         buf = &buf[length..];
-        self.min_max.reset();
-        self.min_max.parse(buf);
     }
 
     pub(crate) fn write_to(&self, buf: &mut Vec<u8>) {
         buf.clear();
+        self.min_max.append_to(buf);
         buf.put_u32_le(self.length() as u32);
         buf.extend_from_slice(&self.has_null_marks);
         buf.extend_from_slice(&self.has_value_marks);
-        self.min_max.append_to(buf);
     }
 }
 
@@ -861,7 +861,7 @@ impl ColumnBuffer {
         }
     }
 
-    pub(crate) fn parse(&mut self, mut uncompressed_pack: &[u8]) {
+    pub(crate) fn parse(&mut self, mut uncompressed_pack: &[u8]) -> &[u8] {
         let _pack_format = uncompressed_pack.get_u16();
         let _encoding_type = uncompressed_pack.get_u16();
         let length = uncompressed_pack.get_u32_le() as usize;
@@ -881,8 +881,10 @@ impl ColumnBuffer {
         uncompressed_pack = &uncompressed_pack[data_end_offset..];
         if self.nullable {
             self.nulls.truncate(0);
-            self.nulls.extend_from_slice(uncompressed_pack);
+            self.nulls.extend_from_slice(&uncompressed_pack[..length]);
+            uncompressed_pack = &uncompressed_pack[length..]
         }
+        uncompressed_pack
     }
 
     pub(crate) fn write_to(&self, buf: &mut Vec<u8>) {
