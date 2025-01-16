@@ -854,7 +854,7 @@ impl ColumnBuffer {
         }
     }
 
-    pub(crate) fn parse<'a, 'b>(&'a mut self, mut uncompressed_pack: &'b [u8]) -> &'b [u8] {
+    pub(crate) fn parse<'a>(&mut self, mut uncompressed_pack: &'a [u8]) -> &'a [u8] {
         let _pack_format = uncompressed_pack.get_u16();
         let _encoding_type = uncompressed_pack.get_u16();
         let length = uncompressed_pack.get_u32_le() as usize;
