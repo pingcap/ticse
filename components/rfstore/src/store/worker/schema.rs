@@ -166,7 +166,7 @@ impl SchemaRunner {
                     } else {
                         // Wait to finish updating the storage class property.
                         let begin = Instant::now_coarse();
-                        let timeout = std::time::Duration::from_secs(60);
+                        let timeout = std::time::Duration::from_secs(10);
                         loop {
                             if let Some(schema_file) = shard.get_schema_file() {
                                 if schema_version != schema_file.get_version() {
