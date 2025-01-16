@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, iter::FromIterator, sync::Arc};
 
-use api_version::{ApiV2, KeyMode, KvFormat};
+use api_version::ApiV2;
 use bytes::Buf;
 use cloud_encryption::EncryptionKey;
 use collections::HashSet;
@@ -36,6 +36,7 @@ pub struct RecoverHandler {
     black_list: Option<BlackList>,
     contained_region_ids: Option<HashSet<u64>>,
     files_in_blacklist: Vec<u64>,
+    merged_engine: bool,
 }
 
 pub const BLACK_LIST_FILE: &str = "black_list_file";
@@ -55,8 +56,8 @@ impl BlackList {
         }
     }
 
-    pub(crate) fn check_blocked(&mut self, region_id: u64, start: &[u8], end: &[u8]) -> bool {
-        if let Some(keyspace_id) = get_keyspace_id(start, end) {
+    pub(crate) fn check_blocked(&mut self, region_id: u64, start: &[u8]) -> bool {
+        if let Some(keyspace_id) = ApiV2::get_u32_keyspace_id_by_key(start) {
             if self.keyspace_ids.contains(&keyspace_id) {
                 BLACKLIST_REGION_GAUGE.inc();
                 self.region_ids.insert(region_id);
@@ -79,15 +80,6 @@ impl BlackList {
     }
 }
 
-pub(crate) fn get_keyspace_id(start: &[u8], end: &[u8]) -> Option<u32> {
-    let start_mode = ApiV2::parse_key_mode(start);
-    let end_mode = ApiV2::parse_key_mode(end);
-    if start_mode != KeyMode::Txn || end_mode != KeyMode::Txn {
-        return None;
-    }
-    Some(ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(start)))
-}
-
 impl RecoverHandler {
     pub fn new(rf_engine: rfengine::RfEngine) -> Self {
         let store_id = match load_store_ident(&rf_engine) {
@@ -102,11 +94,16 @@ impl RecoverHandler {
             black_list: None,
             contained_region_ids: None,
             files_in_blacklist: vec![],
+            merged_engine: false,
         }
     }
 
     pub fn set_contained_region_ids(&mut self, mut region_ids: Vec<u64>) {
         self.contained_region_ids = Some(HashSet::from_iter(region_ids.drain(..)))
+    }
+
+    pub fn set_merged_engine(&mut self, merged_engine: bool) {
+        self.merged_engine = merged_engine;
     }
 
     pub fn set_black_list(&mut self, black_list: BlackList) {
@@ -118,7 +115,7 @@ impl RecoverHandler {
     }
 
     fn load_region_meta(&self, shard_id: u64, shard_ver: u64) -> (metapb::Region, u64) {
-        let &peer_id = self.region_peer_map.get(&shard_id).unwrap();
+        let peer_id = self.get_peer_id(shard_id);
         let tag = PeerTag::new(self.store_id, RegionIdVer::new(shard_id, shard_ver));
 
         let mut region_state = self
@@ -171,18 +168,23 @@ impl RecoverHandler {
         }
         Ok(())
     }
-}
 
-impl kvengine::RecoverHandler for RecoverHandler {
-    fn recover(
+    fn get_peer_id(&self, shard_id: u64) -> u64 {
+        if self.merged_engine {
+            shard_id
+        } else {
+            *self.region_peer_map.get(&shard_id).unwrap()
+        }
+    }
+
+    pub fn recover_with_apply_ctx(
         &self,
-        engine: &Engine,
+        ctx: &mut ApplyContext,
         shard: &Arc<Shard>,
         meta: &ShardMeta,
     ) -> kvengine::Result<()> {
         let tag = shard.tag();
         let applied_index = shard.get_write_sequence();
-        let mut ctx = ApplyContext::new(engine.clone(), None);
         let applied_index_term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
         let apply_state = RaftApplyState::new(applied_index, applied_index_term);
         let (region_meta, preprocessed_index) = self.load_region_meta(shard.id, shard.ver);
@@ -193,7 +195,7 @@ impl kvengine::RecoverHandler for RecoverHandler {
             tag, applied_index, preprocessed_index,
         );
         let mut entries = Vec::with_capacity((high_idx.saturating_sub(low_idx)) as usize);
-        let &peer_id = self.region_peer_map.get(&shard.id).unwrap();
+        let peer_id = self.get_peer_id(shard.id);
         self.rf_engine
             .fetch_raft_entries_to(peer_id, low_idx, high_idx, None, &mut entries)
             .map_err(|e| {
@@ -233,26 +235,34 @@ impl kvengine::RecoverHandler for RecoverHandler {
                 } else if is_split_or_prepare_merge || admin.has_commit_merge() {
                     // We are recovering an parent shard, we need to switch the mem-table for
                     // children to copy.
-                    engine.switch_mem_table(shard, meta.base_version + ctx.exec_log_index, true);
+                    ctx.engine.switch_mem_table(
+                        shard,
+                        meta.base_version + ctx.exec_log_index,
+                        true,
+                    );
                     // It is the last command for a parent shard, we should return here.
                     return Ok(());
                 } else {
-                    Self::execute_admin_request(&mut applier, &mut ctx, req)?;
+                    Self::execute_admin_request(&mut applier, ctx, req)?;
                 }
             } else if let Some(custom) = rlog::get_custom_log(&req) {
                 if rlog::is_txn_file_ref(custom.data.chunk()) {
                     let txn_file_ref = custom.get_txn_file_ref().unwrap();
-                    prepare_txn_file_ref(engine, &txn_file_ref, encryption_key.clone())?;
+                    prepare_txn_file_ref(&ctx.engine, &txn_file_ref, encryption_key.clone())?;
                 }
                 if let Some(mut cs) = get_async_change_set(&custom) {
                     cs.sequence = e.get_index();
                     if meta.ver == cs.get_shard_ver() && !meta.is_duplicated_change_set(&mut cs) {
                         // We don't have a background region worker now, should do it synchronously.
-                        let cs =
-                            engine.prepare_change_set(cs, false, None, encryption_key.clone())?;
-                        engine.apply_change_set(cs)?;
+                        let cs = ctx.engine.prepare_change_set(
+                            cs,
+                            false,
+                            None,
+                            encryption_key.clone(),
+                        )?;
+                        ctx.engine.apply_change_set(cs)?;
                     }
-                } else if let Err(err) = applier.exec_custom_log(&mut ctx, &custom) {
+                } else if let Err(err) = applier.exec_custom_log(ctx, &custom) {
                     // Only duplicated pre-split may fail, we can ignore this error.
                     warn!("{} failed to execute custom log {:?}", tag, err);
                 }
@@ -261,6 +271,18 @@ impl kvengine::RecoverHandler for RecoverHandler {
             applier.apply_state.applied_index_term = ctx.exec_log_term;
         }
         Ok(())
+    }
+}
+
+impl kvengine::RecoverHandler for RecoverHandler {
+    fn recover(
+        &self,
+        engine: &Engine,
+        shard: &Arc<Shard>,
+        meta: &ShardMeta,
+    ) -> kvengine::Result<()> {
+        let mut ctx = ApplyContext::new(engine.clone(), None);
+        self.recover_with_apply_ctx(&mut ctx, shard, meta)
     }
 }
 
@@ -382,11 +404,7 @@ impl kvengine::MetaIterator for RecoverHandler {
                 }
                 if let Some(black_list) = self.black_list.as_mut() {
                     let snap = cs.get_snapshot();
-                    if black_list.check_blocked(
-                        cs.shard_id,
-                        snap.get_outer_start(),
-                        snap.get_outer_end(),
-                    ) {
+                    if black_list.check_blocked(cs.shard_id, snap.get_outer_start()) {
                         warn!("region {} blocked by black list", cs.shard_id);
                         // Collect all file ids for blacklisted region.
                         snap.get_l0_creates().iter().for_each(|f| {

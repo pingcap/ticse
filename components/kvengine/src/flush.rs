@@ -200,7 +200,7 @@ impl Engine {
         let initial_flush = cs.mut_initial_flush();
         initial_flush.set_outer_start(task.range.outer_start.to_vec());
         initial_flush.set_outer_end(task.range.outer_end.to_vec());
-        initial_flush.set_inner_key_off(task.range.inner_key_off as u32);
+        initial_flush.set_inner_key_off(flush.shard_data.inner_key_off as u32);
         initial_flush.set_base_version(flush.base_version);
         initial_flush.set_data_sequence(flush.data_sequence);
         initial_flush.set_max_ts(flush.max_ts);
@@ -232,6 +232,7 @@ impl Engine {
             l0_ids.insert(l0.id());
             l0_create.set_smallest(l0.smallest().to_vec());
             l0_create.set_biggest(l0.biggest().to_vec());
+            l0_create.set_size(l0.size() as u32);
             initial_flush.mut_l0_creates().push(l0_create);
         }
         flush.shard_data.for_each_level(|cf, lvl| {
@@ -261,7 +262,9 @@ impl Engine {
             blob_create.set_biggest(blob.biggest_key().to_vec());
             initial_flush.mut_blob_creates().push(blob_create);
         }
-        if let Some(schema_file) = &flush.shard_data.schema_file {
+        if !self.opts.ignore_columnar_table_load
+            && let Some(schema_file) = &flush.shard_data.schema_file
+        {
             // After split, the schema file may not overlap the schema file anymore.
             if schema_file.overlap(
                 &task.range.outer_start,
@@ -374,7 +377,6 @@ impl Engine {
                 0,
                 checksum_type,
                 task.encryption_key.clone(),
-                task.range.prepend_keyspace_id(),
             );
             write_cf_builder.set_l0_version(m.get_version());
             let mut it = m.get_cf(WRITE_CF).new_iterator(false);
@@ -414,7 +416,6 @@ impl Engine {
             m.get_version(),
             checksum_type,
             task.encryption_key.clone(),
-            task.range.prepend_keyspace_id(),
         );
         for cf in l0_builder_start_cf..NUM_CFS {
             let skl = m.get_cf(cf);
@@ -462,6 +463,7 @@ impl Engine {
         l0_create.set_id(res.id);
         l0_create.set_smallest(mem::take(&mut res.smallest));
         l0_create.set_biggest(mem::take(&mut res.biggest));
+        l0_create.set_size(data_buf.len() as u32);
         (l0_create, data_buf.into())
     }
 

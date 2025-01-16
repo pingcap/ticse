@@ -218,7 +218,6 @@ pub(crate) async fn handle_load_data(
                     inner_key_off: None,
                     outer_key_prefix: vec![],
                     encryption_key: None,
-                    prepend_keyspace_id: None,
                     keyspace_id: None,
                 };
                 // step 1: on start, client call init task
@@ -391,7 +390,6 @@ impl LoadDataManager {
             inner_key_off: None,
             outer_key_prefix: vec![],
             encryption_key: None,
-            prepend_keyspace_id: None,
             keyspace_id: None,
         };
 
@@ -539,9 +537,8 @@ impl LoadDataManager {
     }
 
     pub(crate) fn delete(&self, task_id: &str) {
-        if let Some((_, scheduler)) = self.running_tasks.remove(task_id) {
+        if let Some(scheduler) = self.running_tasks.get(task_id) {
             scheduler.cancel("deleted".to_string());
-            scheduler.sender.send(LoadTaskMsg::Cleanup).unwrap();
         }
     }
 }

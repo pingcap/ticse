@@ -247,7 +247,6 @@ pub struct TaskContext {
     pub inner_key_off: Option<usize>,
     pub outer_key_prefix: Vec<u8>,
     pub encryption_key: Option<EncryptionKey>,
-    pub prepend_keyspace_id: Option<u32>,
     pub keyspace_id: Option<u32>,
 }
 
@@ -262,19 +261,22 @@ pub struct LoadTaskScheduler {
 
 impl LoadTaskScheduler {
     pub fn cancel(&self, err: String) {
-        warn!("canceled {}", err);
-
         let mut states = self.states.write().unwrap();
-        let check_point_store_mutex = Arc::clone(&self.checkpoint_store);
-        let mut check_point_store_guard = check_point_store_mutex.lock().unwrap();
-        check_point_store_guard
-            .update_cancel_and_errmsg(true, err.clone())
-            .unwrap();
+        if states.canceled {
+            return;
+        }
+        warn!("canceled {}", err);
         states.canceled = true;
-        states.error = err;
+        states.error = err.clone();
+        drop(states);
+
+        let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
+        checkpoint_guard
+            .update_cancel_and_errmsg(true, err)
+            .unwrap();
+        let task_id = &checkpoint_guard.checkpoint_ctx.task_id;
 
         let ts = Utc::now().timestamp();
-        let task_id = &check_point_store_guard.checkpoint_ctx.task_id;
         LOAD_DATA_TASK_STATE
             .with_label_values(&[task_id, "cancel"])
             .set(ts as f64);
@@ -542,7 +544,6 @@ impl LoadTaskWorker {
                         .task_ctx
                         .keyspace_id
                         .map(|keyspace_id| keyspace_id.to_string());
-                    std::thread::sleep(self.config.metrics_gather_interval);
                     remove_metrics(&self.task_ctx.task_id, keyspace_id);
                     return;
                 }
@@ -563,13 +564,9 @@ impl LoadTaskWorker {
                 GET_SHARD_META_TIMEOUT,
             ))?;
             let snapshot = shard_meta.get_snapshot();
-            let mut prepend_keyspace_id = None;
-            if snapshot.inner_key_off == 0 {
-                prepend_keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&snapshot.outer_start)
-            }
-            self.task_ctx.inner_key_off = Some(snapshot.inner_key_off as usize);
-            self.task_ctx.outer_key_prefix =
-                first_key.slice(..snapshot.inner_key_off as usize).to_vec();
+            let keyspace_id = self.task_ctx.keyspace_id.unwrap_or_default();
+            self.task_ctx.outer_key_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+            self.task_ctx.inner_key_off = Some(self.task_ctx.outer_key_prefix.len());
             self.task_ctx.encryption_key =
                 get_shard_property(ENCRYPTION_KEY, snapshot.get_properties()).map(|exported_key| {
                     self.ctx
@@ -577,7 +574,6 @@ impl LoadTaskWorker {
                         .decrypt_encryption_key(&exported_key)
                         .unwrap()
                 });
-            self.task_ctx.prepend_keyspace_id = prepend_keyspace_id;
         }
         Ok(())
     }
@@ -1183,7 +1179,6 @@ impl LoadTaskWorker {
         let um = UserMeta::new(self.task_ctx.start_ts, self.task_ctx.commit_ts);
         let mut val_buf = Value::encode_buf(0, &um.to_array(), self.task_ctx.commit_ts, &[]);
         let base_val_len = val_buf.len();
-        let prepend_keyspace_id = self.task_ctx.prepend_keyspace_id;
 
         self.ctx.runtime.spawn(async move {
             info!("{} start build sst file {}", task_id, file_id);
@@ -1194,7 +1189,6 @@ impl LoadTaskWorker {
                 ZSTD_COMPRESSION_LEVEL,
                 checksum_type,
                 encryption_key,
-                prepend_keyspace_id,
             );
             let mut entries = 0;
             let mut offset = 0;
@@ -1219,13 +1213,14 @@ impl LoadTaskWorker {
                 entries += 1;
             }
             batch.clear();
-            builder.finish(0, &mut batch);
+            let res = builder.finish(0, &mut batch);
             let data: Bytes = batch.into();
             let sst_meta = SstMeta {
                 id: file_id,
                 smallest: builder.get_smallest().to_vec(),
                 biggest: builder.get_biggest().to_vec(),
                 size: data.len(),
+                meta_offset: res.meta_offset,
                 uncompressed_size,
                 keys: entries,
             };
@@ -1760,6 +1755,7 @@ pub fn build_ingest_files(
         table_create.set_level(WRITE_CF_BOTTOM_LEVEL);
         table_create.set_smallest(sst_meta.smallest.clone());
         table_create.set_biggest(sst_meta.biggest.clone());
+        table_create.set_meta_offset(sst_meta.meta_offset);
         table_creates.push(table_create);
     }
     cs

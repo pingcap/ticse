@@ -2,6 +2,7 @@
 
 use std::{cmp, collections::HashMap, iter::Iterator};
 
+use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BytesMut};
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
@@ -13,12 +14,14 @@ use crate::{
     *,
 };
 
+// IMPORTANT: All fields MUST be reset.
 pub struct WriteBatch {
     shard_id: u64,
     cf_batches: [memtable::WriteBatch; NUM_CFS],
     properties: HashMap<String, BytesMut>,
     sequence: u64,
     switch_mem_table: bool,
+    update_inner_key_offset: bool,
 }
 
 impl Default for WriteBatch {
@@ -34,11 +37,23 @@ impl Default for WriteBatch {
             properties: HashMap::new(),
             sequence: 0,
             switch_mem_table: false,
+            update_inner_key_offset: false,
         }
     }
 }
 
 impl WriteBatch {
+    pub fn reset(&mut self, shard_id: u64) {
+        for wb in &mut self.cf_batches {
+            wb.reset();
+        }
+        self.shard_id = shard_id;
+        self.properties.clear();
+        self.sequence = 0;
+        self.switch_mem_table = false;
+        self.update_inner_key_offset = false;
+    }
+
     #[cfg(test)]
     pub(crate) fn new(shard_id: u64) -> Self {
         let mut wb = Self::default();
@@ -94,6 +109,10 @@ impl WriteBatch {
         self.switch_mem_table = true;
     }
 
+    pub fn set_update_inner_key_offset(&mut self) {
+        self.update_inner_key_offset = true;
+    }
+
     pub fn num_entries(&self) -> usize {
         let mut num = 0;
         for wb in &self.cf_batches {
@@ -102,18 +121,12 @@ impl WriteBatch {
         num
     }
 
-    pub fn reset(&mut self, shard_id: u64) {
-        for wb in &mut self.cf_batches {
-            wb.reset();
-        }
-        self.shard_id = shard_id;
-        self.sequence = 0;
-        self.properties.clear();
-        self.switch_mem_table = false;
-    }
-
     pub fn get_cf_mut(&mut self, cf: usize) -> &mut memtable::WriteBatch {
         &mut self.cf_batches[cf]
+    }
+
+    pub fn get_cf(&self, cf: usize) -> &memtable::WriteBatch {
+        &self.cf_batches[cf]
     }
 
     pub fn cf_len(&self, cf: usize) -> usize {
@@ -163,6 +176,12 @@ impl Engine {
         let version = shard.get_base_version() + wb.sequence;
         self.update_write_batch_version(wb, version);
         let mut data = shard.get_data();
+        if wb.update_inner_key_offset && data.prepend_keyspace_id().is_some() {
+            let mut data_builder = ShardDataBuilder::new(data.clone());
+            data_builder.set_inner_key_off(KEYSPACE_PREFIX_LEN);
+            shard.set_data(data_builder.build());
+            data = shard.get_data();
+        }
         let snap = shard.new_snap_access();
         let mut mem_tbl = data.get_writable_mem_table();
         for cf in 0..NUM_CFS {
@@ -252,7 +271,11 @@ impl Engine {
             self.refresh_shard_states(&shard);
         }
         store_u64(&shard.write_sequence, wb.sequence);
-        let size = mem_tbl.size();
+        let mut size = mem_tbl.size();
+        let skip_list_entries = mem_tbl.skip_list_entries();
+        if data.prepend_keyspace_id().is_some() {
+            size += (skip_list_entries * KEYSPACE_PREFIX_LEN) as u64;
+        }
         if wb.switch_mem_table || size > self.opts.max_mem_table_size {
             self.switch_mem_table(&shard, version, false);
             if let Err(err) = self.trigger_flush(&shard) {
@@ -331,7 +354,7 @@ impl Engine {
     fn update_write_batch_version(&self, wb: &mut WriteBatch, version: u64) {
         for cf in 0..NUM_CFS {
             if !CF_MANAGED[cf] {
-                wb.get_cf_mut(cf).iterate(|e, _| {
+                wb.get_cf_mut(cf).iterate_mut(|e, _| {
                     e.version = version;
                 });
             };

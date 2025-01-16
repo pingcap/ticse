@@ -46,6 +46,17 @@ impl WriteBatch {
         self.get_peer(peer_id, region_id).get_state(key)
     }
 
+    pub fn reset_truncated_idx(&mut self, peer_id: u64) -> Option<u64> {
+        let peer_batch = self.peers.get_mut(&peer_id)?;
+        let truncated_idx = peer_batch.truncated_idx;
+        if peer_batch.truncated_idx > 0 {
+            peer_batch.truncated_idx = 0;
+            Some(truncated_idx)
+        } else {
+            None
+        }
+    }
+
     pub fn clear_peer(&mut self, peer_id: u64) {
         self.peers.remove(&peer_id);
     }
@@ -73,6 +84,18 @@ impl WriteBatch {
         for (_, peer_batch) in other.peers {
             self.merge_peer(peer_batch);
         }
+    }
+
+    pub fn iterate_peer_states(&self, peer_id: u64, mut f: impl FnMut(&[u8], &[u8])) {
+        if let Some(peer_batch) = self.peers.get(&peer_id) {
+            for (k, v) in &peer_batch.states {
+                f(k.chunk(), v.chunk());
+            }
+        }
+    }
+
+    pub fn get_region_peer_map(&self) -> HashMap<u64, u64> {
+        self.peers.iter().map(|(k, v)| (v.region_id, *k)).collect()
     }
 }
 

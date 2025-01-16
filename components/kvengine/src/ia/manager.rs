@@ -2,6 +2,7 @@
 
 use std::{
     ops,
+    ops::Deref,
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -11,16 +12,17 @@ use std::{
 };
 
 use bytes::Bytes;
-use dashmap::mapref::entry::Entry;
-use engine_traits::GetObjectOptions;
-use tikv_util::time::Instant;
+use dashmap::DashMap;
+use tikv_util::{deadline::Deadline, time::Instant};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
-    dfs::{Dfs, FileType, S3Fs},
+    dfs,
+    dfs::{Dfs, FileType},
     ia::{
         queue::S3FifoHandle,
         types::{
-            FileSegmentData, FileSegmentIdent, GuardMap, LocalSegmentMap,
+            FileSegmentData, FileSegmentIdent, GuardMap, LocalSegmentMap, SegmentHandle,
             FILE_SEGMENT_DATA_IN_MEMORY,
         },
         util::{new_local_store, LocalStore},
@@ -29,14 +31,26 @@ use crate::{
     try_some,
 };
 
+/// `buf` can be empty, which means to request the specified range of data but
+/// do not actually read it. Used to prefetch segments from remote.
 pub(crate) struct ReadAt<'a> {
     buf: &'a mut [u8],
     offset: u64,
+
+    /// Get handle to keep underlying data available, even the segment is
+    /// evicted.
+    need_segment_handle: bool,
+    segment_handle: Option<SegmentHandle>,
 }
 
 impl<'a> ReadAt<'a> {
-    pub(crate) fn new(buf: &'a mut [u8], offset: u64) -> Self {
-        Self { buf, offset }
+    pub(crate) fn new(buf: &'a mut [u8], offset: u64, need_segment_handle: bool) -> Self {
+        Self {
+            buf,
+            offset,
+            need_segment_handle,
+            segment_handle: None,
+        }
     }
 
     pub(crate) fn start_off(&self) -> u64 {
@@ -50,11 +64,23 @@ impl<'a> ReadAt<'a> {
     fn read_from_segment_bytes(&mut self, ident: &FileSegmentIdent, seg_data: &Bytes) {
         let (start_off, end_off) = (self.start_off(), self.end_off());
         debug_assert!(
-            start_off < end_off && ident.start_off <= start_off && end_off <= ident.end_off
+            start_off <= end_off && ident.start_off <= start_off && end_off <= ident.end_off
         );
-        let seg_slice = seg_data
-            .slice((start_off - ident.start_off) as usize..(end_off - ident.start_off) as usize);
-        self.buf.copy_from_slice(&seg_slice);
+        if self.need_segment_handle {
+            let handle = SegmentHandle::from_bytes(ident.file_id, seg_data.clone());
+            self.set_handle(handle);
+        }
+        if !self.buf.is_empty() {
+            let seg_slice = seg_data.slice(
+                (start_off - ident.start_off) as usize..(end_off - ident.start_off) as usize,
+            );
+            self.buf.copy_from_slice(&seg_slice);
+        }
+    }
+
+    fn set_handle(&mut self, handle: SegmentHandle) {
+        let prev = self.segment_handle.replace(handle);
+        debug_assert!(prev.is_none());
     }
 }
 
@@ -78,6 +104,12 @@ pub struct IaManagerOptions {
     /// Used to handle the scene that a single request touch multiple slice of a
     /// segment and increase the freq unexpectedly.
     pub freq_update_interval: Duration,
+
+    pub dfs_concurrency: usize,
+    pub dfs_keyspace_concurrency: usize,
+
+    // The capacity of the file descriptor cache.
+    pub fd_cache_capacity: usize,
 }
 
 impl IaManagerOptions {
@@ -102,7 +134,7 @@ impl ops::Deref for IaManager {
 impl IaManager {
     pub async fn new(
         opts: IaManagerOptions,
-        s3fs: S3Fs,
+        fs: Arc<dyn dfs::Dfs>,
         runtime: tokio::runtime::Handle,
     ) -> Result<Self> {
         assert!(
@@ -111,7 +143,7 @@ impl IaManager {
         );
 
         info!("create IA manager"; "opts" => ?opts);
-        let main_store = new_local_store(opts.main_queue.path);
+        let main_store = new_local_store(opts.main_queue.path, opts.fd_cache_capacity);
         let segments = Arc::new(LocalSegmentMap::default());
         let segment_data_ctx = SegmentDataContext {
             segments: segments.clone(),
@@ -123,19 +155,25 @@ impl IaManager {
             opts.main_queue.cap,
             opts.segment_size,
             opts.freq_update_interval,
-            runtime,
+            runtime.clone(),
             segment_data_ctx,
         );
 
+        let dfs_concurrency = Arc::new(Semaphore::new(opts.dfs_concurrency));
+
         let core = Arc::new(IaManagerCore {
             segment_size: opts.segment_size,
-            s3fs,
+            fs,
+            runtime,
             main_store,
             loading_segments: Default::default(),
             segments,
             fifo,
             cache_hit_counter: Default::default(),
             cache_miss_counter: Default::default(),
+            dfs_concurrency,
+            dfs_keyspace_concurrency_limit: opts.dfs_keyspace_concurrency,
+            dfs_keyspace_concurrency: Default::default(),
         });
 
         let mgr = Self { core };
@@ -146,7 +184,8 @@ impl IaManager {
 
 pub struct IaManagerCore {
     segment_size: i64,
-    s3fs: S3Fs,
+    fs: Arc<dyn dfs::Dfs>,
+    runtime: tokio::runtime::Handle,
     main_store: Arc<dyn LocalStore>,
 
     loading_segments: GuardMap<FileSegmentIdent, ()>,
@@ -155,9 +194,21 @@ pub struct IaManagerCore {
     fifo: S3FifoHandle,
     cache_hit_counter: AtomicU64,
     cache_miss_counter: AtomicU64,
+
+    dfs_concurrency: Arc<Semaphore>,
+    dfs_keyspace_concurrency_limit: usize,
+    dfs_keyspace_concurrency: Arc<DashMap<u32 /* keyspace_id */, Arc<Semaphore>>>,
 }
 
 impl IaManagerCore {
+    pub fn enter_runtime(&self) -> tokio::runtime::EnterGuard<'_> {
+        self.runtime.enter()
+    }
+
+    pub fn get_dfs(&self) -> &dyn Dfs {
+        self.fs.deref()
+    }
+
     pub(crate) fn segment_size(&self) -> i64 {
         self.segment_size
     }
@@ -189,10 +240,12 @@ impl IaManagerCore {
         &self,
         ident: FileSegmentIdent,
         ftype: FileType,
-        mut read_at: ReadAt<'_>,
+        keyspace_id: Option<u32>,
+        deadline: Option<Deadline>,
+        read_at: &mut ReadAt<'_>,
     ) -> Result<()> {
         let (start_off, end_off) = (read_at.start_off(), read_at.end_off());
-        if start_off >= end_off || start_off < ident.start_off || ident.end_off < end_off {
+        if start_off > end_off || start_off < ident.start_off || ident.end_off < end_off {
             debug_assert!(
                 false,
                 "invalid range, segment {:?}, range: {}-{}",
@@ -206,7 +259,7 @@ impl IaManagerCore {
 
         let start_time = Instant::now_coarse();
         debug!("read segment"; "ident" => %ident, "start_off" => start_off, "end_off" => end_off);
-        if let Some(()) = self.read_segment_from_cache(&ident, &mut read_at)? {
+        if let Some(()) = self.read_segment_from_cache(&ident, read_at)? {
             debug!("read segment finished (cache hit)";
                 "ident" => %ident,
                 "elapsed" => ?start_time.saturating_elapsed());
@@ -217,7 +270,7 @@ impl IaManagerCore {
             let _loading_guard = self.loading_segments.get_locked(ident.clone()).await;
 
             // Check cache again. Another thread may have filled the cache.
-            if let Some(()) = self.read_segment_from_cache(&ident, &mut read_at)? {
+            if let Some(()) = self.read_segment_from_cache(&ident, read_at)? {
                 debug!("read segment finished (cache hit)";
                     "ident" => %ident,
                     "elapsed" => ?start_time.saturating_elapsed());
@@ -227,7 +280,9 @@ impl IaManagerCore {
                 return Ok(());
             }
 
-            let data = self.read_segment_from_remote(&ident, ftype).await?;
+            let data = self
+                .read_segment_from_remote(&ident, ftype, keyspace_id, deadline)
+                .await?;
             self.segments
                 .set_segment_data(ident.clone(), FileSegmentData::InMem(data.clone()));
 
@@ -250,17 +305,22 @@ impl IaManagerCore {
         &self,
         ident: &FileSegmentIdent,
         ftype: FileType,
+        keyspace_id: Option<u32>,
+        deadline: Option<Deadline>,
     ) -> Result<Bytes> {
-        // TODO: rate limit
+        let _permit = self.acquire_concurrency_permit(keyspace_id).await;
+        if deadline.is_some_and(|d| d.check().is_err()) {
+            return Err(Error::DeadlineExceeded(format!(
+                "acquire concurrency permit timeout: {ident}"
+            )));
+        }
 
-        let opts = GetObjectOptions {
-            start_off: Some(ident.start_off),
-            end_off: Some(ident.end_off),
-        };
-        let file_key = self.s3fs.file_key(ident.file_id, ftype);
-        let filename = format!("{ident}.seg");
-        let _enter = self.s3fs.get_runtime().enter();
-        Ok(self.s3fs.get_object(file_key, filename, opts).await?)
+        let opts = dfs::Options::default()
+            .with_type(ftype)
+            .with_start_off(ident.start_off)
+            .with_end_off(ident.end_off);
+        let _enter = self.fs.get_runtime().enter();
+        Ok(self.fs.read_file(ident.file_id, opts).await?)
     }
 
     fn read_segment_from_cache(
@@ -284,18 +344,90 @@ impl IaManagerCore {
         Ok(res)
     }
 
+    // Note: when `read_at.buf` is empty, the existence of segment is not checked.
     fn read_segment_from_local_store(
         &self,
         ident: &FileSegmentIdent,
         read_at: &mut ReadAt<'_>,
     ) -> Result<Option<()>> {
         debug!("read segment from local"; "ident" => %ident);
+        let local_filename = ident.local_filename();
+        if read_at.need_segment_handle {
+            match self.main_store.handle(ident.file_id, &local_filename)? {
+                Some(handle) => read_at.set_handle(handle),
+                None => return Ok(None),
+            }
+        }
+        if read_at.buf.is_empty() {
+            return Ok(Some(()));
+        }
         self.main_store.read_at(
             ident.file_id,
-            &ident.local_filename(),
+            &local_filename,
             read_at.buf,
             read_at.offset - ident.start_off,
         )
+    }
+
+    // Note: It's possible that the segment is of `SegmentData::InStore` but
+    // actually not existed. In such condition this method will still return
+    // true.
+    pub fn is_segment_cached(&self, ident: &FileSegmentIdent) -> bool {
+        self.segments.get_segment(ident).is_some()
+    }
+
+    pub async fn prefetch_segment(
+        &self,
+        ident: FileSegmentIdent,
+        ftype: FileType,
+        keyspace_id: u32,
+        deadline: Deadline,
+    ) -> Result<()> {
+        let mut buf: [u8; 0] = [];
+        let mut read_at = ReadAt::new(buf.as_mut_slice(), ident.start_off, false);
+        self.read_segment(
+            ident,
+            ftype,
+            Some(keyspace_id),
+            Some(deadline),
+            &mut read_at,
+        )
+        .await
+    }
+
+    pub async fn get_segment_handle(
+        &self,
+        ident: FileSegmentIdent,
+        ftype: FileType,
+    ) -> Result<SegmentHandle> {
+        let mut buf: [u8; 0] = [];
+        let mut read_at = ReadAt::new(buf.as_mut_slice(), ident.start_off, true);
+        self.read_segment(ident.clone(), ftype, None, None, &mut read_at)
+            .await?;
+        let handle = read_at.segment_handle.unwrap();
+        info!("get segment handle"; "ident" => ?ident, "ftype" => ?ftype, "handle" => ?handle);
+        Ok(handle)
+    }
+
+    pub async fn acquire_concurrency_permit(
+        &self,
+        keyspace_id: Option<u32>,
+    ) -> (Option<OwnedSemaphorePermit>, OwnedSemaphorePermit) {
+        let keyspace_permit = match keyspace_id {
+            Some(keyspace_id) => {
+                let sem = self
+                    .dfs_keyspace_concurrency
+                    .entry(keyspace_id)
+                    .or_insert_with(|| {
+                        Arc::new(Semaphore::new(self.dfs_keyspace_concurrency_limit))
+                    })
+                    .clone();
+                Some(sem.acquire_owned().await.unwrap())
+            }
+            None => None,
+        };
+        let global_permit = self.dfs_concurrency.clone().acquire_owned().await.unwrap();
+        (keyspace_permit, global_permit)
     }
 
     pub fn cache_hit_rate(&self) -> f64 {
@@ -379,22 +511,8 @@ impl SegmentDataContext {
         expected: &FileSegmentData,
         segment_data: Option<FileSegmentData>,
     ) -> std::result::Result<(), Option<FileSegmentData>> {
-        match self.segments.entry(ident) {
-            Entry::Occupied(mut entry) => {
-                let prev = entry.get();
-                if Self::is_pos_match(prev, expected) {
-                    if let Some(segment_data) = segment_data {
-                        entry.insert(segment_data);
-                    } else {
-                        entry.remove();
-                    }
-                    Ok(())
-                } else {
-                    Err(Some(prev.clone()))
-                }
-            }
-            Entry::Vacant(_) => Err(None),
-        }
+        self.segments
+            .compare_and_set(ident, expected, segment_data, Self::is_pos_match)
     }
 
     #[inline]
@@ -404,7 +522,7 @@ impl SegmentDataContext {
 
     #[inline]
     pub(crate) fn remove_segment_data(&self, ident: &FileSegmentIdent) -> Option<FileSegmentData> {
-        self.segments.remove(ident).map(|x| x.1)
+        self.segments.remove(ident)
     }
 
     #[inline]

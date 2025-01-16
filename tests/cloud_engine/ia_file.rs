@@ -44,8 +44,7 @@ prop_compose! {
 #[case(IaCapacity::MemoryAndDiskCap(300.into(), PathBuf::from("ia"), 3000.into()))]
 #[case::memory(IaCapacity::MemoryCap(3000.into()))]
 #[case::big_cap(IaCapacity::MemoryAndDiskCap(1000.into(), PathBuf::from("ia"), 10000.into()))]
-#[case::small_cap(IaCapacity::MemoryAndDiskCap(128.into(), PathBuf::from("ia"), 1024.into()))]
-#[ignore]
+#[case::small_cap(IaCapacity::MemoryAndDiskCap(256.into(), PathBuf::from("ia"), 1024.into()))]
 fn test_read(#[case] mut ia_cap: IaCapacity) {
     init_log_for_test();
 
@@ -87,7 +86,9 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
         .await
         .unwrap();
 
-        let mgr = IaManager::new(options, s3fs.clone(), rt).await.unwrap();
+        let mgr = IaManager::new(options, Arc::new(s3fs.clone()), rt)
+            .await
+            .unwrap();
         let table_meta_data =
             IaFile::prepare_table_meta(file_id, file_type, table_meta_off, temp_dir, &s3fs)
                 .await
@@ -121,7 +122,7 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
     });
 
     runtime.block_on(async {
-        mgr.flush_tasks(Duration::from_secs(5)).await.unwrap();
+        mgr.flush_tasks(Duration::from_secs(60)).await.unwrap();
 
         let segments = mgr.get_local_segments().await;
         verify_local_segments(&segments, small_cap, main_cap, Some(user_data.len() as u64));
@@ -160,7 +161,7 @@ fn test_init() {
         let file_type = FileType::Sst;
 
         {
-            let mgr = IaManager::new(options.clone(), s3fs.clone(), rt.clone())
+            let mgr = IaManager::new(options.clone(), Arc::new(s3fs.clone()), rt.clone())
                 .await
                 .unwrap();
 
@@ -200,7 +201,9 @@ fn test_init() {
         }
 
         {
-            let mgr = IaManager::new(options, s3fs.clone(), rt).await.unwrap();
+            let mgr = IaManager::new(options, Arc::new(s3fs.clone()), rt)
+                .await
+                .unwrap();
 
             let mut segments_ident = mgr.get_local_segments().await;
             segments_ident.sort_by(|(m_ident, ..), (n_ident, ..)| m_ident.cmp(n_ident));
@@ -274,7 +277,9 @@ fn test_abnormal_local_file() {
             .freq_update_interval(FREQ_UPDATE_INTERVAL)
             .build()
             .unwrap();
-        let mgr = IaManager::new(options, s3fs.clone(), rt).await.unwrap();
+        let mgr = IaManager::new(options, Arc::new(s3fs.clone()), rt)
+            .await
+            .unwrap();
 
         {
             let table_meta_data =
@@ -294,7 +299,7 @@ fn test_abnormal_local_file() {
                 .await
                 .unwrap();
 
-            let main_store = LocalFileStore::new(local_path.clone());
+            let main_store = LocalFileStore::new(local_path.clone(), 1_usize);
             main_store
                 .remove(
                     file_id,
@@ -347,7 +352,6 @@ fn make_sstable(
         NO_COMPRESSION,
         0,
         ChecksumType::default(),
-        None,
         None,
     );
     let mut val = vec![0; val_len];

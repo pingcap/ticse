@@ -394,7 +394,13 @@ impl EngineCore {
             &cs,
         );
         let mut builder = ShardDataBuilder::new(shard.get_data());
-        create_snapshot_tables(&mut builder, cs.get_snapshot(), &cs, self.opts.for_restore);
+        create_snapshot_tables(
+            &mut builder,
+            cs.get_snapshot(),
+            &cs,
+            self.opts.for_restore,
+            self.opts.ignore_columnar_table_load,
+        );
         // schema_file_id may be 0 after the columnar removed.
         let schema_file = (cs.get_snapshot().has_schema_meta()
             && cs.get_snapshot().get_schema_meta().get_file_id() != 0)
@@ -601,7 +607,6 @@ impl EngineCore {
             zstd_compression_lvl,
             checksum_type,
             shard.encryption_key.clone(),
-            shard.range.prepend_keyspace_id(),
         );
         let mut fids = vec![];
 
@@ -646,6 +651,7 @@ impl EngineCore {
                         l0_create.set_id(id);
                         l0_create.set_smallest(res.smallest);
                         l0_create.set_biggest(res.biggest);
+                        l0_create.set_size(buf.len() as u32);
                         ingest_files.mut_l0_creates().push(l0_create);
                     } else {
                         let mut tbl_create = kvenginepb::TableCreate::new();

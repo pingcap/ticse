@@ -6,6 +6,10 @@ use bytes::Bytes;
 use dashmap::{mapref::entry::Entry, DashMap};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
+#[cfg(feature = "debug-trace-ia-segments")]
+use crate::ia::debug::*;
+use crate::{metrics::ENGINE_IA_MANAGER_SEGMENTS_MEMORY_SIZE, table, table::file::InMemFile};
+
 /// The identifier of a file segment.
 #[repr(C)]
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -16,6 +20,14 @@ pub struct FileSegmentIdent {
 }
 
 impl FileSegmentIdent {
+    pub fn new(file_id: u64, start_off: u64, end_off: u64) -> Self {
+        Self {
+            file_id,
+            start_off,
+            end_off,
+        }
+    }
+
     pub(crate) fn fingerprint(&self) -> u32 {
         let ptr = unsafe {
             std::slice::from_raw_parts(self as *const _ as *const u8, std::mem::size_of::<Self>())
@@ -76,6 +88,15 @@ impl fmt::Debug for FileSegmentData {
     }
 }
 
+impl FileSegmentData {
+    pub fn memory_size(&self) -> i64 {
+        match self {
+            Self::InMem(data) => data.len() as i64,
+            Self::InStore => 0,
+        }
+    }
+}
+
 lazy_static::lazy_static! {
     pub static ref FILE_SEGMENT_DATA_IN_MEMORY: FileSegmentData = FileSegmentData::InMem(Bytes::new());
 }
@@ -83,14 +104,6 @@ lazy_static::lazy_static! {
 #[derive(Default)]
 pub(crate) struct LocalSegmentMap {
     core: DashMap<FileSegmentIdent, FileSegmentData>,
-}
-
-impl ops::Deref for LocalSegmentMap {
-    type Target = DashMap<FileSegmentIdent, FileSegmentData>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.core
-    }
 }
 
 impl LocalSegmentMap {
@@ -105,7 +118,72 @@ impl LocalSegmentMap {
         ident: FileSegmentIdent,
         segment_data: FileSegmentData,
     ) -> Option<FileSegmentData> {
-        self.core.insert(ident, segment_data)
+        #[cfg(feature = "debug-trace-ia-segments")]
+        trace_insert_segment_data(&ident, Some(&segment_data));
+
+        let mut memory_delta = segment_data.memory_size();
+        let prev = self.core.insert(ident.clone(), segment_data);
+
+        memory_delta -= prev.as_ref().map_or(0, |x| x.memory_size());
+        ENGINE_IA_MANAGER_SEGMENTS_MEMORY_SIZE.add(memory_delta);
+        #[cfg(feature = "debug-trace-ia-segments")]
+        trace_remove_segment_data(&ident, prev.as_ref());
+
+        prev
+    }
+
+    pub(crate) fn compare_and_set<F>(
+        &self,
+        ident: FileSegmentIdent,
+        expected: &FileSegmentData,
+        segment_data: Option<FileSegmentData>,
+        is_match: F,
+    ) -> std::result::Result<(), Option<FileSegmentData>>
+    where
+        F: FnOnce(&FileSegmentData, &FileSegmentData) -> bool,
+    {
+        match self.core.entry(ident.clone()) {
+            Entry::Occupied(mut entry) => {
+                let prev = entry.get();
+                if is_match(prev, expected) {
+                    #[cfg(feature = "debug-trace-ia-segments")]
+                    {
+                        trace_remove_segment_data(&ident, Some(&prev));
+                        trace_insert_segment_data(&ident, segment_data.as_ref());
+                    }
+
+                    let mut memory_delta = -prev.memory_size();
+                    if let Some(segment_data) = segment_data {
+                        memory_delta += segment_data.memory_size();
+                        entry.insert(segment_data);
+                    } else {
+                        entry.remove();
+                    }
+                    ENGINE_IA_MANAGER_SEGMENTS_MEMORY_SIZE.add(memory_delta);
+                    Ok(())
+                } else {
+                    Err(Some(prev.clone()))
+                }
+            }
+            Entry::Vacant(_) => Err(None),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn remove(&self, ident: &FileSegmentIdent) -> Option<FileSegmentData> {
+        let prev = self.core.remove(ident)?.1;
+        ENGINE_IA_MANAGER_SEGMENTS_MEMORY_SIZE.sub(prev.memory_size());
+
+        #[cfg(feature = "debug-trace-ia-segments")]
+        trace_remove_segment_data(&ident, Some(&prev));
+
+        Some(prev)
+    }
+
+    #[cfg(any(test, feature = "testexport"))]
+    #[inline]
+    pub(crate) fn iter(&self) -> dashmap::iter::Iter<'_, FileSegmentIdent, FileSegmentData> {
+        self.core.iter()
     }
 }
 
@@ -154,6 +232,34 @@ where
                 guard
             }
         }
+    }
+}
+
+pub struct SegmentHandle(Arc<dyn table::file::File>);
+
+impl fmt::Debug for SegmentHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SegmentHandle")
+            .field("file_id", &self.0.id())
+            .field("size", &self.0.size())
+            .finish()
+    }
+}
+
+impl SegmentHandle {
+    pub fn from_bytes(file_id: u64, bytes: Bytes) -> Self {
+        let f = InMemFile::new(file_id, bytes);
+        Self(Arc::new(f))
+    }
+
+    pub fn into_inner(self) -> Arc<dyn table::file::File> {
+        self.0
+    }
+}
+
+impl From<table::file::LocalFile> for SegmentHandle {
+    fn from(f: table::file::LocalFile) -> Self {
+        Self(Arc::new(f))
     }
 }
 

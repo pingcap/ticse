@@ -45,12 +45,13 @@ use tidb_query_datatype::{
 use tikv::coprocessor::{REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
+    deadline::Deadline,
     info,
     quota_limiter::QuotaLimiter,
 };
 use tipb::{Chunk, Executor, Expr, ExprType, ScalarFuncSig};
 
-use crate::{alloc_node_id, request_major_compaction, wait_for_keyspace_stats};
+use crate::{alloc_node_id, alloc_node_id_vec, request_major_compaction, wait_for_keyspace_stats};
 
 const FLAG_IGNORE_TRUNCATE: u64 = 1;
 const FLAG_TRUNCATE_AS_WARNING: u64 = 1 << 1;
@@ -2387,7 +2388,7 @@ impl<'a> DagTest<'a> {
             },
             pd,
         );
-        cluster.start_tikv_workers(1, TikvWorkerOptions::default());
+        cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
 
         let mut client = cluster.new_client_opt(ClusterClientOptions {
             txn_file_max_chunk_size: Some(1024),
@@ -2609,13 +2610,26 @@ impl<'a> DagTest<'a> {
         let tag = cloud_worker::get_cop_req_tag(&req);
         let f = tikv_util::init_task_local(async {
             let snap_access = SnapAccess::construct_snapshot(
-                tag,
+                &tag,
                 &self.snap_ctx,
                 &snapshot.memtable_rows,
                 &snapshot.cs,
             )
             .await
             .unwrap();
+
+            if self.snap_ctx.ia_ctx.is_enabled() {
+                tikv::coprocessor::prefetch_ia_remote_segments(
+                    &tag,
+                    &self.snap_ctx,
+                    &snap_access,
+                    req.get_ranges(),
+                    Deadline::from_now(Duration::from_secs(60)),
+                )
+                .await
+                .unwrap();
+            }
+
             let snap = RegionSnapshot::from_snapshot(snap_access);
 
             tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
@@ -2639,7 +2653,7 @@ impl<'a> DagTest<'a> {
         let snapshot = self.fetch_snapshot(start_ts, key_ranges);
         let f = async {
             SnapAccess::construct_snapshot(
-                "snapshot".to_string(),
+                "snapshot",
                 &self.snap_ctx,
                 &snapshot.memtable_rows,
                 &snapshot.cs,
@@ -2669,11 +2683,13 @@ impl<'a> DagTest<'a> {
                 .rt
                 .block_on(IaManager::new(
                     opts,
-                    self.ctx.s3fs.clone(),
+                    Arc::new(self.ctx.s3fs.clone()),
                     self.ctx.rt.handle().clone(),
                 ))
                 .unwrap();
-            IaCtx::Enabled(ia_mgr, Arc::new(path.join("meta")))
+            let meta_path = path.join("meta");
+            std::fs::create_dir_all(&meta_path).unwrap();
+            IaCtx::Enabled(ia_mgr, Arc::new(meta_path))
         } else {
             IaCtx::Disabled
         };

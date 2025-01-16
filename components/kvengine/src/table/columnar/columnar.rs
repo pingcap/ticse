@@ -2,6 +2,7 @@
 
 use std::{convert::TryInto, ops::Deref, sync::Arc};
 
+use aligned_vec::{avec, AVec};
 use bytes::{Buf, BufMut};
 use collections::HashMap;
 use protobuf::Message;
@@ -248,7 +249,7 @@ impl TableMeta {
             }
             columns.insert(col.col_info.get_column_id() as i32, Arc::new(col));
         }
-        let mut uncompressed_buf = vec![];
+        let mut uncompressed_buf = avec![];
         let compressed_handle_len = buf.get_u32_le() as usize;
         let compressed_handle_idx_buf = &buf[..compressed_handle_len];
         buf = &buf[compressed_handle_len..];
@@ -273,6 +274,57 @@ impl TableMeta {
     }
 }
 
+pub struct MinMaxIndex {
+    pub(crate) min_max: ColumnBuffer,
+    pub(crate) has_null_marks: Vec<u8>,
+    pub(crate) has_value_marks: Vec<u8>,
+}
+
+impl MinMaxIndex {
+    pub(crate) fn new(col_id: i32, fixed_size: usize, nullable: bool) -> Self {
+        let min_max = ColumnBuffer::new(col_id, fixed_size, nullable);
+        Self {
+            min_max,
+            has_null_marks: vec![],
+            has_value_marks: vec![],
+        }
+    }
+
+    pub(crate) fn push_value(&mut self, data: &[u8]) {
+        self.min_max.push_value(data);
+    }
+
+    pub(crate) fn push_null(&mut self) {
+        self.min_max.push_null();
+    }
+
+    pub(crate) fn push_has_null(&mut self, has_null: bool) {
+        self.has_null_marks.push(has_null as u8);
+    }
+
+    pub(crate) fn push_has_value(&mut self, has_value: bool) {
+        self.has_value_marks.push(has_value as u8);
+    }
+
+    pub(crate) fn parse(&mut self, mut buf: &[u8]) {
+        self.min_max.reset();
+        buf = self.min_max.parse(buf);
+        let length = self.min_max.length() / 2;
+        self.has_null_marks.clear();
+        self.has_null_marks.extend_from_slice(&buf[..length]);
+        buf = &buf[length..];
+        self.has_value_marks.clear();
+        self.has_value_marks.extend_from_slice(&buf[..length]);
+    }
+
+    pub(crate) fn write_to(&self, buf: &mut Vec<u8>) {
+        buf.clear();
+        self.min_max.append_to(buf);
+        buf.extend_from_slice(&self.has_null_marks);
+        buf.extend_from_slice(&self.has_value_marks);
+    }
+}
+
 pub struct ColumnMeta {
     pub(crate) col_info: ColumnInfo,
     pub(crate) fixed_size: usize,
@@ -280,7 +332,7 @@ pub struct ColumnMeta {
     // The length is number_of_packs + 1, the last element is the end offset of the last pack.
     pub(crate) pack_offsets: PackOffsets,
     // table level min-max, contains just two values, can be used to filter the whole file.
-    pub(crate) min_max: Option<ColumnBuffer>,
+    pub(crate) min_max: Option<MinMaxIndex>,
     pub(crate) compressed_min_max_pack: Vec<u8>,
 }
 
@@ -290,7 +342,7 @@ impl ColumnMeta {
         let fixed_size = get_fixed_size(&col_info);
         let nullable = col_info.get_flag() as u32 & FieldTypeFlag::NOT_NULL.bits() == 0;
         let min_max = (can_build_min_max(&col_info) && need_min_max)
-            .then(|| ColumnBuffer::new(col_id, fixed_size, nullable));
+            .then(|| MinMaxIndex::new(col_id, fixed_size, nullable));
         Self {
             col_info,
             fixed_size,
@@ -316,9 +368,9 @@ impl ColumnMeta {
         let min_max_opt = if min_max_idx_len > 0 {
             let compressed_min_max_idx_buf = &buf[..min_max_idx_len];
             buf = &buf[min_max_idx_len..];
-            let mut uncompressed_min_max_buf = vec![];
+            let mut uncompressed_min_max_buf = avec![];
             decompress_pack(compressed_min_max_idx_buf, &mut uncompressed_min_max_buf);
-            let mut min_max = ColumnBuffer::new(col_id, fixed_size, nullable);
+            let mut min_max = MinMaxIndex::new(col_id, fixed_size, nullable);
             min_max.parse(&uncompressed_min_max_buf);
             Some(min_max)
         } else {
@@ -802,7 +854,7 @@ impl ColumnBuffer {
         }
     }
 
-    pub(crate) fn parse(&mut self, mut uncompressed_pack: &[u8]) {
+    pub(crate) fn parse<'a>(&mut self, mut uncompressed_pack: &'a [u8]) -> &'a [u8] {
         let _pack_format = uncompressed_pack.get_u16();
         let _encoding_type = uncompressed_pack.get_u16();
         let length = uncompressed_pack.get_u32_le() as usize;
@@ -822,12 +874,18 @@ impl ColumnBuffer {
         uncompressed_pack = &uncompressed_pack[data_end_offset..];
         if self.nullable {
             self.nulls.truncate(0);
-            self.nulls.extend_from_slice(uncompressed_pack);
+            self.nulls.extend_from_slice(&uncompressed_pack[..length]);
+            uncompressed_pack = &uncompressed_pack[length..]
         }
+        uncompressed_pack
     }
 
     pub(crate) fn write_to(&self, buf: &mut Vec<u8>) {
         buf.clear();
+        self.append_to(buf);
+    }
+
+    pub(crate) fn append_to(&self, buf: &mut Vec<u8>) {
         buf.put_u16_le(PACK_FORMAT);
         buf.put_u16_le(ENCODING_TYPE_NONE);
         buf.put_u32_le(self.length() as u32);
@@ -1199,7 +1257,7 @@ pub(crate) fn get_primary_key(col_info: &ColumnInfo) -> bool {
     col_info.flag().contains(FieldTypeFlag::PRIMARY_KEY)
 }
 
-pub(crate) fn decompress_pack(mut compressed_pack: &[u8], out_buf: &mut Vec<u8>) {
+pub(crate) fn decompress_pack(mut compressed_pack: &[u8], out_buf: &mut AVec<u8>) {
     let check_sum_offset = compressed_pack.len() - 4;
     let checksum = (&compressed_pack[check_sum_offset..]).get_u32_le();
     compressed_pack = &compressed_pack[..check_sum_offset];

@@ -46,6 +46,7 @@ use raftstore::store::{
     util,
     util::{ChangePeerI, ConfChangeKind},
 };
+use rand::Rng;
 use tikv_util::{
     box_err, debug, error, info,
     store::{find_peer, find_peer_mut, remove_peer},
@@ -58,7 +59,10 @@ use txn_types::LockType;
 use super::*;
 use crate::{
     errors::*,
-    store::cmd_resp::{bind_term, err_resp},
+    store::{
+        cmd_resp::{bind_term, err_resp},
+        metrics::STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER,
+    },
     RaftRouter, RaftStoreRouter,
 };
 
@@ -193,6 +197,18 @@ pub(crate) struct Proposal {
 #[derive(Default)]
 pub struct ApplyMsgs {
     pub(crate) msgs: Vec<ApplyMsg>,
+}
+
+impl ApplyMsgs {
+    pub fn get_last_change_set(&self) -> Option<kvenginepb::ChangeSet> {
+        let last = self.msgs.last()?;
+        match last {
+            ApplyMsg::PendingSplit(cs) => Some(cs.clone()),
+            ApplyMsg::PrepareCommitMerge { source, .. } => Some(source.clone()),
+            ApplyMsg::PrepareChangeSet { cs, .. } => Some(cs.clone()),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) struct ApplyBatch {
@@ -637,6 +653,7 @@ impl Applier {
         ctx: &mut ApplyContext,
         cl: &CustomRaftLog<'_>,
     ) -> Result<(RaftCmdResponse, ApplyResult)> {
+        let mut observer = ctx.observer.take();
         let mut wb_ref = ctx.get_engine_wb(self.region.get_id());
         let wb = &mut wb_ref;
         let engine = &ctx.engine;
@@ -685,6 +702,14 @@ impl Applier {
                 if is_property_change_set(&cs) {
                     wb.set_property(cs.get_property_key(), cs.get_property_value());
                 }
+                if cs.has_major_compaction()
+                    && cs.get_major_compaction().get_update_inner_key_offset()
+                {
+                    wb.set_update_inner_key_offset();
+                    // When inner key offset is updated, the size of mem table will be changed.
+                    // So we need to clear the cached mem table state.
+                    self.clear_mem_table_state();
+                }
             }
             TYPE_RESOLVE_LOCK => cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
                 TYPE_COMMIT => self.commit_lock(engine, wb, k, ts, log_index),
@@ -714,7 +739,11 @@ impl Applier {
             _ => panic!("unknown custom log type"),
         }
         let mem_table_size = ctx.engine.write(wb);
+        if let Some(observer) = &mut observer {
+            observer.on_apply(self.region_id(), log_index, wb);
+        }
         drop(wb_ref);
+        ctx.observer = observer;
         let mem_states = self.mut_mem_table_state(engine);
         if mem_states.mem_table_size > 0 && mem_table_size == 0 {
             mem_states.set_switch_time(timer);
@@ -1492,8 +1521,13 @@ impl Applier {
         let region_id = self.region_id();
         self.mem_table_state.get_or_insert_with(|| {
             let shard = engine.get_shard(region_id).unwrap();
-            MemTableState::new(shard.get_writable_mem_table_size())
+            let max_mem_table_size = engine.opts.max_mem_table_size;
+            MemTableState::new(shard.get_writable_mem_table_size(), max_mem_table_size)
         })
+    }
+
+    fn clear_mem_table_state(&mut self) {
+        self.mem_table_state.take();
     }
 
     fn maybe_propose_switch_mem_table(&mut self, ctx: &mut ApplyContext, now: Instant) {
@@ -1512,6 +1546,8 @@ impl Applier {
                 .unwrap()
                 .send_command(req, Callback::None);
             self.mut_mem_table_state(&ctx.engine).proposed_time = Some(now);
+
+            STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER.inc();
         }
     }
 
@@ -1836,6 +1872,7 @@ pub(crate) fn is_property_change_set(cs: &kvenginepb::ChangeSet) -> bool {
 
 struct MemTableState {
     mem_table_size: u64,
+    max_mem_table_size: u64,
     init_time: Instant,
     last_switch_time: Option<Instant>,
     proposed_time: Option<Instant>,
@@ -1856,9 +1893,10 @@ const MAX_JITTER_SECONDS: u64 = 4096;
 const PROPOSE_SWITCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl MemTableState {
-    fn new(mem_table_size: u64) -> Self {
+    fn new(mem_table_size: u64, max_mem_table_size: u64) -> Self {
         Self {
             mem_table_size,
+            max_mem_table_size,
             init_time: Instant::now(),
             last_switch_time: None,
             proposed_time: None,
@@ -1875,6 +1913,12 @@ impl MemTableState {
             }
             // The proposal maybe failed for some reason, propose again.
             warn!("{} propose switch mem-table expired, propose again", tag);
+        }
+        if cfg!(debug_assertions) && self.max_mem_table_size < BYTES_MB {
+            // running in test mode, use probability algorithm to switch for better
+            // coverage.
+            let size_ratio = self.mem_table_size as f64 / self.max_mem_table_size as f64;
+            return size_ratio > 0.75 && rand::thread_rng().gen_bool(0.1);
         }
         // Avoid too many mem-tables flush at the same time.
         let jitter_seconds = self.mem_table_size % MAX_JITTER_SECONDS;
@@ -2043,7 +2087,7 @@ pub(crate) fn build_split_pb(
         } else if is_whole_keyspace_range(&raw_start, &raw_end)
             && !keyspace_encryption_keys.is_empty()
         {
-            let keyspace_id = ApiV2::get_u32_keyspace_id(ApiV2::get_keyspace_id(&raw_start));
+            let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&raw_start).unwrap_or_default();
             if let Some(encryption_key) = keyspace_encryption_keys.remove(&keyspace_id) {
                 props.mut_keys().push(ENCRYPTION_KEY.to_string());
                 props.mut_values().push(encryption_key);
@@ -2237,7 +2281,13 @@ pub(crate) struct ApplyRouter {}
 
 pub use kvengine::shard::TERM_KEY;
 
-pub(crate) struct ApplyContext {
+pub trait ApplyObserver: Send {
+    fn on_apply(&mut self, region_id: u64, log_index: u64, wb: &WriteBatch);
+
+    fn flush(&mut self);
+}
+
+pub struct ApplyContext {
     pub(crate) engine: kvengine::Engine,
     pub(crate) router: Option<RaftRouter>, // None in recover mode.
     pub(crate) exec_log_index: u64,
@@ -2247,6 +2297,7 @@ pub(crate) struct ApplyContext {
     wb: RefCell<WriteBatch>,
     pub(crate) apply_wait: LocalHistogram,
     pub(crate) apply_time: LocalHistogram,
+    pub(crate) observer: Option<Box<dyn ApplyObserver>>,
 }
 
 impl ApplyContext {
@@ -2259,7 +2310,16 @@ impl ApplyContext {
             wb: RefCell::new(WriteBatch::default()),
             apply_wait: APPLY_TASK_WAIT_TIME_HISTOGRAM.local(),
             apply_time: APPLY_TIME_HISTOGRAM.local(),
+            observer: None,
         }
+    }
+
+    pub fn set_apply_observer(&mut self, observer: Box<dyn ApplyObserver>) {
+        self.observer = Some(observer);
+    }
+
+    pub fn take_apply_observer(&mut self) -> Option<Box<dyn ApplyObserver>> {
+        self.observer.take()
     }
 
     pub(crate) fn get_engine_wb(&self, region_id: u64) -> RefMut<'_, WriteBatch> {
@@ -2268,7 +2328,7 @@ impl ApplyContext {
         wb
     }
 
-    pub fn finish_for(&self, applier: &mut Applier, results: VecDeque<ExecResult>) {
+    pub(crate) fn finish_for(&self, applier: &mut Applier, results: VecDeque<ExecResult>) {
         if let Some(router) = &self.router {
             let apply_res = MsgApplyResult {
                 peer_id: applier.id(),
@@ -2511,7 +2571,7 @@ mod tests {
             Case::new(1).check_at(25 * 60 * 60).result(true),
         ];
         for case in cases {
-            let mut states = MemTableState::new(case.size_kb * 1024);
+            let mut states = MemTableState::new(case.size_kb * 1024, BYTES_MB);
             states.proposed_time = case
                 .propose_time
                 .map(|secs| Instant::now() + Duration::from_secs(secs));
