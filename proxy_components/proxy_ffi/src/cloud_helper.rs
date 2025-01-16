@@ -1,7 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    any::Any,
     path::PathBuf,
     sync::{Arc, RwLock},
     time::Duration,
@@ -16,7 +15,7 @@ use engine_traits::CF_RAFT;
 use hyper::{Body, Request};
 use kvengine::{
     context::{IaCtx, SnapCtx},
-    dfs::{self, Dfs, S3Fs},
+    dfs::{self, Dfs},
     ia::{manager::IaManager, util::IaConfig},
     table::{
         columnar::{
