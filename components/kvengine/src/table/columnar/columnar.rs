@@ -312,7 +312,7 @@ impl MinMaxIndex {
         self.min_max.length() / 2
     }
 
-    pub(crate) fn parse(&mut self, mut buf: &[u8]) {
+    pub(crate) fn parse<'a>(&'a mut self, mut buf: &'a [u8]) {
         let length = buf.get_u32_le() as usize;
         self.min_max.reset();
         buf = self.min_max.parse(buf);
@@ -321,7 +321,6 @@ impl MinMaxIndex {
         buf = &buf[length..];
         self.has_value_marks.clear();
         self.has_value_marks.extend_from_slice(&buf[..length]);
-        buf = &buf[length..];
     }
 
     pub(crate) fn write_to(&self, buf: &mut Vec<u8>) {
@@ -862,7 +861,7 @@ impl ColumnBuffer {
         }
     }
 
-    pub(crate) fn parse(&mut self, mut uncompressed_pack: &[u8]) -> &[u8] {
+    pub(crate) fn parse<'a>(&'a mut self, mut uncompressed_pack: &'a [u8]) -> &'a [u8] {
         let _pack_format = uncompressed_pack.get_u16();
         let _encoding_type = uncompressed_pack.get_u16();
         let length = uncompressed_pack.get_u32_le() as usize;
