@@ -325,8 +325,8 @@ impl MinMaxIndex {
 
     pub(crate) fn write_to(&self, buf: &mut Vec<u8>) {
         buf.clear();
-        self.min_max.append_to(buf);
         buf.put_u32_le(self.length() as u32);
+        self.min_max.append_to(buf);
         buf.extend_from_slice(&self.has_null_marks);
         buf.extend_from_slice(&self.has_value_marks);
     }
