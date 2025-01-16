@@ -1358,7 +1358,3 @@ impl ColumnarLevels {
         self.levels.iter_mut().for_each(|l| l.files.retain(&f));
     }
 }
-
-pub fn make_aligned_buf() {
-
-}
