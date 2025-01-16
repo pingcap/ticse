@@ -126,18 +126,6 @@ impl CfTableCore {
         self.tbls.iter().map(|t| t.size() as u64).sum()
     }
 
-    #[cfg(feature = "debug-trace-mem-table")]
-    pub fn skl_and_txn_files_size(&self) -> (u64 /* skl_size */, u64 /* txn_files_size */) {
-        self.tbls
-            .iter()
-            .fold((0, 0), |(skl_size, txn_files_size), t| {
-                (
-                    skl_size + t.skl_size() as u64,
-                    txn_files_size + t.txn_files_size() as u64,
-                )
-            })
-    }
-
     pub fn skip_list_entries(&self) -> usize {
         self.tbls.iter().map(|t| t.skip_list_entries()).sum()
     }
@@ -188,5 +176,19 @@ impl CfTableCore {
             self.tbls[WRITE_CF].data_max_ts(),
             self.tbls[EXTRA_CF].data_max_ts(),
         )
+    }
+}
+
+#[cfg(feature = "debug-trace-mem-table")]
+impl CfTableCore {
+    pub fn skl_and_txn_files_size(&self) -> (u64 /* skl_size */, u64 /* txn_files_size */) {
+        self.tbls
+            .iter()
+            .fold((0, 0), |(skl_size, txn_files_size), t| {
+                (
+                    skl_size + t.skl_size() as u64,
+                    txn_files_size + t.txn_files_size() as u64,
+                )
+            })
     }
 }
