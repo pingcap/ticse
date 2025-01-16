@@ -305,8 +305,8 @@ impl CloudHelper {
             } else {
                 0
             };
-            // Deprecated, set to 4.
-            let inner_key_off = 4;
+            // Set to 4 when the region belongs to a keyspace, otherwise set to 0.
+            let inner_key_off = if keyspace_id == 0 { 0 } else { 4 };
             snap.set_outer_start(outer_start);
             snap.set_outer_end(outer_end);
             snap.set_inner_key_off(inner_key_off as u32);
