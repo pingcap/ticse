@@ -1946,7 +1946,7 @@ impl<'a> PreprocessRef<'a> {
             "region" => tag,
             "max_ts" => shard_meta.max_ts,
         );
-        // During the cs process of updating the storage class property, we incidentally
+        // During the cs process of updating the storage class property, we instantly
         // reload all the existing files `reload_snap`.
         // After cs of updating the storage class property, the new files of other cs
         // will be directly loaded according to the target storage class
