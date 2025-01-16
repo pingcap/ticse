@@ -29,7 +29,6 @@ use tidb_query_datatype::{
         },
         Datum,
     },
-    expr::EvalContext,
     FieldTypeFlag, FieldTypeTp,
 };
 use tikv_util::codec::{
@@ -1174,7 +1173,6 @@ impl ColumnarRowTableReader {
             }
             if let Some((start, end)) = row_slice.search_in_non_null_ids(col_id).unwrap() {
                 let col_val = &values[start..end];
-                // TODO: for debug
                 if let Err(e) = Self::push_col_buf_with_field_type(col_buf, col_info, col_val) {
                     error!(
                         "decode_row_columns_v2: {:?}, col_info col_id: {}, col_buf col_id: {}, tp: {}, offset: {}, val_len: {}, key: {:?}, schema: {:?}",
@@ -1187,11 +1185,7 @@ impl ColumnarRowTableReader {
                         key,
                         self.schema
                     );
-                    if let Some(default_val) = &self.default_vals[offset] {
-                        col_buf.push_value(default_val);
-                    } else {
-                        col_buf.push_null();
-                    }
+                    return Err(table::Error::Other(e.to_string()));
                 }
             } else if !self.is_int_handle && get_primary_key(col_info) {
                 // get value from common handle
@@ -1200,7 +1194,6 @@ impl ColumnarRowTableReader {
                 for &pk_col_id in &self.schema.pk_col_ids {
                     let (datum, remain) = datum::split_datum(common_handle, false).unwrap();
                     if pk_col_id == col_id {
-                        // TODO: for debug
                         if let Err(e) = Self::push_col_buf_with_datum(col_buf, col_info, datum) {
                             error!(
                                 "decode_row_columns_v2 pk: {:?}, col_info col_id: {}, col_buf col_id: {}, tp: {}, offset: {}, val_len: {}, key: {:?}, schema: {:?}",
@@ -1213,11 +1206,7 @@ impl ColumnarRowTableReader {
                                 key,
                                 self.schema
                             );
-                            if let Some(default_val) = &self.default_vals[offset] {
-                                col_buf.push_value(default_val);
-                            } else {
-                                col_buf.push_null();
-                            }
+                            return Err(table::Error::Other(e.to_string()));
                         }
                         break;
                     }
