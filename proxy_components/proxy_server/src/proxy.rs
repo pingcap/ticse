@@ -286,6 +286,7 @@ pub unsafe fn run_proxy(
                 .long("blacklist-file")
                 .help("blacklist file contains keyspace id list in json format")
                 .required(false)
+                .takes_value(true),
         )
         .arg(
             Arg::with_name("memory-limit-size")
