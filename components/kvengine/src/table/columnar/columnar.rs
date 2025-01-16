@@ -1,7 +1,7 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{convert::TryInto, ops::Deref, sync::Arc};
-
+use aligned_vec::{avec, AVec};
 use bytes::{Buf, BufMut};
 use collections::HashMap;
 use protobuf::Message;
@@ -248,7 +248,7 @@ impl TableMeta {
             }
             columns.insert(col.col_info.get_column_id() as i32, Arc::new(col));
         }
-        let mut uncompressed_buf = vec![];
+        let mut uncompressed_buf = aligned_vec::AVec::new(4);
         let compressed_handle_len = buf.get_u32_le() as usize;
         let compressed_handle_idx_buf = &buf[..compressed_handle_len];
         buf = &buf[compressed_handle_len..];
@@ -375,7 +375,7 @@ impl ColumnMeta {
         let min_max_opt = if min_max_idx_len > 0 {
             let compressed_min_max_idx_buf = &buf[..min_max_idx_len];
             buf = &buf[min_max_idx_len..];
-            let mut uncompressed_min_max_buf = vec![];
+            let mut uncompressed_min_max_buf = avec![];
             decompress_pack(compressed_min_max_idx_buf, &mut uncompressed_min_max_buf);
             let mut min_max = MinMaxIndex::new(col_id, fixed_size, nullable);
             min_max.parse(&uncompressed_min_max_buf);
@@ -1262,7 +1262,7 @@ pub(crate) fn get_primary_key(col_info: &ColumnInfo) -> bool {
     col_info.flag().contains(FieldTypeFlag::PRIMARY_KEY)
 }
 
-pub(crate) fn decompress_pack(mut compressed_pack: &[u8], out_buf: &mut Vec<u8>) {
+pub(crate) fn decompress_pack(mut compressed_pack: &[u8], out_buf: &mut AVec<u8>) {
     let check_sum_offset = compressed_pack.len() - 4;
     let checksum = (&compressed_pack[check_sum_offset..]).get_u32_le();
     compressed_pack = &compressed_pack[..check_sum_offset];
@@ -1355,4 +1355,8 @@ impl ColumnarLevels {
     pub(crate) fn retain(&mut self, f: impl Fn(&ColumnarFile) -> bool) {
         self.levels.iter_mut().for_each(|l| l.files.retain(&f));
     }
+}
+
+pub fn make_aligned_buf() {
+
 }
