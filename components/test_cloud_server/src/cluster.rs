@@ -271,10 +271,7 @@ impl ServerCluster {
 
     // Stop node gracefully.
     pub fn stop_node(&mut self, node_id: u16) {
-        if let Some(node) = self.servers.remove(&node_id) {
-            // Force stop node to cover the case wal chunk recovery.
-            node.force_stop(false);
-        }
+        self.stop_node_force(node_id, false);
     }
 
     // Stop node without flush rfengine dfs worker if force is true. Used to cover
@@ -283,6 +280,7 @@ impl ServerCluster {
         if let Some(node) = self.servers.remove(&node_id) {
             let store_id = node.get_store_id();
             info!("node stopping"; "node" => node_id, "store" => store_id, "force" => force);
+
             let start_time = Instant::now_coarse();
             node.force_stop(force);
             info!("node stopped"; "node" => node_id, "takes" => ?start_time.saturating_elapsed());
@@ -563,7 +561,7 @@ impl ServerCluster {
         stats
     }
 
-    pub fn find_shard_with_stats<F>(&self, mut f: F) -> Option<ShardStats>
+    pub fn find_shard_with_stats<F>(&self, mut f: F) -> Option<(u64 /* store_id */, ShardStats)>
     where
         F: FnMut(u64 /* store_id */, &ShardStats) -> bool, // found
     {
@@ -573,7 +571,7 @@ impl ServerCluster {
             for shard in kv_engine.get_all_shard_id_vers() {
                 if let Some(stats) = kv_engine.get_shard_stat_opt(shard.id) {
                     if f(store_id, &stats) {
-                        return Some(stats);
+                        return Some((store_id, stats));
                     }
                 }
             }
@@ -862,7 +860,7 @@ impl ServerCluster {
     pub fn request_major_compaction(
         &self,
         target: MajorCompactionTarget,
-        permit_not_found: bool,
+        allow_not_found: bool,
         timeout: Duration,
     ) {
         let prefix = "major_compact=true";
@@ -891,7 +889,7 @@ impl ServerCluster {
                 security_mgr,
                 store,
                 query.clone(),
-                permit_not_found,
+                allow_not_found,
                 timeout,
             )));
         }
@@ -902,7 +900,7 @@ impl ServerCluster {
         security_mgr: Arc<SecurityManager>,
         store: Store,
         query: String,
-        permit_not_found: bool,
+        allow_not_found: bool,
         timeout: Duration,
     ) {
         let store_id = store.id;
@@ -922,7 +920,7 @@ impl ServerCluster {
                     })?;
                     let status = resp.status();
                     let is_success = status.is_success()
-                        || (permit_not_found && resp.status() == http::StatusCode::NOT_FOUND);
+                        || (allow_not_found && resp.status() == http::StatusCode::NOT_FOUND);
                     let resp_data = hyper::body::to_bytes(resp.into_body()).await.unwrap();
                     assert!(
                         is_success,

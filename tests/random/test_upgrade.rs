@@ -87,6 +87,8 @@ fn test_random_upgrade() {
     let worker_configs = cluster.tikv_worker_configs().clone();
     let server_configs = cluster.get_node_configs().clone();
 
+    let cluster = RefCell::new(cluster);
+
     // Before upgrade.
     let start_time = Instant::now_coarse();
     while start_time.saturating_elapsed() < upgrade_switches.test_dur_before_upgrade.0 {
@@ -94,15 +96,13 @@ fn test_random_upgrade() {
     }
     info!("before upgrade: finished"; "stats" => ?WorkloadStats::collect());
 
-    let cluster = RefCell::new(cluster);
-
     // Upgrade.
     switch_workers_version(
         Workers::TikvWorkers(&tikv_workers),
         Workers::ServerCluster(&cluster),
         &worker_configs,
     );
-    switch_tikv_servers_version(
+    switch_servers_version(
         Servers::TikvServers(&tikv_servers),
         Servers::ServerCluster(&cluster),
         |_, _| {},
@@ -124,7 +124,7 @@ fn test_random_upgrade() {
         Workers::TikvWorkers(&tikv_workers),
         &worker_configs,
     );
-    switch_tikv_servers_version(
+    switch_servers_version(
         Servers::ServerCluster(&cluster),
         Servers::TikvServers(&tikv_servers),
         |_, _| {},
@@ -146,7 +146,7 @@ fn test_random_upgrade() {
         Workers::ServerCluster(&cluster),
         &worker_configs,
     );
-    switch_tikv_servers_version(
+    switch_servers_version(
         Servers::TikvServers(&tikv_servers),
         Servers::ServerCluster(&cluster),
         |_, _| {},
@@ -156,8 +156,7 @@ fn test_random_upgrade() {
     );
 
     // Enable `update_inner_key_offset`.
-    switch_tikv_servers_version(
-        Servers::ServerCluster(&cluster),
+    update_servers_configs(
         Servers::ServerCluster(&cluster),
         |_, conf| {
             conf.enable_inner_key_offset = true;
@@ -208,7 +207,7 @@ fn test_random_upgrade() {
         {
             random_node_restart(&mut cluster);
         }
-        info!("major compaction: finished"; "stats" => ?WorkloadStats::collect());
+        info!("after major compaction: finished"; "stats" => ?WorkloadStats::collect());
     }
 
     // Finish.
@@ -216,10 +215,7 @@ fn test_random_upgrade() {
     running.stop();
     block_on(futures::future::try_join_all(async_handles)).unwrap();
 
-    // Start cluster again for `verify_cluster`.
-    // Uncomment if `ServerCluster` is NOT up.
-    // start_cluster_for_verify(&tikv_servers, &mut cluster, pd_ctl.as_ref());
-
+    // NOTE: Start cluster for verify it's NOT up.
     runtime.block_on(async {
         // Make stats stable
         info!("stop TiDB and schedulers");
@@ -315,10 +311,8 @@ fn prepare_cluster(
         tikv_servers.start_node(node_id, &update_conf_fn);
         block_on(tikv_servers.must_healthy(node_id, WAIT_TIKV_SERVER_HEALTHY_TIMEOUT));
     }
-    for node in tikv_servers.configs() {
-        let node_id = *node.key();
-        let conf = node.value();
-        cluster.update_node_config(node_id, conf.clone());
+    for (node_id, conf) in tikv_servers.configs() {
+        cluster.update_node_config(node_id, conf);
     }
 
     // Start tikv-workers.
@@ -403,7 +397,7 @@ fn switch_workers_version(
     info!("tikv-worker: switch version finished"; "from" => from.tag(), "to" => to.tag());
 }
 
-fn switch_tikv_servers_version<F>(
+fn switch_servers_version<F>(
     from: Servers<'_>,
     to: Servers<'_>,
     update_conf: F,
@@ -418,7 +412,7 @@ fn switch_tikv_servers_version<F>(
     assert_eq!(nodes.len(), NODES_COUNT);
     for node_id in nodes {
         // Sleep first to have longer test duration for different version between
-        // tikv-server & tikv-worker.
+        // servers & workers.
         std::thread::sleep(TIKV_STORE_RESTART_INTERVAL);
 
         let conf = configs.get(&node_id).unwrap();
@@ -456,6 +450,25 @@ fn switch_tikv_servers_version<F>(
         );
     }
     info!("tikv-server: switch version finished"; "from" => from.tag(), "to" => to.tag());
+}
+
+fn update_servers_configs<F>(
+    servers: Servers<'_>,
+    update_conf: F,
+    configs: &HashMap<u16, TikvConfig>,
+    pd_ctl: &PdControl,
+    upgrade_switches: &UpgradeTestSwitches,
+) where
+    F: Fn(u16, &mut TikvConfig),
+{
+    switch_servers_version(
+        servers.clone(),
+        servers,
+        update_conf,
+        configs,
+        pd_ctl,
+        upgrade_switches,
+    );
 }
 
 enum Workers<'a> {
@@ -500,6 +513,7 @@ impl<'a> Workers<'a> {
     }
 }
 
+#[derive(Clone)]
 enum Servers<'a> {
     TikvServers(&'a TikvServers),
     ServerCluster(&'a RefCell<ServerCluster>),
@@ -565,32 +579,6 @@ impl<'a> Servers<'a> {
     }
 }
 
-#[allow(dead_code)]
-fn start_cluster_for_verify(
-    tikv_servers: &TikvServers,
-    cluster: &mut ServerCluster,
-    pd_ctl: &PdControl,
-) {
-    block_on(tikv_servers.must_all_healthy(CHECK_HEALTHY_TIMEOUT));
-    let nodes = tikv_servers.get_all_nodes();
-    for node_id in nodes {
-        info!("final: stop old version"; "node_id" => node_id);
-        let exit_status = tikv_servers.stop_node(node_id, false);
-        if !exit_status.success() {
-            panic!(
-                "tikv-server exit with error, node_id {}, exit_status {:?}",
-                node_id, exit_status
-            );
-        }
-
-        info!("final: start new version"; "node_id" => ?node_id);
-        cluster.start_node(node_id, |_, _| {});
-        let store_id = cluster.get_store_id(node_id);
-        must_wait_store_state("final: wait for store is up", pd_ctl, store_id, store_is_up);
-    }
-    info!("tikv-server: final startup finished");
-}
-
 fn random_tikv_servers_restart(tikv_servers: &TikvServers) {
     let mut rng = thread_rng();
 
@@ -605,10 +593,6 @@ fn random_tikv_servers_restart(tikv_servers: &TikvServers) {
 fn wait_for_keyspace_prefix_tables_compacted_and_retry(cluster: &ServerCluster) {
     let mut last_retry_time = Instant::now_coarse();
     let mut keyspace_prefix_regions = vec![];
-
-    let has_keyspace_prefix_tables =
-        |_, stats: &ShardStats| -> bool { stats.keyspace_prefix_tables > 0 };
-
     try_wait_result(
         || {
             if last_retry_time.saturating_elapsed() > Duration::from_secs(10) {
@@ -636,7 +620,7 @@ fn wait_for_keyspace_prefix_tables_compacted_and_retry(cluster: &ServerCluster) 
                 last_retry_time = Instant::now_coarse();
             }
 
-            match cluster.find_shard_with_stats(has_keyspace_prefix_tables) {
+            match cluster.find_shard_with_stats(|_, stats| stats.keyspace_prefix_tables > 0) {
                 None => Ok(()),
                 Some(stats) => Err(stats),
             }

@@ -64,8 +64,11 @@ impl TikvServers {
         &self.tag
     }
 
-    pub fn configs(&self) -> &DashMap<u16 /* node_id */, TikvConfig> {
-        &self.confs
+    pub fn configs(&self) -> HashMap<u16 /* node_id */, TikvConfig> {
+        self.confs
+            .iter()
+            .map(|r| (*r.key(), r.value().clone()))
+            .collect()
     }
 
     pub fn start_node<F>(&self, node_id: u16, update_conf: F)

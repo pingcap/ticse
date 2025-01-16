@@ -1,17 +1,13 @@
 ARG TIDB_VERSION=v7.5.0
 ARG PD_VERSION=v8.1.0
+ARG TIKV_VERSION
 ARG TIFLASH_VERSION=v7.5.0
-
-ARG TIKV_OLD_VERSION
-ARG TIKV_NEW_VERSION=v7.5.0
 
 FROM hub-new.pingcap.net/keyspace/tidb:${TIDB_VERSION} as tidb
 FROM hub-new.pingcap.net/keyspace/pd:${PD_VERSION} as pd
+FROM hub-new.pingcap.net/keyspace/tikv-cse:${TIKV_VERSION} as tikv-server
 FROM hub-new.pingcap.net/keyspace/tiflash:${TIFLASH_VERSION} as tiflash
 FROM hub-new.pingcap.net/kvaas/go-tpc:small-size as go-tpc
-
-FROM hub-new.pingcap.net/keyspace/tikv-cse:${TIKV_OLD_VERSION} as tikv-old
-FROM hub-new.pingcap.net/keyspace/tikv-cse:${TIKV_NEW_VERSION} as tikv-new
 
 FROM amazonlinux:2023.5.20241001.1
 RUN dnf update -y && dnf install -y \
@@ -23,20 +19,14 @@ RUN dnf update -y && dnf install -y \
 
 COPY --from=tidb /tidb-server /tidb-server
 COPY --from=pd /pd-server /pd-server
+COPY --from=tikv-server /tikv-server /tikv-server
+COPY --from=tikv-server /tikv-worker /tikv-worker
 COPY --from=tiflash /tiflash /tiflash
 COPY --from=go-tpc /go-tpc /go-tpc
 
-COPY --from=tikv-old /tikv-server /tikv-server-old
-COPY --from=tikv-old /tikv-worker /tikv-worker-old
-COPY --from=tikv-new /tikv-server /tikv-server-new
-COPY --from=tikv-new /tikv-worker /tikv-worker-new
-
 ENV TIDB_BIN=/tidb-server
 ENV PD_BIN=/pd-server
+ENV TIKV_SERVER_BIN=/tikv-server
+ENV TIKV_WORKER_BIN=/tikv-worker
 ENV TIFLASH_BIN=/tiflash/tiflash
 ENV TPC_BIN=/go-tpc
-
-ENV TIKV_SERVER_BIN_OLD=/tikv-server-old
-ENV TIKV_WORKER_BIN_OLD=/tikv-worker-old
-ENV TIKV_SERVER_BIN_NEW=/tikv-server-new
-ENV TIKV_WORKER_BIN_NEW=/tikv-worker-new

@@ -15,7 +15,7 @@ LOG_PATH=""
 PATH_SUFFIX=""
 TESTNAME="all"
 TIDB_VERSION="v7.5.0"
-TIKV_OLD_VERSION=""
+TIKV_VERSION=""
 REBUILD_IMAGE=1
 declare -a RUN_ARGS
 RUN_ARGS=()
@@ -60,8 +60,8 @@ while [[ $# -gt 0 ]]; do
 		TIDB_VERSION="$2"
 		shift
 		;;
-	--tikv-old-version)
-		TIKV_OLD_VERSION="$2"
+	--tikv-version)
+		TIKV_VERSION="$2"
 		shift
 		;;
 	--no-rebuild-image)
@@ -141,13 +141,13 @@ if [ "$TESTNAME" = "with_tidb" ]; then
 	docker build $BUILD_IMAGE_ARGS -t random-tidb --build-arg TIDB_VERSION="$TIDB_VERSION" - <Dockerfile.tidb
 	IMAGE="random-tidb"
 elif [ "$TESTNAME" = "upgrade" ]; then
-  if [ -z "$TIKV_OLD_VERSION" ]; then
-    echo "ERROR: --tikv-old-version is required for upgrade test"
+  if [ -z "$TIKV_VERSION" ]; then
+    echo "ERROR: --tikv-version is required for upgrade test"
     exit 1
   fi
 	docker build $BUILD_IMAGE_ARGS -t random-upgrade \
 	  --build-arg TIDB_VERSION="$TIDB_VERSION" \
-	  --build-arg TIKV_OLD_VERSION="$TIKV_OLD_VERSION" \
+	  --build-arg TIKV_VERSION="$TIKV_VERSION" \
 	  - <Dockerfile.upgrade
 	IMAGE="random-upgrade"
 elif [ "$MEMORY_PROFILE" -eq 1 ]; then

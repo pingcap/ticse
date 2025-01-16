@@ -94,7 +94,7 @@ export MEMORY
     --path-with-suffix \
     --keep-tmp-on-error \
     --test upgrade \
-    --tikv-old-version "$UPGRADE_FROM" \
+    --tikv-version "$UPGRADE_FROM" \
     --log-path "$WORKDIR/upgrade-logs" \
     --tmp-path "$WORKDIR/upgrade-tmp" \
     "$@"
