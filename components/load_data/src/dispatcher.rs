@@ -239,8 +239,6 @@ impl Dispatcher {
                         .lock()
                         .unwrap()
                         .clean_checkpoint_data();
-                    let task_dir = self.ctx.dir.join(self.task_ctx.task_id.as_str());
-                    let _ = fs::remove_dir_all(task_dir);
 
                     let keyspace_id = self
                         .task_ctx
