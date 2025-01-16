@@ -175,7 +175,7 @@ impl TikvServer {
 
         // Print version information.
         let build_timestamp = option_env!("TIKV_BUILD_TIME");
-        tikv::log_tikv_info(build_timestamp);
+        tikv::log_tikv_info("TiKV", build_timestamp);
 
         // Print resource quota.
         SysQuota::log_quota();
@@ -1064,6 +1064,7 @@ impl TikvServer {
         kv_opts.blob_table_build_options = conf.kvengine.blob_table_build_options;
         kv_opts.allow_fallback_local = conf.dfs.allow_fallback_local;
         kv_opts.enable_inner_key_offset = conf.enable_inner_key_offset;
+        kv_opts.update_inner_key_offset = conf.kvengine.update_inner_key_offset;
         kv_opts.max_del_range_delay = conf.kvengine.max_del_range_delay.into();
         kv_opts.compaction_request_version = conf.kvengine.compaction_request_version;
         kv_opts.compaction_tombs_ratio = conf.kvengine.compaction_tombs_ratio;
@@ -1088,6 +1089,7 @@ impl TikvServer {
             });
         kv_opts.columnar_build_options = conf.kvengine.columnar_table_build_options;
         kv_opts.vector_index_build_options = conf.kvengine.vector_index_build_options;
+        kv_opts.ignore_columnar_table_load = conf.kvengine.ignore_columnar_table_load;
 
         let opts = Arc::new(kv_opts);
         let id_allocator = Arc::new(PdIdAllocator::new(pd.clone()));
