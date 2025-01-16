@@ -415,7 +415,6 @@ mod tests {
             inner_key_off: Some(KEYSPACE_PREFIX_LEN),
             outer_key_prefix: vec![],
             encryption_key: None,
-            prepend_keyspace_id: None,
             keyspace_id: None,
         };
         let (file_meta, key_comm_prefix) =
@@ -472,7 +471,6 @@ mod tests {
             inner_key_off: Some(KEYSPACE_PREFIX_LEN),
             outer_key_prefix: vec![],
             encryption_key: None,
-            prepend_keyspace_id: None,
             keyspace_id: None,
         };
         let tmp_dir = TempDir::new().unwrap();
