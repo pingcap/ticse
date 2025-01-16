@@ -129,11 +129,13 @@ pub(crate) struct WorkerScalerCore {
     security_mgr: Arc<SecurityManager>,
 }
 
-struct StsParameters {
+struct StsConfig {
+    // The following fields are used to generate sts.
     core_num: f64,
     storage_size_gb: usize,
     enable_node_group: bool,
 
+    // The following fields are used to configure the load-data-worker.
     kvpairs_worker_num: usize,
     building_worker_num: usize,
     max_in_mem_size: usize,
@@ -380,7 +382,7 @@ impl WorkerScaler {
         }
 
         if create_worker {
-            let sts_parameters = gen_sts_parameters(
+            let sts_config = gen_sts_config(
                 data_size_gb,
                 self.config.worker_max_cores,
                 self.config.max_kvpairs_worker_num,
@@ -388,7 +390,7 @@ impl WorkerScaler {
             );
             let sts_name = new_worker_sts_name(task_id);
             let svc_name = new_worker_svc_name(task_id);
-            self.create_sts(task_id, sts_name.clone(), sts_parameters)
+            self.create_sts(task_id, sts_name.clone(), sts_config)
                 .await?;
             self.create_svc(
                 svc_name.clone(),
@@ -414,7 +416,7 @@ impl WorkerScaler {
         &self,
         task_id: &str,
         sts_name: String,
-        sts_parameters: StsParameters,
+        sts_config: StsConfig,
     ) -> kube::Result<()> {
         let mut sts = self.sts_template.clone();
         sts.metadata = serde_json::from_value(json!({
@@ -442,7 +444,7 @@ impl WorkerScaler {
         labels.insert(K8S_LABEL_SERVICE.to_string(), sts_name.clone());
         pod_metadata.labels = Some(labels);
         let pod_template_spec = pod_template.spec.as_mut().unwrap();
-        if sts_parameters.enable_node_group {
+        if sts_config.enable_node_group {
             pod_template_spec.node_selector = Some(
                 serde_json::from_value(json!({
                     "serverless.tidbcloud.com/node": LOAD_DATA_WORKER_NODE_GROUP_NAME,
@@ -454,7 +456,7 @@ impl WorkerScaler {
                 Some(LOAD_DATA_WORKER_NODE_GROUP_NAME.to_string());
         }
         let pod_container = pod_template_spec.containers.first_mut().unwrap();
-        let core_num = sts_parameters.core_num;
+        let core_num = sts_config.core_num;
         let request_cpu = format!("{}", core_num);
         let request_memory = format!("{}Gi", core_num * 2.0);
         let limit_cpu = format!("{}", core_num * 2.0);
@@ -485,17 +487,17 @@ impl WorkerScaler {
         });
         env.push(EnvVar {
             name: LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV.to_string(),
-            value: Some(sts_parameters.max_in_mem_size.to_string()),
+            value: Some(sts_config.max_in_mem_size.to_string()),
             value_from: None,
         });
         env.push(EnvVar {
             name: LOAD_DATA_WORKER_KVPAIRS_WORKER_NUM_ENV.to_string(),
-            value: Some(sts_parameters.kvpairs_worker_num.to_string()),
+            value: Some(sts_config.kvpairs_worker_num.to_string()),
             value_from: None,
         });
         env.push(EnvVar {
             name: LOAD_DATA_WORKER_BUILDING_WORKER_NUM_ENV.to_string(),
-            value: Some(sts_parameters.building_worker_num.to_string()),
+            value: Some(sts_config.building_worker_num.to_string()),
             value_from: None,
         });
 
@@ -511,14 +513,14 @@ impl WorkerScaler {
         let mut pvc_template = first_pvc.clone();
         let volume_mounts = pod_container.volume_mounts.as_mut().unwrap();
         let root_path = volume_mounts.first().unwrap().mount_path.clone();
-        for worker_id in 0..sts_parameters.kvpairs_worker_num {
+        for worker_id in 0..sts_config.kvpairs_worker_num {
             let name = format!("worker{}", worker_id);
             pvc_template.metadata.name = Some(name.clone());
             let pvc_template_spec = pvc_template.spec.as_mut().unwrap();
             pvc_template_spec.resources = Some(
                 serde_json::from_value(json!({
                     "requests": {
-                        "storage": format!("{}Gi", sts_parameters.storage_size_gb)
+                        "storage": format!("{}Gi", sts_config.storage_size_gb)
                     }
                 }))
                 .unwrap(),
@@ -834,12 +836,12 @@ async fn get_proc_output(mut attached: AttachedProcess) -> String {
     out
 }
 
-fn gen_sts_parameters(
+fn gen_sts_config(
     data_size_gb: usize,
     max_cores: f64,
     max_kvpairs_workers: usize,
     max_building_workers: usize,
-) -> StsParameters {
+) -> StsConfig {
     let core_num = calculate_num_cores(data_size_gb, max_cores);
     let (kvpairs_worker_num, building_worker_num) =
         calculate_num_workers(core_num, max_kvpairs_workers, max_building_workers);
@@ -853,7 +855,7 @@ fn gen_sts_parameters(
         DEFAULT_MAX_IN_MEM_SIZE
     };
 
-    StsParameters {
+    StsConfig {
         core_num,
         storage_size_gb,
         enable_node_group,
@@ -869,12 +871,10 @@ fn calculate_num_workers(
     max_building_workers: usize,
 ) -> (usize, usize) {
     // align with `calculate_num_cores`
-    let workers: usize = if core_num == 62.0 {
+    let workers: usize = if core_num == 60.0 {
         16
     } else if core_num == 14.0 {
         8
-    } else if core_num == 8.0 {
-        4
     } else {
         1
     };
@@ -886,7 +886,7 @@ fn calculate_num_workers(
 
 fn calculate_num_cores(data_size_gb: usize, max_cores: f64) -> f64 {
     let cores: f64 = if data_size_gb > 1000 {
-        62.0
+        60.0
     } else if data_size_gb > 100 {
         14.0
     } else if data_size_gb > 50 {
