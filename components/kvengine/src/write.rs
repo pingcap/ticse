@@ -14,6 +14,7 @@ use crate::{
     *,
 };
 
+// IMPORTANT: All fields MUST be reset.
 pub struct WriteBatch {
     shard_id: u64,
     cf_batches: [memtable::WriteBatch; NUM_CFS],
@@ -42,6 +43,17 @@ impl Default for WriteBatch {
 }
 
 impl WriteBatch {
+    pub fn reset(&mut self, shard_id: u64) {
+        for wb in &mut self.cf_batches {
+            wb.reset();
+        }
+        self.shard_id = shard_id;
+        self.properties.clear();
+        self.sequence = 0;
+        self.switch_mem_table = false;
+        self.update_inner_key_offset = false;
+    }
+
     #[cfg(test)]
     pub(crate) fn new(shard_id: u64) -> Self {
         let mut wb = Self::default();
@@ -109,18 +121,12 @@ impl WriteBatch {
         num
     }
 
-    pub fn reset(&mut self, shard_id: u64) {
-        for wb in &mut self.cf_batches {
-            wb.reset();
-        }
-        self.shard_id = shard_id;
-        self.sequence = 0;
-        self.properties.clear();
-        self.switch_mem_table = false;
-    }
-
     pub fn get_cf_mut(&mut self, cf: usize) -> &mut memtable::WriteBatch {
         &mut self.cf_batches[cf]
+    }
+
+    pub fn get_cf(&self, cf: usize) -> &memtable::WriteBatch {
+        &self.cf_batches[cf]
     }
 
     pub fn cf_len(&self, cf: usize) -> usize {
@@ -348,7 +354,7 @@ impl Engine {
     fn update_write_batch_version(&self, wb: &mut WriteBatch, version: u64) {
         for cf in 0..NUM_CFS {
             if !CF_MANAGED[cf] {
-                wb.get_cf_mut(cf).iterate(|e, _| {
+                wb.get_cf_mut(cf).iterate_mut(|e, _| {
                     e.version = version;
                 });
             };
