@@ -14,7 +14,7 @@ use std::{
 use bytes::Bytes;
 use memmap2::Mmap;
 
-use crate::{error::IoContext, table::table};
+use crate::{error::IoContext, ia::types::FileSegmentIdent, table::table};
 
 // 30 minutes idle file would be closed.
 const FILE_TTL: u64 = 30 * 60;
@@ -81,6 +81,16 @@ pub trait File: Sync + Send {
     }
 
     fn mmap(&self) -> table::Result<MmapData>;
+
+    /// `get_remote_segments` returns the remote segments of the file. Used for
+    /// prefetching. Available for IA files only.
+    fn get_remote_segments(
+        &self,
+        _start_off: u64,
+        _end_off: u64,
+    ) -> table::Result<(Vec<FileSegmentIdent>, usize /* total_segments */)> {
+        Ok((vec![], 0))
+    }
 }
 
 pub enum MmapData {
@@ -119,6 +129,18 @@ impl LocalFile {
             size: meta.size(),
             path: path.to_path_buf(),
             fd: TtlCache::default(),
+            mmap: Mutex::new(None),
+        };
+        Ok(local_file)
+    }
+
+    pub fn from_file(id: u64, path: PathBuf, file: Arc<std::fs::File>) -> table::Result<LocalFile> {
+        let meta = std::fs::metadata(&path).table_ctx(id, "local.from_file.metadata")?;
+        let local_file = LocalFile {
+            id,
+            size: meta.size(),
+            path,
+            fd: TtlCache::new(file),
             mmap: Mutex::new(None),
         };
         Ok(local_file)
@@ -295,6 +317,14 @@ impl<T> Default for TtlCache<T> {
 }
 
 impl<T> TtlCache<T> {
+    pub fn new(t: Arc<T>) -> Self {
+        let now_ns = time::precise_time_ns();
+        Self {
+            access_ns: AtomicU64::new(now_ns),
+            data: Mutex::new(Some(t)),
+        }
+    }
+
     pub fn get(&self, init: impl FnOnce() -> table::Result<T>) -> table::Result<Arc<T>> {
         let now_ns = time::precise_time_ns();
         self.access_ns.store(now_ns, Relaxed);

@@ -1,8 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    any::Any,
-    convert::TryInto,
     path::PathBuf,
     sync::{Arc, RwLock},
     time::Duration,
@@ -17,12 +15,8 @@ use engine_traits::CF_RAFT;
 use hyper::{Body, Request};
 use kvengine::{
     context::{IaCtx, SnapCtx},
-    dfs::{self, Dfs, S3Fs},
-    ia::{
-        self,
-        manager::IaManager,
-        util::{IaCapacity, IaConfig, IaManagerOptionsBuilder},
-    },
+    dfs::{self, Dfs},
+    ia::{manager::IaManager, util::IaConfig},
     table::{
         columnar::{
             Block, ColumnarFilterReader, ColumnarMvccReader, Schema, SchemaBuf, SchemaFile,
@@ -53,7 +47,6 @@ use tikv_util::{
         bytes::{encode_bytes, BytesEncoder},
         number::NumberEncoder,
     },
-    config::AbsoluteOrPercentSize,
     error, info,
     time::Instant,
 };
@@ -251,7 +244,7 @@ impl CloudHelper {
             let shard = self
                 .runtime
                 .block_on(Shard::from_change_set(
-                    format!("{:?}", id_ver),
+                    &format!("{:?}", id_ver),
                     &snap_ctx,
                     cs_pb,
                     vec![],
@@ -311,24 +304,8 @@ impl CloudHelper {
             } else {
                 0
             };
-            let mut inner_key_off = 0;
-            let keyspace_inner_key = keys::keyspace_inner_key_off_key(keyspace_id);
-            engine.get_value_cf(CF_RAFT, &keyspace_inner_key, &mut |value: Result<
-                Option<&[u8]>,
-                String,
-            >| {
-                match value {
-                    Ok(Some(v)) => {
-                        inner_key_off = u32::from_be_bytes(v[0..4].try_into().unwrap()) as usize
-                    }
-                    Ok(None) => inner_key_off = 0,
-                    e => panic!(
-                        "failed to get regions inner_key_off of {:?}: {:?}",
-                        region_id, e
-                    ),
-                }
-            });
-
+            // Set to 4 when the region belongs to a keyspace, otherwise set to 0.
+            let inner_key_off = if keyspace_id == 0 { 0 } else { 4 };
             snap.set_outer_start(outer_start);
             snap.set_outer_end(outer_end);
             snap.set_inner_key_off(inner_key_off as u32);
@@ -414,12 +391,8 @@ async fn build_ia_mgr(
     ia: &IaConfig,
 ) -> IaManager {
     let options = ia.to_manager_options(data_dir.to_path_buf()).unwrap();
-    let any: Arc<dyn Any + Send + Sync> = unsafe { std::mem::transmute(dfs) };
-    let s3fs: Arc<S3Fs> = Arc::downcast(any).unwrap();
     let handle = runtime.handle().clone();
-    let mgr = IaManager::new(options, (*s3fs).clone(), handle)
-        .await
-        .unwrap();
+    let mgr = IaManager::new(options, dfs, handle).await.unwrap();
     mgr
 }
 
@@ -505,7 +478,7 @@ async fn request_snapshot_from_leader(
                     for_columnar: true,
                 };
                 return Ok(SnapAccess::construct_snapshot(
-                    tag,
+                    &tag,
                     &snap_ctx,
                     delegate_resp.get_mem_table_data(),
                     delegate_resp.get_snapshot(),

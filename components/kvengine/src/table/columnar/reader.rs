@@ -8,6 +8,7 @@ use std::{
     sync::Arc,
 };
 
+use aligned_vec::{avec, AVec};
 use api_version::ApiV2;
 use arrow_buffer::i256;
 use async_trait::async_trait;
@@ -312,7 +313,7 @@ impl ColumnarColumnReader {
 struct PackLoader {
     file: Arc<dyn File>,
     compressed_buf: Vec<u8>,
-    uncompressed_buf: Vec<u8>,
+    uncompressed_buf: AVec<u8>,
     encryption_key: Option<EncryptionKey>,
     encryption_ver: u32,
 }
@@ -328,7 +329,7 @@ impl PackLoader {
             encryption_key,
             encryption_ver,
             compressed_buf: vec![],
-            uncompressed_buf: vec![],
+            uncompressed_buf: avec![],
         }
     }
 
@@ -1632,13 +1633,8 @@ pub mod tests {
             let mut opts = ColumnarTableBuildOptions::default();
             opts.pack_max_row_count = 8;
             opts.pack_max_size = 256;
-            let mut table_builder = ColumnarTableBuilder::new(
-                schema.clone(),
-                opts,
-                true,
-                encryption_key.clone(),
-                file_id,
-            );
+            let mut table_builder =
+                ColumnarTableBuilder::new(schema.clone(), opts, encryption_key.clone(), file_id);
             block_on(row_tbl_reader.seek(&tables_ref_rows[i][0].handle)).unwrap();
             let mut append_rows = 0;
             let mut block_off = 0;
