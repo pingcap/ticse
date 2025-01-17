@@ -14,7 +14,7 @@ use dashmap::{mapref::entry::Entry, DashMap};
 use engine_traits::CF_RAFT;
 use hyper::{Body, Request};
 use kvengine::{
-    context::{IaCtx, SnapCtx},
+    context::{IaCtx, PrepareType, SnapCtx},
     dfs::{self, Dfs},
     ia::{manager::IaManager, util::IaConfig},
     table::{
@@ -239,7 +239,7 @@ impl CloudHelper {
                 schema_files: Some(self.schema_files.clone()),
                 txn_chunk_manager: self.txn_chunk_mgr.clone(),
                 ia_ctx: IaCtx::Disabled,
-                for_columnar: false,
+                prepare_type: PrepareType::SstOnly,
             };
             let shard = self
                 .runtime
@@ -475,7 +475,7 @@ async fn request_snapshot_from_leader(
                     schema_files: Some(schema_files),
                     txn_chunk_manager,
                     ia_ctx,
-                    for_columnar: true,
+                    prepare_type: PrepareType::ColumnarOnly,
                 };
                 return Ok(SnapAccess::construct_snapshot(
                     &tag,

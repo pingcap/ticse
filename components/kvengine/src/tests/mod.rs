@@ -1510,7 +1510,7 @@ impl Applier {
             seq += 1;
             if let Some(wb) = task.wb.as_mut() {
                 wb.set_sequence(seq);
-                self.engine.write(wb);
+                self.engine.write(wb, &[]);
             }
             if let Some(mut cs) = task.cs.take() {
                 cs.set_sequence(seq);
@@ -1530,7 +1530,7 @@ impl Applier {
                     unwrap_or_return!(
                         self.engine.apply_change_set(
                             self.engine
-                                .prepare_change_set(cs, false, None, None)
+                                .prepare_change_set(cs, false, false, None, None, None)
                                 .unwrap()
                         ),
                         "applier apply changeset"
