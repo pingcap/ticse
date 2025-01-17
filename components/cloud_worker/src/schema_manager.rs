@@ -483,6 +483,10 @@ impl SchemaManager {
                 schema::sync_schema(kv_getter, kv_scanner, keyspace_id, cur_schema_version)
                     .await
                     .map_err(|e| crate::error::Error::SchemaError(e))?;
+            debug!(
+                "schema_version: {}, table_infos: {:?}",
+                schema_version, table_infos
+            );
             let cur_schema_version = cur_schema_version.unwrap_or(0);
             if let Some(checked_schema_version) = self.meta_file.get_checked_version(keyspace_id) {
                 if cur_schema_version < checked_schema_version
@@ -495,8 +499,10 @@ impl SchemaManager {
                     continue;
                 }
             }
-            let need_build_columnar = table_infos.iter().any(|ti| ti.build_columnar());
-            if cur_schema_version == 0 && !need_build_columnar {
+            let need_update_schema = table_infos
+                .iter()
+                .any(|ti| ti.build_columnar() || ti.with_storage_class());
+            if cur_schema_version == 0 && !need_update_schema {
                 continue;
             }
             if cur_schema_version < schema_version {

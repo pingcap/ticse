@@ -45,6 +45,7 @@ pub struct CustomRaftLog<'a> {
 }
 
 impl<'a> CustomRaftLog<'a> {
+    // For debug trace.
     pub fn get_raw(&self) -> &[u8] {
         self.data
     }

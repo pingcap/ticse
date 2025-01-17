@@ -37,7 +37,7 @@ use kvengine::{
         sstable::{BlockCache, BlockCacheType},
         ChecksumType,
     },
-    txn_chunk_manager::{with_pool_handle, TxnChunkManager, TxnChunkManagerConfig},
+    txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig},
 };
 use kvproto::metapb::Store;
 #[cfg(feature = "testexport")]
@@ -197,9 +197,6 @@ fn start_server(
             worker_scaler.run().await;
         });
     }
-    if !config.push_metrics_interval.is_zero() {
-        load_data_config.metrics_gather_interval = config.push_metrics_interval.0;
-    }
 
     if !config.data_dir.is_empty() {
         fs::create_dir_all(&config.data_dir).unwrap();
@@ -214,7 +211,6 @@ fn start_server(
         None
     };
     load_data_config.rg_config = rg_config;
-    load_data_config.enable_multi_threads = config.enable_load_data_multi_threads;
     let load_manager = Arc::new(LoadDataManager::new(
         pd.clone(),
         config.data_dir.clone().into(),
@@ -247,7 +243,7 @@ fn start_server(
         None,
         s3fs.clone(),
         block_cache.clone(),
-        with_pool_handle(thread_pool.handle().clone()),
+        thread_pool.handle().clone().into(),
         config.txn_chunk_manager,
     );
 
@@ -377,7 +373,7 @@ fn create_ia_ctx(
 
         let rt = runtime.clone();
         let ia_mgr = runtime
-            .block_on(IaManager::new(opts, Arc::new(s3fs.clone()), rt))
+            .block_on(IaManager::new(opts, Arc::new(s3fs.clone()), rt.into()))
             .map_err(|err| format!("create IA manager failed: {err:?}"))?;
 
         let meta_path = ia_path.join("meta");
