@@ -714,16 +714,22 @@ mod tests {
         let mut state = LoadDataWorkerState::InitTask;
         let is_succ = state.transition(LoadDataWorkerState::InitTask);
         assert_eq!(true, is_succ);
+
         let is_succ = state.transition(LoadDataWorkerState::AddingChunks);
         assert_eq!(true, is_succ);
+
         let is_succ = state.transition(LoadDataWorkerState::BuildingSst);
         assert_eq!(true, is_succ);
+
         let is_succ = state.transition(LoadDataWorkerState::IngestingSst);
         assert_eq!(true, is_succ);
+
         let is_succ = state.transition(LoadDataWorkerState::IngestedSst);
         assert_eq!(true, is_succ);
+
         let is_succ = state.transition(LoadDataWorkerState::IngestedSst);
         assert_eq!(true, is_succ);
+
         let is_succ = state.transition(LoadDataWorkerState::IngestingSst);
         assert_eq!(false, is_succ);
     }

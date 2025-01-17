@@ -393,6 +393,7 @@ mod tests {
         let kv_count = 5;
         let mut ids: Vec<usize> = (0..kv_count).collect();
         ids.shuffle(&mut thread_rng());
+
         let mut kv_pairs = Vec::with_capacity(ids.len());
         for id in ids.iter() {
             kv_pairs.push(KvPair::new(
