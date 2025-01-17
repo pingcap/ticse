@@ -109,8 +109,6 @@ pub(crate) const REMOTE_COP_MIN_BLOCK_SIZE_OPTIONS: [usize; 3] =
     [64 * 1024, 512 * 1024, 1024 * 1024];
 pub(crate) const COP_BLOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(16); // Small size to make eviction more frequent.
 
-const PREPARE_ONLY_ENV_KEY: &str = "PREPARE_ONLY";
-
 #[test]
 fn test_random_with_tidb() {
     init_logger();
@@ -145,28 +143,25 @@ fn test_random_with_tidb() {
     let tikv_worker_addr = cluster.tikv_worker_endpoints().pop().unwrap();
     start_components(&tc, tikv_worker_addr, &switches, &dfs_config, &runtime);
     prepare_workloads(&tc, &keyspace_manager, &switches, &runtime);
+    let running = Running::new_start();
+    let async_handles =
+        start_workloads(&tc, &keyspace_manager, &switches, &runtime, running.clone());
 
+    // Main loop.
     let start_time = Instant::now();
-    if !switches.prepare_only {
-        let running = Running::new_start();
-        let async_handles =
-            start_workloads(&tc, &keyspace_manager, &switches, &runtime, running.clone());
-
-        // Main loop.
-        while start_time.saturating_elapsed() < TEST_DURATION {
-            // Restart nodes.
-            random_node_restart(&mut cluster);
-        }
-
-        info!("test finished, stopping all workers");
-        running.stop();
-        runtime
-            .block_on(futures::future::try_join_all(async_handles))
-            .unwrap();
+    while start_time.saturating_elapsed() < TEST_DURATION {
+        // Restart nodes.
+        random_node_restart(&mut cluster);
     }
 
     // Finish.
     runtime.block_on(async {
+        info!("test finished, stopping all workers");
+        running.stop();
+        for handle in async_handles {
+            handle.await.unwrap();
+        }
+
         // Verify workloads
         if switches.tpc_switch_on {
             info!("TPC-C check again");
@@ -185,20 +180,17 @@ fn test_random_with_tidb() {
             .await;
         }
 
-        // Make cluster & stats stable
-        info!("stop schedulers");
-        stop_schedulers(pd_ctl).await;
-
         // Make stats stable
-        info!("check and stop components");
+        info!("stop TiDB and schedulers");
         check_and_stop_components(&tc).await;
+        stop_schedulers(pd_ctl).await;
 
         info!("verify cluster");
         verify_cluster(&mut cluster, &switches).await;
     });
 
     // Stop cluster.
-    info!("stop cluster");
+    info!("stopping cluster");
     cluster.stop();
 
     let region_number = pd_client.get_regions_number();
@@ -654,10 +646,10 @@ pub(crate) async fn verify_cluster(cluster: &mut ServerCluster, switches: &Switc
     // stats.
     verify_cluster_stats(cluster, REGION_BUCKET_SIZE.0, Duration::from_secs(60));
 
-    if switches.tpc_switch_on && !switches.prepare_only {
+    if switches.tpc_switch_on {
         check_tpc();
     }
-    if switches.jepsen_switch_on && !switches.prepare_only {
+    if switches.jepsen_switch_on {
         check_jepsen();
     }
 }
@@ -725,7 +717,6 @@ pub(crate) struct Switches {
     pub unique_workload_switch_on: bool,
     pub global_use_txn_file: bool,
     pub optimistic_txn_only: bool,
-    pub prepare_only: bool,
 }
 
 impl Switches {
@@ -752,7 +743,6 @@ impl Switches {
         let global_use_txn_file = global_use_txn_file && rng.gen_bool(ENABLE_GLOBAL_TXN_FILE_RATIO);
 
         let optimistic_txn_only = env_switch_opt(OPTIMISTIC_TXN_ONLY_ENV_KEY, 0);
-        let prepare_only = env_switch_opt(PREPARE_ONLY_ENV_KEY, 0);
 
         Self {
             enable_inner_key_off,
@@ -766,7 +756,6 @@ impl Switches {
             unique_workload_switch_on,
             global_use_txn_file,
             optimistic_txn_only,
-            prepare_only,
         }
     }
 }

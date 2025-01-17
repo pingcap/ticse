@@ -685,8 +685,7 @@ pub(crate) fn verify_cluster_stats(cluster: &ServerCluster, bucket_size: u64, ti
     )
     .unwrap_or_else(|(err, stats)| {
         stats.log_all();
-        // TODO: panic
-        warn!("check_buckets failed: {:?}", err);
+        panic!("check_buckets failed: {:?}", err);
     });
 }
 

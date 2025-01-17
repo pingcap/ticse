@@ -114,9 +114,6 @@ while [[ $# -gt 0 ]]; do
 	--columnar-workload)
 		RUN_ARGS+=("--columnar-workload")
 		;;
-	--prepare-only)
-		RUN_ARGS+=("--prepare-only")
-		;;
 	--help)
 		show_help
 		exit 0
