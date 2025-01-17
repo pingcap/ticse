@@ -179,7 +179,7 @@ pub(crate) async fn handle_load_data(
 
                 let spawn_load_data_worker = manager.worker_scaler.is_some()
                     && (data_size > manager.worker_scaler_conf.spawn_data_size.0
-                        || (manager.running_tasks.len()
+                        || (manager.get_active_tasks().len()
                             > manager.worker_scaler_conf.spawn_running_tasks
                             && data_size != 0));
                 info!("current running tasks {}", manager.running_tasks.len());
@@ -379,6 +379,21 @@ impl LoadDataManager {
 
     pub(crate) fn has_task(&self, task_id: &str) -> bool {
         self.running_tasks.contains_key(task_id)
+    }
+
+    pub(crate) fn get_active_tasks(&self) -> Vec<String> {
+        self.running_tasks
+            .iter()
+            .filter_map(|x| {
+                let task_id = x.key();
+                let states = x.value().states.read().unwrap();
+                if !states.canceled {
+                    Some(task_id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     pub(crate) fn exec_task_by_checkpoint(&self, checkpoint_ctx: LoadDataCheckpointCtx) {
