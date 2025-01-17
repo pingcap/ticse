@@ -1034,10 +1034,3 @@ impl EngineCore {
         shard.set_data(builder.build());
     }
 }
-
-#[cfg(feature = "debug-trace-mem-table")]
-fn dump_mem_table_actions(region_id: u64) {
-    use tikv_util::tracer::TRACER;
-    let actions = TRACER.get_mem_table_actions(region_id);
-    info!("mem table actions: region {}: {:?}", region_id, actions);
-}

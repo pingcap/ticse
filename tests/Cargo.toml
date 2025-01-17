@@ -96,10 +96,9 @@ mem-profiling = ["tikv/mem-profiling"]
 sse = ["tikv/sse"]
 portable = ["tikv/portable"]
 
-debug-trace-mem-table = ["tikv_util/debug-trace", "kvengine/debug-trace-mem-table"]
-debug-trace-shard-data = ["kvengine/debug-trace-shard-data", "tikv/debug-trace-shard-data"]
 debug-trace-ia-segments = ["kvengine/debug-trace-ia-segments"]
 debug-trace-mem-table = ["kvengine/debug-trace-mem-table"]
+debug-trace-shard-data = ["kvengine/debug-trace-shard-data", "tikv/debug-trace-shard-data"]
 
 [dependencies]
 api_version = { workspace = true }

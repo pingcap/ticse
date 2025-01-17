@@ -279,12 +279,6 @@ impl Engine {
             self.refresh_shard_states(&shard);
         }
         store_u64(&shard.write_sequence, wb.sequence);
-
-        #[cfg(feature = "debug-trace-mem-table")]
-        if !self.opts.for_restore {
-            trace_write_mem_table(&shard, &mem_tbl, wb.sequence, _cl);
-        }
-
         let mut size = mem_tbl.size();
         let skip_list_entries = mem_tbl.skip_list_entries();
         if data.prepend_keyspace_id().is_some() {
@@ -409,21 +403,4 @@ impl Engine {
         self.set_shard_active(shard.id, true);
         self.trigger_flush(shard)
     }
-}
-
-#[cfg(feature = "debug-trace-mem-table")]
-fn trace_write_mem_table(
-    shard: &Shard,
-    mem_tbl: &memtable::CfTable,
-    log_idx: u64,
-    raft_log: &[u8],
-) {
-    use tikv_util::tracer::{MemTableAction, TRACER};
-
-    let action = MemTableAction::Write {
-        store_id: shard.engine_id,
-        mem_tbl_size: mem_tbl.size(),
-        txn_files_size: mem_tbl.txn_files_size(),
-    };
-    TRACER.trace_mem_table(shard.id, log_idx, action, raft_log);
 }

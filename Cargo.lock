@@ -9027,7 +9027,6 @@ dependencies = [
  "cpu-time",
  "crc32fast",
  "crossbeam",
- "dashmap 4.0.2",
  "derive_more",
  "error_code",
  "fail 0.5.0",
