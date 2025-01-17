@@ -385,7 +385,10 @@ mod tests {
     use tidb_query_datatype::codec::table;
 
     use super::*;
-    use crate::task::{flush_to_local_file, get_common_prefix, TaskContext};
+    use crate::{
+        task::TaskContext,
+        worker::{flush_to_local_file, get_common_prefix},
+    };
 
     #[test]
     fn test_kv_pairs_reader() {
