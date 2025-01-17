@@ -763,6 +763,7 @@ mod tests {
         std::thread::spawn(move || {
             cleanup_worker.run();
         });
+
         for i in 0..10 {
             let mut states = scheduler3.states.write().unwrap();
             states.flushed_files += i;
@@ -773,6 +774,7 @@ mod tests {
         receiver2.try_recv().unwrap();
         let msg = receiver3.try_recv();
         assert!(msg.is_err());
+
         assert!(scheduler2.states.read().unwrap().canceled);
         assert!(!scheduler3.states.read().unwrap().canceled);
         assert!(running_tasks.len() == 1);
