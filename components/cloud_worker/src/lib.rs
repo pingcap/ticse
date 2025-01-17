@@ -37,7 +37,7 @@ use kvengine::{
         sstable::{BlockCache, BlockCacheType},
         ChecksumType,
     },
-    txn_chunk_manager::{with_pool_handle, TxnChunkManager, TxnChunkManagerConfig},
+    txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig},
 };
 use kvproto::metapb::Store;
 #[cfg(feature = "testexport")]
@@ -228,7 +228,7 @@ fn start_server(
         None,
         s3fs.clone(),
         block_cache.clone(),
-        with_pool_handle(thread_pool.handle().clone()),
+        thread_pool.handle().clone().into(),
         config.txn_chunk_manager,
     );
 
@@ -358,7 +358,7 @@ fn create_ia_ctx(
 
         let rt = runtime.clone();
         let ia_mgr = runtime
-            .block_on(IaManager::new(opts, Arc::new(s3fs.clone()), rt))
+            .block_on(IaManager::new(opts, Arc::new(s3fs.clone()), rt.into()))
             .map_err(|err| format!("create IA manager failed: {err:?}"))?;
 
         let meta_path = ia_path.join("meta");
@@ -494,7 +494,6 @@ fn init_load_data_config(
     let mut load_data_config = LoadDataConfig::default();
     load_data_config.enable_checkpoint = config.enable_load_data_check_point;
     load_data_config.checksum_type = config.checksum_type;
-    load_data_config.enable_multi_threads = config.enable_load_data_multi_threads;
 
     let is_load_data_worker = std::env::var(LOAD_DATA_WORKER_ENV).is_ok();
     if is_load_data_worker {
@@ -513,10 +512,7 @@ fn init_load_data_config(
                 .parse()
                 .unwrap();
     }
-
-    if !config.push_metrics_interval.is_zero() {
-        load_data_config.metrics_gather_interval = config.push_metrics_interval.0;
-    }
+  
     let rg_config = if config.report_wru {
         let rg_config = get_rg_config_from_pd(pd_client, runtime)
             .unwrap_or_else(|e| panic!("failed to ru config: {:?}", e));
