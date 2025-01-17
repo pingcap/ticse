@@ -1371,6 +1371,7 @@ pub fn get_region_encryption_key<EK: KvEngine>(
         )
 }
 
+// Deprecated, remove it.
 // For backward compatibility, try get keyspace inner_key first. If not exist,
 // get from region inner_key.
 pub fn get_region_inner_key_off<EK: KvEngine>(engine: &EK, region_id: u64) -> usize {

@@ -12,9 +12,7 @@ use kvenginepb::TxnFileRef;
 use kvproto::raft_serverpb::RaftTruncatedState;
 use raftstore::{
     coprocessor::ObserverContext,
-    store::peer_storage::{
-        get_keyspace_id, get_region_encryption_key, get_region_inner_key_off, get_region_range,
-    },
+    store::peer_storage::{get_keyspace_id, get_region_encryption_key, get_region_range},
 };
 use txn_types::TimeStamp;
 
@@ -574,8 +572,6 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             }
         }
         let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
-        let inner_key_off = get_region_inner_key_off(&self.engine, region_id);
-        let key_prefix = &keyspace_prefix[..inner_key_off];
         let (outer_start, outer_end) = get_region_range(&self.engine, region_id);
         let (inner_start, inner_end) = (
             InnerKey::from_outer_key(&outer_start),
@@ -596,7 +592,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             }
             Self::put_lock(
                 write_cmds,
-                &get_outer_key(key_prefix, &key),
+                &get_outer_key(&keyspace_prefix, &key),
                 &lock.to_bytes(),
             );
             iter.next();
@@ -618,8 +614,6 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
         let txn_file_iter = TxnFileIterator::new(txn_file.clone(), false);
         let mut iter = SkipOpTxnFileIterator::new(txn_file_iter, false, true);
-        let inner_key_off = get_region_inner_key_off(&self.engine, region_id);
-        let key_prefix = &keyspace_prefix[..inner_key_off];
         let (outer_start, outer_end) = get_region_range(&self.engine, region_id);
         let (inner_start, inner_end) = (
             InnerKey::from_outer_key(&outer_start),
@@ -636,7 +630,10 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                 iter.next();
                 continue;
             }
-            Self::del_lock(write_cmds, Key::from_raw(&get_outer_key(key_prefix, &key)));
+            Self::del_lock(
+                write_cmds,
+                Key::from_raw(&get_outer_key(&keyspace_prefix, &key)),
+            );
             iter.next();
         }
         let chunk_ids = txn_file.chunk_ids();
@@ -660,8 +657,6 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         );
         let keyspace_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
         let mut iter = TxnFileIterator::new(txn_file.clone(), false);
-        let inner_key_off = get_region_inner_key_off(&self.engine, region_id);
-        let key_prefix = &keyspace_prefix[..inner_key_off];
         let (outer_start, outer_end) = get_region_range(&self.engine, region_id);
         let (inner_start, inner_end) = (
             InnerKey::from_outer_key(&outer_start),
@@ -678,7 +673,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                 iter.next();
                 continue;
             }
-            let outer_key = get_outer_key(key_prefix, &key);
+            let outer_key = get_outer_key(&keyspace_prefix, &key);
             let lock_key = Key::from_raw(&outer_key);
             if iter.get_op() == OP_LOCK {
                 Self::del_lock(write_cmds, lock_key);
