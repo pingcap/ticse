@@ -154,19 +154,17 @@ pub(crate) fn create_snapshot_tables(
     l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
 
     if sst_only || all {
-        if !blob_creates.is_empty() {
-            for blob_create in blob_creates {
-                if let Some(blob_tbl) = tables.blob_tables.get(&blob_create.id) {
-                    blob_tbl_map.insert(blob_create.id, blob_tbl.clone());
-                } else {
-                    assert!(
-                        not_all_tables_loaded,
-                        "blob_create: {:?}, tables: {:?}",
-                        blob_create, tables,
-                    );
-                }
+        for blob_create in blob_creates {
+            if let Some(blob_tbl) = tables.blob_tables.get(&blob_create.id) {
+                blob_tbl_map.insert(blob_create.id, blob_tbl.clone());
+            } else {
+                assert!(
+                    not_all_tables_loaded,
+                    "blob_create: {:?}, tables: {:?}",
+                    blob_create, tables,
+                );
             }
-        };
+        }
 
         for cf in 0..NUM_CFS {
             let scf = ShardCfBuilder::new(cf);
