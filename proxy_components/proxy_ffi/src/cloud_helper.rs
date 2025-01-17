@@ -392,7 +392,7 @@ async fn build_ia_mgr(
 ) -> IaManager {
     let options = ia.to_manager_options(data_dir.to_path_buf()).unwrap();
     let handle = runtime.handle().clone();
-    let mgr = IaManager::new(options, dfs, handle).await.unwrap();
+    let mgr = IaManager::new(options, dfs, handle.into()).await.unwrap();
     mgr
 }
 
