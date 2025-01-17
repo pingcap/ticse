@@ -84,6 +84,10 @@ impl ColumnarTableReader {
         let packs_filter = filter_op
             .as_ref()
             .map(|op| Arc::new(op.rough_check(&table_meta)));
+        info!(
+            "table_id: {}, packs_filter: {:?}",
+            schema.table_id, packs_filter
+        );
         let file = columnar_file.get_file();
         let encryption_ver = columnar_file.get_encryption_ver();
         let handle_reader = ColumnarColumnReader::new(
@@ -315,6 +319,11 @@ impl ColumnarColumnReader {
         if let Some(packs_filter) = &self.packs_filter {
             // If the pack is not support filter, result is Unknown, treat it as Some.
             if packs_filter[pack_idx] == FilterOpResult::None {
+                info!(
+                    "skip load_pack, pack_idx: {}, col_id: {}",
+                    pack_idx,
+                    self.col_meta.col_info.get_column_id()
+                );
                 self.pack_idx = pack_idx;
                 self.pack_buffer.reset();
                 self.pack_row_start = pack_row_end as usize;
