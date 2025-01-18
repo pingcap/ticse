@@ -9,7 +9,6 @@ use std::{io, io::Result, sync::Mutex, thread};
 use collections::HashMap;
 use tikv_alloc::{
     add_thread_memory_accessor, remove_thread_memory_accessor, thread_allocate_exclusive_arena,
-    thread_allocate_shared_exclusive_arena,
 };
 
 /// A cross-platform CPU statistics data structure.
@@ -455,12 +454,7 @@ impl StdThreadBuildWrapper for std::thread::Builder {
             call_thread_start_hooks();
             // SAFETY: we will call `remove_thread_memory_accessor` at defer.
             unsafe { add_thread_memory_accessor() };
-            if share_arena {
-                // Binds this thread to a shared arena.
-                thread_allocate_shared_exclusive_arena().unwrap();
-            } else {
-                thread_allocate_exclusive_arena().unwrap();
-            }
+            thread_allocate_exclusive_arena().unwrap();
             add_thread_name_to_map();
             defer! {{
                 remove_thread_name_from_map();
