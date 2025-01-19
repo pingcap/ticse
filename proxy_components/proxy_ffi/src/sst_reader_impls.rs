@@ -1,5 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
-use std::{cell::RefCell, sync::Arc};
+use std::{cell::RefCell, convert::TryInto, sync::Arc};
 
 use encryption::DataKeyManager;
 use engine_rocks::{get_env, RocksSstIterator, RocksSstReader};
@@ -141,6 +141,7 @@ pub unsafe extern "C" fn ffi_make_columnar_reader(
     shard_id: u64,
     shard_ver: u64,
     start_ts: u64,
+    ranges: BaseBuffView,
     columns: BaseBuffView, // columns is a serialized TableInfo message
     table_scan: BaseBuffView,
     filter_conditions: BaseBuffView,
@@ -156,14 +157,40 @@ pub unsafe extern "C" fn ffi_make_columnar_reader(
         .merge_from_bytes(table_scan.to_slice())
         .unwrap();
     let filter_conditions_bytes = filter_conditions.to_slice();
-    let mut filter_conditions_pb = RepeatedField::<tipb::Expr>::default();
+    let mut filter_conditions_pb = vec![];
     let mut offset = 0;
-
     while offset < filter_conditions_bytes.len() {
-        let expr = parse_from_bytes::<tipb::Expr>(&filter_conditions_bytes[offset..])
-            .expect("Failed to parse tipb::Expr");
-        offset += expr.compute_size() as usize;
+        let data_len = u32::from_le_bytes(
+            filter_conditions_bytes[offset..offset + 4]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        offset += 4;
+        let expr =
+            parse_from_bytes::<tipb::Expr>(&filter_conditions_bytes[offset..offset + data_len])
+                .expect(&format!(
+                    "Failed to parse tipb::Expr, offset: {}, len: {}",
+                    offset,
+                    filter_conditions_bytes.len()
+                ));
+        offset += data_len;
         filter_conditions_pb.push(expr);
+    }
+    let ranges_bytes = ranges.to_slice();
+    let mut ranges_pb = vec![];
+    offset = 0;
+    while offset < ranges_bytes.len() {
+        let data_len =
+            u32::from_le_bytes(ranges_bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 4;
+        let range = parse_from_bytes::<tipb::KeyRange>(&ranges_bytes[offset..offset + data_len])
+            .expect(&format!(
+                "Failed to parse tipb::KeyRange, offset: {}, len: {}",
+                offset,
+                ranges_bytes.len()
+            ));
+        offset += data_len;
+        ranges_pb.push(range);
     }
 
     let cloud_helper = &proxy_ptr.as_ref().cloud_helper;
@@ -173,7 +200,8 @@ pub unsafe extern "C" fn ffi_make_columnar_reader(
         shard_ver,
         table_id,
         start_ts,
-        columns.as_slice(),
+        ranges_pb,
+        &columns,
         table_scan_pb,
         filter_conditions_pb,
         master_key,

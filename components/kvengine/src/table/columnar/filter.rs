@@ -638,11 +638,11 @@ impl FilterOperator {
 #[derive(Clone, Debug, Default)]
 pub struct TableScanCtx {
     table_scan: tipb::Executor,
-    filter_conditions: RepeatedField<tipb::Expr>,
+    filter_conditions: Vec<tipb::Expr>,
 }
 
 impl TableScanCtx {
-    pub fn new(table_scan: tipb::Executor, filter_conditions: RepeatedField<tipb::Expr>) -> Self {
+    pub fn new(table_scan: tipb::Executor, filter_conditions: Vec<tipb::Expr>) -> Self {
         TableScanCtx {
             table_scan,
             filter_conditions,
