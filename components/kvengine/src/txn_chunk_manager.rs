@@ -578,6 +578,16 @@ mod tests {
             .unwrap();
         assert!(txn_chunk_manager.all_chunks_exists(&[4, 5, 6]));
 
+        {
+            // `100ms` for tolerate precise of clock time.
+            let prepare_time = txn_chunk_manager.get_prepare_time(4).unwrap();
+            assert!(prepare_time.saturating_elapsed() < Duration::from_millis(100));
+
+            std::thread::sleep(Duration::from_millis(1100));
+            let prepare_time = txn_chunk_manager.get_prepare_time(5).unwrap();
+            assert!(prepare_time.saturating_elapsed() >= Duration::from_secs(1));
+        }
+
         txn_chunk_manager.remove(1);
         assert!(txn_chunk_manager.get(1).is_none());
         drop(txn_chunk_manager);
