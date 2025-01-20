@@ -1339,7 +1339,7 @@ dependencies = [
 
 [[package]]
 name = "cloud_server"
-version = "6.5.0"
+version = "0.0.1"
 dependencies = [
  "api_version",
  "async-stream 0.2.0",
@@ -8660,7 +8660,7 @@ dependencies = [
 
 [[package]]
 name = "tikv"
-version = "6.5.0-alpha"
+version = "8.5.0"
 dependencies = [
  "anyhow",
  "api_version",
