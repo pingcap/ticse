@@ -408,15 +408,7 @@ mod tests {
             Utc::now().timestamp_millis()
         ));
 
-        let mock_task_ctx = TaskContext {
-            task_id: "mock_load_data_task_id".to_string(),
-            start_ts: 0,
-            commit_ts: 0,
-            inner_key_off: Some(KEYSPACE_PREFIX_LEN),
-            outer_key_prefix: vec![],
-            encryption_key: None,
-            keyspace_id: None,
-        };
+        let mock_task_ctx = generate_mock_task_ctx();
         let (file_meta, key_comm_prefix) =
             generate_file_meta(&mock_task_ctx, kv_pairs, path.clone(), kv_pair_size);
         let mut reader = build_readers(
@@ -463,15 +455,7 @@ mod tests {
             ));
         }
 
-        let mock_task_ctx = TaskContext {
-            task_id: "mock_load_data_id".to_string(),
-            start_ts: 0,
-            commit_ts: 0,
-            inner_key_off: Some(KEYSPACE_PREFIX_LEN),
-            outer_key_prefix: vec![],
-            encryption_key: None,
-            keyspace_id: None,
-        };
+        let mock_task_ctx = generate_mock_task_ctx();
         let tmp_dir = TempDir::new().unwrap();
         let mut file_metas = vec![];
         let mut last_key_comm_prefix = i_to_key(1, &key_ids[0]);
@@ -532,15 +516,30 @@ mod tests {
         (file_meta, key_comm_prefix)
     }
 
+    fn generate_mock_task_ctx() -> TaskContext {
+        TaskContext {
+            task_id: "mock_load_data_task_id".to_string(),
+            start_ts: 0,
+            commit_ts: 0,
+            inner_key_off: Some(KEYSPACE_PREFIX_LEN),
+            outer_key_prefix: vec![],
+            encryption_key: None,
+            keyspace_id: None,
+        }
+    }
+
     fn i_to_key(table_id: i64, i: &usize) -> Vec<u8> {
         table::encode_row_key(table_id, *i as i64) // 19 bytes
     }
+
     fn i_to_val(i: &usize) -> Vec<u8> {
         format!("val_{:08}", i).repeat(10).into_bytes() // 120 bytes
     }
+
     fn i_to_row_id(i: &usize) -> Vec<u8> {
         format!("row_{:08}", i).into_bytes() // 12 bytes
     }
+
     fn get_kv_pair_size() -> usize {
         19 + 120 + 12
     }

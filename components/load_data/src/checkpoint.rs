@@ -733,10 +733,12 @@ mod tests {
         let is_succ = state.transition(LoadDataWorkerState::IngestingSst);
         assert_eq!(false, is_succ);
     }
+
     #[test]
     fn test_checkpoint_default() {
         let _ = LocalFileCheckpointStorage::binary_to_checkpoint("{}");
     }
+
     #[test]
     fn test_cleanup_worker() {
         let running_tasks: Arc<DashMap<String, LoadTaskScheduler>> = Arc::new(DashMap::new());
