@@ -514,7 +514,7 @@ impl WorkerScaler {
         let volume_mounts = pod_container.volume_mounts.as_mut().unwrap();
         let root_path = volume_mounts.first().unwrap().mount_path.clone();
         for worker_id in 0..sts_config.kvpairs_worker_num {
-            let name = format!("worker-{}", worker_id);
+            let name = format!("worker{}", worker_id);
             pvc_template.metadata.name = Some(name.clone());
             let pvc_template_spec = pvc_template.spec.as_mut().unwrap();
             pvc_template_spec.resources = Some(
