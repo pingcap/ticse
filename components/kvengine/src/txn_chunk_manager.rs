@@ -381,6 +381,15 @@ impl TxnChunkManagerCore {
         guard.as_ref().map(|x| x.chunk.clone())
     }
 
+    pub fn get_prepare_time(&self, txn_chunk_id: u64) -> Option<Instant> {
+        let entry = self.txn_chunks.get(&txn_chunk_id)?.clone();
+        let x = match entry.chunk_data.try_read() {
+            Ok(guard) => guard.as_ref().map(|x| x.prepare_time),
+            Err(_) => Some(Instant::now_coarse()), // Return current time if the chunk is reading.
+        };
+        x
+    }
+
     pub fn remove(&self, txn_chunk_id: u64) -> bool {
         if let Some(local_file_path) = self.local_file_path(txn_chunk_id) {
             let _ = fs::remove_file(local_file_path);
