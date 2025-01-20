@@ -150,6 +150,7 @@ pub struct Transaction {
     tag: String,
     start_ts: u64,
     committed: bool,
+    read_only: bool,
 }
 
 impl Transaction {
@@ -180,10 +181,18 @@ impl Transaction {
             conn: Some(conn),
             start_ts: tso as u64,
             committed: false,
+            read_only: false,
         })
     }
 
+    pub async fn begin_read(tag: &str, conn_string: &str) -> anyhow::Result<Self> {
+        let mut txn = Self::begin(tag, conn_string, false).await?;
+        txn.read_only = true;
+        Ok(txn)
+    }
+
     pub async fn commit(&mut self) -> anyhow::Result<()> {
+        assert!(!self.committed & !self.read_only);
         match sqlx::query("commit").execute(self.conn()).await {
             Ok(_) => {
                 self.committed = true;
@@ -207,7 +216,7 @@ impl Transaction {
 
 impl Drop for Transaction {
     fn drop(&mut self) {
-        if !self.committed {
+        if !self.committed && !self.read_only {
             let tag = self.tag.clone();
             let mut conn = self.conn.take().unwrap();
             let task = async move {
