@@ -252,7 +252,7 @@ struct SchedulerInner<L: LockManager> {
     task_slots: Vec<CachePadded<Mutex<HashMap<u64, TaskContext>>>>,
 
     // cmd id generator
-    id_alloc: CachePadded<AtomicU64>,
+    _id_alloc: CachePadded<AtomicU64>,
 
     // write concurrency control
     latches: GlobalLatches,
@@ -301,7 +301,11 @@ impl<L: LockManager> SchedulerInner<L> {
     /// Generates the next command ID.
     #[inline]
     fn gen_id(&self) -> u64 {
-        let id = self.id_alloc.fetch_add(1, Ordering::Relaxed);
+        lazy_static::lazy_static! {
+            static ref ID_ALLOC: CachePadded<AtomicU64> = CachePadded::new(AtomicU64::new(0));
+        }
+
+        let id = ID_ALLOC.fetch_add(1, Ordering::Relaxed);
         id + 1
     }
 
@@ -445,7 +449,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
         let inner = Arc::new(SchedulerInner {
             task_slots,
-            id_alloc: AtomicU64::new(0).into(),
+            _id_alloc: AtomicU64::new(0).into(),
             latches: GlobalLatches::new(config.scheduler_concurrency),
             engine: engine.get_kvengine(),
             running_write_bytes: AtomicUsize::new(0).into(),
@@ -521,7 +525,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     ) {
         let cid = specified_cid.unwrap_or_else(|| self.inner.gen_id());
         let tracker = get_tls_tracker_token();
-        debug!("received new command"; "cid" => cid, "cmd" => ?cmd, "tracker" => ?tracker);
+        info!("received new command"; "cid" => cid, "cmd" => ?cmd, "tracker" => ?tracker);
 
         let tag = cmd.tag();
         let priority_tag = get_priority_tag(cmd.priority());
@@ -776,7 +780,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         StorageError: From<ER>,
     {
         let err = StorageError::from(err);
-        debug!("write command finished with error"; "cid" => cid, "err" => ?err);
+        info!("write command finished with error"; "cid" => cid, "err" => ?err);
         let tctx = self.inner.dequeue_task_context(cid);
 
         SCHED_STAGE_COUNTER_VEC.get(tctx.tag).error.inc();
