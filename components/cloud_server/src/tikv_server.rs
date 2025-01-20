@@ -702,6 +702,7 @@ impl TikvServer {
             raft_store,
             self.pd_client.clone(),
             self.background_worker.clone(),
+            env!("CARGO_PKG_VERSION"),
         );
         info!("bootstrap store");
         node.try_bootstrap_store(self.raw_engines.clone())
