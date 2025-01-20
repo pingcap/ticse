@@ -512,7 +512,7 @@ fn init_load_data_config(
                 .parse()
                 .unwrap();
     }
-  
+
     let rg_config = if config.report_wru {
         let rg_config = get_rg_config_from_pd(pd_client, runtime)
             .unwrap_or_else(|e| panic!("failed to ru config: {:?}", e));
