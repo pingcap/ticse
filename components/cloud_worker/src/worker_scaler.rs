@@ -889,7 +889,7 @@ fn calculate_num_workers(
 fn calculate_num_cores(data_size_gb: usize, max_cores: f64) -> f64 {
     let cores: f64 = if data_size_gb > 500 {
         // in order to exclusively use the node by worker
-        LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM 
+        LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM
     } else if data_size_gb > 100 {
         14.0
     } else if data_size_gb > 50 {
