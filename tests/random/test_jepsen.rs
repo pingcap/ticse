@@ -17,8 +17,7 @@ use crate::{
     env_param,
     sql_util::{
         gen_padding, get_engine_hint, is_error_retryable, retry_or_panic,
-        wait_tiflash_or_columnar_replicas_available, Transaction, DEADLOCK_ERR_MSG,
-        MAX_PADDING_SIZE,
+        wait_tiflash_or_columnar_replicas_available, Transaction, MAX_PADDING_SIZE,
     },
     Running, JEPSEN_BANK_TXN_COUNTER, JEPSEN_BANK_TXN_RETRY_COUNTER,
 };
@@ -129,16 +128,13 @@ pub(crate) async fn run_jepsen_bank(
                 let (from, to, amount, padding_len, use_txn_file) = random();
                 let padding = &padding[..padding_len];
 
-                let ok = retry_or_panic!(
+                retry_or_panic!(
                     bank_transfer(&tag, &conn_string, from, to, amount, use_txn_file, padding)
                         .await
-                        .context("bank_transfer")
+                        .context("bank_transfer"),
+                    |_| JEPSEN_BANK_TXN_RETRY_COUNTER.fetch_add(1, Relaxed)
                 );
-                if ok {
-                    JEPSEN_BANK_TXN_COUNTER.fetch_add(1, Relaxed);
-                } else {
-                    JEPSEN_BANK_TXN_RETRY_COUNTER.fetch_add(1, Relaxed);
-                }
+                JEPSEN_BANK_TXN_COUNTER.fetch_add(1, Relaxed);
             }
             info!("jepsen bank workload exit"; "tag" => tag, "dur" => ?start_time.saturating_elapsed());
         });
@@ -215,7 +211,7 @@ async fn bank_transfer(
     amount: i32,
     use_txn_file: bool,
     padding: &[u8],
-) -> Result<bool> {
+) -> Result<()> {
     let mut txn = Transaction::begin(tag, conn_string, use_txn_file)
         .await
         .context("begin")?;
@@ -236,20 +232,12 @@ async fn bank_transfer(
     let start_ts = txn.start_ts();
     for sql in &sqls {
         info!("{} bank_transfer: executing sql", tag; "sql" => sql, "start_ts" => start_ts);
-        match sqlx::query(sql).execute(txn.conn()).await {
-            Ok(_) => {}
-            Err(sqlx::Error::Database(err)) if err.message().contains(DEADLOCK_ERR_MSG) => {
-                info!("{} bank_transfer: ignore deadlock, retry", tag; "sql" => sql, "err" => ?err);
-                return Ok(false);
-            }
-            Err(err) => {
-                error!("{} bank_transfer: execute failed", tag; "sql" => sql, "err" => ?err);
-                return Err(err).with_context(|| format!("bank_transfer: sql: {}", sql));
-            }
-        }
+        sqlx::query(sql)
+            .execute(txn.conn())
+            .await
+            .with_context(|| format!("bank_transfer: {start_ts}:{sql}"))?;
     }
-    txn.commit().await.context("bank_transfer_commit")?;
-    Ok(true)
+    txn.commit().await.context("bank_transfer_commit")
 }
 
 async fn verify_bank_accounts(
