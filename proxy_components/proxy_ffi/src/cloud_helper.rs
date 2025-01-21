@@ -5,8 +5,8 @@ use std::{
     sync::{Arc, RwLock},
     time::Duration,
 };
-use api_version::api_v2::KEYSPACE_PREFIX_LEN;
-use api_version::{ApiV2, KeyMode, KvFormat};
+
+use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2, KeyMode, KvFormat};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::Bytes;
 use cloud_encryption::MasterKey;
@@ -712,7 +712,6 @@ impl CloudColumnarReader {
         let mvcc_reader = snap_access
             .new_columnar_mvcc_reader(table_id, columns, Some(scan_ctx), start_ts)
             .ok_or(crate::Error::Other("no columnar available".to_string()))?;
-        let is_common_handle = mvcc_reader.get_schema().is_common_handle();
         let schema_file = snap_access.get_schema_file().unwrap();
         let table_schema = schema_file.get_table(table_id).unwrap();
         let mut schema_buf = SchemaBuf {
@@ -749,18 +748,23 @@ impl CloudColumnarReader {
             return false;
         }
         let range = self.ranges.remove(0);
-        info!("update range handle, table_id: {}, range: {:?}", self.schema.table_id, range);
+        info!(
+            "update range handle, table_id: {}, range: {:?}",
+            self.schema.table_id, range
+        );
         let is_common_handle = self.reader.get_schema().is_common_handle();
         if is_common_handle {
-            let start_handle = decode_common_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(&[]);
-            let end_handle =
-                decode_common_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..]).unwrap_or(GLOBAL_COMMON_HANDLE_END);
+            let start_handle =
+                decode_common_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(&[]);
+            let end_handle = decode_common_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..])
+                .unwrap_or(GLOBAL_COMMON_HANDLE_END);
             self.reader
                 .set_handle_range(start_handle, end_handle)
                 .await
                 .unwrap();
         } else {
-            let start_handle = decode_int_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(i64::MIN);
+            let start_handle =
+                decode_int_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(i64::MIN);
             let end_handle = decode_int_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..])
                 .map(|h| Some(h))
                 .unwrap_or(None);
@@ -785,10 +789,16 @@ impl CloudColumnarReader {
         read_limit: usize,
     ) -> kvengine::table::Result<usize> {
         loop {
-            let ret = self.reader.read_block(&mut self.block, read_limit).await?;
-            if ret > 0 {
-                return Ok(ret);
+            let read_count = self.reader.read_block(&mut self.block, read_limit).await?;
+            info!(
+                "read_block_with_range, read_count: {}, read_limit: {}",
+                read_count, read_limit
+            );
+            if read_count > 0 {
+                return Ok(read_count);
             }
+            // Rebuild the mvcc reader heap.
+            self.reader.reset();
             if !self.update_range_handle().await {
                 return Ok(0);
             }

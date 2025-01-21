@@ -3,7 +3,6 @@
 use std::ops::{BitAnd, BitOr, Not};
 
 use codec::number::NumberDecoder;
-use protobuf::RepeatedField;
 use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
 use tipb::ColumnInfo;
 

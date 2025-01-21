@@ -61,6 +61,9 @@ pub trait ColumnarReader: Send {
     fn schema(&self) -> &Schema;
     async fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()>;
     async fn read(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize>;
+    fn reset(&mut self) -> crate::table::Result<()> {
+        Ok(())
+    }
 }
 
 pub(crate) struct ColumnarTableReader {
@@ -84,10 +87,6 @@ impl ColumnarTableReader {
         let packs_filter = filter_op
             .as_ref()
             .map(|op| Arc::new(op.rough_check(&table_meta)));
-        info!(
-            "table_id: {}, packs_filter: {:?}",
-            schema.table_id, packs_filter
-        );
         let file = columnar_file.get_file();
         let encryption_ver = columnar_file.get_encryption_ver();
         let handle_reader = ColumnarColumnReader::new(
@@ -319,11 +318,6 @@ impl ColumnarColumnReader {
         if let Some(packs_filter) = &self.packs_filter {
             // If the pack is not support filter, result is Unknown, treat it as Some.
             if packs_filter[pack_idx] == FilterOpResult::None {
-                info!(
-                    "skip load_pack, pack_idx: {}, col_id: {}",
-                    pack_idx,
-                    self.col_meta.col_info.get_column_id()
-                );
                 self.pack_idx = pack_idx;
                 self.pack_buffer.reset();
                 self.pack_row_start = pack_row_end as usize;
@@ -525,6 +519,10 @@ impl ColumnarMvccReader {
             prev_int_handle: None,
             prev_common_handle: vec![],
         }
+    }
+
+    pub fn reset(&mut self) {
+        self.src.reset().unwrap();
     }
 }
 
@@ -844,6 +842,7 @@ pub(crate) struct ColumnarMergeReader {
     schema: Schema,
     #[allow(clippy::vec_box)]
     heap: Vec<Box<ColumnarReaderBuffer>>,
+    origin_heap: Vec<Box<ColumnarReaderBuffer>>,
     is_int_handle: bool,
     first_batch_end_row_idx: usize,
 }
@@ -878,6 +877,12 @@ impl ColumnarReaderBuffer {
         self.row_idx < self.block.handles.length()
     }
 
+    pub fn reset(&mut self) {
+        self.row_idx = 0;
+        self.block.reset();
+        self.reader.reset().unwrap();
+    }
+
     pub async fn read_block(&mut self) -> crate::table::Result<()> {
         self.block.reset();
         self.reader.read(&mut self.block, 1024).await?;
@@ -903,6 +908,7 @@ impl ColumnarMergeReader {
         ColumnarMergeReader {
             schema,
             heap,
+            origin_heap: vec![],
             is_int_handle,
             first_batch_end_row_idx: 0,
         }
@@ -1006,11 +1012,23 @@ impl ColumnarReader for ColumnarMergeReader {
         &self.schema
     }
 
+    fn reset(&mut self) -> crate::table::Result<()> {
+        // Recover all readers from origin_heap and push them into heap.
+        while let Some(reader) = self.origin_heap.pop() {
+            self.heap.push(reader);
+        }
+        self.heap.iter_mut().for_each(|r| r.reset());
+        Ok(())
+    }
+
     async fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()> {
         for reader in &mut self.heap {
             reader.seek(handle).await?;
         }
-        self.heap.retain(|r| r.valid());
+        // Move invalid readers to origin_heap, keep valid readers in heap.
+        let (invalid, valid) = self.heap.drain(..).partition(|r| !r.valid());
+        self.origin_heap = invalid;
+        self.heap = valid;
         if !self.heap.is_empty() {
             self.init_heap();
         }
@@ -1034,7 +1052,8 @@ impl ColumnarReader for ColumnarMergeReader {
             if first.row_idx == first.block.handles.length() {
                 first.read_block().await?;
                 if !first.valid() {
-                    self.heap.swap_remove(0);
+                    let removed = self.heap.swap_remove(0);
+                    self.origin_heap.push(removed);
                     if self.heap.is_empty() {
                         return Ok(read_row);
                     }
@@ -1798,7 +1817,7 @@ pub mod tests {
             opts.pack_max_row_count = 8;
             opts.pack_max_size = 256;
             let mut table_builder =
-                ColumnarTableBuilder::new(schema.clone(), opts, encryption_key.clone(), file_id);
+                ColumnarTableBuilder::new(schema.clone(), opts, encryption_key.clone(), file_id, 0);
             block_on(row_tbl_reader.seek(&tables_ref_rows[i][0].handle)).unwrap();
             let mut append_rows = 0;
             let mut block_off = 0;
