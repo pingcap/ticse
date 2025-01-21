@@ -244,12 +244,12 @@ async fn verify_bank_accounts(
 }
 
 async fn verify_bank(tag: &str, conn_string: &str, use_tiflash: bool) -> Result<()> {
-    let mut txn = Transaction::begin_read(&tag, &conn_string)
+    let mut txn = Transaction::begin_read(tag, conn_string)
         .await
         .context("begin")?;
     let start_ts = txn.start_ts();
 
-    verify_bank_accounts(&mut txn, &conn_string, false)
+    verify_bank_accounts(&mut txn, conn_string, false)
         .await
         .context("verify")?;
     let accounts = list_bank_accounts(txn.conn(), false)
@@ -258,7 +258,7 @@ async fn verify_bank(tag: &str, conn_string: &str, use_tiflash: bool) -> Result<
     info!("accounts: {:?}", accounts; "start_ts" => start_ts);
 
     if use_tiflash {
-        verify_bank_accounts(&mut txn, &conn_string, true)
+        verify_bank_accounts(&mut txn, conn_string, true)
             .await
             .context("verify_tiflash")?;
         let tiflash_accounts = list_bank_accounts(txn.conn(), true)
