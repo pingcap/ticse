@@ -52,7 +52,12 @@ macro_rules! retry_or_panic {
             Ok(r) => r,
             Err(e) if is_error_retryable(&e) => {
                 info!("meet error, retry: {:?}", e);
-                $on_retry(&e);
+
+                // To fix clippy error: "try not to call a closure in the expression where it is
+                // declared".
+                let on_retry = $on_retry;
+                on_retry(&e);
+
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
