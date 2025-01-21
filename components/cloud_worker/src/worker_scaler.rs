@@ -33,8 +33,8 @@ const DEFAULT_MAX_SIZE: ReadableSize = ReadableSize::gb(1024);
 const DEFAULT_SPAWN_DATA_SIZE: ReadableSize = ReadableSize::gb(2);
 const DEFAULT_SPAWN_RUNNING_TASKS: usize = 8;
 const DEFAULT_WORKER_MAX_CORES: f64 = 4.0;
-const DEFAULT_MAX_KVPAIRS_WORKER_NUM: usize = 16;
-const DEFAULT_MAX_BUILDING_WORKER_NUM: usize = 16;
+const DEFAULT_KVPAIRS_WORKER_MAX_NUM: usize = 16;
+const DEFAULT_BUILDING_WORKER_MAX_NUM: usize = 16;
 const DEFAULT_EXPIRE_SECONDS: i64 = 60 * 10;
 const DEFAULT_NAMESPACE: &str = "tidb-serverless";
 const DEFAULT_TEMPLATE_STS_NAME: &str = "tikv-api";
@@ -46,7 +46,9 @@ const K8S_LABEL_NAME: &str = "app.kubernetes.io/name";
 const K8S_LABEL_SERVICE: &str = "app.kubernetes.io/service";
 const K8S_LABEL_COMPONENT: &str = "app.kubernetes.io/component";
 const K8S_NAMESPACE_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/namespace";
+
 const LOAD_DATA_WORKER_NODE_GROUP_NAME: &str = "load-data-worker";
+const LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM: f64 = 60.0;
 
 const NETWORK_PROTOCOL: &str = "TCP";
 
@@ -70,8 +72,8 @@ pub struct WorkerScalerConfig {
     pub spawn_data_size: ReadableSize,
     pub spawn_running_tasks: usize,
     pub worker_max_cores: f64,
-    pub max_kvpairs_worker_num: usize,
-    pub max_building_worker_num: usize,
+    pub kvpairs_worker_max_num: usize,
+    pub building_worker_max_num: usize,
     pub expire_seconds: i64,
     pub worker_count_limit: usize,
 }
@@ -88,8 +90,8 @@ impl Default for WorkerScalerConfig {
             spawn_data_size: DEFAULT_SPAWN_DATA_SIZE,
             spawn_running_tasks: DEFAULT_SPAWN_RUNNING_TASKS,
             worker_max_cores: DEFAULT_WORKER_MAX_CORES,
-            max_kvpairs_worker_num: DEFAULT_MAX_KVPAIRS_WORKER_NUM,
-            max_building_worker_num: DEFAULT_MAX_BUILDING_WORKER_NUM,
+            kvpairs_worker_max_num: DEFAULT_KVPAIRS_WORKER_MAX_NUM,
+            building_worker_max_num: DEFAULT_BUILDING_WORKER_MAX_NUM,
             expire_seconds: DEFAULT_EXPIRE_SECONDS,
             worker_count_limit: DEFAULT_WORKER_COUNT_LIMIT,
         }
@@ -385,8 +387,8 @@ impl WorkerScaler {
             let sts_config = gen_sts_config(
                 data_size_gb,
                 self.config.worker_max_cores,
-                self.config.max_kvpairs_worker_num,
-                self.config.max_building_worker_num,
+                self.config.kvpairs_worker_max_num,
+                self.config.building_worker_max_num,
             );
             let sts_name = new_worker_sts_name(task_id);
             let svc_name = new_worker_svc_name(task_id);
@@ -848,7 +850,7 @@ fn gen_sts_config(
     let storage_size_gb = max(data_size_gb / kvpairs_worker_num * 3, WORKER_MIN_STORAGE_GB);
 
     // align with `calculate_num_cores`
-    let enable_node_group = core_num == 62.0;
+    let enable_node_group = core_num == LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM;
     let max_in_mem_size = if core_num >= 14.0 && data_size_gb > 500 {
         DEFAULT_MAX_IN_MEM_SIZE * 2
     } else {
@@ -871,7 +873,7 @@ fn calculate_num_workers(
     max_building_workers: usize,
 ) -> (usize, usize) {
     // align with `calculate_num_cores`
-    let workers: usize = if core_num == 60.0 {
+    let workers: usize = if core_num == LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM {
         16
     } else if core_num == 14.0 {
         8
@@ -885,8 +887,9 @@ fn calculate_num_workers(
 }
 
 fn calculate_num_cores(data_size_gb: usize, max_cores: f64) -> f64 {
-    let cores: f64 = if data_size_gb > 1000 {
-        60.0
+    let cores: f64 = if data_size_gb > 500 {
+        // in order to exclusively use the node by worker
+        LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM 
     } else if data_size_gb > 100 {
         14.0
     } else if data_size_gb > 50 {
