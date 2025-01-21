@@ -634,7 +634,6 @@ pub struct Config {
     pub cop_block_size: ReadableSize,
     pub report_wru: bool,
     pub enable_load_data_check_point: bool,
-    pub enable_load_data_multi_threads: bool,
     pub checksum_type: ChecksumType,
 
     pub txn_chunk_target_block_entries: usize,
@@ -680,7 +679,6 @@ impl Default for Config {
             cop_block_size: ReadableSize::kb(32),
             worker_scaler: WorkerScalerConfig::default(),
             report_wru: false,
-            enable_load_data_multi_threads: false,
             enable_load_data_check_point: false,
             checksum_type: ChecksumType::Crc32,
             worker_limiter: WorkerLimiterConfig::default(),
