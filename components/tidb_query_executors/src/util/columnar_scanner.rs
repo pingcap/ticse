@@ -16,7 +16,6 @@ use kvengine::{
     LOCK_CF,
 };
 use kvproto::{coprocessor::KeyRange, kvrpcpb::IsolationLevel};
-use protobuf::RepeatedField;
 use tidb_query_common::{
     error::{ErrorInner, EvaluateError},
     storage::IntervalRange,
@@ -366,7 +365,7 @@ pub fn build_columnar_scanner(
     } else {
         let mut executor = tipb::Executor::default();
         executor.set_tbl_scan(table_scan.clone());
-        let scan_ctx = TableScanCtx::new(executor, RepeatedField::default());
+        let scan_ctx = TableScanCtx::new(executor, vec![]);
         snap.new_columnar_mvcc_reader(
             table_id,
             table_scan.get_columns(),

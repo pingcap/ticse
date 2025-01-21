@@ -995,7 +995,7 @@ fn test_columnar_scan_with_filter() {
     table_scan
         .mut_tbl_scan()
         .set_columns(schema.columns.clone().into());
-    let scan_ctx = TableScanCtx::new(table_scan, vec![expr].into());
+    let scan_ctx = TableScanCtx::new(table_scan, vec![expr]);
     let mut columnar_reader = snap_access
         .new_columnar_mvcc_reader(schema.table_id, &schema.columns, Some(&scan_ctx), ts)
         .unwrap();

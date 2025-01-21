@@ -61,6 +61,9 @@ pub trait ColumnarReader: Send {
     fn schema(&self) -> &Schema;
     async fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()>;
     async fn read(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize>;
+    fn reset(&mut self) -> crate::table::Result<()> {
+        Ok(())
+    }
 }
 
 pub(crate) struct ColumnarTableReader {
@@ -835,6 +838,8 @@ pub(crate) struct ColumnarMergeReader {
     schema: Schema,
     #[allow(clippy::vec_box)]
     heap: Vec<Box<ColumnarReaderBuffer>>,
+    #[allow(clippy::vec_box)]
+    origin_heap: Vec<Box<ColumnarReaderBuffer>>,
     is_int_handle: bool,
     first_batch_end_row_idx: usize,
 }
@@ -869,6 +874,12 @@ impl ColumnarReaderBuffer {
         self.row_idx < self.block.handles.length()
     }
 
+    pub fn reset(&mut self) {
+        self.row_idx = 0;
+        self.block.reset();
+        self.reader.reset().unwrap();
+    }
+
     pub async fn read_block(&mut self) -> crate::table::Result<()> {
         self.block.reset();
         self.reader.read(&mut self.block, 1024).await?;
@@ -894,6 +905,7 @@ impl ColumnarMergeReader {
         ColumnarMergeReader {
             schema,
             heap,
+            origin_heap: vec![],
             is_int_handle,
             first_batch_end_row_idx: 0,
         }
@@ -997,11 +1009,23 @@ impl ColumnarReader for ColumnarMergeReader {
         &self.schema
     }
 
+    fn reset(&mut self) -> crate::table::Result<()> {
+        // Recover all readers from origin_heap and push them into heap.
+        while let Some(reader) = self.origin_heap.pop() {
+            self.heap.push(reader);
+        }
+        self.heap.iter_mut().for_each(|r| r.reset());
+        Ok(())
+    }
+
     async fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()> {
         for reader in &mut self.heap {
             reader.seek(handle).await?;
         }
-        self.heap.retain(|r| r.valid());
+        // Move invalid readers to origin_heap, keep valid readers in heap.
+        let (invalid, valid) = self.heap.drain(..).partition(|r| !r.valid());
+        self.origin_heap = invalid;
+        self.heap = valid;
         if !self.heap.is_empty() {
             self.init_heap();
         }
@@ -1025,7 +1049,8 @@ impl ColumnarReader for ColumnarMergeReader {
             if first.row_idx == first.block.handles.length() {
                 first.read_block().await?;
                 if !first.valid() {
-                    self.heap.swap_remove(0);
+                    let removed = self.heap.swap_remove(0);
+                    self.origin_heap.push(removed);
                     if self.heap.is_empty() {
                         return Ok(read_row);
                     }
@@ -1789,7 +1814,7 @@ pub mod tests {
             opts.pack_max_row_count = 8;
             opts.pack_max_size = 256;
             let mut table_builder =
-                ColumnarTableBuilder::new(schema.clone(), opts, encryption_key.clone(), file_id);
+                ColumnarTableBuilder::new(schema.clone(), opts, encryption_key.clone(), file_id, 0);
             block_on(row_tbl_reader.seek(&tables_ref_rows[i][0].handle)).unwrap();
             let mut append_rows = 0;
             let mut block_off = 0;

@@ -3,7 +3,6 @@
 use std::ops::{BitAnd, BitOr, Not};
 
 use codec::number::NumberDecoder;
-use protobuf::RepeatedField;
 use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
 use tipb::ColumnInfo;
 
@@ -638,11 +637,11 @@ impl FilterOperator {
 #[derive(Clone, Debug, Default)]
 pub struct TableScanCtx {
     table_scan: tipb::Executor,
-    filter_conditions: RepeatedField<tipb::Expr>,
+    filter_conditions: Vec<tipb::Expr>,
 }
 
 impl TableScanCtx {
-    pub fn new(table_scan: tipb::Executor, filter_conditions: RepeatedField<tipb::Expr>) -> Self {
+    pub fn new(table_scan: tipb::Executor, filter_conditions: Vec<tipb::Expr>) -> Self {
         TableScanCtx {
             table_scan,
             filter_conditions,

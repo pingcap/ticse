@@ -524,26 +524,6 @@ async fn verify_data(pool: &Pool<MySql>, full_scan: bool) -> Result<()> {
             let int_col: i64 = row.get("int_col");
             info!("verify_data: col_result id: {}, int_col: {}", id, int_col);
         }
-        // sleep 1s
-        let mut retry_times = 0;
-        loop {
-            tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-            let retry_col_result =
-                sqlx::query(&scan_engine_with_condition(true, lower_bound, upper_bound))
-                    .fetch_all(&mut tx)
-                    .await
-                    .context("select * columnar engine with primary condition retry")?;
-            if retry_col_result.len() == row_result.len() {
-                break;
-            }
-            retry_times += 1;
-            info!(
-                "scan_with_condition row count {} != col count {}, retry times: {}",
-                row_result.len(),
-                retry_col_result.len(),
-                retry_times
-            );
-        }
         panic!(
             "scan_with_condition row count {} != col count {}",
             row_result.len(),
