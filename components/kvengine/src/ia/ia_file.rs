@@ -19,7 +19,7 @@ use crate::{
     dfs::FileType,
     ia::{
         manager::{IaManager, ReadAt},
-        types::FileSegmentIdent,
+        types::{FileSegmentIdent, TABLE_META_LOCAL_FILE_SUFFIX},
     },
     new_columnar_filename, new_sst_filename,
     table::{
@@ -31,8 +31,6 @@ use crate::{
     },
     IoContext,
 };
-
-const TABLE_META_LOCAL_FILE_SUFFIX: &str = "meta";
 
 #[derive(Clone)]
 pub struct IaFile {

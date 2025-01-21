@@ -10,6 +10,11 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use crate::ia::debug::*;
 use crate::{metrics::ENGINE_IA_MANAGER_SEGMENTS_MEMORY_SIZE, table, table::file::InMemFile};
 
+pub const TABLE_META_LOCAL_FILE_SUFFIX: &str = "meta";
+
+pub const SEGMENT_LOCAL_FILE_SUFFIX: &str = "seg";
+pub const SEGMENT_LOCAL_FILE_DOT_SUFFIX: &str = ".seg";
+
 /// The identifier of a file segment.
 #[repr(C)]
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -40,12 +45,15 @@ impl FileSegmentIdent {
     }
 
     pub fn local_filename(&self) -> String {
-        format!("{}-{}-{}.seg", self.file_id, self.start_off, self.end_off)
+        format!(
+            "{}-{}-{}.{}",
+            self.file_id, self.start_off, self.end_off, SEGMENT_LOCAL_FILE_SUFFIX
+        )
     }
 
-    pub(crate) fn parse_local_filename(filename: &str) -> Option<Self> {
+    pub fn parse_local_filename(filename: &str) -> Option<Self> {
         let parts: Option<Vec<u64>> = filename
-            .strip_suffix(".seg")?
+            .strip_suffix(SEGMENT_LOCAL_FILE_DOT_SUFFIX)?
             .split('-')
             .map(|x| x.parse::<u64>().ok())
             .collect();
@@ -178,6 +186,10 @@ impl LocalSegmentMap {
         trace_remove_segment_data(&ident, Some(&prev));
 
         Some(prev)
+    }
+
+    pub(crate) fn contains(&self, ident: &FileSegmentIdent) -> bool {
+        self.core.contains_key(ident)
     }
 
     #[cfg(any(test, feature = "testexport"))]

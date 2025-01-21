@@ -3,7 +3,7 @@
 use std::{
     ops,
     ops::Deref,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
         Arc,
@@ -439,6 +439,14 @@ impl IaManagerCore {
         } else {
             0.0
         }
+    }
+
+    pub fn contains_segment(&self, ident: &FileSegmentIdent) -> bool {
+        self.segments.contains(ident)
+    }
+
+    pub fn main_store_path(&self) -> Option<&Path> {
+        self.main_store.path()
     }
 }
 
