@@ -56,12 +56,10 @@ pub fn dump_txn_tasks() {
         task_errors.insert(cid, code);
     }
 
-    let mut tasks = Vec::with_capacity(TXN_TASKS.len());
+    info!("dump txn tasks"; "count" => TXN_TASKS.len());
     while let Some(mut task) = TXN_TASKS.pop() {
         let cid = task.cid;
         task.err = task_errors.remove(&cid);
-        tasks.push(task);
+        info!("txn task: {:?}", task);
     }
-
-    info!("tasks: {:?}", tasks);
 }
