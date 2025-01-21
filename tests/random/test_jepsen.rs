@@ -357,7 +357,7 @@ fn trace_accounts(read_ts: u64, accounts: &[Account]) {
         .map(|acc| Account {
             id: acc.id,
             balance: acc.balance,
-            padding: acc.padding[..16].to_vec(),
+            padding: acc.padding[..acc.padding.len().min(16)].to_vec(),
         })
         .collect::<Vec<_>>();
     ACCOUNTS_HISTORY.force_push((read_ts, accounts));
