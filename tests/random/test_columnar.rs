@@ -434,8 +434,9 @@ async fn verify_data(pool: &Pool<MySql>, full_scan: bool) -> Result<()> {
         compare_rows(row1, row2).unwrap();
     }
 
-    let scan_engine_with_condition = |use_tiflash: bool, lower_bound: u32, upper_bound: u32| {
-        format!(
+    let scan_engine_with_primary_condition =
+        |use_tiflash: bool, lower_bound: u32, upper_bound: u32| {
+            format!(
             "select {} id, int_col, tinyint_col, smallint_col, mediumint_col, bigint_col,
                 float_col, double_col, decimal_col,
                 date_col, datetime_col, timestamp_col, time_col, year_col,
@@ -446,19 +447,44 @@ async fn verify_data(pool: &Pool<MySql>, full_scan: bool) -> Result<()> {
                 json_col from `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}` where id >= {lower_bound} and id <= {upper_bound} order by id",
             get_engine_hint(use_tiflash, COLUMNAR_TABLE_NAME)
         )
+        };
+
+    let scan_engine_with_condition = |use_tiflash: bool, lower_bound: u32, upper_bound: u32| {
+        format!(
+            "select {} id, int_col, tinyint_col, smallint_col, mediumint_col, bigint_col,
+                float_col, double_col, decimal_col,
+                date_col, datetime_col, timestamp_col, time_col, year_col,
+                char_col, varchar_col, text_col, mediumtext_col, longtext_col,
+                binary_col, varbinary_col, blob_col, mediumblob_col, longblob_col,
+                enum_col, set_col,
+                bool_col,
+                json_col from `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}` where int_col >= {lower_bound} and int_col <= {upper_bound} order by id",
+            get_engine_hint(use_tiflash, COLUMNAR_TABLE_NAME)
+        )
     };
+
     // Generate random number between 0 and row_count.
     let lower_bound = rand::random::<u32>() % row_count as u32;
     // Generate random number between row_count and u32::MAX.
     let upper_bound = rand::random::<u32>() % (u32::MAX - row_count as u32) + row_count as u32;
-    let row_result = sqlx::query(&scan_engine_with_condition(false, lower_bound, upper_bound))
-        .fetch_all(&mut tx)
-        .await
-        .context("select * row engine")?;
-    let col_result = sqlx::query(&scan_engine_with_condition(true, lower_bound, upper_bound))
-        .fetch_all(&mut tx)
-        .await
-        .context("select * columnar engine")?;
+
+    // Verify the data with condition on primary id.
+    let row_result = sqlx::query(&scan_engine_with_primary_condition(
+        false,
+        lower_bound,
+        upper_bound,
+    ))
+    .fetch_all(&mut tx)
+    .await
+    .context("select * row engine with primary condition")?;
+    let col_result = sqlx::query(&scan_engine_with_primary_condition(
+        true,
+        lower_bound,
+        upper_bound,
+    ))
+    .fetch_all(&mut tx)
+    .await
+    .context("select * columnar engine with primary condition")?;
     if row_result.len() != col_result.len() {
         for row in &row_result {
             let id: i64 = row.get("id");
@@ -469,6 +495,56 @@ async fn verify_data(pool: &Pool<MySql>, full_scan: bool) -> Result<()> {
             info!("verify_data: col_result id: {}", id);
         }
         panic!(
+            "scan_with_primary_condition row count {} != col count {}",
+            row_result.len(),
+            col_result.len()
+        );
+    }
+    for (row1, row2) in row_result.iter().zip(col_result.iter()) {
+        compare_rows(row1, row2).unwrap();
+    }
+
+    // Verify the data with condition on int_col.
+    let row_result = sqlx::query(&scan_engine_with_condition(false, lower_bound, upper_bound))
+        .fetch_all(&mut tx)
+        .await
+        .context("select * row engine with primary condition")?;
+    let col_result = sqlx::query(&scan_engine_with_condition(true, lower_bound, upper_bound))
+        .fetch_all(&mut tx)
+        .await
+        .context("select * columnar engine with primary condition")?;
+    if row_result.len() != col_result.len() {
+        for row in &row_result {
+            let id: i64 = row.get("id");
+            let int_col: i64 = row.get("int_col");
+            info!("verify_data: row_result id: {}, int_col: {}", id, int_col);
+        }
+        for row in &col_result {
+            let id: i64 = row.get("id");
+            let int_col: i64 = row.get("int_col");
+            info!("verify_data: col_result id: {}, int_col: {}", id, int_col);
+        }
+        // sleep 1s
+        let mut retry_times = 0;
+        loop {
+            tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+            let retry_col_result =
+                sqlx::query(&scan_engine_with_condition(true, lower_bound, upper_bound))
+                    .fetch_all(&mut tx)
+                    .await
+                    .context("select * columnar engine with primary condition retry")?;
+            if retry_col_result.len() == row_result.len() {
+                break;
+            }
+            retry_times += 1;
+            info!(
+                "scan_with_condition row count {} != col count {}, retry times: {}",
+                row_result.len(),
+                retry_col_result.len(),
+                retry_times
+            );
+        }
+        panic!(
             "scan_with_condition row count {} != col count {}",
             row_result.len(),
             col_result.len()
@@ -477,6 +553,7 @@ async fn verify_data(pool: &Pool<MySql>, full_scan: bool) -> Result<()> {
     for (row1, row2) in row_result.iter().zip(col_result.iter()) {
         compare_rows(row1, row2).unwrap();
     }
+
     Ok(())
 }
 
