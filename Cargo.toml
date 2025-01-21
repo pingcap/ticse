@@ -44,6 +44,7 @@ testing = []
 
 # For debug trace
 debug-trace-txn-tasks = []
+debug-trace-shard-data = ["kvengine/debug-trace-shard-data"]
 
 [lib]
 name = "tikv"
