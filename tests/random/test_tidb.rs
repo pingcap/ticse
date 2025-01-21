@@ -67,7 +67,7 @@ const TIDB_STATUS_PORT_DEFAULT: u16 = 10080;
 pub(crate) const TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(600); // TODO: improve the efficiency of TiDB start up.
 pub(crate) const TIDB_LOG_LEVEL: &str = "info";
 pub(crate) const TIDB_GC_INTERVAL: &str = "60s";
-pub(crate) const TIDB_GC_LIFETIME: &str = "90s";
+pub(crate) const TIDB_GC_LIFETIME: &str = "60s";
 
 pub(crate) const TIKV_SERVER_BIN_ENV_KEY: &str = "TIKV_SERVER_BIN";
 pub(crate) const TIKV_WORKER_BIN_ENV_KEY: &str = "TIKV_WORKER_BIN";

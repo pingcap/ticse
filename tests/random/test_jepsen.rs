@@ -235,6 +235,10 @@ async fn verify_bank_accounts(
         }
 
         dump_accounts_history();
+        #[cfg(feature = "debug-trace-txn-tasks")]
+        tikv::storage::txn::debug::dump_txn_tasks();
+        #[cfg(feature = "debug-trace-shard-data")]
+        kvengine::debug::dump_snap_history();
 
         panic!(
             "sum is not zero: {}, read_ts {}, accounts {:?}",
