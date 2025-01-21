@@ -7,11 +7,12 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
+use crossbeam::queue::ArrayQueue;
 use futures::future::join_all;
 use rand::prelude::*;
 use sqlx::{MySql, Row};
 use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster};
-use tikv_util::{error, info, time::Instant};
+use tikv_util::{debug, error, info, time::Instant};
 
 use crate::{
     env_param,
@@ -233,6 +234,8 @@ async fn verify_bank_accounts(
             info!("verify_bank_accounts: try again"; "sum" => sum, "accounts" => ?accounts, "read_ts" => txn.start_ts());
         }
 
+        dump_accounts_history();
+
         panic!(
             "sum is not zero: {}, read_ts {}, accounts {:?}",
             sum,
@@ -247,7 +250,7 @@ async fn verify_bank(tag: &str, conn_string: &str, use_tiflash: bool) -> Result<
     let mut txn = Transaction::begin_read(tag, conn_string)
         .await
         .context("begin")?;
-    let start_ts = txn.start_ts();
+    let read_ts = txn.start_ts();
 
     verify_bank_accounts(&mut txn, conn_string, false)
         .await
@@ -255,7 +258,7 @@ async fn verify_bank(tag: &str, conn_string: &str, use_tiflash: bool) -> Result<
     let accounts = list_bank_accounts(txn.conn(), false)
         .await
         .context("list")?;
-    info!("accounts: {:?}", accounts; "start_ts" => start_ts);
+    debug!("accounts: {:?}", accounts; "read_ts" => read_ts);
 
     if use_tiflash {
         verify_bank_accounts(&mut txn, conn_string, true)
@@ -264,9 +267,11 @@ async fn verify_bank(tag: &str, conn_string: &str, use_tiflash: bool) -> Result<
         let tiflash_accounts = list_bank_accounts(txn.conn(), true)
             .await
             .context("list_tiflash")?;
-        info!("accounts from TiFlash: {:?}", accounts; "start_ts" => start_ts);
+        debug!("accounts from TiFlash: {:?}", accounts; "read_ts" => read_ts);
         assert_eq!(accounts, tiflash_accounts);
     }
+
+    trace_accounts(read_ts, &accounts);
     Ok(())
 }
 
@@ -338,4 +343,28 @@ pub(crate) fn check_jepsen() {
         jepsen_txns,
         threshold
     );
+}
+
+lazy_static::lazy_static! {
+    static ref ACCOUNTS_HISTORY: ArrayQueue<(u64 /* read_ts */, Vec<Account>)> = ArrayQueue::new(64);
+}
+
+fn trace_accounts(read_ts: u64, accounts: &[Account]) {
+    let accounts = accounts
+        .iter()
+        .map(|acc| Account {
+            id: acc.id,
+            balance: acc.balance,
+            padding: acc.padding[..16].to_vec(),
+        })
+        .collect::<Vec<_>>();
+    ACCOUNTS_HISTORY.force_push((read_ts, accounts));
+}
+
+fn dump_accounts_history() {
+    let mut history = Vec::with_capacity(ACCOUNTS_HISTORY.len());
+    while let Some((read_ts, accounts)) = ACCOUNTS_HISTORY.pop() {
+        history.push((read_ts, accounts));
+    }
+    info!("accounts history: {:?}", history);
 }
