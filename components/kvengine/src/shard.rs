@@ -22,14 +22,15 @@ use slog_global::*;
 use tikv_util::{box_err, box_try, codec::number::U64_SIZE};
 
 use crate::{
-    context::{IaCtx, SnapCtx},
+    context::{IaCtx, PrepareType, SnapCtx},
     ia::{ia_file::IaFile, types::FileSegmentIdent},
     limiter::RegionLimiter,
     table::{
         self,
         blobtable::blobtable::BlobTable,
         columnar::{
-            ColumnarLevel, ColumnarLevels, SchemaFile, VectorIndexDef, UNSPECIFIED_STORAGE_CLASS,
+            ColumnarLevel, ColumnarLevels, SchemaFile, VectorIndexDef, IA_STORAGE_CLASS,
+            UNSPECIFIED_STORAGE_CLASS,
         },
         file::InMemFile,
         memtable::{self, CfTable},
@@ -114,7 +115,7 @@ pub struct Shard {
     // columnar if the schema is not updated, we skip retrying the convert.
     pub(crate) outdated_schema_ver: AtomicI64,
 
-    is_sync: bool,
+    pub(crate) checked_schema_ver: AtomicI64,
 }
 
 // Note: when add new property, consider whether to add it to following process:
@@ -219,7 +220,7 @@ impl Shard {
             compaction_priority: RwLock::new(None),
             encryption_key,
             outdated_schema_ver: Default::default(),
-            is_sync: true,
+            checked_schema_ver: Default::default(),
         };
         {
             let mut pending_ops = shard.pending_ops.write().unwrap();
@@ -291,17 +292,21 @@ impl Shard {
 
     fn collect_ids_from_snapshot(
         snap: &pb::Snapshot,
-        for_columnar: bool,
+        prepare_type: PrepareType,
     ) -> HashMap<u64, FileMeta> {
+        let prepare_sst = matches!(prepare_type, PrepareType::SstOnly | PrepareType::All);
+        let prepare_columnar = matches!(prepare_type, PrepareType::ColumnarOnly | PrepareType::All);
+
         let mut ids = HashMap::new();
         let unconverted_l0s: HashSet<u64> = snap.get_unconverted_l0s().iter().copied().collect();
         for l0 in snap.get_l0_creates() {
-            if for_columnar && !unconverted_l0s.contains(&l0.id) {
+            // If type is prepare columnar only, unconverted l0s should also be prepared.
+            if prepare_columnar && !prepare_sst && !unconverted_l0s.contains(&l0.id) {
                 continue;
             }
             ids.insert(l0.id, FileMeta::from_l0_table(l0));
         }
-        if !for_columnar {
+        if prepare_sst {
             for ln in snap.get_table_creates() {
                 ids.insert(ln.id, FileMeta::from_table(ln));
             }
@@ -309,16 +314,23 @@ impl Shard {
                 ids.insert(blob.id, FileMeta::from_blob_table(blob));
             }
         }
-        for columnar in snap.get_columnar_creates() {
-            ids.insert(columnar.id, FileMeta::from_columnar_table(columnar));
-        }
-        // `file_id` in shard meta will set to `0` when the columnar replica was
-        // removed. We also need to check if the schema file is valid.
-        if snap.has_schema_meta() && snap.get_schema_meta().get_file_id() > 0 {
-            ids.insert(
-                snap.get_schema_meta().get_file_id(),
-                FileMeta::from_schema_meta(),
-            );
+        if prepare_columnar {
+            for columnar in snap.get_columnar_creates() {
+                ids.insert(columnar.id, FileMeta::from_columnar_table(columnar));
+            }
+            // `file_id` in shard meta will set to `0` when the columnar replica was
+            // removed. We also need to check if the schema file is valid.
+            if snap.has_schema_meta() && snap.get_schema_meta().get_file_id() > 0 {
+                ids.insert(
+                    snap.get_schema_meta().get_file_id(),
+                    FileMeta::from_schema_meta(),
+                );
+            }
+            for vec_index in snap.get_vector_indexes() {
+                for f in vec_index.files.iter() {
+                    ids.insert(f.id, FileMeta::from_vector_index_file(f));
+                }
+            }
         }
         ids
     }
@@ -333,13 +345,12 @@ impl Shard {
         let mut cs = ChangeSet::new(change_set);
         let mut ids = HashMap::new();
         let mut lock_txn_file_refs: Vec<TxnFileRef> = vec![];
-        let mut is_sync = true;
         if mem_tbls.is_empty() {
             mem_tbls.push(CfTable::new());
         }
         let encryption_key = if cs.has_snapshot() {
             let snap = cs.get_snapshot();
-            ids = Self::collect_ids_from_snapshot(snap, ctx.for_columnar);
+            ids = Self::collect_ids_from_snapshot(snap, ctx.prepare_type);
             if !ignore_lock {
                 lock_txn_file_refs = collect_snap_lock_txn_file_refs(snap);
             }
@@ -384,9 +395,6 @@ impl Shard {
         for _ in 0..msg_count {
             match result_rx.recv().await.unwrap() {
                 Ok((id, fm, file)) => {
-                    if !file.is_sync() {
-                        is_sync = false;
-                    }
                     cs.add_file(
                         id,
                         file,
@@ -435,10 +443,15 @@ impl Shard {
             Shard::new_for_ingest(0, &cs, Arc::new(Options::default()), &ctx.master_key);
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_mem_tbls(mem_tbls);
-        create_snapshot_tables(&mut builder, cs.get_snapshot(), &cs, ignore_lock, false);
+        create_snapshot_tables(
+            &mut builder,
+            cs.get_snapshot(),
+            &cs,
+            ignore_lock,
+            ctx.prepare_type,
+        );
         builder.set_schema_file(cs.schema_file.clone());
         shard.id = cs.shard_id;
-        shard.is_sync = is_sync;
         shard.set_data(builder.build());
         Ok(shard)
     }
@@ -1233,6 +1246,10 @@ impl Shard {
         self.pending_ops.read().unwrap().manual_major_compaction
     }
 
+    pub fn use_ia(&self) -> bool {
+        self.get_storage_class() == IA_STORAGE_CLASS
+    }
+
     pub fn get_storage_class(&self) -> u8 {
         self.pending_ops.read().unwrap().storage_class
     }
@@ -1243,6 +1260,14 @@ impl Shard {
 
     pub fn tag(&self) -> ShardTag {
         ShardTag::new(self.engine_id, IdVer::new(self.id, self.ver))
+    }
+
+    pub fn get_checked_schema_ver(&self) -> i64 {
+        self.checked_schema_ver.load(Acquire)
+    }
+
+    pub fn set_checked_schema_ver(&self, schema_ver: i64) {
+        self.checked_schema_ver.store(schema_ver, Ordering::Release);
     }
 
     pub fn get_schema_file(&self) -> Option<SchemaFile> {
@@ -1325,10 +1350,6 @@ impl Shard {
 
     pub(crate) fn set_outdated_schema_ver(&self, ver: i64) {
         self.outdated_schema_ver.store(ver, Ordering::Release);
-    }
-
-    pub(crate) fn is_sync(&self) -> bool {
-        self.is_sync
     }
 }
 
@@ -1850,6 +1871,10 @@ impl ShardDataCore {
         !self.col_levels.unconverted_l0s.is_empty()
     }
 
+    pub(crate) fn is_sync(&self) -> bool {
+        self.cfs[WRITE_CF].is_sync()
+    }
+
     pub fn prepend_keyspace_id(&self) -> Option<u32> {
         (self.range.keyspace_id > 0 && self.inner_key_off == 0).then_some(self.range.keyspace_id)
     }
@@ -1949,6 +1974,15 @@ impl ShardCf {
             .iter()
             .map(|lh| lh.tables.iter().map(|tbl| tbl.size()).sum::<u64>())
             .sum()
+    }
+
+    pub(crate) fn is_sync(&self) -> bool {
+        for l in &self.levels {
+            if !l.tables.is_empty() {
+                return l.tables[0].is_sync();
+            }
+        }
+        true
     }
 }
 
