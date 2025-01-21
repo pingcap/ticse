@@ -146,22 +146,7 @@ pub(crate) async fn run_jepsen_bank(
         let tag = format!("bank-verify-{}", keyspace_id);
         let start_time = Instant::now();
         while running.get() {
-            let check = async {
-                let mut txn = Transaction::begin_read(&tag, &conn_string_copy)
-                    .await
-                    .context("begin")?;
-
-                verify_bank_accounts(&mut txn, &conn_string_copy, false)
-                    .await
-                    .context("verify")?;
-                if use_tiflash {
-                    verify_bank_accounts(&mut txn, &conn_string_copy, true)
-                        .await
-                        .context("verify_tiflash")?;
-                }
-                Ok(())
-            };
-            retry_or_panic!(check.await);
+            retry_or_panic!(verify_bank(&tag, &conn_string_copy, use_tiflash).await);
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         info!("verify bank accounts thread exit"; "dur" => ?start_time.saturating_elapsed());
@@ -173,31 +158,7 @@ pub(crate) async fn run_jepsen_bank(
     let mut retry = 0;
     while retry <= 30 {
         retry += 1;
-        let check = async {
-            let mut txn = Transaction::begin_read(&tag, &conn_string)
-                .await
-                .context("begin")?;
-
-            verify_bank_accounts(&mut txn, &conn_string, false)
-                .await
-                .context("verify")?;
-            let accounts = list_bank_accounts(txn.conn(), false)
-                .await
-                .context("list")?;
-            info!("accounts: {:?}", accounts);
-            if use_tiflash {
-                verify_bank_accounts(&mut txn, &conn_string, true)
-                    .await
-                    .context("verify_tiflash")?;
-                let tiflash_accounts = list_bank_accounts(txn.conn(), true)
-                    .await
-                    .context("list_tiflash")?;
-                info!("accounts from TiFlash: {:?}", accounts);
-                assert_eq!(accounts, tiflash_accounts);
-            }
-            Ok(())
-        };
-        retry_or_panic!(check.await);
+        retry_or_panic!(verify_bank(&tag, &conn_string, use_tiflash).await);
         return;
     }
     panic!("jepsen_bank: final check retry limit exceeded");
@@ -278,6 +239,33 @@ async fn verify_bank_accounts(
             txn.start_ts(),
             accounts
         );
+    }
+    Ok(())
+}
+
+async fn verify_bank(tag: &str, conn_string: &str, use_tiflash: bool) -> Result<()> {
+    let mut txn = Transaction::begin_read(&tag, &conn_string)
+        .await
+        .context("begin")?;
+    let start_ts = txn.start_ts();
+
+    verify_bank_accounts(&mut txn, &conn_string, false)
+        .await
+        .context("verify")?;
+    let accounts = list_bank_accounts(txn.conn(), false)
+        .await
+        .context("list")?;
+    info!("accounts: {:?}", accounts; "start_ts" => start_ts);
+
+    if use_tiflash {
+        verify_bank_accounts(&mut txn, &conn_string, true)
+            .await
+            .context("verify_tiflash")?;
+        let tiflash_accounts = list_bank_accounts(txn.conn(), true)
+            .await
+            .context("list_tiflash")?;
+        info!("accounts from TiFlash: {:?}", accounts; "start_ts" => start_ts);
+        assert_eq!(accounts, tiflash_accounts);
     }
     Ok(())
 }
