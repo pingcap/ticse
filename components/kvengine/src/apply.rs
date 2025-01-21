@@ -124,9 +124,8 @@ pub(crate) fn create_snapshot_tables(
     not_all_tables_loaded: bool,
     prepare_type: PrepareType,
 ) {
-    let columnar_only = prepare_type == PrepareType::ColumnarOnly;
-    let sst_only = prepare_type == PrepareType::SstOnly;
-    let all = prepare_type == PrepareType::All;
+    let prepare_sst = matches!(prepare_type, PrepareType::SstOnly | PrepareType::All);
+    let prepare_columnar = matches!(prepare_type, PrepareType::ColumnarOnly | PrepareType::All);
     // Note: Some tables in `snap` will not exist in `tables` if it's not necessary
     // to load from DFS.
     // Should only happen in restoration.
@@ -138,7 +137,8 @@ pub(crate) fn create_snapshot_tables(
 
     let unconverted_l0s: HashSet<u64> = snap.get_unconverted_l0s().iter().copied().collect();
     for l0_create in snap.get_l0_creates() {
-        if columnar_only && !unconverted_l0s.contains(&l0_create.id) {
+        // If type is prepare columnar only, unconverted l0s should also be prepared.
+        if prepare_columnar && !prepare_sst && !unconverted_l0s.contains(&l0_create.id) {
             continue;
         }
         if let Some(l0_tbl) = tables.l0_tables.get(&l0_create.id) {
@@ -153,7 +153,7 @@ pub(crate) fn create_snapshot_tables(
     }
     l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
 
-    if sst_only || all {
+    if prepare_sst {
         for blob_create in blob_creates {
             if let Some(blob_tbl) = tables.blob_tables.get(&blob_create.id) {
                 blob_tbl_map.insert(blob_create.id, blob_tbl.clone());
@@ -189,7 +189,7 @@ pub(crate) fn create_snapshot_tables(
     }
     let mut col_levels = ColumnarLevels::new();
     let mut vector_indexes = VectorIndexes::default();
-    if columnar_only || all {
+    if prepare_columnar {
         for col_create in snap.get_columnar_creates() {
             if let Some(col_file) = tables.col_files.get(&col_create.id) {
                 col_levels.add_file(col_create.level as usize, col_file.clone());

@@ -294,19 +294,19 @@ impl Shard {
         snap: &pb::Snapshot,
         prepare_type: PrepareType,
     ) -> HashMap<u64, FileMeta> {
-        let columnar_only = prepare_type == PrepareType::ColumnarOnly;
-        let sst_only = prepare_type == PrepareType::SstOnly;
-        let all = prepare_type == PrepareType::All;
+        let prepare_sst = matches!(prepare_type, PrepareType::SstOnly | PrepareType::All);
+        let prepare_columnar = matches!(prepare_type, PrepareType::ColumnarOnly | PrepareType::All);
 
         let mut ids = HashMap::new();
         let unconverted_l0s: HashSet<u64> = snap.get_unconverted_l0s().iter().copied().collect();
         for l0 in snap.get_l0_creates() {
-            if columnar_only && !unconverted_l0s.contains(&l0.id) {
+            // If type is prepare columnar only, unconverted l0s should also be prepared.
+            if prepare_columnar && !prepare_sst && !unconverted_l0s.contains(&l0.id) {
                 continue;
             }
             ids.insert(l0.id, FileMeta::from_l0_table(l0));
         }
-        if sst_only || all {
+        if prepare_sst {
             for ln in snap.get_table_creates() {
                 ids.insert(ln.id, FileMeta::from_table(ln));
             }
@@ -314,7 +314,7 @@ impl Shard {
                 ids.insert(blob.id, FileMeta::from_blob_table(blob));
             }
         }
-        if columnar_only || all {
+        if prepare_columnar {
             for columnar in snap.get_columnar_creates() {
                 ids.insert(columnar.id, FileMeta::from_columnar_table(columnar));
             }
