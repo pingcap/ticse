@@ -54,7 +54,7 @@ extern crate tikv_alloc;
 #[cfg(test)]
 mod tests;
 
-#[cfg(feature = "debug-trace-mem-table")]
+#[cfg(any(feature = "debug-trace-mem-table", feature = "debug-trace-shard-data"))]
 pub mod debug;
 
 pub use apply::*;

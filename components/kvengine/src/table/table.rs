@@ -12,6 +12,7 @@ use std::{
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
+use log_wrappers::Value as LogValue;
 use thiserror::Error;
 
 use super::blobtable::BlobRef;
@@ -645,14 +646,14 @@ impl Deref for InnerKey<'_> {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OwnedInnerKey {
     inner: bytes::Bytes,
 }
 
 impl Debug for OwnedInnerKey {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?}", &self.inner)
+        write!(f, "{}", &LogValue::key(&self.inner))
     }
 }
 
@@ -685,6 +686,14 @@ impl OwnedInnerKey {
 
     pub fn to_vec(&self) -> Vec<u8> {
         self.inner.to_vec()
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
     }
 }
 

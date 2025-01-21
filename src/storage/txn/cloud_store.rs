@@ -365,6 +365,15 @@ impl CloudStoreScanner {
         } else {
             self.init().await?;
             self.is_started = true;
+
+            #[cfg(feature = "debug-trace-shard-data")]
+            kvengine::debug::trace_snap_access(
+                self.start_ts,
+                self.lower_bound.clone(),
+                self.upper_bound.clone(),
+                self.bypass_locks.clone(),
+                self.snap.clone(),
+            );
         }
         loop {
             if !self.iter.valid() {

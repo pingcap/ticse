@@ -32,6 +32,9 @@ while [[ $# -gt 0 ]]; do
 	--debug-trace-mem-table)
 		EXTRA_FEATURES+=("debug-trace-mem-table")
 		;;
+	--debug-trace-shard-data)
+		EXTRA_FEATURES+=("debug-trace-shard-data")
+		;;
 	--help)
 		show_help
 		exit 0
