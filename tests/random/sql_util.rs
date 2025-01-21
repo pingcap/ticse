@@ -47,17 +47,19 @@ pub(crate) fn is_error_retryable(err: &anyhow::Error) -> bool {
 }
 
 macro_rules! retry_or_panic {
-    ($expr:expr) => {{
+    ($expr:expr, $on_retry:expr) => {{
         match $expr {
             Ok(r) => r,
             Err(e) if is_error_retryable(&e) => {
                 info!("meet error, retry: {:?}", e);
+                $on_retry(&e);
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
             Err(e) => panic!("meet error: {:?}", e),
         }
     }};
+    ($expr:expr) => {{ retry_or_panic!($expr, |_| {}) }};
 }
 
 pub(crate) use retry_or_panic;
