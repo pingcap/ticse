@@ -47,24 +47,17 @@ pub(crate) fn is_error_retryable(err: &anyhow::Error) -> bool {
 }
 
 macro_rules! retry_or_panic {
-    ($expr:expr, $on_retry:expr) => {{
+    ($expr:expr) => {{
         match $expr {
             Ok(r) => r,
             Err(e) if is_error_retryable(&e) => {
                 info!("meet error, retry: {:?}", e);
-
-                // To fix clippy error: "try not to call a closure in the expression where it is
-                // declared".
-                let on_retry = $on_retry;
-                on_retry(&e);
-
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
             Err(e) => panic!("meet error: {:?}", e),
         }
     }};
-    ($expr:expr) => {{ retry_or_panic!($expr, |_| {}) }};
 }
 
 pub(crate) use retry_or_panic;
@@ -157,7 +150,6 @@ pub struct Transaction {
     tag: String,
     start_ts: u64,
     committed: bool,
-    read_only: bool,
 }
 
 impl Transaction {
@@ -188,18 +180,10 @@ impl Transaction {
             conn: Some(conn),
             start_ts: tso as u64,
             committed: false,
-            read_only: false,
         })
     }
 
-    pub async fn begin_read(tag: &str, conn_string: &str) -> anyhow::Result<Self> {
-        let mut txn = Self::begin(tag, conn_string, false).await?;
-        txn.read_only = true;
-        Ok(txn)
-    }
-
     pub async fn commit(&mut self) -> anyhow::Result<()> {
-        assert!(!self.committed & !self.read_only);
         match sqlx::query("commit").execute(self.conn()).await {
             Ok(_) => {
                 self.committed = true;
@@ -223,7 +207,7 @@ impl Transaction {
 
 impl Drop for Transaction {
     fn drop(&mut self) {
-        if !self.committed && !self.read_only {
+        if !self.committed {
             let tag = self.tag.clone();
             let mut conn = self.conn.take().unwrap();
             let task = async move {
