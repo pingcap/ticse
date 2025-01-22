@@ -513,7 +513,7 @@ impl MergedEngine {
                 let preprocessor = self.preprocessors.get_mut(&updated_region).unwrap();
                 let preprocessor_ref = preprocessor.as_ref();
                 let shard_meta = preprocessor_ref.shard_meta.as_ref().unwrap();
-                shard.sync_data_sequence(&shard_meta);
+                shard.sync_data_sequence(shard_meta);
                 self.recover_handler
                     .recover(&self.kv, &shard, shard_meta)
                     .unwrap();
