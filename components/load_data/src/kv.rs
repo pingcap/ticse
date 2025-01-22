@@ -16,6 +16,7 @@ use tikv_util::mpsc::{bounded, Receiver};
 use crate::error::{Error, Result};
 
 const MAX_DUP_SIZE: usize = 64 * 1024 * 1024;
+const READER_THREAD_STACK_SIZE: usize = 16 * 1024;
 
 #[derive(Clone)]
 pub struct KvPair {
@@ -56,6 +57,9 @@ impl KvPairsReader {
         table_prefix_offset: usize,
     ) -> Self {
         let (buf_tx, buf_rx) = bounded(1);
+        let builder = thread::Builder::new()
+            .name("kv-pairs-reader".into())
+            .stack_size(READER_THREAD_STACK_SIZE);
         thread::spawn(move || {
             let mut compressed_size_buf = [0u8; 4];
             let mut compressed_buf: Vec<u8> = vec![];
