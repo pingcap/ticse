@@ -48,7 +48,7 @@ const K8S_LABEL_COMPONENT: &str = "app.kubernetes.io/component";
 const K8S_NAMESPACE_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/namespace";
 
 const LOAD_DATA_WORKER_NODE_GROUP_NAME: &str = "load-data-worker";
-const LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM: f64 = 60.0;
+const LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM: f64 = 30.0;
 
 const NETWORK_PROTOCOL: &str = "TCP";
 
