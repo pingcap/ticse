@@ -8,12 +8,13 @@ use std::{
 
 use kvengine::{
     ia::{
+        ia_file::parse_table_meta_filename,
         manager::IaManager,
         types::{FileSegmentIdent, SEGMENT_LOCAL_FILE_SUFFIX, TABLE_META_LOCAL_FILE_SUFFIX},
     },
     IoContext,
 };
-use tikv_util::{config::ReadableDuration, error, info, time::Instant, warn};
+use tikv_util::{box_err, config::ReadableDuration, error, info, time::Instant, warn};
 
 use crate::common::Running;
 
@@ -88,6 +89,15 @@ impl LocalGcRunner {
     }
 
     fn handle_meta_file(&self, path: &Path, entry: &DirEntry) -> Result<bool /* is_removed */> {
+        let filename = path
+            .file_name()
+            .ok_or_else(|| -> Error { box_err!("no filename: {path:?}") })?;
+        let filename = filename.to_string_lossy();
+        let Some((file_id, _)) = parse_table_meta_filename(filename.as_ref()) else {
+            debug_assert!(false, "invalid filename of table meta: {:?}", path);
+            warn!("worker gc: invalid filename of table meta"; "path" => ?path);
+            return Ok(false);
+        };
         let metadata = entry.metadata().ctx("gc.metadata")?;
         let modified_dur = metadata
             .modified()
@@ -95,6 +105,7 @@ impl LocalGcRunner {
             .elapsed()
             .unwrap_or_default();
         if modified_dur > self.config.meta_lifetime.0 {
+            self.ia_mgr.remove_table_meta(file_id);
             self.remove_file(path)?;
             return Ok(true);
         }

@@ -4,6 +4,7 @@ use std::{fmt, hash::Hash, ops, sync::Arc};
 
 use bytes::Bytes;
 use dashmap::{mapref::entry::Entry, DashMap};
+use tikv_util::time::Instant;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 #[cfg(feature = "debug-trace-ia-segments")]
@@ -272,6 +273,21 @@ impl SegmentHandle {
 impl From<table::file::LocalFile> for SegmentHandle {
     fn from(f: table::file::LocalFile) -> Self {
         Self(Arc::new(f))
+    }
+}
+
+pub(crate) struct TableMetaInfo {
+    /// The second part of instant when setting the modified time of table meta file.
+    ///
+    /// Used to limit the frequency of fs operations.
+    pub(crate) last_set_mtime_instant_sec: i64,
+}
+
+impl Default for TableMetaInfo {
+    fn default() -> Self {
+        Self {
+            last_set_mtime_instant_sec: Instant::now_coarse().second(),
+        }
     }
 }
 

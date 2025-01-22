@@ -91,7 +91,7 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
             .await
             .unwrap();
         let table_meta_data =
-            IaFile::prepare_table_meta(file_id, file_type, table_meta_off, temp_dir, &s3fs)
+            IaFile::prepare_table_meta(file_id, file_type, table_meta_off, temp_dir, &mgr)
                 .await
                 .unwrap();
         let table_meta_file = InMemFile::new(file_id, table_meta_data);
@@ -184,7 +184,7 @@ fn test_init() {
             }
 
             for (file_id, file_type, table_meta_off) in files {
-                IaFile::prepare_table_meta(file_id, file_type, table_meta_off, &local_path, &s3fs)
+                IaFile::prepare_table_meta(file_id, file_type, table_meta_off, &local_path, &mgr)
                     .await
                     .unwrap();
             }
@@ -284,7 +284,7 @@ fn test_abnormal_local_file() {
 
         {
             let table_meta_data =
-                IaFile::prepare_table_meta(file_id, file_type, table_meta_off, &local_path, &s3fs)
+                IaFile::prepare_table_meta(file_id, file_type, table_meta_off, &local_path, &mgr)
                     .await
                     .unwrap();
             let table_meta_file = InMemFile::new(file_id, table_meta_data);
@@ -318,7 +318,7 @@ fn test_abnormal_local_file() {
             // First open file failed due to local meta not found.
             IaFile::open_in_path(file_id, file_type, &local_path, mgr.clone()).unwrap_err();
             // Prepare again.
-            IaFile::prepare_table_meta(file_id, file_type, table_meta_off, &local_path, &s3fs)
+            IaFile::prepare_table_meta(file_id, file_type, table_meta_off, &local_path, &mgr)
                 .await
                 .unwrap();
             let ia_file =
@@ -388,7 +388,7 @@ fn test_local_gc() {
         }
 
         for (file_id, file_type, table_meta_off) in files {
-            IaFile::prepare_table_meta(file_id, file_type, table_meta_off, &meta_path, &s3fs)
+            IaFile::prepare_table_meta(file_id, file_type, table_meta_off, &meta_path, &mgr)
                 .await
                 .unwrap();
         }
