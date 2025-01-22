@@ -22,9 +22,9 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct LocalGcConfig {
-    interval: ReadableDuration,
-    meta_lifetime: ReadableDuration,
-    segment_interval: ReadableDuration,
+    pub interval: ReadableDuration,
+    pub meta_lifetime: ReadableDuration,
+    pub segment_interval: ReadableDuration,
 }
 
 impl Default for LocalGcConfig {
@@ -87,7 +87,11 @@ impl LocalGcRunner {
 
     fn handle_meta_file(&self, path: &Path, entry: &DirEntry) -> Result<bool /* is_removed */> {
         let metadata = entry.metadata().ctx("gc.metadata")?;
-        let modified_dur = metadata.modified().ctx("gc.modified")?.elapsed().unwrap_or_default();
+        let modified_dur = metadata
+            .modified()
+            .ctx("gc.modified")?
+            .elapsed()
+            .unwrap_or_default();
         if modified_dur > self.config.meta_lifetime.0 {
             self.remove_file(path)?;
             return Ok(true);
@@ -148,11 +152,17 @@ impl LocalGcRunner {
                     Ok(is_removed) => removed_count += is_removed as usize,
                     Err(err) => {
                         error!("worker gc: handle file failed"; "err" => ?err, "path" => ?path);
-                        debug_assert!(false, "worker gc: handle file failed: {:?}: {:?}", path, err);
+                        debug_assert!(false, "handle file failed: {:?}: {:?}", path, err);
                     }
                 }
             }
         }
         Ok(removed_count)
+    }
+
+    // For test purpose.
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn set_segment_path(&mut self, path: PathBuf) {
+        self.segment_path = Some(path);
     }
 }
