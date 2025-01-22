@@ -356,8 +356,7 @@ impl MergedEngine {
                 origin_wb.read_peer_logs(peer_id, |logs| {
                     for log_op in logs {
                         if let Some(existing_op) = progress.entries.get(&log_op.index) {
-                            if existing_op.term >= log_op.term && existing_op.index >= log_op.index
-                            {
+                            if existing_op.term >= log_op.term {
                                 continue;
                             }
                         }
