@@ -11,7 +11,10 @@ use encryption::DecrypterReader;
 use rfengine::decompress_lz4;
 use serde_derive::{Deserialize, Serialize};
 use tidb_query_datatype::codec::table::{TABLE_PREFIX_KEY_LEN, TABLE_PREFIX_LEN};
-use tikv_util::mpsc::{bounded, Receiver};
+use tikv_util::{
+    mpsc::{bounded, Receiver},
+    sys::thread::StdThreadBuildWrapper,
+};
 
 use crate::error::{Error, Result};
 
@@ -61,7 +64,7 @@ impl KvPairsReader {
             .name("kv-pairs-reader".into())
             .stack_size(READER_THREAD_STACK_SIZE);
         let _ = builder
-            .spawn(move || {
+            .spawn_wrapper(move || {
                 let mut compressed_size_buf = [0u8; 4];
                 let mut compressed_buf: Vec<u8> = vec![];
                 loop {
