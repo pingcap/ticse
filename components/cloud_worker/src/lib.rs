@@ -113,7 +113,7 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
             .unwrap(),
     );
 
-    let running_ctl = RunningController::new_start();
+    let running_ctl = RunningController::default();
     let server = start_server(
         config,
         config_file_path,
@@ -448,7 +448,7 @@ impl CloudWorker {
             pd,
             svc_handle: None,
             notify: Arc::new(tokio::sync::Notify::new()),
-            running_ctl: RunningController::new_start(),
+            running_ctl: RunningController::default(),
         }
     }
 
@@ -456,7 +456,6 @@ impl CloudWorker {
         self.config.addr.as_str()
     }
 
-    // Entry for `CloudWorker`.
     pub fn start(&mut self) {
         let server = start_server(
             self.config.clone(),

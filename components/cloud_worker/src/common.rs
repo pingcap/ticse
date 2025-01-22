@@ -61,11 +61,13 @@ where
 
 pub struct RunningController(Arc<AtomicBool>);
 
-impl RunningController {
-    pub fn new_start() -> Self {
+impl Default for RunningController {
+    fn default() -> Self {
         Self(Arc::new(AtomicBool::new(true)))
     }
+}
 
+impl RunningController {
     pub fn stop(&self) {
         self.0.store(false, Ordering::Release);
     }

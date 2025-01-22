@@ -21,6 +21,8 @@ type Error = Box<dyn std::error::Error + Sync + Send>;
 type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
 pub struct LocalGcConfig {
     pub interval: ReadableDuration,
     pub meta_lifetime: ReadableDuration,
