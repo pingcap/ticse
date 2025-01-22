@@ -33,8 +33,6 @@ const DEFAULT_MAX_SIZE: ReadableSize = ReadableSize::gb(1024);
 const DEFAULT_SPAWN_DATA_SIZE: ReadableSize = ReadableSize::gb(2);
 const DEFAULT_SPAWN_RUNNING_TASKS: usize = 8;
 const DEFAULT_WORKER_MAX_CORES: f64 = 4.0;
-const DEFAULT_KVPAIRS_WORKER_MAX_NUM: usize = 16;
-const DEFAULT_BUILDING_WORKER_MAX_NUM: usize = 16;
 const DEFAULT_EXPIRE_SECONDS: i64 = 60 * 10;
 const DEFAULT_NAMESPACE: &str = "tidb-serverless";
 const DEFAULT_TEMPLATE_STS_NAME: &str = "tikv-api";
@@ -72,8 +70,6 @@ pub struct WorkerScalerConfig {
     pub spawn_data_size: ReadableSize,
     pub spawn_running_tasks: usize,
     pub worker_max_cores: f64,
-    pub kvpairs_worker_max_num: usize,
-    pub building_worker_max_num: usize,
     pub expire_seconds: i64,
     pub worker_count_limit: usize,
 }
@@ -90,8 +86,6 @@ impl Default for WorkerScalerConfig {
             spawn_data_size: DEFAULT_SPAWN_DATA_SIZE,
             spawn_running_tasks: DEFAULT_SPAWN_RUNNING_TASKS,
             worker_max_cores: DEFAULT_WORKER_MAX_CORES,
-            kvpairs_worker_max_num: DEFAULT_KVPAIRS_WORKER_MAX_NUM,
-            building_worker_max_num: DEFAULT_BUILDING_WORKER_MAX_NUM,
             expire_seconds: DEFAULT_EXPIRE_SECONDS,
             worker_count_limit: DEFAULT_WORKER_COUNT_LIMIT,
         }
@@ -138,8 +132,7 @@ struct StsConfig {
     enable_node_group: bool,
 
     // The following fields are used to configure the load-data-worker.
-    kvpairs_worker_num: usize,
-    building_worker_num: usize,
+    worker_num: usize,
     max_in_mem_size: usize,
 }
 
@@ -384,12 +377,7 @@ impl WorkerScaler {
         }
 
         if create_worker {
-            let sts_config = gen_sts_config(
-                data_size_gb,
-                self.config.worker_max_cores,
-                self.config.kvpairs_worker_max_num,
-                self.config.building_worker_max_num,
-            );
+            let sts_config = gen_sts_config(data_size_gb, self.config.worker_max_cores);
             let sts_name = new_worker_sts_name(task_id);
             let svc_name = new_worker_svc_name(task_id);
             self.create_sts(task_id, sts_name.clone(), sts_config)
@@ -494,12 +482,12 @@ impl WorkerScaler {
         });
         env.push(EnvVar {
             name: LOAD_DATA_WORKER_KVPAIRS_WORKER_NUM_ENV.to_string(),
-            value: Some(sts_config.kvpairs_worker_num.to_string()),
+            value: Some(sts_config.worker_num.to_string()),
             value_from: None,
         });
         env.push(EnvVar {
             name: LOAD_DATA_WORKER_BUILDING_WORKER_NUM_ENV.to_string(),
-            value: Some(sts_config.building_worker_num.to_string()),
+            value: Some(sts_config.worker_num.to_string()),
             value_from: None,
         });
 
@@ -515,7 +503,7 @@ impl WorkerScaler {
         let mut pvc_template = first_pvc.clone();
         let volume_mounts = pod_container.volume_mounts.as_mut().unwrap();
         let root_path = volume_mounts.first().unwrap().mount_path.clone();
-        for worker_id in 0..sts_config.kvpairs_worker_num {
+        for worker_id in 0..sts_config.worker_num {
             let name = format!("worker{}", worker_id);
             pvc_template.metadata.name = Some(name.clone());
             let pvc_template_spec = pvc_template.spec.as_mut().unwrap();
@@ -838,16 +826,10 @@ async fn get_proc_output(mut attached: AttachedProcess) -> String {
     out
 }
 
-fn gen_sts_config(
-    data_size_gb: usize,
-    max_cores: f64,
-    max_kvpairs_workers: usize,
-    max_building_workers: usize,
-) -> StsConfig {
+fn gen_sts_config(data_size_gb: usize, max_cores: f64) -> StsConfig {
     let core_num = calculate_num_cores(data_size_gb, max_cores);
-    let (kvpairs_worker_num, building_worker_num) =
-        calculate_num_workers(core_num, max_kvpairs_workers, max_building_workers);
-    let storage_size_gb = max(data_size_gb / kvpairs_worker_num * 3, WORKER_MIN_STORAGE_GB);
+    let worker_num = calculate_num_workers(core_num);
+    let storage_size_gb = max(data_size_gb / worker_num * 3, WORKER_MIN_STORAGE_GB);
 
     // align with `calculate_num_cores`
     let enable_node_group = core_num == LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM;
@@ -861,29 +843,20 @@ fn gen_sts_config(
         core_num,
         storage_size_gb,
         enable_node_group,
-        kvpairs_worker_num,
-        building_worker_num,
+        worker_num,
         max_in_mem_size,
     }
 }
 
-fn calculate_num_workers(
-    core_num: f64,
-    max_kvpairs_workers: usize,
-    max_building_workers: usize,
-) -> (usize, usize) {
+fn calculate_num_workers(core_num: f64) -> usize {
     // align with `calculate_num_cores`
-    let workers: usize = if core_num == LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM {
+    if core_num == LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM {
         16
     } else if core_num == 14.0 {
         8
     } else {
         1
-    };
-    (
-        workers.min(max_kvpairs_workers),
-        workers.min(max_building_workers),
-    )
+    }
 }
 
 fn calculate_num_cores(data_size_gb: usize, max_cores: f64) -> f64 {
