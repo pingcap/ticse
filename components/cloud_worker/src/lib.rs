@@ -248,7 +248,7 @@ fn start_server(
     let ia_ctx =
         create_ia_ctx(&config, &s3fs, thread_pool.handle()).expect("create IA context failed");
 
-    run_local_gc(&config, &ia_ctx, thread_pool.as_ref(), running_ctl.handle());
+    run_local_gc(&config, &ia_ctx, running_ctl.handle());
 
     // Create `TxnChunkManager` using `thread_pool`. Otherwise, as `TxnChunkManager`
     // is hold in async context, we will meet the panic of dropping tokio
@@ -399,19 +399,14 @@ fn create_ia_ctx(
     }
 }
 
-fn run_local_gc(
-    config: &Config,
-    ia_ctx: &IaCtx,
-    thread_pool: &tokio::runtime::Runtime,
-    running: Running,
-) {
+fn run_local_gc(config: &Config, ia_ctx: &IaCtx, running: Running) {
     if let IaCtx::Enabled(ia_mgr, meta_path) = ia_ctx {
         let mut local_gc_runner = LocalGcRunner::new(
             config.local_gc.clone(),
             ia_mgr.clone(),
             meta_path.as_ref().clone(),
         );
-        thread_pool.spawn_blocking(move || local_gc_runner.run(running));
+        thread::spawn(move || local_gc_runner.run(running));
     }
 }
 
