@@ -26,7 +26,7 @@ use tikv_util::{box_err, config::ReadableSize, error, info, time::Instant, warn}
 use tokio::sync::RwLock;
 
 const CLEAN_UP_WORKER_TICK_INTERVAL: u64 = 60;
-const WORKER_MIN_STORAGE_GB: usize = 64;
+const WORKER_MIN_STORAGE_GB: usize = 16;
 const DEFAULT_LOAD_DATA_WORKER_NAME: &str = "load-data-worker";
 const DEFAULT_LOAD_DATA_WORKER_PORT: u16 = 19500;
 const DEFAULT_MAX_SIZE: ReadableSize = ReadableSize::gb(1024);
