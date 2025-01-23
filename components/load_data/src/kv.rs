@@ -3,7 +3,7 @@
 use std::{
     fs::File,
     io::{ErrorKind, Read},
-    thread,
+    // thread,
 };
 
 use bytes::Bytes;
@@ -13,13 +13,13 @@ use serde_derive::{Deserialize, Serialize};
 use tidb_query_datatype::codec::table::{TABLE_PREFIX_KEY_LEN, TABLE_PREFIX_LEN};
 use tikv_util::{
     mpsc::{bounded, Receiver},
-    sys::thread::StdThreadBuildWrapper,
+    // sys::thread::StdThreadBuildWrapper,
 };
 
 use crate::error::{Error, Result};
 
 const MAX_DUP_SIZE: usize = 64 * 1024 * 1024;
-const READER_THREAD_STACK_SIZE: usize = 16 * 1024;
+// const READER_THREAD_STACK_SIZE: usize = 16 * 1024;
 
 #[derive(Clone)]
 pub struct KvPair {
@@ -60,35 +60,61 @@ impl KvPairsReader {
         table_prefix_offset: usize,
     ) -> Self {
         let (buf_tx, buf_rx) = bounded(1);
-        let builder = thread::Builder::new()
-            .name("kv-pairs-reader".into())
-            .stack_size(READER_THREAD_STACK_SIZE);
-        let _ = builder
-            .spawn_wrapper(move || {
-                let mut compressed_size_buf = [0u8; 4];
-                let mut compressed_buf: Vec<u8> = vec![];
-                loop {
-                    if let Err(err) = reader.read_exact(&mut compressed_size_buf[..]) {
-                        if err.kind() != ErrorKind::UnexpectedEof {
-                            let _ = buf_tx.send(Err(Error::IoError(err)));
-                        }
-                        return;
-                    }
+        // let builder = thread::Builder::new()
+        // .name("kv-pairs-reader".into())
+        // .stack_size(READER_THREAD_STACK_SIZE);
+        // let _ = builder
+        // .spawn_wrapper(move || {
+        // let mut compressed_size_buf = [0u8; 4];
+        // let mut compressed_buf: Vec<u8> = vec![];
+        // loop {
+        // if let Err(err) = reader.read_exact(&mut compressed_size_buf[..]) {
+        // if err.kind() != ErrorKind::UnexpectedEof {
+        // let _ = buf_tx.send(Err(Error::IoError(err)));
+        // }
+        // return;
+        // }
+        //
+        // let compressed_size = u32::from_le_bytes(compressed_size_buf) as usize;
+        // compressed_buf.resize(compressed_size, 0);
+        // if let Err(err) = reader.read_exact(&mut compressed_buf) {
+        // let _ = buf_tx.send(Err(Error::IoError(err)));
+        // return;
+        // }
+        // let buf = decompress_lz4(&compressed_buf[0..compressed_size]).unwrap();
+        //
+        // if buf_tx.send(Ok(buf)).is_err() {
+        // return;
+        // }
+        // }
+        // })
+        // .unwrap();
+        //
 
-                    let compressed_size = u32::from_le_bytes(compressed_size_buf) as usize;
-                    compressed_buf.resize(compressed_size, 0);
-                    if let Err(err) = reader.read_exact(&mut compressed_buf) {
+        std::thread::spawn(move || {
+            let mut compressed_size_buf = [0u8; 4];
+            let mut compressed_buf: Vec<u8> = vec![];
+            loop {
+                if let Err(err) = reader.read_exact(&mut compressed_size_buf[..]) {
+                    if err.kind() != ErrorKind::UnexpectedEof {
                         let _ = buf_tx.send(Err(Error::IoError(err)));
-                        return;
                     }
-                    let buf = decompress_lz4(&compressed_buf[0..compressed_size]).unwrap();
-
-                    if buf_tx.send(Ok(buf)).is_err() {
-                        return;
-                    }
+                    return;
                 }
-            })
-            .unwrap();
+
+                let compressed_size = u32::from_le_bytes(compressed_size_buf) as usize;
+                compressed_buf.resize(compressed_size, 0);
+                if let Err(err) = reader.read_exact(&mut compressed_buf) {
+                    let _ = buf_tx.send(Err(Error::IoError(err)));
+                    return;
+                }
+                let buf = decompress_lz4(&compressed_buf[0..compressed_size]).unwrap();
+
+                if buf_tx.send(Ok(buf)).is_err() {
+                    return;
+                }
+            }
+        });
 
         Self {
             key_buf_len: 0,
