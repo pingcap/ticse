@@ -714,17 +714,7 @@ impl ColumnarColumnBuilder {
                         .map(|(min, max)| (min.to_le_bytes().to_vec(), max.to_le_bytes().to_vec()))
                 } else {
                     self.compute_min_max_fixed::<i64>(del_marks)
-                        .map(|(min, max)| {
-                            info!(
-                                "compute_min_max: pack_idx: {}, col: {}, min: {}, max: {}, del_marks: {:?}",
-                                self.col_meta.pack_offsets.num_packs(),
-                                self.col_meta.col_info.get_column_id(),
-                                min,
-                                max,
-                                del_marks.to_vec()
-                            );
-                            (min.to_le_bytes().to_vec(), max.to_le_bytes().to_vec())
-                        })
+                        .map(|(min, max)| (min.to_le_bytes().to_vec(), max.to_le_bytes().to_vec()))
                 };
             }
             FieldTypeTp::Duration | FieldTypeTp::Year => {
