@@ -66,8 +66,11 @@ use crate::{
     txn_chunk::TxnChunkHandler,
     worker_limiter::{WorkerLimiter, WorkerLimiterConfig},
     worker_scaler::{
-        WorkerScaler, WorkerScalerConfig, LOAD_DATA_WORKER_ENV,
-        LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV, LOAD_DATA_WORKER_WORKER_NUM_ENV,
+        WorkerScaler,
+        WorkerScalerConfig,
+        LOAD_DATA_WORKER_ENV,
+        // LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV, LOAD_DATA_WORKER_WORKER_NUM_ENV,
+        LOAD_DATA_WORKER_WORKER_NUM_ENV,
     },
 };
 
@@ -496,10 +499,10 @@ fn init_load_data_config(
 
     let is_load_data_worker = std::env::var(LOAD_DATA_WORKER_ENV).is_ok();
     if is_load_data_worker {
-        load_data_config.max_in_mem_size = std::env::var(LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV)
-            .unwrap()
-            .parse()
-            .unwrap();
+        // let _max_in_mem_size = std::env::var(LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV)
+        // .unwrap()
+        // .parse()
+        // .unwrap();
         let worker_num = std::env::var(LOAD_DATA_WORKER_WORKER_NUM_ENV)
             .unwrap()
             .parse()
