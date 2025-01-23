@@ -461,7 +461,6 @@ impl WorkerScaler {
         );
         // disable liveness probe because we don't want the pod to be restarted by k8s.
         pod_container.liveness_probe = None;
-
         // add environment variable to prevent the load-data-worker to run
         // worker-scaler.
         let env = pod_container.env.as_mut().unwrap();

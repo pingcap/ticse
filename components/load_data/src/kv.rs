@@ -3,6 +3,7 @@
 use std::{
     fs::File,
     io::{ErrorKind, Read},
+    thread,
 };
 
 use bytes::Bytes;
@@ -56,7 +57,7 @@ impl KvPairsReader {
     ) -> Self {
         let (buf_tx, buf_rx) = bounded(0);
 
-        std::thread::spawn(move || {
+        thread::spawn(move || {
             let mut compressed_size_buf = [0u8; 4];
             let mut compressed_buf: Vec<u8> = vec![];
             loop {
