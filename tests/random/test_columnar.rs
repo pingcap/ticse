@@ -133,7 +133,7 @@ async fn trigger_columnar_major_compaction(pool: &Pool<MySql>) {
     // wait columnar replica ready
     wait_tiflash_or_columnar_replicas_available(
         "trigger_columnar_major_compaction",
-        &pool,
+        pool,
         COLUMNAR_DB_NAME,
         COLUMNAR_TABLE_NAME,
         COLUMNAR_REPLICAS_AVAILABLE_TIMEOUT * 2,

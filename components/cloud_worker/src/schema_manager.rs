@@ -656,7 +656,6 @@ impl SchemaManager {
             let start_key = shard_stats.start.to_vec();
             let end_key = shard_stats.end.to_vec();
             if schema_file.overlap(&start_key, &end_key, keyspace_id)
-                && shard_stats.schema_version > 0
                 && cur_schema_version > shard_stats.schema_version
             {
                 info!(
