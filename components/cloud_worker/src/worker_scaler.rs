@@ -52,10 +52,7 @@ const NETWORK_PROTOCOL: &str = "TCP";
 
 pub const LOAD_DATA_WORKER_ENV: &str = "TIKV_LOAD_DATA_WORKER";
 pub const LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV: &str = "TIKV_LOAD_DATA_WORKER_MAX_IN_MEM_SIZE";
-pub const LOAD_DATA_WORKER_KVPAIRS_WORKER_NUM_ENV: &str =
-    "TIKV_LOAD_DATA_WORKER_KVPAIRS_WORKER_NUM_ENV";
-pub const LOAD_DATA_WORKER_BUILDING_WORKER_NUM_ENV: &str =
-    "TIKV_LOAD_DATA_WORKER_BUILDING_WORKER_NUM_ENV";
+pub const LOAD_DATA_WORKER_WORKER_NUM_ENV: &str = "TIKV_LOAD_DATA_WORKER_WORKER_NUM_ENV";
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -481,12 +478,7 @@ impl WorkerScaler {
             value_from: None,
         });
         env.push(EnvVar {
-            name: LOAD_DATA_WORKER_KVPAIRS_WORKER_NUM_ENV.to_string(),
-            value: Some(sts_config.worker_num.to_string()),
-            value_from: None,
-        });
-        env.push(EnvVar {
-            name: LOAD_DATA_WORKER_BUILDING_WORKER_NUM_ENV.to_string(),
+            name: LOAD_DATA_WORKER_WORKER_NUM_ENV.to_string(),
             value: Some(sts_config.worker_num.to_string()),
             value_from: None,
         });

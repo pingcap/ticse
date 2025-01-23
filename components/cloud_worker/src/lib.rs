@@ -66,9 +66,8 @@ use crate::{
     txn_chunk::TxnChunkHandler,
     worker_limiter::{WorkerLimiter, WorkerLimiterConfig},
     worker_scaler::{
-        WorkerScaler, WorkerScalerConfig, LOAD_DATA_WORKER_BUILDING_WORKER_NUM_ENV,
-        LOAD_DATA_WORKER_ENV, LOAD_DATA_WORKER_KVPAIRS_WORKER_NUM_ENV,
-        LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV,
+        WorkerScaler, WorkerScalerConfig, LOAD_DATA_WORKER_ENV,
+        LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV, LOAD_DATA_WORKER_WORKER_NUM_ENV,
     },
 };
 
@@ -501,16 +500,12 @@ fn init_load_data_config(
             .unwrap()
             .parse()
             .unwrap();
-        load_data_config.kvpairs_worker_num =
-            std::env::var(LOAD_DATA_WORKER_KVPAIRS_WORKER_NUM_ENV)
-                .unwrap()
-                .parse()
-                .unwrap();
-        load_data_config.building_worker_num =
-            std::env::var(LOAD_DATA_WORKER_BUILDING_WORKER_NUM_ENV)
-                .unwrap()
-                .parse()
-                .unwrap();
+        let worker_num = std::env::var(LOAD_DATA_WORKER_WORKER_NUM_ENV)
+            .unwrap()
+            .parse()
+            .unwrap();
+        load_data_config.kvpairs_worker_num = worker_num;
+        load_data_config.building_worker_num = worker_num;
     }
 
     let rg_config = if config.report_wru {
