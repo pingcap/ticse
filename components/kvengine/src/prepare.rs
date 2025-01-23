@@ -20,6 +20,7 @@ use dashmap::mapref::entry::Entry;
 use file_system::{IoOp, IoType};
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
+use schema::schema::StorageClass;
 use tikv_util::{mpsc::Receiver, time::Instant};
 
 use crate::{
@@ -33,10 +34,11 @@ use crate::{
     },
     metrics::ENGINE_LEVEL_WRITE_VEC,
     table::{
-        columnar::{SchemaFile, IA_STORAGE_CLASS},
+        columnar::SchemaFile,
         file::{InMemFile, LocalFile},
         BoundedDataSet,
     },
+    util::get_storage_class_from_property,
     EngineCore, *,
 };
 
@@ -175,15 +177,10 @@ impl EngineCore {
             lock_txn_file_refs.extend(collect_snap_lock_txn_file_refs(snap));
             encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
                 .map(|v| self.master_key.decrypt_encryption_key(&v).unwrap());
-            shard_use_ia = get_shard_property(STORAGE_CLASS_KEY, snap.get_properties())
-                .map(|v| {
-                    if !v.is_empty() {
-                        v[0] == IA_STORAGE_CLASS
-                    } else {
-                        false
-                    }
-                })
-                .unwrap_or(false);
+            let sc = get_storage_class_from_property(
+                get_shard_property(STORAGE_CLASS_KEY, snap.get_properties()).as_deref(),
+            );
+            shard_use_ia = sc == StorageClass::IA;
             if snap.has_schema_meta() {
                 schema_meta = Some(snap.get_schema_meta());
             }

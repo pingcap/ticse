@@ -1,12 +1,13 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::future::Future;
+use std::{convert::TryFrom, future::Future};
 
 use bytes::{Buf, Bytes};
 use collections::HashMap;
 use kvproto::kvrpcpb;
 use log_wrappers::Value;
 use protobuf::Message;
+use schema::schema::StorageClass;
 use tikv_util::box_err;
 use tokio::task::JoinHandle;
 
@@ -130,6 +131,11 @@ impl PropertiesHelper {
             props.mut_values().push(split_del_prefixes.marshal());
         }
     }
+}
+
+#[inline]
+pub fn get_storage_class_from_property(prop_val: Option<&[u8]>) -> StorageClass {
+    StorageClass::unmarshal(prop_val.unwrap_or_default())
 }
 
 pub trait TxnFileRefExt {

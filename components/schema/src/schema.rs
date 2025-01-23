@@ -50,6 +50,7 @@ pub struct TableInfo {
     pub version: u16,
     pub is_columnar: bool,
     pub tiflash_replica: Option<TiFlashReplica>,
+    pub storage_class_tier: Option<String>,
 }
 
 impl TableInfo {
@@ -70,17 +71,12 @@ impl TableInfo {
     }
 
     pub fn with_storage_class(&self) -> bool {
-        self.comment.contains("storage_class")
+        self.storage_class_tier.as_ref().is_some()
     }
 
-    pub fn storage_class(&self) -> Option<String> {
-        if self.comment.contains("storage_class=IA") {
-            Some("IA".to_string())
-        } else if self.comment.contains("storage_class") {
-            Some("Standard".to_string())
-        } else {
-            None
-        }
+    // `None` or `Some("")`: the storage class is never set.
+    pub fn storage_class(&self) -> Option<StorageClass> {
+        self.storage_class_tier.as_deref()?.try_into().ok()
     }
 }
 
@@ -214,6 +210,7 @@ pub struct PartitionDefinition {
     pub less_than: Option<Vec<String>>,
     pub in_values: Option<Vec<Vec<String>>>,
     pub comment: Option<String>,
+    pub storage_class_tier: Option<String>,
 }
 
 // SchemaDiff contains the schema modification at a particular schema version.
@@ -248,6 +245,66 @@ pub struct AffectedOption {
 pub struct SchemaVersionResponse {
     pub version: i64,
     pub schemas: Vec<TableInfo>,
+}
+
+const STORAGE_CLASS_TIER_STANDARD: &str = "STANDARD";
+const STORAGE_CLASS_TIER_IA: &str = "IA";
+
+#[repr(u8)]
+#[derive(PartialEq, Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StorageClass {
+    #[default]
+    Unspecified = 0,
+    Standard = 1,
+    IA = 2,
+}
+
+impl StorageClass {
+    pub fn marshal(&self) -> Vec<u8> {
+        [*self as u8].to_vec()
+    }
+
+    pub fn unmarshal(val: &[u8]) -> Self {
+        if val.is_empty() {
+            StorageClass::Unspecified
+        } else {
+            debug_assert_eq!(val.len(), 1);
+            StorageClass::try_from(val[0]).unwrap_or(StorageClass::Unspecified)
+        }
+    }
+}
+
+impl TryFrom<&str> for StorageClass {
+    type Error = String;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "" => Ok(StorageClass::Unspecified),
+            STORAGE_CLASS_TIER_STANDARD => Ok(StorageClass::Standard),
+            STORAGE_CLASS_TIER_IA => Ok(StorageClass::IA),
+            _ => {
+                debug_assert!(false, "Unknown storage class: {}", value);
+                Err(format!("Unknown storage class: {}", value))
+            }
+        }
+    }
+}
+
+impl TryFrom<u8> for StorageClass {
+    type Error = String;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(StorageClass::Unspecified),
+            1 => Ok(StorageClass::Standard),
+            2 => Ok(StorageClass::IA),
+            _ => {
+                debug_assert!(false, "Unknown storage class: {}", value);
+                Err(format!("Unknown storage class: {}", value))
+            }
+        }
+    }
 }
 
 pub fn convert_column_infos_to_tipb(
