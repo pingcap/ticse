@@ -22,7 +22,7 @@ use raftstore::{
     },
     DiscardReason, Error, Result as RaftStoreResult, Result,
 };
-use tikv_util::{time::ThreadReadId, Either, HandyRwLock};
+use tikv_util::{error, time::ThreadReadId, Either, HandyRwLock};
 
 pub fn check_messages(msgs: &[RaftMessage]) -> Result<()> {
     if msgs.is_empty() {
