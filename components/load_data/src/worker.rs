@@ -48,7 +48,6 @@ use crate::{
 };
 
 pub const ZSTD_COMPRESSION_LEVEL: i32 = 3;
-pub const INGEST_CONCURRENCY: usize = 4;
 
 pub const ALLOCATE_ID_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub const RETRY_SLEEP_DURATION: Duration = Duration::from_millis(100);
@@ -1033,6 +1032,7 @@ pub struct BuildingWorker {
     receiver: Receiver<BuildingWorkerMsg>,
     cached_file_ids: Vec<u64>,
     create_file_concurrency: usize,
+    ingest_concurrency: usize,
 
     key_comm_prefix: Vec<u8>,
     checkpoint_store: Arc<Mutex<LocalFileCheckpointStorage>>,
@@ -1050,6 +1050,7 @@ impl BuildingWorker {
         ctx: LoadDataContext,
         task_ctx: TaskContext,
         create_file_concurrency: usize,
+        ingest_concurrency: usize,
         key_comm_prefix: Vec<u8>,
         receiver: Receiver<BuildingWorkerMsg>,
         scheduler: LoadTaskScheduler,
@@ -1074,6 +1075,7 @@ impl BuildingWorker {
             scheduler,
             cached_file_ids: vec![],
             create_file_concurrency,
+            ingest_concurrency,
             key_comm_prefix,
             checkpoint_store,
             sst_metas,
@@ -1715,7 +1717,7 @@ impl BuildingWorker {
                 let res = ingest_files_to_leader(pd_cli, cs, &region, leader).await;
                 let _ = tx.send(res.map(|_| region));
             });
-            if msg_cnt < INGEST_CONCURRENCY {
+            if msg_cnt < self.ingest_concurrency {
                 msg_cnt += 1;
             } else {
                 handle_ingest_res(rx.recv().unwrap());

@@ -19,7 +19,7 @@ use kube::{
     api::{Api, AttachParams, AttachedProcess, ListParams, PostParams, ResourceExt},
     Client as KubeClient,
 };
-use load_data::task::{LoadTaskStates, DEFAULT_MAX_IN_MEM_SIZE};
+use load_data::task::LoadTaskStates;
 use security::SecurityManager;
 use serde_json::json;
 use tikv_util::{box_err, config::ReadableSize, error, info, time::Instant, warn};
@@ -46,12 +46,11 @@ const K8S_LABEL_COMPONENT: &str = "app.kubernetes.io/component";
 const K8S_NAMESPACE_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/namespace";
 
 const LOAD_DATA_WORKER_NODE_GROUP_NAME: &str = "load-data-worker";
-const LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM: f64 = 30.0;
+const LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM: f64 = 46.0;
 
 const NETWORK_PROTOCOL: &str = "TCP";
 
 pub const LOAD_DATA_WORKER_ENV: &str = "TIKV_LOAD_DATA_WORKER";
-pub const LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV: &str = "TIKV_LOAD_DATA_WORKER_MAX_IN_MEM_SIZE";
 pub const LOAD_DATA_WORKER_WORKER_NUM_ENV: &str = "TIKV_LOAD_DATA_WORKER_WORKER_NUM_ENV";
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -130,7 +129,6 @@ struct StsConfig {
 
     // The following fields are used to configure the load-data-worker.
     worker_num: usize,
-    max_in_mem_size: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -470,11 +468,6 @@ impl WorkerScaler {
         env.push(EnvVar {
             name: LOAD_DATA_WORKER_ENV.to_string(),
             value: Some("true".to_string()),
-            value_from: None,
-        });
-        env.push(EnvVar {
-            name: LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV.to_string(),
-            value: Some(sts_config.max_in_mem_size.to_string()),
             value_from: None,
         });
         env.push(EnvVar {
@@ -825,18 +818,11 @@ fn gen_sts_config(data_size_gb: usize, max_cores: f64) -> StsConfig {
 
     // align with `calculate_num_cores`
     let enable_node_group = core_num == LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM;
-    let max_in_mem_size = if core_num >= 14.0 && data_size_gb > 500 {
-        DEFAULT_MAX_IN_MEM_SIZE * 2
-    } else {
-        DEFAULT_MAX_IN_MEM_SIZE
-    };
-
     StsConfig {
         core_num,
         storage_size_gb,
         enable_node_group,
         worker_num,
-        max_in_mem_size,
     }
 }
 
