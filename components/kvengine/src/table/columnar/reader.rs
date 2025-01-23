@@ -155,7 +155,12 @@ impl ColumnarReader for ColumnarTableReader {
 
     async fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()> {
         let pack_idx = self.table_meta.handle_index.search_pack_idx(handle);
-        self.handle_reader.load_pack(pack_idx).await?;
+        let is_skipped = self.handle_reader.load_pack(pack_idx).await?;
+        if is_skipped {
+            // If the pack is skipped, try load next pack. Keep the row position align with
+            // other column readers.
+            self.handle_reader.load_pack(pack_idx + 1).await?;
+        }
         let handle_buffer = &self.handle_reader.pack_buffer;
         let row_idx_in_pack = if handle.is_empty() {
             0
@@ -280,6 +285,7 @@ pub(crate) struct ColumnarColumnReader {
     default_val: Option<Vec<u8>>,
     decryption_buf: Vec<u8>,
     packs_filter: Option<Arc<FilterOpResults>>,
+    tag: String,
 }
 
 impl ColumnarColumnReader {
@@ -298,6 +304,11 @@ impl ColumnarColumnReader {
         } else {
             None
         };
+        let tag = format!(
+            "{}_{}",
+            pack_loader.file.id(),
+            col_meta.col_info.get_column_id(),
+        );
         ColumnarColumnReader {
             pack_loader,
             col_meta,
@@ -310,6 +321,7 @@ impl ColumnarColumnReader {
             default_val,
             decryption_buf: vec![],
             packs_filter,
+            tag,
         }
     }
 
@@ -348,6 +360,10 @@ impl ColumnarColumnReader {
 
     pub(crate) fn num_packs(&self) -> usize {
         self.col_meta.pack_offsets.num_packs()
+    }
+
+    pub(crate) fn tag(&self) -> &str {
+        &self.tag
     }
 
     pub(crate) async fn read(
@@ -423,6 +439,7 @@ impl ColumnarColumnReader {
         if let Some(packs_filter) = &self.packs_filter {
             // If the pack is not support filter, result is Unknown, treat it as Some.
             if packs_filter[pack_idx] == FilterOpResult::None {
+                debug!("{}: skip load_pack: {}", self.tag(), pack_idx);
                 self.pack_idx = pack_idx;
                 self.pack_buffer.reset();
                 self.pack_row_start = pack_row_end as usize;
@@ -439,6 +456,7 @@ impl ColumnarColumnReader {
                 &mut self.decryption_buf,
             )
             .await?;
+        debug!("{}: load_pack: {}", self.tag(), pack_idx);
         self.pack_idx = pack_idx;
         self.pack_row_start = pack_row_start as usize;
         self.pack_row_end = pack_row_end as usize;
