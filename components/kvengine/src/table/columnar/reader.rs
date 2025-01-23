@@ -838,6 +838,7 @@ pub(crate) struct ColumnarMergeReader {
     schema: Schema,
     #[allow(clippy::vec_box)]
     heap: Vec<Box<ColumnarReaderBuffer>>,
+    // Save the invalid reader buffer to recover them when reset.
     #[allow(clippy::vec_box)]
     origin_heap: Vec<Box<ColumnarReaderBuffer>>,
     is_int_handle: bool,
@@ -866,18 +867,18 @@ impl ColumnarReaderBuffer {
         self.block.handles.get_int_handle_value(self.row_idx)
     }
 
+    pub fn reset(&mut self) {
+        self.row_idx = 0;
+        self.block.reset();
+        self.reader.reset().unwrap();
+    }
+
     pub fn version(&self) -> u64 {
         self.block.versions.get_version(self.row_idx)
     }
 
     pub fn valid(&self) -> bool {
         self.row_idx < self.block.handles.length()
-    }
-
-    pub fn reset(&mut self) {
-        self.row_idx = 0;
-        self.block.reset();
-        self.reader.reset().unwrap();
     }
 
     pub async fn read_block(&mut self) -> crate::table::Result<()> {

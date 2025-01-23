@@ -10,17 +10,14 @@ use tidb_query_datatype::{
 };
 use tipb::ColumnInfo;
 
-use crate::{
-    table::{
-        add_property,
-        columnar::columnar::{
-            compress_pack, get_unsigned, Block, ColumnBuffer, ColumnMeta, ColumnarFileFooter,
-            Schema, COLUMNAR_MAGIC, HANDLE_COL_ID, VERSION_COL_ID,
-        },
-        sstable::PROP_KEY_ENCRYPTION_VER,
-        ChecksumType, LZ4_COMPRESSION,
+use crate::table::{
+    add_property,
+    columnar::columnar::{
+        compress_pack, get_unsigned, Block, ColumnBuffer, ColumnMeta, ColumnarFileFooter, Schema,
+        COLUMNAR_MAGIC, HANDLE_COL_ID, VERSION_COL_ID,
     },
-    COLUMNAR_LEVELS,
+    sstable::PROP_KEY_ENCRYPTION_VER,
+    ChecksumType, LZ4_COMPRESSION,
 };
 
 pub const PACK_MAX_ROW_COUNT: usize = 8192;
@@ -309,7 +306,7 @@ impl ColumnarTableBuilder {
         let pack_max_row_count = opts.pack_max_row_count;
         let pack_max_size = opts.pack_max_size;
         // Build min_max for the bottom level only.
-        let need_min_max = level == COLUMNAR_LEVELS as u32 - 1;
+        let need_min_max = level == MAX_COLUMNAR_LEVEL as u32;
         let mut column_builders = vec![];
         for col_info in &schema.columns {
             let col_builder = ColumnarColumnBuilder::new(
