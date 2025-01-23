@@ -635,7 +635,7 @@ mod tests {
 
             let filename = path.as_path().file_name().unwrap().to_str().unwrap();
             assert_eq!(
-                parse_table_meta_filename(&filename).unwrap(),
+                parse_table_meta_filename(filename).unwrap(),
                 (file_id, file_type)
             );
         }
