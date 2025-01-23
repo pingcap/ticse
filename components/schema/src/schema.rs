@@ -257,7 +257,7 @@ pub enum StorageClass {
     #[default]
     Unspecified = 0,
     Standard = 1,
-    IA = 2,
+    Ia = 2,
 }
 
 impl StorageClass {
@@ -282,7 +282,7 @@ impl TryFrom<&str> for StorageClass {
         match value {
             "" => Ok(StorageClass::Unspecified),
             STORAGE_CLASS_TIER_STANDARD => Ok(StorageClass::Standard),
-            STORAGE_CLASS_TIER_IA => Ok(StorageClass::IA),
+            STORAGE_CLASS_TIER_IA => Ok(StorageClass::Ia),
             _ => {
                 debug_assert!(false, "Unknown storage class: {}", value);
                 Err(format!("Unknown storage class: {}", value))
@@ -298,7 +298,7 @@ impl TryFrom<u8> for StorageClass {
         match value {
             0 => Ok(StorageClass::Unspecified),
             1 => Ok(StorageClass::Standard),
-            2 => Ok(StorageClass::IA),
+            2 => Ok(StorageClass::Ia),
             _ => {
                 debug_assert!(false, "Unknown storage class: {}", value);
                 Err(format!("Unknown storage class: {}", value))

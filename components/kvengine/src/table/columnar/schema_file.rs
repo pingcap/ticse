@@ -519,7 +519,7 @@ mod tests {
         let schema_version = 1234i64;
         let mut schema_buf_1 = SchemaBuf::default();
         schema_buf_1.table_id = 10;
-        schema_buf_1.set_storage_class(StorageClass::IA);
+        schema_buf_1.set_storage_class(StorageClass::Ia);
         let schema_1 = Schema::new(schema_buf_1);
         let mut schema_buf_2 = SchemaBuf::default();
         schema_buf_2.table_id = 20;
@@ -630,7 +630,7 @@ mod tests {
         let schema_2 = Schema::new(schema_buf_2);
         let mut schema_buf_3 = SchemaBuf::default();
         schema_buf_3.table_id = 30;
-        schema_buf_3.set_storage_class(StorageClass::IA);
+        schema_buf_3.set_storage_class(StorageClass::Ia);
         let schema_3 = Schema::new(schema_buf_3);
         let schemas = vec![schema_1, schema_2, schema_3];
         let data = build_schema_file(keyspace_id, schema_version, schemas.clone(), 0);

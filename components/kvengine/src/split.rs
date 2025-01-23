@@ -304,8 +304,8 @@ impl Engine {
             {
                 false
             } else {
-                let source_ia = source_storage_class == StorageClass::IA;
-                let target_ia = target_storage_class == StorageClass::IA;
+                let source_ia = source_storage_class == StorageClass::Ia;
+                let target_ia = target_storage_class == StorageClass::Ia;
                 if source_ia && target_ia {
                     let source_table_prefix =
                         &source_shard.outer_start[0..KEYSPACE_PREFIX_LEN + 1 + 8];

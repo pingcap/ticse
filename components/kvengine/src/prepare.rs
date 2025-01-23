@@ -180,7 +180,7 @@ impl EngineCore {
             let sc = get_storage_class_from_property(
                 get_shard_property(STORAGE_CLASS_KEY, snap.get_properties()).as_deref(),
             );
-            shard_use_ia = sc == StorageClass::IA;
+            shard_use_ia = sc == StorageClass::Ia;
             if snap.has_schema_meta() {
                 schema_meta = Some(snap.get_schema_meta());
             }

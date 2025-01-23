@@ -1237,7 +1237,7 @@ impl Shard {
     }
 
     pub fn use_ia(&self) -> bool {
-        self.get_storage_class() == StorageClass::IA
+        self.get_storage_class() == StorageClass::Ia
     }
 
     pub fn get_storage_class(&self) -> StorageClass {

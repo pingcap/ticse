@@ -194,7 +194,7 @@ fn test_schema_file_with_storage_class() {
     for table_id in [table_ids[1], table_ids[3]] {
         let mut schema_buf = SchemaBuf::default();
         schema_buf.table_id = table_id;
-        schema_buf.set_storage_class(StorageClass::IA);
+        schema_buf.set_storage_class(StorageClass::Ia);
         schemas.push(schema_buf.into());
     }
     let schema_version = 10;
@@ -219,7 +219,7 @@ fn test_schema_file_with_storage_class() {
             for &id_ver in &kvengine.get_all_shard_id_vers() {
                 let shard = kvengine.get_shard(id_ver.id).unwrap();
                 if shard.get_schema_file().is_some()
-                    && shard.get_storage_class() == StorageClass::IA
+                    && shard.get_storage_class() == StorageClass::Ia
                 {
                     shard_with_ia_count += 1;
                 }
@@ -234,7 +234,7 @@ fn test_schema_file_with_storage_class() {
     let mut new_schemas = vec![];
     let mut schema_buf_0 = SchemaBuf::default();
     schema_buf_0.table_id = table_ids[1];
-    schema_buf_0.set_storage_class(StorageClass::IA);
+    schema_buf_0.set_storage_class(StorageClass::Ia);
     new_schemas.push(schema_buf_0.into());
     let mut schema_buf_1 = SchemaBuf::default();
     schema_buf_1.table_id = table_ids[3];
@@ -259,7 +259,7 @@ fn test_schema_file_with_storage_class() {
             for &id_ver in &kvengine.get_all_shard_id_vers() {
                 let shard = kvengine.get_shard(id_ver.id).unwrap();
                 if shard.get_schema_file().is_some() {
-                    if shard.get_storage_class() == StorageClass::IA {
+                    if shard.get_storage_class() == StorageClass::Ia {
                         shard_with_ia_count += 1;
                     } else if shard.get_storage_class() == StorageClass::Standard {
                         shard_with_standard_count += 1;

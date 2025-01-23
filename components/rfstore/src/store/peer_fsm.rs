@@ -1203,7 +1203,7 @@ impl<'a> PeerMsgHandler<'a> {
             let mut estimated_size = shard.get_estimated_size();
             let estimated_entries = shard.get_estimated_entries();
             let estimated_kv_size = shard.get_estimated_kv_size();
-            if shard.get_storage_class() == StorageClass::IA {
+            if shard.get_storage_class() == StorageClass::Ia {
                 estimated_size = cmp::max(estimated_size, self.ctx.cfg.region_split_size.0);
             }
             // use 1 for empty size as 0 is for unknown size in PD.

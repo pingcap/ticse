@@ -97,7 +97,7 @@ impl SchemaRunner {
                 let ia_storage_class_tables = schema_file.overlap_storage_class_tables(
                     &shard.range.outer_start,
                     &shard.range.outer_end,
-                    StorageClass::IA,
+                    StorageClass::Ia,
                 );
                 let mut storage_class_property: Option<StorageClass> = None;
                 if !ia_storage_class_tables.is_empty() {
@@ -123,8 +123,8 @@ impl SchemaRunner {
                         };
                         self.router.send(region_id, PeerMsg::CasualMessage(msg));
                         return;
-                    } else if ia_tables_len == 1 && shard.get_storage_class() != StorageClass::IA {
-                        storage_class_property = Some(StorageClass::IA)
+                    } else if ia_tables_len == 1 && shard.get_storage_class() != StorageClass::Ia {
+                        storage_class_property = Some(StorageClass::Ia)
                     }
                 } else {
                     let standard_storage_class_tables = schema_file.overlap_storage_class_tables(
