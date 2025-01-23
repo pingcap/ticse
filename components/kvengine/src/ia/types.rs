@@ -277,7 +277,8 @@ impl From<table::file::LocalFile> for SegmentHandle {
 }
 
 pub(crate) struct TableMetaInfo {
-    /// The second part of instant when setting the modified time of table meta file.
+    /// The second part of instant when setting the modified time of table meta
+    /// file.
     ///
     /// Used to limit the frequency of fs operations.
     pub(crate) last_set_mtime_instant_sec: i64,
