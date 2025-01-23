@@ -154,12 +154,14 @@ impl ColumnarReader for ColumnarTableReader {
     }
 
     async fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()> {
-        let pack_idx = self.table_meta.handle_index.search_pack_idx(handle);
-        let is_skipped = self.handle_reader.load_pack(pack_idx).await?;
-        if is_skipped {
+        let mut pack_idx = self.table_meta.handle_index.search_pack_idx(handle);
+        while self.handle_reader.load_pack(pack_idx).await? {
+            if pack_idx >= self.handle_reader.num_packs() {
+                break;
+            }
             // If the pack is skipped, try load next pack. Keep the row position align with
             // other column readers.
-            self.handle_reader.load_pack(pack_idx + 1).await?;
+            pack_idx += 1;
         }
         let handle_buffer = &self.handle_reader.pack_buffer;
         let row_idx_in_pack = if handle.is_empty() {
