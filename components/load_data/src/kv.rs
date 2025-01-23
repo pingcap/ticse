@@ -59,7 +59,7 @@ impl KvPairsReader {
         upper_bound_suffix: Vec<u8>,
         table_prefix_offset: usize,
     ) -> Self {
-        let (buf_tx, buf_rx) = bounded(1);
+        let (buf_tx, buf_rx) = bounded(0);
         // let builder = thread::Builder::new()
         // .name("kv-pairs-reader".into())
         // .stack_size(READER_THREAD_STACK_SIZE);
