@@ -133,9 +133,11 @@ impl Dispatcher {
         let task_dir = ctx.dir.join(task_ctx.task_id.as_str());
         let flush_file_concurrency = (TOTAL_FLUSH_FILE_CONCURRENCY / kvpairs_worker_nums as usize)
             .min(MAX_FLUSH_FILE_CONCURRENCY_PER_WORKER);
-        let create_file_concurrency = (TOTAL_CREATE_FILE_CONCURRENCY / building_worker_nums as usize)
+        let create_file_concurrency = (TOTAL_CREATE_FILE_CONCURRENCY
+            / building_worker_nums as usize)
             .min(MAX_CREATE_FILE_CONCURRENCY_PER_WORKER);
-        let ingest_concurrency = (TOTAL_INGEST_CONCURRENCY / building_worker_nums as usize).min(MAX_INGEST_CONCURRENCY_PER_WORKER);
+        let ingest_concurrency = (TOTAL_INGEST_CONCURRENCY / building_worker_nums as usize)
+            .min(MAX_INGEST_CONCURRENCY_PER_WORKER);
         Self {
             config,
             ctx,
