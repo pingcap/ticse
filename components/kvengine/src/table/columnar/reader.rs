@@ -110,6 +110,11 @@ impl ColumnarTableReader {
             .iter()
             .map(|col| {
                 let col_id = col.get_column_id() as i32;
+                let packs_filter = if get_fixed_size(col) == 0 {
+                    None
+                } else {
+                    packs_filter.clone()
+                };
                 if let Some(col_meta) = table_meta.columns.get(&col_id) {
                     ColumnarColumnReader::new(
                         file.clone(),
@@ -117,7 +122,7 @@ impl ColumnarTableReader {
                         false,
                         encryption_key.clone(),
                         encryption_ver,
-                        packs_filter.clone(),
+                        packs_filter,
                     )
                 } else {
                     let col_meta = ColumnMeta::new(col.clone(), false);
@@ -127,7 +132,7 @@ impl ColumnarTableReader {
                         true,
                         encryption_key.clone(),
                         encryption_ver,
-                        packs_filter.clone(),
+                        packs_filter,
                     )
                 }
             })
@@ -174,12 +179,38 @@ impl ColumnarReader for ColumnarTableReader {
     }
 
     async fn read(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize> {
-        let read_row = self.handle_reader.read(&mut block.handles, limit).await?;
-        self.version_reader.read(&mut block.versions, limit).await?;
-        for (i, col) in self.columns_readers.iter_mut().enumerate() {
-            col.read(&mut block.columns[i], limit).await?;
+        // Read version column first to check if the pack is marked as skipped. If this
+        // pack is marked as skipped, we should set_row_idx to other column readers,
+        // including handle column if it is common handle.
+        let mut total_read_row = 0;
+        while total_read_row < limit {
+            if !self.version_reader.valid() {
+                break;
+            }
+            // If the pack is skipped, the read will return ASAP, in this case we should
+            // continue to read if total_read_row is less than limit.
+            let (read_row, is_skipped, row_idx) =
+                self.version_reader.read(&mut block.versions, limit).await?;
+            if is_skipped {
+                self.handle_reader
+                    .read(&mut block.handles, read_row)
+                    .await?;
+                self.handle_reader.set_row_idx(row_idx).await?;
+                for (i, col) in self.columns_readers.iter_mut().enumerate() {
+                    col.read(&mut block.columns[i], read_row).await?;
+                    col.set_row_idx(row_idx).await?;
+                }
+                total_read_row += read_row;
+            } else {
+                self.handle_reader.read(&mut block.handles, limit).await?;
+                for (i, col) in self.columns_readers.iter_mut().enumerate() {
+                    col.read(&mut block.columns[i], limit).await?;
+                }
+                total_read_row += read_row;
+                return Ok(total_read_row);
+            }
         }
-        Ok(read_row)
+        Ok(total_read_row)
     }
 }
 
@@ -253,13 +284,22 @@ impl ColumnarColumnReader {
         Ok(())
     }
 
+    pub(crate) fn valid(&self) -> bool {
+        self.pack_idx < self.col_meta.pack_offsets.num_packs()
+    }
+
     pub(crate) async fn read(
         &mut self,
         to: &mut ColumnBuffer,
         limit: usize,
-    ) -> crate::table::Result<usize> {
+    ) -> crate::table::Result<(
+        usize, // read_row
+        bool,  // is_skipped
+        usize, // row_idx
+    )> {
         if self.is_default_val {
-            return self.read_default(to, limit);
+            let read_row = self.read_default(to, limit)?;
+            return Ok((read_row, false, 0));
         }
         let mut read_row = 0;
         let num_packs = self.col_meta.pack_offsets.num_packs();
@@ -270,8 +310,11 @@ impl ColumnarColumnReader {
                 if next_pack_idx >= num_packs {
                     break;
                 }
-                self.load_pack(next_pack_idx).await?;
+                let is_skipped = self.load_pack(next_pack_idx).await?;
                 self.row_idx_in_pack = 0;
+                if is_skipped {
+                    return Ok((read_row, true, self.pack_row_end));
+                }
                 continue;
             }
             let batch_size = min(remain, limit - read_row);
@@ -283,7 +326,7 @@ impl ColumnarColumnReader {
             self.row_idx_in_pack += batch_size;
             read_row += batch_size;
         }
-        Ok(read_row)
+        Ok((read_row, false, 0))
     }
 
     fn read_default(&mut self, to: &mut ColumnBuffer, limit: usize) -> crate::table::Result<usize> {
@@ -299,9 +342,9 @@ impl ColumnarColumnReader {
         Ok(limit)
     }
 
-    async fn load_pack(&mut self, pack_idx: usize) -> crate::table::Result<()> {
+    async fn load_pack(&mut self, pack_idx: usize) -> crate::table::Result<bool /* is_skipped */> {
         if pack_idx == self.pack_idx && self.pack_buffer.length() > 0 {
-            return Ok(());
+            return Ok(false);
         }
         let num_packs = self.col_meta.pack_offsets.num_packs();
         if pack_idx >= num_packs {
@@ -311,7 +354,7 @@ impl ColumnarColumnReader {
             self.pack_row_start = row_end_off as usize;
             self.pack_row_end = row_end_off as usize;
             self.row_idx_in_pack = 0;
-            return Ok(());
+            return Ok(false);
         }
         let ((pack_start, pack_row_start), (pack_end, pack_row_end)) =
             self.col_meta.get_pack_offset(pack_idx);
@@ -323,7 +366,7 @@ impl ColumnarColumnReader {
                 self.pack_row_start = pack_row_end as usize;
                 self.pack_row_end = pack_row_end as usize;
                 self.row_idx_in_pack = 0;
-                return Ok(());
+                return Ok(true);
             }
         }
         self.pack_loader
@@ -337,7 +380,7 @@ impl ColumnarColumnReader {
         self.pack_idx = pack_idx;
         self.pack_row_start = pack_row_start as usize;
         self.pack_row_end = pack_row_end as usize;
-        Ok(())
+        Ok(false)
     }
 }
 
