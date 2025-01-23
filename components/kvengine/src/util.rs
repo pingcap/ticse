@@ -1,6 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{convert::TryFrom, future::Future};
+use std::future::Future;
 
 use bytes::{Buf, Bytes};
 use collections::HashMap;

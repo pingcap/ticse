@@ -257,7 +257,7 @@ pub enum StorageClass {
     #[default]
     Unspecified = 0,
     Standard = 1,
-    Ia = 2,
+    Ia = 2, // Infrequent Access.
 }
 
 impl StorageClass {
