@@ -70,14 +70,12 @@ impl TableInfo {
     }
 
     pub fn with_storage_class(&self) -> bool {
-        self.comment.contains("storage_class")
+        self.storage_class().is_some()
     }
 
     pub fn storage_class(&self) -> Option<String> {
         if self.comment.contains("storage_class=IA") {
             Some("IA".to_string())
-        } else if self.comment.contains("storage_class") {
-            Some("Standard".to_string())
         } else {
             None
         }

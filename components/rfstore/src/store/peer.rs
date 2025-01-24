@@ -1951,12 +1951,14 @@ impl<'a> PreprocessRef<'a> {
         // After cs of updating the storage class property, the new files of other cs
         // will be directly loaded according to the target storage class
         // `shard_use_ia` and applied normally.
-        let reload_snap =
-            if !cs.get_property_key().is_empty() && cs.get_property_key() == STORAGE_CLASS_KEY {
-                shard_meta.collect_files_for_storage_class(&cs)
-            } else {
-                None
-            };
+        let reload_snap = if !cs.get_property_key().is_empty()
+            && cs.get_property_key() == STORAGE_CLASS_KEY
+            && !cs.get_property_value().is_empty()
+        {
+            shard_meta.collect_files_for_storage_class(&cs)
+        } else {
+            None
+        };
         let shard_use_ia = shard_meta.use_ia();
         ctx.raft_wb.set_state(
             peer_id,

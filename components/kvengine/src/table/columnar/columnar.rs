@@ -95,6 +95,13 @@ impl SchemaBuf {
             self.properties.remove(STORAGE_CLASS_KEY)
         }
     }
+
+    pub fn get_storage_class(&self) -> u8 {
+        self.properties
+            .get(STORAGE_CLASS_KEY)
+            .map(|v| v.first().copied().unwrap())
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Default, Clone, Debug, PartialEq)]
@@ -132,13 +139,6 @@ impl Schema {
             || !self.columns.is_empty()
             || !self.pk_col_ids.is_empty()
             || !self.vector_indexes.is_empty()
-    }
-
-    pub fn get_storage_class(&self) -> u8 {
-        self.properties
-            .get(STORAGE_CLASS_KEY)
-            .map(|v| v.first().copied().unwrap())
-            .unwrap_or_default()
     }
 
     pub fn find_column_by_id(&self, id: i64) -> Option<&ColumnInfo> {
@@ -625,10 +625,6 @@ impl ColumnarFile {
 
     pub fn get_encryption_ver(&self) -> u32 {
         self.core.encryption_ver
-    }
-
-    pub fn is_sync(&self) -> bool {
-        self.core.file.is_sync()
     }
 }
 

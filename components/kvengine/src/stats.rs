@@ -294,6 +294,7 @@ pub struct ShardStats {
     pub truncate_ts: Option<u64>,
     pub trim_over_bound: bool,
     pub storage_class: u8,
+    pub checked_schema_version: i64,
     // Txn File Stats
     pub txn_file_locks: usize,
     // Columnar Stats
@@ -323,6 +324,8 @@ pub struct ShardStatsLite {
     pub total_size: u64,
     pub schema_version: i64,
     pub schema_restore_version: u64,
+    pub storage_class: u8,
+    pub checked_schema_version: i64,
 }
 
 impl From<ShardStats> for ShardStatsLite {
@@ -336,6 +339,8 @@ impl From<ShardStats> for ShardStatsLite {
             total_size: s.total_size,
             schema_version: s.schema_version,
             schema_restore_version: s.schema_restore_version,
+            storage_class: s.storage_class,
+            checked_schema_version: s.checked_schema_version,
         }
     }
 }
@@ -649,6 +654,7 @@ impl super::Shard {
             truncate_ts: pending_ops.truncate_ts.map(|x| x.inner()),
             trim_over_bound: pending_ops.trim_over_bound,
             storage_class: pending_ops.storage_class,
+            checked_schema_version: self.get_checked_schema_ver(),
             txn_file_locks,
             schema_version,
             schema_restore_version,

@@ -16,7 +16,9 @@ use bytes::Buf;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
-    table::columnar::{SchemaFile, IA_STORAGE_CLASS},
+    table::columnar::{
+        SchemaFile, IA_STORAGE_CLASS, STANDARD_STORAGE_CLASS, UNSPECIFIED_STORAGE_CLASS,
+    },
     CheckMergeResult, IdVer, Shard, TruncateTs, DEL_PREFIXES_KEY, MANUAL_MAJOR_COMPACTION,
     MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE, TRUNCATE_TS_KEY,
 };
@@ -1552,7 +1554,9 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
-        if shard_meta.schema_file_ver >= schema_file.get_version() {
+        if shard_meta.schema_file_ver > schema_file.get_version()
+            || (shard_meta.schema_file_ver == schema_file.get_version() && overlap)
+        {
             info!("{} skip stale schema file", tag);
             return;
         }
@@ -1587,28 +1591,42 @@ impl<'a> PeerMsgHandler<'a> {
 
     fn check_schema(&mut self, shard: &Arc<Shard>) {
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
-        if shard_meta.schema_file_id == 0 {
-            return;
-        }
         if let Some(schema_file) = shard.get_schema_file() {
             if shard_meta.schema_file_ver != schema_file.get_version() {
                 return;
             }
-            if shard.get_checked_schema_ver() >= schema_file.get_version() {
+            assert!(shard.get_checked_schema_ver() <= schema_file.get_version());
+            if shard.get_checked_schema_ver() == schema_file.get_version() {
+                if shard.get_storage_class() != STANDARD_STORAGE_CLASS {
+                    return;
+                }
+                let standard_storage_class_tables = schema_file.overlap_storage_class_tables(
+                    &shard.range.outer_start,
+                    &shard.range.outer_end,
+                    STANDARD_STORAGE_CLASS,
+                );
+                if !standard_storage_class_tables.is_empty() {
+                    return;
+                }
+            }
+        } else if shard_meta.schema_file_id == 0 {
+            if shard.get_storage_class() == UNSPECIFIED_STORAGE_CLASS {
                 return;
             }
-            if !self.ctx.global.schema_scheduler.is_busy() {
-                let task = SchemaTask::StorageClass {
-                    region: self.region().clone(),
-                    peer: self.peer.peer.clone(),
-                    schema_version: schema_file.get_version(),
-                };
-                if let Err(e) = self.ctx.global.schema_scheduler.schedule(task) {
-                    error!("check schema failed";
-                        "region_id" => self.region_id(),
-                        "err" => ?e
-                    );
-                }
+            assert_eq!(shard.get_storage_class(), STANDARD_STORAGE_CLASS);
+        }
+
+        if !self.ctx.global.schema_scheduler.is_busy() {
+            let task = SchemaTask::StorageClass {
+                region: self.region().clone(),
+                peer: self.peer.peer.clone(),
+                schema_version: shard_meta.schema_file_ver,
+            };
+            if let Err(e) = self.ctx.global.schema_scheduler.schedule(task) {
+                error!("check schema failed";
+                    "region_id" => self.region_id(),
+                    "err" => ?e
+                );
             }
         }
     }

@@ -211,7 +211,7 @@ impl IaFile {
         align_to_segment(self.id, &self.segment_offsets, start_off, end_off)
     }
 
-    /// Used for remote-cop scene and IA shard.
+    /// Used for remote-cop scene.
     pub async fn prepare_table_meta(
         file_id: u64,
         ftype: FileType,

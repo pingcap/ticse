@@ -26,10 +26,11 @@ use kvengine::{
         columnar::{
             build_schema_file, new_int_handle_column_info, new_version_column_info,
             ColumnarFilterReader, Schema, SchemaBuf, IA_STORAGE_CLASS, STANDARD_STORAGE_CLASS,
+            UNSPECIFIED_STORAGE_CLASS,
         },
         sstable::{BlockCache, BlockCacheType},
     },
-    ColumnarStatusResp, Properties, SnapAccess, WRITE_CF,
+    ColumnarStatusResp, Properties, SnapAccess, STORAGE_CLASS_KEY, WRITE_CF,
 };
 use kvproto::coprocessor::DelegateResponse;
 use pd_client::PdClient;
@@ -474,6 +475,34 @@ fn test_sst_with_ia() {
     );
     client.verify_data_with_ref_store();
 
+    // Remove storage class property
+    dfs.get_runtime()
+        .block_on(send_schema_file_request_with_schema_version(
+            &status_addr,
+            keyspace_id,
+            0,
+            Some(new_schema_version),
+        ));
+    must_wait(
+        || {
+            let all_id_vers = kvengine.get_all_shard_id_vers();
+            for id_ver in all_id_vers {
+                if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                    if shard.get_storage_class() != UNSPECIFIED_STORAGE_CLASS {
+                        return false;
+                    }
+                    assert!(shard.get_property(STORAGE_CLASS_KEY).is_none());
+                    let (_, sst_ia_file_ids) = shard.get_local_sst_files();
+                    assert!(sst_ia_file_ids.is_empty());
+                }
+            }
+            true
+        },
+        10,
+        || "failed to remove storage class property".to_string(),
+    );
+    client.verify_data_with_ref_store();
+
     cluster.stop();
     oss.shutdown();
 }
@@ -640,7 +669,7 @@ fn test_sst_and_columnar_with_ia() {
     let table_id = table_ids[1];
     let mut schema_buf = build_columnar_schema_buf(table_id);
     schema_buf.set_storage_class(IA_STORAGE_CLASS);
-    let schemas: Vec<Schema> = vec![schema_buf.into()];
+    let schemas: Vec<Schema> = vec![schema_buf.clone().into()];
     let schema = schemas[0].clone();
     let schema_version = 10;
     let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
@@ -743,6 +772,80 @@ fn test_sst_and_columnar_with_ia() {
         let str_val = gen_str_val(i);
         assert_eq!(columns[1].get_not_null_value(i), &str_val);
     }
+
+    // Change IA files to Standard
+    let mut schema_buf_1 = schema_buf.clone();
+    schema_buf_1.set_storage_class(STANDARD_STORAGE_CLASS);
+    let new_schemas: Vec<Schema> = vec![schema_buf_1.into()];
+    let new_schema_version = 11;
+    let new_schema_file_data = build_schema_file(keyspace_id, new_schema_version, new_schemas, 0);
+    let new_schema_file_id = 101;
+    dfs.get_runtime()
+        .block_on(dfs.create(new_schema_file_id, new_schema_file_data.into(), opts))
+        .unwrap();
+    dfs.get_runtime().block_on(send_schema_file_request(
+        &status_addr,
+        keyspace_id,
+        new_schema_file_id,
+    ));
+    must_wait(
+        || {
+            let all_id_vers = kvengine.get_all_shard_id_vers();
+            for id_ver in all_id_vers {
+                if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                    if shard.get_schema_file().is_some()
+                        && shard.get_storage_class() == STANDARD_STORAGE_CLASS
+                    {
+                        let (_, sst_ia_file_ids) = shard.get_local_sst_files();
+                        assert!(sst_ia_file_ids.is_empty());
+                        return true;
+                    }
+                }
+            }
+            false
+        },
+        10,
+        || "failed to reload standard file".to_string(),
+    );
+    client.verify_data_with_ref_store();
+
+    // Remove storage class property
+    let mut schema_buf_2 = schema_buf.clone();
+    schema_buf_2.set_storage_class(UNSPECIFIED_STORAGE_CLASS);
+    let new_schemas_2: Vec<Schema> = vec![schema_buf_2.into()];
+    let new_schema_version_2 = 12;
+    let new_schema_file_data_2 =
+        build_schema_file(keyspace_id, new_schema_version_2, new_schemas_2, 0);
+    let new_schema_file_id_2 = 102;
+    dfs.get_runtime()
+        .block_on(dfs.create(new_schema_file_id_2, new_schema_file_data_2.into(), opts))
+        .unwrap();
+    dfs.get_runtime().block_on(send_schema_file_request(
+        &status_addr,
+        keyspace_id,
+        new_schema_file_id_2,
+    ));
+    must_wait(
+        || {
+            let all_id_vers = kvengine.get_all_shard_id_vers();
+            for id_ver in all_id_vers {
+                if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                    if shard.get_schema_file().is_some()
+                        && shard.get_storage_class() == UNSPECIFIED_STORAGE_CLASS
+                    {
+                        assert!(shard.get_property(STORAGE_CLASS_KEY).is_none());
+                        let (_, sst_ia_file_ids) = shard.get_local_sst_files();
+                        assert!(sst_ia_file_ids.is_empty());
+                        return true;
+                    }
+                }
+            }
+            false
+        },
+        10,
+        || "failed to remove storage class property".to_string(),
+    );
+    client.verify_data_with_ref_store();
 
     cluster.stop();
     oss.shutdown();
@@ -1281,11 +1384,24 @@ fn build_columnar_schema_buf(table_id: i64) -> SchemaBuf {
 }
 
 async fn send_schema_file_request(status_addr: &str, keyspace_id: u32, schema_file_id: u64) {
+    send_schema_file_request_with_schema_version(status_addr, keyspace_id, schema_file_id, None)
+        .await
+}
+
+async fn send_schema_file_request_with_schema_version(
+    status_addr: &str,
+    keyspace_id: u32,
+    schema_file_id: u64,
+    schema_version: Option<i64>,
+) {
+    let schema_version = schema_version
+        .map(|schema_version| format!("&schema_version={}", schema_version))
+        .unwrap_or_default();
     let request = hyper::http::Request::builder()
         .method(http::method::Method::POST)
         .uri(format!(
-            "http://{}/schema_file?keyspace_id={}&file_id={}",
-            status_addr, keyspace_id, schema_file_id
+            "http://{}/schema_file?keyspace_id={}&file_id={}{}",
+            status_addr, keyspace_id, schema_file_id, schema_version
         ))
         .body(Body::empty())
         .unwrap();

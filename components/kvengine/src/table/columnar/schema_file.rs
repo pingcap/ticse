@@ -157,6 +157,24 @@ impl SchemaFile {
             core: Arc::new(core),
         })
     }
+    pub fn empty_schema_file(keyspace_id: u32, schema_version: i64) -> table::Result<Self> {
+        if keyspace_id == 0 || schema_version == 0 {
+            return Err(table::Error::Other(format!(
+                "keyspace_id {} and schema_version {} cannot be 0",
+                keyspace_id, schema_version
+            )));
+        }
+        let core = SchemaFileCore {
+            file_id: 0,
+            keyspace_id,
+            version: schema_version,
+            restore_version: 0,
+            tables: HashMap::default(),
+        };
+        Ok(SchemaFile {
+            core: Arc::new(core),
+        })
+    }
 
     pub fn get_table(&self, table_id: i64) -> Option<&Schema> {
         self.core.tables.get(&table_id)
@@ -206,6 +224,9 @@ impl SchemaFile {
 
     // overlap checks if the Shard contains any rows in any of the schema tables.
     pub fn overlap(&self, mut start_key: &[u8], mut end_key: &[u8], keyspace_id: u32) -> bool {
+        if self.core.tables.is_empty() {
+            return false;
+        }
         if keyspace_id != self.get_keyspace_id() {
             return false;
         }
@@ -337,6 +358,12 @@ impl SchemaFile {
 
     pub fn export_schemas(&self) -> HashMap<i64, Schema> {
         self.core.tables.clone()
+    }
+
+    pub fn export_storage_class_schemas(&self) -> HashMap<i64, Schema> {
+        let mut tables = self.export_schemas();
+        tables.retain(|_, schema| schema.get_storage_class() > UNSPECIFIED_STORAGE_CLASS);
+        tables
     }
 
     pub fn schema_count(&self) -> usize {

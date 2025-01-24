@@ -17,7 +17,7 @@ use crate::{
     meta::is_move_down,
     table::{
         blobtable::blobtable::BlobTable,
-        columnar::{ColumnarFile, ColumnarLevels, SchemaFile},
+        columnar::{ColumnarFile, ColumnarLevels, SchemaFile, UNSPECIFIED_STORAGE_CLASS},
         file::File,
         sstable::{BlockCache, L0Table, SsTable},
         vector_index::{VectorIndexFile, VectorIndexes},
@@ -932,7 +932,20 @@ impl EngineCore {
 
     fn apply_update_storage_class(&self, shard: &Shard, cs: &ChangeSet) {
         assert_eq!(cs.get_property_key(), STORAGE_CLASS_KEY);
+        if cs.get_property_value().is_empty() {
+            info!("shard {} del storage class property", shard.tag());
+            shard.del_property(STORAGE_CLASS_KEY);
+            let mut pending_ops = shard.pending_ops.write().unwrap();
+            pending_ops.storage_class = UNSPECIFIED_STORAGE_CLASS;
+            return;
+        }
         shard.set_property(STORAGE_CLASS_KEY, cs.get_property_value());
+        info!(
+            "shard {} set storage class to {}, reload files {}",
+            shard.tag(),
+            shard.get_storage_class(),
+            cs.ln_tables.len(),
+        );
         if !cs.ln_tables.is_empty() {
             let old_data = shard.get_data();
             let mut scf_builder = ShardCfBuilder::new(WRITE_CF);
