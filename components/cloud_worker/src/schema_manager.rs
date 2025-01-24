@@ -22,8 +22,7 @@ use kvengine::{
         columnar,
         columnar::{
             new_common_handle_column_info, new_int_handle_column_info, new_version_column_info,
-            Schema, SchemaBuf, SchemaFile, VectorIndexDef, IA_STORAGE_CLASS,
-            STANDARD_STORAGE_CLASS, UNSPECIFIED_STORAGE_CLASS,
+            Schema, SchemaBuf, SchemaFile, VectorIndexDef,
         },
         file::{File, LocalFile},
         ChecksumType, NO_COMPRESSION,
@@ -249,7 +248,7 @@ pub struct SchemaManagerConfig {
     pub schema_refresh_threshold: u64,
     pub http_timeout: ReadableDuration,
     pub enabled: bool,
-    // `whiltelist_file` is a json file contains a list of keyspace_id.
+    // `whitelist_file` is a json file contains a list of keyspace_id.
     pub whitelist_file: Option<PathBuf>,
 }
 
@@ -656,7 +655,6 @@ impl SchemaManager {
             let start_key = shard_stats.start.to_vec();
             let end_key = shard_stats.end.to_vec();
             if schema_file.overlap(&start_key, &end_key, keyspace_id)
-                && shard_stats.schema_version > 0
                 && cur_schema_version > shard_stats.schema_version
             {
                 info!(
@@ -734,15 +732,7 @@ impl SchemaManager {
 }
 
 fn table_info_to_schema(ti: &TableInfo) -> Schema {
-    let storage_class = if let Some(storage_class) = ti.storage_class() {
-        if storage_class.eq("IA") {
-            IA_STORAGE_CLASS
-        } else {
-            STANDARD_STORAGE_CLASS
-        }
-    } else {
-        UNSPECIFIED_STORAGE_CLASS
-    };
+    let storage_class = ti.storage_class();
     if !ti.with_columnar() {
         let mut schema_buf = SchemaBuf::default();
         schema_buf.table_id = ti.id;
