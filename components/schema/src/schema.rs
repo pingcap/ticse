@@ -274,7 +274,10 @@ pub enum StorageClass {
 
 impl StorageClass {
     pub fn marshal(&self) -> Vec<u8> {
-        [*self as u8].to_vec()
+        match self {
+            Self::Unspecified => vec![],
+            _ => vec![*self as u8],
+        }
     }
 
     pub fn unmarshal(val: Option<&[u8]>) -> Self {
@@ -549,9 +552,9 @@ mod tests {
     #[test]
     fn test_storage_class() {
         let cases = vec![
-            (StorageClass::Unspecified, Some(vec![0]), vec![0]),
-            (StorageClass::Unspecified, None, vec![0]),
-            (StorageClass::Unspecified, Some(vec![]), vec![0]),
+            (StorageClass::Unspecified, None, vec![]),
+            (StorageClass::Unspecified, Some(vec![]), vec![]),
+            (StorageClass::Unspecified, Some(vec![0]), vec![]),
             (StorageClass::Standard, Some(vec![1]), vec![1]),
             (StorageClass::Ia, Some(vec![2]), vec![2]),
         ];
