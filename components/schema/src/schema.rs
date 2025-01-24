@@ -283,7 +283,11 @@ impl StorageClass {
     pub fn unmarshal(val: Option<&[u8]>) -> Self {
         match val {
             Some(val) if !val.is_empty() => {
-                debug_assert_eq!(val.len(), 1);
+                debug_assert!(
+                    val.len() == 1 && val[0] != Self::Unspecified as u8,
+                    "invalid val: {:?}",
+                    val
+                );
                 StorageClass::try_from(val[0]).unwrap_or(StorageClass::Unspecified)
             }
             _ => StorageClass::Unspecified,
@@ -554,7 +558,6 @@ mod tests {
         let cases = vec![
             (StorageClass::Unspecified, None, vec![]),
             (StorageClass::Unspecified, Some(vec![]), vec![]),
-            (StorageClass::Unspecified, Some(vec![0]), vec![]),
             (StorageClass::Standard, Some(vec![1]), vec![1]),
             (StorageClass::Ia, Some(vec![2]), vec![2]),
         ];
