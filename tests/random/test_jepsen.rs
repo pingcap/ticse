@@ -56,7 +56,7 @@ pub(crate) async fn prepare_jepsen_bank(
         format!(
             "create table `{BANK_DB_NAME}`.`{ACCOUNTS_TABLE_NAME}` \
             (id int not null primary key, \
-            balance int not null default 0, \
+            balance bigint not null default 0, \
             padding varbinary({MAX_PADDING_SIZE}) not null default 0x0)"
         ),
     ];
@@ -160,6 +160,8 @@ pub(crate) async fn run_jepsen_bank(
     while retry <= 30 {
         retry += 1;
         retry_or_panic!(verify_bank(&tag, &conn_string, use_tiflash).await);
+
+        dump_accounts_history();
         return;
     }
     panic!("jepsen_bank: final check retry limit exceeded");
@@ -216,7 +218,7 @@ async fn verify_bank_accounts(
         .fetch_one(txn.conn())
         .await
         .context("select sum")?;
-    let sum: i32 = row.get("sum");
+    let sum: i64 = row.get("sum");
     if sum != 0 {
         let accounts = list_bank_accounts(txn.conn(), use_tiflash).await;
 
@@ -278,7 +280,7 @@ async fn verify_bank(tag: &str, conn_string: &str, use_tiflash: bool) -> Result<
 #[derive(PartialEq)]
 struct Account {
     id: i32,
-    balance: i32,
+    balance: i64,
     padding: Vec<u8>,
 }
 
@@ -309,7 +311,7 @@ where
         .into_iter()
         .map(|row| {
             let id: i32 = row.get("id");
-            let balance: i32 = row.get("balance");
+            let balance: i64 = row.get("balance");
             let mut padding: Vec<u8> = row.get("padding");
             padding.truncate(16);
             Account {
@@ -346,7 +348,7 @@ pub(crate) fn check_jepsen() {
 }
 
 lazy_static::lazy_static! {
-    static ref ACCOUNTS_HISTORY: ArrayQueue<(u64 /* read_ts */, Vec<Account>)> = ArrayQueue::new(64);
+    static ref ACCOUNTS_HISTORY: ArrayQueue<(u64 /* read_ts */, Vec<Account>)> = ArrayQueue::new(16);
 }
 
 fn trace_accounts(read_ts: u64, accounts: &[Account]) {
