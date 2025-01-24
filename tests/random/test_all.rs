@@ -20,7 +20,7 @@ use rand::prelude::*;
 use security::SecurityConfig;
 use test_cloud_server::{
     client::ClusterClientOptions, oss::prepare_dfs, tidb::TidbCluster, ServerCluster,
-    TikvWorkerOptions,
+    ServerClusterBuilder, TikvWorkerOptions,
 };
 use test_pd_client::{PdClientExt, PdWrapper};
 use tikv_util::{
@@ -115,7 +115,6 @@ fn test_random_all() {
         let tikv_config = cluster.get_node_config(cluster.get_nodes()[0]);
         let region_size = tikv_config.coprocessor.region_split_size.0 as usize;
         LoadDataConfig {
-            enable_multi_threads: true,
             kvpairs_worker_num: 2,
             building_worker_num: 2,
             max_in_mem_size: MAX_IN_MEM_SIZE,
@@ -127,7 +126,6 @@ fn test_random_all() {
             enable_checkpoint: false,
             rg_config: None,
             checksum_type: ChecksumType::Crc32,
-            metrics_gather_interval: Duration::from_secs(0),
         }
     };
 
@@ -184,9 +182,8 @@ fn test_random_all() {
         ));
     }
     let load_data_task_timeout = Duration::from_secs(env_param("LOAD_DATA_TASK_TIMEOUT_SEC", 30));
-    for i in 0..LOAD_DATA_CONCURRENCY {
-        let mut load_data_config = load_data_config.clone();
-        load_data_config.enable_multi_threads = i % 2 == 0;
+    for _i in 0..LOAD_DATA_CONCURRENCY {
+        let load_data_config = load_data_config.clone();
         handles.push(spawn_load_data(
             cluster.get_pd_client(),
             runtime.block_on(cluster.new_keyspace_client()),
@@ -392,7 +389,9 @@ fn prepare_cluster(
         conf.storage.scheduler_worker_pool_size = cpu_cores;
     };
     let pd_wrapper = PdWrapper::new_test(1, security_conf, None);
-    let mut cluster = ServerCluster::new_opt(nodes, update_conf_fn, pd_wrapper);
+    let mut cluster = ServerClusterBuilder::new(nodes, update_conf_fn)
+        .pd(pd_wrapper)
+        .build();
     cluster.start_tikv_workers(
         alloc_node_id_vec(TIKV_WORKERS_COUNT),
         TikvWorkerOptions {
