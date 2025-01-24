@@ -50,6 +50,7 @@ pub struct TableInfo {
     pub version: u16,
     pub is_columnar: bool,
     pub tiflash_replica: Option<TiFlashReplica>,
+    // `None`: the storage class is never set.
     pub storage_class_tier: Option<String>,
 }
 
@@ -74,9 +75,11 @@ impl TableInfo {
         self.storage_class_tier.as_ref().is_some()
     }
 
-    // `None` or `Some("")`: the storage class is never set.
-    pub fn storage_class(&self) -> Option<StorageClass> {
-        self.storage_class_tier.as_deref()?.try_into().ok()
+    pub fn storage_class(&self) -> StorageClass {
+        self.storage_class_tier
+            .as_deref()
+            .and_then(|x| x.try_into().ok())
+            .unwrap_or(StorageClass::Unspecified)
     }
 }
 
@@ -210,6 +213,7 @@ pub struct PartitionDefinition {
     pub less_than: Option<Vec<String>>,
     pub in_values: Option<Vec<Vec<String>>>,
     pub comment: Option<String>,
+    // `None`: the storage class is never set.
     pub storage_class_tier: Option<String>,
 }
 
@@ -254,10 +258,18 @@ const STORAGE_CLASS_TIER_IA: &str = "IA";
 #[derive(PartialEq, Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StorageClass {
+    /// User doesn't specify the storage class.
+    ///
+    /// Most tables and partitions should be of this. Used to bypass storage
+    /// class relevant logic for performance.
     #[default]
     Unspecified = 0,
+
+    /// Standard Tier for general purpose.
     Standard = 1,
-    Ia = 2, // Infrequent Access.
+
+    /// Infrequent Access Tier for warm / cold data.
+    Ia = 2,
 }
 
 impl StorageClass {
@@ -265,13 +277,20 @@ impl StorageClass {
         [*self as u8].to_vec()
     }
 
-    pub fn unmarshal(val: &[u8]) -> Self {
-        if val.is_empty() {
-            StorageClass::Unspecified
-        } else {
-            debug_assert_eq!(val.len(), 1);
-            StorageClass::try_from(val[0]).unwrap_or(StorageClass::Unspecified)
+    pub fn unmarshal(val: Option<&[u8]>) -> Self {
+        match val {
+            Some(val) if !val.is_empty() => {
+                debug_assert_eq!(val.len(), 1);
+                StorageClass::try_from(val[0]).unwrap_or(StorageClass::Unspecified)
+            }
+            _ => StorageClass::Unspecified,
         }
+    }
+
+    /// User has specified the storage class.
+    #[inline]
+    pub fn is_specified(&self) -> bool {
+        *self != Self::Unspecified
     }
 }
 
@@ -525,5 +544,20 @@ mod tests {
         assert_eq!(replica.location_labels, None);
         assert_eq!(replica.available, true);
         assert_eq!(replica.available_partition_ids, None);
+    }
+
+    #[test]
+    fn test_storage_class() {
+        let cases = vec![
+            (StorageClass::Unspecified, Some(vec![0]), vec![0]),
+            (StorageClass::Unspecified, None, vec![0]),
+            (StorageClass::Unspecified, Some(vec![]), vec![0]),
+            (StorageClass::Standard, Some(vec![1]), vec![1]),
+            (StorageClass::Ia, Some(vec![2]), vec![2]),
+        ];
+        for (sc, input, output) in cases {
+            assert_eq!(StorageClass::unmarshal(input.as_deref()), sc);
+            assert_eq!(sc.marshal(), output);
+        }
     }
 }

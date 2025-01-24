@@ -38,7 +38,6 @@ use crate::{
         file::{InMemFile, LocalFile},
         BoundedDataSet,
     },
-    util::get_storage_class_from_property,
     EngineCore, *,
 };
 
@@ -177,7 +176,7 @@ impl EngineCore {
             lock_txn_file_refs.extend(collect_snap_lock_txn_file_refs(snap));
             encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
                 .map(|v| self.master_key.decrypt_encryption_key(&v).unwrap());
-            let sc = get_storage_class_from_property(
+            let sc = StorageClass::unmarshal(
                 get_shard_property(STORAGE_CLASS_KEY, snap.get_properties()).as_deref(),
             );
             shard_use_ia = sc == StorageClass::Ia;

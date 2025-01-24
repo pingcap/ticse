@@ -22,7 +22,7 @@ use super::*;
 use crate::{
     dfs::FileType,
     table::{BoundedDataSet, DataBound, InnerKey},
-    util::{get_storage_class_from_property, TxnFileLocks, TxnFileRefPropertyHelper},
+    util::{TxnFileLocks, TxnFileRefPropertyHelper},
 };
 
 #[derive(Default, Clone)]
@@ -478,7 +478,7 @@ impl ShardMeta {
             }
         }
         if cs.get_property_key() == STORAGE_CLASS_KEY {
-            let sc = get_storage_class_from_property(Some(&cs.property_value));
+            let sc = StorageClass::unmarshal(Some(&cs.property_value));
             return self.get_storage_class() == sc;
         }
         false
@@ -1311,7 +1311,7 @@ impl ShardMeta {
     }
 
     pub fn get_storage_class(&self) -> StorageClass {
-        get_storage_class_from_property(self.get_property(STORAGE_CLASS_KEY).as_deref())
+        StorageClass::unmarshal(self.get_property(STORAGE_CLASS_KEY).as_deref())
     }
 }
 

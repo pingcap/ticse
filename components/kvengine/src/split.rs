@@ -27,7 +27,6 @@ use tikv_util::codec::{bytes::encode_bytes, number::NumberEncoder};
 
 use crate::{
     table::{columnar::ColumnarLevels, vector_index::VectorIndexes, BoundedDataSet},
-    util::get_storage_class_from_property,
     *,
 };
 
@@ -267,17 +266,15 @@ impl Engine {
         if source_shard.has_txn_file_locks() {
             return Err(Error::CheckMerge("source has txn file locks".to_string()));
         }
-        let source_storage_class = get_storage_class_from_property(
-            source_shard.get_property(STORAGE_CLASS_KEY).as_deref(),
-        );
+        let source_storage_class =
+            StorageClass::unmarshal(source_shard.get_property(STORAGE_CLASS_KEY).as_deref());
 
         let target_shard = self.get_shard_with_ver(target_id, target_ver)?;
         if !target_shard.get_initial_flushed() {
             return Err(Error::CheckMerge("target not initial flushed".to_string()));
         }
-        let target_storage_class = get_storage_class_from_property(
-            target_shard.get_property(STORAGE_CLASS_KEY).as_deref(),
-        );
+        let target_storage_class =
+            StorageClass::unmarshal(target_shard.get_property(STORAGE_CLASS_KEY).as_deref());
 
         let belongs_to_same_keyspace = ApiV2::is_belongs_to_same_keyspace(
             &source_shard.outer_start,
@@ -299,9 +296,7 @@ impl Engine {
                     .map(|k| k.cipher_text.clone());
 
         let inconsistent_storage_class = if belongs_to_same_keyspace {
-            if source_storage_class == StorageClass::Unspecified
-                && target_storage_class == StorageClass::Unspecified
-            {
+            if !source_storage_class.is_specified() && !target_storage_class.is_specified() {
                 false
             } else {
                 let source_ia = source_storage_class == StorageClass::Ia;
@@ -317,8 +312,7 @@ impl Engine {
                 }
             }
         } else {
-            source_storage_class != StorageClass::Unspecified
-                || target_storage_class != StorageClass::Unspecified
+            source_storage_class.is_specified() || target_storage_class.is_specified()
         };
 
         let (clear_source, clear_target) =

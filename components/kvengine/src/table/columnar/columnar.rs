@@ -21,7 +21,6 @@ use crate::{
         sstable::{L0Table, PROP_KEY_ENCRYPTION_VER},
         BoundedDataSet, DataBound, InnerKey, LZ4_COMPRESSION,
     },
-    util::get_storage_class_from_property,
     Properties, STORAGE_CLASS_KEY,
 };
 
@@ -87,7 +86,7 @@ impl SchemaBuf {
     }
 
     pub fn set_storage_class(&mut self, storage_class: StorageClass) {
-        if storage_class != StorageClass::Unspecified {
+        if storage_class.is_specified() {
             self.properties
                 .set(STORAGE_CLASS_KEY, &storage_class.marshal());
         } else {
@@ -134,7 +133,7 @@ impl Schema {
     }
 
     pub fn get_storage_class(&self) -> StorageClass {
-        get_storage_class_from_property(self.properties.get(STORAGE_CLASS_KEY).as_deref())
+        StorageClass::unmarshal(self.properties.get(STORAGE_CLASS_KEY).as_deref())
     }
 
     pub fn find_column_by_id(&self, id: i64) -> Option<&ColumnInfo> {

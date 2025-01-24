@@ -221,7 +221,7 @@ impl SchemaFile {
             && &end_key[TABLE_PREFIX_KEY_LEN..] < INDEX_PREFIX_SEP;
         for schema in self.core.tables.values() {
             let table_id = schema.table_id;
-            if schema.get_storage_class() != StorageClass::Unspecified {
+            if schema.get_storage_class().is_specified() {
                 if start_table_id == end_table_id && table_id == start_table_id {
                     return true;
                 }

@@ -37,7 +37,7 @@ use crate::{
         vector_index::VectorIndexes,
         BoundedDataSet, DataBound, InnerKey, OwnedInnerKey, TxnFile,
     },
-    util::{evenly_distribute, get_storage_class_from_property, TxnFileRefPropertyHelper},
+    util::{evenly_distribute, TxnFileRefPropertyHelper},
     *,
 };
 
@@ -244,7 +244,7 @@ impl Shard {
                 }
             }
             if let Some(val) = get_shard_property(STORAGE_CLASS_KEY, props) {
-                pending_ops.storage_class = get_storage_class_from_property(Some(&val));
+                pending_ops.storage_class = StorageClass::unmarshal(Some(&val));
             }
         }
         shard
@@ -731,7 +731,7 @@ impl Shard {
             }
             STORAGE_CLASS_KEY => {
                 let mut pending_ops = self.pending_ops.write().unwrap();
-                pending_ops.storage_class = get_storage_class_from_property(Some(val));
+                pending_ops.storage_class = StorageClass::unmarshal(Some(val));
             }
             _ => {}
         }
