@@ -1558,8 +1558,18 @@ impl<'a> PeerMsgHandler<'a> {
         if shard_meta.schema_file_ver > schema_file.get_version()
             || (shard_meta.schema_file_ver == schema_file.get_version() && overlap)
         {
-            info!("{} skip stale schema file", tag);
-            return;
+            let standard_storage_class_tables = schema_file.overlap_storage_class_tables(
+                &shard_meta.range.outer_start,
+                &shard_meta.range.outer_end,
+                STANDARD_STORAGE_CLASS,
+            );
+            let rewrite_schema_file_without_standard = shard_meta.get_storage_class()
+                == STANDARD_STORAGE_CLASS
+                && standard_storage_class_tables.is_empty();
+            if !rewrite_schema_file_without_standard {
+                info!("{} skip stale schema file", tag);
+                return;
+            }
         }
         if !overlap {
             if shard_meta.schema_file_id > 0 {

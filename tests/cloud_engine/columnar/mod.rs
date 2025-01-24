@@ -814,7 +814,7 @@ fn test_sst_and_columnar_with_ia() {
     let mut schema_buf_2 = schema_buf.clone();
     schema_buf_2.set_storage_class(UNSPECIFIED_STORAGE_CLASS);
     let new_schemas_2: Vec<Schema> = vec![schema_buf_2.into()];
-    let new_schema_version_2 = 12;
+    let new_schema_version_2 = new_schema_version;
     let new_schema_file_data_2 =
         build_schema_file(keyspace_id, new_schema_version_2, new_schemas_2, 0);
     let new_schema_file_id_2 = 102;
