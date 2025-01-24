@@ -87,11 +87,6 @@ impl ColumnarTableReader {
         let packs_filter = filter_op
             .as_ref()
             .map(|op| Arc::new(op.rough_check(&table_meta)));
-        info!(
-            "new ColumnarTableReader, file_id: {}, packs_filter: {:?}",
-            columnar_file.get_file().id(),
-            packs_filter
-        );
         let file = columnar_file.get_file();
         let encryption_ver = columnar_file.get_encryption_ver();
         let handle_reader = ColumnarColumnReader::new(
@@ -160,8 +155,6 @@ impl ColumnarReader for ColumnarTableReader {
 
     async fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()> {
         let mut pack_idx = self.table_meta.handle_index.search_pack_idx(handle);
-        // Find the first pack that is not skipped. If all packs are skipped, row_idx
-        // will be set to the last row in the last pack.
         while self.handle_reader.load_pack(pack_idx).await? {
             if pack_idx >= self.handle_reader.num_packs() {
                 break;
@@ -194,8 +187,8 @@ impl ColumnarReader for ColumnarTableReader {
 
     async fn read(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize> {
         // Read version column first to check if the pack is marked as skipped. If this
-        // pack is marked as skipped, we should set_row_idx to the non-fixed size column
-        // reader, including handle column if it is common handle.
+        // pack is marked as skipped, we should set_row_idx to other column readers,
+        // including handle column if it is common handle.
         let mut total_read_row = 0;
         while total_read_row < limit {
             if !self.version_reader.valid() {
@@ -205,14 +198,6 @@ impl ColumnarReader for ColumnarTableReader {
             // continue to read if total_read_row is less than limit.
             let (read_row, is_skipped, row_idx) =
                 self.version_reader.read(&mut block.versions, limit).await?;
-            info!(
-                "read_row: {}, is_skipped: {}, row_idx: {}, pack_idx: {}, num_packs: {}",
-                read_row,
-                is_skipped,
-                row_idx,
-                self.version_reader.pack_idx(),
-                self.version_reader.num_packs()
-            );
             if is_skipped {
                 let (handle_read_row, handle_is_skipped, ..) = self
                     .handle_reader
@@ -221,17 +206,31 @@ impl ColumnarReader for ColumnarTableReader {
                 assert_eq!(
                     read_row,
                     handle_read_row,
-                    "handle_read_row: {}, read_row: {}, pack_idx: {}, num_packs: {}, handle_is_skipped: {}",
-                    handle_read_row,
+                    "read_row: {}, handle_read_row: {}, version_pack_idx: {}, pack_idx: {}, version_num_packs: {}, num_packs: {}, handle_is_skipped: {}",
                     read_row,
+                    handle_read_row,
+                    self.version_reader.pack_idx(),
                     self.handle_reader.pack_idx(),
+                    self.version_reader.num_packs(),
                     self.handle_reader.num_packs(),
                     handle_is_skipped
                 );
                 self.handle_reader.set_row_idx(row_idx).await?;
                 for (i, col) in self.columns_readers.iter_mut().enumerate() {
-                    let (col_read_row, ..) = col.read(&mut block.columns[i], read_row).await?;
-                    assert_eq!(read_row, col_read_row);
+                    let (col_read_row, col_is_skipped, ..) =
+                        col.read(&mut block.columns[i], read_row).await?;
+                    assert_eq!(
+                        read_row,
+                        col_read_row,
+                        "read_row: {}, col_read_row: {}, col_pack_idx: {}, pack_idx: {}, col_num_packs: {}, num_packs: {}, col_is_skipped: {}",
+                        read_row,
+                        col_read_row,
+                        col.pack_idx(),
+                        self.version_reader.pack_idx(),
+                        col.num_packs(),
+                        self.version_reader.num_packs(),
+                        col_is_skipped
+                    );
                     col.set_row_idx(row_idx).await?;
                 }
                 total_read_row += read_row;
@@ -241,10 +240,12 @@ impl ColumnarReader for ColumnarTableReader {
                 assert_eq!(
                     read_row,
                     handle_read_row,
-                    "read_row: {}, handle_read_row: {}, pack_idx: {}, num_packs: {}, handle_is_skipped: {}",
+                    "read_row: {}, handle_read_row: {}, version_pack_idx: {}, pack_idx: {}, version_num_packs: {}, num_packs: {}, handle_is_skipped: {}",
                     read_row,
                     handle_read_row,
+                    self.version_reader.pack_idx(),
                     self.handle_reader.pack_idx(),
+                    self.version_reader.num_packs(),
                     self.handle_reader.num_packs(),
                     handle_is_skipped
                 );
@@ -252,7 +253,18 @@ impl ColumnarReader for ColumnarTableReader {
                 for (i, col) in self.columns_readers.iter_mut().enumerate() {
                     let (col_read_row, col_is_skipped, _) =
                         col.read(&mut block.columns[i], limit).await?;
-                    assert_eq!(read_row, col_read_row);
+                    assert_eq!(
+                        read_row,
+                        col_read_row,
+                        "read_row: {}, col_read_row: {}, col_pack_idx: {}, pack_idx: {}, col_num_packs: {}, num_packs: {}, col_is_skipped: {}",
+                        read_row,
+                        col_read_row,
+                        col.pack_idx(),
+                        self.version_reader.pack_idx(),
+                        col.num_packs(),
+                        self.version_reader.num_packs(),
+                        col_is_skipped
+                    );
                     assert!(!col_is_skipped);
                 }
                 total_read_row += read_row;
@@ -275,6 +287,7 @@ pub(crate) struct ColumnarColumnReader {
     default_val: Option<Vec<u8>>,
     decryption_buf: Vec<u8>,
     packs_filter: Option<Arc<FilterOpResults>>,
+    tag: String,
 }
 
 impl ColumnarColumnReader {
@@ -293,6 +306,11 @@ impl ColumnarColumnReader {
         } else {
             None
         };
+        let tag = format!(
+            "{}_{}",
+            pack_loader.file.id(),
+            col_meta.col_info.get_column_id(),
+        );
         ColumnarColumnReader {
             pack_loader,
             col_meta,
@@ -305,16 +323,8 @@ impl ColumnarColumnReader {
             default_val,
             decryption_buf: vec![],
             packs_filter,
+            tag,
         }
-    }
-
-    pub(crate) fn tag(&self) -> String {
-        format!(
-            "{}_{}_{}",
-            self.pack_loader.file.id(),
-            self.col_meta.col_info.get_column_id(),
-            self.pack_idx
-        )
     }
 
     pub(crate) async fn set_row_idx(&mut self, row_idx: usize) -> crate::table::Result<()> {
@@ -354,6 +364,10 @@ impl ColumnarColumnReader {
         self.col_meta.pack_offsets.num_packs()
     }
 
+    pub(crate) fn tag(&self) -> &str {
+        &self.tag
+    }
+
     pub(crate) async fn read(
         &mut self,
         to: &mut ColumnBuffer,
@@ -379,7 +393,7 @@ impl ColumnarColumnReader {
                 let is_skipped = self.load_pack(next_pack_idx).await?;
                 self.row_idx_in_pack = 0;
                 if is_skipped {
-                    return Ok((read_row, true, self.pack_row_start));
+                    return Ok((read_row, true, self.pack_row_end));
                 }
                 continue;
             }
@@ -427,10 +441,10 @@ impl ColumnarColumnReader {
         if let Some(packs_filter) = &self.packs_filter {
             // If the pack is not support filter, result is Unknown, treat it as Some.
             if packs_filter[pack_idx] == FilterOpResult::None {
-                info!("{}: skip load_pack: {}", self.tag(), pack_idx);
+                debug!("{}: skip load_pack: {}", self.tag(), pack_idx);
                 self.pack_idx = pack_idx;
                 self.pack_buffer.reset();
-                self.pack_row_start = pack_row_end as usize; // First row in next pack
+                self.pack_row_start = pack_row_end as usize;
                 self.pack_row_end = pack_row_end as usize;
                 self.row_idx_in_pack = 0;
                 return Ok(true);
@@ -444,7 +458,7 @@ impl ColumnarColumnReader {
                 &mut self.decryption_buf,
             )
             .await?;
-        info!("{}: load_pack: {}", self.tag(), pack_idx,);
+        debug!("{}: load_pack: {}", self.tag(), pack_idx);
         self.pack_idx = pack_idx;
         self.pack_row_start = pack_row_start as usize;
         self.pack_row_end = pack_row_end as usize;
@@ -630,10 +644,6 @@ impl ColumnarMvccReader {
             prev_int_handle: None,
             prev_common_handle: vec![],
         }
-    }
-
-    pub fn reset(&mut self) {
-        self.src.reset().unwrap();
     }
 }
 
@@ -953,6 +963,8 @@ pub(crate) struct ColumnarMergeReader {
     schema: Schema,
     #[allow(clippy::vec_box)]
     heap: Vec<Box<ColumnarReaderBuffer>>,
+    // Save the invalid reader buffer to recover them when reset.
+    #[allow(clippy::vec_box)]
     origin_heap: Vec<Box<ColumnarReaderBuffer>>,
     is_int_handle: bool,
     first_batch_end_row_idx: usize,
@@ -980,18 +992,18 @@ impl ColumnarReaderBuffer {
         self.block.handles.get_int_handle_value(self.row_idx)
     }
 
+    pub fn reset(&mut self) {
+        self.row_idx = 0;
+        self.block.reset();
+        self.reader.reset().unwrap();
+    }
+
     pub fn version(&self) -> u64 {
         self.block.versions.get_version(self.row_idx)
     }
 
     pub fn valid(&self) -> bool {
         self.row_idx < self.block.handles.length()
-    }
-
-    pub fn reset(&mut self) {
-        self.row_idx = 0;
-        self.block.reset();
-        self.reader.reset().unwrap();
     }
 
     pub async fn read_block(&mut self) -> crate::table::Result<()> {
