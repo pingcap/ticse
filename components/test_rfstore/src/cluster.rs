@@ -1043,7 +1043,7 @@ impl<T: Simulator> Cluster<T> {
     }
 
     pub fn must_put(&mut self, key: &[u8], value: &[u8]) {
-        if let Err(e) = self.put_custom(key, new_put_cmd(&key, value)) {
+        if let Err(e) = self.put_custom(key, new_put_cmd(key, value)) {
             panic!("has error: {:?}", e);
         }
     }
