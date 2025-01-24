@@ -283,11 +283,7 @@ impl StorageClass {
     pub fn unmarshal(val: Option<&[u8]>) -> Self {
         match val {
             Some(val) if !val.is_empty() => {
-                debug_assert!(
-                    val.len() == 1 && val[0] != Self::Unspecified as u8,
-                    "invalid val: {:?}",
-                    val
-                );
+                debug_assert_eq!(val.len(), 1, "invalid val: {:?}", val);
                 StorageClass::try_from(val[0]).unwrap_or(StorageClass::Unspecified)
             }
             _ => StorageClass::Unspecified,
@@ -321,8 +317,8 @@ impl TryFrom<u8> for StorageClass {
     type Error = String;
 
     fn try_from(value: u8) -> Result<Self, Self::Error> {
+        // `0` is not expected to be passed in.
         match value {
-            0 => Ok(StorageClass::Unspecified),
             1 => Ok(StorageClass::Standard),
             2 => Ok(StorageClass::Ia),
             _ => {
