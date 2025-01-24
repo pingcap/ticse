@@ -4388,6 +4388,10 @@ dependencies = [
  "rfenginepb",
  "rfstore",
  "security",
+ "serde",
+ "serde_derive",
+ "serde_ignored",
+ "serde_json",
  "slog",
  "slog-global",
  "slog-term",
@@ -6282,6 +6286,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a83fa3702a688b9359eccba92d153ac33fd2e8462f9e0e3fdf155239ea7792e"
 dependencies = [
  "winapi 0.3.9",
+]
+
+[[package]]
+name = "replication_worker"
+version = "0.1.0"
+dependencies = [
+ "api_version",
+ "kvengine",
+ "kvproto",
+ "merged_engine",
+ "native_br",
+ "pd_client",
+ "security",
+ "serde",
+ "serde_derive",
+ "serde_ignored",
+ "serde_json",
+ "slog",
+ "slog-global",
+ "slog-term",
+ "tidb_query_datatype",
+ "tikv_util",
 ]
 
 [[package]]

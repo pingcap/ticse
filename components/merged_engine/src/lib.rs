@@ -32,6 +32,7 @@ use rfstore::store::{
     PreprocessContext, RecoverHandler, RAFT_INIT_LOG_INDEX,
 };
 use security::SecurityConfig;
+use serde_derive::{Deserialize, Serialize};
 use tikv::config::TikvConfig;
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
@@ -50,12 +51,25 @@ pub struct MergedEngineContext {
     pub security_config: Arc<SecurityConfig>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
 pub struct MergedEngineConfig {
     pub block_cache_size: ReadableSize,
     pub timeout_fetch_wal: ReadableDuration,
     pub merged_store_id: u64,
     pub mem_table_size: ReadableSize,
+}
+
+impl Default for MergedEngineConfig {
+    fn default() -> Self {
+        Self {
+            block_cache_size: ReadableSize::mb(128),
+            timeout_fetch_wal: ReadableDuration::secs(30),
+            merged_store_id: 1024,
+            mem_table_size: ReadableSize::mb(128),
+        }
+    }
 }
 
 #[derive(Clone, Default, Debug)]
