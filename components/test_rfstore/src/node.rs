@@ -119,6 +119,7 @@ impl Simulator for NodeCluster {
             store_cfg_tracker.clone(),
             self.pd_client.clone(),
             bg_worker,
+            "",
         );
         node.try_bootstrap_store(engines.clone())
             .unwrap_or_else(|e| panic!("failed to bootstrap node id: {}", e));

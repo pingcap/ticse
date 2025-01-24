@@ -17,6 +17,7 @@ use test_cloud_server::{client::ClusterClient, ServerCluster};
 use test_raftstore::{adjust_config_for_merge, new_peer};
 use test_rfstore::{must_get_equal, new_node_cluster};
 use tikv_util::{info, time::Instant};
+use txn_types::Key;
 
 use crate::cases::{alloc_node_id_vec, i_to_key, i_to_val};
 
@@ -116,7 +117,8 @@ fn test_rfstore_node_merge_rollback() {
     cluster.run_conf_change();
 
     let region = pd_client.get_region(b"k1").unwrap();
-    cluster.must_split(&region, b"k2");
+    let split_key = Key::from_raw(b"k2");
+    cluster.must_split(&region, split_key.as_encoded());
     let left = pd_client.get_region(b"k1").unwrap();
     let right = pd_client.get_region(b"k3").unwrap();
 
@@ -176,7 +178,8 @@ fn test_rfstore_node_merge_rollback() {
     let mut region = pd_client.get_region(b"k1").unwrap();
 
     // Split to trigger rollback.
-    cluster.must_split(&right, b"k3");
+    let split_key = Key::from_raw(b"k3");
+    cluster.must_split(&right, split_key.as_encoded());
     fail::remove(schedule_merge_fp);
     // Wait till rollback.
     cluster.must_put(b"k12", b"v12");

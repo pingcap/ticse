@@ -199,7 +199,3 @@ pub fn new_write_request(
     req.set_custom_request(request);
     req
 }
-
-pub fn encode_key(key: &[u8]) -> Vec<u8> {
-    txn_types::Key::from_raw(key).into_encoded()
-}

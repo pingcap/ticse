@@ -1483,7 +1483,6 @@ impl<T: Simulator> Cluster<T> {
     }
 
     pub fn must_split(&mut self, region: &metapb::Region, split_key: &[u8]) {
-        let split_key = encode_key(split_key);
         let mut try_cnt = 0;
         let split_count = self.pd_client.get_split_count();
         loop {
@@ -1491,7 +1490,7 @@ impl<T: Simulator> Cluster<T> {
             // In case ask split message is ignored, we should retry.
             if try_cnt % 50 == 0 {
                 self.reset_leader_of_region(region.get_id());
-                let key = split_key.clone();
+                let key = split_key.to_vec();
                 let check = Box::new(move |write_resp: WriteResponse| {
                     let mut resp = write_resp.response;
                     if resp.get_header().has_error() {
@@ -1516,11 +1515,11 @@ impl<T: Simulator> Cluster<T> {
                     assert_eq!(regions[0].get_end_key(), regions[1].get_start_key());
                 });
                 if self.leader_of_region(region.get_id()).is_some() {
-                    self.split_region(region, &split_key, Callback::write(check));
+                    self.split_region(region, split_key, Callback::write(check));
                 }
             }
 
-            if self.pd_client.check_split(region, &split_key)
+            if self.pd_client.check_split(region, split_key)
                 && self.pd_client.get_split_count() > split_count
             {
                 return;
