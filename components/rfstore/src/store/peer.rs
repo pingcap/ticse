@@ -3423,7 +3423,7 @@ impl Peer {
                     return Err(Error::ProposalInMergingMode(self.region_id));
                 }
                 let cs = custom_log.get_change_set().unwrap();
-                if !cs.has_initial_flush() && !cs.has_columnar_compaction() {
+                if !cs.has_initial_flush() {
                     return Err(Error::ProposalInMergingMode(self.region_id));
                 }
             }
@@ -4043,7 +4043,7 @@ impl<'a> PreprocessRef<'a> {
     }
 
     pub fn write_raft_state(&mut self, ctx: &mut PreprocessContext<'_>) {
-        info!("{} write raft state {:?}", self.tag(), self.raft_state);
+        debug!("{} write raft state {:?}", self.tag(), self.raft_state);
         write_raft_state(
             ctx.raft_wb,
             self.peer_id(),
