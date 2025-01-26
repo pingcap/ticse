@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use crossbeam::queue::ArrayQueue;
 use futures::future::join_all;
 use rand::prelude::*;
-use sqlx::{MySql, Row};
+use sqlx::{MySql, MySqlPool, Row};
 use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster};
 use tikv_util::{debug, error, info, time::Instant};
 
@@ -20,6 +20,7 @@ use crate::{
         gen_padding, get_engine_hint, is_error_retryable, retry_or_panic,
         wait_tiflash_or_columnar_replicas_available, Transaction, MAX_PADDING_SIZE,
     },
+    test_tidb::connect_tidb,
     Running, JEPSEN_BANK_TXN_COUNTER, JEPSEN_BANK_TXN_RETRY_COUNTER,
 };
 
@@ -37,17 +38,8 @@ pub(crate) async fn prepare_jepsen_bank(
     keyspace_id: u32,
     tiflash_replicas: Option<usize>,
 ) {
-    let keyspace_name = keyspace_manager
-        .get_keyspace_meta(keyspace_id)
-        .unwrap()
-        .name();
-    let tag = format!("bank-{}[{}]", keyspace_id, keyspace_name);
-    let tidb_idx = TidbCluster::get_idx_by_keyspace_name(&keyspace_name);
-    let params = tc.tidb.conn_params(tidb_idx);
-
-    let conn_string = params.conn_string("test");
-    let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
-
+    let tag = format!("bank-ks{}", keyspace_id);
+    let pool = connect_tidb(&tc, &keyspace_manager, keyspace_id).await;
     info!("{} prepare_jepsen_bank", tag);
 
     let mut sqls = vec![
@@ -56,7 +48,8 @@ pub(crate) async fn prepare_jepsen_bank(
         format!(
             "create table `{BANK_DB_NAME}`.`{ACCOUNTS_TABLE_NAME}` \
             (id int not null primary key, \
-            balance int not null default 0, \
+            balance bigint not null default 0, \
+            ts bigint unsigned not null default 0, \
             padding varbinary({MAX_PADDING_SIZE}) not null default 0x0)"
         ),
     ];
@@ -96,17 +89,11 @@ pub(crate) async fn run_jepsen_bank(
     running: Running,
 ) {
     info!("run_jepsen_bank"; "use_txn_file" => jepsen_use_txn_file, "use_tiflash" => use_tiflash);
-    let keyspace_name = keyspace_manager
-        .get_keyspace_meta(keyspace_id)
-        .unwrap()
-        .name();
-    let tidb_idx = TidbCluster::get_idx_by_keyspace_name(&keyspace_name);
-    let params = tc.tidb.conn_params(tidb_idx);
-    let conn_string = params.conn_string(BANK_DB_NAME);
+    let pool = connect_tidb(&tc, &keyspace_manager, keyspace_id).await;
 
     let mut handles = Vec::with_capacity(JEPSEN_BANK_WORKLOAD_CONCURRENCY);
     for tid in 0..JEPSEN_BANK_WORKLOAD_CONCURRENCY {
-        let conn_string = conn_string.clone();
+        let pool = pool.clone();
         let running = running.clone();
         let handle = tokio::spawn(async move {
             let tag = format!("bank-{}-{}", keyspace_id, tid);
@@ -130,7 +117,7 @@ pub(crate) async fn run_jepsen_bank(
                 let padding = &padding[..padding_len];
 
                 retry_or_panic!(
-                    bank_transfer(&tag, &conn_string, from, to, amount, use_txn_file, padding)
+                    bank_transfer(&tag, &pool, from, to, amount, use_txn_file, padding)
                         .await
                         .context("bank_transfer"),
                     |_| JEPSEN_BANK_TXN_RETRY_COUNTER.fetch_add(1, Relaxed)
@@ -142,12 +129,12 @@ pub(crate) async fn run_jepsen_bank(
         handles.push(handle);
     }
 
-    let conn_string_copy = conn_string.clone();
+    let pool_copy = pool.clone();
     handles.push(tokio::spawn(async move {
         let tag = format!("bank-verify-{}", keyspace_id);
         let start_time = Instant::now();
         while running.get() {
-            retry_or_panic!(verify_bank(&tag, &conn_string_copy, use_tiflash).await);
+            retry_or_panic!(verify_bank(&tag, &pool_copy, use_tiflash).await);
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         info!("verify bank accounts thread exit"; "dur" => ?start_time.saturating_elapsed());
@@ -159,7 +146,9 @@ pub(crate) async fn run_jepsen_bank(
     let mut retry = 0;
     while retry <= 30 {
         retry += 1;
-        retry_or_panic!(verify_bank(&tag, &conn_string, use_tiflash).await);
+        retry_or_panic!(verify_bank(&tag, &pool, use_tiflash).await);
+
+        dump_accounts_history();
         return;
     }
     panic!("jepsen_bank: final check retry limit exceeded");
@@ -167,44 +156,47 @@ pub(crate) async fn run_jepsen_bank(
 
 async fn bank_transfer(
     tag: &str,
-    conn_string: &str,
+    pool: &MySqlPool,
     from: usize,
     to: usize,
     amount: i32,
     use_txn_file: bool,
     padding: &[u8],
 ) -> Result<()> {
-    let mut txn = Transaction::begin(tag, conn_string, use_txn_file)
+    lazy_static::lazy_static! {
+        static ref TRANSFER_QUERY: String = format!(
+            "update `{}`.`{}` set balance = balance + ?, ts = ?, padding = ? where id = ?",
+            BANK_DB_NAME, ACCOUNTS_TABLE_NAME
+        );
+    }
+    let mut txn = Transaction::begin(tag, pool, use_txn_file)
         .await
         .context("begin")?;
-    let hex_padding = hex::encode(padding);
-    let sqls = vec![
-        format!(
-            "update `{BANK_DB_NAME}`.`{ACCOUNTS_TABLE_NAME}` \
-                        set balance = balance - {amount}, padding = 0x{hex_padding} \
-                        where id = {from}",
-        ),
-        format!(
-            "update `{BANK_DB_NAME}`.`{ACCOUNTS_TABLE_NAME}` \
-                        set balance = balance + {amount}, padding = 0x{hex_padding} \
-                        where id = {to}",
-        ),
-    ];
 
     let start_ts = txn.start_ts();
-    for sql in &sqls {
-        info!("{} bank_transfer: executing sql", tag; "sql" => sql, "start_ts" => start_ts);
-        sqlx::query(sql)
-            .execute(txn.conn())
-            .await
-            .with_context(|| format!("bank_transfer: {start_ts}:{sql}"))?;
-    }
+    info!("{} bank_transfer: {}->{}", tag, from, to; "amount" => amount, "start_ts" => start_ts, "padding.len" => padding.len());
+    sqlx::query(&TRANSFER_QUERY)
+        .bind(-amount)
+        .bind(start_ts)
+        .bind(padding)
+        .bind(from as i32)
+        .execute(txn.conn())
+        .await
+        .with_context(|| format!("bank_transfer:{start_ts}:[{from}]->{amount}"))?;
+    sqlx::query(&TRANSFER_QUERY)
+        .bind(amount)
+        .bind(start_ts)
+        .bind(padding)
+        .bind(to as i32)
+        .execute(txn.conn())
+        .await
+        .with_context(|| format!("bank_transfer:{start_ts}:{amount}->[{to}]"))?;
     txn.commit().await.context("bank_transfer_commit")
 }
 
 async fn verify_bank_accounts(
     txn: &mut Transaction,
-    conn_string: &str,
+    pool: &MySqlPool,
     use_tiflash: bool,
 ) -> Result<()> {
     let engine_hint = get_engine_hint(use_tiflash, ACCOUNTS_TABLE_NAME);
@@ -216,13 +208,13 @@ async fn verify_bank_accounts(
         .fetch_one(txn.conn())
         .await
         .context("select sum")?;
-    let sum: i32 = row.get("sum");
+    let sum: i64 = row.get("sum");
     if sum != 0 {
         let accounts = list_bank_accounts(txn.conn(), use_tiflash).await;
 
         // Try again.
         {
-            let mut txn = Transaction::begin_read("verify_again", conn_string)
+            let mut txn = Transaction::begin_read("verify_again", pool)
                 .await
                 .context("begin")?;
             let row = sqlx::query(&sql)
@@ -250,13 +242,11 @@ async fn verify_bank_accounts(
     Ok(())
 }
 
-async fn verify_bank(tag: &str, conn_string: &str, use_tiflash: bool) -> Result<()> {
-    let mut txn = Transaction::begin_read(tag, conn_string)
-        .await
-        .context("begin")?;
+async fn verify_bank(tag: &str, pool: &MySqlPool, use_tiflash: bool) -> Result<()> {
+    let mut txn = Transaction::begin_read(tag, pool).await.context("begin")?;
     let read_ts = txn.start_ts();
 
-    verify_bank_accounts(&mut txn, conn_string, false)
+    verify_bank_accounts(&mut txn, pool, false)
         .await
         .context("verify")?;
     let accounts = list_bank_accounts(txn.conn(), false)
@@ -265,7 +255,7 @@ async fn verify_bank(tag: &str, conn_string: &str, use_tiflash: bool) -> Result<
     debug!("accounts: {:?}", accounts; "read_ts" => read_ts);
 
     if use_tiflash {
-        verify_bank_accounts(&mut txn, conn_string, true)
+        verify_bank_accounts(&mut txn, pool, true)
             .await
             .context("verify_tiflash")?;
         let tiflash_accounts = list_bank_accounts(txn.conn(), true)
@@ -282,7 +272,8 @@ async fn verify_bank(tag: &str, conn_string: &str, use_tiflash: bool) -> Result<
 #[derive(PartialEq)]
 struct Account {
     id: i32,
-    balance: i32,
+    balance: i64,
+    ts: u64,
     padding: Vec<u8>,
 }
 
@@ -291,6 +282,7 @@ impl fmt::Debug for Account {
         f.debug_struct("Account")
             .field("id", &self.id)
             .field("balance", &self.balance)
+            .field("ts", &self.ts)
             .field("padding", &hex::encode(&self.padding))
             .finish()
     }
@@ -302,7 +294,7 @@ where
 {
     let engine_hint = get_engine_hint(use_tiflash, ACCOUNTS_TABLE_NAME);
     let sql = format!(
-        "select {engine_hint} id, balance, padding from `{BANK_DB_NAME}`.`{ACCOUNTS_TABLE_NAME}` order by id"
+        "select {engine_hint} id, balance, ts, padding from `{BANK_DB_NAME}`.`{ACCOUNTS_TABLE_NAME}` order by id"
     );
     let rows = sqlx::query(&sql)
         .fetch_all(executor)
@@ -313,12 +305,14 @@ where
         .into_iter()
         .map(|row| {
             let id: i32 = row.get("id");
-            let balance: i32 = row.get("balance");
+            let balance: i64 = row.get("balance");
+            let ts: u64 = row.get("ts");
             let mut padding: Vec<u8> = row.get("padding");
             padding.truncate(16);
             Account {
                 id,
                 balance,
+                ts,
                 padding,
             }
         })
@@ -350,7 +344,7 @@ pub(crate) fn check_jepsen() {
 }
 
 lazy_static::lazy_static! {
-    static ref ACCOUNTS_HISTORY: ArrayQueue<(u64 /* read_ts */, Vec<Account>)> = ArrayQueue::new(64);
+    static ref ACCOUNTS_HISTORY: ArrayQueue<(u64 /* read_ts */, Vec<Account>)> = ArrayQueue::new(16);
 }
 
 fn trace_accounts(read_ts: u64, accounts: &[Account]) {
@@ -359,6 +353,7 @@ fn trace_accounts(read_ts: u64, accounts: &[Account]) {
         .map(|acc| Account {
             id: acc.id,
             balance: acc.balance,
+            ts: acc.ts,
             padding: acc.padding[..acc.padding.len().min(16)].to_vec(),
         })
         .collect::<Vec<_>>();
