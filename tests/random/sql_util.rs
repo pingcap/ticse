@@ -29,6 +29,8 @@ const RETRYABLE_DB_ERR_MSGS: &[&str] = &[
     "Region epoch not match after retries",
     "tikv aborts txn",
     "Resolve lock timeout",
+    "127.0.0.1:2479: read: connection reset by peer", // TSO svc restart.
+    "127.0.0.1:2489: read: connection reset by peer", // TSO svc restart.
 ];
 
 pub(crate) fn is_db_error_retryable(err: &sqlx::Error) -> bool {
