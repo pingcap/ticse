@@ -88,8 +88,8 @@ impl LocalGcRunner {
     pub fn meta_file_gc(&mut self) -> Result<usize> {
         Self::walk_dir(
             &self.meta_path,
+            &[TABLE_META_LOCAL_FILE_SUFFIX],
             |_extension, path, entry| self.handle_meta_file(path, &entry),
-            |extension| extension == TABLE_META_LOCAL_FILE_SUFFIX,
         )
     }
 
@@ -129,6 +129,7 @@ impl LocalGcRunner {
         self.segment_last_gc_time = Instant::now_coarse();
         Self::walk_dir(
             segment_path,
+            &[SEGMENT_LOCAL_FILE_SUFFIX, TEMPORARY_FILE_SUFFIX],
             |extension, path, entry| {
                 if extension == SEGMENT_LOCAL_FILE_SUFFIX {
                     self.handle_segment(path)
@@ -137,9 +138,6 @@ impl LocalGcRunner {
                 } else {
                     unreachable!()
                 }
-            },
-            |extension| {
-                extension == SEGMENT_LOCAL_FILE_SUFFIX || extension == TEMPORARY_FILE_SUFFIX
             },
         )
     }
@@ -171,8 +169,10 @@ impl LocalGcRunner {
             .elapsed()
             .unwrap_or_default();
         if modified_dur > self.config.segment_tmp_lifetime.0 {
-            self.remove_file(path)?;
-            return Ok(true);
+            let is_removed = self
+                .remove_file(path)
+                .with_ctx(|| format!("remove_seg_tmp.{}", path.display()))?;
+            return Ok(is_removed);
         }
         Ok(false)
     }
@@ -190,10 +190,9 @@ impl LocalGcRunner {
         }
     }
 
-    fn walk_dir<F, Ext>(dir: &Path, mut f: F, extension_filter: Ext) -> Result<usize>
+    fn walk_dir<F>(dir: &Path, extensions: &[&str], mut f: F) -> Result<usize>
     where
         F: FnMut(&OsStr /* extension */, &Path, DirEntry) -> Result<bool>,
-        Ext: Fn(&OsStr) -> bool,
     {
         let mut removed_count = 0;
         let entries = fs::read_dir(dir).with_ctx(|| format!("gc.read_dir.{dir:?}"))?;
@@ -203,7 +202,7 @@ impl LocalGcRunner {
             let Some(ext) = path.extension() else {
                 continue;
             };
-            if extension_filter(ext) {
+            if extensions.iter().any(|&x| x == ext) {
                 match f(ext, &path, entry) {
                     Ok(is_removed) => removed_count += is_removed as usize,
                     Err(err) => {
