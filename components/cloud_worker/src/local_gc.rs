@@ -107,7 +107,9 @@ impl LocalGcRunner {
             .unwrap_or_default();
         if modified_dur > self.config.meta_lifetime.0 {
             self.ia_mgr.remove_table_meta(file_id);
-            let is_removed = self.remove_file(path)?;
+            let is_removed = self
+                .remove_file(path)
+                .with_ctx(|| format!("remove_meta.{}", path.display()))?;
             debug_assert!(is_removed, "meta file not removed: {}:{:?}", file_id, path);
             return Ok(is_removed);
         }
@@ -143,7 +145,7 @@ impl LocalGcRunner {
             warn!("worker gc: segment file is leaked"; "path" => ?path, "segment" => %segment_ident);
             let is_removed = self
                 .remove_file(path)
-                .with_ctx(|| format!("remove_file.{path:?}"))?;
+                .with_ctx(|| format!("remove_segment.{}", path.display()))?;
             return Ok(is_removed);
         }
         Ok(false)
