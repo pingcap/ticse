@@ -129,7 +129,7 @@ impl LocalStore for LocalFileStore {
         let entries = fs::read_dir(&self.dir).table_ctx(0, format!("read_dir.{:?}", self.dir))?;
         let mut map = HashMap::new();
         for entry in entries {
-            let entry = entry.table_ctx(0, "next_entry")?;
+            let entry = entry.table_ctx(0, "entry")?;
             let path = entry.path();
             if path.is_file() {
                 let key = path.file_name().unwrap().to_string_lossy().into_owned();
