@@ -49,6 +49,7 @@ pub(crate) async fn prepare_jepsen_bank(
             "create table `{BANK_DB_NAME}`.`{ACCOUNTS_TABLE_NAME}` \
             (id int not null primary key, \
             balance bigint not null default 0, \
+            ts bigint unsigned not null default 0, \
             padding varbinary({MAX_PADDING_SIZE}) not null default 0x0)"
         ),
     ];
@@ -162,31 +163,34 @@ async fn bank_transfer(
     use_txn_file: bool,
     padding: &[u8],
 ) -> Result<()> {
+    lazy_static::lazy_static! {
+        static ref TRANSFER_QUERY: String = format!(
+            "update `{}`.`{}` set balance = balance + ?, ts = ?, padding = ? where id = ?",
+            BANK_DB_NAME, ACCOUNTS_TABLE_NAME
+        );
+    }
     let mut txn = Transaction::begin(tag, pool, use_txn_file)
         .await
         .context("begin")?;
-    let hex_padding = hex::encode(padding);
-    let sqls = vec![
-        format!(
-            "update `{BANK_DB_NAME}`.`{ACCOUNTS_TABLE_NAME}` \
-                        set balance = balance - {amount}, padding = 0x{hex_padding} \
-                        where id = {from}",
-        ),
-        format!(
-            "update `{BANK_DB_NAME}`.`{ACCOUNTS_TABLE_NAME}` \
-                        set balance = balance + {amount}, padding = 0x{hex_padding} \
-                        where id = {to}",
-        ),
-    ];
 
     let start_ts = txn.start_ts();
-    for sql in &sqls {
-        info!("{} bank_transfer: executing sql", tag; "sql" => sql, "start_ts" => start_ts);
-        sqlx::query(sql)
-            .execute(txn.conn())
-            .await
-            .with_context(|| format!("bank_transfer: {start_ts}:{sql}"))?;
-    }
+    info!("{} bank_transfer: {}->{}", tag, from, to; "amount" => amount, "start_ts" => start_ts, "padding.len" => padding.len());
+    sqlx::query(&TRANSFER_QUERY)
+        .bind(-amount)
+        .bind(start_ts)
+        .bind(padding)
+        .bind(from as i32)
+        .execute(txn.conn())
+        .await
+        .with_context(|| format!("bank_transfer:{start_ts}:[{from}]->{amount}"))?;
+    sqlx::query(&TRANSFER_QUERY)
+        .bind(amount)
+        .bind(start_ts)
+        .bind(padding)
+        .bind(to as i32)
+        .execute(txn.conn())
+        .await
+        .with_context(|| format!("bank_transfer:{start_ts}:{amount}->[{to}]"))?;
     txn.commit().await.context("bank_transfer_commit")
 }
 
@@ -265,6 +269,7 @@ async fn verify_bank(tag: &str, pool: &MySqlPool, use_tiflash: bool) -> Result<(
 struct Account {
     id: i32,
     balance: i64,
+    ts: u64,
     padding: Vec<u8>,
 }
 
@@ -273,6 +278,7 @@ impl fmt::Debug for Account {
         f.debug_struct("Account")
             .field("id", &self.id)
             .field("balance", &self.balance)
+            .field("ts", &self.ts)
             .field("padding", &hex::encode(&self.padding))
             .finish()
     }
@@ -284,7 +290,7 @@ where
 {
     let engine_hint = get_engine_hint(use_tiflash, ACCOUNTS_TABLE_NAME);
     let sql = format!(
-        "select {engine_hint} id, balance, padding from `{BANK_DB_NAME}`.`{ACCOUNTS_TABLE_NAME}` order by id"
+        "select {engine_hint} id, balance, ts, padding from `{BANK_DB_NAME}`.`{ACCOUNTS_TABLE_NAME}` order by id"
     );
     let rows = sqlx::query(&sql)
         .fetch_all(executor)
@@ -296,11 +302,13 @@ where
         .map(|row| {
             let id: i32 = row.get("id");
             let balance: i64 = row.get("balance");
+            let ts: u64 = row.get("ts");
             let mut padding: Vec<u8> = row.get("padding");
             padding.truncate(16);
             Account {
                 id,
                 balance,
+                ts,
                 padding,
             }
         })
@@ -341,6 +349,7 @@ fn trace_accounts(read_ts: u64, accounts: &[Account]) {
         .map(|acc| Account {
             id: acc.id,
             balance: acc.balance,
+            ts: acc.ts,
             padding: acc.padding[..acc.padding.len().min(16)].to_vec(),
         })
         .collect::<Vec<_>>();
