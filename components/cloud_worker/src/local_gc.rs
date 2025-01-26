@@ -3,6 +3,7 @@
 use std::{
     fs,
     fs::DirEntry,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -106,8 +107,9 @@ impl LocalGcRunner {
             .unwrap_or_default();
         if modified_dur > self.config.meta_lifetime.0 {
             self.ia_mgr.remove_table_meta(file_id);
-            self.remove_file(path)?;
-            return Ok(true);
+            let is_removed = self.remove_file(path)?;
+            debug_assert!(is_removed, "meta file not removed: {}:{:?}", file_id, path);
+            return Ok(is_removed);
         }
         Ok(false)
     }
@@ -139,16 +141,25 @@ impl LocalGcRunner {
         };
         if !self.ia_mgr.contains_segment(&segment_ident) {
             warn!("worker gc: segment file is leaked"; "path" => ?path, "segment" => %segment_ident);
-            self.remove_file(path)?;
-            return Ok(true);
+            let is_removed = self
+                .remove_file(path)
+                .with_ctx(|| format!("remove_file.{path:?}"))?;
+            return Ok(is_removed);
         }
         Ok(false)
     }
 
-    fn remove_file(&self, path: &Path) -> Result<()> {
+    fn remove_file(&self, path: &Path) -> io::Result<bool /* is_removed */> {
         info!("worker gc: remove file {:?}", path);
-        fs::remove_file(path).with_ctx(|| format!("remove_file.{path:?}"))?;
-        Ok(())
+        match fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                // Removed by segment eviction of IA manager.
+                info!("worker gc: remove file not found: {:?}", path);
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn walk_dir<F>(dir: &Path, mut f: F, extension: &str) -> Result<usize>
