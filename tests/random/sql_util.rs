@@ -31,6 +31,7 @@ const RETRYABLE_DB_ERR_MSGS: &[&str] = &[
     "Resolve lock timeout",
     "127.0.0.1:2479: read: connection reset by peer", // TSO svc restart.
     "127.0.0.1:2489: read: connection reset by peer", // TSO svc restart.
+    "create TSO stream failed, retry timeout",
 ];
 
 pub(crate) fn is_db_error_retryable(err: &sqlx::Error) -> bool {
