@@ -453,6 +453,32 @@ fn test_local_gc() {
 
             assert!(fs::read_dir(&segment_path).unwrap().next().is_none());
         }
+
+        // GC for "*.tmp" files.
+        {
+            fs::write(segment_path.join("1.sst.tmp"), b"data").unwrap();
+            assert!(fs::read_dir(&segment_path).unwrap().next().is_some());
+
+            {
+                let config = LocalGcConfig::default();
+                let mut local_gc_runner =
+                    LocalGcRunner::new(config, mgr.clone(), meta_path.clone());
+                local_gc_runner.set_segment_path(segment_path.clone());
+                assert_eq!(local_gc_runner.segment_gc().unwrap(), 0);
+            }
+
+            {
+                let config = LocalGcConfig {
+                    segment_interval: ReadableDuration::ZERO,
+                    segment_tmp_lifetime: ReadableDuration::ZERO,
+                    ..Default::default()
+                };
+                let mut local_gc_runner = LocalGcRunner::new(config, mgr, meta_path.clone());
+                local_gc_runner.set_segment_path(segment_path.clone());
+                assert_eq!(local_gc_runner.segment_gc().unwrap(), 1);
+                assert!(fs::read_dir(&segment_path).unwrap().next().is_none());
+            }
+        }
     });
 
     oss.shutdown();

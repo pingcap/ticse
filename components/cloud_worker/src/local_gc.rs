@@ -170,7 +170,7 @@ impl LocalGcRunner {
             .ctx("gc.modified")?
             .elapsed()
             .unwrap_or_default();
-        if modified_dur > self.config.segment_tmp_lifetime.0 {
+        if modified_dur >= self.config.segment_tmp_lifetime.0 {
             let is_removed = self
                 .remove_file(path)
                 .with_ctx(|| format!("remove_seg_tmp.{}", path.display()))?;
