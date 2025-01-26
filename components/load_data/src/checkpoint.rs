@@ -534,10 +534,12 @@ impl LoadDataCleanupWorker {
                     if (task_state.finished && duration > self.finished_task_expire_secs)
                         || duration > self.cancelled_task_expire_secs
                     {
-                        info!(
-                            "clean up canceled task {}, duration {}, finished {}",
-                            task_id, duration, task_state.finished
-                        );
+                        let log_msg = if task_state.finished {
+                            "finished"
+                        } else {
+                            "canceled"
+                        };
+                        info!("clean up {} task {}", log_msg, task_id);
                         if let Some((_, scheduler)) = self.running_tasks.remove(&task_id) {
                             scheduler.sender.send(LoadTaskMsg::Cleanup).unwrap();
                         }
