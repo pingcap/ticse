@@ -1355,12 +1355,16 @@ impl ClusterDataStats {
                     Some(region.clone()),
                 )
             })?;
-            // Old entries are not considered when calculating buckets.
-            // See `Shard::get_candidate_inner_keys`.
-            let shard_level_size: u64 =
-                ((region_shard_stats.total_size - region_shard_stats.mem_table_size) as f64
-                    * region_shard_stats.entries as f64
-                    / region_shard_stats.old_entries as f64) as u64;
+            let total_entries = region_shard_stats.entries + region_shard_stats.old_entries;
+            let shard_level_size = if total_entries > 0 {
+                // Old entries are not considered when calculating buckets.
+                // See `Shard::get_candidate_inner_keys`.
+                (region_shard_stats.total_size - region_shard_stats.mem_table_size)
+                    * region_shard_stats.entries as u64
+                    / total_entries as u64
+            } else {
+                0
+            };
 
             let region_pd_version = region.get_region_epoch().get_version();
             let region_shard_version = region_shard_stats.ver;
