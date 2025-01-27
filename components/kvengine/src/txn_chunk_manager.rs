@@ -383,10 +383,12 @@ impl TxnChunkManagerCore {
 
     fn remove_chunk_file(&self, txn_chunk_id: u64) -> Result<()> {
         if let Some(path) = self.local_file_path(txn_chunk_id) {
-            info!("remove chunk file"; "id" => txn_chunk_id, "path" => ?path);
             let res = fs::remove_file(&path);
-            if let Err(err) = &res {
-                warn!("remove chunk file failed"; "id" => txn_chunk_id, "path" => ?path, "err" => ?err);
+            match &res {
+                Ok(()) => info!("remove chunk file"; "id" => txn_chunk_id, "path" => ?path),
+                Err(err) => {
+                    warn!("remove chunk file failed"; "id" => txn_chunk_id, "path" => ?path, "err" => ?err)
+                }
             }
             res.table_ctx(txn_chunk_id, "txn_chunk.remove")?;
         }
@@ -394,7 +396,7 @@ impl TxnChunkManagerCore {
     }
 
     #[cfg(test)]
-    pub fn unsafe_remove(&self, txn_chunk_id: u64) -> bool {
+    fn unsafe_remove(&self, txn_chunk_id: u64) -> bool {
         let _ = self.remove_chunk_file(txn_chunk_id);
         self.txn_chunks.remove(&txn_chunk_id).is_some()
     }
@@ -433,7 +435,6 @@ impl TxnChunkManagerCore {
                     // 2. Threads has cloned the `chunk_data` but waiting for lock of `chunk_data`
                     //    must result in `Arc::strong_count(&chunk_data) > 2`.
                     entry.remove();
-
                     debug_assert_eq!(Arc::strong_count(&chunk_data), 1);
                 }
                 to_remove
