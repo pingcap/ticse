@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::{ApiV2, KeyMode, KvFormat};
+use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2, KeyMode, KvFormat};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::Bytes;
 use cloud_encryption::MasterKey;
@@ -19,8 +19,8 @@ use kvengine::{
     ia::{manager::IaManager, util::IaConfig},
     table::{
         columnar::{
-            Block, ColumnarFilterReader, ColumnarMvccReader, Schema, SchemaBuf, SchemaFile,
-            GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
+            filter::TableScanCtx, Block, ColumnarFilterReader, ColumnarMvccReader, Schema,
+            SchemaBuf, SchemaFile, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
         },
         is_deleted,
         sstable::BlockCache,
@@ -37,9 +37,8 @@ use pd_client::PdClient;
 use protobuf::Message;
 use security::SecurityManager;
 use thiserror::Error;
-use tidb_query_common::util::convert_to_prefix_next;
 use tidb_query_datatype::{
-    codec::table::{decode_common_handle, decode_int_handle, encode_row_key_prefix},
+    codec::table::{decode_common_handle, decode_int_handle},
     FieldTypeFlag,
 };
 use tikv_util::{
@@ -337,7 +336,10 @@ impl CloudHelper {
         shard_ver: u64,
         table_id: i64,
         start_ts: u64,
+        ranges: Vec<tipb::KeyRange>,
         columns: &[ColumnInfo],
+        table_scan: tipb::Executor,
+        filter_conditions: Vec<tipb::Expr>,
         master_key: Option<MasterKey>,
     ) -> Result<CloudColumnarReader, Error> {
         let runtime = self.runtime.clone();
@@ -347,6 +349,11 @@ impl CloudHelper {
         let txn_mgr = self.txn_chunk_mgr.clone();
         let master_key_clone = master_key.clone();
         let ia_ctx = self.ia_ctx.clone();
+        info!(
+            "make_columnar_reader, table_scan: {:?}, filter_conditions: {:?}, ranges: {:?}",
+            table_scan, filter_conditions, ranges
+        );
+        let scan_ctx = TableScanCtx::new(table_scan, filter_conditions);
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         let start = Instant::now_coarse();
         self.runtime.spawn_blocking(move || {
@@ -365,16 +372,19 @@ impl CloudHelper {
             tx.send(snap).unwrap();
         });
         match rx.recv() {
-            Ok(Ok(snap)) => match CloudColumnarReader::new(snap, table_id, columns, start_ts) {
-                Ok(reader) => {
-                    info!("make columnar reader"; "shard_id" => shard_id, "shard_ver" => shard_ver, "table_id" => table_id, "cost" => start.saturating_elapsed_secs());
-                    Ok(reader)
+            Ok(Ok(snap)) => {
+                match CloudColumnarReader::new(snap, table_id, ranges, columns, &scan_ctx, start_ts)
+                {
+                    Ok(reader) => {
+                        info!("make columnar reader"; "shard_id" => shard_id, "shard_ver" => shard_ver, "table_id" => table_id, "cost" => start.saturating_elapsed_secs());
+                        Ok(reader)
+                    }
+                    Err(err) => {
+                        error!("failed to make columnar reader"; "err" => ?err);
+                        Err(err)
+                    }
                 }
-                Err(err) => {
-                    error!("failed to make columnar reader"; "err" => ?err);
-                    Err(err)
-                }
-            },
+            }
             Ok(Err(e)) => Err(e),
             Err(e) => {
                 error!("failed to recv"; "err" => e.to_string());
@@ -683,10 +693,10 @@ impl Drop for CloudSstReader {
 
 pub struct CloudColumnarReader {
     reader: Box<ColumnarMvccReader>,
+    ranges: Vec<tipb::KeyRange>,
     block: Block,
     schema: Schema,
     read_block_cost: f64,
-    real_read_block_cost: f64,
     serialize_cost: f64,
 }
 
@@ -694,13 +704,14 @@ impl CloudColumnarReader {
     pub fn new(
         snap_access: SnapAccess,
         table_id: i64,
+        ranges: Vec<tipb::KeyRange>,
         columns: &[ColumnInfo],
+        scan_ctx: &TableScanCtx,
         start_ts: u64,
     ) -> Result<Self, crate::Error> {
         let mvcc_reader = snap_access
-            .new_columnar_mvcc_reader(table_id, columns, start_ts)
+            .new_columnar_mvcc_reader(table_id, columns, Some(scan_ctx), start_ts)
             .ok_or(crate::Error::Other("no columnar available".to_string()))?;
-        let is_common_handle = mvcc_reader.get_schema().is_common_handle();
         let schema_file = snap_access.get_schema_file().unwrap();
         let table_schema = schema_file.get_table(table_id).unwrap();
         let mut schema_buf = SchemaBuf {
@@ -720,83 +731,78 @@ impl CloudColumnarReader {
 
         let mut reader = Self {
             reader: Box::new(mvcc_reader),
+            ranges,
             block,
             schema: schema.clone(),
             read_block_cost: 0.0,
-            real_read_block_cost: 0.0,
             serialize_cost: 0.0,
         };
-        let row_key_prefix = encode_row_key_prefix(table_id);
-        let mut row_key_prefix_next = row_key_prefix.clone();
-        convert_to_prefix_next(&mut row_key_prefix_next);
-        let start_key = snap_access.get_start_key();
-        let end_key = snap_access.get_end_key();
-        let bound_start = if let Some(keyspace_prefix) = ApiV2::get_keyspace_prefix(start_key) {
-            &start_key[keyspace_prefix.len()..]
-        } else {
-            start_key
-        };
-        let bound_end = if let Some(keyspace_prefix) = ApiV2::get_keyspace_prefix(end_key) {
-            if end_key == keyspace_prefix {
-                GLOBAL_SHARD_END_KEY
-            } else {
-                &end_key[keyspace_prefix.len()..]
-            }
-        } else {
-            end_key
-        };
+        futures::executor::block_on(reader.update_range_handle());
+        Ok(reader)
+    }
 
-        info!("new cloud columnar reader with schema: {:?}", schema);
+    // Set next range handle.
+    // Return true if next range handle is set, false if no more range.
+    async fn update_range_handle(&mut self) -> bool {
+        if self.ranges.is_empty() {
+            return false;
+        }
+        let range = self.ranges.remove(0);
+        info!(
+            "update range handle, table_id: {}, range: {:?}",
+            self.schema.table_id, range
+        );
+        let is_common_handle = self.reader.get_schema().is_common_handle();
         if is_common_handle {
-            let start_handle = if &*bound_start > row_key_prefix.as_slice() {
-                decode_common_handle(bound_start.as_ref()).unwrap_or(&[])
-            } else {
-                &[]
-            };
-            let end_handle = if &*bound_end < row_key_prefix_next.as_slice() {
-                decode_common_handle(bound_end.as_ref()).unwrap_or(GLOBAL_COMMON_HANDLE_END)
-            } else {
-                GLOBAL_COMMON_HANDLE_END
-            };
-            futures::executor::block_on(reader.reader.set_handle_range(start_handle, end_handle))
+            let start_handle =
+                decode_common_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(&[]);
+            let end_handle = decode_common_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..])
+                .unwrap_or(GLOBAL_COMMON_HANDLE_END);
+            self.reader
+                .set_handle_range(start_handle, end_handle)
+                .await
                 .unwrap();
         } else {
-            let start_handle = if &*bound_start > row_key_prefix.as_slice() {
-                decode_int_handle(bound_start.as_ref()).unwrap_or(i64::MIN)
-            } else {
-                i64::MIN
-            };
-            let end_handle = if &*bound_end < row_key_prefix_next.as_slice() {
-                decode_int_handle(bound_end.as_ref())
-                    .map(|h| Some(h))
-                    .unwrap_or(None)
-            } else {
-                None
-            };
-            futures::executor::block_on(
-                reader.reader.set_int_handle_range(start_handle, end_handle),
-            )
-            .unwrap();
+            let start_handle =
+                decode_int_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(i64::MIN);
+            let end_handle = decode_int_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..])
+                .map(|h| Some(h))
+                .unwrap_or(None);
+            self.reader
+                .set_int_handle_range(start_handle, end_handle)
+                .await
+                .unwrap();
         }
-        Ok(reader)
+        true
     }
 
     pub fn ffi_read_block(&mut self, read_limit: usize) -> kvengine::table::Result<usize> {
         self.block.reset();
         let start = Instant::now_coarse();
-        let ret = futures::executor::block_on(self.read_block_with_stats(read_limit));
+        let ret = futures::executor::block_on(self.read_block_with_range(read_limit));
         self.read_block_cost += start.saturating_elapsed_secs();
         ret
     }
 
-    pub async fn read_block_with_stats(
+    pub async fn read_block_with_range(
         &mut self,
         read_limit: usize,
     ) -> kvengine::table::Result<usize> {
-        let start = tokio::time::Instant::now();
-        let ret = self.reader.read_block(&mut self.block, read_limit).await;
-        self.real_read_block_cost += start.elapsed().as_secs_f64();
-        ret
+        loop {
+            let read_count = self.reader.read_block(&mut self.block, read_limit).await?;
+            info!(
+                "read_block_with_range, read_count: {}, read_limit: {}",
+                read_count, read_limit
+            );
+            if read_count > 0 {
+                return Ok(read_count);
+            }
+            // Rebuild the mvcc reader heap.
+            self.reader.reset();
+            if !self.update_range_handle().await {
+                return Ok(0);
+            }
+        }
     }
 
     pub fn ffi_read_handle(&mut self) -> Vec<u8> {
@@ -863,11 +869,8 @@ impl CloudColumnarReader {
 impl Drop for CloudColumnarReader {
     fn drop(&mut self) {
         info!(
-            "CloudColumnarReader dropped, table_id: {} read_block_cost: {:.3}s, real_read_block_cost: {:.3}s, serialize_cost: {:.3}s",
-            self.schema.table_id,
-            self.read_block_cost,
-            self.real_read_block_cost,
-            self.serialize_cost
+            "CloudColumnarReader dropped, table_id: {} read_block_cost: {:.3}s, serialize_cost: {:.3}s",
+            self.schema.table_id, self.read_block_cost, self.serialize_cost
         );
     }
 }

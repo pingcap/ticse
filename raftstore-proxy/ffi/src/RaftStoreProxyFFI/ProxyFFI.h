@@ -224,7 +224,9 @@ struct CloudStorageEngineInterfaces {
   bool (*fn_get_keyspace_encryption)(RaftStoreProxyPtr, uint32_t);
   RawCppStringPtr (*fn_get_master_key)(RaftStoreProxyPtr);
   ColumnarReaderPtr (*fn_get_columnar_reader)(uint64_t, uint64_t, uint64_t,
-                                              BaseBuffView, RaftStoreProxyPtr);
+                                              BaseBuffView, BaseBuffView,
+                                              BaseBuffView, BaseBuffView,
+                                              RaftStoreProxyPtr);
   uint64_t (*fn_read_block)(ColumnarReaderPtr, uint64_t);
   RustStrWithView (*fn_read_handle)(ColumnarReaderPtr);
   RustStrWithView (*fn_read_version)(ColumnarReaderPtr);

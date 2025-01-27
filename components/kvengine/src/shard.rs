@@ -294,19 +294,19 @@ impl Shard {
         snap: &pb::Snapshot,
         prepare_type: PrepareType,
     ) -> HashMap<u64, FileMeta> {
-        let columnar_only = prepare_type == PrepareType::ColumnarOnly;
-        let sst_only = prepare_type == PrepareType::SstOnly;
-        let all = prepare_type == PrepareType::All;
+        let prepare_sst = matches!(prepare_type, PrepareType::SstOnly | PrepareType::All);
+        let prepare_columnar = matches!(prepare_type, PrepareType::ColumnarOnly | PrepareType::All);
 
         let mut ids = HashMap::new();
         let unconverted_l0s: HashSet<u64> = snap.get_unconverted_l0s().iter().copied().collect();
         for l0 in snap.get_l0_creates() {
-            if columnar_only && !unconverted_l0s.contains(&l0.id) {
+            // If type is prepare columnar only, unconverted l0s should also be prepared.
+            if prepare_columnar && !prepare_sst && !unconverted_l0s.contains(&l0.id) {
                 continue;
             }
             ids.insert(l0.id, FileMeta::from_l0_table(l0));
         }
-        if sst_only || all {
+        if prepare_sst {
             for ln in snap.get_table_creates() {
                 ids.insert(ln.id, FileMeta::from_table(ln));
             }
@@ -314,7 +314,8 @@ impl Shard {
                 ids.insert(blob.id, FileMeta::from_blob_table(blob));
             }
         }
-        if columnar_only || all {
+
+        if prepare_columnar {
             for columnar in snap.get_columnar_creates() {
                 ids.insert(columnar.id, FileMeta::from_columnar_table(columnar));
             }
@@ -476,7 +477,7 @@ impl Shard {
                         fm.file_type,
                         fm.table_meta_off as u64,
                         data_dir.deref(),
-                        ia_mgr.get_dfs(),
+                        ia_mgr,
                     )
                     .await?;
                     let table_meta_file = Arc::new(InMemFile::new(id, data));
@@ -1284,6 +1285,16 @@ impl Shard {
 
     pub fn get_encryption_key(&self) -> Option<EncryptionKey> {
         self.encryption_key.clone()
+    }
+
+    // When recover is called multiple times, the write_sequence may be smaller than
+    // the meta.data_sequence, so we need to update it before recover to avoid
+    // entries unavailable error.
+    pub fn sync_data_sequence(&self, meta: &ShardMeta) {
+        if self.get_meta_sequence() == meta.seq && self.get_write_sequence() < meta.data_sequence {
+            self.write_sequence
+                .store(meta.data_sequence, Ordering::Release);
+        }
     }
 
     pub(crate) fn ready_to_compact(&self) -> bool {
