@@ -426,7 +426,14 @@ impl TxnChunkManagerCore {
                 if to_remove {
                     let _ = self.remove_chunk_file(txn_chunk_id);
                     *guard = None;
+
+                    // The safety to remove the entry:
+                    // 1. No other thread is holding the entry of `txn_chunks`, as `entry` has the
+                    //    write lock.
+                    // 2. Threads has cloned the `chunk_data` but waiting for lock of `chunk_data`
+                    //    must result in `Arc::strong_count(&chunk_data) > 2`.
                     entry.remove();
+
                     debug_assert_eq!(Arc::strong_count(&chunk_data), 1);
                 }
                 to_remove
