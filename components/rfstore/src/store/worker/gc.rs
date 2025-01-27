@@ -248,10 +248,10 @@ impl GcRunner {
                     .with_ctx(|| format!("gc.txn.tmp.remove_file: {path:?}"))?;
             } else if filename.ends_with(".txn") {
                 if let Some(id) = kvengine::txn_chunk_manager::parse_txn_chunk_id(filename) {
-                    if !kv_txn_chunk_ids.contains(&id) {
-                        if txn_chunk_manager.gc_chunk_file(id, self.timeout, store_id) {
-                            info!("{} local file GC remove txn chunk", store_id; "filename" => filename, "id" => id);
-                        }
+                    if !kv_txn_chunk_ids.contains(&id)
+                        && txn_chunk_manager.gc_chunk_file(id, self.timeout, store_id)
+                    {
+                        info!("{} local file GC remove txn chunk", store_id; "filename" => filename, "id" => id);
                     }
                 } else {
                     warn!("failed to parse txn chunk id {:?}", path);
