@@ -14,7 +14,9 @@ use cloud_encryption::EncryptionKey;
 use collections::{HashMap, HashSet};
 use error_code::ErrorCodeExt;
 use fail::fail_point;
-use kvengine::{get_shard_property, util::PropertiesHelper, ShardMeta, ENCRYPTION_KEY};
+use kvengine::{
+    get_shard_property, util::PropertiesHelper, ShardMeta, ENCRYPTION_KEY, STORAGE_CLASS_KEY,
+};
 use kvproto::{
     disk_usage::DiskUsage,
     kvrpcpb::ExtraOp as TxnExtraOp,
@@ -1944,6 +1946,18 @@ impl<'a> PreprocessRef<'a> {
             "region" => tag,
             "max_ts" => shard_meta.max_ts,
         );
+        // During the cs process of updating the storage class property, we instantly
+        // reload all the existing files `reload_snap`.
+        // After cs of updating the storage class property, the new files of other cs
+        // will be directly loaded according to the target storage class
+        // `shard_use_ia` and applied normally.
+        let reload_snap =
+            if !cs.get_property_key().is_empty() && cs.get_property_key() == STORAGE_CLASS_KEY {
+                shard_meta.collect_files_for_storage_class(&cs)
+            } else {
+                None
+            };
+        let shard_use_ia = shard_meta.use_ia();
         ctx.raft_wb.set_state(
             peer_id,
             region_id,
@@ -1958,6 +1972,8 @@ impl<'a> PreprocessRef<'a> {
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
             cs,
             encryption_key: self.encryption_key.clone(),
+            reload_snap,
+            shard_use_ia,
         });
         Ok(())
     }
@@ -2072,6 +2088,16 @@ impl<'a> PreprocessRef<'a> {
                 })?;
             return Err(Error::KeyErrors(key_errs));
         }
+        if let Some(kv) = ctx.kv {
+            if kv.opts.ignore_columnar_table_load && shard_meta.schema_file_id > 0 {
+                return Err(Error::Other(box_err!(
+                    "{} preprocess_pending_splits denied, ignore_columnar_table_load with schema_file_id: {}",
+                    tag,
+                    shard_meta.schema_file_id
+                )));
+            }
+        }
+
         let regions = split_gen_new_region_metas(
             self.store_id(),
             self.get_preprocessed_region(),
@@ -2215,6 +2241,7 @@ impl<'a> PreprocessRef<'a> {
             return;
         }
         if !shard_meta.unconverted_l0s.is_empty() {
+            // Error response is returned by `exec_admin_cmd`, so do not return error here.
             warn!(
                 "{} preprocess_prepare_merge denied, unconverted l0s : {:?}",
                 tag, shard_meta.unconverted_l0s
@@ -3396,7 +3423,7 @@ impl Peer {
                     return Err(Error::ProposalInMergingMode(self.region_id));
                 }
                 let cs = custom_log.get_change_set().unwrap();
-                if !cs.has_initial_flush() && !cs.has_columnar_compaction() {
+                if !cs.has_initial_flush() {
                     return Err(Error::ProposalInMergingMode(self.region_id));
                 }
             }
@@ -3850,7 +3877,7 @@ fn make_transfer_leader_response() -> RaftCmdResponse {
     resp
 }
 
-pub(crate) fn get_preprocess_cmd(entry: &eraftpb::Entry) -> Option<RaftCmdRequest> {
+pub fn get_preprocess_cmd(entry: &eraftpb::Entry) -> Option<RaftCmdRequest> {
     if entry.entry_type != eraftpb::EntryType::EntryNormal {
         return None;
     }

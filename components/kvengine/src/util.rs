@@ -1,11 +1,14 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::future::Future;
+
 use bytes::{Buf, Bytes};
 use collections::HashMap;
 use kvproto::kvrpcpb;
 use log_wrappers::Value;
 use protobuf::Message;
 use tikv_util::box_err;
+use tokio::task::JoinHandle;
 
 use crate::{table::TxnFile, DeletePrefixes, ShardMeta, ShardTag, UserMeta, DEL_PREFIXES_KEY};
 
@@ -323,11 +326,85 @@ impl TxnFileLocks {
     }
 }
 
+#[derive(Debug)]
+pub enum WorkerPool {
+    Pool(tokio::runtime::Runtime),
+    Handle(tokio::runtime::Handle),
+}
+
+impl WorkerPool {
+    pub fn handle(&self) -> WorkerPoolHandle {
+        match self {
+            Self::Pool(pool) => WorkerPoolHandle::new(pool.handle().clone()),
+            Self::Handle(handle) => WorkerPoolHandle::new(handle.clone()),
+        }
+    }
+
+    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let future = tikv_util::init_task_local(future);
+        match self {
+            Self::Pool(pool) => pool.spawn(future),
+            Self::Handle(handle) => handle.spawn(future),
+        }
+    }
+
+    pub fn enter(&self) -> tokio::runtime::EnterGuard<'_> {
+        match self {
+            Self::Pool(pool) => pool.enter(),
+            Self::Handle(handle) => handle.enter(),
+        }
+    }
+}
+
+impl From<tokio::runtime::Handle> for WorkerPool {
+    fn from(handle: tokio::runtime::Handle) -> Self {
+        Self::Handle(handle)
+    }
+}
+
+impl From<tokio::runtime::Runtime> for WorkerPool {
+    fn from(runtime: tokio::runtime::Runtime) -> Self {
+        Self::Pool(runtime)
+    }
+}
+
+#[derive(Clone)]
+pub struct WorkerPoolHandle {
+    handle: tokio::runtime::Handle,
+}
+
+impl WorkerPoolHandle {
+    fn new(handle: tokio::runtime::Handle) -> Self {
+        Self { handle }
+    }
+
+    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.handle.spawn(tikv_util::init_task_local(future))
+    }
+
+    pub fn spawn_blocking<F, R>(&self, func: F) -> JoinHandle<R>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        self.handle
+            .spawn_blocking(move || tikv_util::init_task_local_sync(func))
+    }
+}
+
 #[cfg(any(test, feature = "testexport"))]
 pub mod test_util {
     use std::sync::Mutex;
 
-    use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
+    use api_version::ApiV2;
     use bytes::Bytes;
     use tidb_query_datatype::{
         codec::{
@@ -342,15 +419,13 @@ pub mod test_util {
     #[derive(Debug, Clone)]
     pub struct KeyBuilder {
         keyspace_id: u32,
-        enable_inner_key_off: bool,
         prefix: String,
     }
 
     impl KeyBuilder {
-        pub fn new(keyspace_id: u32, enable_inner_key_off: bool, prefix: &str) -> Self {
+        pub fn new(keyspace_id: u32, prefix: &str) -> Self {
             Self {
                 keyspace_id,
-                enable_inner_key_off,
                 prefix: prefix.to_string(),
             }
         }
@@ -376,14 +451,6 @@ pub mod test_util {
         #[inline]
         pub fn i_to_val(&self, i: usize) -> String {
             format!("val{:06}", i)
-        }
-
-        pub fn get_enable_inner_key_off(&self) -> bool {
-            self.enable_inner_key_off
-        }
-
-        pub fn inner_key_off(&self) -> usize {
-            KEYSPACE_PREFIX_LEN * self.enable_inner_key_off as usize
         }
 
         pub fn gen_row_inner_key(&self, table_id: i64, i: usize) -> OwnedInnerKey {

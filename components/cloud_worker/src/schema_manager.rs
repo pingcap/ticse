@@ -22,8 +22,7 @@ use kvengine::{
         columnar,
         columnar::{
             new_common_handle_column_info, new_int_handle_column_info, new_version_column_info,
-            Schema, SchemaBuf, SchemaFile, VectorIndexDef, IA_STORAGE_CLASS,
-            STANDARD_STORAGE_CLASS, UNSPECIFIED_STORAGE_CLASS,
+            Schema, SchemaBuf, SchemaFile, VectorIndexDef,
         },
         file::{File, LocalFile},
         ChecksumType, NO_COMPRESSION,
@@ -36,7 +35,7 @@ use rfstore::store::PdIdAllocator;
 use schema::schema::{
     convert_column_infos_to_tipb, ColumnInfo, IndexInfo, TableInfo, VectorIndexInfo,
 };
-use security::SecurityManager;
+use security::{SecurityConfig, SecurityManager};
 use tidb_query_datatype::VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC;
 use tikv_client::{BoundRange, Key, TransactionOptions, Value};
 use tikv_util::{box_err, config::ReadableDuration, debug, error, info};
@@ -249,7 +248,7 @@ pub struct SchemaManagerConfig {
     pub schema_refresh_threshold: u64,
     pub http_timeout: ReadableDuration,
     pub enabled: bool,
-    // `whiltelist_file` is a json file contains a list of keyspace_id.
+    // `whitelist_file` is a json file contains a list of keyspace_id.
     pub whitelist_file: Option<PathBuf>,
 }
 
@@ -303,14 +302,28 @@ impl SchemaManager {
     pub(crate) fn new(
         ctx: Arc<Context>,
         security_mgr: Arc<SecurityManager>,
+        security_config: SecurityConfig,
         config: SchemaManagerConfig,
         endpoints: &[String],
     ) -> Self {
         let runtime = ctx.s3fs.get_runtime();
+        let mut client_config = tikv_client::Config::default();
+        if !security_config.ca_path.is_empty()
+            || !security_config.cert_path.is_empty()
+            || !security_config.key_path.is_empty()
+        {
+            let SecurityConfig {
+                ca_path,
+                cert_path,
+                key_path,
+                ..
+            } = security_config;
+            client_config = client_config.with_security(ca_path, cert_path, key_path);
+        }
         let txn_client = runtime
             .block_on(tikv_client::TransactionClient::new_with_codec(
                 endpoints.to_vec(),
-                tikv_client::Config::default(),
+                client_config,
                 ApiV2NoPrefixCodec::default(),
             ))
             .unwrap();
@@ -469,6 +482,10 @@ impl SchemaManager {
                 schema::sync_schema(kv_getter, kv_scanner, keyspace_id, cur_schema_version)
                     .await
                     .map_err(|e| crate::error::Error::SchemaError(e))?;
+            debug!(
+                "schema_version: {}, table_infos: {:?}",
+                schema_version, table_infos
+            );
             let cur_schema_version = cur_schema_version.unwrap_or(0);
             if let Some(checked_schema_version) = self.meta_file.get_checked_version(keyspace_id) {
                 if cur_schema_version < checked_schema_version
@@ -481,8 +498,10 @@ impl SchemaManager {
                     continue;
                 }
             }
-            let need_build_columnar = table_infos.iter().any(|ti| ti.build_columnar());
-            if cur_schema_version == 0 && !need_build_columnar {
+            let need_update_schema = table_infos
+                .iter()
+                .any(|ti| ti.build_columnar() || ti.with_storage_class());
+            if cur_schema_version == 0 && !need_update_schema {
                 continue;
             }
             if cur_schema_version < schema_version {
@@ -636,7 +655,6 @@ impl SchemaManager {
             let start_key = shard_stats.start.to_vec();
             let end_key = shard_stats.end.to_vec();
             if schema_file.overlap(&start_key, &end_key, keyspace_id)
-                && shard_stats.schema_version > 0
                 && cur_schema_version > shard_stats.schema_version
             {
                 info!(
@@ -714,15 +732,7 @@ impl SchemaManager {
 }
 
 fn table_info_to_schema(ti: &TableInfo) -> Schema {
-    let storage_class = if let Some(storage_class) = ti.storage_class() {
-        if storage_class.eq("IA") {
-            IA_STORAGE_CLASS
-        } else {
-            STANDARD_STORAGE_CLASS
-        }
-    } else {
-        UNSPECIFIED_STORAGE_CLASS
-    };
+    let storage_class = ti.storage_class();
     if !ti.with_columnar() {
         let mut schema_buf = SchemaBuf::default();
         schema_buf.table_id = ti.id;

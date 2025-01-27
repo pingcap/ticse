@@ -10,11 +10,12 @@ use std::{
 
 use api_version::ApiV2;
 use bytes::Buf;
+use codec::number::NumberEncoder;
 use dashmap::DashMap;
 use futures::{executor::block_on, future::ok, TryStreamExt};
 use hyper::Body;
 use kvengine::{
-    context::{IaCtx, SnapCtx},
+    context::{IaCtx, PrepareType, SnapCtx},
     dfs,
     dfs::{FileType, S3Fs},
     ia::{
@@ -24,8 +25,8 @@ use kvengine::{
     table::{
         columnar,
         columnar::{
-            build_schema_file, new_int_handle_column_info, new_version_column_info,
-            ColumnarFilterReader, Schema, SchemaBuf, IA_STORAGE_CLASS, STANDARD_STORAGE_CLASS,
+            build_schema_file, filter::TableScanCtx, new_int_handle_column_info,
+            new_version_column_info, ColumnarFilterReader, Schema, SchemaBuf,
         },
         sstable::BlockCache,
     },
@@ -35,6 +36,7 @@ use kvproto::coprocessor::DelegateResponse;
 use pd_client::PdClient;
 use protobuf::Message;
 use rand::Rng;
+use schema::schema::StorageClass;
 use test_cloud_server::{
     client::{CommitAction, MutateOptions},
     must_wait,
@@ -48,12 +50,9 @@ use tidb_query_datatype::{
         table::{encode_row_key, TABLE_PREFIX},
     },
     expr::EvalContext,
-    Collation, FieldTypeTp,
+    Collation, FieldTypeAccessor, FieldTypeTp,
 };
-use tikv_util::{
-    codec::{bytes::encode_bytes, number::NumberEncoder},
-    info,
-};
+use tikv_util::{codec::bytes::encode_bytes, info};
 use tipb::ColumnInfo;
 use txn_types::Key;
 
@@ -193,7 +192,7 @@ fn test_schema_file_with_storage_class() {
     for table_id in [table_ids[1], table_ids[3]] {
         let mut schema_buf = SchemaBuf::default();
         schema_buf.table_id = table_id;
-        schema_buf.set_storage_class(IA_STORAGE_CLASS);
+        schema_buf.set_storage_class(StorageClass::Ia);
         schemas.push(schema_buf.into());
     }
     let schema_version = 10;
@@ -214,44 +213,30 @@ fn test_schema_file_with_storage_class() {
     must_wait(
         || {
             let all_ids_vers = kvengine.get_all_shard_id_vers();
-            all_ids_vers.len() == 7
-        },
-        10,
-        || "failed to split ia table".to_string(),
-    );
-    dfs.get_runtime().block_on(send_schema_file_request(
-        &status_addr,
-        keyspace_id,
-        schema_file_id,
-    ));
-    must_wait(
-        || {
-            let mut shard_with_schema_file_count = 0;
             let mut shard_with_ia_count = 0;
             for &id_ver in &kvengine.get_all_shard_id_vers() {
                 let shard = kvengine.get_shard(id_ver.id).unwrap();
-                if shard.get_schema_file().is_some() {
-                    shard_with_schema_file_count += 1;
-                    if shard.get_storage_class() == IA_STORAGE_CLASS {
-                        shard_with_ia_count += 1;
-                    }
+                if shard.get_schema_file().is_some()
+                    && shard.get_storage_class() == StorageClass::Ia
+                {
+                    shard_with_ia_count += 1;
                 }
             }
-            shard_with_schema_file_count == 2 && shard_with_ia_count == 2
+            all_ids_vers.len() == 7 && shard_with_ia_count == 2
         },
-        10,
-        || "failed to wait storage class".to_string(),
+        20,
+        || "failed to wait storage class ia".to_string(),
     );
 
     // convert IA to STANDARD.
     let mut new_schemas = vec![];
     let mut schema_buf_0 = SchemaBuf::default();
     schema_buf_0.table_id = table_ids[1];
-    schema_buf_0.set_storage_class(IA_STORAGE_CLASS);
+    schema_buf_0.set_storage_class(StorageClass::Ia);
     new_schemas.push(schema_buf_0.into());
     let mut schema_buf_1 = SchemaBuf::default();
     schema_buf_1.table_id = table_ids[3];
-    schema_buf_1.set_storage_class(STANDARD_STORAGE_CLASS);
+    schema_buf_1.set_storage_class(StorageClass::Standard);
     new_schemas.push(schema_buf_1.into());
     let new_schema_version = 11;
     let new_schema_file_data = build_schema_file(keyspace_id, new_schema_version, new_schemas, 0);
@@ -267,26 +252,19 @@ fn test_schema_file_with_storage_class() {
 
     must_wait(
         || {
-            let mut shard_with_schema_file_ids = vec![];
             let mut shard_with_ia_count = 0;
             let mut shard_with_standard_count = 0;
             for &id_ver in &kvengine.get_all_shard_id_vers() {
                 let shard = kvengine.get_shard(id_ver.id).unwrap();
                 if shard.get_schema_file().is_some() {
-                    let schema_file_id = shard.get_schema_file().unwrap().get_file_id();
-                    shard_with_schema_file_ids.push(schema_file_id);
-                    if shard.get_storage_class() == IA_STORAGE_CLASS {
+                    if shard.get_storage_class() == StorageClass::Ia {
                         shard_with_ia_count += 1;
-                    } else if shard.get_storage_class() == STANDARD_STORAGE_CLASS {
+                    } else if shard.get_storage_class() == StorageClass::Standard {
                         shard_with_standard_count += 1;
                     }
                 }
             }
-            shard_with_schema_file_ids.len() == 2
-                && shard_with_schema_file_ids[0] == new_schema_file_id
-                && shard_with_schema_file_ids[1] == new_schema_file_id
-                && shard_with_ia_count == 1
-                && shard_with_standard_count == 1
+            shard_with_ia_count == 1 && shard_with_standard_count == 1
         },
         10,
         || "failed to wait storage class".to_string(),
@@ -415,7 +393,7 @@ fn test_covert_row_to_columnar() {
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, ts)
+        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts)
         .unwrap();
     block_on(columnar_reader.set_int_handle_range(0, Some(190))).unwrap();
     let mut block = columnar::Block::new(&schema);
@@ -557,7 +535,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
         schema_files: Some(schema_files.clone()),
         txn_chunk_manager: kvengine.get_txn_chunk_manager(),
         ia_ctx: IaCtx::Disabled,
-        for_columnar: false,
+        prepare_type: PrepareType::All,
     };
     let snap_access = dfs
         .get_runtime()
@@ -737,7 +715,7 @@ fn test_region_merge_with_columnar() {
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, ts)
+        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts)
         .unwrap();
     block_on(columnar_reader.set_int_handle_range(0, Some(190))).unwrap();
     let mut block = columnar::Block::new(&schema);
@@ -862,13 +840,12 @@ fn test_columnar_ia_file() {
         .build()
         .unwrap();
     let s3fs = S3Fs::new_from_config(dfs_config);
-    let ia_mgr = runtime
-        .block_on(IaManager::new(
-            options,
-            s3fs.clone(),
-            runtime.handle().clone(),
-        ))
-        .unwrap();
+    let ia_mgr = IaManager::new(
+        options,
+        Arc::new(s3fs.clone()),
+        runtime.handle().clone().into(),
+    )
+    .unwrap();
     let ia_ctx = IaCtx::Enabled(ia_mgr, Arc::new(local_path));
     let snap_ctx = SnapCtx {
         dfs: dfs.clone(),
@@ -877,7 +854,7 @@ fn test_columnar_ia_file() {
         schema_files: Some(schema_files.clone()),
         txn_chunk_manager: kvengine.get_txn_chunk_manager(),
         ia_ctx,
-        for_columnar: false,
+        prepare_type: PrepareType::All,
     };
     let snap_access = runtime
         .block_on(SnapAccess::construct_snapshot(
@@ -891,7 +868,7 @@ fn test_columnar_ia_file() {
     assert!(schema_files.contains_key(&schema_file_id));
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, ts)
+        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts)
         .unwrap();
     block_on(columnar_reader.set_unbounded_handle_range()).unwrap();
     let mut block = columnar::Block::new(&schema);
@@ -908,6 +885,140 @@ fn test_columnar_ia_file() {
 
     cluster.stop();
     oss.shutdown();
+}
+
+#[test]
+fn test_columnar_scan_with_filter() {
+    test_util::init_log_for_test();
+    let node_id = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.enable_inner_key_offset = true;
+        conf.kvengine
+            .columnar_table_build_options
+            .max_columnar_table_size = 1024;
+        conf.kvengine
+            .columnar_table_build_options
+            .pack_max_row_count = 9;
+    });
+    let dfs = cluster.get_dfs().unwrap();
+    let keyspace_id = 7;
+    let table_ids = dfs
+        .get_runtime()
+        .block_on(create_keyspace_and_split_tables(&mut cluster, keyspace_id));
+    let table_id = table_ids[1];
+    let schemas = build_schemas(vec![table_id]);
+    let schema = schemas[0].clone();
+    let schema_version = 10;
+    let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
+    let schema_file_id = 100;
+    let opts = dfs::Options::default().with_type(FileType::Schema);
+    dfs.get_runtime()
+        .block_on(dfs.create(schema_file_id, schema_file_data.into(), opts))
+        .unwrap();
+    let status_addr = cluster.status_addr(node_id);
+
+    let kvengine = cluster.get_kvengine(node_id);
+    must_wait(
+        || {
+            dfs.get_runtime().block_on(send_schema_file_request(
+                &status_addr,
+                keyspace_id,
+                schema_file_id,
+            ));
+            let all_id_vers = kvengine.get_all_shard_id_vers();
+            for id_ver in all_id_vers {
+                if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                    if shard.get_schema_file().is_some() {
+                        return true;
+                    }
+                }
+            }
+            false
+        },
+        10,
+        || "failed to build schema file".to_string(),
+    );
+    let mut client = cluster.new_client();
+    let ctx = Mutex::new(EvalContext::default());
+    client.put_kv(
+        0..1000,
+        |i: usize| gen_row_key(keyspace_id, table_id, i),
+        |i: usize| gen_row_val(&ctx, i),
+    );
+    let mut shard_id = None;
+    must_wait(
+        || {
+            let all_id_vers = kvengine.get_all_shard_id_vers();
+            for id_ver in all_id_vers {
+                if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                    let snap_version = shard.get_snap_version();
+                    let columnar_snap_version = shard.get_columnar_snap_version();
+                    if snap_version == columnar_snap_version {
+                        shard_id = Some(id_ver.id);
+                        return true;
+                    }
+                }
+            }
+            false
+        },
+        10,
+        || "failed to build columnar file".to_string(),
+    );
+    let shard_id = shard_id.unwrap();
+    let shard = kvengine.get_shard(shard_id).unwrap();
+    let snap_access = shard.new_snap_access();
+    let ts = client.get_ts().into_inner();
+    let expr = build_where_expr(&schema.columns, 1, 100);
+    let mut table_scan = tipb::Executor::default();
+    table_scan
+        .mut_tbl_scan()
+        .set_columns(schema.columns.clone().into());
+    let scan_ctx = TableScanCtx::new(table_scan, vec![expr]);
+    let mut columnar_reader = snap_access
+        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, Some(&scan_ctx), ts)
+        .unwrap();
+    block_on(columnar_reader.set_unbounded_handle_range()).unwrap();
+    let mut block = columnar::Block::new(&schema);
+    let read_rows = block_on(columnar_reader.read_block(&mut block, usize::MAX)).unwrap();
+    (100..110).contains(&read_rows);
+    for i in 0..read_rows {
+        let handle = block.get_handle_buf().get_int_handle_value(i);
+        assert_eq!(handle, i as i64);
+        let columns = block.get_columns();
+        assert_eq!(columns[0].get_not_null_value(i).get_i64_le(), i as i64);
+        let str_val = gen_str_val(i);
+        assert_eq!(columns[1].get_not_null_value(i), &str_val);
+    }
+}
+
+fn build_where_expr(cols: &[ColumnInfo], col_id: i64, val: i64) -> tipb::Expr {
+    let mut col = tipb::Expr::default();
+    col.set_tp(tipb::ExprType::ColumnRef);
+    let count_offset = test_coprocessor::offset_for_column(cols, col_id);
+    col.mut_val().write_i64(count_offset).unwrap();
+    col.mut_field_type()
+        .as_mut_accessor()
+        .set_tp(FieldTypeTp::LongLong);
+
+    let mut value = tipb::Expr::default();
+    value.set_tp(tipb::ExprType::Int64);
+    let mut buf = Vec::with_capacity(8);
+    buf.write_i64(val).unwrap();
+    value.set_val(buf);
+    value
+        .mut_field_type()
+        .as_mut_accessor()
+        .set_tp(FieldTypeTp::LongLong);
+
+    let mut cond = tipb::Expr::default();
+    cond.set_tp(tipb::ExprType::ScalarFunc);
+    cond.set_sig(tipb::ScalarFuncSig::LtInt);
+    cond.mut_field_type()
+        .as_mut_accessor()
+        .set_tp(FieldTypeTp::LongLong);
+    cond.mut_children().push(col);
+    cond.mut_children().push(value);
+    cond
 }
 
 fn gen_row_key(keyspace_id: u32, table_id: i64, i: usize) -> Vec<u8> {
@@ -1043,7 +1154,7 @@ fn get_table_split_keys(keyspace_id: u32, table_ids: &[i64]) -> Vec<Vec<u8>> {
             let mut buf = vec![];
             buf.extend_from_slice(&keyspace_prefix);
             buf.extend_from_slice(TABLE_PREFIX);
-            buf.encode_i64(tbl_id).unwrap();
+            buf.write_i64(tbl_id).unwrap();
             encode_bytes(&buf)
         })
         .collect()

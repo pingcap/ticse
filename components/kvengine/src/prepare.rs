@@ -5,7 +5,8 @@ use std::{
     fs,
     io::{Read, Seek, SeekFrom, Write},
     iter::Iterator,
-    os::unix::fs::MetadataExt,
+    ops::Deref,
+    os::unix::fs::{FileExt, MetadataExt},
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -19,12 +20,18 @@ use dashmap::mapref::entry::Entry;
 use file_system::{IoOp, IoType};
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
+use schema::schema::StorageClass;
 use tikv_util::{mpsc::Receiver, time::Instant};
 
 use crate::{
     apply::ChangeSet,
+    context::IaCtx,
     dfs::FileType,
     error::IoContext,
+    ia::{
+        ia_file::{table_meta_file_local_path, IaFile},
+        manager::IaManager,
+    },
     metrics::ENGINE_LEVEL_WRITE_VEC,
     table::{
         columnar::SchemaFile,
@@ -41,10 +48,14 @@ impl EngineCore {
         &self,
         cs: kvenginepb::ChangeSet,
         use_direct_io: bool,
+        shard_use_ia: bool, // The shard_use_ia means shard's storage class is IA.
+        reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
+                             * need to be reloaded. */
         table_filter: Option<LoadTableFilterFn>,
         encryption_key: Option<EncryptionKey>, /* encryption_key will be ignored if cs is
                                                 * snapshot or restore_shard */
     ) -> Result<ChangeSet> {
+        let ignore_columnar = self.opts.ignore_columnar_table_load;
         let mut ids: HashMap<u64, FileMeta> = HashMap::new();
         let mut lock_txn_file_refs: Vec<TxnFileRef> = vec![];
         let mut schema_file = None;
@@ -71,6 +82,10 @@ impl EngineCore {
                 }
                 for bt in comp.get_blob_tables() {
                     ids.insert(bt.get_id(), FileMeta::from_blob_table(bt));
+                }
+            } else if comp.level == 0 && shard_use_ia {
+                for tbl in &comp.table_creates {
+                    ids.insert(tbl.id, FileMeta::from_table(tbl));
                 }
             }
         }
@@ -136,6 +151,9 @@ impl EngineCore {
         if cs.has_update_schema_meta() {
             schema_meta = Some(cs.get_update_schema_meta());
         }
+        if let Some(reload_snap) = &reload_snap {
+            self.collect_snap_ids(reload_snap, &mut ids);
+        }
         if cs.has_columnar_compaction() {
             let columnar_comp = cs.get_columnar_compaction();
             for tbl in columnar_comp.get_columnar_change().get_columnar_creates() {
@@ -152,11 +170,16 @@ impl EngineCore {
             }
         }
         let mut encryption_key = encryption_key;
+        let mut shard_use_ia = shard_use_ia;
         if let Some(snap) = snap {
             self.collect_snap_ids(snap, &mut ids);
             lock_txn_file_refs.extend(collect_snap_lock_txn_file_refs(snap));
             encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
                 .map(|v| self.master_key.decrypt_encryption_key(&v).unwrap());
+            let sc = StorageClass::unmarshal(
+                get_shard_property(STORAGE_CLASS_KEY, snap.get_properties()).as_deref(),
+            );
+            shard_use_ia = sc == StorageClass::Ia;
             if snap.has_schema_meta() {
                 schema_meta = Some(snap.get_schema_meta());
             }
@@ -166,7 +189,7 @@ impl EngineCore {
             if schema_file_id == 0 {
                 // Set schema_file to None if schema file id is 0, no need to mark tombstone.
                 schema_file = None;
-            } else {
+            } else if !ignore_columnar {
                 schema_file = Some(
                     self.fs
                         .get_runtime()
@@ -186,6 +209,13 @@ impl EngineCore {
                 .collect();
         }
 
+        if ignore_columnar {
+            ids.retain(|_, meta| {
+                meta.file_type != FileType::Columnar && meta.file_type != FileType::VectorIndex
+            });
+            schema_file = None;
+        }
+
         info!(
             "{} is preparing change set, loading file by ids", tag;
             "ids" => ?ids.keys(),
@@ -197,6 +227,7 @@ impl EngineCore {
             &ids,
             &mut cs,
             use_direct_io,
+            shard_use_ia,
             encryption_key.clone(),
         )?;
 
@@ -247,6 +278,7 @@ impl EngineCore {
         ids: &HashMap<u64, FileMeta>,
         cs: &mut ChangeSet,
         use_direct_io: bool,
+        shard_use_ia: bool,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<()> {
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(ids.len());
@@ -254,22 +286,66 @@ impl EngineCore {
         let opts = dfs::Options::default().with_shard(shard_id, shard_ver);
         let mut msg_count = 0;
         for (&id, fm) in ids {
-            if let Ok(local_file) = self.open_local_file(id, fm.file_type) {
-                cs.add_file(
-                    id,
-                    Arc::new(local_file),
-                    fm,
-                    self.cache.clone(),
-                    encryption_key.clone(),
-                )?;
-                continue;
-            }
             let fs = self.fs.clone();
+            let use_ia_file = self.ia_ctx.is_enabled() && fm.use_ia(shard_use_ia);
+            let ia_ctx = if use_ia_file {
+                match self.ia_ctx.clone() {
+                    IaCtx::Disabled => {
+                        unreachable!() // Checked before. It won't happen.
+                    }
+                    IaCtx::Enabled(ia_mgr, data_dir) => {
+                        let meta_file_path =
+                            table_meta_file_local_path(id, fm.file_type, data_dir.deref());
+                        if let Ok(table_meta_file) =
+                            self.open_local_file_with_file_path(id, meta_file_path)
+                        {
+                            if let Ok(ia_file) =
+                                IaFile::open(id, fm.file_type, Arc::new(table_meta_file), ia_mgr)
+                            {
+                                cs.add_file(
+                                    id,
+                                    Arc::new(ia_file),
+                                    fm,
+                                    self.cache.clone(),
+                                    encryption_key.clone(),
+                                )?;
+                                continue;
+                            }
+                        };
+                    }
+                };
+                self.ia_ctx.clone()
+            } else {
+                if let Ok(local_file) = self.open_local_file(id, fm.file_type) {
+                    cs.add_file(
+                        id,
+                        Arc::new(local_file),
+                        fm,
+                        self.cache.clone(),
+                        encryption_key.clone(),
+                    )?;
+                    continue;
+                }
+                IaCtx::Disabled
+            };
             let tx = result_tx.clone();
             let fm = fm.clone();
             runtime.spawn(async move {
-                let res = fs.read_file(id, opts.with_type(fm.file_type)).await;
-                let _ = tx.send(res.map(|data| (id, fm, data)));
+                let res = match ia_ctx {
+                    IaCtx::Disabled => fs
+                        .read_file(id, opts.with_type(fm.file_type))
+                        .await
+                        .map(|data| (data, None)),
+                    IaCtx::Enabled(ia_mgr, data_dir) => {
+                        let opts = dfs::Options::default()
+                            .with_type(fm.file_type)
+                            .with_start_off(fm.table_meta_off as u64);
+                        fs.read_file(id, opts)
+                            .await
+                            .map(|data| (data, Some((ia_mgr, data_dir))))
+                    }
+                };
+                let _ = tx.send(res.map(|(data, ia_mgr)| (id, fm, data, ia_mgr)));
             });
             if msg_count < LOAD_FILE_CONCURRENCY {
                 msg_count += 1;
@@ -287,20 +363,25 @@ impl EngineCore {
         &self,
         cs: &mut ChangeSet,
         use_direct_io: bool,
-        result_tx: &Receiver<dfs::Result<(u64, FileMeta, Bytes)>>,
+        result_tx: &Receiver<
+            dfs::Result<(u64, FileMeta, Bytes, Option<(IaManager, Arc<PathBuf>)>)>,
+        >,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<()> {
-        let (id, meta, data) = result_tx.recv().unwrap()?;
+        let (id, meta, data, ia_ctx) = result_tx.recv().unwrap()?;
         let data_len = data.len();
-        self.write_local_file(id, data, use_direct_io, meta.file_type)?;
-        let file = self.open_local_file(id, meta.file_type)?;
-        cs.add_file(
-            id,
-            Arc::new(file),
-            &meta,
-            self.cache.clone(),
-            encryption_key,
-        )?;
+        let file = if let Some((ia_mgr, data_dir)) = ia_ctx {
+            let meta_file_path = table_meta_file_local_path(id, meta.file_type, data_dir.deref());
+            self.write_local_file_with_file_path(id, data, use_direct_io, meta_file_path.clone())?;
+            let meta_file = self.open_local_file_with_file_path(id, meta_file_path)?;
+            let table_meta_file = Arc::new(meta_file);
+            Arc::new(IaFile::open(id, meta.file_type, table_meta_file, ia_mgr)?) as _
+        } else {
+            self.write_local_file(id, data, use_direct_io, meta.file_type)?;
+            let file = self.open_local_file(id, meta.file_type)?;
+            Arc::new(file) as _
+        };
+        cs.add_file(id, file, &meta, self.cache.clone(), encryption_key)?;
         ENGINE_LEVEL_WRITE_VEC
             .with_label_values(&[&meta.get_level().to_string()])
             .inc_by(data_len as u64);
@@ -332,6 +413,7 @@ impl EngineCore {
             &load_tables,
             &mut cs,
             use_direct_io,
+            false,
             shard.encryption_key.clone(),
         )?;
 
@@ -410,8 +492,18 @@ impl EngineCore {
         use_direct_io: bool,
         file_type: FileType,
     ) -> Result<()> {
-        let start = Instant::now();
         let local_file_name = self.local_file_path(id, file_type);
+        self.write_local_file_with_file_path(id, data, use_direct_io, local_file_name)
+    }
+
+    fn write_local_file_with_file_path(
+        &self,
+        id: u64,
+        data: Bytes,
+        use_direct_io: bool,
+        file_path: PathBuf,
+    ) -> Result<()> {
+        let start = Instant::now();
         let tmp_file_name = self.tmp_file_path(id);
         if use_direct_io {
             let mut writer =
@@ -435,7 +527,7 @@ impl EngineCore {
             file.sync_data()
                 .table_ctx(id, "write_local_file.sync_tmp")?;
         }
-        std::fs::rename(tmp_file_name, local_file_name).table_ctx(id, "write_local_file.rename")?;
+        std::fs::rename(tmp_file_name, file_path).table_ctx(id, "write_local_file.rename")?;
         info!(
             "write local file {} size: {} takes {:?}",
             id,
@@ -464,25 +556,41 @@ impl EngineCore {
         Ok(())
     }
 
-    pub fn read_local_file(&self, id: u64, file_type: FileType, start_off: u64) -> Result<Bytes> {
+    pub fn read_local_file(
+        &self,
+        id: u64,
+        file_type: FileType,
+        start_off: u64,
+        end_off: Option<u64>,
+    ) -> Result<Bytes> {
         let _guard = self.lock_file(id);
         let path = self.local_file_path(id, file_type);
         let mut f = fs::File::open(path).table_ctx(id, "read_local_file.open")?;
-        if start_off > 0 {
-            f.seek(SeekFrom::Start(start_off))
-                .table_ctx(id, "read_local_file.seek")?;
+        if let Some(end_off) = end_off {
+            let mut buf = vec![0; (end_off - start_off) as usize];
+            f.read_at(&mut buf, start_off).dfs_ctx(id, "read")?;
+            Ok(buf.into())
+        } else {
+            if start_off > 0 {
+                f.seek(SeekFrom::Start(start_off))
+                    .table_ctx(id, "read_local_file.seek")?;
+            }
+            let mut data = vec![];
+            f.read_to_end(&mut data).table_ctx(id, "read_local_file")?;
+            Ok(data.into())
         }
-        let mut data = vec![];
-        f.read_to_end(&mut data).table_ctx(id, "read_local_file")?;
-        Ok(data.into())
     }
 
     fn open_local_file(&self, id: u64, file_type: FileType) -> Result<LocalFile> {
-        let _guard = self.lock_file(id);
         let path = self.local_file_path(id, file_type);
+        self.open_local_file_with_file_path(id, path)
+    }
+
+    fn open_local_file_with_file_path(&self, id: u64, file_path: PathBuf) -> Result<LocalFile> {
+        let _guard = self.lock_file(id);
         Ok(LocalFile::open(
             id,
-            path.as_path(),
+            file_path.as_path(),
             self.loaded.load(Relaxed),
         )?)
     }

@@ -2,6 +2,8 @@
 
 use std::{
     collections::HashMap,
+    fs,
+    io::Write,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{
@@ -16,13 +18,17 @@ use bytes::{Buf, Bytes};
 use dashmap::DashMap;
 use quick_cache::sync::Cache;
 use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration};
-use tokio::io::AsyncWriteExt;
 
 use crate::{
-    ia::manager::{IaManagerOptions, QueueOptions},
-    table::{Error, Result},
+    ia::{
+        manager::{IaManagerOptions, QueueOptions},
+        types::SegmentHandle,
+    },
+    table::{file::LocalFile, Error, Result},
     IoContext,
 };
+
+pub const TEMPORARY_FILE_SUFFIX: &str = "tmp";
 
 /// LocalStore is used to provide uniform access to both local disk and memory.
 #[async_trait]
@@ -30,12 +36,12 @@ pub trait LocalStore: Send + Sync {
     /// Return the path of store. Will be `None` when it's in memory.
     fn path(&self) -> Option<&Path>;
 
-    async fn init(&self) -> Result<()>;
+    fn init(&self) -> Result<()>;
 
     /// Return the existed keys & suffixes in the store from last startup.
-    async fn scan(&self) -> Result<HashMap<String /* suffix */, Vec<String> /* keys */>>;
+    fn scan(&self) -> Result<HashMap<String /* suffix */, Vec<String> /* keys */>>;
 
-    async fn save(&self, file_id: u64, key: &str, data: Bytes) -> Result<()>;
+    fn save(&self, file_id: u64, key: &str, data: Bytes) -> Result<()>;
 
     /// Read exactly `buf.len()` bytes into `buf` starting at `offset`.
     fn read_at(&self, file_id: u64, key: &str, buf: &mut [u8], offset: u64) -> Result<Option<()>>;
@@ -43,6 +49,9 @@ pub trait LocalStore: Send + Sync {
     fn read(&self, file_id: u64, key: &str, start_off: u64, end_off: u64) -> Result<Option<Bytes>>;
 
     fn remove(&self, file_id: u64, key: &str) -> Result<Option<()>>;
+
+    /// Get a handle to hold the underlying data from being removed.
+    fn handle(&self, file_id: u64, key: &str) -> Result<Option<SegmentHandle>>;
 }
 
 pub fn new_local_store(path: Option<PathBuf>, fd_cache_capacity: usize) -> Arc<dyn LocalStore> {
@@ -89,6 +98,21 @@ impl LocalFileStore {
         let fd_cache = Arc::new(Cache::new(fd_cache_capacity));
         Self { dir, fd_cache }
     }
+
+    fn open_file(&self, file_id: u64, key: &str) -> Result<Option<Arc<std::fs::File>>> {
+        let f = if let Some(f) = self.fd_cache.get(key) {
+            debug!("FileDataStore.open_file cache hit"; "file_id" => file_id, "key" => key);
+            f.clone()
+        } else {
+            let path = self.dir.join(key);
+            debug!("FileDataStore.open_file cache miss"; "file_id" => file_id, "key" => key, "path" => ?path);
+            let f = try_open!(path).table_ctx(file_id, format!("open.{key}"))?;
+            let arc_f = Arc::new(f);
+            self.fd_cache.insert(key.to_owned(), arc_f.clone());
+            arc_f
+        };
+        Ok(Some(f))
+    }
 }
 
 #[async_trait]
@@ -97,71 +121,59 @@ impl LocalStore for LocalFileStore {
         Some(&self.dir)
     }
 
-    async fn init(&self) -> Result<()> {
-        tokio::fs::create_dir_all(&self.dir)
-            .await
-            .table_ctx(0, format!("create_dir.{:?}", self.dir))
+    fn init(&self) -> Result<()> {
+        fs::create_dir_all(&self.dir).table_ctx(0, format!("create_dir.{:?}", self.dir))
     }
 
-    async fn scan(&self) -> Result<HashMap<String /* suffix */, Vec<String> /* keys */>> {
-        let mut entries = tokio::fs::read_dir(&self.dir)
-            .await
-            .table_ctx(0, format!("read_dir.{:?}", self.dir))?;
+    fn scan(&self) -> Result<HashMap<String /* suffix */, Vec<String> /* keys */>> {
+        let entries = fs::read_dir(&self.dir).table_ctx(0, format!("read_dir.{:?}", self.dir))?;
         let mut map = HashMap::new();
-        while let Some(entry) = entries.next_entry().await.table_ctx(0, "next_entry")? {
+        for entry in entries {
+            let entry = entry.table_ctx(0, "entry")?;
             let path = entry.path();
             if path.is_file() {
-                let key = path.file_name().unwrap().to_str().unwrap().to_owned();
-                let suffix = path.extension().unwrap().to_str().unwrap().to_owned();
+                let key = path.file_name().unwrap().to_string_lossy().into_owned();
+                let suffix = path
+                    .extension()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
                 map.entry(suffix).or_insert_with(Vec::new).push(key);
             }
         }
         Ok(map)
     }
 
-    async fn save(&self, file_id: u64, key: &str, data: Bytes) -> Result<()> {
+    fn save(&self, file_id: u64, key: &str, data: Bytes) -> Result<()> {
         lazy_static::lazy_static! {
             static ref TMP_ID: AtomicU64 = AtomicU64::new(0);
         }
 
-        let tmp_filename = format!("{}.{}.tmp", key, TMP_ID.fetch_add(1, Relaxed));
+        let tmp_filename = format!(
+            "{}.{}.{}",
+            key,
+            TMP_ID.fetch_add(1, Relaxed),
+            TEMPORARY_FILE_SUFFIX
+        );
         let tmp_path = self.dir.join(tmp_filename);
-        let mut f = tokio::fs::File::create(&tmp_path)
-            .await
-            .table_ctx(file_id, format!("create_tmp.{key}"))?;
+        let mut f = fs::File::create(&tmp_path).table_ctx(file_id, format!("create_tmp.{key}"))?;
 
         f.write_all(&data)
-            .await
             .table_ctx(file_id, format!("write_tmp.{key}"))?;
         f.sync_data()
-            .await
             .table_ctx(file_id, format!("sync_tmp.{key}"))?;
 
         let path = self.dir.join(key);
-        tokio::fs::rename(&tmp_path, &path)
-            .await
-            .table_ctx(file_id, format!("rename.{key}"))?;
+        fs::rename(&tmp_path, &path).table_ctx(file_id, format!("rename.{key}"))?;
 
         debug!("FileDataStore.save"; "file_id" => file_id, "key" => key, "path" => ?path);
         Ok(())
     }
 
     fn read_at(&self, file_id: u64, key: &str, buf: &mut [u8], offset: u64) -> Result<Option<()>> {
-        let f = if let Some(f) = self.fd_cache.get(key) {
-            debug!("FileDataStore.read_at cache hit"; "file_id" => file_id, "key" => key);
-            f.clone()
-        } else {
-            let path = self.dir.join(key);
-            debug!("FileDataStore.read_at cache miss"; "file_id" => file_id, "key" => key, "path" => ?path);
-            let f = try_open!(path).table_ctx(file_id, format!("open.{key}"))?;
-            let arc_f = Arc::new(f);
-            self.fd_cache.insert(key.to_owned(), arc_f.clone());
-            arc_f
-        };
-
-        // FIXME: remove extra ctx fields.
+        let f = try_some!(self.open_file(file_id, key)?);
         f.read_exact_at(buf, offset)
-            .table_ctx(file_id, format!("read_exact.{key}.{offset}.{}", buf.len()))?;
+            .table_ctx(file_id, format!("read_exact.{key}"))?;
         Ok(Some(()))
     }
 
@@ -176,6 +188,13 @@ impl LocalStore for LocalFileStore {
         self.fd_cache.remove(key);
         try_fs!(std::fs::remove_file(path)).table_ctx(file_id, format!("remove.{key}"))?;
         Ok(Some(()))
+    }
+
+    fn handle(&self, file_id: u64, key: &str) -> Result<Option<SegmentHandle>> {
+        let f = try_some!(self.open_file(file_id, key)?);
+        let path = self.dir.join(key);
+        let local_file = LocalFile::from_file(file_id, path, f)?;
+        Ok(Some(local_file.into()))
     }
 }
 
@@ -209,15 +228,15 @@ impl LocalStore for LocalMemoryStore {
         None
     }
 
-    async fn init(&self) -> Result<()> {
+    fn init(&self) -> Result<()> {
         Ok(())
     }
 
-    async fn scan(&self) -> Result<HashMap<String /* suffix */, Vec<String> /* keys */>> {
+    fn scan(&self) -> Result<HashMap<String /* suffix */, Vec<String> /* keys */>> {
         Ok(HashMap::new())
     }
 
-    async fn save(&self, _file_id: u64, key: &str, data: Bytes) -> Result<()> {
+    fn save(&self, _file_id: u64, key: &str, data: Bytes) -> Result<()> {
         self.m.insert(key.to_owned(), data);
         Ok(())
     }
@@ -245,6 +264,11 @@ impl LocalStore for LocalMemoryStore {
     fn remove(&self, _file_id: u64, key: &str) -> Result<Option<()>> {
         Ok(self.m.remove(key).map(|_| ()))
     }
+
+    fn handle(&self, file_id: u64, key: &str) -> Result<Option<SegmentHandle>> {
+        let data = try_some!(self.get(key));
+        Ok(Some(SegmentHandle::from_bytes(file_id, data)))
+    }
 }
 
 const IA_SEGMENT_SIZE_DEF: i64 = 1 << 20; // 1MiB
@@ -252,6 +276,7 @@ const IA_FREQ_UPDATE_INTERVAL_DEF: Duration = Duration::from_secs(60);
 const IA_DFS_CONCURRENCY_DEF: usize = 64;
 const IA_DFS_KEYSPACE_CONCURRENCY_DEF: usize = 20;
 const IA_FD_CACHE_CAPACITY_DEF: usize = 102400; // 100k
+const IA_TABLE_META_MTIME_INTERVAL_DEF: Duration = Duration::from_secs(3600); // 1 hour
 
 const MAIN_QUEUE_CAPACITY_FACTOR: i64 = 10; // Main queue is 10x larger than small queue.
 
@@ -337,6 +362,7 @@ pub struct IaManagerOptionsBuilder {
     dfs_concurrency: Option<usize>,
     dfs_keyspace_concurrency: Option<usize>,
     fd_cache_capacity: Option<usize>,
+    table_meta_mtime_interval: Option<Duration>,
 }
 
 impl IaManagerOptionsBuilder {
@@ -366,6 +392,11 @@ impl IaManagerOptionsBuilder {
         self
     }
 
+    pub fn table_meta_mtime_interval(mut self, interval: Duration) -> Self {
+        self.table_meta_mtime_interval = Some(interval);
+        self
+    }
+
     pub fn build(mut self) -> Result<IaManagerOptions> {
         let mut options = IaManagerOptions::default();
 
@@ -381,6 +412,9 @@ impl IaManagerOptionsBuilder {
             .dfs_keyspace_concurrency
             .unwrap_or(IA_DFS_KEYSPACE_CONCURRENCY_DEF);
         options.fd_cache_capacity = self.fd_cache_capacity.unwrap_or(IA_FD_CACHE_CAPACITY_DEF);
+        options.table_meta_mtime_interval = self
+            .table_meta_mtime_interval
+            .unwrap_or(IA_TABLE_META_MTIME_INTERVAL_DEF);
 
         Ok(options)
     }
@@ -399,6 +433,7 @@ pub struct IaConfig {
     pub dfs_concurrency: usize,
     pub dfs_keyspace_concurrency: usize,
     pub fd_cache_capacity: usize,
+    pub table_meta_mtime_interval: ReadableDuration,
 }
 
 impl Default for IaConfig {
@@ -411,6 +446,7 @@ impl Default for IaConfig {
             dfs_concurrency: IA_DFS_CONCURRENCY_DEF,
             dfs_keyspace_concurrency: IA_DFS_KEYSPACE_CONCURRENCY_DEF,
             fd_cache_capacity: IA_FD_CACHE_CAPACITY_DEF,
+            table_meta_mtime_interval: ReadableDuration(IA_TABLE_META_MTIME_INTERVAL_DEF),
         }
     }
 }
@@ -424,6 +460,7 @@ impl IaConfig {
             .freq_update_interval(self.freq_update_interval.0)
             .dfs_concurrency(self.dfs_concurrency, self.dfs_keyspace_concurrency)
             .fd_cache_capacity(self.fd_cache_capacity)
+            .table_meta_mtime_interval(self.table_meta_mtime_interval.0)
             .build()
     }
 }

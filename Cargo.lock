@@ -1862,6 +1862,7 @@ dependencies = [
  "api_version",
  "async-trait",
  "bytes",
+ "cc",
  "chrono",
  "clap 3.2.22",
  "cloud_encryption",
@@ -1893,7 +1894,9 @@ dependencies = [
  "slog-term",
  "test_util",
  "tidb_query_datatype",
+ "tikv",
  "tikv_util",
+ "time",
  "tokio",
  "toml",
  "txn_types",
@@ -3850,6 +3853,7 @@ dependencies = [
 name = "kvengine"
 version = "0.0.1"
 dependencies = [
+ "aligned-vec",
  "anyhow",
  "api_version",
  "arrow-buffer",
@@ -3913,6 +3917,7 @@ dependencies = [
  "rusoto_credential",
  "rusoto_mock",
  "rusoto_s3",
+ "schema",
  "security",
  "serde",
  "serde_derive",
@@ -4378,6 +4383,7 @@ dependencies = [
  "native_br",
  "pd_client",
  "protobuf",
+ "raft-proto",
  "resolved_ts",
  "rfengine",
  "rfenginepb",
@@ -6479,6 +6485,7 @@ dependencies = [
  "raftstore",
  "rand 0.8.5",
  "rfengine",
+ "schema",
  "serde",
  "serde_derive",
  "slog",
@@ -8400,6 +8407,7 @@ dependencies = [
  "lazy_static",
  "libc 0.2.161",
  "load_data",
+ "log",
  "log_wrappers",
  "merged_engine",
  "more-asserts",
@@ -8423,6 +8431,7 @@ dependencies = [
  "rfenginepb",
  "rfstore",
  "rstest",
+ "schema",
  "security",
  "serde",
  "serde_derive",
@@ -8669,7 +8678,7 @@ dependencies = [
 
 [[package]]
 name = "tikv"
-version = "6.5.0-alpha"
+version = "7.5.0"
 dependencies = [
  "anyhow",
  "api_version",
@@ -8810,7 +8819,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.3.0"
-source = "git+https://github.com/pingyu/client-rust.git?branch=txn-file#bc1ac81632507c8f3ed4b94f4fcafe02e5266114"
+source = "git+https://github.com/pingyu/client-rust.git?branch=txn-file#83ad8119f53fed3ff4548d717068df6624ff8a84"
 dependencies = [
  "async-recursion 0.3.2",
  "async-trait",
@@ -8935,6 +8944,7 @@ dependencies = [
 name = "tikv-worker"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "chrono",
  "clap 2.34.0",
  "cloud_worker",
@@ -8946,7 +8956,9 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
+ "tikv",
  "tikv_util",
+ "time",
  "toml",
 ]
 

@@ -3,6 +3,7 @@
 mod common;
 mod error;
 mod load_data;
+pub mod local_gc;
 mod metrics;
 mod native_br;
 mod remote_cop;
@@ -37,7 +38,7 @@ use kvengine::{
         sstable::{BlockCache, BlockCacheType},
         ChecksumType,
     },
-    txn_chunk_manager::{with_pool_handle, TxnChunkManager, TxnChunkManagerConfig},
+    txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig},
 };
 use kvproto::metapb::Store;
 #[cfg(feature = "testexport")]
@@ -60,14 +61,15 @@ use tokio::{runtime::Runtime, task::JoinHandle};
 pub use txn_chunk::CreateTxnChunkResp;
 
 use crate::{
+    common::{Running, RunningController},
     load_data::LoadDataManager,
+    local_gc::{LocalGcConfig, LocalGcRunner},
     native_br::{NativeBrConfig, NativeBrManager},
     remote_cop::RemoteCopServer,
     txn_chunk::TxnChunkHandler,
     worker_limiter::{WorkerLimiter, WorkerLimiterConfig},
     worker_scaler::{
-        WorkerScaler, WorkerScalerConfig, LOAD_DATA_WORKER_ENV,
-        LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV,
+        WorkerScaler, WorkerScalerConfig, LOAD_DATA_WORKER_ENV, LOAD_DATA_WORKER_WORKER_NUM_ENV,
     },
 };
 
@@ -99,6 +101,7 @@ impl Future for ServerFuture {
     }
 }
 
+// Entry for `tikv_worker` binary.
 pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: Arc<dyn PdClient>) {
     let thread_pool = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -109,7 +112,14 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
             .unwrap(),
     );
 
-    let server = start_server(config, config_file_path, thread_pool.clone(), pd);
+    let running_ctl = RunningController::default();
+    let server = start_server(
+        config,
+        config_file_path,
+        thread_pool.clone(),
+        pd,
+        &running_ctl,
+    );
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     thread_pool.spawn(async move {
         let res = server.await;
@@ -129,6 +139,7 @@ fn start_server(
     config_file_path: Option<PathBuf>,
     thread_pool: Arc<Runtime>,
     pd: Arc<dyn PdClient>,
+    running_ctl: &RunningController,
 ) -> ServerFuture {
     let dfs_config = config.dfs.clone();
     let s3fs = Arc::new(kvengine::dfs::S3Fs::new(
@@ -174,15 +185,7 @@ fn start_server(
         .block_on(config.security.new_master_key());
     let is_load_data_worker = std::env::var(LOAD_DATA_WORKER_ENV).is_ok();
     let mut worker_scaler_opt: Option<WorkerScaler> = None;
-    let mut load_data_config = LoadDataConfig::default();
-    load_data_config.enable_checkpoint = config.enable_load_data_check_point;
-    load_data_config.checksum_type = checksum_type;
-    if is_load_data_worker {
-        load_data_config.max_in_mem_size = std::env::var(LOAD_DATA_WORKER_MAX_IN_MEM_SIZE_ENV)
-            .unwrap()
-            .parse()
-            .unwrap();
-    } else if config.worker_scaler.run {
+    if !is_load_data_worker && config.worker_scaler.run {
         let scaler_cfg = config.worker_scaler.clone();
         let cluster_id = pd.get_cluster_id().unwrap();
         let worker_scaler = thread_pool
@@ -197,24 +200,12 @@ fn start_server(
             worker_scaler.run().await;
         });
     }
-    if !config.push_metrics_interval.is_zero() {
-        load_data_config.metrics_gather_interval = config.push_metrics_interval.0;
-    }
 
     if !config.data_dir.is_empty() {
         fs::create_dir_all(&config.data_dir).unwrap();
     }
 
-    let rg_config = if config.report_wru {
-        let rg_config = get_rg_config_from_pd(&pd, &thread_pool)
-            .unwrap_or_else(|e| panic!("failed to ru config: {:?}", e));
-        info!("get rg config from pd: {:?}", rg_config);
-        Some(rg_config)
-    } else {
-        None
-    };
-    load_data_config.rg_config = rg_config;
-    load_data_config.enable_multi_threads = config.enable_load_data_multi_threads;
+    let load_data_config = init_load_data_config(&config, &pd, &thread_pool);
     let load_manager = Arc::new(LoadDataManager::new(
         pd.clone(),
         config.data_dir.clone().into(),
@@ -240,6 +231,8 @@ fn start_server(
     let ia_ctx =
         create_ia_ctx(&config, &s3fs, thread_pool.handle()).expect("create IA context failed");
 
+    run_local_gc(&config, &ia_ctx, running_ctl.handle());
+
     // Create `TxnChunkManager` using `thread_pool`. Otherwise, as `TxnChunkManager`
     // is hold in async context, we will meet the panic of dropping tokio
     // runtime in async context.
@@ -247,7 +240,7 @@ fn start_server(
         None,
         s3fs.clone(),
         block_cache.clone(),
-        with_pool_handle(thread_pool.handle().clone()),
+        thread_pool.handle().clone().into(),
         config.txn_chunk_manager,
     );
 
@@ -275,6 +268,7 @@ fn start_server(
         let schema_manager = SchemaManager::new(
             ctx.clone(),
             security_mgr.clone(),
+            config.security.clone(),
             config.schema_manager.clone(),
             config.pd.endpoints.as_ref(),
         );
@@ -374,9 +368,7 @@ fn create_ia_ctx(
             .to_manager_options(segment_path)
             .map_err(|err| format!("build IA options failed: {err:?}"))?;
 
-        let rt = runtime.clone();
-        let ia_mgr = runtime
-            .block_on(IaManager::new(opts, s3fs.clone(), rt))
+        let ia_mgr = IaManager::new(opts, Arc::new(s3fs.clone()), runtime.clone().into())
             .map_err(|err| format!("create IA manager failed: {err:?}"))?;
 
         let meta_path = ia_path.join("meta");
@@ -388,6 +380,17 @@ fn create_ia_ctx(
     }
 }
 
+fn run_local_gc(config: &Config, ia_ctx: &IaCtx, running: Running) {
+    if let IaCtx::Enabled(ia_mgr, meta_path) = ia_ctx {
+        let mut local_gc_runner = LocalGcRunner::new(
+            config.local_gc.clone(),
+            ia_mgr.clone(),
+            meta_path.as_ref().clone(),
+        );
+        thread::spawn(move || local_gc_runner.run(running));
+    }
+}
+
 pub struct CloudWorker {
     config: Config,
     config_file_path: Option<PathBuf>,
@@ -396,6 +399,7 @@ pub struct CloudWorker {
 
     svc_handle: Option<JoinHandle<()>>,
     notify: Arc<tokio::sync::Notify>,
+    running_ctl: RunningController,
 }
 
 impl CloudWorker {
@@ -420,6 +424,7 @@ impl CloudWorker {
             pd,
             svc_handle: None,
             notify: Arc::new(tokio::sync::Notify::new()),
+            running_ctl: RunningController::default(),
         }
     }
 
@@ -433,6 +438,7 @@ impl CloudWorker {
             self.config_file_path.clone(),
             self.thread_pool.clone(),
             self.pd.clone(),
+            &self.running_ctl,
         );
         let addr = self.addr().to_string();
         info!("{} cloud_worker server start", addr; "config" => ?self.config);
@@ -502,6 +508,38 @@ fn get_rg_config_from_pd(
             pd_client::Error::GlobalConfigNotFound("ru config not found".to_string()),
         ))
     }
+}
+
+fn init_load_data_config(
+    config: &Config,
+    pd_client: &Arc<dyn PdClient>,
+    runtime: &Arc<tokio::runtime::Runtime>,
+) -> LoadDataConfig {
+    let mut load_data_config = LoadDataConfig::default();
+    load_data_config.enable_checkpoint = config.enable_load_data_check_point;
+    load_data_config.checksum_type = config.checksum_type;
+
+    let is_load_data_worker = std::env::var(LOAD_DATA_WORKER_ENV).is_ok();
+    if is_load_data_worker {
+        let worker_num = std::env::var(LOAD_DATA_WORKER_WORKER_NUM_ENV)
+            .unwrap()
+            .parse()
+            .unwrap();
+        load_data_config.kvpairs_worker_num = worker_num;
+        load_data_config.building_worker_num = worker_num;
+    }
+
+    let rg_config = if config.report_wru {
+        let rg_config = get_rg_config_from_pd(pd_client, runtime)
+            .unwrap_or_else(|e| panic!("failed to ru config: {:?}", e));
+        info!("get rg config from pd: {:?}", rg_config);
+        Some(rg_config)
+    } else {
+        None
+    };
+
+    load_data_config.rg_config = rg_config;
+    load_data_config
 }
 
 pub(crate) fn get_all_stores_except_tiflash(
@@ -612,7 +650,6 @@ pub struct Config {
     pub cop_block_size: ReadableSize,
     pub report_wru: bool,
     pub enable_load_data_check_point: bool,
-    pub enable_load_data_multi_threads: bool,
     pub checksum_type: ChecksumType,
 
     pub txn_chunk_target_block_entries: usize,
@@ -634,6 +671,8 @@ pub struct Config {
     /// Enable IA by setting `!data_dir.is_empty() && ia.mem_cap > 0 &&
     /// ia.disk_cap > 0`.
     pub ia: IaConfig,
+
+    pub local_gc: LocalGcConfig,
 }
 
 impl Default for Config {
@@ -658,7 +697,6 @@ impl Default for Config {
             cop_block_size: ReadableSize::kb(32),
             worker_scaler: WorkerScalerConfig::default(),
             report_wru: false,
-            enable_load_data_multi_threads: false,
             enable_load_data_check_point: false,
             checksum_type: ChecksumType::Crc32,
             worker_limiter: WorkerLimiterConfig::default(),
@@ -668,6 +706,7 @@ impl Default for Config {
             ia: IaConfig::default(),
             push_metrics_addr: String::default(),
             push_metrics_interval: ReadableDuration::secs(30),
+            local_gc: LocalGcConfig::default(),
         }
     }
 }

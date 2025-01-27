@@ -32,9 +32,9 @@ use crate::{
     table::{
         blobtable::blobtable::BlobPrefetcher,
         columnar::{
-            ColumnarConcatReader, ColumnarMergeReader, ColumnarMvccReader, ColumnarReader,
-            ColumnarRowTableReader, ColumnarTableReader, Schema, SchemaBuf, SchemaFile,
-            HANDLE_COL_ID,
+            filter::TableScanCtx, ColumnarConcatReader, ColumnarMergeReader, ColumnarMvccReader,
+            ColumnarReader, ColumnarRowTableReader, ColumnarTableReader, Schema, SchemaBuf,
+            SchemaFile, HANDLE_COL_ID,
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         sstable::SsTable,
@@ -307,6 +307,7 @@ impl SnapAccessCore {
         let meta_seq = shard.get_meta_sequence();
         let write_sequence = shard.get_write_sequence();
         let columnar_snap_version = shard.get_columnar_snap_version();
+        let is_sync = data.is_sync();
         Self {
             tag: shard.tag(),
             write_sequence,
@@ -319,7 +320,7 @@ impl SnapAccessCore {
             blob_table_prefetch_size: shard.opt.blob_prefetch_size,
             deleting_prefixes: shard.get_del_prefixes(),
             encryption_key: shard.encryption_key.clone(),
-            is_sync: shard.is_sync(),
+            is_sync,
         }
     }
 
@@ -740,7 +741,7 @@ impl SnapAccessCore {
     }
 
     pub fn get_inner_key_offset(&self) -> usize {
-        self.data.range.inner_key_off
+        self.data.inner_key_off
     }
 
     pub fn prepend_keyspace_id(&self) -> Option<u32> {
@@ -814,7 +815,7 @@ impl SnapAccessCore {
 
         snap.set_outer_start(self.get_start_key().to_vec());
         snap.set_outer_end(self.get_end_key().to_vec());
-        snap.set_inner_key_off(self.data.range.inner_key_off as u32);
+        snap.set_inner_key_off(self.data.inner_key_off as u32);
         snap.set_properties(properties);
         let mut count = 0;
         let mut overlapped_count = 0;
@@ -848,6 +849,7 @@ impl SnapAccessCore {
             l0.set_id(v.id());
             l0.set_smallest(v.smallest().to_vec());
             l0.set_biggest(v.biggest().to_vec());
+            l0.set_size(v.size() as u32);
             snap.mut_l0_creates().push(l0);
             l0_ids.insert(v.id());
         }
@@ -1383,6 +1385,9 @@ impl SnapAccessCore {
     pub fn new_schema_from_columns(&self, table_id: i64, columns: &[ColumnInfo]) -> Option<Schema> {
         let schema_file = self.data.schema_file.as_ref()?;
         let table_schema = schema_file.get_table(table_id)?;
+        if !table_schema.with_columnar() {
+            return None;
+        }
         let mut schema_buf = SchemaBuf {
             table_id,
             handle_column: table_schema.handle_column.clone(),
@@ -1402,18 +1407,21 @@ impl SnapAccessCore {
         &self,
         table_id: i64,
         columns: &[ColumnInfo],
+        scan_ctx: Option<&TableScanCtx>,
         read_ts: u64,
     ) -> Option<ColumnarMvccReader> {
         if self.columnar_snap_version == 0 {
             return None;
         }
         let schema = self.new_schema_from_columns(table_id, columns)?;
+        let filter_op = scan_ctx.map(|ctx| ctx.to_filter_operator());
         let mut readers = self.collect_column_row_readers(&schema);
         for columnar_level in &self.data.col_levels.levels {
             if columnar_level.level == 2 {
                 let concat_reader = ColumnarConcatReader::new(
                     &columnar_level.files,
                     schema.clone(),
+                    filter_op.clone(),
                     self.encryption_key.clone(),
                 );
                 readers.push(Box::new(concat_reader));
@@ -1425,6 +1433,7 @@ impl SnapAccessCore {
                     let col_reader = ColumnarTableReader::new(
                         col_file,
                         schema.clone(),
+                        filter_op.clone(),
                         self.encryption_key.clone(),
                     );
                     readers.push(Box::new(col_reader));
@@ -1518,8 +1527,12 @@ impl SnapAccessCore {
                 if !file.has_table(schema.table_id) {
                     continue;
                 }
-                let col_reader =
-                    ColumnarTableReader::new(file, schema.clone(), self.encryption_key.clone());
+                let col_reader = ColumnarTableReader::new(
+                    file,
+                    schema.clone(),
+                    None,
+                    self.encryption_key.clone(),
+                );
                 readers.push(Box::new(col_reader));
             }
         }
@@ -1807,7 +1820,7 @@ mod tests {
 
     use crate::{
         apply::create_snapshot_tables,
-        context::{IaCtx, SnapCtx},
+        context::{IaCtx, PrepareType, SnapCtx},
         dfs::{self, Dfs, InMemFs},
         read::MEM_DATA_FORMAT_V1,
         shard::ShardDataBuilder,
@@ -1845,6 +1858,7 @@ mod tests {
                         tbl_create.level = level;
                         tbl_create.smallest = tbl.smallest().to_vec();
                         tbl_create.biggest = tbl.biggest().to_vec();
+                        tbl_create.meta_offset = tbl.meta_offset();
                         kvs.truncate(0);
                         cs.ln_tables.insert(tbl.id(), tbl.clone());
                         snap.mut_table_creates().push(tbl_create);
@@ -1855,7 +1869,7 @@ mod tests {
         build_table_fn(0, 10000, 2, 500, 5);
         build_table_fn(0, 10000, 1, 200, 20);
         cs.change_set = cs_pb;
-        let range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY, 0);
+        let range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
         let opt = Arc::new(crate::options::Options::default());
         let master_key = MasterKey::new(&[1u8; 32]);
         let shard = Shard::new(
@@ -1863,11 +1877,18 @@ mod tests {
             &kvenginepb::Properties::new(),
             1,
             range,
+            0,
             opt,
             &master_key,
         );
         let mut builder = ShardDataBuilder::new(shard.get_data());
-        create_snapshot_tables(&mut builder, cs.get_snapshot(), &cs, false);
+        create_snapshot_tables(
+            &mut builder,
+            cs.get_snapshot(),
+            &cs,
+            false,
+            PrepareType::All,
+        );
         builder.set_schema_file(cs.schema_file.clone());
         shard.set_data(builder.build());
         let snap = shard.new_snap_access();
@@ -1969,7 +1990,7 @@ mod tests {
             let shard_id = 1;
             let shard_ver = 10;
 
-            let kb = KeyBuilder::new(KEYSPACE_ID, enable_inner_key_off, "t_");
+            let kb = KeyBuilder::new(KEYSPACE_ID, "t_");
             let dfs: Arc<dyn crate::dfs::Dfs> = Arc::new(InMemFs::new());
             let txn_chunk_manager = TxnChunkManager::new(None, dfs.clone(), BlockCache::None, with_pool_size(2), TxnChunkManagerConfig::default());
 
@@ -1981,7 +2002,8 @@ mod tests {
             verify_mem_tables(&mem_tbls, &ref_store, &[(kb.i_to_inner_key(0).as_ref(), kb.i_to_inner_key(MAX_I).as_ref())])?;
 
             let (outer_start, outer_end) = ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
-            let range = ShardRange::new(&outer_start, &outer_end, KEYSPACE_PREFIX_LEN * enable_inner_key_off as usize);
+            let range = ShardRange::new(&outer_start, &outer_end);
+            let inner_key_off = KEYSPACE_PREFIX_LEN * enable_inner_key_off as usize;
             let opt = Arc::new(crate::options::Options::default());
 
             let inner_ranges = ranges.iter().map(|&(start, end)| {
@@ -2006,6 +2028,7 @@ mod tests {
                     &props,
                     shard_ver,
                     range,
+                    inner_key_off,
                     opt,
                     &master_key,
                 );
@@ -2029,7 +2052,7 @@ mod tests {
                 schema_files: None,
                 txn_chunk_manager,
                 ia_ctx: IaCtx::Disabled,
-                for_columnar: false,
+                prepare_type: PrepareType::All,
             };
             let mut snap_pb = kvenginepb::Snapshot::default();
             snap_pb.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32 * enable_inner_key_off as u32);
@@ -2139,13 +2162,8 @@ mod tests {
                     let mut txn_chunks = vec![];
                     for chunk in is.chunks(3) {
                         next_txn_chunk_id += 1;
-                        let mut builder = TxnChunkBuilder::new(
-                            next_txn_chunk_id,
-                            10,
-                            enc_key.cloned(),
-                            KEYSPACE_ID,
-                            kb.get_enable_inner_key_off(),
-                        );
+                        let mut builder =
+                            TxnChunkBuilder::new(next_txn_chunk_id, 10, enc_key.cloned());
                         for &i in chunk {
                             let key = kb.i_to_inner_key(i);
                             let val = kb.i_to_val(start_ts as usize + i);

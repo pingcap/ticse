@@ -3,7 +3,6 @@
 use std::{
     default::Default,
     fs,
-    future::Future,
     ops::Deref,
     path::PathBuf,
     sync::{
@@ -19,10 +18,7 @@ use dashmap::DashMap;
 use futures::executor::block_on;
 use regex::Regex;
 use tikv_util::{box_err, config::ReadableDuration, time::Instant};
-use tokio::{
-    sync::{OwnedRwLockWriteGuard, RwLock},
-    task::JoinHandle,
-};
+use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 
 use crate::{
     dfs,
@@ -35,6 +31,7 @@ use crate::{
         txn_file::TxnChunk,
         TxnCtx, TxnFile, TxnFileId,
     },
+    util::{WorkerPool, WorkerPoolHandle},
     Error, Result,
 };
 
@@ -100,24 +97,6 @@ impl Default for TxnChunkManagerConfig {
     }
 }
 
-// If `TxnChunkManager` will be hold in an async context, create worker pool
-// outside and pass the handle to create it. Otherwise, it will panic when the
-// runtime is dropped in the async context.
-#[derive(Debug)]
-pub enum WorkerPool {
-    Pool(tokio::runtime::Runtime),
-    Handle(tokio::runtime::Handle),
-}
-
-impl WorkerPool {
-    pub fn handle(&self) -> WorkerPoolHandle {
-        match self {
-            WorkerPool::Pool(pool) => WorkerPoolHandle::new(pool.handle().clone()),
-            WorkerPool::Handle(handle) => WorkerPoolHandle::new(handle.clone()),
-        }
-    }
-}
-
 pub fn with_pool_size(pool_size: usize) -> WorkerPool {
     WorkerPool::Pool(
         tokio::runtime::Builder::new_multi_thread()
@@ -128,38 +107,6 @@ pub fn with_pool_size(pool_size: usize) -> WorkerPool {
             .build()
             .unwrap(),
     )
-}
-
-pub fn with_pool_handle(handle: tokio::runtime::Handle) -> WorkerPool {
-    WorkerPool::Handle(handle)
-}
-
-#[derive(Clone)]
-pub struct WorkerPoolHandle {
-    handle: tokio::runtime::Handle,
-}
-
-impl WorkerPoolHandle {
-    fn new(handle: tokio::runtime::Handle) -> Self {
-        Self { handle }
-    }
-
-    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
-    where
-        F: Future + Send + 'static,
-        F::Output: Send + 'static,
-    {
-        self.handle.spawn(tikv_util::init_task_local(future))
-    }
-
-    pub fn spawn_blocking<F, R>(&self, func: F) -> JoinHandle<R>
-    where
-        F: FnOnce() -> R + Send + 'static,
-        R: Send + 'static,
-    {
-        self.handle
-            .spawn_blocking(move || tikv_util::init_task_local_sync(func))
-    }
 }
 
 // Memory based if `local_path` is None.
@@ -434,6 +381,15 @@ impl TxnChunkManagerCore {
         guard.as_ref().map(|x| x.chunk.clone())
     }
 
+    pub fn get_prepare_time(&self, txn_chunk_id: u64) -> Option<Instant> {
+        let entry = self.txn_chunks.get(&txn_chunk_id)?.clone();
+        let x = match entry.chunk_data.try_read() {
+            Ok(guard) => guard.as_ref().map(|x| x.prepare_time),
+            Err(_) => Some(Instant::now_coarse()), // Return current time if the chunk is reading.
+        };
+        x
+    }
+
     pub fn remove(&self, txn_chunk_id: u64) -> bool {
         if let Some(local_file_path) = self.local_file_path(txn_chunk_id) {
             let _ = fs::remove_file(local_file_path);
@@ -460,12 +416,13 @@ impl TxnChunkManagerCore {
     ) -> Result<TxnFile> {
         let mut chunks = Vec::with_capacity(txn_file_ref.chunk_ids.len());
         for &chunk_id in &txn_file_ref.chunk_ids {
-            if !is_prepared {
-                self.prepare(chunk_id, encryption_key.clone())?;
-            }
-            let txn_chunk = self.get(chunk_id).ok_or_else(|| -> Error {
-                box_err!("txn chunk is not prepared, chunk_id {}", chunk_id)
-            })?;
+            let txn_chunk = if !is_prepared {
+                self.prepare(chunk_id, encryption_key.clone())?
+            } else {
+                self.get(chunk_id).ok_or_else(|| -> Error {
+                    box_err!("txn chunk is not prepared, chunk_id {}", chunk_id)
+                })?
+            };
             chunks.push(txn_chunk);
         }
         let txn_ctx = TxnCtx::from_txn_file_ref(txn_file_ref);
@@ -596,7 +553,7 @@ mod tests {
         let runtime = dfs.get_runtime();
         let opts = dfs::Options::default().with_type(FileType::TxnChunk);
         for chunk_id in 1u64..=6 {
-            let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 10, None, 0, true);
+            let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 10, None);
             for i in 0..100 {
                 let key = format!("{:02}/{:02}", chunk_id, i);
                 chunk_builder.add_entry(
@@ -620,6 +577,16 @@ mod tests {
             .prepare_txn_chunks(vec![4, 5, 6], None)
             .unwrap();
         assert!(txn_chunk_manager.all_chunks_exists(&[4, 5, 6]));
+
+        {
+            // `100ms` for tolerate precise of clock time.
+            let prepare_time = txn_chunk_manager.get_prepare_time(4).unwrap();
+            assert!(prepare_time.saturating_elapsed() < Duration::from_millis(100));
+
+            std::thread::sleep(Duration::from_millis(1100));
+            let prepare_time = txn_chunk_manager.get_prepare_time(5).unwrap();
+            assert!(prepare_time.saturating_elapsed() >= Duration::from_secs(1));
+        }
 
         txn_chunk_manager.remove(1);
         assert!(txn_chunk_manager.get(1).is_none());

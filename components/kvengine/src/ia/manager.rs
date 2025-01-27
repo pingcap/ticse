@@ -2,7 +2,8 @@
 
 use std::{
     ops,
-    path::PathBuf,
+    ops::Deref,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
         Arc,
@@ -12,22 +13,23 @@ use std::{
 
 use bytes::Bytes;
 use dashmap::DashMap;
-use engine_traits::GetObjectOptions;
 use tikv_util::{deadline::Deadline, time::Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
-    dfs::{Dfs, FileType, S3Fs},
+    dfs,
+    dfs::{Dfs, FileType},
     ia::{
         queue::S3FifoHandle,
         types::{
-            FileSegmentData, FileSegmentIdent, GuardMap, LocalSegmentMap,
-            FILE_SEGMENT_DATA_IN_MEMORY,
+            FileSegmentData, FileSegmentIdent, GuardMap, LocalSegmentMap, SegmentHandle,
+            TableMetaInfo, FILE_SEGMENT_DATA_IN_MEMORY,
         },
         util::{new_local_store, LocalStore},
     },
     table::{Error, Result},
     try_some,
+    util::WorkerPool,
 };
 
 /// `buf` can be empty, which means to request the specified range of data but
@@ -35,11 +37,21 @@ use crate::{
 pub(crate) struct ReadAt<'a> {
     buf: &'a mut [u8],
     offset: u64,
+
+    /// Get handle to keep underlying data available, even the segment is
+    /// evicted.
+    need_segment_handle: bool,
+    segment_handle: Option<SegmentHandle>,
 }
 
 impl<'a> ReadAt<'a> {
-    pub(crate) fn new(buf: &'a mut [u8], offset: u64) -> Self {
-        Self { buf, offset }
+    pub(crate) fn new(buf: &'a mut [u8], offset: u64, need_segment_handle: bool) -> Self {
+        Self {
+            buf,
+            offset,
+            need_segment_handle,
+            segment_handle: None,
+        }
     }
 
     pub(crate) fn start_off(&self) -> u64 {
@@ -55,12 +67,21 @@ impl<'a> ReadAt<'a> {
         debug_assert!(
             start_off <= end_off && ident.start_off <= start_off && end_off <= ident.end_off
         );
+        if self.need_segment_handle {
+            let handle = SegmentHandle::from_bytes(ident.file_id, seg_data.clone());
+            self.set_handle(handle);
+        }
         if !self.buf.is_empty() {
             let seg_slice = seg_data.slice(
                 (start_off - ident.start_off) as usize..(end_off - ident.start_off) as usize,
             );
             self.buf.copy_from_slice(&seg_slice);
         }
+    }
+
+    fn set_handle(&mut self, handle: SegmentHandle) {
+        let prev = self.segment_handle.replace(handle);
+        debug_assert!(prev.is_none());
     }
 }
 
@@ -90,6 +111,8 @@ pub struct IaManagerOptions {
 
     // The capacity of the file descriptor cache.
     pub fd_cache_capacity: usize,
+
+    pub table_meta_mtime_interval: Duration,
 }
 
 impl IaManagerOptions {
@@ -112,11 +135,7 @@ impl ops::Deref for IaManager {
 }
 
 impl IaManager {
-    pub async fn new(
-        opts: IaManagerOptions,
-        s3fs: S3Fs,
-        runtime: tokio::runtime::Handle,
-    ) -> Result<Self> {
+    pub fn new(opts: IaManagerOptions, fs: Arc<dyn dfs::Dfs>, runtime: WorkerPool) -> Result<Self> {
         assert!(
             opts.small_queue.path.is_none(),
             "small queue must be in memory"
@@ -135,7 +154,7 @@ impl IaManager {
             opts.main_queue.cap,
             opts.segment_size,
             opts.freq_update_interval,
-            runtime.clone(),
+            runtime.handle(),
             segment_data_ctx,
         );
 
@@ -143,11 +162,13 @@ impl IaManager {
 
         let core = Arc::new(IaManagerCore {
             segment_size: opts.segment_size,
-            s3fs,
+            fs,
             runtime,
             main_store,
             loading_segments: Default::default(),
             segments,
+            table_metas: Default::default(),
+            table_meta_mtime_interval: opts.table_meta_mtime_interval,
             fifo,
             cache_hit_counter: Default::default(),
             cache_miss_counter: Default::default(),
@@ -157,19 +178,22 @@ impl IaManager {
         });
 
         let mgr = Self { core };
-        mgr.init().await?;
+        mgr.init()?;
         Ok(mgr)
     }
 }
 
 pub struct IaManagerCore {
     segment_size: i64,
-    s3fs: S3Fs,
-    runtime: tokio::runtime::Handle,
+    fs: Arc<dyn dfs::Dfs>,
+    runtime: WorkerPool,
     main_store: Arc<dyn LocalStore>,
 
     loading_segments: GuardMap<FileSegmentIdent, ()>,
     segments: Arc<LocalSegmentMap>,
+
+    table_metas: Arc<DashMap<u64 /* file_id */, TableMetaInfo>>,
+    table_meta_mtime_interval: Duration,
 
     fifo: S3FifoHandle,
     cache_hit_counter: AtomicU64,
@@ -186,25 +210,25 @@ impl IaManagerCore {
     }
 
     pub fn get_dfs(&self) -> &dyn Dfs {
-        &self.s3fs
+        self.fs.deref()
     }
 
     pub(crate) fn segment_size(&self) -> i64 {
         self.segment_size
     }
 
-    async fn init(&self) -> Result<()> {
-        self.main_store.init().await?;
-        let mut entries = self.main_store.scan().await?;
+    fn init(&self) -> Result<()> {
+        self.main_store.init()?;
+        let mut entries = self.main_store.scan()?;
         if let Some(segments) = entries.remove("seg") {
-            self.init_segments(segments).await?;
+            self.init_segments(segments)?;
         }
 
         Ok(())
     }
 
     // TODO: take snapshot for queue & restore from it.
-    async fn init_segments(&self, keys: Vec<String>) -> Result<()> {
+    fn init_segments(&self, keys: Vec<String>) -> Result<()> {
         for k in keys {
             if let Some(ident) = FileSegmentIdent::parse_local_filename(&k) {
                 self.segments
@@ -222,7 +246,7 @@ impl IaManagerCore {
         ftype: FileType,
         keyspace_id: Option<u32>,
         deadline: Option<Deadline>,
-        mut read_at: ReadAt<'_>,
+        read_at: &mut ReadAt<'_>,
     ) -> Result<()> {
         let (start_off, end_off) = (read_at.start_off(), read_at.end_off());
         if start_off > end_off || start_off < ident.start_off || ident.end_off < end_off {
@@ -239,7 +263,7 @@ impl IaManagerCore {
 
         let start_time = Instant::now_coarse();
         debug!("read segment"; "ident" => %ident, "start_off" => start_off, "end_off" => end_off);
-        if let Some(()) = self.read_segment_from_cache(&ident, &mut read_at)? {
+        if let Some(()) = self.read_segment_from_cache(&ident, read_at)? {
             debug!("read segment finished (cache hit)";
                 "ident" => %ident,
                 "elapsed" => ?start_time.saturating_elapsed());
@@ -250,7 +274,7 @@ impl IaManagerCore {
             let _loading_guard = self.loading_segments.get_locked(ident.clone()).await;
 
             // Check cache again. Another thread may have filled the cache.
-            if let Some(()) = self.read_segment_from_cache(&ident, &mut read_at)? {
+            if let Some(()) = self.read_segment_from_cache(&ident, read_at)? {
                 debug!("read segment finished (cache hit)";
                     "ident" => %ident,
                     "elapsed" => ?start_time.saturating_elapsed());
@@ -295,14 +319,12 @@ impl IaManagerCore {
             )));
         }
 
-        let opts = GetObjectOptions {
-            start_off: Some(ident.start_off),
-            end_off: Some(ident.end_off),
-        };
-        let file_key = self.s3fs.file_key(ident.file_id, ftype);
-        let filename = format!("{ident}.seg");
-        let _enter = self.s3fs.get_runtime().enter();
-        Ok(self.s3fs.get_object(file_key, filename, opts).await?)
+        let opts = dfs::Options::default()
+            .with_type(ftype)
+            .with_start_off(ident.start_off)
+            .with_end_off(ident.end_off);
+        let _enter = self.fs.get_runtime().enter();
+        Ok(self.fs.read_file(ident.file_id, opts).await?)
     }
 
     fn read_segment_from_cache(
@@ -333,12 +355,19 @@ impl IaManagerCore {
         read_at: &mut ReadAt<'_>,
     ) -> Result<Option<()>> {
         debug!("read segment from local"; "ident" => %ident);
+        let local_filename = ident.local_filename();
+        if read_at.need_segment_handle {
+            match self.main_store.handle(ident.file_id, &local_filename)? {
+                Some(handle) => read_at.set_handle(handle),
+                None => return Ok(None),
+            }
+        }
         if read_at.buf.is_empty() {
             return Ok(Some(()));
         }
         self.main_store.read_at(
             ident.file_id,
-            &ident.local_filename(),
+            &local_filename,
             read_at.buf,
             read_at.offset - ident.start_off,
         )
@@ -359,9 +388,29 @@ impl IaManagerCore {
         deadline: Deadline,
     ) -> Result<()> {
         let mut buf: [u8; 0] = [];
-        let read_at = ReadAt::new(buf.as_mut_slice(), ident.start_off);
-        self.read_segment(ident, ftype, Some(keyspace_id), Some(deadline), read_at)
-            .await
+        let mut read_at = ReadAt::new(buf.as_mut_slice(), ident.start_off, false);
+        self.read_segment(
+            ident,
+            ftype,
+            Some(keyspace_id),
+            Some(deadline),
+            &mut read_at,
+        )
+        .await
+    }
+
+    pub async fn get_segment_handle(
+        &self,
+        ident: FileSegmentIdent,
+        ftype: FileType,
+    ) -> Result<SegmentHandle> {
+        let mut buf: [u8; 0] = [];
+        let mut read_at = ReadAt::new(buf.as_mut_slice(), ident.start_off, true);
+        self.read_segment(ident.clone(), ftype, None, None, &mut read_at)
+            .await?;
+        let handle = read_at.segment_handle.unwrap();
+        info!("get segment handle"; "ident" => ?ident, "ftype" => ?ftype, "handle" => ?handle);
+        Ok(handle)
     }
 
     pub async fn acquire_concurrency_permit(
@@ -393,6 +442,45 @@ impl IaManagerCore {
         } else {
             0.0
         }
+    }
+
+    pub fn contains_segment(&self, ident: &FileSegmentIdent) -> bool {
+        self.segments.contains(ident)
+    }
+
+    pub fn main_store_path(&self) -> Option<&Path> {
+        self.main_store.path()
+    }
+
+    pub fn access_table_meta(&self, file_id: u64) -> bool /* should_set_mtime */ {
+        match self.table_metas.entry(file_id) {
+            dashmap::mapref::entry::Entry::Vacant(e) => {
+                e.insert(TableMetaInfo::default());
+                // Return false because:
+                // The cop worker on spot instances will restart frequently for a short while.
+                // If return true here, we will set mtime more than expected.
+                // On the other hand, as the lifetime of table meta are much longer than
+                // interval (24h vs. 1h by default), miss one or two times of
+                // set mtime will not impact too much.
+                false
+            }
+            dashmap::mapref::entry::Entry::Occupied(mut e) => {
+                let meta = e.get_mut();
+                let now = Instant::now_coarse();
+                let last_set_mtime =
+                    Instant::from_timespec_second_coarse(meta.last_set_mtime_instant_sec);
+                if now.saturating_duration_since(last_set_mtime) >= self.table_meta_mtime_interval {
+                    meta.last_set_mtime_instant_sec = now.second();
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    pub fn remove_table_meta(&self, file_id: u64) {
+        self.table_metas.remove(&file_id);
     }
 }
 
@@ -487,14 +575,9 @@ impl SegmentDataContext {
     }
 
     #[inline]
-    pub(crate) async fn save_to_main_store(
-        &self,
-        ident: &FileSegmentIdent,
-        bytes: Bytes,
-    ) -> Result<()> {
+    pub(crate) fn save_to_main_store(&self, ident: &FileSegmentIdent, bytes: Bytes) -> Result<()> {
         self.main_store
             .save(ident.file_id, &ident.local_filename(), bytes)
-            .await
     }
 
     #[cfg(test)]

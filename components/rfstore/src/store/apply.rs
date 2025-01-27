@@ -199,6 +199,18 @@ pub struct ApplyMsgs {
     pub(crate) msgs: Vec<ApplyMsg>,
 }
 
+impl ApplyMsgs {
+    pub fn get_last_change_set(&self) -> Option<kvenginepb::ChangeSet> {
+        let last = self.msgs.last()?;
+        match last {
+            ApplyMsg::PendingSplit(cs) => Some(cs.clone()),
+            ApplyMsg::PrepareCommitMerge { source, .. } => Some(source.clone()),
+            ApplyMsg::PrepareChangeSet { cs, .. } => Some(cs.clone()),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) struct ApplyBatch {
     pub(crate) applier: Arc<Mutex<Applier>>,
     pub(crate) msgs: Vec<ApplyMsg>,
@@ -641,6 +653,7 @@ impl Applier {
         ctx: &mut ApplyContext,
         cl: &CustomRaftLog<'_>,
     ) -> Result<(RaftCmdResponse, ApplyResult)> {
+        let mut observer = ctx.observer.take();
         let mut wb_ref = ctx.get_engine_wb(self.region.get_id());
         let wb = &mut wb_ref;
         let engine = &ctx.engine;
@@ -689,6 +702,14 @@ impl Applier {
                 if is_property_change_set(&cs) {
                     wb.set_property(cs.get_property_key(), cs.get_property_value());
                 }
+                if cs.has_major_compaction()
+                    && cs.get_major_compaction().get_update_inner_key_offset()
+                {
+                    wb.set_update_inner_key_offset();
+                    // When inner key offset is updated, the size of mem table will be changed.
+                    // So we need to clear the cached mem table state.
+                    self.clear_mem_table_state();
+                }
             }
             TYPE_RESOLVE_LOCK => cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
                 TYPE_COMMIT => self.commit_lock(engine, wb, k, ts, log_index),
@@ -717,8 +738,12 @@ impl Applier {
             }
             _ => panic!("unknown custom log type"),
         }
-        let mem_table_size = ctx.engine.write(wb);
+        let mem_table_size = ctx.engine.write(wb, cl.get_raw());
+        if let Some(observer) = &mut observer {
+            observer.on_apply(self.region_id(), log_index, wb);
+        }
         drop(wb_ref);
+        ctx.observer = observer;
         let mem_states = self.mut_mem_table_state(engine);
         if mem_states.mem_table_size > 0 && mem_table_size == 0 {
             mem_states.set_switch_time(timer);
@@ -1471,6 +1496,9 @@ impl Applier {
         ctx: &mut ApplyContext,
         cs: kvenginepb::ChangeSet,
         encryption_key: Option<EncryptionKey>,
+        reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
+                                                    * need to be reloaded. */
+        shard_use_ia: bool, // The shard_use_ia means shard's storage class is IA.
     ) {
         if cs.has_ingest_files() {
             self.paused_apply_queue
@@ -1487,7 +1515,14 @@ impl Applier {
         std::thread::spawn(move || {
             let id = cs.shard_id;
             tikv_util::set_current_region(id);
-            let res = engine.prepare_change_set(cs, !is_leader, None, encryption_key);
+            let res = engine.prepare_change_set(
+                cs,
+                !is_leader,
+                shard_use_ia,
+                reload_snap,
+                None,
+                encryption_key,
+            );
             router.send(id, PeerMsg::PrepareChangeSetResult(res, peer_id));
         });
     }
@@ -1499,6 +1534,10 @@ impl Applier {
             let max_mem_table_size = engine.opts.max_mem_table_size;
             MemTableState::new(shard.get_writable_mem_table_size(), max_mem_table_size)
         })
+    }
+
+    fn clear_mem_table_state(&mut self) {
+        self.mem_table_state.take();
     }
 
     fn maybe_propose_switch_mem_table(&mut self, ctx: &mut ApplyContext, now: Instant) {
@@ -1556,7 +1595,8 @@ impl Applier {
         let encryption_key = self.encryption_key.clone();
         std::thread::spawn(move || {
             tikv_util::set_current_region(source.shard_id);
-            let res = engine.prepare_change_set(source, !is_leader, None, encryption_key);
+            let res =
+                engine.prepare_change_set(source, !is_leader, false, None, None, encryption_key);
             router.send(
                 region_id,
                 PeerMsg::PrepareCommitMergeResult(res, commit_index),
@@ -1729,8 +1769,13 @@ impl Applier {
                     .insert(pending_split.sequence, pending_split);
                 self.maybe_pause_for_split();
             }
-            ApplyMsg::PrepareChangeSet { cs, encryption_key } => {
-                self.handle_prepare_change_set(ctx, cs, encryption_key);
+            ApplyMsg::PrepareChangeSet {
+                cs,
+                encryption_key,
+                reload_snap,
+                shard_use_ia,
+            } => {
+                self.handle_prepare_change_set(ctx, cs, encryption_key, reload_snap, shard_use_ia);
             }
             ApplyMsg::ApplyChangeSet(cs) => {
                 self.handle_apply_change_set(ctx, cs);
@@ -2252,7 +2297,13 @@ pub(crate) struct ApplyRouter {}
 
 pub use kvengine::shard::TERM_KEY;
 
-pub(crate) struct ApplyContext {
+pub trait ApplyObserver: Send {
+    fn on_apply(&mut self, region_id: u64, log_index: u64, wb: &WriteBatch);
+
+    fn flush(&mut self);
+}
+
+pub struct ApplyContext {
     pub(crate) engine: kvengine::Engine,
     pub(crate) router: Option<RaftRouter>, // None in recover mode.
     pub(crate) exec_log_index: u64,
@@ -2262,6 +2313,7 @@ pub(crate) struct ApplyContext {
     wb: RefCell<WriteBatch>,
     pub(crate) apply_wait: LocalHistogram,
     pub(crate) apply_time: LocalHistogram,
+    pub(crate) observer: Option<Box<dyn ApplyObserver>>,
 }
 
 impl ApplyContext {
@@ -2274,7 +2326,16 @@ impl ApplyContext {
             wb: RefCell::new(WriteBatch::default()),
             apply_wait: APPLY_TASK_WAIT_TIME_HISTOGRAM.local(),
             apply_time: APPLY_TIME_HISTOGRAM.local(),
+            observer: None,
         }
+    }
+
+    pub fn set_apply_observer(&mut self, observer: Box<dyn ApplyObserver>) {
+        self.observer = Some(observer);
+    }
+
+    pub fn take_apply_observer(&mut self) -> Option<Box<dyn ApplyObserver>> {
+        self.observer.take()
     }
 
     pub(crate) fn get_engine_wb(&self, region_id: u64) -> RefMut<'_, WriteBatch> {
@@ -2283,7 +2344,7 @@ impl ApplyContext {
         wb
     }
 
-    pub fn finish_for(&self, applier: &mut Applier, results: VecDeque<ExecResult>) {
+    pub(crate) fn finish_for(&self, applier: &mut Applier, results: VecDeque<ExecResult>) {
         if let Some(router) = &self.router {
             let apply_res = MsgApplyResult {
                 peer_id: applier.id(),

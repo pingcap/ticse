@@ -1,11 +1,12 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+#![feature(lazy_cell)]
 
 mod metrics;
 
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
 
 use clap::{App, Arg, ArgMatches};
@@ -15,12 +16,17 @@ use pd_client::RpcClient;
 use security::SecurityManager;
 use slog::Level;
 use slog_global::{error, info};
-use tikv_util::{config::ReadableDuration, sys::SysQuota};
+use tikv_util::{config, config::ReadableDuration, sys::SysQuota};
 
 use crate::metrics::CPU_CORES_QUOTA_GAUGE;
 
 const ZSTD_COMPRESSION_LEVEL_FOR_REMOTE: &str = "5";
 const DEFAULT_LOG_LEVEL: Level = Level::Info;
+
+static VERSION_INFO: LazyLock<String> = LazyLock::new(|| {
+    let build_timestamp = option_env!("TIKV_BUILD_TIME");
+    tikv::tikv_version_info(build_timestamp)
+});
 
 fn main() {
     init_logger(io::stdout(), DEFAULT_LOG_LEVEL);
@@ -30,6 +36,7 @@ fn main() {
     CPU_CORES_QUOTA_GAUGE.set(SysQuota::cpu_cores_quota());
     let matches = App::new("tikv-worker")
         .about("tikv remote worker")
+        .version(&**VERSION_INFO)
         .arg(
             Arg::with_name("config")
                 .short("C")
@@ -193,6 +200,9 @@ fn main() {
     };
 
     override_from_args(&mut config, &matches);
+    // Convert to absolute path. Get disk capacity depends on this.
+    config.data_dir = config::canonicalize_path(&config.data_dir)
+        .unwrap_or_else(|e| panic!("failed to canonicalize data dir: {:?}", e));
     let log_level =
         tikv_util::logger::get_level_by_string(&config.log_level).unwrap_or(DEFAULT_LOG_LEVEL);
     if !config.log_file.is_empty() {
@@ -220,9 +230,12 @@ fn main() {
             .unwrap_or_else(|e| panic!("failed to create rpc client: {:?}", e)),
     );
 
+    let build_timestamp = option_env!("TIKV_BUILD_TIME");
+    tikv::log_tikv_info("TiKV worker", build_timestamp);
+
     info!("config is {:?}", &config);
     cloud_worker::run_cloud_worker(config, config_file_path, pd);
-    info!("tikv worker exit");
+    info!("TiKV worker exit");
 }
 
 fn init_logger<W: 'static + io::Write + Send>(writer: W, level: Level) {
@@ -306,10 +319,6 @@ fn override_from_args(config: &mut Config, matches: &ArgMatches<'_>) {
 
     if let Some(enable_check_point) = matches.value_of("enable-load-data-check-point") {
         config.enable_load_data_check_point = enable_check_point == "true";
-    }
-
-    if let Some(enable_multi_threads) = matches.value_of("enable-load-data-multi-threads") {
-        config.enable_load_data_multi_threads = enable_multi_threads == "true";
     }
 
     if let Some(push_metrics_addr) = matches.value_of("push-metrics-addr") {

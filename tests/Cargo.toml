@@ -97,6 +97,8 @@ sse = ["tikv/sse"]
 portable = ["tikv/portable"]
 
 debug-trace-ia-segments = ["kvengine/debug-trace-ia-segments"]
+debug-trace-mem-table = ["kvengine/debug-trace-mem-table"]
+debug-trace-txn-tasks = ["tikv/debug-trace-txn-tasks"]
 
 [dependencies]
 api_version = { workspace = true }
@@ -127,6 +129,7 @@ kvenginepb = { workspace = true }
 kvproto = { workspace = true }
 libc = "0.2"
 load_data = { path = "../components/load_data" }
+log = "0.4"
 log_wrappers = { workspace = true }
 merged_engine = { workspace = true }
 more-asserts = "0.2"
@@ -142,6 +145,7 @@ rand = "0.8.3"
 rfengine = { workspace = true }
 rfenginepb = { workspace = true }
 rfstore = { workspace = true }
+schema = { workspace = true }
 slog = { version = "2.3", features = ["max_level_trace", "release_max_level_debug"] }
 slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
 sqlx = { version = "0.5", features = ["runtime-tokio-rustls", "mysql", "chrono", "bigdecimal"] }

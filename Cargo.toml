@@ -1,12 +1,12 @@
 [package]
 name = "tikv"
-version = "6.5.0-alpha"
+version = "7.5.0"
 authors = ["The TiKV Authors"]
 description = "A distributed transactional key-value database powered by Rust and Raft"
 license = "Apache-2.0"
 keywords = ["KV", "distributed-systems", "raft"]
 homepage = "https://tikv.org"
-repository = "https://github.com/tikv/tikv/"
+repository = "https://github.com/tidbcloud/cloud-storage-engine/"
 readme = "README.md"
 edition = "2018"
 publish = false
@@ -41,6 +41,9 @@ env-logger = ["tikv_util/env-logger"]
 # for testing configure propegate to other crates
 # https://stackoverflow.com/questions/41700543/can-we-share-test-utilites-between-crates
 testing = []
+
+# For debug trace
+debug-trace-txn-tasks = []
 
 [lib]
 name = "tikv"

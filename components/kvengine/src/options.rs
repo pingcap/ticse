@@ -14,6 +14,7 @@ use crate::{
         DEFAULT_COMPACTION_REQUEST_VERSION, DEFAULT_COMPACTION_TOMBS_COUNT,
         DEFAULT_COMPACTION_TOMBS_RATIO,
     },
+    ia::util::IaConfig,
     table::{blobtable, columnar, sstable, vector_index::VectorIndexBuildOptions},
     *,
 };
@@ -60,6 +61,8 @@ pub struct Options {
 
     pub enable_inner_key_offset: bool,
 
+    pub update_inner_key_offset: bool,
+
     /// Indicate kvengine is used for restore or not.
     pub for_restore: bool,
 
@@ -78,6 +81,12 @@ pub struct Options {
     pub flow_control: FlowControlOptions,
 
     pub txn_file_worker_pool_size: usize,
+
+    /// Enable IA by setting `ia.mem_cap > 0 && ia.disk_cap > 0`.
+    pub ia: IaConfig,
+    /// Ignore columnar table load and ingest when start kvengine. This is used
+    /// for clear columnar replica in all shards when encounter critical issue.
+    pub ignore_columnar_table_load: bool,
 }
 
 impl Default for Options {
@@ -100,6 +109,7 @@ impl Default for Options {
             blob_prefetch_size: 256 * 1024,
             max_del_range_delay: Duration::from_secs(3600),
             enable_inner_key_offset: false,
+            update_inner_key_offset: false,
             for_restore: false,
             enable_safe_point_v2: false,
             disable_safe_point_fallback_v1: false,
@@ -108,6 +118,8 @@ impl Default for Options {
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
             flow_control: Default::default(),
             txn_file_worker_pool_size: 16,
+            ia: Default::default(),
+            ignore_columnar_table_load: false,
         }
     }
 }

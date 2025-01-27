@@ -30,6 +30,8 @@ use txn_chunk_manager::with_pool_size;
 use crate::{
     apply::ChangeSet,
     config::PerKeyspaceConfig,
+    context::{IaCtx, PrepareType},
+    ia::manager::IaManager,
     limiter::StoreLimiter,
     meta::ShardMeta,
     table::{
@@ -121,6 +123,7 @@ impl Engine {
             with_pool_size(opts.txn_file_worker_pool_size),
             TxnChunkManagerConfig::default(),
         );
+        let ia_ctx = create_ia_ctx(opts.clone(), fs.clone());
         let (metas, files_in_blacklist) =
             tikv_util::init_task_local_sync(|| EngineCore::read_meta(meta_iter))?;
         let core = EngineCore {
@@ -156,6 +159,7 @@ impl Engine {
             ks_safepoint_v2: ks_gc_sp_map,
             master_key,
             txn_chunk_mgr,
+            ia_ctx,
             schema_files: Arc::new(DashMap::new()),
         };
         let en = Engine {
@@ -308,6 +312,7 @@ pub struct EngineCore {
     pub(crate) ks_safepoint_v2: Option<Arc<DashMap<u32, u64>>>,
     pub(crate) master_key: MasterKey,
     pub(crate) txn_chunk_mgr: TxnChunkManager,
+    pub(crate) ia_ctx: IaCtx,
     pub(crate) files_in_blacklist: Arc<HashSet<u64>>,
     pub(crate) schema_files: Arc<DashMap<u64, SchemaFile>>,
 }
@@ -361,8 +366,14 @@ impl EngineCore {
         }
         info!("load and ingest shard {}", meta.tag());
         // Encryption key is not necessary for change set of snapshot.
-        let change_set =
-            self.prepare_change_set(meta.to_change_set(), false, table_filter, None)?;
+        let change_set = self.prepare_change_set(
+            meta.to_change_set(),
+            false,
+            meta.use_ia(),
+            None,
+            table_filter,
+            None,
+        )?;
         self.ingest(change_set, false)?;
         let shard = self.get_shard(meta.id);
         Ok(shard.unwrap())
@@ -377,8 +388,14 @@ impl EngineCore {
     ) -> Result<Shard> {
         info!("load parent shard {}", meta.tag());
         // Encryption key is not necessary for change set of snapshot.
-        let change_set =
-            self.prepare_change_set(meta.to_change_set(), false, table_filter, None)?;
+        let change_set = self.prepare_change_set(
+            meta.to_change_set(),
+            false,
+            meta.use_ia(),
+            None,
+            table_filter,
+            None,
+        )?;
         let shard = self.new_shard_from_change_set(change_set);
         shard.refresh_states();
         Ok(shard)
@@ -394,7 +411,18 @@ impl EngineCore {
             &cs,
         );
         let mut builder = ShardDataBuilder::new(shard.get_data());
-        create_snapshot_tables(&mut builder, cs.get_snapshot(), &cs, self.opts.for_restore);
+        let prepare_type = if self.opts.ignore_columnar_table_load {
+            PrepareType::SstOnly
+        } else {
+            PrepareType::All
+        };
+        create_snapshot_tables(
+            &mut builder,
+            cs.get_snapshot(),
+            &cs,
+            self.opts.for_restore,
+            prepare_type,
+        );
         // schema_file_id may be 0 after the columnar removed.
         let schema_file = (cs.get_snapshot().has_schema_meta()
             && cs.get_snapshot().get_schema_meta().get_file_id() != 0)
@@ -601,7 +629,6 @@ impl EngineCore {
             zstd_compression_lvl,
             checksum_type,
             shard.encryption_key.clone(),
-            shard.range.prepend_keyspace_id(),
         );
         let mut fids = vec![];
 
@@ -646,6 +673,7 @@ impl EngineCore {
                         l0_create.set_id(id);
                         l0_create.set_smallest(res.smallest);
                         l0_create.set_biggest(res.biggest);
+                        l0_create.set_size(buf.len() as u32);
                         ingest_files.mut_l0_creates().push(l0_create);
                     } else {
                         let mut tbl_create = kvenginepb::TableCreate::new();
@@ -730,14 +758,14 @@ impl EngineCore {
 
     // meta_committed should be called when a change set is committed in the raft
     // group.
-    pub fn meta_committed(&self, cs: &kvenginepb::ChangeSet, rejected: bool) {
+    // Return `None` when the shard is not found.
+    pub fn meta_committed(&self, cs: &kvenginepb::ChangeSet, rejected: bool) -> Option<()> {
         if cs.has_flush() || cs.has_initial_flush() {
             if rejected {
                 self.send_flush_msg(FlushMsg::Clear(cs.shard_id));
-                if let Some(shard) = self.get_shard(cs.shard_id) {
-                    if let Err(err) = self.trigger_flush(&shard) {
-                        warn!("{} trigger_flush error: {:?}", shard.tag(), err);
-                    }
+                let shard = self.get_shard(cs.shard_id)?;
+                if let Err(err) = self.trigger_flush(&shard) {
+                    warn!("{} trigger_flush error: {:?}", shard.tag(), err);
                 }
             } else {
                 let table_version = change_set_table_version(cs);
@@ -755,12 +783,13 @@ impl EngineCore {
         {
             // This compaction may be conflicted with initial flush, so we have to trigger
             // next compaction if needed.
-            let shard = self.get_shard(cs.shard_id).unwrap();
+            let shard = self.get_shard(cs.shard_id)?;
             store_bool(&shard.compacting, false);
             // Notify the compaction runner otherwise the shard can't be compacted any more.
             self.send_compact_msg(CompactMsg::Applied(IdVer::new(cs.shard_id, cs.shard_ver)));
             self.refresh_shard_states(&shard);
         }
+        Some(())
     }
 
     pub fn set_shard_active(&self, shard_id: u64, active: bool) {
@@ -850,6 +879,10 @@ impl EngineCore {
 
     pub fn get_master_key(&self) -> MasterKey {
         self.master_key.clone()
+    }
+
+    pub fn is_ia_enabled(&self) -> bool {
+        self.ia_ctx.is_enabled()
     }
 
     pub fn get_txn_chunk_manager(&self) -> TxnChunkManager {
@@ -968,5 +1001,26 @@ fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
         for txn_file in txn_files {
             txn_file.expire_ttl_cache();
         }
+    }
+}
+
+fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>) -> IaCtx {
+    if !opts.ia.mem_cap.is_zero() && !opts.ia.disk_cap.is_zero() {
+        let ia_path = opts.local_dir.join("ia");
+        let segment_path = ia_path.join("segment");
+        std::fs::create_dir_all(&segment_path).unwrap();
+        let opts = opts.ia.to_manager_options(segment_path).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("ia")
+            .build()
+            .unwrap();
+        let ia_mgr = IaManager::new(opts, fs, runtime.into()).unwrap();
+        let meta_path = ia_path.join("meta");
+        std::fs::create_dir_all(&meta_path).unwrap();
+        IaCtx::Enabled(ia_mgr, Arc::new(meta_path))
+    } else {
+        IaCtx::Disabled
     }
 }

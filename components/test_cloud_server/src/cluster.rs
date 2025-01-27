@@ -9,11 +9,13 @@ use std::{
 };
 
 use anyhow::bail;
+use bstr::ByteSlice;
 use cloud_server::TikvServer;
-use cloud_worker::CloudWorker;
+use cloud_worker::{local_gc::LocalGcConfig, CloudWorker};
 use dashmap::DashMap;
-use futures::executor::block_on;
+use futures::{executor::block_on, future::try_join_all};
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
+use hyper::{http, Body, Request};
 use kvengine::{
     dfs::Dfs, ia::util::IaConfig, table::sstable::BlockCacheType,
     txn_chunk_manager::TxnChunkManagerConfig, ShardStats,
@@ -21,7 +23,7 @@ use kvengine::{
 use kvproto::{
     kvrpcpb::{Mutation, Op},
     metapb,
-    metapb::PeerRole,
+    metapb::{PeerRole, Store},
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse, RaftRequestHeader},
 };
 use log_wrappers::Value;
@@ -70,7 +72,6 @@ const IA_DISK_CAP_DEF: u64 = 10 << 20; // 10 MiB
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
-#[allow(dead_code)]
 pub struct ServerCluster {
     servers: HashMap<u16 /* node_id */, TikvServer>,
     tmp_dir: TempDir,
@@ -88,6 +89,10 @@ pub struct ServerCluster {
     tikv_worker_configs: HashMap<u16 /* idx */, cloud_worker::Config>,
     tikv_workers: HashMap<u16 /* idx */, CloudWorker>,
     schema_manager: Option<CloudWorker>,
+
+    /// The ratio of memory capacity to use from the total memory.
+    /// Used for reserve memory for other components (PD, TiDB, and TiFlash).
+    memory_capacity_ratio: f64,
 }
 
 impl ServerCluster {
@@ -95,16 +100,17 @@ impl ServerCluster {
     where
         F: Fn(u16, &mut TikvConfig),
     {
-        Self::new_opt(
-            nodes,
-            update_conf,
-            PdWrapper::new_test(0, &SecurityConfig::default(), None),
-        )
+        ServerClusterBuilder::new(nodes, update_conf).build()
     }
 
     // The node id is statically assigned, the temp dir and server address are
     // calculated by the node id.
-    pub fn new_opt<F>(nodes: Vec<u16>, update_conf: F, pd_wrapper: PdWrapper) -> ServerCluster
+    pub fn new_opt<F>(
+        nodes: Vec<u16>,
+        update_conf: F,
+        pd_wrapper: PdWrapper,
+        memory_capacity_ratio: f64,
+    ) -> ServerCluster
     where
         F: Fn(u16, &mut TikvConfig),
     {
@@ -133,6 +139,7 @@ impl ServerCluster {
             tikv_worker_configs: Default::default(),
             tikv_workers: Default::default(),
             schema_manager: None,
+            memory_capacity_ratio,
         };
         for node_id in nodes {
             cluster.start_node(node_id, &update_conf);
@@ -181,14 +188,19 @@ impl ServerCluster {
         let mut config = if let Some(config) = self.confs.remove(&node_id) {
             config
         } else {
-            new_test_config(self.tmp_dir.path(), node_id, self.nodes_count)
+            new_test_config(
+                self.tmp_dir.path(),
+                node_id,
+                self.nodes_count,
+                self.memory_capacity_ratio,
+            )
         };
         update_conf(node_id, &mut config);
+        let pd_client = self.pd.new_client(); // Different nodes must not share PD client.
+        config.server.cluster_id = pd_client.get_cluster_id().unwrap();
         self.confs.insert(node_id, config.clone());
 
         std::fs::create_dir_all(&config.storage.data_dir).unwrap();
-        let pd_client = self.pd.new_client(); // Different nodes must not share PD client.
-        config.server.cluster_id = pd_client.get_cluster_id().unwrap();
         let dfs = self
             .dfs
             .get_or_insert_with(|| Self::prepare_dfs(&config, pd_client.clone()));
@@ -249,6 +261,10 @@ impl ServerCluster {
         self.confs.get(&node_id).unwrap()
     }
 
+    pub fn get_node_configs(&self) -> &HashMap<u16, TikvConfig> {
+        &self.confs
+    }
+
     pub fn update_node_config(&mut self, node_id: u16, conf: TikvConfig) {
         self.confs.insert(node_id, conf);
     }
@@ -265,30 +281,28 @@ impl ServerCluster {
 
     // Stop node gracefully.
     pub fn stop_node(&mut self, node_id: u16) {
-        if let Some(node) = self.servers.remove(&node_id) {
-            // Force stop node to cover the case wal chunk recovery.
-            node.force_stop(false);
-        }
+        self.stop_node_force(node_id, false);
     }
 
-    // Stop node without flush rfengine dfs worker if force is true.
+    // Stop node without flush rfengine dfs worker if force is true. Used to cover
+    // the case wal chunk recovery.
     pub fn stop_node_force(&mut self, node_id: u16, force: bool) {
         if let Some(node) = self.servers.remove(&node_id) {
-            // Force stop node to cover the case wal chunk recovery.
+            let store_id = node.get_store_id();
+            info!("node stopping"; "node" => node_id, "store" => store_id, "force" => force);
+
+            let start_time = Instant::now_coarse();
             node.force_stop(force);
+            info!("node stopped"; "node" => node_id, "takes" => ?start_time.saturating_elapsed());
         }
     }
 
     pub fn restart_node(&mut self, node_id: u16, stop_dur: Duration, force: bool) {
-        let store_id = self.get_store_id(node_id);
         self.stop_node_force(node_id, force);
-        info!(
-            "node stopped"; "node" => node_id, "store" => store_id, "force" => force,
-        );
 
         std::thread::sleep(stop_dur);
         self.start_node(node_id, |_, _| {});
-        info!("node restarted"; "node" => node_id, "store" => store_id);
+        info!("node restarted"; "node" => node_id);
     }
 
     pub fn get_kvengine(&self, node_id: u16) -> kvengine::Engine {
@@ -557,6 +571,24 @@ impl ServerCluster {
         stats
     }
 
+    pub fn find_shard_with_stats<F>(&self, mut f: F) -> Option<(u64 /* store_id */, ShardStats)>
+    where
+        F: FnMut(u64 /* store_id */, &ShardStats) -> bool, // found
+    {
+        for server in self.servers.values() {
+            let store_id = server.get_store_id();
+            let kv_engine = server.get_kv_engine();
+            for shard in kv_engine.get_all_shard_id_vers() {
+                if let Some(stats) = kv_engine.get_shard_stat_opt(shard.id) {
+                    if f(store_id, &stats) {
+                        return Some((store_id, stats));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn get_shard_stats(&self, shard_id: u64) -> RegionShardStats {
         let mut stats = RegionShardStats::new(shard_id);
         for server in self.servers.values() {
@@ -751,7 +783,14 @@ impl ServerCluster {
                     freq_update_interval: ReadableDuration(opts.ia_freq_update_interval),
                     mem_cap: opts.ia_mem_cap.into(),
                     disk_cap: opts.ia_disk_cap.into(),
+                    table_meta_mtime_interval: ReadableDuration::secs(10),
                     ..Default::default()
+                },
+                local_gc: LocalGcConfig {
+                    interval: ReadableDuration::secs(10),
+                    meta_lifetime: ReadableDuration::secs(30),
+                    segment_interval: ReadableDuration::secs(0), // Run on every `interval`.
+                    segment_tmp_lifetime: ReadableDuration::secs(10),
                 },
                 ..Default::default()
             };
@@ -834,6 +873,89 @@ impl ServerCluster {
             Some(Arc::new(helper))
         }
     }
+
+    pub fn request_major_compaction(
+        &self,
+        target: MajorCompactionTarget,
+        allow_not_found: bool,
+        timeout: Duration,
+    ) {
+        let prefix = "major_compact=true";
+        let query = match &target {
+            MajorCompactionTarget::Keyspace(keyspace_id) => {
+                format!("{prefix}&keyspace_id={}", *keyspace_id)
+            }
+            MajorCompactionTarget::Region(region_id) => {
+                format!("{prefix}&region_id={}", *region_id)
+            }
+            MajorCompactionTarget::Table {
+                keyspace_id,
+                table_id,
+            } => format!(
+                "{prefix}&keyspace_id={}&table_id={}",
+                *keyspace_id, *table_id
+            ),
+        };
+
+        let pd_client = self.get_pure_pd_client();
+        let stores = pd_client.get_all_stores(true).unwrap();
+        let mut handles = vec![];
+        for store in stores {
+            let security_mgr = self.security_mgr.clone();
+            handles.push(tokio::spawn(Self::request_major_compaction_on_store(
+                security_mgr,
+                store,
+                query.clone(),
+                allow_not_found,
+                timeout,
+            )));
+        }
+        block_on(try_join_all(handles)).unwrap();
+    }
+
+    async fn request_major_compaction_on_store(
+        security_mgr: Arc<SecurityManager>,
+        store: Store,
+        query: String,
+        allow_not_found: bool,
+        timeout: Duration,
+    ) {
+        let store_id = store.id;
+        let uri = security_mgr
+            .build_uri(format!("{}/major-compact?{}", &store.status_address, query))
+            .unwrap();
+        try_wait_result_async(
+            || {
+                let query = query.to_string();
+                let uri = uri.clone();
+                let client = security_mgr.http_client(hyper::Client::builder()).unwrap();
+                Box::pin(async move {
+                    let req = Request::post(uri).body(Body::empty()).unwrap();
+                    let resp = client.request(req).await.map_err(|err| {
+                        warn!("request major compaction failed"; "query" => query, "store" => store_id, "err" => ?err);
+                        err
+                    })?;
+                    let status = resp.status();
+                    let is_success = status.is_success()
+                        || (allow_not_found && resp.status() == http::StatusCode::NOT_FOUND);
+                    let resp_data = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+                    assert!(
+                        is_success,
+                        "request major compaction failed: store {}, {:?}: {}",
+                        store_id,
+                        status,
+                        resp_data.to_str_lossy().as_ref()
+                    );
+                    Ok(())
+                })
+            },
+            timeout.as_secs() as usize,
+        )
+        .await
+        .unwrap_or_else(|err: hyper::Error| {
+            panic!("request major compaction failed: {:?}: {:?}", query, err);
+        });
+    }
 }
 
 impl Drop for ServerCluster {
@@ -842,7 +964,48 @@ impl Drop for ServerCluster {
     }
 }
 
-pub fn new_test_config(base_dir: &Path, node_id: u16, nodes_count: usize) -> TikvConfig {
+pub struct ServerClusterBuilder<F> {
+    nodes: Vec<u16>,
+    update_conf: F,
+    pd: Option<PdWrapper>,
+    memory_capacity_ratio: f64,
+}
+
+impl<F: Fn(u16, &mut TikvConfig)> ServerClusterBuilder<F> {
+    pub fn new(nodes: Vec<u16>, update_conf: F) -> Self {
+        Self {
+            nodes,
+            update_conf,
+            pd: None,
+            memory_capacity_ratio: 1.0,
+        }
+    }
+
+    pub fn pd(mut self, pd: PdWrapper) -> Self {
+        self.pd = Some(pd);
+        self
+    }
+
+    pub fn memory_capacity_ratio(mut self, ratio: f64) -> Self {
+        assert!(0.0 < ratio && ratio <= 1.0);
+        self.memory_capacity_ratio = ratio;
+        self
+    }
+
+    pub fn build(self) -> ServerCluster {
+        let pd = self
+            .pd
+            .unwrap_or_else(|| PdWrapper::new_test(0, &SecurityConfig::default(), None));
+        ServerCluster::new_opt(self.nodes, self.update_conf, pd, self.memory_capacity_ratio)
+    }
+}
+
+pub fn new_test_config(
+    base_dir: &Path,
+    node_id: u16,
+    nodes_count: usize,
+    memory_capacity_ratio: f64,
+) -> TikvConfig {
     let mut config = TikvConfig::default();
     config.storage.data_dir = format!("{}/{}", base_dir.to_str().unwrap(), node_id);
     config.storage.api_version = 2;
@@ -854,7 +1017,7 @@ pub fn new_test_config(base_dir: &Path, node_id: u16, nodes_count: usize) -> Tik
     config.server.grpc_keepalive_time = ReadableDuration::secs(1);
     config.server.grpc_keepalive_timeout = ReadableDuration::secs(1);
     config.dfs.zstd_compression_level = "3".to_string();
-    config.raft_store.raft_base_tick_interval = ReadableDuration::millis(50);
+    config.raft_store.raft_base_tick_interval = ReadableDuration::millis(50); // Note: affect rfstore::Config::from_old.
     config.raft_store.raft_election_timeout_ticks = 10;
     config.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(450);
     config.raft_store.split_region_check_tick_interval = ReadableDuration::millis(100);
@@ -876,7 +1039,7 @@ pub fn new_test_config(base_dir: &Path, node_id: u16, nodes_count: usize) -> Tik
     config.server.raft_client_initial_reconnect_backoff = ReadableDuration::millis(100);
     config.server.raft_client_max_backoff = ReadableDuration::millis(250);
 
-    update_config_by_total_mem(&mut config, nodes_count);
+    update_config_by_total_mem(&mut config, nodes_count, memory_capacity_ratio);
     config
         .storage
         .flow_control
@@ -885,8 +1048,13 @@ pub fn new_test_config(base_dir: &Path, node_id: u16, nodes_count: usize) -> Tik
     config
 }
 
-fn update_config_by_total_mem(config: &mut TikvConfig, nodes_count: usize) {
-    let total_mem = (SysQuota::memory_limit_in_bytes() / nodes_count as u64) as f64;
+fn update_config_by_total_mem(
+    config: &mut TikvConfig,
+    nodes_count: usize,
+    memory_capacity_ratio: f64,
+) {
+    let total_mem =
+        (SysQuota::memory_limit_in_bytes() / nodes_count as u64) as f64 * memory_capacity_ratio;
 
     config.storage.block_cache.capacity = Some(ReadableSize(
         (total_mem * tikv::config::BLOCK_CACHE_RATE) as u64,
@@ -1309,4 +1477,10 @@ impl RegionShardStats {
         }
         Ok(stats)
     }
+}
+
+pub enum MajorCompactionTarget {
+    Keyspace(u32),
+    Region(u64),
+    Table { keyspace_id: u32, table_id: i64 },
 }

@@ -2,9 +2,11 @@
 
 use std::{convert::TryInto, ops::Deref, sync::Arc};
 
+use aligned_vec::{avec, AVec};
 use bytes::{Buf, BufMut};
 use collections::HashMap;
 use protobuf::Message;
+use schema::schema::StorageClass;
 use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
 use tipb::ColumnInfo;
 
@@ -24,10 +26,6 @@ use crate::{
 
 pub const HANDLE_COL_ID: i32 = -1;
 pub(crate) const VERSION_COL_ID: i32 = -1024;
-
-pub const UNSPECIFIED_STORAGE_CLASS: u8 = 0;
-pub const STANDARD_STORAGE_CLASS: u8 = 1;
-pub const IA_STORAGE_CLASS: u8 = 2;
 
 pub const COLUMNAR_MAGIC: u32 = 0xc01e32ae;
 
@@ -87,9 +85,10 @@ impl SchemaBuf {
         self.columns.retain(|c| c.get_column_id() != handle_col_id);
     }
 
-    pub fn set_storage_class(&mut self, storage_class: u8) {
-        if storage_class > UNSPECIFIED_STORAGE_CLASS {
-            self.properties.set(STORAGE_CLASS_KEY, &[storage_class]);
+    pub fn set_storage_class(&mut self, storage_class: StorageClass) {
+        if storage_class.is_specified() {
+            self.properties
+                .set(STORAGE_CLASS_KEY, &storage_class.marshal());
         } else {
             self.properties.remove(STORAGE_CLASS_KEY)
         }
@@ -133,11 +132,8 @@ impl Schema {
             || !self.vector_indexes.is_empty()
     }
 
-    pub fn get_storage_class(&self) -> u8 {
-        self.properties
-            .get(STORAGE_CLASS_KEY)
-            .map(|v| v.first().copied().unwrap())
-            .unwrap_or_default()
+    pub fn get_storage_class(&self) -> StorageClass {
+        StorageClass::unmarshal(self.properties.get(STORAGE_CLASS_KEY).as_deref())
     }
 
     pub fn find_column_by_id(&self, id: i64) -> Option<&ColumnInfo> {
@@ -248,7 +244,7 @@ impl TableMeta {
             }
             columns.insert(col.col_info.get_column_id() as i32, Arc::new(col));
         }
-        let mut uncompressed_buf = vec![];
+        let mut uncompressed_buf = avec![];
         let compressed_handle_len = buf.get_u32_le() as usize;
         let compressed_handle_idx_buf = &buf[..compressed_handle_len];
         buf = &buf[compressed_handle_len..];
@@ -305,30 +301,192 @@ impl MinMaxIndex {
         self.has_value_marks.push(has_value as u8);
     }
 
-    pub(crate) fn length(&self) -> usize {
-        debug_assert_eq!(self.has_null_marks.len() * 2, self.min_max.length());
-        debug_assert_eq!(self.has_value_marks.len() * 2, self.min_max.length());
-        self.min_max.length() / 2
-    }
-
     pub(crate) fn parse(&mut self, mut buf: &[u8]) {
-        let length = buf.get_u32_le() as usize;
+        self.min_max.reset();
+        buf = self.min_max.parse(buf);
+        let length = self.min_max.length() / 2;
         self.has_null_marks.clear();
         self.has_null_marks.extend_from_slice(&buf[..length]);
         buf = &buf[length..];
         self.has_value_marks.clear();
         self.has_value_marks.extend_from_slice(&buf[..length]);
-        buf = &buf[length..];
-        self.min_max.reset();
-        self.min_max.parse(buf);
     }
 
     pub(crate) fn write_to(&self, buf: &mut Vec<u8>) {
         buf.clear();
-        buf.put_u32_le(self.length() as u32);
+        self.min_max.append_to(buf);
         buf.extend_from_slice(&self.has_null_marks);
         buf.extend_from_slice(&self.has_value_marks);
-        self.min_max.append_to(buf);
+    }
+
+    pub(crate) fn check_equal(
+        &self,
+        pack_idx: usize,
+        value: &[u8],
+        field_type: FieldTypeTp,
+        is_unsigned: bool,
+    ) -> bool {
+        if self.has_value_marks[pack_idx] == 0 {
+            return false;
+        }
+        let min = self.min_max.get_not_null_value(pack_idx * 2);
+        let max = self.min_max.get_not_null_value(pack_idx * 2 + 1);
+        // value >= min && value <= max
+        field_cmp(value, min, field_type, is_unsigned) >= std::cmp::Ordering::Equal
+            && field_cmp(value, max, field_type, is_unsigned) <= std::cmp::Ordering::Equal
+    }
+
+    pub(crate) fn check_less(
+        &self,
+        pack_idx: usize,
+        value: &[u8],
+        field_type: FieldTypeTp,
+        is_unsigned: bool,
+    ) -> bool {
+        if self.has_value_marks[pack_idx] == 0 {
+            return false;
+        }
+        let min = self.min_max.get_not_null_value(pack_idx * 2);
+        // value > min
+        field_cmp(value, min, field_type, is_unsigned) == std::cmp::Ordering::Greater
+    }
+
+    pub(crate) fn check_less_equal(
+        &self,
+        pack_idx: usize,
+        value: &[u8],
+        field_type: FieldTypeTp,
+        is_unsigned: bool,
+    ) -> bool {
+        if self.has_value_marks[pack_idx] == 0 {
+            return false;
+        }
+        let min = self.min_max.get_not_null_value(pack_idx * 2);
+        // value >= min
+        field_cmp(value, min, field_type, is_unsigned) >= std::cmp::Ordering::Equal
+    }
+
+    pub(crate) fn check_greater(
+        &self,
+        pack_idx: usize,
+        value: &[u8],
+        field_type: FieldTypeTp,
+        is_unsigned: bool,
+    ) -> bool {
+        if self.has_value_marks[pack_idx] == 0 {
+            return false;
+        }
+        let max = self.min_max.get_not_null_value(pack_idx * 2 + 1);
+        // value < max
+        field_cmp(value, max, field_type, is_unsigned) == std::cmp::Ordering::Less
+    }
+
+    pub(crate) fn check_greater_equal(
+        &self,
+        pack_idx: usize,
+        value: &[u8],
+        field_type: FieldTypeTp,
+        is_unsigned: bool,
+    ) -> bool {
+        if self.has_value_marks[pack_idx] == 0 {
+            return false;
+        }
+        let max = self.min_max.get_not_null_value(pack_idx * 2 + 1);
+        // value <= max
+        field_cmp(value, max, field_type, is_unsigned) <= std::cmp::Ordering::Equal
+    }
+
+    pub(crate) fn check_in(
+        &self,
+        pack_idx: usize,
+        values: &Vec<Vec<u8>>,
+        field_type: FieldTypeTp,
+        is_unsigned: bool,
+    ) -> bool {
+        if self.has_value_marks[pack_idx] == 0 {
+            return false;
+        }
+        for value in values {
+            if self.check_equal(pack_idx, value, field_type, is_unsigned) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn check_not_in(
+        &self,
+        pack_idx: usize,
+        values: &Vec<Vec<u8>>,
+        field_type: FieldTypeTp,
+        is_unsigned: bool,
+    ) -> bool {
+        if self.has_value_marks[pack_idx] == 0 {
+            return false;
+        }
+        !self.check_in(pack_idx, values, field_type, is_unsigned)
+    }
+
+    pub(crate) fn check_is_null(&self, pack_idx: usize) -> bool {
+        if self.has_value_marks[pack_idx] == 0 {
+            return false;
+        }
+        if self.has_null_marks[pack_idx] == 0 {
+            return false;
+        }
+        true
+    }
+}
+
+fn field_cmp(
+    mut a: &[u8],
+    mut b: &[u8],
+    field_type: FieldTypeTp,
+    is_unsigned: bool,
+) -> std::cmp::Ordering {
+    match field_type {
+        FieldTypeTp::Unspecified => {
+            panic!("field type is unspecified");
+        }
+        FieldTypeTp::Float | FieldTypeTp::Double => {
+            let a = a.get_f64_le();
+            let b = b.get_f64_le();
+            a.partial_cmp(&b).unwrap()
+        }
+        FieldTypeTp::Null => std::cmp::Ordering::Equal,
+        FieldTypeTp::Tiny
+        | FieldTypeTp::Short
+        | FieldTypeTp::Int24
+        | FieldTypeTp::Long
+        | FieldTypeTp::LongLong => {
+            if is_unsigned {
+                let a = a.get_u64_le();
+                let b = b.get_u64_le();
+                a.cmp(&b)
+            } else {
+                let a = a.get_i64_le();
+                let b = b.get_i64_le();
+                a.cmp(&b)
+            }
+        }
+        FieldTypeTp::Duration | FieldTypeTp::Year => {
+            let a = a.get_i64_le();
+            let b = b.get_i64_le();
+            a.cmp(&b)
+        }
+        FieldTypeTp::Timestamp
+        | FieldTypeTp::DateTime
+        | FieldTypeTp::Date
+        | FieldTypeTp::NewDate
+        | FieldTypeTp::Bit
+        | FieldTypeTp::Enum => {
+            let a = a.get_u64_le();
+            let b = b.get_u64_le();
+            a.cmp(&b)
+        }
+        _ => {
+            unimplemented!("field type is not supported");
+        }
     }
 }
 
@@ -375,7 +533,7 @@ impl ColumnMeta {
         let min_max_opt = if min_max_idx_len > 0 {
             let compressed_min_max_idx_buf = &buf[..min_max_idx_len];
             buf = &buf[min_max_idx_len..];
-            let mut uncompressed_min_max_buf = vec![];
+            let mut uncompressed_min_max_buf = avec![];
             decompress_pack(compressed_min_max_idx_buf, &mut uncompressed_min_max_buf);
             let mut min_max = MinMaxIndex::new(col_id, fixed_size, nullable);
             min_max.parse(&uncompressed_min_max_buf);
@@ -861,7 +1019,7 @@ impl ColumnBuffer {
         }
     }
 
-    pub(crate) fn parse(&mut self, mut uncompressed_pack: &[u8]) {
+    pub(crate) fn parse<'a>(&mut self, mut uncompressed_pack: &'a [u8]) -> &'a [u8] {
         let _pack_format = uncompressed_pack.get_u16();
         let _encoding_type = uncompressed_pack.get_u16();
         let length = uncompressed_pack.get_u32_le() as usize;
@@ -881,8 +1039,10 @@ impl ColumnBuffer {
         uncompressed_pack = &uncompressed_pack[data_end_offset..];
         if self.nullable {
             self.nulls.truncate(0);
-            self.nulls.extend_from_slice(uncompressed_pack);
+            self.nulls.extend_from_slice(&uncompressed_pack[..length]);
+            uncompressed_pack = &uncompressed_pack[length..]
         }
+        uncompressed_pack
     }
 
     pub(crate) fn write_to(&self, buf: &mut Vec<u8>) {
@@ -1262,7 +1422,7 @@ pub(crate) fn get_primary_key(col_info: &ColumnInfo) -> bool {
     col_info.flag().contains(FieldTypeFlag::PRIMARY_KEY)
 }
 
-pub(crate) fn decompress_pack(mut compressed_pack: &[u8], out_buf: &mut Vec<u8>) {
+pub(crate) fn decompress_pack(mut compressed_pack: &[u8], out_buf: &mut AVec<u8>) {
     let check_sum_offset = compressed_pack.len() - 4;
     let checksum = (&compressed_pack[check_sum_offset..]).get_u32_le();
     compressed_pack = &compressed_pack[..check_sum_offset];

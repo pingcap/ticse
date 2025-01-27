@@ -35,7 +35,7 @@ use test_cloud_server::{
     try_wait,
     txn::txn_file::TxnFileHelper,
     util::Mutation,
-    ServerCluster, TikvWorkerOptions,
+    ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
 };
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
@@ -75,7 +75,7 @@ fn test_txn_file_commands(#[case] enable_inner_key_off: bool) {
 
     // test rollback lock.
     let start_ts = client.get_ts().into_inner();
-    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300, enable_inner_key_off);
+    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300);
 
     let mut req = PrewriteRequest::new();
     req.set_context(ctx.clone());
@@ -150,7 +150,7 @@ fn test_txn_file_commands(#[case] enable_inner_key_off: bool) {
 
     // test rollback lock.
     let start_ts = client.get_ts().into_inner();
-    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300, enable_inner_key_off);
+    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300);
     let primary_lock = gen_key(0);
 
     let mut req = PrewriteRequest::new();
@@ -180,7 +180,7 @@ fn test_txn_file_commands(#[case] enable_inner_key_off: bool) {
 
     // test resolve lock.
     let start_ts = client.get_ts().into_inner();
-    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300, enable_inner_key_off);
+    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300);
     let primary_lock = gen_key(0);
 
     let mut req = PrewriteRequest::new();
@@ -210,7 +210,7 @@ fn test_txn_file_commands(#[case] enable_inner_key_off: bool) {
 
     // test resolve lock (batch).
     let start_ts = client.get_ts().into_inner();
-    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300, enable_inner_key_off);
+    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300);
     let primary_lock = gen_key(0);
 
     let mut req = PrewriteRequest::new();
@@ -244,7 +244,7 @@ fn test_txn_file_commands(#[case] enable_inner_key_off: bool) {
 
     // test success 2pc.
     let start_ts = client.get_ts().into_inner();
-    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300, enable_inner_key_off);
+    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 300);
     let primary_lock = gen_key(0);
 
     let mut req = PrewriteRequest::new();
@@ -330,14 +330,12 @@ fn test_txn_file_basic_impl(
         "enable_inner_key_off" => enable_inner_key_off,
         "write_method" => ?write_method,
         "cluster_id" => cluster_id);
-    let mut cluster = ServerCluster::new_opt(
-        node_ids,
-        |_, conf| {
-            conf.dfs = dfs_config.clone();
-            conf.enable_inner_key_offset = enable_inner_key_off;
-        },
-        pd_wrapper,
-    );
+    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.enable_inner_key_offset = enable_inner_key_off;
+    })
+    .pd(pd_wrapper)
+    .build();
     cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
     cluster.wait_region_replicated(&[], 3);
 
@@ -474,14 +472,12 @@ fn test_txn_file_split_merge(#[case] enable_inner_key_off: bool) {
 
     let node_ids = alloc_node_id_vec(NODES_COUNT);
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
-    let mut cluster = ServerCluster::new_opt(
-        node_ids,
-        |_, conf| {
-            conf.dfs = dfs_config.clone();
-            conf.enable_inner_key_offset = enable_inner_key_off;
-        },
-        pd_wrapper,
-    );
+    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.enable_inner_key_offset = enable_inner_key_off;
+    })
+    .pd(pd_wrapper)
+    .build();
     cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
     cluster.wait_region_replicated(&[], 3);
 
@@ -698,14 +694,12 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool, enable_inn
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let cluster_id = pd_wrapper.client().get_cluster_id().unwrap();
     info!("test_txn_file_abnormal_process"; "data_count" => data_count, "write_method" => ?write_method, "cluster_id" => cluster_id);
-    let mut cluster = ServerCluster::new_opt(
-        node_ids,
-        |_, conf| {
-            conf.dfs = dfs_config.clone();
-            conf.enable_inner_key_offset = enable_inner_key_off;
-        },
-        pd_wrapper,
-    );
+    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.enable_inner_key_offset = enable_inner_key_off;
+    })
+    .pd(pd_wrapper)
+    .build();
     cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
     cluster.wait_region_replicated(&[], 3);
 
@@ -1021,15 +1015,13 @@ fn test_txn_file_move_down(#[case] enable_inner_key_off: bool) {
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let cluster_id = pd_wrapper.client().get_cluster_id().unwrap();
     info!("test_txn_file_move_down"; "cluster_id" => cluster_id);
-    let mut cluster = ServerCluster::new_opt(
-        node_ids,
-        |_, conf| {
-            conf.dfs = dfs_config.clone();
-            conf.enable_inner_key_offset = enable_inner_key_off;
-            conf.kvengine.flush_split_l0 = true;
-        },
-        pd_wrapper,
-    );
+    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.enable_inner_key_offset = enable_inner_key_off;
+        conf.kvengine.flush_split_l0 = true;
+    })
+    .pd(pd_wrapper)
+    .build();
     cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
     cluster.wait_region_replicated(&[], 3);
 
@@ -1115,7 +1107,7 @@ fn test_txn_file_merge_impl(ranges: Vec<Range<usize>>, enable_inner_key_off: boo
     client.split_keyspace(KEYSPACE_ID);
 
     let start_ts = client.get_ts().into_inner();
-    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 500, enable_inner_key_off);
+    let chunk_ids = build_txn_files(&dfs, start_ts, 0, 500);
     assert_eq!(chunk_ids.len(), 5);
 
     let gen_key = generate_keyspace_key(KEYSPACE_ID);
@@ -1189,14 +1181,12 @@ fn test_commit_primary_region() {
 
     let node_ids = alloc_node_id_vec(NODES_COUNT);
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
-    let mut cluster = ServerCluster::new_opt(
-        node_ids,
-        |_, conf| {
-            conf.dfs = dfs_config.clone();
-            conf.enable_inner_key_offset = true;
-        },
-        pd_wrapper,
-    );
+    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.enable_inner_key_offset = true;
+    })
+    .pd(pd_wrapper)
+    .build();
     cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
     cluster.wait_region_replicated(&[], 3);
 
@@ -1286,17 +1276,10 @@ where
     (mutations, txn_muts)
 }
 
-fn build_txn_files(
-    dfs: &Arc<dyn Dfs>,
-    start_ts: u64,
-    start: usize,
-    end: usize,
-    enable_inner_key_off: bool,
-) -> Vec<u64> {
+fn build_txn_files(dfs: &Arc<dyn Dfs>, start_ts: u64, start: usize, end: usize) -> Vec<u64> {
     let mut chunk_ids = vec![];
     let mut chunk_id = start_ts + 1;
-    let mut txn_chunk_builder =
-        TxnChunkBuilder::new(chunk_id, 10, None, KEYSPACE_ID, enable_inner_key_off);
+    let mut txn_chunk_builder = TxnChunkBuilder::new(chunk_id, 10, None);
     for i in start..end {
         let key = i_to_tidb_key(i);
         let val = i_to_val(i);
@@ -1304,8 +1287,7 @@ fn build_txn_files(
         if (i + 1) % 100 == 0 {
             let mut data_buf = vec![];
             txn_chunk_builder.finish(&mut data_buf);
-            txn_chunk_builder =
-                TxnChunkBuilder::new(chunk_id, 10, None, KEYSPACE_ID, enable_inner_key_off);
+            txn_chunk_builder = TxnChunkBuilder::new(chunk_id, 10, None);
             let opts = dfs::Options::default().with_type(FileType::TxnChunk);
             dfs.get_runtime()
                 .block_on(dfs.create(chunk_id, Bytes::from(data_buf), opts))

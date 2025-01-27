@@ -18,6 +18,7 @@ use bytes::{Buf, Bytes};
 use collections::HashSet;
 use dashmap::mapref::entry::Entry;
 use kvenginepb as pb;
+use schema::schema::StorageClass;
 use slog_global::info;
 use tidb_query_datatype::codec::table::{
     decode_table_id, INDEX_PREFIX_SEP, TABLE_PREFIX, TABLE_PREFIX_KEY_LEN,
@@ -25,11 +26,7 @@ use tidb_query_datatype::codec::table::{
 use tikv_util::codec::{bytes::encode_bytes, number::NumberEncoder};
 
 use crate::{
-    table::{
-        columnar::{ColumnarLevels, IA_STORAGE_CLASS},
-        vector_index::VectorIndexes,
-        BoundedDataSet,
-    },
+    table::{columnar::ColumnarLevels, vector_index::VectorIndexes, BoundedDataSet},
     *,
 };
 
@@ -76,19 +73,19 @@ impl Engine {
                 split.get_keys(),
                 i,
             );
-            let range = if self.core.opts.enable_inner_key_offset
+            let (range, inner_key_off) = if self.core.opts.enable_inner_key_offset
                 && is_whole_keyspace_range(start_key, end_key)
             {
-                ShardRange::new(start_key, end_key, KEYSPACE_PREFIX_LEN)
+                (ShardRange::new(start_key, end_key), KEYSPACE_PREFIX_LEN)
             } else {
                 debug!(
                     "engine split";
                     "shard_id" => old_shard.id,
                     "start_key" => format!("{:?}", start_key),
                     "end_key" => format!("{:?}", end_key),
-                    "inner_key_off" => old_shard.inner_key_off
+                    "inner_key_off" => old_data.inner_key_off
                 );
-                ShardRange::new(start_key, end_key, old_shard.inner_key_off)
+                (ShardRange::new(start_key, end_key), old_data.inner_key_off)
             };
             // Note: properties of new shards are processed in `build_split_pb`.
             let mut new_shard = Shard::new(
@@ -96,6 +93,7 @@ impl Engine {
                 &new_shard_props[i],
                 new_ver,
                 range,
+                inner_key_off,
                 self.opts.clone(),
                 &self.master_key,
             );
@@ -244,7 +242,7 @@ impl Engine {
         let version = shard.load_mem_table_version();
         // Switch the old shard mem-table, so the first mem-table is always empty.
         // ignore the read-only mem-table to be flushed. let the new shard handle it.
-        self.switch_mem_table(shard, version, force_switch_mem_table);
+        self.switch_mem_table(shard, version, force_switch_mem_table, sequence);
         self.send_flush_msg(FlushMsg::Clear(shard.id));
         self.send_compact_msg(CompactMsg::Clear(IdVer::new(shard.id, shard.ver)));
     }
@@ -256,6 +254,11 @@ impl Engine {
         target_id: u64,
         target_ver: u64,
     ) -> Result<CheckMergeResult> {
+        if self.opts.ignore_columnar_table_load {
+            return Err(Error::CheckMerge(
+                "ignore_columnar_table_load is enabled, disable region merge".to_string(),
+            ));
+        }
         let source_shard = self.get_shard_with_ver(source_id, source_ver)?;
         if !source_shard.get_initial_flushed() {
             return Err(Error::CheckMerge("source not initial flushed".to_string()));
@@ -263,13 +266,15 @@ impl Engine {
         if source_shard.has_txn_file_locks() {
             return Err(Error::CheckMerge("source has txn file locks".to_string()));
         }
-        let source_storage_class = source_shard.get_property(STORAGE_CLASS_KEY);
+        let source_storage_class =
+            StorageClass::unmarshal(source_shard.get_property(STORAGE_CLASS_KEY).as_deref());
 
         let target_shard = self.get_shard_with_ver(target_id, target_ver)?;
         if !target_shard.get_initial_flushed() {
             return Err(Error::CheckMerge("target not initial flushed".to_string()));
         }
-        let target_storage_class = target_shard.get_property(STORAGE_CLASS_KEY);
+        let target_storage_class =
+            StorageClass::unmarshal(target_shard.get_property(STORAGE_CLASS_KEY).as_deref());
 
         let belongs_to_same_keyspace = ApiV2::is_belongs_to_same_keyspace(
             &source_shard.outer_start,
@@ -291,15 +296,11 @@ impl Engine {
                     .map(|k| k.cipher_text.clone());
 
         let inconsistent_storage_class = if belongs_to_same_keyspace {
-            if source_storage_class.is_none() && target_storage_class.is_none() {
+            if !source_storage_class.is_specified() && !target_storage_class.is_specified() {
                 false
             } else {
-                let source_ia = source_storage_class
-                    .map(|val| val.eq(&[IA_STORAGE_CLASS].to_vec()))
-                    .unwrap_or_default();
-                let target_ia = target_storage_class
-                    .map(|val| val.eq(&[IA_STORAGE_CLASS].to_vec()))
-                    .unwrap_or_default();
+                let source_ia = source_storage_class == StorageClass::Ia;
+                let target_ia = target_storage_class == StorageClass::Ia;
                 if source_ia && target_ia {
                     let source_table_prefix =
                         &source_shard.outer_start[0..KEYSPACE_PREFIX_LEN + 1 + 8];
@@ -311,7 +312,7 @@ impl Engine {
                 }
             }
         } else {
-            source_storage_class.is_some() || target_storage_class.is_some()
+            source_storage_class.is_specified() || target_storage_class.is_specified()
         };
 
         let (clear_source, clear_target) =
@@ -347,6 +348,22 @@ impl Engine {
             ));
         }
 
+        if !old_data.col_levels.unconverted_l0s.is_empty() {
+            warn!(
+                "{} prepare_merge denied, unconverted l0s : {:?}",
+                old_shard.tag(),
+                old_data
+                    .col_levels
+                    .unconverted_l0s
+                    .iter()
+                    .map(|l0| l0.id())
+                    .collect::<Vec<_>>()
+            );
+            return Err(Error::Other(
+                MERGE_REGION_WITH_UNCONVERTED_L0S_ERR_MSG.into(),
+            ));
+        }
+
         self.prepare_update_shard_version(&old_shard, sequence, true);
         let mut new_shard = self.new_shard_version(&old_shard, sequence);
         // source shard may have non-empty mem-table, we need to flush them before
@@ -377,6 +394,7 @@ impl Engine {
         sequence: u64,
     ) -> Result<()> {
         let old_shard = self.get_shard_with_ver(shard_id, shard_ver)?;
+        let inner_key_off = old_shard.get_data().inner_key_off;
         self.prepare_update_shard_version(&old_shard, sequence, true);
         let source_snap = source.get_snapshot();
 
@@ -411,6 +429,7 @@ impl Engine {
             old_shard.set_data_opt(
                 ShardData::new_empty(
                     old_shard.range.clone(),
+                    inner_key_off,
                     old_shard.get_data().limiter.clone(),
                 ),
                 false,
@@ -454,11 +473,6 @@ impl Engine {
         }
 
         let data = if !clear_source {
-            if clear_target {
-                // `inner_key_off` will be different when merge regions of different keyspaces.
-                new_shard.range.inner_key_off = source_snap.inner_key_off as usize;
-            }
-
             // merge source DEL_PREFIXES_KEY to new shard
             let source_del_prefixes =
                 get_shard_property(DEL_PREFIXES_KEY, source_snap.get_properties())
@@ -545,6 +559,10 @@ impl Engine {
             }
             let mut builder = ShardDataBuilder::new(old_data);
             builder.set_range(new_shard.range.clone());
+            if clear_target {
+                // `inner_key_off` will be different when merge regions of different keyspaces.
+                builder.set_inner_key_off(source_snap.inner_key_off as usize);
+            }
             builder.set_mem_tbls(mem_tbls);
             builder.set_l0_tbls(l0_tbls);
             builder.set_blob_tbls(blob_tbl_map);
@@ -589,11 +607,13 @@ impl Engine {
 
     pub(crate) fn new_shard_version(&self, old_shard: &Shard, sequence: u64) -> Shard {
         let engine_id = self.get_engine_id();
+        let inner_key_off = old_shard.get_data().inner_key_off;
         let new_shard = Shard::new(
             engine_id,
             &old_shard.properties.to_pb(old_shard.id),
             old_shard.ver + 1,
             old_shard.range.clone(),
+            inner_key_off,
             old_shard.opt.clone(),
             &self.master_key,
         );
