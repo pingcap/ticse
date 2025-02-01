@@ -105,7 +105,6 @@ impl StoreProgress {
 pub struct MergedEngine {
     ctx: MergedEngineContext,
     manifest: Manifest,
-    origins: HashMap<u64, RfEngine>,
     region_progresses: HashMap<u64, RegionProgress>,
     store_progresses: HashMap<u64, StoreProgress>,
     updated_regions: HashSet<u64>,
@@ -136,20 +135,18 @@ impl MergedEngine {
         }
         raft.set_engine_id(merged_store_id);
         let mut manifest = Manifest::open(&merged_dir).unwrap();
-        let (region_progresses, store_progresses, origins) = if manifest.store_progresses.is_empty()
-        {
-            let (region_progresses, store_progresses, origins) =
+        let (region_progresses, store_progresses) = if manifest.store_progresses.is_empty() {
+            let (region_progresses, store_progresses) =
                 Self::recover_from_backup(&ctx, &backup_meta, &raft).unwrap();
             manifest
                 .update_store_progresses(store_progresses.values(), store_progresses.len())
                 .unwrap();
-            (region_progresses, store_progresses, origins)
+            (region_progresses, store_progresses)
         } else {
             // TODO: load region progresses from RfEngine.
             (
                 Self::recover_from_merged_raft_engine(&raft).unwrap(),
                 manifest.store_progresses.clone(),
-                HashMap::new(),
             )
         };
         let mut preprocessors = HashMap::new();
@@ -176,7 +173,6 @@ impl MergedEngine {
         Self {
             ctx,
             manifest,
-            origins,
             region_progresses,
             store_progresses,
             updated_regions: HashSet::new(),
@@ -191,14 +187,10 @@ impl MergedEngine {
         ctx: &MergedEngineContext,
         backup_meta: &ClusterBackupMeta,
         merged_raft: &RfEngine,
-    ) -> Result<(
-        HashMap<u64, RegionProgress>,
-        HashMap<u64, StoreProgress>,
-        HashMap<u64, RfEngine>,
-    )> {
+    ) -> Result<(HashMap<u64, RegionProgress>, HashMap<u64, StoreProgress>)> {
         let mut region_progresses = HashMap::new();
         let mut store_progresses = HashMap::new();
-        let mut origins = HashMap::new();
+        let mut raftdb_pathes = Vec::new();
         for store in backup_meta.get_stores() {
             let store_progress = StoreProgress {
                 store_id: store.get_store_id(),
@@ -213,6 +205,7 @@ impl MergedEngine {
                 store_path.join("raft").to_str().unwrap().to_string();
             store_config.rfengine.lightweight_backup = false;
             let origin = Self::setup_raft_engine(ctx, backup_meta, store).unwrap();
+            raftdb_pathes.push(store_config.raft_store.raftdb_path);
             let region_peers_map = origin.get_region_peer_map();
             for (region_id, peer_id) in region_peers_map {
                 if region_id == 0 {
@@ -263,9 +256,14 @@ impl MergedEngine {
                 batch.truncate_raft_log(region_id, region_id, truncated_index);
                 merged_raft.write(batch).unwrap();
             }
-            origins.insert(store.store_id, origin);
         }
-        Ok((region_progresses, store_progresses, origins))
+        // destroy original raft engines
+        for raftdb_path in raftdb_pathes {
+            let raft_path = Path::new(&raftdb_path);
+            // clean up dir
+            std::fs::remove_dir_all(raft_path).unwrap();
+        }
+        Ok((region_progresses, store_progresses))
     }
 
     fn recover_from_merged_raft_engine(
@@ -402,23 +400,7 @@ impl MergedEngine {
         offset: u64,
         data: Bytes,
     ) -> Result<()> {
-        let origin = self.origins.get(&store_id);
-        let cur_offset = if let Some(origin_rfengine) = origin {
-            let (cur_epoch, cur_offset) = origin_rfengine.get_epoch_offset();
-            if cur_epoch != epoch_id || cur_offset != offset {
-                return Err(rfengine::Error::Other(format!(
-                    "{} epoch or offset mismatch, expect ({}, {}), got ({}, {}), wal_len: {}",
-                    store_id,
-                    epoch_id,
-                    offset,
-                    cur_epoch,
-                    cur_offset,
-                    data.len(),
-                ))
-                .into());
-            }
-            cur_offset
-        } else if let Some(store_progress) = self.store_progresses.get(&store_id) {
+        let cur_offset = if let Some(store_progress) = self.store_progresses.get(&store_id) {
             if store_progress.epoch != epoch_id || store_progress.offset != offset {
                 return Err(rfengine::Error::Other(format!(
                     "{} epoch or offset mismatch, expect ({}, {}), got ({}, {}), wal_len: {}",
@@ -478,9 +460,6 @@ impl MergedEngine {
                     }
                 });
                 self.updated_regions.insert(region_id);
-            }
-            if let Some(origin_rfengine) = origin {
-                origin_rfengine.write(origin_wb)?;
             }
         }
         let store_progress = self.store_progresses.entry(store_id).or_default();
