@@ -2103,8 +2103,8 @@ impl BackupCluster {
 
     fn inner_key_off(&self) -> usize {
         self.shards
-            .iter()
-            .map(|(_, shard)| shard.inner_key_off())
+            .values()
+            .map(|shard| shard.inner_key_off())
             .min()
             .unwrap()
     }
