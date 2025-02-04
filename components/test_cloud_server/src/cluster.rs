@@ -389,12 +389,13 @@ impl ServerCluster {
     }
 
     pub fn wait_region_replicated(&self, key: &[u8], replica_cnt: usize) {
+        let encoded_key = encode_bytes(key);
         for _ in 0..30 {
-            let region_info = match self.pd_client.get_region_info(key) {
+            let region_info = match self.pd_client.get_region_info(&encoded_key) {
                 Ok(region_info) => region_info,
                 Err(err) => {
                     // The region may not exist during split. Retry.
-                    warn!("get_region_info failed"; "key" => Value::key(key), "err" => ?err);
+                    warn!("get_region_info failed"; "key" => Value::key(key), "encoded" => Value::key(&encoded_key), "err" => ?err);
                     std::thread::sleep(Duration::from_millis(100));
                     continue;
                 }
