@@ -574,7 +574,10 @@ async fn must_split_region_for_keyspace(
     );
 }
 
-pub(crate) fn random_node_restart(cluster: &mut ServerCluster) {
+pub(crate) fn random_node_restart<F>(cluster: &mut ServerCluster, update_conf: F)
+where
+    F: Fn(u16, &mut TikvConfig),
+{
     let mut rng = rand::thread_rng();
 
     // Some regions would lose majority for a wile when the sleep duration is small.
@@ -585,7 +588,12 @@ pub(crate) fn random_node_restart(cluster: &mut ServerCluster) {
     let node_id = *nodes.choose(&mut rng).unwrap();
     let sleep_sec = rng.gen_range(0..3);
     let force_stop = rng.gen();
-    cluster.restart_node(node_id, Duration::from_secs(sleep_sec), force_stop);
+    cluster.restart_node(
+        node_id,
+        Duration::from_secs(sleep_sec),
+        force_stop,
+        update_conf,
+    );
     NODE_RESTART_COUNTER.fetch_add(1, Ordering::Relaxed);
 }
 

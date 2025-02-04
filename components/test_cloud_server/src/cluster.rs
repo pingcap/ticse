@@ -297,11 +297,14 @@ impl ServerCluster {
         }
     }
 
-    pub fn restart_node(&mut self, node_id: u16, stop_dur: Duration, force: bool) {
+    pub fn restart_node<F>(&mut self, node_id: u16, stop_dur: Duration, force: bool, update_conf: F)
+    where
+        F: Fn(u16, &mut TikvConfig),
+    {
         self.stop_node_force(node_id, force);
 
         std::thread::sleep(stop_dur);
-        self.start_node(node_id, |_, _| {});
+        self.start_node(node_id, update_conf);
         info!("node restarted"; "node" => node_id);
     }
 

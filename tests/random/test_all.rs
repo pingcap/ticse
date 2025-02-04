@@ -10,7 +10,7 @@ use cloud_encryption::KeyspaceEncryptionConfig;
 use futures::executor::block_on;
 use kvengine::{
     dfs::{self, DFSConfig, FileType, S3Fs},
-    table::{columnar::build_schema_file, sstable::BlockCacheType, ChecksumType},
+    table::{columnar::build_schema_file, ChecksumType},
 };
 use kvproto::pdpb::CheckPolicy;
 use load_data::task::LoadDataConfig;
@@ -70,18 +70,9 @@ fn test_random_all() {
         .build()
         .unwrap();
     let _guard = runtime.enter();
-    let mut rng = thread_rng();
 
-    let enable_inner_key_off: bool = rng.gen_bool(ENABLE_INNER_KEY_OFF_RATIO);
-    let block_cache_type: BlockCacheType = if rng.gen_ratio(1, 5) {
-        BlockCacheType::Moka
-    } else {
-        BlockCacheType::Quick
-    };
-    info!(
-        "enable_inner_key_off: {}, block_cache_type: {:?}",
-        enable_inner_key_off, block_cache_type
-    );
+    let switches = Switches::from_env();
+    info!("switches: {:?}", switches);
 
     // Prepare.
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("oss_");
@@ -91,8 +82,7 @@ fn test_random_all() {
         &security_conf,
         NODES_COUNT,
         INITIAL_KEYSPACE_COUNT,
-        enable_inner_key_off,
-        block_cache_type,
+        switches.enable_inner_key_off,
     );
     let pd_client = cluster.get_pd_client();
     let keyspace_manager = cluster.keyspace_manager().clone();
@@ -177,7 +167,7 @@ fn test_random_all() {
             restore_config.clone(),
             keyspace_manager.clone(),
             &s3fs,
-            enable_inner_key_off,
+            switches.enable_inner_key_off,
             TIMEOUT,
         ));
     }
@@ -247,7 +237,15 @@ fn test_random_all() {
     let start_time = Instant::now();
     while start_time.saturating_elapsed() < TIMEOUT {
         // Restart nodes.
-        random_node_restart(&mut cluster);
+        let update_conf = |_, conf: &mut TikvConfig| {
+            // Only update config of one store.
+            // It's similar to rolling restart.
+            if switches.update_inner_key_off {
+                conf.enable_inner_key_offset = true;
+                conf.kvengine.update_inner_key_offset = true;
+            }
+        };
+        random_node_restart(&mut cluster, update_conf);
     }
 
     // Finish.
@@ -334,7 +332,6 @@ fn prepare_cluster(
     nodes_count: usize,
     initial_keyspace_count: usize,
     enable_inner_key_off: bool,
-    block_cache_type: BlockCacheType,
 ) -> ServerCluster {
     let mut rng = rand::thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
@@ -383,7 +380,6 @@ fn prepare_cluster(
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
         conf.kvengine.flush_split_l0 = true;
         conf.kvengine.per_keyspace_configs = per_keyspace_configs.clone();
-        conf.kvengine.block_cache_type = block_cache_type;
 
         conf.storage.flow_control.enable = true;
         conf.storage.scheduler_worker_pool_size = cpu_cores;
@@ -396,7 +392,6 @@ fn prepare_cluster(
         alloc_node_id_vec(TIKV_WORKERS_COUNT),
         TikvWorkerOptions {
             cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
-            cop_block_cache_type: block_cache_type,
             ..Default::default()
         },
     );
@@ -530,4 +525,24 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count i
     check_drop_table();
 
     records_cnt
+}
+
+#[derive(Debug)]
+pub(crate) struct Switches {
+    pub enable_inner_key_off: bool,
+    pub update_inner_key_off: bool,
+}
+
+impl Switches {
+    pub fn from_env() -> Self {
+        let mut rng = thread_rng();
+
+        let enable_inner_key_off: bool = rng.gen_bool(ENABLE_INNER_KEY_OFF_RATIO);
+        let update_inner_key_off = !enable_inner_key_off && env_switch("UPDATE_INNER_KEY_OFF");
+
+        Self {
+            enable_inner_key_off,
+            update_inner_key_off,
+        }
+    }
 }
