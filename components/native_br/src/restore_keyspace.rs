@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
+use api_version::ApiV2;
 use bytes::Bytes;
 use cloud_encryption::{EncryptionKey, MasterKey};
 use cloud_server::{RestoreShardResponse, TikvServer};
@@ -2641,6 +2641,8 @@ impl PeerPreprocessor {
 #[cfg(test)]
 mod tests {
     use std::collections::{hash_map::Entry, BTreeMap};
+
+    use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 
     use super::*;
 
