@@ -33,17 +33,47 @@ lazy_static::lazy_static! {
 
 pub fn alloc_node_id() -> u16 {
     let node_id = if *IN_NEXTEST {
-        use rand::Rng;
-        // tikv-server port base: 21000, status port base: 25000, tikv-worker: 19000.
-        // See cluster.rs, `node_addr`, `node_status_addr`, `tikv_worker_addr`.
-        // TODO: get free port from OS.
-        rand::thread_rng().gen_range(0..=4000)
+        random_alloc_node_id()
     } else {
         NODE_ALLOCATOR.fetch_add(1, Ordering::Relaxed)
     };
 
     tikv_util::info!("allocated node_id {}", node_id);
     node_id
+}
+
+fn random_alloc_node_id() -> u16 {
+    use std::{
+        fs::{File, OpenOptions},
+        os::unix::io::AsRawFd,
+    };
+
+    use libc::{fcntl, flock, F_SETLK, F_WRLCK, SEEK_SET};
+    use rand::Rng;
+
+    lazy_static::lazy_static! {
+        static ref LOCK_FILE: File = OpenOptions::new().read(true).create(true).write(true).open(std::env::temp_dir().join("cse-alloc-node-id.lock")).unwrap();
+    }
+    let fd = LOCK_FILE.as_raw_fd();
+
+    loop {
+        // tikv-server port base: 21000, status port base: 25000, tikv-worker: 19000.
+        // See cluster.rs, `node_addr`, `node_status_addr`, `tikv_worker_addr`.
+        // TODO: get free port from OS.
+        let node_id = rand::thread_rng().gen_range(0..=4000);
+
+        let lock = flock {
+            l_type: F_WRLCK as i16,
+            l_whence: SEEK_SET as i16,
+            l_start: node_id as i64,
+            l_len: 1,
+            l_pid: 0,
+        };
+        let result = unsafe { fcntl(fd, F_SETLK, &lock) };
+        if result != -1 {
+            return node_id;
+        }
+    }
 }
 
 pub fn alloc_node_id_vec(count: usize) -> Vec<u16> {
