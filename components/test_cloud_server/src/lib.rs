@@ -66,10 +66,10 @@ fn random_alloc_node_id() -> u16 {
     let fd = LOCK_FILE.as_raw_fd();
 
     loop {
-        // tikv-server port base: 21000, status port base: 25000, tikv-worker: 19000.
+        // tikv-server port base: 21000, status port base: 25000, tikv-worker: 17000.
         // See cluster.rs, `node_addr`, `node_status_addr`, `tikv_worker_addr`.
         // TODO: get free port from OS.
-        let node_id = rand::thread_rng().gen_range(0..=4000);
+        let node_id = rand::thread_rng().gen_range(0..4000);
 
         if !ALLOCATED_NODE_IDS.lock().unwrap().insert(node_id) {
             continue;
