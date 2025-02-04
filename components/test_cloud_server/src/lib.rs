@@ -42,10 +42,18 @@ pub fn alloc_node_id() -> u16 {
     node_id
 }
 
+pub fn alloc_node_id_vec(count: usize) -> Vec<u16> {
+    let mut nodes = vec![];
+    nodes.resize_with(count, || alloc_node_id());
+    nodes
+}
+
 fn random_alloc_node_id() -> u16 {
     use std::{
+        collections::HashSet,
         fs::{File, OpenOptions},
         os::unix::io::AsRawFd,
+        sync::Mutex,
     };
 
     use libc::{fcntl, flock, F_SETLK, F_WRLCK, SEEK_SET};
@@ -53,6 +61,7 @@ fn random_alloc_node_id() -> u16 {
 
     lazy_static::lazy_static! {
         static ref LOCK_FILE: File = OpenOptions::new().read(true).create(true).write(true).open(std::env::temp_dir().join("cse-alloc-node-id.lock")).unwrap();
+        static ref ALLOCATED_NODE_IDS: Mutex<HashSet<u16>> = Mutex::new(HashSet::new());
     }
     let fd = LOCK_FILE.as_raw_fd();
 
@@ -62,6 +71,10 @@ fn random_alloc_node_id() -> u16 {
         // TODO: get free port from OS.
         let node_id = rand::thread_rng().gen_range(0..=4000);
 
+        if !ALLOCATED_NODE_IDS.lock().unwrap().insert(node_id) {
+            continue;
+        }
+
         let lock = flock {
             l_type: F_WRLCK as i16,
             l_whence: SEEK_SET as i16,
@@ -70,14 +83,10 @@ fn random_alloc_node_id() -> u16 {
             l_pid: 0,
         };
         let result = unsafe { fcntl(fd, F_SETLK, &lock) };
-        if result != -1 {
-            return node_id;
+        if result == -1 {
+            continue;
         }
-    }
-}
 
-pub fn alloc_node_id_vec(count: usize) -> Vec<u16> {
-    let mut nodes = vec![];
-    nodes.resize_with(count, || alloc_node_id());
-    nodes
+        return node_id;
+    }
 }
