@@ -83,6 +83,7 @@ fn random_alloc_node_id() -> u16 {
             l_pid: 0,
         };
         let result = unsafe { fcntl(fd, F_SETLK, &lock) };
+        // Ref: https://man7.org/linux/man-pages/man2/fcntl.2.html, RETURN VALUE
         if result == -1 {
             continue;
         }
