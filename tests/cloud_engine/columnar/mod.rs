@@ -477,13 +477,17 @@ fn test_sst_with_ia() {
     client.verify_data_with_ref_store();
 
     // Remove storage class property
+    let new_schema_file_data_2 =
+        build_schema_file(keyspace_id, new_schema_version, Vec::default(), 0);
+    let new_schema_file_id_2 = 102;
     dfs.get_runtime()
-        .block_on(send_schema_file_request_with_schema_version(
-            &status_addr,
-            keyspace_id,
-            0,
-            Some(new_schema_version),
-        ));
+        .block_on(dfs.create(new_schema_file_id_2, new_schema_file_data_2.into(), opts))
+        .unwrap();
+    dfs.get_runtime().block_on(send_schema_file_request(
+        &status_addr,
+        keyspace_id,
+        new_schema_file_id_2,
+    ));
     must_wait(
         || {
             let all_id_vers = kvengine.get_all_shard_id_vers();

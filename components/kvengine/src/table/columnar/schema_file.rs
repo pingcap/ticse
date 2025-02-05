@@ -157,24 +157,6 @@ impl SchemaFile {
             core: Arc::new(core),
         })
     }
-    pub fn empty_schema_file(keyspace_id: u32, schema_version: i64) -> table::Result<Self> {
-        if keyspace_id == 0 || schema_version == 0 {
-            return Err(table::Error::Other(format!(
-                "keyspace_id {} and schema_version {} cannot be 0",
-                keyspace_id, schema_version
-            )));
-        }
-        let core = SchemaFileCore {
-            file_id: 0,
-            keyspace_id,
-            version: schema_version,
-            restore_version: 0,
-            tables: HashMap::default(),
-        };
-        Ok(SchemaFile {
-            core: Arc::new(core),
-        })
-    }
 
     pub fn get_table(&self, table_id: i64) -> Option<&Schema> {
         self.core.tables.get(&table_id)

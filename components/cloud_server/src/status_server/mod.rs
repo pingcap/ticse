@@ -38,7 +38,6 @@ use hyper::{
 };
 use kvengine::{
     dfs::{DFSConfig, FileType},
-    table::columnar::SchemaFile,
     Shard, ShardStats, GLOBAL_SHARD_END_KEY,
 };
 use kvproto::{coprocessor::DelegateResponse, raft_serverpb::StoreIdent};
@@ -1619,24 +1618,19 @@ impl StatusServer {
                 return Ok(bad_request_resp("keyspace_id not found"));
             }
         };
-        let schema_version = get_uint_param(&query_pairs, "schema_version").unwrap_or_default();
-        let file_id = get_uint_param(&query_pairs, "file_id").unwrap_or_default();
-        if file_id == 0 && schema_version == 0 {
-            return Ok(bad_request_resp("file_id or schema_version not found"));
-        }
-
-        let schema_file = if file_id > 0 {
-            match engine.load_schema_file(file_id).await {
-                Ok(file) => file,
-                Err(e) => {
-                    let msg = format!("failed to load schema file {:?}", e);
-                    return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, msg));
-                }
+        let file_id = match get_uint_param(&query_pairs, "file_id") {
+            Some(file_id) => file_id,
+            None => {
+                return Ok(bad_request_resp("file_id not found"));
             }
-        } else {
-            SchemaFile::empty_schema_file(keyspace_id as u32, schema_version as i64).unwrap()
         };
-
+        let schema_file = match engine.load_schema_file(file_id).await {
+            Ok(file) => file,
+            Err(e) => {
+                let msg = format!("failed to load schema file {:?}", e);
+                return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, msg));
+            }
+        };
         let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id as u32);
         let (callback, future) = paired_future_callback();
         router.send_store_msg(StoreMsg::GetRegionsInRange {
