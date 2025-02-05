@@ -146,7 +146,12 @@ fn test_random_all() {
             TABLE_SCHEMA_ENABLE_RATIO,
             TIMEOUT,
         ),
-        spawn_major_compact(cluster.get_pd_client(), keyspace_manager.clone(), TIMEOUT),
+        spawn_major_compact(
+            cluster.get_pd_client(),
+            keyspace_manager.clone(),
+            switches.update_inner_key_off,
+            TIMEOUT,
+        ),
     ];
 
     let restore_config = RestoreConfig {
