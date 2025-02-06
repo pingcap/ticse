@@ -1139,6 +1139,7 @@ impl BackupCluster {
             let snap = meta.get_snapshot();
             if keyspace_start <= snap.get_outer_start() && snap.get_outer_end() <= keyspace_end {
                 let shard = Self::create_backup_shard(rf, store_id, region_id, peer_id, meta)?;
+                info!("{} collect_keyspace_shards", shard.tag(); "inner_key_off" => shard.inner_key_off());
                 prefix_shards.push(shard);
             }
         }
