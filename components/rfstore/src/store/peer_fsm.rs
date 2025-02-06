@@ -16,11 +16,9 @@ use bytes::Buf;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
-    table::columnar::{
-        SchemaFile, IA_STORAGE_CLASS, STANDARD_STORAGE_CLASS, UNSPECIFIED_STORAGE_CLASS,
-    },
-    CheckMergeResult, IdVer, Shard, TruncateTs, DEL_PREFIXES_KEY, MANUAL_MAJOR_COMPACTION,
-    MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE, TRUNCATE_TS_KEY,
+    table::columnar::SchemaFile, CheckMergeResult, IdVer, Shard, TruncateTs, DEL_PREFIXES_KEY,
+    MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE,
+    TRUNCATE_TS_KEY,
 };
 use kvproto::{
     import_sstpb::SwitchMode,
@@ -37,6 +35,7 @@ use raft::{self, eraftpb::MessageType, GetEntriesContext, Storage};
 use raft_proto::eraftpb;
 use raftstore::store::util;
 use rand::{thread_rng, Rng};
+use schema::schema::StorageClass;
 use tikv_util::{
     box_err,
     codec::bytes::decode_bytes,
@@ -1204,7 +1203,7 @@ impl<'a> PeerMsgHandler<'a> {
             let mut estimated_size = shard.get_estimated_size();
             let estimated_entries = shard.get_estimated_entries();
             let estimated_kv_size = shard.get_estimated_kv_size();
-            if shard.get_storage_class() == IA_STORAGE_CLASS {
+            if shard.get_storage_class() == StorageClass::Ia {
                 estimated_size = cmp::max(estimated_size, self.ctx.cfg.region_split_size.0);
             }
             // use 1 for empty size as 0 is for unknown size in PD.
@@ -1561,10 +1560,10 @@ impl<'a> PeerMsgHandler<'a> {
             let standard_storage_class_tables = schema_file.overlap_storage_class_tables(
                 &shard_meta.range.outer_start,
                 &shard_meta.range.outer_end,
-                STANDARD_STORAGE_CLASS,
+                StorageClass::Standard,
             );
             let rewrite_schema_file_without_standard = shard_meta.get_storage_class()
-                == STANDARD_STORAGE_CLASS
+                == StorageClass::Standard
                 && standard_storage_class_tables.is_empty();
             if !rewrite_schema_file_without_standard {
                 info!("{} skip stale schema file", tag);
@@ -1608,23 +1607,23 @@ impl<'a> PeerMsgHandler<'a> {
             }
             assert!(shard.get_checked_schema_ver() <= schema_file.get_version());
             if shard.get_checked_schema_ver() == schema_file.get_version() {
-                if shard.get_storage_class() != STANDARD_STORAGE_CLASS {
+                if shard.get_storage_class() != StorageClass::Standard {
                     return;
                 }
                 let standard_storage_class_tables = schema_file.overlap_storage_class_tables(
                     &shard.range.outer_start,
                     &shard.range.outer_end,
-                    STANDARD_STORAGE_CLASS,
+                    StorageClass::Standard,
                 );
                 if !standard_storage_class_tables.is_empty() {
                     return;
                 }
             }
         } else if shard_meta.schema_file_id == 0 {
-            if shard.get_storage_class() == UNSPECIFIED_STORAGE_CLASS {
+            if shard.get_storage_class() == StorageClass::Unspecified {
                 return;
             }
-            assert_eq!(shard.get_storage_class(), STANDARD_STORAGE_CLASS);
+            assert_eq!(shard.get_storage_class(), StorageClass::Standard);
         }
 
         if !self.ctx.global.schema_scheduler.is_busy() {

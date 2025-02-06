@@ -11,6 +11,7 @@ use std::{
 use bytes::Buf;
 use cloud_encryption::EncryptionKey;
 use kvenginepb as pb;
+use schema::schema::StorageClass;
 
 use crate::{
     context::PrepareType,
@@ -18,7 +19,7 @@ use crate::{
     meta::is_move_down,
     table::{
         blobtable::blobtable::BlobTable,
-        columnar::{ColumnarFile, ColumnarLevels, SchemaFile, UNSPECIFIED_STORAGE_CLASS},
+        columnar::{ColumnarFile, ColumnarLevels, SchemaFile},
         file::File,
         sstable::{BlockCache, L0Table, SsTable},
         vector_index::{VectorIndexFile, VectorIndexes},
@@ -955,12 +956,12 @@ impl EngineCore {
             info!("shard {} del storage class property", shard.tag());
             shard.del_property(STORAGE_CLASS_KEY);
             let mut pending_ops = shard.pending_ops.write().unwrap();
-            pending_ops.storage_class = UNSPECIFIED_STORAGE_CLASS;
+            pending_ops.storage_class = StorageClass::Unspecified;
             return;
         }
         shard.set_property(STORAGE_CLASS_KEY, cs.get_property_value());
         info!(
-            "shard {} set storage class to {}, reload files {}",
+            "shard {} set storage class to {:?}, reload files {}",
             shard.tag(),
             shard.get_storage_class(),
             cs.ln_tables.len(),

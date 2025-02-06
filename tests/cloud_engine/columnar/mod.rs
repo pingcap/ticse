@@ -26,8 +26,7 @@ use kvengine::{
         columnar,
         columnar::{
             build_schema_file, filter::TableScanCtx, new_int_handle_column_info,
-            new_version_column_info, ColumnarFilterReader, Schema, SchemaBuf, IA_STORAGE_CLASS,
-            STANDARD_STORAGE_CLASS, UNSPECIFIED_STORAGE_CLASS,
+            new_version_column_info, ColumnarFilterReader, Schema, SchemaBuf,
         },
         sstable::{BlockCache, BlockCacheType},
     },
@@ -37,6 +36,7 @@ use kvproto::coprocessor::DelegateResponse;
 use pd_client::PdClient;
 use protobuf::Message;
 use rand::Rng;
+use schema::schema::StorageClass;
 use test_cloud_server::{
     client::{CommitAction, MutateOptions},
     must_wait,
@@ -199,7 +199,7 @@ fn test_schema_file_with_storage_class() {
     for table_id in [table_ids[1], table_ids[3]] {
         let mut schema_buf = SchemaBuf::default();
         schema_buf.table_id = table_id;
-        schema_buf.set_storage_class(IA_STORAGE_CLASS);
+        schema_buf.set_storage_class(StorageClass::Ia);
         schemas.push(schema_buf.into());
     }
     let schema_version = 10;
@@ -224,7 +224,7 @@ fn test_schema_file_with_storage_class() {
             for &id_ver in &kvengine.get_all_shard_id_vers() {
                 let shard = kvengine.get_shard(id_ver.id).unwrap();
                 if shard.get_schema_file().is_some()
-                    && shard.get_storage_class() == IA_STORAGE_CLASS
+                    && shard.get_storage_class() == StorageClass::Ia
                 {
                     shard_with_ia_count += 1;
                 }
@@ -239,11 +239,11 @@ fn test_schema_file_with_storage_class() {
     let mut new_schemas = vec![];
     let mut schema_buf_0 = SchemaBuf::default();
     schema_buf_0.table_id = table_ids[1];
-    schema_buf_0.set_storage_class(IA_STORAGE_CLASS);
+    schema_buf_0.set_storage_class(StorageClass::Ia);
     new_schemas.push(schema_buf_0.into());
     let mut schema_buf_1 = SchemaBuf::default();
     schema_buf_1.table_id = table_ids[3];
-    schema_buf_1.set_storage_class(STANDARD_STORAGE_CLASS);
+    schema_buf_1.set_storage_class(StorageClass::Standard);
     new_schemas.push(schema_buf_1.into());
     let new_schema_version = 11;
     let new_schema_file_data = build_schema_file(keyspace_id, new_schema_version, new_schemas, 0);
@@ -264,9 +264,9 @@ fn test_schema_file_with_storage_class() {
             for &id_ver in &kvengine.get_all_shard_id_vers() {
                 let shard = kvengine.get_shard(id_ver.id).unwrap();
                 if shard.get_schema_file().is_some() {
-                    if shard.get_storage_class() == IA_STORAGE_CLASS {
+                    if shard.get_storage_class() == StorageClass::Ia {
                         shard_with_ia_count += 1;
-                    } else if shard.get_storage_class() == STANDARD_STORAGE_CLASS {
+                    } else if shard.get_storage_class() == StorageClass::Standard {
                         shard_with_standard_count += 1;
                     }
                 }
@@ -371,7 +371,7 @@ fn test_sst_with_ia() {
     // Change Standard files to IA
     let mut schema_buf = SchemaBuf::default();
     schema_buf.table_id = table_id;
-    schema_buf.set_storage_class(IA_STORAGE_CLASS);
+    schema_buf.set_storage_class(StorageClass::Ia);
     let schemas: Vec<Schema> = vec![schema_buf.into()];
     let schema_version = 10;
     let schema_file_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
@@ -444,7 +444,7 @@ fn test_sst_with_ia() {
     // Change IA files to Standard
     let mut schema_buf_1 = SchemaBuf::default();
     schema_buf_1.table_id = table_id;
-    schema_buf_1.set_storage_class(STANDARD_STORAGE_CLASS);
+    schema_buf_1.set_storage_class(StorageClass::Standard);
     let new_schemas: Vec<Schema> = vec![schema_buf_1.into()];
     let new_schema_version = 11;
     let new_schema_file_data = build_schema_file(keyspace_id, new_schema_version, new_schemas, 0);
@@ -493,7 +493,7 @@ fn test_sst_with_ia() {
             let all_id_vers = kvengine.get_all_shard_id_vers();
             for id_ver in all_id_vers {
                 if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
-                    if shard.get_storage_class() != UNSPECIFIED_STORAGE_CLASS {
+                    if shard.get_storage_class() != StorageClass::Unspecified {
                         return false;
                     }
                     assert!(shard.get_property(STORAGE_CLASS_KEY).is_none());
@@ -673,7 +673,7 @@ fn test_sst_and_columnar_with_ia() {
         .block_on(create_keyspace_and_split_tables(&mut cluster, keyspace_id));
     let table_id = table_ids[1];
     let mut schema_buf = build_columnar_schema_buf(table_id);
-    schema_buf.set_storage_class(IA_STORAGE_CLASS);
+    schema_buf.set_storage_class(StorageClass::Ia);
     let schemas: Vec<Schema> = vec![schema_buf.clone().into()];
     let schema = schemas[0].clone();
     let schema_version = 10;
@@ -780,7 +780,7 @@ fn test_sst_and_columnar_with_ia() {
 
     // Change IA files to Standard
     let mut schema_buf_1 = schema_buf.clone();
-    schema_buf_1.set_storage_class(STANDARD_STORAGE_CLASS);
+    schema_buf_1.set_storage_class(StorageClass::Standard);
     let new_schemas: Vec<Schema> = vec![schema_buf_1.into()];
     let new_schema_version = 11;
     let new_schema_file_data = build_schema_file(keyspace_id, new_schema_version, new_schemas, 0);
@@ -799,7 +799,7 @@ fn test_sst_and_columnar_with_ia() {
             for id_ver in all_id_vers {
                 if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
                     if shard.get_schema_file().is_some()
-                        && shard.get_storage_class() == STANDARD_STORAGE_CLASS
+                        && shard.get_storage_class() == StorageClass::Standard
                     {
                         let (_, sst_ia_file_ids) = shard.get_local_sst_files();
                         assert!(sst_ia_file_ids.is_empty());
@@ -816,7 +816,7 @@ fn test_sst_and_columnar_with_ia() {
 
     // Remove storage class property
     let mut schema_buf_2 = schema_buf.clone();
-    schema_buf_2.set_storage_class(UNSPECIFIED_STORAGE_CLASS);
+    schema_buf_2.set_storage_class(StorageClass::Unspecified);
     let new_schemas_2: Vec<Schema> = vec![schema_buf_2.into()];
     let new_schema_version_2 = new_schema_version;
     let new_schema_file_data_2 =
@@ -836,7 +836,7 @@ fn test_sst_and_columnar_with_ia() {
             for id_ver in all_id_vers {
                 if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
                     if shard.get_schema_file().is_some()
-                        && shard.get_storage_class() == UNSPECIFIED_STORAGE_CLASS
+                        && shard.get_storage_class() == StorageClass::Unspecified
                     {
                         assert!(shard.get_property(STORAGE_CLASS_KEY).is_none());
                         let (_, sst_ia_file_ids) = shard.get_local_sst_files();
@@ -1287,13 +1287,12 @@ fn test_columnar_ia_file() {
         .build()
         .unwrap();
     let s3fs = S3Fs::new_from_config(dfs_config);
-    let ia_mgr = runtime
-        .block_on(IaManager::new(
-            options,
-            Arc::new(s3fs.clone()),
-            runtime.handle().clone().into(),
-        ))
-        .unwrap();
+    let ia_mgr = IaManager::new(
+        options,
+        Arc::new(s3fs.clone()),
+        runtime.handle().clone().into(),
+    )
+    .unwrap();
     let ia_ctx = IaCtx::Enabled(ia_mgr, Arc::new(local_path));
     let snap_ctx = SnapCtx {
         dfs: dfs.clone(),

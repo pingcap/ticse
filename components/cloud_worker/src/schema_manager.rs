@@ -22,8 +22,7 @@ use kvengine::{
         columnar,
         columnar::{
             new_common_handle_column_info, new_int_handle_column_info, new_version_column_info,
-            Schema, SchemaBuf, SchemaFile, VectorIndexDef, IA_STORAGE_CLASS,
-            STANDARD_STORAGE_CLASS, UNSPECIFIED_STORAGE_CLASS,
+            Schema, SchemaBuf, SchemaFile, VectorIndexDef,
         },
         file::{File, LocalFile},
         ChecksumType, NO_COMPRESSION,
@@ -34,7 +33,7 @@ use kvproto::metapb::Store;
 use native_br::common::send_request_to_store_with_retry;
 use rfstore::store::PdIdAllocator;
 use schema::schema::{
-    convert_column_infos_to_tipb, ColumnInfo, IndexInfo, TableInfo, VectorIndexInfo,
+    convert_column_infos_to_tipb, ColumnInfo, IndexInfo, StorageClass, TableInfo, VectorIndexInfo,
 };
 use security::{SecurityConfig, SecurityManager};
 use tidb_query_datatype::VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC;
@@ -484,7 +483,7 @@ impl SchemaManager {
                         if shard_stats.checked_schema_version != schema_file.get_version() {
                             continue;
                         }
-                        if shard_stats.storage_class != STANDARD_STORAGE_CLASS {
+                        if shard_stats.storage_class != StorageClass::Standard {
                             continue;
                         }
                         let start_key = shard_stats.start.to_vec();
@@ -493,7 +492,7 @@ impl SchemaManager {
                             .overlap_storage_class_tables(
                                 &start_key,
                                 &end_key,
-                                STANDARD_STORAGE_CLASS,
+                                StorageClass::Standard,
                             );
                         assert_eq!(standard_storage_class_tables.len(), 1);
                         completed_standard_tables
@@ -763,8 +762,8 @@ impl SchemaManager {
                     // If the old specified storage class table is changed to unspecified
                     // storage class, the table should be updated to the standard storage class.
                     let mut schema_buf = table_info_to_schema_buf(&ti);
-                    assert_eq!(schema_buf.get_storage_class(), UNSPECIFIED_STORAGE_CLASS);
-                    schema_buf.set_storage_class(STANDARD_STORAGE_CLASS);
+                    assert_eq!(schema_buf.get_storage_class(), StorageClass::Unspecified);
+                    schema_buf.set_storage_class(StorageClass::Standard);
                     let schema = schema_buf.into();
                     if !old_schema.eq(&schema) {
                         schemas.push(schema);
@@ -819,12 +818,7 @@ fn table_info_to_schema(ti: &TableInfo) -> Schema {
 }
 
 fn table_info_to_schema_buf(ti: &TableInfo) -> SchemaBuf {
-    let mut storage_class = UNSPECIFIED_STORAGE_CLASS;
-    if let Some(storage_class_str) = ti.storage_class() {
-        if storage_class_str.eq("IA") {
-            storage_class = IA_STORAGE_CLASS
-        }
-    }
+    let storage_class = ti.storage_class();
     if !ti.with_columnar() {
         let mut schema_buf = SchemaBuf::default();
         schema_buf.table_id = ti.id;
