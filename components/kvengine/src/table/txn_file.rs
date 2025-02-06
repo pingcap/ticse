@@ -310,10 +310,12 @@ impl TxnFile {
     }
 
     /// `f`: Return false to stop iteration.
-    pub fn iter_check_constraint_keys<F>(&self, bound: DataBound<'_>, mut f: F)
-    where
-        F: FnMut(InnerKey<'_>) -> bool,
-    {
+    #[maybe_async::both]
+    pub async fn iter_check_constraint_keys<C: ConstraintChecker>(
+        &self,
+        bound: DataBound<'_>,
+        checker: &mut C,
+    ) {
         if self.is_empty() {
             return;
         }
@@ -325,7 +327,10 @@ impl TxnFile {
             if !chunk.has_constraint() || chunk.data_bound().less_than_key(bound.lower_bound) {
                 continue;
             }
-            if !chunk.iter_check_constraint_keys(seek_key.take(), bound, &mut f) {
+            if !chunk
+                .iter_check_constraint_keys(seek_key.take(), bound, checker)
+                .await
+            {
                 return;
             }
         }
@@ -349,6 +354,13 @@ impl Deref for TxnFile {
     fn deref(&self) -> &Self::Target {
         &self.inner
     }
+}
+
+#[maybe_async::async_trait]
+pub trait ConstraintChecker {
+    /// Return false to indicate that constraint is violated and stop iteration.
+    #[maybe_async]
+    async fn check(&mut self, key: InnerKey<'_>) -> bool;
 }
 
 pub struct TxnFileInner {
@@ -484,16 +496,14 @@ impl TxnChunk {
 
     /// Return false to stop outer iteration.
     ///
-    /// `f`: Return false to stop iteration.
-    pub fn iter_check_constraint_keys<F>(
+    /// `checker`: Return false to stop iteration.
+    #[maybe_async::both]
+    pub async fn iter_check_constraint_keys<C: ConstraintChecker>(
         &self,
         mut seek_key: Option<InnerKey<'_>>,
         bound: DataBound<'_>,
-        mut f: F,
-    ) -> bool
-    where
-        F: FnMut(InnerKey<'_>) -> bool,
-    {
+        checker: &mut C,
+    ) -> bool {
         let mut iter = TxnChunkIterator::new(self.clone(), false);
         let start_block = if let Some(key) = seek_key {
             self.index.seek_block(key).saturating_sub(1)
@@ -518,7 +528,7 @@ impl TxnChunk {
                 }
 
                 if (iter.block_iter.op == OP_INSERT || iter.block_iter.op == OP_CHECK_NOT_EXIST)
-                    && !f(iter.key())
+                    && !checker.check(iter.key()).await
                 {
                     return false;
                 }

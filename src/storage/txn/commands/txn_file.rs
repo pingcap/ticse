@@ -240,17 +240,23 @@ impl TxnFileCommand {
         None
     }
 
-    fn get_conflict_write(&self, snap_access: &SnapAccess) -> Option<(Vec<u8>, UserMeta)> {
-        if let Some((key, um)) = snap_access.get_txn_file_conflict_write(&self.txn_file) {
+    #[maybe_async::both]
+    async fn get_conflict_write(&self, snap_access: &SnapAccess) -> Option<(Vec<u8>, UserMeta)> {
+        if let Some((key, um)) = snap_access
+            .get_txn_file_conflict_write(&self.txn_file)
+            .await
+        {
             return Some((key, um));
         }
         None
     }
 
     // TODO: choose best match algorithm based on stats.
-    fn check_constraint(&self, snap_access: &SnapAccess) -> crate::storage::mvcc::Result<()> {
-        if let Some(already_exist_key) =
-            snap_access.check_txn_file_constraint(&self.txn_file, self.ts().into_inner())
+    #[maybe_async::both]
+    async fn check_constraint(&self, snap_access: &SnapAccess) -> crate::storage::mvcc::Result<()> {
+        if let Some(already_exist_key) = snap_access
+            .check_txn_file_constraint(&self.txn_file, self.ts().into_inner())
+            .await
         {
             return Err(ErrorInner::AlreadyExist {
                 key: already_exist_key,
@@ -260,9 +266,9 @@ impl TxnFileCommand {
         Ok(())
     }
 
+    #[maybe_async::both]
     #[allow(dead_code)]
-    // TODO: support async (for write process).
-    fn check_constraint_by_linear_match(
+    async fn check_constraint_by_linear_match(
         &self,
         snap_access: &SnapAccess,
     ) -> crate::storage::mvcc::Result<()> {
@@ -278,9 +284,10 @@ impl TxnFileCommand {
         let mut end_key = prefix.to_vec();
         end_key.extend_from_slice(self.txn_file.biggest().deref());
         end_key.push(0);
-        let mut snap_iter =
-            snap_access.new_iterator(WRITE_CF, false, false, Some(self.ts().into_inner()), true);
-        snap_iter.set_range(start_key.into(), end_key.into());
+        let mut snap_iter = snap_access
+            .new_iterator(WRITE_CF, false, false, Some(self.ts().into_inner()), true)
+            .await;
+        snap_iter.set_range(start_key.into(), end_key.into()).await;
         txn_file_iter.rewind();
         while txn_file_iter.valid() && snap_iter.valid() {
             let txn_key = txn_file_iter.key();
@@ -288,7 +295,7 @@ impl TxnFileCommand {
             let txn_op = txn_file_iter.get_op();
             match &snap_key[prefix_len..].cmp(txn_key.deref()) {
                 Ordering::Less => {
-                    snap_iter.next();
+                    snap_iter.next().await;
                 }
                 Ordering::Equal => {
                     if !snap_iter.val().is_empty()
@@ -299,7 +306,7 @@ impl TxnFileCommand {
                         }
                         .into());
                     }
-                    snap_iter.next();
+                    snap_iter.next().await;
                     txn_file_iter.next();
                 }
                 Ordering::Greater => {
@@ -354,7 +361,8 @@ impl TxnFileCommand {
         Ok(false)
     }
 
-    fn process_prewrite(
+    #[maybe_async::both]
+    async fn process_prewrite(
         &mut self,
         snap_access: &SnapAccess,
     ) -> crate::storage::mvcc::Result<ProcessResult> {
@@ -390,7 +398,7 @@ impl TxnFileCommand {
                 }
                 .into());
             }
-            if let Some((key, conflict_um)) = self.get_conflict_write(snap_access) {
+            if let Some((key, conflict_um)) = self.get_conflict_write(snap_access).await {
                 let lock_prefix = self.lock_prefix.as_ref().unwrap();
                 return Err(ErrorInner::WriteConflict {
                     start_ts: self.ts(),
@@ -403,7 +411,7 @@ impl TxnFileCommand {
                 .into());
             }
             if self.txn_file.get_inserts() + self.txn_file.get_check_not_exists() > 0 {
-                self.check_constraint(snap_access)?;
+                self.check_constraint(snap_access).await?;
             }
             self.modified = true;
         }
@@ -900,8 +908,10 @@ impl CommandExt for TxnFileCommand {
     }
 }
 
-impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for TxnFileCommand {
-    fn process_write(
+#[maybe_async::async_trait]
+impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileCommand {
+    #[maybe_async]
+    async fn process_write(
         mut self,
         snapshot: S,
         _context: WriteContext<'_, L>,
@@ -912,7 +922,7 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for TxnFileCommand {
         debug!("txn file process write"; "cmd" => ?cmd, "txn_file_ref" => ?self.txn_file_ref, "ctx" => ?ctx, "snap" => ?snap);
 
         let pr = match *cmd {
-            Command::Prewrite(_) => self.process_prewrite(snap)?,
+            Command::Prewrite(_) => self.process_prewrite(snap).await?,
             Command::Commit(commit) => {
                 self.process_commit(snap, commit.commit_ts, Some(commit.keys))?
             }
