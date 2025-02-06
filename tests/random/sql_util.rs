@@ -32,17 +32,15 @@ const RETRYABLE_DB_ERR_MSGS: &[&str] = &[
 ];
 
 const RETRYABLE_TSO_ERR_MSGS: &[&str] = &[
-    "127.0.0.1:2479: read: connection reset by peer",
-    "127.0.0.1:2489: read: connection reset by peer",
-    "create TSO stream failed, retry timeout",
-    "encountered TSO stream being closed unexpectedly",
-    "generate timestamp failed, requested pd is not leader of cluster",
+    "server not started", // TSO service is stopping.
+    "requested pd is not leader of cluster",
 ];
 
 pub(crate) fn is_db_error_retryable(err: &sqlx::Error) -> bool {
     match err {
         sqlx::Error::Database(db_err) => RETRYABLE_DB_ERR_MSGS
             .iter()
+            .chain(RETRYABLE_TSO_ERR_MSGS.iter())
             .any(|msg| db_err.message().contains(msg)),
         sqlx::Error::Io(_) => true,
         _ => false,
