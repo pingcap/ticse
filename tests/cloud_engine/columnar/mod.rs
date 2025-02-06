@@ -1522,24 +1522,11 @@ fn build_columnar_schema_buf(table_id: i64) -> SchemaBuf {
 }
 
 async fn send_schema_file_request(status_addr: &str, keyspace_id: u32, schema_file_id: u64) {
-    send_schema_file_request_with_schema_version(status_addr, keyspace_id, schema_file_id, None)
-        .await
-}
-
-async fn send_schema_file_request_with_schema_version(
-    status_addr: &str,
-    keyspace_id: u32,
-    schema_file_id: u64,
-    schema_version: Option<i64>,
-) {
-    let schema_version = schema_version
-        .map(|schema_version| format!("&schema_version={}", schema_version))
-        .unwrap_or_default();
     let request = hyper::http::Request::builder()
         .method(http::method::Method::POST)
         .uri(format!(
-            "http://{}/schema_file?keyspace_id={}&file_id={}{}",
-            status_addr, keyspace_id, schema_file_id, schema_version
+            "http://{}/schema_file?keyspace_id={}&file_id={}",
+            status_addr, keyspace_id, schema_file_id
         ))
         .body(Body::empty())
         .unwrap();
