@@ -248,7 +248,8 @@ fn random_str(rng: &mut ThreadRng, len: usize, is_var: bool) -> String {
 fn generate_insert_sqls(max_count: usize) -> Vec<String> {
     let mut rng = rand::thread_rng();
     let count = rng.gen_range(1..=max_count);
-    let int_col: i32 = rng.gen();
+    // Use a small range for easy match in where condition.
+    let int_col: i32 = rng.gen_range(-100..300);
     let smallint_col: i16 = rng.gen();
     let tinyint_col: i8 = rng.gen();
     let mediumint_col: i16 = rng.gen();
@@ -274,7 +275,7 @@ fn generate_insert_sqls(max_count: usize) -> Vec<String> {
     let time_col = naive_time.to_string();
     let year_col = rng.gen_range(2000..2100).to_string();
     let char_col = random_str(&mut rng, 10, false);
-    let varchar_col = random_str(&mut rng, 255, true);
+    let varchar_col = random_str(&mut rng, 2, true);
     let text_col = random_str(&mut rng, 255, true);
     let mediumtext_col = random_str(&mut rng, 512, true);
     let longtext_col = random_str(&mut rng, 1024, true);
@@ -722,12 +723,12 @@ fn generate_column_condition(column: &str, column_type: &str) -> String {
     match column_type {
         "int" | "bigint" => match op {
             ComparisonOp::Between => {
-                let v1 = rng.gen_range(-1000..1000);
-                let v2 = rng.gen_range(v1..v1 + 2000);
+                let v1 = rng.gen_range(-100..100);
+                let v2 = rng.gen_range(v1..v1 + 200);
                 format!("{} BETWEEN {} AND {}", column, v1, v2)
             }
             ComparisonOp::In => {
-                let values: Vec<i32> = (0..3).map(|_| rng.gen_range(-1000..1000)).collect();
+                let values: Vec<i32> = (0..3).map(|_| rng.gen_range(-100..100)).collect();
                 format!(
                     "{} IN ({})",
                     column,
@@ -744,20 +745,20 @@ fn generate_column_condition(column: &str, column_type: &str) -> String {
             ComparisonOp::Like => format!("{} LIKE '%{}%'", column, random_str(&mut rng, 2, true)),
             ComparisonOp::In => {
                 let values: Vec<String> = (0..3)
-                    .map(|_| format!("'{}'", random_str(&mut rng, 5, true)))
+                    .map(|_| format!("'{}'", random_str(&mut rng, 2, true)))
                     .collect();
                 format!("{} IN ({})", column, values.join(","))
             }
             ComparisonOp::Between => {
-                let v1 = random_str(&mut rng, 10, true);
-                let v2 = random_str(&mut rng, 10, true);
+                let v1 = random_str(&mut rng, 2, true);
+                let v2 = random_str(&mut rng, 2, true);
                 format!("{} BETWEEN '{}' AND '{}'", column, v1, v2)
             }
             _ => format!(
                 "{} {} '{}'",
                 column,
                 op.as_str(),
-                random_str(&mut rng, 10, true)
+                random_str(&mut rng, 2, true)
             ),
         },
         "datetime" => match op {
