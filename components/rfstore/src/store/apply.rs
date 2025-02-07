@@ -705,16 +705,23 @@ impl Applier {
             }
             TYPE_ENGINE_META => {
                 let cs = cl.get_change_set().unwrap();
-                if is_property_change_set(&cs) {
-                    wb.set_property(cs.get_property_key(), cs.get_property_value());
-                }
-                if cs.has_major_compaction()
-                    && cs.get_major_compaction().get_update_inner_key_offset()
-                {
-                    wb.set_update_inner_key_offset();
-                    // When inner key offset is updated, the size of mem table will be changed.
-                    // So we need to clear the cached mem table state.
-                    self.clear_mem_table_state();
+                let current_ver = self.region.get_region_epoch().version;
+                if cs.shard_ver == current_ver {
+                    if is_property_change_set(&cs) {
+                        wb.set_property(cs.get_property_key(), cs.get_property_value());
+                    }
+                    if cs.has_major_compaction()
+                        && cs.get_major_compaction().get_update_inner_key_offset()
+                    {
+                        info!("{} exec custom log: update inner key offset", self.tag(); "log_index" => log_index);
+                        wb.set_update_inner_key_offset();
+                        // When inner key offset is updated, the size of mem table will be changed.
+                        // So we need to clear the cached mem table state.
+                        self.clear_mem_table_state();
+                    }
+                } else {
+                    warn!("{} exec custom log: shard version not match", self.tag();
+                        "cs.ver" => cs.shard_ver, "log_index" => log_index);
                 }
             }
             TYPE_RESOLVE_LOCK => cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
