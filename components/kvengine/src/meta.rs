@@ -590,15 +590,9 @@ impl ShardMeta {
         if self
             .properties
             .get_inner_key_off_update_seq()
-            .is_some_and(|update_seq| update_seq < self.data_sequence)
+            .is_some_and(|update_seq| update_seq <= self.data_sequence)
         {
-            let prev = self.del_property(INNER_KEY_OFFSET_UPDATE_SEQ_KEY);
-            let update_seq = prev.map(|mut x| x.get_u64_le()).unwrap_or_default();
-            info!(
-                "{} apply flush: remove inner key offset update seq property: {}",
-                self.tag(),
-                update_seq
-            );
+            self.remove_inner_key_off_update_seq_property();
         }
     }
 
@@ -614,13 +608,13 @@ impl ShardMeta {
 
         if let Some(update_seq) = new_meta.properties.get_inner_key_off_update_seq() {
             debug_assert!(
-                update_seq < new_meta.data_sequence,
+                update_seq <= new_meta.data_sequence,
                 "{} meta {:?} cs {:?}",
                 self.tag(),
                 self,
                 cs
             );
-            new_meta.del_property(INNER_KEY_OFFSET_UPDATE_SEQ_KEY);
+            self.remove_inner_key_off_update_seq_property();
         }
 
         info!("{} apply_initial_flush", self.tag();
@@ -629,6 +623,16 @@ impl ShardMeta {
             "columnar_snap_version" => new_meta.columnar_snap_version,
             "max_ts" => new_meta.max_ts);
         *self = new_meta;
+    }
+
+    fn remove_inner_key_off_update_seq_property(&mut self) {
+        let prev = self.del_property(INNER_KEY_OFFSET_UPDATE_SEQ_KEY);
+        let update_seq = prev.map(|mut x| x.get_u64_le()).unwrap_or_default();
+        info!(
+            "{} remove inner key offset update seq property: {}",
+            self.tag(),
+            update_seq
+        );
     }
 
     fn apply_compaction(&mut self, comp: &pb::Compaction) {

@@ -291,7 +291,7 @@ impl Shard {
             get_shard_property(INNER_KEY_OFFSET_UPDATE_SEQ_KEY, snap.get_properties())
         {
             let update_seq = val.as_slice().get_u64_le();
-            if update_seq < snap.data_sequence {
+            if snap.data_sequence < update_seq {
                 return 0;
             }
         }
