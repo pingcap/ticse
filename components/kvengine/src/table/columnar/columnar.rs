@@ -6,6 +6,7 @@ use aligned_vec::{avec, AVec};
 use bytes::{Buf, BufMut};
 use collections::HashMap;
 use protobuf::Message;
+use schema::schema::StorageClass;
 use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
 use tipb::ColumnInfo;
 
@@ -25,10 +26,6 @@ use crate::{
 
 pub const HANDLE_COL_ID: i32 = -1;
 pub(crate) const VERSION_COL_ID: i32 = -1024;
-
-pub const UNSPECIFIED_STORAGE_CLASS: u8 = 0;
-pub const STANDARD_STORAGE_CLASS: u8 = 1;
-pub const IA_STORAGE_CLASS: u8 = 2;
 
 pub const COLUMNAR_MAGIC: u32 = 0xc01e32ae;
 
@@ -88,9 +85,10 @@ impl SchemaBuf {
         self.columns.retain(|c| c.get_column_id() != handle_col_id);
     }
 
-    pub fn set_storage_class(&mut self, storage_class: u8) {
-        if storage_class > UNSPECIFIED_STORAGE_CLASS {
-            self.properties.set(STORAGE_CLASS_KEY, &[storage_class]);
+    pub fn set_storage_class(&mut self, storage_class: StorageClass) {
+        if storage_class.is_specified() {
+            self.properties
+                .set(STORAGE_CLASS_KEY, &storage_class.marshal());
         } else {
             self.properties.remove(STORAGE_CLASS_KEY)
         }
@@ -134,11 +132,8 @@ impl Schema {
             || !self.vector_indexes.is_empty()
     }
 
-    pub fn get_storage_class(&self) -> u8 {
-        self.properties
-            .get(STORAGE_CLASS_KEY)
-            .map(|v| v.first().copied().unwrap())
-            .unwrap_or_default()
+    pub fn get_storage_class(&self) -> StorageClass {
+        StorageClass::unmarshal(self.properties.get(STORAGE_CLASS_KEY).as_deref())
     }
 
     pub fn find_column_by_id(&self, id: i64) -> Option<&ColumnInfo> {
@@ -322,6 +317,176 @@ impl MinMaxIndex {
         self.min_max.append_to(buf);
         buf.extend_from_slice(&self.has_null_marks);
         buf.extend_from_slice(&self.has_value_marks);
+    }
+
+    pub(crate) fn check_equal(
+        &self,
+        pack_idx: usize,
+        value: &[u8],
+        field_type: FieldTypeTp,
+        is_unsigned: bool,
+    ) -> bool {
+        if self.has_value_marks[pack_idx] == 0 {
+            return false;
+        }
+        let min = self.min_max.get_not_null_value(pack_idx * 2);
+        let max = self.min_max.get_not_null_value(pack_idx * 2 + 1);
+        // value >= min && value <= max
+        field_cmp(value, min, field_type, is_unsigned) >= std::cmp::Ordering::Equal
+            && field_cmp(value, max, field_type, is_unsigned) <= std::cmp::Ordering::Equal
+    }
+
+    pub(crate) fn check_less(
+        &self,
+        pack_idx: usize,
+        value: &[u8],
+        field_type: FieldTypeTp,
+        is_unsigned: bool,
+    ) -> bool {
+        if self.has_value_marks[pack_idx] == 0 {
+            return false;
+        }
+        let min = self.min_max.get_not_null_value(pack_idx * 2);
+        // value > min
+        field_cmp(value, min, field_type, is_unsigned) == std::cmp::Ordering::Greater
+    }
+
+    pub(crate) fn check_less_equal(
+        &self,
+        pack_idx: usize,
+        value: &[u8],
+        field_type: FieldTypeTp,
+        is_unsigned: bool,
+    ) -> bool {
+        if self.has_value_marks[pack_idx] == 0 {
+            return false;
+        }
+        let min = self.min_max.get_not_null_value(pack_idx * 2);
+        // value >= min
+        field_cmp(value, min, field_type, is_unsigned) >= std::cmp::Ordering::Equal
+    }
+
+    pub(crate) fn check_greater(
+        &self,
+        pack_idx: usize,
+        value: &[u8],
+        field_type: FieldTypeTp,
+        is_unsigned: bool,
+    ) -> bool {
+        if self.has_value_marks[pack_idx] == 0 {
+            return false;
+        }
+        let max = self.min_max.get_not_null_value(pack_idx * 2 + 1);
+        // value < max
+        field_cmp(value, max, field_type, is_unsigned) == std::cmp::Ordering::Less
+    }
+
+    pub(crate) fn check_greater_equal(
+        &self,
+        pack_idx: usize,
+        value: &[u8],
+        field_type: FieldTypeTp,
+        is_unsigned: bool,
+    ) -> bool {
+        if self.has_value_marks[pack_idx] == 0 {
+            return false;
+        }
+        let max = self.min_max.get_not_null_value(pack_idx * 2 + 1);
+        // value <= max
+        field_cmp(value, max, field_type, is_unsigned) <= std::cmp::Ordering::Equal
+    }
+
+    pub(crate) fn check_in(
+        &self,
+        pack_idx: usize,
+        values: &Vec<Vec<u8>>,
+        field_type: FieldTypeTp,
+        is_unsigned: bool,
+    ) -> bool {
+        if self.has_value_marks[pack_idx] == 0 {
+            return false;
+        }
+        for value in values {
+            if self.check_equal(pack_idx, value, field_type, is_unsigned) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn check_not_in(
+        &self,
+        pack_idx: usize,
+        values: &Vec<Vec<u8>>,
+        field_type: FieldTypeTp,
+        is_unsigned: bool,
+    ) -> bool {
+        if self.has_value_marks[pack_idx] == 0 {
+            return false;
+        }
+        !self.check_in(pack_idx, values, field_type, is_unsigned)
+    }
+
+    pub(crate) fn check_is_null(&self, pack_idx: usize) -> bool {
+        if self.has_value_marks[pack_idx] == 0 {
+            return false;
+        }
+        if self.has_null_marks[pack_idx] == 0 {
+            return false;
+        }
+        true
+    }
+}
+
+fn field_cmp(
+    mut a: &[u8],
+    mut b: &[u8],
+    field_type: FieldTypeTp,
+    is_unsigned: bool,
+) -> std::cmp::Ordering {
+    match field_type {
+        FieldTypeTp::Unspecified => {
+            panic!("field type is unspecified");
+        }
+        FieldTypeTp::Float | FieldTypeTp::Double => {
+            let a = a.get_f64_le();
+            let b = b.get_f64_le();
+            a.partial_cmp(&b).unwrap()
+        }
+        FieldTypeTp::Null => std::cmp::Ordering::Equal,
+        FieldTypeTp::Tiny
+        | FieldTypeTp::Short
+        | FieldTypeTp::Int24
+        | FieldTypeTp::Long
+        | FieldTypeTp::LongLong => {
+            if is_unsigned {
+                let a = a.get_u64_le();
+                let b = b.get_u64_le();
+                a.cmp(&b)
+            } else {
+                let a = a.get_i64_le();
+                let b = b.get_i64_le();
+                a.cmp(&b)
+            }
+        }
+        FieldTypeTp::Duration | FieldTypeTp::Year => {
+            let a = a.get_i64_le();
+            let b = b.get_i64_le();
+            a.cmp(&b)
+        }
+        FieldTypeTp::Timestamp
+        | FieldTypeTp::DateTime
+        | FieldTypeTp::Date
+        | FieldTypeTp::NewDate
+        | FieldTypeTp::Bit
+        | FieldTypeTp::Enum => {
+            let a = a.get_u64_le();
+            let b = b.get_u64_le();
+            a.cmp(&b)
+        }
+        _ => {
+            unimplemented!("field type is not supported");
+        }
     }
 }
 
