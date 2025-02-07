@@ -257,7 +257,7 @@ fn generate_insert_sqls(max_count: usize) -> Vec<String> {
     let double_col: f64 = rng.gen();
     let decimal_col: f32 = rng.gen();
     let naive_date: NaiveDate = NaiveDate::from_ymd_opt(
-        rng.gen_range(2000..2100),
+        rng.gen_range(2000..2030),
         rng.gen_range(1..=12),
         rng.gen_range(1..=28),
     )
@@ -741,7 +741,7 @@ fn generate_column_condition(column: &str, column_type: &str) -> String {
             _ => format!("{} {} {}", column, op.as_str(), rng.gen_range(-1000..1000)),
         },
         "varchar" | "text" => match op {
-            ComparisonOp::Like => format!("{} LIKE '%{}%'", column, random_str(&mut rng, 5, true)),
+            ComparisonOp::Like => format!("{} LIKE '%{}%'", column, random_str(&mut rng, 2, true)),
             ComparisonOp::In => {
                 let values: Vec<String> = (0..3)
                     .map(|_| format!("'{}'", random_str(&mut rng, 5, true)))
@@ -821,7 +821,7 @@ fn generate_complex_where_condition() -> String {
         conditions.push(generate_column_condition(col, col_type));
     }
 
-    // Randomly combine conditions with AND/OR
+    // Randomly combine conditions with AND/OR/NOT
     let mut combined = String::new();
     for (i, condition) in conditions.iter().enumerate() {
         if i > 0 {
@@ -829,6 +829,8 @@ fn generate_complex_where_condition() -> String {
         }
         // Randomly group conditions with parentheses
         if rng.gen_bool(0.3) && i < conditions.len() - 1 {
+            let not_prefix = if rng.gen_bool(0.2) { "NOT " } else { "" };
+            combined.push_str(not_prefix);
             combined.push('(');
             combined.push_str(condition);
             combined.push_str(if rng.gen_bool(0.7) { " AND " } else { " OR " });
