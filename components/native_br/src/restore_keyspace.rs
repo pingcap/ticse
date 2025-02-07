@@ -2064,7 +2064,6 @@ impl BackupCluster {
             .collect()
     }
 
-    // FIXME: The `inner_key_off` of shards in the same keyspace may be different.
     fn inner_key_off(&self) -> usize {
         self.get_shard(*self.sorted_shards.first().unwrap())
             .unwrap()
