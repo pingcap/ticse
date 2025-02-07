@@ -29,11 +29,6 @@ const RETRYABLE_DB_ERR_MSGS: &[&str] = &[
     "Region epoch not match after retries",
     "tikv aborts txn",
     "Resolve lock timeout",
-    "127.0.0.1:2479: read: connection reset by peer", // TSO svc restart.
-    "127.0.0.1:2489: read: connection reset by peer", // TSO svc restart.
-    "create TSO stream failed, retry timeout",
-    "encountered TSO stream being closed unexpectedly",
-    "generate timestamp failed, requested pd is not leader of cluster",
 ];
 
 const RETRYABLE_TSO_ERR_MSGS: &[&str] = &[
