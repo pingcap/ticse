@@ -804,7 +804,7 @@ fn generate_complex_where_condition() -> String {
     let mut rng = rand::thread_rng();
 
     // Define available columns and their types
-    let columns = vec![
+    let columns = [
         ("int_col", "int"),
         ("varchar_col", "varchar"),
         ("datetime_col", "datetime"),
