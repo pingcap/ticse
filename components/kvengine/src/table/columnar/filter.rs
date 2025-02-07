@@ -576,7 +576,7 @@ impl FilterOperator {
                     col_meta.col_info.tp(),
                     is_unsigned(&col_meta.col_info),
                 ),
-                FilterType::NotEqual => !min_max.check_equal(
+                FilterType::NotEqual => min_max.check_not_equal(
                     pack_idx,
                     &compare.values[0],
                     col_meta.col_info.tp(),
