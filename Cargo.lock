@@ -3917,6 +3917,7 @@ dependencies = [
  "rusoto_credential",
  "rusoto_mock",
  "rusoto_s3",
+ "schema",
  "security",
  "serde",
  "serde_derive",
@@ -4093,7 +4094,7 @@ dependencies = [
 [[package]]
 name = "librocksdb_sys"
 version = "0.1.0"
-source = "git+https://github.com/tikv/rust-rocksdb.git#2096b9a161f93e437f7adee49e68cd1570aea42f"
+source = "git+https://github.com/tikv/rust-rocksdb.git?branch=tikv-6.5#ecbd6840f81372c30bab4a980e7ae9c91994a421"
 dependencies = [
  "bindgen 0.65.1",
  "bzip2-sys",
@@ -4112,7 +4113,7 @@ dependencies = [
 [[package]]
 name = "libtitan_sys"
 version = "0.0.1"
-source = "git+https://github.com/tikv/rust-rocksdb.git#bd07e9e598db63574cf06edaeea3c4687eadff59"
+source = "git+https://github.com/tikv/rust-rocksdb.git?branch=tikv-6.5#ecbd6840f81372c30bab4a980e7ae9c91994a421"
 dependencies = [
  "bzip2-sys",
  "cc",
@@ -5022,9 +5023,9 @@ checksum = "624a8340c38c1b80fd549087862da4ba43e08858af025b236e509b6649fc13d5"
 
 [[package]]
 name = "openssl"
-version = "0.10.66"
+version = "0.10.70"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9529f4786b70a3e8c61e11179af17ab6188ad8d0ded78c5529441ed39d4bd9c1"
+checksum = "61cfb4e166a8bb8c9b55c500bc2308550148ece889be90f609377e58140f42c6"
 dependencies = [
  "bitflags 2.5.0",
  "cfg-if 1.0.0",
@@ -5037,13 +5038,13 @@ dependencies = [
 
 [[package]]
 name = "openssl-macros"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b501e44f11665960c7e7fcf062c7d96a14ade4aa98116c004b2e37b5be7d736c"
+checksum = "a948666b637a0f465e8564c73e89d4dde00d72d4d473cc972f390fc3dcee7d9c"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 1.0.107",
+ "syn 2.0.52",
 ]
 
 [[package]]
@@ -5063,9 +5064,9 @@ dependencies = [
 
 [[package]]
 name = "openssl-sys"
-version = "0.9.103"
+version = "0.9.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f9e8deee91df40a943c71b917e5874b951d32a802526c85721ce3b776c929d6"
+checksum = "8b22d5b84be05a8d6947c7cb71f7c849aa0f112acd4bf51c2a7c1c988ac0a9dc"
 dependencies = [
  "cc",
  "libc 0.2.161",
@@ -6484,6 +6485,7 @@ dependencies = [
  "raftstore",
  "rand 0.8.5",
  "rfengine",
+ "schema",
  "serde",
  "serde_derive",
  "slog",
@@ -6568,7 +6570,7 @@ dependencies = [
 [[package]]
 name = "rocksdb"
 version = "0.3.0"
-source = "git+https://github.com/tikv/rust-rocksdb.git#bd07e9e598db63574cf06edaeea3c4687eadff59"
+source = "git+https://github.com/tikv/rust-rocksdb.git?branch=tikv-6.5#ecbd6840f81372c30bab4a980e7ae9c91994a421"
 dependencies = [
  "libc 0.2.161",
  "librocksdb_sys",
@@ -8161,6 +8163,7 @@ dependencies = [
  "kvengine",
  "kvproto",
  "lazy_static",
+ "libc 0.2.161",
  "load_data",
  "log_wrappers",
  "nix 0.24.3",
@@ -8405,6 +8408,7 @@ dependencies = [
  "lazy_static",
  "libc 0.2.161",
  "load_data",
+ "log",
  "log_wrappers",
  "merged_engine",
  "more-asserts",
@@ -8428,6 +8432,7 @@ dependencies = [
  "rfenginepb",
  "rfstore",
  "rstest",
+ "schema",
  "security",
  "serde",
  "serde_derive",
