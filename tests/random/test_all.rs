@@ -243,11 +243,9 @@ fn test_random_all() {
     while start_time.saturating_elapsed() < TIMEOUT {
         // Restart nodes.
         let update_conf = |_, conf: &mut TikvConfig| {
-            // Only update config of one store.
+            // Only update config of one node.
             // It's similar to rolling restart.
-            if switches.update_inner_key_off {
-                conf.kvengine.update_inner_key_offset = true;
-            }
+            conf.kvengine.update_inner_key_offset = switches.update_inner_key_off;
         };
         random_node_restart(&mut cluster, update_conf);
     }
@@ -496,6 +494,7 @@ fn prepare_cluster(
     if !switches.enable_inner_key_off {
         // The `inner_key_off` of new region is determined by config. So wait for all
         // shards to be split before change config.
+        // Otherwise, `inner_key_off` of peers would be different.
         for key in keyspace_keys {
             cluster.wait_region_replicated(&key, 3);
         }

@@ -1139,7 +1139,7 @@ impl BackupCluster {
             let snap = meta.get_snapshot();
             if keyspace_start <= snap.get_outer_start() && snap.get_outer_end() <= keyspace_end {
                 let shard = Self::create_backup_shard(rf, store_id, region_id, peer_id, meta)?;
-                info!("{} collect_keyspace_shards", shard.tag(); "inner_key_off" => shard.inner_key_off());
+                debug!("{} collect_keyspace_shards", shard.tag(); "inner_key_off" => shard.inner_key_off());
                 prefix_shards.push(shard);
             }
         }
@@ -1937,6 +1937,12 @@ impl BackupCluster {
         let mut target_shards = Vec::with_capacity(aligned_regions.len());
         let mut new_schema_file_id = None;
         for region in aligned_regions {
+            let shards = region
+                .backup_shards_id
+                .iter()
+                .map(|&shard_id| self.get_shard(shard_id).unwrap())
+                .collect::<Vec<_>>();
+
             let mut meta = ShardMeta::default();
             meta.id = region.target_region.id;
             meta.ver = region.target_region.epoch.version;
@@ -1944,11 +1950,8 @@ impl BackupCluster {
                 region.target_region.get_start_key(),
                 region.target_region.get_end_key(),
             );
-            let shards = region
-                .backup_shards_id
-                .iter()
-                .map(|&shard_id| self.get_shard(shard_id).unwrap())
-                .collect::<Vec<_>>();
+            // When `inner_key_off` of a backup shard is `0`, it has tables with keyspace
+            // prefix. So set the target shard as `inner_key_off == 0`.
             meta.inner_key_off = shards
                 .iter()
                 .map(|shard| shard.inner_key_off())
@@ -2102,6 +2105,8 @@ impl BackupCluster {
             .collect()
     }
 
+    // When `inner_key_off` of a backup shard is `0`, it has tables with keyspace
+    // prefix. So consider the whole keyspace as `inner_key_off == 0`.
     fn inner_key_off(&self) -> usize {
         self.shards
             .values()

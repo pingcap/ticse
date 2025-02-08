@@ -395,7 +395,7 @@ impl ServerCluster {
                 Ok(region_info) => region_info,
                 Err(err) => {
                     // The region may not exist during split. Retry.
-                    warn!("get_region_info failed"; "key" => Value::key(key), "encoded" => Value::key(&encoded_key), "err" => ?err);
+                    warn!("get_region_info failed"; "encoded_key" => Value::key(&encoded_key), "err" => ?err);
                     std::thread::sleep(Duration::from_millis(100));
                     continue;
                 }
