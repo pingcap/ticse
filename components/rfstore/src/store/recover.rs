@@ -24,8 +24,9 @@ use slog_global::info;
 use tikv_util::{debug, warn};
 
 use crate::store::{
-    is_property_change_set, load_raft_truncated_state, load_region_state, rlog, Applier,
-    ApplyContext, CustomRaftLog, PeerTag, RaftApplyState, RaftState, RegionIdVer, TERM_KEY,
+    is_change_set_affect_mem_table, is_property_change_set, load_raft_truncated_state,
+    load_region_state, rlog, Applier, ApplyContext, CustomRaftLog, PeerTag, RaftApplyState,
+    RaftState, RegionIdVer, TERM_KEY,
 };
 
 #[derive(Clone)]
@@ -251,23 +252,34 @@ impl RecoverHandler {
                     let txn_file_ref = custom.get_txn_file_ref().unwrap();
                     prepare_txn_file_ref(&ctx.engine, &txn_file_ref, encryption_key.clone())?;
                 }
-                if let Some(mut cs) = get_async_change_set(&custom) {
-                    cs.sequence = e.get_index();
-                    if meta.ver == cs.get_shard_ver() && !meta.is_duplicated_change_set(&mut cs) {
-                        // We don't have a background region worker now, should do it synchronously.
-                        let cs = ctx.engine.prepare_change_set(
-                            cs,
-                            false,
-                            meta.use_ia(),
-                            None,
-                            None,
-                            encryption_key.clone(),
-                        )?;
-                        ctx.engine.apply_change_set(cs)?;
+                if rlog::is_engine_meta_log(custom.data.chunk()) {
+                    let mut cs = custom.get_change_set().unwrap();
+                    // Change sets that only set property are applied synchronously by
+                    // exec_custom_log, other change sets are applied asynchronously.
+                    if !is_property_change_set(&cs) {
+                        cs.sequence = e.get_index();
+                        if meta.ver == cs.get_shard_ver() && !meta.is_duplicated_change_set(&mut cs)
+                        {
+                            // We don't have a background region worker now, should do it
+                            // synchronously.
+                            let cs1 = ctx.engine.prepare_change_set(
+                                std::mem::take(&mut cs),
+                                false,
+                                meta.use_ia(),
+                                None,
+                                None,
+                                encryption_key.clone(),
+                            )?;
+                            ctx.engine.apply_change_set(&cs1)?;
+                            cs = cs1.into_inner();
+                        }
                     }
-                } else if let Err(err) = applier.exec_custom_log(ctx, &custom) {
-                    // Only duplicated pre-split may fail, we can ignore this error.
-                    warn!("{} failed to execute custom log {:?}", tag, err);
+                    if is_change_set_affect_mem_table(&cs) {
+                        if let Err(err) = applier.exec_custom_log(ctx, &custom, Some(cs)) {
+                            // Only duplicated pre-split may fail, we can ignore this error.
+                            warn!("{} failed to execute custom log {:?}", tag, err);
+                        }
+                    }
                 }
             }
             applier.apply_state.applied_index = ctx.exec_log_index;
@@ -287,21 +299,6 @@ impl kvengine::RecoverHandler for RecoverHandler {
         let mut ctx = ApplyContext::new(engine.clone(), None);
         self.recover_with_apply_ctx(&mut ctx, shard, meta)
     }
-}
-
-// change set that only set property are applied synchronously by
-// exec_custom_log, other change set are applied asynchronously. During recover,
-// we don't have background worker, so we need to apply the async change sets
-// directly. And we must exclude property change set, because it has side effect
-// of switch mem-table, if we skip it, later apply flush mem-table would panic.
-fn get_async_change_set(custom: &CustomRaftLog<'_>) -> Option<ChangeSet> {
-    if rlog::is_engine_meta_log(custom.data.chunk()) {
-        let cs = custom.get_change_set().unwrap();
-        if !is_property_change_set(&cs) {
-            return Some(cs);
-        }
-    }
-    None
 }
 
 fn prepare_txn_file_ref(
@@ -499,6 +496,6 @@ pub fn apply_custom_log_in_recover(
     ctx.exec_log_index = applied_index + 1;
     ctx.exec_log_term = applied_index_term;
     debug!("{} apply_custom_log_in_recover", shard.tag(); "log_index" => ctx.exec_log_index);
-    let _ = applier.exec_custom_log(&mut ctx, &custom)?;
+    let _ = applier.exec_custom_log(&mut ctx, &custom, None)?;
     Ok(())
 }
