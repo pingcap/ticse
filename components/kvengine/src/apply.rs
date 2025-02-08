@@ -113,6 +113,10 @@ impl ChangeSet {
     pub fn get_schema_file(&self) -> Option<SchemaFile> {
         self.schema_file.clone()
     }
+
+    pub fn into_inner(self) -> kvenginepb::ChangeSet {
+        self.change_set
+    }
 }
 
 // `not_all_tables_loaded` means that some tables in `snap` are not loaded to
@@ -234,7 +238,7 @@ pub(crate) fn create_snapshot_tables(
 }
 
 impl EngineCore {
-    pub fn apply_change_set(&self, cs: ChangeSet) -> Result<()> {
+    pub fn apply_change_set(&self, cs: &ChangeSet) -> Result<()> {
         let shard = self.get_shard(cs.shard_id);
         if shard.is_none() {
             return Err(Error::ShardNotFound);
