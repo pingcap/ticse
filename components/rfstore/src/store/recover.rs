@@ -248,37 +248,25 @@ impl RecoverHandler {
                     Self::execute_admin_request(&mut applier, ctx, req)?;
                 }
             } else if let Some(custom) = rlog::get_custom_log(&req) {
-                if rlog::is_txn_file_ref(custom.data.chunk()) {
+                if rlog::is_txn_file_ref(custom.data) {
                     let txn_file_ref = custom.get_txn_file_ref().unwrap();
                     prepare_txn_file_ref(&ctx.engine, &txn_file_ref, encryption_key.clone())?;
                 }
-                if rlog::is_engine_meta_log(custom.data.chunk()) {
-                    let mut cs = custom.get_change_set().unwrap();
-                    // Change sets that only set property are applied synchronously by
-                    // exec_custom_log, other change sets are applied asynchronously.
-                    if !is_property_change_set(&cs) {
-                        cs.sequence = e.get_index();
-                        if meta.ver == cs.get_shard_ver() && !meta.is_duplicated_change_set(&mut cs)
-                        {
-                            // We don't have a background region worker now, should do it
-                            // synchronously.
-                            let cs1 = ctx.engine.prepare_change_set(
-                                std::mem::take(&mut cs),
-                                false,
-                                meta.use_ia(),
-                                None,
-                                None,
-                                encryption_key.clone(),
-                            )?;
-                            ctx.engine.apply_change_set(&cs1)?;
-                            cs = cs1.into_inner();
-                        }
-                    }
-                    if is_change_set_affect_mem_table(&cs) {
-                        if let Err(err) = applier.exec_custom_log(ctx, &custom, Some(cs)) {
-                            // Only duplicated pre-split may fail, we can ignore this error.
-                            warn!("{} failed to execute custom log {:?}", tag, err);
-                        }
+                let cs = if rlog::is_engine_meta_log(custom.data) {
+                    Some(recover_change_set(
+                        ctx,
+                        e,
+                        meta,
+                        encryption_key.as_ref(),
+                        &custom,
+                    )?)
+                } else {
+                    None
+                };
+                if cs.as_ref().map_or(true, is_change_set_affect_mem_table) {
+                    if let Err(err) = applier.exec_custom_log(ctx, &custom, cs) {
+                        // Only duplicated pre-split may fail, we can ignore this error.
+                        warn!("{} failed to execute custom log {:?}", tag, err);
                     }
                 }
             }
@@ -308,6 +296,36 @@ fn prepare_txn_file_ref(
 ) -> kvengine::Result<()> {
     let manager = kv.get_txn_chunk_manager();
     manager.prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), encryption_key)
+}
+
+fn recover_change_set(
+    ctx: &mut ApplyContext,
+    e: &eraftpb::Entry,
+    meta: &ShardMeta,
+    encryption_key: Option<&EncryptionKey>,
+    custom: &CustomRaftLog<'_>,
+) -> kvengine::Result<ChangeSet> {
+    let mut cs = custom.get_change_set().unwrap();
+    // Change sets that only set property are applied synchronously by
+    // exec_custom_log, other change sets are applied asynchronously.
+    if !is_property_change_set(&cs) {
+        cs.sequence = e.get_index();
+        if meta.ver == cs.get_shard_ver() && !meta.is_duplicated_change_set(&mut cs) {
+            // We don't have a background region worker now, should do it
+            // synchronously.
+            let cs1 = ctx.engine.prepare_change_set(
+                std::mem::take(&mut cs),
+                false,
+                meta.use_ia(),
+                None,
+                None,
+                encryption_key.cloned(),
+            )?;
+            ctx.engine.apply_change_set(&cs1)?;
+            cs = cs1.into_inner();
+        }
+    }
+    Ok(cs)
 }
 
 struct PeerToDestroy {
