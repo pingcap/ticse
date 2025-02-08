@@ -701,18 +701,22 @@ impl Applier {
             TYPE_ENGINE_META => {
                 // NOTE: Change sets handled here must be added to
                 // `is_change_set_affect_mem_table`.
+                let mut affected = false;
                 let cs = cs.unwrap_or_else(|| cl.get_change_set().unwrap());
                 if is_property_change_set(&cs) {
+                    affected = true;
                     wb.set_property(cs.get_property_key(), cs.get_property_value());
                 }
                 if cs.has_major_compaction()
                     && cs.get_major_compaction().get_update_inner_key_offset()
                 {
+                    affected = true;
                     wb.set_update_inner_key_offset();
                     // When inner key offset is updated, the size of mem table will be changed.
                     // So we need to clear the cached mem table state.
                     self.clear_mem_table_state();
                 }
+                debug_assert_eq!(is_change_set_affect_mem_table(&cs), affected, "{:?}", cs);
             }
             TYPE_RESOLVE_LOCK => cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
                 TYPE_COMMIT => self.commit_lock(engine, wb, k, ts, log_index),
@@ -1891,7 +1895,8 @@ pub(crate) fn is_property_change_set(cs: &kvenginepb::ChangeSet) -> bool {
 
 // Used in recover. These change sets have side effect of switch mem-table.
 pub(crate) fn is_change_set_affect_mem_table(cs: &kvenginepb::ChangeSet) -> bool {
-    is_property_change_set(cs) || cs.has_major_compaction()
+    is_property_change_set(cs)
+        || (cs.has_major_compaction() && cs.get_major_compaction().get_update_inner_key_offset())
 }
 
 struct MemTableState {
