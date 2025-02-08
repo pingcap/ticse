@@ -43,27 +43,30 @@ impl CloudReader {
 
     /// Note: This method is also used by resolving locks during restoring
     /// keyspace.
-    // TODO: support async (for write process).
-    pub fn get_txn_commit_record(
+    #[maybe_async::both]
+    pub async fn get_txn_commit_record(
         &mut self,
         key: &Key,
         start_ts: TimeStamp,
     ) -> Result<TxnCommitRecord> {
         let raw_key = key.to_raw()?;
-        let item = self.snapshot.get(WRITE_CF, &raw_key, 0);
+        let item = self.snapshot.get(WRITE_CF, &raw_key, 0).await;
         if item.user_meta_len() > 0 {
             let user_meta = UserMeta::from_slice(item.user_meta());
             if let Some(record) = Self::get_commit_by_item(&user_meta, item.get_value(), start_ts) {
                 return Ok(record);
             }
         }
-        let mut data_iter =
-            self.snapshot
-                .new_iterator(WRITE_CF, false, true, None, self.fill_cache);
+        let mut data_iter = self
+            .snapshot
+            .new_iterator(WRITE_CF, false, true, None, self.fill_cache)
+            .await;
         let mut next_key = Vec::with_capacity(raw_key.len() + 1);
         next_key.extend_from_slice(&raw_key);
         next_key.push(0);
-        data_iter.set_range(Bytes::from(raw_key), Bytes::from(next_key));
+        data_iter
+            .set_range(Bytes::from(raw_key), Bytes::from(next_key))
+            .await;
         while data_iter.valid() {
             debug_assert!(!kvengine::table::is_deleted(data_iter.meta()));
             // TODO: remove this check, iterator should not return deleted records.
@@ -81,7 +84,7 @@ impl CloudReader {
             if let Some(record) = Self::get_commit_by_item(&user_meta, data_iter.val(), start_ts) {
                 return Ok(record);
             }
-            data_iter.next();
+            data_iter.next().await;
         }
         match self.get_extra(key, start_ts) {
             Some((commit_ts, write)) => Ok(TxnCommitRecord::SingleRecord { commit_ts, write }),
@@ -142,19 +145,26 @@ impl CloudReader {
         Ok(None)
     }
 
-    pub fn get_write(
+    #[maybe_async::both]
+    pub async fn get_write(
         &mut self,
         key: &Key,
         ts: TimeStamp,
         _gc_fence_limit: Option<TimeStamp>,
     ) -> Result<Option<Write>> {
         self.seek_write(key, ts)
+            .await
             .map(|opt| opt.map(|(_, write)| write))
     }
 
-    pub fn seek_write(&mut self, key: &Key, ts: TimeStamp) -> Result<Option<(TimeStamp, Write)>> {
+    #[maybe_async::both]
+    pub async fn seek_write(
+        &mut self,
+        key: &Key,
+        ts: TimeStamp,
+    ) -> Result<Option<(TimeStamp, Write)>> {
         let raw_key = key.to_raw()?;
-        let item = self.snapshot.get(WRITE_CF, &raw_key, ts.into_inner());
+        let item = self.snapshot.get(WRITE_CF, &raw_key, ts.into_inner()).await;
         self.statistics.write.seek += 1;
         self.statistics.write.flow_stats.read_keys += 1;
         self.statistics.write.flow_stats.read_bytes += raw_key.len() + item.value_len();
@@ -168,8 +178,9 @@ impl CloudReader {
         Ok(None)
     }
 
+    #[maybe_async::both]
     #[inline(always)]
-    pub fn get_old_value(
+    pub async fn get_old_value(
         &mut self,
         key: &Key,
         start_ts: TimeStamp,
@@ -184,7 +195,10 @@ impl CloudReader {
             return Ok(OldValue::value(write.short_value.unwrap()));
         }
         let raw_key = key.to_raw()?;
-        let item = self.snapshot.get(WRITE_CF, &raw_key, start_ts.into_inner());
+        let item = self
+            .snapshot
+            .get(WRITE_CF, &raw_key, start_ts.into_inner())
+            .await;
         if item.value_len() > 0 {
             return Ok(OldValue::value(item.get_value().to_vec()));
         }
@@ -248,9 +262,17 @@ impl CloudReader {
         Ok((locks, false))
     }
 
-    pub fn get_newer(&mut self, key: &Key, ts: TimeStamp) -> Result<Option<(TimeStamp, Write)>> {
+    #[maybe_async::both]
+    pub async fn get_newer(
+        &mut self,
+        key: &Key,
+        ts: TimeStamp,
+    ) -> Result<Option<(TimeStamp, Write)>> {
         let raw_key = key.to_raw()?;
-        let item = self.snapshot.get_newer(WRITE_CF, &raw_key, ts.into_inner());
+        let item = self
+            .snapshot
+            .get_newer(WRITE_CF, &raw_key, ts.into_inner())
+            .await;
         if item.user_meta_len() > 0 {
             let user_meta = UserMeta::from_slice(item.user_meta());
             return Ok(Some(parse_write(&user_meta, item.get_value())));

@@ -1839,8 +1839,8 @@ mod tests {
             txn_file::{
                 TxnChunk, TxnChunkBuilder, TxnChunkIterator, OP_CHECK_NOT_EXIST, OP_INSERT, OP_PUT,
             },
-            BlockBitmap, DataBound, InnerKey, Iterator, OwnedInnerKey, SkipOpTxnFileIterator,
-            TxnCtx, TxnFile, TxnFileId, TxnFileIterator, OP_DELETE, OP_LOCK,
+            BlockBitmap, ConstraintChecker, DataBound, InnerKey, Iterator, OwnedInnerKey,
+            SkipOpTxnFileIterator, TxnCtx, TxnFile, TxnFileId, TxnFileIterator, OP_DELETE, OP_LOCK,
         },
         tests::generate_encryption_key,
         util::test_util::KeyBuilder,
@@ -2516,17 +2516,12 @@ mod tests {
 
                 // Test check_constraint
                 {
-                    let mut entries = vec![];
-                    let cb = |key: InnerKey<'_>| -> bool {
-                        entries.push(key.to_vec());
-                        true
-                    };
-
-                    txn_file.iter_check_constraint_keys(bound, cb);
+                    let mut checker = EntriesChecker::default();
+                    txn_file.iter_check_constraint_keys(bound, &mut checker);
 
                     let chunk_ref = chunk_ref_check_constraint.slice(lower_bound_key.as_ref(), upper_bound_key.as_ref());
                     let expected: Vec<_> = chunk_ref.iter(false).map(|r| r.key.to_vec()).collect();
-                    prop_assert_eq!(entries, expected);
+                    prop_assert_eq!(checker.entries, expected);
                 }
             });
         }
@@ -2707,6 +2702,20 @@ mod tests {
 
         pub fn is_empty(&self) -> bool {
             self.slice.is_empty()
+        }
+    }
+
+    #[derive(Default)]
+    struct EntriesChecker {
+        entries: Vec<Vec<u8>>,
+    }
+
+    #[maybe_async::async_trait]
+    impl ConstraintChecker for EntriesChecker {
+        #[maybe_async]
+        async fn check(&mut self, key: InnerKey<'_>) -> bool {
+            self.entries.push(key.to_vec());
+            true
         }
     }
 
