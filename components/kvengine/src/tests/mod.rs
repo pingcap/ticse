@@ -1529,7 +1529,8 @@ impl Applier {
                     self.engine.meta_committed(&cs, false);
                     unwrap_or_return!(
                         self.engine.apply_change_set(
-                            &self.engine
+                            &self
+                                .engine
                                 .prepare_change_set(cs, false, false, None, None, None)
                                 .unwrap()
                         ),
