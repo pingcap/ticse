@@ -205,7 +205,9 @@ impl RaftLogs {
                     if op_idx <= block.first_index() {
                         truncated_blocks.push(block);
                     } else {
-                        block.truncate_right(op_idx);
+                        if op_idx <= block.last_index() {
+                            block.truncate_right(op_idx);
+                        }
                         self.blocks.push_back(block);
                         break;
                     }
