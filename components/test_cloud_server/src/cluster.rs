@@ -211,7 +211,7 @@ impl ServerCluster {
             pd_client,
             dfs.clone(),
         );
-        tikv_util::init_task_local_sync(|| server.run());
+        server.run();
         let store_id = server.get_store_id();
         if let std::collections::hash_map::Entry::Vacant(e) = self.channels.entry(store_id) {
             let addr = node_addr(node_id);
