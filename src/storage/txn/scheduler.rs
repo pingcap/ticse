@@ -1199,12 +1199,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 raw_ext,
             };
             let begin_instant = Instant::now();
-            let (cpu_time, res) = sample
-                .observe_cpu_async(async {
-                    command_process_write!(task.cmd, snapshot, context).map_err(StorageError::from)
-                })
-                .await;
-            sample.add_cpu_time(cpu_time);
+            let res = command_process_write!(task.cmd, snapshot, context, sample)
+                .map_err(StorageError::from);
             SCHED_PROCESSING_READ_HISTOGRAM_STATIC
                 .get(tag)
                 .observe(begin_instant.saturating_elapsed_secs());
