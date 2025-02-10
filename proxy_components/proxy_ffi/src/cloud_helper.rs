@@ -747,7 +747,7 @@ impl CloudColumnarReader {
                     top_k as usize,
                     schema,
                     start_ts,
-                    &[],
+                    None, // Pass None to disable filter by handle range.
                     None,
                 )
                 .ok_or(crate::Error::Other(
