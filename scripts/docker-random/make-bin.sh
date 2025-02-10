@@ -35,6 +35,9 @@ while [[ $# -gt 0 ]]; do
 	--debug-trace-txn-tasks)
 		EXTRA_FEATURES+=("debug-trace-txn-tasks")
 		;;
+	--debug-trace-shard-data)
+		EXTRA_FEATURES+=("debug-trace-shard-data")
+		;;
 	--help)
 		show_help
 		exit 0
