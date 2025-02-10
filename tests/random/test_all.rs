@@ -55,7 +55,6 @@ const LOAD_DATA_CONCURRENCY: usize = 2;
 const INSTANT_BACKUP_INTERVAL: Duration = Duration::from_millis(1050);
 
 const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
-const ENABLE_INNER_KEY_OFF_RATIO: f64 = 0.2; // 20% chance to enable inner key offset
 
 const COP_BLOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(4); // Small size to make eviction more frequent.
 
@@ -557,7 +556,7 @@ impl Switches {
     pub fn from_env() -> Self {
         let mut rng = thread_rng();
 
-        let enable_inner_key_off: bool = rng.gen_bool(ENABLE_INNER_KEY_OFF_RATIO);
+        let enable_inner_key_off: bool = rng.gen_bool(env_param("ENABLE_INNER_KEY_OFF_RATIO", 0.5));
         let update_inner_key_off = !enable_inner_key_off && env_switch("UPDATE_INNER_KEY_OFF");
 
         Self {
