@@ -226,11 +226,7 @@ async fn bank_transfer(
     conn.execute(format!("begin {txn_mode}").as_str())
         .await
         .context("begin")?;
-    let ts: i64 = conn
-        .fetch_one("select @@tidb_current_ts")
-        .await
-        .context("select_current_ts")?
-        .get(0);
+    let ts = get_current_ts(&mut conn).await?;
     let tag = format!("{tag}:{ts}");
 
     for sql in &sqls {
@@ -258,13 +254,7 @@ async fn bank_transfer(
 
 async fn verify_bank_accounts(pool: &Pool<MySql>, use_tiflash: bool) -> Result<()> {
     let mut tx = pool.begin().await.context("begin")?;
-
-    let ts: i64 = tx
-        .fetch_one("select @@tidb_current_ts")
-        .await
-        .context("select_current_ts")?
-        .get(0);
-
+    let ts = get_current_ts(&mut tx).await?;
     let engine_hint = get_engine_hint(use_tiflash, ACCOUNTS_TABLE_NAME);
     // Cast sum to "signed", as sum() return Decimal which is not easy to handle.
     let sql = format!(
@@ -346,4 +336,16 @@ pub(crate) fn check_jepsen() {
         jepsen_txns,
         threshold
     );
+}
+
+async fn get_current_ts<'a, E>(executor: E) -> Result<u64>
+where
+    E: sqlx::Executor<'a, Database = MySql>,
+{
+    let ts: String = executor
+        .fetch_one("select @@tidb_current_ts")
+        .await
+        .context("select_current_ts")?
+        .get(0);
+    Ok(ts.parse().with_context(|| format!("parse_ts.{ts}"))?)
 }
