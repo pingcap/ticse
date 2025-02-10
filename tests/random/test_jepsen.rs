@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result};
 use futures::future::join_all;
 use rand::prelude::*;
-use sqlx::{MySql, Pool, Row};
+use sqlx::{Executor, MySql, Pool, Row};
 use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster};
 use tikv_util::{error, info, time::Instant};
 
@@ -209,7 +209,6 @@ async fn bank_transfer(
     };
     let hex_padding = hex::encode(padding);
     let sqls = vec![
-        format!("begin {txn_mode}"),
         format!(
             "update `{BANK_DB_NAME}`.`{ACCOUNTS_TABLE_NAME}` \
                         set balance = balance - {amount}, padding = 0x{hex_padding} \
@@ -223,6 +222,17 @@ async fn bank_transfer(
     ];
 
     let mut conn = pool.acquire().await.context("acquire")?;
+
+    conn.execute(format!("begin {txn_mode}").as_str())
+        .await
+        .context("begin")?;
+    let ts: i64 = conn
+        .fetch_one("select @@tidb_current_ts")
+        .await
+        .context("select_current_ts")?
+        .get(0);
+    let tag = format!("{tag}:{ts}");
+
     for sql in &sqls {
         info!("{} bank_transfer: executing sql", tag; "sql" => sql);
         match sqlx::query(sql).execute(&mut conn).await {
@@ -248,6 +258,13 @@ async fn bank_transfer(
 
 async fn verify_bank_accounts(pool: &Pool<MySql>, use_tiflash: bool) -> Result<()> {
     let mut tx = pool.begin().await.context("begin")?;
+
+    let ts: i64 = tx
+        .fetch_one("select @@tidb_current_ts")
+        .await
+        .context("select_current_ts")?
+        .get(0);
+
     let engine_hint = get_engine_hint(use_tiflash, ACCOUNTS_TABLE_NAME);
     // Cast sum to "signed", as sum() return Decimal which is not easy to handle.
     let sql = format!(
@@ -259,8 +276,14 @@ async fn verify_bank_accounts(pool: &Pool<MySql>, use_tiflash: bool) -> Result<(
         .context("select sum")?;
     let sum: i32 = row.get("sum");
     if sum != 0 {
+        #[cfg(feature = "debug-trace-txn-tasks")]
+        tikv::storage::txn::debug::dump_txn_tasks();
+
         let accounts = list_bank_accounts(&mut tx, use_tiflash).await?;
-        panic!("sum is not zero: {}, accounts {:?}", sum, accounts);
+        panic!(
+            "sum is not zero: {}, ts {}, use_tiflash {}, accounts {:?}",
+            sum, ts, use_tiflash, accounts
+        );
     }
     Ok(())
 }
