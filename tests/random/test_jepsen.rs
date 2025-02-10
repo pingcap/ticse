@@ -278,6 +278,8 @@ async fn verify_bank_accounts(pool: &Pool<MySql>, use_tiflash: bool) -> Result<(
     if sum != 0 {
         #[cfg(feature = "debug-trace-txn-tasks")]
         tikv::storage::txn::debug::dump_txn_tasks();
+        #[cfg(feature = "debug-trace-shard-data")]
+        kvengine::debug::dump_snap_history();
 
         let accounts = list_bank_accounts(&mut tx, use_tiflash).await?;
         panic!(
