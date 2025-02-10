@@ -18,20 +18,18 @@ use cloud_encryption::{EncryptionKey, MasterKey};
 use dashmap::DashMap;
 use kvenginepb::{self as pb, TxnFileRef};
 use rand::Rng;
+use schema::schema::StorageClass;
 use slog_global::*;
 use tikv_util::{box_err, box_try, codec::number::U64_SIZE};
 
 use crate::{
-    context::{IaCtx, SnapCtx},
+    context::{IaCtx, PrepareType, SnapCtx},
     ia::{ia_file::IaFile, types::FileSegmentIdent},
     limiter::RegionLimiter,
     table::{
         self,
         blobtable::blobtable::BlobTable,
-        columnar::{
-            ColumnarLevel, ColumnarLevels, SchemaFile, VectorIndexDef, IA_STORAGE_CLASS,
-            UNSPECIFIED_STORAGE_CLASS,
-        },
+        columnar::{ColumnarLevel, ColumnarLevels, SchemaFile, VectorIndexDef},
         file::InMemFile,
         memtable::{self, CfTable},
         search,
@@ -49,7 +47,7 @@ pub(crate) struct ShardPendingOperations {
     pub(crate) truncate_ts: Option<TruncateTs>,
     pub(crate) trim_over_bound: bool,
     pub(crate) manual_major_compaction: bool,
-    pub(crate) storage_class: u8,
+    pub(crate) storage_class: StorageClass,
 }
 
 impl ShardPendingOperations {
@@ -59,7 +57,7 @@ impl ShardPendingOperations {
             truncate_ts: None,
             trim_over_bound: false,
             manual_major_compaction: false,
-            storage_class: UNSPECIFIED_STORAGE_CLASS,
+            storage_class: StorageClass::Unspecified,
         }
     }
 }
@@ -139,6 +137,7 @@ pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
 pub const TRUNCATE_TS_KEY: &str = "_truncate_ts";
 pub const ENCRYPTION_KEY: &str = "_encryption";
 pub const STORAGE_CLASS_KEY: &str = "_storage_class";
+pub const INNER_KEY_OFFSET_UPDATE_SEQ_KEY: &str = "_iko_upd_seq";
 
 // Note: TERM_KEY should not be flushed during initial flush, to keep
 // `ShardMeta.data_sequence` consistent with `TERM_KEY`.
@@ -246,11 +245,7 @@ impl Shard {
                 }
             }
             if let Some(val) = get_shard_property(STORAGE_CLASS_KEY, props) {
-                if !val.is_empty() {
-                    pending_ops.storage_class = val[0];
-                } else {
-                    pending_ops.storage_class = UNSPECIFIED_STORAGE_CLASS
-                }
+                pending_ops.storage_class = StorageClass::unmarshal(Some(&val));
             }
         }
         shard
@@ -264,12 +259,13 @@ impl Shard {
     ) -> Self {
         let snap = cs.get_snapshot();
         let range = ShardRange::from_snap(snap);
+        let inner_key_off = Self::inner_key_off_from_snapshot(snap);
         let mut shard = Self::new(
             engine_id,
             snap.get_properties(),
             cs.shard_ver,
             range,
-            snap.inner_key_off as usize,
+            inner_key_off,
             opt,
             master_key,
         );
@@ -290,19 +286,35 @@ impl Shard {
         shard
     }
 
+    fn inner_key_off_from_snapshot(snap: &pb::Snapshot) -> usize {
+        if let Some(val) =
+            get_shard_property(INNER_KEY_OFFSET_UPDATE_SEQ_KEY, snap.get_properties())
+        {
+            let update_seq = val.as_slice().get_u64_le();
+            if snap.data_sequence < update_seq {
+                return 0;
+            }
+        }
+        snap.inner_key_off as usize
+    }
+
     fn collect_ids_from_snapshot(
         snap: &pb::Snapshot,
-        for_columnar: bool,
+        prepare_type: PrepareType,
     ) -> HashMap<u64, FileMeta> {
+        let prepare_sst = matches!(prepare_type, PrepareType::SstOnly | PrepareType::All);
+        let prepare_columnar = matches!(prepare_type, PrepareType::ColumnarOnly | PrepareType::All);
+
         let mut ids = HashMap::new();
         let unconverted_l0s: HashSet<u64> = snap.get_unconverted_l0s().iter().copied().collect();
         for l0 in snap.get_l0_creates() {
-            if for_columnar && !unconverted_l0s.contains(&l0.id) {
+            // If type is prepare columnar only, unconverted l0s should also be prepared.
+            if prepare_columnar && !prepare_sst && !unconverted_l0s.contains(&l0.id) {
                 continue;
             }
             ids.insert(l0.id, FileMeta::from_l0_table(l0));
         }
-        if !for_columnar {
+        if prepare_sst {
             for ln in snap.get_table_creates() {
                 ids.insert(ln.id, FileMeta::from_table(ln));
             }
@@ -310,16 +322,23 @@ impl Shard {
                 ids.insert(blob.id, FileMeta::from_blob_table(blob));
             }
         }
-        for columnar in snap.get_columnar_creates() {
-            ids.insert(columnar.id, FileMeta::from_columnar_table(columnar));
-        }
-        // `file_id` in shard meta will set to `0` when the columnar replica was
-        // removed. We also need to check if the schema file is valid.
-        if snap.has_schema_meta() && snap.get_schema_meta().get_file_id() > 0 {
-            ids.insert(
-                snap.get_schema_meta().get_file_id(),
-                FileMeta::from_schema_meta(),
-            );
+        if prepare_columnar {
+            for columnar in snap.get_columnar_creates() {
+                ids.insert(columnar.id, FileMeta::from_columnar_table(columnar));
+            }
+            // `file_id` in shard meta will set to `0` when the columnar replica was
+            // removed. We also need to check if the schema file is valid.
+            if snap.has_schema_meta() && snap.get_schema_meta().get_file_id() > 0 {
+                ids.insert(
+                    snap.get_schema_meta().get_file_id(),
+                    FileMeta::from_schema_meta(),
+                );
+            }
+            for vec_index in snap.get_vector_indexes() {
+                for f in vec_index.files.iter() {
+                    ids.insert(f.id, FileMeta::from_vector_index_file(f));
+                }
+            }
         }
         ids
     }
@@ -339,7 +358,7 @@ impl Shard {
         }
         let encryption_key = if cs.has_snapshot() {
             let snap = cs.get_snapshot();
-            ids = Self::collect_ids_from_snapshot(snap, ctx.for_columnar);
+            ids = Self::collect_ids_from_snapshot(snap, ctx.prepare_type);
             if !ignore_lock {
                 lock_txn_file_refs = collect_snap_lock_txn_file_refs(snap);
             }
@@ -432,7 +451,13 @@ impl Shard {
             Shard::new_for_ingest(0, &cs, Arc::new(Options::default()), &ctx.master_key);
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_mem_tbls(mem_tbls);
-        create_snapshot_tables(&mut builder, cs.get_snapshot(), &cs, ignore_lock, false);
+        create_snapshot_tables(
+            &mut builder,
+            cs.get_snapshot(),
+            &cs,
+            ignore_lock,
+            ctx.prepare_type,
+        );
         builder.set_schema_file(cs.schema_file.clone());
         shard.id = cs.shard_id;
         shard.set_data(builder.build());
@@ -459,7 +484,7 @@ impl Shard {
                         fm.file_type,
                         fm.table_meta_off as u64,
                         data_dir.deref(),
-                        ia_mgr.get_dfs(),
+                        ia_mgr,
                     )
                     .await?;
                     let table_meta_file = Arc::new(InMemFile::new(id, data));
@@ -720,11 +745,7 @@ impl Shard {
             }
             STORAGE_CLASS_KEY => {
                 let mut pending_ops = self.pending_ops.write().unwrap();
-                if !val.is_empty() {
-                    pending_ops.storage_class = val[0];
-                } else {
-                    pending_ops.storage_class = UNSPECIFIED_STORAGE_CLASS;
-                }
+                pending_ops.storage_class = StorageClass::unmarshal(Some(val));
             }
             _ => {}
         }
@@ -1230,10 +1251,10 @@ impl Shard {
     }
 
     pub fn use_ia(&self) -> bool {
-        self.get_storage_class() == IA_STORAGE_CLASS
+        self.get_storage_class() == StorageClass::Ia
     }
 
-    pub fn get_storage_class(&self) -> u8 {
+    pub fn get_storage_class(&self) -> StorageClass {
         self.pending_ops.read().unwrap().storage_class
     }
 
@@ -1267,6 +1288,16 @@ impl Shard {
 
     pub fn get_encryption_key(&self) -> Option<EncryptionKey> {
         self.encryption_key.clone()
+    }
+
+    // When recover is called multiple times, the write_sequence may be smaller than
+    // the meta.data_sequence, so we need to update it before recover to avoid
+    // entries unavailable error.
+    pub fn sync_data_sequence(&self, meta: &ShardMeta) {
+        if self.get_meta_sequence() == meta.seq && self.get_write_sequence() < meta.data_sequence {
+            self.write_sequence
+                .store(meta.data_sequence, Ordering::Release);
+        }
     }
 
     pub(crate) fn ready_to_compact(&self) -> bool {
@@ -1465,6 +1496,7 @@ impl fmt::Debug for ShardData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ShardData")
             .field("range", &self.range)
+            .field("inner_key_off", &self.inner_key_off)
             .field("sst_files", &self.get_all_sst_files())
             .field("txn_chunks", &self.get_txn_chunks())
             .field("columnar_files", &self.get_all_columnar_files())
@@ -2178,8 +2210,8 @@ impl Properties {
             .collect()
     }
 
-    pub fn remove(&self, key: &str) {
-        self.m.remove(key);
+    pub fn remove(&self, key: &str) -> Option<Bytes> {
+        self.m.remove(key).map(|r| r.1)
     }
 
     pub fn to_pb(&self, shard_id: u64) -> kvenginepb::Properties {
@@ -2230,6 +2262,20 @@ impl Properties {
                 e.insert(v);
             }
         }
+    }
+
+    pub fn get_inner_key_off_update_seq(&self) -> Option<u64> {
+        Some(
+            self.m
+                .get(INNER_KEY_OFFSET_UPDATE_SEQ_KEY)?
+                .value()
+                .as_ref()
+                .get_u64_le(),
+        )
+    }
+
+    pub fn set_inner_key_off_update_seq(&self, seq: u64) {
+        self.set(INNER_KEY_OFFSET_UPDATE_SEQ_KEY, &seq.to_le_bytes());
     }
 }
 

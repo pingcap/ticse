@@ -30,7 +30,7 @@ use txn_chunk_manager::with_pool_size;
 use crate::{
     apply::ChangeSet,
     config::PerKeyspaceConfig,
-    context::IaCtx,
+    context::{IaCtx, PrepareType},
     ia::manager::IaManager,
     limiter::StoreLimiter,
     meta::ShardMeta,
@@ -404,19 +404,26 @@ impl EngineCore {
     fn new_shard_from_change_set(&self, cs: ChangeSet) -> Shard {
         let engine_id = self.engine_id.load(Ordering::Acquire);
         let shard = Shard::new_for_ingest(engine_id, &cs, self.opts.clone(), &self.master_key);
+        let data = shard.get_data();
         info!(
-            "ingest shard {} mem_table_version {}, change {:?}",
+            "ingest shard {} mem_table_version {}, inner_key_off {}, change {:?}",
             shard.tag(),
             shard.load_mem_table_version(),
+            data.inner_key_off,
             &cs,
         );
-        let mut builder = ShardDataBuilder::new(shard.get_data());
+        let mut builder = ShardDataBuilder::new(data);
+        let prepare_type = if self.opts.ignore_columnar_table_load {
+            PrepareType::SstOnly
+        } else {
+            PrepareType::All
+        };
         create_snapshot_tables(
             &mut builder,
             cs.get_snapshot(),
             &cs,
             self.opts.for_restore,
-            self.opts.ignore_columnar_table_load,
+            prepare_type,
         );
         // schema_file_id may be 0 after the columnar removed.
         let schema_file = (cs.get_snapshot().has_schema_meta()
@@ -1011,11 +1018,7 @@ fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>) -> IaCtx {
             .thread_name("ia")
             .build()
             .unwrap();
-        let ia_mgr = fs
-            .clone()
-            .get_runtime()
-            .block_on(IaManager::new(opts, fs, runtime.into()))
-            .unwrap();
+        let ia_mgr = IaManager::new(opts, fs, runtime.into()).unwrap();
         let meta_path = ia_path.join("meta");
         std::fs::create_dir_all(&meta_path).unwrap();
         IaCtx::Enabled(ia_mgr, Arc::new(meta_path))
