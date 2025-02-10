@@ -5,7 +5,7 @@ use encryption::DataKeyManager;
 use engine_rocks::{get_env, RocksSstIterator, RocksSstReader};
 use engine_traits::{IterOptions, Iterator, RefIterable, SstReader};
 use kvengine::{LOCK_CF, WRITE_CF};
-use protobuf::{parse_from_bytes, Message, RepeatedField};
+use protobuf::{parse_from_bytes, Message};
 
 use super::{
     interfaces_ffi::{
@@ -145,6 +145,7 @@ pub unsafe extern "C" fn ffi_make_columnar_reader(
     columns: BaseBuffView, // columns is a serialized TableInfo message
     table_scan: BaseBuffView,
     filter_conditions: BaseBuffView,
+    ann_query_info: BaseBuffView,
     proxy_ptr: RaftStoreProxyPtr,
 ) -> ColumnarReaderPtr {
     let cols = columns.to_slice();
@@ -193,6 +194,11 @@ pub unsafe extern "C" fn ffi_make_columnar_reader(
         ranges_pb.push(range);
     }
 
+    let mut ann_query_info_pb = tipb::AnnQueryInfo::default();
+    ann_query_info_pb
+        .merge_from_bytes(ann_query_info.to_slice())
+        .unwrap();
+
     let cloud_helper = &proxy_ptr.as_ref().cloud_helper;
     let master_key = proxy_ptr.as_ref().master_key.clone();
     let reader = cloud_helper.make_columnar_reader(
@@ -204,6 +210,7 @@ pub unsafe extern "C" fn ffi_make_columnar_reader(
         &columns,
         table_scan_pb,
         filter_conditions_pb,
+        ann_query_info_pb,
         master_key,
     );
 

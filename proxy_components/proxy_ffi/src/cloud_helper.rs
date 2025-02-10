@@ -14,7 +14,7 @@ use dashmap::{mapref::entry::Entry, DashMap};
 use engine_traits::CF_RAFT;
 use hyper::{Body, Request};
 use kvengine::{
-    context::{IaCtx, SnapCtx},
+    context::{IaCtx, PrepareType, SnapCtx},
     dfs::{self, Dfs},
     ia::{manager::IaManager, util::IaConfig},
     table::{
@@ -38,7 +38,10 @@ use protobuf::Message;
 use security::SecurityManager;
 use thiserror::Error;
 use tidb_query_datatype::{
-    codec::table::{decode_common_handle, decode_int_handle},
+    codec::{
+        mysql::VectorFloat32Decoder,
+        table::{decode_common_handle, decode_int_handle},
+    },
     FieldTypeFlag,
 };
 use tikv_util::{
@@ -238,7 +241,7 @@ impl CloudHelper {
                 schema_files: Some(self.schema_files.clone()),
                 txn_chunk_manager: self.txn_chunk_mgr.clone(),
                 ia_ctx: IaCtx::Disabled,
-                for_columnar: false,
+                prepare_type: PrepareType::SstOnly,
             };
             let shard = self
                 .runtime
@@ -340,6 +343,7 @@ impl CloudHelper {
         columns: &[ColumnInfo],
         table_scan: tipb::Executor,
         filter_conditions: Vec<tipb::Expr>,
+        ann_query_info: tipb::AnnQueryInfo,
         master_key: Option<MasterKey>,
     ) -> Result<CloudColumnarReader, Error> {
         let runtime = self.runtime.clone();
@@ -373,8 +377,15 @@ impl CloudHelper {
         });
         match rx.recv() {
             Ok(Ok(snap)) => {
-                match CloudColumnarReader::new(snap, table_id, ranges, columns, &scan_ctx, start_ts)
-                {
+                match CloudColumnarReader::new(
+                    snap,
+                    table_id,
+                    ranges,
+                    columns,
+                    &scan_ctx,
+                    ann_query_info,
+                    start_ts,
+                ) {
                     Ok(reader) => {
                         info!("make columnar reader"; "shard_id" => shard_id, "shard_ver" => shard_ver, "table_id" => table_id, "cost" => start.saturating_elapsed_secs());
                         Ok(reader)
@@ -402,7 +413,7 @@ async fn build_ia_mgr(
 ) -> IaManager {
     let options = ia.to_manager_options(data_dir.to_path_buf()).unwrap();
     let handle = runtime.handle().clone();
-    let mgr = IaManager::new(options, dfs, handle).await.unwrap();
+    let mgr = IaManager::new(options, dfs, handle.into()).await.unwrap();
     mgr
 }
 
@@ -485,7 +496,7 @@ async fn request_snapshot_from_leader(
                     schema_files: Some(schema_files),
                     txn_chunk_manager,
                     ia_ctx,
-                    for_columnar: true,
+                    prepare_type: PrepareType::ColumnarOnly,
                 };
                 return Ok(SnapAccess::construct_snapshot(
                     &tag,
@@ -707,11 +718,46 @@ impl CloudColumnarReader {
         ranges: Vec<tipb::KeyRange>,
         columns: &[ColumnInfo],
         scan_ctx: &TableScanCtx,
+        ann_query_info: tipb::AnnQueryInfo,
         start_ts: u64,
     ) -> Result<Self, crate::Error> {
-        let mvcc_reader = snap_access
-            .new_columnar_mvcc_reader(table_id, columns, Some(scan_ctx), start_ts)
-            .ok_or(crate::Error::Other("no columnar available".to_string()))?;
+        let mvcc_reader = if ann_query_info.get_query_type() != tipb::AnnQueryType::InvalidQueryType
+        {
+            let index_id = ann_query_info.get_index_id();
+            let target = ann_query_info
+                .get_ref_vec_f32()
+                .read_vector_float32()
+                .ok()
+                .ok_or(crate::Error::Other(
+                    "read vector float32 failed".to_string(),
+                ))?;
+            let col_id = ann_query_info.get_column_id();
+            let top_k = ann_query_info.get_top_k();
+            let schema = snap_access
+                .new_schema_from_columns(table_id, columns)
+                .ok_or(crate::Error::Other(
+                    "construct schema from columns failed".to_string(),
+                ))?;
+            snap_access
+                .new_vector_index_reader(
+                    table_id,
+                    index_id,
+                    col_id,
+                    target.as_ref().data(),
+                    top_k as usize,
+                    schema,
+                    start_ts,
+                    &[],
+                    None,
+                )
+                .ok_or(crate::Error::Other(
+                    "no vector index reader available".to_string(),
+                ))?
+        } else {
+            snap_access
+                .new_columnar_mvcc_reader(table_id, columns, Some(scan_ctx), start_ts)
+                .ok_or(crate::Error::Other("no columnar available".to_string()))?
+        };
         let schema_file = snap_access.get_schema_file().unwrap();
         let table_schema = schema_file.get_table(table_id).unwrap();
         let mut schema_buf = SchemaBuf {
