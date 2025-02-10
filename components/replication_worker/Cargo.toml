@@ -6,11 +6,20 @@ edition = "2021"
 
 [dependencies]
 api_version = { workspace = true }
+bytes = "1.0"
+cdc = { workspace = true }
+futures = "0.3"
+grpcio = { workspace = true }
+grpcio-health = { version = "0.10", default-features = false, features = ["protobuf-codec"] }
+hyper = "0.14"
 kvengine = { workspace = true }
 kvproto = { workspace = true }
 merged_engine = { workspace = true }
 native_br = { workspace = true }
 pd_client = { workspace = true }
+resolved_ts = { workspace = true }
+rfengine = { workspace = true }
+rfstore = { workspace = true }
 security = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_derive = "1.0"
@@ -23,4 +32,9 @@ slog = { version = "2.3", features = [
 slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
 slog-term = "2.4"
 tidb_query_datatype = { workspace = true }
+tikv = { workspace = true }
+tikv_kv = { workspace = true }
 tikv_util = { workspace = true }
+tokio = { version = "1.5", features = ["full"] }
+txn_types = { workspace = true }
+semver = "0.10.0"

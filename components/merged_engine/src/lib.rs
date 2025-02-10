@@ -11,12 +11,18 @@ use std::{
     sync::Arc,
 };
 
+use api_version::ApiV2;
 use bytes::Bytes;
 use cloud_encryption::MasterKey;
 pub use error::{Error, Result};
 use file_system::{IoRateLimitMode, IoRateLimiter};
 use kvengine::{dfs::S3Fs, limiter::StoreLimiter, RecoverHandler as RecoverHandlerTrait};
-use kvproto::{metapb, metapb::Peer, raft_cmdpb::AdminRequest, raft_serverpb::StoreIdent};
+use kvproto::{
+    metapb,
+    metapb::Peer,
+    raft_cmdpb::AdminRequest,
+    raft_serverpb::{RegionLocalState, StoreIdent},
+};
 use native_br::common::{
     collect_snapshot_meta_rlog_files, replay_wal_logs_from_backup, ReplayWalLogsContext,
 };
@@ -24,7 +30,8 @@ use pd_client::PdClient;
 use protobuf::Message;
 use raft_proto::{eraftpb, eraftpb::Entry};
 use rfengine::{
-    iterator::WalIterator, RaftLogOp, RfEngine, RAFT_STATE_KEY_BYTE, TRUNCATE_ALL_INDEX,
+    iterator::WalIterator, RaftLogOp, RfEngine, RAFT_STATE_KEY_BYTE, REGION_META_KEY_PREFIX,
+    TRUNCATE_ALL_INDEX,
 };
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::store::{
@@ -72,12 +79,25 @@ impl Default for MergedEngineConfig {
     }
 }
 
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Debug)]
 pub struct RegionProgress {
+    pub keyspace_id: u32,
     pub entries: HashMap<u64, RaftLogOp>,
     pub synced_index: u64,
     pub commit_index: u64,
     pub truncated_index: u64,
+}
+
+impl RegionProgress {
+    pub fn new(keyspace_id: u32) -> Self {
+        Self {
+            keyspace_id,
+            entries: HashMap::new(),
+            synced_index: 0,
+            commit_index: 0,
+            truncated_index: 0,
+        }
+    }
 }
 
 #[derive(Clone, Default, Debug)]
@@ -141,13 +161,16 @@ impl MergedEngine {
                     continue;
                 }
                 let region_state = rfstore::store::load_last_peer_state(&origin, peer_id).unwrap();
+                let keyspace_id =
+                    ApiV2::get_u32_keyspace_id_by_key(region_state.get_region().get_start_key())
+                        .unwrap_or_default();
                 let region_version = region_state.get_region().get_region_epoch().get_version();
                 let raft_state =
                     rfstore::store::load_peer_raft_state(&origin, peer_id, region_version).unwrap();
                 let commit = raft_state.get_commit();
                 let region_progress = region_progresses
                     .entry(region_id)
-                    .or_insert(RegionProgress::default());
+                    .or_insert(RegionProgress::new(keyspace_id));
                 if region_progress.commit_index >= commit {
                     continue;
                 }
@@ -318,6 +341,16 @@ impl MergedEngine {
         self.store_progresses.get(&store_id).cloned()
     }
 
+    pub fn get_keyspace_regions(&self, keyspace_id: u32) -> Vec<u64> {
+        let mut regions = Vec::new();
+        for (&region_id, progress) in &self.region_progresses {
+            if progress.keyspace_id == keyspace_id {
+                regions.push(region_id);
+            }
+        }
+        regions
+    }
+
     pub fn update_wal(
         &mut self,
         store_id: u64,
@@ -348,7 +381,18 @@ impl MergedEngine {
         for mut origin_wb in origin_batches {
             let region_peer_map = origin_wb.get_region_peer_map();
             for (&region_id, &peer_id) in &region_peer_map {
-                let progress = self.region_progresses.entry(region_id).or_default();
+                let progress = self.region_progresses.entry(region_id).or_insert_with(|| {
+                    let bin = origin_wb
+                        .get_latest_state(region_id, region_id, REGION_META_KEY_PREFIX)
+                        .unwrap();
+                    let mut region_local_state = RegionLocalState::new();
+                    region_local_state.merge_from_bytes(bin).unwrap();
+                    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(
+                        region_local_state.get_region().get_start_key(),
+                    )
+                    .unwrap_or_default();
+                    RegionProgress::new(keyspace_id)
+                });
                 if let Some(truncated_idx) = origin_wb.get_truncated_idx(peer_id) {
                     if progress.truncated_index < truncated_idx
                         && truncated_idx != TRUNCATE_ALL_INDEX
