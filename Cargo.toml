@@ -43,6 +43,7 @@ env-logger = ["tikv_util/env-logger"]
 testing = []
 
 # For debug trace
+debug-trace-shard-data = ["kvengine/debug-trace-shard-data"]
 debug-trace-txn-tasks = []
 
 [lib]

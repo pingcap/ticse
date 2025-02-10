@@ -163,34 +163,57 @@ async fn bank_transfer(
     use_txn_file: bool,
     padding: &[u8],
 ) -> Result<()> {
-    lazy_static::lazy_static! {
-        static ref TRANSFER_QUERY: String = format!(
-            "update `{}`.`{}` set balance = balance + ?, ts = ?, padding = ? where id = ?",
-            BANK_DB_NAME, ACCOUNTS_TABLE_NAME
-        );
-    }
+    // lazy_static::lazy_static! {
+    //     static ref TRANSFER_QUERY: String = format!(
+    //         "update `{}`.`{}` set balance = balance + ?, ts = ?, padding = ?
+    // where id = ?",         BANK_DB_NAME, ACCOUNTS_TABLE_NAME
+    //     );
+    // }
     let mut txn = Transaction::begin(tag, pool, use_txn_file)
         .await
         .context("begin")?;
 
     let start_ts = txn.start_ts();
     info!("{} bank_transfer: {}->{}", tag, from, to; "amount" => amount, "start_ts" => start_ts, "padding.len" => padding.len());
-    sqlx::query(&TRANSFER_QUERY)
-        .bind(-amount)
-        .bind(start_ts)
-        .bind(padding)
-        .bind(from as i32)
+    let hex_padding = hex::encode(padding);
+
+    // sqlx::query(&TRANSFER_QUERY)
+    //     .bind(-amount)
+    //     .bind(start_ts)
+    //     .bind(padding)
+    //     .bind(from as i32)
+    //     .execute(txn.conn())
+    //     .await
+    //     .with_context(||
+    // format!("bank_transfer:{start_ts}:[{from}]->{amount}"))?;
+    let sql = format!(
+        "update `{BANK_DB_NAME}`.`{ACCOUNTS_TABLE_NAME}` \
+            set balance = balance - {amount}, ts = {start_ts}, padding = 0x{hex_padding} \
+            where id = {from}",
+    );
+    sqlx::query(&sql)
         .execute(txn.conn())
         .await
         .with_context(|| format!("bank_transfer:{start_ts}:[{from}]->{amount}"))?;
-    sqlx::query(&TRANSFER_QUERY)
-        .bind(amount)
-        .bind(start_ts)
-        .bind(padding)
-        .bind(to as i32)
+
+    // sqlx::query(&TRANSFER_QUERY)
+    //     .bind(amount)
+    //     .bind(start_ts)
+    //     .bind(padding)
+    //     .bind(to as i32)
+    //     .execute(txn.conn())
+    //     .await
+    //     .with_context(|| format!("bank_transfer:{start_ts}:{amount}->[{to}]"))?;
+    let sql = format!(
+        "update `{BANK_DB_NAME}`.`{ACCOUNTS_TABLE_NAME}` \
+            set balance = balance + {amount}, ts = {start_ts}, padding = 0x{hex_padding} \
+            where id = {to}",
+    );
+    sqlx::query(&sql)
         .execute(txn.conn())
         .await
         .with_context(|| format!("bank_transfer:{start_ts}:{amount}->[{to}]"))?;
+
     txn.commit().await.context("bank_transfer_commit")
 }
 
@@ -227,6 +250,10 @@ async fn verify_bank_accounts(
         }
 
         dump_accounts_history();
+        #[cfg(feature = "debug-trace-txn-tasks")]
+        tikv::storage::txn::debug::dump_txn_tasks();
+        #[cfg(feature = "debug-trace-shard-data")]
+        kvengine::debug::dump_snap_history();
 
         panic!(
             "sum is not zero: {}, read_ts {}, accounts {:?}",

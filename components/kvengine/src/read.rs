@@ -1806,6 +1806,25 @@ impl Iterator {
     }
 }
 
+#[cfg(feature = "debug-trace-shard-data")]
+impl SnapAccess {
+    pub fn dump_lock_cf(
+        &self,
+        outer_lower_bound: Bytes,
+        outer_upper_bound: Bytes,
+        bypass_locks: &txn_types::TsSet,
+    ) -> bool {
+        let lower_bound = InnerKey::from_outer_key(&outer_lower_bound);
+        let upper_bound = InnerKey::from_outer_end_key(&outer_upper_bound);
+        self.data
+            .dump_lock_cf(&self.tag, lower_bound, upper_bound, bypass_locks)
+    }
+
+    pub fn dump_write_cf(&self, read_ts: u64) {
+        self.data.dump_write_cf(&self.tag, read_ts);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{collections::BTreeMap, iter::Iterator, ops::Deref, sync::Arc};
