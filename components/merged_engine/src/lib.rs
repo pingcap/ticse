@@ -183,6 +183,11 @@ impl MergedEngine {
         }
     }
 
+    pub fn close(&self) {
+        self.raft.stop_worker(false);
+        self.kv.close();
+    }
+
     fn recover_from_backup(
         ctx: &MergedEngineContext,
         backup_meta: &ClusterBackupMeta,
