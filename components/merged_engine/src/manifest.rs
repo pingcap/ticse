@@ -1,7 +1,6 @@
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
-    num::ParseIntError,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
 };
