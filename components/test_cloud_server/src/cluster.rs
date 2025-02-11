@@ -11,7 +11,7 @@ use std::{
 use anyhow::bail;
 use bstr::ByteSlice;
 use cloud_server::TikvServer;
-use cloud_worker::CloudWorker;
+use cloud_worker::{local_gc::LocalGcConfig, CloudWorker};
 use dashmap::DashMap;
 use futures::{executor::block_on, future::try_join_all};
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
@@ -297,11 +297,14 @@ impl ServerCluster {
         }
     }
 
-    pub fn restart_node(&mut self, node_id: u16, stop_dur: Duration, force: bool) {
+    pub fn restart_node<F>(&mut self, node_id: u16, stop_dur: Duration, force: bool, update_conf: F)
+    where
+        F: Fn(u16, &mut TikvConfig),
+    {
         self.stop_node_force(node_id, force);
 
         std::thread::sleep(stop_dur);
-        self.start_node(node_id, |_, _| {});
+        self.start_node(node_id, update_conf);
         info!("node restarted"; "node" => node_id);
     }
 
@@ -386,12 +389,13 @@ impl ServerCluster {
     }
 
     pub fn wait_region_replicated(&self, key: &[u8], replica_cnt: usize) {
+        let encoded_key = encode_bytes(key);
         for _ in 0..30 {
-            let region_info = match self.pd_client.get_region_info(key) {
+            let region_info = match self.pd_client.get_region_info(&encoded_key) {
                 Ok(region_info) => region_info,
                 Err(err) => {
                     // The region may not exist during split. Retry.
-                    warn!("get_region_info failed"; "key" => Value::key(key), "err" => ?err);
+                    warn!("get_region_info failed"; "encoded_key" => Value::key(&encoded_key), "err" => ?err);
                     std::thread::sleep(Duration::from_millis(100));
                     continue;
                 }
@@ -783,7 +787,14 @@ impl ServerCluster {
                     freq_update_interval: ReadableDuration(opts.ia_freq_update_interval),
                     mem_cap: opts.ia_mem_cap.into(),
                     disk_cap: opts.ia_disk_cap.into(),
+                    table_meta_mtime_interval: ReadableDuration::secs(10),
                     ..Default::default()
+                },
+                local_gc: LocalGcConfig {
+                    interval: ReadableDuration::secs(10),
+                    meta_lifetime: ReadableDuration::secs(30),
+                    segment_interval: ReadableDuration::secs(0), // Run on every `interval`.
+                    segment_tmp_lifetime: ReadableDuration::secs(10),
                 },
                 ..Default::default()
             };
@@ -1078,7 +1089,7 @@ fn node_status_addr(node_id: u16) -> String {
 }
 
 fn tikv_worker_addr(idx: u16) -> String {
-    format!("127.0.0.1:{}", 19000 + idx)
+    format!("127.0.0.1:{}", 17000 + idx)
 }
 
 pub fn tikv_worker_cop_url(idx: u16) -> String {

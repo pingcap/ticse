@@ -14,6 +14,7 @@ use pd_client::{
 };
 use rand::prelude::*;
 use security::SecurityConfig;
+use sqlx::ConnectOptions;
 use test_cloud_server::{
     oss::prepare_dfs, tidb::*, tikv_worker_cop_url, try_wait_async, ServerCluster,
     ServerClusterBuilder, TikvWorkerOptions,
@@ -94,9 +95,6 @@ pub(crate) const COLUMNAR_WORKLOAD_KEYSPACE: u32 = 1;
 
 pub(crate) const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 
-// FIXME: Remove after all regions of prod env switched to inner_key_off = 4.
-pub(crate) const ENABLE_INNER_KEY_OFF_RATIO: f64 = 0.5; // 50% chance to enable inner key offset.
-
 pub(crate) const ENABLE_GLOBAL_TXN_FILE_RATIO: f64 = 0.8; // 80% chance enable txn file globally.
 pub(crate) const ENABLE_GLOBAL_TXN_FILE_ENV_KEY: &str = "GLOBAL_TXN_FILE";
 
@@ -104,6 +102,8 @@ pub(crate) const USE_REMOTE_COP_ENV_KEY: &str = "USE_REMOTE_COP";
 pub(crate) const REMOTE_COP_MIN_BLOCK_SIZE_OPTIONS: [usize; 3] =
     [64 * 1024, 512 * 1024, 1024 * 1024];
 pub(crate) const COP_BLOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(16); // Small size to make eviction more frequent.
+
+pub(crate) const RESTART_TSO_SVC_ENV_KEY: &str = "RESTART_TSO_SVC";
 
 pub(crate) const MEMORY_CAPACITY_RATIO: f64 = 0.8; // Reserve 20% memory for PD, TiDB, and TiFlash.
 
@@ -148,7 +148,7 @@ fn test_random_with_tidb() {
     let start_time = Instant::now();
     while start_time.saturating_elapsed() < TEST_DURATION {
         // Restart nodes.
-        random_node_restart(&mut cluster);
+        random_node_restart(&mut cluster, |_, _| {});
     }
 
     // Finish.
@@ -321,6 +321,10 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.kvengine.compaction_tombs_count = 100;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
         conf.kvengine.block_cache_type = switches.block_cache_type;
+        conf.kvengine
+            .columnar_table_build_options
+            .pack_max_row_count = 32;
+        conf.kvengine.columnar_table_build_options.pack_max_size = 32 * 128;
 
         conf.storage.flow_control.enable = true;
         conf.storage.scheduler_worker_pool_size = cpu_cores;
@@ -512,11 +516,13 @@ pub(crate) fn start_workloads(
     }
 
     assert!(!async_handles.is_empty(), "no workload to run");
-    async_handles.push(spawn_restart_tso_svc(
-        tc.clone(),
-        Duration::from_secs(10),
-        running,
-    ));
+    if switches.restart_tso_svc {
+        async_handles.push(spawn_restart_tso_svc(
+            tc.clone(),
+            Duration::from_secs(10),
+            running,
+        ));
+    }
 
     async_handles
 }
@@ -648,15 +654,24 @@ pub(crate) async fn connect_tidb(
     tc: &TidbCluster,
     keyspace_manager: &KeyspaceManager,
     keyspace_id: u32,
-) -> sqlx::Pool<sqlx::MySql> {
+) -> sqlx::MySqlPool {
     let keyspace_name = keyspace_manager
         .get_keyspace_meta(keyspace_id)
         .unwrap()
         .name();
     let tidb_idx = TidbCluster::get_idx_by_keyspace_name(&keyspace_name);
     let params = tc.tidb.conn_params(tidb_idx);
-    let conn_string = params.conn_string("test");
-    sqlx::MySqlPool::connect(&conn_string).await.unwrap()
+    let mut opts = sqlx::mysql::MySqlConnectOptions::new()
+        .host(&params.host)
+        .port(params.port)
+        .username(&params.user)
+        .database("test");
+    opts.log_statements(log::LevelFilter::Debug)
+        .log_slow_statements(log::LevelFilter::Warn, Duration::from_secs(30));
+    sqlx::mysql::MySqlPoolOptions::new()
+        .connect_with(opts)
+        .await
+        .unwrap()
 }
 
 #[derive(Debug)]
@@ -671,13 +686,14 @@ pub(crate) struct Switches {
     pub jepsen_use_txn_file: bool,
     pub unique_workload_switch_on: bool,
     pub global_use_txn_file: bool,
+    pub restart_tso_svc: bool,
 }
 
 impl Switches {
     pub fn from_env() -> Self {
         let mut rng = thread_rng();
 
-        let enable_inner_key_off: bool = rng.gen_bool(ENABLE_INNER_KEY_OFF_RATIO);
+        let enable_inner_key_off: bool = rng.gen_bool(env_param("ENABLE_INNER_KEY_OFF_RATIO", 0.5));
         // Random min block size to generate more or less workloads for cop workers.
         let remote_cop_min_block_size = env_switch(USE_REMOTE_COP_ENV_KEY) as usize
             * (*REMOTE_COP_MIN_BLOCK_SIZE_OPTIONS.choose(&mut rng).unwrap());
@@ -696,6 +712,8 @@ impl Switches {
         let global_use_txn_file = env_switch(ENABLE_GLOBAL_TXN_FILE_ENV_KEY);
         let global_use_txn_file = global_use_txn_file && rng.gen_bool(ENABLE_GLOBAL_TXN_FILE_RATIO);
 
+        let restart_tso_svc = env_switch(RESTART_TSO_SVC_ENV_KEY);
+
         Self {
             enable_inner_key_off,
             remote_cop_min_block_size,
@@ -707,6 +725,7 @@ impl Switches {
             jepsen_use_txn_file,
             unique_workload_switch_on,
             global_use_txn_file,
+            restart_tso_svc,
         }
     }
 }

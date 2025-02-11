@@ -3,7 +3,7 @@
 use std::{
     ops,
     ops::Deref,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
         Arc,
@@ -23,7 +23,7 @@ use crate::{
         queue::S3FifoHandle,
         types::{
             FileSegmentData, FileSegmentIdent, GuardMap, LocalSegmentMap, SegmentHandle,
-            FILE_SEGMENT_DATA_IN_MEMORY,
+            TableMetaInfo, FILE_SEGMENT_DATA_IN_MEMORY,
         },
         util::{new_local_store, LocalStore},
     },
@@ -111,6 +111,8 @@ pub struct IaManagerOptions {
 
     // The capacity of the file descriptor cache.
     pub fd_cache_capacity: usize,
+
+    pub table_meta_mtime_interval: Duration,
 }
 
 impl IaManagerOptions {
@@ -133,11 +135,7 @@ impl ops::Deref for IaManager {
 }
 
 impl IaManager {
-    pub async fn new(
-        opts: IaManagerOptions,
-        fs: Arc<dyn dfs::Dfs>,
-        runtime: WorkerPool,
-    ) -> Result<Self> {
+    pub fn new(opts: IaManagerOptions, fs: Arc<dyn dfs::Dfs>, runtime: WorkerPool) -> Result<Self> {
         assert!(
             opts.small_queue.path.is_none(),
             "small queue must be in memory"
@@ -169,6 +167,8 @@ impl IaManager {
             main_store,
             loading_segments: Default::default(),
             segments,
+            table_metas: Default::default(),
+            table_meta_mtime_interval: opts.table_meta_mtime_interval,
             fifo,
             cache_hit_counter: Default::default(),
             cache_miss_counter: Default::default(),
@@ -178,7 +178,7 @@ impl IaManager {
         });
 
         let mgr = Self { core };
-        mgr.init().await?;
+        mgr.init()?;
         Ok(mgr)
     }
 }
@@ -191,6 +191,9 @@ pub struct IaManagerCore {
 
     loading_segments: GuardMap<FileSegmentIdent, ()>,
     segments: Arc<LocalSegmentMap>,
+
+    table_metas: Arc<DashMap<u64 /* file_id */, TableMetaInfo>>,
+    table_meta_mtime_interval: Duration,
 
     fifo: S3FifoHandle,
     cache_hit_counter: AtomicU64,
@@ -214,18 +217,18 @@ impl IaManagerCore {
         self.segment_size
     }
 
-    async fn init(&self) -> Result<()> {
-        self.main_store.init().await?;
-        let mut entries = self.main_store.scan().await?;
+    fn init(&self) -> Result<()> {
+        self.main_store.init()?;
+        let mut entries = self.main_store.scan()?;
         if let Some(segments) = entries.remove("seg") {
-            self.init_segments(segments).await?;
+            self.init_segments(segments)?;
         }
 
         Ok(())
     }
 
     // TODO: take snapshot for queue & restore from it.
-    async fn init_segments(&self, keys: Vec<String>) -> Result<()> {
+    fn init_segments(&self, keys: Vec<String>) -> Result<()> {
         for k in keys {
             if let Some(ident) = FileSegmentIdent::parse_local_filename(&k) {
                 self.segments
@@ -440,6 +443,45 @@ impl IaManagerCore {
             0.0
         }
     }
+
+    pub fn contains_segment(&self, ident: &FileSegmentIdent) -> bool {
+        self.segments.contains(ident)
+    }
+
+    pub fn main_store_path(&self) -> Option<&Path> {
+        self.main_store.path()
+    }
+
+    pub fn access_table_meta(&self, file_id: u64) -> bool /* should_set_mtime */ {
+        match self.table_metas.entry(file_id) {
+            dashmap::mapref::entry::Entry::Vacant(e) => {
+                e.insert(TableMetaInfo::default());
+                // Return false because:
+                // The cop worker on spot instances will restart frequently for a short while.
+                // If return true here, we will set mtime more than expected.
+                // On the other hand, as the lifetime of table meta are much longer than
+                // interval (24h vs. 1h by default), miss one or two times of
+                // set mtime will not impact too much.
+                false
+            }
+            dashmap::mapref::entry::Entry::Occupied(mut e) => {
+                let meta = e.get_mut();
+                let now = Instant::now_coarse();
+                let last_set_mtime =
+                    Instant::from_timespec_second_coarse(meta.last_set_mtime_instant_sec);
+                if now.saturating_duration_since(last_set_mtime) >= self.table_meta_mtime_interval {
+                    meta.last_set_mtime_instant_sec = now.second();
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    pub fn remove_table_meta(&self, file_id: u64) {
+        self.table_metas.remove(&file_id);
+    }
 }
 
 #[cfg(any(test, feature = "testexport"))]
@@ -533,14 +575,9 @@ impl SegmentDataContext {
     }
 
     #[inline]
-    pub(crate) async fn save_to_main_store(
-        &self,
-        ident: &FileSegmentIdent,
-        bytes: Bytes,
-    ) -> Result<()> {
+    pub(crate) fn save_to_main_store(&self, ident: &FileSegmentIdent, bytes: Bytes) -> Result<()> {
         self.main_store
             .save(ident.file_id, &ident.local_filename(), bytes)
-            .await
     }
 
     #[cfg(test)]
