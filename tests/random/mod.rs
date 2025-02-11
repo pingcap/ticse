@@ -38,9 +38,10 @@ use kvproto::metapb::Store;
 use pd_client::PdClient;
 use rand::prelude::*;
 use security::SecurityConfig;
+pub use test_cloud_server::{alloc_node_id, alloc_node_id_vec};
 use test_cloud_server::{
     client::ClusterTxnClient,
-    keyspace::{ClusterKeyspaceClient, KeyspaceManager},
+    keyspace::{ClusterKeyspaceClient, CreateKeyspaceOptions, KeyspaceManager},
     scheduler::Scheduler,
     tidb::TidbCluster,
     try_wait_result, ServerCluster,
@@ -89,7 +90,6 @@ pub const TIMEOUT: Duration = Duration::from_secs(90);
 pub const WRITE_CONCURRENCY: usize = 4;
 pub const TXN_FILE_WRITE_CONCURRENCY: usize = 2;
 
-const DEFAULT_INNER_KEY_OFFSET: usize = 4;
 const REQUEST_MAJOR_COMPACT_ON_STORE_TIMEOUT: Duration = Duration::from_secs(20);
 
 const KEYSPACE_CLEANUP_LOCKS_CONCURRENCY: usize = 4;
@@ -97,8 +97,6 @@ const KEYSPACE_CLEANUP_LOCKS_TIMEOUT: Duration = Duration::from_secs(30);
 const GC_INTERVAL: Duration = Duration::from_secs(10);
 
 const DROP_TABLE_CONCURRENCY: usize = 2; // More than 1 thread to reduce the chance of blocked by other mutual-exclusive workloads for a long time.
-
-pub use test_cloud_server::{alloc_node_id, alloc_node_id_vec};
 
 pub(crate) fn spawn_move(scheduler: Scheduler, two_node_down: Arc<RwLock<()>>) -> JoinHandle<()> {
     std::thread::spawn(move || {
@@ -451,7 +449,7 @@ async fn create_new_keyspace(
     keyspace_manager: &KeyspaceManager,
     fs: &S3Fs,
     initial_table_count: usize,
-    schema_enable_ratio: f64,
+    enable_schema_ratio: f64,
     locked: bool,
 ) -> (u32, Option<OwnedRwLockWriteGuard<()>>) {
     let random = || -> (u32, bool) {
@@ -470,9 +468,12 @@ async fn create_new_keyspace(
         .create_single_keyspace(
             new_keyspace,
             TidbCluster::keyspace_name(new_keyspace as u16),
-            DEFAULT_INNER_KEY_OFFSET,
-            initial_table_count,
-            schema_enable_ratio,
+            &CreateKeyspaceOptions {
+                enable_inner_key_off: true,
+                table_count: initial_table_count,
+                schema_enable_ratio: enable_schema_ratio,
+                ..Default::default()
+            },
             locked,
         )
         .await;

@@ -39,6 +39,7 @@ use rand::Rng;
 use schema::schema::StorageClass;
 use test_cloud_server::{
     client::{CommitAction, MutateOptions},
+    keyspace::CreateKeyspaceOptions,
     must_wait,
     oss::prepare_dfs,
     ServerCluster,
@@ -178,8 +179,16 @@ fn test_schema_file_with_storage_class() {
     let km = cluster.keyspace_manager();
     let pd_client = cluster.get_pd_client();
     dfs.get_runtime().block_on(async move {
-        km.create_single_keyspace(keyspace_id, format!("ks{}", keyspace_id), 4, 4, 0.0, false)
-            .await;
+        km.create_single_keyspace(
+            keyspace_id,
+            format!("ks{}", keyspace_id),
+            &CreateKeyspaceOptions {
+                table_count: 4,
+                ..Default::default()
+            },
+            false,
+        )
+        .await;
         let keyspace_split_keys = get_keyspace_split_keys(keyspace_id);
         pd_client
             .split_regions_with_retry(keyspace_split_keys, Duration::from_secs(10))
@@ -1118,8 +1127,16 @@ async fn create_keyspace_and_split_tables(
     keyspace_id: u32,
 ) -> Vec<i64> {
     let km = cluster.keyspace_manager();
-    km.create_single_keyspace(keyspace_id, format!("ks{}", keyspace_id), 4, 4, 0.0, false)
-        .await;
+    km.create_single_keyspace(
+        keyspace_id,
+        format!("ks{}", keyspace_id),
+        &CreateKeyspaceOptions {
+            table_count: 4,
+            ..Default::default()
+        },
+        false,
+    )
+    .await;
     let keyspace_split_keys = get_keyspace_split_keys(keyspace_id);
     let pd_client = cluster.get_pd_client();
     pd_client
