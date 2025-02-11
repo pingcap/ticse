@@ -468,3 +468,6 @@ test-cloud-engine:
 test-cloud-engine-integration:
 	# --test-threads=2 to limit work loads for stability.
 	cargo test -p tests --test cloud_engine --test cloud_engine_failpoints -- --test-threads=2 --nocapture
+
+test-cloud-engine-integration-with-nextest:
+	cargo nextest run -P ci -p tests --test cloud_engine --test cloud_engine_failpoints -j 2
