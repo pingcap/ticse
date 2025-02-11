@@ -1491,7 +1491,7 @@ impl SnapAccessCore {
         top_k: usize,
         schema: Schema,
         read_ts: u64,
-        start_handle: &[u8],
+        start_handle: Option<&[u8]>,
         end_handle: Option<&[u8]>,
     ) -> Option<ColumnarMvccReader> {
         let vector_index = self.data.vector_indexes.get(table_id, index_id, col_id)?;

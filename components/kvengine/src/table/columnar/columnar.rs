@@ -1125,6 +1125,7 @@ impl ColumnBuffer {
             FieldTypeTp::Float => self.length() * 4,
             FieldTypeTp::Year => self.length() * 2,
             FieldTypeTp::Null => self.length(),
+            FieldTypeTp::TiDbVectorFloat32 => self.length() * prec as usize * 8 + prec as usize * 4,
             FieldTypeTp::NewDate => {
                 unimplemented!();
             }
@@ -1147,7 +1148,7 @@ impl ColumnBuffer {
         prec: u8,
     ) {
         buf.clear();
-        let tp = FieldTypeTp::from_u8(tp as u8).unwrap();
+        let tp = FieldTypeTp::from_i32(tp).unwrap();
         let target_size = self.compute_size_for_tiflash(tp, prec);
         buf.reserve(target_size);
         if self.is_nullable() {
@@ -1288,6 +1289,24 @@ impl ColumnBuffer {
             }
             FieldTypeTp::Null => {
                 buf.resize(buf.len() + self.length(), 0);
+            }
+            FieldTypeTp::TiDbVectorFloat32 => {
+                let arr_len = (prec as u64).to_le_bytes();
+                for _ in 0..self.length() {
+                    buf.extend_from_slice(&arr_len);
+                }
+                for idx in 0..self.length() {
+                    match self.get_value(idx) {
+                        Some(v) => {
+                            // skip the first 4 bytes which is the length of the array
+                            buf.extend_from_slice(&v[4..]);
+                        }
+                        None => {
+                            let zero_bytes = vec![0; prec as usize * 4];
+                            buf.extend_from_slice(&zero_bytes);
+                        }
+                    }
+                }
             }
             FieldTypeTp::NewDate => {
                 // TODO
