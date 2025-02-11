@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
+    num::ParseIntError,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
 };
@@ -62,7 +63,7 @@ impl Manifest {
             }
 
             let mut change_set_data = &file_data[..length];
-            file_data = &file_data[length..];
+            file_data.advance(length);
             let checksum = file_data.get_u32_le();
             if crc32c::crc32c(change_set_data) != checksum {
                 return Err(std::io::Error::new(
@@ -144,9 +145,10 @@ where
     let checksum = crc32c::crc32c(&buf[8..]);
     buf.put_u32_le(checksum);
 
-    file.write_at(buf.chunk(), offset)?;
+    file.write_all_at(buf.chunk(), offset)?;
+    file.sync_all()?;
 
-    Ok(offset + buf.len() as u64)
+    Ok(buf.len() as u64)
 }
 
 #[cfg(test)]

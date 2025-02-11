@@ -115,7 +115,7 @@ pub struct MergedEngine {
 }
 
 impl MergedEngine {
-    pub fn new(ctx: MergedEngineContext, backup_meta: ClusterBackupMeta) -> Self {
+    pub fn new(ctx: MergedEngineContext, backup_meta: Option<ClusterBackupMeta>) -> Self {
         let merged_dir = ctx.local_dir.join("merged");
         let merged_cfg = rfengine::RfEngineConfig::default();
         let raft = RfEngine::open(merged_dir.as_path(), &merged_cfg, None, None).unwrap();
@@ -137,7 +137,7 @@ impl MergedEngine {
         let mut manifest = Manifest::open(&merged_dir).unwrap();
         let (region_progresses, store_progresses) = if manifest.store_progresses.is_empty() {
             let (region_progresses, store_progresses) =
-                Self::recover_from_backup(&ctx, &backup_meta, &raft).unwrap();
+                Self::recover_from_backup(&ctx, &backup_meta.unwrap(), &raft).unwrap();
             manifest
                 .update_store_progresses(store_progresses.values(), store_progresses.len())
                 .unwrap();
