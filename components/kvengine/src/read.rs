@@ -260,6 +260,12 @@ impl SnapAccess {
         );
         Ok(vec![mem_tbl])
     }
+
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn display(&self) -> pb::ChangeSet {
+        let outer_range = (self.data.outer_start.clone(), self.data.outer_end.clone());
+        self.to_change_set(&[outer_range], false)
+    }
 }
 
 impl Deref for SnapAccess {
@@ -905,19 +911,20 @@ impl SnapAccessCore {
                 if ignore_locks && cf == WRITE_CF && v.size() == 0 {
                     continue;
                 }
-                // TODO: skip check overlap when `!v.is_sync()`.
-                let mut overlap = false;
-                for (outer_start, outer_end) in outer_ranges {
-                    let inner_start = InnerKey::from_outer_key(outer_start);
-                    let inner_end = InnerKey::from_outer_end_key(outer_end);
-                    let data_bound = DataBound::new(inner_start, inner_end, false);
-                    if v.has_overlap(data_bound) {
-                        overlap = true;
-                        break;
+                if v.is_sync() {
+                    let mut overlap = false;
+                    for (outer_start, outer_end) in outer_ranges {
+                        let inner_start = InnerKey::from_outer_key(outer_start);
+                        let inner_end = InnerKey::from_outer_end_key(outer_end);
+                        let data_bound = DataBound::new(inner_start, inner_end, false);
+                        if v.has_overlap(data_bound) {
+                            overlap = true;
+                            break;
+                        }
                     }
-                }
-                if !overlap {
-                    continue;
+                    if !overlap {
+                        continue;
+                    }
                 }
                 overlapped_count += 1;
                 let mut tbl = pb::TableCreate::new();

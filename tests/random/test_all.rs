@@ -482,6 +482,7 @@ fn prepare_cluster(
                 &stores,
                 keyspace_id,
                 schema_file_id,
+                Duration::from_secs(30),
             ));
         }
     }

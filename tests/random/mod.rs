@@ -44,7 +44,9 @@ use test_cloud_server::{
     keyspace::{ClusterKeyspaceClient, CreateKeyspaceOptions, KeyspaceManager},
     scheduler::Scheduler,
     tidb::TidbCluster,
-    try_wait_result, ServerCluster,
+    try_wait_result,
+    util::broadcast_schema_file_request,
+    ServerCluster,
 };
 use test_pd_client::TestPdClient;
 use tidb_query_datatype::{
@@ -494,40 +496,18 @@ async fn create_new_keyspace(
         .await
         .unwrap();
         // Setup schema file to stores.
-        broadcast_schema_file_request(&stores, new_keyspace, schema_file_id).await;
+        broadcast_schema_file_request(
+            &stores,
+            new_keyspace,
+            schema_file_id,
+            Duration::from_secs(30),
+        )
+        .await;
     }
     KEYSPACE_COUNTER.fetch_add(1, Ordering::Relaxed);
     TABLE_COUNTER.fetch_add(initial_table_count, Ordering::Relaxed);
 
     (new_keyspace, lock)
-}
-
-pub async fn broadcast_schema_file_request(
-    stores: &[Store],
-    keyspace_id: u32,
-    schema_file_id: u64,
-) {
-    for store in stores {
-        let status_addr = store.get_status_address();
-        let http_client = hyper::client::Client::new();
-        let start_time = Instant::now_coarse();
-        while start_time.saturating_elapsed() < TIMEOUT {
-            let request = hyper::http::Request::builder()
-                .method(http::method::Method::POST)
-                .uri(format!(
-                    "http://{}/schema_file?keyspace_id={}&file_id={}",
-                    status_addr, keyspace_id, schema_file_id
-                ))
-                .body(Body::empty())
-                .unwrap();
-            if let Ok(resp) = http_client.request(request).await {
-                if resp.status().is_success() {
-                    break;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-    }
 }
 
 pub fn gen_row_key_suffix(i: usize) -> Vec<u8> {

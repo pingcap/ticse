@@ -15,6 +15,7 @@ use hyper::{Body, Request};
 use kvengine::ShardStats;
 use kvproto::{kvrpcpb::UnsafeDestroyRangeRequest, metapb::Store};
 use pd_client::PdClient;
+use rand::{thread_rng, Rng};
 use security::SecurityConfig;
 use test_cloud_server::{client::ClusterClient, try_wait, ServerCluster};
 use test_pd_client::TestPdClient;
@@ -86,6 +87,15 @@ pub(crate) fn i_to_val_opt(prefix: &str, repeat: usize) -> impl Fn(usize) -> Vec
 /// Generate keys of API v1 (TiDB metas)
 pub(crate) fn i_to_key_v1(i: usize) -> Vec<u8> {
     format!("m_{:08}", i).into_bytes()
+}
+
+/// `value_len` should be factor of 8.
+pub(crate) fn random_value(value_len: usize) -> Vec<u8> {
+    let mut rng = thread_rng();
+    let batch = value_len >> 3;
+    (0..batch)
+        .flat_map(|_| rng.gen::<u64>().to_le_bytes())
+        .collect()
 }
 
 pub(crate) async fn request_major_compact_on_store(

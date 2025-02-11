@@ -49,10 +49,9 @@ fn test_build_vector_index() {
         conf.kvengine.vector_index_build_options.delta_size = 1024;
     });
     let dfs = cluster.get_dfs().unwrap();
-    let keyspace_id = 3;
-    let table_ids = dfs
+    let (keyspace_id, table_ids) = dfs
         .get_runtime()
-        .block_on(create_keyspace_and_split_tables(&mut cluster, keyspace_id));
+        .block_on(create_keyspace_and_split_tables(&mut cluster));
     let t1 = table_ids[0];
     let schema = build_vector_schema(t1);
     let schema_file_data = build_schema_file(keyspace_id, 10, vec![schema.clone()], 0);
