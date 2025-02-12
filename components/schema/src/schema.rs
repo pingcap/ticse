@@ -72,14 +72,20 @@ impl TableInfo {
     }
 
     pub fn with_storage_class(&self) -> bool {
-        self.storage_class_tier.as_ref().is_some()
+        self.storage_class() != StorageClass::Unspecified
     }
 
     pub fn storage_class(&self) -> StorageClass {
-        self.storage_class_tier
+        let mut storage_class = self
+            .storage_class_tier
             .as_deref()
             .and_then(|x| x.try_into().ok())
-            .unwrap_or(StorageClass::Unspecified)
+            .unwrap_or(StorageClass::Unspecified);
+        if storage_class == StorageClass::Standard {
+            // The standard storage class is eventually converted to unspecified class.
+            storage_class = StorageClass::Unspecified;
+        }
+        storage_class
     }
 }
 

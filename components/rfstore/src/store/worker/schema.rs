@@ -87,19 +87,23 @@ impl SchemaRunner {
         let region_id = region.get_id();
         let peer_id = peer.get_id();
         if let Some(shard) = self.kv.get_shard(region.get_id()) {
+            let mut storage_class_property: Option<StorageClass> = None;
             if let Some(schema_file) = shard.get_schema_file() {
                 if schema_version != schema_file.get_version() {
                     return;
                 }
-                if shard.get_checked_schema_ver() >= schema_version {
+                assert!(shard.get_checked_schema_ver() <= schema_file.get_version());
+                if shard.get_checked_schema_ver() == schema_version
+                    && shard.get_storage_class() != StorageClass::Standard
+                {
                     return;
                 }
+
                 let ia_storage_class_tables = schema_file.overlap_storage_class_tables(
                     &shard.range.outer_start,
                     &shard.range.outer_end,
                     StorageClass::Ia,
                 );
-                let mut storage_class_property: Option<StorageClass> = None;
                 if !ia_storage_class_tables.is_empty() {
                     let ia_tables_len = ia_storage_class_tables.len();
                     let split_keys = get_split_keys_for_exclusive_tables(
@@ -144,50 +148,58 @@ impl SchemaRunner {
                         {
                             storage_class_property = Some(StorageClass::Standard)
                         }
+                    } else if standard_storage_class_tables.is_empty()
+                        && shard.get_storage_class() != StorageClass::Unspecified
+                    {
+                        assert_eq!(shard.get_storage_class(), StorageClass::Standard);
+                        storage_class_property = Some(StorageClass::Unspecified)
                     }
                 }
-                if let Some(storage_class) = storage_class_property {
-                    let mut cs = kvengine::new_change_set(shard.id, shard.ver);
-                    cs.set_property_key(STORAGE_CLASS_KEY.to_string());
-                    cs.set_property_value(storage_class.marshal());
+            } else if shard.get_storage_class() != StorageClass::Unspecified {
+                assert_eq!(shard.get_storage_class(), StorageClass::Standard);
+                storage_class_property = Some(StorageClass::Unspecified)
+            }
+            if let Some(storage_class) = storage_class_property {
+                let mut cs = kvengine::new_change_set(shard.id, shard.ver);
+                cs.set_property_key(STORAGE_CLASS_KEY.to_string());
+                cs.set_property_value(storage_class.marshal());
+                info!(
+                    "{} propose update storage_class property {:?}",
+                    tag, storage_class
+                );
+                let msg = StoreMsg::GenerateEngineChangeSet(cs);
+                if let Err(e) = self.router.store_sender.send(msg) {
                     info!(
-                        "{} propose update storage_class property {:?}",
-                        tag, storage_class
-                    );
-                    let msg = StoreMsg::GenerateEngineChangeSet(cs);
-                    if let Err(e) = self.router.store_sender.send(msg) {
-                        info!(
-                            "failed to to send meta change message";
-                            "err" => ?e,
-                        )
-                    } else {
-                        // Wait to finish updating the storage class property.
-                        let begin = Instant::now_coarse();
-                        let timeout = std::time::Duration::from_secs(10);
-                        loop {
-                            if let Some(schema_file) = shard.get_schema_file() {
-                                if schema_version != schema_file.get_version() {
-                                    // If the schema version changes, recheck.
-                                    return;
-                                }
-                            }
-                            let current = shard.get_storage_class();
-                            if current == storage_class {
-                                shard.set_checked_schema_ver(schema_version);
+                        "failed to to send meta change message";
+                        "err" => ?e,
+                    )
+                } else {
+                    // Wait to finish updating the storage class property.
+                    let begin = Instant::now_coarse();
+                    let timeout = std::time::Duration::from_secs(10);
+                    loop {
+                        if let Some(schema_file) = shard.get_schema_file() {
+                            if schema_version != schema_file.get_version() {
+                                // If the schema version changes, recheck.
                                 return;
                             }
-                            if begin.saturating_elapsed() < timeout {
-                                std::thread::sleep(std::time::Duration::from_millis(100));
-                                continue;
-                            }
-
-                            warn!("{} wait for updating storage class property timeout", tag; "current" => ?current, "expect" => ?storage_class);
-                            break;
                         }
+                        let current = shard.get_storage_class();
+                        if current == storage_class {
+                            shard.set_checked_schema_ver(schema_version);
+                            return;
+                        }
+                        if begin.saturating_elapsed() < timeout {
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            continue;
+                        }
+
+                        warn!("{} wait for updating storage class property timeout", tag; "current" => ?current, "expect" => ?storage_class);
+                        break;
                     }
-                } else {
-                    shard.set_checked_schema_ver(schema_version);
                 }
+            } else {
+                shard.set_checked_schema_ver(schema_version);
             }
         }
     }

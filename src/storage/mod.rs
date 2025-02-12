@@ -85,6 +85,7 @@ use kvproto::{
     },
     pdpb::QueryKind,
 };
+use paste::paste;
 use pd_client::FeatureGate;
 use raftstore::store::{util::build_key_range, ReadStats, TxnExt, WriteStats};
 use rand::prelude::*;
@@ -252,6 +253,53 @@ macro_rules! check_key_size {
             }
         }
     };
+}
+
+/// These macros helps to use existed sync codes when IA is not enabled.
+///
+/// TODO: remove the macros and always use async methods.
+///
+/// `try_sync!(cloud_store, get, (&key, &mut statistics))` will generate:
+///
+/// ```text
+/// if cloud_store.is_sync() {
+///     cloud_store.get(&key, &mut statistics)
+/// } else {
+///     cloud_store.get_async(&key, &mut statistics).await
+/// }
+/// ```
+macro_rules! try_sync {
+    ($expr:expr, $fn:ident, ($($args:expr),*)) => {{
+        if $expr.is_sync() {
+            $expr.$fn($($args),*)
+        } else {
+            paste! {$expr.[<$fn _async>]($($args),*).await }
+        }
+    }};
+}
+
+macro_rules! get {
+    ($expr:expr, ($($args:expr),*)) => {{
+        try_sync!($expr, get, ($($args),*))
+    }};
+}
+
+macro_rules! batch_get {
+    ($expr:expr, ($($args:expr),*)) => {{
+        try_sync!($expr, batch_get, ($($args),*))
+    }};
+}
+
+macro_rules! scanner {
+    ($expr:expr, ($($args:expr),*)) => {{
+        try_sync!($expr, scanner, ($($args),*))
+    }};
+}
+
+macro_rules! scan {
+    ($expr:expr, ($($args:expr),*)) => {{
+        try_sync!($expr, scan, ($($args),*))
+    }};
 }
 
 impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
@@ -646,23 +694,23 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let stage_snap_recv_ts = begin_instant;
                     let buckets = snapshot.ext().get_buckets();
                     let mut statistics = Statistics::default();
-                    let result = Self::with_perf_context(CMD, || {
-                        let _guard = sample.observe_cpu();
+                    let result = async {
+                        sample.observe_cpu();
                         let snap_store = CloudStore::new(
                             snapshot,
                             start_ts.into_inner(),
                             bypass_locks,
                             !ctx.get_not_fill_cache(),
                         );
-                        snap_store
-                        .get(&key, &mut statistics)
+                        get!(snap_store,(&key, &mut statistics))
                         // map storage::txn::Error -> storage::Error
                         .map_err(Error::from)
                         .map(|r| {
                             KV_COMMAND_KEYREAD_HISTOGRAM_STATIC.get(CMD).observe(1_f64);
                             r
                         })
-                    });
+                    }
+                    .await;
                     metrics::tls_collect_scan_details(CMD, &statistics);
                     metrics::tls_collect_read_flow(
                         ctx.get_region_id(),
@@ -856,7 +904,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let snap_res = snap.await;
                     set_tls_tracker_token(tracker);
                     match snap_res {
-                        Ok(snapshot) => Self::with_perf_context(CMD, || {
+                        Ok(snapshot) => {
                             if snapshot.get_kvengine_snap().is_some() {
                                 let cloud_store = CloudStore::new(
                                     snapshot,
@@ -865,7 +913,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     fill_cache,
                                 );
                                 let mut stat = Statistics::default();
-                                let v = cloud_store.get(&key, &mut stat);
+                                let v = get!(cloud_store, (&key, &mut stat));
                                 statistics.add(&stat);
                                 consumer.consume(
                                     id,
@@ -873,7 +921,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     begin_instant,
                                     source,
                                 );
-                                return;
+                                continue;
                             }
                             let buckets = snapshot.ext().get_buckets();
                             match PointGetterBuilder::new(snapshot, start_ts)
@@ -911,7 +959,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     );
                                 }
                             }
-                        }),
+                        }
                         Err(e) => {
                             consumer.consume(id, Err(e), begin_instant, source);
                         }
@@ -1004,8 +1052,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let stage_snap_recv_ts = begin_instant;
                     let mut statistics = Vec::with_capacity(keys.len());
                     let buckets = snapshot.ext().get_buckets();
-                    let (result, stats) = Self::with_perf_context(CMD, || {
-                        let _guard = sample.observe_cpu();
+                    let (result, stats) = async {
+                        sample.observe_cpu();
                         let snap_store = CloudStore::new(
                             snapshot,
                             start_ts.into_inner(),
@@ -1013,8 +1061,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             !ctx.get_not_fill_cache(),
                         );
                         let mut stats = Statistics::default();
-                        let result = snap_store
-                            .batch_get(&keys, &mut statistics)
+                        let result = batch_get!(snap_store, (&keys, &mut statistics))
                             .map_err(Error::from)
                             .map(|v| {
                                 let kv_pairs: Vec<_> = v
@@ -1044,7 +1091,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                 kv_pairs
                             });
                         (result, stats)
-                    });
+                    }
+                    .await;
                     metrics::tls_collect_scan_details(CMD, &stats);
                     let now = Instant::now();
                     SCHED_PROCESSING_READ_HISTOGRAM_STATIC
@@ -1225,7 +1273,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
                 let snapshot =
                     Self::with_tls_engine(|engine| Self::snapshot(engine, snap_ctx)).await?;
-                Self::with_perf_context(CMD, || {
+                async {
                     let begin_instant = Instant::now();
                     let buckets = snapshot.ext().get_buckets();
 
@@ -1235,9 +1283,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         bypass_locks,
                         !ctx.get_not_fill_cache(),
                     );
-                    let mut scanner =
-                        snap_store.scanner(reverse_scan, key_only, false, start_key, end_key)?;
-                    let res = scanner.scan(limit, sample_step);
+                    let mut scanner = scanner!(
+                        snap_store,
+                        (reverse_scan, key_only, false, start_key, end_key)
+                    )?;
+                    let res = scan!(scanner, (limit, sample_step));
 
                     let statistics = scanner.take_statistics();
                     metrics::tls_collect_scan_details(CMD, &statistics);
@@ -1267,7 +1317,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             .map(|x| x.map_err(Error::from))
                             .collect()
                     })
-                })
+                }
+                .await
             }
             .in_resource_metering_tag(resource_tag),
             priority,

@@ -33,7 +33,7 @@ use kvproto::metapb::Store;
 use native_br::common::send_request_to_store_with_retry;
 use rfstore::store::PdIdAllocator;
 use schema::schema::{
-    convert_column_infos_to_tipb, ColumnInfo, IndexInfo, TableInfo, VectorIndexInfo,
+    convert_column_infos_to_tipb, ColumnInfo, IndexInfo, StorageClass, TableInfo, VectorIndexInfo,
 };
 use security::{SecurityConfig, SecurityManager};
 use tidb_query_datatype::VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC;
@@ -198,7 +198,7 @@ impl MetaFile {
 
     fn add_file(&self, keyspace_id: u32, file_id: u64, schema_version: i64) {
         if let Some((_, version)) = self.get_latest_file(keyspace_id) {
-            assert!(version < schema_version, "schema version must be in order");
+            assert!(version <= schema_version, "schema version must be in order");
         }
 
         self.core
@@ -474,6 +474,38 @@ impl SchemaManager {
                 }
             }
 
+            // Check whether there are completed standard tables, and if there are, the
+            // standard storage class can be removed.
+            let (old_storage_class_schemas, completed_standard_tables) =
+                if let Ok(Some(schema_file)) = &local_schema_file {
+                    let mut completed_standard_tables: HashSet<i64> = HashSet::new();
+                    for shard_stats in keyspace_shard_stats {
+                        if shard_stats.checked_schema_version != schema_file.get_version() {
+                            continue;
+                        }
+                        if shard_stats.storage_class != StorageClass::Standard {
+                            continue;
+                        }
+                        let start_key = shard_stats.start.to_vec();
+                        let end_key = shard_stats.end.to_vec();
+                        let standard_storage_class_tables = schema_file
+                            .overlap_storage_class_tables(
+                                &start_key,
+                                &end_key,
+                                StorageClass::Standard,
+                            );
+                        assert_eq!(standard_storage_class_tables.len(), 1);
+                        completed_standard_tables
+                            .insert(*standard_storage_class_tables.first().unwrap());
+                    }
+                    (
+                        schema_file.export_storage_class_schemas(),
+                        completed_standard_tables,
+                    )
+                } else {
+                    (HashMap::default(), HashSet::default())
+                };
+
             // 2. Check the latest schema version compare with cache, if any
             // update, fetch all the new schemas and update to S3.
             let kv_scanner = Arc::new(self.clone());
@@ -490,6 +522,7 @@ impl SchemaManager {
             if let Some(checked_schema_version) = self.meta_file.get_checked_version(keyspace_id) {
                 if cur_schema_version < checked_schema_version
                     && checked_schema_version == schema_version
+                    && completed_standard_tables.is_empty()
                 {
                     debug!(
                         "skip checked schema_version, keyspace_id: {} cur_schema_version: {} checked_schema_version: {}",
@@ -498,14 +531,19 @@ impl SchemaManager {
                     continue;
                 }
             }
-            let need_update_schema = table_infos
-                .iter()
-                .any(|ti| ti.build_columnar() || ti.with_storage_class());
+            // If the old specified storage class becomes unspecified, the old specified
+            // storage class should be converted to the standard storage class, and then the
+            // storage class is removed from the schema file and shard.
+            let need_update_schema = table_infos.iter().any(|ti| {
+                ti.build_columnar()
+                    || ti.with_storage_class()
+                    || old_storage_class_schemas.contains_key(&ti.id)
+            });
             if cur_schema_version == 0 && !need_update_schema {
                 continue;
             }
-            if cur_schema_version < schema_version {
-                if table_infos.is_empty() {
+            if cur_schema_version < schema_version || !completed_standard_tables.is_empty() {
+                if table_infos.is_empty() && completed_standard_tables.is_empty() {
                     continue;
                 }
                 let schema_restore_version = keyspace_shard_stats
@@ -523,6 +561,8 @@ impl SchemaManager {
                     &local_schema_file,
                     schema_version,
                     table_infos,
+                    &old_storage_class_schemas,
+                    &completed_standard_tables,
                 );
                 if schemas.is_none() {
                     continue;
@@ -654,12 +694,20 @@ impl SchemaManager {
         for shard_stats in keyspace_shard_stats {
             let start_key = shard_stats.start.to_vec();
             let end_key = shard_stats.end.to_vec();
+            // The schema file may be overwritten to remove tables that have been converted
+            // to standard storage class, and the schema file id may change.
             if schema_file.overlap(&start_key, &end_key, keyspace_id)
                 && cur_schema_version > shard_stats.schema_version
+                && schema_file.get_file_id() > shard_stats.schema_file_id
             {
                 info!(
-                    "store has stale schema version, keyspace_id: {} shard_id: {} set cur_schema_version from {} to {}",
-                    keyspace_id, shard_stats.id, shard_stats.schema_version, cur_schema_version
+                    "store has stale schema version, keyspace_id: {} shard_id: {} set cur_schema_version from {} to {}, update schema file id {} to {}",
+                    keyspace_id,
+                    shard_stats.id,
+                    shard_stats.schema_version,
+                    cur_schema_version,
+                    shard_stats.schema_file_id,
+                    schema_file.get_file_id()
                 );
                 need_broadcast = true;
                 break;
@@ -697,6 +745,8 @@ impl SchemaManager {
         local_schema_file: &Result<Option<SchemaFile>>,
         schema_version: i64,
         table_infos: Vec<TableInfo>,
+        old_storage_class_schemas: &HashMap<i64, Schema>,
+        completed_standard_tables: &HashSet<i64>,
     ) -> Option<Vec<Schema>> {
         // 3. Build the schema file and upload to S3.
         let mut schemas = if let Ok(Some(schema_file)) = local_schema_file {
@@ -705,12 +755,44 @@ impl SchemaManager {
             Vec::with_capacity(table_infos.len())
         };
         let mut to_be_removed = vec![];
+        let mut completed_standard_tables = completed_standard_tables.clone();
         for ti in table_infos {
-            if !ti.with_columnar() && !ti.with_storage_class() {
-                to_be_removed.push(ti.id);
-                continue;
+            if !ti.with_storage_class() {
+                if let Some(old_schema) = old_storage_class_schemas.get(&ti.id) {
+                    // If the old specified storage class table is changed to unspecified
+                    // storage class, the table should be updated to the standard storage class.
+                    let mut schema_buf = table_info_to_schema_buf(&ti);
+                    assert_eq!(schema_buf.get_storage_class(), StorageClass::Unspecified);
+                    schema_buf.set_storage_class(StorageClass::Standard);
+                    let schema = schema_buf.into();
+                    if !old_schema.eq(&schema) {
+                        schemas.push(schema);
+                        continue;
+                    } else if !completed_standard_tables.contains(&ti.id) {
+                        // The old specified storage class table has not been updated to the
+                        // standard storage class.
+                        continue;
+                    } else {
+                        // Remove completed standard table from the set in order to leave the
+                        // unprocessed tables.
+                        completed_standard_tables.remove(&ti.id);
+                    }
+                };
+                if !ti.with_columnar() {
+                    to_be_removed.push(ti.id);
+                    continue;
+                }
             }
             schemas.push(table_info_to_schema(&ti));
+        }
+        // No processed completed standard tables.
+        for table_id in completed_standard_tables {
+            if let Some(old_schema) = old_storage_class_schemas.get(&table_id) {
+                if !old_schema.with_columnar() {
+                    // If the completed standard table has no columnar can be deleted.
+                    to_be_removed.push(table_id);
+                }
+            }
         }
 
         if let Ok(Some(schema_file)) = &local_schema_file {
@@ -732,12 +814,16 @@ impl SchemaManager {
 }
 
 fn table_info_to_schema(ti: &TableInfo) -> Schema {
+    table_info_to_schema_buf(ti).into()
+}
+
+fn table_info_to_schema_buf(ti: &TableInfo) -> SchemaBuf {
     let storage_class = ti.storage_class();
     if !ti.with_columnar() {
         let mut schema_buf = SchemaBuf::default();
         schema_buf.table_id = ti.id;
         schema_buf.set_storage_class(storage_class);
-        return schema_buf.into();
+        return schema_buf;
     }
     let ti_cols = ti.cols.as_ref().unwrap();
     let mut ti_pk_cols = vec![];
@@ -777,7 +863,7 @@ fn table_info_to_schema(ti: &TableInfo) -> Schema {
         properties: Properties::default(),
     };
     schema_buf.set_storage_class(storage_class);
-    schema_buf.into()
+    schema_buf
 }
 
 #[derive(Default, Deserialize)]

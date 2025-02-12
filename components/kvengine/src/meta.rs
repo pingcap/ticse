@@ -342,6 +342,13 @@ impl ShardMeta {
                         .properties
                         .set(cs.get_property_key(), cs.get_property_value()),
                 };
+            } else if cs.get_property_key() == STORAGE_CLASS_KEY {
+                if !cs.get_property_value().is_empty() {
+                    self.properties
+                        .set(cs.get_property_key(), cs.get_property_value());
+                } else {
+                    self.properties.remove(cs.get_property_key());
+                }
             } else {
                 self.properties
                     .set(cs.get_property_key(), cs.get_property_value());
@@ -468,7 +475,10 @@ impl ShardMeta {
         }
         if cs.has_update_schema_meta() {
             let schema_version = cs.get_update_schema_meta().get_version();
-            if schema_version <= self.schema_file_ver {
+            if schema_version < self.schema_file_ver
+                || (schema_version == self.schema_file_ver
+                    && self.get_storage_class() != StorageClass::Standard)
+            {
                 info!(
                     "{} skip duplicated update schema meta version {}",
                     self.tag(),

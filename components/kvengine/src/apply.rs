@@ -11,6 +11,7 @@ use std::{
 use bytes::Buf;
 use cloud_encryption::EncryptionKey;
 use kvenginepb as pb;
+use schema::schema::StorageClass;
 
 use crate::{
     context::PrepareType,
@@ -967,7 +968,20 @@ impl EngineCore {
 
     fn apply_update_storage_class(&self, shard: &Shard, cs: &ChangeSet) {
         assert_eq!(cs.get_property_key(), STORAGE_CLASS_KEY);
+        if cs.get_property_value().is_empty() {
+            info!("shard {} del storage class property", shard.tag());
+            shard.del_property(STORAGE_CLASS_KEY);
+            let mut pending_ops = shard.pending_ops.write().unwrap();
+            pending_ops.storage_class = StorageClass::Unspecified;
+            return;
+        }
         shard.set_property(STORAGE_CLASS_KEY, cs.get_property_value());
+        info!(
+            "shard {} set storage class to {:?}, reload files {}",
+            shard.tag(),
+            shard.get_storage_class(),
+            cs.ln_tables.len(),
+        );
         if !cs.ln_tables.is_empty() {
             let old_data = shard.get_data();
             let mut scf_builder = ShardCfBuilder::new(WRITE_CF);
