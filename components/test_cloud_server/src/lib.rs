@@ -76,7 +76,7 @@ fn random_alloc_node_id() -> u16 {
         }
 
         let lock = flock {
-            l_type: F_WRLCK as i16,
+            l_type: F_WRLCK,
             l_whence: SEEK_SET as i16,
             l_start: node_id as i64,
             l_len: 1,
