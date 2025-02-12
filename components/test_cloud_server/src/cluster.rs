@@ -349,6 +349,11 @@ impl ServerCluster {
         })
     }
 
+    pub fn get_active_shard_by_key(&self, key: &[u8]) -> Option<Arc<kvengine::Shard>> {
+        let region = self.pd_client.get_region(&encode_bytes(key)).unwrap();
+        self.get_active_shard(region.id)
+    }
+
     /// Get snap of active shard.
     ///
     /// Return `None` when there is no active shard.
@@ -1061,7 +1066,7 @@ impl ops::DerefMut for ServerClusterExt {
 
 impl Drop for ServerClusterExt {
     fn drop(&mut self) {
-        self.cluster.stopped;
+        self.cluster.stop();
         self.oss.shutdown();
     }
 }

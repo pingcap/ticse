@@ -74,6 +74,8 @@ pub enum Error {
     Pd(#[from] pd_client::Error),
     #[error("Write conflict {0:?}")]
     WriteConflict(kvrpcpb::WriteConflict),
+    #[error("Already exist {0:?}")]
+    AlreadyExist(kvrpcpb::AlreadyExist),
     #[error("Transaction not found {0:?}")]
     TxnNotFound(kvrpcpb::TxnNotFound),
     #[error(transparent)]
@@ -280,12 +282,8 @@ impl ClusterClient {
 
     pub fn del_table_rows_commit(&mut self, start_ts: TimeStamp, mutations: &[Mutation]) {
         let commit_ts = self.get_ts();
-        self.kv_commit(
-            TxnMutations::from_normal(mutations.to_vec()),
-            start_ts,
-            commit_ts,
-        )
-        .expect("kv_commit");
+        self.kv_commit(TxnMutations::from(mutations.to_vec()), start_ts, commit_ts)
+            .expect("kv_commit");
         self.del_kv_in_ref_store(mutations.to_vec());
         self.set_max_ts(commit_ts.into_inner());
     }
@@ -356,7 +354,7 @@ impl ClusterClient {
         let put_time = Instant::now();
         let commit_ts = self.get_ts();
         let first = mutations.first().unwrap().clone();
-        let txn_muts = TxnMutations::from_normal(mutations.to_vec());
+        let txn_muts = TxnMutations::from(mutations.to_vec());
         self.kv_commit(txn_muts, start_ts, commit_ts)
             .expect("kv_commit");
         self.verify_key_value(
@@ -371,8 +369,9 @@ impl ClusterClient {
         Ok(commit_ts)
     }
 
-    pub fn put_kv<F, G>(&mut self, rng: Range<usize>, gen_key: F, gen_val: G)
+    pub fn put_kv<R, F, G>(&mut self, rng: R, gen_key: F, gen_val: G)
     where
+        R: IntoIterator<Item = usize>,
         F: Fn(usize) -> Vec<u8>,
         G: Fn(usize) -> Vec<u8>,
     {
@@ -380,14 +379,15 @@ impl ClusterClient {
             .unwrap();
     }
 
-    pub fn try_put_kv<F, G>(
+    pub fn try_put_kv<R, F, G>(
         &mut self,
-        rng: Range<usize>,
+        rng: R,
         gen_key: F,
         gen_val: G,
         options: MutateOptions,
     ) -> Result<u64 /* commit_ts */>
     where
+        R: IntoIterator<Item = usize>,
         F: Fn(usize) -> Vec<u8>,
         G: Fn(usize) -> Vec<u8>,
     {
@@ -469,7 +469,7 @@ impl ClusterClient {
 
     pub fn kv_mutate(&mut self, muts: Vec<Mutation>) -> Result<()> {
         assert!(!muts.is_empty());
-        let txn_muts = TxnMutations::from_normal(muts);
+        let txn_muts = TxnMutations::from(muts);
         let secondaries = self.async_commit.then(|| txn_muts.secondaries());
         let start_ts = self.get_ts();
         self.kv_prewrite(
@@ -1289,8 +1289,13 @@ impl ClusterClient {
             return Ok(lock);
         }
 
-        // TODO: handle already_exist error
-        Err(Error::KeyError(key_err))
+        if key_err.has_conflict() {
+            Err(Error::WriteConflict(key_err.take_conflict()))
+        } else if key_err.has_already_exist() {
+            Err(Error::AlreadyExist(key_err.take_already_exist()))
+        } else {
+            Err(Error::KeyError(key_err))
+        }
     }
 
     pub fn get_kv_client(&self, store_id: u64) -> TikvClient {
@@ -1654,6 +1659,12 @@ impl ClusterClient {
         );
     }
 
+    pub fn get_key_version(&mut self, key: &[u8], version: u64) -> Result<Option<Vec<u8>>> {
+        let (value, _) =
+            self.get_key_version_opt(key, version, Instant::now(), &RequestOptions::default())?;
+        Ok(value)
+    }
+
     pub fn get_key_version_opt(
         &mut self,
         key: &[u8],
@@ -1729,10 +1740,10 @@ impl ClusterClient {
         ))
     }
 
-    pub fn verify_data_with_ref_store(&mut self) {
+    pub fn verify_data_with_ref_store(&mut self) -> (usize /* existed */, usize /* deleted */) {
         let ref_store = self.ref_store.lock().unwrap().clone();
         self.verify_data_with_given_ref_store(&ref_store, None, &RequestOptions::default())
-            .expect("verify_data_with_ref_store");
+            .expect("verify_data_with_ref_store")
     }
 
     // Note: return verified number of existed entries only, to be uniform with
@@ -2255,10 +2266,6 @@ impl TxnMutations {
         }
     }
 
-    pub fn from_normal(muts: Vec<Mutation>) -> Self {
-        TxnMutations::Muts { muts }
-    }
-
     pub fn primary(&self) -> Bytes {
         match self {
             Self::Muts { muts } => muts.first().unwrap().key.clone(),
@@ -2440,5 +2447,17 @@ impl TxnMutations {
                 req.set_is_txn_file(true);
             }
         }
+    }
+}
+
+impl From<Mutation> for TxnMutations {
+    fn from(m: Mutation) -> Self {
+        TxnMutations::Muts { muts: vec![m] }
+    }
+}
+
+impl From<Vec<Mutation>> for TxnMutations {
+    fn from(muts: Vec<Mutation>) -> Self {
+        TxnMutations::Muts { muts }
     }
 }

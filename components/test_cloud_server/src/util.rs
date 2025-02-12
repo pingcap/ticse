@@ -242,8 +242,7 @@ pub fn get_table_split_keys(keyspace_id: u32, table_ids: &[i64]) -> Vec<Vec<u8>>
     let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
     let mut dup_table_ids = table_ids
         .iter()
-        .map(|&id| [id, id + 1])
-        .flatten()
+        .flat_map(|&id| [id, id + 1])
         .collect::<Vec<_>>();
     dup_table_ids.sort();
     dup_table_ids.dedup();
