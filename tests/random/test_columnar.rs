@@ -455,7 +455,7 @@ async fn verify_vector_data(pool: &Pool<MySql>) -> Result<()> {
             row2.get::<&str, _>("document"),
             row2.get::<f32, _>("distance")
         );
-        if let Err(_) = compare_rows(row1, row2) {
+        if let Err(err) = compare_rows(row1, row2) {
             let scan_engine = |use_tiflash: bool| {
                 format!(
                     "select {} id, document, vec_cosine_distance(embedding, '[1, 2, 3]') AS distance from `{COLUMNAR_DB_NAME}`.`{EMBEDDED_DOC_TABLE_NAME}` ORDER BY id",
@@ -489,7 +489,7 @@ async fn verify_vector_data(pool: &Pool<MySql>) -> Result<()> {
             // TODO: the distance result may be different between
             // TiDB/TiKV/TiFlash, and the result precision is related to CPU
             // Architecture. We ignore to check the consistency.
-            // panic!("verify_vector_data: {}", err);
+            info!("verify_vector_data failed, err: {}", err);
         }
     }
     Ok(())
@@ -708,7 +708,7 @@ async fn verify_data(pool: &Pool<MySql>, full_scan: bool) -> Result<()> {
         compare_rows(row1, row2).unwrap();
     }
 
-    verify_vector_data(&pool).await?;
+    verify_vector_data(pool).await?;
 
     Ok(())
 }
