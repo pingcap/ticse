@@ -114,6 +114,10 @@ impl ChangeSet {
     pub fn get_schema_file(&self) -> Option<SchemaFile> {
         self.schema_file.clone()
     }
+
+    pub fn into_inner(self) -> kvenginepb::ChangeSet {
+        self.change_set
+    }
 }
 
 // `not_all_tables_loaded` means that some tables in `snap` are not loaded to
@@ -235,7 +239,7 @@ pub(crate) fn create_snapshot_tables(
 }
 
 impl EngineCore {
-    pub fn apply_change_set(&self, cs: ChangeSet) -> Result<()> {
+    pub fn apply_change_set(&self, cs: &ChangeSet) -> Result<()> {
         let shard = self.get_shard(cs.shard_id);
         if shard.is_none() {
             return Err(Error::ShardNotFound);
@@ -267,7 +271,7 @@ impl EngineCore {
             return Ok(());
         }
         if cs.has_flush() {
-            self.apply_flush(&shard, &cs);
+            self.apply_flush(&shard, cs);
         } else if cs.has_compaction()
             || cs.has_destroy_range()
             || cs.has_truncate_ts()
@@ -277,35 +281,35 @@ impl EngineCore {
             || cs.has_update_vector_index()
         {
             if cs.has_compaction() {
-                self.apply_compaction(&shard, &cs);
+                self.apply_compaction(&shard, cs);
             } else if cs.has_destroy_range() {
-                self.apply_destroy_range(&shard, &cs);
+                self.apply_destroy_range(&shard, cs);
             } else if cs.has_truncate_ts() {
-                self.apply_truncate_ts(&shard, &cs);
+                self.apply_truncate_ts(&shard, cs);
             } else if cs.has_trim_over_bound() {
-                self.apply_trim_over_bound(&shard, &cs);
+                self.apply_trim_over_bound(&shard, cs);
             } else if cs.has_major_compaction() {
-                self.apply_major_compaction(&shard, &cs);
+                self.apply_major_compaction(&shard, cs);
             } else if cs.has_columnar_compaction() {
-                self.apply_columnar_compaction(&shard, &cs);
+                self.apply_columnar_compaction(&shard, cs);
             } else if cs.has_update_vector_index() {
-                self.apply_update_vector_index(&shard, &cs);
+                self.apply_update_vector_index(&shard, cs);
             }
             store_bool(&shard.compacting, false);
             self.send_compact_msg(CompactMsg::Applied(IdVer::new(shard.id, shard.ver)));
         } else if cs.has_initial_flush() {
-            self.apply_initial_flush(&shard, &cs);
+            self.apply_initial_flush(&shard, cs);
         } else if cs.has_ingest_files() {
-            self.apply_ingest_files(&shard, &cs)?;
+            self.apply_ingest_files(&shard, cs)?;
         } else if cs.has_restore_shard() {
-            self.apply_restore_shard(&shard, &cs)?;
+            self.apply_restore_shard(&shard, cs)?;
         } else if cs.has_update_schema_meta() {
-            self.apply_update_schema_meta(&shard, &cs);
+            self.apply_update_schema_meta(&shard, cs);
         } else if cs.get_clear_columnar() {
             self.apply_clear_columnar(&shard);
         }
         if !cs.get_property_key().is_empty() && cs.get_property_key() == STORAGE_CLASS_KEY {
-            self.apply_update_storage_class(&shard, &cs)
+            self.apply_update_storage_class(&shard, cs)
         }
         debug!("{} finished applying change set: {:?}", shard.tag(), cs);
 
@@ -915,7 +919,9 @@ impl EngineCore {
             prepare_type,
         );
         builder.set_schema_file(cs.schema_file.clone());
-        new_shard.set_data(builder.build());
+        let new_data = builder.build();
+        let new_inner_key_off = new_data.inner_key_off;
+        new_shard.set_data(new_data);
         new_shard.set_active(old_shard.is_active());
 
         store_u64(&new_shard.base_version, snap.base_version);
@@ -926,18 +932,28 @@ impl EngineCore {
         store_u64(&new_shard.snap_version, snap.base_version + cs.sequence);
         store_u64(&new_shard.col_snap_version, snap.columnar_snap_version);
 
-        let mut old_mem_tbls = old_shard.get_data().mem_tbls.clone();
+        let old_data = old_shard.get_data();
+        let old_inner_key_off = old_data.inner_key_off;
+        let mut old_mem_tbls = old_data.mem_tbls.clone();
         for mem_tbl in old_mem_tbls.drain(..) {
             self.send_free_mem_msg(FreeMemMsg::FreeMem(mem_tbl));
         }
 
         self.refresh_shard_states(&new_shard);
         info!(
-            "restore shard {} mem_table_version {}, change {:?}",
+            "{} restore shard: mem_table_version {}, change {:?}",
             new_shard.tag(),
             new_shard.load_mem_table_version(),
             &cs,
         );
+        if old_inner_key_off != new_inner_key_off {
+            info!(
+                "{} restore shard: inner key off {} -> {}",
+                new_shard.tag(),
+                old_inner_key_off,
+                new_inner_key_off
+            );
+        }
         self.shards.insert(new_shard.id, Arc::new(new_shard));
 
         Ok(())
