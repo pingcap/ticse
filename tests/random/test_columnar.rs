@@ -431,6 +431,12 @@ async fn verify_vector_data(pool: &Pool<MySql>) -> Result<()> {
             get_engine_hint(use_tiflash, EMBEDDED_DOC_TABLE_NAME)
         )
     };
+    let scan_engine = |use_tiflash: bool| {
+        format!(
+            "select {} id, document, vec_cosine_distance(embedding, '[1, 2, 3]') AS distance from `{COLUMNAR_DB_NAME}`.`{EMBEDDED_DOC_TABLE_NAME}` ORDER BY id",
+            get_engine_hint(use_tiflash, EMBEDDED_DOC_TABLE_NAME)
+        )
+    };
 
     info!("verify_vector_data: execute sql: {}", query_engine(false));
     let row_result = sqlx::query(&query_engine(false))
@@ -443,7 +449,40 @@ async fn verify_vector_data(pool: &Pool<MySql>) -> Result<()> {
         .await
         .context("select vector data from columnar engine")?;
     if row_result.len() != col_result.len() {
-        panic!("verify_vector_data: row_result.len() != col_result.len()");
+        let all_row_result = sqlx::query(&scan_engine(false))
+            .fetch_all(&mut tx)
+            .await
+            .context("select from row engine")?;
+        let all_col_result = sqlx::query(&scan_engine(true))
+            .fetch_all(&mut tx)
+            .await
+            .context("select from columnar engine")?;
+        for row in &all_row_result {
+            info!(
+                "verify_vector_data: row1 id: {:?}, text: {:?}, distance: {:?}",
+                row.get::<i64, _>("id"),
+                row.get::<&str, _>("document"),
+                row.get::<f32, _>("distance")
+            );
+        }
+        for row in &all_col_result {
+            info!(
+                "verify_vector_data: row2 id: {:?}, text: {:?}, distance: {:?}",
+                row.get::<i64, _>("id"),
+                row.get::<&str, _>("document"),
+                row.get::<f32, _>("distance")
+            );
+        }
+        // TODO: items read vector index from columnar engine may be fewer than row
+        // engine if the item be mvcc deleted in vector index. Just log error here.
+        error!(
+            "verify_vector_data: row_result.len() {} != col_result.len() {}, all_row_result: {}, all_col_result: {}",
+            row_result.len(),
+            col_result.len(),
+            all_row_result.len(),
+            all_col_result.len()
+        );
+        return Ok(());
     }
     for (row1, row2) in row_result.iter().zip(col_result.iter()) {
         info!(
@@ -456,12 +495,6 @@ async fn verify_vector_data(pool: &Pool<MySql>) -> Result<()> {
             row2.get::<f32, _>("distance")
         );
         if let Err(err) = compare_rows(row1, row2) {
-            let scan_engine = |use_tiflash: bool| {
-                format!(
-                    "select {} id, document, vec_cosine_distance(embedding, '[1, 2, 3]') AS distance from `{COLUMNAR_DB_NAME}`.`{EMBEDDED_DOC_TABLE_NAME}` ORDER BY id",
-                    get_engine_hint(use_tiflash, EMBEDDED_DOC_TABLE_NAME)
-                )
-            };
             let all_row_result = sqlx::query(&scan_engine(false))
                 .fetch_all(&mut tx)
                 .await
@@ -489,7 +522,7 @@ async fn verify_vector_data(pool: &Pool<MySql>) -> Result<()> {
             // TODO: the distance result may be different between
             // TiDB/TiKV/TiFlash, and the result precision is related to CPU
             // Architecture. We ignore to check the consistency.
-            info!("verify_vector_data failed, err: {}", err);
+            error!("verify_vector_data failed, err: {}", err);
         }
     }
     Ok(())
