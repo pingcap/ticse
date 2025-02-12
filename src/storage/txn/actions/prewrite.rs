@@ -68,7 +68,7 @@ pub async fn prewrite<S: Snapshot>(
     let lock_status = match reader.load_lock(&mutation.key)? {
         Some(lock) => mutation.check_lock(lock, pessimistic_action)?,
         None if matches!(pessimistic_action, DoPessimisticCheck) => {
-            amend_pessimistic_lock(&mut mutation, reader)?;
+            amend_pessimistic_lock(&mut mutation, reader).await?;
             lock_amended = true;
             LockStatus::None
         }
@@ -802,7 +802,8 @@ fn async_commit_timestamps(
 // TiKV may fails to write pessimistic locks due to pipelined process.
 // If the data is not changed after acquiring the lock, we can still prewrite
 // the key.
-fn amend_pessimistic_lock<S: Snapshot>(
+#[maybe_async::both]
+async fn amend_pessimistic_lock<S: Snapshot>(
     mutation: &mut PrewriteMutation<'_>,
     reader: &mut SnapshotReader<S>,
 ) -> Result<()> {
@@ -827,7 +828,7 @@ fn amend_pessimistic_lock<S: Snapshot>(
         }
     }
 
-    let write = reader.seek_write(&mutation.key, TimeStamp::max())?;
+    let write = reader.seek_write(&mutation.key, TimeStamp::max()).await?;
     if let Some((commit_ts, write)) = write.as_ref() {
         // The invariants of pessimistic locks are:
         //   1. lock's for_update_ts >= key's latest commit_ts
@@ -872,7 +873,9 @@ fn amend_pessimistic_lock<S: Snapshot>(
         .inc();
 
     // Check assertion after amending.
-    mutation.check_assertion(reader, &write.map(|(w, ts)| (ts, w)), true)?;
+    mutation
+        .check_assertion(reader, &write.map(|(w, ts)| (ts, w)), true)
+        .await?;
 
     Ok(())
 }

@@ -25,7 +25,7 @@ use txn_types::{Key, TimeStamp, Value};
 
 pub use self::{
     actions::{
-        acquire_pessimistic_lock::acquire_pessimistic_lock,
+        acquire_pessimistic_lock::{acquire_pessimistic_lock, acquire_pessimistic_lock_async},
         cleanup::{cleanup, cleanup_async},
         commit::{commit, commit_async},
         flashback_to_version::{

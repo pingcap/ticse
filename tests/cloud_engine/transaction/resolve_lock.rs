@@ -35,7 +35,7 @@ fn test_resolve_lock() {
         }
         let start_ts = client.get_ts();
         // prewrite but no commit.
-        let txn_muts = TxnMutations::from(mutations);
+        let txn_muts = TxnMutations::from_normal(mutations);
         client
             .kv_prewrite(txn_muts.primary(), None, txn_muts, start_ts)
             .expect("kv_prewrite");
@@ -57,7 +57,7 @@ fn test_resolve_lock() {
         }
         let start_ts = client.get_ts();
         let put_time = Instant::now();
-        let txn_muts = TxnMutations::from(mutations);
+        let txn_muts = TxnMutations::from_normal(mutations);
         client
             .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
             .expect("kv_prewrite");

@@ -101,26 +101,30 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
             .is_some())
     }
 
+    #[maybe_async::both]
     #[inline(always)]
-    pub fn get(&mut self, key: &Key, ts: TimeStamp) -> Result<Option<Value>> {
+    pub async fn get(&mut self, key: &Key, ts: TimeStamp) -> Result<Option<Value>> {
         if self.cloud_reader.is_some() {
             return self
                 .cloud_reader
                 .as_mut()
                 .unwrap()
-                .get(key, ts, Some(self.start_ts));
+                .get(key, ts, Some(self.start_ts))
+                .await;
         }
         self.reader.get(key, ts, Some(self.start_ts))
     }
 
+    #[maybe_async::both]
     #[inline(always)]
-    pub fn get_write(&mut self, key: &Key, ts: TimeStamp) -> Result<Option<Write>> {
+    pub async fn get_write(&mut self, key: &Key, ts: TimeStamp) -> Result<Option<Write>> {
         if self.cloud_reader.is_some() {
             return self
                 .cloud_reader
                 .as_mut()
                 .unwrap()
-                .get_write(key, ts, Some(self.start_ts));
+                .get_write(key, ts, Some(self.start_ts))
+                .await;
         }
         self.reader.get_write(key, ts, Some(self.start_ts))
     }

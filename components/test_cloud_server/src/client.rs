@@ -282,8 +282,12 @@ impl ClusterClient {
 
     pub fn del_table_rows_commit(&mut self, start_ts: TimeStamp, mutations: &[Mutation]) {
         let commit_ts = self.get_ts();
-        self.kv_commit(TxnMutations::from(mutations.to_vec()), start_ts, commit_ts)
-            .expect("kv_commit");
+        self.kv_commit(
+            TxnMutations::from_normal(mutations.to_vec()),
+            start_ts,
+            commit_ts,
+        )
+        .expect("kv_commit");
         self.del_kv_in_ref_store(mutations.to_vec());
         self.set_max_ts(commit_ts.into_inner());
     }
@@ -354,7 +358,7 @@ impl ClusterClient {
         let put_time = Instant::now();
         let commit_ts = self.get_ts();
         let first = mutations.first().unwrap().clone();
-        let txn_muts = TxnMutations::from(mutations.to_vec());
+        let txn_muts = TxnMutations::from_normal(mutations.to_vec());
         self.kv_commit(txn_muts, start_ts, commit_ts)
             .expect("kv_commit");
         self.verify_key_value(
@@ -469,7 +473,7 @@ impl ClusterClient {
 
     pub fn kv_mutate(&mut self, muts: Vec<Mutation>) -> Result<()> {
         assert!(!muts.is_empty());
-        let txn_muts = TxnMutations::from(muts);
+        let txn_muts = TxnMutations::from_normal(muts);
         let secondaries = self.async_commit.then(|| txn_muts.secondaries());
         let start_ts = self.get_ts();
         self.kv_prewrite(
@@ -567,12 +571,9 @@ impl ClusterClient {
             let key_errors = resp.take_errors();
             if !key_errors.is_empty() {
                 info!("{} prewrite: encounters key_errors: {:?}", tag, key_errors);
-                self.handle_key_errors(
-                    &tag,
-                    prewrite_req.start_version,
-                    false,
-                    key_errors.into_vec(),
-                )?;
+                let key_errors = key_errors.into_vec();
+                errors.push((tag, Error::KeyErrors(key_errors.clone())));
+                self.handle_key_errors(&tag, prewrite_req.start_version, false, key_errors)?;
                 continue;
             }
             return Ok(());
@@ -2266,6 +2267,10 @@ impl TxnMutations {
         }
     }
 
+    pub fn from_normal(muts: Vec<Mutation>) -> Self {
+        TxnMutations::Muts { muts }
+    }
+
     pub fn primary(&self) -> Bytes {
         match self {
             Self::Muts { muts } => muts.first().unwrap().key.clone(),
@@ -2447,17 +2452,5 @@ impl TxnMutations {
                 req.set_is_txn_file(true);
             }
         }
-    }
-}
-
-impl From<Mutation> for TxnMutations {
-    fn from(m: Mutation) -> Self {
-        TxnMutations::Muts { muts: vec![m] }
-    }
-}
-
-impl From<Vec<Mutation>> for TxnMutations {
-    fn from(muts: Vec<Mutation>) -> Self {
-        TxnMutations::Muts { muts }
     }
 }

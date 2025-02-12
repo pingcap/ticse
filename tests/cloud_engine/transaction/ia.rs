@@ -2,7 +2,7 @@
 
 //! Test cases ref: src/storage/mod.rs, mod tests
 
-use std::{assert_matches::debug_assert_matches, time::Duration};
+use std::{assert_matches::assert_matches, time::Duration};
 
 use bytes::Bytes;
 use futures::executor::block_on;
@@ -12,7 +12,7 @@ use rstest::rstest;
 use schema::schema::StorageClass;
 use test_cloud_server::{
     alloc_node_id_vec,
-    client::{Error as ClientError, TxnMutations},
+    client::{ClusterClientOptions, Error as ClientError, TxnMutations, TxnWriteMethod},
     keyspace::{make_row_key, CreateKeyspaceOptions},
     must_wait,
     util::Mutation,
@@ -25,15 +25,23 @@ use tikv_util::{config::ReadableSize, info, time::Instant};
 use crate::random_value;
 
 const DATA_COUNT: usize = 500;
+const TXN_FILE_MAX_CHUNK_SIZE: usize = 1024;
 
 #[rstest]
-#[case(false)]
-#[case::ia(true)]
-fn test_get_put(#[case] enable_ia: bool) {
+#[case(false, TxnWriteMethod::Normal)]
+#[case::ia(true, TxnWriteMethod::Normal)]
+#[case::txn_file(true, TxnWriteMethod::FileBased)]
+fn test_get_put(#[case] enable_ia: bool, #[case] write_method: TxnWriteMethod) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _enter = rt.enter();
+
     let (cluster, keyspace_id, table_id) = prepare_cluster(enable_ia);
     let gen_key = i_to_key(keyspace_id, table_id);
 
-    let mut client = cluster.new_client();
+    let mut client = cluster.new_client_opt(ClusterClientOptions {
+        txn_file_max_chunk_size: Some(TXN_FILE_MAX_CHUNK_SIZE),
+        ..Default::default()
+    });
 
     let key = Bytes::from(gen_key(100));
     let val = Bytes::from("v100");
@@ -43,9 +51,14 @@ fn test_get_put(#[case] enable_ia: bool) {
 
     let start_ts = client.get_ts();
     let mutation = make_put(key.clone(), val.clone());
-    let muts = TxnMutations::from(mutation.clone());
+    let txn_muts = block_on(TxnMutations::build(
+        vec![mutation.clone()],
+        write_method,
+        client.txn_file_helper(),
+    ))
+    .unwrap();
     client
-        .kv_prewrite(key.clone(), None, muts.clone(), start_ts)
+        .kv_prewrite(key.clone(), None, txn_muts.clone(), start_ts)
         .unwrap();
     let commit_ts = client.get_ts();
 
@@ -54,7 +67,9 @@ fn test_get_put(#[case] enable_ia: bool) {
     let v = client.get_key_version(&key, ts2).unwrap();
     assert_eq!(v.as_ref(), Some(&v0));
 
-    let new_commit_ts = client.kv_commit(muts.clone(), start_ts, commit_ts).unwrap();
+    let new_commit_ts = client
+        .kv_commit(txn_muts.clone(), start_ts, commit_ts)
+        .unwrap();
     assert!(new_commit_ts > commit_ts);
 
     let v = client.get_key_version(&key, ts2).unwrap();
@@ -127,67 +142,99 @@ fn test_batch_get(#[case] enable_ia: bool) {
 }
 
 #[rstest]
-#[case(false)]
-#[case::ia(true)]
-fn test_write_conflict(#[case] enable_ia: bool) {
+#[case(false, TxnWriteMethod::Normal)]
+#[case::ia(true, TxnWriteMethod::Normal)]
+#[case::txn_file(true, TxnWriteMethod::FileBased)]
+fn test_write_conflict(#[case] enable_ia: bool, #[case] write_method: TxnWriteMethod) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _enter = rt.enter();
+
     let (cluster, keyspace_id, table_id) = prepare_cluster(enable_ia);
     let gen_key = i_to_key(keyspace_id, table_id);
 
-    let mut client = cluster.new_client();
+    let mut client = cluster.new_client_opt(ClusterClientOptions {
+        txn_file_max_chunk_size: Some(TXN_FILE_MAX_CHUNK_SIZE),
+        ..Default::default()
+    });
 
     let key = Bytes::from(gen_key(100));
     let val = Bytes::from("v100");
 
     let ts0 = client.get_ts();
 
-    let start_ts = client.get_ts();
     let mutation = make_put(key.clone(), val.clone());
-    let muts = TxnMutations::from(mutation.clone());
+    let txn_muts = block_on(TxnMutations::build(
+        vec![mutation.clone()],
+        write_method,
+        client.txn_file_helper(),
+    ))
+    .unwrap();
+    let start_ts = client.get_ts();
     client
-        .kv_prewrite(key.clone(), None, muts.clone(), start_ts)
+        .kv_prewrite(key.clone(), None, txn_muts.clone(), start_ts)
         .unwrap();
     let commit_ts = client.get_ts();
-    client.kv_commit(muts.clone(), start_ts, commit_ts).unwrap();
+    client
+        .kv_commit(txn_muts.clone(), start_ts, commit_ts)
+        .unwrap();
 
     let err = client
-        .kv_prewrite(key.clone(), None, muts.clone(), ts0)
+        .kv_prewrite(key.clone(), None, txn_muts.clone(), ts0)
         .unwrap_err();
-    debug_assert_matches!(err, ClientError::WriteConflict { .. });
+    assert_matches!(err, ClientError::WriteConflict { .. });
 
     client.put_kv_in_ref_store(vec![mutation]);
     client.verify_data_with_ref_store();
 }
 
 #[rstest]
-#[case(false)]
-#[case::ia(true)]
-fn test_insert(#[case] enable_ia: bool) {
+#[case(false, TxnWriteMethod::Normal)]
+#[case::ia(true, TxnWriteMethod::Normal)]
+#[case::txn_file(true, TxnWriteMethod::FileBased)]
+fn test_insert(#[case] enable_ia: bool, #[case] write_method: TxnWriteMethod) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _enter = rt.enter();
+
     let (cluster, keyspace_id, table_id) = prepare_cluster(enable_ia);
     let gen_key = i_to_key(keyspace_id, table_id);
 
-    let mut client = cluster.new_client();
+    let mut client = cluster.new_client_opt(ClusterClientOptions {
+        txn_file_max_chunk_size: Some(TXN_FILE_MAX_CHUNK_SIZE),
+        ..Default::default()
+    });
 
     {
         let key = Bytes::from(gen_key(100));
         let val = Bytes::from("v100");
         let mutation = make_insert(key.clone(), val.clone());
+        let txn_muts = block_on(TxnMutations::build(
+            vec![mutation.clone()],
+            write_method,
+            client.txn_file_helper(),
+        ))
+        .unwrap();
         let err = client
-            .kv_prewrite(key.clone(), None, mutation.into(), client.get_ts())
+            .kv_prewrite(key.clone(), None, txn_muts, client.get_ts())
             .unwrap_err();
-        debug_assert_matches!(err, ClientError::AlreadyExist { .. });
+        assert_matches!(err, ClientError::AlreadyExist { .. });
     }
 
     {
         let key = Bytes::from(gen_key(1000));
         let val = Bytes::from("v1000");
         let mutation = make_insert(key.clone(), val.clone());
-        let muts = TxnMutations::from(mutation.clone());
+        let txn_muts = block_on(TxnMutations::build(
+            vec![mutation.clone()],
+            write_method,
+            client.txn_file_helper(),
+        ))
+        .unwrap();
         let start_ts = client.get_ts();
         client
-            .kv_prewrite(key.clone(), None, muts.clone(), start_ts)
+            .kv_prewrite(key.clone(), None, txn_muts.clone(), start_ts)
             .unwrap();
         client
-            .kv_commit(muts.clone(), start_ts, client.get_ts())
+            .kv_commit(txn_muts.clone(), start_ts, client.get_ts())
             .unwrap();
 
         client.put_kv_in_ref_store(vec![mutation]);

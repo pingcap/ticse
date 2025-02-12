@@ -43,7 +43,7 @@ fn test_rollback_before_prewrite() {
         .kv_prewrite(
             pk.clone(),
             None,
-            TxnMutations::from(secondary_muts.to_vec()),
+            TxnMutations::from_normal(secondary_muts.to_vec()),
             start_ts,
         )
         .expect("kv_prewrite");
@@ -61,7 +61,7 @@ fn test_rollback_before_prewrite() {
         .kv_prewrite(
             pk,
             None,
-            TxnMutations::from(primary_muts.to_vec()),
+            TxnMutations::from_normal(primary_muts.to_vec()),
             start_ts,
         )
         .unwrap_err();

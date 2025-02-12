@@ -126,14 +126,15 @@ impl CloudReader {
         Ok(Some(lock))
     }
 
-    pub fn get(
+    #[maybe_async::both]
+    pub async fn get(
         &mut self,
         key: &Key,
         ts: TimeStamp,
         _gc_fence_limit: Option<TimeStamp>,
     ) -> Result<Option<Value>> {
         let raw_key = key.to_raw()?;
-        let item = self.snapshot.get(WRITE_CF, &raw_key, ts.into_inner());
+        let item = self.snapshot.get(WRITE_CF, &raw_key, ts.into_inner()).await;
         self.statistics.write.get += 1;
         self.statistics.write.flow_stats.read_bytes += raw_key.len() + item.value_len();
         self.statistics.write.flow_stats.read_keys += 1;
