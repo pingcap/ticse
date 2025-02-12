@@ -694,6 +694,14 @@ impl ColumnarFilterReader for ColumnarMvccReader {
                 for i in 0..block.handles.length() {
                     let handle = block.handles.get_int_handle_value(i);
                     let version = block.versions.get_version(i);
+                    info!(
+                        "columnar_mvcc_reader, handle: {}, version: {}, read_ts: {}, is_null: {}, prev_int_handle: {:?}",
+                        handle,
+                        version,
+                        self.read_ts,
+                        block.versions.is_null(i),
+                        self.prev_int_handle
+                    );
                     if version > self.read_ts
                         || (self.prev_int_handle.is_some()
                             && handle == self.prev_int_handle.unwrap())
@@ -983,7 +991,8 @@ pub(crate) struct ColumnarReaderBuffer {
 impl ColumnarReaderBuffer {
     pub async fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()> {
         self.reader.seek(handle).await?;
-        self.reader.read(&mut self.block, 1024).await?;
+        self.block.reset();
+        self.reader.read(&mut self.block, 1).await?;
         self.row_idx = 0;
         Ok(())
     }

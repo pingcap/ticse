@@ -51,6 +51,7 @@ use tikv_util::{
     },
     error, info,
     time::Instant,
+    warn,
 };
 use tipb::ColumnInfo;
 use txn_types::{Key, WriteType};
@@ -339,7 +340,7 @@ impl CloudHelper {
         shard_ver: u64,
         table_id: i64,
         start_ts: u64,
-        ranges: Vec<tipb::KeyRange>,
+        mut ranges: Vec<tipb::KeyRange>,
         columns: &[ColumnInfo],
         table_scan: tipb::Executor,
         filter_conditions: Vec<tipb::Expr>,
@@ -353,6 +354,10 @@ impl CloudHelper {
         let txn_mgr = self.txn_chunk_mgr.clone();
         let master_key_clone = master_key.clone();
         let ia_ctx = self.ia_ctx.clone();
+        // Make sure the ranges are monotonically increasing to support merge reader
+        // seek multiple times.
+        ranges.sort_by(|a, b| a.get_low().cmp(b.get_low()));
+
         info!(
             "make_columnar_reader, table_scan: {:?}, filter_conditions: {:?}, ranges: {:?}",
             table_scan, filter_conditions, ranges
@@ -750,6 +755,15 @@ impl CloudColumnarReader {
                     None, // Pass None to disable filter by handle range.
                     None,
                 )
+                .or_else(|| {
+                    warn!("no vector index reader available, use columnar reader instead");
+                    snap_access.new_columnar_mvcc_reader(
+                        table_id,
+                        columns,
+                        Some(scan_ctx),
+                        start_ts,
+                    )
+                })
                 .ok_or(crate::Error::Other(
                     "no vector index reader available".to_string(),
                 ))?
@@ -843,8 +857,6 @@ impl CloudColumnarReader {
             if read_count > 0 {
                 return Ok(read_count);
             }
-            // Rebuild the mvcc reader heap.
-            self.reader.reset();
             if !self.update_range_handle().await {
                 return Ok(0);
             }

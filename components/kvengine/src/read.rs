@@ -147,6 +147,7 @@ impl SnapAccess {
         }
 
         let snap = change_set.get_snapshot();
+        debug!("{} construct_snapshot, snap: {:?}", tag, snap);
         let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
             .map(|v| ctx.master_key.decrypt_encryption_key(&v).unwrap());
 
