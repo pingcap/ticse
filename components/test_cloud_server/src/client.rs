@@ -1741,7 +1741,12 @@ impl ClusterClient {
         ))
     }
 
-    pub fn verify_data_with_ref_store(&mut self) -> (usize /* existed */, usize /* deleted */) {
+    pub fn verify_data_with_ref_store(
+        &mut self,
+    ) -> (
+        usize, // existed
+        usize, // deleted
+    ) {
         let ref_store = self.ref_store.lock().unwrap().clone();
         self.verify_data_with_given_ref_store(&ref_store, None, &RequestOptions::default())
             .expect("verify_data_with_ref_store")

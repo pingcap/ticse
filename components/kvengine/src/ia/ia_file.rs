@@ -200,7 +200,7 @@ impl IaFile {
         );
 
         let ident = self.align_to_segment(start_off, end_off)?;
-        info!("{} read range", self.id; "start" => start_off, "end" => end_off, "ident" => %ident);
+        debug!("{} read range", self.id; "start" => start_off, "end" => end_off, "ident" => %ident);
         self.mgr
             .read_segment(ident, self.ftype, None, None, &mut read_at)
             .await

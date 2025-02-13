@@ -1635,6 +1635,7 @@ impl SnapAccessCore {
         tables
     }
 
+    /// To verify that async `SnapAccess` must be called by async methods.
     #[inline]
     fn check_sync(&self, cf: usize) {
         if cf == WRITE_CF {

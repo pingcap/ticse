@@ -2516,7 +2516,7 @@ mod tests {
 
                 // Test check_constraint
                 {
-                    let mut checker = EntriesChecker::default();
+                    let mut checker = DummyConstraintChecker::default();
                     txn_file.iter_check_constraint_keys(bound, &mut checker);
 
                     let chunk_ref = chunk_ref_check_constraint.slice(lower_bound_key.as_ref(), upper_bound_key.as_ref());
@@ -2706,12 +2706,12 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct EntriesChecker {
+    struct DummyConstraintChecker {
         entries: Vec<Vec<u8>>,
     }
 
     #[maybe_async::async_trait]
-    impl ConstraintChecker for EntriesChecker {
+    impl ConstraintChecker for DummyConstraintChecker {
         #[maybe_async]
         async fn check(&mut self, key: InnerKey<'_>) -> bool {
             self.entries.push(key.to_vec());
