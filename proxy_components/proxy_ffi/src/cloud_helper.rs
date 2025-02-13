@@ -872,7 +872,7 @@ impl CloudColumnarReader {
             &mut data,
             col_info.get_tp() as i32,
             Self::is_unsigned(&col_info),
-            col_info.get_column_len() as u8,
+            col_info.get_column_len() as usize,
         );
         self.serialize_cost += start.saturating_elapsed_secs();
         data
@@ -887,7 +887,7 @@ impl CloudColumnarReader {
             &mut data,
             col_info.get_tp() as i32,
             Self::is_unsigned(&col_info),
-            col_info.get_column_len() as u8,
+            col_info.get_column_len() as usize,
         );
         self.serialize_cost += start.saturating_elapsed_secs();
         data
@@ -909,14 +909,14 @@ impl CloudColumnarReader {
                 &mut data,
                 col_info.get_tp() as i32,
                 Self::is_unsigned(&col_info),
-                col_info.get_column_len() as u8,
+                col_info.get_column_len() as usize,
             );
         } else {
             self.block.get_column(col_id).serialize_for_tiflash(
                 &mut data,
                 col_info.get_tp() as i32,
                 Self::is_unsigned(&col_info),
-                col_info.get_column_len() as u8,
+                col_info.get_column_len() as usize,
             );
         }
         self.serialize_cost += start.saturating_elapsed_secs();
