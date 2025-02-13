@@ -8,7 +8,7 @@ use crate::storage::{
     },
     txn::actions::check_txn_status::{
         check_txn_status_missing_lock, check_txn_status_missing_lock_async, rollback_lock,
-        MissingLockAction,
+        rollback_lock_async, MissingLockAction,
     },
     Snapshot, TxnStatus,
 };
@@ -49,6 +49,7 @@ pub async fn cleanup<S: Snapshot>(
                 lock.is_pessimistic_txn(),
                 !protect_rollback,
             )
+            .await
         }
         l => match check_txn_status_missing_lock(
             txn,
