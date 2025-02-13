@@ -1303,8 +1303,7 @@ impl ColumnBuffer {
                             buf.extend_from_slice(&v[4..]);
                         }
                         None => {
-                            let zero_bytes = vec![0; dimension * 4];
-                            buf.extend_from_slice(&zero_bytes);
+                            buf.resize(buf.len() + dimension * 4, 0);
                         }
                     }
                 }
