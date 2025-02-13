@@ -423,7 +423,7 @@ async fn insert_delete_random_records(
     }
 }
 
-async fn verify_vector_data(pool: &Pool<MySql>) -> Result<()> {
+async fn verify_vector_data(pool: &Pool<MySql>, dump_rows: bool) -> Result<()> {
     let mut tx = pool.begin().await.context("begin")?;
     let query_engine = |use_tiflash: bool| {
         format!(
@@ -457,21 +457,23 @@ async fn verify_vector_data(pool: &Pool<MySql>) -> Result<()> {
             .fetch_all(&mut tx)
             .await
             .context("select from columnar engine")?;
-        for row in &all_row_result {
-            info!(
-                "verify_vector_data: row1 id: {:?}, text: {:?}, distance: {:?}",
-                row.get::<i64, _>("id"),
-                row.get::<&str, _>("document"),
-                row.get::<f32, _>("distance")
-            );
-        }
-        for row in &all_col_result {
-            info!(
-                "verify_vector_data: row2 id: {:?}, text: {:?}, distance: {:?}",
-                row.get::<i64, _>("id"),
-                row.get::<&str, _>("document"),
-                row.get::<f32, _>("distance")
-            );
+        if dump_rows {
+            for row in &all_row_result {
+                info!(
+                    "verify_vector_data: row1 id: {:?}, text: {:?}, distance: {:?}",
+                    row.get::<i64, _>("id"),
+                    row.get::<&str, _>("document"),
+                    row.get::<f32, _>("distance")
+                );
+            }
+            for row in &all_col_result {
+                info!(
+                    "verify_vector_data: row2 id: {:?}, text: {:?}, distance: {:?}",
+                    row.get::<i64, _>("id"),
+                    row.get::<&str, _>("document"),
+                    row.get::<f32, _>("distance")
+                );
+            }
         }
         // TODO: items read vector index from columnar engine may be fewer than row
         // engine if the item be mvcc deleted in vector index. Just log error here.
@@ -495,29 +497,31 @@ async fn verify_vector_data(pool: &Pool<MySql>) -> Result<()> {
             row2.get::<f32, _>("distance")
         );
         if let Err(err) = compare_rows(row1, row2) {
-            let all_row_result = sqlx::query(&scan_engine(false))
-                .fetch_all(&mut tx)
-                .await
-                .context("select from row engine")?;
-            let all_col_result = sqlx::query(&scan_engine(true))
-                .fetch_all(&mut tx)
-                .await
-                .context("select from columnar engine")?;
-            for row in all_row_result {
-                info!(
-                    "verify_vector_data: row1 id: {:?}, text: {:?}, distance: {:?}",
-                    row.get::<i64, _>("id"),
-                    row.get::<&str, _>("document"),
-                    row.get::<f32, _>("distance")
-                );
-            }
-            for row in all_col_result {
-                info!(
-                    "verify_vector_data: row2 id: {:?}, text: {:?}, distance: {:?}",
-                    row.get::<i64, _>("id"),
-                    row.get::<&str, _>("document"),
-                    row.get::<f32, _>("distance")
-                );
+            if dump_rows {
+                let all_row_result = sqlx::query(&scan_engine(false))
+                    .fetch_all(&mut tx)
+                    .await
+                    .context("select from row engine")?;
+                let all_col_result = sqlx::query(&scan_engine(true))
+                    .fetch_all(&mut tx)
+                    .await
+                    .context("select from columnar engine")?;
+                for row in all_row_result {
+                    info!(
+                        "verify_vector_data: row1 id: {:?}, text: {:?}, distance: {:?}",
+                        row.get::<i64, _>("id"),
+                        row.get::<&str, _>("document"),
+                        row.get::<f32, _>("distance")
+                    );
+                }
+                for row in all_col_result {
+                    info!(
+                        "verify_vector_data: row2 id: {:?}, text: {:?}, distance: {:?}",
+                        row.get::<i64, _>("id"),
+                        row.get::<&str, _>("document"),
+                        row.get::<f32, _>("distance")
+                    );
+                }
             }
             // TODO: the distance result may be different between
             // TiDB/TiKV/TiFlash, and the result precision is related to CPU
@@ -741,7 +745,7 @@ async fn verify_data(pool: &Pool<MySql>, full_scan: bool) -> Result<()> {
         compare_rows(row1, row2).unwrap();
     }
 
-    verify_vector_data(pool).await?;
+    verify_vector_data(pool, false).await?;
 
     Ok(())
 }
