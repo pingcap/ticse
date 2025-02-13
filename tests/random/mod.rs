@@ -12,6 +12,7 @@ mod test_tpc;
 mod test_txn_file;
 mod test_unique;
 mod test_upgrade;
+mod test_replication;
 
 use std::{
     collections::HashSet,

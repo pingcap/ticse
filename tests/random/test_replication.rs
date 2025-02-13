@@ -4,7 +4,7 @@ use futures::executor::block_on;
 use kvengine::dfs::S3Fs;
 use native_br::backup;
 use pd_client::pd_control::PdScheduleConfig;
-use replication_worker::{ReplicationConfig, ReplicationTask, ReplicationWorker};
+use replication_worker::{CdcMsg, ReplicationConfig, ReplicationTask, ReplicationWorker};
 use security::SecurityConfig;
 use sqlx::ConnectOptions;
 use test_cloud_server::{
@@ -19,7 +19,6 @@ use tikv_util::info;
 use crate::alloc_node_id_vec;
 
 #[test]
-#[ignore]
 fn test_replication_worker() {
     test_util::init_log_for_test();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -56,8 +55,8 @@ fn test_replication_worker() {
         conf.dfs = dfs_conf.clone();
         conf.rfengine.lightweight_backup = true;
     })
-    .pd(pd)
-    .build();
+        .pd(pd)
+        .build();
     cluster.wait_pd_region_count(1);
     let tidb_opts = StartTidbOptions::default();
     block_on(tc.start_tidb(1, Duration::from_secs(10), "info", tidb_opts));
@@ -101,7 +100,7 @@ fn test_replication_worker() {
         backup_ts,
         None,
     )
-    .expect("backup::backup_cluster");
+        .expect("backup::backup_cluster");
     info!("backup_cluster result: {:?}", cluster_backup_meta);
 
     let rep_dir = base_dir
@@ -125,6 +124,10 @@ fn test_replication_worker() {
     );
     let rep_task = ReplicationTask::new(1, 100);
     info!("before handle new task");
-    rep_worker.handle_new_task(rep_task);
+    let scheduler = rep_worker.scheduler();
+    scheduler.send(CdcMsg::NewTask(rep_task)).unwrap();
+    thread::spawn(move || {
+        rep_worker.run();
+    });
     thread::sleep(Duration::from_secs(600));
 }
