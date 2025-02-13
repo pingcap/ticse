@@ -857,6 +857,9 @@ impl CloudColumnarReader {
             if read_count > 0 {
                 return Ok(read_count);
             }
+            // Data may be read out and filtered out in previous range, we need to reset the
+            // reader here to continue reading.
+            self.reader.reset();
             if !self.update_range_handle().await {
                 return Ok(0);
             }
