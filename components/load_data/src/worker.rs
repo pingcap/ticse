@@ -52,7 +52,7 @@ pub const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 pub const ALLOCATE_ID_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub const RETRY_SLEEP_DURATION: Duration = Duration::from_millis(100);
 pub const MAX_RETRY_TIMES: usize = 10;
-pub const MAX_SLEEP_DURATION: Duration = Duration::from_secs(30);
+pub const MAX_SLEEP_DURATION: Duration = Duration::from_secs(60);
 
 // the following constants are used to calculate RU consumption
 pub const DEFAULT_AVG_BATCH_PROPORTION: f64 = 0.5;
@@ -1629,7 +1629,7 @@ impl BuildingWorker {
                     last_error = Some(err);
                     std::thread::sleep(std::cmp::min(
                         MAX_SLEEP_DURATION,
-                        2_u32.pow(retry as u32) * RETRY_SLEEP_DURATION,
+                        2_u32.pow(retry as u32) * RETRY_SLEEP_DURATION * self.worker_id,
                     ));
                 }
                 Err(err) => return Err(err),
