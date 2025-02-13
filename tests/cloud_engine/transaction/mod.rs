@@ -66,8 +66,8 @@ fn test_rollback_before_prewrite() {
         )
         .unwrap_err();
     match err {
-        Error::KeyError(key_error)
-            if key_error.get_retryable().contains("reason: SelfRolledBack") => {}
+        Error::WriteConflict(write_conflict)
+            if write_conflict.get_reason() == kvrpcpb::WriteConflictReason::SelfRolledBack => {}
         _ => panic!("unexpected error: {:?}", err),
     }
     client.verify_data_with_ref_store();
