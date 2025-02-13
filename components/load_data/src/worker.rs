@@ -1629,7 +1629,7 @@ impl BuildingWorker {
                     last_error = Some(err);
                     std::thread::sleep(std::cmp::min(
                         MAX_SLEEP_DURATION,
-                        2_u32.pow(retry as u32) * RETRY_SLEEP_DURATION * self.worker_id,
+                        2_u32.pow(retry as u32) * RETRY_SLEEP_DURATION * self.worker_id as u32,
                     ));
                 }
                 Err(err) => return Err(err),
