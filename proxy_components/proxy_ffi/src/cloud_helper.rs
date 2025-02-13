@@ -38,7 +38,10 @@ use protobuf::Message;
 use security::SecurityManager;
 use thiserror::Error;
 use tidb_query_datatype::{
-    codec::table::{decode_common_handle, decode_int_handle},
+    codec::{
+        mysql::VectorFloat32Decoder,
+        table::{decode_common_handle, decode_int_handle},
+    },
     FieldTypeFlag,
 };
 use tikv_util::{
@@ -48,6 +51,7 @@ use tikv_util::{
     },
     error, info,
     time::Instant,
+    warn,
 };
 use tipb::ColumnInfo;
 use txn_types::{Key, WriteType};
@@ -336,10 +340,11 @@ impl CloudHelper {
         shard_ver: u64,
         table_id: i64,
         start_ts: u64,
-        ranges: Vec<tipb::KeyRange>,
+        mut ranges: Vec<tipb::KeyRange>,
         columns: &[ColumnInfo],
         table_scan: tipb::Executor,
         filter_conditions: Vec<tipb::Expr>,
+        ann_query_info: tipb::AnnQueryInfo,
         master_key: Option<MasterKey>,
     ) -> Result<CloudColumnarReader, Error> {
         let runtime = self.runtime.clone();
@@ -349,6 +354,10 @@ impl CloudHelper {
         let txn_mgr = self.txn_chunk_mgr.clone();
         let master_key_clone = master_key.clone();
         let ia_ctx = self.ia_ctx.clone();
+        // Make sure the ranges are monotonically increasing to support merge reader
+        // seek multiple times.
+        ranges.sort_by(|a, b| a.get_low().cmp(b.get_low()));
+
         info!(
             "make_columnar_reader, table_scan: {:?}, filter_conditions: {:?}, ranges: {:?}",
             table_scan, filter_conditions, ranges
@@ -373,8 +382,15 @@ impl CloudHelper {
         });
         match rx.recv() {
             Ok(Ok(snap)) => {
-                match CloudColumnarReader::new(snap, table_id, ranges, columns, &scan_ctx, start_ts)
-                {
+                match CloudColumnarReader::new(
+                    snap,
+                    table_id,
+                    ranges,
+                    columns,
+                    &scan_ctx,
+                    ann_query_info,
+                    start_ts,
+                ) {
                     Ok(reader) => {
                         info!("make columnar reader"; "shard_id" => shard_id, "shard_ver" => shard_ver, "table_id" => table_id, "cost" => start.saturating_elapsed_secs());
                         Ok(reader)
@@ -707,11 +723,55 @@ impl CloudColumnarReader {
         ranges: Vec<tipb::KeyRange>,
         columns: &[ColumnInfo],
         scan_ctx: &TableScanCtx,
+        ann_query_info: tipb::AnnQueryInfo,
         start_ts: u64,
     ) -> Result<Self, crate::Error> {
-        let mvcc_reader = snap_access
-            .new_columnar_mvcc_reader(table_id, columns, Some(scan_ctx), start_ts)
-            .ok_or(crate::Error::Other("no columnar available".to_string()))?;
+        let mvcc_reader = if ann_query_info.get_query_type() != tipb::AnnQueryType::InvalidQueryType
+        {
+            let index_id = ann_query_info.get_index_id();
+            let target = ann_query_info
+                .get_ref_vec_f32()
+                .read_vector_float32()
+                .ok()
+                .ok_or(crate::Error::Other(
+                    "read vector float32 failed".to_string(),
+                ))?;
+            let col_id = ann_query_info.get_column_id();
+            let top_k = ann_query_info.get_top_k();
+            let schema = snap_access
+                .new_schema_from_columns(table_id, columns)
+                .ok_or(crate::Error::Other(
+                    "construct schema from columns failed".to_string(),
+                ))?;
+            snap_access
+                .new_vector_index_reader(
+                    table_id,
+                    index_id,
+                    col_id,
+                    target.as_ref().data(),
+                    top_k as usize,
+                    schema,
+                    start_ts,
+                    None, // Pass None to disable filter by handle range.
+                    None,
+                )
+                .or_else(|| {
+                    warn!("no vector index reader available, use columnar reader instead");
+                    snap_access.new_columnar_mvcc_reader(
+                        table_id,
+                        columns,
+                        Some(scan_ctx),
+                        start_ts,
+                    )
+                })
+                .ok_or(crate::Error::Other(
+                    "no vector index reader available".to_string(),
+                ))?
+        } else {
+            snap_access
+                .new_columnar_mvcc_reader(table_id, columns, Some(scan_ctx), start_ts)
+                .ok_or(crate::Error::Other("no columnar available".to_string()))?
+        };
         let schema_file = snap_access.get_schema_file().unwrap();
         let table_schema = schema_file.get_table(table_id).unwrap();
         let mut schema_buf = SchemaBuf {
@@ -797,7 +857,8 @@ impl CloudColumnarReader {
             if read_count > 0 {
                 return Ok(read_count);
             }
-            // Rebuild the mvcc reader heap.
+            // Data may be read out and filtered out in previous range, we need to reset the
+            // reader here to continue reading.
             self.reader.reset();
             if !self.update_range_handle().await {
                 return Ok(0);
@@ -814,7 +875,7 @@ impl CloudColumnarReader {
             &mut data,
             col_info.get_tp() as i32,
             Self::is_unsigned(&col_info),
-            col_info.get_column_len() as u8,
+            col_info.get_column_len() as usize,
         );
         self.serialize_cost += start.saturating_elapsed_secs();
         data
@@ -829,7 +890,7 @@ impl CloudColumnarReader {
             &mut data,
             col_info.get_tp() as i32,
             Self::is_unsigned(&col_info),
-            col_info.get_column_len() as u8,
+            col_info.get_column_len() as usize,
         );
         self.serialize_cost += start.saturating_elapsed_secs();
         data
@@ -851,14 +912,14 @@ impl CloudColumnarReader {
                 &mut data,
                 col_info.get_tp() as i32,
                 Self::is_unsigned(&col_info),
-                col_info.get_column_len() as u8,
+                col_info.get_column_len() as usize,
             );
         } else {
             self.block.get_column(col_id).serialize_for_tiflash(
                 &mut data,
                 col_info.get_tp() as i32,
                 Self::is_unsigned(&col_info),
-                col_info.get_column_len() as u8,
+                col_info.get_column_len() as usize,
             );
         }
         self.serialize_cost += start.saturating_elapsed_secs();

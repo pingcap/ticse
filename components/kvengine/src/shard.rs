@@ -314,7 +314,6 @@ impl Shard {
                 ids.insert(blob.id, FileMeta::from_blob_table(blob));
             }
         }
-
         if prepare_columnar {
             for columnar in snap.get_columnar_creates() {
                 ids.insert(columnar.id, FileMeta::from_columnar_table(columnar));
