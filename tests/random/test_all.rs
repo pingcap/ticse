@@ -17,6 +17,7 @@ use load_data::task::LoadDataConfig;
 use native_br::{backup, backup_worker, restore::RestoreConfig};
 use pd_client::PdClient;
 use rand::prelude::*;
+use schema::schema::StorageClass;
 use security::SecurityConfig;
 use test_cloud_server::{
     client::ClusterClientOptions, oss::prepare_dfs, tidb::TidbCluster, ServerCluster,
@@ -434,6 +435,14 @@ fn prepare_cluster(
         .iter()
         .map(|&keyspace_id| TidbCluster::keyspace_name(keyspace_id as u16))
         .collect();
+    let ia_table_ratio = switches.ia_table_ratio;
+    let storage_class_fn = Box::new(move |_| {
+        if thread_rng().gen_bool(ia_table_ratio) {
+            StorageClass::Ia
+        } else {
+            StorageClass::default()
+        }
+    });
     cluster.keyspace_manager().create_keyspaces(
         &keyspaces,
         keyspace_names,
@@ -441,6 +450,7 @@ fn prepare_cluster(
             enable_inner_key_off: switches.enable_inner_key_off,
             table_count: INITIAL_TABLE_COUNT,
             schema_enable_ratio: TABLE_SCHEMA_ENABLE_RATIO,
+            storage_class_fn,
             ..Default::default()
         },
         Some(&mut rng),
@@ -554,6 +564,7 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count i
 pub(crate) struct Switches {
     pub enable_inner_key_off: bool,
     pub update_inner_key_off: bool,
+    pub ia_table_ratio: f64,
 }
 
 impl Switches {
@@ -562,10 +573,12 @@ impl Switches {
 
         let enable_inner_key_off: bool = rng.gen_bool(env_param("ENABLE_INNER_KEY_OFF_RATIO", 0.5));
         let update_inner_key_off = !enable_inner_key_off && env_switch("UPDATE_INNER_KEY_OFF");
+        let ia_table_ratio: f64 = env_param("IA_TABLE_RATIO", 0.2);
 
         Self {
             enable_inner_key_off,
             update_inner_key_off,
+            ia_table_ratio,
         }
     }
 }
