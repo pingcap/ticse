@@ -81,6 +81,8 @@ pub struct Config {
     pub update_inner_key_offset: bool,
     /// if enabled, columnar table will not be loaded.
     pub ignore_columnar_table_load: bool,
+    /// Enable columnar table read. Default is false.
+    pub read_columnar: bool,
 
     pub txn_file_worker_pool_size: Option<usize>,
 
@@ -98,9 +100,6 @@ pub struct Config {
     pub columnar_table_build_options: ColumnarTableBuildOptions,
 
     pub vector_index_build_options: VectorIndexBuildOptions,
-
-    /// Enable columnar table read.
-    pub read_columnar: bool,
     // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
     // config will meet the "ValueAfterTable" error.
     // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
