@@ -536,6 +536,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
         txn_chunk_manager: kvengine.get_txn_chunk_manager(),
         ia_ctx: IaCtx::Disabled,
         prepare_type: PrepareType::All,
+        read_columnar: true,
     };
     let snap_access = dfs
         .get_runtime()
@@ -855,6 +856,7 @@ fn test_columnar_ia_file() {
         txn_chunk_manager: kvengine.get_txn_chunk_manager(),
         ia_ctx,
         prepare_type: PrepareType::All,
+        read_columnar: true,
     };
     let snap_access = runtime
         .block_on(SnapAccess::construct_snapshot(
