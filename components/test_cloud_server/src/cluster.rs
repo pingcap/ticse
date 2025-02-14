@@ -983,13 +983,24 @@ impl ServerCluster {
         });
     }
 
+    // Note: Do not use with real PD
+    fn keyspace_name(keyspace_id: u32) -> String {
+        format!("ks{keyspace_id}")
+    }
+
+    // Note: Do not use with real PD. In that scene, keyspaces are allocated by PD.
     pub async fn create_keyspace(&self, options: &CreateKeyspaceOptions, timeout: Duration) -> u32 /* keyspace_id */
     {
         let km = self.keyspace_manager();
 
         let keyspace_id = km.new_keyspace_id(1);
-        km.create_single_keyspace(keyspace_id, format!("ks{}", keyspace_id), options, false)
-            .await;
+        km.create_single_keyspace(
+            keyspace_id,
+            Self::keyspace_name(keyspace_id),
+            options,
+            false,
+        )
+        .await;
 
         let keyspace_split_keys = get_keyspace_split_keys(keyspace_id);
         let pd_client = self.get_pd_client();
@@ -998,8 +1009,13 @@ impl ServerCluster {
             .await
             .unwrap();
 
-        let ks_meta = km.get_keyspace_meta(keyspace_id).unwrap();
-        let table_ids = ks_meta.get_all_available_tables();
+        let (table_ids, schemas) = {
+            let ks_meta = km.get_keyspace_meta(keyspace_id).unwrap();
+            let table_ids = ks_meta.get_all_available_tables();
+            let schemas = ks_meta.schemas();
+            (table_ids, schemas)
+        };
+
         let table_split_keys = get_table_split_keys(keyspace_id, &table_ids);
         if !table_split_keys.is_empty() {
             pd_client
@@ -1008,7 +1024,6 @@ impl ServerCluster {
                 .unwrap();
         }
 
-        let schemas = ks_meta.schemas();
         if !schemas.is_empty() {
             let schema_version = 10;
             let schema_data = build_schema_file(keyspace_id, schema_version, schemas, 0);

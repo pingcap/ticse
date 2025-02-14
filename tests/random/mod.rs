@@ -451,7 +451,7 @@ async fn create_new_keyspace(
     keyspace_manager: &KeyspaceManager,
     fs: &S3Fs,
     initial_table_count: usize,
-    enable_schema_ratio: f64,
+    schema_enable_ratio: f64,
     locked: bool,
 ) -> (u32, Option<OwnedRwLockWriteGuard<()>>) {
     let random = || -> (u32, bool) {
@@ -473,7 +473,7 @@ async fn create_new_keyspace(
             &CreateKeyspaceOptions {
                 enable_inner_key_off: true,
                 table_count: initial_table_count,
-                schema_enable_ratio: enable_schema_ratio,
+                schema_enable_ratio,
                 ..Default::default()
             },
             locked,
