@@ -197,7 +197,7 @@ fn test_build_vector_index() {
     block_on(vector_reader.set_int_handle_range(0, Some(1000))).unwrap();
     let mut block = Block::new(&schema);
     let cnt = block_on(vector_reader.read_block(&mut block, 5)).unwrap();
-    assert!(cnt >= 3);
+    assert!(cnt >= 3, "cnt: {}", cnt);
     let handle_buf = block.get_handle_buf();
     let vec_col_buf = &block.get_columns()[0];
     assert_eq!(handle_buf.get_int_handle_value(0), 99);
