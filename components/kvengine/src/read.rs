@@ -295,6 +295,7 @@ pub struct SnapAccessCore {
     deleting_prefixes: Arc<DeletePrefixes>,
     encryption_key: Option<EncryptionKey>,
     is_sync: bool,
+    read_columnar: bool,
 }
 
 impl SnapAccessCore {
@@ -321,6 +322,7 @@ impl SnapAccessCore {
             deleting_prefixes: shard.get_del_prefixes(),
             encryption_key: shard.encryption_key.clone(),
             is_sync,
+            read_columnar: shard.opt.read_columnar,
         }
     }
 
@@ -939,6 +941,23 @@ impl SnapAccessCore {
             snap.set_schema_meta(schema_meta);
         }
         snap.set_columnar_snap_version(self.columnar_snap_version);
+        let vector_indexes = snap.mut_vector_indexes();
+        for index in self.data.vector_indexes.get_all() {
+            let mut vec_idx = pb::VectorIndex::new();
+            vec_idx.set_table_id(index.table_id);
+            vec_idx.set_index_id(index.index_id);
+            vec_idx.set_col_id(index.col_id);
+            let files = vec_idx.mut_files();
+            for file in index.files.iter() {
+                let mut file_meta = pb::VectorIndexFile::new();
+                file_meta.set_id(file.file_id());
+                file_meta.set_snap_version(file.snap_version());
+                file_meta.set_smallest(file.smallest().to_vec());
+                file_meta.set_biggest(file.biggest().to_vec());
+                files.push(file_meta);
+            }
+            vector_indexes.push(vec_idx);
+        }
 
         info!(
             "convert snap access to change set for {}, total files {}, overlapped files {}, unconverted_l0s {}",
@@ -1410,7 +1429,7 @@ impl SnapAccessCore {
         scan_ctx: Option<&TableScanCtx>,
         read_ts: u64,
     ) -> Option<ColumnarMvccReader> {
-        if self.columnar_snap_version == 0 {
+        if self.columnar_snap_version == 0 || !self.read_columnar {
             return None;
         }
         let schema = self.new_schema_from_columns(table_id, columns)?;
@@ -1491,9 +1510,12 @@ impl SnapAccessCore {
         top_k: usize,
         schema: Schema,
         read_ts: u64,
-        start_handle: &[u8],
+        start_handle: Option<&[u8]>,
         end_handle: Option<&[u8]>,
     ) -> Option<ColumnarMvccReader> {
+        if !self.read_columnar {
+            return None;
+        }
         let vector_index = self.data.vector_indexes.get(table_id, index_id, col_id)?;
         let vector_items_reader = VectorItemsReader::new(
             schema.clone(),
@@ -2053,6 +2075,7 @@ mod tests {
                 txn_chunk_manager,
                 ia_ctx: IaCtx::Disabled,
                 prepare_type: PrepareType::All,
+                read_columnar: true,
             };
             let mut snap_pb = kvenginepb::Snapshot::default();
             snap_pb.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32 * enable_inner_key_off as u32);
