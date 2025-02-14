@@ -206,4 +206,8 @@ pub fn overwrite_config_with_cmd_args(
         info!("overwrite memory_usage_limit failed, use TiKV's default"; "limit" => limit);
         config.memory_usage_limit = Some(ReadableSize(limit));
     }
+
+    if matches.is_present("init-only") {
+        proxy_config.init_only = true;
+    }
 }
