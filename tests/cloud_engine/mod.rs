@@ -33,7 +33,6 @@ mod merge;
 mod merged_engine;
 mod native_backup;
 mod replica_read;
-mod replication_worker;
 mod transaction;
 mod truncate_ts;
 

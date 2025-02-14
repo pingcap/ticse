@@ -14,6 +14,7 @@ use test_cloud_server::{
     ServerClusterBuilder,
 };
 use test_pd_client::PdWrapper;
+use tikv_util::config::ReadableSize;
 use tikv_util::info;
 
 use crate::alloc_node_id_vec;
@@ -54,6 +55,7 @@ fn test_replication_worker() {
     let cluster = ServerClusterBuilder::new(node_ids.clone(), |_, conf| {
         conf.dfs = dfs_conf.clone();
         conf.rfengine.lightweight_backup = true;
+        conf.rfengine.target_file_size = ReadableSize::mb(8);
     })
         .pd(pd)
         .build();
@@ -129,5 +131,11 @@ fn test_replication_worker() {
     thread::spawn(move || {
         rep_worker.run();
     });
-    thread::sleep(Duration::from_secs(600));
+    for i in 10..100 {
+        let sql = format!(
+            "insert into `{table_name}` values ({i}, {i}, 'test_{i}')",
+        );
+        block_on(sqlx::query(&sql).execute(&pool)).unwrap();
+        thread::sleep(Duration::from_secs(5));
+    }
 }

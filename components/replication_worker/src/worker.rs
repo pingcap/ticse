@@ -372,6 +372,7 @@ impl ReplicationWorker {
             let mut entries = EventEntries::new();
             entries.set_entries(rows.into());
             event.set_entries(entries);
+            info!("send event {:?}", event);
             let conn_ctx = self.conns.get(&region_change.conn_id).unwrap();
             conn_ctx.conn.get_sink()
                 .unbounded_send(CdcEvent::Event(event), false)
@@ -380,11 +381,17 @@ impl ReplicationWorker {
             resolved_ts_regions.push(region_id);
         }
         for (conn_id, region_ids) in resolved_ts_events {
+            let &first_region = region_ids.first().unwrap();
+            let task_ctx = self.get_task_ctx_by_region_id(first_region);
+            let ts = task_ctx.resolver.resolved_ts();
             let conn_ctx = self.conns.get(&conn_id).unwrap();
             let mut resolved_ts = ResolvedTs::default();
-            let &request_id = conn_ctx.regions.get(&region_ids[0]).unwrap();
+            let &first_region = region_ids.first().unwrap();
+            let &request_id = conn_ctx.regions.get(&first_region).unwrap();
             resolved_ts.set_regions(region_ids);
             resolved_ts.set_request_id(request_id);
+            resolved_ts.set_ts(ts.into_inner());
+            info!("send resolved ts {:?}", resolved_ts);
             conn_ctx.conn.get_sink()
                 .unbounded_send(CdcEvent::ResolvedTs(resolved_ts), false)
                 .unwrap();

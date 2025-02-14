@@ -324,9 +324,10 @@ impl MergedEngine {
             let raft_state =
                 rfstore::store::load_peer_raft_state(merged_raft, peer_id, region_version).unwrap();
             let commit = raft_state.get_commit();
+            let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(region_state.get_region().get_start_key()).unwrap_or_default();
             let region_progress = region_progersses
                 .entry(region_id)
-                .or_insert(RegionProgress::default());
+                .or_insert(RegionProgress::new(keyspace_id));
             region_progress.commit_index = commit;
             region_progress.synced_index = commit;
             region_progress.truncated_index = merged_raft
