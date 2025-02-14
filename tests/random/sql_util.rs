@@ -31,10 +31,16 @@ const RETRYABLE_DB_ERR_MSGS: &[&str] = &[
     "Resolve lock timeout",
 ];
 
+const RETRYABLE_TSO_ERR_MSGS: &[&str] = &[
+    "server not started", // TSO service is stopping.
+    "requested pd is not leader of cluster",
+];
+
 pub(crate) fn is_db_error_retryable(err: &sqlx::Error) -> bool {
     match err {
         sqlx::Error::Database(db_err) => RETRYABLE_DB_ERR_MSGS
             .iter()
+            .chain(RETRYABLE_TSO_ERR_MSGS.iter())
             .any(|msg| db_err.message().contains(msg)),
         sqlx::Error::Io(_) => true,
         _ => false,
@@ -227,8 +233,11 @@ impl Drop for Transaction {
                 let res = conn.execute("rollback").await;
                 if let Err(err) = res {
                     error!("{} rollback failed", tag; "err" => ?err);
+                    // Detach to abort the connection. Otherwise, the current progress would be
+                    // committed by another transaction.
+                    // See https://github.com/tidbcloud/cloud-storage-engine/issues/2300.
+                    let _ = conn.detach();
                 }
-                drop(conn);
             };
             let _ = tokio::spawn(task);
         }

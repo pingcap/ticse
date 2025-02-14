@@ -95,9 +95,6 @@ pub(crate) const COLUMNAR_WORKLOAD_KEYSPACE: u32 = 1;
 
 pub(crate) const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 
-// FIXME: Remove after all regions of prod env switched to inner_key_off = 4.
-pub(crate) const ENABLE_INNER_KEY_OFF_RATIO: f64 = 0.5; // 50% chance to enable inner key offset.
-
 pub(crate) const ENABLE_GLOBAL_TXN_FILE_RATIO: f64 = 0.8; // 80% chance enable txn file globally.
 pub(crate) const ENABLE_GLOBAL_TXN_FILE_ENV_KEY: &str = "GLOBAL_TXN_FILE";
 
@@ -105,6 +102,8 @@ pub(crate) const USE_REMOTE_COP_ENV_KEY: &str = "USE_REMOTE_COP";
 pub(crate) const REMOTE_COP_MIN_BLOCK_SIZE_OPTIONS: [usize; 3] =
     [64 * 1024, 512 * 1024, 1024 * 1024];
 pub(crate) const COP_BLOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(16); // Small size to make eviction more frequent.
+
+pub(crate) const RESTART_TSO_SVC_ENV_KEY: &str = "RESTART_TSO_SVC";
 
 pub(crate) const MEMORY_CAPACITY_RATIO: f64 = 0.8; // Reserve 20% memory for PD, TiDB, and TiFlash.
 
@@ -149,7 +148,7 @@ fn test_random_with_tidb() {
     let start_time = Instant::now();
     while start_time.saturating_elapsed() < TEST_DURATION {
         // Restart nodes.
-        random_node_restart(&mut cluster);
+        random_node_restart(&mut cluster, |_, _| {});
     }
 
     // Finish.
@@ -272,9 +271,10 @@ fn prepare_cluster(
     cluster.keyspace_manager().create_keyspaces(
         &keyspace_ids,
         keyspace_names,
-        DEFAULT_INNER_KEY_OFFSET,
-        0,
-        0.0,
+        &CreateKeyspaceOptions {
+            enable_inner_key_off: switches.enable_inner_key_off,
+            ..Default::default()
+        },
         Some(&mut rng),
     );
     KEYSPACE_COUNTER.store(initial_keyspace_count, Ordering::Relaxed);
@@ -326,6 +326,8 @@ pub(crate) fn generate_update_conf_fn<'a>(
             .columnar_table_build_options
             .pack_max_row_count = 32;
         conf.kvengine.columnar_table_build_options.pack_max_size = 32 * 128;
+        conf.kvengine.vector_index_build_options.delta_size = 128;
+        conf.kvengine.vector_index_build_options.rebuild_file_count = 2;
 
         conf.storage.flow_control.enable = true;
         conf.storage.scheduler_worker_pool_size = cpu_cores;
@@ -517,11 +519,13 @@ pub(crate) fn start_workloads(
     }
 
     assert!(!async_handles.is_empty(), "no workload to run");
-    async_handles.push(spawn_restart_tso_svc(
-        tc.clone(),
-        Duration::from_secs(10),
-        running,
-    ));
+    if switches.restart_tso_svc {
+        async_handles.push(spawn_restart_tso_svc(
+            tc.clone(),
+            Duration::from_secs(10),
+            running,
+        ));
+    }
 
     async_handles
 }
@@ -685,13 +689,14 @@ pub(crate) struct Switches {
     pub jepsen_use_txn_file: bool,
     pub unique_workload_switch_on: bool,
     pub global_use_txn_file: bool,
+    pub restart_tso_svc: bool,
 }
 
 impl Switches {
     pub fn from_env() -> Self {
         let mut rng = thread_rng();
 
-        let enable_inner_key_off: bool = rng.gen_bool(ENABLE_INNER_KEY_OFF_RATIO);
+        let enable_inner_key_off: bool = rng.gen_bool(env_param("ENABLE_INNER_KEY_OFF_RATIO", 0.5));
         // Random min block size to generate more or less workloads for cop workers.
         let remote_cop_min_block_size = env_switch(USE_REMOTE_COP_ENV_KEY) as usize
             * (*REMOTE_COP_MIN_BLOCK_SIZE_OPTIONS.choose(&mut rng).unwrap());
@@ -710,6 +715,8 @@ impl Switches {
         let global_use_txn_file = env_switch(ENABLE_GLOBAL_TXN_FILE_ENV_KEY);
         let global_use_txn_file = global_use_txn_file && rng.gen_bool(ENABLE_GLOBAL_TXN_FILE_RATIO);
 
+        let restart_tso_svc = env_switch(RESTART_TSO_SVC_ENV_KEY);
+
         Self {
             enable_inner_key_off,
             remote_cop_min_block_size,
@@ -721,6 +728,7 @@ impl Switches {
             jepsen_use_txn_file,
             unique_workload_switch_on,
             global_use_txn_file,
+            restart_tso_svc,
         }
     }
 }

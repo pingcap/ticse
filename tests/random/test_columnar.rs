@@ -31,8 +31,9 @@ use crate::{
 
 const COLUMNAR_DB_NAME: &str = "columnar_db";
 const COLUMNAR_TABLE_NAME: &str = "columnar_table";
+const EMBEDDED_DOC_TABLE_NAME: &str = "embedded_documents";
 const WORKLOAD_CONCURRENCY: usize = 1;
-
+const VECTOR_DIMENSION: u32 = 3;
 const COLUMNAR_REPLICAS_AVAILABLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) async fn prepare_columnar(
@@ -93,6 +94,17 @@ pub(crate) async fn prepare_columnar(
         ),
         // We should set tiflash replica to enable tidb plan tiflash replica.
         format!("alter table `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}` set tiflash replica 1"),
+        format!(
+            "create table `{COLUMNAR_DB_NAME}`.`{EMBEDDED_DOC_TABLE_NAME}` (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            document TEXT,
+            embedding VECTOR({VECTOR_DIMENSION}),
+            VECTOR INDEX idx_embedding((VEC_COSINE_DISTANCE(embedding)))
+            ) COMMENT='columnar_engine'"
+        ),
+        format!(
+            "alter table `{COLUMNAR_DB_NAME}`.`{EMBEDDED_DOC_TABLE_NAME}` set tiflash replica 1"
+        ),
     ];
 
     for sql in sqls {
@@ -105,6 +117,15 @@ pub(crate) async fn prepare_columnar(
         &pool,
         COLUMNAR_DB_NAME,
         COLUMNAR_TABLE_NAME,
+        COLUMNAR_REPLICAS_AVAILABLE_TIMEOUT,
+    )
+    .await;
+
+    wait_tiflash_or_columnar_replicas_available(
+        &tag,
+        &pool,
+        COLUMNAR_DB_NAME,
+        EMBEDDED_DOC_TABLE_NAME,
         COLUMNAR_REPLICAS_AVAILABLE_TIMEOUT,
     )
     .await;
@@ -248,7 +269,8 @@ fn random_str(rng: &mut ThreadRng, len: usize, is_var: bool) -> String {
 fn generate_insert_sqls(max_count: usize) -> Vec<String> {
     let mut rng = rand::thread_rng();
     let count = rng.gen_range(1..=max_count);
-    let int_col: i32 = rng.gen();
+    // Use a small range for easy match in where condition.
+    let int_col: i32 = rng.gen_range(-100..300);
     let smallint_col: i16 = rng.gen();
     let tinyint_col: i8 = rng.gen();
     let mediumint_col: i16 = rng.gen();
@@ -257,7 +279,7 @@ fn generate_insert_sqls(max_count: usize) -> Vec<String> {
     let double_col: f64 = rng.gen();
     let decimal_col: f32 = rng.gen();
     let naive_date: NaiveDate = NaiveDate::from_ymd_opt(
-        rng.gen_range(2000..2100),
+        rng.gen_range(2000..2030),
         rng.gen_range(1..=12),
         rng.gen_range(1..=28),
     )
@@ -274,7 +296,7 @@ fn generate_insert_sqls(max_count: usize) -> Vec<String> {
     let time_col = naive_time.to_string();
     let year_col = rng.gen_range(2000..2100).to_string();
     let char_col = random_str(&mut rng, 10, false);
-    let varchar_col = random_str(&mut rng, 255, true);
+    let varchar_col = random_str(&mut rng, 2, true);
     let text_col = random_str(&mut rng, 255, true);
     let mediumtext_col = random_str(&mut rng, 512, true);
     let longtext_col = random_str(&mut rng, 1024, true);
@@ -318,6 +340,29 @@ fn generate_insert_sqls(max_count: usize) -> Vec<String> {
 
         sqls.push(sql);
     }
+
+    for _ in 0..count {
+        let document = random_str(&mut rng, 30, true);
+        let embedding: Vec<f32> = (0..VECTOR_DIMENSION)
+            .map(|_| rng.gen::<f32>() * 10.0)
+            .collect();
+        let embedding_str = format!(
+            "[{}]",
+            embedding
+                .iter()
+                .map(|x| x.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let sql = format!(
+            "INSERT INTO `{COLUMNAR_DB_NAME}`.`{EMBEDDED_DOC_TABLE_NAME}` (
+                document, embedding
+            ) VALUES (
+                '{document}', '{embedding_str}'
+            );"
+        );
+        sqls.push(sql);
+    }
     sqls
 }
 
@@ -329,6 +374,10 @@ fn generate_delete_sqls(count: usize, max_id: u64) -> Vec<String> {
     for id in ids {
         let sql =
             format!("delete from `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}` where id = {id};");
+        sqls.push(sql);
+        let sql = format!(
+            "delete from `{COLUMNAR_DB_NAME}`.`{EMBEDDED_DOC_TABLE_NAME}` where id = {id};"
+        );
         sqls.push(sql);
     }
     sqls
@@ -372,6 +421,115 @@ async fn insert_delete_random_records(
             Err(err).context("columnar_workload commit")
         }
     }
+}
+
+async fn verify_vector_data(pool: &Pool<MySql>, dump_rows: bool) -> Result<()> {
+    let mut tx = pool.begin().await.context("begin")?;
+    let query_engine = |use_tiflash: bool| {
+        format!(
+            "select {} id, document, vec_cosine_distance(embedding, '[1, 2, 3]') AS distance from `{COLUMNAR_DB_NAME}`.`{EMBEDDED_DOC_TABLE_NAME}` ORDER BY distance LIMIT 3",
+            get_engine_hint(use_tiflash, EMBEDDED_DOC_TABLE_NAME)
+        )
+    };
+    let scan_engine = |use_tiflash: bool| {
+        format!(
+            "select {} id, document, vec_cosine_distance(embedding, '[1, 2, 3]') AS distance from `{COLUMNAR_DB_NAME}`.`{EMBEDDED_DOC_TABLE_NAME}` ORDER BY id",
+            get_engine_hint(use_tiflash, EMBEDDED_DOC_TABLE_NAME)
+        )
+    };
+
+    info!("verify_vector_data: execute sql: {}", query_engine(false));
+    let row_result = sqlx::query(&query_engine(false))
+        .fetch_all(&mut tx)
+        .await
+        .context("select vector data from row engine")?;
+    info!("verify_vector_data: execute sql: {}", query_engine(true));
+    let col_result = sqlx::query(&query_engine(true))
+        .fetch_all(&mut tx)
+        .await
+        .context("select vector data from columnar engine")?;
+    if row_result.len() != col_result.len() {
+        let all_row_result = sqlx::query(&scan_engine(false))
+            .fetch_all(&mut tx)
+            .await
+            .context("select from row engine")?;
+        let all_col_result = sqlx::query(&scan_engine(true))
+            .fetch_all(&mut tx)
+            .await
+            .context("select from columnar engine")?;
+        if dump_rows {
+            for row in &all_row_result {
+                info!(
+                    "verify_vector_data: row1 id: {:?}, text: {:?}, distance: {:?}",
+                    row.get::<i64, _>("id"),
+                    row.get::<&str, _>("document"),
+                    row.get::<f32, _>("distance")
+                );
+            }
+            for row in &all_col_result {
+                info!(
+                    "verify_vector_data: row2 id: {:?}, text: {:?}, distance: {:?}",
+                    row.get::<i64, _>("id"),
+                    row.get::<&str, _>("document"),
+                    row.get::<f32, _>("distance")
+                );
+            }
+        }
+        // TODO: items read vector index from columnar engine may be fewer than row
+        // engine if the item be mvcc deleted in vector index. Just log error here.
+        error!(
+            "verify_vector_data: row_result.len() {} != col_result.len() {}, all_row_result: {}, all_col_result: {}",
+            row_result.len(),
+            col_result.len(),
+            all_row_result.len(),
+            all_col_result.len()
+        );
+        return Ok(());
+    }
+    for (row1, row2) in row_result.iter().zip(col_result.iter()) {
+        info!(
+            "verify_vector_data: row1 id: {:?}, text: {:?}, distance: {:?}, row2 id: {:?}, text: {:?}, distance: {:?}",
+            row1.get::<i64, _>("id"),
+            row1.get::<&str, _>("document"),
+            row1.get::<f32, _>("distance"),
+            row2.get::<i64, _>("id"),
+            row2.get::<&str, _>("document"),
+            row2.get::<f32, _>("distance")
+        );
+        if let Err(err) = compare_rows(row1, row2) {
+            if dump_rows {
+                let all_row_result = sqlx::query(&scan_engine(false))
+                    .fetch_all(&mut tx)
+                    .await
+                    .context("select from row engine")?;
+                let all_col_result = sqlx::query(&scan_engine(true))
+                    .fetch_all(&mut tx)
+                    .await
+                    .context("select from columnar engine")?;
+                for row in all_row_result {
+                    info!(
+                        "verify_vector_data: row1 id: {:?}, text: {:?}, distance: {:?}",
+                        row.get::<i64, _>("id"),
+                        row.get::<&str, _>("document"),
+                        row.get::<f32, _>("distance")
+                    );
+                }
+                for row in all_col_result {
+                    info!(
+                        "verify_vector_data: row2 id: {:?}, text: {:?}, distance: {:?}",
+                        row.get::<i64, _>("id"),
+                        row.get::<&str, _>("document"),
+                        row.get::<f32, _>("distance")
+                    );
+                }
+            }
+            // TODO: the distance result may be different between
+            // TiDB/TiKV/TiFlash, and the result precision is related to CPU
+            // Architecture. We ignore to check the consistency.
+            error!("verify_vector_data failed, err: {}", err);
+        }
+    }
+    Ok(())
 }
 
 async fn verify_data(pool: &Pool<MySql>, full_scan: bool) -> Result<()> {
@@ -500,7 +658,7 @@ async fn verify_data(pool: &Pool<MySql>, full_scan: bool) -> Result<()> {
         )
         };
 
-    let scan_engine_with_condition = |use_tiflash: bool, lower_bound: u32, upper_bound: u32| {
+    let scan_engine_with_condition = |use_tiflash: bool, condition: &str| {
         format!(
             "select {} id, int_col, tinyint_col, smallint_col, mediumint_col, bigint_col,
                 float_col, double_col, decimal_col,
@@ -509,7 +667,8 @@ async fn verify_data(pool: &Pool<MySql>, full_scan: bool) -> Result<()> {
                 binary_col, varbinary_col, blob_col, mediumblob_col, longblob_col,
                 enum_col, set_col,
                 bool_col,
-                json_col from `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}` where int_col >= {lower_bound} and int_col <= {upper_bound} order by id",
+                json_col from `{COLUMNAR_DB_NAME}`.`{COLUMNAR_TABLE_NAME}`
+                where {condition} order by id",
             get_engine_hint(use_tiflash, COLUMNAR_TABLE_NAME)
         )
     };
@@ -555,12 +714,13 @@ async fn verify_data(pool: &Pool<MySql>, full_scan: bool) -> Result<()> {
         compare_rows(row1, row2).unwrap();
     }
 
+    let condition = generate_complex_where_condition();
     // Verify the data with condition on int_col.
-    let row_result = sqlx::query(&scan_engine_with_condition(false, lower_bound, upper_bound))
+    let row_result = sqlx::query(&scan_engine_with_condition(false, &condition))
         .fetch_all(&mut tx)
         .await
         .context("select * row engine with primary condition")?;
-    let col_result = sqlx::query(&scan_engine_with_condition(true, lower_bound, upper_bound))
+    let col_result = sqlx::query(&scan_engine_with_condition(true, &condition))
         .fetch_all(&mut tx)
         .await
         .context("select * columnar engine with primary condition")?;
@@ -585,6 +745,8 @@ async fn verify_data(pool: &Pool<MySql>, full_scan: bool) -> Result<()> {
         compare_rows(row1, row2).unwrap();
     }
 
+    verify_vector_data(pool, false).await?;
+
     Ok(())
 }
 
@@ -599,23 +761,31 @@ fn compare_rows(row1: &sqlx::mysql::MySqlRow, row2: &sqlx::mysql::MySqlRow) -> R
             "TINYINT" | "SMALLINT" | "INT" | "MEDIUMINT" | "BIGINT" => {
                 let value1: i64 = row1.get::<i64, _>(col1.ordinal());
                 let value2: i64 = row2.get::<i64, _>(col2.ordinal());
-                assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
+                if value1 != value2 {
+                    return Err(anyhow::anyhow!("Column {} value mismatch", col1.name()));
+                }
             }
             "TINYINT UNSIGNED" | "SMALLINT UNSIGNED" | "INT UNSIGNED" | "MEDIUMINT UNSIGNED"
             | "BIGINT UNSIGNED" => {
                 let value1: u64 = row1.get::<u64, _>(col1.ordinal());
                 let value2: u64 = row2.get::<u64, _>(col2.ordinal());
-                assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
+                if value1 != value2 {
+                    return Err(anyhow::anyhow!("Column {} value mismatch", col1.name()));
+                }
             }
             "FLOAT" => {
                 let value1: f32 = row1.get::<f32, _>(col1.ordinal());
                 let value2: f32 = row2.get::<f32, _>(col2.ordinal());
-                assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
+                if value1 != value2 {
+                    return Err(anyhow::anyhow!("Column {} value mismatch", col1.name()));
+                }
             }
             "DOUBLE" => {
                 let value1: f64 = row1.get::<f64, _>(col1.ordinal());
                 let value2: f64 = row2.get::<f64, _>(col2.ordinal());
-                assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
+                if value1 != value2 {
+                    return Err(anyhow::anyhow!("Column {} value mismatch", col1.name()));
+                }
             }
             "NULL" => {
                 assert_eq!(col1.type_info().is_null(), col2.type_info().is_null());
@@ -623,46 +793,237 @@ fn compare_rows(row1: &sqlx::mysql::MySqlRow, row2: &sqlx::mysql::MySqlRow) -> R
             "DATETIME" => {
                 let value1: NaiveDateTime = row1.get::<NaiveDateTime, _>(col1.ordinal());
                 let value2: NaiveDateTime = row2.get::<NaiveDateTime, _>(col2.ordinal());
-                assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
+                if value1 != value2 {
+                    return Err(anyhow::anyhow!("Column {} value mismatch", col1.name()));
+                }
             }
             "TIMESTAMP" => {
                 let value1: DateTime<Utc> = row1.get::<DateTime<Utc>, _>(col1.ordinal());
                 let value2: DateTime<Utc> = row2.get::<DateTime<Utc>, _>(col2.ordinal());
-                assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
+                if value1 != value2 {
+                    return Err(anyhow::anyhow!("Column {} value mismatch", col1.name()));
+                }
             }
             "DATE" => {
                 let value1: NaiveDate = row1.get::<NaiveDate, _>(col1.ordinal());
                 let value2: NaiveDate = row2.get::<NaiveDate, _>(col2.ordinal());
-                assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
+                if value1 != value2 {
+                    return Err(anyhow::anyhow!("Column {} value mismatch", col1.name()));
+                }
             }
             "TIME" => {
                 let value1: NaiveTime = row1.get::<NaiveTime, _>(col1.ordinal());
                 let value2: NaiveTime = row2.get::<NaiveTime, _>(col2.ordinal());
-                assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
+                if value1 != value2 {
+                    return Err(anyhow::anyhow!("Column {} value mismatch", col1.name()));
+                }
             }
             "YEAR" => {
                 let value1: u16 = row1.get::<u16, _>(col1.ordinal());
                 let value2: u16 = row2.get::<u16, _>(col2.ordinal());
-                assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
+                if value1 != value2 {
+                    return Err(anyhow::anyhow!("Column {} value mismatch", col1.name()));
+                }
             }
             "ENUM" | "JSON" => {}
             "SET" | "CHAR" | "VARCHAR" | "TINYTEXT" | "TEXT" | "MEDIUMTEXT" | "LONGTEXT" => {
                 let value1: &str = row1.get::<&str, _>(col1.ordinal());
                 let value2: &str = row2.get::<&str, _>(col2.ordinal());
-                assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
+                if value1 != value2 {
+                    return Err(anyhow::anyhow!("Column {} value mismatch", col1.name()));
+                }
             }
             "TINYBLOB" | "BLOB" | "MEDIUMBLOB" | "LONGBLOB" => {
                 let value1: Vec<u8> = row1.get::<Vec<u8>, _>(col1.ordinal());
                 let value2: Vec<u8> = row2.get::<Vec<u8>, _>(col2.ordinal());
-                assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
+                if value1 != value2 {
+                    return Err(anyhow::anyhow!("Column {} value mismatch", col1.name()));
+                }
             }
             "DECIMAL" => {
                 let value1: BigDecimal = row1.get::<BigDecimal, _>(col1.ordinal());
                 let value2: BigDecimal = row2.get::<BigDecimal, _>(col2.ordinal());
-                assert_eq!(value1, value2, "Column {} value mismatch", col1.name());
+                if value1 != value2 {
+                    return Err(anyhow::anyhow!("Column {} value mismatch", col1.name()));
+                }
             }
             _ => {}
         }
     }
     Ok(())
+}
+
+/// Represents different comparison operators
+#[derive(Copy, Clone)]
+enum ComparisonOp {
+    Eq,
+    Ne,
+    Gt,
+    Lt,
+    Gte,
+    Lte,
+    Like,
+    Between,
+    In,
+}
+
+impl ComparisonOp {
+    fn as_str(&self) -> &'static str {
+        match self {
+            ComparisonOp::Eq => "=",
+            ComparisonOp::Ne => "!=",
+            ComparisonOp::Gt => ">",
+            ComparisonOp::Lt => "<",
+            ComparisonOp::Gte => ">=",
+            ComparisonOp::Lte => "<=",
+            ComparisonOp::Like => "LIKE",
+            ComparisonOp::Between => "BETWEEN",
+            ComparisonOp::In => "IN",
+        }
+    }
+
+    fn random() -> Self {
+        let ops = [
+            ComparisonOp::Eq,
+            ComparisonOp::Ne,
+            ComparisonOp::Gt,
+            ComparisonOp::Lt,
+            ComparisonOp::Gte,
+            ComparisonOp::Lte,
+            ComparisonOp::Like,
+            ComparisonOp::Between,
+            ComparisonOp::In,
+        ];
+        ops[rand::thread_rng().gen_range(0..ops.len())]
+    }
+}
+
+/// Generates a random condition for a specific column
+fn generate_column_condition(column: &str, column_type: &str) -> String {
+    let mut rng = rand::thread_rng();
+    let op = ComparisonOp::random();
+
+    match column_type {
+        "int" | "bigint" => match op {
+            ComparisonOp::Between => {
+                let v1 = rng.gen_range(-100..100);
+                let v2 = rng.gen_range(v1..v1 + 200);
+                format!("{} BETWEEN {} AND {}", column, v1, v2)
+            }
+            ComparisonOp::In => {
+                let values: Vec<i32> = (0..3).map(|_| rng.gen_range(-100..100)).collect();
+                format!(
+                    "{} IN ({})",
+                    column,
+                    values
+                        .iter()
+                        .map(|v| v.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            }
+            _ => format!("{} {} {}", column, op.as_str(), rng.gen_range(-1000..1000)),
+        },
+        "varchar" | "text" => match op {
+            ComparisonOp::Like => format!("{} LIKE '%{}%'", column, random_str(&mut rng, 2, true)),
+            ComparisonOp::In => {
+                let values: Vec<String> = (0..3)
+                    .map(|_| format!("'{}'", random_str(&mut rng, 2, true)))
+                    .collect();
+                format!("{} IN ({})", column, values.join(","))
+            }
+            ComparisonOp::Between => {
+                let v1 = random_str(&mut rng, 2, true);
+                let v2 = random_str(&mut rng, 2, true);
+                format!("{} BETWEEN '{}' AND '{}'", column, v1, v2)
+            }
+            _ => format!(
+                "{} {} '{}'",
+                column,
+                op.as_str(),
+                random_str(&mut rng, 2, true)
+            ),
+        },
+        "datetime" => match op {
+            ComparisonOp::In => {
+                let date = NaiveDateTime::from_timestamp_opt(
+                    rng.gen_range(946684800..1893456000), // 2000-01-01 to 2030-01-01
+                    0,
+                )
+                .unwrap();
+                format!("{} IN ('{}')", column, date.format("%Y-%m-%d %H:%M:%S"),)
+            }
+            ComparisonOp::Between => {
+                let v1 = NaiveDateTime::from_timestamp_opt(
+                    rng.gen_range(946684800..1893456000), // 2000-01-01 to 2030-01-01
+                    0,
+                )
+                .unwrap();
+                let v2 = NaiveDateTime::from_timestamp_opt(
+                    rng.gen_range(946684800..1893456000), // 2000-01-01 to 2030-01-01
+                    0,
+                )
+                .unwrap();
+                format!("{} BETWEEN '{}' AND '{}'", column, v1, v2)
+            }
+            _ => {
+                let date = NaiveDateTime::from_timestamp_opt(
+                    rng.gen_range(946684800..1893456000), // 2000-01-01 to 2030-01-01
+                    0,
+                )
+                .unwrap();
+                format!(
+                    "{} {} '{}'",
+                    column,
+                    op.as_str(),
+                    date.format("%Y-%m-%d %H:%M:%S")
+                )
+            }
+        },
+        _ => "".to_string(),
+    }
+}
+
+fn generate_complex_where_condition() -> String {
+    let mut rng = rand::thread_rng();
+
+    // Define available columns and their types
+    let columns = [
+        ("int_col", "int"),
+        ("varchar_col", "varchar"),
+        ("datetime_col", "datetime"),
+        ("text_col", "text"),
+        ("bigint_col", "bigint"),
+    ];
+
+    // Generate 1-3 conditions
+    let condition_count = rng.gen_range(1..=3);
+    let mut conditions = Vec::with_capacity(condition_count);
+
+    for _ in 0..condition_count {
+        let (col, col_type) = columns.choose(&mut rng).unwrap();
+        conditions.push(generate_column_condition(col, col_type));
+    }
+
+    // Randomly combine conditions with AND/OR/NOT
+    let mut combined = String::new();
+    for (i, condition) in conditions.iter().enumerate() {
+        if i > 0 {
+            combined.push_str(if rng.gen_bool(0.7) { " AND " } else { " OR " });
+        }
+        // Randomly group conditions with parentheses
+        if rng.gen_bool(0.3) && i < conditions.len() - 1 {
+            let not_prefix = if rng.gen_bool(0.2) { "NOT " } else { "" };
+            combined.push_str(not_prefix);
+            combined.push('(');
+            combined.push_str(condition);
+            combined.push_str(if rng.gen_bool(0.7) { " AND " } else { " OR " });
+            combined.push_str(&conditions[i + 1]);
+            combined.push(')');
+        } else {
+            combined.push_str(condition);
+        }
+    }
+
+    combined
 }

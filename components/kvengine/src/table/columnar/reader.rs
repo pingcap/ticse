@@ -645,6 +645,10 @@ impl ColumnarMvccReader {
             prev_common_handle: vec![],
         }
     }
+
+    pub fn reset(&mut self) {
+        self.src.reset().unwrap();
+    }
 }
 
 #[async_trait]
@@ -980,7 +984,7 @@ impl ColumnarReaderBuffer {
     pub async fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()> {
         self.reader.seek(handle).await?;
         self.block.reset();
-        self.reader.read(&mut self.block, 1024).await?;
+        self.reader.read(&mut self.block, 1).await?;
         self.row_idx = 0;
         Ok(())
     }
