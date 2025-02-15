@@ -8,7 +8,7 @@ use tikv_util::{
         bytes::{decode_bytes, encode_bytes},
         number::NumberEncoder,
     },
-    debug, warn,
+    debug, error, warn,
 };
 
 use crate::schema::{DbInfo, TableInfo, STATE_PUBLIC};
@@ -35,16 +35,15 @@ pub async fn load_schema(
     );
     let mut dbs = vec![];
     for (key, value) in pairs {
-        let db: DbInfo = match serde_json::from_slice(value.as_slice()) {
-            Ok(db) => db,
-            Err(err) => {
-                let key_str = String::from_utf8_lossy(&key);
-                let val_str = String::from_utf8_lossy(&value);
-                warn!("load schema: invalid db: {:?}", err;
-                    "key" => key_str.as_ref(), "value" => val_str.as_ref());
-                continue;
-            }
-        };
+        let db: DbInfo = serde_json::from_slice(value.as_slice()).map_err(|err| {
+            let key = log_wrappers::hex_encode_upper(&key);
+            let val = String::from_utf8_lossy(&value);
+            error!(
+                "load schema: parse db info failed";
+                "err" => ?err, "key" => &key, "val" => val.as_ref(),
+            );
+            format!("parse db info failed for {}", key)
+        })?;
         if db.state == STATE_PUBLIC {
             dbs.push(db);
         }
