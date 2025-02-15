@@ -34,12 +34,14 @@ pub async fn load_schema(
         end
     );
     let mut dbs = vec![];
-    for (_key, value) in pairs {
+    for (key, value) in pairs {
         let db: DbInfo = match serde_json::from_slice(value.as_slice()) {
             Ok(db) => db,
             Err(err) => {
+                let key_str = String::from_utf8_lossy(&key);
                 let val_str = String::from_utf8_lossy(&value);
-                warn!("load schema: invalid db: {:?}: {}", err, val_str.as_ref());
+                warn!("load schema: invalid db: {:?}", err;
+                    "key" => key_str.as_ref(), "value" => val_str.as_ref());
                 continue;
             }
         };
