@@ -35,7 +35,14 @@ pub async fn load_schema(
     );
     let mut dbs = vec![];
     for (_key, value) in pairs {
-        let db: DbInfo = serde_json::from_slice(value.as_slice()).unwrap();
+        let db: DbInfo = match serde_json::from_slice(value.as_slice()) {
+            Ok(db) => db,
+            Err(err) => {
+                let val_str = String::from_utf8_lossy(&value);
+                warn!("load schema: invalid db: {:?}: {}", err, val_str.as_ref());
+                continue;
+            }
+        };
         if db.state == STATE_PUBLIC {
             dbs.push(db);
         }
