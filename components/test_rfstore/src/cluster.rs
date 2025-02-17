@@ -229,8 +229,10 @@ impl<T: Simulator> Cluster<T> {
             .dfs
             .get_runtime()
             .block_on(self.cfg.security.new_master_key());
-        let (engines, dir) = create_test_engine(
+        let dir = test_util::temp_dir("test_cluster", self.cfg.prefer_mem);
+        let engines = create_test_engine(
             &self.cfg,
+            dir.path(),
             self.pd_client.clone(),
             self.dfs.clone(),
             self.io_rate_limiter.clone().unwrap(),
@@ -649,8 +651,8 @@ impl<T: Simulator> Cluster<T> {
             bootstrap_store(engines, self.id(), id).unwrap();
         }
 
-        for engines in self.engines.values() {
-            prepare_bootstrap_cluster(engines, &region)?;
+        for (&id, engines) in &self.engines {
+            prepare_bootstrap_cluster(engines, &region, id)?;
         }
 
         self.bootstrap_cluster(region);
@@ -678,7 +680,7 @@ impl<T: Simulator> Cluster<T> {
         let peer_id = 1;
 
         let region = initial_region(node_id, region_id, peer_id);
-        prepare_bootstrap_cluster(&self.engines[&node_id], &region).unwrap();
+        prepare_bootstrap_cluster(&self.engines[&node_id], &region, peer_id).unwrap();
         self.bootstrap_cluster(region);
         region_id
     }
@@ -767,6 +769,7 @@ impl<T: Simulator> Cluster<T> {
         };
         for id in keys {
             self.stop_node(id);
+            println!("after stop node {id}");
         }
         self.leaders.clear();
         // self.store_metas.clear();

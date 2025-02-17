@@ -649,6 +649,8 @@ pub fn adjust_config_for_merge(cfg: &mut TikvConfig) {
     // When isolated, follower relies on stale check tick to detect failure leader,
     // choose a smaller number to make it recover faster.
     cfg.raft_store.peer_stale_state_check_interval = ReadableDuration::millis(500);
+    // set a very small memtable size to trigger flush asap.
+    cfg.rocksdb.writecf.write_buffer_size = ReadableSize(1);
 }
 
 pub fn ignore_merge_target_integrity<T: Simulator>(cluster: &mut Cluster<T>) {

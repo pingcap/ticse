@@ -441,6 +441,18 @@ impl<'a> PeerMsgHandler<'a> {
         }
         let raft_election_timeout_ticks = self.ctx.cfg.raft_election_timeout_ticks;
         peer.retry_pending_reads(raft_election_timeout_ticks);
+
+        if peer.raft_group.raft.r.raft_log.first_index()
+            > peer.raft_group.raft.r.raft_log.applied + 1
+        {
+            println!(
+                "raft is broken: first: {}, applied: {}, storage applied: {}, truncated: {}",
+                peer.raft_group.raft.r.raft_log.first_index(),
+                peer.raft_group.raft.r.raft_log.applied,
+                peer.get_store().applied_index(),
+                peer.get_store().truncated_index()
+            );
+        }
         peer.raft_group.tick();
         peer.mut_store().flush_cache_metrics();
         if peer.need_campaign {
@@ -2050,6 +2062,12 @@ impl<'a> PeerMsgHandler<'a> {
                 to_truncate_term,
             );
             let _ = std::mem::replace(&mut self.ctx.raft_wb, raft_wb);
+            println!(
+                "{} before truncate, applied {}, persisted: {},",
+                self.peer.tag(),
+                self.peer.get_store().applied_index(),
+                persisted_log_idx,
+            );
             info!(
                 "{} truncate raft logs to {}, term {}",
                 self.peer.tag(),

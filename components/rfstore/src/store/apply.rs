@@ -1260,6 +1260,8 @@ impl Applier {
             return;
         }
 
+        fail_point!("rfstore_on_handle_apply", |_| {});
+
         if self.paused_apply_queue.must_not_paused() {
             self.process_apply_msg(ctx, apply);
         } else if let Some(split_apply) = self.paused_apply_queue.push(apply) {

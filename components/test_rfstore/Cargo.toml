@@ -48,7 +48,7 @@ rand = "0.8"
 regex = "1.5"
 reqwest = { version = "0.11", default-features = false, features = ["blocking", "json"] }
 rfengine = { workspace = true }
-rfstore = { workspace = true }
+rfstore = { workspace = true, features = ["testexport"] }
 rstest = "0.18"
 security = { path = "../security", default-features = false }
 serde = { version = "1.0", features = ["derive"] }

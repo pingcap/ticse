@@ -15,8 +15,10 @@ use pd_client::PdClient;
 use rfstore::store::Callback;
 use test_cloud_server::{client::ClusterClient, ServerCluster};
 use test_raftstore::{adjust_config_for_merge, new_peer};
-use test_rfstore::{must_get_equal, new_node_cluster};
-use tikv_util::{info, time::Instant};
+use test_rfstore::{
+    load_region_local_state, must_get_equal, new_node_cluster, IsolationFilterFactory,
+};
+use tikv_util::{info, store::find_peer, time::Instant};
 use txn_types::Key;
 
 use crate::cases::{alloc_node_id_vec, i_to_key, i_to_val};
@@ -194,4 +196,100 @@ fn test_rfstore_node_merge_rollback() {
         assert_eq!(state.get_state(), PeerState::Normal);
         assert_eq!(*state.get_region(), region);
     }
+}
+
+/// Test if merge is still working when restart a cluster during merge.
+#[test]
+fn test_rfstore_node_merge_restart() {
+    test_util::init_log_for_test();
+
+    let mut cluster = new_node_cluster(1, 3);
+    adjust_config_for_merge(&mut cluster.cfg);
+    let pd_client = Arc::clone(&cluster.pd_client);
+    pd_client.disable_default_operator();
+    cluster.run();
+
+    cluster.must_put(b"k1", b"v1");
+    cluster.must_put(b"k3", b"v3");
+
+    let region = pd_client.get_region(b"k1").unwrap();
+    let split_key = Key::from_raw(b"k2");
+    cluster.must_split(&region, split_key.as_encoded());
+    let left = pd_client.get_region(b"k1").unwrap();
+    let right = pd_client.get_region(b"k3").unwrap();
+
+    cluster.must_put(b"k1", b"v11");
+    cluster.must_put(b"k3", b"v31");
+
+    let schedule_merge_fp = "on_schedule_merge";
+    fail::cfg(schedule_merge_fp, "return()").unwrap();
+
+    test_util::eventually(
+        Duration::from_millis(100),
+        Duration::from_millis(3000),
+        || {
+            let resp = cluster.try_merge(left.id, right.id);
+            !resp.get_header().has_error()
+        },
+    );
+    // cluster.must_try_merge(left.id, right.id);
+    let leader = cluster.leader_of_region(left.get_id()).unwrap();
+
+    cluster.shutdown();
+    let rf_engine = cluster.get_raft_engine(leader.get_store_id());
+    let state = load_region_local_state(&rf_engine, leader.id).unwrap();
+    assert_eq!(state.get_state(), PeerState::Merging, "{:?}", state);
+    let right_peer = find_peer(&right, leader.store_id).unwrap().id;
+    let state = load_region_local_state(&rf_engine, right_peer).unwrap();
+    assert_eq!(state.get_state(), PeerState::Normal, "{:?}", state);
+    fail::remove(schedule_merge_fp);
+    cluster.start().unwrap();
+
+    // Wait till merge is finished.
+    pd_client.check_merged_timeout(left.get_id(), Duration::from_secs(5));
+
+    cluster.must_put(b"k4", b"v4");
+
+    for i in 1..4 {
+        must_get_equal(&cluster.get_engine(i), right.id, b"k4", b"v4");
+        let rf_engine = cluster.get_raft_engine(i);
+        let peer_id = find_peer(&left, i).unwrap().id;
+        let state = load_region_local_state(&rf_engine, peer_id).unwrap();
+        assert_eq!(state.get_state(), PeerState::Tombstone, "{:?}", state);
+        let peer_id = find_peer(&right, i).unwrap().id;
+        let state = load_region_local_state(&rf_engine, peer_id).unwrap();
+        assert_eq!(state.get_state(), PeerState::Normal, "{:?}", state);
+        assert!(state.get_region().get_start_key().is_empty());
+        assert!(state.get_region().get_end_key().is_empty());
+    }
+
+    // Now test if cluster works fine when it crash after merge is applied
+    // but before notifying raftstore thread.
+    let region = pd_client.get_region(b"k1").unwrap();
+    let peer_on_store1 = find_peer(&region, 1).unwrap().to_owned();
+    cluster.must_transfer_leader(region.get_id(), peer_on_store1);
+    cluster.must_split(&region, split_key.as_encoded());
+    let left = pd_client.get_region(b"k1").unwrap();
+    let right = pd_client.get_region(b"k3").unwrap();
+    let peer_on_store1 = find_peer(&left, 1).unwrap().to_owned();
+    cluster.must_transfer_leader(left.get_id(), peer_on_store1);
+    cluster.must_put(b"k11", b"v11");
+    must_get_equal(&cluster.get_engine(3), left.id, b"k11", b"v11");
+    let skip_destroy_fp = "destroy_peer";
+    fail::cfg(skip_destroy_fp, "return()").unwrap();
+    cluster.add_send_filter(IsolationFilterFactory::new(3));
+    pd_client.must_merge(left.get_id(), right.get_id());
+    let peer = find_peer(&right, 3).unwrap().to_owned();
+    pd_client.must_remove_peer(right.get_id(), peer);
+    cluster.shutdown();
+    fail::remove(skip_destroy_fp);
+    cluster.clear_send_filters();
+    cluster.start().unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    test_util::eventually(
+        Duration::from_millis(100),
+        Duration::from_millis(1000),
+        || cluster.get_engine(3).get_snap_access(right.id).is_none(),
+    );
+    println!("final shutdown");
 }

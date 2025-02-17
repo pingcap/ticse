@@ -22,6 +22,8 @@ use fail::fail_point;
 struct State {
     sender_cnt: AtomicIsize,
     connected: AtomicBool,
+    #[cfg(feature = "testexport")]
+    receiver_cnt: AtomicIsize,
 }
 
 impl State {
@@ -29,6 +31,8 @@ impl State {
         State {
             sender_cnt: AtomicIsize::new(1),
             connected: AtomicBool::new(true),
+            #[cfg(feature = "testexport")]
+            receiver_cnt: AtomicIsize::new(1),
         }
     }
 
@@ -166,10 +170,34 @@ impl<T> Receiver<T> {
     }
 }
 
+#[cfg(not(feature = "testexport"))]
 impl<T> Drop for Receiver<T> {
     #[inline]
     fn drop(&mut self) {
         self.state.connected.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(feature = "testexport")]
+impl<T> Clone for Receiver<T> {
+    #[inline]
+    fn clone(&self) -> Receiver<T> {
+        self.state.receiver_cnt.fetch_add(1, Ordering::AcqRel);
+        Receiver {
+            receiver: self.receiver.clone(),
+            state: self.state.clone(),
+        }
+    }
+}
+
+#[cfg(feature = "testexport")]
+impl<T> Drop for Receiver<T> {
+    #[inline]
+    fn drop(&mut self) {
+        let res = self.state.receiver_cnt.fetch_add(-1, Ordering::AcqRel);
+        if res == 1 {
+            self.state.connected.store(false, Ordering::Release);
+        }
     }
 }
 
