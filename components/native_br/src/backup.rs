@@ -189,7 +189,7 @@ pub fn execute_lightweight_backup(
             cluster_backup_meta.clone(),
         ) {
             Ok((path, meta)) => {
-                info!("lightweight backup succeed"; "path" => path, "meta" => ?meta);
+                info!("lightweight backup succeed"; "path" => path, "meta" => %meta);
                 cluster_backup_meta = Some(meta);
             }
             Err(e) => {
@@ -537,7 +537,7 @@ async fn backup_pd_keyspace_meta(
     config: &BackupConfig,
     cluster_backup_meta: &mut ClusterBackupMeta,
 ) -> Result<()> {
-    info!("start backup PD keyspace metas"; "backup_meta" => ?meta);
+    info!("start backup PD keyspace meta"; "backup_meta" => %cluster_backup_meta);
     let cluster_id = cluster_backup_meta.cluster_id;
 
     let mut etcd_client = {
