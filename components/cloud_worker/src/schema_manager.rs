@@ -756,27 +756,44 @@ impl SchemaManager {
         };
         let mut to_be_removed = vec![];
         let mut completed_standard_tables = completed_standard_tables.clone();
+        let remove_standard_from_old_schema =
+            |old_schema: &Schema, schemas: &mut Vec<Schema>, to_be_removed: &mut Vec<i64>| {
+                if !old_schema.with_columnar() {
+                    // The completed standard table has no columnar can be deleted.
+                    to_be_removed.push(old_schema.table_id);
+                } else {
+                    // The completed standard table still has columnar, set the schema storage class
+                    // to unspecified.
+                    assert_eq!(old_schema.get_storage_class(), StorageClass::Standard);
+                    let mut old_schema_buf = old_schema.deref().clone();
+                    old_schema_buf.set_storage_class(StorageClass::Unspecified);
+                    schemas.push(old_schema_buf.into());
+                }
+            };
         for ti in table_infos {
             if !ti.with_storage_class() {
                 if let Some(old_schema) = old_storage_class_schemas.get(&ti.id) {
-                    // If the old specified storage class table is changed to unspecified
-                    // storage class, the table should be updated to the standard storage class.
+                    // The old specified storage class table is changed to unspecified storage
+                    // class, the table should be updated to the standard storage class.
                     let mut schema_buf = table_info_to_schema_buf(&ti);
                     assert_eq!(schema_buf.get_storage_class(), StorageClass::Unspecified);
                     schema_buf.set_storage_class(StorageClass::Standard);
                     let schema = schema_buf.into();
                     if !old_schema.eq(&schema) {
                         schemas.push(schema);
-                        continue;
-                    } else if !completed_standard_tables.contains(&ti.id) {
-                        // The old specified storage class table has not been updated to the
-                        // standard storage class.
-                        continue;
-                    } else {
+                    } else if completed_standard_tables.contains(&ti.id) {
+                        // The old specified storage class table has been updated to the standard
+                        // storage class.
+                        remove_standard_from_old_schema(
+                            old_schema,
+                            &mut schemas,
+                            &mut to_be_removed,
+                        );
                         // Remove completed standard table from the set in order to leave the
                         // unprocessed tables.
                         completed_standard_tables.remove(&ti.id);
                     }
+                    continue;
                 };
                 if !ti.with_columnar() {
                     to_be_removed.push(ti.id);
@@ -789,17 +806,7 @@ impl SchemaManager {
         // whose versions have not changed, also need to be processed.
         for table_id in completed_standard_tables {
             if let Some(old_schema) = old_storage_class_schemas.get(&table_id) {
-                if !old_schema.with_columnar() {
-                    // The completed standard table has no columnar can be deleted.
-                    to_be_removed.push(table_id);
-                } else {
-                    // The completed standard table still has columnar, set the schema storage class
-                    // to unspecified.
-                    assert_eq!(old_schema.get_storage_class(), StorageClass::Standard);
-                    let mut old_schema_buf = old_schema.deref().clone();
-                    old_schema_buf.set_storage_class(StorageClass::Unspecified);
-                    schemas.push(old_schema_buf.into());
-                }
+                remove_standard_from_old_schema(old_schema, &mut schemas, &mut to_be_removed);
             }
         }
 
