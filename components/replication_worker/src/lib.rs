@@ -1,9 +1,7 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-mod worker;
 mod apply_observer;
-
-pub use worker::ReplicationWorker;
+mod worker;
 
 use std::{
     borrow::Cow,
@@ -35,17 +33,19 @@ use kvengine::{
     Shard, LOCK_CF, WRITE_CF,
 };
 use kvproto::{
-    cdcpb::{create_change_data, ChangeDataEvent, ChangeDataRequest},
+    cdcpb::{create_change_data, ChangeDataEvent, ChangeDataRequest, EventRow},
     cdcpb_grpc::ChangeData,
     errorpb::{EpochNotMatch, RegionNotFound},
-    kvrpcpb::{GetRequest, GetResponse, KeyError, ScanRequest, ScanResponse},
+    kvrpcpb::{
+        GetRequest, GetResponse, KeyError, ScanLockRequest, ScanLockResponse, ScanRequest,
+        ScanResponse,
+    },
     metapb,
     metapb::{NodeState, RegionEpoch},
     pdpb::StoreStats,
     tikvpb::create_tikv,
     tikvpb_grpc::Tikv,
 };
-use kvproto::cdcpb::EventRow;
 use merged_engine::{MergedEngine, MergedEngineConfig, MergedEngineContext};
 use native_br::common::get_latest_backup_meta;
 use pd_client::{PdClient, RegionStat};
@@ -53,27 +53,30 @@ use resolved_ts::Resolver;
 use rfengine::RfEngine;
 use security::{SecurityConfig, SecurityManager};
 use serde_derive::{Deserialize, Serialize};
-use tidb_query_datatype::codec::table::encode_row_key_prefix;
+use tidb_query_datatype::codec::{datum::skip_n, table::encode_row_key_prefix};
 use tikv::storage::{errors::extract_key_error, txn::check_locks};
 use tikv_util::{codec, error, info, thd_name, warn};
 use txn_types::{Key, Lock, TsSet};
+pub use worker::ReplicationWorker;
+
 use crate::apply_observer::RegionEvents;
 
 #[derive(Clone, Debug)]
 pub struct ReplicationTask {
     pub keyspace_id: u32,
     pub start_ts: u64,
+    pub change_feed_id: String,
 }
 
 impl ReplicationTask {
-    pub fn new(keyspace_id: u32, start_ts: u64) -> Self {
+    pub fn new(keyspace_id: u32, start_ts: u64, change_feed_id: String) -> Self {
         ReplicationTask {
             keyspace_id,
             start_ts,
+            change_feed_id,
         }
     }
 }
-
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
 #[serde(default)]
@@ -123,6 +126,11 @@ pub enum CdcMsg {
         region_events: RegionEvents,
     },
     Deregister(ConnId),
+    RemoveTask {
+        keyspace_id: u32,
+        change_feed_id: String,
+    },
+    Stop,
 }
 
 #[derive(Clone)]
@@ -181,6 +189,7 @@ impl ChangeData for ReplicationService {
         let peer = ctx.peer();
         let scheduler = self.scheduler.clone();
         let recv_req = stream.try_for_each(move |request| {
+            info!("got event feed request {:?}", request);
             let region_epoch = request.get_region_epoch().clone();
             let req_id = request.get_request_id();
             let req_kvapi = request.get_kv_api();
@@ -193,10 +202,7 @@ impl ChangeData for ReplicationService {
                 request.filter_loop,
             );
             let ret = scheduler
-                .send(CdcMsg::Register {
-                    request,
-                    conn_id,
-                })
+                .send(CdcMsg::Register { request, conn_id })
                 .map_err(|e| {
                     grpcio::Error::RpcFailure(RpcStatus::with_message(
                         RpcStatusCode::INVALID_ARGUMENT,
@@ -295,10 +301,9 @@ impl Tikv for ReplicationService {
         }
         resp.set_pairs(kv_pairs.into());
         sink.success(resp);
-        info!("served scan request");
     }
 
-    fn kv_get(&mut self, ctx: RpcContext<'_>, req: GetRequest, sink: UnarySink<GetResponse>) {
+    fn kv_get(&mut self, _ctx: RpcContext<'_>, req: GetRequest, sink: UnarySink<GetResponse>) {
         let mut resp = GetResponse::default();
         let region_id = req.get_context().get_region_id();
         let region_version = req.get_context().get_region_epoch().get_version();
@@ -322,5 +327,17 @@ impl Tikv for ReplicationService {
             resp.set_not_found(true);
         }
         sink.success(resp);
+    }
+
+    fn kv_scan_lock(
+        &mut self,
+        _ctx: RpcContext<'_>,
+        req: ScanLockRequest,
+        sink: UnarySink<ScanLockResponse>,
+    ) {
+        // TODO: forward resolve lock request to upstream.
+        warn!("received scan lock from CDC {:?}", req);
+        let scan_lock_resp = ScanLockResponse::new();
+        sink.success(scan_lock_resp);
     }
 }

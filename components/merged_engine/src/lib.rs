@@ -17,7 +17,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::MasterKey;
 pub use error::{Error, Result};
 use file_system::{IoRateLimitMode, IoRateLimiter};
-use kvengine::{dfs::S3Fs, limiter::StoreLimiter, RecoverHandler as RecoverHandlerTrait};
+use kvengine::{dfs::S3Fs, limiter::StoreLimiter};
 use kvproto::{
     metapb,
     metapb::Peer,
@@ -36,8 +36,8 @@ use rfengine::{
 };
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::store::{
-    get_preprocess_cmd, state::RaftState, ApplyMsgs, MetaChangeListener, PdIdAllocator,
-    PreprocessContext, RecoverHandler, RAFT_INIT_LOG_INDEX,
+    get_preprocess_cmd, state::RaftState, ApplyContext, ApplyMsgs, MetaChangeListener,
+    PdIdAllocator, PreprocessContext, RecoverHandler, RAFT_INIT_LOG_INDEX,
 };
 use security::SecurityConfig;
 use serde_derive::{Deserialize, Serialize};
@@ -149,7 +149,10 @@ pub struct MergedEngine {
 }
 
 impl MergedEngine {
-    pub fn new(ctx: MergedEngineContext, backup_meta: ClusterBackupMeta) -> Self {
+    pub fn new(
+        ctx: MergedEngineContext,
+        backup_meta: ClusterBackupMeta,
+    ) -> Self {
         let merged_dir = ctx.local_dir.join("merged");
         let merged_cfg = rfengine::RfEngineConfig::default();
         let raft = RfEngine::open(merged_dir.as_path(), &merged_cfg, None, None).unwrap();
@@ -324,7 +327,9 @@ impl MergedEngine {
             let raft_state =
                 rfstore::store::load_peer_raft_state(merged_raft, peer_id, region_version).unwrap();
             let commit = raft_state.get_commit();
-            let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(region_state.get_region().get_start_key()).unwrap_or_default();
+            let keyspace_id =
+                ApiV2::get_u32_keyspace_id_by_key(region_state.get_region().get_start_key())
+                    .unwrap_or_default();
             let region_progress = region_progersses
                 .entry(region_id)
                 .or_insert(RegionProgress::new(keyspace_id));
@@ -534,7 +539,7 @@ impl MergedEngine {
         Ok(())
     }
 
-    pub fn sync_merged(&mut self) -> Result<()> {
+    pub fn sync_merged(&mut self, apply_ctx: &mut ApplyContext) -> Result<()> {
         // Prepare context.
         let mut raft_wb = rfengine::WriteBatch::new();
         let mut remove_dependents = Vec::new();
@@ -554,7 +559,7 @@ impl MergedEngine {
             destroying: &mut destroying,
         };
         let updated_regions: Vec<u64> = self.updated_regions.iter().copied().collect();
-        self.sync_merged_for_regions(&mut ctx, &updated_regions)?;
+        self.sync_merged_for_regions(&mut ctx, apply_ctx, &updated_regions)?;
         let mut raft_wb = rfengine::WriteBatch::new();
         for updated_region in updated_regions {
             let progress = self.region_progresses.get_mut(&updated_region).unwrap();
@@ -577,6 +582,7 @@ impl MergedEngine {
     fn sync_merged_for_regions(
         &mut self,
         ctx: &mut PreprocessContext<'_>,
+        apply_ctx: &mut ApplyContext,
         updated_regions: &[u64],
     ) -> Result<()> {
         let mut new_regions = vec![];
@@ -630,8 +636,11 @@ impl MergedEngine {
                     ctx.raft.write(wb)?;
                     let shard = self.kv.get_shard(updated_region).unwrap();
                     shard.sync_data_sequence(&shard_meta);
-                    self.recover_handler
-                        .recover(&self.kv, &shard, &shard_meta)?;
+                    self.recover_handler.recover_with_apply_ctx(
+                        apply_ctx,
+                        &shard,
+                        &shard_meta,
+                    )?;
                 }
                 if let Some(admin_req) = admin_req {
                     let shard = self.kv.get_shard(updated_region).unwrap();
@@ -675,12 +684,12 @@ impl MergedEngine {
                 let shard_meta = preprocessor_ref.shard_meta.as_ref().unwrap();
                 shard.sync_data_sequence(shard_meta);
                 self.recover_handler
-                    .recover(&self.kv, &shard, shard_meta)
+                    .recover_with_apply_ctx(apply_ctx, &shard, shard_meta)
                     .unwrap();
             }
         }
         if !new_regions.is_empty() {
-            self.sync_merged_for_regions(ctx, &new_regions)
+            self.sync_merged_for_regions(ctx, apply_ctx, &new_regions)
         } else {
             Ok(())
         }

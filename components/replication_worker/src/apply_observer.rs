@@ -1,11 +1,15 @@
-use std::collections::{HashMap, HashSet};
-use std::mem;
-use std::sync::{Arc, RwLock};
-use kvproto::cdcpb;
+use std::{
+    collections::{HashMap, HashSet},
+    mem,
+    sync::{Arc, RwLock},
+};
+
 use kvengine::{UserMeta, WriteBatch, EXTRA_CF, LOCK_CF, WRITE_CF};
+use kvproto::cdcpb;
 use rfstore::store::ApplyObserver;
-use tikv_util::error;
+use tikv_util::{error, info};
 use txn_types::{Lock, LockType};
+
 use crate::CdcMsg;
 
 pub(crate) struct CdcApplyObserver {
@@ -17,12 +21,16 @@ pub(crate) struct CdcApplyObserver {
 
 #[derive(Default)]
 pub(crate) struct RegionEvents {
-    pub(crate) rows: Vec<cdcpb::EventRow>,
+    pub(crate) events: Vec<cdcpb::Event>,
     pub(crate) tracked_locks: Vec<(Vec<u8>, u64)>,
 }
 
 impl CdcApplyObserver {
-    pub(crate) fn new(kv: kvengine::Engine, sender: tikv_util::mpsc::Sender<CdcMsg>, registered: Arc<RwLock<HashSet<u64>>>) -> Self {
+    pub(crate) fn new(
+        kv: kvengine::Engine,
+        sender: tikv_util::mpsc::Sender<CdcMsg>,
+        registered: Arc<RwLock<HashSet<u64>>>,
+    ) -> Self {
         Self {
             registered,
             kv,
@@ -33,27 +41,32 @@ impl CdcApplyObserver {
 }
 
 impl ApplyObserver for CdcApplyObserver {
-    fn on_apply(&mut self, region_id: u64, _log_index: u64, wb: &WriteBatch) {
+    fn on_apply(&mut self, region_id: u64, log_index: u64, wb: &WriteBatch) {
         if !self.registered.read().unwrap().contains(&region_id) {
             return;
         }
         let events = self.region_events.entry(region_id).or_default();
+        let mut event = cdcpb::Event::new();
+        event.set_index(log_index);
+        event.set_region_id(region_id);
+        let mut entries = cdcpb::EventEntries::new();
         let write_cf = wb.get_cf(WRITE_CF);
         write_cf.iterate(|entry, buf| {
-            let mut event = cdcpb::EventRow::default();
-            event.set_key(entry.key(buf).to_vec());
-            event.set_value(entry.value(buf).to_vec());
-            event.set_commit_ts(entry.version);
+            let mut row = cdcpb::EventRow::default();
+            row.set_key(entry.key(buf).to_vec());
+            row.set_value(entry.value(buf).to_vec());
+            row.set_commit_ts(entry.version);
             let user_meta = UserMeta::from_slice(entry.user_meta(buf));
-            event.set_start_ts(user_meta.start_ts);
-            if !event.value.is_empty() {
-                event.set_op_type(cdcpb::EventRowOpType::Delete);
+            row.set_start_ts(user_meta.start_ts);
+            if row.get_value().is_empty() {
+                row.set_op_type(cdcpb::EventRowOpType::Delete);
             } else {
-                event.set_op_type(cdcpb::EventRowOpType::Put);
+                row.set_op_type(cdcpb::EventRowOpType::Put);
             }
-            event.set_type(cdcpb::EventLogType::Committed);
-            events.rows.push(event);
+            row.set_type(cdcpb::EventLogType::Committed);
+            entries.mut_entries().push(row);
         });
+        let is_rollback = entries.entries.is_empty();
         let lock_cf = wb.get_cf(LOCK_CF);
         lock_cf.iterate(|entry, buf| {
             if entry.value(buf).is_empty() {
@@ -64,7 +77,9 @@ impl ApplyObserver for CdcApplyObserver {
             event.set_key(entry.key(buf).to_vec());
             let mut lock = Lock::parse(entry.value(buf)).unwrap();
             event.set_start_ts(lock.ts.into_inner());
-            events.tracked_locks.push((entry.key(buf).to_vec(), event.get_start_ts()));
+            events
+                .tracked_locks
+                .push((entry.key(buf).to_vec(), event.get_start_ts()));
             let short_value = lock.short_value.unwrap_or_default();
             event.set_value(short_value);
             match lock.lock_type {
@@ -74,15 +89,21 @@ impl ApplyObserver for CdcApplyObserver {
                 LockType::Delete => {
                     event.set_op_type(cdcpb::EventRowOpType::Delete);
                 }
-                LockType::Lock => {}, // in extra cf.
-                LockType::Pessimistic => {
-                    // ignore pessimistic lock
+                LockType::Lock | LockType::Pessimistic => {
+                    // ignore op_lock & pessimistic lock
                     return;
                 }
             }
             event.set_type(cdcpb::EventLogType::Prewrite);
-            events.rows.push(event);
+            entries.mut_entries().push(event);
         });
+        event.set_entries(entries);
+        events.events.push(event);
+        info!(
+            "apply events {}, tracked {}",
+            events.events.len(),
+            events.tracked_locks.len()
+        );
         // TODO: handle extra cf.
     }
 

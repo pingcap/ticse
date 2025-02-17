@@ -6,16 +6,13 @@ use native_br::backup;
 use pd_client::pd_control::PdScheduleConfig;
 use replication_worker::{CdcMsg, ReplicationConfig, ReplicationTask, ReplicationWorker};
 use security::SecurityConfig;
-use sqlx::ConnectOptions;
 use test_cloud_server::{
     oss::prepare_dfs,
     tidb::{PdServerMode, StartTidbOptions, TidbCluster, PD_CLIENT_UPDATE_INTERVAL},
-    tpc::Tpc,
     ServerClusterBuilder,
 };
 use test_pd_client::PdWrapper;
-use tikv_util::config::ReadableSize;
-use tikv_util::info;
+use tikv_util::{config::ReadableSize, info};
 
 use crate::alloc_node_id_vec;
 
@@ -57,44 +54,27 @@ fn test_replication_worker() {
         conf.rfengine.lightweight_backup = true;
         conf.rfengine.target_file_size = ReadableSize::mb(8);
     })
-        .pd(pd)
-        .build();
+    .pd(pd)
+    .build();
     cluster.wait_pd_region_count(1);
     let tidb_opts = StartTidbOptions::default();
     block_on(tc.start_tidb(1, Duration::from_secs(10), "info", tidb_opts));
-
     let params = tc.tidb.conn_params(1);
     let opts = sqlx::mysql::MySqlConnectOptions::new()
         .host(&params.host)
         .port(params.port)
         .username(&params.user)
         .database("test");
-    info!("connect opts: {:?}", opts);
     let pool = block_on(sqlx::mysql::MySqlPoolOptions::new().connect_with(opts)).unwrap();
-
-    let table_name = "rep_table";
-
-    let mut sqls = vec![
-        format!("drop table if exists {table_name}"),
-        format!("create table {table_name} (id int primary key, col_i int, col_s varchar(255))"),
-    ];
-    for i in 0..10 {
-        sqls.push(format!(
-            "insert into `{table_name}` values ({i}, {i}, 'test_{i}')",
-        ));
-    }
-    for sql in sqls {
-        block_on(sqlx::query(&sql).execute(&pool)).unwrap();
-    }
 
     let backup_config = backup::BackupConfig {
         dfs: dfs_conf.clone(),
         skip_keyspace_meta: true,
         ..Default::default()
     };
-    let mut client = cluster.new_client();
+    let client = cluster.new_client();
     let backup_ts = client.get_ts().into_inner();
-    let (_, cluster_backup_meta) = backup::backup_cluster_with_ts(
+    backup::backup_cluster_with_ts(
         backup_config,
         backup::BackupType::Lightweight,
         "".into(),
@@ -102,8 +82,7 @@ fn test_replication_worker() {
         backup_ts,
         None,
     )
-        .expect("backup::backup_cluster");
-    info!("backup_cluster result: {:?}", cluster_backup_meta);
+    .expect("backup::backup_cluster");
 
     let rep_dir = base_dir
         .path()
@@ -117,6 +96,7 @@ fn test_replication_worker() {
     rep_config.override_from_env();
     rep_config.grpc_addr = "127.0.0.1:5999".to_string();
     rep_config.base_port = 6000;
+    rep_config.merged_engine.mem_table_size = ReadableSize::kb(16);
     let mut rep_worker = ReplicationWorker::new(
         cluster.get_pure_pd_client(),
         s3fs,
@@ -124,18 +104,41 @@ fn test_replication_worker() {
         cluster.get_node_config(node_ids[0]).security.clone(),
         rep_config,
     );
-    let rep_task = ReplicationTask::new(1, 100);
-    info!("before handle new task");
     let scheduler = rep_worker.scheduler();
-    scheduler.send(CdcMsg::NewTask(rep_task)).unwrap();
     thread::spawn(move || {
         rep_worker.run();
     });
-    for i in 10..100 {
-        let sql = format!(
-            "insert into `{table_name}` values ({i}, {i}, 'test_{i}')",
-        );
+    let table_name = "rep_table";
+    let rep_task = ReplicationTask::new(1, backup_ts, table_name.to_string());
+    scheduler.send(CdcMsg::NewTask(rep_task)).unwrap();
+    thread::sleep(Duration::from_secs(10));
+    let create_table =
+        format!("create table {table_name} (id int primary key, col_i int, col_s varchar(255))");
+    block_on(sqlx::query(&create_table).execute(&pool)).unwrap();
+    for i in 1..=10 {
+        let sql = format!("insert into `{table_name}` values ({i}, {i}, 'test_{i}')",);
         block_on(sqlx::query(&sql).execute(&pool)).unwrap();
-        thread::sleep(Duration::from_secs(5));
+        thread::sleep(Duration::from_secs(1));
     }
+    thread::sleep(Duration::from_secs(5));
+    let opts2 = sqlx::mysql::MySqlConnectOptions::new()
+        .host("127.0.0.1")
+        .port(9001)
+        .username("root")
+        .database("test");
+    let pool_downstream =
+        block_on(sqlx::mysql::MySqlPoolOptions::new().connect_with(opts2)).unwrap();
+    let query2 = format!("select * from {table_name}");
+    let result = block_on(sqlx::query(&query2).fetch_all(&pool_downstream)).unwrap();
+    assert_eq!(result.len(), 10);
+    scheduler
+        .send(CdcMsg::RemoveTask {
+            change_feed_id: table_name.to_string(),
+            keyspace_id: 1,
+        })
+        .unwrap();
+    scheduler.send(CdcMsg::Stop).unwrap();
+    tc.tidb.stop_all();
+    tc.pd.stop_all();
+    thread::sleep(Duration::from_secs(1));
 }

@@ -2,26 +2,33 @@ use std::{
     collections::{HashMap, HashSet},
     fs, mem,
     net::SocketAddr,
+    ops::Deref,
     path::PathBuf,
     process::{Child, Command},
     str::FromStr,
-    sync::{mpsc::RecvTimeoutError, Arc, RwLock},
+    sync::{Arc, RwLock},
     thread::sleep,
     time::Duration,
 };
 
-use bytes::BufMut;
+use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
+use bytes::{BufMut, Bytes};
 use cdc::{CdcEvent, Conn, ConnId, Downstream};
 use futures::executor::block_on;
 use grpcio::{ChannelBuilder, EnvBuilder, ServerBuilder};
 use grpcio_health::{create_health, HealthService, ServingStatus};
 use hyper::http;
-use kvengine::dfs::{Dfs, S3Fs};
+use kvengine::{
+    dfs::{Dfs, S3Fs},
+    table::InnerKey,
+    Shard, UserMeta, LOCK_CF,
+};
 use kvproto::{
     cdcpb::{
-        create_change_data, ChangeDataRequest, Event, EventEntries, EventLogType, EventRow,
-        ResolvedTs,
+        create_change_data, ChangeDataEvent, ChangeDataRequest, Event, EventEntries, EventLogType,
+        EventRow, EventRowOpType, ResolvedTs,
     },
+    errorpb::{EpochNotMatch, Error, RegionNotFound},
     metapb,
     metapb::{NodeState, RegionEpoch},
     pdpb::StoreStats,
@@ -35,16 +42,20 @@ use rfengine::RfEngine;
 use rfstore::store::{ApplyContext, ApplyObserver};
 use security::SecurityConfig;
 use serde_derive::{Deserialize, Serialize};
-use tikv_util::{codec, info, thd_name, time::Instant, try_opt, warn, HandyRwLock};
-use txn_types::TimeStamp;
+use tikv_util::{
+    codec, codec::bytes::decode_bytes, info, thd_name, time::Instant, try_opt, warn, HandyRwLock,
+};
+use txn_types::{LockType, TimeStamp};
 
 use crate::{
     apply_observer::{CdcApplyObserver, RegionEvents},
     CdcMsg, ReplicationConfig, ReplicationService, ReplicationTask,
 };
 
+const MAX_INITIALIZE_SCAN_BATCH_BYTES: usize = 1024 * 1024;
+
 struct TaskContext {
-    task: ReplicationTask,
+    tasks: HashMap<String, ReplicationTask>,
     pd_process: Child,
     pd_client: Arc<dyn PdClient>,
     pd_addr: String,
@@ -54,33 +65,20 @@ struct TaskContext {
     resolver: Resolver,
 }
 
+#[derive(Default)]
 struct RegionChange {
-    conn_id: ConnId,
-    request_id: u64,
-    rows: Vec<EventRow>,
+    keyspace_id: u32,
+    requests: HashMap<u64, ConnId>,
+    events: Vec<Event>,
 }
 
 impl RegionChange {
-    fn new(conn_id: ConnId, request_id: u64) -> Self {
-        Self {
-            conn_id,
-            request_id,
-            rows: vec![],
-        }
+    fn set_keyspace_id(&mut self, keyspace_id: u32) {
+        self.keyspace_id = keyspace_id;
     }
-}
 
-struct ConnCtx {
-    conn: Conn,
-    regions: HashMap<u64, u64>, // region_id -> request_id
-}
-
-impl ConnCtx {
-    fn new(conn: Conn) -> Self {
-        Self {
-            conn,
-            regions: HashMap::new(),
-        }
+    fn add(&mut self, request_id: u64, conn_id: ConnId) {
+        self.requests.insert(request_id, conn_id);
     }
 }
 
@@ -93,7 +91,7 @@ pub struct ReplicationWorker {
 
     tasks: HashMap<u32, TaskContext>,
 
-    conns: HashMap<ConnId, ConnCtx>,
+    conns: HashMap<ConnId, Conn>,
 
     tx: tikv_util::mpsc::Sender<CdcMsg>,
     rx: tikv_util::mpsc::Receiver<CdcMsg>,
@@ -101,11 +99,12 @@ pub struct ReplicationWorker {
     apply_ctx: ApplyContext,
 
     region_changes: HashMap<u64, RegionChange>,
+    conn_regions: HashMap<ConnId, HashSet<u64>>,
     region_to_keyspace: HashMap<u64, u32>,
     registered: Arc<RwLock<HashSet<u64>>>,
 
     last_update_time: TimeStamp,
-    modified_regions: HashSet<u64>,
+    stop: bool,
 }
 
 impl ReplicationWorker {
@@ -154,10 +153,11 @@ impl ReplicationWorker {
             rx,
             apply_ctx,
             region_changes: Default::default(),
+            conn_regions: Default::default(),
             registered,
             region_to_keyspace: Default::default(),
             last_update_time: backup_ts,
-            modified_regions: Default::default(),
+            stop: false,
         };
         let env = Arc::new(
             EnvBuilder::new()
@@ -212,6 +212,9 @@ impl ReplicationWorker {
                     }
                 }
             }
+            if self.stop {
+                return;
+            }
             self.send_events();
             self.maybe_update_merged_engine();
         }
@@ -222,7 +225,7 @@ impl ReplicationWorker {
             CdcMsg::NewTask(task) => self.handle_new_task(task),
             CdcMsg::OpenConn(conn) => self.handle_open_conn(conn),
             CdcMsg::Register { request, conn_id } => {
-                self.handle_register(request, conn_id);
+                self.handle_register(request, conn_id)?;
             }
             CdcMsg::Deregister(conn_id) => {
                 self.handle_deregister(conn_id);
@@ -232,8 +235,25 @@ impl ReplicationWorker {
                 region_events,
             } => {
                 self.handle_applied(region_id, region_events)?;
-                self.modified_regions.insert(region_id);
             }
+            CdcMsg::RemoveTask {
+                keyspace_id,
+                change_feed_id,
+            } => {
+                let task_ctx = self.tasks.get_mut(&keyspace_id).unwrap();
+                task_ctx.tasks.remove(&change_feed_id);
+                if task_ctx.tasks.is_empty() {
+                    task_ctx.cdc_process.kill()?;
+                    if let Some(mut tidb_process) = task_ctx.tidb_process.take() {
+                        tidb_process.kill()?;
+                    }
+                    task_ctx.pd_process.kill()?;
+                    self.tasks.remove(&keyspace_id);
+                }
+            }
+            CdcMsg::Stop => {
+                self.stop = true;
+            },
         }
         Ok(())
     }
@@ -261,9 +281,11 @@ impl ReplicationWorker {
         let new_cdc_task_body = format!(
             r#"{{
                 "sink_uri": "{}",
-                "changefeed_id": "simple-replication-task"
+                "changefeed_id": "simple-replication-task",
+                "start_ts": {}
             }}"#,
             self.local_tidb_sink_uri(task.keyspace_id),
+            task.start_ts,
         );
         info!(
             "create new cdc task {} {}",
@@ -276,7 +298,6 @@ impl ReplicationWorker {
             .unwrap();
         sleep(Duration::from_secs(5));
         let resp = block_on(client.request(req)).unwrap();
-        info!("got response on create new cdc task");
         if resp.status() != 200 {
             let body = block_on(hyper::body::to_bytes(resp.into_body())).unwrap();
             warn!(
@@ -288,32 +309,142 @@ impl ReplicationWorker {
 
     fn handle_open_conn(&mut self, conn: Conn) {
         let conn_id = conn.get_id();
-        let conn_ctx = ConnCtx::new(conn);
-        self.conns.insert(conn_id, conn_ctx);
+        self.conns.insert(conn_id, conn);
     }
 
-    fn handle_register(&mut self, request: ChangeDataRequest, conn_id: ConnId) {
+    fn handle_register(&mut self, request: ChangeDataRequest, conn_id: ConnId) -> cdc::Result<()> {
+        let shard = self.get_shard(&request)?;
         let region_id = request.region_id;
-        self.region_changes.insert(
+        let request_id = request.get_request_id();
+        let keyspace_id = self.get_keyspace_id(region_id);
+        let conn = self.conns.get(&conn_id).unwrap();
+        let region_changes = self.region_changes.entry(region_id).or_default();
+        region_changes.keyspace_id = keyspace_id;
+        region_changes.add(request_id, conn_id);
+        self.conn_regions
+            .entry(conn_id)
+            .or_default()
+            .insert(region_id);
+        let mut event_rows = vec![];
+        let snap_access = shard.new_snap_access();
+        let keyspace_prefix_len = keyspace_prefix_len(keyspace_id);
+        let task_ctx = self.tasks.get_mut(&keyspace_id).unwrap();
+        let resolver = &mut task_ctx.resolver;
+        let mut entries_bytes = 0;
+        let do_send_rows = |event_rows: &mut Vec<EventRow>| -> cdc::Result<()> {
+            let mut new_event = Event::new();
+            new_event.set_region_id(region_id);
+            new_event.set_request_id(request_id);
+            new_event
+                .mut_entries()
+                .set_entries(mem::take(event_rows).into());
+            info!("send event {:?}", new_event);
+            conn.get_sink()
+                .unbounded_send(CdcEvent::Event(new_event), false)?;
+            Ok(())
+        };
+        let (start_key, end_key) = build_iterator_range(keyspace_id, &request);
+        // scan locks for resolver to track.
+        let mut lock_iter = snap_access.new_iterator(LOCK_CF, false, false, None, false);
+        lock_iter.set_range(start_key.clone(), end_key.clone());
+        while lock_iter.valid() {
+            let mut event_row = EventRow::new();
+            let lock_key = lock_iter.key();
+            event_row.set_key((&lock_key[keyspace_prefix_len..]).to_vec());
+            let lock_val = lock_iter.val();
+            let mut lock = txn_types::Lock::parse(lock_val).unwrap();
+            match lock.lock_type {
+                LockType::Put => {
+                    event_row.set_op_type(EventRowOpType::Put);
+                }
+                LockType::Delete => event_row.set_op_type(EventRowOpType::Delete),
+                _ => {
+                    lock_iter.next();
+                    continue;
+                }
+            }
+            event_row.set_start_ts(lock.ts.into_inner());
+            resolver.track_lock(lock.ts, event_row.get_key().to_vec(), None);
+            let val = lock.short_value.take().unwrap_or_default();
+            event_row.set_value(val);
+            event_row.set_type(EventLogType::Prewrite);
+            entries_bytes += event_row.get_key().len() + event_row.get_value().len();
+            event_rows.push(event_row);
+            if entries_bytes > MAX_INITIALIZE_SCAN_BATCH_BYTES {
+                do_send_rows(&mut event_rows)?;
+                entries_bytes = 0;
+            }
+            lock_iter.next();
+        }
+        let checkpoint_ts = request.get_checkpoint_ts();
+        info!(
+            "{}:{} incremental scan checkpoint ts {} max_ts {}",
             region_id,
-            RegionChange::new(conn_id, request.get_request_id()),
+            request_id,
+            checkpoint_ts,
+            shard.get_max_ts()
         );
-        let conn_ctx = self.conns.get_mut(&conn_id).unwrap();
-        conn_ctx.regions.insert(region_id, request.get_request_id());
-        self.modified_regions.insert(request.region_id);
+        // scan incremental write after checkpoint ts;
+        let mut write_iter = snap_access.new_delta_write_iterator(checkpoint_ts);
+        write_iter.seek(InnerKey::from_outer_key(&start_key));
+        let inner_end_key = InnerKey::from_outer_end_key(&end_key);
+        while write_iter.valid() {
+            let val = write_iter.value();
+            info!(
+                "delta iter got key {:?}, ver {}",
+                write_iter.key(),
+                val.version
+            );
+            if val.is_deleted() || val.version < request.get_checkpoint_ts() {
+                write_iter.next();
+                continue;
+            }
+            let key = write_iter.key();
+            if key >= inner_end_key {
+                info!("delta break on {:?}", inner_end_key);
+                break;
+            }
+            let um = UserMeta::from_slice(val.user_meta());
+            let mut event_row = EventRow::new();
+            event_row.set_start_ts(um.start_ts);
+            event_row.set_commit_ts(um.commit_ts);
+            event_row.set_key(key.deref().to_vec());
+            if val.get_value().is_empty() {
+                event_row.set_op_type(EventRowOpType::Delete);
+            } else {
+                event_row.set_op_type(EventRowOpType::Put);
+            }
+            event_row.set_value(val.get_value().to_vec());
+            event_row.set_type(EventLogType::Committed);
+            entries_bytes += event_row.get_key().len() + event_row.get_value().len();
+            info!("delta add event row {:?}", event_row);
+            event_rows.push(event_row);
+            if entries_bytes > MAX_INITIALIZE_SCAN_BATCH_BYTES {
+                do_send_rows(&mut event_rows)?;
+                entries_bytes = 0;
+            }
+            write_iter.next();
+        }
+        let mut init_row = EventRow::new();
+        init_row.set_type(EventLogType::Initialized);
+        event_rows.push(init_row);
+        do_send_rows(&mut event_rows)?;
         let mut guard = self.registered.wl();
         guard.insert(region_id);
+        Ok(())
     }
 
     fn handle_deregister(&mut self, conn_id: ConnId) {
         self.conns.remove(&conn_id);
-        if let Some(conn_ctx) = self.conns.remove(&conn_id) {
-            let mut guard = self.registered.wl();
-            for (region_id, _) in conn_ctx.regions {
-                self.region_changes.remove(&region_id);
-                self.region_to_keyspace.remove(&region_id);
-                self.modified_regions.remove(&region_id);
-                guard.remove(&region_id);
+        if let Some(conn_regions) = self.conn_regions.remove(&conn_id) {
+            for region_id in conn_regions {
+                if let Some(region_change) = self.region_changes.get_mut(&region_id) {
+                    region_change.requests.retain(|_, &mut v| v != conn_id);
+                    if region_change.requests.is_empty() {
+                        self.region_changes.remove(&region_id);
+                        self.registered.wl().remove(&region_id);
+                    }
+                }
             }
         }
     }
@@ -325,9 +456,9 @@ impl ReplicationWorker {
     ) -> cdc::Result<()> {
         if let Some(region_change) = self.region_changes.get_mut(&region_id) {
             region_change
-                .rows
-                .extend(mem::take(&mut region_events.rows));
-            let task_ctx = self.get_task_ctx_by_region_id(region_id);
+                .events
+                .extend(mem::take(&mut region_events.events));
+            let task_ctx = self.tasks.get_mut(&region_change.keyspace_id).unwrap();
             for (track_key, start_ts) in region_events.tracked_locks {
                 if start_ts == 0 {
                     task_ctx.resolver.untrack_lock(&track_key, None);
@@ -337,19 +468,15 @@ impl ReplicationWorker {
                         .track_lock(start_ts.into(), track_key, None);
                 }
             }
-            self.modified_regions.insert(region_id);
         }
         Ok(())
     }
 
     fn get_keyspace_id(&mut self, region_id: u64) -> u32 {
-        self.region_to_keyspace
-            .entry(region_id)
-            .or_insert_with(|| {
-                let shard = self.merged_engine.get_kv().get_shard(region_id).unwrap();
-                shard.keyspace_id
-            })
-            .clone()
+        *self.region_to_keyspace.entry(region_id).or_insert_with(|| {
+            let shard = self.merged_engine.get_kv().get_shard(region_id).unwrap();
+            shard.keyspace_id
+        })
     }
 
     fn get_task_ctx_by_region_id(&mut self, region_id: u64) -> &mut TaskContext {
@@ -358,43 +485,39 @@ impl ReplicationWorker {
     }
 
     fn send_events(&mut self) {
-        let new_min_ts = block_on(self.ctx.pd.get_tso()).unwrap();
+        for (&region_id, region_change) in &mut self.region_changes {
+            if !region_change.events.is_empty() {
+                let events = mem::take(&mut region_change.events);
+                for (&request_id, conn_id) in &region_change.requests {
+                    let conn = self.conns.get(conn_id).unwrap();
+                    for event in &events {
+                        let mut event = event.clone();
+                        event.set_request_id(request_id);
+                        info!("send event {:?}", event);
+                        conn.get_sink()
+                            .unbounded_send(CdcEvent::Event(event), false)
+                            .unwrap();
+                    }
+                }
+            }
+        }
         for task in self.tasks.values_mut() {
-            task.resolver.resolve(new_min_ts);
+            task.resolver.resolve(self.last_update_time);
         }
-        let mut resolved_ts_events: HashMap<ConnId, Vec<u64>> = HashMap::new();
-        for region_id in self.modified_regions.drain() {
-            let region_change = self.region_changes.get_mut(&region_id).unwrap();
-            let rows = mem::take(&mut region_change.rows);
-            let mut event = Event::default();
-            event.set_region_id(region_id);
-            event.set_request_id(region_change.request_id);
-            let mut entries = EventEntries::new();
-            entries.set_entries(rows.into());
-            event.set_entries(entries);
-            info!("send event {:?}", event);
-            let conn_ctx = self.conns.get(&region_change.conn_id).unwrap();
-            conn_ctx.conn.get_sink()
-                .unbounded_send(CdcEvent::Event(event), false)
-                .unwrap();
-            let resolved_ts_regions = resolved_ts_events.entry(region_change.conn_id).or_default();
-            resolved_ts_regions.push(region_id);
-        }
-        for (conn_id, region_ids) in resolved_ts_events {
-            let &first_region = region_ids.first().unwrap();
-            let task_ctx = self.get_task_ctx_by_region_id(first_region);
-            let ts = task_ctx.resolver.resolved_ts();
-            let conn_ctx = self.conns.get(&conn_id).unwrap();
-            let mut resolved_ts = ResolvedTs::default();
-            let &first_region = region_ids.first().unwrap();
-            let &request_id = conn_ctx.regions.get(&first_region).unwrap();
-            resolved_ts.set_regions(region_ids);
-            resolved_ts.set_request_id(request_id);
-            resolved_ts.set_ts(ts.into_inner());
-            info!("send resolved ts {:?}", resolved_ts);
-            conn_ctx.conn.get_sink()
-                .unbounded_send(CdcEvent::ResolvedTs(resolved_ts), false)
-                .unwrap();
+        for (&region_id, region_change) in &mut self.region_changes {
+            if let Some(task_ctx) = self.tasks.get_mut(&region_change.keyspace_id) {
+                let ts = task_ctx.resolver.resolved_ts();
+                for (&request_id, conn_id) in &region_change.requests {
+                    let mut resolved_ts = ResolvedTs::default();
+                    resolved_ts.set_regions(vec![region_id]);
+                    resolved_ts.set_request_id(request_id);
+                    resolved_ts.set_ts(ts.into_inner());
+                    let conn = self.conns.get(conn_id).unwrap();
+                    conn.get_sink()
+                        .unbounded_send(CdcEvent::ResolvedTs(resolved_ts), false)
+                        .unwrap();
+                }
+            };
         }
     }
 
@@ -427,7 +550,8 @@ impl ReplicationWorker {
                 .update_wal(store_id, epoch, start_off, data)
                 .unwrap();
         }
-        self.merged_engine.sync_merged().unwrap();
+        self.merged_engine.sync_merged(&mut self.apply_ctx).unwrap();
+        self.apply_ctx.flush_observer();
         self.last_update_time = new_timestamp;
     }
 
@@ -499,8 +623,10 @@ impl ReplicationWorker {
         pd_client.bootstrap_cluster(store, initial_region).unwrap();
         let cdc_process = self.start_local_cdc(task.keyspace_id);
         let tidb_process = self.start_local_tidb(task.keyspace_id);
+        let mut tasks = HashMap::new();
+        tasks.insert(task.change_feed_id.clone(), task.clone());
         TaskContext {
-            task: task.clone(),
+            tasks,
             pd_process,
             pd_client,
             pd_addr,
@@ -581,8 +707,10 @@ impl ReplicationWorker {
 
     fn start_local_tidb(&self, keyspace_id: u32) -> Child {
         let mut cmd = Command::new(&self.config.tidb_bin_path);
-        cmd.arg("server")
-            .arg(format!("--P={}", self.local_tidb_port(keyspace_id)))
+        let status_port = self.local_tidb_status_port(keyspace_id);
+        let log_file = self.data_dir.join(format!("tidb-{keyspace_id}.log"));
+        cmd.arg(format!("--P={}", self.local_tidb_port(keyspace_id)))
+            .arg(format!("--log-file={}", log_file.display()))
             .arg(format!(
                 "--status={}",
                 self.local_tidb_status_port(keyspace_id)
@@ -598,13 +726,60 @@ impl ReplicationWorker {
     fn local_tidb_sink_uri(&self, keyspace_id: u32) -> String {
         format!(
             "mysql://root@127.0.0.1:{}/",
-            // self.local_tidb_port(keyspace_id)
-            3306
+            self.local_tidb_port(keyspace_id)
         )
     }
 
     fn local_tidb_status_port(&self, keyspace_id: u32) -> u16 {
         self.config.base_port + 4000 + keyspace_id as u16
+    }
+
+    fn get_shard(&self, request: &ChangeDataRequest) -> cdc::Result<Arc<Shard>> {
+        let region_id = request.get_region_id();
+        let shard_opt = self.merged_engine.get_kv().get_shard(region_id);
+        if shard_opt.is_none() {
+            // return region not found error
+            let mut region_not_found = RegionNotFound::default();
+            region_not_found.set_region_id(region_id);
+            let mut err = Error::default();
+            err.set_region_not_found(region_not_found);
+            return Err(cdc::Error::Request(Box::new(err)));
+        }
+        let shard = shard_opt.unwrap();
+        if shard.ver != request.get_region_epoch().get_version() {
+            // return epoch not match error
+            let epoch_not_match = EpochNotMatch::default();
+            let mut err = Error::default();
+            err.set_epoch_not_match(epoch_not_match);
+            return Err(cdc::Error::Request(Box::new(err)));
+        }
+        Ok(shard)
+    }
+}
+
+fn build_iterator_range(keyspace_id: u32, request: &ChangeDataRequest) -> (Bytes, Bytes) {
+    let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    let mut start_key = keyspace_prefix.clone();
+    let mut encoded_start_key = request.get_start_key();
+    let raw_start_key = decode_bytes(&mut encoded_start_key, false).unwrap_or_default();
+    start_key.extend_from_slice(&raw_start_key);
+    let end_key = if request.get_end_key().is_empty() {
+        ApiV2::get_keyspace_prefix_by_id(keyspace_id + 1)
+    } else {
+        let mut end_key = keyspace_prefix.clone();
+        let mut encoded_end_key = request.get_end_key();
+        let raw_end_key = decode_bytes(&mut encoded_end_key, false).unwrap_or_default();
+        end_key.extend_from_slice(&raw_end_key);
+        end_key
+    };
+    (start_key.into(), end_key.into())
+}
+
+fn keyspace_prefix_len(keyspace_id: u32) -> usize {
+    if keyspace_id > 0 {
+        KEYSPACE_PREFIX_LEN
+    } else {
+        0
     }
 }
 
