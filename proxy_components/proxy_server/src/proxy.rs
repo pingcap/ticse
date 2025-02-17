@@ -276,6 +276,11 @@ pub unsafe fn run_proxy(
                 .help("Only do decryption in Proxy"),
         )
         .arg(
+            Arg::with_name("init-only")
+                .long("init-only")
+                .help("Only init without running server"),
+        )
+        .arg(
             Arg::with_name("engine-role-label")
                 .long("engine-role-label")
                 .help("Set engine role label")

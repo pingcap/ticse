@@ -272,6 +272,9 @@ pub struct ProxyConfig {
 
     #[online_config(skip)]
     pub ia: IaConfig,
+
+    #[online_config(skip)]
+    pub init_only: bool,
 }
 
 /// We use custom default, in case of later non-ordinary config items.
@@ -301,6 +304,7 @@ impl Default for ProxyConfig {
             engine_store: EngineStoreConfig::default(),
             blacklist_file: "".to_owned(),
             ia,
+            init_only: false,
         }
     }
 }

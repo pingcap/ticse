@@ -140,7 +140,8 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
     let engine_store_server_helper_ptr = engine_store_server_helper as *const _ as isize;
     let mut security_config = config.security.clone();
     security_config.master_key.override_from_env();
-    let mut tikv = TiKvServer::<CER>::init(config, proxy_config, engine_store_server_helper_ptr);
+    let mut tikv =
+        TiKvServer::<CER>::init(config, proxy_config.clone(), engine_store_server_helper_ptr);
 
     // Must be called after `TiKvServer::init`.
     let memory_limit = tikv.config.memory_usage_limit.unwrap().0;
@@ -208,27 +209,33 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
 
     info!("engine-store server is started");
 
-    let fetcher = tikv.init_io_utility();
-    let listener = tikv.init_flow_receiver();
-    let engine_store_server_helper_ptr = engine_store_server_helper as *const _ as isize;
-    // Will call TiFlashEngine::init
-    let (engines, engines_info) =
-        tikv.init_tiflash_engines(listener, engine_store_server_helper_ptr, master_key);
-    tikv.init_engines(engines.clone());
-    {
-        if engines.kv.element_engine.is_none() {
-            error!("TiFlashEngine has empty ElementaryEngine");
+    if !proxy_config.init_only {
+        let fetcher = tikv.init_io_utility();
+        let listener = tikv.init_flow_receiver();
+        let engine_store_server_helper_ptr = engine_store_server_helper as *const _ as isize;
+        // Will call TiFlashEngine::init
+        let (engines, engines_info) =
+            tikv.init_tiflash_engines(listener, engine_store_server_helper_ptr, master_key);
+        tikv.init_engines(engines.clone());
+        {
+            if engines.kv.element_engine.is_none() {
+                error!("TiFlashEngine has empty ElementaryEngine");
+            }
+            proxy.set_kv_engine(
+                engine_store_ffi::ffi::RaftStoreProxyEngine::from_tiflash_engine(
+                    engines.kv.clone(),
+                ),
+            );
         }
-        proxy.set_kv_engine(
-            engine_store_ffi::ffi::RaftStoreProxyEngine::from_tiflash_engine(engines.kv.clone()),
-        );
+        let server_config = tikv.init_servers::<F>(txn_chunk_mgr);
+        tikv.register_services();
+        tikv.init_metrics_flusher(fetcher, engines_info);
+        tikv.init_storage_stats_task(engines);
+        tikv.run_server(server_config);
+        tikv.run_status_server();
+    } else {
+        info!("init only, skip running server");
     }
-    let server_config = tikv.init_servers::<F>(txn_chunk_mgr);
-    tikv.register_services();
-    tikv.init_metrics_flusher(fetcher, engines_info);
-    tikv.init_storage_stats_task(engines);
-    tikv.run_server(server_config);
-    tikv.run_status_server();
 
     proxy.set_status(RaftProxyStatus::Running);
 
@@ -237,7 +244,11 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
             engine_store_server_helper.handle_get_engine_store_server_status()
                 == EngineStoreServerStatus::Running
         );
-        let _ = tikv.engines.take().unwrap().engines;
+        let _ = if !proxy_config.init_only {
+            Some(tikv.engines.take().unwrap().engines)
+        } else {
+            None
+        };
         loop {
             if engine_store_server_helper.handle_get_engine_store_server_status()
                 != EngineStoreServerStatus::Running
