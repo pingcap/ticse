@@ -537,6 +537,7 @@ async fn backup_pd_keyspace_meta(
     config: &BackupConfig,
     cluster_backup_meta: &mut ClusterBackupMeta,
 ) -> Result<()> {
+    info!("start backup PD keyspace metas"; "backup_meta" => ?meta);
     let cluster_id = cluster_backup_meta.cluster_id;
 
     let mut etcd_client = {
