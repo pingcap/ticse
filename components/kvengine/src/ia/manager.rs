@@ -323,8 +323,13 @@ impl IaManagerCore {
             .with_type(ftype)
             .with_start_off(ident.start_off)
             .with_end_off(ident.end_off);
-        let _enter = self.fs.get_runtime().enter();
-        Ok(self.fs.read_file(ident.file_id, opts).await?)
+        let fs = self.fs.clone();
+        let file_id = ident.file_id;
+        Ok(self
+            .runtime
+            .spawn(async move { fs.read_file(file_id, opts).await })
+            .await
+            .unwrap()?)
     }
 
     fn read_segment_from_cache(

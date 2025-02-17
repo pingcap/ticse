@@ -3,7 +3,6 @@
 use std::{fmt::Debug, marker::PhantomData, time::Duration};
 
 use api_version::KvFormat;
-use paste::paste;
 use tikv_util::time::Instant;
 use yatp::task::future::reschedule;
 
@@ -153,14 +152,14 @@ macro_rules! try_sync {
         if $expr.is_sync() {
             $expr.$fn()
         } else {
-            paste! {$expr.[<$fn _async>]().await }
+            paste::paste! {$expr.[<$fn _async>]().await }
         }
     }};
     ($expr:expr, $fn:ident, ($($args:expr),*)) => {{
         if $expr.is_sync() {
             $expr.$fn($($args),*)
         } else {
-            paste! {$expr.[<$fn _async>]($($args),*).await }
+            paste::paste! {$expr.[<$fn _async>]($($args),*).await }
         }
     }};
 }

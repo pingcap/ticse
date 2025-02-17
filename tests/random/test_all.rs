@@ -10,6 +10,7 @@ use cloud_encryption::KeyspaceEncryptionConfig;
 use futures::executor::block_on;
 use kvengine::{
     dfs::{self, DFSConfig, FileType, S3Fs},
+    ia::util::IaConfig,
     table::{columnar::build_schema_file, ChecksumType},
 };
 use kvproto::pdpb::CheckPolicy;
@@ -21,7 +22,8 @@ use schema::schema::StorageClass;
 use security::SecurityConfig;
 use test_cloud_server::{
     client::ClusterClientOptions, oss::prepare_dfs, tidb::TidbCluster, ServerCluster,
-    ServerClusterBuilder, TikvWorkerOptions,
+    ServerClusterBuilder, TikvWorkerOptions, IA_DISK_CAP_DEF, IA_FREQ_UPDATE_INTERVAL_DEF,
+    IA_MEM_CAP_DEF,
 };
 use test_pd_client::{PdClientExt, PdWrapper};
 use tikv_util::{
@@ -355,6 +357,8 @@ fn prepare_cluster(
         .collect::<Vec<_>>();
     info!("prepare_cluster"; "per_keyspace_configs" => ?per_keyspace_configs);
 
+    let enable_ia = switches.ia_table_ratio > 0.0;
+
     let update_conf_fn = move |_, conf: &mut TikvConfig| {
         conf.dfs = (*dfs_config).clone();
         conf.enable_inner_key_offset = switches.enable_inner_key_off;
@@ -382,6 +386,15 @@ fn prepare_cluster(
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
         conf.kvengine.flush_split_l0 = true;
         conf.kvengine.per_keyspace_configs = per_keyspace_configs.clone();
+        if enable_ia {
+            conf.kvengine.ia = IaConfig {
+                mem_cap: IA_MEM_CAP_DEF.into(),
+                disk_cap: IA_DISK_CAP_DEF.into(),
+                segment_size: conf.rocksdb.writecf.block_size.0 as i64 * 8,
+                freq_update_interval: ReadableDuration(IA_FREQ_UPDATE_INTERVAL_DEF),
+                ..Default::default()
+            }
+        }
 
         conf.storage.flow_control.enable = true;
         conf.storage.scheduler_worker_pool_size = cpu_cores;

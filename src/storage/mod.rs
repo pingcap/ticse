@@ -85,7 +85,6 @@ use kvproto::{
     },
     pdpb::QueryKind,
 };
-use paste::paste;
 use pd_client::FeatureGate;
 use raftstore::store::{util::build_key_range, ReadStats, TxnExt, WriteStats};
 use rand::prelude::*;
@@ -266,19 +265,20 @@ macro_rules! check_key_size {
 ///     store.get_async(key).await
 /// }
 /// ```
+#[macro_export]
 macro_rules! try_sync {
     ($expr:expr, $fn:ident) => {{
         if $expr.is_sync() {
             $expr.$fn()
         } else {
-            paste! {$expr.[<$fn _async>]().await }
+            paste::paste! {$expr.[<$fn _async>]().await }
         }
     }};
     ($expr:expr, $fn:ident, ($($args:expr),*)) => {{
         if $expr.is_sync() {
             $expr.$fn($($args),*)
         } else {
-            paste! {$expr.[<$fn _async>]($($args),*).await }
+            paste::paste! {$expr.[<$fn _async>]($($args),*).await }
         }
     }};
     ($expr:expr, $fn:ident, ($($args:expr),*), $sample:expr) => {{
@@ -287,7 +287,7 @@ macro_rules! try_sync {
             $expr.$fn($($args),*)
         } else {
             let task = async {
-                paste! {$expr.[<$fn _async>]($($args),*).await }
+                paste::paste! {$expr.[<$fn _async>]($($args),*).await }
             };
             let (cpu_time, res) = $sample.observe_cpu_async(task).await;
             $sample.add_cpu_time(cpu_time);
