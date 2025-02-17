@@ -299,6 +299,7 @@ pub fn backup_cluster_with_ts(
         BackupType::Lightweight => {
             let mut meta = ClusterBackupMeta::new();
             if let Some(mut last_backup_meta) = last_backup_meta {
+                // Incremental backup of keyspace meta.
                 meta.set_meta_revision(last_backup_meta.meta_revision);
                 meta.set_keyspace_meta(last_backup_meta.take_keyspace_meta());
             }

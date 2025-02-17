@@ -5,6 +5,8 @@
 pub mod changeset;
 pub use changeset::*;
 
+// The generated `Debug` implementation is too verbose (especially the
+// `keyspace_meta` field), so we provide the `Display`.
 impl std::fmt::Display for ClusterBackupMeta {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClusterBackupMeta")
