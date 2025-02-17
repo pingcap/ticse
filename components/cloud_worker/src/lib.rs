@@ -724,7 +724,9 @@ impl Config {
             security: self.security.clone(),
             dfs: self.dfs.clone(),
             tolerate_err,
-            skip_keyspace_meta: false,
+            // Skip keyspace meta for instant backup to improve performance. Keyspace meta is backup
+            // by periodic backup.
+            skip_keyspace_meta: true,
         }
     }
     pub fn to_restore_config(&self) -> RestoreConfig {
