@@ -785,12 +785,20 @@ impl SchemaManager {
             }
             schemas.push(table_info_to_schema(&ti));
         }
-        // No processed completed standard tables.
+        // The remaining previously unprocessed completed standard tables in the set,
+        // whose versions have not changed, also need to be processed.
         for table_id in completed_standard_tables {
             if let Some(old_schema) = old_storage_class_schemas.get(&table_id) {
                 if !old_schema.with_columnar() {
-                    // If the completed standard table has no columnar can be deleted.
+                    // The completed standard table has no columnar can be deleted.
                     to_be_removed.push(table_id);
+                } else {
+                    // The completed standard table still has columnar, set the schema storage class
+                    // to unspecified.
+                    assert_eq!(old_schema.get_storage_class(), StorageClass::Standard);
+                    let mut old_schema_buf = old_schema.deref().clone();
+                    old_schema_buf.set_storage_class(StorageClass::Unspecified);
+                    schemas.push(old_schema_buf.into());
                 }
             }
         }
