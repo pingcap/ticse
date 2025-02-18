@@ -12,6 +12,7 @@ use std::{
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
+use log_wrappers::Value as LogValue;
 use thiserror::Error;
 
 use super::blobtable::BlobRef;
@@ -645,14 +646,14 @@ impl Deref for InnerKey<'_> {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OwnedInnerKey {
     inner: bytes::Bytes,
 }
 
 impl Debug for OwnedInnerKey {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?}", &self.inner)
+        write!(f, "{}", &LogValue::key(&self.inner))
     }
 }
 
@@ -685,6 +686,14 @@ impl OwnedInnerKey {
 
     pub fn to_vec(&self) -> Vec<u8> {
         self.inner.to_vec()
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
     }
 }
 
@@ -720,6 +729,10 @@ impl<'a> DataBound<'a> {
         self.lower_bound <= key && !self.less_than_key(key)
     }
 
+    pub fn exclusive_overlap_key(&self, key: InnerKey<'_>) -> bool {
+        self.lower_bound < key && !self.less_or_equal_key(key)
+    }
+
     pub fn overlap_bound(&self, bound: DataBound<'_>) -> bool {
         !self.less_than_key(bound.lower_bound) && !bound.less_than_key(self.lower_bound)
     }
@@ -737,6 +750,13 @@ impl<'a> DataBound<'a> {
         match self.upper_bound.cmp(&key) {
             Ordering::Less => true,
             Ordering::Equal => !self.upper_inclusive,
+            Ordering::Greater => false,
+        }
+    }
+
+    fn less_or_equal_key(&self, key: InnerKey<'_>) -> bool {
+        match self.upper_bound.cmp(&key) {
+            Ordering::Less | Ordering::Equal => true,
             Ordering::Greater => false,
         }
     }
@@ -932,11 +952,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_data_bound_exclusive_overlap_key() {
+        let start = make_key(10);
+        let end = make_key(20);
+        let range_inc = DataBound::new(start.as_ref(), end.as_ref(), true);
+        let range_exc = DataBound::new(start.as_ref(), end.as_ref(), false);
+
+        let cases = vec![
+            (0, false), // (key, expected)
+            (10, false),
+            (11, true),
+            (19, true),
+            (20, false),
+            (21, false),
+        ];
+
+        for (idx, (key, expected)) in cases.into_iter().enumerate() {
+            let key = make_key(key);
+            for range in &[range_inc, range_exc] {
+                assert_eq!(
+                    range.exclusive_overlap_key(key.as_ref()),
+                    expected,
+                    "case {}",
+                    idx
+                );
+            }
+        }
+    }
+
     fn make_table(t: (usize, usize)) -> kvenginepb::TableCreate {
         let mut table = kvenginepb::TableCreate::default();
         table.set_smallest(format!("{:04}", t.0).into_bytes());
         table.set_biggest(format!("{:04}", t.1).into_bytes());
         table
+    }
+
+    fn make_key(i: usize) -> OwnedInnerKey {
+        OwnedInnerKey::new(format!("{:04}", i).into_bytes().into())
     }
 
     #[test]
