@@ -713,7 +713,8 @@ impl Command {
         }
     }
 
-    pub(crate) fn process_write<S: Snapshot, L: LockManager>(
+    #[maybe_async::both]
+    pub(crate) async fn process_write<S: Snapshot + 'static, L: LockManager>(
         self,
         snapshot: S,
         context: WriteContext<'_, L>,
@@ -736,7 +737,7 @@ impl Command {
             Command::RawCompareAndSwap(t) => t.process_write(snapshot, context),
             Command::RawAtomicStore(t) => t.process_write(snapshot, context),
             Command::FlashbackToVersion(t) => t.process_write(snapshot, context),
-            Command::TxnFile(t) => t.process_write(snapshot, context),
+            Command::TxnFile(t) => t.process_write(snapshot, context).await,
             _ => panic!("unsupported write command"),
         }
     }
@@ -824,8 +825,25 @@ pub trait ReadCommand<S: Snapshot>: CommandExt {
 
 /// Commands that need to modify the database during execution will implement
 /// this trait.
+#[maybe_async::async_trait]
 pub trait WriteCommand<S: Snapshot, L: LockManager>: CommandExt {
-    fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult>;
+    #[maybe_async]
+    async fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult>;
+}
+
+#[macro_export]
+macro_rules! command_process_write {
+    ($cmd:expr, $snapshot:expr, $context:expr, $sample:expr) => {{
+        if $snapshot.is_sync() {
+            let _guard = $sample.observe_cpu();
+            $cmd.process_write($snapshot, $context)
+        } else {
+            let task = async { $cmd.process_write_async($snapshot, $context).await };
+            let (cpu_time, res) = $sample.observe_cpu_async(task).await;
+            $sample.add_cpu_time(cpu_time);
+            res
+        }
+    }};
 }
 
 #[cfg(test)]
