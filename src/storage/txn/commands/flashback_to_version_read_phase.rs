@@ -119,6 +119,7 @@ impl CommandExt for FlashbackToVersionReadPhase {
 ///   4. [FinishFlashback] Commit phase:
 ///     - Commit the `self.start_key` we write at the second phase to finish the
 ///       flashback.
+// TODO: implement async process.
 #[maybe_async::async_trait]
 impl<S: Snapshot + 'static> ReadCommand<S> for FlashbackToVersionReadPhase {
     #[maybe_async]
