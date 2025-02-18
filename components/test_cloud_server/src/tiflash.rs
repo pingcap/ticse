@@ -23,6 +23,7 @@ const TIFLASH_SERVICE_PORT_BASE: u16 = 3930;
 const TIFLASH_METRICS_PORT_BASE: u16 = 8234;
 const TIFLASH_PROXY_PORT_BASE: u16 = 20170;
 const TIFLASH_PROXY_STATUS_PORT_BASE: u16 = 20292;
+const MINIO_PORT: u16 = 29000;
 
 pub enum TiFlashRole {
     Legacy,
@@ -214,7 +215,7 @@ impl TiFlashServers {
         let mut cmd = Command::new("minio");
         cmd.arg("server")
             .arg("--address")
-            .arg(":29000")
+            .arg(format!(":{}", MINIO_PORT))
             .arg(minio_data_dir.display().to_string())
             .env("MINIO_BROWSER", "off"); // Disable web UI for testing
 
@@ -242,7 +243,7 @@ impl TiFlashServers {
             .arg("alias")
             .arg("set")
             .arg("local") // alias name
-            .arg("http://127.0.0.1:29000")
+            .arg(format!("http://127.0.0.1:{}", MINIO_PORT))
             .arg("minioadmin")
             .arg("minioadmin")
             .status()
@@ -399,7 +400,7 @@ struct StorageS3Config {
 impl Default for StorageS3Config {
     fn default() -> Self {
         Self {
-            endpoint: "http://127.0.0.1:29000".to_owned(),
+            endpoint: format!("http://127.0.0.1:{}", MINIO_PORT),
             access_key_id: "minioadmin".to_owned(),
             secret_access_key: "minioadmin".to_owned(),
             bucket: "tiflash".to_owned(),
