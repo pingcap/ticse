@@ -842,16 +842,12 @@ fn calculate_num_cores(data_size_gb: usize, max_cores: f64) -> f64 {
         LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM
     } else if data_size_gb > 100 {
         14.0
-    } else if data_size_gb > 50 {
-        8.0
     } else if data_size_gb > 10 {
-        4.0
-    } else if data_size_gb > 5 {
-        2.0
+        8.0
     } else if data_size_gb > 1 {
-        1.0
+        4.0
     } else {
-        0.5
+        2.0
     };
     cores.min(max_cores)
 }
