@@ -5,7 +5,6 @@ use std::{collections::HashMap, ops::Deref, sync::Arc};
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut};
 use protobuf::Message;
-use schema::schema::StorageClass;
 use tidb_query_datatype::codec::table::{
     decode_table_id, INDEX_PREFIX_SEP, RECORD_PREFIX_SEP, TABLE_PREFIX, TABLE_PREFIX_KEY_LEN,
 };
