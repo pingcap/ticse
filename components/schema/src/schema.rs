@@ -309,10 +309,7 @@ impl StorageClass {
     /// The storage class requires to occupy a region exclusively.
     #[inline]
     pub fn require_exclusive_region(&self) -> bool {
-        match self {
-            Self::Ia => true,
-            _ => false,
-        }
+        matches!(self, Self::Ia)
     }
 }
 
