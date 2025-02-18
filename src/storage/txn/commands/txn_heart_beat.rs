@@ -49,7 +49,6 @@ impl CommandExt for TxnHeartBeat {
     can_build_txn_file!();
 }
 
-// TODO: implement async process.
 #[maybe_async::async_trait]
 impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnHeartBeat {
     #[maybe_async]
