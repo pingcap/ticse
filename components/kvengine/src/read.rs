@@ -681,37 +681,9 @@ impl SnapAccessCore {
         table::new_merge_iterator(iters, reversed)
     }
 
-    pub fn new_delta_write_iterator(&self, since_ts: u64) -> Box<dyn table::Iterator> {
-        self.check_sync(WRITE_CF);
-        let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
-        for mem_tbl in &self.data.mem_tbls {
-            if mem_tbl.data_max_ts() > since_ts {
-                iters.push(mem_tbl.get_cf(WRITE_CF).new_delta_write_iterator(since_ts));
-            }
-        }
-        for l0 in &self.data.l0_tbls {
-            if let Some(tbl) = &l0.get_cf(WRITE_CF) {
-                if tbl.max_ts > since_ts {
-                    iters.push(tbl.new_iterator(false, true));
-                }
-            }
-        }
-        let scf = self.data.get_cf(WRITE_CF);
-        for lh in scf.levels.as_slice() {
-            if lh.tables.len() == 0 || lh.max_ts < since_ts {
-                continue;
-            }
-            if lh.tables.len() == 1 {
-                iters.push(lh.tables[0].new_iterator(false, true));
-                continue;
-            }
-            iters.push(Box::new(ConcatIterator::new(lh.clone(), false, true)));
-        }
-        table::new_merge_iterator(iters, false)
-    }
-
-    // TODO: Use for both sync & async when `AsyncMergeIterator` is stable enough.
-    pub async fn new_delta_write_iterator_async(&self, since_ts: u64) -> Box<dyn table::Iterator> {
+    #[maybe_async::both]
+    pub async fn new_delta_write_iterator(&self, since_ts: u64) -> Box<dyn table::Iterator> {
+        self.check_sync(WRITE_CF).await;
         let sync_merge_iter: Box<dyn table::Iterator> = {
             let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
             for mem_tbl in &self.data.mem_tbls {
