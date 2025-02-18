@@ -679,12 +679,6 @@ pub fn need_clear_region_data_on_merge(
 mod tests {
     use std::iter::Iterator;
 
-    use api_version::api_v2::TIDB_META_KEY_PREFIX;
-    use bytes::BufMut;
-    use tidb_query_datatype::codec::table::{
-        INDEX_PREFIX_SEP, RECORD_PREFIX_SEP, TABLE_PREFIX_KEY_LEN,
-    };
-
     use super::*;
 
     #[test]

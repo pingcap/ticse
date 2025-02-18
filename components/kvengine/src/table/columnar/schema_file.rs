@@ -281,14 +281,15 @@ impl SchemaFile {
     }
 
     /// Return:
-    /// - Left: The id of the table with storage class requires exclusive region
-    ///   and fully covers the range.
-    /// - Right: Overlap prefix keys of tables which requires exclusive region.
+    /// - Left: The id of the table with specified storage class and fully
+    ///   covers the range.
+    /// - Right: Overlapped prefix keys of tables which requires exclusive
+    ///   region.
     pub fn overlap_storage_class_tables(
         &self,
         range: DataBound<'_>,
-    ) -> Either<i64 /* table_id */, Vec<OwnedInnerKey>> {
-        let mut overlap_keys = Vec::new();
+    ) -> Either<i64 /* table_id */, Vec<OwnedInnerKey> /* overlapped_keys */> {
+        let mut overlapped_keys = Vec::new();
         for (&table_id, schema) in &self.core.tables {
             let sc = schema.get_storage_class();
             if !sc.is_specified() {
@@ -305,17 +306,17 @@ impl SchemaFile {
 
             if sc.require_exclusive_region() {
                 if range.exclusive_overlap_key(table_start_key.as_ref()) {
-                    overlap_keys.push(table_start_key);
+                    overlapped_keys.push(table_start_key);
                 }
                 if range.exclusive_overlap_key(table_end_key.as_ref()) {
-                    overlap_keys.push(table_end_key);
+                    overlapped_keys.push(table_end_key);
                 }
             }
         }
 
-        overlap_keys.sort_unstable();
-        overlap_keys.dedup();
-        Either::Right(overlap_keys)
+        overlapped_keys.sort();
+        overlapped_keys.dedup();
+        Either::Right(overlapped_keys)
     }
 
     pub fn contains(&self, others: &[Schema]) -> bool {
