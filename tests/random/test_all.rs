@@ -464,7 +464,6 @@ fn prepare_cluster(
             table_count: INITIAL_TABLE_COUNT,
             schema_enable_ratio: TABLE_SCHEMA_ENABLE_RATIO,
             storage_class_fn,
-            ..Default::default()
         },
         Some(&mut rng),
     );
