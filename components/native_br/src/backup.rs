@@ -298,6 +298,15 @@ pub fn backup_cluster_with_ts(
         }
         BackupType::Lightweight => {
             let mut meta = ClusterBackupMeta::new();
+            let last_backup_meta = last_backup_meta.or_else(|| {
+                match runtime.block_on(get_latest_backup_meta(&s3fs, cluster_id)) {
+                    Ok(latest) => Some(latest),
+                    Err(err) => {
+                        warn!("get latest backup meta failed"; "err" => ?err);
+                        None
+                    }
+                }
+            });
             if let Some(mut last_backup_meta) = last_backup_meta {
                 // Incremental backup of keyspace meta.
                 meta.set_meta_revision(last_backup_meta.meta_revision);
