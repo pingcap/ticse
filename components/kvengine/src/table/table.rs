@@ -725,10 +725,50 @@ impl<'a> DataBound<'a> {
         }
     }
 
+    /// Whether the key overlaps the range of data bound.
+    ///
+    /// ```rust
+    /// use kvengine::table::{DataBound, InnerKey};
+    /// let k00 = b"k00";
+    /// let k10 = b"k10";
+    /// let k15 = b"k15";
+    /// let k20 = b"k20";
+    /// let k30 = b"k30";
+    /// let data_bound = DataBound::new(
+    ///     InnerKey::from_inner_buf(k10.as_slice()),
+    ///     InnerKey::from_inner_buf(k20.as_slice()),
+    ///     false,
+    /// );
+    /// for k in &[k10, k15] {
+    ///     assert!(data_bound.overlap_key(InnerKey::from_inner_buf(k.as_slice())));
+    /// }
+    /// for k in &[k00, k20, k30] {
+    ///     assert!(!data_bound.overlap_key(InnerKey::from_inner_buf(k.as_slice())));
+    /// }
+    /// ```
     pub fn overlap_key(&self, key: InnerKey<'_>) -> bool {
         self.lower_bound <= key && !self.less_than_key(key)
     }
 
+    /// Whether the key overlaps, but not equal to the lower and upper bound.
+    ///
+    /// ```rust
+    /// use kvengine::table::{DataBound, InnerKey};
+    /// let k00 = b"k00";
+    /// let k10 = b"k10";
+    /// let k15 = b"k15";
+    /// let k20 = b"k20";
+    /// let k30 = b"k30";
+    /// let data_bound = DataBound::new(
+    ///     InnerKey::from_inner_buf(k10.as_slice()),
+    ///     InnerKey::from_inner_buf(k20.as_slice()),
+    ///     false,
+    /// );
+    /// assert!(data_bound.exclusive_overlap_key(InnerKey::from_inner_buf(k15.as_slice())));
+    /// for k in &[k00, k10, k20, k30] {
+    ///     assert!(!data_bound.exclusive_overlap_key(InnerKey::from_inner_buf(k.as_slice())));
+    /// }
+    /// ```
     pub fn exclusive_overlap_key(&self, key: InnerKey<'_>) -> bool {
         self.lower_bound < key && !self.less_or_equal_key(key)
     }
@@ -746,6 +786,34 @@ impl<'a> DataBound<'a> {
             }
     }
 
+    /// Whether the range is less than the key.
+    ///
+    /// ```rust
+    /// use kvengine::table::{DataBound, InnerKey};
+    /// let k00 = b"k00";
+    /// let k10 = b"k10";
+    /// let k15 = b"k15";
+    /// let k20 = b"k20";
+    /// let k30 = b"k30";
+    /// let data_bound = DataBound::new(
+    ///     InnerKey::from_inner_buf(k10.as_slice()),
+    ///     InnerKey::from_inner_buf(k20.as_slice()),
+    ///     false,
+    /// );
+    /// for k in &[k20, k30] {
+    ///     assert!(data_bound.less_than_key(InnerKey::from_inner_buf(k.as_slice())));
+    /// }
+    /// for k in &[k00, k10, k15] {
+    ///     assert!(!data_bound.less_than_key(InnerKey::from_inner_buf(k.as_slice())));
+    /// }
+    ///
+    /// let data_bound = DataBound::new(
+    ///     InnerKey::from_inner_buf(k10.as_slice()),
+    ///     InnerKey::from_inner_buf(k20.as_slice()),
+    ///     true,
+    /// );
+    /// assert!(!data_bound.less_than_key(InnerKey::from_inner_buf(k20.as_slice())));
+    /// ```
     pub fn less_than_key(&self, key: InnerKey<'_>) -> bool {
         match self.upper_bound.cmp(&key) {
             Ordering::Less => true,
@@ -754,7 +822,29 @@ impl<'a> DataBound<'a> {
         }
     }
 
-    fn less_or_equal_key(&self, key: InnerKey<'_>) -> bool {
+    /// Whether the range is less than the key, or (upper bound) equal to the
+    /// key.
+    ///
+    /// ```rust
+    /// use kvengine::table::{DataBound, InnerKey};
+    /// let k00 = b"k00";
+    /// let k10 = b"k10";
+    /// let k15 = b"k15";
+    /// let k20 = b"k20";
+    /// let k30 = b"k30";
+    /// let data_bound = DataBound::new(
+    ///     InnerKey::from_inner_buf(k10.as_slice()),
+    ///     InnerKey::from_inner_buf(k20.as_slice()),
+    ///     true,
+    /// );
+    /// for k in &[k20, k30] {
+    ///     assert!(data_bound.less_or_equal_key(InnerKey::from_inner_buf(k.as_slice())));
+    /// }
+    /// for k in &[k00, k10, k15] {
+    ///     assert!(!data_bound.less_or_equal_key(InnerKey::from_inner_buf(k.as_slice())));
+    /// }
+    /// ```
+    pub fn less_or_equal_key(&self, key: InnerKey<'_>) -> bool {
         match self.upper_bound.cmp(&key) {
             Ordering::Less | Ordering::Equal => true,
             Ordering::Greater => false,

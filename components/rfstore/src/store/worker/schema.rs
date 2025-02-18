@@ -91,6 +91,7 @@ impl SchemaRunner {
                 info!("{} handle storage class", tag; "schema_version" => schema_version);
                 match schema_file.overlap_storage_class_tables(shard.range.data_bound()) {
                     Either::Left(table_id) => {
+                        // The table fully covers the region.
                         let schema = schema_file.get_table(table_id).unwrap();
                         let sc = schema.get_storage_class();
                         debug_assert!(sc.is_specified());
@@ -101,6 +102,7 @@ impl SchemaRunner {
                     }
                     Either::Right(table_inner_keys) => {
                         if !table_inner_keys.is_empty() {
+                            // The overlapped keys of tables require exclusive region.
                             self.split_regions_for_tables(&tag, &shard, &region, &table_inner_keys);
                         } else {
                             // No table requires exclusive region, nothing to do.
@@ -149,10 +151,7 @@ impl SchemaRunner {
         let mut cs = kvengine::new_change_set(shard.id, shard.ver);
         cs.set_property_key(STORAGE_CLASS_KEY.to_string());
         cs.set_property_value(storage_class.marshal());
-        info!(
-            "{} propose update storage_class property {:?}",
-            tag, storage_class
-        );
+        info!("{} propose update storage_class property", tag; "sc" => ?storage_class);
         let msg = StoreMsg::GenerateEngineChangeSet(cs);
         if let Err(e) = self.router.store_sender.send(msg) {
             warn!("{} failed to to send meta change message", tag; "err" => ?e, "sc" => ?storage_class);
