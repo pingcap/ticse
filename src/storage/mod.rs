@@ -254,6 +254,48 @@ macro_rules! check_key_size {
     };
 }
 
+/// These macros help to use existed sync codes when IA is not enabled.
+///
+/// `try_sync(store, get, (key))` will generate:
+///
+/// ```text
+/// if store.is_sync() {
+///     store.get(key)
+/// } else {
+///     store.get_async(key).await
+/// }
+/// ```
+#[macro_export]
+macro_rules! try_sync {
+    ($expr:expr, $fn:ident) => {{
+        if $expr.is_sync() {
+            $expr.$fn()
+        } else {
+            paste::paste! {$expr.[<$fn _async>]().await }
+        }
+    }};
+    ($expr:expr, $fn:ident, ($($args:expr),*)) => {{
+        if $expr.is_sync() {
+            $expr.$fn($($args),*)
+        } else {
+            paste::paste! {$expr.[<$fn _async>]($($args),*).await }
+        }
+    }};
+    ($expr:expr, $fn:ident, ($($args:expr),*), $sample:expr) => {{
+        if $expr.is_sync() {
+            let _guard = $sample.observe_cpu();
+            $expr.$fn($($args),*)
+        } else {
+            let task = async {
+                paste::paste! {$expr.[<$fn _async>]($($args),*).await }
+            };
+            let (cpu_time, res) = $sample.observe_cpu_async(task).await;
+            $sample.add_cpu_time(cpu_time);
+            res
+        }
+    }};
+}
+
 impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
     /// Create a `Storage` from given engine.
     pub fn from_engine<R: FlowStatsReporter>(
@@ -646,23 +688,21 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let stage_snap_recv_ts = begin_instant;
                     let buckets = snapshot.ext().get_buckets();
                     let mut statistics = Statistics::default();
-                    let result = Self::with_perf_context(CMD, || {
-                        let _guard = sample.observe_cpu();
+                    let result = {
                         let snap_store = CloudStore::new(
                             snapshot,
                             start_ts.into_inner(),
                             bypass_locks,
                             !ctx.get_not_fill_cache(),
                         );
-                        snap_store
-                        .get(&key, &mut statistics)
-                        // map storage::txn::Error -> storage::Error
-                        .map_err(Error::from)
-                        .map(|r| {
-                            KV_COMMAND_KEYREAD_HISTOGRAM_STATIC.get(CMD).observe(1_f64);
-                            r
-                        })
-                    });
+                        try_sync!(snap_store, get, (&key, &mut statistics), sample)
+                            // map storage::txn::Error -> storage::Error
+                            .map_err(Error::from)
+                            .map(|r| {
+                                KV_COMMAND_KEYREAD_HISTOGRAM_STATIC.get(CMD).observe(1_f64);
+                                r
+                            })
+                    };
                     metrics::tls_collect_scan_details(CMD, &statistics);
                     metrics::tls_collect_read_flow(
                         ctx.get_region_id(),
@@ -856,7 +896,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let snap_res = snap.await;
                     set_tls_tracker_token(tracker);
                     match snap_res {
-                        Ok(snapshot) => Self::with_perf_context(CMD, || {
+                        Ok(snapshot) => {
                             if snapshot.get_kvengine_snap().is_some() {
                                 let cloud_store = CloudStore::new(
                                     snapshot,
@@ -865,7 +905,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     fill_cache,
                                 );
                                 let mut stat = Statistics::default();
-                                let v = cloud_store.get(&key, &mut stat);
+                                let v = try_sync!(cloud_store, get, (&key, &mut stat));
                                 statistics.add(&stat);
                                 consumer.consume(
                                     id,
@@ -873,45 +913,45 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     begin_instant,
                                     source,
                                 );
-                                return;
-                            }
-                            let buckets = snapshot.ext().get_buckets();
-                            match PointGetterBuilder::new(snapshot, start_ts)
-                                .fill_cache(fill_cache)
-                                .isolation_level(isolation_level)
-                                .bypass_locks(bypass_locks)
-                                .access_locks(access_locks)
-                                .build()
-                            {
-                                Ok(mut point_getter) => {
-                                    let v = point_getter.get(&key);
-                                    let stat = point_getter.take_statistics();
-                                    metrics::tls_collect_read_flow(
-                                        region_id,
-                                        Some(key.as_encoded()),
-                                        Some(key.as_encoded()),
-                                        &stat,
-                                        buckets.as_ref(),
-                                    );
-                                    statistics.add(&stat);
-                                    consumer.consume(
-                                        id,
-                                        v.map_err(|e| Error::from(txn::Error::from(e)))
-                                            .map(|v| (v, stat)),
-                                        begin_instant,
-                                        source,
-                                    );
+                            } else {
+                                let buckets = snapshot.ext().get_buckets();
+                                match PointGetterBuilder::new(snapshot, start_ts)
+                                    .fill_cache(fill_cache)
+                                    .isolation_level(isolation_level)
+                                    .bypass_locks(bypass_locks)
+                                    .access_locks(access_locks)
+                                    .build()
+                                {
+                                    Ok(mut point_getter) => {
+                                        let v = point_getter.get(&key);
+                                        let stat = point_getter.take_statistics();
+                                        metrics::tls_collect_read_flow(
+                                            region_id,
+                                            Some(key.as_encoded()),
+                                            Some(key.as_encoded()),
+                                            &stat,
+                                            buckets.as_ref(),
+                                        );
+                                        statistics.add(&stat);
+                                        consumer.consume(
+                                            id,
+                                            v.map_err(|e| Error::from(txn::Error::from(e)))
+                                                .map(|v| (v, stat)),
+                                            begin_instant,
+                                            source,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        consumer.consume(
+                                            id,
+                                            Err(Error::from(txn::Error::from(e))),
+                                            begin_instant,
+                                            source,
+                                        );
+                                    }
                                 }
-                                Err(e) => {
-                                    consumer.consume(
-                                        id,
-                                        Err(Error::from(txn::Error::from(e))),
-                                        begin_instant,
-                                        source,
-                                    );
-                                }
                             }
-                        }),
+                        }
                         Err(e) => {
                             consumer.consume(id, Err(e), begin_instant, source);
                         }
@@ -1004,8 +1044,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let stage_snap_recv_ts = begin_instant;
                     let mut statistics = Vec::with_capacity(keys.len());
                     let buckets = snapshot.ext().get_buckets();
-                    let (result, stats) = Self::with_perf_context(CMD, || {
-                        let _guard = sample.observe_cpu();
+                    let (result, stats) = {
                         let snap_store = CloudStore::new(
                             snapshot,
                             start_ts.into_inner(),
@@ -1013,38 +1052,38 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             !ctx.get_not_fill_cache(),
                         );
                         let mut stats = Statistics::default();
-                        let result = snap_store
-                            .batch_get(&keys, &mut statistics)
-                            .map_err(Error::from)
-                            .map(|v| {
-                                let kv_pairs: Vec<_> = v
-                                    .into_iter()
-                                    .zip(keys)
-                                    .enumerate()
-                                    .filter(|&(i, (ref v, ref k))| {
-                                        metrics::tls_collect_read_flow(
-                                            ctx.get_region_id(),
-                                            Some(k.as_encoded()),
-                                            Some(k.as_encoded()),
-                                            &statistics[i],
-                                            buckets.as_ref(),
-                                        );
-                                        stats.add(&statistics[i]);
-                                        !(v.is_ok() && v.as_ref().unwrap().is_none())
-                                    })
-                                    .map(|(_, (v, k))| match v {
-                                        Ok(Some(x)) => Ok((k.into_raw().unwrap(), x)),
-                                        Err(e) => Err(Error::from(e)),
-                                        _ => unreachable!(),
-                                    })
-                                    .collect();
-                                KV_COMMAND_KEYREAD_HISTOGRAM_STATIC
-                                    .get(CMD)
-                                    .observe(kv_pairs.len() as f64);
-                                kv_pairs
-                            });
+                        let result =
+                            try_sync!(snap_store, batch_get, (&keys, &mut statistics), sample)
+                                .map_err(Error::from)
+                                .map(|v| {
+                                    let kv_pairs: Vec<_> = v
+                                        .into_iter()
+                                        .zip(keys)
+                                        .enumerate()
+                                        .filter(|&(i, (ref v, ref k))| {
+                                            metrics::tls_collect_read_flow(
+                                                ctx.get_region_id(),
+                                                Some(k.as_encoded()),
+                                                Some(k.as_encoded()),
+                                                &statistics[i],
+                                                buckets.as_ref(),
+                                            );
+                                            stats.add(&statistics[i]);
+                                            !(v.is_ok() && v.as_ref().unwrap().is_none())
+                                        })
+                                        .map(|(_, (v, k))| match v {
+                                            Ok(Some(x)) => Ok((k.into_raw().unwrap(), x)),
+                                            Err(e) => Err(Error::from(e)),
+                                            _ => unreachable!(),
+                                        })
+                                        .collect();
+                                    KV_COMMAND_KEYREAD_HISTOGRAM_STATIC
+                                        .get(CMD)
+                                        .observe(kv_pairs.len() as f64);
+                                    kv_pairs
+                                });
                         (result, stats)
-                    });
+                    };
                     metrics::tls_collect_scan_details(CMD, &stats);
                     let now = Instant::now();
                     SCHED_PROCESSING_READ_HISTOGRAM_STATIC
@@ -1225,7 +1264,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
                 let snapshot =
                     Self::with_tls_engine(|engine| Self::snapshot(engine, snap_ctx)).await?;
-                Self::with_perf_context(CMD, || {
+                {
                     let begin_instant = Instant::now();
                     let buckets = snapshot.ext().get_buckets();
 
@@ -1235,9 +1274,23 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         bypass_locks,
                         !ctx.get_not_fill_cache(),
                     );
-                    let mut scanner =
-                        snap_store.scanner(reverse_scan, key_only, false, start_key, end_key)?;
-                    let res = scanner.scan(limit, sample_step);
+                    let (mut scanner, res) = if snap_store.is_sync() {
+                        let mut scanner = snap_store.scanner(
+                            reverse_scan,
+                            key_only,
+                            false,
+                            start_key,
+                            end_key,
+                        )?;
+                        let res = scanner.scan(limit, sample_step);
+                        (scanner, res)
+                    } else {
+                        let mut scanner = snap_store
+                            .scanner_async(reverse_scan, key_only, false, start_key, end_key)
+                            .await?;
+                        let res = scanner.scan_async(limit, sample_step).await;
+                        (scanner, res)
+                    };
 
                     let statistics = scanner.take_statistics();
                     metrics::tls_collect_scan_details(CMD, &statistics);
@@ -1267,7 +1320,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             .map(|x| x.map_err(Error::from))
                             .collect()
                     })
-                })
+                }
             }
             .in_resource_metering_tag(resource_tag),
             priority,

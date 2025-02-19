@@ -43,6 +43,7 @@ use tikv::{
         lock_manager::LockManager,
         SecondaryLocksStatus, Storage, TxnStatus,
     },
+    try_sync,
 };
 use tikv_util::{
     future::{paired_future_callback, poll_future_notify},
@@ -339,7 +340,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             for region in &regions {
                 tikv_util::set_current_region(region.id());
                 if let Some(snap) = kv.get_snap_access(region.id()) {
-                    if !snap.has_data_in_prefix(&prefix) {
+                    if !try_sync!(snap, has_data_in_prefix, (&prefix)) {
                         continue;
                     }
                 }
@@ -400,7 +401,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                     for region in &regions {
                         tikv_util::set_current_region(region.id());
                         if let Some(snap) = kv.get_snap_access(region.id()) {
-                            if snap.has_data_in_prefix(&prefix) {
+                            if try_sync!(snap, has_data_in_prefix, (&prefix)) {
                                 applied = false;
                                 break;
                             }
@@ -448,7 +449,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             GRPC_MSG_FAIL_COUNTER.unsafe_destroy_range.inc();
         })
         .map(|_| ());
-        ctx.spawn(task);
+        ctx.spawn(tikv_util::init_task_local(task));
     }
 
     fn coprocessor_stream(
