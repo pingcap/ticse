@@ -106,7 +106,7 @@ impl ReplicationWorker {
     }
 
     fn handle_delete_changefeed(path: &str) -> Response<Body> {
-        if let Some(changefeed_id) = path.strip_prefix("/cdc/api/v2/changefeeds/") {
+        if let Some(_change_id) = path.strip_prefix("/cdc/api/v2/changefeeds/") {
             // TODO: Implement actual deletion logic
             Response::builder()
                 .status(StatusCode::OK)
@@ -246,7 +246,7 @@ impl ReplicationWorker {
                     create_time: Utc::now().to_string(),
                     creator_version: "0.0.0".to_owned(),
                     error: None,
-                    id: "0".to_string(),
+                    id: changefeed_req.changefeed_id.unwrap_or_default(),
                     resolved_ts: 0,
                     keyspace_id: changefeed_req.keyspace_id,
                     sink_uri: changefeed_req.sink_uri,

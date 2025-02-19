@@ -5,3 +5,9 @@ impl ReplicationWorker {
         ReplicationWorker {}
     }
 }
+
+impl Default for ReplicationWorker {
+    fn default() -> Self {
+        ReplicationWorker::new()
+    }
+}
