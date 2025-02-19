@@ -61,10 +61,7 @@ pub enum Error {
     #[error("Retry limit exceeded, last error {0}")]
     RetryLimitExceeded(Box<Error>),
     #[error("Keyspace {0} inner_key_off not enabled")]
-    KeyspaceInnerKeyOffNotEnabled(
-        u32, // keyspace_id
-        u32, // target_keyspace_id
-    ),
+    KeyspaceInnerKeyOffNotEnabled(u32 /* keyspace id */),
     #[error("Backup for keyspace {0} is empty")]
     BackupEmptyForKeyspace(u32 /* keyspace id */),
     #[error("Reach concurrency limit {0}")]

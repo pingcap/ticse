@@ -329,14 +329,18 @@ pub fn restore_keyspace(
     );
 
     // Check if the backup enable inner_key_offset.
-    if !inplace_restore
-        && (!cluster.is_inner_key_off_enabled() || !cluster.is_target_inner_key_off_enabled())
-    {
-        error!("Keyspace {} inner_key_offset not enabled", keyspace_tag);
-        return Err(KeyspaceInnerKeyOffNotEnabled(
-            keyspace_id,
-            target_keyspace_id,
-        ));
+    if !inplace_restore {
+        if !cluster.is_inner_key_off_enabled() {
+            error!("Keyspace {} inner_key_offset not enabled", keyspace_tag);
+            return Err(KeyspaceInnerKeyOffNotEnabled(keyspace_id));
+        }
+        if !cluster.is_target_inner_key_off_enabled() {
+            error!(
+                "Keyspace {} target inner_key_offset not enabled",
+                keyspace_tag
+            );
+            return Err(KeyspaceInnerKeyOffNotEnabled(target_keyspace_id));
+        }
     }
 
     let inner_split_keys = cluster.get_region_split_keys(&target_keyspace_start);
