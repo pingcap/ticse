@@ -355,7 +355,7 @@ keys = { path = "components/keys" }
 kvengine = { path = "components/kvengine" }
 kvenginepb = { path = "components/kvenginepb" }
 log_wrappers = { path = "components/log_wrappers" }
-maybe-async = { git = "https://github.com/pingyu/maybe-async-rs", branch = "cse" }
+maybe-async = { git = "https://github.com/pingyu/maybe-async-rs", branch = "nested-fn" }
 memory_trace_macros = { path = "components/memory_trace_macros" }
 merged_engine = { path = "components/merged_engine" }
 native_br = { path = "components/native_br" }

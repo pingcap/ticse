@@ -81,6 +81,33 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
     // `load_old_value` doing repeated work.
     let mut need_load_value = need_value || (need_check_existence && need_old_value);
 
+    #[maybe_async]
+    async fn load_old_value<S: Snapshot>(
+        need_old_value: bool,
+        value_loaded: bool,
+        val: Option<&Value>,
+        reader: &mut SnapshotReader<S>,
+        key: &Key,
+        for_update_ts: TimeStamp,
+        prev_write_loaded: bool,
+        prev_write: Option<Write>,
+    ) -> MvccResult<OldValue> {
+        if !need_old_value {
+            return Ok(OldValue::Unspecified);
+        }
+        if value_loaded {
+            // The old value must be loaded to `val` when `need_value` is set.
+            Ok(match val {
+                Some(val) => OldValue::Value { value: val.clone() },
+                None => OldValue::None,
+            })
+        } else {
+            reader
+                .get_old_value(key, for_update_ts, prev_write_loaded, prev_write)
+                .await
+        }
+    }
+
     let mut val = None;
     if let Some(lock) = reader.load_lock(&key)? {
         if lock.ts != reader.start_ts {
@@ -356,33 +383,6 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
         ),
         old_value,
     ))
-}
-
-#[maybe_async::both]
-async fn load_old_value<S: Snapshot>(
-    need_old_value: bool,
-    value_loaded: bool,
-    val: Option<&Value>,
-    reader: &mut SnapshotReader<S>,
-    key: &Key,
-    for_update_ts: TimeStamp,
-    prev_write_loaded: bool,
-    prev_write: Option<Write>,
-) -> MvccResult<OldValue> {
-    if !need_old_value {
-        return Ok(OldValue::Unspecified);
-    }
-    if value_loaded {
-        // The old value must be loaded to `val` when `need_value` is set.
-        Ok(match val {
-            Some(val) => OldValue::Value { value: val.clone() },
-            None => OldValue::None,
-        })
-    } else {
-        reader
-            .get_old_value(key, for_update_ts, prev_write_loaded, prev_write)
-            .await
-    }
 }
 
 pub mod tests {

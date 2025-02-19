@@ -545,7 +545,33 @@ impl<K: PrewriteKind> Prewriter<K> {
         let mut final_min_commit_ts = TimeStamp::zero();
         let mut locks = Vec::new();
 
-        // TODO: maybe_async support nested function
+        // Further check whether the prewritten transaction has been committed
+        // when encountering a WriteConflict or PessimisticLockNotFound error.
+        // This extra check manages to make prewrite idempotent after the transaction
+        // was committed.
+        // Note that this check cannot fully guarantee idempotence because an MVCC
+        // GC can remove the old committed records, then we cannot determine
+        // whether the transaction has been committed, so the error is still returned.
+        #[maybe_async]
+        async fn check_committed_record_on_err(
+            prewrite_result: MvccResult<(TimeStamp, OldValue)>,
+            txn: &mut MvccTxn,
+            reader: &mut SnapshotReader<impl Snapshot>,
+            key: &Key,
+        ) -> Result<(Vec<std::result::Result<(), StorageError>>, TimeStamp)> {
+            match reader.get_txn_commit_record(key).await? {
+                TxnCommitRecord::SingleRecord { commit_ts, write }
+                    if write.write_type != WriteType::Rollback =>
+                {
+                    info!("prewritten transaction has been committed";
+                        "start_ts" => reader.start_ts, "commit_ts" => commit_ts,
+                        "key" => ?key, "write_type" => ?write.write_type);
+                    txn.clear();
+                    Ok((vec![], commit_ts))
+                }
+                _ => Err(prewrite_result.unwrap_err().into()),
+            }
+        }
 
         // If there are other errors, return other error prior to `AssertionFailed`.
         let mut assertion_failure = None;
@@ -716,34 +742,6 @@ impl<K: PrewriteKind> Prewriter<K> {
         }
 
         result
-    }
-}
-
-// Further check whether the prewritten transaction has been committed
-// when encountering a WriteConflict or PessimisticLockNotFound error.
-// This extra check manages to make prewrite idempotent after the transaction
-// was committed.
-// Note that this check cannot fully guarantee idempotence because an MVCC
-// GC can remove the old committed records, then we cannot determine
-// whether the transaction has been committed, so the error is still returned.
-#[maybe_async::both]
-async fn check_committed_record_on_err(
-    prewrite_result: MvccResult<(TimeStamp, OldValue)>,
-    txn: &mut MvccTxn,
-    reader: &mut SnapshotReader<impl Snapshot>,
-    key: &Key,
-) -> Result<(Vec<std::result::Result<(), StorageError>>, TimeStamp)> {
-    match reader.get_txn_commit_record(key).await? {
-        TxnCommitRecord::SingleRecord { commit_ts, write }
-            if write.write_type != WriteType::Rollback =>
-        {
-            info!("prewritten transaction has been committed";
-                        "start_ts" => reader.start_ts, "commit_ts" => commit_ts,
-                        "key" => ?key, "write_type" => ?write.write_type);
-            txn.clear();
-            Ok((vec![], commit_ts))
-        }
-        _ => Err(prewrite_result.unwrap_err().into()),
     }
 }
 
