@@ -856,6 +856,7 @@ impl<'a> PeerMsgHandler<'a> {
                 target_require_empty,
                 inconsistent_encryption_key,
                 inconsistent_storage_class,
+                schema_file_diff_overlap,
             } = check_result;
 
             // If the two regions belongs to different keyspaces,
@@ -925,6 +926,14 @@ impl<'a> PeerMsgHandler<'a> {
                     ));
                 }
             }
+
+            if schema_file_diff_overlap {
+                return Err(kvengine::Error::CheckMerge(format!(
+                    "newer schema file overlaps with the older shard, source:{:?}, target:{:?}",
+                    region, target_region
+                ))
+                .into());
+            }
         } else if admin_req.has_commit_merge() {
             let source_region = msg.get_admin_request().get_commit_merge().get_source();
             if !util::is_sibling_regions(source_region, region) {
@@ -940,6 +949,20 @@ impl<'a> PeerMsgHandler<'a> {
                     source_region,
                     region
                 ));
+            }
+            let schema_file_diff_overlap =
+                self.ctx.global.engines.kv.check_merge_schema_file_overlap(
+                    source_region.get_id(),
+                    source_region.get_region_epoch().get_version(),
+                    region.get_id(),
+                    region.get_region_epoch().get_version(),
+                )?;
+            if schema_file_diff_overlap {
+                return Err(kvengine::Error::CheckMerge(format!(
+                    "newer schema file overlaps with the older shard, source:{:?}, target:{:?}",
+                    source_region, region
+                ))
+                .into());
             }
         }
 

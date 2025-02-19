@@ -20,9 +20,12 @@ use dashmap::mapref::entry::Entry;
 use kvenginepb as pb;
 use schema::schema::StorageClass;
 use slog_global::info;
+use tidb_query_datatype::codec::table::{encode_row_key, PREFIX_LEN};
 
 use crate::{
-    table::{columnar::ColumnarLevels, vector_index::VectorIndexes, BoundedDataSet},
+    table::{
+        columnar::ColumnarLevels, vector_index::VectorIndexes, BoundedDataSet, DataBound, InnerKey,
+    },
     *,
 };
 
@@ -40,6 +43,9 @@ pub struct CheckMergeResult {
     // source and target shards belong to same keyspace but with different specified storage
     // class.
     pub inconsistent_storage_class: bool,
+
+    // newer schema file contains tables that are in the older shard.
+    pub schema_file_diff_overlap: bool,
 }
 
 impl Engine {
@@ -321,6 +327,8 @@ impl Engine {
         };
         let source_require_empty = clear_source && !shard_is_empty(source_shard.as_ref());
         let target_require_empty = clear_target && !shard_is_empty(target_shard.as_ref());
+        let schema_file_diff_overlap =
+            self.check_merge_schema_file_overlap(source_id, source_ver, target_id, target_ver)?;
 
         Ok(CheckMergeResult {
             source_overbound: source_shard.has_over_bound_data(),
@@ -329,6 +337,7 @@ impl Engine {
             target_require_empty,
             inconsistent_encryption_key,
             inconsistent_storage_class,
+            schema_file_diff_overlap,
         })
     }
 
@@ -599,6 +608,72 @@ impl Engine {
         self.refresh_shard_states(&new_shard);
         self.shards.insert(shard_id, Arc::new(new_shard));
         Ok(())
+    }
+
+    pub fn check_merge_schema_file_overlap(
+        &self,
+        source_id: u64,
+        source_ver: u64,
+        target_id: u64,
+        target_ver: u64,
+    ) -> Result<bool /* overlap */> {
+        let source_shard = self.get_shard_with_ver(source_id, source_ver)?;
+        let target_shard = self.get_shard_with_ver(target_id, target_ver)?;
+        let source_schema_file = source_shard.get_schema_file();
+        let target_schema_file = target_shard.get_schema_file();
+        let source_file_id = source_schema_file.map(|f| f.get_file_id()).unwrap_or(0);
+        let target_file_id = target_schema_file.map(|f| f.get_file_id()).unwrap_or(0);
+        if source_file_id == target_file_id {
+            return Ok(false);
+        }
+        let (old, new) = if source_file_id < target_file_id {
+            (source_shard, target_shard)
+        } else {
+            (target_shard, source_shard)
+        };
+        // Check if the newer schema file has overlap with the older schema file.
+        let old_schema_tables = old
+            .get_schema_file()
+            .map(|f| f.export_schemas())
+            .unwrap_or_default();
+        let new_schema_tables = new
+            .get_schema_file()
+            .map(|f| f.export_schemas())
+            .unwrap_or_default();
+        let mut diff_tables = vec![];
+        // Find tables that were added in newer schema.
+        for table_id in new_schema_tables.keys() {
+            if !old_schema_tables.contains_key(table_id) {
+                diff_tables.push(*table_id);
+            }
+        }
+        // Find tables that were deleted in newer schema.
+        for table_id in old_schema_tables.keys() {
+            if !new_schema_tables.contains_key(table_id) {
+                diff_tables.push(*table_id);
+            }
+        }
+        if diff_tables.is_empty() {
+            return Ok(false);
+        }
+        // Check if the diff tables overlap with the older shard.
+        for table_id in diff_tables {
+            let mut table_lower_bound = encode_row_key(table_id, 0);
+            table_lower_bound.truncate(PREFIX_LEN);
+            let table_upper_bound = keys::next_key(table_lower_bound.as_slice());
+            let table_bound = DataBound::new(
+                InnerKey::from_inner_buf(&table_lower_bound),
+                InnerKey::from_inner_buf(&table_upper_bound),
+                false,
+            );
+            let data = old.get_data();
+            let shard_bound = data.data_bound();
+            if shard_bound.overlap_bound(table_bound) {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
     }
 
     pub(crate) fn new_shard_version(&self, old_shard: &Shard, sequence: u64) -> Shard {
