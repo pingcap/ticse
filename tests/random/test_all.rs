@@ -171,7 +171,6 @@ fn test_random_all() {
             restore_config.clone(),
             keyspace_manager.clone(),
             &s3fs,
-            switches.enable_inner_key_off,
             TIMEOUT,
         ));
     }
