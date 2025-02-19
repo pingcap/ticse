@@ -585,6 +585,16 @@ impl MergedEngine {
                         self.kv.rollback_merge(shard.id, shard.ver, entry.index);
                     } else if admin_req.has_commit_merge() {
                         let source = last_change_set.unwrap();
+                        ctx.raft
+                            .iterate_peer_states(source.shard_id, false, |k, _| {
+                                ctx.raft_wb
+                                    .set_state(source.shard_id, source.shard_id, k, &[]);
+                            });
+                        ctx.raft_wb.truncate_raft_log(
+                            source.shard_id,
+                            source.shard_id,
+                            TRUNCATE_ALL_INDEX,
+                        );
                         let source_cs = self.kv.prepare_change_set(
                             source,
                             false,
@@ -621,6 +631,9 @@ impl MergedEngine {
             }
         }
         if !new_regions.is_empty() {
+            if new_regions.len() == updated_regions.len() {
+                panic!("all updated regions are new regions {:?}", new_regions);
+            }
             self.sync_merged_for_regions(ctx, &new_regions)
         } else {
             Ok(())
