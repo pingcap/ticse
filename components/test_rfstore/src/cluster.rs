@@ -252,7 +252,7 @@ impl<T: Simulator> Cluster<T> {
 
     pub fn start(&mut self) -> ServerResult<()> {
         // Try recover from last shutdown.
-        let mut node_ids: Vec<u64> = self.engines.keys().map(|&id| id).collect();
+        let mut node_ids: Vec<u64> = self.engines.keys().copied().collect();
         node_ids.sort();
         for node_id in node_ids {
             self.run_node(node_id)?;
@@ -341,9 +341,6 @@ impl<T: Simulator> Cluster<T> {
         }
         let engines = self.engines[&node_id].clone();
         // let key_mgr = self.key_managers_map[&node_id].clone();
-
-        // need to reset meta change lister when restarts node.
-        // engines.reset_meta_change_channel();
 
         // Initialize raftstore channels.
         let mut rfstore_conf =

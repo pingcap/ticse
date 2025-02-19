@@ -66,13 +66,12 @@ pub fn create_test_engine(
         security_mgr,
     )
     .unwrap();
-    let engines = Engines::new(
+    Engines::new(
         kv_engine,
         rf_engine,
         (sender, receiver),
         meta_iter.take_black_list(),
-    );
-    engines
+    )
 }
 
 #[derive(Default)]
@@ -206,7 +205,7 @@ pub fn shard_must_not_exist(engine: &kvengine::Engine, region_id: u64) {
 
         thread::sleep(Duration::from_millis(20));
     }
-    if !engine.get_snap_access(region_id).is_none() {
+    if engine.get_snap_access(region_id).is_some() {
         panic!("engine snap for {} is not none.", region_id);
     }
 }

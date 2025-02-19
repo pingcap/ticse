@@ -152,12 +152,7 @@ impl Simulator for NodeCluster {
             importer,
             cm,
         )?;
-        assert!(
-            node_id == 0 || node_id == node.id(),
-            "node_id: {}, node.id: {}",
-            node_id,
-            node.id()
-        );
+        assert!(node_id == 0 || node_id == node.id());
 
         let node_id = node.id();
         self.concurrency_managers.insert(node_id, cm_clone);
