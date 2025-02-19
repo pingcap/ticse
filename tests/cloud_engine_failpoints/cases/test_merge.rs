@@ -14,11 +14,12 @@ use kvproto::raft_serverpb::PeerState;
 use pd_client::PdClient;
 use rfstore::store::Callback;
 use test_cloud_server::{client::ClusterClient, ServerCluster};
-use test_raftstore::{adjust_config_for_merge, new_peer};
+use test_raftstore::{adjust_config_for_merge, new_peer, sleep_ms};
 use test_rfstore::{
-    load_region_local_state, must_get_equal, new_node_cluster, IsolationFilterFactory,
+    load_region_local_state, must_get_equal, must_get_none, new_node_cluster, new_put_cmd,
+    new_write_request, IsolationFilterFactory,
 };
-use tikv_util::{info, store::find_peer, time::Instant};
+use tikv_util::{config::ReadableSize, info, store::find_peer, time::Instant};
 use txn_types::Key;
 
 use crate::cases::{alloc_node_id_vec, i_to_key, i_to_val};
@@ -109,8 +110,6 @@ fn spawn_merge(
 
 #[test]
 fn test_rfstore_node_merge_rollback() {
-    test_util::init_log_for_test();
-
     let mut cluster = new_node_cluster(1, 3);
     adjust_config_for_merge(&mut cluster.cfg);
     let pd_client = Arc::clone(&cluster.pd_client);
@@ -201,8 +200,6 @@ fn test_rfstore_node_merge_rollback() {
 /// Test if merge is still working when restart a cluster during merge.
 #[test]
 fn test_rfstore_node_merge_restart() {
-    test_util::init_log_for_test();
-
     let mut cluster = new_node_cluster(1, 3);
     adjust_config_for_merge(&mut cluster.cfg);
     let pd_client = Arc::clone(&cluster.pd_client);
@@ -291,5 +288,122 @@ fn test_rfstore_node_merge_restart() {
         Duration::from_millis(1000),
         || cluster.get_engine(3).get_snap_access(right.id).is_none(),
     );
-    println!("final shutdown");
+}
+
+/// Test if merging state will be removed after accepting a snapshot.
+#[test]
+fn test_rfstore_node_merge_recover_snapshot() {
+    let mut cluster = new_node_cluster(1, 3);
+    adjust_config_for_merge(&mut cluster.cfg);
+    cluster.cfg.raft_store.raft_log_gc_size_limit = Some(ReadableSize::kb(1));
+    let pd_client = Arc::clone(&cluster.pd_client);
+    pd_client.disable_default_operator();
+
+    // Start the cluster and evict the region leader from peer 3.
+    cluster.run();
+    cluster.must_transfer_leader(1, new_peer(1, 1));
+
+    let region = pd_client.get_region(b"k1").unwrap();
+    let split_key = Key::from_raw(b"k2");
+    cluster.must_split(&region, split_key.as_encoded());
+    let left = pd_client.get_region(b"k1").unwrap();
+
+    cluster.must_put(b"k1", b"v1");
+    cluster.must_put(b"k3", b"v3");
+
+    let region = pd_client.get_region(b"k3").unwrap();
+    let target_region = pd_client.get_region(b"k1").unwrap();
+
+    let schedule_merge_fp = "on_schedule_merge";
+    fail::cfg(schedule_merge_fp, "return()").unwrap();
+
+    cluster.must_try_merge(region.get_id(), target_region.get_id());
+
+    // Remove a peer to trigger rollback.
+    pd_client.must_remove_peer(left.get_id(), left.get_peers()[0].to_owned());
+    must_get_none(&cluster.get_engine(3), region.id, b"k4");
+
+    let step_store_3_region_1 = "step_message_3_1";
+    fail::cfg(step_store_3_region_1, "return()").unwrap();
+    fail::remove(schedule_merge_fp);
+
+    for i in 0..100 {
+        cluster.must_put(format!("k4{}", i).as_bytes(), b"v4");
+    }
+    fail::remove(step_store_3_region_1);
+    must_get_equal(&cluster.get_engine(3), region.id, b"k40", b"v4");
+    cluster.must_transfer_leader(1, new_peer(3, 3));
+    cluster.must_put(b"k40", b"v5");
+}
+
+// Test if the rollback merge proposal is proposed before the majority of peers
+// want to rollback
+#[test]
+fn test_rfstore_node_multiple_rollback_merge() {
+    let mut cluster = new_node_cluster(1, 3);
+    adjust_config_for_merge(&mut cluster.cfg);
+    cluster.cfg.raft_store.right_derive_when_split = true;
+    let pd_client = Arc::clone(&cluster.pd_client);
+    pd_client.disable_default_operator();
+
+    cluster.run();
+
+    for i in 0..10 {
+        cluster.must_put(format!("k{}", i).as_bytes(), b"v");
+    }
+
+    let region = pd_client.get_region(b"k1").unwrap();
+    let split_key = Key::from_raw(b"k2");
+    cluster.must_split(&region, split_key.as_encoded());
+
+    let left = pd_client.get_region(b"k1").unwrap();
+    let right = pd_client.get_region(b"k3").unwrap();
+
+    let left_peer_1 = find_peer(&left, 1).unwrap().to_owned();
+    cluster.must_transfer_leader(left.get_id(), left_peer_1.clone());
+    assert_eq!(left_peer_1.get_id(), 1001);
+
+    let on_schedule_merge_fp = "on_schedule_merge";
+    let on_check_merge_not_1001_fp = "on_check_merge_not_1001";
+
+    let mut right_peer_1_id = find_peer(&right, 1).unwrap().get_id();
+
+    for i in 0..3 {
+        fail::cfg(on_schedule_merge_fp, "return()").unwrap();
+        cluster.must_try_merge(left.get_id(), right.get_id());
+        // Change the epoch of target region and the merge will fail
+        pd_client.must_remove_peer(right.get_id(), new_peer(1, right_peer_1_id));
+        right_peer_1_id += 100;
+        pd_client.must_add_peer(right.get_id(), new_peer(1, right_peer_1_id));
+        // Only the source leader is running `on_check_merge`
+        fail::cfg(on_check_merge_not_1001_fp, "return()").unwrap();
+        fail::remove(on_schedule_merge_fp);
+        // In previous implementation, rollback merge proposal can be proposed by leader
+        // itself So wait for the leader propose rollback merge if possible
+        sleep_ms(100);
+        // Check if the source region is still in merging mode.
+        let mut l_r = pd_client.get_region(b"k1").unwrap();
+        let req = new_write_request(
+            l_r.get_id(),
+            l_r.take_region_epoch(),
+            new_put_cmd(format!("k1{}", i).as_bytes(), b"vv"),
+        );
+        let resp = cluster
+            .call_command_on_leader(req, Duration::from_millis(100))
+            .unwrap();
+        if !resp
+            .get_header()
+            .get_error()
+            .get_message()
+            .contains("merging mode")
+        {
+            panic!("resp {:?} does not contain merging mode error", resp);
+        }
+
+        fail::remove(on_check_merge_not_1001_fp);
+        // Write data for waiting the merge to rollback easily
+        cluster.must_put(format!("k1{}", i).as_bytes(), b"vv");
+        // Make sure source region is not merged to target region
+        assert_eq!(pd_client.get_region(b"k1").unwrap().get_id(), left.get_id());
+    }
 }

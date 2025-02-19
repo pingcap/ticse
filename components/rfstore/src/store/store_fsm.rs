@@ -80,13 +80,8 @@ pub struct RaftBatchSystem {
 
 impl RaftBatchSystem {
     pub fn new(engines: &Engines, conf: &Config) -> Self {
-        #[cfg(not(feature = "testexport"))]
         let (store_sender, store_receiver) =
             engines.meta_change_channel.lock().unwrap().take().unwrap();
-        // use clone to support test node restart.
-        #[cfg(feature = "testexport")]
-        let (store_sender, store_receiver) =
-            engines.meta_change_channel.lock().unwrap().clone().unwrap();
         let (peer_sender, peer_receiver) = tikv_util::mpsc::unbounded();
         let router = RaftRouter::new(peer_sender, store_sender);
         Self {

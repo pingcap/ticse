@@ -145,14 +145,19 @@ impl Simulator for NodeCluster {
 
         node.start(
             engines,
-            Box::new(self.trans.clone()),
+            Box::new(simulate_trans.clone()),
             pd_worker,
             store_meta,
             coprocessor_host,
             importer,
             cm,
         )?;
-        assert!(node_id == 0 || node_id == node.id());
+        assert!(
+            node_id == 0 || node_id == node.id(),
+            "node_id: {}, node.id: {}",
+            node_id,
+            node.id()
+        );
 
         let node_id = node.id();
         self.concurrency_managers.insert(node_id, cm_clone);

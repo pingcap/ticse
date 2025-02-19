@@ -441,18 +441,6 @@ impl<'a> PeerMsgHandler<'a> {
         }
         let raft_election_timeout_ticks = self.ctx.cfg.raft_election_timeout_ticks;
         peer.retry_pending_reads(raft_election_timeout_ticks);
-
-        if peer.raft_group.raft.r.raft_log.first_index()
-            > peer.raft_group.raft.r.raft_log.applied + 1
-        {
-            println!(
-                "raft is broken: first: {}, applied: {}, storage applied: {}, truncated: {}",
-                peer.raft_group.raft.r.raft_log.first_index(),
-                peer.raft_group.raft.r.raft_log.applied,
-                peer.get_store().applied_index(),
-                peer.get_store().truncated_index()
-            );
-        }
         peer.raft_group.tick();
         peer.mut_store().flush_cache_metrics();
         if peer.need_campaign {
@@ -973,6 +961,12 @@ impl<'a> PeerMsgHandler<'a> {
         &mut self,
         msg: &RaftCmdRequest,
     ) -> Result<Option<RaftCmdResponse>> {
+        fail_point!(
+            "fail_pre_propose_split",
+            msg.has_admin_request()
+                && msg.get_admin_request().get_cmd_type() == AdminCmdType::BatchSplit,
+            |_| Err(Error::Other(box_err!("fail_point")))
+        );
         // Check store_id, make sure that the msg is dispatched to the right place.
         if let Err(e) = _util::check_store_id(msg, self.store_id()) {
             self.ctx
@@ -2007,6 +2001,8 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
 
+        fail_point!("on_raft_log_gc_tick", |_| {});
+
         let last_idx = self.peer.get_store().last_index();
         let replicated_idx = if self.peer.is_leader() {
             self.peer
@@ -2062,12 +2058,6 @@ impl<'a> PeerMsgHandler<'a> {
                 to_truncate_term,
             );
             let _ = std::mem::replace(&mut self.ctx.raft_wb, raft_wb);
-            println!(
-                "{} before truncate, applied {}, persisted: {},",
-                self.peer.tag(),
-                self.peer.get_store().applied_index(),
-                persisted_log_idx,
-            );
             info!(
                 "{} truncate raft logs to {}, term {}",
                 self.peer.tag(),
@@ -2293,6 +2283,11 @@ impl<'a> PeerMsgHandler<'a> {
             // Return error to trigger rollback merge.
             Err(box_err!("on_schedule_merge_error failpoint"))
         });
+        fail_point!(
+            "on_check_merge_not_1001",
+            self.fsm.peer_id() != 1001,
+            |_| Ok(())
+        );
         let (request, target_id) = {
             let state = self.fsm.peer.pending_merge_state.as_ref().unwrap();
             let expect_region = state.get_target();
