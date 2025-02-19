@@ -784,6 +784,7 @@ impl SnapAccessCore {
 
     // Sync only.
     pub(crate) fn contains_in_older_table(&self, key: InnerKey<'_>, cf: usize) -> bool {
+        self.check_sync(cf);
         let key_hash = farmhash::fingerprint64(key.deref());
         let mut outer_val_owner = vec![];
         for tbl in &self.data.mem_tbls[1..] {
@@ -889,16 +890,17 @@ impl SnapAccessCore {
                 if ignore_locks && cf == WRITE_CF && v.size() == 0 {
                     continue;
                 }
+                let is_sync = v.is_cf_sync(cf);
                 let mut overlap = false;
                 for (outer_start, outer_end) in outer_ranges {
                     let inner_start = InnerKey::from_outer_key(outer_start);
                     let inner_end = InnerKey::from_outer_end_key(outer_end);
                     let data_bound = DataBound::new(inner_start, inner_end, false);
-                    let range_overlap = if v.is_sync() {
+                    let range_overlap = if is_sync {
                         v.has_overlap(data_bound)
                     } else {
-                        // `has_overlap` for async tables is expensive, and require async execution.
-                        // So check the bound only.
+                        // Check the bound only as `has_overlap` for async tables is expensive and
+                        // requires async execution.
                         v.data_bound().overlap_bound(data_bound)
                     };
                     if range_overlap {
@@ -1571,8 +1573,14 @@ impl SnapAccessCore {
         Some(mvcc_reader)
     }
 
+    #[inline]
     pub fn is_sync(&self) -> bool {
         self.is_sync
+    }
+
+    #[inline]
+    pub fn is_cf_sync(&self, cf: usize) -> bool {
+        cf != WRITE_CF || self.is_sync()
     }
 
     /// Get IA segments which are in DFS. Used to prefetch in parallel.
@@ -1617,9 +1625,7 @@ impl SnapAccessCore {
     // loaded.
     #[inline]
     fn check_sync(&self, cf: usize) {
-        if cf == WRITE_CF {
-            debug_assert!(self.is_sync());
-        }
+        debug_assert!(self.is_cf_sync(cf));
     }
 
     #[inline]
