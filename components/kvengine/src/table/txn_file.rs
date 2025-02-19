@@ -309,7 +309,7 @@ impl TxnFile {
         self.lower_bound() < start || self.upper_bound() > end
     }
 
-    /// `f`: Return false to stop iteration.
+    /// `checker.check()`: Return false to stop iteration.
     #[maybe_async::both]
     pub async fn iter_check_constraint_keys<C: ConstraintChecker>(
         &self,
@@ -496,7 +496,7 @@ impl TxnChunk {
 
     /// Return false to stop outer iteration.
     ///
-    /// `checker`: Return false to stop iteration.
+    /// `checker.check()`: Return false to stop iteration.
     #[maybe_async::both]
     pub async fn iter_check_constraint_keys<C: ConstraintChecker>(
         &self,

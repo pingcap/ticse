@@ -1612,7 +1612,9 @@ impl SnapAccessCore {
         tables
     }
 
-    /// To verify that async `SnapAccess` must be called by async methods.
+    // To ensure that async `SnapAccess` must be called by async methods.
+    // The checking in `IaFile` may be not reached when the block has been
+    // loaded.
     #[inline]
     fn check_sync(&self, cf: usize) {
         if cf == WRITE_CF {
@@ -1846,6 +1848,7 @@ impl Iterator {
     }
 }
 
+/// To check that the key already exists or not.
 struct TxnFileConstraintChecker<'a> {
     already_exist_key: Option<Vec<u8>>,
     item: Item<'a>,
