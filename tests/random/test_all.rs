@@ -404,12 +404,17 @@ fn prepare_cluster(
     let mut keyspace_keys = vec![];
     let mut keyspaces: Vec<u32> = vec![];
     let mut data_keys = vec![];
-    for _ in 0..initial_keyspace_count {
+    let km = cluster.keyspace_manager();
+    for idx in 0..initial_keyspace_count {
         // New keyspace must allocated by keyspace manager to avoid conflicts.
-        let keyspace_id = cluster.keyspace_manager().new_keyspace_id(1);
+        let keyspace_id = if idx == 0 {
+            km.default_keyspace_id()
+        } else {
+            km.new_keyspace_id(1)
+        };
         keyspaces.push(keyspace_id);
-        keyspace_keys.push(ApiV2::get_txn_keyspace_prefix(keyspace_id));
-        keyspace_keys.push(ApiV2::get_txn_keyspace_prefix(keyspace_id + 1));
+        keyspace_keys.push(ApiV2::get_keyspace_prefix_by_id(keyspace_id));
+        keyspace_keys.push(ApiV2::get_keyspace_prefix_by_id(keyspace_id + 1));
         let i_to_key = generate_keyspace_key(keyspace_id);
         for i in 0..rng.gen_range(0..10) {
             data_keys.push(Key::from_raw(&i_to_key(i * 100)).into_encoded());

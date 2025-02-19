@@ -120,7 +120,7 @@ impl RefStore {
 
     pub fn rewrite_keyspace_prefix(&mut self, target_keyspace_id: u32) {
         let old_ref_store = std::mem::take(&mut self.0);
-        let target_prefix = ApiV2::get_txn_keyspace_prefix(target_keyspace_id);
+        let target_prefix = ApiV2::get_keyspace_prefix_by_id(target_keyspace_id);
         let inner = old_ref_store
             .into_iter()
             .map(|(mut k, v)| {
@@ -1442,7 +1442,8 @@ impl ClusterClient {
     pub fn split_keyspaces(&mut self, keyspace_ids: Range<u32>) {
         let mut keys = vec![];
         for keyspace_id in keyspace_ids {
-            let prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+            let prefix = api_version::ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+            // `encode_bytes(b"")` is `0000000000000000F7` which is OK to split.
             keys.push(encode_bytes(&prefix));
         }
         let region = self.pd_client.get_region(keys.first().unwrap()).unwrap();
