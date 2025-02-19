@@ -499,6 +499,11 @@ mod tests {
             OverlapCase {
                 start_key: encode_table_key(keyspace_id, 1, true, b""),
                 end_key: encode_table_key(keyspace_id, 10, true, b""),
+                overlap: false,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 1, true, b""),
+                end_key: encode_table_key(keyspace_id, 10, true, b"0"),
                 overlap: true,
             },
             OverlapCase {
