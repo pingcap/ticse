@@ -393,10 +393,6 @@ impl CloudStoreScanner {
     pub fn next_with_user_meta(&mut self) -> Result<Option<(Key, UserMeta, Value)>> {
         self.next_inner()
     }
-
-    pub fn is_sync(&self) -> bool {
-        self.snap.is_sync()
-    }
 }
 
 #[maybe_async::async_trait]
