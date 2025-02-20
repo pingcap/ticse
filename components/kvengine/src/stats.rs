@@ -299,6 +299,7 @@ pub struct ShardStats {
     pub ready_to_destroy_range: bool,
     pub truncate_ts: Option<u64>,
     pub trim_over_bound: bool,
+    pub manual_major_compaction: bool,
     pub storage_class: StorageClass,
     // Txn File Stats
     pub txn_file_locks: usize,
@@ -595,7 +596,7 @@ impl super::Shard {
         let compaction_cf = priority.as_ref().map_or(0, |x| x.cf());
         let compaction_level = priority.as_ref().map_or(0, |x| x.level());
         let compaction_score = priority.as_ref().map_or(0f64, |x| x.score());
-        let pending_ops = self.pending_ops.read().unwrap();
+        let pending_ops = self.pending_ops.read().unwrap().clone();
         let txn_file_locks = data.lock_txn_files.len();
         let schema_version = data
             .schema_file
@@ -665,6 +666,7 @@ impl super::Shard {
             ready_to_destroy_range: Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data),
             truncate_ts: pending_ops.truncate_ts.map(|x| x.inner()),
             trim_over_bound: pending_ops.trim_over_bound,
+            manual_major_compaction: pending_ops.manual_major_compaction,
             storage_class: pending_ops.storage_class,
             txn_file_locks,
             schema_version,
