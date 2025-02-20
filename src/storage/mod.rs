@@ -254,48 +254,6 @@ macro_rules! check_key_size {
     };
 }
 
-/// These macros help to use existed sync codes when IA is not enabled.
-///
-/// `try_sync(store, get, (key))` will generate:
-///
-/// ```text
-/// if store.is_sync() {
-///     store.get(key)
-/// } else {
-///     store.get_async(key).await
-/// }
-/// ```
-#[macro_export]
-macro_rules! try_sync {
-    ($expr:expr, $fn:ident) => {{
-        if $expr.is_sync() {
-            $expr.$fn()
-        } else {
-            paste::paste! {$expr.[<$fn _async>]().await }
-        }
-    }};
-    ($expr:expr, $fn:ident, ($($args:expr),*)) => {{
-        if $expr.is_sync() {
-            $expr.$fn($($args),*)
-        } else {
-            paste::paste! {$expr.[<$fn _async>]($($args),*).await }
-        }
-    }};
-    ($expr:expr, $fn:ident, ($($args:expr),*), $sample:expr) => {{
-        if $expr.is_sync() {
-            let _guard = $sample.observe_cpu();
-            $expr.$fn($($args),*)
-        } else {
-            let task = async {
-                paste::paste! {$expr.[<$fn _async>]($($args),*).await }
-            };
-            let (cpu_time, res) = $sample.observe_cpu_async(task).await;
-            $sample.add_cpu_time(cpu_time);
-            res
-        }
-    }};
-}
-
 impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
     /// Create a `Storage` from given engine.
     pub fn from_engine<R: FlowStatsReporter>(
@@ -695,13 +653,21 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             bypass_locks,
                             !ctx.get_not_fill_cache(),
                         );
-                        try_sync!(snap_store, get, (&key, &mut statistics), sample)
-                            // map storage::txn::Error -> storage::Error
-                            .map_err(Error::from)
-                            .map(|r| {
-                                KV_COMMAND_KEYREAD_HISTOGRAM_STATIC.get(CMD).observe(1_f64);
-                                r
-                            })
+                        let res = if snap_store.is_sync() {
+                            let _guard = sample.observe_cpu();
+                            snap_store.get(&key, &mut statistics)
+                        } else {
+                            let (cpu_time, res) = sample
+                                .observe_cpu_async(snap_store.get_async(&key, &mut statistics))
+                                .await;
+                            sample.add_cpu_time(cpu_time);
+                            res
+                        };
+                        // map storage::txn::Error -> storage::Error
+                        res.map_err(Error::from).map(|r| {
+                            KV_COMMAND_KEYREAD_HISTOGRAM_STATIC.get(CMD).observe(1_f64);
+                            r
+                        })
                     };
                     metrics::tls_collect_scan_details(CMD, &statistics);
                     metrics::tls_collect_read_flow(
@@ -905,7 +871,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     fill_cache,
                                 );
                                 let mut stat = Statistics::default();
-                                let v = try_sync!(cloud_store, get, (&key, &mut stat));
+                                let v = if cloud_store.is_sync() {
+                                    cloud_store.get(&key, &mut stat)
+                                } else {
+                                    cloud_store.get_async(&key, &mut stat).await
+                                };
                                 statistics.add(&stat);
                                 consumer.consume(
                                     id,
@@ -1052,36 +1022,45 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             !ctx.get_not_fill_cache(),
                         );
                         let mut stats = Statistics::default();
-                        let result =
-                            try_sync!(snap_store, batch_get, (&keys, &mut statistics), sample)
-                                .map_err(Error::from)
-                                .map(|v| {
-                                    let kv_pairs: Vec<_> = v
-                                        .into_iter()
-                                        .zip(keys)
-                                        .enumerate()
-                                        .filter(|&(i, (ref v, ref k))| {
-                                            metrics::tls_collect_read_flow(
-                                                ctx.get_region_id(),
-                                                Some(k.as_encoded()),
-                                                Some(k.as_encoded()),
-                                                &statistics[i],
-                                                buckets.as_ref(),
-                                            );
-                                            stats.add(&statistics[i]);
-                                            !(v.is_ok() && v.as_ref().unwrap().is_none())
-                                        })
-                                        .map(|(_, (v, k))| match v {
-                                            Ok(Some(x)) => Ok((k.into_raw().unwrap(), x)),
-                                            Err(e) => Err(Error::from(e)),
-                                            _ => unreachable!(),
-                                        })
-                                        .collect();
-                                    KV_COMMAND_KEYREAD_HISTOGRAM_STATIC
-                                        .get(CMD)
-                                        .observe(kv_pairs.len() as f64);
-                                    kv_pairs
-                                });
+                        let res = if snap_store.is_sync() {
+                            let _guard = sample.observe_cpu();
+                            snap_store.batch_get(&keys, &mut statistics)
+                        } else {
+                            let (cpu_time, res) = sample
+                                .observe_cpu_async(
+                                    snap_store.batch_get_async(&keys, &mut statistics),
+                                )
+                                .await;
+                            sample.add_cpu_time(cpu_time);
+                            res
+                        };
+                        let result = res.map_err(Error::from).map(|v| {
+                            let kv_pairs: Vec<_> = v
+                                .into_iter()
+                                .zip(keys)
+                                .enumerate()
+                                .filter(|&(i, (ref v, ref k))| {
+                                    metrics::tls_collect_read_flow(
+                                        ctx.get_region_id(),
+                                        Some(k.as_encoded()),
+                                        Some(k.as_encoded()),
+                                        &statistics[i],
+                                        buckets.as_ref(),
+                                    );
+                                    stats.add(&statistics[i]);
+                                    !(v.is_ok() && v.as_ref().unwrap().is_none())
+                                })
+                                .map(|(_, (v, k))| match v {
+                                    Ok(Some(x)) => Ok((k.into_raw().unwrap(), x)),
+                                    Err(e) => Err(Error::from(e)),
+                                    _ => unreachable!(),
+                                })
+                                .collect();
+                            KV_COMMAND_KEYREAD_HISTOGRAM_STATIC
+                                .get(CMD)
+                                .observe(kv_pairs.len() as f64);
+                            kv_pairs
+                        });
                         (result, stats)
                     };
                     metrics::tls_collect_scan_details(CMD, &stats);
