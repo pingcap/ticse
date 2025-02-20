@@ -1579,7 +1579,6 @@ impl<'a> PeerMsgHandler<'a> {
                 return;
             }
         }
-
         info!(
             "{} propose update schema file {}",
             tag,

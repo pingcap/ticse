@@ -490,9 +490,9 @@ impl ShardMeta {
         if cs.get_property_key() == STORAGE_CLASS_KEY {
             let sc = StorageClass::unmarshal(Some(&cs.property_value));
             let sm_sc = self.get_storage_class();
-            // If the storage class of the cs is standard, do not set the storage class
-            // property to the shard meta. In this case, if the storage class of the shard
-            // meta is not specified, and the cs is duplicated.
+            // If the cs storage class is standard, do not set the storage class property to
+            // the shard meta. In this case, if the storage class of the shard meta is
+            // unspecified, and this cs is duplicated.
             if sc == StorageClass::Standard {
                 return !sm_sc.is_specified();
             }

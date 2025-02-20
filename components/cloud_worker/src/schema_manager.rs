@@ -691,8 +691,6 @@ impl SchemaManager {
         for shard_stats in keyspace_shard_stats {
             let start_key = shard_stats.start.to_vec();
             let end_key = shard_stats.end.to_vec();
-            // The schema file may be overwritten to remove tables that have been converted
-            // to standard storage class, and the schema file id may change.
             if schema_file.overlap(&start_key, &end_key, keyspace_id)
                 && cur_schema_version > shard_stats.schema_version
             {
@@ -794,7 +792,7 @@ impl SchemaManager {
             schemas.push(table_info_to_schema(&ti));
         }
         // The remaining previously unprocessed completed standard tables in the set,
-        // whose versions have not changed, also need to be processed.
+        // and these tables have not changed, also need to be processed.
         for table_id in completed_standard_tables {
             if let Some(old_schema) = old_storage_class_schemas.get(&table_id) {
                 remove_standard_from_old_schema(old_schema, &mut schemas, &mut to_be_removed);

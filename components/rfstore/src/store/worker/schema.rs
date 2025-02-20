@@ -168,6 +168,9 @@ impl SchemaRunner {
                     }
                 }
                 let current = shard.get_storage_class();
+                // If the cs storage class is standard, do not set the storage class property to
+                // shard. In this case, if the shard storage class is unspecified, and the
+                // standard storage class has been updated.
                 let finish_updating_storage_class = if storage_class == StorageClass::Standard {
                     !current.is_specified()
                 } else {
