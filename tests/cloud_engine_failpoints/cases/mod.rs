@@ -5,8 +5,10 @@ use std::sync::atomic::AtomicU16;
 use rand::Rng;
 use tikv_util::info;
 
+mod test_async_io;
 mod test_compaction;
 mod test_merge;
+mod test_split_region;
 mod test_stats;
 mod test_trim_over_bound;
 
