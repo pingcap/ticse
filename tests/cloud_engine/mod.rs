@@ -15,7 +15,6 @@ use hyper::{Body, Request};
 use kvengine::ShardStats;
 use kvproto::{kvrpcpb::UnsafeDestroyRangeRequest, metapb::Store};
 use pd_client::PdClient;
-use rand::{thread_rng, Rng};
 use security::SecurityConfig;
 use test_cloud_server::{client::ClusterClient, try_wait, ServerCluster};
 use test_pd_client::TestPdClient;
@@ -91,7 +90,9 @@ pub(crate) fn i_to_key_v1(i: usize) -> Vec<u8> {
 
 /// `value_len` should be factor of 8.
 pub(crate) fn random_value(value_len: usize) -> Vec<u8> {
-    let mut rng = thread_rng();
+    assert_eq!(value_len & 0x7, 0);
+    use rand::Rng;
+    let mut rng = rand::thread_rng();
     let batch = value_len >> 3;
     (0..batch)
         .flat_map(|_| rng.gen::<u64>().to_le_bytes())

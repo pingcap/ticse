@@ -2,6 +2,7 @@
 
 use std::{sync::atomic::Ordering, time::Duration};
 
+use schema::schema::StorageClass;
 use test_cloud_server::{
     client::ClusterTxnClient,
     keyspace::{make_row_key, ClusterKeyspaceClient, KeyspaceManager},
@@ -38,7 +39,7 @@ pub fn spawn_drop_table(
             DROP_TABLE_COUNTER.fetch_add(1, Ordering::Relaxed);
 
             // Add a new table to keep number of tables.
-            // FIXME: build schema
+            // FIXME: copy the storage class & build schema.
             client
                 .keyspace_manager()
                 .get_keyspace_meta(keyspace_id)
@@ -46,7 +47,7 @@ pub fn spawn_drop_table(
                 .new_table(
                     true,
                     table_meta.is_schema_enabled(),
-                    table_meta.storage_class(),
+                    StorageClass::default(),
                 );
             TABLE_COUNTER.fetch_add(1, Ordering::Relaxed);
 

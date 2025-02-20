@@ -357,6 +357,7 @@ impl KeyspaceMeta {
             let table_id = table.id();
             let storage_class = (options.storage_class_fn)(table_id);
             table.set_storage_class(storage_class);
+            info!("keyspace manager: create table"; "keyspace" => keyspace_id, "meta" => ?table);
             tables.insert(table_id, table);
 
             if is_schema_enabled || storage_class.is_specified() {

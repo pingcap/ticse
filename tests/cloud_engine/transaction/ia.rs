@@ -1,7 +1,5 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-//! Test cases ref: src/storage/mod.rs, mod tests
-
 use std::{assert_matches::assert_matches, convert::TryInto, time::Duration};
 
 use bytes::Bytes;
@@ -52,6 +50,7 @@ fn test_get_put(#[case] enable_ia: bool, #[case] write_method: TxnWriteMethod) {
     let ts0 = client.get_ts().into_inner();
     let v0 = client.get_key_version(&key, ts0).unwrap().unwrap();
 
+    // Prewrite:
     let start_ts = client.get_ts();
     let mutation = make_put(key.clone(), val.clone());
     let txn_muts = block_on(TxnMutations::build(
@@ -65,16 +64,18 @@ fn test_get_put(#[case] enable_ia: bool, #[case] write_method: TxnWriteMethod) {
         .unwrap();
     let commit_ts = client.get_ts();
 
-    // "get" advance the min_commit_ts.
+    // "get" advance the min_commit_ts:
     let ts2 = client.get_ts().into_inner();
     let v = client.get_key_version(&key, ts2).unwrap();
     assert_eq!(v.as_ref(), Some(&v0));
 
+    // Commit:
     let new_commit_ts = client
         .kv_commit(txn_muts.clone(), start_ts, commit_ts)
         .unwrap();
     assert!(new_commit_ts > commit_ts);
 
+    // Verify:
     let v = client.get_key_version(&key, ts2).unwrap();
     assert_eq!(v.as_ref(), Some(&v0));
     let v = client
@@ -108,6 +109,7 @@ fn test_get_put_pessimistic(#[case] enable_ia: bool) {
         let txn_client = cluster.new_txn_client().await;
 
         let mut tx = txn_client.begin_pessimistic().await.unwrap();
+        // Lock:
         let v = tx.get_for_update(key.clone()).await.unwrap().unwrap();
         assert_eq!(v, v0);
 
@@ -203,6 +205,7 @@ fn test_write_conflict(#[case] enable_ia: bool, #[case] write_method: TxnWriteMe
 
     let ts0 = client.get_ts();
 
+    // Write:
     let mutation = make_put(key.clone(), val.clone());
     let txn_muts = block_on(TxnMutations::build(
         vec![mutation.clone()],
@@ -219,6 +222,7 @@ fn test_write_conflict(#[case] enable_ia: bool, #[case] write_method: TxnWriteMe
         .kv_commit(txn_muts.clone(), start_ts, commit_ts)
         .unwrap();
 
+    // Another write:
     let err = client
         .kv_prewrite(key.clone(), None, txn_muts.clone(), ts0)
         .unwrap_err();
@@ -255,6 +259,7 @@ fn test_write_conflict_pessimistic(#[case] enable_ia: bool) {
             .unwrap();
         tx.commit().await.unwrap();
 
+        // Concurrent "v = v + 1":
         let mut handles = Vec::with_capacity(CONCURRENCY);
         for _ in 0..CONCURRENCY {
             let cli = txn_client.inner.clone();
@@ -283,6 +288,7 @@ fn test_write_conflict_pessimistic(#[case] enable_ia: bool) {
         }
         try_join_all(handles).await.unwrap();
 
+        // Verify:
         let ts = txn_client.current_timestamp().await.unwrap();
         let mut snapshot = txn_client.snapshot(ts, TransactionOptions::default());
         let v = snapshot.get(key.clone()).await.unwrap().unwrap();
@@ -315,6 +321,7 @@ fn test_insert(#[case] enable_ia: bool, #[case] write_method: TxnWriteMethod) {
     });
 
     {
+        // Insert:
         let key = Bytes::from(gen_key(100));
         let val = Bytes::from("v100");
         let mutation = make_insert(key.clone(), val.clone());
@@ -331,6 +338,7 @@ fn test_insert(#[case] enable_ia: bool, #[case] write_method: TxnWriteMethod) {
     }
 
     {
+        // Another insert:
         let key = Bytes::from(gen_key(1000));
         let val = Bytes::from("v1000");
         let mutation = make_insert(key.clone(), val.clone());
@@ -485,6 +493,10 @@ fn test_resolve_pessimistic_lock(#[case] enable_ia: bool, #[case] use_cleanup: b
 
     client.verify_data_with_ref_store();
 }
+
+// TODO: test_unsafe_destroy_range
+// TODO: test_mvcc_by_key
+// TODO: test_mvcc_by_start_ts
 
 fn prepare_cluster(
     enable_ia: bool,

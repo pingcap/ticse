@@ -16,12 +16,12 @@ pub struct TableMeta {
     /// It is set to `false` when the table is being "load_data" after
     /// "destroy_table".
     is_available: AtomicBool,
-
     /// `is_schema_enabled` indicates whether the table is schema awareness.
     /// It is set to `true` when writes table data, mainly used for columnar
     /// test.
     is_schema_enabled: AtomicBool,
-
+    /// `storage_class` indicates the expected storage class of table. Used to
+    /// verify consistency with `Shard`.
     storage_class: AtomicU8,
 }
 

@@ -25,6 +25,7 @@ use test_cloud_server::{
     ServerClusterBuilder, TikvWorkerOptions, IA_DISK_CAP_DEF, IA_FREQ_UPDATE_INTERVAL_DEF,
     IA_MEM_CAP_DEF,
 };
+use test_cloud_server::keyspace::make_row_key;
 use test_pd_client::{PdClientExt, PdWrapper};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
@@ -419,16 +420,23 @@ fn prepare_cluster(
     let mut keyspace_keys = vec![];
     let mut keyspaces: Vec<u32> = vec![];
     let mut data_keys = vec![];
+    let mut next_table_id = 1; // Table id is global unique. See `TableMeta::new`.
     for _ in 0..initial_keyspace_count {
         // New keyspace must allocated by keyspace manager to avoid conflicts.
         let keyspace_id = cluster.keyspace_manager().new_keyspace_id(1);
         keyspaces.push(keyspace_id);
         keyspace_keys.push(ApiV2::get_txn_keyspace_prefix(keyspace_id));
         keyspace_keys.push(ApiV2::get_txn_keyspace_prefix(keyspace_id + 1));
-        let i_to_key = generate_keyspace_key(keyspace_id);
-        for i in 0..rng.gen_range(0..10) {
-            data_keys.push(Key::from_raw(&i_to_key(i * 100)).into_encoded());
+
+        for _ in 0..INITIAL_TABLE_COUNT {
+            let table_id = next_table_id;
+            next_table_id += 1;
+            for i in 0..rng.gen_range(0..10) {
+                let key = make_row_key(keyspace_id, table_id, &gen_row_key_suffix(i * 100));
+                data_keys.push(Key::from_raw(&key).into_encoded());
+            }
         }
+
         let cfg = KeyspaceEncryptionConfig { enabled: rng.gen() };
         match pd_client.set_keyspace_encryption(keyspace_id, cfg) {
             Ok(_) => {}
@@ -568,6 +576,8 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count i
     check_load_data();
     check_gc();
     check_drop_table();
+
+    // TODO: check storage class property.
 
     records_cnt
 }
