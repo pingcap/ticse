@@ -25,7 +25,8 @@ use pd_client::PdClient;
 use protobuf::Message;
 use raft_proto::{eraftpb, eraftpb::Entry};
 use rfengine::{
-    iterator::WalIterator, RaftLogOp, RfEngine, RAFT_STATE_KEY_BYTE, TRUNCATE_ALL_INDEX,
+    iterator::WalIterator, RaftLogOp, RfEngine, RAFT_STATE_KEY_BYTE, REGION_META_KEY_BYTE,
+    TRUNCATE_ALL_INDEX,
 };
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::store::{
@@ -65,6 +66,7 @@ pub struct RegionProgress {
     pub synced_index: u64,
     pub commit_index: u64,
     pub truncated_index: u64,
+    pub version: u64,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -107,7 +109,7 @@ pub struct MergedEngine {
     manifest: Manifest,
     region_progresses: HashMap<u64, RegionProgress>,
     store_progresses: HashMap<u64, StoreProgress>,
-    updated_regions: HashSet<u64>,
+    updated_regions: HashMap<u64, u64>, // region_id -> region_version
     raft: RfEngine,
     kv: kvengine::Engine,
     recover_handler: RecoverHandler,
@@ -175,7 +177,7 @@ impl MergedEngine {
             manifest,
             region_progresses,
             store_progresses,
-            updated_regions: HashSet::new(),
+            updated_regions: HashMap::new(),
             raft,
             kv,
             recover_handler,
@@ -238,6 +240,7 @@ impl MergedEngine {
                 )
                 .max(RAFT_INIT_LOG_INDEX);
                 region_progress.truncated_index = truncated_index;
+                region_progress.version = region_version;
                 // merge states
                 let mut batch = rfengine::WriteBatch::new();
                 origin.iterate_peer_states(peer_id, false, |k, v| {
@@ -295,6 +298,7 @@ impl MergedEngine {
             region_progress.truncated_index = merged_raft
                 .get_truncated_index(region_id)
                 .unwrap_or(RAFT_INIT_LOG_INDEX);
+            region_progress.version = region_version;
         }
 
         Ok(region_progersses)
@@ -454,6 +458,22 @@ impl MergedEngine {
                         }
                     }
                 }
+                if let Some(v) =
+                    origin_wb.get_latest_state(peer_id, region_id, &[REGION_META_KEY_BYTE])
+                {
+                    if !v.is_empty() {
+                        let mut region_local_state =
+                            kvproto::raft_serverpb::RegionLocalState::new();
+                        region_local_state.merge_from_bytes(v).unwrap();
+                        let new_version = region_local_state
+                            .get_region()
+                            .get_region_epoch()
+                            .get_version();
+                        if progress.version < new_version {
+                            progress.version = new_version;
+                        }
+                    }
+                }
                 origin_wb.read_peer_logs(peer_id, |logs| {
                     for log_op in logs {
                         if let Some(existing_op) = progress.entries.get(&log_op.index) {
@@ -464,7 +484,7 @@ impl MergedEngine {
                         progress.entries.insert(log_op.index, log_op.clone());
                     }
                 });
-                self.updated_regions.insert(region_id);
+                self.updated_regions.insert(region_id, progress.version);
             }
         }
         let store_progress = self.store_progresses.entry(store_id).or_default();
@@ -494,7 +514,12 @@ impl MergedEngine {
             router: None,
             destroying: &mut destroying,
         };
-        let updated_regions: Vec<u64> = self.updated_regions.iter().copied().collect();
+        let mut updated_regions_with_ver: Vec<(u64, u64)> = self.updated_regions.drain().collect();
+        updated_regions_with_ver.sort_by_key(|(_, version)| *version);
+        let updated_regions = updated_regions_with_ver
+            .iter()
+            .map(|(region_id, _)| *region_id)
+            .collect::<Vec<_>>();
         self.sync_merged_for_regions(&mut ctx, &updated_regions)?;
         let mut raft_wb = rfengine::WriteBatch::new();
         for updated_region in updated_regions {
