@@ -88,15 +88,11 @@ pub(crate) fn i_to_key_v1(i: usize) -> Vec<u8> {
     format!("m_{:08}", i).into_bytes()
 }
 
-/// `value_len` should be factor of 8.
 pub(crate) fn random_value(value_len: usize) -> Vec<u8> {
-    assert_eq!(value_len & 0x7, 0);
-    use rand::Rng;
-    let mut rng = rand::thread_rng();
-    let batch = value_len >> 3;
-    (0..batch)
-        .flat_map(|_| rng.gen::<u64>().to_le_bytes())
-        .collect()
+    use rand::RngCore as _;
+    let mut value = vec![0u8; value_len];
+    rand::thread_rng().fill_bytes(value.as_mut_slice());
+    value
 }
 
 pub(crate) async fn request_major_compact_on_store(
