@@ -968,6 +968,22 @@ impl EngineCore {
 
     fn apply_update_storage_class(&self, shard: &Shard, cs: &ChangeSet) {
         assert_eq!(cs.get_property_key(), STORAGE_CLASS_KEY);
+        if !cs.ln_tables.is_empty() {
+            let old_data = shard.get_data();
+            let mut scf_builder = ShardCfBuilder::new(WRITE_CF);
+            for level in &old_data.cfs[WRITE_CF].levels {
+                for old_tbl in level.tables.as_ref() {
+                    let new_tbl = cs.ln_tables.get(&old_tbl.id()).unwrap().clone();
+                    scf_builder.add_table(new_tbl, level.level);
+                }
+            }
+            let new_cf = scf_builder.build();
+            let mut new_cfs = old_data.cfs.clone();
+            new_cfs[WRITE_CF] = new_cf;
+            let mut builder = ShardDataBuilder::new(old_data);
+            builder.set_cfs(new_cfs);
+            shard.set_data(builder.build());
+        }
         let sc = StorageClass::unmarshal(Some(cs.get_property_value()));
         // The standard storage class only reloads files, but does not set the storage
         // class property.
@@ -988,22 +1004,6 @@ impl EngineCore {
                 sc,
                 cs.ln_tables.len(),
             );
-        }
-        if !cs.ln_tables.is_empty() {
-            let old_data = shard.get_data();
-            let mut scf_builder = ShardCfBuilder::new(WRITE_CF);
-            for level in &old_data.cfs[WRITE_CF].levels {
-                for old_tbl in level.tables.as_ref() {
-                    let new_tbl = cs.ln_tables.get(&old_tbl.id()).unwrap().clone();
-                    scf_builder.add_table(new_tbl, level.level);
-                }
-            }
-            let new_cf = scf_builder.build();
-            let mut new_cfs = old_data.cfs.clone();
-            new_cfs[WRITE_CF] = new_cf;
-            let mut builder = ShardDataBuilder::new(old_data);
-            builder.set_cfs(new_cfs);
-            shard.set_data(builder.build());
         }
     }
 
