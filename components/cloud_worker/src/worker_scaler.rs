@@ -651,6 +651,7 @@ impl WorkerScaler {
 
     async fn maybe_clean_up(&self, task_id: &str) {
         info!("try to clean up {}", task_id);
+        /*
         let pod_name = new_worker_pod_name(task_id);
         let pod = self.pod_api.get(&pod_name).await;
         if let Err(err) = pod {
@@ -661,6 +662,7 @@ impl WorkerScaler {
         if pod.status.is_none() || pod.status.clone().unwrap().phase.unwrap() != "Running" {
             return;
         }
+        */
 
         let locked_worker_pod = self.pods_map.get_mut(task_id).unwrap().clone();
         let mut worker_pod = locked_worker_pod.write().await;
