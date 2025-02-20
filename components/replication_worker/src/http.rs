@@ -29,7 +29,6 @@ struct ChangefeedItem {
 struct ChangefeedRequest {
     changefeed_id: Option<String>,
     replica_config: Option<ReplicaConfig>,
-    keyspace_id: u32,
     sink_uri: String,
     start_ts: Option<u64>,
     target_ts: Option<u64>,
@@ -47,7 +46,6 @@ struct ChangefeedResponse {
     error: Option<ErrorInfo>,
     id: String,
     resolved_ts: u64,
-    keyspace_id: u32,
     sink_uri: String,
     start_ts: u64,
     state: String,
@@ -81,18 +79,40 @@ impl ReplicationWorker {
     }
 
     pub async fn handle_http_request(&self, req: Request<Body>) -> Result<Response<Body>> {
+        let keyspace_id = {
+            if let Some(keyspace_str) = extract_param(req.uri(), "keyspace_id") {
+                match keyspace_str.parse::<u64>() {
+                    Ok(keyspace_id) => keyspace_id,
+                    Err(_) => {
+                        return Ok(Self::error_response(
+                            StatusCode::BAD_REQUEST,
+                            "Invalid keyspace_id",
+                            "CDC:ErrInvalidParam",
+                        ));
+                    }
+                }
+            } else {
+                return Ok(Self::error_response(
+                    StatusCode::BAD_REQUEST,
+                    "keyspace_id is required",
+                    "CDC:ErrInvalidParam",
+                ));
+            }
+        };
         let response = match (req.method(), req.uri().path()) {
-            (&Method::GET, "/cdc/api/v2/changefeeds") => Self::handle_list_changefeeds(req.uri()),
+            (&Method::GET, "/cdc/api/v2/changefeeds") => {
+                Self::handle_list_changefeeds(keyspace_id, req.uri())
+            }
             (&Method::GET, path) if path.starts_with("/cdc/api/v2/changefeeds/") => {
-                Self::handle_get_changefeed(path)
+                Self::handle_get_changefeed(keyspace_id, path)
             }
             (&Method::POST, "/cdc/api/v2/changefeeds") => {
                 let body_bytes = hyper::body::to_bytes(req.into_body()).await?;
-                Self::handle_create_changefeed(&body_bytes)
+                Self::handle_create_changefeed(keyspace_id, &body_bytes)
             }
 
             (&Method::DELETE, path) if path.starts_with("/cdc/api/v2/changefeeds/") => {
-                Self::handle_delete_changefeed(path)
+                Self::handle_delete_changefeed(keyspace_id, path)
             }
 
             _ => Self::error_response(
@@ -105,7 +125,7 @@ impl ReplicationWorker {
         Ok(response)
     }
 
-    fn handle_delete_changefeed(path: &str) -> Response<Body> {
+    fn handle_delete_changefeed(_keyspace_id: u64, path: &str) -> Response<Body> {
         if let Some(_change_id) = path.strip_prefix("/cdc/api/v2/changefeeds/") {
             // TODO: Implement actual deletion logic
             Response::builder()
@@ -121,13 +141,7 @@ impl ReplicationWorker {
         }
     }
 
-    fn handle_list_changefeeds(uri: &hyper::Uri) -> Response<Body> {
-        fn extract_state_param(uri: &hyper::Uri) -> Option<&str> {
-            uri.query()
-                .and_then(|q| q.split('&').find(|p| p.starts_with("state=")))
-                .map(|p| p.split('=').nth(1).unwrap_or(""))
-        }
-
+    fn handle_list_changefeeds(_keyspace_id: u64, uri: &hyper::Uri) -> Response<Body> {
         fn is_valid_state(state: &str) -> bool {
             matches!(
                 state,
@@ -135,15 +149,16 @@ impl ReplicationWorker {
             )
         }
 
-        let state = extract_state_param(uri).unwrap_or("normal");
-        if !state.is_empty() && !is_valid_state(state) {
-            return Self::error_response(
-                StatusCode::BAD_REQUEST,
-                "Invalid state parameter",
-                "CDC:ErrInvalidParam",
-            );
+        let state = extract_param(uri, "state");
+        if let Some(state) = state {
+            if !is_valid_state(state) {
+                return Self::error_response(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid state parameter",
+                    "CDC:ErrInvalidParam",
+                );
+            }
         }
-
         // TODO: Implement actual filtering based on state
         let response = ChangefeedListResponse {
             total: 2,
@@ -171,7 +186,7 @@ impl ReplicationWorker {
             .unwrap()
     }
 
-    fn handle_get_changefeed(path: &str) -> Response<Body> {
+    fn handle_get_changefeed(_keyspace_id: u64, path: &str) -> Response<Body> {
         if let Some(changefeed_id) = path.strip_prefix("/cdc/api/v2/changefeeds/") {
             if changefeed_id.is_empty() {
                 return Self::error_response(
@@ -191,7 +206,6 @@ impl ReplicationWorker {
                 error: None,
                 id: changefeed_id.to_string(),
                 resolved_ts: 439749918821711874,
-                keyspace_id: 1,
                 sink_uri: "blackhole://".to_string(),
                 start_ts: 439749918821711874,
                 state: "normal".to_string(),
@@ -211,20 +225,13 @@ impl ReplicationWorker {
         }
     }
 
-    fn handle_create_changefeed(body_bytes: &[u8]) -> Response<Body> {
+    fn handle_create_changefeed(_keyspace_id: u64, body_bytes: &[u8]) -> Response<Body> {
         match serde_json::from_slice::<ChangefeedRequest>(body_bytes) {
             Ok(changefeed_req) => {
                 if changefeed_req.sink_uri.is_empty() {
                     return Self::error_response(
                         StatusCode::BAD_REQUEST,
                         "sink_uri is required",
-                        "CDC:ErrInvalidRequestBody",
-                    );
-                }
-                if changefeed_req.keyspace_id == 0 {
-                    return Self::error_response(
-                        StatusCode::BAD_REQUEST,
-                        "keyspace_id is required",
                         "CDC:ErrInvalidRequestBody",
                     );
                 }
@@ -248,7 +255,6 @@ impl ReplicationWorker {
                     error: None,
                     id: changefeed_req.changefeed_id.unwrap_or_default(),
                     resolved_ts: 0,
-                    keyspace_id: changefeed_req.keyspace_id,
                     sink_uri: changefeed_req.sink_uri,
                     start_ts: changefeed_req.start_ts.unwrap_or(0),
                     state: "normal".to_string(),
@@ -269,6 +275,14 @@ impl ReplicationWorker {
     }
 }
 
+fn extract_param<'a>(uri: &'a hyper::Uri, key: &str) -> Option<&'a str> {
+    uri.query().and_then(|q| {
+        q.split('&')
+            .find(|p| p.starts_with(key))
+            .map(|p| p.split('=').nth(1).unwrap_or(""))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use hyper::http::request;
@@ -287,11 +301,10 @@ mod tests {
         let worker = ReplicationWorker::new_test();
         let req = request::Builder::new()
             .method(Method::POST)
-            .uri("/cdc/api/v2/changefeeds")
+            .uri("/cdc/api/v2/changefeeds?keyspace_id=1")
             .body(Body::from(
                 r#"{
                     "changefeed_id": "test1",
-                    "keyspace_id": 1,
                     "sink_uri": "blackhole://"
                 }"#,
             ))
@@ -306,7 +319,7 @@ mod tests {
         let worker = ReplicationWorker::new_test();
         let req = request::Builder::new()
             .method(Method::GET)
-            .uri("/cdc/api/v2/changefeeds?state=normal")
+            .uri("/cdc/api/v2/changefeeds?keyspace_id=1&state=normal")
             .body(Body::empty())
             .unwrap();
 
@@ -319,7 +332,7 @@ mod tests {
         let worker = ReplicationWorker::new_test();
         let req = request::Builder::new()
             .method(Method::GET)
-            .uri("/cdc/api/v2/changefeeds/test1")
+            .uri("/cdc/api/v2/changefeeds/test1?keyspace_id=1")
             .body(Body::empty())
             .unwrap();
 
@@ -332,7 +345,7 @@ mod tests {
         let worker = ReplicationWorker::new_test();
         let req = request::Builder::new()
             .method(Method::DELETE)
-            .uri("/cdc/api/v2/changefeeds/test1")
+            .uri("/cdc/api/v2/changefeeds/test1?keyspace_id=1")
             .body(Body::empty())
             .unwrap();
 
@@ -343,11 +356,50 @@ mod tests {
     #[tokio::test]
     async fn test_invalid_request() {
         let worker = ReplicationWorker::new_test();
+        // Missing keyspace_id for list changefeeds
+        let req = request::Builder::new()
+            .method(Method::GET)
+            .uri("/cdc/api/v2/changefeeds")
+            .body(Body::empty())
+            .unwrap();
+        let resp = worker.handle_http_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
+        // Missing keyspace_id for get changefeed
+        let req = request::Builder::new()
+            .method(Method::GET)
+            .uri("/cdc/api/v2/changefeeds/test1")
+            .body(Body::empty())
+            .unwrap();
+        let resp = worker.handle_http_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Missing keyspace_id for create changefeed
+        let req = request::Builder::new()
+            .method(Method::POST)
+            .uri("/cdc/api/v2/changefeeds")
+            .body(Body::from(
+                r#"{
+                "changefeed_id": "test1",
+                "sink_uri": "blackhole://"
+            }"#,
+            ))
+            .unwrap();
+        let resp = worker.handle_http_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Missing keyspace_id for delete changefeed
+        let req = request::Builder::new()
+            .method(Method::DELETE)
+            .uri("/cdc/api/v2/changefeeds/test1")
+            .body(Body::empty())
+            .unwrap();
+        let resp = worker.handle_http_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         // Invalid state parameter
         let req = request::Builder::new()
             .method(Method::GET)
-            .uri("/cdc/api/v2/changefeeds?state=invalid")
+            .uri("/cdc/api/v2/changefeeds?keyspace_id=1&state=invalid")
             .body(Body::empty())
             .unwrap();
         let resp = worker.handle_http_request(req).await.unwrap();
@@ -356,7 +408,7 @@ mod tests {
         // Invalid changefeed ID format
         let req = request::Builder::new()
             .method(Method::GET)
-            .uri("/cdc/api/v2/changefeeds/")
+            .uri("/cdc/api/v2/changefeeds/?keyspace_id=1")
             .body(Body::empty())
             .unwrap();
         let resp = worker.handle_http_request(req).await.unwrap();
@@ -365,7 +417,7 @@ mod tests {
         // Missing required field in create request
         let req = request::Builder::new()
             .method(Method::POST)
-            .uri("/cdc/api/v2/changefeeds")
+            .uri("/cdc/api/v2/changefeeds?keyspace_id=1")
             .body(Body::from("{}"))
             .unwrap();
         let resp = worker.handle_http_request(req).await.unwrap();
