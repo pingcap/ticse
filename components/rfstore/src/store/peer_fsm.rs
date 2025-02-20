@@ -15,6 +15,7 @@ use std::{
 use bytes::Buf;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
+use futures::executor::block_on;
 use kvengine::{
     table::columnar::SchemaFile, CheckMergeResult, IdVer, Shard, TruncateTs, DEL_PREFIXES_KEY,
     MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE,
@@ -39,7 +40,9 @@ use schema::schema::StorageClass;
 use tikv_util::{
     box_err,
     codec::bytes::decode_bytes,
-    debug, error, info,
+    debug, error,
+    future::paired_future_callback,
+    info,
     store::{find_peer, is_learner, region_on_same_stores},
     time::duration_to_sec,
     trace, warn,
@@ -2349,10 +2352,31 @@ impl<'a> PeerMsgHandler<'a> {
         // rather than peer. So a quorum stores of source region should also be
         // the quorum stores of target region. Otherwise we need to enable
         // proposal forwarding.
+        let (cb, fut) = paired_future_callback();
+        let callback = Callback::write(Box::new(move |res| {
+            cb(res);
+        }));
         self.ctx.global.router.send(
             target_id,
-            PeerMsg::RaftCommand(RaftCommand::new(request, Callback::None)),
+            PeerMsg::RaftCommand(RaftCommand::new(request, callback)),
         );
+        let res = match block_on(fut) {
+            Ok(res) => res,
+            Err(e) => {
+                error!("failed to schedule merge, canceled";
+                    "tag" => self.peer.tag(),
+                    "err" => %e,
+                );
+                return Err(box_err!("failed to schedule merge, canceled"));
+            }
+        };
+        if res.response.get_header().has_error() {
+            error!("failed to schedule merge";
+                "tag" => self.peer.tag(),
+                "err" => ?res.response.get_header().get_error(),
+            );
+            return Err(box_err!("failed to schedule merge"));
+        }
         Ok(())
     }
 
