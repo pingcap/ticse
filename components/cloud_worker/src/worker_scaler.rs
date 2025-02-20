@@ -52,6 +52,8 @@ const LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM: f64 = 46.0;
 
 const NETWORK_PROTOCOL: &str = "TCP";
 
+const WORKER_SCALER_QUERY_FAILURES_LIMIT: usize = 10;
+
 pub const LOAD_DATA_WORKER_ENV: &str = "TIKV_LOAD_DATA_WORKER";
 pub const LOAD_DATA_WORKER_WORKER_NUM_ENV: &str = "TIKV_LOAD_DATA_WORKER_WORKER_NUM_ENV";
 
@@ -144,6 +146,7 @@ pub(crate) struct WorkerPod {
     flushed_files: usize,
     created_files: usize,
     ingested_regions: usize,
+    query_failures: usize,
 }
 
 impl WorkerPod {
@@ -223,6 +226,10 @@ impl WorkerPod {
             WORKER_SCALER_QUERY_FAILURES_COUNTER_VEC
                 .with_label_values(&[&self.name])
                 .inc();
+            self.query_failures += 1;
+            if self.query_failures > WORKER_SCALER_QUERY_FAILURES_LIMIT {
+                self.canceled = true;
+            }
         }
         if self.finished_at > 0 {
             let finished_duration = now_timestamp - self.finished_at;
@@ -628,7 +635,7 @@ impl WorkerScaler {
         worker_pod_name: &str,
         worker_addr: &str,
     ) -> Option<Vec<LoadTaskStates>> {
-        for _ in 0..18 {
+        for _ in 0..3 {
             let tasks = self.get_pod_task_states(worker_pod_name, worker_addr).await;
             if tasks.is_some() {
                 return tasks;
@@ -637,7 +644,7 @@ impl WorkerScaler {
                 "{} can't get tasks with addr {}",
                 worker_pod_name, worker_addr
             );
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
         None
     }

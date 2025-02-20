@@ -139,6 +139,11 @@ impl Dispatcher {
             .min(MAX_CREATE_FILE_CONCURRENCY_PER_WORKER);
         let ingest_concurrency = (TOTAL_INGEST_CONCURRENCY / building_worker_nums as usize)
             .min(MAX_INGEST_CONCURRENCY_PER_WORKER);
+
+        info!(
+            "{} run dispatcher, flush_file_concurrency: {}, create_file_concurrency: {}, ingest_concurrency: {}",
+            task_ctx.task_id, flush_file_concurrency, create_file_concurrency, ingest_concurrency
+        );
         Self {
             config,
             ctx,
