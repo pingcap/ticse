@@ -599,9 +599,10 @@ where
             ));
         }
         let force = query_pairs.get("force").map(|x| x.as_ref()) == Some("true");
-        let direct = query_pairs.get("direct").map(|x| x.as_ref()) == Some("false");
+        let direct = query_pairs.get("direct").map(|x| x.as_ref()) == Some("true");
+        let clear = query_pairs.get("clear").map(|x| x.as_ref()) == Some("true");
         let syncer =
-            raftstore::store::UnsafeRecoveryExecutePlanSyncer::new_no_report(region_id, force, direct);
+            raftstore::store::UnsafeRecoveryExecutePlanSyncer::new_no_report(region_id, force, direct, clear);
         let msg = raftstore::store::msg::SignificantMsg::UnsafeRecoveryDestroy(syncer.clone());
         if let Err(err) = router.significant_send(region_id, msg) {
             return Ok(make_response(
