@@ -523,10 +523,18 @@ impl MergedEngine {
         let mut new_regions = vec![];
         let merged_store_id = self.ctx.config.merged_store_id;
         for &updated_region in updated_regions {
-            if self.raft.get_truncated_index(updated_region).is_none() {
-                // newly split region is handled after parent regions.
-                new_regions.push(updated_region);
-                continue;
+            match self.raft.get_truncated_index(updated_region) {
+                Some(truncated_idx) => {
+                    if truncated_idx == TRUNCATE_ALL_INDEX {
+                        // region is merged.
+                        continue;
+                    }
+                }
+                None => {
+                    // newly split region is handled after parent regions.
+                    new_regions.push(updated_region);
+                    continue;
+                }
             }
             let progress = self.region_progresses.get_mut(&updated_region).unwrap();
             let low = progress.synced_index.max(RAFT_INIT_LOG_INDEX) + 1;
