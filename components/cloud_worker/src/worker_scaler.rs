@@ -878,7 +878,7 @@ mod tests {
 
     use crate::worker_scaler::{
         new_worker_pod_name, new_worker_svc_name, parse_task_id_by_pod_name,
-        parse_task_id_by_pvc_name, WorkerPod,
+        parse_task_id_by_pvc_name, WorkerPod, WORKER_SCALER_QUERY_FAILURES_LIMIT,
     };
 
     fn new_worker_pvc_name(pvc_template_name: &str, task_id: &str) -> String {
@@ -905,6 +905,13 @@ mod tests {
         // worker pod is not canceled if no task states and not expired.
         worker_pod.update_task_states(None, now_ts + 40, 60);
         assert!(!worker_pod.canceled);
+
+        // worker pod is not canceled if no task states and expired,
+        // and retry retry count is less than the limit
+        for _i in 0..WORKER_SCALER_QUERY_FAILURES_LIMIT {
+            worker_pod.update_task_states(None, now_ts + 100, 60);
+            assert!(!worker_pod.canceled);
+        }
 
         // worker pod is canceled if no task states and expired.
         worker_pod.update_task_states(None, now_ts + 100, 60);
