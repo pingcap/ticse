@@ -251,7 +251,10 @@ impl super::Engine {
 pub struct ShardStats {
     pub id: u64,
     pub ver: u64,
+    pub keyspace: u32,
+    #[serde(serialize_with = "serialize_bytes_as_hex")]
     pub start: Bytes,
+    #[serde(serialize_with = "serialize_bytes_as_hex")]
     pub end: Bytes,
     pub inner_key_off: usize,
     pub active: bool,
@@ -619,6 +622,7 @@ impl super::Shard {
         ShardStats {
             id: self.id,
             ver: self.ver,
+            keyspace: self.keyspace_id,
             start: self.outer_start.clone(),
             end: self.outer_end.clone(),
             inner_key_off: data.inner_key_off,
@@ -679,6 +683,14 @@ pub fn max_ts_by_cf(max_ts: u64, cf: usize, cf_max_ts: u64) -> u64 {
     } else {
         max_ts
     }
+}
+
+pub fn serialize_bytes_as_hex<S>(bytes: &Bytes, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let hex_str = log_wrappers::hex_encode_upper(bytes);
+    serializer.serialize_str(&hex_str)
 }
 
 #[cfg(test)]
