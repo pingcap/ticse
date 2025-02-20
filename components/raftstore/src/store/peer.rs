@@ -674,6 +674,7 @@ pub struct UnsafeRecoveryExecutePlanSyncer {
     _closure: Arc<InvokeClosureOnDrop>,
     abort: Arc<Mutex<bool>>,
     pub force: bool,
+    pub direct: bool,
 }
 
 impl UnsafeRecoveryExecutePlanSyncer {
@@ -694,10 +695,11 @@ impl UnsafeRecoveryExecutePlanSyncer {
             _closure: Arc::new(closure),
             abort,
             force: false,
+            direct: false,
         }
     }
 
-    pub fn new_no_report(report_id: u64, force: bool) -> Self {
+    pub fn new_no_report(report_id: u64, force: bool, direct: bool) -> Self {
         let abort = Arc::new(Mutex::new(false));
         let abort_clone = abort.clone();
         let closure = InvokeClosureOnDrop(Box::new(move || {
@@ -711,6 +713,7 @@ impl UnsafeRecoveryExecutePlanSyncer {
             _closure: Arc::new(closure),
             abort,
             force,
+            direct,
         }
     }
 
@@ -848,6 +851,7 @@ pub enum SnapshotRecoveryState {
     },
 }
 
+#[derive(Debug)]
 pub enum UnsafeRecoveryState {
     // Stores the state that is necessary for the wait apply stage of unsafe recovery process.
     // This state is set by the peer fsm. Once set, it is checked every time this peer applies a

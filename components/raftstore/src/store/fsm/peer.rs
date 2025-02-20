@@ -872,13 +872,21 @@ where
                 "Unsafe recovery, can't destroy, another plan is executing in progress";
                 "region_id" => self.region_id(),
                 "peer_id" => self.fsm.peer_id(),
+                "inited" => self.fsm.peer.is_initialized(),
+                "state" => ?self.fsm.peer.unsafe_recovery_state.as_ref(),
             );
             syncer.abort();
             return;
         }
+        let direct = syncer.direct;
         self.fsm.peer.unsafe_recovery_state = Some(UnsafeRecoveryState::Destroy(syncer));
+        let inited = if direct {
+            false
+        } else {
+            self.fsm.peer.is_initialized()
+        };
         self.handle_destroy_peer(DestroyPeerJob {
-            initialized: self.fsm.peer.is_initialized(),
+            initialized: inited,
             region_id: self.region_id(),
             peer: self.fsm.peer.peer.clone(),
         });
