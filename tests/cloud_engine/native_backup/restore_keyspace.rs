@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use api_version::ApiV2;
 use bytes::Bytes;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use cloud_worker::broadcast_schema_update_to_all_stores;
@@ -94,18 +95,14 @@ fn test_restore_keyspace() {
     });
 }
 
-#[test]
-fn test_restore_keyspace_regression() {
-    // Regression test for `inner_key_off` disabled.
+#[rstest::rstest]
+#[case::disable_inner_key_off(false, false)]
+#[case::disable_lightweight(true, false)]
+fn test_restore_keyspace_regression(#[case] enable_inner_key_off: bool, #[case] lightweight: bool) {
+    test_util::init_log_for_test();
     test_restore_keyspace_opt(TestRestoreKeyspaceOptions {
-        enable_inner_key_off: false,
-        lightweight: false,
-        ..Default::default()
-    });
-    // Regression test for `lightweight` disabled.
-    test_restore_keyspace_opt(TestRestoreKeyspaceOptions {
-        enable_inner_key_off: true,
-        lightweight: false,
+        enable_inner_key_off,
+        lightweight,
         ..Default::default()
     });
 }
@@ -183,16 +180,20 @@ fn test_restore_keyspace_opt(options: TestRestoreKeyspaceOptions) {
     let mut client = cluster.new_client();
 
     // Split keyspaces.
-    for keyspace_id in 0..=KEYSPACE_COUNT {
-        client.split(&get_keyspace_prefix(keyspace_id as u32));
+    for keyspace_id in 0..=KEYSPACE_COUNT as u32 {
+        let key = get_keyspace_prefix(keyspace_id);
+        if !key.is_empty() {
+            client.split(&key);
+        }
     }
-    cluster.wait_pd_region_count(KEYSPACE_COUNT + 2);
+    cluster.wait_pd_region_count(KEYSPACE_COUNT + 1);
 
     // Import basic data.
-    for keyspace_id in 0..KEYSPACE_COUNT {
+    for keyspace_id in 0..KEYSPACE_COUNT as u32 {
+        client.for_keyspace(keyspace_id);
         client.put_kv(
             0..BASIC_DATA_COUNT,
-            gen_keyspace_key(keyspace_id as u32),
+            gen_keyspace_key(keyspace_id),
             i_to_val(BASIC_DATA_LEN),
         );
     }
@@ -253,6 +254,9 @@ fn test_restore_keyspace_impl(
     step!("case: {}:{}", case_idx, loop_idx);
     let mut rng = rand::thread_rng();
     let mut client = cluster.new_client();
+    client.for_keyspace(keyspace_id);
+    let mut client_verify = cluster.new_client();
+    client_verify.auto_detect_api_version();
     let i_to_key = gen_keyspace_key(keyspace_id);
     let (keyspace_start, keyspace_end) = (
         get_keyspace_prefix(keyspace_id),
@@ -302,7 +306,7 @@ fn test_restore_keyspace_impl(
             i_to_val(PRE_PITR_DATA_LEN),
         );
         step!("another writes for pitr done");
-        client.verify_data_with_ref_store();
+        client_verify.verify_data_with_ref_store();
         Some(ts.into_inner())
     } else {
         None
@@ -319,9 +323,9 @@ fn test_restore_keyspace_impl(
             i_to_val(PRE_BACKUP_DATA_LEN),
         );
         step!("another writes done");
-        client.verify_data_with_ref_store();
+        client_verify.verify_data_with_ref_store();
         assert!(
-            client
+            client_verify
                 .verify_data_with_given_ref_store(
                     &origin_ref_store,
                     None,
@@ -348,7 +352,7 @@ fn test_restore_keyspace_impl(
         )
         .expect("backup::backup_cluster");
         info!("backup_cluster result: {:?}", backup_meta);
-        client.verify_data_with_ref_store();
+        client_verify.verify_data_with_ref_store();
         step!("backup done");
 
         backup_meta
@@ -394,9 +398,9 @@ fn test_restore_keyspace_impl(
     // Put another data.
     client.put_kv(0..data_count, &i_to_key, i_to_val(POST_BACKUP_DATA_LEN));
     step!("another writes done");
-    client.verify_data_with_ref_store();
+    client_verify.verify_data_with_ref_store();
     assert!(
-        client
+        client_verify
             .verify_data_with_given_ref_store(&origin_ref_store, None, &RequestOptions::default())
             .is_err(),
         "case: {}:{}",
@@ -468,7 +472,7 @@ fn test_restore_keyspace_impl(
         let mut verify_res = vec![];
         for (range, opt) in verify_options {
             verify_res.push(
-                client
+                client_verify
                     .verify_data_with_given_ref_store(&origin_ref_store, range, &opt)
                     .unwrap(),
             );
@@ -497,7 +501,7 @@ fn test_restore_keyspace_impl(
         .unwrap();
         step!("restore (pitr on restored data) done");
 
-        let verify_res = client
+        let verify_res = client_verify
             .verify_data_with_given_ref_store(
                 &ref_store_pitr,
                 Some((&keyspace_start, &keyspace_end)),
@@ -511,19 +515,16 @@ fn test_restore_keyspace_impl(
     }
 
     // Write more data to verify the sequences.
-    for id in 0..KEYSPACE_COUNT {
-        let count = if id as u32 == keyspace_id {
+    for id in 0..KEYSPACE_COUNT as u32 {
+        let count = if id == keyspace_id {
             data_count
         } else {
             BASIC_DATA_COUNT
         };
-        client.put_kv(
-            0..count,
-            gen_keyspace_key(id as u32),
-            i_to_val(FINAL_DATA_LEN),
-        );
+        client.for_keyspace(id);
+        client.put_kv(0..count, gen_keyspace_key(id), i_to_val(FINAL_DATA_LEN));
     }
-    client.verify_data_with_ref_store();
+    client_verify.verify_data_with_ref_store();
     step!("verify more writes done");
 }
 
@@ -573,12 +574,16 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
             let cfg = KeyspaceEncryptionConfig { enabled: true };
             pd_client.set_keyspace_encryption(keyspace_id, cfg).unwrap();
         }
-        client.split(&get_keyspace_prefix(keyspace_id));
+        let key = get_keyspace_prefix(keyspace_id);
+        if !key.is_empty() {
+            client.split(&key);
+        }
     }
-    cluster.wait_pd_region_count(KEYSPACE_COUNT + 2);
+    cluster.wait_pd_region_count(KEYSPACE_COUNT + 1);
 
-    for keyspace_id in 0..KEYSPACE_COUNT {
-        let i_to_key = gen_keyspace_key(keyspace_id as u32);
+    for keyspace_id in 0..KEYSPACE_COUNT as u32 {
+        client.for_keyspace(keyspace_id);
+        let i_to_key = gen_keyspace_key(keyspace_id);
 
         // To make secondary keys in another region.
         if max_data_count >= 10 {
@@ -635,6 +640,9 @@ fn test_restore_archived_keyspace_impl(
         txn_file_max_chunk_size: Some(1024),
         ..Default::default()
     });
+    client.for_keyspace(keyspace_id);
+    let mut client_verify = cluster.new_client();
+    client_verify.auto_detect_api_version();
     let i_to_key = gen_keyspace_key(keyspace_id);
 
     let backup_config = backup::BackupConfig {
@@ -690,9 +698,9 @@ fn test_restore_archived_keyspace_impl(
             .unwrap();
         step!("write done on {}", date_time.date());
 
-        client.verify_data_with_ref_store();
+        client_verify.verify_data_with_ref_store();
         assert!(
-            client
+            client_verify
                 .verify_data_with_given_ref_store(&last_ref_store, None, &RequestOptions::default())
                 .is_err(),
             "case: {}:{}:{}",
@@ -885,7 +893,7 @@ fn test_restore_archived_keyspace_impl(
             let mut verify_res = vec![];
             for (range, opt) in verify_options {
                 verify_res.push(
-                    client
+                    client_verify
                         .verify_data_with_given_ref_store(&ref_store_list[idx], range, &opt)
                         .unwrap(),
                 );
@@ -901,19 +909,16 @@ fn test_restore_archived_keyspace_impl(
     }
 
     // Write more data to verify the sequences.
-    for id in 0..KEYSPACE_COUNT {
+    for id in 0..KEYSPACE_COUNT as u32 {
         let count = if id as u32 == keyspace_id {
             data_count
         } else {
             BASIC_DATA_COUNT
         };
-        client.put_kv(
-            0..count,
-            gen_keyspace_key(id as u32),
-            i_to_val(FINAL_DATA_LEN),
-        );
+        client.for_keyspace(id);
+        client.put_kv(0..count, gen_keyspace_key(id), i_to_val(FINAL_DATA_LEN));
     }
-    client.verify_data_with_ref_store();
+    client_verify.verify_data_with_ref_store();
     step!("verify more writes done");
 }
 
@@ -1736,9 +1741,10 @@ fn i_to_val(expected_len: usize) -> impl Fn(usize) -> Vec<u8> {
 }
 
 fn get_keyspace_prefix(keyspace_id: u32) -> Vec<u8> {
-    let mut prefix = keyspace_id.to_be_bytes();
-    prefix[0] = b'x';
-    prefix.to_vec()
+    // let mut prefix = keyspace_id.to_be_bytes();
+    // prefix[0] = b'x';
+    // prefix.to_vec()
+    ApiV2::get_keyspace_prefix_by_id(keyspace_id)
 }
 
 fn gen_keyspace_key(keyspace_id: u32) -> impl Fn(usize) -> Vec<u8> {

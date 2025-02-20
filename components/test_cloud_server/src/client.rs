@@ -17,7 +17,7 @@ use std::{
 
 use api_version::{
     api_v2::{self, TXN_KEY_PREFIX},
-    ApiV2, KvFormat,
+    ApiV2, KeyMode, KvFormat,
 };
 use bstr::ByteSlice;
 use bytes::Bytes;
@@ -150,7 +150,7 @@ impl DerefMut for RefStore {
 #[derive(Clone)]
 pub struct ClusterClientOptions {
     pub with_lock_resolver: bool,
-    pub api_version: kvrpcpb::ApiVersion,
+    pub api_version: Option<kvrpcpb::ApiVersion>,
     pub txn_file_max_chunk_size: Option<usize>,
 }
 
@@ -158,7 +158,7 @@ impl Default for ClusterClientOptions {
     fn default() -> Self {
         Self {
             with_lock_resolver: true,
-            api_version: kvrpcpb::ApiVersion::V2,
+            api_version: Some(kvrpcpb::ApiVersion::V2),
             txn_file_max_chunk_size: None,
         }
     }
@@ -180,7 +180,8 @@ pub struct ClusterClient {
     // TODO: separate methods of RPCs (kv_xxx) from ClusterClient.
     pub(crate) lock_resolver: Option<Box<LockResolver>>,
 
-    pub(crate) api_version: kvrpcpb::ApiVersion,
+    // Set as `None` to auto-detect the API version.
+    pub api_version: Option<kvrpcpb::ApiVersion>,
 
     pub(crate) txn_file_helper: Option<Arc<TxnFileHelper>>,
 }
@@ -1359,12 +1360,23 @@ impl ClusterClient {
         }
         let (region, peer) = self.get_peer_for_request(region_id, options).unwrap();
         let mut ctx = Context::new();
-        ctx.set_api_version(self.api_version);
+        ctx.set_api_version(
+            self.api_version
+                .unwrap_or_else(|| api_version_of_region(region)),
+        );
         ctx.set_region_id(region_id);
         ctx.set_region_epoch(region.epoch.clone());
         ctx.set_peer(peer.clone());
         ctx.set_replica_read(options.replica_read());
         Some(ctx)
+    }
+
+    pub fn for_keyspace(&mut self, keyspace_id: u32) {
+        self.api_version = Some(api_version_of_keyspace(keyspace_id));
+    }
+
+    pub fn auto_detect_api_version(&mut self) {
+        self.api_version = None;
     }
 
     pub fn split(&mut self, key: &[u8]) {
@@ -2453,5 +2465,20 @@ impl TxnMutations {
                 req.set_is_txn_file(true);
             }
         }
+    }
+}
+
+fn api_version_of_keyspace(keyspace_id: u32) -> kvrpcpb::ApiVersion {
+    if keyspace_id == 0 {
+        kvrpcpb::ApiVersion::V1
+    } else {
+        kvrpcpb::ApiVersion::V2
+    }
+}
+
+fn api_version_of_region<R: RegionLike>(region: &R) -> kvrpcpb::ApiVersion {
+    match ApiV2::parse_key_mode(&region.start_key()) {
+        KeyMode::Txn | KeyMode::Raw => kvrpcpb::ApiVersion::V2,
+        _ => kvrpcpb::ApiVersion::V1,
     }
 }
