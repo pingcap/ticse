@@ -15,7 +15,6 @@ use std::{
 use bytes::Buf;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
-use futures::executor::block_on;
 use kvengine::{
     table::columnar::SchemaFile, CheckMergeResult, IdVer, Shard, TruncateTs, DEL_PREFIXES_KEY,
     MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE,
@@ -40,9 +39,7 @@ use schema::schema::StorageClass;
 use tikv_util::{
     box_err,
     codec::bytes::decode_bytes,
-    debug, error,
-    future::paired_future_callback,
-    info,
+    debug, error, info,
     store::{find_peer, is_learner, region_on_same_stores},
     time::duration_to_sec,
     trace, warn,
@@ -2302,6 +2299,26 @@ impl<'a> PeerMsgHandler<'a> {
                         MERGE_REGION_WITH_UNCONVERTED_L0S_ERR_MSG
                     ));
                 }
+
+                let schema_file_diff_overlap =
+                    self.ctx.global.engines.kv.check_merge_schema_file_overlap(
+                        source_meta.id,
+                        source_meta.ver,
+                        expect_region.get_id(),
+                        expect_region.get_region_epoch().get_version(),
+                    )?;
+                if schema_file_diff_overlap {
+                    info!(
+                        "{} newer schema file overlaps with the older shard target",
+                        self.peer.tag();
+                        "target" => ?expect_region,
+                    );
+                    return Err(kvengine::Error::CheckMerge(format!(
+                        "{}: newer schema file overlaps with the older shard",
+                        self.peer.tag(),
+                    ))
+                    .into());
+                }
             }
 
             if !self.validate_merge_peer(expect_region, store_meta)? {
@@ -2352,31 +2369,10 @@ impl<'a> PeerMsgHandler<'a> {
         // rather than peer. So a quorum stores of source region should also be
         // the quorum stores of target region. Otherwise we need to enable
         // proposal forwarding.
-        let (cb, fut) = paired_future_callback();
-        let callback = Callback::write(Box::new(move |res| {
-            cb(res);
-        }));
         self.ctx.global.router.send(
             target_id,
-            PeerMsg::RaftCommand(RaftCommand::new(request, callback)),
+            PeerMsg::RaftCommand(RaftCommand::new(request, Callback::None)),
         );
-        let res = match block_on(fut) {
-            Ok(res) => res,
-            Err(e) => {
-                error!("failed to schedule merge, canceled";
-                    "tag" => self.peer.tag(),
-                    "err" => %e,
-                );
-                return Err(box_err!("failed to schedule merge, canceled"));
-            }
-        };
-        if res.response.get_header().has_error() {
-            error!("failed to schedule merge";
-                "tag" => self.peer.tag(),
-                "err" => ?res.response.get_header().get_error(),
-            );
-            return Err(box_err!("failed to schedule merge"));
-        }
         Ok(())
     }
 
