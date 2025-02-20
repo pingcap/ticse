@@ -108,10 +108,12 @@ impl Engine {
                 store_u64(&new_shard.write_sequence, initial_seq);
             }
             store_u64(&new_shard.snap_version, old_shard.get_snap_version());
-            store_u64(
-                &new_shard.col_snap_version,
-                old_shard.get_columnar_snap_version(),
-            );
+            // TODO: columnar table ids need to be filtered in trim_over_bound.
+            new_shard
+                .columnar_table_ids
+                .write()
+                .unwrap()
+                .extend(old_shard.get_columnar_table_ids());
             if !old_del_prefixes.is_empty() {
                 // We need to use the old shard's DEL_PREFIXES_KEY to overwrite the new shard's
                 // DEL_PREFIXES_KEY. because the destroy_range compaction may have not
@@ -455,17 +457,21 @@ impl Engine {
             &new_shard.snap_version,
             max(old_shard.get_snap_version(), source_snap_version),
         );
-        if old_shard.get_columnar_snap_version() == 0 && old_shard.get_schema_file().is_some() {
+        if old_shard.get_columnar_table_ids().is_empty() && old_shard.get_schema_file().is_some() {
             // Target shard is waiting for columnar major compaction, do
             // nothing.
         } else {
-            store_u64(
-                &new_shard.col_snap_version,
-                max(
-                    old_shard.get_columnar_snap_version(),
-                    source_snap.get_columnar_snap_version(),
-                ),
-            );
+            let source_ids: HashSet<i64> = source_snap
+                .get_columnar_table_ids()
+                .iter()
+                .cloned()
+                .collect();
+            let target_ids: HashSet<i64> =
+                old_shard.get_columnar_table_ids().iter().cloned().collect();
+            let mut intersection: Vec<i64> =
+                source_ids.intersection(&target_ids).cloned().collect();
+            intersection.sort_unstable();
+            new_shard.set_columnar_table_ids(intersection);
         }
 
         let data = if !clear_source {
@@ -632,10 +638,7 @@ impl Engine {
             &new_shard.snap_version,
             new_shard.get_base_version() + sequence,
         );
-        store_u64(
-            &new_shard.col_snap_version,
-            old_shard.get_columnar_snap_version(),
-        );
+        new_shard.set_columnar_table_ids(old_shard.get_columnar_table_ids());
         new_shard
     }
 }

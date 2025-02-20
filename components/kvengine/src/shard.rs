@@ -101,9 +101,9 @@ pub struct Shard {
     // snap_version is the latest L0 table's version, equals to:
     //     ShardMeta.data_sequence + ShardMeta.base_version
     pub(crate) snap_version: AtomicU64,
-    // col_snap_version is the latest L0 table's version that has been compacted to
-    // columnar file. It is used to determine whether the columnar file is up-to-date.
-    pub(crate) col_snap_version: AtomicU64,
+    // columnar_table_ids is the list of columnar table ids that have been columnar major
+    // compacted.
+    pub(crate) columnar_table_ids: RwLock<Vec<i64>>,
 
     pub(crate) compaction_priority: RwLock<Option<CompactionPriority>>,
 
@@ -215,7 +215,7 @@ impl Shard {
             meta_seq: Default::default(),
             write_sequence: Default::default(),
             snap_version: Default::default(),
-            col_snap_version: Default::default(),
+            columnar_table_ids: RwLock::new(vec![]),
             compaction_priority: RwLock::new(None),
             encryption_key,
             outdated_schema_ver: Default::default(),
@@ -280,9 +280,7 @@ impl Shard {
         shard
             .snap_version
             .store(snap.base_version + snap.data_sequence, Release);
-        shard
-            .col_snap_version
-            .store(cs.get_snapshot().get_columnar_snap_version(), Release);
+        shard.set_columnar_table_ids(snap.columnar_table_ids.clone());
         shard
     }
 
@@ -826,7 +824,15 @@ impl Shard {
     }
 
     pub fn get_columnar_snap_version(&self) -> u64 {
-        self.col_snap_version.load(Ordering::Acquire)
+        self.get_data().get_columnar_snap_version()
+    }
+    pub fn get_columnar_table_ids(&self) -> Vec<i64> {
+        self.columnar_table_ids.read().unwrap().clone()
+    }
+
+    pub fn set_columnar_table_ids(&self, ids: Vec<i64>) {
+        let mut columnar_table_ids = self.columnar_table_ids.write().unwrap();
+        *columnar_table_ids = ids;
     }
 
     pub fn get_meta_sequence(&self) -> u64 {
@@ -938,12 +944,13 @@ impl Shard {
                 return;
             }
         }
-        if data.has_files_need_major_compact() && self.get_columnar_snap_version() == 0 {
+        // TODO: support columnar major compaction partial tables in the shard.
+        if data.has_files_need_major_compact() && self.get_columnar_table_ids().is_empty() {
             let mut lock = self.compaction_priority.write().unwrap();
             *lock = Some(CompactionPriority::ColumnarMajor { score: f64::MAX });
             return;
         }
-        if data.schema_file.is_none() && self.get_columnar_snap_version() > 0 {
+        if data.schema_file.is_none() && !self.get_columnar_table_ids().is_empty() {
             let mut lock = self.compaction_priority.write().unwrap();
             *lock = Some(CompactionPriority::ColumnarClear);
             return;
@@ -1080,7 +1087,7 @@ impl Shard {
     }
 
     fn get_vector_index_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
-        if self.get_columnar_snap_version() == 0 {
+        if self.get_columnar_table_ids().is_empty() {
             return None;
         }
         let schema_file = data.schema_file.as_ref()?;
@@ -1723,6 +1730,16 @@ impl ShardDataCore {
         }
         files.sort_unstable();
         files
+    }
+
+    pub(crate) fn get_columnar_snap_version(&self) -> u64 {
+        let mut max_version = 0;
+        for cl in self.col_levels.levels.iter() {
+            for f in cl.files.iter() {
+                max_version = cmp::max(max_version, f.get_l0_version().unwrap_or(0));
+            }
+        }
+        max_version
     }
 
     // Return (max_ts).

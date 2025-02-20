@@ -365,7 +365,7 @@ impl EngineCore {
             new_l0_tbls.extend_from_slice(old_data.l0_tbls.as_slice());
             let mut col_levels = old_data.col_levels.clone();
             if old_data.schema_file.is_some()
-                && shard.get_columnar_snap_version() > 0
+                && !shard.get_columnar_table_ids().is_empty()
                 && !self.opts.ignore_columnar_table_load
             {
                 col_levels.unconverted_l0s.extend_from_slice(l0s.as_slice());
@@ -433,8 +433,8 @@ impl EngineCore {
         // peers in some corner cases. e.g. the parent shard has inconsistency schema
         // file or col_snap_version.
         builder.set_schema_file(cs.get_schema_file());
-        let col_snap_version = initial_flush.get_columnar_snap_version();
-        store_u64(&shard.col_snap_version, col_snap_version);
+        let col_table_ids = initial_flush.get_columnar_table_ids();
+        shard.set_columnar_table_ids(col_table_ids.to_vec());
         let new_data = builder.build();
         info!("{} apply_initial_flush", shard.tag(); "seq" => cs.sequence);
         shard.set_data(new_data);
@@ -929,7 +929,7 @@ impl EngineCore {
         debug_assert!(!cs.has_parent());
         store_bool(&new_shard.initial_flushed, true);
         store_u64(&new_shard.snap_version, snap.base_version + cs.sequence);
-        store_u64(&new_shard.col_snap_version, snap.columnar_snap_version);
+        new_shard.set_columnar_table_ids(snap.columnar_table_ids.to_vec());
 
         let old_data = old_shard.get_data();
         let old_inner_key_off = old_data.inner_key_off;
@@ -994,7 +994,7 @@ impl EngineCore {
         builder.set_columnar_levels(ColumnarLevels::new());
         builder.set_vector_indexes(VectorIndexes::default());
         shard.set_data(builder.build());
-        store_u64(&shard.col_snap_version, 0);
+        shard.set_columnar_table_ids(vec![]);
     }
 
     fn apply_columnar_compaction(&self, shard: &Shard, cs: &ChangeSet) {
@@ -1022,7 +1022,7 @@ impl EngineCore {
         new_col_levels
             .unconverted_l0s
             .retain(|l0| !col_comp.row_l0s.contains(&l0.id()));
-        if shard.get_columnar_snap_version() == 0 {
+        if shard.get_columnar_table_ids().is_empty() {
             let new_flushed_l0_tbls: Vec<L0Table> = old_data
                 .l0_tbls
                 .iter()
@@ -1041,11 +1041,11 @@ impl EngineCore {
         builder.set_schema_file(schema_file);
         builder.set_columnar_levels(new_col_levels);
         shard.set_data(builder.build());
-        if shard.get_columnar_snap_version() < col_comp.get_snap_version()
-            || col_comp.get_snap_version() == 0
-        {
-            store_u64(&shard.col_snap_version, col_comp.get_snap_version());
-        }
+        let mut columnar_table_ids = shard.get_columnar_table_ids();
+        columnar_table_ids.extend_from_slice(col_comp.get_columnar_table_ids());
+        columnar_table_ids.sort_unstable();
+        columnar_table_ids.dedup();
+        shard.set_columnar_table_ids(columnar_table_ids);
     }
 
     fn apply_update_vector_index(&self, shard: &Shard, cs: &ChangeSet) {

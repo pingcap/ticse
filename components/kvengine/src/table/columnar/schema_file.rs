@@ -235,10 +235,10 @@ impl SchemaFile {
             }
         }
         if end_key.len() >= TABLE_PREFIX_KEY_LEN
-            && &end_key[TABLE_PREFIX_KEY_LEN..] < RECORD_PREFIX_SEP
+            && &end_key[TABLE_PREFIX_KEY_LEN..] <= RECORD_PREFIX_SEP
         {
-            // When end key is smaller than the table first record key, it doesn't overlap
-            // the table.
+            // When end key is smaller than or equal to the table first record key, it
+            // doesn't overlap the table.
             end_table_id -= 1;
         }
         if start_table_id == end_table_id && start_table_id > 0 && start_table_id < i64::MAX {
@@ -499,6 +499,11 @@ mod tests {
             OverlapCase {
                 start_key: encode_table_key(keyspace_id, 1, true, b""),
                 end_key: encode_table_key(keyspace_id, 10, true, b""),
+                overlap: false,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 1, true, b""),
+                end_key: encode_table_key(keyspace_id, 10, true, b"0"),
                 overlap: true,
             },
             OverlapCase {
