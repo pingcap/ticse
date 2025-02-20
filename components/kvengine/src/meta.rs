@@ -1061,6 +1061,8 @@ impl ShardMeta {
                     let mut col_file = pb::ColumnarCreate::new();
                     col_file.set_id(*k);
                     col_file.set_level(v.get_level());
+                    col_file.set_smallest(v.smallest.to_vec());
+                    col_file.set_biggest(v.biggest.to_vec());
                     col_file.set_meta_offset(v.table_meta_off);
                     snap.mut_columnar_creates().push(col_file);
                 }
@@ -1432,6 +1434,10 @@ impl FileMeta {
 
     pub fn is_sst_file(&self) -> bool {
         self.file_type == FileType::Sst
+    }
+
+    pub fn is_columnar_file(&self) -> bool {
+        self.file_type == FileType::Columnar
     }
 
     pub fn can_use_ia(&self) -> bool {

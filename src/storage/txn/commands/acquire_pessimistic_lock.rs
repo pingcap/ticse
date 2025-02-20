@@ -10,7 +10,7 @@ use crate::storage::{
     lock_manager::{LockManager, WaitTimeout},
     mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, MvccTxn, SnapshotReader},
     txn::{
-        acquire_pessimistic_lock,
+        acquire_pessimistic_lock, acquire_pessimistic_lock_async,
         commands::{
             Command, CommandExt, ReaderWithStats, ReleasedLocks, ResponsePolicy, TypedCommand,
             WriteCommand, WriteContext, WriteResult, WriteResultLockInfo,
@@ -70,8 +70,10 @@ impl CommandExt for AcquirePessimisticLock {
     gen_lock!(keys: multiple(|x| &x.0));
 }
 
-impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock {
-    fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult> {
+#[maybe_async::async_trait]
+impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock {
+    #[maybe_async]
+    async fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult> {
         if self.allow_lock_with_conflict && self.keys.len() > 1 {
             // Currently multiple keys with `allow_lock_with_conflict` set is not supported.
             return Err(Error::from(ErrorInner::Other(box_err!(
@@ -106,7 +108,9 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock 
                 need_old_value,
                 self.lock_only_if_exists,
                 self.allow_lock_with_conflict,
-            ) {
+            )
+            .await
+            {
                 Ok((key_res, old_value)) => {
                     res.push(key_res);
                     // MutationType is unknown in AcquirePessimisticLock stage.

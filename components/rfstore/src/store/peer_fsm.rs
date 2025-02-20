@@ -1579,10 +1579,12 @@ impl<'a> PeerMsgHandler<'a> {
                 return;
             }
         }
+
         info!(
             "{} propose update schema file {}",
             tag,
-            schema_file.get_file_id()
+            update_schema_meta.get_file_id();
+            "schema_version" => update_schema_meta.get_version(),
         );
         self.propose_change_set(change_set);
     }
@@ -1602,7 +1604,6 @@ impl<'a> PeerMsgHandler<'a> {
             if !self.ctx.global.schema_scheduler.is_busy() {
                 let task = SchemaTask::StorageClass {
                     region: self.region().clone(),
-                    peer: self.peer.peer.clone(),
                     schema_version: schema_file.get_version(),
                 };
                 if let Err(e) = self.ctx.global.schema_scheduler.schedule(task) {

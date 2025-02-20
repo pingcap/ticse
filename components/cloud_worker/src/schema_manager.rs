@@ -25,9 +25,9 @@ use kvengine::{
             Schema, SchemaBuf, SchemaFile, VectorIndexDef,
         },
         file::{File, LocalFile},
-        ChecksumType, NO_COMPRESSION,
+        BoundedDataSet, ChecksumType, NO_COMPRESSION,
     },
-    IdAllocator, Properties, ShardStatsLite,
+    IdAllocator, Properties, ShardRange, ShardStatsLite,
 };
 use kvproto::metapb::Store;
 use native_br::common::send_request_to_store_with_retry;
@@ -38,7 +38,7 @@ use schema::schema::{
 use security::{SecurityConfig, SecurityManager};
 use tidb_query_datatype::VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC;
 use tikv_client::{BoundRange, Key, TransactionOptions, Value};
-use tikv_util::{box_err, config::ReadableDuration, debug, error, info};
+use tikv_util::{box_err, config::ReadableDuration, debug, error, info, Either};
 
 use crate::{error::Result, get_all_stores_except_tiflash, server::Context};
 
@@ -488,18 +488,13 @@ impl SchemaManager {
                         }
                         let start_key = shard_stats.start.to_vec();
                         let end_key = shard_stats.end.to_vec();
-                        let standard_storage_class_tables = schema_file
-                            .overlap_storage_class_tables(
-                                &start_key,
-                                &end_key,
-                                StorageClass::Standard,
-                            );
-                        if standard_storage_class_tables.is_empty() {
-                            continue;
+                        let shard_range = ShardRange::new(&start_key, &end_key);
+                        if let Either::Left(table_id) = schema_file.overlap_storage_class_tables(
+                            shard_range.data_bound(),
+                            Some(StorageClass::Standard),
+                        ) {
+                            completed_standard_tables.insert(table_id);
                         }
-                        assert_eq!(standard_storage_class_tables.len(), 1);
-                        completed_standard_tables
-                            .insert(*standard_storage_class_tables.first().unwrap());
                     }
                     (
                         schema_file.export_storage_class_schemas(),
