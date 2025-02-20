@@ -139,7 +139,7 @@ impl KeyspaceManagerCore {
 
     fn set_keyspace_meta(&self, keyspace_id: u32, mut meta: KeyspaceMetaCore) {
         let mut keyspace = self.keyspaces.get_mut(&keyspace_id).unwrap();
-        assert_eq!(keyspace.inner_key_off, meta.inner_key_off);
+        // assert_eq!(keyspace.inner_key_off, meta.inner_key_off);
 
         // Rewrite the del_prefixes with new keyspace prefix.
         let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);

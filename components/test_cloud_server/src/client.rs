@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Cow,
+    cmp,
     collections::{BTreeMap, HashMap, HashSet},
     ops::{
         Bound::{Excluded, Included, Unbounded},
@@ -1442,32 +1443,36 @@ impl ClusterClient {
     }
 
     pub fn split_keyspace(&mut self, keyspace_id: u32) {
-        let (start_key, end_key) = api_version::ApiV2::get_txn_keyspace_range(keyspace_id);
-        let encoded_start = encode_bytes(&start_key);
-        let encoded_end = encode_bytes(&end_key);
-        let region = self.pd_client.get_region(&encoded_start).unwrap();
-        let keys = vec![encoded_start, encoded_end];
-        self.pd_client
-            .must_split_region(region, kvproto::pdpb::CheckPolicy::Usekey, keys);
+        let mut keys = vec![];
+        let (start_key, end_key) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+        if !start_key.is_empty() {
+            keys.push(encode_bytes(&start_key));
+        }
+        keys.push(encode_bytes(&end_key));
+        block_on(
+            self.pd_client
+                .split_regions_with_retry(keys, Duration::from_secs(60)),
+        )
+        .unwrap();
     }
 
-    pub fn split_keyspaces(&mut self, keyspace_ids: Range<u32>) {
+    pub fn split_keyspaces(&mut self, keyspace_ids: impl IntoIterator<Item = u32>) {
         let mut keys = vec![];
         for keyspace_id in keyspace_ids {
-            let prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
-            keys.push(encode_bytes(&prefix));
+            let (start, end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+            if !start.is_empty() {
+                keys.push(encode_bytes(&start));
+            }
+            keys.push(encode_bytes(&end));
         }
-        let region = self.pd_client.get_region(keys.first().unwrap()).unwrap();
-        self.pd_client
-            .split_region(region, kvproto::pdpb::CheckPolicy::Usekey, keys.clone());
-        must_wait(
-            || {
-                let region = self.pd_client.get_region(keys.first().unwrap()).unwrap();
-                region.get_end_key() == keys.get(1).unwrap()
-            },
-            20,
-            || "split_keyspace".to_string(),
-        );
+        keys.sort();
+        keys.dedup();
+        let seconds = cmp::max(keys.len() * 3, 60);
+        block_on(
+            self.pd_client
+                .split_regions_with_retry(keys, Duration::from_secs(seconds as u64)),
+        )
+        .unwrap();
     }
 
     pub fn merge(&mut self, source_key: &[u8], target_key: &[u8]) {
@@ -2476,7 +2481,7 @@ fn api_version_of_keyspace(keyspace_id: u32) -> kvrpcpb::ApiVersion {
 }
 
 fn api_version_of_region<R: RegionLike>(region: &R) -> kvrpcpb::ApiVersion {
-    match ApiV2::parse_key_mode(&region.start_key()) {
+    match ApiV2::parse_key_mode(region.start_key()) {
         KeyMode::Txn | KeyMode::Raw => kvrpcpb::ApiVersion::V2,
         _ => kvrpcpb::ApiVersion::V1,
     }
