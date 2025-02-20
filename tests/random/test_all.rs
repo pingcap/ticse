@@ -419,17 +419,13 @@ fn prepare_cluster(
     let mut keyspaces: Vec<u32> = vec![];
     let mut data_keys = vec![];
     let mut next_table_id = 1; // Table id is global unique. See `TableMeta::new`.
-    let km = cluster.keyspace_manager();
-    for idx in 0..initial_keyspace_count {
+    for _ in 0..initial_keyspace_count {
         // New keyspace must allocated by keyspace manager to avoid conflicts.
-        let keyspace_id = if idx == 0 {
-            km.default_keyspace_id()
-        } else {
-            km.new_keyspace_id(1)
-        };
+        // TODO: test for default keyspace.
+        let keyspace_id = cluster.keyspace_manager().new_keyspace_id(1);
         keyspaces.push(keyspace_id);
-        keyspace_keys.push(ApiV2::get_keyspace_prefix_by_id(keyspace_id));
-        keyspace_keys.push(ApiV2::get_keyspace_prefix_by_id(keyspace_id + 1));
+        keyspace_keys.push(ApiV2::get_txn_keyspace_prefix(keyspace_id));
+        keyspace_keys.push(ApiV2::get_txn_keyspace_prefix(keyspace_id + 1));
 
         for _ in 0..INITIAL_TABLE_COUNT {
             let table_id = next_table_id;

@@ -47,10 +47,6 @@ pub(crate) fn spawn_txn_file_write(
         let start_time = Instant::now();
         while start_time.saturating_elapsed() < timeout {
             let keyspace_id = keyspace_manager.get_zipf_random_keyspace(&mut rng);
-            if keyspace_id == 0 {
-                // TODO: Support keyspace 0.
-                continue;
-            }
             {
                 let lock = keyspace_manager.get_keyspace_lock(keyspace_id);
                 let _guard = rt.block_on(lock.shared_lock());

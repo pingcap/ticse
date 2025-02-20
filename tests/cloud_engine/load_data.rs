@@ -186,7 +186,7 @@ fn impl_test_load_data(enable_inner_key_off: bool) {
         states.duplicated_entries.len(),
         DATA_COUNT / DATA_BATCH_SIZE
     );
-    let dup_key_prefix = hex::hex_encode(ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID));
+    let dup_key_prefix = hex::hex_encode(ApiV2::get_txn_keyspace_prefix(KEYSPACE_ID));
     for (i, dup_entry) in states.duplicated_entries.iter().enumerate() {
         assert!(dup_entry.key.starts_with(dup_key_prefix.as_str()));
 
@@ -356,7 +356,7 @@ fn i_to_key_with_prefix(prefix: &[u8], i: usize) -> Vec<u8> {
 
 fn table_key_prefix(table_id: u64) -> Vec<u8> {
     let mut key = vec![];
-    key.extend(ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID));
+    key.extend(ApiV2::get_txn_keyspace_prefix(KEYSPACE_ID));
     key.extend(table::TABLE_PREFIX);
     key.extend_from_slice(&table_id.to_be_bytes());
     key.extend(table::RECORD_PREFIX_SEP);
@@ -374,7 +374,7 @@ fn verify_table_creates(cluster: &ServerCluster, enable_inner_key_off: bool) {
         store_ids.insert(store_id, node);
     }
 
-    let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
+    let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(KEYSPACE_ID);
     let start_key = i_to_key_with_prefix(&keyspace_prefix, 0);
     let end_key = i_to_key_with_prefix(&keyspace_prefix, DATA_COUNT);
     let encoded_start_key = encode_bytes(&start_key);

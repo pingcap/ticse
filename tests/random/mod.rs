@@ -162,8 +162,8 @@ pub(crate) fn spawn_gc_worker(
 
             let mut handles = Vec::with_capacity(all_keyspaces.len());
             for &keyspace_id in &all_keyspaces {
-                let start = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
-                let end = ApiV2::get_keyspace_prefix_by_id(keyspace_id + 1);
+                let start = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+                let end = ApiV2::get_txn_keyspace_prefix(keyspace_id + 1);
 
                 let semaphore = semaphore.clone();
                 let inner_client = client.inner.clone();
@@ -533,8 +533,8 @@ async fn must_split_region_for_keyspace(
     enable_encryption: bool,
 ) {
     let keys = vec![
-        ApiV2::get_keyspace_prefix_by_id(keyspace_id),
-        ApiV2::get_keyspace_prefix_by_id(keyspace_id + 1),
+        ApiV2::get_txn_keyspace_prefix(keyspace_id),
+        ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
     ];
     if enable_encryption {
         let cfg = KeyspaceEncryptionConfig { enabled: true };

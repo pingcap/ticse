@@ -106,7 +106,7 @@ pub fn build_row_key(
     ctx: &mut EvalContext,
     i: usize,
 ) -> Vec<u8> {
-    let mut key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    let mut key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
     if schema.is_common_handle() {
         let mut handle_datums = vec![];
         for col in schema

@@ -116,10 +116,6 @@ impl KeyspaceManagerCore {
         self.random.lock().unwrap().zipf_choose(rng)
     }
 
-    pub fn default_keyspace_id(&self) -> u32 /* keyspace_id */ {
-        0
-    }
-
     pub fn new_keyspace_id(&self, delta: u32) -> u32 {
         assert!(delta > 0);
         self.max_keyspace_id
@@ -146,7 +142,7 @@ impl KeyspaceManagerCore {
         assert_eq!(keyspace.inner_key_off, meta.inner_key_off);
 
         // Rewrite the del_prefixes with new keyspace prefix.
-        let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
         meta.del_prefixes.rewrite_range_prefix(&keyspace_prefix);
 
         info!(
@@ -715,7 +711,7 @@ pub fn make_table_key(keyspace_id: u32, table_id: i64, sep: &[u8], user_key: &[u
     let mut buf = Vec::with_capacity(
         4 + TABLE_PREFIX.len() + mem::size_of_val(&table_id) + sep.len() + user_key.len(),
     );
-    buf.extend_from_slice(&ApiV2::get_keyspace_prefix_by_id(keyspace_id));
+    buf.extend_from_slice(&ApiV2::get_txn_keyspace_prefix(keyspace_id));
     buf.put_slice(TABLE_PREFIX);
     buf.write_i64(table_id).unwrap();
     if !user_key.is_empty() {

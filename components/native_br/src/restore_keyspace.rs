@@ -336,7 +336,7 @@ pub fn restore_keyspace(
         }
         if !cluster.is_target_inner_key_off_enabled() {
             error!(
-                "Keyspace {} target inner_key_offset not enabled",
+                "Keyspace {} (target) inner_key_offset not enabled",
                 keyspace_tag
             );
             return Err(KeyspaceInnerKeyOffNotEnabled(target_keyspace_id));
