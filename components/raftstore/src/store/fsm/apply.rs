@@ -4214,7 +4214,7 @@ where
                 },
             );
         } else {
-            info!("delegate is stopped already"; "region_id" => d.region_id());
+            info!("delegate is stopped already"; "region_id" => d.region_id);
         }
     }
 
