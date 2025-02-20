@@ -19,8 +19,8 @@ use tikv_util::{
     codec::bytes::encode_bytes,
     error, info,
     mpsc::{Receiver, Sender},
-    time::Instant,
     sys::SysQuota,
+    time::Instant,
 };
 
 use crate::{
@@ -720,7 +720,6 @@ fn calculate_flush_file_concurrency(mem: u64) -> usize {
         1
     }
 }
-
 
 #[cfg(test)]
 mod tests {
