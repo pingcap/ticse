@@ -268,18 +268,18 @@ fn test_schema_file_with_storage_class() {
     must_wait(
         || {
             let mut shard_with_ia_count = 0;
-            let mut shard_with_standard_count = 0;
+            let mut shard_with_unspecified_count = 0;
             for &id_ver in &kvengine.get_all_shard_id_vers() {
                 let shard = kvengine.get_shard(id_ver.id).unwrap();
                 if shard.get_schema_file().is_some() {
                     if shard.get_storage_class() == StorageClass::Ia {
                         shard_with_ia_count += 1;
-                    } else if shard.get_storage_class() == StorageClass::Standard {
-                        shard_with_standard_count += 1;
+                    } else if !shard.get_storage_class().is_specified() {
+                        shard_with_unspecified_count += 1;
                     }
                 }
             }
-            shard_with_ia_count == 1 && shard_with_standard_count == 1
+            shard_with_ia_count == 1 && shard_with_unspecified_count == 1
         },
         10,
         || "failed to wait storage class".to_string(),
@@ -449,7 +449,7 @@ fn test_sst_with_ia() {
     );
     client.verify_data_with_ref_store();
 
-    // Change IA files to Standard
+    // Change IA files to Standard amd remove storage class property
     let mut schema_buf_1 = SchemaBuf::default();
     schema_buf_1.table_id = table_id;
     schema_buf_1.set_storage_class(StorageClass::Standard);
@@ -471,6 +471,7 @@ fn test_sst_with_ia() {
             for id_ver in all_id_vers {
                 if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
                     if shard.get_schema_file().is_some() && !shard.use_ia() {
+                        assert!(shard.get_property(STORAGE_CLASS_KEY).is_none());
                         let (_, sst_ia_file_ids) = shard.get_local_sst_files();
                         assert!(sst_ia_file_ids.is_empty());
                         return true;
@@ -480,13 +481,14 @@ fn test_sst_with_ia() {
             false
         },
         10,
-        || "failed to reload standard file".to_string(),
+        || "failed to reload standard file or remove storage class property".to_string(),
     );
     client.verify_data_with_ref_store();
 
-    // Remove storage class property
+    // Remove schema file from shard
+    let new_schema_version_2 = 12;
     let new_schema_file_data_2 =
-        build_schema_file(keyspace_id, new_schema_version, Vec::default(), 0);
+        build_schema_file(keyspace_id, new_schema_version_2, Vec::default(), 0);
     let new_schema_file_id_2 = 102;
     dfs.get_runtime()
         .block_on(dfs.create(new_schema_file_id_2, new_schema_file_data_2.into(), opts))
@@ -501,7 +503,7 @@ fn test_sst_with_ia() {
             let all_id_vers = kvengine.get_all_shard_id_vers();
             for id_ver in all_id_vers {
                 if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
-                    if shard.get_storage_class() != StorageClass::Unspecified {
+                    if shard.get_schema_file().is_some() {
                         return false;
                     }
                     assert!(shard.get_property(STORAGE_CLASS_KEY).is_none());
@@ -512,7 +514,7 @@ fn test_sst_with_ia() {
             true
         },
         10,
-        || "failed to remove storage class property".to_string(),
+        || "failed to remove schema file from shard".to_string(),
     );
     client.verify_data_with_ref_store();
 
@@ -786,7 +788,7 @@ fn test_sst_and_columnar_with_ia() {
         assert_eq!(columns[1].get_not_null_value(i), &str_val);
     }
 
-    // Change IA files to Standard
+    // Change IA files to Standard amd remove storage class property
     let mut schema_buf_1 = schema_buf.clone();
     schema_buf_1.set_storage_class(StorageClass::Standard);
     let new_schemas: Vec<Schema> = vec![schema_buf_1.into()];
@@ -807,44 +809,7 @@ fn test_sst_and_columnar_with_ia() {
             for id_ver in all_id_vers {
                 if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
                     if shard.get_schema_file().is_some()
-                        && shard.get_storage_class() == StorageClass::Standard
-                    {
-                        let (_, sst_ia_file_ids) = shard.get_local_sst_files();
-                        assert!(sst_ia_file_ids.is_empty());
-                        return true;
-                    }
-                }
-            }
-            false
-        },
-        10,
-        || "failed to reload standard file".to_string(),
-    );
-    client.verify_data_with_ref_store();
-
-    // Remove storage class property
-    let mut schema_buf_2 = schema_buf.clone();
-    schema_buf_2.set_storage_class(StorageClass::Unspecified);
-    let new_schemas_2: Vec<Schema> = vec![schema_buf_2.into()];
-    let new_schema_version_2 = new_schema_version;
-    let new_schema_file_data_2 =
-        build_schema_file(keyspace_id, new_schema_version_2, new_schemas_2, 0);
-    let new_schema_file_id_2 = 102;
-    dfs.get_runtime()
-        .block_on(dfs.create(new_schema_file_id_2, new_schema_file_data_2.into(), opts))
-        .unwrap();
-    dfs.get_runtime().block_on(send_schema_file_request(
-        &status_addr,
-        keyspace_id,
-        new_schema_file_id_2,
-    ));
-    must_wait(
-        || {
-            let all_id_vers = kvengine.get_all_shard_id_vers();
-            for id_ver in all_id_vers {
-                if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
-                    if shard.get_schema_file().is_some()
-                        && shard.get_storage_class() == StorageClass::Unspecified
+                        && !shard.get_storage_class().is_specified()
                     {
                         assert!(shard.get_property(STORAGE_CLASS_KEY).is_none());
                         let (_, sst_ia_file_ids) = shard.get_local_sst_files();
@@ -856,7 +821,7 @@ fn test_sst_and_columnar_with_ia() {
             false
         },
         10,
-        || "failed to remove storage class property".to_string(),
+        || "failed to reload standard file and remove storage class property".to_string(),
     );
     client.verify_data_with_ref_store();
 

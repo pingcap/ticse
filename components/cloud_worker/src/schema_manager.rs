@@ -198,7 +198,7 @@ impl MetaFile {
 
     fn add_file(&self, keyspace_id: u32, file_id: u64, schema_version: i64) {
         if let Some((_, version)) = self.get_latest_file(keyspace_id) {
-            assert!(version <= schema_version, "schema version must be in order");
+            assert!(version < schema_version, "schema version must be in order");
         }
 
         self.core
@@ -483,7 +483,7 @@ impl SchemaManager {
                         if shard_stats.checked_schema_version != schema_file.get_version() {
                             continue;
                         }
-                        if shard_stats.storage_class != StorageClass::Standard {
+                        if shard_stats.storage_class.is_specified() {
                             continue;
                         }
                         let start_key = shard_stats.start.to_vec();
@@ -494,6 +494,9 @@ impl SchemaManager {
                                 &end_key,
                                 StorageClass::Standard,
                             );
+                        if standard_storage_class_tables.is_empty() {
+                            continue;
+                        }
                         assert_eq!(standard_storage_class_tables.len(), 1);
                         completed_standard_tables
                             .insert(*standard_storage_class_tables.first().unwrap());
@@ -522,7 +525,6 @@ impl SchemaManager {
             if let Some(checked_schema_version) = self.meta_file.get_checked_version(keyspace_id) {
                 if cur_schema_version < checked_schema_version
                     && checked_schema_version == schema_version
-                    && completed_standard_tables.is_empty()
                 {
                     debug!(
                         "skip checked schema_version, keyspace_id: {} cur_schema_version: {} checked_schema_version: {}",
@@ -542,8 +544,8 @@ impl SchemaManager {
             if cur_schema_version == 0 && !need_update_schema {
                 continue;
             }
-            if cur_schema_version < schema_version || !completed_standard_tables.is_empty() {
-                if table_infos.is_empty() && completed_standard_tables.is_empty() {
+            if cur_schema_version < schema_version {
+                if table_infos.is_empty() {
                     continue;
                 }
                 let schema_restore_version = keyspace_shard_stats
@@ -698,16 +700,10 @@ impl SchemaManager {
             // to standard storage class, and the schema file id may change.
             if schema_file.overlap(&start_key, &end_key, keyspace_id)
                 && cur_schema_version > shard_stats.schema_version
-                && schema_file.get_file_id() > shard_stats.schema_file_id
             {
                 info!(
-                    "store has stale schema version, keyspace_id: {} shard_id: {} set cur_schema_version from {} to {}, update schema file id {} to {}",
-                    keyspace_id,
-                    shard_stats.id,
-                    shard_stats.schema_version,
-                    cur_schema_version,
-                    shard_stats.schema_file_id,
-                    schema_file.get_file_id()
+                    "store has stale schema version, keyspace_id: {} shard_id: {} set cur_schema_version from {} to {}",
+                    keyspace_id, shard_stats.id, shard_stats.schema_version, cur_schema_version
                 );
                 need_broadcast = true;
                 break;

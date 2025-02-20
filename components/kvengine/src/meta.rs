@@ -343,7 +343,10 @@ impl ShardMeta {
                         .set(cs.get_property_key(), cs.get_property_value()),
                 };
             } else if cs.get_property_key() == STORAGE_CLASS_KEY {
-                if !cs.get_property_value().is_empty() {
+                let sc = StorageClass::unmarshal(Some(cs.get_property_value()));
+                // If the storage class of the cs is standard, do not set the storage class
+                // property to the shard meta.
+                if sc != StorageClass::Standard {
                     self.properties
                         .set(cs.get_property_key(), cs.get_property_value());
                 } else {
@@ -475,10 +478,7 @@ impl ShardMeta {
         }
         if cs.has_update_schema_meta() {
             let schema_version = cs.get_update_schema_meta().get_version();
-            if schema_version < self.schema_file_ver
-                || (schema_version == self.schema_file_ver
-                    && self.get_storage_class() != StorageClass::Standard)
-            {
+            if schema_version <= self.schema_file_ver {
                 info!(
                     "{} skip duplicated update schema meta version {}",
                     self.tag(),
@@ -489,7 +489,14 @@ impl ShardMeta {
         }
         if cs.get_property_key() == STORAGE_CLASS_KEY {
             let sc = StorageClass::unmarshal(Some(&cs.property_value));
-            return self.get_storage_class() == sc;
+            let sm_sc = self.get_storage_class();
+            // If the storage class of the cs is standard, do not set the storage class
+            // property to the shard meta. In this case, if the storage class of the shard
+            // meta is not specified, and the cs is duplicated.
+            if sc == StorageClass::Standard {
+                return !sm_sc.is_specified();
+            }
+            return sm_sc == sc;
         }
         false
     }

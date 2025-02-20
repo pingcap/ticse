@@ -303,7 +303,6 @@ pub struct ShardStats {
     // Columnar Stats
     pub schema_version: i64,
     pub schema_restore_version: u64,
-    pub schema_file_id: u64,
     pub columnar_levels: Vec<ColumnarLevelStats>,
     pub vector_indexes: VectorIndexStats,
 }
@@ -338,7 +337,6 @@ pub struct ShardStatsLite {
     pub total_size: u64,
     pub schema_version: i64,
     pub schema_restore_version: u64,
-    pub schema_file_id: u64,
     pub storage_class: StorageClass,
     pub checked_schema_version: i64,
 }
@@ -354,7 +352,6 @@ impl From<ShardStats> for ShardStatsLite {
             total_size: s.total_size,
             schema_version: s.schema_version,
             schema_restore_version: s.schema_restore_version,
-            schema_file_id: s.schema_file_id,
             storage_class: s.storage_class,
             checked_schema_version: s.checked_schema_version,
         }
@@ -612,11 +609,6 @@ impl super::Shard {
             .as_ref()
             .map(|sf| sf.get_restore_version())
             .unwrap_or_default();
-        let schema_file_id = data
-            .schema_file
-            .as_ref()
-            .map(|sf| sf.get_file_id())
-            .unwrap_or_default();
         let mut columnar_levels = vec![ColumnarLevelStats::default(); COLUMNAR_LEVELS];
         for (i, l) in data.col_levels.levels.iter().enumerate() {
             columnar_levels[i].num_files = l.files.len();
@@ -679,7 +671,6 @@ impl super::Shard {
             txn_file_locks,
             schema_version,
             schema_restore_version,
-            schema_file_id,
             columnar_levels,
             vector_indexes,
         }
