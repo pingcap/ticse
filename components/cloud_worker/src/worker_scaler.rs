@@ -455,8 +455,8 @@ impl WorkerScaler {
         let core_num = sts_config.core_num;
         let request_cpu = format!("{}", core_num);
         let request_memory = format!("{}Gi", core_num * 4.0);
-        let limit_cpu = format!("{}", core_num * 2.0);
-        let limit_memory = format!("{}Gi", core_num * 8.0);
+        let limit_cpu = format!("{}", core_num);
+        let limit_memory = format!("{}Gi", core_num * 4.0);
         pod_container.resources = Some(
             serde_json::from_value(json!({
                 "requests": {
