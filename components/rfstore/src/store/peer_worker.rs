@@ -613,6 +613,8 @@ fn batch_end(ctx: &mut RaftContext, batch_duration: Duration) {
 }
 
 pub(crate) struct IoWorker {
+    // this field is used for failpoint test.
+    #[allow(dead_code)]
     store_id: u64,
     engine: rfengine::RfEngine,
     receiver: Receiver<Option<IoTask>>,
