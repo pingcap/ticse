@@ -24,6 +24,7 @@ use security::SecurityManager;
 use serde_json::json;
 use tikv_util::{box_err, config::ReadableSize, error, info, time::Instant, warn};
 use tokio::sync::RwLock;
+use crate::metrics::WORKER_SCALER_QUERY_FAILURES_COUNTER_VEC;
 
 const CLEAN_UP_WORKER_TICK_INTERVAL: u64 = 60;
 const WORKER_MIN_STORAGE_GB: usize = 16;
@@ -218,7 +219,7 @@ impl WorkerPod {
             }
         } else {
             warn!("failed get pod {} task states", self.name);
-            self.canceled = true;
+            WORKER_SCALER_QUERY_FAILURES_COUNTER_VEC.with_label_values(&self.name).inc();
         }
         if self.finished_at > 0 {
             let finished_duration = now_timestamp - self.finished_at;
@@ -443,9 +444,9 @@ impl WorkerScaler {
         let pod_container = pod_template_spec.containers.first_mut().unwrap();
         let core_num = sts_config.core_num;
         let request_cpu = format!("{}", core_num);
-        let request_memory = format!("{}Gi", core_num * 2.0);
-        let limit_cpu = format!("{}", core_num * 2.0);
-        let limit_memory = format!("{}Gi", core_num * 4.0);
+        let request_memory = format!("{}Gi", core_num * 4.0);
+        let limit_cpu = format!("{}", core_num * 2);
+        let limit_memory = format!("{}Gi", core_num * 8.0);
         pod_container.resources = Some(
             serde_json::from_value(json!({
                 "requests": {
