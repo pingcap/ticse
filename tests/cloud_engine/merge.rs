@@ -341,7 +341,7 @@ fn region_merge_keyspaces(enable_inner_key_offset: bool) {
     });
 
     let mut client_v1 = cluster.new_client_opt(ClusterClientOptions {
-        api_version: Some(kvrpcpb::ApiVersion::V1),
+        api_version: kvrpcpb::ApiVersion::V1,
         ..Default::default()
     });
     let mut client = cluster.new_client();

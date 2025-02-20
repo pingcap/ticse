@@ -2,7 +2,6 @@
 
 use std::{
     borrow::Cow,
-    cmp,
     collections::{BTreeMap, HashMap, HashSet},
     ops::{
         Bound::{Excluded, Included, Unbounded},
@@ -18,7 +17,7 @@ use std::{
 
 use api_version::{
     api_v2::{self, TXN_KEY_PREFIX},
-    ApiV2, KeyMode, KvFormat,
+    ApiV2, KvFormat,
 };
 use bstr::ByteSlice;
 use bytes::Bytes;
@@ -56,7 +55,7 @@ use tikv_util::{
 };
 
 use crate::{
-    try_wait, try_wait_result,
+    must_wait, try_wait, try_wait_result,
     txn::{
         lock_resolver::{LockResolver, ResolveLocksOptions},
         txn_file::{TxnFileChunk, TxnFileHelper},
@@ -151,7 +150,7 @@ impl DerefMut for RefStore {
 #[derive(Clone)]
 pub struct ClusterClientOptions {
     pub with_lock_resolver: bool,
-    pub api_version: Option<kvrpcpb::ApiVersion>,
+    pub api_version: kvrpcpb::ApiVersion,
     pub txn_file_max_chunk_size: Option<usize>,
 }
 
@@ -159,7 +158,7 @@ impl Default for ClusterClientOptions {
     fn default() -> Self {
         Self {
             with_lock_resolver: true,
-            api_version: Some(kvrpcpb::ApiVersion::V2),
+            api_version: kvrpcpb::ApiVersion::V2,
             txn_file_max_chunk_size: None,
         }
     }
@@ -181,8 +180,7 @@ pub struct ClusterClient {
     // TODO: separate methods of RPCs (kv_xxx) from ClusterClient.
     pub(crate) lock_resolver: Option<Box<LockResolver>>,
 
-    // Set as `None` to auto-detect the API version.
-    pub api_version: Option<kvrpcpb::ApiVersion>,
+    pub(crate) api_version: kvrpcpb::ApiVersion,
 
     pub(crate) txn_file_helper: Option<Arc<TxnFileHelper>>,
 }
@@ -1361,23 +1359,12 @@ impl ClusterClient {
         }
         let (region, peer) = self.get_peer_for_request(region_id, options).unwrap();
         let mut ctx = Context::new();
-        ctx.set_api_version(
-            self.api_version
-                .unwrap_or_else(|| api_version_of_region(region)),
-        );
+        ctx.set_api_version(self.api_version);
         ctx.set_region_id(region_id);
         ctx.set_region_epoch(region.epoch.clone());
         ctx.set_peer(peer.clone());
         ctx.set_replica_read(options.replica_read());
         Some(ctx)
-    }
-
-    pub fn for_keyspace(&mut self, keyspace_id: u32) {
-        self.api_version = Some(api_version_of_keyspace(keyspace_id));
-    }
-
-    pub fn auto_detect_api_version(&mut self) {
-        self.api_version = None;
     }
 
     pub fn split(&mut self, key: &[u8]) {
@@ -1443,36 +1430,32 @@ impl ClusterClient {
     }
 
     pub fn split_keyspace(&mut self, keyspace_id: u32) {
-        let mut keys = vec![];
-        let (start_key, end_key) = ApiV2::get_keyspace_range_by_id(keyspace_id);
-        if !start_key.is_empty() {
-            keys.push(encode_bytes(&start_key));
-        }
-        keys.push(encode_bytes(&end_key));
-        block_on(
-            self.pd_client
-                .split_regions_with_retry(keys, Duration::from_secs(60)),
-        )
-        .unwrap();
+        let (start_key, end_key) = api_version::ApiV2::get_txn_keyspace_range(keyspace_id);
+        let encoded_start = encode_bytes(&start_key);
+        let encoded_end = encode_bytes(&end_key);
+        let region = self.pd_client.get_region(&encoded_start).unwrap();
+        let keys = vec![encoded_start, encoded_end];
+        self.pd_client
+            .must_split_region(region, kvproto::pdpb::CheckPolicy::Usekey, keys);
     }
 
-    pub fn split_keyspaces(&mut self, keyspace_ids: impl IntoIterator<Item = u32>) {
+    pub fn split_keyspaces(&mut self, keyspace_ids: Range<u32>) {
         let mut keys = vec![];
         for keyspace_id in keyspace_ids {
-            let (start, end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
-            if !start.is_empty() {
-                keys.push(encode_bytes(&start));
-            }
-            keys.push(encode_bytes(&end));
+            let prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+            keys.push(encode_bytes(&prefix));
         }
-        keys.sort();
-        keys.dedup();
-        let timeout_secs = cmp::max(keys.len() * 3, 60);
-        block_on(
-            self.pd_client
-                .split_regions_with_retry(keys, Duration::from_secs(timeout_secs as u64)),
-        )
-        .unwrap();
+        let region = self.pd_client.get_region(keys.first().unwrap()).unwrap();
+        self.pd_client
+            .split_region(region, kvproto::pdpb::CheckPolicy::Usekey, keys.clone());
+        must_wait(
+            || {
+                let region = self.pd_client.get_region(keys.first().unwrap()).unwrap();
+                region.get_end_key() == keys.get(1).unwrap()
+            },
+            20,
+            || "split_keyspace".to_string(),
+        );
     }
 
     pub fn merge(&mut self, source_key: &[u8], target_key: &[u8]) {
@@ -2469,20 +2452,5 @@ impl TxnMutations {
                 req.set_is_txn_file(true);
             }
         }
-    }
-}
-
-fn api_version_of_keyspace(keyspace_id: u32) -> kvrpcpb::ApiVersion {
-    if keyspace_id == 0 {
-        kvrpcpb::ApiVersion::V1
-    } else {
-        kvrpcpb::ApiVersion::V2
-    }
-}
-
-fn api_version_of_region<R: RegionLike>(region: &R) -> kvrpcpb::ApiVersion {
-    match ApiV2::parse_key_mode(region.start_key()) {
-        KeyMode::Txn | KeyMode::Raw => kvrpcpb::ApiVersion::V2,
-        _ => kvrpcpb::ApiVersion::V1,
     }
 }

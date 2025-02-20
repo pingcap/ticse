@@ -284,12 +284,6 @@ impl ApiV2 {
         start_key.to_vec()
     }
 
-    pub fn get_keyspace_range_by_id(keyspace_id: u32) -> (Vec<u8>, Vec<u8>) {
-        let start_key = Self::get_keyspace_prefix_by_id(keyspace_id);
-        let end_key = Self::get_keyspace_end_by_id(keyspace_id);
-        (start_key, end_key)
-    }
-
     pub fn get_keyspace_prefix_by_id(keyspace_id: u32) -> Vec<u8> {
         if keyspace_id == 0 {
             return vec![];
@@ -297,13 +291,6 @@ impl ApiV2 {
         let mut start_key = keyspace_id.to_be_bytes();
         start_key[0] = TXN_KEY_PREFIX;
         start_key.to_vec()
-    }
-
-    pub fn get_keyspace_end_by_id(keyspace_id: u32) -> Vec<u8> {
-        if keyspace_id == 0 {
-            return vec![TXN_KEY_PREFIX, 0, 0, 0];
-        }
-        Self::get_keyspace_prefix_by_id(keyspace_id + 1)
     }
 
     pub fn get_keyspace_prefix(key: &[u8]) -> Option<&[u8]> {
@@ -584,20 +571,6 @@ mod tests {
                 "case {}",
                 i
             );
-        }
-    }
-
-    #[test]
-    fn test_get_keyspace_prefix_by_id() {
-        let cases: Vec<(u32, Vec<u8>, Vec<u8>)> = vec![
-            (0, vec![], vec![b'x', 0, 0, 0]),
-            (1, vec![b'x', 0, 0, 0x01], vec![b'x', 0, 0, 0x02]),
-            (100, vec![b'x', 0, 0, 0x64], vec![b'x', 0, 0, 0x65]),
-        ];
-        for (keyspace_id, prefix, end) in cases {
-            assert_eq!(&ApiV2::get_keyspace_prefix_by_id(keyspace_id), &prefix);
-            assert_eq!(&ApiV2::get_keyspace_end_by_id(keyspace_id), &end);
-            assert_eq!(ApiV2::get_keyspace_range_by_id(keyspace_id), (prefix, end),);
         }
     }
 
