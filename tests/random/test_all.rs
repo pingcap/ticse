@@ -21,11 +21,10 @@ use rand::prelude::*;
 use schema::schema::StorageClass;
 use security::SecurityConfig;
 use test_cloud_server::{
-    client::ClusterClientOptions, oss::prepare_dfs, tidb::TidbCluster, ServerCluster,
-    ServerClusterBuilder, TikvWorkerOptions, IA_DISK_CAP_DEF, IA_FREQ_UPDATE_INTERVAL_DEF,
-    IA_MEM_CAP_DEF,
+    client::ClusterClientOptions, keyspace::make_row_key, oss::prepare_dfs, tidb::TidbCluster,
+    ServerCluster, ServerClusterBuilder, TikvWorkerOptions, IA_DISK_CAP_DEF,
+    IA_FREQ_UPDATE_INTERVAL_DEF, IA_MEM_CAP_DEF,
 };
-use test_cloud_server::keyspace::make_row_key;
 use test_pd_client::{PdClientExt, PdWrapper};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
