@@ -221,6 +221,11 @@ impl WorkerPod {
                     );
                 }
             }
+            // reset query_failures
+            self.query_failures = 0;
+            WORKER_SCALER_QUERY_FAILURES_COUNTER_VEC
+                .with_label_values(&[&self.name])
+                .reset();
         } else {
             warn!("failed get pod {} task states", self.name);
             WORKER_SCALER_QUERY_FAILURES_COUNTER_VEC
@@ -635,7 +640,7 @@ impl WorkerScaler {
         worker_pod_name: &str,
         worker_addr: &str,
     ) -> Option<Vec<LoadTaskStates>> {
-        for _ in 0..3 {
+        for _ in 0..18 {
             let tasks = self.get_pod_task_states(worker_pod_name, worker_addr).await;
             if tasks.is_some() {
                 return tasks;
@@ -644,7 +649,7 @@ impl WorkerScaler {
                 "{} can't get tasks with addr {}",
                 worker_pod_name, worker_addr
             );
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
         }
         None
     }
@@ -860,10 +865,8 @@ fn calculate_num_cores(data_size_gb: usize, max_cores: f64) -> f64 {
         4.0
     } else if data_size_gb > 5 {
         2.0
-    } else if data_size_gb > 1 {
-        1.0
     } else {
-        0.5
+        1.0
     };
     cores.min(max_cores)
 }
