@@ -56,7 +56,7 @@ use tikv_util::{
 };
 
 use crate::{
-    must_wait, try_wait, try_wait_result,
+    try_wait, try_wait_result,
     txn::{
         lock_resolver::{LockResolver, ResolveLocksOptions},
         txn_file::{TxnFileChunk, TxnFileHelper},
@@ -1467,10 +1467,10 @@ impl ClusterClient {
         }
         keys.sort();
         keys.dedup();
-        let seconds = cmp::max(keys.len() * 3, 60);
+        let timeout_secs = cmp::max(keys.len() * 3, 60);
         block_on(
             self.pd_client
-                .split_regions_with_retry(keys, Duration::from_secs(seconds as u64)),
+                .split_regions_with_retry(keys, Duration::from_secs(timeout_secs as u64)),
         )
         .unwrap();
     }

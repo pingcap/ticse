@@ -900,7 +900,7 @@ fn test_restore_archived_keyspace_impl(
 
     // Write more data to verify the sequences.
     for id in 0..KEYSPACE_COUNT as u32 {
-        let count = if id as u32 == keyspace_id {
+        let count = if id == keyspace_id {
             data_count
         } else {
             BASIC_DATA_COUNT

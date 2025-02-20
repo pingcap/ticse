@@ -2417,6 +2417,8 @@ impl<'a> PeerMsgHandler<'a> {
             callback.invoke_with_response(message_error("invalid changeset"));
             return;
         }
+        // The start key of first region is b"", but `encode_bytes(b""") ==
+        // 0000000000000000F7`.
         let encoded_start_key = encode_bytes_if_not_empty(cs.get_restore_shard().get_outer_start());
         let encoded_end_key = encode_bytes(cs.get_restore_shard().get_outer_end());
         if encoded_start_key != region.get_start_key() || encoded_end_key != region.get_end_key() {
