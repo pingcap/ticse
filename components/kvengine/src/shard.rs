@@ -1735,8 +1735,12 @@ impl ShardDataCore {
     pub(crate) fn get_columnar_snap_version(&self) -> u64 {
         let mut max_version = 0;
         for cl in self.col_levels.levels.iter() {
-            for f in cl.files.iter() {
-                max_version = cmp::max(max_version, f.get_l0_version().unwrap_or(0));
+            if cl.level < 2 {
+                for f in cl.files.iter() {
+                    max_version = cmp::max(max_version, f.get_l0_version().unwrap_or(0));
+                }
+            } else {
+                max_version = cmp::max(max_version, self.col_levels.l2_snap_version);
             }
         }
         max_version

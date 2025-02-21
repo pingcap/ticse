@@ -16,6 +16,7 @@ use kvenginepb::{SchemaMeta, TxnFileRef, VectorIndex};
 use protobuf::Message;
 use schema::schema::StorageClass;
 use slog_global::*;
+use tidb_query_datatype::codec::table::encode_row_key_prefix;
 use util::TxnFileRefExt as _;
 
 use super::*;
@@ -898,7 +899,21 @@ impl ShardMeta {
                 meta.data_sequence = initial_seq;
                 meta.seq = initial_seq;
             }
-            meta.columnar_table_ids = old.columnar_table_ids.clone();
+            let shard_data_bound = meta.data_bound();
+            meta.columnar_table_ids = old
+                .columnar_table_ids
+                .iter()
+                .filter(|&table_id| {
+                    let lower_bound_key = encode_row_key_prefix(*table_id);
+                    let upper_bound_key = keys::next_key(&lower_bound_key);
+                    shard_data_bound.overlap_bound(DataBound::new(
+                        InnerKey::from_outer_key(&lower_bound_key),
+                        InnerKey::from_outer_key(&upper_bound_key),
+                        false,
+                    ))
+                })
+                .copied()
+                .collect();
             // Although `max_ts` will be updated in initial flush again, still set here to
             // avoid issue in unexpected corner case.
             meta.max_ts = self.max_ts;

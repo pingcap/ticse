@@ -20,9 +20,12 @@ use dashmap::mapref::entry::Entry;
 use kvenginepb as pb;
 use schema::schema::StorageClass;
 use slog_global::info;
+use tidb_query_datatype::codec::table::encode_row_key_prefix;
 
 use crate::{
-    table::{columnar::ColumnarLevels, vector_index::VectorIndexes, BoundedDataSet},
+    table::{
+        columnar::ColumnarLevels, vector_index::VectorIndexes, BoundedDataSet, DataBound, InnerKey,
+    },
     *,
 };
 
@@ -108,8 +111,22 @@ impl Engine {
                 store_u64(&new_shard.write_sequence, initial_seq);
             }
             store_u64(&new_shard.snap_version, old_shard.get_snap_version());
-            // TODO: columnar table ids need to be filtered in trim_over_bound.
-            new_shard.set_columnar_table_ids(old_shard.get_columnar_table_ids());
+            let shard_data_bound = new_shard.range.data_bound();
+            let columnar_table_ids = old_shard
+                .get_columnar_table_ids()
+                .iter()
+                .filter(|&table_id| {
+                    let lower_bound_key = encode_row_key_prefix(*table_id);
+                    let upper_bound_key = keys::next_key(&lower_bound_key);
+                    shard_data_bound.overlap_bound(DataBound::new(
+                        InnerKey::from_outer_key(&lower_bound_key),
+                        InnerKey::from_outer_key(&upper_bound_key),
+                        false,
+                    ))
+                })
+                .copied()
+                .collect();
+            new_shard.set_columnar_table_ids(columnar_table_ids);
             if !old_del_prefixes.is_empty() {
                 // We need to use the old shard's DEL_PREFIXES_KEY to overwrite the new shard's
                 // DEL_PREFIXES_KEY. because the destroy_range compaction may have not
