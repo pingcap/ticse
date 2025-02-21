@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
+use api_version::ApiV2;
 use bytes::BufMut;
 use codec::number::NumberEncoder;
 use dashmap::{
@@ -139,7 +139,6 @@ impl KeyspaceManagerCore {
 
     fn set_keyspace_meta(&self, keyspace_id: u32, mut meta: KeyspaceMetaCore) {
         let mut keyspace = self.keyspaces.get_mut(&keyspace_id).unwrap();
-        assert_eq!(keyspace.inner_key_off, meta.inner_key_off);
 
         // Rewrite the del_prefixes with new keyspace prefix.
         let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
@@ -267,7 +266,6 @@ impl KeyspaceManagerCore {
 }
 
 pub struct CreateKeyspaceOptions {
-    pub enable_inner_key_off: bool,
     pub table_count: usize,
     pub schema_enable_ratio: f64,
     pub storage_class_fn: Box<dyn Fn(i64) -> StorageClass>,
@@ -276,7 +274,6 @@ pub struct CreateKeyspaceOptions {
 impl Default for CreateKeyspaceOptions {
     fn default() -> Self {
         Self {
-            enable_inner_key_off: true,
             table_count: 0,
             schema_enable_ratio: 0.0,
             storage_class_fn: Box::new(|_| StorageClass::default()),
@@ -313,7 +310,6 @@ pub struct KeyspaceMetaCore {
     /// equal to TiDB index in `tidb::TidbCluster`.
     name: String,
 
-    inner_key_off: usize,
     tables: DashMap<i64 /* table_id */, TableMeta>,
 
     /// Used to verify data considering the delete prefixes state of shard.
@@ -333,7 +329,6 @@ impl fmt::Debug for KeyspaceMetaCore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KeyspaceMetaCore")
             .field("name", &self.name)
-            .field("inner_key_off", &self.inner_key_off)
             .field(
                 "tables",
                 &self
@@ -353,11 +348,13 @@ impl KeyspaceMeta {
         let mut tables_schema_opts = vec![];
         for _ in 0..options.table_count {
             let is_schema_enabled = rand::thread_rng().gen_bool(options.schema_enable_ratio);
-            let table = TableMeta::new(true, is_schema_enabled);
+            let table = TableMeta::new(true, is_schema_enabled, StorageClass::default());
             let table_id = table.id();
+            let storage_class = (options.storage_class_fn)(table_id);
+            table.set_storage_class(storage_class);
+            info!("keyspace manager: create table"; "keyspace" => keyspace_id, "meta" => ?table);
             tables.insert(table_id, table);
 
-            let storage_class = (options.storage_class_fn)(table_id);
             if is_schema_enabled || storage_class.is_specified() {
                 tables_schema_opts.push(TableSchemaOptions {
                     table_id,
@@ -370,7 +367,6 @@ impl KeyspaceMeta {
         Self {
             core: KeyspaceMetaCore {
                 name,
-                inner_key_off: KEYSPACE_PREFIX_LEN * options.enable_inner_key_off as usize,
                 tables,
                 del_prefixes: kvengine::DeletePrefixes::new_with_keyspace_id(keyspace_id),
                 pending_destroy_range: Default::default(),
@@ -404,8 +400,13 @@ impl KeyspaceMeta {
             .choose(rng)
     }
 
-    pub fn new_table(&self, is_available: bool, is_schema_enabled: bool) -> i64 {
-        let table = TableMeta::new(is_available, is_schema_enabled);
+    pub fn new_table(
+        &self,
+        is_available: bool,
+        is_schema_enabled: bool,
+        storage_class: StorageClass,
+    ) -> i64 {
+        let table = TableMeta::new(is_available, is_schema_enabled, storage_class);
         let table_id = table.id();
         self.tables.insert(table.id(), table);
         table_id
