@@ -741,6 +741,10 @@ impl EngineCore {
         self.get_tables_from_table_change(&mut builder, &data, cs, tc, &mut del_files);
         shard.set_data(builder.build());
         shard.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_DISABLE);
+        let columnar_table_ids = tc.get_columnar_table_ids();
+        if !columnar_table_ids.is_empty() {
+            shard.set_columnar_table_ids(columnar_table_ids.to_vec());
+        }
         self.remove_dfs_files(shard, del_files);
     }
 
@@ -1031,20 +1035,21 @@ impl EngineCore {
                 .collect();
             new_col_levels.unconverted_l0s.extend(new_flushed_l0_tbls);
         }
+        let mut columnar_table_ids = shard.get_columnar_table_ids();
         let schema_file = if col_comp.get_snap_version() == 0 {
             new_col_levels.unconverted_l0s.clear();
+            columnar_table_ids.clear();
             None
         } else {
+            columnar_table_ids.extend_from_slice(col_comp.get_columnar_table_ids());
+            columnar_table_ids.sort_unstable();
+            columnar_table_ids.dedup();
             old_data.schema_file.clone()
         };
         let mut builder = ShardDataBuilder::new(old_data);
         builder.set_schema_file(schema_file);
         builder.set_columnar_levels(new_col_levels);
         shard.set_data(builder.build());
-        let mut columnar_table_ids = shard.get_columnar_table_ids();
-        columnar_table_ids.extend_from_slice(col_comp.get_columnar_table_ids());
-        columnar_table_ids.sort_unstable();
-        columnar_table_ids.dedup();
         shard.set_columnar_table_ids(columnar_table_ids);
     }
 

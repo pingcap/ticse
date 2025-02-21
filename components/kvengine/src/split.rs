@@ -109,11 +109,7 @@ impl Engine {
             }
             store_u64(&new_shard.snap_version, old_shard.get_snap_version());
             // TODO: columnar table ids need to be filtered in trim_over_bound.
-            new_shard
-                .columnar_table_ids
-                .write()
-                .unwrap()
-                .extend(old_shard.get_columnar_table_ids());
+            new_shard.set_columnar_table_ids(old_shard.get_columnar_table_ids());
             if !old_del_prefixes.is_empty() {
                 // We need to use the old shard's DEL_PREFIXES_KEY to overwrite the new shard's
                 // DEL_PREFIXES_KEY. because the destroy_range compaction may have not
