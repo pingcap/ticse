@@ -479,11 +479,9 @@ impl SchemaManager {
             let (old_storage_class_schemas, completed_standard_tables) =
                 if let Ok(Some(schema_file)) = &local_schema_file {
                     let mut completed_standard_tables: HashSet<i64> = HashSet::new();
+                    let mut uncompleted_standard_tables: HashSet<i64> = HashSet::new();
                     for shard_stats in keyspace_shard_stats {
                         if shard_stats.checked_schema_version != schema_file.get_version() {
-                            continue;
-                        }
-                        if shard_stats.storage_class.is_specified() {
                             continue;
                         }
                         let start_key = shard_stats.start.to_vec();
@@ -493,9 +491,16 @@ impl SchemaManager {
                             shard_range.data_bound(),
                             Some(StorageClass::Standard),
                         ) {
-                            completed_standard_tables.insert(table_id);
+                            if shard_stats.storage_class.is_specified() {
+                                uncompleted_standard_tables.insert(table_id);
+                            } else {
+                                completed_standard_tables.insert(table_id);
+                            }
                         }
                     }
+                    // All shards that overlap the standard table need to be completed.
+                    completed_standard_tables
+                        .retain(|&id| !uncompleted_standard_tables.contains(&id));
                     (
                         schema_file.export_storage_class_schemas(),
                         completed_standard_tables,
