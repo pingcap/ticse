@@ -3303,6 +3303,7 @@ dependencies = [
  "rusoto_credential",
  "rusoto_mock",
  "rusoto_s3",
+ "schema",
  "security",
  "serde",
  "serde_derive",
@@ -6258,6 +6259,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3cbc66816425a074528352f5789333ecff06ca41b36b0b0efdfbb29edc391a19"
 dependencies = [
  "parking_lot 0.12.1",
+]
+
+[[package]]
+name = "schema"
+version = "0.1.0"
+dependencies = [
+ "api_version",
+ "async-trait",
+ "bytes",
+ "chrono",
+ "log_wrappers",
+ "serde",
+ "serde_derive",
+ "serde_ignored",
+ "serde_json",
+ "slog",
+ "slog-global",
+ "slog-term",
+ "tidb_query_datatype",
+ "tikv_util",
+ "tipb",
 ]
 
 [[package]]

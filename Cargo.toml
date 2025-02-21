@@ -272,6 +272,7 @@ members = [
   "components/resolved_ts",
   "components/resource_control",
   "components/resource_metering",
+  "components/schema",
   "components/security",
   "components/server",
   "components/snap_recovery",
@@ -366,6 +367,7 @@ recovery = { path = "components/recovery" }
 resolved_ts = { path = "components/resolved_ts" }
 resource_control = { path = "components/resource_control" }
 resource_metering = { path = "components/resource_metering" }
+schema = { path = "components/schema" }
 security = { path = "components/security" }
 server = { path = "components/server" }
 snap_recovery = { path = "components/snap_recovery" }

@@ -18,6 +18,7 @@ use cloud_encryption::{EncryptionKey, MasterKey};
 use dashmap::DashMap;
 use kvenginepb::{self as pb, TxnFileRef};
 use rand::Rng;
+use schema::schema::StorageClass;
 use slog_global::*;
 use tikv_util::{box_err, box_try, codec::number::U64_SIZE};
 
@@ -28,10 +29,7 @@ use crate::{
     table::{
         self,
         blobtable::blobtable::BlobTable,
-        columnar::{
-            ColumnarLevel, ColumnarLevels, SchemaFile, VectorIndexDef, IA_STORAGE_CLASS,
-            UNSPECIFIED_STORAGE_CLASS,
-        },
+        columnar::{ColumnarLevel, ColumnarLevels, SchemaFile, VectorIndexDef},
         file::InMemFile,
         memtable::{self, CfTable},
         search,
@@ -49,7 +47,7 @@ pub(crate) struct ShardPendingOperations {
     pub(crate) truncate_ts: Option<TruncateTs>,
     pub(crate) trim_over_bound: bool,
     pub(crate) manual_major_compaction: bool,
-    pub(crate) storage_class: u8,
+    pub(crate) storage_class: StorageClass,
 }
 
 impl ShardPendingOperations {
@@ -59,7 +57,7 @@ impl ShardPendingOperations {
             truncate_ts: None,
             trim_over_bound: false,
             manual_major_compaction: false,
-            storage_class: UNSPECIFIED_STORAGE_CLASS,
+            storage_class: StorageClass::Unspecified,
         }
     }
 }
@@ -103,9 +101,9 @@ pub struct Shard {
     // snap_version is the latest L0 table's version, equals to:
     //     ShardMeta.data_sequence + ShardMeta.base_version
     pub(crate) snap_version: AtomicU64,
-    // col_snap_version is the latest L0 table's version that has been compacted to
-    // columnar file. It is used to determine whether the columnar file is up-to-date.
-    pub(crate) col_snap_version: AtomicU64,
+    // columnar_table_ids is the list of columnar table ids that have been columnar major
+    // compacted.
+    pub(crate) columnar_table_ids: RwLock<Vec<i64>>,
 
     pub(crate) compaction_priority: RwLock<Option<CompactionPriority>>,
 
@@ -139,6 +137,7 @@ pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
 pub const TRUNCATE_TS_KEY: &str = "_truncate_ts";
 pub const ENCRYPTION_KEY: &str = "_encryption";
 pub const STORAGE_CLASS_KEY: &str = "_storage_class";
+pub const INNER_KEY_OFFSET_UPDATE_SEQ_KEY: &str = "_iko_upd_seq";
 
 // Note: TERM_KEY should not be flushed during initial flush, to keep
 // `ShardMeta.data_sequence` consistent with `TERM_KEY`.
@@ -216,7 +215,7 @@ impl Shard {
             meta_seq: Default::default(),
             write_sequence: Default::default(),
             snap_version: Default::default(),
-            col_snap_version: Default::default(),
+            columnar_table_ids: RwLock::new(vec![]),
             compaction_priority: RwLock::new(None),
             encryption_key,
             outdated_schema_ver: Default::default(),
@@ -246,11 +245,7 @@ impl Shard {
                 }
             }
             if let Some(val) = get_shard_property(STORAGE_CLASS_KEY, props) {
-                if !val.is_empty() {
-                    pending_ops.storage_class = val[0];
-                } else {
-                    pending_ops.storage_class = UNSPECIFIED_STORAGE_CLASS
-                }
+                pending_ops.storage_class = StorageClass::unmarshal(Some(&val));
             }
         }
         shard
@@ -264,12 +259,13 @@ impl Shard {
     ) -> Self {
         let snap = cs.get_snapshot();
         let range = ShardRange::from_snap(snap);
+        let inner_key_off = Self::inner_key_off_from_snapshot(snap);
         let mut shard = Self::new(
             engine_id,
             snap.get_properties(),
             cs.shard_ver,
             range,
-            snap.inner_key_off as usize,
+            inner_key_off,
             opt,
             master_key,
         );
@@ -284,10 +280,20 @@ impl Shard {
         shard
             .snap_version
             .store(snap.base_version + snap.data_sequence, Release);
+        shard.set_columnar_table_ids(snap.columnar_table_ids.clone());
         shard
-            .col_snap_version
-            .store(cs.get_snapshot().get_columnar_snap_version(), Release);
-        shard
+    }
+
+    fn inner_key_off_from_snapshot(snap: &pb::Snapshot) -> usize {
+        if let Some(val) =
+            get_shard_property(INNER_KEY_OFFSET_UPDATE_SEQ_KEY, snap.get_properties())
+        {
+            let update_seq = val.as_slice().get_u64_le();
+            if snap.data_sequence < update_seq {
+                return 0;
+            }
+        }
+        snap.inner_key_off as usize
     }
 
     fn collect_ids_from_snapshot(
@@ -439,8 +445,11 @@ impl Shard {
             );
         }
 
-        let mut shard =
-            Shard::new_for_ingest(0, &cs, Arc::new(Options::default()), &ctx.master_key);
+        let opts = Options {
+            read_columnar: ctx.read_columnar,
+            ..Default::default()
+        };
+        let mut shard = Shard::new_for_ingest(0, &cs, Arc::new(opts), &ctx.master_key);
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_mem_tbls(mem_tbls);
         create_snapshot_tables(
@@ -737,11 +746,7 @@ impl Shard {
             }
             STORAGE_CLASS_KEY => {
                 let mut pending_ops = self.pending_ops.write().unwrap();
-                if !val.is_empty() {
-                    pending_ops.storage_class = val[0];
-                } else {
-                    pending_ops.storage_class = UNSPECIFIED_STORAGE_CLASS;
-                }
+                pending_ops.storage_class = StorageClass::unmarshal(Some(val));
             }
             _ => {}
         }
@@ -819,7 +824,15 @@ impl Shard {
     }
 
     pub fn get_columnar_snap_version(&self) -> u64 {
-        self.col_snap_version.load(Ordering::Acquire)
+        self.get_data().get_columnar_snap_version()
+    }
+    pub fn get_columnar_table_ids(&self) -> Vec<i64> {
+        self.columnar_table_ids.read().unwrap().clone()
+    }
+
+    pub fn set_columnar_table_ids(&self, ids: Vec<i64>) {
+        let mut columnar_table_ids = self.columnar_table_ids.write().unwrap();
+        *columnar_table_ids = ids;
     }
 
     pub fn get_meta_sequence(&self) -> u64 {
@@ -931,12 +944,13 @@ impl Shard {
                 return;
             }
         }
-        if data.has_files_need_major_compact() && self.get_columnar_snap_version() == 0 {
+        // TODO: support columnar major compaction partial tables in the shard.
+        if data.has_files_need_major_compact() && self.get_columnar_table_ids().is_empty() {
             let mut lock = self.compaction_priority.write().unwrap();
             *lock = Some(CompactionPriority::ColumnarMajor { score: f64::MAX });
             return;
         }
-        if data.schema_file.is_none() && self.get_columnar_snap_version() > 0 {
+        if data.schema_file.is_none() && !self.get_columnar_table_ids().is_empty() {
             let mut lock = self.compaction_priority.write().unwrap();
             *lock = Some(CompactionPriority::ColumnarClear);
             return;
@@ -1073,7 +1087,7 @@ impl Shard {
     }
 
     fn get_vector_index_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
-        if self.get_columnar_snap_version() == 0 {
+        if self.get_columnar_table_ids().is_empty() {
             return None;
         }
         let schema_file = data.schema_file.as_ref()?;
@@ -1247,10 +1261,10 @@ impl Shard {
     }
 
     pub fn use_ia(&self) -> bool {
-        self.get_storage_class() == IA_STORAGE_CLASS
+        self.get_storage_class() == StorageClass::Ia
     }
 
-    pub fn get_storage_class(&self) -> u8 {
+    pub fn get_storage_class(&self) -> StorageClass {
         self.pending_ops.read().unwrap().storage_class
     }
 
@@ -1492,6 +1506,7 @@ impl fmt::Debug for ShardData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ShardData")
             .field("range", &self.range)
+            .field("inner_key_off", &self.inner_key_off)
             .field("sst_files", &self.get_all_sst_files())
             .field("txn_chunks", &self.get_txn_chunks())
             .field("columnar_files", &self.get_all_columnar_files())
@@ -1715,6 +1730,16 @@ impl ShardDataCore {
         }
         files.sort_unstable();
         files
+    }
+
+    pub(crate) fn get_columnar_snap_version(&self) -> u64 {
+        let mut max_version = 0;
+        for cl in self.col_levels.levels.iter() {
+            for f in cl.files.iter() {
+                max_version = cmp::max(max_version, f.get_l0_version().unwrap_or(0));
+            }
+        }
+        max_version
     }
 
     // Return (max_ts).
@@ -2205,8 +2230,8 @@ impl Properties {
             .collect()
     }
 
-    pub fn remove(&self, key: &str) {
-        self.m.remove(key);
+    pub fn remove(&self, key: &str) -> Option<Bytes> {
+        self.m.remove(key).map(|r| r.1)
     }
 
     pub fn to_pb(&self, shard_id: u64) -> kvenginepb::Properties {
@@ -2257,6 +2282,20 @@ impl Properties {
                 e.insert(v);
             }
         }
+    }
+
+    pub fn get_inner_key_off_update_seq(&self) -> Option<u64> {
+        Some(
+            self.m
+                .get(INNER_KEY_OFFSET_UPDATE_SEQ_KEY)?
+                .value()
+                .as_ref()
+                .get_u64_le(),
+        )
+    }
+
+    pub fn set_inner_key_off_update_seq(&self, seq: u64) {
+        self.set(INNER_KEY_OFFSET_UPDATE_SEQ_KEY, &seq.to_le_bytes());
     }
 }
 

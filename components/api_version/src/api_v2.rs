@@ -286,6 +286,15 @@ impl ApiV2 {
             .unwrap_or_default()
     }
 
+    pub fn get_keyspace_prefix_by_id(keyspace_id: u32) -> Vec<u8> {
+        if keyspace_id == 0 {
+            return vec![];
+        }
+        let mut start_key = keyspace_id.to_be_bytes();
+        start_key[0] = TXN_KEY_PREFIX;
+        start_key.to_vec()
+    }
+
     pub fn get_txn_keyspace_range(keyspace_id: u32) -> (Vec<u8>, Vec<u8>) {
         let start_key = Self::get_txn_keyspace_prefix(keyspace_id);
         let end_key = Self::get_txn_keyspace_prefix(keyspace_id + 1);
