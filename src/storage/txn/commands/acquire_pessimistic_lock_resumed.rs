@@ -16,7 +16,7 @@ use crate::storage::{
     },
     mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, MvccTxn, SnapshotReader},
     txn::{
-        acquire_pessimistic_lock,
+        acquire_pessimistic_lock, acquire_pessimistic_lock_async,
         commands::{
             acquire_pessimistic_lock::make_write_data, Command, CommandExt, ReleasedLocks,
             ResponsePolicy, TypedCommand, WriteCommand, WriteContext, WriteResult,
@@ -78,8 +78,10 @@ impl CommandExt for AcquirePessimisticLockResumed {
     gen_lock!(items: multiple(|x| &x.key));
 }
 
-impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockResumed {
-    fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult> {
+#[maybe_async::async_trait]
+impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockResumed {
+    #[maybe_async]
+    async fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult> {
         fail_point!("acquire_pessimistic_lock_resumed_before_process_write");
         let mut modifies = vec![];
         let mut txn = None;
@@ -140,7 +142,9 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLockR
                 need_old_value,
                 params.lock_only_if_exists,
                 true,
-            ) {
+            )
+            .await
+            {
                 Ok((key_res, old_value)) => {
                     res.push(key_res);
                     new_locked_keys.push((params.start_ts, key.clone()));

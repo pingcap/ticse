@@ -45,6 +45,7 @@ use kvproto::metapb::Store;
 pub use metrics::REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM;
 use pd_client::PdClient;
 use prometheus::labels;
+use replication_worker::ReplicationWorkerConfig;
 pub use schema_manager::{
     broadcast_schema_update_to_all_stores, SchemaManager, SchemaManagerConfig,
 };
@@ -252,6 +253,7 @@ fn start_server(
         pd: pd.clone(),
         load_manager: load_manager.clone(),
         br_manager,
+        replication_scheduler: None,
         txn_chunk_handler,
         master_key,
         quota_limiter: Arc::new(QuotaLimiter::default()),
@@ -260,6 +262,7 @@ fn start_server(
         worker_limiter,
         txn_chunk_manager,
         ia_ctx,
+        read_columnar: config.read_columnar,
     });
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
@@ -657,6 +660,9 @@ pub struct Config {
     pub push_metrics_addr: String,
     pub push_metrics_interval: ReadableDuration,
 
+    /// Enable columnar reader. Default is false.
+    pub read_columnar: bool,
+
     // Embedded configurations must be placed at the end of the struct.
     // Otherwise, it will fail to serialize to toml.
     pub pd: pd_client::Config,
@@ -673,6 +679,10 @@ pub struct Config {
     pub ia: IaConfig,
 
     pub local_gc: LocalGcConfig,
+    pub replication_worker_cfg: ReplicationWorkerConfig,
+    // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
+    // config will meet the "ValueAfterTable" error.
+    // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
 }
 
 impl Default for Config {
@@ -706,7 +716,9 @@ impl Default for Config {
             ia: IaConfig::default(),
             push_metrics_addr: String::default(),
             push_metrics_interval: ReadableDuration::secs(30),
+            read_columnar: false,
             local_gc: LocalGcConfig::default(),
+            replication_worker_cfg: ReplicationWorkerConfig::default(),
         }
     }
 }

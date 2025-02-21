@@ -27,6 +27,7 @@ use kvengine::{
 use pd_client::PdClient;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
+use replication_worker::ReplicationScheduler;
 use rfstore::store::{PdIdAllocator, RegionSnapshot};
 use tikv::{
     coprocessor::{
@@ -59,6 +60,7 @@ pub(crate) struct Context {
     pub cache_fs: Arc<CacheFs>,
     pub load_manager: Arc<LoadDataManager>,
     pub br_manager: Arc<NativeBrManager>,
+    pub replication_scheduler: Option<ReplicationScheduler>,
     pub txn_chunk_handler: Arc<TxnChunkHandler>,
     pub pd: Arc<dyn PdClient>,
     pub master_key: MasterKey,
@@ -68,6 +70,7 @@ pub(crate) struct Context {
     pub worker_limiter: WorkerLimiter,
     pub txn_chunk_manager: TxnChunkManager,
     pub ia_ctx: IaCtx,
+    pub read_columnar: bool,
 }
 
 impl Context {
@@ -86,6 +89,7 @@ impl Context {
             txn_chunk_manager: self.txn_chunk_manager.clone(),
             ia_ctx: self.ia_ctx.clone(),
             prepare_type: PrepareType::All,
+            read_columnar: self.read_columnar,
         }
     }
 }
@@ -144,6 +148,13 @@ where
                                     .observe(ob_start.saturating_elapsed().as_secs_f64());
                             }
                             resp
+                        }
+                        "/cdc" => {
+                            replication_worker::handle_cdc_request(
+                                ctx.replication_scheduler.as_ref(),
+                                req,
+                            )
+                            .await
                         }
                         "/coprocessor" => handle_remote_coprocessor(ctx, req).await,
                         "/load_data" => {

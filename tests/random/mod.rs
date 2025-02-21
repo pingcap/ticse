@@ -7,12 +7,12 @@ mod test_drop_table;
 mod test_jepsen;
 mod test_load_data;
 mod test_native_br;
+mod test_replication;
 mod test_tidb;
 mod test_tpc;
 mod test_txn_file;
 mod test_unique;
 mod test_upgrade;
-mod test_replication;
 
 use std::{
     collections::HashSet,
@@ -472,7 +472,6 @@ async fn create_new_keyspace(
             new_keyspace,
             TidbCluster::keyspace_name(new_keyspace as u16),
             &CreateKeyspaceOptions {
-                enable_inner_key_off: true,
                 table_count: initial_table_count,
                 schema_enable_ratio,
                 ..Default::default()
@@ -581,14 +580,6 @@ where
 
 pub(crate) fn i_to_key(i: usize) -> Vec<u8> {
     format!("tkey{:08}", i).into_bytes()
-}
-
-pub(crate) fn generate_keyspace_key(keyspace_id: u32) -> impl Fn(usize) -> Vec<u8> {
-    move |i: usize| -> Vec<u8> {
-        let mut key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
-        key.extend(i_to_key(i));
-        key
-    }
 }
 
 pub(crate) fn generate_random_string(prefix: String) -> impl Fn(usize) -> Vec<u8> {

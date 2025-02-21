@@ -1,62 +1,29 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod apply_observer;
+mod config;
+mod scheduler;
 mod worker;
 
-use std::{
-    borrow::Cow,
-    collections::HashMap,
-    fmt::format,
-    fs,
-    io::Read,
-    net::SocketAddr,
-    path::PathBuf,
-    process::{Child, Command},
-    str::FromStr,
-    sync::Arc,
-    thread::sleep,
-    time::Duration,
-};
-
-use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
-use bytes::{Buf, Bytes, BytesMut};
-use cdc::{Conn, ConnId, Downstream, MemoryQuota, Task};
-use futures::{executor::block_on, future, SinkExt, TryFutureExt, TryStreamExt};
-use grpcio::{
-    ChannelBuilder, DuplexSink, EnvBuilder, RequestStream, RpcContext, RpcStatus, RpcStatusCode,
-    ServerBuilder, UnarySink, WriteFlags,
-};
-use grpcio_health::{create_health, HealthService, ServingStatus};
-use hyper::http;
-use kvengine::{
-    dfs::{Dfs, S3Fs},
-    Shard, LOCK_CF, WRITE_CF,
-};
+use api_version::ApiV2;
+use bytes::Bytes;
+use cdc::{Conn, ConnId, MemoryQuota};
+use futures::{future, SinkExt, TryFutureExt, TryStreamExt};
+use grpcio::{DuplexSink, RequestStream, RpcContext, RpcStatus, RpcStatusCode, UnarySink};
+use kvengine::{Shard, WRITE_CF};
 use kvproto::{
-    cdcpb::{create_change_data, ChangeDataEvent, ChangeDataRequest, EventRow},
+    cdcpb::{ChangeDataEvent, ChangeDataRequest},
     cdcpb_grpc::ChangeData,
-    errorpb::{EpochNotMatch, RegionNotFound},
+    errorpb::EpochNotMatch,
     kvrpcpb::{
-        GetRequest, GetResponse, KeyError, ScanLockRequest, ScanLockResponse, ScanRequest,
-        ScanResponse,
+        GetRequest, GetResponse, ScanLockRequest, ScanLockResponse, ScanRequest, ScanResponse,
     },
-    metapb,
-    metapb::{NodeState, RegionEpoch},
-    pdpb::StoreStats,
-    tikvpb::create_tikv,
     tikvpb_grpc::Tikv,
 };
-use merged_engine::{MergedEngine, MergedEngineConfig, MergedEngineContext};
-use native_br::common::get_latest_backup_meta;
-use pd_client::{PdClient, RegionStat};
-use resolved_ts::Resolver;
-use rfengine::RfEngine;
-use security::{SecurityConfig, SecurityManager};
+use merged_engine::MergedEngineConfig;
+pub use scheduler::{handle_cdc_request, ReplicationScheduler};
 use serde_derive::{Deserialize, Serialize};
-use tidb_query_datatype::codec::{datum::skip_n, table::encode_row_key_prefix};
-use tikv::storage::{errors::extract_key_error, txn::check_locks};
-use tikv_util::{codec, error, info, thd_name, warn};
-use txn_types::{Key, Lock, TsSet};
+use tikv_util::{error, info, warn};
 pub use worker::ReplicationWorker;
 
 use crate::apply_observer::RegionEvents;
@@ -81,7 +48,9 @@ impl ReplicationTask {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
-pub struct ReplicationConfig {
+pub struct ReplicationWorkerConfig {
+    pub enabled: bool,
+
     pub grpc_addr: String,
     // used for local mode.
     pub pd_bin_path: String,
@@ -98,7 +67,7 @@ pub struct ReplicationConfig {
     pub merged_engine: MergedEngineConfig,
 }
 
-impl ReplicationConfig {
+impl ReplicationWorkerConfig {
     pub fn override_from_env(&mut self) {
         Self::env_or_default("PD_BIN", &mut self.pd_bin_path);
         Self::env_or_default("CDC_BIN", &mut self.cdc_bin_path);
@@ -186,21 +155,9 @@ impl ChangeData for ReplicationService {
             return;
         }
 
-        let peer = ctx.peer();
         let scheduler = self.scheduler.clone();
         let recv_req = stream.try_for_each(move |request| {
             info!("got event feed request {:?}", request);
-            let region_epoch = request.get_region_epoch().clone();
-            let req_id = request.get_request_id();
-            let req_kvapi = request.get_kv_api();
-            let downstream = Downstream::new(
-                peer.clone(),
-                region_epoch,
-                req_id,
-                conn_id,
-                req_kvapi,
-                request.filter_loop,
-            );
             let ret = scheduler
                 .send(CdcMsg::Register { request, conn_id })
                 .map_err(|e| {
@@ -290,7 +247,7 @@ impl Tikv for ReplicationService {
             let mut kv_pair = kvproto::kvrpcpb::KvPair::default();
             let key = iter.key();
             // trim keyspace prefix.
-            kv_pair.set_key((&key[keyspace_prefix_len..]).to_vec());
+            kv_pair.set_key(key[keyspace_prefix_len..].to_vec());
             let val = iter.val();
             if val.is_empty() {
                 continue;

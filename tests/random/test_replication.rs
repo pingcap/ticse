@@ -4,7 +4,7 @@ use futures::executor::block_on;
 use kvengine::dfs::S3Fs;
 use native_br::backup;
 use pd_client::pd_control::PdScheduleConfig;
-use replication_worker::{CdcMsg, ReplicationConfig, ReplicationTask, ReplicationWorker};
+use replication_worker::{CdcMsg, ReplicationTask, ReplicationWorker, ReplicationWorkerConfig};
 use security::SecurityConfig;
 use test_cloud_server::{
     oss::prepare_dfs,
@@ -12,7 +12,7 @@ use test_cloud_server::{
     ServerClusterBuilder,
 };
 use test_pd_client::PdWrapper;
-use tikv_util::{config::ReadableSize, info};
+use tikv_util::config::ReadableSize;
 
 use crate::alloc_node_id_vec;
 
@@ -92,7 +92,7 @@ fn test_replication_worker() {
         .to_string();
     fs::create_dir_all(&rep_dir).unwrap();
     let s3fs = Arc::new(S3Fs::new_from_config(dfs_conf));
-    let mut rep_config = ReplicationConfig::default();
+    let mut rep_config = ReplicationWorkerConfig::default();
     rep_config.override_from_env();
     rep_config.grpc_addr = "127.0.0.1:5999".to_string();
     rep_config.base_port = 6000;

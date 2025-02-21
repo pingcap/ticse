@@ -66,7 +66,8 @@ impl CommandExt for CheckTxnStatus {
     can_build_txn_file!();
 }
 
-impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for CheckTxnStatus {
+#[maybe_async::async_trait]
+impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckTxnStatus {
     /// checks whether a transaction has expired its primary lock's TTL,
     /// rollback the transaction if expired, or update the transaction's
     /// min_commit_ts according to the metadata in the primary lock.
@@ -75,7 +76,8 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for CheckTxnStatus {
     /// `caller_start_ts` is T1's `start_ts`, and the `current_ts` is
     /// literally the timestamp when this function is invoked; it may not be
     /// accurate.
-    fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult> {
+    #[maybe_async]
+    async fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult> {
         let mut new_max_ts = self.lock_ts;
         if !self.current_ts.is_max() && self.current_ts > new_max_ts {
             new_max_ts = self.current_ts;
@@ -101,16 +103,19 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for CheckTxnStatus {
         ));
 
         let (txn_status, released) = match reader.load_lock(&self.primary_key)? {
-            Some(lock) if lock.ts == self.lock_ts => check_txn_status_lock_exists(
-                &mut txn,
-                &mut reader,
-                self.primary_key,
-                lock,
-                self.current_ts,
-                self.caller_start_ts,
-                self.force_sync_commit,
-                self.resolving_pessimistic_lock,
-            )?,
+            Some(lock) if lock.ts == self.lock_ts => {
+                check_txn_status_lock_exists(
+                    &mut txn,
+                    &mut reader,
+                    self.primary_key,
+                    lock,
+                    self.current_ts,
+                    self.caller_start_ts,
+                    self.force_sync_commit,
+                    self.resolving_pessimistic_lock,
+                )
+                .await?
+            }
             l => (
                 check_txn_status_missing_lock(
                     &mut txn,
@@ -119,7 +124,8 @@ impl<S: Snapshot, L: LockManager> WriteCommand<S, L> for CheckTxnStatus {
                     l,
                     MissingLockAction::rollback(self.rollback_if_not_exist),
                     self.resolving_pessimistic_lock,
-                )?,
+                )
+                .await?,
                 None,
             ),
         };

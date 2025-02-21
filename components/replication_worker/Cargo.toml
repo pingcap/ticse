@@ -8,6 +8,7 @@ edition = "2021"
 api_version = { workspace = true }
 bytes = "1.0"
 cdc = { workspace = true }
+chrono = "0.4"
 futures = "0.3"
 grpcio = { workspace = true }
 grpcio-health = { version = "0.10", default-features = false, features = ["protobuf-codec"] }
@@ -21,6 +22,7 @@ resolved_ts = { workspace = true }
 rfengine = { workspace = true }
 rfstore = { workspace = true }
 security = { workspace = true }
+semver = "0.10.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_derive = "1.0"
 serde_ignored = "0.1"
@@ -35,6 +37,5 @@ tidb_query_datatype = { workspace = true }
 tikv = { workspace = true }
 tikv_kv = { workspace = true }
 tikv_util = { workspace = true }
-tokio = { version = "1.5", features = ["full"] }
+tokio = { version = "1.12", features = ["full"] }
 txn_types = { workspace = true }
-semver = "0.10.0"

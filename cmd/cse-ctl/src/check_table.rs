@@ -147,6 +147,9 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
     );
     let cluster_backup = get_cluster_backup_meta(&s3fs, config.backup_name.clone());
     let mut keyspace_ids = if config.all {
+        if cluster_backup.keyspace_meta.is_empty() {
+            panic!("check table: No keyspace meta in backup");
+        }
         let mut all_keyspace_ids = vec![];
         let skip_keyspace_ids: HashSet<u32> =
             HashSet::from_iter(config.skip_keyspace_ids.iter().copied());
@@ -232,7 +235,7 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
             master_key.clone(),
             txn_chunk_manager.clone(),
         ));
-        let keyspace_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        let keyspace_prefix = api_version::ApiV2::get_keyspace_prefix_by_id(keyspace_id);
         let dbs = block_on(schema::load_schema(backup_reader.clone(), &keyspace_prefix)).unwrap();
         let starts_from_table_id = if idx == 0 {
             args.starts_from_table_id
@@ -285,9 +288,10 @@ fn create_check_table_tasks(
                 if (tbl.is_common_handle || tbl.pk_is_handle) && idx_info.is_primary {
                     continue;
                 }
-                if idx_info.mv_index == Some(true) {
+                if idx_info.mv_index == Some(true) || idx_info.vector_index.is_some() {
                     // Multi value index may have multiple or no entries points to a single
                     // handle, we should ignore it.
+                    // Vector index is persisted in other forms and not supported yet.
                     continue;
                 }
                 if idx_info.state == STATE_PUBLIC {
@@ -566,6 +570,7 @@ impl BackupReader {
             txn_chunk_manager,
             ia_ctx: IaCtx::Disabled,
             prepare_type: PrepareType::All,
+            read_columnar: true,
         };
         Self {
             ts,

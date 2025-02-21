@@ -77,6 +77,7 @@ use tikv::{
         txn::flow_controller::{FlowController, CLOUD_MIN_THROTTLE_SPEED},
         SCHED_WRITE_FLOW_GAUGE,
     },
+    tikv_build_version,
 };
 use tikv_kv::Engine;
 use tikv_util::{
@@ -702,6 +703,7 @@ impl TikvServer {
             raft_store,
             self.pd_client.clone(),
             self.background_worker.clone(),
+            tikv_build_version(),
         );
         info!("bootstrap store");
         node.try_bootstrap_store(self.raw_engines.clone())
@@ -1070,6 +1072,7 @@ impl TikvServer {
         kv_opts.compaction_tombs_ratio = conf.kvengine.compaction_tombs_ratio;
         kv_opts.compaction_tombs_count = conf.kvengine.compaction_tombs_count;
         kv_opts.for_restore = for_restore;
+        kv_opts.read_columnar = conf.kvengine.read_columnar;
 
         kv_opts.flow_control.enable = conf.storage.flow_control.enable;
         kv_opts.flow_control.soft_region_mem_limit =

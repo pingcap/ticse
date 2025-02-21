@@ -1,3 +1,5 @@
+// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+
 use std::{
     collections::{HashMap, HashSet},
     fs, mem,
@@ -12,8 +14,8 @@ use std::{
 };
 
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
-use bytes::{BufMut, Bytes};
-use cdc::{CdcEvent, Conn, ConnId, Downstream};
+use bytes::Bytes;
+use cdc::{CdcEvent, Conn, ConnId};
 use futures::executor::block_on;
 use grpcio::{ChannelBuilder, EnvBuilder, ServerBuilder};
 use grpcio_health::{create_health, HealthService, ServingStatus};
@@ -25,8 +27,8 @@ use kvengine::{
 };
 use kvproto::{
     cdcpb::{
-        create_change_data, ChangeDataEvent, ChangeDataRequest, Event, EventEntries, EventLogType,
-        EventRow, EventRowOpType, ResolvedTs,
+        create_change_data, ChangeDataRequest, Event, EventLogType, EventRow, EventRowOpType,
+        ResolvedTs,
     },
     errorpb::{EpochNotMatch, Error, RegionNotFound},
     metapb,
@@ -34,22 +36,19 @@ use kvproto::{
     pdpb::StoreStats,
     tikvpb::create_tikv,
 };
-use merged_engine::{MergedEngine, MergedEngineConfig, MergedEngineContext};
+use merged_engine::{MergedEngine, MergedEngineContext};
 use native_br::common::{get_latest_backup_meta, send_request_to_store};
 use pd_client::{PdClient, RegionStat};
 use resolved_ts::Resolver;
 use rfengine::RfEngine;
-use rfstore::store::{ApplyContext, ApplyObserver};
+use rfstore::store::ApplyContext;
 use security::SecurityConfig;
-use serde_derive::{Deserialize, Serialize};
-use tikv_util::{
-    codec, codec::bytes::decode_bytes, info, thd_name, time::Instant, try_opt, warn, HandyRwLock,
-};
+use tikv_util::{codec, codec::bytes::decode_bytes, info, thd_name, warn, HandyRwLock};
 use txn_types::{LockType, TimeStamp};
 
 use crate::{
     apply_observer::{CdcApplyObserver, RegionEvents},
-    CdcMsg, ReplicationConfig, ReplicationService, ReplicationTask,
+    CdcMsg, ReplicationService, ReplicationTask, ReplicationWorkerConfig,
 };
 
 const MAX_INITIALIZE_SCAN_BATCH_BYTES: usize = 1024 * 1024;
@@ -58,7 +57,6 @@ struct TaskContext {
     tasks: HashMap<String, ReplicationTask>,
     pd_process: Child,
     pd_client: Arc<dyn PdClient>,
-    pd_addr: String,
     cdc_process: Child,
     // used for test.
     tidb_process: Option<Child>,
@@ -73,10 +71,6 @@ struct RegionChange {
 }
 
 impl RegionChange {
-    fn set_keyspace_id(&mut self, keyspace_id: u32) {
-        self.keyspace_id = keyspace_id;
-    }
-
     fn add(&mut self, request_id: u64, conn_id: ConnId) {
         self.requests.insert(request_id, conn_id);
     }
@@ -85,7 +79,7 @@ impl RegionChange {
 pub struct ReplicationWorker {
     data_dir: PathBuf,
     ctx: MergedEngineContext,
-    config: ReplicationConfig,
+    config: ReplicationWorkerConfig,
     merged_engine: MergedEngine,
     grpc_server: Option<grpcio::Server>,
 
@@ -113,7 +107,7 @@ impl ReplicationWorker {
         fs: Arc<S3Fs>,
         data_dir: String,
         security: SecurityConfig,
-        config: ReplicationConfig,
+        config: ReplicationWorkerConfig,
     ) -> Self {
         let data_dir = PathBuf::from(data_dir);
         let merged_engine_dir = data_dir.join("merged_engine");
@@ -253,12 +247,13 @@ impl ReplicationWorker {
             }
             CdcMsg::Stop => {
                 self.stop = true;
-            },
+            }
         }
         Ok(())
     }
 
     fn handle_new_task(&mut self, task: ReplicationTask) {
+        #[allow(clippy::map_entry)]
         if !self.tasks.contains_key(&task.keyspace_id) {
             self.tasks
                 .insert(task.keyspace_id, self.new_task_process(&task));
@@ -350,7 +345,7 @@ impl ReplicationWorker {
         while lock_iter.valid() {
             let mut event_row = EventRow::new();
             let lock_key = lock_iter.key();
-            event_row.set_key((&lock_key[keyspace_prefix_len..]).to_vec());
+            event_row.set_key(lock_key[keyspace_prefix_len..].to_vec());
             let lock_val = lock_iter.val();
             let mut lock = txn_types::Lock::parse(lock_val).unwrap();
             match lock.lock_type {
@@ -479,11 +474,6 @@ impl ReplicationWorker {
         })
     }
 
-    fn get_task_ctx_by_region_id(&mut self, region_id: u64) -> &mut TaskContext {
-        let keyspace_id = self.get_keyspace_id(region_id);
-        self.tasks.get_mut(&keyspace_id).unwrap()
-    }
-
     fn send_events(&mut self) {
         for (&region_id, region_change) in &mut self.region_changes {
             if !region_change.events.is_empty() {
@@ -493,6 +483,7 @@ impl ReplicationWorker {
                     for event in &events {
                         let mut event = event.clone();
                         event.set_request_id(request_id);
+                        event.set_region_id(region_id);
                         info!("send event {:?}", event);
                         conn.get_sink()
                             .unbounded_send(CdcEvent::Event(event), false)
@@ -570,8 +561,7 @@ impl ReplicationWorker {
     }
 
     fn report_region_to_pd(raft: &RfEngine, pd_client: &Arc<dyn PdClient>, region_id: u64) {
-        let mut region_local_state =
-            rfstore::store::load_last_peer_state(&raft, region_id).unwrap();
+        let mut region_local_state = rfstore::store::load_last_peer_state(raft, region_id).unwrap();
         let mut region = region_local_state.take_region();
         region.set_start_key(Self::trim_keyspace_prefix(region.get_start_key()));
         region.set_end_key(Self::trim_keyspace_prefix(region.get_end_key()));
@@ -629,7 +619,6 @@ impl ReplicationWorker {
             tasks,
             pd_process,
             pd_client,
-            pd_addr,
             cdc_process,
             tidb_process: Some(tidb_process),
             resolver: Resolver::new(0),
@@ -707,7 +696,6 @@ impl ReplicationWorker {
 
     fn start_local_tidb(&self, keyspace_id: u32) -> Child {
         let mut cmd = Command::new(&self.config.tidb_bin_path);
-        let status_port = self.local_tidb_status_port(keyspace_id);
         let log_file = self.data_dir.join(format!("tidb-{keyspace_id}.log"));
         cmd.arg(format!("--P={}", self.local_tidb_port(keyspace_id)))
             .arg(format!("--log-file={}", log_file.display()))

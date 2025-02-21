@@ -1,10 +1,11 @@
+// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+
 use std::{
     collections::{HashMap, HashSet},
-    mem,
     sync::{Arc, RwLock},
 };
 
-use kvengine::{UserMeta, WriteBatch, EXTRA_CF, LOCK_CF, WRITE_CF};
+use kvengine::{UserMeta, WriteBatch, LOCK_CF, WRITE_CF};
 use kvproto::cdcpb;
 use rfstore::store::ApplyObserver;
 use tikv_util::{error, info};
@@ -14,13 +15,14 @@ use crate::CdcMsg;
 
 pub(crate) struct CdcApplyObserver {
     registered: Arc<RwLock<HashSet<u64>>>,
-    kv: kvengine::Engine,
+    #[allow(dead_code)]
+    kv: kvengine::Engine, // TODO: get old value.
     sender: tikv_util::mpsc::Sender<CdcMsg>,
     region_events: HashMap<u64, RegionEvents>,
 }
 
 #[derive(Default)]
-pub(crate) struct RegionEvents {
+pub struct RegionEvents {
     pub(crate) events: Vec<cdcpb::Event>,
     pub(crate) tracked_locks: Vec<(Vec<u8>, u64)>,
 }
@@ -66,7 +68,6 @@ impl ApplyObserver for CdcApplyObserver {
             row.set_type(cdcpb::EventLogType::Committed);
             entries.mut_entries().push(row);
         });
-        let is_rollback = entries.entries.is_empty();
         let lock_cf = wb.get_cf(LOCK_CF);
         lock_cf.iterate(|entry, buf| {
             if entry.value(buf).is_empty() {
@@ -75,7 +76,7 @@ impl ApplyObserver for CdcApplyObserver {
             }
             let mut event = cdcpb::EventRow::default();
             event.set_key(entry.key(buf).to_vec());
-            let mut lock = Lock::parse(entry.value(buf)).unwrap();
+            let lock = Lock::parse(entry.value(buf)).unwrap();
             event.set_start_ts(lock.ts.into_inner());
             events
                 .tracked_locks
