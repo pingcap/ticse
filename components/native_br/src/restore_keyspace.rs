@@ -198,9 +198,12 @@ pub fn restore_keyspace(
     let keyspace_tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
 
     let inplace_restore = target_keyspace_id == keyspace_id;
-    if !inplace_restore && (keyspace_id == 0 || target_keyspace_id == 0) {
+    if !inplace_restore
+        && (ApiV2::is_default_keyspace(keyspace_id)
+            || ApiV2::is_default_keyspace(target_keyspace_id))
+    {
         error!(
-            "Keyspace {} restore other from/to default keyspace",
+            "{} restore other keyspace from/to default keyspace",
             keyspace_tag
         );
         return Err(Error::RestoreWithDefaultKeyspace);
