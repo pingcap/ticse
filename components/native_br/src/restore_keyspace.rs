@@ -2114,10 +2114,10 @@ impl BackupCluster {
     }
 
     fn target_inner_key_off(&self) -> usize {
-        if self.target_keyspace_id > 0 {
-            KEYSPACE_PREFIX_LEN
-        } else {
+        if ApiV2::is_default_keyspace(self.target_keyspace_id) {
             0
+        } else {
+            KEYSPACE_PREFIX_LEN
         }
     }
 

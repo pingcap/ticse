@@ -299,7 +299,7 @@ impl ApiV2 {
     }
 
     pub fn get_keyspace_end_by_id(keyspace_id: u32) -> Vec<u8> {
-        if keyspace_id == 0 {
+        if Self::is_default_keyspace(keyspace_id) {
             return vec![TXN_KEY_PREFIX, 0, 0, 0];
         }
         Self::get_keyspace_prefix_by_id(keyspace_id + 1)
@@ -310,7 +310,7 @@ impl ApiV2 {
         let end_key = Self::get_keyspace_end_by_id(keyspace_id);
         (start_key, end_key)
     }
-    
+
     pub fn get_keyspace_prefix(key: &[u8]) -> Option<&[u8]> {
         matches!(ApiV2::parse_key_mode(key), KeyMode::Txn).then(|| &key[0..KEYSPACE_PREFIX_LEN])
     }

@@ -1444,11 +1444,11 @@ impl ClusterClient {
 
     pub fn split_keyspace(&mut self, keyspace_id: u32) {
         let mut keys = vec![];
-        let (start_key, end_key) = ApiV2::get_keyspace_range_by_id(keyspace_id);
-        if !start_key.is_empty() {
-            keys.push(encode_bytes(&start_key));
+        let (start, end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+        if !start.is_empty() {
+            keys.push(encode_bytes(&start));
         }
-        keys.push(encode_bytes(&end_key));
+        keys.push(encode_bytes(&end));
         block_on(
             self.pd_client
                 .split_regions_with_retry(keys, Duration::from_secs(60)),
