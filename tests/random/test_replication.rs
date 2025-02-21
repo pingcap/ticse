@@ -6,6 +6,7 @@ use native_br::backup;
 use pd_client::pd_control::PdScheduleConfig;
 use replication_worker::{CdcMsg, ReplicationTask, ReplicationWorker, ReplicationWorkerConfig};
 use security::SecurityConfig;
+use sqlx::Row;
 use test_cloud_server::{
     oss::prepare_dfs,
     tidb::{PdServerMode, StartTidbOptions, TidbCluster, PD_CLIENT_UPDATE_INTERVAL},
@@ -120,6 +121,16 @@ fn test_replication_worker() {
         block_on(sqlx::query(&sql).execute(&pool)).unwrap();
         thread::sleep(Duration::from_secs(1));
     }
+    for i in 1..=10 {
+        let sql = format!("update `{table_name}` set col_i = col_i + 1 where id = {i}");
+        block_on(sqlx::query(&sql).execute(&pool)).unwrap();
+        thread::sleep(Duration::from_secs(1));
+    }
+    for i in 6..=10 {
+        let sql = format!("delete from `{table_name}` where id = {i}");
+        block_on(sqlx::query(&sql).execute(&pool)).unwrap();
+        thread::sleep(Duration::from_secs(1));
+    }
     thread::sleep(Duration::from_secs(5));
     let opts2 = sqlx::mysql::MySqlConnectOptions::new()
         .host("127.0.0.1")
@@ -128,9 +139,13 @@ fn test_replication_worker() {
         .database("test");
     let pool_downstream =
         block_on(sqlx::mysql::MySqlPoolOptions::new().connect_with(opts2)).unwrap();
-    let query2 = format!("select * from {table_name}");
+    let query2 = format!("select col_i from {table_name}");
     let result = block_on(sqlx::query(&query2).fetch_all(&pool_downstream)).unwrap();
-    assert_eq!(result.len(), 10);
+    assert_eq!(result.len(), 5);
+    for (idx, row) in result.iter().enumerate() {
+        let col_i: i32 = row.get(0);
+        assert_eq!(col_i, idx as i32 + 2);
+    }
     scheduler
         .send(CdcMsg::RemoveTask {
             change_feed_id: table_name.to_string(),

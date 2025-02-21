@@ -5,10 +5,11 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+use api_version::ApiV2;
 use kvengine::{UserMeta, WriteBatch, LOCK_CF, WRITE_CF};
 use kvproto::cdcpb;
 use rfstore::store::ApplyObserver;
-use tikv_util::{error, info};
+use tikv_util::error;
 use txn_types::{Lock, LockType};
 
 use crate::CdcMsg;
@@ -53,6 +54,7 @@ impl ApplyObserver for CdcApplyObserver {
         event.set_region_id(region_id);
         let mut entries = cdcpb::EventEntries::new();
         let write_cf = wb.get_cf(WRITE_CF);
+        let snap_access = self.kv.get_snap_access(region_id).unwrap();
         write_cf.iterate(|entry, buf| {
             let mut row = cdcpb::EventRow::default();
             row.set_key(entry.key(buf).to_vec());
@@ -64,6 +66,12 @@ impl ApplyObserver for CdcApplyObserver {
                 row.set_op_type(cdcpb::EventRowOpType::Delete);
             } else {
                 row.set_op_type(cdcpb::EventRowOpType::Put);
+            }
+            let mut keyspace_key = ApiV2::get_keyspace_prefix_by_id(snap_access.get_keyspace_id());
+            keyspace_key.extend_from_slice(row.get_key());
+            let old_item = snap_access.get(WRITE_CF, &keyspace_key, row.commit_ts - 1);
+            if !old_item.get_value().is_empty() {
+                row.set_old_value(old_item.get_value().to_vec());
             }
             row.set_type(cdcpb::EventLogType::Committed);
             entries.mut_entries().push(row);
@@ -100,12 +108,6 @@ impl ApplyObserver for CdcApplyObserver {
         });
         event.set_entries(entries);
         events.events.push(event);
-        info!(
-            "apply events {}, tracked {}",
-            events.events.len(),
-            events.tracked_locks.len()
-        );
-        // TODO: handle extra cf.
     }
 
     fn flush(&mut self) {
