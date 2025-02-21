@@ -58,7 +58,7 @@ use crate::{
     },
     error::{
         Error,
-        Error::{KeyspaceInnerKeyOffNotEnabled, MetaNotFound, RetryLimitExceeded},
+        Error::{MetaNotFound, RetryLimitExceeded},
         Result,
     },
     lock::LockResolver,
@@ -195,6 +195,20 @@ pub fn restore_keyspace(
     truncate_ts: Option<u64>,
     reporter: Arc<dyn ReportRestoreStepTrait>,
 ) -> Result<RestoredKeyspace> {
+    let keyspace_tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
+
+    let inplace_restore = target_keyspace_id == keyspace_id;
+    if !inplace_restore
+        && (ApiV2::is_default_keyspace(keyspace_id)
+            || ApiV2::is_default_keyspace(target_keyspace_id))
+    {
+        error!(
+            "{} restore other keyspace from/to default keyspace",
+            keyspace_tag
+        );
+        return Err(Error::RestoreWithDefaultKeyspace);
+    }
+
     let working_dir = match working_path {
         Some(p) => TempDir::new_in(p, WORKING_PATH_PREFIX),
         None => TempDir::new(WORKING_PATH_PREFIX),
@@ -202,13 +216,9 @@ pub fn restore_keyspace(
     .unwrap();
     let working_path = working_dir.path().to_path_buf();
 
-    let inplace_restore = target_keyspace_id == keyspace_id;
-
     let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
     let (target_keyspace_start, target_keyspace_end) =
         ApiV2::get_keyspace_range_by_id(target_keyspace_id);
-
-    let keyspace_tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
 
     reporter.report_step(RestoreStep::LoadBackupMeta);
     let (cluster_backup, archive_reader) =
@@ -327,21 +337,6 @@ pub fn restore_keyspace(
         truncate_ts_cnt,
         cluster.truncate_ts
     );
-
-    // Check if the backup enable inner_key_offset.
-    if !inplace_restore {
-        if !cluster.is_inner_key_off_enabled() {
-            error!("Keyspace {} inner_key_offset not enabled", keyspace_tag);
-            return Err(KeyspaceInnerKeyOffNotEnabled(keyspace_id));
-        }
-        if !cluster.is_target_inner_key_off_enabled() {
-            error!(
-                "Keyspace {} (target) inner_key_offset not enabled",
-                keyspace_tag
-            );
-            return Err(KeyspaceInnerKeyOffNotEnabled(target_keyspace_id));
-        }
-    }
 
     let inner_split_keys = cluster.get_region_split_keys(&target_keyspace_start);
 
@@ -1715,14 +1710,6 @@ impl BackupCluster {
         self.sorted_shards.len()
     }
 
-    fn is_inner_key_off_enabled(&self) -> bool {
-        self.inner_key_off() != 0
-    }
-
-    fn is_target_inner_key_off_enabled(&self) -> bool {
-        self.target_inner_key_off() != 0
-    }
-
     pub fn get_shard_metas_before_flush(&self) -> Vec<ShardMeta> {
         let mut shards = Vec::with_capacity(self.sorted_shards.len());
         let guard = self.meta_applier.as_ref().unwrap().shards.read().unwrap();
@@ -2124,14 +2111,6 @@ impl BackupCluster {
                 cs
             })
             .collect()
-    }
-
-    fn inner_key_off(&self) -> usize {
-        if self.keyspace_id > 0 {
-            KEYSPACE_PREFIX_LEN
-        } else {
-            0
-        }
     }
 
     fn target_inner_key_off(&self) -> usize {
