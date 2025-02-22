@@ -8,7 +8,7 @@ use crate::storage::{
     lock_manager::LockManager,
     mvcc::{MvccTxn, SnapshotReader},
     txn::{
-        cleanup,
+        cleanup, cleanup_async,
         commands::{
             Command, CommandExt, ReaderWithStats, ReleasedLocks, ResponsePolicy, TypedCommand,
             WriteCommand, WriteContext, WriteResult,
@@ -67,7 +67,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Cleanup {
             self.key,
             self.current_ts,
             true,
-        )?);
+        ).await?);
 
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
         write_data.set_req_type(ReqType::Rollback);
