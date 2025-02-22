@@ -253,8 +253,11 @@ pub struct SchemaVersionResponse {
     pub schemas: Vec<TableInfo>,
 }
 
+/// Storage class tier strings which are the same with TiDB.
 const STORAGE_CLASS_TIER_STANDARD: &str = "STANDARD";
 const STORAGE_CLASS_TIER_IA: &str = "IA";
+
+const STORAGE_CLASS_STR_UNSPECIFIED: &str = "UNSPECIFIED";
 
 #[repr(u8)]
 #[derive(PartialEq, Clone, Copy, Default, Serialize, Deserialize)]
@@ -277,9 +280,9 @@ pub enum StorageClass {
 impl StorageClass {
     pub fn display(&self) -> &'static str {
         match self {
-            Self::Unspecified => "UNSPECIFIED",
-            Self::Standard => "STANDARD",
-            Self::Ia => "IA",
+            Self::Unspecified => STORAGE_CLASS_STR_UNSPECIFIED,
+            Self::Standard => STORAGE_CLASS_TIER_STANDARD,
+            Self::Ia => STORAGE_CLASS_TIER_IA,
         }
     }
 

@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use kvengine::{dfs::DFSConfig, table::sstable::BlockCacheType};
+use kvengine::{dfs::DFSConfig, ia::util::IaConfig, table::sstable::BlockCacheType};
 use pd_client::{
     pd_control,
     pd_control::{OpKind, PdControl, PdScheduleConfig},
@@ -17,7 +17,8 @@ use security::SecurityConfig;
 use sqlx::ConnectOptions;
 use test_cloud_server::{
     oss::prepare_dfs, tidb::*, tikv_worker_cop_url, try_wait_async, ServerCluster,
-    ServerClusterBuilder, TikvWorkerOptions,
+    ServerClusterBuilder, TikvWorkerOptions, IA_DISK_CAP_DEF, IA_FREQ_UPDATE_INTERVAL_DEF,
+    IA_MEM_CAP_DEF,
 };
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
@@ -32,6 +33,7 @@ use tokio::runtime::Runtime;
 use crate::{
     test_columnar::{prepare_columnar, run_columnar_workload},
     test_jepsen::*,
+    test_storage_class::{TableStorageClass, *},
     test_tpc::*,
     test_txn_file::{TXN_CHUNK_MAX_SIZE, TXN_FILE_MIN_SIZE},
     test_unique::*,
@@ -92,6 +94,8 @@ pub(crate) const UNIQUE_WORKLOAD_KEYSPACE: u32 = 1; // Keyspace starts from 1.
 
 pub(crate) const COLUMNAR_WORKLOAD_SWITCH_ENV_KEY: &str = "COLUMNAR_WORKLOAD";
 pub(crate) const COLUMNAR_WORKLOAD_KEYSPACE: u32 = 1;
+
+pub(crate) const ALTER_STORAGE_CLASS_WORKLOAD_KEYSPACE: u32 = 1;
 
 pub(crate) const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -256,7 +260,7 @@ fn prepare_cluster(
             ..Default::default()
         },
     );
-    if switches.columnar_switch_on {
+    if switches.columnar_switch_on || switches.ia_table_ratio > 0.0 {
         cluster.start_schema_manager(alloc_node_id());
     }
     cluster.wait_region_replicated(&[], 3);
@@ -308,7 +312,7 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(500);
 
         conf.rocksdb.writecf.block_size = ReadableSize::kb(4);
-        conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(16);
+        conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(32);
 
         conf.rfengine.target_file_size = ReadableSize::mb(8);
         conf.rfengine.batch_compression_threshold = ReadableSize::kb(rng.gen_range(0..2));
@@ -325,6 +329,13 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.kvengine.columnar_table_build_options.pack_max_size = 32 * 128;
         conf.kvengine.vector_index_build_options.delta_size = 128;
         conf.kvengine.vector_index_build_options.rebuild_file_count = 2;
+        conf.kvengine.ia = IaConfig {
+            // mem_cap: IA_MEM_CAP_DEF.into(),
+            disk_cap: IA_DISK_CAP_DEF.into(),
+            segment_size: conf.rocksdb.writecf.block_size.0 as i64 * 4,
+            freq_update_interval: ReadableDuration(IA_FREQ_UPDATE_INTERVAL_DEF),
+            ..Default::default()
+        };
 
         conf.storage.flow_control.enable = true;
         conf.storage.scheduler_worker_pool_size = cpu_cores;
@@ -514,6 +525,40 @@ pub(crate) fn start_workloads(
             running.clone(),
         )));
     }
+    if switches.ia_table_ratio > 0.0 {
+        let mut tables = vec![];
+        if switches.tpc_switch_on {
+            for tpc_idx in 0..TPCC_WORKLOAD_CONCURRENCY {
+                let db = db_name_by_tpc_idx(tpc_idx);
+                for tbl_name in TPCC_TABLES {
+                    tables.push(TableStorageClass::new(db.clone(), tbl_name.to_string()));
+                }
+            }
+        }
+        if switches.jepsen_switch_on {
+            tables.push(TableStorageClass::new(
+                BANK_DB_NAME.to_string(),
+                ACCOUNTS_TABLE_NAME.to_string(),
+            ));
+        }
+        if switches.unique_workload_switch_on {
+            tables.push(TableStorageClass::new(
+                UNIQUE_DB_NAME.to_string(),
+                UNIQUE_TABLE_NAME.to_string(),
+            ));
+        }
+        if !tables.is_empty() {
+            async_handles.push(runtime.spawn(spawn_alter_storage_class(
+                tc.clone(),
+                keyspace_manager.clone(),
+                ALTER_STORAGE_CLASS_WORKLOAD_KEYSPACE,
+                tables.clone(),
+                switches.ia_table_ratio,
+                Duration::from_secs(10),
+                running.clone(),
+            )));
+        }
+    }
 
     assert!(!async_handles.is_empty(), "no workload to run");
     if switches.restart_tso_svc {
@@ -687,6 +732,7 @@ pub(crate) struct Switches {
     pub unique_workload_switch_on: bool,
     pub global_use_txn_file: bool,
     pub restart_tso_svc: bool,
+    pub ia_table_ratio: f64,
 }
 
 impl Switches {
@@ -713,6 +759,7 @@ impl Switches {
         let global_use_txn_file = global_use_txn_file && rng.gen_bool(ENABLE_GLOBAL_TXN_FILE_RATIO);
 
         let restart_tso_svc = env_switch(RESTART_TSO_SVC_ENV_KEY);
+        let ia_table_ratio = env_param("IA_TABLE_RATIO", 0.2);
 
         Self {
             enable_inner_key_off,
@@ -726,6 +773,7 @@ impl Switches {
             unique_workload_switch_on,
             global_use_txn_file,
             restart_tso_svc,
+            ia_table_ratio,
         }
     }
 }
