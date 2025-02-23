@@ -314,6 +314,11 @@ impl StorageClass {
     pub fn require_exclusive_region(&self) -> bool {
         matches!(self, Self::Ia)
     }
+
+    #[inline]
+    pub fn is_sync(&self) -> bool {
+        matches!(self, Self::Unspecified | Self::Standard)
+    }
 }
 
 impl TryFrom<&str> for StorageClass {

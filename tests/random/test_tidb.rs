@@ -1,24 +1,28 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    convert::TryInto,
     ops::Div,
     path::PathBuf,
     sync::{atomic::Ordering, Arc},
     time::Duration,
 };
 
+use anyhow::Context;
+use dashmap::{mapref::entry::Entry as DashMapEntry, DashMap};
 use kvengine::{dfs::DFSConfig, ia::util::IaConfig, table::sstable::BlockCacheType};
 use pd_client::{
     pd_control,
     pd_control::{OpKind, PdControl, PdScheduleConfig},
 };
 use rand::prelude::*;
+use schema::schema::StorageClass;
 use security::SecurityConfig;
-use sqlx::ConnectOptions;
+use sqlx::{ConnectOptions, Row};
 use test_cloud_server::{
-    oss::prepare_dfs, tidb::*, tikv_worker_cop_url, try_wait_async, ServerCluster,
-    ServerClusterBuilder, TikvWorkerOptions, IA_DISK_CAP_DEF, IA_FREQ_UPDATE_INTERVAL_DEF,
-    IA_MEM_CAP_DEF,
+    oss::prepare_dfs, table::TableMeta, tidb::*, tikv_worker_cop_url, try_wait_async,
+    ServerCluster, ServerClusterBuilder, TikvWorkerOptions, IA_DISK_CAP_DEF,
+    IA_FREQ_UPDATE_INTERVAL_DEF, IA_MEM_CAP_DEF,
 };
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
@@ -33,12 +37,14 @@ use tokio::runtime::Runtime;
 use crate::{
     test_columnar::{prepare_columnar, run_columnar_workload},
     test_jepsen::*,
-    test_storage_class::{TableStorageClass, *},
+    test_storage_class::*,
     test_tpc::*,
     test_txn_file::{TXN_CHUNK_MAX_SIZE, TXN_FILE_MIN_SIZE},
     test_unique::*,
     *,
 };
+
+pub(crate) type Result<T> = anyhow::Result<T>;
 
 pub(crate) const REGION_SIZE: ReadableSize = ReadableSize::mb(1);
 // TiDB has records with 200kb+ size (see "mysql.stats_history"), so set bucket
@@ -95,8 +101,6 @@ pub(crate) const UNIQUE_WORKLOAD_KEYSPACE: u32 = 1; // Keyspace starts from 1.
 pub(crate) const COLUMNAR_WORKLOAD_SWITCH_ENV_KEY: &str = "COLUMNAR_WORKLOAD";
 pub(crate) const COLUMNAR_WORKLOAD_KEYSPACE: u32 = 1;
 
-pub(crate) const ALTER_STORAGE_CLASS_WORKLOAD_KEYSPACE: u32 = 1;
-
 pub(crate) const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub(crate) const ENABLE_GLOBAL_TXN_FILE_RATIO: f64 = 0.8; // 80% chance enable txn file globally.
@@ -144,9 +148,16 @@ fn test_random_with_tidb() {
     let tikv_worker_addr = cluster.tikv_worker_endpoints().pop().unwrap();
     start_components(&tc, tikv_worker_addr, &switches, &dfs_config, &runtime);
     prepare_workloads(&tc, &keyspace_manager, &switches, &runtime);
+    let tables = block_on(collect_tables(&tc, &keyspace_manager, &switches));
     let running = Running::new_start();
-    let async_handles =
-        start_workloads(&tc, &keyspace_manager, &switches, &runtime, running.clone());
+    let async_handles = start_workloads(
+        &tc,
+        &keyspace_manager,
+        &switches,
+        &runtime,
+        &tables,
+        running.clone(),
+    );
 
     // Main loop.
     let start_time = Instant::now();
@@ -169,7 +180,7 @@ fn test_random_with_tidb() {
         stop_schedulers(pd_ctl).await;
 
         info!("verify cluster");
-        verify_cluster(&mut cluster, &switches).await;
+        verify_cluster(&mut cluster, &switches, &tables).await;
     });
 
     // Stop cluster.
@@ -477,11 +488,69 @@ pub(crate) fn prepare_workloads(
         .unwrap();
 }
 
+pub(crate) async fn collect_tables(
+    tc: &TidbCluster,
+    keyspace_manager: &KeyspaceManager,
+    switches: &Switches,
+) -> Vec<Arc<TableMeta>> {
+    let mut tables = vec![];
+    let all_keyspaces = keyspace_manager.get_all_keyspaces();
+
+    if switches.tpc_switch_on {
+        for &keyspace_id in &all_keyspaces {
+            for tpc_idx in 0..TPCC_WORKLOAD_CONCURRENCY {
+                let db = db_name_by_tpc_idx(tpc_idx);
+                for table_name in TPCC_TABLES {
+                    tables.push(
+                        query_table_meta(tc, keyspace_manager, keyspace_id, &db, table_name)
+                            .await
+                            .unwrap(),
+                    );
+                }
+            }
+        }
+    }
+
+    if switches.jepsen_switch_on {
+        tables.push(
+            query_table_meta(
+                tc,
+                keyspace_manager,
+                JEPSEN_WORKLOAD_KEYSPACE,
+                BANK_DB_NAME,
+                ACCOUNTS_TABLE_NAME,
+            )
+            .await
+            .unwrap(),
+        );
+    }
+
+    if switches.unique_workload_switch_on {
+        tables.push(
+            query_table_meta(
+                tc,
+                keyspace_manager,
+                UNIQUE_WORKLOAD_KEYSPACE,
+                UNIQUE_DB_NAME,
+                UNIQUE_TABLE_NAME,
+            )
+            .await
+            .unwrap(),
+        );
+    }
+
+    // TODO: tables of columnar workload
+
+    info!("workload tables: {:?}", &tables);
+    tables.into_iter().map(|t| Arc::new(t)).collect()
+}
+
 pub(crate) fn start_workloads(
     tc: &TidbCluster,
     keyspace_manager: &KeyspaceManager,
     switches: &Switches,
     runtime: &Runtime,
+    tables: &[Arc<TableMeta>],
     running: Running,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let mut async_handles = vec![];
@@ -525,39 +594,15 @@ pub(crate) fn start_workloads(
             running.clone(),
         )));
     }
-    if switches.ia_table_ratio > 0.0 {
-        let mut tables = vec![];
-        if switches.tpc_switch_on {
-            for tpc_idx in 0..TPCC_WORKLOAD_CONCURRENCY {
-                let db = db_name_by_tpc_idx(tpc_idx);
-                for tbl_name in TPCC_TABLES {
-                    tables.push(TableStorageClass::new(db.clone(), tbl_name.to_string()));
-                }
-            }
-        }
-        if switches.jepsen_switch_on {
-            tables.push(TableStorageClass::new(
-                BANK_DB_NAME.to_string(),
-                ACCOUNTS_TABLE_NAME.to_string(),
-            ));
-        }
-        if switches.unique_workload_switch_on {
-            tables.push(TableStorageClass::new(
-                UNIQUE_DB_NAME.to_string(),
-                UNIQUE_TABLE_NAME.to_string(),
-            ));
-        }
-        if !tables.is_empty() {
-            async_handles.push(runtime.spawn(spawn_alter_storage_class(
-                tc.clone(),
-                keyspace_manager.clone(),
-                ALTER_STORAGE_CLASS_WORKLOAD_KEYSPACE,
-                tables.clone(),
-                switches.ia_table_ratio,
-                Duration::from_secs(10),
-                running.clone(),
-            )));
-        }
+    if switches.ia_table_ratio > 0.0 && !tables.is_empty() {
+        async_handles.push(runtime.spawn(spawn_alter_storage_class(
+            tc.clone(),
+            keyspace_manager.clone(),
+            tables.to_vec(),
+            switches.ia_table_ratio,
+            Duration::from_secs(10),
+            running.clone(),
+        )));
     }
 
     assert!(!async_handles.is_empty(), "no workload to run");
@@ -646,7 +691,11 @@ pub(crate) async fn check_and_stop_components(tc: &TidbCluster) {
 }
 
 // TODO: merge to `verify_cluster` in `test_all.rs`.
-pub(crate) async fn verify_cluster(cluster: &mut ServerCluster, switches: &Switches) {
+pub(crate) async fn verify_cluster(
+    cluster: &mut ServerCluster,
+    switches: &Switches,
+    tables: &[Arc<TableMeta>],
+) {
     // Check statistics.
     // Check after verify data, to ensure that PD heartbeat have updated region
     // stats.
@@ -657,6 +706,9 @@ pub(crate) async fn verify_cluster(cluster: &mut ServerCluster, switches: &Switc
     }
     if switches.jepsen_switch_on {
         check_jepsen();
+    }
+    if switches.ia_table_ratio > 0.0 {
+        check_storage_class(cluster, tables, Duration::from_secs(60));
     }
 }
 
@@ -695,7 +747,7 @@ pub(crate) fn spawn_restart_tso_svc(
     tokio::spawn(task)
 }
 
-pub(crate) async fn connect_tidb(
+async fn connect_tidb_impl(
     tc: &TidbCluster,
     keyspace_manager: &KeyspaceManager,
     keyspace_id: u32,
@@ -717,6 +769,75 @@ pub(crate) async fn connect_tidb(
         .connect_with(opts)
         .await
         .unwrap()
+}
+
+pub(crate) async fn connect_tidb(
+    tc: &TidbCluster,
+    keyspace_manager: &KeyspaceManager,
+    keyspace_id: u32,
+) -> sqlx::MySqlPool {
+    lazy_static::lazy_static! {
+        static ref POOLS: DashMap<u32 /* keyspace_id */, sqlx::MySqlPool> = DashMap::new();
+    }
+
+    match POOLS.entry(keyspace_id) {
+        DashMapEntry::Occupied(entry) => entry.get().clone(),
+        DashMapEntry::Vacant(entry) => {
+            let pool = connect_tidb_impl(tc, keyspace_manager, keyspace_id).await;
+            entry.insert(pool.clone());
+            pool
+        }
+    }
+}
+
+pub(crate) struct TidbTableSchema {
+    pub id: i64,
+    pub storage_class: StorageClass,
+}
+
+pub(crate) async fn query_tidb_table_schema<'a, E>(
+    executor: E,
+    db: &str,
+    table: &str,
+) -> Result<TidbTableSchema>
+where
+    E: sqlx::Executor<'a, Database = sqlx::MySql>,
+{
+    let query = "SELECT TIDB_TABLE_ID, TIDB_STORAGE_CLASS FROM INFORMATION_SCHEMA.TABLES \
+                       WHERE TABLE_SCHEMA = ? and TABLE_NAME = ?";
+    let row = sqlx::query(query)
+        .bind(db)
+        .bind(table)
+        .fetch_one(executor)
+        .await
+        .context("select_schema")?;
+    let table_id: i64 = row.get("TIDB_TABLE_ID");
+    let storage_class: String = row.get("TIDB_STORAGE_CLASS");
+    let meta = TidbTableSchema {
+        id: table_id,
+        storage_class: storage_class.as_str().try_into().unwrap(),
+    };
+    Ok(meta)
+}
+
+async fn query_table_meta(
+    tc: &TidbCluster,
+    keyspace_manager: &KeyspaceManager,
+    keyspace_id: u32,
+    db: &str,
+    table: &str,
+) -> Result<TableMeta> {
+    let pool = connect_tidb(tc, keyspace_manager, keyspace_id).await;
+    let schema = query_tidb_table_schema(&pool, db, table)
+        .await
+        .context("query_schema")?;
+    Ok(TableMeta::new_tidb_table(
+        schema.id,
+        keyspace_id,
+        db.to_string(),
+        table.to_string(),
+        schema.storage_class,
+    ))
 }
 
 #[derive(Debug)]
@@ -788,6 +909,7 @@ pub(crate) struct WorkloadStats {
     pub total_jepsen_bank_retry: usize,
     pub total_unique_workload: usize,
     pub total_unique_conflict: usize,
+    pub total_async_shards: usize,
 }
 
 impl WorkloadStats {
@@ -799,6 +921,7 @@ impl WorkloadStats {
         let total_jepsen_bank_retry = JEPSEN_BANK_TXN_RETRY_COUNTER.load(Ordering::SeqCst);
         let total_unique_workload = UNIQUE_WORKLOAD_TXN_COUNTER.load(Ordering::SeqCst);
         let total_unique_conflict = UNIQUE_WORKLOAD_CONFLICT_COUNTER.load(Ordering::SeqCst);
+        let total_async_shards = ASYNC_SHARD_COUNTER.load(Ordering::SeqCst);
         Self {
             total_keyspace_count,
             total_node_restart,
@@ -807,6 +930,7 @@ impl WorkloadStats {
             total_jepsen_bank_retry,
             total_unique_workload,
             total_unique_conflict,
+            total_async_shards,
         }
     }
 }

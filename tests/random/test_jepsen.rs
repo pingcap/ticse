@@ -17,8 +17,8 @@ use tikv_util::{debug, error, info, time::Instant};
 use crate::{
     env_param,
     sql_util::{
-        gen_padding, get_engine_hint, retry_or_panic,
-        wait_tiflash_or_columnar_replicas_available, Transaction, MAX_PADDING_SIZE,
+        gen_padding, get_engine_hint, retry_or_panic, wait_tiflash_or_columnar_replicas_available,
+        Transaction, MAX_PADDING_SIZE,
     },
     test_tidb::connect_tidb,
     Running, JEPSEN_BANK_TXN_COUNTER, JEPSEN_BANK_TXN_RETRY_COUNTER,
