@@ -341,7 +341,7 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.kvengine.vector_index_build_options.delta_size = 128;
         conf.kvengine.vector_index_build_options.rebuild_file_count = 2;
         conf.kvengine.ia = IaConfig {
-            // mem_cap: IA_MEM_CAP_DEF.into(),
+            mem_cap: IA_MEM_CAP_DEF.into(),
             disk_cap: IA_DISK_CAP_DEF.into(),
             segment_size: conf.rocksdb.writecf.block_size.0 as i64 * 4,
             freq_update_interval: ReadableDuration(IA_FREQ_UPDATE_INTERVAL_DEF),

@@ -15,7 +15,7 @@ use api_version::ApiV2;
 use bstr::ByteSlice;
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, MasterKey};
-use futures::executor::block_on;
+use file_system::IoType;
 use http::StatusCode;
 use hyper::Client;
 use itertools::{Either, Itertools};
@@ -33,8 +33,8 @@ use tidb_query_datatype::{
     },
     VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC,
 };
-use tikv_util::mpsc;
-
+use tikv_util::{mpsc, sys::thread::ThreadBuildWrapper};
+use tikv_util::retry::sleep_async;
 use crate::{
     dfs,
     dfs::FileType,
@@ -218,7 +218,7 @@ impl CompactionClient {
         }
     }
 
-    pub(crate) fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
+    pub(crate) async fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
         let encryption_key = if req.exported_encryption_key.is_empty() {
             None
         } else {
@@ -241,7 +241,7 @@ impl CompactionClient {
         let req = &ctx.req;
         let mut remote_compactor = self.get_remote_compactor();
         if remote_compactor.remote_url.is_empty() {
-            local_compact(&ctx)
+            local_compact(&ctx).await
         } else {
             let (tx, rx) = tikv_util::mpsc::bounded(1);
             let mut retry_cnt = 0;
@@ -259,7 +259,7 @@ impl CompactionClient {
                     Err(e @ IncompatibleRemoteCompactor { .. }) => {
                         if self.allow_fallback_local {
                             warn!("fall back to local compactor due to error: {:?}", e);
-                            break local_compact(&ctx);
+                            break local_compact(&ctx).await;
                         } else {
                             warn!(
                                 "remote compactor is incompatible and local compaction is not allowed"
@@ -284,7 +284,7 @@ impl CompactionClient {
                             || (remote_compactor.permanent && retry_cnt >= 5)
                         {
                             if self.allow_fallback_local {
-                                break local_compact(&ctx);
+                                break local_compact(&ctx).await;
                             } else {
                                 warn!(
                                     "no remote compactor available and local compaction is not allowed"
@@ -292,7 +292,7 @@ impl CompactionClient {
                                 break Err(FallbackLocalCompactorDisabled);
                             }
                         }
-                        std::thread::sleep(Duration::from_secs(1));
+                        sleep_async(Duration::from_secs(1)).await;
                     }
                 }
             }
@@ -570,7 +570,7 @@ impl Engine {
         runner.run();
     }
 
-    pub(crate) fn compact(&self, shard: Arc<Shard>) -> Option<Result<pb::ChangeSet>> {
+    pub(crate) async fn compact(&self, shard: Arc<Shard>) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         if !shard.ready_to_compact() {
             info!("Shard {} is not ready for compaction", tag);
@@ -578,26 +578,28 @@ impl Engine {
         }
         store_bool(&shard.compacting, true);
         match shard.get_compaction_priority() {
-            Some(CompactionPriority::L0 { .. }) => self.trigger_l0_compaction(&shard),
+            Some(CompactionPriority::L0 { .. }) => self.trigger_l0_compaction(&shard).await,
             Some(CompactionPriority::L1Plus { cf, level, .. }) => {
-                self.trigger_l1_plus_compaction(&shard, cf, level)
+                self.trigger_l1_plus_compaction(&shard, cf, level).await
             }
-            Some(CompactionPriority::Major { .. }) => self.trigger_major_compaction(&shard),
-            Some(CompactionPriority::DestroyRange) => self.destroy_range(&shard).transpose(),
-            Some(CompactionPriority::TruncateTs) => self.truncate_ts(&shard).transpose(),
-            Some(CompactionPriority::TrimOverBound) => self.trim_over_bound(&shard).transpose(),
-            Some(CompactionPriority::L0ToColumnar) => self.trigger_l0_to_columnar(&shard),
+            Some(CompactionPriority::Major { .. }) => self.trigger_major_compaction(&shard).await,
+            Some(CompactionPriority::DestroyRange) => self.destroy_range(&shard).await.transpose(),
+            Some(CompactionPriority::TruncateTs) => self.truncate_ts(&shard).await.transpose(),
+            Some(CompactionPriority::TrimOverBound) => {
+                self.trim_over_bound(&shard).await.transpose()
+            }
+            Some(CompactionPriority::L0ToColumnar) => self.trigger_l0_to_columnar(&shard).await,
             Some(CompactionPriority::ColumnarL0 { .. }) => {
-                self.trigger_columnar_l0_compaction(&shard)
+                self.trigger_columnar_l0_compaction(&shard).await
             }
             Some(CompactionPriority::ColumnarL1 { .. }) => {
-                self.trigger_columnar_l1_compaction(&shard)
+                self.trigger_columnar_l1_compaction(&shard).await
             }
             Some(CompactionPriority::ColumnarMajor { .. }) => {
-                self.trigger_columnar_major_compaction(&shard)
+                self.trigger_columnar_major_compaction(&shard).await
             }
             Some(CompactionPriority::ColumnarClear) => {
-                self.trigger_remove_columnar_compaction(&shard)
+                self.trigger_remove_columnar_compaction(&shard).await
             }
             Some(CompactionPriority::UpdateVectorIndex {
                 table_id,
@@ -605,7 +607,10 @@ impl Engine {
                 col_id,
                 rebuild,
                 ..
-            }) => self.trigger_vector_index_update(&shard, table_id, index_id, col_id, rebuild),
+            }) => {
+                self.trigger_vector_index_update(&shard, table_id, index_id, col_id, rebuild)
+                    .await
+            }
             None => {
                 info!("Shard {} is not urgent for compaction", tag);
                 store_bool(&shard.compacting, false);
@@ -614,7 +619,7 @@ impl Engine {
         }
     }
 
-    pub(crate) fn set_alloc_ids_for_request(
+    pub(crate) async fn set_alloc_ids_for_request(
         &self,
         req: &mut CompactionRequest,
         cur_num_files: usize,
@@ -622,7 +627,8 @@ impl Engine {
     ) {
         let ids = self
             .id_allocator
-            .alloc_id(num_files_at_most * 2 + 16 + cur_num_files)
+            .alloc_id_async(num_files_at_most * 2 + 16 + cur_num_files)
+            .await
             .unwrap();
         req.file_ids = ids;
     }
@@ -684,7 +690,7 @@ impl Engine {
         }
     }
 
-    fn destroy_range(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
+    async fn destroy_range(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
         let del_prefixes = shard.get_del_prefixes();
         if del_prefixes.is_empty() {
             info!(
@@ -713,23 +719,25 @@ impl Engine {
                 overlaps.push((t.id(), 0, -1));
             }
         }
-        data.for_each_level(|cf, lh| {
-            for t in lh.tables.as_slice() {
-                if del_prefixes.cover_range(t.smallest(), t.biggest()) {
-                    let mut delete = pb::TableDelete::default();
-                    delete.set_id(t.id());
-                    delete.set_level(lh.level as u32);
-                    delete.set_cf(cf as i32);
-                    deletes.push(delete);
-                } else if del_prefixes
-                    .inner_delete_bounds()
-                    .any(|bound| t.has_overlap(bound))
-                {
-                    overlaps.push((t.id(), lh.level as u32, cf as i32));
+        for cf in 0..NUM_CFS {
+            let scf = data.get_cf(cf);
+            for lh in &scf.levels {
+                for t in lh.tables.as_slice() {
+                    if del_prefixes.cover_range(t.smallest(), t.biggest()) {
+                        let mut delete = pb::TableDelete::default();
+                        delete.set_id(t.id());
+                        delete.set_level(lh.level as u32);
+                        delete.set_cf(cf as i32);
+                        deletes.push(delete);
+                    } else if t
+                        .has_any_overlap_async(del_prefixes.inner_delete_bounds())
+                        .await
+                    {
+                        overlaps.push((t.id(), lh.level as u32, cf as i32));
+                    }
                 }
             }
-            false
-        });
+        }
 
         let mut columnar_deletes = vec![];
         data.for_each_columnar_level(|cl| {
@@ -781,7 +789,8 @@ impl Engine {
             let mut req = self.new_compact_request_with_shard(shard);
             req.file_ids = self
                 .id_allocator
-                .alloc_id(overlaps.len() + col_overlaps.len())
+                .alloc_id_async(overlaps.len() + col_overlaps.len())
+                .await
                 .unwrap();
             let in_place_compaction_type = InPlaceCompaction::DestroyRange(del_prefixes.marshal());
             let in_place_compaction = InPlaceCompactionCtx {
@@ -793,7 +802,7 @@ impl Engine {
                 spec: in_place_compaction_type,
             };
             req.compaction_tp = CompactionType::InPlaceWithColumnar(in_place_compaction);
-            let mut cs = self.comp_client.compact(req)?;
+            let mut cs = self.comp_client.compact(req).await?;
             let dr = cs.mut_destroy_range();
             deletes.extend(dr.take_table_deletes().into_iter());
             columnar_deletes.extend(dr.take_columnar_deletes().into_iter());
@@ -808,12 +817,13 @@ impl Engine {
         Ok(Some(cs))
     }
 
-    pub(crate) fn truncate_ts(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
+    pub(crate) async fn truncate_ts(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
         self.truncate_with_ts(shard, shard.get_truncate_ts().unwrap())
+            .await
     }
 
     // Also used by keyspace restore
-    pub fn truncate_with_ts(
+    pub async fn truncate_with_ts(
         &self,
         shard: &Shard,
         truncate_ts: TruncateTs,
@@ -863,7 +873,8 @@ impl Engine {
             let mut req = self.new_compact_request_with_shard(shard);
             req.file_ids = self
                 .id_allocator
-                .alloc_id(overlaps.len() + col_overlaps.len())
+                .alloc_id_async(overlaps.len() + col_overlaps.len())
+                .await
                 .unwrap();
             let in_place_compaction = InPlaceCompaction::TruncateTs(truncate_ts.inner());
             let in_place_compaction_ctx = InPlaceCompactionCtx {
@@ -875,7 +886,7 @@ impl Engine {
                 spec: in_place_compaction,
             };
             req.compaction_tp = CompactionType::InPlaceWithColumnar(in_place_compaction_ctx);
-            self.comp_client.compact(req)?
+            self.comp_client.compact(req).await?
         };
         cs.set_shard_id(shard.id);
         cs.set_shard_ver(shard.ver);
@@ -884,7 +895,7 @@ impl Engine {
         Ok(Some(cs))
     }
 
-    fn trim_over_bound(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
+    async fn trim_over_bound(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
         let data = shard.get_data();
         if !shard.get_trim_over_bound() {
             // `data.trim_over_bound is possible to be false.
@@ -973,7 +984,8 @@ impl Engine {
             let mut req = self.new_compact_request_with_shard(shard);
             req.file_ids = self
                 .id_allocator
-                .alloc_id(overlaps.len() + col_overlaps.len())
+                .alloc_id_async(overlaps.len() + col_overlaps.len())
+                .await
                 .unwrap();
             let inplace_compaction = InPlaceCompactionCtx {
                 file_ids: overlaps,
@@ -984,7 +996,7 @@ impl Engine {
                 spec: InPlaceCompaction::TrimOverBound,
             };
             req.compaction_tp = CompactionType::InPlaceWithColumnar(inplace_compaction);
-            let mut cs = self.comp_client.compact(req)?;
+            let mut cs = self.comp_client.compact(req).await?;
             let tc = cs.mut_trim_over_bound();
             deletes.extend(tc.take_table_deletes().into_iter());
             columnar_deletes.extend(tc.take_columnar_deletes().into_iter());
@@ -999,7 +1011,7 @@ impl Engine {
         Ok(Some(cs))
     }
 
-    pub fn trim_over_bound_by_meta(&self, meta: &ShardMeta) -> Result<pb::ChangeSet> {
+    pub async fn trim_over_bound_by_meta(&self, meta: &ShardMeta) -> Result<pb::ChangeSet> {
         // Tables that are entirely over bound.
         let mut deletes = vec![];
         let mut columnar_deletes = vec![];
@@ -1053,7 +1065,11 @@ impl Engine {
             cs
         } else {
             let mut req = self.new_compact_request_with_meta(meta);
-            req.file_ids = self.id_allocator.alloc_id(over_bounds.len()).unwrap();
+            req.file_ids = self
+                .id_allocator
+                .alloc_id_async(over_bounds.len())
+                .await
+                .unwrap();
             let in_place_compaction_ctx = InPlaceCompactionCtx {
                 file_ids: over_bounds,
                 col_file_ids: col_over_bounds,
@@ -1063,7 +1079,7 @@ impl Engine {
                 spec: InPlaceCompaction::TrimOverBound,
             };
             req.compaction_tp = CompactionType::InPlaceWithColumnar(in_place_compaction_ctx);
-            let mut cs = self.comp_client.compact(req)?;
+            let mut cs = self.comp_client.compact(req).await?;
             let tc = cs.mut_trim_over_bound();
             deletes.extend(tc.take_table_deletes().into_iter());
             columnar_deletes.extend(tc.take_columnar_deletes().into_iter());
@@ -1088,7 +1104,10 @@ impl Engine {
         None
     }
 
-    pub(crate) fn trigger_l0_compaction(&self, shard: &Shard) -> Option<Result<pb::ChangeSet>> {
+    pub(crate) async fn trigger_l0_compaction(
+        &self,
+        shard: &Shard,
+    ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
         if data.l0_tbls.is_empty() {
@@ -1203,7 +1222,8 @@ impl Engine {
             &mut req,
             l0_tbls.len() + multi_cfs_l1_tbls.len(),
             estimated_num_files,
-        );
+        )
+        .await;
         let l0_compaction = L0Compaction {
             safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
             l0_tables: l0_tbls,
@@ -1213,7 +1233,7 @@ impl Engine {
         };
         req.compaction_tp = CompactionType::L0(l0_compaction);
         info!("start compact L0 for {}", tag);
-        Some(self.comp_client.compact(req))
+        Some(self.comp_client.compact(req).await)
     }
 
     fn try_move_down_l0(&self, shard: &Shard, shard_data: &ShardData) -> Option<pb::ChangeSet> {
@@ -1289,7 +1309,7 @@ impl Engine {
         Some(cs)
     }
 
-    fn trigger_l1_plus_compaction(
+    async fn trigger_l1_plus_compaction(
         &self,
         shard: &Shard,
         cf: isize,
@@ -1453,7 +1473,8 @@ impl Engine {
             &mut req,
             upper_level_table_ids.len() + lower_level_table_ids.len(),
             estimated_num_files,
-        );
+        )
+        .await;
         let l1_plus: L1PlusCompaction = L1PlusCompaction {
             cf,
             level,
@@ -1472,10 +1493,13 @@ impl Engine {
             req.file_ids.len(),
             upper_size + lower_size,
         );
-        Some(self.comp_client.compact(req))
+        Some(self.comp_client.compact(req).await)
     }
 
-    pub(crate) fn trigger_major_compaction(&self, shard: &Shard) -> Option<Result<pb::ChangeSet>> {
+    pub(crate) async fn trigger_major_compaction(
+        &self,
+        shard: &Shard,
+    ) -> Option<Result<pb::ChangeSet>> {
         if self.opts.compaction_request_version < MAJOR_COMPACTION_MIN_REQUEST_VERSION {
             return Some(Err(CompactionNotRetryable(format!(
                 "trigger_major_compaction: compaction_request_version must >= {}",
@@ -1524,7 +1548,8 @@ impl Engine {
             &mut req,
             data.l0_tbls.len() + num_ln_files + data.blob_tbl_map.len(),
             estimated_num_files,
-        );
+        )
+        .await;
         let major_compaction = MajorCompaction {
             safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
             l0_tables: data.l0_tbls.iter().map(|t| t.id()).collect(),
@@ -1541,14 +1566,14 @@ impl Engine {
             total_size,
         );
         let update_inner_key_offset = self.opts.update_inner_key_offset;
-        Some(self.comp_client.compact(req).map(|mut cs| {
+        Some(self.comp_client.compact(req).await.map(|mut cs| {
             let major_compaction = cs.mut_major_compaction();
             major_compaction.set_update_inner_key_offset(update_inner_key_offset);
             cs
         }))
     }
 
-    pub(crate) fn trigger_remove_columnar_compaction(
+    pub(crate) async fn trigger_remove_columnar_compaction(
         &self,
         shard: &Shard,
     ) -> Option<Result<pb::ChangeSet>> {
@@ -1573,10 +1598,13 @@ impl Engine {
         };
         req.compaction_tp = CompactionType::ColumnarMajor(columnar_major_compaction);
         info!("start remove columnar for {}", tag);
-        Some(self.comp_client.compact(req))
+        Some(self.comp_client.compact(req).await)
     }
 
-    pub(crate) fn trigger_l0_to_columnar(&self, shard: &Shard) -> Option<Result<pb::ChangeSet>> {
+    pub(crate) async fn trigger_l0_to_columnar(
+        &self,
+        shard: &Shard,
+    ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
         if data.col_levels.unconverted_l0s.is_empty() {
@@ -1603,15 +1631,16 @@ impl Engine {
             columnar_config: self.opts.columnar_build_options,
         };
         req.compaction_tp = CompactionType::Columnar(columnar_compaction);
-        self.set_alloc_ids_for_request(&mut req, num_l0s, num_l0s);
+        self.set_alloc_ids_for_request(&mut req, num_l0s, num_l0s)
+            .await;
         info!(
             "start covert L0 to columnar for {}, num_l0s {}",
             tag, num_l0s
         );
-        Some(self.comp_client.compact(req))
+        Some(self.comp_client.compact(req).await)
     }
 
-    pub(crate) fn trigger_columnar_major_compaction(
+    pub(crate) async fn trigger_columnar_major_compaction(
         &self,
         shard: &Shard,
     ) -> Option<Result<pb::ChangeSet>> {
@@ -1662,7 +1691,8 @@ impl Engine {
             &mut req,
             data.l0_tbls.len() + num_ln_files + data.blob_tbl_map.len(),
             estimated_num_files,
-        );
+        )
+        .await;
         let major_compaction = ColumnarMajorCompaction {
             safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
             l0_tables: data.l0_tbls.iter().map(|t| t.id()).collect(),
@@ -1681,10 +1711,10 @@ impl Engine {
             total_size,
         );
 
-        Some(self.comp_client.compact(req))
+        Some(self.comp_client.compact(req).await)
     }
 
-    pub(crate) fn trigger_columnar_l0_compaction(
+    pub(crate) async fn trigger_columnar_l0_compaction(
         &self,
         shard: &Shard,
     ) -> Option<Result<pb::ChangeSet>> {
@@ -1729,7 +1759,8 @@ impl Engine {
         let schema_file_id = data.schema_file.as_ref().unwrap().get_file_id();
         let columnar_config = self.opts.columnar_build_options;
         let estimated_num_files = total_size as usize / columnar_config.max_columnar_table_size;
-        self.set_alloc_ids_for_request(&mut req, l0_tbl_ids.len(), estimated_num_files);
+        self.set_alloc_ids_for_request(&mut req, l0_tbl_ids.len(), estimated_num_files)
+            .await;
         let col_compaction = ColumnarCompaction {
             level: 0,
             safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
@@ -1741,10 +1772,10 @@ impl Engine {
         };
         req.compaction_tp = CompactionType::Columnar(col_compaction);
         info!("start columnar compact L0 for {}", tag);
-        Some(self.comp_client.compact(req))
+        Some(self.comp_client.compact(req).await)
     }
 
-    pub(crate) fn trigger_columnar_l1_compaction(
+    pub(crate) async fn trigger_columnar_l1_compaction(
         &self,
         shard: &Shard,
     ) -> Option<Result<pb::ChangeSet>> {
@@ -1816,7 +1847,8 @@ impl Engine {
             &mut req,
             l1_tbl_ids.len() + l2_tbl_ids.len(),
             estimated_num_files,
-        );
+        )
+        .await;
         let schema_file_id = data.schema_file.as_ref().unwrap().get_file_id();
         let columnar_compaction = ColumnarCompaction {
             level,
@@ -1835,10 +1867,10 @@ impl Engine {
             req.file_ids.len(),
             total_size,
         );
-        Some(self.comp_client.compact(req))
+        Some(self.comp_client.compact(req).await)
     }
 
-    pub(crate) fn trigger_vector_index_update(
+    pub(crate) async fn trigger_vector_index_update(
         &self,
         shard: &Shard,
         table_id: i64,
@@ -1889,7 +1921,7 @@ impl Engine {
             col_file_ids,
             remove_file_ids,
         });
-        Some(self.comp_client.compact(req))
+        Some(self.comp_client.compact(req).await)
     }
 
     pub(crate) fn handle_compact_response(&self, cs: pb::ChangeSet) {
@@ -2206,6 +2238,7 @@ fn load_blob_tables(
 }
 
 pub async fn handle_remote_compaction(
+    thread_pool: tokio::runtime::Handle,
     dfs: Arc<dyn dfs::Dfs>,
     req: hyper::Request<hyper::Body>,
     compression_lvl: i32,
@@ -2255,16 +2288,16 @@ pub async fn handle_remote_compaction(
         checksum_type,
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
+    thread_pool.spawn(tikv_util::init_task_local(async move {
         tikv_util::set_current_region(ctx.req.shard_id);
-        let result = local_compact(&ctx);
+        let result = local_compact(&ctx).await;
         if let Err(err) = tx.send(result) {
             // Send failed only when `rx` is dropped, should happen only when the server is
             // shutting down.
             let tag = ShardTag::from_comp_req(&ctx.req);
             warn!("{} failed to send compaction result: {:?}", tag, err);
         }
-    });
+    }));
     match rx.await.unwrap() {
         Ok(cs) => {
             let data = cs.write_to_bytes().unwrap();
@@ -2339,13 +2372,9 @@ impl LocalIdAllocator {
             panic!("compaction runs out of file ids");
         })
     }
-
-    fn block_on_alloc_id(&mut self) -> u64 {
-        block_on(self.alloc_id())
-    }
 }
 
-fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
+async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
     let req = &ctx.req;
     if req.compactor_version != CURRENT_COMPACTOR_VERSION {
         return Err(CompactionNotRetryable(format!(
@@ -2402,14 +2431,15 @@ fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
                     pb::TableChange::new()
                 };
                 let col_tb = if !col_file_ids.is_empty() {
-                    block_on(compact_destroy_range_for_columnar(
+                    compact_destroy_range_for_columnar(
                         ctx,
                         columnar_build_opts,
                         col_file_ids,
                         &mut id_allocator,
                         *schema_file_id,
                         del_prefix,
-                    ))?
+                    )
+                    .await?
                 } else {
                     pb::TableChange::new()
                 };
@@ -2422,13 +2452,14 @@ fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
                     pb::TableChange::new()
                 };
                 let col_tb = if !col_file_ids.is_empty() {
-                    block_on(compact_trim_over_bound_for_columnar(
+                    compact_trim_over_bound_for_columnar(
                         ctx,
                         columnar_build_opts,
                         col_file_ids,
                         &mut id_allocator,
                         *schema_file_id,
-                    ))?
+                    )
+                    .await?
                 } else {
                     pb::TableChange::new()
                 };
@@ -2441,14 +2472,15 @@ fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
                     pb::TableChange::new()
                 };
                 let col_tb = if !col_file_ids.is_empty() {
-                    block_on(compact_truncate_ts_for_columnar(
+                    compact_truncate_ts_for_columnar(
                         ctx,
                         columnar_build_opts,
                         col_file_ids,
                         &mut id_allocator,
                         *schema_file_id,
                         *truncate_ts,
-                    ))?
+                    )
+                    .await?
                 } else {
                     pb::TableChange::new()
                 };
@@ -2457,38 +2489,32 @@ fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
             InPlaceCompaction::Unknown => unreachable!(),
         },
         CompactionType::L0(l0_compaction) => {
-            cs.set_compaction(l0_compact_v3(ctx, l0_compaction, &mut id_allocator)?);
+            cs.set_compaction(l0_compact_v3(ctx, l0_compaction, &mut id_allocator).await?);
         }
         CompactionType::L1Plus(l1_plus_compaction) => {
-            cs.set_compaction(l1_plus_compact_v3(
-                ctx,
-                l1_plus_compaction,
-                &mut id_allocator,
-            )?);
+            cs.set_compaction(
+                l1_plus_compact_v3(ctx, l1_plus_compaction, &mut id_allocator).await?,
+            );
         }
         CompactionType::Major(major_compaction) => {
-            cs.set_major_compaction(major_compact_v3(ctx, major_compaction, &mut id_allocator)?);
+            cs.set_major_compaction(
+                major_compact_v3(ctx, major_compaction, &mut id_allocator).await?,
+            );
         }
         CompactionType::Columnar(columnar_compaction) => {
-            cs.set_columnar_compaction(block_on(columnar_compact(
-                ctx,
-                columnar_compaction,
-                &mut id_allocator,
-            ))?);
+            cs.set_columnar_compaction(
+                columnar_compact(ctx, columnar_compaction, &mut id_allocator).await?,
+            );
         }
         CompactionType::ColumnarMajor(columnar_major_compaction) => {
-            cs.set_columnar_compaction(block_on(columnar_major_compact(
-                ctx,
-                columnar_major_compaction,
-                &mut id_allocator,
-            ))?);
+            cs.set_columnar_compaction(
+                columnar_major_compact(ctx, columnar_major_compaction, &mut id_allocator).await?,
+            );
         }
         CompactionType::VectorIndex(update_vec_idx) => {
-            cs.set_update_vector_index(block_on(update_vector_index(
-                ctx,
-                update_vec_idx,
-                &mut id_allocator,
-            ))?);
+            cs.set_update_vector_index(
+                update_vector_index(ctx, update_vec_idx, &mut id_allocator).await?,
+            );
         }
         CompactionType::Unknown => unreachable!(),
     }
@@ -3398,7 +3424,7 @@ fn persist_columnar_file(
     });
 }
 
-fn compact_for_cf(
+async fn compact_for_cf(
     ctx: &CompactionCtx,
     iter: &mut Box<dyn table::Iterator>,
     safe_ts: u64,
@@ -3418,7 +3444,7 @@ fn compact_for_cf(
     let compression_lvl = ctx.compression_lvl;
     let checksum_tp = ctx.checksum_type;
     let (tx, rx) = tikv_util::mpsc::bounded(ctx.req.file_ids.len());
-    let mut cur_sst_id = id_allocator.block_on_alloc_id();
+    let mut cur_sst_id = id_allocator.alloc_id().await;
 
     let mut sst_builder = sstable::Builder::new(
         cur_sst_id,
@@ -3434,7 +3460,7 @@ fn compact_for_cf(
     let mut decompressed_blob_buf = vec![];
     let mut decryption_buf = vec![];
     let mut blob_table_builder = if let Some(config) = bt_config {
-        cur_blob_table_id = id_allocator.block_on_alloc_id();
+        cur_blob_table_id = id_allocator.alloc_id().await;
         Some((
             config,
             BlobTableBuilder::new(
@@ -3481,7 +3507,7 @@ fn compact_for_cf(
                         fs.clone(),
                         opts,
                     );
-                    cur_sst_id = id_allocator.block_on_alloc_id();
+                    cur_sst_id = id_allocator.alloc_id().await;
                     sst_builder.reset(cur_sst_id);
                 }
                 if let Some((bt_config, bt_builder)) = &mut blob_table_builder {
@@ -3494,7 +3520,7 @@ fn compact_for_cf(
                             fs.clone(),
                             opts,
                         );
-                        cur_blob_table_id = id_allocator.block_on_alloc_id();
+                        cur_blob_table_id = id_allocator.alloc_id().await;
                         bt_builder.reset(cur_blob_table_id);
                     }
                 }
@@ -3647,7 +3673,7 @@ fn compact_for_cf(
     Ok((sst_creates, blob_table_creates))
 }
 
-fn l0_compact_v3(
+async fn l0_compact_v3(
     ctx: &CompactionCtx,
     l0_compaction: &L0Compaction,
     id_allocator: &mut LocalIdAllocator,
@@ -3713,7 +3739,8 @@ fn l0_compact_v3(
             true,
             &HashMap::new(),
             id_allocator,
-        )?;
+        )
+        .await?;
         all_sst_creates.extend(sst_creates);
         all_bt_creates.extend(bt_creates);
     }
@@ -3722,7 +3749,7 @@ fn l0_compact_v3(
     Ok(comp)
 }
 
-fn l1_plus_compact_v3(
+async fn l1_plus_compact_v3(
     ctx: &CompactionCtx,
     l1_plus_compaction: &L1PlusCompaction,
     id_allocator: &mut LocalIdAllocator,
@@ -3764,7 +3791,8 @@ fn l1_plus_compact_v3(
         l1_plus_compaction.keep_latest_obsolete_tombstone,
         &HashMap::new(),
         id_allocator,
-    )?;
+    )
+    .await?;
     let mut comp = pb::Compaction::new();
     comp.set_top_deletes(l1_plus_compaction.upper_level.clone());
     comp.set_cf(l1_plus_compaction.cf as i32);
@@ -3774,7 +3802,7 @@ fn l1_plus_compact_v3(
     Ok(comp)
 }
 
-fn major_compact_v3(
+async fn major_compact_v3(
     ctx: &CompactionCtx,
     major_compaction: &MajorCompaction,
     id_allocator: &mut LocalIdAllocator,
@@ -3851,7 +3879,8 @@ fn major_compact_v3(
             false,
             &blob_tables,
             id_allocator,
-        )?;
+        )
+        .await?;
         for sst_create in sst_creates {
             ret.mut_sstable_change()
                 .mut_table_creates()
@@ -4149,9 +4178,11 @@ async fn convert_row_file_to_columnar_file(
     let opts = dfs::Options::default()
         .with_type(FileType::Schema)
         .with_shard(ctx.req.shard_id, ctx.req.shard_ver);
-    let runtime = ctx.dfs.get_runtime();
     let schema_file_id = columnar_compaction.schema_file_id;
-    let schema_file_data = runtime.block_on(ctx.dfs.read_file(schema_file_id, opts))?;
+    let schema_file_data = {
+        let _enter = ctx.dfs.get_runtime().enter();
+        ctx.dfs.read_file(schema_file_id, opts).await?
+    };
     let schema_file = SchemaFile::open(Arc::new(InMemFile::new(schema_file_id, schema_file_data)))?;
     let l0_ids: Vec<u64> = columnar_compaction
         .source_row_files
@@ -4695,10 +4726,22 @@ pub(crate) struct CompactRunner {
 
     /// blocked contains the keyspace shards that are blocked for compaction.
     blocked: HashMap<u32, HashSet<IdVer>>,
+
+    pool: tokio::runtime::Runtime,
 }
 
 impl CompactRunner {
     pub(crate) fn new(engine: Engine, rx: mpsc::Receiver<CompactMsg>) -> Self {
+        let pool = tokio::runtime::Builder::new_multi_thread()
+            .thread_name("compact-runer")
+            .worker_threads(engine.opts.num_compactors)
+            .enable_all()
+            .after_start_wrapper(|| {
+                file_system::set_io_type(IoType::Compaction);
+            })
+            .before_stop_wrapper(|| {})
+            .build()
+            .unwrap();
         Self {
             engine,
             rx,
@@ -4708,6 +4751,7 @@ impl CompactRunner {
             pending: Default::default(),
             paused_seq: Default::default(),
             blocked: Default::default(),
+            pool,
         }
     }
 
@@ -4789,15 +4833,15 @@ impl CompactRunner {
         self.running.insert(id_ver, task_id);
         self.pending.remove(&id_ver); // Remove from pending if it's there.
         let engine = self.engine.clone();
-        std::thread::spawn(move || {
+        self.pool.spawn(tikv_util::init_task_local(async move {
             tikv_util::set_current_region(id_ver.id);
-            let result = Box::new(engine.compact(shard));
+            let result = Box::new(engine.compact(shard).await);
             engine.send_compact_msg(CompactMsg::Finish {
                 task_id,
                 id_ver,
                 result,
             });
-        });
+        }));
     }
 
     fn compaction_finished(

@@ -153,7 +153,7 @@ pub(crate) fn check_storage_class(
                 },
                 timeout.as_secs() as usize,
                 || {
-                    let region_id = region_id.borrow().clone();
+                    let region_id = *region_id.borrow();
                     let snap = region_id.and_then(|region_id| {
                         cluster
                             .get_active_shard(region_id)

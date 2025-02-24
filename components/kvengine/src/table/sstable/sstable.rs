@@ -143,16 +143,43 @@ impl SsTable {
     }
 
     #[maybe_async::both]
-    pub async fn has_overlap(&self, data_bound: DataBound<'_>) -> bool {
-        if !self.data_bound().overlap_bound(data_bound) {
-            return false;
-        }
+    async fn check_overlap_by_seek(&self, data_bound: DataBound<'_>) -> bool {
         let mut it = self.new_iterator(false, true);
         it.seek(data_bound.lower_bound).await;
         if !it.valid() {
             return it.error().is_some();
         }
         !data_bound.less_than_key(it.key())
+    }
+
+    #[maybe_async::both]
+    pub async fn has_overlap(&self, data_bound: DataBound<'_>) -> bool {
+        if !self.data_bound().overlap_bound(data_bound) {
+            return false;
+        }
+        self.check_overlap_by_seek(data_bound).await
+    }
+
+    /// Used when seek on async tables is expensive and strictly overlapped is
+    /// not necessary.
+    pub fn has_overlap_loose(&self, data_bound: DataBound<'_>) -> bool {
+        if !self.data_bound().overlap_bound(data_bound) {
+            return false;
+        }
+        !self.is_sync() || self.check_overlap_by_seek(data_bound)
+    }
+
+    #[maybe_async::both]
+    pub async fn has_any_overlap<'a>(
+        &self,
+        bounds: impl std::iter::Iterator<Item = DataBound<'a>>,
+    ) -> bool {
+        for bound in bounds {
+            if self.has_overlap(bound).await {
+                return true;
+            }
+        }
+        false
     }
 
     #[maybe_async::both]
