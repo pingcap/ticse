@@ -134,7 +134,7 @@ fn test_region_merge_isolated_peer() {
 }
 
 #[test]
-fn test_region_split_merge_without_inner_key_offset() {
+fn test_region_split_merge() {
     test_util::init_log_for_test();
 
     let node_ids = vec![alloc_node_id(), alloc_node_id(), alloc_node_id()];
