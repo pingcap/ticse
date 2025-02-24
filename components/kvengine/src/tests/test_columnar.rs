@@ -43,7 +43,7 @@ use crate::{
 
 #[test]
 fn test_columnar_l0_compaction() {
-    ::test_util::init_log_for_test();
+    // ::test_util::init_log_for_test();
     let keyspace_id = 1;
     let table_id = 30;
     let table_id2 = 31;
@@ -159,7 +159,7 @@ fn test_columnar_l0_compaction() {
 
 #[test]
 fn test_columnar_l1_compaction() {
-    ::test_util::init_log_for_test();
+    // ::test_util::init_log_for_test();
     let keyspace_id = 1;
     let table_id = 30;
     let table_id2 = 31;
@@ -285,7 +285,7 @@ fn test_columnar_l1_compaction() {
 fn test_columnar_major_compaction() {
     use crate::table::columnar::{ColumnarMergeReader, ColumnarMvccReader};
 
-    ::test_util::init_log_for_test();
+    // ::test_util::init_log_for_test();
     let keyspace_id = KEYSPACE_ID;
     let table_id = 30;
     let mut file_id = 100;
@@ -706,7 +706,7 @@ fn test_columnar_major_compaction_multiple_tables() {
 
 #[test]
 fn test_columnar_destroy_range() {
-    ::test_util::init_log_for_test();
+    // ::test_util::init_log_for_test();
     let keyspace_id = 1;
     let table_id = 30;
     let mut file_id = 100;
@@ -793,7 +793,7 @@ fn test_columnar_destroy_range() {
 
 #[test]
 fn test_columnar_truncate_ts() {
-    ::test_util::init_log_for_test();
+    // ::test_util::init_log_for_test();
     let keyspace_id = KEYSPACE_ID;
     let table_id = 30;
     let mut file_id = 100;
@@ -883,7 +883,7 @@ fn test_columnar_truncate_ts() {
 
 #[test]
 fn test_columnar_trim_over_bound() {
-    ::test_util::init_log_for_test();
+    // ::test_util::init_log_for_test();
     let keyspace_id = KEYSPACE_ID;
     let table_id = 30;
     let mut file_id = 100;

@@ -29,7 +29,7 @@ use crate::{
 #[case::disable_key_off(None, false)]
 #[case::enc_disable_key_off(Some(generate_encryption_key()), false)]
 fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_key_off: bool) {
-    ::test_util::init_log_for_test();
+    // ::test_util::init_log_for_test();
     let enc_key = enc_key.as_ref();
     let (engine, tx) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
     let kb = engine.key_builder();
@@ -271,7 +271,7 @@ fn test_txn_file_multiple(
     #[case] enc_key: Option<EncryptionKey>,
     #[case] enable_inner_key_off: bool,
 ) {
-    ::test_util::init_log_for_test();
+    // ::test_util::init_log_for_test();
     let enc_key = enc_key.as_ref();
     let (engine, tx) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
     let kb = engine.key_builder();

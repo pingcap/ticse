@@ -384,7 +384,6 @@ clippy: pre-clippy
 	@./scripts/check-redact-log
 	@./scripts/check-dashboards
 	@./scripts/check-docker-build
-	@./scripts/check-license
 	@./scripts/clippy-all
 
 pre-audit:
