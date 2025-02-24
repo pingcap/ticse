@@ -494,16 +494,16 @@ impl S3FsCore {
                     let duration = start_time.saturating_elapsed();
                     KVENGINE_DFS_LATENCY
                         .get_tagging
-                        .get(MetricsFileType::from(file_type.as_str()))
+                        .get(MetricsFileType::from(file_type))
                         .observe(duration.as_secs_f64());
                     let duration_with_retry = start_time_with_retry.saturating_elapsed();
                     KVENGINE_DFS_LATENCY_WITH_RETRY
                         .get_tagging
-                        .get(MetricsFileType::from(file_type.as_str()))
+                        .get(MetricsFileType::from(file_type))
                         .observe(duration_with_retry.as_secs_f64());
                     KVENGINE_DFS_REQUEST_COUNTER
                         .get_tagging
-                        .get(MetricsFileType::from(file_type.as_str()))
+                        .get(MetricsFileType::from(file_type))
                         .inc();
                     return Ok(tagging.has_deleted_tag());
                 } else {
@@ -520,7 +520,7 @@ impl S3FsCore {
             if self.is_err_retryable(&err) && retry_cnt < MAX_RETRY_COUNT {
                 KVENGINE_DFS_RETRY_COUNTER
                     .get_tagging
-                    .get(MetricsFileType::from(file_type.as_str()))
+                    .get(MetricsFileType::from(file_type))
                     .inc();
                 retry_cnt += 1;
                 let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
@@ -550,16 +550,16 @@ impl S3FsCore {
                 let duration = start_time.saturating_elapsed();
                 KVENGINE_DFS_LATENCY
                     .head
-                    .get(MetricsFileType::from(file_type.as_str()))
+                    .get(MetricsFileType::from(file_type))
                     .observe(duration.as_secs_f64());
                 let duration_with_retry = start_time_with_retry.saturating_elapsed();
                 KVENGINE_DFS_LATENCY_WITH_RETRY
                     .head
-                    .get(MetricsFileType::from(file_type.as_str()))
+                    .get(MetricsFileType::from(file_type))
                     .observe(duration_with_retry.as_secs_f64());
                 KVENGINE_DFS_REQUEST_COUNTER
                     .head
-                    .get(MetricsFileType::from(file_type.as_str()))
+                    .get(MetricsFileType::from(file_type))
                     .inc();
                 return Ok(true);
             }
@@ -576,7 +576,7 @@ impl S3FsCore {
             {
                 KVENGINE_DFS_RETRY_COUNTER
                     .head
-                    .get(MetricsFileType::from(file_type.as_str()))
+                    .get(MetricsFileType::from(file_type))
                     .inc();
                 warn!("retry head file {}, error {:?}", &file_name, &err);
                 continue;
@@ -693,20 +693,20 @@ impl S3FsCore {
                         KVENGINE_DFS_THROUGHPUT
                             .s3
                             .get
-                            .get(MetricsFileType::from(file_type.as_str()))
+                            .get(MetricsFileType::from(file_type))
                             .inc_by(data.len() as u64);
                         KVENGINE_DFS_LATENCY
                             .get
-                            .get(MetricsFileType::from(file_type.as_str()))
+                            .get(MetricsFileType::from(file_type))
                             .observe(duration.as_secs_f64());
                         let duration_with_retry = start_time_with_retry.saturating_elapsed();
                         KVENGINE_DFS_LATENCY_WITH_RETRY
                             .get
-                            .get(MetricsFileType::from(file_type.as_str()))
+                            .get(MetricsFileType::from(file_type))
                             .observe(duration_with_retry.as_secs_f64());
                         KVENGINE_DFS_REQUEST_COUNTER
                             .get
-                            .get(MetricsFileType::from(file_type.as_str()))
+                            .get(MetricsFileType::from(file_type))
                             .inc();
 
                         return Ok((data, complete_length));
@@ -733,7 +733,7 @@ impl S3FsCore {
             {
                 KVENGINE_DFS_RETRY_COUNTER
                     .get
-                    .get(MetricsFileType::from(file_type.as_str()))
+                    .get(MetricsFileType::from(file_type))
                     .inc();
                 warn!("retry read file {}, error {:?}", &file_name, &err);
                 continue;
@@ -817,19 +817,19 @@ impl S3FsCore {
                 KVENGINE_DFS_THROUGHPUT
                     .s3
                     .put
-                    .get(MetricsFileType::from(file_type.as_str()))
+                    .get(MetricsFileType::from(file_type))
                     .inc_by(data_len as u64);
                 KVENGINE_DFS_LATENCY
                     .put
-                    .get(MetricsFileType::from(file_type.as_str()))
+                    .get(MetricsFileType::from(file_type))
                     .observe(start_time.saturating_elapsed().as_secs_f64());
                 KVENGINE_DFS_LATENCY_WITH_RETRY
                     .put
-                    .get(MetricsFileType::from(file_type.as_str()))
+                    .get(MetricsFileType::from(file_type))
                     .observe(start_time_with_retry.saturating_elapsed().as_secs_f64());
                 KVENGINE_DFS_REQUEST_COUNTER
                     .put
-                    .get(MetricsFileType::from(file_type.as_str()))
+                    .get(MetricsFileType::from(file_type))
                     .inc();
 
                 return Ok(());
@@ -839,7 +839,7 @@ impl S3FsCore {
                 if retry_cnt < MAX_RETRY_COUNT {
                     KVENGINE_DFS_RETRY_COUNTER
                         .put
-                        .get(MetricsFileType::from(file_type.as_str()))
+                        .get(MetricsFileType::from(file_type))
                         .inc();
                     retry_cnt += 1;
                     let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
@@ -879,16 +879,16 @@ impl S3FsCore {
                 let duration = start_time.saturating_elapsed();
                 KVENGINE_DFS_LATENCY
                     .delete
-                    .get(MetricsFileType::from(file_type.as_str()))
+                    .get(MetricsFileType::from(file_type))
                     .observe(duration.as_secs_f64());
                 let duration_with_retry = start_time_with_retry.saturating_elapsed();
                 KVENGINE_DFS_LATENCY_WITH_RETRY
                     .delete
-                    .get(MetricsFileType::from(file_type.as_str()))
+                    .get(MetricsFileType::from(file_type))
                     .observe(duration_with_retry.as_secs_f64());
                 KVENGINE_DFS_REQUEST_COUNTER
                     .delete
-                    .get(MetricsFileType::from(file_type.as_str()))
+                    .get(MetricsFileType::from(file_type))
                     .inc();
                 return Ok(());
             }
@@ -897,7 +897,7 @@ impl S3FsCore {
                 if retry_cnt < MAX_RETRY_COUNT {
                     KVENGINE_DFS_RETRY_COUNTER
                         .delete
-                        .get(MetricsFileType::from(file_type.as_str()))
+                        .get(MetricsFileType::from(file_type))
                         .inc();
                     retry_cnt += 1;
                     let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
@@ -964,7 +964,7 @@ impl S3FsCore {
                 if retry_cnt < MAX_RETRY_COUNT {
                     KVENGINE_DFS_RETRY_COUNTER
                         .copy
-                        .get(MetricsFileType::from(file_type.as_str()))
+                        .get(MetricsFileType::from(file_type))
                         .inc();
                     retry_cnt += 1;
                     let retry_sleep = 2u64.pow(retry_cnt) * RETRY_SLEEP_MS;
@@ -987,16 +987,16 @@ impl S3FsCore {
             let duration = start_time.saturating_elapsed();
             KVENGINE_DFS_LATENCY
                 .copy
-                .get(MetricsFileType::from(file_type.as_str()))
+                .get(MetricsFileType::from(file_type))
                 .observe(duration.as_secs_f64());
             let duration_with_retry = start_time_with_retry.saturating_elapsed();
             KVENGINE_DFS_LATENCY_WITH_RETRY
                 .copy
-                .get(MetricsFileType::from(file_type.as_str()))
+                .get(MetricsFileType::from(file_type))
                 .observe(duration_with_retry.as_secs_f64());
             KVENGINE_DFS_REQUEST_COUNTER
                 .copy
-                .get(MetricsFileType::from(file_type.as_str()))
+                .get(MetricsFileType::from(file_type))
                 .inc();
             return Ok(());
         }
@@ -1028,21 +1028,21 @@ impl S3FsCore {
     }
 
     // Add helper methods for getting file type and storage class
-    fn get_file_type_from_key(&self, key: &str) -> String {
+    fn get_file_type_from_key(&self, key: &str) -> &'static str {
         if key.ends_with(".sst") {
-            "sst".to_string()
+            "sst"
         } else if key.ends_with(".blob") {
-            "blob".to_string()
+            "blob"
         } else if key.ends_with(".txn") {
-            "txn".to_string()
+            "txn"
         } else if key.ends_with(".schema") {
-            "schema".to_string()
+            "schema"
         } else if key.ends_with(".col") {
-            "col".to_string()
+            "col"
         } else if key.ends_with(".vec") {
-            "vec".to_string()
+            "vec"
         } else {
-            "unknown".to_string()
+            "unknown"
         }
     }
 }
