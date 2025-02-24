@@ -182,7 +182,7 @@ impl Engine {
                     }
                 }
             }
-            let mut columnar_table_ids: Vec<_> = old_data
+            let columnar_table_ids: Vec<_> = old_data
                 .columnar_table_ids
                 .iter()
                 .filter(|&table_id| {
@@ -196,10 +196,6 @@ impl Engine {
                 })
                 .copied()
                 .collect();
-            if !old_data.columnar_table_ids.is_empty() && columnar_table_ids.is_empty() {
-                // Keep the columnar table id 0 for the columnar major compacted table.
-                columnar_table_ids.push(0);
-            }
             let mut builder = ShardDataBuilder::new(new_shard.get_data());
             builder.set_mem_tbls(new_mem_tbls);
             builder.set_l0_tbls(new_l0s);
@@ -559,7 +555,7 @@ impl Engine {
             if schema_file.is_none() && source.schema_file.is_some() {
                 schema_file = source.schema_file.clone();
             }
-            let mut columnar_table_ids: Vec<_> = old_data
+            let columnar_table_ids: Vec<_> = old_data
                 .columnar_table_ids
                 .iter()
                 .filter(|&table_id| {
@@ -573,10 +569,6 @@ impl Engine {
                 })
                 .copied()
                 .collect();
-            if !old_data.columnar_table_ids.is_empty() && columnar_table_ids.is_empty() {
-                // Keep the columnar table id 0 for the columnar major compacted table.
-                columnar_table_ids.push(0);
-            }
             let mut builder = ShardDataBuilder::new(old_data);
             builder.set_range(new_shard.range.clone());
             if clear_target {

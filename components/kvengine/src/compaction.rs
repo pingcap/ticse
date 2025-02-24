@@ -3308,12 +3308,7 @@ async fn compact_trim_over_bound_for_columnar(
     let mut table_change = pb::TableChange::new();
     table_change.set_columnar_deletes(deletes.into());
     table_change.set_columnar_creates(creates.into());
-    let columnar_table_ids = if columnar_table_ids.is_empty() {
-        vec![0]
-    } else {
-        columnar_table_ids.into_iter().collect()
-    };
-    table_change.set_columnar_table_ids(columnar_table_ids);
+    table_change.set_columnar_table_ids(columnar_table_ids.into_iter().collect());
     info!(
         "finish columnar trim over bound compaction, table_change: {:?}",
         table_change
@@ -4096,11 +4091,6 @@ async fn columnar_major_compact(
         InnerKey::from_inner_buf(biggest.as_ref().unwrap()),
     );
     let columnar_table_ids = ret.mut_columnar_table_ids();
-    if overlap_tables.is_empty() {
-        // Push 0 to indicate no columnar table in this shard.
-        columnar_table_ids.push(0);
-        return Ok(ret);
-    }
     columnar_table_ids.extend_from_slice(&overlap_tables);
     let columnar_changes = ret.mut_columnar_change();
     for &(level, file_id) in major_compaction.old_columnar_tables.iter() {

@@ -900,7 +900,7 @@ impl ShardMeta {
                 meta.seq = initial_seq;
             }
             let shard_data_bound = meta.data_bound();
-            let mut columnar_table_ids: Vec<_> = old
+            let columnar_table_ids: Vec<_> = old
                 .columnar_table_ids
                 .iter()
                 .filter(|&table_id| {
@@ -914,10 +914,6 @@ impl ShardMeta {
                 })
                 .copied()
                 .collect();
-            if !old.columnar_table_ids.is_empty() && columnar_table_ids.is_empty() {
-                // Keep the columnar table id 0 for the columnar major compacted table.
-                columnar_table_ids.push(0);
-            }
             meta.columnar_table_ids = columnar_table_ids;
             // Although `max_ts` will be updated in initial flush again, still set here to
             // avoid issue in unexpected corner case.
