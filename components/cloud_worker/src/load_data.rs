@@ -26,7 +26,7 @@ use load_data::{
     },
 };
 use pd_client::PdClient;
-use tikv_util::{debug, info, error};
+use tikv_util::{debug, error, info};
 
 use crate::{
     common::{get_body, get_param, make_response},
