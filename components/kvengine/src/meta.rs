@@ -907,8 +907,8 @@ impl ShardMeta {
                     let lower_bound_key = encode_row_key_prefix(*table_id);
                     let upper_bound_key = keys::next_key(&lower_bound_key);
                     shard_data_bound.overlap_bound(DataBound::new(
-                        InnerKey::from_outer_key(&lower_bound_key),
-                        InnerKey::from_outer_key(&upper_bound_key),
+                        InnerKey::from_inner_buf(&lower_bound_key),
+                        InnerKey::from_inner_buf(&upper_bound_key),
                         false,
                     ))
                 })

@@ -1933,8 +1933,8 @@ impl ShardDataCore {
             let table_lower_bound_key = encode_row_key_prefix(table_id);
             let table_upper_bound_key = keys::next_key(&table_lower_bound_key);
             if data_bound.overlap_bound(DataBound::new(
-                InnerKey::from_outer_key(&table_lower_bound_key),
-                InnerKey::from_outer_key(&table_upper_bound_key),
+                InnerKey::from_inner_buf(&table_lower_bound_key),
+                InnerKey::from_inner_buf(&table_upper_bound_key),
                 false,
             )) && table_schema.with_columnar()
             {
