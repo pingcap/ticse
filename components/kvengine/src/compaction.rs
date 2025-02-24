@@ -2607,6 +2607,19 @@ fn compact_destroy_range(
     Ok(destroy)
 }
 
+fn clear_all_columnar_files(files: &[(u64, u32)]) -> pb::TableChange {
+    let mut deletes = vec![];
+    for &(id, level) in files.iter() {
+        let mut delete = pb::ColumnarDelete::new();
+        delete.set_id(id);
+        delete.set_level(level);
+        deletes.push(delete);
+    }
+    let mut tc = pb::TableChange::new();
+    tc.set_columnar_deletes(deletes.into());
+    tc
+}
+
 async fn compact_destroy_range_for_columnar(
     ctx: &CompactionCtx,
     columnar_build_opts: &ColumnarTableBuildOptions,
@@ -2618,6 +2631,10 @@ async fn compact_destroy_range_for_columnar(
     let req = &ctx.req;
     let dfs = &ctx.dfs;
     assert!(!del_prefix.is_empty() && !files.is_empty());
+
+    if schema_file_id.is_none() || schema_file_id.unwrap() == 0 {
+        return Ok(clear_all_columnar_files(files));
+    }
 
     let opts = dfs::Options::default()
         .with_shard(req.shard_id, req.shard_ver)
@@ -2880,6 +2897,10 @@ async fn compact_truncate_ts_for_columnar(
     let dfs = &ctx.dfs;
     assert!(!files.is_empty());
 
+    if schema_file_id.is_none() || schema_file_id.unwrap() == 0 {
+        return Ok(clear_all_columnar_files(files));
+    }
+
     let opts = dfs::Options::default()
         .with_shard(req.shard_id, req.shard_ver)
         .with_type(FileType::Columnar);
@@ -3129,6 +3150,10 @@ async fn compact_trim_over_bound_for_columnar(
     let dfs = &ctx.dfs;
     assert!(!files.is_empty());
     assert!(files.len() <= req.file_ids.len());
+
+    if schema_file_id.is_none() || schema_file_id.unwrap() == 0 {
+        return Ok(clear_all_columnar_files(files));
+    }
 
     let opts = dfs::Options::default()
         .with_shard(req.shard_id, req.shard_ver)
