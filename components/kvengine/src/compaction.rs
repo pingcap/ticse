@@ -33,8 +33,8 @@ use tidb_query_datatype::{
     },
     VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC,
 };
-use tikv_util::{mpsc, sys::thread::ThreadBuildWrapper};
-use tikv_util::retry::sleep_async;
+use tikv_util::{mpsc, retry::sleep_async, sys::thread::ThreadBuildWrapper};
+
 use crate::{
     dfs,
     dfs::FileType,
