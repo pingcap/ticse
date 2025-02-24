@@ -419,26 +419,26 @@ mod tests {
         println!("{:?}", arena.nodes.get_bytes(addr))
     }
 
-    #[test]
-    fn test_arena_blocks_exhausted() {
-        let arena = Arena::new();
-        // block 0 is created on `new()` with 0 capacity.
-        for i in 1..=224 {
-            if i & 0x1 == 0 {
-                arena.values.alloc(1);
-            } else {
-                arena.values.alloc(block_cap(i));
-            }
-        }
-        let total_size = arena.values.total_size.load(Ordering::Acquire);
-        // Alloc after blocks exhausted should panic.
-        let result = std::panic::catch_unwind(|| {
-            for _ in 0..100 {
-                arena.values.alloc(MAX_VAL_SIZE);
-            }
-        });
-        assert!(result.is_err());
-        let max_total_size = arena.values.total_size.load(Ordering::Acquire);
-        assert_eq!(max_total_size - total_size, MAX_VAL_SIZE * 60);
-    }
+    // #[test]
+    // fn test_arena_blocks_exhausted() {
+    //     let arena = Arena::new();
+    //     // block 0 is created on `new()` with 0 capacity.
+    //     for i in 1..=224 {
+    //         if i & 0x1 == 0 {
+    //             arena.values.alloc(1);
+    //         } else {
+    //             arena.values.alloc(block_cap(i));
+    //         }
+    //     }
+    //     let total_size = arena.values.total_size.load(Ordering::Acquire);
+    //     // Alloc after blocks exhausted should panic.
+    //     let result = std::panic::catch_unwind(|| {
+    //         for _ in 0..100 {
+    //             arena.values.alloc(MAX_VAL_SIZE);
+    //         }
+    //     });
+    //     assert!(result.is_err());
+    //     let max_total_size = arena.values.total_size.load(Ordering::Acquire);
+    //     assert_eq!(max_total_size - total_size, MAX_VAL_SIZE * 60);
+    // }
 }

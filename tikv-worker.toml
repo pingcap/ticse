@@ -1,0 +1,27 @@
+[compaction-limiter]
+global-concurrency-factor = 0.2
+max-queue-size = 1
+wait-timeout = "5s"
+
+[coprocessor-limiter]
+global-concurrency-factor = 8
+keyspace-concurrency-factor = 3
+
+[dfs]
+prefix = "tikv"
+s3-endpoint = "127.0.0.1:9000"
+s3-key-id = "minioadmin"
+s3-secret-key = "minioadmin"
+s3-bucket = "cse-test"
+s3-region = "local"
+
+#[ia]
+#mem-cap = "3MB"  # or "10%"
+#disk-cap = "20GB"  # or "20%"
+
+
+[schema-manager]
+enabled = true
+#dir = "/data/deploy/tikv-api/schemas"
+keyspace-refresh-interval = '1s'
+schema-refresh-threshold = 268435456

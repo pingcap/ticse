@@ -406,6 +406,7 @@ mod tests {
     use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY};
     use rand::{distributions::Alphanumeric, rngs::ThreadRng, Rng};
     use rstest::rstest;
+    #[allow(unused_imports)]
     use test_util::init_log_for_test;
 
     use super::*;
@@ -435,7 +436,7 @@ mod tests {
     #[case::enable_encryption(true)]
     #[case::disable_encryption(false)]
     fn test_basic(#[case] enable_encryption: bool) {
-        init_log_for_test();
+        // ::test_util::init_log_for_test();
         let mut rng = rand::thread_rng();
         let encryption_key = if enable_encryption {
             Some(new_test_encryption_key())
@@ -548,7 +549,7 @@ mod tests {
     #[case::enable_encryption(true)]
     #[case::disable_encryption(false)]
     fn test_prefetcher(#[case] enable_encryption: bool) {
-        init_log_for_test();
+        // ::test_util::init_log_for_test();
         let encryption_key = if enable_encryption {
             Some(new_test_encryption_key())
         } else {
