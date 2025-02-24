@@ -228,6 +228,7 @@ pub(crate) fn create_snapshot_tables(
             }
         }
         vector_indexes.sort();
+        builder.set_columnar_table_ids(snap.get_columnar_table_ids().to_vec());
     }
     builder.set_l0_tbls(l0_tbls);
     builder.set_blob_tbls(blob_tbl_map);
@@ -433,8 +434,6 @@ impl EngineCore {
         // peers in some corner cases. e.g. the parent shard has inconsistency schema
         // file or col_snap_version.
         builder.set_schema_file(cs.get_schema_file());
-        let col_table_ids = initial_flush.get_columnar_table_ids();
-        shard.set_columnar_table_ids(col_table_ids.to_vec());
         let new_data = builder.build();
         info!("{} apply_initial_flush", shard.tag(); "seq" => cs.sequence);
         shard.set_data(new_data);
@@ -739,12 +738,10 @@ impl EngineCore {
         let mut del_files = HashMap::new();
         let mut builder = ShardDataBuilder::new(data.clone());
         self.get_tables_from_table_change(&mut builder, &data, cs, tc, &mut del_files);
+        let columnar_table_ids = tc.get_columnar_table_ids();
+        builder.set_columnar_table_ids(columnar_table_ids.to_vec());
         shard.set_data(builder.build());
         shard.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_DISABLE);
-        let columnar_table_ids = tc.get_columnar_table_ids();
-        if !columnar_table_ids.is_empty() {
-            shard.set_columnar_table_ids(columnar_table_ids.to_vec());
-        }
         self.remove_dfs_files(shard, del_files);
     }
 
@@ -933,7 +930,6 @@ impl EngineCore {
         debug_assert!(!cs.has_parent());
         store_bool(&new_shard.initial_flushed, true);
         store_u64(&new_shard.snap_version, snap.base_version + cs.sequence);
-        new_shard.set_columnar_table_ids(snap.columnar_table_ids.to_vec());
 
         let old_data = old_shard.get_data();
         let old_inner_key_off = old_data.inner_key_off;
@@ -997,8 +993,8 @@ impl EngineCore {
         builder.set_schema_file(None);
         builder.set_columnar_levels(ColumnarLevels::new());
         builder.set_vector_indexes(VectorIndexes::default());
+        builder.set_columnar_table_ids(vec![]);
         shard.set_data(builder.build());
-        shard.set_columnar_table_ids(vec![]);
     }
 
     fn apply_columnar_compaction(&self, shard: &Shard, cs: &ChangeSet) {
@@ -1049,8 +1045,8 @@ impl EngineCore {
         let mut builder = ShardDataBuilder::new(old_data);
         builder.set_schema_file(schema_file);
         builder.set_columnar_levels(new_col_levels);
+        builder.set_columnar_table_ids(columnar_table_ids);
         shard.set_data(builder.build());
-        shard.set_columnar_table_ids(columnar_table_ids);
     }
 
     fn apply_update_vector_index(&self, shard: &Shard, cs: &ChangeSet) {

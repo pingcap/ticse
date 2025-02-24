@@ -101,9 +101,6 @@ pub struct Shard {
     // snap_version is the latest L0 table's version, equals to:
     //     ShardMeta.data_sequence + ShardMeta.base_version
     pub(crate) snap_version: AtomicU64,
-    // columnar_table_ids is the list of columnar table ids that have been columnar major
-    // compacted.
-    pub(crate) columnar_table_ids: RwLock<Vec<i64>>,
 
     pub(crate) compaction_priority: RwLock<Option<CompactionPriority>>,
 
@@ -215,7 +212,6 @@ impl Shard {
             meta_seq: Default::default(),
             write_sequence: Default::default(),
             snap_version: Default::default(),
-            columnar_table_ids: RwLock::new(vec![]),
             compaction_priority: RwLock::new(None),
             encryption_key,
             outdated_schema_ver: Default::default(),
@@ -280,7 +276,6 @@ impl Shard {
         shard
             .snap_version
             .store(snap.base_version + snap.data_sequence, Release);
-        shard.set_columnar_table_ids(snap.columnar_table_ids.clone());
         shard
     }
 
@@ -827,12 +822,7 @@ impl Shard {
         self.get_data().get_columnar_snap_version()
     }
     pub fn get_columnar_table_ids(&self) -> Vec<i64> {
-        self.columnar_table_ids.read().unwrap().clone()
-    }
-
-    pub fn set_columnar_table_ids(&self, ids: Vec<i64>) {
-        let mut columnar_table_ids = self.columnar_table_ids.write().unwrap();
-        *columnar_table_ids = ids;
+        self.get_data().columnar_table_ids.clone()
     }
 
     pub fn get_meta_sequence(&self) -> u64 {
@@ -1396,6 +1386,7 @@ pub(crate) struct ShardDataBuilder {
     schema_file: Option<Option<SchemaFile>>,
     columnar_levels: Option<ColumnarLevels>,
     vector_indexes: Option<VectorIndexes>,
+    columnar_table_ids: Option<Vec<i64>>,
 }
 
 impl ShardDataBuilder {
@@ -1413,6 +1404,7 @@ impl ShardDataBuilder {
             schema_file: None,
             columnar_levels: None,
             vector_indexes: None,
+            columnar_table_ids: None,
         }
     }
 
@@ -1460,6 +1452,10 @@ impl ShardDataBuilder {
         self.vector_indexes = Some(vector_indexes);
     }
 
+    pub(crate) fn set_columnar_table_ids(&mut self, columnar_table_ids: Vec<i64>) {
+        self.columnar_table_ids = Some(columnar_table_ids);
+    }
+
     pub(crate) fn build(mut self) -> ShardData {
         ShardData::new(
             self.range.take().unwrap_or_else(|| self.old.range.clone()),
@@ -1493,6 +1489,9 @@ impl ShardDataBuilder {
             self.vector_indexes
                 .take()
                 .unwrap_or_else(|| self.old.vector_indexes.clone()),
+            self.columnar_table_ids
+                .take()
+                .unwrap_or_else(|| self.old.columnar_table_ids.clone()),
         )
     }
 }
@@ -1510,6 +1509,7 @@ impl fmt::Debug for ShardData {
             .field("sst_files", &self.get_all_sst_files())
             .field("txn_chunks", &self.get_txn_chunks())
             .field("columnar_files", &self.get_all_columnar_files())
+            .field("columnar_table_ids", &self.columnar_table_ids)
             .field("mem_table_max_ts", &self.get_mem_table_max_ts())
             .field("mem_table_size", &self.get_mem_table_size())
             .field("l0_total_size", &self.get_l0_total_size())
@@ -1553,6 +1553,7 @@ impl ShardData {
             None,
             ColumnarLevels::new(),
             VectorIndexes::default(),
+            vec![],
         )
     }
 
@@ -1570,6 +1571,7 @@ impl ShardData {
         schema_file: Option<SchemaFile>,
         col_levels: ColumnarLevels,
         vector_indexes: VectorIndexes,
+        columnar_table_ids: Vec<i64>,
     ) -> Self {
         assert!(!mem_tbls.is_empty());
 
@@ -1588,6 +1590,7 @@ impl ShardData {
                 schema_file,
                 col_levels,
                 vector_indexes,
+                columnar_table_ids,
             }),
         }
     }
@@ -1608,6 +1611,9 @@ pub(crate) struct ShardDataCore {
     pub(crate) schema_file: Option<SchemaFile>,
     pub(crate) col_levels: ColumnarLevels,
     pub(crate) vector_indexes: VectorIndexes,
+    // columnar_table_ids is the list of columnar table ids that have been columnar major
+    // compacted.
+    pub(crate) columnar_table_ids: Vec<i64>,
 }
 
 impl Deref for ShardDataCore {
@@ -1735,8 +1741,12 @@ impl ShardDataCore {
     pub(crate) fn get_columnar_snap_version(&self) -> u64 {
         let mut max_version = 0;
         for cl in self.col_levels.levels.iter() {
-            for f in cl.files.iter() {
-                max_version = cmp::max(max_version, f.get_l0_version().unwrap_or(0));
+            if cl.level < 2 {
+                for f in cl.files.iter() {
+                    max_version = cmp::max(max_version, f.get_l0_version().unwrap_or(0));
+                }
+            } else {
+                max_version = cmp::max(max_version, self.col_levels.l2_snap_version);
             }
         }
         max_version

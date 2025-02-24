@@ -20,9 +20,12 @@ use dashmap::mapref::entry::Entry;
 use kvenginepb as pb;
 use schema::schema::StorageClass;
 use slog_global::info;
+use tidb_query_datatype::codec::table::encode_row_key_prefix;
 
 use crate::{
-    table::{columnar::ColumnarLevels, vector_index::VectorIndexes, BoundedDataSet},
+    table::{
+        columnar::ColumnarLevels, vector_index::VectorIndexes, BoundedDataSet, DataBound, InnerKey,
+    },
     *,
 };
 
@@ -108,8 +111,6 @@ impl Engine {
                 store_u64(&new_shard.write_sequence, initial_seq);
             }
             store_u64(&new_shard.snap_version, old_shard.get_snap_version());
-            // TODO: columnar table ids need to be filtered in trim_over_bound.
-            new_shard.set_columnar_table_ids(old_shard.get_columnar_table_ids());
             if !old_del_prefixes.is_empty() {
                 // We need to use the old shard's DEL_PREFIXES_KEY to overwrite the new shard's
                 // DEL_PREFIXES_KEY. because the destroy_range compaction may have not
@@ -181,6 +182,24 @@ impl Engine {
                     }
                 }
             }
+            let mut columnar_table_ids: Vec<_> = old_data
+                .columnar_table_ids
+                .iter()
+                .filter(|&table_id| {
+                    let lower_bound_key = encode_row_key_prefix(*table_id);
+                    let upper_bound_key = keys::next_key(&lower_bound_key);
+                    new_shard.range.overlap_bound(DataBound::new(
+                        InnerKey::from_outer_key(&lower_bound_key),
+                        InnerKey::from_outer_key(&upper_bound_key),
+                        false,
+                    ))
+                })
+                .copied()
+                .collect();
+            if !old_data.columnar_table_ids.is_empty() && columnar_table_ids.is_empty() {
+                // Keep the columnar table id 0 for the columnar major compacted table.
+                columnar_table_ids.push(0);
+            }
             let mut builder = ShardDataBuilder::new(new_shard.get_data());
             builder.set_mem_tbls(new_mem_tbls);
             builder.set_l0_tbls(new_l0s);
@@ -190,6 +209,7 @@ impl Engine {
             builder.set_schema_file(schema_file);
             builder.set_columnar_levels(new_col_levels);
             builder.set_vector_indexes(new_vec_indexes);
+            builder.set_columnar_table_ids(columnar_table_ids);
             new_shard.set_data(builder.build());
         }
         for shard in new_shards.drain(..) {
@@ -453,22 +473,6 @@ impl Engine {
             &new_shard.snap_version,
             max(old_shard.get_snap_version(), source_snap_version),
         );
-        if old_shard.get_columnar_table_ids().is_empty() && old_shard.get_schema_file().is_some() {
-            // Target shard is waiting for columnar major compaction, do
-            // nothing.
-        } else {
-            let source_ids: HashSet<i64> = source_snap
-                .get_columnar_table_ids()
-                .iter()
-                .cloned()
-                .collect();
-            let target_ids: HashSet<i64> =
-                old_shard.get_columnar_table_ids().iter().cloned().collect();
-            let mut intersection: Vec<i64> =
-                source_ids.intersection(&target_ids).cloned().collect();
-            intersection.sort_unstable();
-            new_shard.set_columnar_table_ids(intersection);
-        }
 
         let data = if !clear_source {
             // merge source DEL_PREFIXES_KEY to new shard
@@ -555,6 +559,24 @@ impl Engine {
             if schema_file.is_none() && source.schema_file.is_some() {
                 schema_file = source.schema_file.clone();
             }
+            let mut columnar_table_ids: Vec<_> = old_data
+                .columnar_table_ids
+                .iter()
+                .filter(|&table_id| {
+                    let lower_bound_key = encode_row_key_prefix(*table_id);
+                    let upper_bound_key = keys::next_key(&lower_bound_key);
+                    new_shard.range.overlap_bound(DataBound::new(
+                        InnerKey::from_outer_key(&lower_bound_key),
+                        InnerKey::from_outer_key(&upper_bound_key),
+                        false,
+                    ))
+                })
+                .copied()
+                .collect();
+            if !old_data.columnar_table_ids.is_empty() && columnar_table_ids.is_empty() {
+                // Keep the columnar table id 0 for the columnar major compacted table.
+                columnar_table_ids.push(0);
+            }
             let mut builder = ShardDataBuilder::new(old_data);
             builder.set_range(new_shard.range.clone());
             if clear_target {
@@ -570,6 +592,7 @@ impl Engine {
             builder.set_columnar_levels(columnar_levels);
             builder.set_schema_file(schema_file);
             builder.set_vector_indexes(vector_indexes);
+            builder.set_columnar_table_ids(columnar_table_ids);
             builder.build()
         } else {
             info!(
@@ -634,7 +657,6 @@ impl Engine {
             &new_shard.snap_version,
             new_shard.get_base_version() + sequence,
         );
-        new_shard.set_columnar_table_ids(old_shard.get_columnar_table_ids());
         new_shard
     }
 }
