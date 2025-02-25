@@ -2,13 +2,14 @@
 
 use std::{collections::HashSet, future::Future, ops::Deref};
 
-use api_version::api_v2::TIDB_META_KEY_PREFIX;
 use bytes::{Buf, Bytes};
 use collections::HashMap;
 use kvproto::kvrpcpb;
 use log_wrappers::Value;
 use protobuf::Message;
-use tidb_query_datatype::codec::table::{decode_table_id, RECORD_PREFIX_SEP, TABLE_PREFIX_KEY_LEN};
+use tidb_query_datatype::codec::table::{
+    decode_table_id, RECORD_PREFIX_SEP, TABLE_PREFIX, TABLE_PREFIX_KEY_LEN,
+};
 use tikv_util::box_err;
 use tokio::task::JoinHandle;
 
@@ -448,21 +449,20 @@ pub fn merge_columnar_table_ids(
 /// i64::MAX. If the upper bound is starts with "m", max table id should be 0.
 pub fn get_table_id_from_data_bound(data_bound: DataBound<'_>) -> (i64, i64) {
     let data_upper_bound = data_bound.upper_bound.deref();
-    let lower_bound = decode_table_id(data_bound.lower_bound.deref()).unwrap_or(0);
-    let upper_bound = if !data_upper_bound.is_empty() && data_upper_bound[0] == TIDB_META_KEY_PREFIX
-    {
+    let start_table_id = decode_table_id(data_bound.lower_bound.deref()).unwrap_or(0);
+    let end_table_id = if !data_upper_bound.is_empty() && data_upper_bound < TABLE_PREFIX {
         0
     } else {
-        let mut upper_bound = decode_table_id(data_upper_bound).unwrap_or(i64::MAX);
+        let mut table_id = decode_table_id(data_upper_bound).unwrap_or(i64::MAX);
         if data_upper_bound.len() >= TABLE_PREFIX_KEY_LEN
             && &data_upper_bound[TABLE_PREFIX_KEY_LEN..] <= RECORD_PREFIX_SEP
         {
-            upper_bound -= 1;
+            table_id -= 1;
         }
-        upper_bound
+        table_id
     };
 
-    (lower_bound, upper_bound)
+    (start_table_id, end_table_id)
 }
 
 #[cfg(any(test, feature = "testexport"))]
