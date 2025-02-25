@@ -366,7 +366,7 @@ impl EngineCore {
             new_l0_tbls.extend_from_slice(old_data.l0_tbls.as_slice());
             let mut col_levels = old_data.col_levels.clone();
             if old_data.schema_file.is_some()
-                && !shard.get_columnar_table_ids().is_empty()
+                && !old_data.columnar_table_ids.is_empty()
                 && !self.opts.ignore_columnar_table_load
             {
                 col_levels.unconverted_l0s.extend_from_slice(l0s.as_slice());
@@ -1022,7 +1022,7 @@ impl EngineCore {
         new_col_levels
             .unconverted_l0s
             .retain(|l0| !col_comp.row_l0s.contains(&l0.id()));
-        if shard.get_columnar_table_ids().is_empty() {
+        if old_data.columnar_table_ids.is_empty() {
             let new_flushed_l0_tbls: Vec<L0Table> = old_data
                 .l0_tbls
                 .iter()
@@ -1031,7 +1031,7 @@ impl EngineCore {
                 .collect();
             new_col_levels.unconverted_l0s.extend(new_flushed_l0_tbls);
         }
-        let mut columnar_table_ids = shard.get_columnar_table_ids();
+        let mut columnar_table_ids = old_data.columnar_table_ids.clone();
         let schema_file = if col_comp.get_snap_version() == 0 {
             new_col_levels.unconverted_l0s.clear();
             columnar_table_ids.clear();

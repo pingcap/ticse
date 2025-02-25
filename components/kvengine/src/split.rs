@@ -20,12 +20,12 @@ use dashmap::mapref::entry::Entry;
 use kvenginepb as pb;
 use schema::schema::StorageClass;
 use slog_global::info;
-use tidb_query_datatype::codec::table::encode_row_key_prefix;
 
 use crate::{
     table::{
         columnar::ColumnarLevels, vector_index::VectorIndexes, BoundedDataSet, DataBound, InnerKey,
     },
+    util::{get_table_id_from_data_bound, merge_columnar_table_ids},
     *,
 };
 
@@ -182,24 +182,13 @@ impl Engine {
                     }
                 }
             }
-            let mut columnar_table_ids: Vec<_> = old_data
+            let (min_table_id, max_table_id) = get_table_id_from_data_bound(new_shard.data_bound());
+            let columnar_table_ids: Vec<_> = old_data
                 .columnar_table_ids
                 .iter()
-                .filter(|&table_id| {
-                    let lower_bound_key = encode_row_key_prefix(*table_id);
-                    let upper_bound_key = keys::next_key(&lower_bound_key);
-                    new_shard.range.overlap_bound(DataBound::new(
-                        InnerKey::from_outer_key(&lower_bound_key),
-                        InnerKey::from_outer_key(&upper_bound_key),
-                        false,
-                    ))
-                })
+                .filter(|&&table_id| table_id >= min_table_id && table_id <= max_table_id)
                 .copied()
                 .collect();
-            if !old_data.columnar_table_ids.is_empty() && columnar_table_ids.is_empty() {
-                // Keep the columnar table id 0 for the columnar major compacted table.
-                columnar_table_ids.push(0);
-            }
             let mut builder = ShardDataBuilder::new(new_shard.get_data());
             builder.set_mem_tbls(new_mem_tbls);
             builder.set_l0_tbls(new_l0s);
@@ -559,24 +548,17 @@ impl Engine {
             if schema_file.is_none() && source.schema_file.is_some() {
                 schema_file = source.schema_file.clone();
             }
-            let mut columnar_table_ids: Vec<_> = old_data
-                .columnar_table_ids
-                .iter()
-                .filter(|&table_id| {
-                    let lower_bound_key = encode_row_key_prefix(*table_id);
-                    let upper_bound_key = keys::next_key(&lower_bound_key);
-                    new_shard.range.overlap_bound(DataBound::new(
-                        InnerKey::from_outer_key(&lower_bound_key),
-                        InnerKey::from_outer_key(&upper_bound_key),
-                        false,
-                    ))
-                })
-                .copied()
-                .collect();
-            if !old_data.columnar_table_ids.is_empty() && columnar_table_ids.is_empty() {
-                // Keep the columnar table id 0 for the columnar major compacted table.
-                columnar_table_ids.push(0);
-            }
+            let source_data_bound = DataBound::new(
+                InnerKey::from_outer_key(source_snap.get_outer_start()),
+                InnerKey::from_outer_key(source_snap.get_outer_end()),
+                false,
+            );
+            let columnar_table_ids = merge_columnar_table_ids(
+                &source_snap.columnar_table_ids,
+                &old_data.columnar_table_ids,
+                source_data_bound,
+                old_data.data_bound(),
+            );
             let mut builder = ShardDataBuilder::new(old_data);
             builder.set_range(new_shard.range.clone());
             if clear_target {

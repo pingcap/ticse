@@ -37,7 +37,7 @@ use crate::{
         vector_index::VectorIndexes,
         BoundedDataSet, DataBound, InnerKey, OwnedInnerKey, TxnFile,
     },
-    util::{evenly_distribute, TxnFileRefPropertyHelper},
+    util::{evenly_distribute, get_table_id_from_data_bound, TxnFileRefPropertyHelper},
     *,
 };
 
@@ -821,6 +821,7 @@ impl Shard {
     pub fn get_columnar_snap_version(&self) -> u64 {
         self.get_data().get_columnar_snap_version()
     }
+
     pub fn get_columnar_table_ids(&self) -> Vec<i64> {
         self.get_data().columnar_table_ids.clone()
     }
@@ -935,12 +936,12 @@ impl Shard {
             }
         }
         // TODO: support columnar major compaction partial tables in the shard.
-        if data.has_files_need_major_compact() && self.get_columnar_table_ids().is_empty() {
+        if data.has_files_need_major_compact() && data.columnar_table_ids.is_empty() {
             let mut lock = self.compaction_priority.write().unwrap();
             *lock = Some(CompactionPriority::ColumnarMajor { score: f64::MAX });
             return;
         }
-        if data.schema_file.is_none() && !self.get_columnar_table_ids().is_empty() {
+        if data.schema_file.is_none() && !data.columnar_table_ids.is_empty() {
             let mut lock = self.compaction_priority.write().unwrap();
             *lock = Some(CompactionPriority::ColumnarClear);
             return;
@@ -1077,7 +1078,7 @@ impl Shard {
     }
 
     fn get_vector_index_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
-        if self.get_columnar_table_ids().is_empty() {
+        if data.columnar_table_ids.is_empty() {
             return None;
         }
         let schema_file = data.schema_file.as_ref()?;
@@ -1887,6 +1888,20 @@ impl ShardDataCore {
         if self.schema_file.is_none() {
             return false;
         }
+        let schema_table_ids = self.schema_file.as_ref().unwrap().export_schemas();
+        let (min_table_id, max_table_id) = get_table_id_from_data_bound(self.data_bound());
+        let mut has_overlap = false;
+        for (table_id, table_schema) in schema_table_ids {
+            if table_schema.with_columnar() && table_id >= min_table_id && table_id <= max_table_id
+            {
+                has_overlap = true;
+                break;
+            }
+        }
+        if !has_overlap {
+            return false;
+        }
+
         let unconverted_l0s: HashSet<u64> = self
             .col_levels
             .unconverted_l0s

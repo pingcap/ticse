@@ -16,14 +16,16 @@ use kvenginepb::{SchemaMeta, TxnFileRef, VectorIndex};
 use protobuf::Message;
 use schema::schema::StorageClass;
 use slog_global::*;
-use tidb_query_datatype::codec::table::encode_row_key_prefix;
 use util::TxnFileRefExt as _;
 
 use super::*;
 use crate::{
     dfs::FileType,
     table::{BoundedDataSet, DataBound, InnerKey},
-    util::{TxnFileLocks, TxnFileRefPropertyHelper},
+    util::{
+        get_table_id_from_data_bound, merge_columnar_table_ids, TxnFileLocks,
+        TxnFileRefPropertyHelper,
+    },
 };
 
 #[derive(Default, Clone, Debug)]
@@ -795,9 +797,7 @@ impl ShardMeta {
         self.apply_table_change(cs.get_trim_over_bound());
         self.apply_table_change_to_unconverted_l0s(cs.get_trim_over_bound());
         let columnar_table_ids = cs.get_trim_over_bound().get_columnar_table_ids();
-        if !columnar_table_ids.is_empty() {
-            self.columnar_table_ids = columnar_table_ids.to_vec();
-        }
+        self.columnar_table_ids = columnar_table_ids.to_vec();
         self.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_DISABLE);
     }
 
@@ -899,25 +899,13 @@ impl ShardMeta {
                 meta.data_sequence = initial_seq;
                 meta.seq = initial_seq;
             }
-            let shard_data_bound = meta.data_bound();
-            let mut columnar_table_ids: Vec<_> = old
+            let (min_table_id, max_table_id) = get_table_id_from_data_bound(meta.data_bound());
+            let columnar_table_ids: Vec<_> = old
                 .columnar_table_ids
                 .iter()
-                .filter(|&table_id| {
-                    let lower_bound_key = encode_row_key_prefix(*table_id);
-                    let upper_bound_key = keys::next_key(&lower_bound_key);
-                    shard_data_bound.overlap_bound(DataBound::new(
-                        InnerKey::from_outer_key(&lower_bound_key),
-                        InnerKey::from_outer_key(&upper_bound_key),
-                        false,
-                    ))
-                })
+                .filter(|&&table_id| table_id >= min_table_id && table_id <= max_table_id)
                 .copied()
                 .collect();
-            if !old.columnar_table_ids.is_empty() && columnar_table_ids.is_empty() {
-                // Keep the columnar table id 0 for the columnar major compacted table.
-                columnar_table_ids.push(0);
-            }
             meta.columnar_table_ids = columnar_table_ids;
             // Although `max_ts` will be updated in initial flush again, still set here to
             // avoid issue in unexpected corner case.
@@ -1279,12 +1267,12 @@ impl ShardMeta {
             // Target shard is waiting for columnar major compaction, do
             // nothing.
         } else {
-            let source_ids: HashSet<i64> = source.columnar_table_ids.iter().cloned().collect();
-            let target_ids: HashSet<i64> = self.columnar_table_ids.iter().cloned().collect();
-            let mut intersection: Vec<i64> =
-                source_ids.intersection(&target_ids).cloned().collect();
-            intersection.sort_unstable();
-            self.columnar_table_ids = intersection;
+            self.columnar_table_ids = merge_columnar_table_ids(
+                &source.columnar_table_ids,
+                &self.columnar_table_ids,
+                source.data_bound(),
+                self.data_bound(),
+            );
         }
         self.parent = Some(Box::new(parent));
         self.seq = sequence;

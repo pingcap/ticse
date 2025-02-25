@@ -1,6 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, ops::Deref, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut};
@@ -17,6 +17,7 @@ use crate::{
         file::File,
         ChecksumType, DataBound, InnerKey, OwnedInnerKey, NO_COMPRESSION,
     },
+    util::get_table_id_from_data_bound,
     Properties,
 };
 
@@ -262,8 +263,8 @@ impl SchemaFile {
         smallest: InnerKey<'_>,
         biggest: InnerKey<'_>,
     ) -> Vec<i64> {
-        let start_table_id = decode_table_id(smallest.deref()).unwrap_or(0);
-        let end_table_id = decode_table_id(biggest.deref()).unwrap_or(i64::MAX);
+        let data_bound = DataBound::new(smallest, biggest, true);
+        let (start_table_id, end_table_id) = get_table_id_from_data_bound(data_bound);
         self.core
             .tables
             .values()
