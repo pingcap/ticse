@@ -2,6 +2,7 @@
 
 use std::{collections::HashSet, future::Future, ops::Deref};
 
+use api_version::api_v2::TIDB_META_KEY_PREFIX;
 use bytes::{Buf, Bytes};
 use collections::HashMap;
 use kvproto::kvrpcpb;
@@ -443,16 +444,23 @@ pub fn merge_columnar_table_ids(
 
 /// Try to get the table id from the data bound.
 ///
-/// If the data bound is not a table id, return (0, i64::MAX).
+/// If the data bound is not a table id, min table id is 0 and max table id is
+/// i64::MAX. If the upper bound is starts with "m", max table id should be 0.
 pub fn get_table_id_from_data_bound(data_bound: DataBound<'_>) -> (i64, i64) {
     let data_upper_bound = data_bound.upper_bound.deref();
     let lower_bound = decode_table_id(data_bound.lower_bound.deref()).unwrap_or(0);
-    let mut upper_bound = decode_table_id(data_upper_bound).unwrap_or(i64::MAX);
-    if data_upper_bound.len() >= TABLE_PREFIX_KEY_LEN
-        && &data_upper_bound[TABLE_PREFIX_KEY_LEN..] <= RECORD_PREFIX_SEP
-    {
-        upper_bound -= 1;
-    }
+    let upper_bound = if data_upper_bound.len() > 0 && data_upper_bound[0] == TIDB_META_KEY_PREFIX {
+        0
+    } else {
+        let mut upper_bound = decode_table_id(data_upper_bound).unwrap_or(i64::MAX);
+        if data_upper_bound.len() >= TABLE_PREFIX_KEY_LEN
+            && &data_upper_bound[TABLE_PREFIX_KEY_LEN..] <= RECORD_PREFIX_SEP
+        {
+            upper_bound -= 1;
+        }
+        upper_bound
+    };
+
     (lower_bound, upper_bound)
 }
 

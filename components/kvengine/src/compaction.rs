@@ -4083,9 +4083,9 @@ async fn columnar_major_compact(
             tbls.push(tbl.clone());
         });
     }
+    let all_columnar_table_ids = schema_file.export_schemas().into_keys().collect();
     if tbls.is_empty() {
-        let columnar_table_ids = schema_file.export_schemas().into_keys().collect();
-        ret.set_columnar_table_ids(columnar_table_ids);
+        ret.set_columnar_table_ids(all_columnar_table_ids);
         return Ok(ret);
     }
     let overlap_tables = schema_file.overlap_columnar_tables(
@@ -4093,7 +4093,11 @@ async fn columnar_major_compact(
         InnerKey::from_inner_buf(biggest.as_ref().unwrap()),
     );
     let columnar_table_ids = ret.mut_columnar_table_ids();
-    columnar_table_ids.extend_from_slice(&overlap_tables);
+    if overlap_tables.is_empty() {
+        columnar_table_ids.extend_from_slice(&all_columnar_table_ids);
+    } else {
+        columnar_table_ids.extend_from_slice(&overlap_tables);
+    }
     let columnar_changes = ret.mut_columnar_change();
     for &(level, file_id) in major_compaction.old_columnar_tables.iter() {
         let mut tbl_delete = pb::ColumnarDelete::new();
