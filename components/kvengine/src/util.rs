@@ -449,7 +449,8 @@ pub fn merge_columnar_table_ids(
 pub fn get_table_id_from_data_bound(data_bound: DataBound<'_>) -> (i64, i64) {
     let data_upper_bound = data_bound.upper_bound.deref();
     let lower_bound = decode_table_id(data_bound.lower_bound.deref()).unwrap_or(0);
-    let upper_bound = if data_upper_bound.len() > 0 && data_upper_bound[0] == TIDB_META_KEY_PREFIX {
+    let upper_bound = if !data_upper_bound.is_empty() && data_upper_bound[0] == TIDB_META_KEY_PREFIX
+    {
         0
     } else {
         let mut upper_bound = decode_table_id(data_upper_bound).unwrap_or(i64::MAX);
