@@ -20,7 +20,6 @@ use kvenginepb::{self as pb, TxnFileRef};
 use rand::Rng;
 use schema::schema::StorageClass;
 use slog_global::*;
-use tidb_query_datatype::codec::table::encode_row_key_prefix;
 use tikv_util::{box_err, box_try, codec::number::U64_SIZE};
 
 use crate::{
@@ -1885,59 +1884,15 @@ impl ShardDataCore {
         self.limiter.update_usage(tag, mem_table_size);
     }
 
-    fn get_sst_tables_smallest_biggest(&self) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
-        let mut smallest: Option<Vec<u8>> = None;
-        let mut biggest: Option<Vec<u8>> = None;
-        for l0_tbl in &self.l0_tbls {
-            if let Some(tbl) = l0_tbl.get_cf(WRITE_CF) {
-                if smallest.is_none() || smallest.as_ref().unwrap().deref() > tbl.smallest().deref()
-                {
-                    smallest = Some(tbl.smallest().deref().to_vec());
-                }
-                if biggest.is_none() || biggest.as_ref().unwrap().deref() < tbl.biggest().deref() {
-                    biggest = Some(tbl.biggest().deref().to_vec());
-                }
-            }
-        }
-        self.for_each_level(|_, lh| {
-            for tbl in lh.tables.iter() {
-                if smallest.is_none() || smallest.as_ref().unwrap().deref() > tbl.smallest().deref()
-                {
-                    smallest = Some(tbl.smallest().deref().to_vec());
-                }
-                if biggest.is_none() || biggest.as_ref().unwrap().deref() < tbl.biggest().deref() {
-                    biggest = Some(tbl.biggest().deref().to_vec());
-                }
-            }
-            false
-        });
-        (smallest, biggest)
-    }
-
     pub fn has_files_need_major_compact(&self) -> bool {
         if self.schema_file.is_none() {
             return false;
         }
         let schema_table_ids = self.schema_file.as_ref().unwrap().export_schemas();
-        let (smallest, biggest) = self.get_sst_tables_smallest_biggest();
-        if smallest.is_none() || biggest.is_none() {
-            return false;
-        }
-        let data_bound = DataBound::new(
-            InnerKey::from_inner_buf(smallest.as_ref().unwrap()),
-            InnerKey::from_inner_buf(biggest.as_ref().unwrap()),
-            true,
-        );
+        let columnar_table_ids: HashSet<_> = self.columnar_table_ids.iter().cloned().collect();
         let mut has_overlap = false;
         for (table_id, table_schema) in schema_table_ids {
-            let table_lower_bound_key = encode_row_key_prefix(table_id);
-            let table_upper_bound_key = keys::next_key(&table_lower_bound_key);
-            if data_bound.overlap_bound(DataBound::new(
-                InnerKey::from_inner_buf(&table_lower_bound_key),
-                InnerKey::from_inner_buf(&table_upper_bound_key),
-                false,
-            )) && table_schema.with_columnar()
-            {
+            if table_schema.with_columnar() && columnar_table_ids.contains(&table_id) {
                 has_overlap = true;
                 break;
             }

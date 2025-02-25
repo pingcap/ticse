@@ -4084,6 +4084,12 @@ async fn columnar_major_compact(
         });
     }
     if tbls.is_empty() {
+        let columnar_table_ids = schema_file
+            .export_schemas()
+            .into_keys()
+            .into_iter()
+            .collect();
+        ret.set_columnar_table_ids(columnar_table_ids);
         return Ok(ret);
     }
     let overlap_tables = schema_file.overlap_columnar_tables(
