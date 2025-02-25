@@ -555,12 +555,14 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         // Will otherwise cause "got message with lower index than committed" loop.
         // Maybe this can be removed, since fb0917bfa44ec1fc55967 can pass if we remove
         // this constraint.
-        self.check_entry_at_index(
-            region_id,
-            apply_state.get_commit_index(),
-            new_peer_id,
-            "commit_index",
-        )?;
+        if self.packed_envs.engine_store_cfg.check_commit_index {
+            self.check_entry_at_index(
+                region_id,
+                apply_state.get_commit_index(),
+                new_peer_id,
+                "commit_index",
+            )?;
+        }
 
         // Find term of entry at applied_index.
         let applied_index = apply_state.get_applied_index();

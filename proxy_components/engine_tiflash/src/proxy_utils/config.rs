@@ -8,6 +8,7 @@ use serde_derive::{Deserialize, Serialize};
 pub struct EngineStoreConfig {
     pub enable_fast_add_peer: bool,
     pub enable_unips: bool,
+    pub check_commit_index: bool,
 }
 
 #[allow(clippy::derivable_impls)]
@@ -16,6 +17,7 @@ impl Default for EngineStoreConfig {
         Self {
             enable_fast_add_peer: false,
             enable_unips: false,
+            check_commit_index: true,
         }
     }
 }
