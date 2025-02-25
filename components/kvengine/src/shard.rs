@@ -37,7 +37,7 @@ use crate::{
         vector_index::VectorIndexes,
         BoundedDataSet, DataBound, InnerKey, OwnedInnerKey, TxnFile,
     },
-    util::{evenly_distribute, TxnFileRefPropertyHelper},
+    util::{evenly_distribute, get_table_id_from_data_bound, TxnFileRefPropertyHelper},
     *,
 };
 
@@ -1889,10 +1889,11 @@ impl ShardDataCore {
             return false;
         }
         let schema_table_ids = self.schema_file.as_ref().unwrap().export_schemas();
-        let columnar_table_ids: HashSet<_> = self.columnar_table_ids.iter().cloned().collect();
+        let (min_table_id, max_table_id) = get_table_id_from_data_bound(self.data_bound());
         let mut has_overlap = false;
         for (table_id, table_schema) in schema_table_ids {
-            if table_schema.with_columnar() && columnar_table_ids.contains(&table_id) {
+            if table_schema.with_columnar() && table_id >= min_table_id && table_id <= max_table_id
+            {
                 has_overlap = true;
                 break;
             }
