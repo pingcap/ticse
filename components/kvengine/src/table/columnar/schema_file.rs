@@ -1,6 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, ops::Deref, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut};
@@ -8,17 +8,16 @@ use protobuf::Message;
 use tidb_query_datatype::codec::table::{
     decode_table_id, INDEX_PREFIX_SEP, RECORD_PREFIX_SEP, TABLE_PREFIX, TABLE_PREFIX_KEY_LEN,
 };
+use tikv_util::{codec::number::NumberEncoder, Either};
 
 use crate::{
     table::{
         self,
-        columnar::{
-            builder::new_version_column_info, columnar::Schema, SchemaBuf, VectorIndexDef,
-            UNSPECIFIED_STORAGE_CLASS,
-        },
+        columnar::{builder::new_version_column_info, columnar::Schema, SchemaBuf, VectorIndexDef},
         file::File,
-        ChecksumType, InnerKey, NO_COMPRESSION,
+        ChecksumType, DataBound, InnerKey, OwnedInnerKey, NO_COMPRESSION,
     },
+    util::get_table_id_from_data_bound,
     Properties,
 };
 
@@ -223,7 +222,7 @@ impl SchemaFile {
             && &end_key[TABLE_PREFIX_KEY_LEN..] < INDEX_PREFIX_SEP;
         for schema in self.core.tables.values() {
             let table_id = schema.table_id;
-            if schema.get_storage_class() > UNSPECIFIED_STORAGE_CLASS {
+            if schema.get_storage_class().is_specified() {
                 if start_table_id == end_table_id && table_id == start_table_id {
                     return true;
                 }
@@ -237,10 +236,10 @@ impl SchemaFile {
             }
         }
         if end_key.len() >= TABLE_PREFIX_KEY_LEN
-            && &end_key[TABLE_PREFIX_KEY_LEN..] < RECORD_PREFIX_SEP
+            && &end_key[TABLE_PREFIX_KEY_LEN..] <= RECORD_PREFIX_SEP
         {
-            // When end key is smaller than the table first record key, it doesn't overlap
-            // the table.
+            // When end key is smaller than or equal to the table first record key, it
+            // doesn't overlap the table.
             end_table_id -= 1;
         }
         if start_table_id == end_table_id && start_table_id > 0 && start_table_id < i64::MAX {
@@ -264,8 +263,8 @@ impl SchemaFile {
         smallest: InnerKey<'_>,
         biggest: InnerKey<'_>,
     ) -> Vec<i64> {
-        let start_table_id = decode_table_id(smallest.deref()).unwrap_or(0);
-        let end_table_id = decode_table_id(biggest.deref()).unwrap_or(i64::MAX);
+        let data_bound = DataBound::new(smallest, biggest, true);
+        let (start_table_id, end_table_id) = get_table_id_from_data_bound(data_bound);
         self.core
             .tables
             .values()
@@ -282,37 +281,43 @@ impl SchemaFile {
             .collect()
     }
 
+    /// Return:
+    /// - Left: The id of the table with specified storage class and fully
+    ///   covers the range.
+    /// - Right: Overlapped prefix keys of tables which requires exclusive
+    ///   region.
     pub fn overlap_storage_class_tables(
         &self,
-        mut start_key: &[u8],
-        mut end_key: &[u8],
-        storage_class: u8,
-    ) -> Vec<i64> {
-        start_key.advance(KEYSPACE_PREFIX_LEN);
-        end_key.advance(KEYSPACE_PREFIX_LEN);
-        let start_table_id = decode_table_id(start_key).unwrap_or(0);
-        let end_table_id = decode_table_id(end_key).unwrap_or(i64::MAX);
-        let end_lt_index = end_key.len() >= TABLE_PREFIX_KEY_LEN
-            && &end_key[TABLE_PREFIX_KEY_LEN..] < INDEX_PREFIX_SEP;
-        self.core
-            .tables
-            .values()
-            .filter_map(|schema| {
-                if schema.get_storage_class() == storage_class {
-                    if start_table_id == end_table_id && schema.table_id == start_table_id {
-                        return Some(schema.table_id);
-                    }
-                    if start_table_id < end_table_id
-                        && start_table_id <= schema.table_id
-                        && (end_lt_index && schema.table_id < end_table_id
-                            || !end_lt_index && schema.table_id <= end_table_id)
-                    {
-                        return Some(schema.table_id);
-                    }
+        range: DataBound<'_>,
+    ) -> Either<i64 /* table_id */, Vec<OwnedInnerKey> /* overlapped_keys */> {
+        let mut overlapped_keys = Vec::new();
+        for (&table_id, schema) in &self.core.tables {
+            let sc = schema.get_storage_class();
+            if !sc.is_specified() {
+                continue;
+            }
+
+            let table_start_key = encode_table_prefix_key(table_id);
+            let table_end_key = encode_table_prefix_key(table_id + 1);
+            let table_bound =
+                DataBound::new(table_start_key.as_ref(), table_end_key.as_ref(), false);
+            if table_bound.contains_bound(range) {
+                return Either::Left(table_id);
+            }
+
+            if sc.require_exclusive_region() {
+                if range.exclusive_overlap_key(table_start_key.as_ref()) {
+                    overlapped_keys.push(table_start_key);
                 }
-                None
-            })
-            .collect()
+                if range.exclusive_overlap_key(table_end_key.as_ref()) {
+                    overlapped_keys.push(table_end_key);
+                }
+            }
+        }
+
+        overlapped_keys.sort();
+        overlapped_keys.dedup();
+        Either::Right(overlapped_keys)
     }
 
     pub fn contains(&self, others: &[Schema]) -> bool {
@@ -389,9 +394,17 @@ pub fn build_schema_file(
     data
 }
 
+fn encode_table_prefix_key(table_id: i64) -> OwnedInnerKey {
+    let mut key = Vec::with_capacity(TABLE_PREFIX_KEY_LEN);
+    key.put(TABLE_PREFIX);
+    key.encode_i64(table_id).unwrap();
+    OwnedInnerKey::new(key.into())
+}
+
 #[cfg(test)]
 mod tests {
     use api_version::{api_v2::TIDB_META_KEY_PREFIX, ApiV2};
+    use schema::schema::StorageClass;
     use tidb_query_datatype::{
         codec::table::RECORD_PREFIX_SEP, Collation::Utf8Mb4GeneralCi, FieldTypeTp,
     };
@@ -400,10 +413,7 @@ mod tests {
     use super::*;
     use crate::{
         table::{
-            columnar::{
-                builder::{new_common_handle_column_info, new_int_handle_column_info},
-                IA_STORAGE_CLASS, STANDARD_STORAGE_CLASS,
-            },
+            columnar::builder::{new_common_handle_column_info, new_int_handle_column_info},
             file::InMemFile,
         },
         Properties,
@@ -490,6 +500,11 @@ mod tests {
             OverlapCase {
                 start_key: encode_table_key(keyspace_id, 1, true, b""),
                 end_key: encode_table_key(keyspace_id, 10, true, b""),
+                overlap: false,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 1, true, b""),
+                end_key: encode_table_key(keyspace_id, 10, true, b"0"),
                 overlap: true,
             },
             OverlapCase {
@@ -523,11 +538,11 @@ mod tests {
         let schema_version = 1234i64;
         let mut schema_buf_1 = SchemaBuf::default();
         schema_buf_1.table_id = 10;
-        schema_buf_1.set_storage_class(IA_STORAGE_CLASS);
+        schema_buf_1.set_storage_class(StorageClass::Ia);
         let schema_1 = Schema::new(schema_buf_1);
         let mut schema_buf_2 = SchemaBuf::default();
         schema_buf_2.table_id = 20;
-        schema_buf_2.set_storage_class(STANDARD_STORAGE_CLASS);
+        schema_buf_2.set_storage_class(StorageClass::Standard);
         let schema_2 = Schema::new(schema_buf_2);
         let schemas = vec![schema_1, schema_2];
         let data = build_schema_file(keyspace_id, schema_version, schemas.clone(), 0);
@@ -630,11 +645,11 @@ mod tests {
             vector_indexes: vec![],
             properties: Properties::default(),
         };
-        schema_buf_2.set_storage_class(STANDARD_STORAGE_CLASS);
+        schema_buf_2.set_storage_class(StorageClass::Standard);
         let schema_2 = Schema::new(schema_buf_2);
         let mut schema_buf_3 = SchemaBuf::default();
         schema_buf_3.table_id = 30;
-        schema_buf_3.set_storage_class(IA_STORAGE_CLASS);
+        schema_buf_3.set_storage_class(StorageClass::Ia);
         let schema_3 = Schema::new(schema_buf_3);
         let schemas = vec![schema_1, schema_2, schema_3];
         let data = build_schema_file(keyspace_id, schema_version, schemas.clone(), 0);

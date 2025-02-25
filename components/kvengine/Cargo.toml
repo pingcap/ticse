@@ -77,6 +77,7 @@ rusoto_core = "0.46.0"
 rusoto_credential = "0.46.0"
 rusoto_mock = "0.46.0"
 rusoto_s3 = "0.46.0"
+schema = { workspace = true }
 security = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_derive = "1.0"
@@ -109,6 +110,7 @@ zstd-sys = "2.0.9"
 git = "https://github.com/tikv/rust-rocksdb.git"
 package = "rocksdb"
 features = ["encryption"]
+#branch = "tikv-6.5"
 
 [dev-dependencies]
 anyhow = "1.0.26"

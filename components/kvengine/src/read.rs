@@ -40,8 +40,8 @@ use crate::{
         sstable::SsTable,
         table,
         vector_index::VectorItemsReader,
-        AsyncMergeIterator, BoundedDataSet, DataBound, InnerKey, Iterator as TableIterator,
-        SkipOpTxnFileIterator, TxnFile, TxnFileIterator,
+        AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey,
+        Iterator as TableIterator, SkipOpTxnFileIterator, TxnFile, TxnFileIterator,
     },
     txn_chunk_manager::TxnChunkManager,
     *,
@@ -147,7 +147,6 @@ impl SnapAccess {
         }
 
         let snap = change_set.get_snapshot();
-        debug!("{} construct_snapshot, snap: {:?}", tag, snap);
         let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
             .map(|v| ctx.master_key.decrypt_encryption_key(&v).unwrap());
 
@@ -289,13 +288,13 @@ pub struct SnapAccessCore {
     base_version: u64,
     meta_seq: u64,
     write_sequence: u64,
-    columnar_snap_version: u64,
     data: ShardData,
     get_hint: Mutex<Hint>,
     blob_table_prefetch_size: usize,
     deleting_prefixes: Arc<DeletePrefixes>,
     encryption_key: Option<EncryptionKey>,
     is_sync: bool,
+    read_columnar: bool,
 }
 
 impl SnapAccessCore {
@@ -307,12 +306,10 @@ impl SnapAccessCore {
         let base_version = shard.get_base_version();
         let meta_seq = shard.get_meta_sequence();
         let write_sequence = shard.get_write_sequence();
-        let columnar_snap_version = shard.get_columnar_snap_version();
         let is_sync = data.is_sync();
         Self {
             tag: shard.tag(),
             write_sequence,
-            columnar_snap_version,
             meta_seq,
             base_version,
             managed_ts: 0,
@@ -322,6 +319,7 @@ impl SnapAccessCore {
             deleting_prefixes: shard.get_del_prefixes(),
             encryption_key: shard.encryption_key.clone(),
             is_sync,
+            read_columnar: shard.opt.read_columnar,
         }
     }
 
@@ -512,6 +510,7 @@ impl SnapAccessCore {
         out_val_owner: &mut Vec<u8>,
         with_lock_txn_files: &[TxnFile],
     ) -> table::Value {
+        self.check_sync(cf).await;
         if cf == LOCK_CF {
             for txn_file in with_lock_txn_files {
                 if txn_file.version() > version {
@@ -566,10 +565,11 @@ impl SnapAccessCore {
         table::Value::new()
     }
 
-    pub fn multi_get(&self, cf: usize, keys: &[Vec<u8>], version: u64) -> Vec<Item<'_>> {
+    #[maybe_async::both]
+    pub async fn multi_get(&self, cf: usize, keys: &[Vec<u8>], version: u64) -> Vec<Item<'_>> {
         let mut items = Vec::with_capacity(keys.len());
         for key in keys {
-            let item = self.get(cf, key, version);
+            let item = self.get(cf, key, version).await;
             items.push(item);
         }
         items
@@ -586,6 +586,7 @@ impl SnapAccessCore {
         fill_cache: bool,
         skip_txn_file_with_start_ts: Option<u64>,
     ) -> Box<dyn table::Iterator> {
+        self.check_sync(cf);
         let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
         if cf == LOCK_CF && !self.data.lock_txn_files.is_empty() {
             for txn_file in &self.data.lock_txn_files {
@@ -680,21 +681,28 @@ impl SnapAccessCore {
         table::new_merge_iterator(iters, reversed)
     }
 
-    // TODO: support async (for write process).
-    pub fn new_delta_write_iterator(&self, since_ts: u64) -> Box<dyn table::Iterator> {
-        let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
-        for mem_tbl in &self.data.mem_tbls {
-            if mem_tbl.data_max_ts() > since_ts {
-                iters.push(mem_tbl.get_cf(WRITE_CF).new_delta_write_iterator(since_ts));
-            }
-        }
-        for l0 in &self.data.l0_tbls {
-            if let Some(tbl) = &l0.get_cf(WRITE_CF) {
-                if tbl.max_ts > since_ts {
-                    iters.push(tbl.new_iterator(false, true));
+    #[maybe_async::both]
+    pub async fn new_delta_write_iterator(&self, since_ts: u64) -> Box<dyn table::Iterator> {
+        self.check_sync(WRITE_CF).await;
+        let sync_merge_iter: Box<dyn table::Iterator> = {
+            let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
+            for mem_tbl in &self.data.mem_tbls {
+                if mem_tbl.data_max_ts() > since_ts {
+                    iters.push(mem_tbl.get_cf(WRITE_CF).new_delta_write_iterator(since_ts));
                 }
             }
-        }
+            for l0 in &self.data.l0_tbls {
+                if let Some(tbl) = &l0.get_cf(WRITE_CF) {
+                    if tbl.max_ts > since_ts {
+                        iters.push(tbl.new_iterator(false, true));
+                    }
+                }
+            }
+            Box::new(AsyncMergeIterator::new(iters, false, true)) as _
+        };
+
+        let mut iters = vec![sync_merge_iter];
+
         let scf = self.data.get_cf(WRITE_CF);
         for lh in scf.levels.as_slice() {
             if lh.tables.len() == 0 || lh.max_ts < since_ts {
@@ -706,7 +714,7 @@ impl SnapAccessCore {
             }
             iters.push(Box::new(ConcatIterator::new(lh.clone(), false, true)));
         }
-        table::new_merge_iterator(iters, false)
+        Box::new(AsyncMergeIterator::new(iters, false, false))
     }
 
     pub fn get_write_sequence(&self) -> u64 {
@@ -765,9 +773,9 @@ impl SnapAccessCore {
         self.meta_seq
     }
 
-    // TODO: support async (for write process).
-    // Or skip when it's an IA shard.
+    // Sync only.
     pub(crate) fn contains_in_older_table(&self, key: InnerKey<'_>, cf: usize) -> bool {
+        self.check_sync(cf);
         let key_hash = farmhash::fingerprint64(key.deref());
         let mut outer_val_owner = vec![];
         for tbl in &self.data.mem_tbls[1..] {
@@ -873,13 +881,20 @@ impl SnapAccessCore {
                 if ignore_locks && cf == WRITE_CF && v.size() == 0 {
                     continue;
                 }
-                // TODO: skip check overlap when `!v.is_sync()`.
+                let is_sync = v.is_cf_sync(cf);
                 let mut overlap = false;
                 for (outer_start, outer_end) in outer_ranges {
                     let inner_start = InnerKey::from_outer_key(outer_start);
                     let inner_end = InnerKey::from_outer_end_key(outer_end);
                     let data_bound = DataBound::new(inner_start, inner_end, false);
-                    if v.has_overlap(data_bound) {
+                    let range_overlap = if is_sync {
+                        v.has_overlap(data_bound)
+                    } else {
+                        // Check the bound only as `has_overlap` for async tables is expensive and
+                        // requires async execution.
+                        v.data_bound().overlap_bound(data_bound)
+                    };
+                    if range_overlap {
                         overlap = true;
                         break;
                     }
@@ -939,7 +954,24 @@ impl SnapAccessCore {
             schema_meta.set_version(schema_file.get_version());
             snap.set_schema_meta(schema_meta);
         }
-        snap.set_columnar_snap_version(self.columnar_snap_version);
+        snap.set_columnar_table_ids(self.data.columnar_table_ids.clone());
+        let vector_indexes = snap.mut_vector_indexes();
+        for index in self.data.vector_indexes.get_all() {
+            let mut vec_idx = pb::VectorIndex::new();
+            vec_idx.set_table_id(index.table_id);
+            vec_idx.set_index_id(index.index_id);
+            vec_idx.set_col_id(index.col_id);
+            let files = vec_idx.mut_files();
+            for file in index.files.iter() {
+                let mut file_meta = pb::VectorIndexFile::new();
+                file_meta.set_id(file.file_id());
+                file_meta.set_snap_version(file.snap_version());
+                file_meta.set_smallest(file.smallest().to_vec());
+                file_meta.set_biggest(file.biggest().to_vec());
+                files.push(file_meta);
+            }
+            vector_indexes.push(vec_idx);
+        }
 
         info!(
             "convert snap access to change set for {}, total files {}, overlapped files {}, unconverted_l0s {}",
@@ -1130,6 +1162,7 @@ impl SnapAccessCore {
         version: u64,
         out_val_owner: &mut Vec<u8>,
     ) -> table::Value {
+        self.check_sync(cf).await;
         let key_hash = farmhash::fingerprint64(inner_key.deref());
         for i in 0..self.data.mem_tbls.len() {
             let tbl = self.data.mem_tbls.as_slice()[i].get_cf(cf);
@@ -1160,6 +1193,7 @@ impl SnapAccessCore {
 
     #[maybe_async::both]
     pub async fn has_data_in_prefix<'a>(&'a self, mut prefix: &'a [u8]) -> bool {
+        self.check_sync(WRITE_CF).await;
         let keyspace_prefix = self.data.keyspace_prefix();
 
         let min_off = std::cmp::min(prefix.len(), keyspace_prefix.len());
@@ -1179,7 +1213,7 @@ impl SnapAccessCore {
             return false;
         }
         let mut it = self
-            .new_iterator(0, false, false, Some(u64::MAX), true)
+            .new_iterator(WRITE_CF, false, false, Some(u64::MAX), true)
             .await;
         it.seek(prefix).await;
         if !it.valid() {
@@ -1210,11 +1244,12 @@ impl SnapAccessCore {
         self.data.keyspace_id
     }
 
-    fn seek_txn_file(&self, iter: &mut Box<dyn table::Iterator>, txn_file: &TxnFile) {
+    #[maybe_async::both]
+    async fn seek_txn_file(&self, iter: &mut Box<dyn table::Iterator>, txn_file: &TxnFile) {
         if txn_file.smallest() < self.data.inner_start() {
-            iter.seek(self.data.inner_start());
+            iter.seek(self.data.inner_start()).await;
         } else {
-            iter.seek(txn_file.smallest());
+            iter.seek(txn_file.smallest()).await;
         }
     }
 
@@ -1228,7 +1263,6 @@ impl SnapAccessCore {
         }
     }
 
-    // TODO: support async (for write process).
     pub fn get_txn_file_conflict_lock(&self, txn_file: &TxnFile) -> Option<(Vec<u8>, Lock)> {
         if txn_file.is_empty() {
             return None;
@@ -1293,13 +1327,17 @@ impl SnapAccessCore {
     // Get writes with `commit_ts` LARGER than `txn_file.start_ts()`.
     // These writes are not seen by clients and should be considered as conflicts.
     // Ref: `SnapAccessCore::get_newer`.
-    // TODO: support async (for write process).
-    pub fn get_txn_file_conflict_write(&self, txn_file: &TxnFile) -> Option<(Vec<u8>, UserMeta)> {
+    #[maybe_async::both]
+    pub async fn get_txn_file_conflict_write(
+        &self,
+        txn_file: &TxnFile,
+    ) -> Option<(Vec<u8>, UserMeta)> {
+        self.check_sync(WRITE_CF).await;
         if txn_file.is_empty() {
             return None;
         }
-        let mut write_iter = self.new_delta_write_iterator(txn_file.start_ts());
-        self.seek_txn_file(&mut write_iter, txn_file);
+        let mut write_iter = self.new_delta_write_iterator(txn_file.start_ts()).await;
+        self.seek_txn_file(&mut write_iter, txn_file).await;
         let mut upper_bound_buf = vec![];
         let upper_bound = self.get_upper_bound(&mut upper_bound_buf, txn_file);
         let mut outer_val_buf = vec![];
@@ -1327,43 +1365,23 @@ impl SnapAccessCore {
                     return Some((key, um));
                 }
             }
-            write_iter.next();
+            next!(write_iter).await;
         }
         None
     }
 
-    // TODO: support async (for write process).
-    pub fn check_txn_file_constraint(
+    #[maybe_async::both]
+    pub async fn check_txn_file_constraint(
         &self,
         txn_file: &TxnFile,
         read_ts: u64,
     ) -> Option<Vec<u8> /* already_exist_key */> {
-        let mut already_exist_key: Option<Vec<u8>> = None;
-
-        let mut item = Item::new();
-        item.owned_val = Some(vec![]);
-        let cb = |key: InnerKey<'_>| -> bool {
-            item.path = AccessPath::default();
-            item.val = self.get_value(
-                WRITE_CF,
-                key,
-                read_ts,
-                &mut item.path,
-                item.owned_val.as_mut().unwrap(),
-                &[],
-            );
-            // Blob value is not needed here.
-
-            if item.value_len() > 0 {
-                let outer_key = self.data.to_outer_key(key);
-                already_exist_key = Some(outer_key);
-                return false; // Return false to stop iteration.
-            }
-            true
-        };
-
-        txn_file.iter_check_constraint_keys(self.data.data_bound(), cb);
-        already_exist_key
+        self.check_sync(WRITE_CF).await;
+        let mut checker = TxnFileConstraintChecker::new(self, read_ts);
+        txn_file
+            .iter_check_constraint_keys(self.data.data_bound(), &mut checker)
+            .await;
+        checker.already_exist_key
     }
 
     pub fn get_lock_txn_file(&self, start_ts: u64) -> Option<TxnFile> {
@@ -1411,7 +1429,7 @@ impl SnapAccessCore {
         scan_ctx: Option<&TableScanCtx>,
         read_ts: u64,
     ) -> Option<ColumnarMvccReader> {
-        if self.columnar_snap_version == 0 {
+        if !self.data.columnar_table_ids.contains(&table_id) || !self.read_columnar {
             return None;
         }
         let schema = self.new_schema_from_columns(table_id, columns)?;
@@ -1495,6 +1513,9 @@ impl SnapAccessCore {
         start_handle: Option<&[u8]>,
         end_handle: Option<&[u8]>,
     ) -> Option<ColumnarMvccReader> {
+        if !self.read_columnar {
+            return None;
+        }
         let vector_index = self.data.vector_indexes.get(table_id, index_id, col_id)?;
         let vector_items_reader = VectorItemsReader::new(
             schema.clone(),
@@ -1543,8 +1564,14 @@ impl SnapAccessCore {
         Some(mvcc_reader)
     }
 
+    #[inline]
     pub fn is_sync(&self) -> bool {
         self.is_sync
+    }
+
+    #[inline]
+    pub fn is_cf_sync(&self, cf: usize) -> bool {
+        cf != WRITE_CF || self.is_sync()
     }
 
     /// Get IA segments which are in DFS. Used to prefetch in parallel.
@@ -1583,6 +1610,17 @@ impl SnapAccessCore {
         }
         tables
     }
+
+    // To ensure that async `SnapAccess` must be called by async methods.
+    // The checking in `IaFile` may be not reached when the block has been
+    // loaded.
+    #[inline]
+    fn check_sync(&self, cf: usize) {
+        debug_assert!(self.is_cf_sync(cf));
+    }
+
+    #[inline]
+    async fn check_sync_async(&self, _: usize) {}
 }
 
 pub struct Iterator {
@@ -1804,6 +1842,54 @@ impl Iterator {
         } else {
             self.inner.key() >= self.data.inner_end()
         }
+    }
+}
+
+/// To check that the key already exists or not.
+struct TxnFileConstraintChecker<'a> {
+    already_exist_key: Option<Vec<u8>>,
+    item: Item<'a>,
+    snap: &'a SnapAccessCore,
+    read_ts: u64,
+}
+
+impl<'a> TxnFileConstraintChecker<'a> {
+    fn new(snap: &'a SnapAccessCore, read_ts: u64) -> Self {
+        let mut item = Item::new();
+        item.owned_val = Some(vec![]);
+        Self {
+            already_exist_key: None,
+            item,
+            snap,
+            read_ts,
+        }
+    }
+}
+
+#[maybe_async::async_trait]
+impl ConstraintChecker for TxnFileConstraintChecker<'_> {
+    #[maybe_async]
+    async fn check(&mut self, key: InnerKey<'_>) -> bool {
+        self.item.path = AccessPath::default();
+        self.item.val = self
+            .snap
+            .get_value(
+                WRITE_CF,
+                key,
+                self.read_ts,
+                &mut self.item.path,
+                self.item.owned_val.as_mut().unwrap(),
+                &[],
+            )
+            .await;
+        // Blob value is not needed here.
+
+        if self.item.value_len() > 0 {
+            let outer_key = self.snap.data.to_outer_key(key);
+            self.already_exist_key = Some(outer_key);
+            return false; // Return false to stop iteration.
+        }
+        true
     }
 }
 
@@ -2054,6 +2140,7 @@ mod tests {
                 txn_chunk_manager,
                 ia_ctx: IaCtx::Disabled,
                 prepare_type: PrepareType::All,
+                read_columnar: true,
             };
             let mut snap_pb = kvenginepb::Snapshot::default();
             snap_pb.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32 * enable_inner_key_off as u32);

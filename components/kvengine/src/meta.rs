@@ -14,20 +14,21 @@ use bytes::{Buf, Bytes};
 use kvenginepb as pb;
 use kvenginepb::{SchemaMeta, TxnFileRef, VectorIndex};
 use protobuf::Message;
+use schema::schema::StorageClass;
 use slog_global::*;
 use util::TxnFileRefExt as _;
 
 use super::*;
 use crate::{
     dfs::FileType,
-    table::{
-        columnar::{IA_STORAGE_CLASS, UNSPECIFIED_STORAGE_CLASS},
-        BoundedDataSet, DataBound, InnerKey,
+    table::{BoundedDataSet, DataBound, InnerKey},
+    util::{
+        get_table_id_from_data_bound, merge_columnar_table_ids, TxnFileLocks,
+        TxnFileRefPropertyHelper,
     },
-    util::{TxnFileLocks, TxnFileRefPropertyHelper},
 };
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug)]
 pub struct ShardMeta {
     pub engine_id: u64,
     pub id: u64,
@@ -57,7 +58,7 @@ pub struct ShardMeta {
     pub schema_file_id: u64,
     pub schema_file_ver: i64,
     pub schema_restore_ver: u64,
-    pub columnar_snap_version: u64,
+    pub columnar_table_ids: Vec<i64>,
     pub unconverted_l0s: Vec<u64>,
     pub vector_indexes: Vec<kvenginepb::VectorIndex>,
 
@@ -105,7 +106,7 @@ impl ShardMeta {
             base_version: snap.base_version,
             data_sequence: snap.data_sequence,
             max_ts: snap.max_ts,
-            columnar_snap_version: snap.columnar_snap_version,
+            columnar_table_ids: snap.columnar_table_ids.clone(),
             unconverted_l0s: snap.unconverted_l0s.clone(),
             txn_file_locks,
             ..Default::default()
@@ -246,8 +247,8 @@ impl ShardMeta {
         self.properties.set_bytes(key, value);
     }
 
-    pub fn del_property(&mut self, key: &str) {
-        self.properties.remove(key);
+    pub fn del_property(&mut self, key: &str) -> Option<Bytes> {
+        self.properties.remove(key)
     }
 
     pub fn apply_change_set(&mut self, cs: &pb::ChangeSet) {
@@ -287,7 +288,7 @@ impl ShardMeta {
             return;
         }
         if cs.has_major_compaction() {
-            self.apply_major_compaction(cs.get_major_compaction());
+            self.apply_major_compaction(cs);
             return;
         }
         if cs.has_update_schema_meta() {
@@ -479,8 +480,9 @@ impl ShardMeta {
                 return true;
             }
         }
-        if !cs.get_property_key().is_empty() && cs.get_property_key() == STORAGE_CLASS_KEY {
-            return self.get_storage_class() == *cs.property_value.first().unwrap();
+        if cs.get_property_key() == STORAGE_CLASS_KEY {
+            let sc = StorageClass::unmarshal(Some(&cs.property_value));
+            return self.get_storage_class() == sc;
         }
         false
     }
@@ -571,7 +573,7 @@ impl ShardMeta {
             self.add_file(l0.id, FileMeta::from_l0_table(l0));
             new_l0s.push(l0.id);
         }
-        if self.schema_file_id > 0 && self.columnar_snap_version > 0 {
+        if self.schema_file_id > 0 && !self.columnar_table_ids.is_empty() {
             self.unconverted_l0s.extend_from_slice(&new_l0s);
         }
         let new_data_seq = flush.get_version() - self.base_version;
@@ -587,6 +589,14 @@ impl ShardMeta {
             self.data_sequence = new_data_seq;
         }
         self.max_ts = std::cmp::max(self.max_ts, flush.max_ts);
+
+        if self
+            .properties
+            .get_inner_key_off_update_seq()
+            .is_some_and(|update_seq| update_seq <= self.data_sequence)
+        {
+            self.remove_inner_key_off_update_seq_property();
+        }
     }
 
     pub fn apply_initial_flush(&mut self, cs: &pb::ChangeSet) {
@@ -598,12 +608,34 @@ impl ShardMeta {
         // self.data_sequence may be advanced on raft log gc tick.
         new_meta.data_sequence = std::cmp::max(new_meta.data_sequence, self.data_sequence);
         new_meta.max_ts = std::cmp::max(new_meta.max_ts, self.max_ts);
+
+        if let Some(update_seq) = new_meta.properties.get_inner_key_off_update_seq() {
+            debug_assert!(
+                update_seq <= new_meta.data_sequence,
+                "{} meta {:?} cs {:?}",
+                self.tag(),
+                self,
+                cs
+            );
+            self.remove_inner_key_off_update_seq_property();
+        }
+
         info!("{} apply_initial_flush", self.tag();
             "prop" => ?new_meta.properties,
             "data_seq" => new_meta.data_sequence,
-            "columnar_snap_version" => new_meta.columnar_snap_version,
+            "columnar_table_ids" => ?new_meta.columnar_table_ids,
             "max_ts" => new_meta.max_ts);
         *self = new_meta;
+    }
+
+    fn remove_inner_key_off_update_seq_property(&mut self) {
+        let prev = self.del_property(INNER_KEY_OFFSET_UPDATE_SEQ_KEY);
+        let update_seq = prev.map(|mut x| x.get_u64_le()).unwrap_or_default();
+        info!(
+            "{} remove inner key offset update seq property: {}",
+            self.tag(),
+            update_seq
+        );
     }
 
     fn apply_compaction(&mut self, comp: &pb::Compaction) {
@@ -627,7 +659,8 @@ impl ShardMeta {
         }
     }
 
-    fn apply_major_compaction(&mut self, comp: &pb::MajorCompaction) {
+    fn apply_major_compaction(&mut self, cs: &pb::ChangeSet) {
+        let comp = cs.get_major_compaction();
         for delete in comp.get_sstable_change().get_table_deletes() {
             self.delete_file(delete.get_id(), delete.get_level());
         }
@@ -642,6 +675,15 @@ impl ShardMeta {
         }
         if comp.update_inner_key_offset && self.range.keyspace_id > 0 && self.inner_key_off == 0 {
             self.inner_key_off = KEYSPACE_PREFIX_LEN;
+            debug_assert!(
+                self.properties.get_inner_key_off_update_seq().is_none(),
+                "{} meta {:?} cs {:?}",
+                self.tag(),
+                self,
+                cs
+            );
+            self.properties.set_inner_key_off_update_seq(cs.sequence);
+            info!("{} update inner key offset", self.tag(); "seq" => cs.sequence);
         }
     }
 
@@ -754,6 +796,8 @@ impl ShardMeta {
         assert!(cs.has_trim_over_bound());
         self.apply_table_change(cs.get_trim_over_bound());
         self.apply_table_change_to_unconverted_l0s(cs.get_trim_over_bound());
+        let columnar_table_ids = cs.get_trim_over_bound().get_columnar_table_ids();
+        self.columnar_table_ids = columnar_table_ids.to_vec();
         self.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_DISABLE);
     }
 
@@ -784,12 +828,12 @@ impl ShardMeta {
         assert_eq!(self.range.outer_start, cs.get_restore_shard().outer_start);
         assert_eq!(self.range.outer_end, cs.get_restore_shard().outer_end);
         info!(
-            "{} apply_restore_shard in meta: current ver:{}, seq:{}, base_ver:{}, data_seq:{}",
-            self.tag(),
-            self.ver,
-            self.seq,
-            self.base_version,
-            self.data_sequence
+            "{} apply_restore_shard in meta", self.tag();
+            "current ver" => self.ver,
+            "seq" => self.seq,
+            "base_ver" => self.base_version,
+            "data_seq" => self.data_sequence,
+            "inner_key_off" => self.inner_key_off,
         );
 
         // Increase shard version to make change sets generated before restore shard
@@ -799,13 +843,13 @@ impl ShardMeta {
         new_meta.ver = cs.shard_ver + 1;
         *self = new_meta;
         info!(
-            "{} apply_restore_shard in meta: new ver:{}, seq:{}, base_ver:{}, data_seq:{}, properties:{:?}",
-            self.tag(),
-            self.ver,
-            self.seq,
-            self.base_version,
-            self.data_sequence,
-            self.properties.to_pb(self.id),
+            "{} apply_restore_shard in meta", self.tag();
+            "new ver" => self.ver,
+            "seq" => self.seq,
+            "base_ver" => self.base_version,
+            "data_seq" => self.data_sequence,
+            "properties" => ?self.properties.to_pb(self.id),
+            "inner_key_off" => self.inner_key_off,
         );
     }
 
@@ -855,7 +899,14 @@ impl ShardMeta {
                 meta.data_sequence = initial_seq;
                 meta.seq = initial_seq;
             }
-            meta.columnar_snap_version = old.columnar_snap_version;
+            let (min_table_id, max_table_id) = get_table_id_from_data_bound(meta.data_bound());
+            let columnar_table_ids: Vec<_> = old
+                .columnar_table_ids
+                .iter()
+                .filter(|&&table_id| table_id >= min_table_id && table_id <= max_table_id)
+                .copied()
+                .collect();
+            meta.columnar_table_ids = columnar_table_ids;
             // Although `max_ts` will be updated in initial flush again, still set here to
             // avoid issue in unexpected corner case.
             meta.max_ts = self.max_ts;
@@ -910,7 +961,7 @@ impl ShardMeta {
         }
         self.unconverted_l0s
             .retain(|unconverted_l0| !comp.row_l0s.contains(unconverted_l0));
-        if self.columnar_snap_version == 0 {
+        if self.columnar_table_ids.is_empty() {
             let new_flushed_l0s: Vec<u64> = self
                 .files
                 .iter()
@@ -923,10 +974,13 @@ impl ShardMeta {
         }
         if comp.snap_version == 0 {
             self.schema_file_id = 0;
-            self.columnar_snap_version = 0;
+            self.columnar_table_ids.clear();
             self.unconverted_l0s.clear();
         } else {
-            self.columnar_snap_version = self.columnar_snap_version.max(comp.snap_version);
+            self.columnar_table_ids
+                .extend_from_slice(&comp.columnar_table_ids);
+            self.columnar_table_ids.sort_unstable();
+            self.columnar_table_ids.dedup();
         }
     }
 
@@ -957,7 +1011,7 @@ impl ShardMeta {
         self.schema_file_id = 0;
         self.schema_restore_ver = 0;
         self.schema_file_ver = 0;
-        self.columnar_snap_version = 0;
+        self.columnar_table_ids.clear();
         self.unconverted_l0s.clear();
         self.vector_indexes.clear();
         self.files.retain(|_, fm| {
@@ -978,7 +1032,7 @@ impl ShardMeta {
         snap.set_base_version(self.base_version);
         snap.set_data_sequence(self.data_sequence);
         snap.set_max_ts(self.max_ts);
-        snap.set_columnar_snap_version(self.columnar_snap_version);
+        snap.set_columnar_table_ids(self.columnar_table_ids.clone());
         for (k, v) in self.files.iter() {
             match v.file_type {
                 FileType::Sst => {
@@ -1005,6 +1059,8 @@ impl ShardMeta {
                     let mut col_file = pb::ColumnarCreate::new();
                     col_file.set_id(*k);
                     col_file.set_level(v.get_level());
+                    col_file.set_smallest(v.smallest.to_vec());
+                    col_file.set_biggest(v.biggest.to_vec());
                     col_file.set_meta_offset(v.table_meta_off);
                     snap.mut_columnar_creates().push(col_file);
                 }
@@ -1207,12 +1263,16 @@ impl ShardMeta {
         let target_mem_tbl_version = self.base_version + sequence;
         self.base_version = max(source_mem_tbl_version, target_mem_tbl_version) - sequence;
         self.data_sequence = sequence;
-        if self.columnar_snap_version == 0 && self.schema_file_id > 0 {
+        if self.columnar_table_ids.is_empty() && self.schema_file_id > 0 {
             // Target shard is waiting for columnar major compaction, do
             // nothing.
         } else {
-            self.columnar_snap_version =
-                max(self.columnar_snap_version, source.columnar_snap_version);
+            self.columnar_table_ids = merge_columnar_table_ids(
+                &source.columnar_table_ids,
+                &self.columnar_table_ids,
+                source.data_bound(),
+                self.data_bound(),
+            );
         }
         self.parent = Some(Box::new(parent));
         self.seq = sequence;
@@ -1308,19 +1368,11 @@ impl ShardMeta {
     }
 
     pub fn use_ia(&self) -> bool {
-        self.get_storage_class() == IA_STORAGE_CLASS
+        self.get_storage_class() == StorageClass::Ia
     }
 
-    pub fn get_storage_class(&self) -> u8 {
-        if let Some(val) = self.get_property(STORAGE_CLASS_KEY) {
-            if !val.is_empty() {
-                val[0]
-            } else {
-                UNSPECIFIED_STORAGE_CLASS
-            }
-        } else {
-            UNSPECIFIED_STORAGE_CLASS
-        }
+    pub fn get_storage_class(&self) -> StorageClass {
+        StorageClass::unmarshal(self.get_property(STORAGE_CLASS_KEY).as_deref())
     }
 }
 
@@ -1384,6 +1436,10 @@ impl FileMeta {
 
     pub fn is_sst_file(&self) -> bool {
         self.file_type == FileType::Sst
+    }
+
+    pub fn is_columnar_file(&self) -> bool {
+        self.file_type == FileType::Columnar
     }
 
     pub fn can_use_ia(&self) -> bool {

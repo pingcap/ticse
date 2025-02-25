@@ -113,6 +113,10 @@ impl ChangeSet {
     pub fn get_schema_file(&self) -> Option<SchemaFile> {
         self.schema_file.clone()
     }
+
+    pub fn into_inner(self) -> kvenginepb::ChangeSet {
+        self.change_set
+    }
 }
 
 // `not_all_tables_loaded` means that some tables in `snap` are not loaded to
@@ -224,6 +228,7 @@ pub(crate) fn create_snapshot_tables(
             }
         }
         vector_indexes.sort();
+        builder.set_columnar_table_ids(snap.get_columnar_table_ids().to_vec());
     }
     builder.set_l0_tbls(l0_tbls);
     builder.set_blob_tbls(blob_tbl_map);
@@ -234,7 +239,7 @@ pub(crate) fn create_snapshot_tables(
 }
 
 impl EngineCore {
-    pub fn apply_change_set(&self, cs: ChangeSet) -> Result<()> {
+    pub fn apply_change_set(&self, cs: &ChangeSet) -> Result<()> {
         let shard = self.get_shard(cs.shard_id);
         if shard.is_none() {
             return Err(Error::ShardNotFound);
@@ -266,7 +271,7 @@ impl EngineCore {
             return Ok(());
         }
         if cs.has_flush() {
-            self.apply_flush(&shard, &cs);
+            self.apply_flush(&shard, cs);
         } else if cs.has_compaction()
             || cs.has_destroy_range()
             || cs.has_truncate_ts()
@@ -276,35 +281,35 @@ impl EngineCore {
             || cs.has_update_vector_index()
         {
             if cs.has_compaction() {
-                self.apply_compaction(&shard, &cs);
+                self.apply_compaction(&shard, cs);
             } else if cs.has_destroy_range() {
-                self.apply_destroy_range(&shard, &cs);
+                self.apply_destroy_range(&shard, cs);
             } else if cs.has_truncate_ts() {
-                self.apply_truncate_ts(&shard, &cs);
+                self.apply_truncate_ts(&shard, cs);
             } else if cs.has_trim_over_bound() {
-                self.apply_trim_over_bound(&shard, &cs);
+                self.apply_trim_over_bound(&shard, cs);
             } else if cs.has_major_compaction() {
-                self.apply_major_compaction(&shard, &cs);
+                self.apply_major_compaction(&shard, cs);
             } else if cs.has_columnar_compaction() {
-                self.apply_columnar_compaction(&shard, &cs);
+                self.apply_columnar_compaction(&shard, cs);
             } else if cs.has_update_vector_index() {
-                self.apply_update_vector_index(&shard, &cs);
+                self.apply_update_vector_index(&shard, cs);
             }
             store_bool(&shard.compacting, false);
             self.send_compact_msg(CompactMsg::Applied(IdVer::new(shard.id, shard.ver)));
         } else if cs.has_initial_flush() {
-            self.apply_initial_flush(&shard, &cs);
+            self.apply_initial_flush(&shard, cs);
         } else if cs.has_ingest_files() {
-            self.apply_ingest_files(&shard, &cs)?;
+            self.apply_ingest_files(&shard, cs)?;
         } else if cs.has_restore_shard() {
-            self.apply_restore_shard(&shard, &cs)?;
+            self.apply_restore_shard(&shard, cs)?;
         } else if cs.has_update_schema_meta() {
-            self.apply_update_schema_meta(&shard, &cs);
+            self.apply_update_schema_meta(&shard, cs);
         } else if cs.get_clear_columnar() {
             self.apply_clear_columnar(&shard);
         }
         if !cs.get_property_key().is_empty() && cs.get_property_key() == STORAGE_CLASS_KEY {
-            self.apply_update_storage_class(&shard, &cs)
+            self.apply_update_storage_class(&shard, cs)
         }
         debug!("{} finished applying change set: {:?}", shard.tag(), cs);
 
@@ -361,7 +366,7 @@ impl EngineCore {
             new_l0_tbls.extend_from_slice(old_data.l0_tbls.as_slice());
             let mut col_levels = old_data.col_levels.clone();
             if old_data.schema_file.is_some()
-                && shard.get_columnar_snap_version() > 0
+                && !old_data.columnar_table_ids.is_empty()
                 && !self.opts.ignore_columnar_table_load
             {
                 col_levels.unconverted_l0s.extend_from_slice(l0s.as_slice());
@@ -429,8 +434,6 @@ impl EngineCore {
         // peers in some corner cases. e.g. the parent shard has inconsistency schema
         // file or col_snap_version.
         builder.set_schema_file(cs.get_schema_file());
-        let col_snap_version = initial_flush.get_columnar_snap_version();
-        store_u64(&shard.col_snap_version, col_snap_version);
         let new_data = builder.build();
         info!("{} apply_initial_flush", shard.tag(); "seq" => cs.sequence);
         shard.set_data(new_data);
@@ -735,6 +738,8 @@ impl EngineCore {
         let mut del_files = HashMap::new();
         let mut builder = ShardDataBuilder::new(data.clone());
         self.get_tables_from_table_change(&mut builder, &data, cs, tc, &mut del_files);
+        let columnar_table_ids = tc.get_columnar_table_ids();
+        builder.set_columnar_table_ids(columnar_table_ids.to_vec());
         shard.set_data(builder.build());
         shard.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_DISABLE);
         self.remove_dfs_files(shard, del_files);
@@ -914,7 +919,9 @@ impl EngineCore {
             prepare_type,
         );
         builder.set_schema_file(cs.schema_file.clone());
-        new_shard.set_data(builder.build());
+        let new_data = builder.build();
+        let new_inner_key_off = new_data.inner_key_off;
+        new_shard.set_data(new_data);
         new_shard.set_active(old_shard.is_active());
 
         store_u64(&new_shard.base_version, snap.base_version);
@@ -923,20 +930,29 @@ impl EngineCore {
         debug_assert!(!cs.has_parent());
         store_bool(&new_shard.initial_flushed, true);
         store_u64(&new_shard.snap_version, snap.base_version + cs.sequence);
-        store_u64(&new_shard.col_snap_version, snap.columnar_snap_version);
 
-        let mut old_mem_tbls = old_shard.get_data().mem_tbls.clone();
+        let old_data = old_shard.get_data();
+        let old_inner_key_off = old_data.inner_key_off;
+        let mut old_mem_tbls = old_data.mem_tbls.clone();
         for mem_tbl in old_mem_tbls.drain(..) {
             self.send_free_mem_msg(FreeMemMsg::FreeMem(mem_tbl));
         }
 
         self.refresh_shard_states(&new_shard);
         info!(
-            "restore shard {} mem_table_version {}, change {:?}",
+            "{} restore shard: mem_table_version {}, change {:?}",
             new_shard.tag(),
             new_shard.load_mem_table_version(),
             &cs,
         );
+        if old_inner_key_off != new_inner_key_off {
+            info!(
+                "{} restore shard: inner key off {} -> {}",
+                new_shard.tag(),
+                old_inner_key_off,
+                new_inner_key_off
+            );
+        }
         self.shards.insert(new_shard.id, Arc::new(new_shard));
 
         Ok(())
@@ -977,8 +993,8 @@ impl EngineCore {
         builder.set_schema_file(None);
         builder.set_columnar_levels(ColumnarLevels::new());
         builder.set_vector_indexes(VectorIndexes::default());
+        builder.set_columnar_table_ids(vec![]);
         shard.set_data(builder.build());
-        store_u64(&shard.col_snap_version, 0);
     }
 
     fn apply_columnar_compaction(&self, shard: &Shard, cs: &ChangeSet) {
@@ -1006,7 +1022,7 @@ impl EngineCore {
         new_col_levels
             .unconverted_l0s
             .retain(|l0| !col_comp.row_l0s.contains(&l0.id()));
-        if shard.get_columnar_snap_version() == 0 {
+        if old_data.columnar_table_ids.is_empty() {
             let new_flushed_l0_tbls: Vec<L0Table> = old_data
                 .l0_tbls
                 .iter()
@@ -1015,21 +1031,22 @@ impl EngineCore {
                 .collect();
             new_col_levels.unconverted_l0s.extend(new_flushed_l0_tbls);
         }
+        let mut columnar_table_ids = old_data.columnar_table_ids.clone();
         let schema_file = if col_comp.get_snap_version() == 0 {
             new_col_levels.unconverted_l0s.clear();
+            columnar_table_ids.clear();
             None
         } else {
+            columnar_table_ids.extend_from_slice(col_comp.get_columnar_table_ids());
+            columnar_table_ids.sort_unstable();
+            columnar_table_ids.dedup();
             old_data.schema_file.clone()
         };
         let mut builder = ShardDataBuilder::new(old_data);
         builder.set_schema_file(schema_file);
         builder.set_columnar_levels(new_col_levels);
+        builder.set_columnar_table_ids(columnar_table_ids);
         shard.set_data(builder.build());
-        if shard.get_columnar_snap_version() < col_comp.get_snap_version()
-            || col_comp.get_snap_version() == 0
-        {
-            store_u64(&shard.col_snap_version, col_comp.get_snap_version());
-        }
     }
 
     fn apply_update_vector_index(&self, shard: &Shard, cs: &ChangeSet) {

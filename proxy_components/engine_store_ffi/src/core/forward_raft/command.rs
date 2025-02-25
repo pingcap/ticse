@@ -638,7 +638,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         }
         let chunk_ids = txn_file.chunk_ids();
         for chunk_id in chunk_ids {
-            self.txn_chunk_mgr.remove(chunk_id);
+            self.txn_chunk_mgr.unsafe_remove(chunk_id);
         }
     }
 
@@ -703,7 +703,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         }
         let chunk_ids = txn_file.chunk_ids();
         for chunk_id in chunk_ids {
-            self.txn_chunk_mgr.remove(chunk_id);
+            self.txn_chunk_mgr.unsafe_remove(chunk_id);
         }
     }
 }

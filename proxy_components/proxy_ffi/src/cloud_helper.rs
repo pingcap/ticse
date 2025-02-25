@@ -184,12 +184,7 @@ impl CloudHelper {
                 .unwrap(),
         );
         let local_path = Arc::new(data_dir.join("ia"));
-        let ia_mgr = runtime.block_on(build_ia_mgr(
-            dfs.clone(),
-            runtime.clone(),
-            local_path.clone(),
-            ia,
-        ));
+        let ia_mgr = build_ia_mgr(dfs.clone(), runtime.clone(), local_path.clone(), ia);
         let ia_ctx = IaCtx::Enabled(ia_mgr, local_path);
         Self {
             dfs: dfs.clone(),
@@ -243,6 +238,7 @@ impl CloudHelper {
                 txn_chunk_manager: self.txn_chunk_mgr.clone(),
                 ia_ctx: IaCtx::Disabled,
                 prepare_type: PrepareType::SstOnly,
+                read_columnar: false,
             };
             let shard = self
                 .runtime
@@ -410,7 +406,7 @@ impl CloudHelper {
     }
 }
 
-async fn build_ia_mgr(
+fn build_ia_mgr(
     dfs: Arc<dyn dfs::Dfs>,
     runtime: Arc<tokio::runtime::Runtime>,
     data_dir: Arc<PathBuf>,
@@ -418,7 +414,7 @@ async fn build_ia_mgr(
 ) -> IaManager {
     let options = ia.to_manager_options(data_dir.to_path_buf()).unwrap();
     let handle = runtime.handle().clone();
-    let mgr = IaManager::new(options, dfs, handle.into()).await.unwrap();
+    let mgr = IaManager::new(options, dfs, handle.into()).unwrap();
     mgr
 }
 
@@ -502,6 +498,7 @@ async fn request_snapshot_from_leader(
                     txn_chunk_manager,
                     ia_ctx,
                     prepare_type: PrepareType::ColumnarOnly,
+                    read_columnar: true,
                 };
                 return Ok(SnapAccess::construct_snapshot(
                     &tag,
@@ -708,6 +705,7 @@ impl Drop for CloudSstReader {
 }
 
 pub struct CloudColumnarReader {
+    tag: String,
     reader: Box<ColumnarMvccReader>,
     ranges: Vec<tipb::KeyRange>,
     block: Block,
@@ -790,6 +788,7 @@ impl CloudColumnarReader {
         let block = Block::new(&schema);
 
         let mut reader = Self {
+            tag: snap_access.get_tag().to_string(),
             reader: Box::new(mvcc_reader),
             ranges,
             block,
@@ -809,8 +808,8 @@ impl CloudColumnarReader {
         }
         let range = self.ranges.remove(0);
         info!(
-            "update range handle, table_id: {}, range: {:?}",
-            self.schema.table_id, range
+            "{} update range handle, table_id: {}, range: {:?}",
+            self.tag, self.schema.table_id, range
         );
         let is_common_handle = self.reader.get_schema().is_common_handle();
         if is_common_handle {
@@ -851,8 +850,8 @@ impl CloudColumnarReader {
         loop {
             let read_count = self.reader.read_block(&mut self.block, read_limit).await?;
             info!(
-                "read_block_with_range, read_count: {}, read_limit: {}",
-                read_count, read_limit
+                "{} read_block_with_range, read_count: {}, read_limit: {}",
+                self.tag, read_count, read_limit
             );
             if read_count > 0 {
                 return Ok(read_count);
@@ -930,8 +929,8 @@ impl CloudColumnarReader {
 impl Drop for CloudColumnarReader {
     fn drop(&mut self) {
         info!(
-            "CloudColumnarReader dropped, table_id: {} read_block_cost: {:.3}s, serialize_cost: {:.3}s",
-            self.schema.table_id, self.read_block_cost, self.serialize_cost
+            "{} CloudColumnarReader dropped, table_id: {} read_block_cost: {:.3}s, serialize_cost: {:.3}s",
+            self.tag, self.schema.table_id, self.read_block_cost, self.serialize_cost
         );
     }
 }

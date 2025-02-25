@@ -18,18 +18,14 @@ use bytes::{Buf, Bytes};
 use collections::HashSet;
 use dashmap::mapref::entry::Entry;
 use kvenginepb as pb;
+use schema::schema::StorageClass;
 use slog_global::info;
-use tidb_query_datatype::codec::table::{
-    decode_table_id, INDEX_PREFIX_SEP, TABLE_PREFIX, TABLE_PREFIX_KEY_LEN,
-};
-use tikv_util::codec::{bytes::encode_bytes, number::NumberEncoder};
 
 use crate::{
     table::{
-        columnar::{ColumnarLevels, IA_STORAGE_CLASS},
-        vector_index::VectorIndexes,
-        BoundedDataSet,
+        columnar::ColumnarLevels, vector_index::VectorIndexes, BoundedDataSet, DataBound, InnerKey,
     },
+    util::{get_table_id_from_data_bound, merge_columnar_table_ids},
     *,
 };
 
@@ -115,10 +111,6 @@ impl Engine {
                 store_u64(&new_shard.write_sequence, initial_seq);
             }
             store_u64(&new_shard.snap_version, old_shard.get_snap_version());
-            store_u64(
-                &new_shard.col_snap_version,
-                old_shard.get_columnar_snap_version(),
-            );
             if !old_del_prefixes.is_empty() {
                 // We need to use the old shard's DEL_PREFIXES_KEY to overwrite the new shard's
                 // DEL_PREFIXES_KEY. because the destroy_range compaction may have not
@@ -190,6 +182,13 @@ impl Engine {
                     }
                 }
             }
+            let (min_table_id, max_table_id) = get_table_id_from_data_bound(new_shard.data_bound());
+            let columnar_table_ids: Vec<_> = old_data
+                .columnar_table_ids
+                .iter()
+                .filter(|&&table_id| table_id >= min_table_id && table_id <= max_table_id)
+                .copied()
+                .collect();
             let mut builder = ShardDataBuilder::new(new_shard.get_data());
             builder.set_mem_tbls(new_mem_tbls);
             builder.set_l0_tbls(new_l0s);
@@ -199,6 +198,7 @@ impl Engine {
             builder.set_schema_file(schema_file);
             builder.set_columnar_levels(new_col_levels);
             builder.set_vector_indexes(new_vec_indexes);
+            builder.set_columnar_table_ids(columnar_table_ids);
             new_shard.set_data(builder.build());
         }
         for shard in new_shards.drain(..) {
@@ -269,13 +269,15 @@ impl Engine {
         if source_shard.has_txn_file_locks() {
             return Err(Error::CheckMerge("source has txn file locks".to_string()));
         }
-        let source_storage_class = source_shard.get_property(STORAGE_CLASS_KEY);
+        let source_storage_class =
+            StorageClass::unmarshal(source_shard.get_property(STORAGE_CLASS_KEY).as_deref());
 
         let target_shard = self.get_shard_with_ver(target_id, target_ver)?;
         if !target_shard.get_initial_flushed() {
             return Err(Error::CheckMerge("target not initial flushed".to_string()));
         }
-        let target_storage_class = target_shard.get_property(STORAGE_CLASS_KEY);
+        let target_storage_class =
+            StorageClass::unmarshal(target_shard.get_property(STORAGE_CLASS_KEY).as_deref());
 
         let belongs_to_same_keyspace = ApiV2::is_belongs_to_same_keyspace(
             &source_shard.outer_start,
@@ -297,15 +299,11 @@ impl Engine {
                     .map(|k| k.cipher_text.clone());
 
         let inconsistent_storage_class = if belongs_to_same_keyspace {
-            if source_storage_class.is_none() && target_storage_class.is_none() {
+            if !source_storage_class.is_specified() && !target_storage_class.is_specified() {
                 false
             } else {
-                let source_ia = source_storage_class
-                    .map(|val| val.eq(&[IA_STORAGE_CLASS].to_vec()))
-                    .unwrap_or_default();
-                let target_ia = target_storage_class
-                    .map(|val| val.eq(&[IA_STORAGE_CLASS].to_vec()))
-                    .unwrap_or_default();
+                let source_ia = source_storage_class == StorageClass::Ia;
+                let target_ia = target_storage_class == StorageClass::Ia;
                 if source_ia && target_ia {
                     let source_table_prefix =
                         &source_shard.outer_start[0..KEYSPACE_PREFIX_LEN + 1 + 8];
@@ -317,7 +315,7 @@ impl Engine {
                 }
             }
         } else {
-            source_storage_class.is_some() || target_storage_class.is_some()
+            source_storage_class.is_specified() || target_storage_class.is_specified()
         };
 
         let (clear_source, clear_target) =
@@ -464,18 +462,6 @@ impl Engine {
             &new_shard.snap_version,
             max(old_shard.get_snap_version(), source_snap_version),
         );
-        if old_shard.get_columnar_snap_version() == 0 && old_shard.get_schema_file().is_some() {
-            // Target shard is waiting for columnar major compaction, do
-            // nothing.
-        } else {
-            store_u64(
-                &new_shard.col_snap_version,
-                max(
-                    old_shard.get_columnar_snap_version(),
-                    source_snap.get_columnar_snap_version(),
-                ),
-            );
-        }
 
         let data = if !clear_source {
             // merge source DEL_PREFIXES_KEY to new shard
@@ -562,6 +548,17 @@ impl Engine {
             if schema_file.is_none() && source.schema_file.is_some() {
                 schema_file = source.schema_file.clone();
             }
+            let source_data_bound = DataBound::new(
+                InnerKey::from_outer_key(source_snap.get_outer_start()),
+                InnerKey::from_outer_key(source_snap.get_outer_end()),
+                false,
+            );
+            let columnar_table_ids = merge_columnar_table_ids(
+                &source_snap.columnar_table_ids,
+                &old_data.columnar_table_ids,
+                source_data_bound,
+                old_data.data_bound(),
+            );
             let mut builder = ShardDataBuilder::new(old_data);
             builder.set_range(new_shard.range.clone());
             if clear_target {
@@ -577,6 +574,7 @@ impl Engine {
             builder.set_columnar_levels(columnar_levels);
             builder.set_schema_file(schema_file);
             builder.set_vector_indexes(vector_indexes);
+            builder.set_columnar_table_ids(columnar_table_ids);
             builder.build()
         } else {
             info!(
@@ -641,10 +639,6 @@ impl Engine {
             &new_shard.snap_version,
             new_shard.get_base_version() + sequence,
         );
-        store_u64(
-            &new_shard.col_snap_version,
-            old_shard.get_columnar_snap_version(),
-        );
         new_shard
     }
 }
@@ -684,59 +678,9 @@ pub fn need_clear_region_data_on_merge(
     )
 }
 
-pub fn get_split_keys_for_exclusive_tables(
-    mut outer_start_key: &[u8],
-    mut outer_end_key: &[u8],
-    keyspace_id: u32,
-    mut exclusive_tables: Vec<i64>,
-) -> Vec<Vec<u8>> {
-    assert!(
-        (ApiV2::get_u32_keyspace_id_by_key(outer_end_key).unwrap()
-            - ApiV2::get_u32_keyspace_id_by_key(outer_start_key).unwrap())
-            < 2
-    );
-    assert!(!exclusive_tables.is_empty());
-    exclusive_tables.sort();
-    outer_start_key.advance(KEYSPACE_PREFIX_LEN);
-    outer_end_key.advance(KEYSPACE_PREFIX_LEN);
-    let start_table_id = decode_table_id(outer_start_key).unwrap_or(0);
-    let end_table_id = decode_table_id(outer_end_key).unwrap_or(i64::MAX);
-    let end_lt_index = outer_end_key.len() >= TABLE_PREFIX_KEY_LEN
-        && &outer_end_key[TABLE_PREFIX_KEY_LEN..] < INDEX_PREFIX_SEP;
-    if end_table_id - start_table_id > 1 || (end_table_id - start_table_id == 1 && !end_lt_index) {
-        let mut split_keys: Vec<Vec<u8>> = Vec::new();
-        let mut prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
-        prefix.extend_from_slice(TABLE_PREFIX);
-        let mut last_table_id = start_table_id;
-        for table_id in exclusive_tables {
-            if table_id != last_table_id {
-                let mut table_start = prefix.clone();
-                table_start.encode_i64(table_id).unwrap();
-                let encoded_table_start = encode_bytes(&table_start);
-                split_keys.push(encoded_table_start);
-            }
-            if (table_id + 1 < end_table_id) || ((table_id + 1 == end_table_id) && !end_lt_index) {
-                let mut table_end = prefix.clone();
-                table_end.encode_i64(table_id + 1).unwrap();
-                let encoded_table_end = encode_bytes(&table_end);
-                split_keys.push(encoded_table_end);
-            }
-            last_table_id = table_id + 1;
-        }
-        return split_keys;
-    }
-    Vec::default()
-}
-
 #[cfg(test)]
 mod tests {
     use std::iter::Iterator;
-
-    use api_version::api_v2::TIDB_META_KEY_PREFIX;
-    use bytes::BufMut;
-    use tidb_query_datatype::codec::table::{
-        INDEX_PREFIX_SEP, RECORD_PREFIX_SEP, TABLE_PREFIX_KEY_LEN,
-    };
 
     use super::*;
 
@@ -774,412 +718,5 @@ mod tests {
             let res = need_clear_region_data_on_merge(source_outer_start, target_outer_start);
             assert_eq!(res, expected, "case {}", idx);
         }
-    }
-
-    #[test]
-    fn test_get_split_keys_for_exclusive_tables() {
-        let keyspace_id: u32 = 3;
-        let (start_key, end_key) = ApiV2::get_txn_keyspace_range(keyspace_id);
-        let meta_key = get_meta_key(keyspace_id, b"abc");
-        let table_10 = get_table_key(keyspace_id, 10);
-        let table_10_with_index = get_table_key_with_suffix(keyspace_id, 10, false, b"123");
-        let table_10_with_record = get_table_key_with_suffix(keyspace_id, 10, true, b"123");
-        let table_11 = get_table_key(keyspace_id, 11);
-        let table_11_with_index = get_table_key_with_suffix(keyspace_id, 11, false, b"123");
-        let table_12 = get_table_key(keyspace_id, 12);
-        let table_12_with_index = get_table_key_with_suffix(keyspace_id, 12, false, b"123");
-        let table_13 = get_table_key(keyspace_id, 13);
-        let table_13_with_index = get_table_key_with_suffix(keyspace_id, 13, false, b"123");
-        // outer_start_key, outer_end_key, exclusive_tables, expected_split_keys
-        let cases: Vec<(&[u8], &[u8], Vec<i64>, Vec<Vec<u8>>)> = vec![
-            // keyspace range
-            (
-                &start_key,
-                &end_key,
-                [10].to_vec(),
-                get_encoded_table_keys(keyspace_id, [10, 11].to_vec()),
-            ),
-            (
-                &start_key,
-                &end_key,
-                [10, 11].to_vec(),
-                get_encoded_table_keys(keyspace_id, [10, 11, 12].to_vec()),
-            ),
-            (
-                &start_key,
-                &end_key,
-                [10, 12].to_vec(),
-                get_encoded_table_keys(keyspace_id, [10, 11, 12, 13].to_vec()),
-            ),
-            (
-                &start_key,
-                &end_key,
-                [10, 13].to_vec(),
-                get_encoded_table_keys(keyspace_id, [10, 11, 13, 14].to_vec()),
-            ),
-            (
-                &start_key,
-                &end_key,
-                [10, 11, 12].to_vec(),
-                get_encoded_table_keys(keyspace_id, [10, 11, 12, 13].to_vec()),
-            ),
-            (
-                &start_key,
-                &end_key,
-                [10, 11, 13].to_vec(),
-                get_encoded_table_keys(keyspace_id, [10, 11, 12, 13, 14].to_vec()),
-            ),
-            (
-                &start_key,
-                &end_key,
-                [10, 12, 13].to_vec(),
-                get_encoded_table_keys(keyspace_id, [10, 11, 12, 13, 14].to_vec()),
-            ),
-            (
-                &start_key,
-                &end_key,
-                [10, 11, 12, 13].to_vec(),
-                get_encoded_table_keys(keyspace_id, [10, 11, 12, 13, 14].to_vec()),
-            ),
-            // meta range
-            (
-                &meta_key,
-                &end_key,
-                [10].to_vec(),
-                get_encoded_table_keys(keyspace_id, [10, 11].to_vec()),
-            ),
-            (
-                &meta_key,
-                &table_11,
-                [10].to_vec(),
-                get_encoded_table_keys(keyspace_id, [10].to_vec()),
-            ),
-            (
-                &meta_key,
-                &table_11_with_index,
-                [10].to_vec(),
-                get_encoded_table_keys(keyspace_id, [10, 11].to_vec()),
-            ),
-            // keyspace range and table range
-            (
-                &table_10,
-                &end_key,
-                [10].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &end_key,
-                [10].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11].to_vec()),
-            ),
-            (
-                &start_key,
-                &table_11,
-                [10].to_vec(),
-                get_encoded_table_keys(keyspace_id, [10].to_vec()),
-            ),
-            (
-                &start_key,
-                &table_11_with_index,
-                [10].to_vec(),
-                get_encoded_table_keys(keyspace_id, [10, 11].to_vec()),
-            ),
-            // same table
-            (
-                &table_10,
-                &table_10_with_record,
-                [10].to_vec(),
-                get_encoded_table_keys(keyspace_id, [].to_vec()),
-            ),
-            (
-                &table_10_with_index,
-                &table_10_with_record,
-                [10].to_vec(),
-                get_encoded_table_keys(keyspace_id, [].to_vec()),
-            ),
-            // one table range
-            (
-                &table_10,
-                &table_11,
-                [10].to_vec(),
-                get_encoded_table_keys(keyspace_id, [].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_11,
-                [10].to_vec(),
-                get_encoded_table_keys(keyspace_id, [].to_vec()),
-            ),
-            // two table range
-            (
-                &table_10_with_record,
-                &table_11_with_index,
-                [10].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_11_with_index,
-                [11].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_11_with_index,
-                [10, 11].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_12,
-                [10].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_12,
-                [11].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_12,
-                [10, 11].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11].to_vec()),
-            ),
-            // three table range
-            (
-                &table_10_with_record,
-                &table_12_with_index,
-                [10].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_12_with_index,
-                [11].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11, 12].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_12_with_index,
-                [12].to_vec(),
-                get_encoded_table_keys(keyspace_id, [12].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_12_with_index,
-                [10, 11].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11, 12].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_12_with_index,
-                [10, 12].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11, 12].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_12_with_index,
-                [11, 12].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11, 12].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_12_with_index,
-                [10, 11, 12].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11, 12].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_13,
-                [10].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_13,
-                [11].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11, 12].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_13,
-                [12].to_vec(),
-                get_encoded_table_keys(keyspace_id, [12].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_13,
-                [10, 11].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11, 12].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_13,
-                [10, 12].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11, 12].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_13,
-                [11, 12].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11, 12].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_13,
-                [10, 11, 12].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11, 12].to_vec()),
-            ),
-            // four table range
-            (
-                &table_10_with_record,
-                &table_13_with_index,
-                [10].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_13_with_index,
-                [11].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11, 12].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_13_with_index,
-                [12].to_vec(),
-                get_encoded_table_keys(keyspace_id, [12, 13].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_13_with_index,
-                [13].to_vec(),
-                get_encoded_table_keys(keyspace_id, [13].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_13_with_index,
-                [10, 11].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11, 12].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_13_with_index,
-                [10, 12].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11, 12, 13].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_13_with_index,
-                [10, 13].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11, 13].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_13_with_index,
-                [11, 12].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11, 12, 13].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_13_with_index,
-                [11, 13].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11, 12, 13].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_13_with_index,
-                [12, 13].to_vec(),
-                get_encoded_table_keys(keyspace_id, [12, 13].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_13_with_index,
-                [10, 11, 12].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11, 12, 13].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_13_with_index,
-                [10, 11, 13].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11, 12, 13].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_13_with_index,
-                [10, 12, 13].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11, 12, 13].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_13_with_index,
-                [11, 12, 13].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11, 12, 13].to_vec()),
-            ),
-            (
-                &table_10_with_record,
-                &table_13_with_index,
-                [10, 11, 12, 13].to_vec(),
-                get_encoded_table_keys(keyspace_id, [11, 12, 13].to_vec()),
-            ),
-        ];
-
-        for (idx, (outer_start_key, outer_end_key, exclusive_tables, expected)) in
-            cases.into_iter().enumerate()
-        {
-            let res = get_split_keys_for_exclusive_tables(
-                outer_start_key,
-                outer_end_key,
-                keyspace_id,
-                exclusive_tables,
-            );
-            assert_eq!(res, expected, "case {}", idx);
-        }
-    }
-
-    fn get_encoded_table_keys(keyspace_id: u32, table_ids: Vec<i64>) -> Vec<Vec<u8>> {
-        let mut encoded_table_keys = Vec::with_capacity(table_ids.len());
-        for table_id in table_ids {
-            let table_key = get_table_key(keyspace_id, table_id);
-            encoded_table_keys.push(encode_bytes(&table_key));
-        }
-        encoded_table_keys
-    }
-
-    fn get_table_key(keyspace_id: u32, table_id: i64) -> Vec<u8> {
-        let mut key = Vec::with_capacity(KEYSPACE_PREFIX_LEN + TABLE_PREFIX_KEY_LEN);
-        key.put(ApiV2::get_txn_keyspace_prefix(keyspace_id).as_slice());
-        key.put(TABLE_PREFIX);
-        key.encode_i64(table_id).unwrap();
-        key
-    }
-
-    fn get_table_key_with_suffix(
-        keyspace_id: u32,
-        table_id: i64,
-        is_row: bool,
-        suffix: &[u8],
-    ) -> Vec<u8> {
-        let mut key = Vec::with_capacity(KEYSPACE_PREFIX_LEN + TABLE_PREFIX_KEY_LEN);
-        key.put(ApiV2::get_txn_keyspace_prefix(keyspace_id).as_slice());
-        key.put(TABLE_PREFIX);
-        key.encode_i64(table_id).unwrap();
-        if is_row {
-            key.put(RECORD_PREFIX_SEP);
-        } else {
-            key.put(INDEX_PREFIX_SEP);
-        }
-        key.put(suffix);
-        key
-    }
-
-    fn get_meta_key(keyspace_id: u32, suffix: &[u8]) -> Vec<u8> {
-        let mut key = Vec::with_capacity(KEYSPACE_PREFIX_LEN + TABLE_PREFIX_KEY_LEN);
-        key.put(ApiV2::get_txn_keyspace_prefix(keyspace_id).as_slice());
-        key.push(TIDB_META_KEY_PREFIX);
-        key.put(suffix);
-        key
     }
 }

@@ -510,6 +510,8 @@ impl VectorItemsReader {
         start_handle: Option<&[u8]>,
         end_handle: Option<&[u8]>,
     ) -> Result<Vec<VectorItem>> {
+        // TODO: The items read from vector index may be mvcc deleted. Valid items may
+        // be less than top_k.
         let mut items = vector_index.search(target, top_k, read_ts)?;
         if schema.is_common_handle() {
             if let Some(start_handle) = start_handle {

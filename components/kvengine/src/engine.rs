@@ -404,13 +404,15 @@ impl EngineCore {
     fn new_shard_from_change_set(&self, cs: ChangeSet) -> Shard {
         let engine_id = self.engine_id.load(Ordering::Acquire);
         let shard = Shard::new_for_ingest(engine_id, &cs, self.opts.clone(), &self.master_key);
+        let data = shard.get_data();
         info!(
-            "ingest shard {} mem_table_version {}, change {:?}",
+            "ingest shard {} mem_table_version {}, inner_key_off {}, change {:?}",
             shard.tag(),
             shard.load_mem_table_version(),
+            data.inner_key_off,
             &cs,
         );
-        let mut builder = ShardDataBuilder::new(shard.get_data());
+        let mut builder = ShardDataBuilder::new(data);
         let prepare_type = if self.opts.ignore_columnar_table_load {
             PrepareType::SstOnly
         } else {
@@ -583,6 +585,7 @@ impl EngineCore {
                 }
             }
         }
+        let columnar_table_ids = data.columnar_table_ids.clone();
         self.send_flush_msg(FlushMsg::Tasks(vec![FlushTask::new_initial(
             shard,
             InitialFlush {
@@ -590,7 +593,7 @@ impl EngineCore {
                 base_version,
                 data_sequence,
                 shard_data: data,
-                columnar_snap_version: shard.get_columnar_snap_version(),
+                columnar_table_ids,
                 max_ts,
                 properties,
             },
@@ -1016,11 +1019,7 @@ fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>) -> IaCtx {
             .thread_name("ia")
             .build()
             .unwrap();
-        let ia_mgr = fs
-            .clone()
-            .get_runtime()
-            .block_on(IaManager::new(opts, fs, runtime.into()))
-            .unwrap();
+        let ia_mgr = IaManager::new(opts, fs, runtime.into()).unwrap();
         let meta_path = ia_path.join("meta");
         std::fs::create_dir_all(&meta_path).unwrap();
         IaCtx::Enabled(ia_mgr, Arc::new(meta_path))
