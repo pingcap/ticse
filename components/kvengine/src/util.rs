@@ -407,8 +407,8 @@ impl WorkerPoolHandle {
 pub fn merge_columnar_table_ids(
     source_table_ids: &[i64],
     target_table_ids: &[i64],
-    source_bound: DataBound,
-    target_bound: DataBound,
+    source_bound: DataBound<'_>,
+    target_bound: DataBound<'_>,
 ) -> Vec<i64> {
     let (min_source_table_id, max_source_table_id) = get_table_id_from_data_bound(source_bound);
     let (min_target_table_id, max_target_table_id) = get_table_id_from_data_bound(target_bound);
@@ -423,13 +423,13 @@ pub fn merge_columnar_table_ids(
         .cloned()
         .collect();
     only_in_source
-        .retain(|&table_id| table_id >= min_source_table_id && table_id <= max_source_table_id);
+        .retain(|&table_id| table_id < min_target_table_id || table_id > max_target_table_id);
     let mut only_in_target: HashSet<_> = target_table_ids
         .difference(&source_table_ids)
         .cloned()
         .collect();
     only_in_target
-        .retain(|&table_id| table_id >= min_target_table_id && table_id <= max_target_table_id);
+        .retain(|&table_id| table_id < min_source_table_id || table_id > max_source_table_id);
     let mut merged_table_ids = common_table_ids
         .union(&only_in_source)
         .cloned()
@@ -444,7 +444,7 @@ pub fn merge_columnar_table_ids(
 /// Try to get the table id from the data bound.
 ///
 /// If the data bound is not a table id, return (0, i64::MAX).
-pub fn get_table_id_from_data_bound(data_bound: DataBound) -> (i64, i64) {
+pub fn get_table_id_from_data_bound(data_bound: DataBound<'_>) -> (i64, i64) {
     let data_upper_bound = data_bound.upper_bound.deref();
     let lower_bound = decode_table_id(data_bound.lower_bound.deref()).unwrap_or(0);
     let mut upper_bound = decode_table_id(data_upper_bound).unwrap_or(i64::MAX);
