@@ -471,4 +471,4 @@ test-cloud-engine-integration:
 	cargo test -p tests --test cloud_engine --test cloud_engine_failpoints -- --test-threads=2 --nocapture
 
 test-cloud-engine-integration-with-nextest:
-	cargo nextest run -P ci -p tests --test cloud_engine --test cloud_engine_failpoints -j 2
+	cargo nextest run -P ci -p tests --test cloud_engine --test cloud_engine_failpoints --test cloud_integrations -j 2

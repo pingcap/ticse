@@ -2090,7 +2090,7 @@ impl<'a> PreprocessRef<'a> {
             shard_meta.get_property(ENCRYPTION_KEY),
             &properties_helper,
         );
-        info!("{} preprocess_pending_splits, split: {:?}", tag, split);
+        info!("{} preprocess_pending_splits split: {:?}", tag, split);
         let new_metas = shard_meta.apply_split(
             &split,
             entry.index,
