@@ -45,6 +45,7 @@ struct ChangefeedItem {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct ChangefeedRequest {
     pub changefeed_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub replica_config: Option<ReplicaConfig>,
     pub sink_uri: String,
     pub start_ts: Option<u64>,

@@ -112,8 +112,9 @@ fn test_replication_worker() {
     });
     let table_name = "rep_table";
     let mut rep_task = ChangefeedRequest::default();
-    rep_task.changefeed_id = Some(table_name.to_string());
+    rep_task.changefeed_id = Some("rep-task".to_string());
     rep_task.sink_uri = "mysql://root@127.0.0.1:9001".to_string();
+    rep_task.start_ts = Some(backup_ts);
     scheduler.schedule(CdcMsg::NewTask {
         keyspace_id: 1,
         request: rep_task,
