@@ -11,7 +11,7 @@ use xorf::BinaryFuse8;
 
 use super::super::table::Value;
 use crate::table::{
-    blobtable::BlobRef, ChecksumType, InnerKey, BIT_BLOB_REF, BIT_HAS_OLD_VERSION, LZ4_COMPRESSION,
+    blobtable::BlobRef, ChecksumType, InnerKey, BIT_HAS_OLD_VERSION, LZ4_COMPRESSION,
     NO_COMPRESSION, VALUE_VERSION_LEN, ZSTD_COMPRESSION,
 };
 pub const PROP_KEY_SMALLEST: &str = "smallest";
@@ -843,6 +843,7 @@ pub(crate) fn key_diff_idx(k1: &[u8], k2: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::table::BIT_BLOB_REF;
 
     // Helper function to create value for testing since Value::new_put doesn't
     // exist
