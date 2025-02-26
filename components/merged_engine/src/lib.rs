@@ -492,7 +492,9 @@ impl MergedEngine {
                 let progress = self.region_progresses.entry(region_id).or_insert_with(|| {
                     let bin = origin_wb
                         .get_latest_state(peer_id, region_id, REGION_META_KEY_PREFIX)
-                        .unwrap();
+                        .unwrap_or_else(|| {
+                            panic!("store {} region {} meta not found", store_id, region_id);
+                        });
                     let mut region_local_state = RegionLocalState::new();
                     region_local_state.merge_from_bytes(bin).unwrap();
                     let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(
