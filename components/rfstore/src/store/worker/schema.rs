@@ -81,6 +81,7 @@ impl SchemaRunner {
             .get_shard_with_ver(region.get_id(), region.get_region_epoch().version)
         {
             if let Some(schema_file) = shard.get_schema_file() {
+                info!("{} handle storage class", tag; "schema_file" => ?schema_file);
                 if schema_version != schema_file.get_version() {
                     return;
                 }
@@ -88,16 +89,18 @@ impl SchemaRunner {
                     return;
                 }
 
-                info!("{} handle storage class", tag; "schema_version" => schema_version);
-                match schema_file.overlap_storage_class_tables(shard.range.data_bound()) {
+                let overlapped = schema_file.overlap_storage_class_tables(shard.range.data_bound());
+                info!("{} handle storage class", tag; "schema_version" => schema_version, "overlapped" => ?overlapped);
+                match overlapped {
                     Either::Left(table_id) => {
                         // The table fully covers the region.
                         let schema = schema_file.get_table(table_id).unwrap();
                         let sc = schema.get_storage_class();
                         debug_assert!(sc.is_specified());
+                        let start_time = Instant::now_coarse();
                         if self.update_storage_class(&tag, &shard, sc, schema_version) {
                             shard.set_checked_schema_ver(schema_version);
-                            info!("{} update storage class", tag; "sc" => ?sc, "schema_version" => schema_version);
+                            info!("{} update storage class succeed", tag; "sc" => ?sc, "schema_version" => schema_version, "takes" => ?start_time.saturating_elapsed());
                         }
                     }
                     Either::Right(table_inner_keys) => {
@@ -110,6 +113,8 @@ impl SchemaRunner {
                         }
                     }
                 }
+            } else {
+                warn!("{} handle storage class: shard has no schema file", tag);
             }
         } else {
             info!("{} handle storage class: skip, shard not found/match", tag;
@@ -151,7 +156,7 @@ impl SchemaRunner {
         let mut cs = kvengine::new_change_set(shard.id, shard.ver);
         cs.set_property_key(STORAGE_CLASS_KEY.to_string());
         cs.set_property_value(storage_class.marshal());
-        info!("{} propose update storage_class property", tag; "sc" => ?storage_class);
+        info!("{} propose update storage class property", tag; "sc" => ?storage_class);
         let msg = StoreMsg::GenerateEngineChangeSet(cs);
         if let Err(e) = self.router.store_sender.send(msg) {
             warn!("{} failed to to send meta change message", tag; "err" => ?e, "sc" => ?storage_class);
@@ -176,7 +181,7 @@ impl SchemaRunner {
                     continue;
                 }
 
-                warn!("{} wait for updating storage class property timeout", tag;
+                warn!("{} update storage class property timeout", tag;
                     "current" => ?current, "expect" => ?storage_class);
                 break false;
             }

@@ -959,6 +959,7 @@ impl EngineCore {
     }
 
     fn apply_update_schema_meta(&self, shard: &Shard, cs: &ChangeSet) {
+        info!("{} apply update schema meta", shard.tag(); "cs" => ?cs, "schema_file" => ?cs.schema_file);
         let old_data = shard.get_data();
         let mut builder = ShardDataBuilder::new(old_data);
         builder.set_schema_file(cs.schema_file.clone());

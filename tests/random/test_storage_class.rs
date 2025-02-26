@@ -1,24 +1,24 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    cell::RefCell,
     sync::{atomic::Ordering, Arc},
     time::Duration,
 };
 
 use anyhow::Context;
+use collections::HashSet;
+use kvengine::IdVer;
 use log_wrappers::hex_encode_upper;
 use rand::prelude::*;
 use schema::schema::StorageClass;
 use sqlx::Executor;
 use test_cloud_server::{
     keyspace::{make_row_key, KeyspaceManager},
-    must_wait,
     table::TableMeta,
     tidb::TidbCluster,
-    ServerCluster,
+    ServerCluster, TryWaiter,
 };
-use tikv_util::info;
+use tikv_util::{codec::bytes::decode_bytes, error, info, time::Instant};
 
 use crate::{
     sql_util::retry_or_panic,
@@ -109,64 +109,102 @@ pub(crate) fn check_storage_class(
     tables: &[Arc<TableMeta>],
     timeout: Duration,
 ) {
+    let pd_client = cluster.get_pd_client_ext();
     let mut async_shards = 0;
-    for table in tables {
-        let expect_sc = table.storage_class();
-        let expect_sync = expect_sc.is_sync();
+    let mut success_shards: HashSet<IdVer> = HashSet::default();
+    let mut last_errs: Vec<String> = vec![];
 
-        let mut key = make_row_key(table.keyspace_id(), table.id(), b"");
-        let end_key = make_row_key(table.keyspace_id(), table.id() + 1, b"");
-        let region_id: RefCell<Option<u64>> = RefCell::new(None);
-        while key < end_key {
-            info!("check storage class";
-                "table" => ?table,
-                "expect_sc" => ?expect_sc,
-                "expect_sync" => expect_sync,
-                "start_key" => hex_encode_upper(&key),
-                "end_key" => hex_encode_upper(&end_key),
-            );
-            must_wait(
-                || {
-                    let Some(shard) = cluster.get_active_shard_by_key(&key) else {
-                        return false;
-                    };
-                    *region_id.borrow_mut() = Some(shard.id);
+    let start_time = Instant::now_coarse();
+    while start_time.saturating_elapsed() < timeout {
+        last_errs.clear();
+        for table in tables {
+            let expect_sc = table.storage_class();
+            let expect_sync = expect_sc.is_sync();
 
-                    let snap = shard.new_snap_access();
+            let mut key = make_row_key(table.keyspace_id(), table.id(), b"");
+            let end_key = make_row_key(table.keyspace_id(), table.id() + 1, b"");
+            while key < end_key {
+                info!("check storage class";
+                    "table" => ?table,
+                    "expect_sc" => ?expect_sc,
+                    "expect_sync" => expect_sync,
+                    "start_key" => hex_encode_upper(&key),
+                    "end_key" => hex_encode_upper(&end_key),
+                );
 
-                    let ok = expect_sc == shard.get_storage_class();
-                    let check_sync = || {
-                        if expect_sync {
-                            snap.is_sync()
-                        } else {
-                            !snap.is_sync() || snap.write_cf_level_n_is_empty()
+                let mut next_key: Option<Vec<u8>> = None;
+                let mut shard_id_ver: Option<IdVer> = None;
+                let ok = TryWaiter::timeout(5).interval_dur(Duration::from_millis(500)).try_wait(
+                    || {
+                        let Some(shard) = cluster.get_active_shard_by_key(&key) else {
+                            return false;
+                        };
+                        next_key = Some(shard.outer_end.to_vec());
+
+                        let id_ver = IdVer::new(shard.id, shard.ver);
+                        shard_id_ver = Some(id_ver);
+                        if success_shards.contains(&id_ver) {
+                            return true;
                         }
-                    };
-                    let ok = ok && check_sync();
-                    info!("check storage class"; "table" => ?table, "snap" => ?snap.display(), "ok" => ok);
-                    if ok {
-                        key = snap.get_end_key().to_vec();
-                        if !expect_sync {
-                            async_shards += 1;
+
+                        let snap = shard.new_snap_access();
+                        let ok = expect_sc == shard.get_storage_class();
+                        let check_sync = || {
+                            if expect_sync {
+                                snap.is_sync()
+                            } else {
+                                !snap.is_sync() || snap.write_cf_level_n_is_empty()
+                            }
+                        };
+                        let ok = ok && check_sync();
+                        info!("{} check storage class", id_ver; "table" => ?table, "snap" => ?snap.display(), "ok" => ok);
+                        if ok {
+                            success_shards.insert(id_ver);
+                            if !expect_sync {
+                                async_shards += 1;
+                            }
                         }
-                    }
-                    ok
-                },
-                timeout.as_secs() as usize,
-                || {
-                    let region_id = *region_id.borrow();
-                    let snap = region_id.and_then(|region_id| {
+                        ok
+                    },
+                );
+
+                if !ok {
+                    let snap = shard_id_ver.and_then(|id_ver| {
                         cluster
-                            .get_active_shard(region_id)
+                            .get_active_shard(id_ver.id)
                             .map(|x| x.new_snap_access().display())
                     });
-                    format!(
-                        "check storage class failed: table: {:?}, shard: {:?}:{:?}",
-                        table, region_id, snap,
-                    )
-                },
-            );
+                    let err_msg = format!(
+                        "{} check storage class failed: table: {:?}, shard: {:?}",
+                        shard_id_ver.unwrap_or_default(),
+                        table,
+                        snap,
+                    );
+                    last_errs.push(err_msg);
+                }
+
+                key = match next_key {
+                    Some(k) => k,
+                    None => {
+                        let region = pd_client.get_region(&key).unwrap_or_else(|err| {
+                            panic!("get region failed: {:?}, {:?}", key, err)
+                        });
+                        decode_bytes(&mut region.end_key.as_slice(), false).unwrap()
+                    }
+                };
+            }
         }
+
+        if last_errs.is_empty() {
+            break;
+        }
+    }
+
+    if !last_errs.is_empty() {
+        for err_msg in last_errs {
+            error!("{}", err_msg);
+        }
+        panic!("check storage class failed");
     }
 
     ASYNC_SHARD_COUNTER.fetch_add(async_shards, Ordering::Relaxed);

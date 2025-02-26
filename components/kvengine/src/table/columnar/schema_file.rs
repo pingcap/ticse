@@ -24,11 +24,12 @@ use crate::{
 pub const SCHEMA_FILE_MAGIC: u32 = 0x5353484D;
 pub const SCHEMA_FILE_FORMAT_VER: u16 = 1;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct SchemaFile {
     core: Arc<SchemaFileCore>,
 }
 
+#[derive(Debug)]
 pub(crate) struct SchemaFileCore {
     file_id: u64,
     keyspace_id: u32,
@@ -301,6 +302,7 @@ impl SchemaFile {
     ) -> Either<i64 /* table_id */, Vec<OwnedInnerKey> /* overlapped_keys */> {
         let mut overlapped_keys = Vec::new();
         for (&table_id, schema) in &self.core.tables {
+            debug_assert_eq!(table_id, schema.table_id);
             let sc = schema.get_storage_class();
             if !sc.is_specified() {
                 continue;
@@ -308,6 +310,12 @@ impl SchemaFile {
 
             let table_start_key = encode_table_prefix_key(table_id);
             let table_end_key = encode_table_prefix_key(table_id + 1);
+            info!("overlap storage class tables";
+                "table_id" => table_id,
+                "table_start_key" => ?table_start_key,
+                "table_end_key" => ?table_end_key,
+                "range" => ?range,
+            );
             let table_bound =
                 DataBound::new(table_start_key.as_ref(), table_end_key.as_ref(), false);
             if table_bound.contains_bound(range) {
@@ -412,6 +420,8 @@ fn encode_table_prefix_key(table_id: i64) -> OwnedInnerKey {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Deref;
+
     use api_version::{api_v2::TIDB_META_KEY_PREFIX, ApiV2};
     use schema::schema::StorageClass;
     use tidb_query_datatype::{
@@ -859,5 +869,14 @@ mod tests {
         key.push(TIDB_META_KEY_PREFIX);
         key.put(suffix);
         key
+    }
+
+    #[test]
+    fn test_overlap_storage_class_tables() {
+        let table_id = 133;
+        let table_start_key = encode_table_prefix_key(table_id);
+        let table_end_key = encode_table_prefix_key(table_id + 1);
+        let table_id1 = decode_table_id(table_start_key.as_ref().deref()).unwrap();
+        println!("{:?} {:?} {}", table_start_key, table_end_key, table_id1);
     }
 }

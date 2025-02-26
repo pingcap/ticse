@@ -709,7 +709,7 @@ pub(crate) async fn verify_cluster(
         check_jepsen();
     }
     if switches.ia_table_ratio > 0.0 {
-        check_storage_class(cluster, tables, Duration::from_secs(60));
+        check_storage_class(cluster, tables, Duration::from_secs(180));
     }
 }
 
