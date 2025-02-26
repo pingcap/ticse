@@ -90,6 +90,7 @@ async fn alter_storage_class(
         table.table_name(),
         storage_str
     );
+    info!("alter table: {}", &alter_table);
     conn.execute(alter_table.as_str())
         .await
         .context("alter_table")?;

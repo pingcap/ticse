@@ -6,7 +6,7 @@ use api_version::ApiV2;
 use async_trait::async_trait;
 use tikv_util::{
     codec::{bytes::encode_bytes, number::NumberEncoder},
-    debug, warn,
+    debug, info, warn,
 };
 
 use crate::{
@@ -30,6 +30,7 @@ pub async fn sync_schema(
 ) -> Result<(i64, Vec<TableInfo>), String> {
     // Get schema version key from meta.
     let schema_version_data = kv_getter.get(&schema_version_key(keyspace_id)).await?;
+    info!("sync_schema"; "keyspace_id" => keyspace_id, "cur_ver" => ?cur_version, "schema_version_data" => ?schema_version_data);
     // This is a empty keyspace.
     if schema_version_data.is_none() {
         return Ok((0, vec![]));
@@ -51,13 +52,13 @@ pub async fn sync_schema(
             return sync_all_schemas(kv_scanner, keyspace_id, schema_version).await;
         }
 
-        debug!(
+        info!(
             "sync_schema, current version is {}, schema meta version {}",
             cur_version, schema_version
         );
         let version_range = cur_version + 1..schema_version + 1;
         let schema_diffs = get_schema_diff(kv_getter.clone(), version_range, keyspace_id).await?;
-        debug!("sync_schema, schema diffs {:?}", schema_diffs);
+        info!("sync_schema, schema diffs {:?}", schema_diffs);
         for diff in schema_diffs {
             if diff.regenerate_schema_map {
                 return sync_all_schemas(kv_scanner, keyspace_id, schema_version).await;
@@ -80,7 +81,7 @@ pub async fn sync_schema(
             let res: serde_json::Result<TableInfo> = serde_json::from_slice(&schema_data);
             match res {
                 Ok(tbl) => {
-                    debug!(
+                    info!(
                         "sync_schema, keyspace {} table {} schema {:?}",
                         keyspace_id, table_id, tbl
                     );

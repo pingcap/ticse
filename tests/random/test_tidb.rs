@@ -117,7 +117,8 @@ pub(crate) const MEMORY_CAPACITY_RATIO: f64 = 0.8; // Reserve 20% memory for PD,
 
 #[test]
 fn test_random_with_tidb() {
-    let _logger_guard = test_util::init_log_for_test_async();
+    // let _logger_guard = test_util::init_log_for_test_async();
+    test_util::init_log_for_test();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(4)
@@ -804,7 +805,7 @@ where
     E: sqlx::Executor<'a, Database = sqlx::MySql>,
 {
     let query = "SELECT TIDB_TABLE_ID, TIDB_STORAGE_CLASS FROM INFORMATION_SCHEMA.TABLES \
-                       WHERE TABLE_SCHEMA = ? and TABLE_NAME = ?";
+                       WHERE TABLE_SCHEMA = ? and TABLE_NAME = ? LIMIT 1";
     let row = sqlx::query(query)
         .bind(db)
         .bind(table)

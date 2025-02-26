@@ -221,6 +221,15 @@ impl SchemaFile {
         let end_lt_index = end_key.len() >= TABLE_PREFIX_KEY_LEN
             && &end_key[TABLE_PREFIX_KEY_LEN..] < INDEX_PREFIX_SEP;
         for schema in self.core.tables.values() {
+            info!("schema file overlap";
+                "keyspace" => keyspace_id,
+                "schema" => ?schema,
+                "start" => log_wrappers::hex_encode_upper(start_key),
+                "end" => log_wrappers::hex_encode_upper(end_key),
+                "start_table_id" => start_table_id,
+                "end_table_id" => end_table_id,
+                "end_lt_index" => end_lt_index,
+            );
             let table_id = schema.table_id;
             if schema.get_storage_class().is_specified() {
                 if start_table_id == end_table_id && table_id == start_table_id {
@@ -624,6 +633,42 @@ mod tests {
     }
 
     #[test]
+    fn test_schema_file_with_storage_class_1() {
+        let keyspace_id = 1;
+        let schema_version = 80i64;
+        let mut schema_buf_1 = SchemaBuf::default();
+        schema_buf_1.table_id = 116;
+        schema_buf_1.set_storage_class(StorageClass::Ia);
+        let schema_1 = Schema::new(schema_buf_1);
+        let mut schema_buf_2 = SchemaBuf::default();
+        schema_buf_2.table_id = 200;
+        schema_buf_2.set_storage_class(StorageClass::Standard);
+        let schema_2 = Schema::new(schema_buf_2);
+        let schemas = vec![schema_1, schema_2];
+        let data = build_schema_file(keyspace_id, schema_version, schemas.clone(), 0);
+        let file = Arc::new(InMemFile::new(100, data.into()));
+        let schema_file = SchemaFile::open(file).unwrap();
+        assert_eq!(&schemas[0], schema_file.get_table(116).unwrap());
+        assert_eq!(&schemas[1], schema_file.get_table(200).unwrap());
+        assert_eq!(schema_version, schema_file.get_version());
+
+        for case in vec![OverlapCase {
+            start_key: encode_table_key(keyspace_id, 26, true, b"key"),
+            end_key: encode_table_key(keyspace_id, 118, true, b""),
+            overlap: false,
+        }] {
+            assert_eq!(
+                schema_file.overlap(&case.start_key, &case.end_key, keyspace_id),
+                case.overlap,
+                "{:?} {} {}",
+                case,
+                log_wrappers::hex_encode_upper(&case.start_key),
+                log_wrappers::hex_encode_upper(&case.end_key)
+            );
+        }
+    }
+
+    #[test]
     fn test_schema_file_with_columnar_and_storage_class() {
         let keyspace_id = 1;
         let schema_version = 1234i64;
@@ -797,12 +842,14 @@ mod tests {
         key.put(ApiV2::get_txn_keyspace_prefix(keyspace_id).as_slice());
         key.put(TABLE_PREFIX);
         key.encode_i64(table_id).unwrap();
-        if is_row {
-            key.put(RECORD_PREFIX_SEP);
-        } else {
-            key.put(INDEX_PREFIX_SEP);
+        if !suffix.is_empty() {
+            if is_row {
+                key.put(RECORD_PREFIX_SEP);
+            } else {
+                key.put(INDEX_PREFIX_SEP);
+            }
+            key.put(suffix);
         }
-        key.put(suffix);
         key
     }
 
