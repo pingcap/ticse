@@ -566,7 +566,7 @@ where
     impl<'de> serde::de::Visitor<'de> for HexVisitor {
         type Value = Vec<u8>;
 
-        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
             formatter.write_str("a hex string")
         }
 

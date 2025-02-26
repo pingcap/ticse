@@ -76,7 +76,7 @@ pub struct RegionMergeArgs {
     #[clap(long, default_value = "500MiB")]
     target_region_size: ReadableSize,
     /// The interval between each merge operation.
-    #[clap(long, default_value = "1s")]
+    #[clap(long, default_value = "5s")]
     interval: ReadableDuration,
     #[clap(long)]
     dry_run: bool,
