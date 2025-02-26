@@ -491,7 +491,7 @@ impl MergedEngine {
             for (&region_id, &peer_id) in &region_peer_map {
                 let progress = self.region_progresses.entry(region_id).or_insert_with(|| {
                     let bin = origin_wb
-                        .get_latest_state(region_id, region_id, REGION_META_KEY_PREFIX)
+                        .get_latest_state(peer_id, region_id, REGION_META_KEY_PREFIX)
                         .unwrap();
                     let mut region_local_state = RegionLocalState::new();
                     region_local_state.merge_from_bytes(bin).unwrap();
