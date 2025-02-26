@@ -881,7 +881,7 @@ mod tests {
         let mut slice = EntrySlice::default();
         let mut value = create_test_value(123, b"test_value");
 
-        slice.append_value(value.clone(), None);
+        slice.append_value(value, None);
         assert_eq!(slice.length(), 1);
 
         value.meta |= BIT_BLOB_REF;
@@ -997,7 +997,7 @@ mod tests {
         let key = InnerKey::from_inner_buf(&raw_key);
         let value = create_test_value(100, b"test_value");
 
-        builder.add_entry(key.deref(), value.clone(), None);
+        builder.add_entry(key.deref(), value, None);
 
         assert_eq!(builder.block.tmp_keys.length(), 1);
         assert_eq!(builder.block.tmp_vals.length(), 1);
@@ -1012,7 +1012,7 @@ mod tests {
         value.meta |= BIT_BLOB_REF;
         let blob_ref = create_blob_ref(42, 100);
 
-        builder.add_entry(key.deref(), value.clone(), Some(blob_ref));
+        builder.add_entry(key.deref(), value, Some(blob_ref));
 
         assert_eq!(builder.block.tmp_keys.length(), 1);
         assert_eq!(builder.block.tmp_vals.length(), 1);
@@ -1026,7 +1026,7 @@ mod tests {
         let mut value = create_test_value(100, b"test_value");
         value.meta |= BIT_HAS_OLD_VERSION;
 
-        builder.add_entry(key.deref(), value.clone(), None);
+        builder.add_entry(key.deref(), value, None);
 
         assert_eq!(builder.block.tmp_keys.length(), 1);
         assert_eq!(builder.block.tmp_vals.length(), 1);
@@ -1040,7 +1040,7 @@ mod tests {
         let key = InnerKey::from_inner_buf(&raw_key);
         let value = create_test_value(100, b"test_value");
 
-        builder.add_entry(key.deref(), value.clone(), None);
+        builder.add_entry(key.deref(), value, None);
 
         builder.reset_all();
 
@@ -1193,7 +1193,7 @@ mod tests {
         let raw_key = b"test_key".to_vec();
         let key = InnerKey::from_inner_buf(&raw_key);
         let value = create_test_value(100, b"test_value");
-        builder.add_entry(key.deref(), value.clone(), None);
+        builder.add_entry(key.deref(), value, None);
 
         // Initially, the old version should be zero
         assert_eq!(builder.block.old_vers.len(), 1);
@@ -1220,7 +1220,7 @@ mod tests {
         let raw_key = b"test_key".to_vec();
         let key = InnerKey::from_inner_buf(&raw_key);
         let value = create_test_value(100, b"test_value");
-        builder.add_entry(key.deref(), value.clone(), None);
+        builder.add_entry(key.deref(), value, None);
 
         // Set the old version manually to a non-zero value
         builder.block.old_vers[0] = 10;
