@@ -1,13 +1,18 @@
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use api_version::ApiV2;
 use clap::{Args, Subcommand};
 use futures::executor::block_on;
 use log_wrappers::hex_encode_upper;
-use pd_client::pd_control::{PdControl, RegionInfo};
+use native_br::common::create_pd_client;
+use pd_client::{
+    pd_control::{PdControl, RegionInfo},
+    PdClient,
+};
 use security::{SecurityConfig, SecurityManager};
 use tikv_util::{
     codec::bytes::encode_bytes,
@@ -24,12 +29,16 @@ pub struct RegionCommand {
 enum Commands {
     /// Merge regions based on keyspace and target size.
     Merge(RegionMergeArgs),
+    Split(RegionSplitArgs),
 }
 
 pub fn execute_region_command(region_cmd: RegionCommand) {
     match region_cmd.command {
         Commands::Merge(args) => {
             execute_region_merge(args);
+        }
+        Commands::Split(args) => {
+            execute_region_split(args);
         }
     }
 }
@@ -170,4 +179,40 @@ fn merge_region(
             source.id, target.id, source, target
         );
     }
+}
+
+#[derive(Args)]
+pub struct RegionSplitArgs {
+    /// The path of the config file.
+    #[clap(long, default_value = "")]
+    pub config: PathBuf,
+    /// PD endpoints, use `,` to separate multiple PDs
+    #[clap(
+        long,
+        default_value = "http://serverless-cluster-pd.tidb-serverless.svc:2379"
+    )]
+    pub pd: String,
+    /// Raw split key in hex.
+    raw_key: Option<String>,
+    /// Encoded split key in hex.
+    encoded_key: Option<String>,
+}
+
+pub fn execute_region_split(args: RegionSplitArgs) {
+    let split_key = if let Some(raw_key) = args.raw_key {
+        encode_bytes(&hex::decode(&raw_key).unwrap())
+    } else if let Some(encoded_key) = args.encoded_key {
+        hex::decode(&encoded_key).unwrap()
+    } else {
+        panic!("either raw_key or encoded_key must be specified")
+    };
+    println!("Split region by key: {}", hex_encode_upper(&split_key));
+
+    let config = RegionCommandConfig::from_args(&args.config, &args.pd);
+
+    let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
+    let new_regions_id =
+        block_on(pd_client.split_regions_with_retry(vec![split_key], Duration::from_secs(30)))
+            .unwrap();
+    println!("New regions: {:?}", new_regions_id);
 }
