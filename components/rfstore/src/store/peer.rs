@@ -1860,7 +1860,7 @@ impl<'a> PreprocessRef<'a> {
             info!(
                 "{} shard meta advanced data sequence to {}",
                 self.tag(),
-                entry.index
+                entry.index,
             );
         }
     }
