@@ -6768,8 +6768,9 @@ def RaftEngine() -> RowPanel:
                     target(
                         expr=expr_avg(
                             "raft_engine_total_entries_count",
-                            by_labels=[""],
+                            by_labels=[],
                         ),
+                        legend_format="entries",
                         additional_groupby=True,
                     ),
                 ],
@@ -6929,10 +6930,10 @@ def RaftEngine() -> RowPanel:
                     ),
                     target(
                         expr=expr_avg(
-                            "raft_engine_pending_compaction_wals",
+                            "raft_engine_total_wals_count",
                             by_labels=[],
                         ),
-                        legend_format="pending_compaction",
+                        legend_format="total",
                         additional_groupby=True,
                     ),
                 ],
