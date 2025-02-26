@@ -1,4 +1,5 @@
 use std::{
+    ops::Deref,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -7,6 +8,7 @@ use std::{
 use api_version::ApiV2;
 use clap::{Args, Subcommand};
 use futures::executor::block_on;
+use kvengine::table::OwnedInnerKey;
 use log_wrappers::hex_encode_upper;
 use native_br::common::create_pd_client;
 use pd_client::{
@@ -14,8 +16,9 @@ use pd_client::{
     PdClient,
 };
 use security::{SecurityConfig, SecurityManager};
+use tidb_query_datatype::codec::table::decode_table_id;
 use tikv_util::{
-    codec::bytes::encode_bytes,
+    codec::bytes::{decode_bytes, encode_bytes},
     config::{ReadableDuration, ReadableSize},
 };
 
@@ -87,6 +90,9 @@ pub struct RegionMergeArgs {
     /// The interval between each merge operation.
     #[clap(long, default_value = "5s")]
     interval: ReadableDuration,
+    /// Can merge regions cross table.
+    #[clap(long)]
+    cross_table: bool,
     #[clap(long)]
     dry_run: bool,
     #[clap(long)]
@@ -126,15 +132,8 @@ pub fn execute_region_merge(args: RegionMergeArgs) {
             .unwrap()
             .unwrap();
 
-        // approximate_size == 1 is a special case, which means the region is empty, and
-        // split by placement rule.
-        if current_region.approximate_size > 1
-            && next_region.approximate_size > 1
-            && current_region.approximate_size + next_region.approximate_size
-                < target_region_size_mb * 3 / 2
-        {
+        if can_merge(&current_region, &next_region, target_region_size_mb, &args) {
             merge_region(&pd_ctl, &current_region, &next_region, &args);
-            std::thread::sleep(args.interval.0);
 
             if next_region.end_key.is_empty() {
                 break;
@@ -142,10 +141,53 @@ pub fn execute_region_merge(args: RegionMergeArgs) {
             current_region = block_on(pd_ctl.get_region(&next_region.end_key))
                 .unwrap()
                 .unwrap();
+
+            std::thread::sleep(args.interval.0);
         } else {
             current_region = next_region;
         }
     }
+}
+
+fn can_merge(
+    source: &RegionInfo,
+    target: &RegionInfo,
+    target_region_size_mb: u64,
+    args: &RegionMergeArgs,
+) -> bool {
+    // approximate_size == 1 is a special case, which means the region is empty, and
+    // split by placement rule.
+    source.approximate_size > 1
+        && target.approximate_size > 1
+        && source.approximate_size + target.approximate_size < target_region_size_mb * 3 / 2
+        && (args.cross_table || from_same_table(source, target))
+}
+
+fn get_raw_inner_start_key(region: &RegionInfo) -> OwnedInnerKey {
+    if region.start_key.is_empty() {
+        return OwnedInnerKey::default();
+    }
+    let mut key = region.start_key.as_slice();
+    let raw_key = decode_bytes(&mut key, false).unwrap();
+    OwnedInnerKey::new(raw_key.into())
+}
+
+fn get_raw_inner_end_key(region: &RegionInfo) -> OwnedInnerKey {
+    let mut key = region.end_key.as_slice();
+    let raw_key = if !key.is_empty() {
+        decode_bytes(&mut key, false).unwrap()
+    } else {
+        vec![]
+    };
+    OwnedInnerKey::new_end_key(raw_key.into())
+}
+
+fn from_same_table(source: &RegionInfo, target: &RegionInfo) -> bool {
+    let source_table_id =
+        decode_table_id(get_raw_inner_start_key(source).as_ref().deref()).unwrap_or(0);
+    let target_table_id =
+        decode_table_id(get_raw_inner_end_key(target).as_ref().deref()).unwrap_or(i64::MAX);
+    source_table_id == target_table_id
 }
 
 fn merge_region(
@@ -193,16 +235,18 @@ pub struct RegionSplitArgs {
     )]
     pub pd: String,
     /// Raw split key in hex.
-    raw_key: Option<String>,
+    #[clap(long)]
+    pub raw_key: Option<String>,
     /// Encoded split key in hex.
-    encoded_key: Option<String>,
+    #[clap(long)]
+    pub encoded_key: Option<String>,
 }
 
 pub fn execute_region_split(args: RegionSplitArgs) {
     let split_key = if let Some(raw_key) = args.raw_key {
-        encode_bytes(&hex::decode(&raw_key).unwrap())
+        encode_bytes(&hex::decode(raw_key).unwrap())
     } else if let Some(encoded_key) = args.encoded_key {
-        hex::decode(&encoded_key).unwrap()
+        hex::decode(encoded_key).unwrap()
     } else {
         panic!("either raw_key or encoded_key must be specified")
     };
@@ -215,4 +259,61 @@ pub fn execute_region_split(args: RegionSplitArgs) {
         block_on(pd_client.split_regions_with_retry(vec![split_key], Duration::from_secs(30)))
             .unwrap();
     println!("New regions: {:?}", new_regions_id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_from_same_table() {
+        let cases: Vec<(&'static str, &'static str, bool)> = vec![
+            (
+                "7800004274800000FF0000000A005F0000FE", // table id before "5F".
+                "7800004274800000FF0000000A005F1000FE",
+                true,
+            ),
+            (
+                "7800004274800000FF0000000A005F0000FE",
+                "7800004274800000FF0000000A015F0000FE",
+                false,
+            ),
+            (
+                "748000000000000AFF005F000000000000FA",
+                "748000000000000AFF005F100000000000FA",
+                true,
+            ),
+            (
+                "748000000000000AFF005F000000000000FA",
+                "748000000000000AFF015F000000000000FA",
+                false,
+            ),
+            (
+                "7800004200000000FB",
+                "7800004274800000FF0000000A015F1000FE",
+                false,
+            ),
+            ("7800004200000000FB", "7800004300000000FB", false),
+            ("", "", false),
+        ];
+
+        for (source, target, expected) in cases {
+            let source_region = RegionInfo {
+                start_key: hex::decode(source).unwrap(),
+                ..Default::default()
+            };
+            let target_region = RegionInfo {
+                end_key: hex::decode(target).unwrap(),
+                ..Default::default()
+            };
+            assert_eq!(
+                from_same_table(&source_region, &target_region),
+                expected,
+                "{} {} {}",
+                source,
+                target,
+                expected
+            );
+        }
+    }
 }
