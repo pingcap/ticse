@@ -149,7 +149,7 @@ where
                             }
                             resp
                         }
-                        "/cdc" => {
+                        path if path.starts_with("/cdc") => {
                             replication_worker::handle_cdc_request(
                                 ctx.replication_scheduler.as_ref(),
                                 req,

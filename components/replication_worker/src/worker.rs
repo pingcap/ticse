@@ -48,13 +48,14 @@ use txn_types::{LockType, TimeStamp};
 
 use crate::{
     apply_observer::{CdcApplyObserver, RegionEvents},
-    CdcMsg, ReplicationService, ReplicationTask, ReplicationWorkerConfig,
+    scheduler::ChangefeedRequest,
+    CdcMsg, ReplicationScheduler, ReplicationService, ReplicationWorkerConfig,
 };
 
 const MAX_INITIALIZE_SCAN_BATCH_BYTES: usize = 1024 * 1024;
 
 struct TaskContext {
-    tasks: HashMap<String, ReplicationTask>,
+    tasks: HashMap<String, ChangefeedRequest>,
     pd_process: Child,
     pd_client: Arc<dyn PdClient>,
     cdc_process: Child,
@@ -108,7 +109,7 @@ impl ReplicationWorker {
         data_dir: String,
         security: SecurityConfig,
         config: ReplicationWorkerConfig,
-    ) -> Self {
+    ) -> Option<Self> {
         let data_dir = PathBuf::from(data_dir);
         let merged_engine_dir = data_dir.join("merged_engine");
         fs::create_dir_all(merged_engine_dir.as_path()).unwrap();
@@ -182,11 +183,11 @@ impl ReplicationWorker {
         let mut grpc_server = sb.build().unwrap();
         grpc_server.start();
         worker.grpc_server = Some(grpc_server);
-        worker
+        Some(worker)
     }
 
-    pub fn scheduler(&self) -> tikv_util::mpsc::Sender<CdcMsg> {
-        self.tx.clone()
+    pub fn scheduler(&self) -> ReplicationScheduler {
+        ReplicationScheduler::new(self.tx.clone())
     }
 
     pub fn run(&mut self) {
@@ -216,7 +217,10 @@ impl ReplicationWorker {
 
     fn handle_msg(&mut self, msg: CdcMsg) -> cdc::Result<()> {
         match msg {
-            CdcMsg::NewTask(task) => self.handle_new_task(task),
+            CdcMsg::NewTask {
+                keyspace_id,
+                request,
+            } => self.handle_new_task(keyspace_id, request),
             CdcMsg::OpenConn(conn) => self.handle_open_conn(conn),
             CdcMsg::Register { request, conn_id } => {
                 self.handle_register(request, conn_id)?;
@@ -252,15 +256,15 @@ impl ReplicationWorker {
         Ok(())
     }
 
-    fn handle_new_task(&mut self, task: ReplicationTask) {
+    fn handle_new_task(&mut self, keyspace_id: u32, request: ChangefeedRequest) {
         #[allow(clippy::map_entry)]
-        if !self.tasks.contains_key(&task.keyspace_id) {
+        if !self.tasks.contains_key(&keyspace_id) {
             self.tasks
-                .insert(task.keyspace_id, self.new_task_process(&task));
+                .insert(keyspace_id, self.new_task_process(keyspace_id, &request));
         }
-        let task_process = self.tasks.get_mut(&task.keyspace_id).unwrap();
+        let task_process = self.tasks.get_mut(&keyspace_id).unwrap();
         Self::report_store_to_pd(&task_process.pd_client, self.ctx.config.merged_store_id);
-        let keyspace_region_ids = self.merged_engine.get_keyspace_regions(task.keyspace_id);
+        let keyspace_region_ids = self.merged_engine.get_keyspace_regions(keyspace_id);
         let raft = self.merged_engine.get_raft();
         for region_id in keyspace_region_ids {
             Self::report_region_to_pd(&raft, &task_process.pd_client, region_id);
@@ -271,17 +275,9 @@ impl ReplicationWorker {
             .get_security_mgr()
             .http_client(hyper::Client::builder())
             .unwrap();
-        let cdc_addr = self.local_cdc_server_addr(task.keyspace_id);
+        let cdc_addr = self.local_cdc_server_addr(keyspace_id);
         let new_cdc_task_uri = format!("http://{}/api/v2/changefeeds", cdc_addr);
-        let new_cdc_task_body = format!(
-            r#"{{
-                "sink_uri": "{}",
-                "changefeed_id": "simple-replication-task",
-                "start_ts": {}
-            }}"#,
-            self.local_tidb_sink_uri(task.keyspace_id),
-            task.start_ts,
-        );
+        let new_cdc_task_body = serde_json::to_string(&request).unwrap();
         info!(
             "create new cdc task {} {}",
             new_cdc_task_uri, new_cdc_task_body
@@ -588,9 +584,9 @@ impl ReplicationWorker {
         }
     }
 
-    fn new_task_process(&self, task: &ReplicationTask) -> TaskContext {
-        let pd_process = self.start_local_pd(task.keyspace_id);
-        let pd_addr = self.local_pd_client_addr(task.keyspace_id);
+    fn new_task_process(&self, keyspace_id: u32, task: &ChangefeedRequest) -> TaskContext {
+        let pd_process = self.start_local_pd(keyspace_id);
+        let pd_addr = self.local_pd_client_addr(keyspace_id);
         let pd_cfg = pd_client::Config::new(vec![pd_addr.clone()]);
         let pd_client = Arc::new(
             pd_client::RpcClient::new(&pd_cfg, None, self.ctx.pd.get_security_mgr()).unwrap(),
@@ -611,10 +607,15 @@ impl ReplicationWorker {
         initial_epoch.set_conf_ver(1);
         initial_region.set_region_epoch(initial_epoch);
         pd_client.bootstrap_cluster(store, initial_region).unwrap();
-        let cdc_process = self.start_local_cdc(task.keyspace_id);
-        let tidb_process = self.start_local_tidb(task.keyspace_id);
+        let cdc_process = self.start_local_cdc(keyspace_id);
+        let tidb_process = self.start_local_tidb(keyspace_id);
         let mut tasks = HashMap::new();
-        tasks.insert(task.change_feed_id.clone(), task.clone());
+        tasks.insert(
+            task.changefeed_id
+                .clone()
+                .unwrap_or(keyspace_id.to_string()),
+            task.clone(),
+        );
         TaskContext {
             tasks,
             pd_process,
@@ -709,13 +710,6 @@ impl ReplicationWorker {
 
     fn local_tidb_port(&self, keyspace_id: u32) -> u16 {
         self.config.base_port + 3000 + keyspace_id as u16
-    }
-
-    fn local_tidb_sink_uri(&self, keyspace_id: u32) -> String {
-        format!(
-            "mysql://root@127.0.0.1:{}/",
-            self.local_tidb_port(keyspace_id)
-        )
     }
 
     fn local_tidb_status_port(&self, keyspace_id: u32) -> u16 {

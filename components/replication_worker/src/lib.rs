@@ -21,29 +21,12 @@ use kvproto::{
     tikvpb_grpc::Tikv,
 };
 use merged_engine::MergedEngineConfig;
-pub use scheduler::{handle_cdc_request, ReplicationScheduler};
+pub use scheduler::{handle_cdc_request, ChangefeedRequest, ReplicationScheduler};
 use serde_derive::{Deserialize, Serialize};
 use tikv_util::{error, info, warn};
 pub use worker::ReplicationWorker;
 
 use crate::apply_observer::RegionEvents;
-
-#[derive(Clone, Debug)]
-pub struct ReplicationTask {
-    pub keyspace_id: u32,
-    pub start_ts: u64,
-    pub change_feed_id: String,
-}
-
-impl ReplicationTask {
-    pub fn new(keyspace_id: u32, start_ts: u64, change_feed_id: String) -> Self {
-        ReplicationTask {
-            keyspace_id,
-            start_ts,
-            change_feed_id,
-        }
-    }
-}
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
 #[serde(default)]
@@ -84,7 +67,10 @@ impl ReplicationWorkerConfig {
 }
 
 pub enum CdcMsg {
-    NewTask(ReplicationTask),
+    NewTask {
+        keyspace_id: u32,
+        request: ChangefeedRequest,
+    },
     OpenConn(cdc::Conn),
     Register {
         request: ChangeDataRequest,

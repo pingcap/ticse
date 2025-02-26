@@ -4,7 +4,7 @@ use futures::executor::block_on;
 use kvengine::dfs::S3Fs;
 use native_br::backup;
 use pd_client::pd_control::PdScheduleConfig;
-use replication_worker::{CdcMsg, ReplicationTask, ReplicationWorker, ReplicationWorkerConfig};
+use replication_worker::{CdcMsg, ChangefeedRequest, ReplicationWorker, ReplicationWorkerConfig};
 use security::SecurityConfig;
 use sqlx::Row;
 use test_cloud_server::{
@@ -104,14 +104,20 @@ fn test_replication_worker() {
         rep_dir,
         cluster.get_node_config(node_ids[0]).security.clone(),
         rep_config,
-    );
+    )
+    .unwrap();
     let scheduler = rep_worker.scheduler();
     thread::spawn(move || {
         rep_worker.run();
     });
     let table_name = "rep_table";
-    let rep_task = ReplicationTask::new(1, backup_ts, table_name.to_string());
-    scheduler.send(CdcMsg::NewTask(rep_task)).unwrap();
+    let mut rep_task = ChangefeedRequest::default();
+    rep_task.changefeed_id = Some(table_name.to_string());
+    rep_task.sink_uri = "mysql://root@127.0.0.1:9001".to_string();
+    scheduler.schedule(CdcMsg::NewTask {
+        keyspace_id: 1,
+        request: rep_task,
+    });
     thread::sleep(Duration::from_secs(10));
     let create_table =
         format!("create table {table_name} (id int primary key, col_i int, col_s varchar(255))");
@@ -146,13 +152,11 @@ fn test_replication_worker() {
         let col_i: i32 = row.get(0);
         assert_eq!(col_i, idx as i32 + 2);
     }
-    scheduler
-        .send(CdcMsg::RemoveTask {
-            change_feed_id: table_name.to_string(),
-            keyspace_id: 1,
-        })
-        .unwrap();
-    scheduler.send(CdcMsg::Stop).unwrap();
+    scheduler.schedule(CdcMsg::RemoveTask {
+        change_feed_id: table_name.to_string(),
+        keyspace_id: 1,
+    });
+    scheduler.schedule(CdcMsg::Stop);
     tc.tidb.stop_all();
     tc.pd.stop_all();
     thread::sleep(Duration::from_secs(1));

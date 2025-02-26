@@ -1,3 +1,5 @@
+// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+
 use chrono::Utc;
 use hyper::{Body, Method, Request, Response, Result, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -40,13 +42,13 @@ struct ChangefeedItem {
     error: Option<ErrorInfo>,
 }
 
-#[derive(Deserialize)]
-struct ChangefeedRequest {
-    changefeed_id: Option<String>,
-    replica_config: Option<ReplicaConfig>,
-    sink_uri: String,
-    start_ts: Option<u64>,
-    target_ts: Option<u64>,
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct ChangefeedRequest {
+    pub changefeed_id: Option<String>,
+    pub replica_config: Option<ReplicaConfig>,
+    pub sink_uri: String,
+    pub start_ts: Option<u64>,
+    pub target_ts: Option<u64>,
 }
 
 // Keep Serialize for response types
@@ -110,7 +112,7 @@ impl ReplicationScheduler {
     pub async fn handle_http_request(&self, req: Request<Body>) -> Result<Response<Body>> {
         let keyspace_id = {
             if let Some(keyspace_str) = extract_param(req.uri(), "keyspace_id") {
-                match keyspace_str.parse::<u64>() {
+                match keyspace_str.parse::<u32>() {
                     Ok(keyspace_id) => keyspace_id,
                     Err(_) => {
                         return Ok(Self::error_response(
@@ -137,7 +139,7 @@ impl ReplicationScheduler {
             }
             (&Method::POST, "/cdc/api/v2/changefeeds") => {
                 let body_bytes = hyper::body::to_bytes(req.into_body()).await?;
-                Self::handle_create_changefeed(keyspace_id, &body_bytes)
+                self.handle_create_changefeed(keyspace_id, &body_bytes)
             }
 
             (&Method::DELETE, path) if path.starts_with("/cdc/api/v2/changefeeds/") => {
@@ -154,7 +156,7 @@ impl ReplicationScheduler {
         Ok(response)
     }
 
-    fn handle_delete_changefeed(_keyspace_id: u64, path: &str) -> Response<Body> {
+    fn handle_delete_changefeed(_keyspace_id: u32, path: &str) -> Response<Body> {
         if let Some(_change_id) = path.strip_prefix("/cdc/api/v2/changefeeds/") {
             // TODO: Implement actual deletion logic
             Response::builder()
@@ -170,7 +172,7 @@ impl ReplicationScheduler {
         }
     }
 
-    fn handle_list_changefeeds(_keyspace_id: u64, uri: &hyper::Uri) -> Response<Body> {
+    fn handle_list_changefeeds(_keyspace_id: u32, uri: &hyper::Uri) -> Response<Body> {
         fn is_valid_state(state: &str) -> bool {
             matches!(
                 state,
@@ -215,7 +217,7 @@ impl ReplicationScheduler {
             .unwrap()
     }
 
-    fn handle_get_changefeed(_keyspace_id: u64, path: &str) -> Response<Body> {
+    fn handle_get_changefeed(_keyspace_id: u32, path: &str) -> Response<Body> {
         if let Some(changefeed_id) = path.strip_prefix("/cdc/api/v2/changefeeds/") {
             if changefeed_id.is_empty() {
                 return Self::error_response(
@@ -254,17 +256,17 @@ impl ReplicationScheduler {
         }
     }
 
-    fn handle_create_changefeed(_keyspace_id: u64, body_bytes: &[u8]) -> Response<Body> {
+    fn handle_create_changefeed(&self, keyspace_id: u32, body_bytes: &[u8]) -> Response<Body> {
         match serde_json::from_slice::<ChangefeedRequest>(body_bytes) {
-            Ok(changefeed_req) => {
-                if changefeed_req.sink_uri.is_empty() {
+            Ok(request) => {
+                if request.sink_uri.is_empty() {
                     return Self::error_response(
                         StatusCode::BAD_REQUEST,
                         "sink_uri is required",
                         "CDC:ErrInvalidRequestBody",
                     );
                 }
-                changefeed_req.replica_config.as_ref().and_then(|config| {
+                request.replica_config.as_ref().and_then(|config| {
                     if let Err(msg) = config.validate() {
                         return Some(Self::error_response(
                             StatusCode::BAD_REQUEST,
@@ -274,20 +276,24 @@ impl ReplicationScheduler {
                     }
                     None
                 });
+                let _ = self.sender.send(CdcMsg::NewTask {
+                    keyspace_id,
+                    request: request.clone(),
+                });
                 let response = ChangefeedResponse {
                     admin_job_type: 0,
                     checkpoint_time: "0".to_string(),
                     checkpoint_ts: 0,
-                    config: changefeed_req.replica_config.unwrap_or_default(),
+                    config: request.replica_config.unwrap_or_default(),
                     create_time: Utc::now().to_string(),
                     creator_version: "0.0.0".to_owned(),
                     error: None,
-                    id: changefeed_req.changefeed_id.unwrap_or_default(),
+                    id: request.changefeed_id.unwrap_or_default(),
                     resolved_ts: 0,
-                    sink_uri: changefeed_req.sink_uri,
-                    start_ts: changefeed_req.start_ts.unwrap_or(0),
+                    sink_uri: request.sink_uri,
+                    start_ts: request.start_ts.unwrap_or(0),
                     state: "normal".to_string(),
-                    target_ts: changefeed_req.target_ts.unwrap_or(0),
+                    target_ts: request.target_ts.unwrap_or(0),
                     task_status: vec![],
                 };
                 Response::builder()
