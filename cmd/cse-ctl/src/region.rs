@@ -120,6 +120,7 @@ pub fn execute_region_merge(args: RegionMergeArgs) {
         // approximate_size == 1 is a special case, which means the region is empty, and
         // split by placement rule.
         if current_region.approximate_size > 1
+            && next_region.approximate_size > 1
             && current_region.approximate_size + next_region.approximate_size
                 < target_region_size_mb * 3 / 2
         {
