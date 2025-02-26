@@ -209,7 +209,8 @@ impl PdControl {
         target_region_id: u64,
     ) -> Result<String> {
         let operator = RegionMergeOperator::new(source_region_id, target_region_id);
-        self.client.post(PD_OPERATORS_PATH, &operator).await
+        let msg: Option<String> = self.client.post(PD_OPERATORS_PATH, &operator).await?;
+        Ok(msg.unwrap_or_default())
     }
 
     pub async fn get_stores(&self) -> Result<Vec<StoreInfo>> {

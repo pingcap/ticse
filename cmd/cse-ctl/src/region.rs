@@ -7,7 +7,7 @@ use api_version::ApiV2;
 use clap::{Args, Subcommand};
 use futures::executor::block_on;
 use log_wrappers::hex_encode_upper;
-use pd_client::pd_control::PdControl;
+use pd_client::pd_control::{PdControl, RegionInfo};
 use security::{SecurityConfig, SecurityManager};
 use tikv_util::{
     codec::bytes::encode_bytes,
@@ -117,35 +117,15 @@ pub fn execute_region_merge(args: RegionMergeArgs) {
             .unwrap()
             .unwrap();
 
-        if current_region.approximate_size + next_region.approximate_size
-            < target_region_size_mb * 3 / 2
+        // approximate_size == 1 is a special case, which means the region is empty, and
+        // split by placement rule.
+        if current_region.approximate_size > 1
+            && current_region.approximate_size + next_region.approximate_size
+                < target_region_size_mb * 3 / 2
         {
-            if !args.dry_run {
-                match block_on(pd_ctl.merge_regions(current_region.id, next_region.id)) {
-                    Ok(msg) => {
-                        if args.verbose {
-                            println!(
-                                "Merge regions: {} -> {}: {} ({:?} -> {:?})",
-                                current_region.id, next_region.id, msg, current_region, next_region
-                            );
-                        } else {
-                            println!("Merge regions: {} -> {}", current_region.id, next_region.id);
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!(
-                            "Warning: Failed to merge regions: {:?}, source {:?}, target {:?}",
-                            err, current_region, next_region
-                        );
-                    }
-                }
-                std::thread::sleep(args.interval.0);
-            } else {
-                println!(
-                    "dry-run: Merge regions: {} -> {} ({:?} -> {:?})",
-                    current_region.id, next_region.id, current_region, next_region
-                );
-            }
+            merge_region(&pd_ctl, &current_region, &next_region, &args);
+            std::thread::sleep(args.interval.0);
+
             if next_region.end_key.is_empty() {
                 break;
             }
@@ -155,5 +135,38 @@ pub fn execute_region_merge(args: RegionMergeArgs) {
         } else {
             current_region = next_region;
         }
+    }
+}
+
+fn merge_region(
+    pd_ctl: &PdControl,
+    source: &RegionInfo,
+    target: &RegionInfo,
+    args: &RegionMergeArgs,
+) {
+    if !args.dry_run {
+        match block_on(pd_ctl.merge_regions(source.id, target.id)) {
+            Ok(msg) => {
+                if args.verbose {
+                    println!(
+                        "Merge regions: {} -> {}: {} ({:?} -> {:?})",
+                        source.id, target.id, msg, source, target
+                    );
+                } else {
+                    println!("Merge regions: {} -> {}", source.id, target.id);
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "Warning: Failed to merge regions: {:?}, source {:?}, target {:?}",
+                    err, source, target
+                );
+            }
+        }
+    } else {
+        println!(
+            "dry-run: Merge regions: {} -> {} ({:?} -> {:?})",
+            source.id, target.id, source, target
+        );
     }
 }
