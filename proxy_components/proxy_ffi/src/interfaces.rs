@@ -11,14 +11,13 @@ pub mod root {
             _unused: [u8; 0],
         }
         pub type RawCppStringPtr = *mut root::DB::RawCppString;
-        pub use raftstore::coprocessor::ColumnFamilyType;
-        // #[repr(u8)]
-        // #[derive(Debug, Clone, Hash, PartialEq, Eq)]
-        // pub enum ColumnFamilyType {
-        //     Lock = 0,
-        //     Write = 1,
-        //     Default = 2,
-        // }
+        #[repr(u8)]
+        #[derive(Debug, Clone, Hash, PartialEq, Eq)]
+        pub enum ColumnFamilyType {
+            Lock = 0,
+            Write = 1,
+            Default = 2,
+        }
         #[repr(u8)]
         #[derive(Debug, Clone, Hash, PartialEq, Eq)]
         pub enum FileEncryptionRes {
@@ -65,7 +64,7 @@ pub mod root {
             NotFound = 2,
         }
         #[repr(u8)]
-        #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+        #[derive(Debug, Clone, Hash, PartialEq, Eq)]
         pub enum WriteCmdType {
             Put = 0,
             Del = 1,
@@ -797,7 +796,7 @@ pub mod root {
                     arg1: *const root::DB::EngineStoreServerWrap,
                     arg2: u64,
                     arg3: root::DB::BaseBuffView,
-                ) -> root::DB::BaseBuffView,
+                ) -> root::DB::CppStrWithView,
             >,
             pub fn_query_fap_snapshot_state: ::std::option::Option<
                 unsafe extern "C" fn(
@@ -842,7 +841,7 @@ pub mod root {
                 arg3: root::DB::RawVoidPtr,
             ) -> u32;
         }
-        pub const RAFT_STORE_PROXY_VERSION: u64 = 6154171807435844089;
+        pub const RAFT_STORE_PROXY_VERSION: u64 = 2363059613298515644;
         pub const RAFT_STORE_PROXY_MAGIC_NUMBER: u32 = 324508639;
     }
 }
