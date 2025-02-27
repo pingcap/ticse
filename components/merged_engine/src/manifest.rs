@@ -42,7 +42,7 @@ impl Manifest {
         let content_length = file_data_vec.len() - 4;
         let mut content = &file_data_vec[..content_length];
         let checksum = (&file_data_vec[content_length..]).get_u32_le();
-        if crc32c::crc32c(content) != checksum {
+        if crc32fast::hash(content) != checksum {
             return Err(
                 std::io::Error::new(std::io::ErrorKind::InvalidData, "checksum mismatch").into(),
             );
@@ -87,7 +87,7 @@ impl Manifest {
         for progress in self.store_progresses.values() {
             progress.encode(&mut buf);
         }
-        let checksum = crc32c::crc32c(&buf);
+        let checksum = crc32fast::hash(&buf);
         buf.put_u32_le(checksum);
 
         tmp_file.write_all_at(&buf, 0)?;
