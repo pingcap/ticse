@@ -16,6 +16,7 @@ use bstr::ByteSlice;
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use file_system::IoType;
+use futures::future::try_join_all;
 use http::StatusCode;
 use hyper::Client;
 use itertools::{Either, Itertools};
@@ -33,8 +34,8 @@ use tidb_query_datatype::{
     },
     VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC,
 };
-use tikv_util::{retry::sleep_async, sys::thread::ThreadBuildWrapper, time::Instant};
-use tokio::sync::{mpsc, oneshot};
+use tikv_util::{box_err, retry::sleep_async, sys::thread::ThreadBuildWrapper, time::Instant};
+use tokio::sync::mpsc;
 
 use crate::{
     dfs,
@@ -96,7 +97,7 @@ impl RemoteCompactors {
         let mut remote_urls = Vec::new();
         if !remote_url.is_empty() {
             remote_urls.push(RemoteCompactor::new(remote_url, true));
-        };
+        }
         Self {
             remote_urls,
             index: 0,
@@ -206,7 +207,10 @@ impl CompactionClient {
         // compactor when the compactor is not permanent and the last failure is
         // less than the retry interval.
         if remote_compactors.remote_urls.is_empty()
-            || (remote_compactors.last_failure.saturating_elapsed().le(&RETRY_INTERVAL)
+            || (remote_compactors
+                .last_failure
+                .saturating_elapsed()
+                .le(&RETRY_INTERVAL)
                 && !remote_compactors.remote_urls[0].permanent)
         {
             RemoteCompactor::default()
@@ -562,7 +566,7 @@ impl Engine {
         }
     }
 
-    pub(crate) fn run_compaction(&self, compact_rx: mpsc::Receiver<CompactMsg>) {
+    pub(crate) fn run_compaction(&self, compact_rx: tikv_util::mpsc::Receiver<CompactMsg>) {
         let mut runner = CompactRunner::new(self.clone(), compact_rx);
         runner.run();
     }
@@ -2114,37 +2118,27 @@ async fn load_table_files_from_dfs(
     fs: Arc<dyn dfs::Dfs>,
     opts: dfs::Options,
 ) -> Result<Vec<Arc<dyn File>>> {
-    let mut files = vec![];
-    let (tx, mut rx) = channel::<Result<(u64, Bytes)>>(tbl_ids.len());
-    for id in tbl_ids {
-        let aid = *id;
-        let atx = tx.clone();
+    let mut tasks = Vec::with_capacity(tbl_ids.len());
+    for &id in tbl_ids {
         let afs = fs.clone();
-        fs.get_runtime().spawn(async move {
-            let res = afs
-                .read_file(aid, opts)
+        let task = fs.get_runtime().spawn(async move {
+            afs.read_file(id, opts)
                 .await
-                .map(|data| (aid, data))
-                .map_err(|e| Error::DfsError(e));
-            if let Err(err) = atx.send(res).await {
-                // Should happen only when compactor is dropped.
-                warn!("send file data failed: {:?}", err);
-            }
+                .map(|data| (id, data))
+                .map_err(|e| Error::DfsError(e))
         });
+        tasks.push(task);
     }
-    let mut errors = vec![];
-    for _ in tbl_ids {
-        match rx.recv().await.unwrap() {
-            Err(err) => errors.push(err),
-            Ok((id, data)) => {
-                let file: Arc<dyn File> = Arc::new(InMemFile::new(id, data));
-                files.push(file);
-            }
-        }
-    }
-    if !errors.is_empty() {
-        return Err(errors.pop().unwrap());
-    }
+    let results: Vec<(u64, Bytes)> = try_join_all(tasks)
+        .await
+        .map_err(|e| -> Error { box_err!("load_table_files_from_dfs: {:?}", e) })?
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    let files: Vec<Arc<dyn File>> = results
+        .into_iter()
+        .map(|(id, data)| Arc::new(InMemFile::new(id, data)) as _)
+        .collect();
+    debug_assert_eq!(files.len(), tbl_ids.len());
     Ok(files)
 }
 
@@ -2184,36 +2178,27 @@ async fn load_blob_tables(
     blob_table_ids: &[u64],
     opts: dfs::Options,
 ) -> Result<HashMap<u64, BlobTable>> {
-    let mut blob_tables = HashMap::new();
-    let (tx, mut rx) = mpsc::channel::<Result<(u64, Bytes)>>(blob_table_ids.len());
-    for id in blob_table_ids {
-        let aid = *id;
-        let atx = tx.clone();
+    let mut tasks = Vec::with_capacity(blob_table_ids.len());
+    for &id in blob_table_ids {
         let afs = fs.clone();
-        fs.get_runtime().spawn(async move {
-            let res = afs
-                .read_file(aid, opts)
+        let task = fs.get_runtime().spawn(async move {
+            afs.read_file(id, opts)
                 .await
-                .map(|data| (aid, data))
-                .map_err(|e| Error::DfsError(e));
-            if let Err(err) = atx.send(res).await {
-                // Should happen only when compactor is dropped.
-                warn!("send file data failed: {:?}", err);
-            }
+                .map(|data| (id, data))
+                .map_err(|e| Error::DfsError(e))
         });
+        tasks.push(task);
     }
-    let mut errors = vec![];
-    for _ in blob_table_ids {
-        match rx.recv().await.unwrap() {
-            Err(err) => errors.push(err),
-            Ok((id, data)) => {
-                blob_tables.insert(id, BlobTable::from_bytes(data)?);
-            }
-        }
+    let results = try_join_all(tasks)
+        .await
+        .map_err(|e| -> Error { box_err!("load_blob_tables: {:?}", e) })?
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    let mut blob_tables = HashMap::new();
+    for (id, data) in results {
+        blob_tables.insert(id, BlobTable::from_bytes(data)?);
     }
-    if !errors.is_empty() {
-        return Err(errors.pop().unwrap());
-    }
+    debug_assert_eq!(blob_tables.len(), blob_table_ids.len());
     Ok(blob_tables)
 }
 
@@ -2267,26 +2252,19 @@ pub async fn handle_remote_compaction(
         for_restore: false,
         checksum_type,
     };
-    let (tx, rx) = oneshot::channel();
-    thread_pool.spawn(tikv_util::init_task_local(async move {
+    let task = thread_pool.spawn(tikv_util::init_task_local(async move {
         tikv_util::set_current_region(ctx.req.shard_id);
-        let result = local_compact(&ctx).await;
-        if let Err(err) = tx.send(result) {
-            // Send failed only when `rx` is dropped, should happen only when the server is
-            // shutting down.
-            let tag = ShardTag::from_comp_req(&ctx.req);
-            warn!("{} send error compaction result: {:?}", tag, err);
-        }
+        local_compact(&ctx).await
     }));
-    match rx.await.unwrap() {
-        Ok(cs) => {
+    match task.await {
+        Ok(Ok(cs)) => {
             let data = cs.write_to_bytes().unwrap();
             Ok(hyper::Response::builder()
                 .status(200)
                 .body(data.into())
                 .unwrap())
         }
-        Err(err) => {
+        err @ Err(_) | err @ Ok(Err(_)) => {
             let err_str = format!("{:?}", err);
             error!("compaction failed {}", err_str);
             let body = hyper::Body::from(err_str);
@@ -2377,23 +2355,17 @@ async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
             spec,
         } => match spec {
             InPlaceCompaction::DestroyRange(del_prefix) => {
-                cs.set_destroy_range(compact_destroy_range(
-                    ctx,
-                    *block_size,
-                    file_ids,
-                    del_prefix,
-                )?);
+                cs.set_destroy_range(
+                    compact_destroy_range(ctx, *block_size, file_ids, del_prefix).await?,
+                );
             }
             InPlaceCompaction::TrimOverBound => {
-                cs.set_trim_over_bound(compact_trim_over_bound(ctx, *block_size, file_ids)?);
+                cs.set_trim_over_bound(compact_trim_over_bound(ctx, *block_size, file_ids).await?);
             }
             InPlaceCompaction::TruncateTs(truncate_ts) => {
-                cs.set_truncate_ts(compact_truncate_ts(
-                    ctx,
-                    *block_size,
-                    file_ids,
-                    *truncate_ts,
-                )?);
+                cs.set_truncate_ts(
+                    compact_truncate_ts(ctx, *block_size, file_ids, *truncate_ts).await?,
+                );
             }
             InPlaceCompaction::Unknown => unreachable!(),
         },
@@ -2407,7 +2379,7 @@ async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
         }) => match spec {
             InPlaceCompaction::DestroyRange(del_prefix) => {
                 let row_tb = if !file_ids.is_empty() {
-                    compact_destroy_range(ctx, *block_size, file_ids, del_prefix)?
+                    compact_destroy_range(ctx, *block_size, file_ids, del_prefix).await?
                 } else {
                     pb::TableChange::new()
                 };
@@ -2428,7 +2400,7 @@ async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
             }
             InPlaceCompaction::TrimOverBound => {
                 let row_tb = if !file_ids.is_empty() {
-                    compact_trim_over_bound(ctx, *block_size, file_ids)?
+                    compact_trim_over_bound(ctx, *block_size, file_ids).await?
                 } else {
                     pb::TableChange::new()
                 };
@@ -2448,7 +2420,7 @@ async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
             }
             InPlaceCompaction::TruncateTs(truncate_ts) => {
                 let row_tb = if !file_ids.is_empty() {
-                    compact_truncate_ts(ctx, *block_size, file_ids, *truncate_ts)?
+                    compact_truncate_ts(ctx, *block_size, file_ids, *truncate_ts).await?
                 } else {
                     pb::TableChange::new()
                 };
@@ -2523,7 +2495,8 @@ async fn compact_destroy_range(
         opts,
         ctx.local_dir.as_ref(),
         ctx.for_restore,
-    ).await?
+    )
+    .await?
     .into_iter()
     .map(|file| (file.id(), file))
     .collect();
@@ -2532,7 +2505,7 @@ async fn compact_destroy_range(
     let mut deletes = vec![];
     let mut creates = vec![];
     let del_prefixes = DeletePrefixes::unmarshal(del_prefix, req.keyspace_id());
-    let (tx, mut rx) = mpsc::channel(req.file_ids.len());
+    let mut tasks = Vec::with_capacity(req.file_ids.len());
     for (&(id, level, cf), &new_id) in files.iter().zip(req.file_ids.iter()) {
         let mut delete = pb::TableDelete::new();
         delete.set_id(id);
@@ -2603,13 +2576,14 @@ async fn compact_destroy_range(
             let res = builder.finish(0, &mut buf);
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
-        let tx = tx.clone();
         let dfs_clone = dfs.clone();
-        dfs.get_runtime().spawn(async move {
-            if let Err(err) = tx.send(dfs_clone.create(new_id, data, opts).await).await {
-                warn!("send error create result: {:?}", err);
-            }
+        let task = dfs.get_runtime().spawn(async move {
+            dfs_clone
+                .create(new_id, data, opts)
+                .await
+                .map_err(|e| Error::DfsError(e))
         });
+        tasks.push(task);
         let mut create = pb::TableCreate::new();
         create.set_id(new_id);
         create.set_level(level);
@@ -2622,11 +2596,12 @@ async fn compact_destroy_range(
         destroy.mut_file_ids_map().push(id);
         destroy.mut_file_ids_map().push(new_id);
     }
-    for _ in &creates {
-        if let Err(err) = rx.recv().await.unwrap() {
-            return Err(err.into());
-        }
-    }
+    let results: Vec<()> = try_join_all(tasks)
+        .await
+        .map_err(|e| -> Error { box_err!("compact_destroy_range: {:?}", e) })?
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    debug_assert_eq!(creates.len(), results.len());
 
     destroy.set_table_deletes(deletes.into());
     destroy.set_table_creates(creates.into());
@@ -2671,7 +2646,8 @@ async fn compact_destroy_range_for_columnar(
         opts,
         ctx.local_dir.as_ref(),
         ctx.for_restore,
-    ).await?
+    )
+    .await?
     .into_iter()
     .map(|file| (file.id(), file))
     .collect();
@@ -2683,7 +2659,8 @@ async fn compact_destroy_range_for_columnar(
             dfs::Options::default().with_type(FileType::Schema),
             ctx.local_dir.as_ref(),
             false,
-        ).await?
+        )
+        .await?
         .pop()
         .unwrap();
         Some(SchemaFile::open(file).unwrap())
@@ -2795,7 +2772,8 @@ async fn compact_truncate_ts(
         opts,
         ctx.local_dir.as_ref(),
         ctx.for_restore,
-    ).await?
+    )
+    .await?
     .into_iter()
     .map(|file| (file.id(), file))
     .collect();
@@ -2803,7 +2781,7 @@ async fn compact_truncate_ts(
     let mut table_change = pb::TableChange::new();
     let mut deletes = vec![];
     let mut creates = vec![];
-    let (tx, mut rx) = mpsc::channel(req.file_ids.len());
+    let mut tasks = Vec::with_capacity(req.file_ids.len());
     for (&(id, level, cf), &new_id) in files.iter().zip(req.file_ids.iter()) {
         let file = table_files.remove(&id).unwrap();
         let mut delete = pb::TableDelete::new();
@@ -2876,11 +2854,14 @@ async fn compact_truncate_ts(
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
 
-        let tx = tx.clone();
         let dfs_clone = dfs.clone();
-        dfs.get_runtime().spawn(async move {
-            let _ = tx.send(dfs_clone.create(new_id, data, opts).await).await.map_err(|e| warn!("send error: {:?}", e));
+        let task = dfs.get_runtime().spawn(async move {
+            dfs_clone
+                .create(new_id, data, opts)
+                .await
+                .map_err(|e| Error::DfsError(e))
         });
+        tasks.push(task);
 
         let mut create = pb::TableCreate::new();
         create.set_id(new_id);
@@ -2895,11 +2876,12 @@ async fn compact_truncate_ts(
         table_change.mut_file_ids_map().push(new_id);
     }
 
-    for _ in &creates {
-        if let Err(err) = rx.recv().await.unwrap() {
-            return Err(err.into());
-        }
-    }
+    let results: Vec<()> = try_join_all(tasks)
+        .await
+        .map_err(|e| -> Error { box_err!("compact_truncate_ts: {:?}", e) })?
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    debug_assert_eq!(creates.len(), results.len());
 
     table_change.set_table_deletes(deletes.into());
     table_change.set_table_creates(creates.into());
@@ -2931,7 +2913,8 @@ async fn compact_truncate_ts_for_columnar(
         opts,
         ctx.local_dir.as_ref(),
         ctx.for_restore,
-    ).await?
+    )
+    .await?
     .into_iter()
     .map(|file| (file.id(), file))
     .collect();
@@ -2943,7 +2926,8 @@ async fn compact_truncate_ts_for_columnar(
             dfs::Options::default().with_type(FileType::Schema),
             ctx.local_dir.as_ref(),
             false,
-        ).await?
+        )
+        .await?
         .pop()
         .unwrap();
         Some(SchemaFile::open(file).unwrap())
@@ -3048,7 +3032,8 @@ async fn compact_trim_over_bound(
         opts,
         ctx.local_dir.as_ref(),
         ctx.for_restore,
-    ).await?
+    )
+    .await?
     .into_iter()
     .map(|file| (file.id(), file))
     .collect();
@@ -3056,7 +3041,7 @@ async fn compact_trim_over_bound(
     let mut table_change = pb::TableChange::new();
     let mut deletes = vec![];
     let mut creates = vec![];
-    let (tx, mut rx) = mpsc::channel(req.file_ids.len());
+    let mut tasks = Vec::with_capacity(req.file_ids.len());
     for (&(id, level, cf), &new_id) in files.iter().zip(req.file_ids.iter()) {
         let file = table_files.remove(&id).unwrap();
 
@@ -3125,11 +3110,14 @@ async fn compact_trim_over_bound(
             let res = builder.finish(0, &mut buf);
             (buf.into(), res.smallest, res.biggest, res.meta_offset)
         };
-        let tx = tx.clone();
         let dfs_clone = dfs.clone();
-        dfs.get_runtime().spawn(async move {
-            let _ = tx.send(dfs_clone.create(new_id, data, opts).await).await.map_err(|e| warn!("send error: {:?}", e));
+        let task = dfs.get_runtime().spawn(async move {
+            dfs_clone
+                .create(new_id, data, opts)
+                .await
+                .map_err(|e| Error::DfsError(e))
         });
+        tasks.push(task);
 
         let mut create = pb::TableCreate::new();
         create.set_id(new_id);
@@ -3144,11 +3132,12 @@ async fn compact_trim_over_bound(
         table_change.mut_file_ids_map().push(new_id);
     }
 
-    for _ in &creates {
-        if let Err(err) = rx.recv().await.unwrap() {
-            return Err(err.into());
-        }
-    }
+    let results: Vec<()> = try_join_all(tasks)
+        .await
+        .map_err(|e| -> Error { box_err!("compact_trim_over_bound: {:?}", e) })?
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    debug_assert_eq!(creates.len(), results.len());
 
     table_change.set_table_deletes(deletes.into());
     table_change.set_table_creates(creates.into());
@@ -3180,7 +3169,8 @@ async fn compact_trim_over_bound_for_columnar(
         opts,
         ctx.local_dir.as_ref(),
         ctx.for_restore,
-    ).await?
+    )
+    .await?
     .into_iter()
     .map(|file| (file.id(), file))
     .collect();
@@ -3192,7 +3182,8 @@ async fn compact_trim_over_bound_for_columnar(
             dfs::Options::default().with_type(FileType::Schema),
             ctx.local_dir.as_ref(),
             false,
-        ).await?
+        )
+        .await?
         .pop()
         .unwrap();
         Some(SchemaFile::open(file).unwrap())
@@ -3332,6 +3323,7 @@ async fn compact_trim_over_bound_for_columnar(
     Ok(table_change)
 }
 
+#[derive(Debug)]
 enum FilePersistResult {
     TableCreate(pb::TableCreate),
     BlobTableCreate(pb::BlobCreate),
@@ -3358,13 +3350,15 @@ fn persist_sst(
 
     let fs_clone = fs.clone();
     fs.get_runtime().spawn(async move {
-        let _ = tx.send(
-            fs_clone
-                .create(id, buf.into(), opts)
-                .await
-                .map(|_| FilePersistResult::TableCreate(tbl_create)),
-        ).await
-        .map_err(|e| warn!("send error: {:?}", e; "id" => id));
+        let _ = tx
+            .send(
+                fs_clone
+                    .create(id, buf.into(), opts)
+                    .await
+                    .map(|_| FilePersistResult::TableCreate(tbl_create)),
+            )
+            .await
+            .map_err(|e| warn!("{} persist_sst: {:?}", id, e));
     });
 }
 
@@ -3383,12 +3377,15 @@ fn persist_blob_table(
     blob_table_create.set_biggest(biggest.to_vec());
     let fs_clone = fs.clone();
     fs.get_runtime().spawn(async move {
-        let _ = tx.send(
-            fs_clone
-                .create(id, buf, opts)
-                .await
-                .map(|_| FilePersistResult::BlobTableCreate(blob_table_create)),
-        ).await.map_err(|e| warn!("send error: {:?}", e; "id" => id));
+        let _ = tx
+            .send(
+                fs_clone
+                    .create(id, buf, opts)
+                    .await
+                    .map(|_| FilePersistResult::BlobTableCreate(blob_table_create)),
+            )
+            .await
+            .map_err(|e| warn!("{} persist_blob_table: {:?}", id, e));
     });
 }
 
@@ -3409,13 +3406,15 @@ fn persist_columnar_file(
     columnar_create.set_meta_offset(meta_offset as u32);
     let fs_clone = fs.clone();
     fs.get_runtime().spawn(async move {
-        let _ = tx.send(
-            fs_clone
-                .create(id, buf.into(), opts.with_type(FileType::Columnar))
-                .await
-                .map(|_| columnar_create),
-        ).await
-        .map_err(|err| warn!("send error: {:?}", err));
+        let _ = tx
+            .send(
+                fs_clone
+                    .create(id, buf.into(), opts.with_type(FileType::Columnar))
+                    .await
+                    .map(|_| columnar_create),
+            )
+            .await
+            .map_err(|e| warn!("{} persist_columnar_file: {:?}", id, e));
     });
 }
 
@@ -3682,7 +3681,8 @@ async fn l0_compact_v3(
         opts,
         ctx.local_dir.as_ref(),
         ctx.for_restore,
-    ).await?;
+    )
+    .await?;
     let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
     l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
     let mut comp = pb::Compaction::new();
@@ -3706,7 +3706,8 @@ async fn l0_compact_v3(
             opts,
             ctx.local_dir.as_ref(),
             ctx.for_restore,
-        ).await?;
+        )
+        .await?;
         let mut l1_tbls = files_to_tables(l1_files, ctx.encryption_key.clone());
         l1_tbls.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
         let mut iters: Vec<Box<dyn table::Iterator>> = vec![];
@@ -3758,7 +3759,8 @@ async fn l1_plus_compact_v3(
         opts,
         ctx.local_dir.as_ref(),
         ctx.for_restore,
-    ).await?;
+    )
+    .await?;
     let mut upper_tables = files_to_tables(upper_files, ctx.encryption_key.clone());
     upper_tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
     let lower_files = load_table_files(
@@ -3767,7 +3769,8 @@ async fn l1_plus_compact_v3(
         opts,
         ctx.local_dir.as_ref(),
         ctx.for_restore,
-    ).await?;
+    )
+    .await?;
     let mut lower_tables = files_to_tables(lower_files, ctx.encryption_key.clone());
     lower_tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
     let upper_iter = Box::new(ConcatIterator::new_with_tables(upper_tables, false, false));
@@ -3815,7 +3818,8 @@ async fn major_compact_v3(
         opts,
         ctx.local_dir.as_ref(),
         ctx.for_restore,
-    ).await?;
+    )
+    .await?;
     let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
     l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
     l0_tbls.iter().for_each(|tbl| {
@@ -3850,7 +3854,8 @@ async fn major_compact_v3(
                     opts,
                     ctx.local_dir.as_ref(),
                     ctx.for_restore,
-                ).await?;
+                )
+                .await?;
                 let mut tables = files_to_tables(files, ctx.encryption_key.clone());
                 tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
                 let level_concat_iter =
@@ -4053,7 +4058,8 @@ async fn columnar_major_compact(
         dfs::Options::default().with_type(FileType::Schema),
         ctx.local_dir.as_ref(),
         false,
-    ).await?
+    )
+    .await?
     .pop()
     .unwrap();
     let schema_file = SchemaFile::open(schema_file_data)?;
@@ -4064,7 +4070,8 @@ async fn columnar_major_compact(
         opts,
         ctx.local_dir.as_ref(),
         ctx.for_restore,
-    ).await?;
+    )
+    .await?;
     let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
     l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
     let mut tbls = vec![];
@@ -4088,7 +4095,8 @@ async fn columnar_major_compact(
             opts,
             ctx.local_dir.as_ref(),
             ctx.for_restore,
-        ).await?;
+        )
+        .await?;
         let mut tables = files_to_tables(files, ctx.encryption_key.clone());
         tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
         tables.iter().for_each(|tbl| {
@@ -4179,8 +4187,12 @@ async fn convert_row_file_to_columnar_file(
         .with_shard(ctx.req.shard_id, ctx.req.shard_ver);
     let schema_file_id = columnar_compaction.schema_file_id;
     let schema_file_data = {
-        let _enter = ctx.dfs.get_runtime().enter();
-        ctx.dfs.read_file(schema_file_id, opts).await?
+        let dfs = ctx.dfs.clone();
+        ctx.dfs
+            .get_runtime()
+            .spawn(async move { dfs.read_file(schema_file_id, opts).await })
+            .await
+            .map_err(|e| -> Error { box_err!("read schema file: {:?}", e) })??
     };
     let schema_file = SchemaFile::open(Arc::new(InMemFile::new(schema_file_id, schema_file_data)))?;
     let l0_ids: Vec<u64> = columnar_compaction
@@ -4195,7 +4207,8 @@ async fn convert_row_file_to_columnar_file(
         opts,
         ctx.local_dir.as_ref(),
         ctx.for_restore,
-    ).await?;
+    )
+    .await?;
     let l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
     let smallest = l0_tbls.iter().map(|l0| l0.smallest()).min().unwrap();
     let biggest = l0_tbls.iter().map(|l0| l0.biggest()).max().unwrap();
@@ -4296,7 +4309,8 @@ async fn compact_columnar_l0_files(
         dfs::Options::default().with_type(FileType::Schema),
         ctx.local_dir.as_ref(),
         false,
-    ).await?
+    )
+    .await?
     .pop()
     .unwrap();
     let schema_file = SchemaFile::open(schema_file_data)?;
@@ -4327,7 +4341,8 @@ async fn compact_columnar_l0_files(
         opts,
         ctx.local_dir.as_ref(),
         false,
-    )?;
+    )
+    .await?;
     let col_tbls = files_to_columnar_tables(col_files);
     let snap_version = col_tbls
         .iter()
@@ -4355,7 +4370,7 @@ async fn compact_columnar_l0_files(
         Some(snap_version),
         ctx.encryption_key.clone(),
     );
-    let (tx, rx) = mpsc::bounded(ctx.req.file_ids.len());
+    let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
     let mut cnt = 0;
     for table_id in overlap_tables {
         let schema = schema_file.get_table(table_id).unwrap();
@@ -4399,7 +4414,7 @@ async fn compact_columnar_l0_files(
     let tbl_changes = ret.mut_columnar_change();
     let mut errors = vec![];
     for _ in 0..cnt {
-        match rx.recv().unwrap() {
+        match rx.recv().await.unwrap() {
             Err(err) => errors.push(err),
             Ok(col_create) => {
                 tbl_changes.mut_columnar_creates().push(col_create);
@@ -4432,7 +4447,8 @@ async fn compact_columnar_l1_files(
         dfs::Options::default().with_type(FileType::Schema),
         ctx.local_dir.as_ref(),
         false,
-    )?
+    )
+    .await?
     .pop()
     .unwrap();
     let schema_file = SchemaFile::open(schema_file_data)?;
@@ -4458,7 +4474,8 @@ async fn compact_columnar_l1_files(
         opts,
         ctx.local_dir.as_ref(),
         false,
-    )?;
+    )
+    .await?;
     if l1_tbl_files.is_empty() {
         return Ok(ret);
     }
@@ -4478,7 +4495,8 @@ async fn compact_columnar_l1_files(
         opts,
         ctx.local_dir.as_ref(),
         false,
-    )?;
+    )
+    .await?;
     let mut l2_tbls = files_to_columnar_tables(l2_tbl_files);
     l2_tbls.sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()));
     for tbl in &l2_tbls {
@@ -4502,7 +4520,7 @@ async fn compact_columnar_l1_files(
         None,
         ctx.encryption_key.clone(),
     );
-    let (tx, rx) = mpsc::bounded(ctx.req.file_ids.len());
+    let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
     let mut cnt = 0;
     for table_id in overlap_tables {
         let schema = schema_file.get_table(table_id).unwrap();
@@ -4549,7 +4567,7 @@ async fn compact_columnar_l1_files(
     let tbl_changes = ret.mut_columnar_change();
     let mut errors = vec![];
     for _ in 0..cnt {
-        match rx.recv().unwrap() {
+        match rx.recv().await.unwrap() {
             Err(err) => errors.push(err),
             Ok(col_create) => {
                 tbl_changes.mut_columnar_creates().push(col_create);
@@ -4579,7 +4597,8 @@ async fn update_vector_index(
         dfs::Options::default().with_type(FileType::Schema),
         ctx.local_dir.as_ref(),
         false,
-    )?
+    )
+    .await?
     .pop()
     .unwrap();
     let schema_file = SchemaFile::open(schema_file_data)?;
@@ -4614,7 +4633,8 @@ async fn update_vector_index(
         opts,
         ctx.local_dir.as_ref(),
         false,
-    )?;
+    )
+    .await?;
     let mut columnar_files = vec![];
     for file in files {
         let columnar_file = ColumnarFile::open(file)?;
@@ -4714,7 +4734,7 @@ pub(crate) enum CompactMsg {
 
 pub(crate) struct CompactRunner {
     engine: Engine,
-    rx: mpsc::Receiver<CompactMsg>,
+    rx: tikv_util::mpsc::Receiver<CompactMsg>,
     /// task_id is the identity of each compaction job.
     ///
     /// When a shard is set to inactive, all the compaction jobs of this shard
@@ -4741,7 +4761,7 @@ pub(crate) struct CompactRunner {
 }
 
 impl CompactRunner {
-    pub(crate) fn new(engine: Engine, rx: mpsc::Receiver<CompactMsg>) -> Self {
+    pub(crate) fn new(engine: Engine, rx: tikv_util::mpsc::Receiver<CompactMsg>) -> Self {
         let thread_pool = tokio::runtime::Builder::new_multi_thread()
             .thread_name("compact-runner")
             .worker_threads(engine.opts.num_compactors)
