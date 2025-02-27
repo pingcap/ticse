@@ -151,7 +151,6 @@ impl DerefMut for RefStore {
 #[derive(Clone)]
 pub struct ClusterClientOptions {
     pub with_lock_resolver: bool,
-    pub api_version: Option<kvrpcpb::ApiVersion>,
     pub txn_file_max_chunk_size: Option<usize>,
 }
 
@@ -159,7 +158,6 @@ impl Default for ClusterClientOptions {
     fn default() -> Self {
         Self {
             with_lock_resolver: true,
-            api_version: None,
             txn_file_max_chunk_size: None,
         }
     }
@@ -180,9 +178,6 @@ pub struct ClusterClient {
     // So we need the `Option<Box>` to resolve circular dependency.
     // TODO: separate methods of RPCs (kv_xxx) from ClusterClient.
     pub(crate) lock_resolver: Option<Box<LockResolver>>,
-
-    // Set as `None` to auto-detect the API version.
-    pub api_version: Option<kvrpcpb::ApiVersion>,
 
     pub(crate) txn_file_helper: Option<Arc<TxnFileHelper>>,
 }
@@ -258,7 +253,6 @@ impl Clone for ClusterClient {
                 max_ts: Default::default(),
                 async_commit: self.async_commit,
                 lock_resolver: None,
-                api_version: self.api_version,
                 txn_file_helper: self.txn_file_helper.clone(),
             }
         };
@@ -1366,30 +1360,12 @@ impl ClusterClient {
         }
         let (region, peer) = self.get_peer_for_request(region_id, options).unwrap();
         let mut ctx = Context::new();
-        ctx.set_api_version(self.api_version.unwrap_or_else(|| api_version_of_key(key)));
+        ctx.set_api_version(api_version_of_key(key));
         ctx.set_region_id(region_id);
         ctx.set_region_epoch(region.epoch.clone());
         ctx.set_peer(peer.clone());
         ctx.set_replica_read(options.replica_read());
         Some(ctx)
-    }
-
-    pub fn detect_api_version(&mut self, key: &[u8]) {
-        // self.api_version.get_or_insert_with(|| {
-        //     let keyspace_id =
-        // ApiV2::get_u32_keyspace_id_by_key(key).unwrap_or_default();
-        //     api_version_of_keyspace(keyspace_id)
-        // });
-        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(key).unwrap_or_default();
-        self.for_keyspace(keyspace_id);
-    }
-
-    pub fn for_keyspace(&mut self, keyspace_id: u32) {
-        self.api_version = Some(api_version_of_keyspace(keyspace_id));
-    }
-
-    pub fn auto_detect_api_version(&mut self) {
-        self.api_version = None;
     }
 
     pub fn split(&mut self, key: &[u8]) {
@@ -1706,7 +1682,6 @@ impl ClusterClient {
         let timeout = Duration::from_secs(15);
         let mut tag = ShardTag::default();
         let mut store_id_errors = vec![];
-        // self.detect_api_version(key);
         while start_time.saturating_elapsed() < timeout {
             let region_id = self.get_region_id(key);
             let ctx = self.new_rpc_ctx_opt(region_id, key, options);
@@ -2482,21 +2457,6 @@ impl TxnMutations {
                 req.set_is_txn_file(true);
             }
         }
-    }
-}
-
-fn api_version_of_keyspace(keyspace_id: u32) -> kvrpcpb::ApiVersion {
-    if keyspace_id == 0 {
-        kvrpcpb::ApiVersion::V1
-    } else {
-        kvrpcpb::ApiVersion::V2
-    }
-}
-
-fn api_version_of_region<R: RegionLike>(region: &R) -> kvrpcpb::ApiVersion {
-    match ApiV2::parse_key_mode(region.start_key()) {
-        KeyMode::Txn | KeyMode::Raw => kvrpcpb::ApiVersion::V2,
-        _ => kvrpcpb::ApiVersion::V1,
     }
 }
 

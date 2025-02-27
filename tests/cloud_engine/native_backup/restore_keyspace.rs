@@ -178,7 +178,6 @@ fn test_restore_keyspace_opt(options: TestRestoreKeyspaceOptions) {
 
     // Import basic data.
     for keyspace_id in 0..KEYSPACE_COUNT as u32 {
-        client.for_keyspace(keyspace_id);
         client.put_kv(
             0..BASIC_DATA_COUNT,
             gen_keyspace_key(keyspace_id),
@@ -239,9 +238,6 @@ fn test_restore_keyspace_impl(
     step!("case: {}:{}", case_idx, loop_idx);
     let mut rng = rand::thread_rng();
     let mut client = cluster.new_client();
-    client.for_keyspace(keyspace_id);
-    let mut client_verify = cluster.new_client();
-    client_verify.auto_detect_api_version();
     let i_to_key = gen_keyspace_key(keyspace_id);
     let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
 
@@ -288,7 +284,7 @@ fn test_restore_keyspace_impl(
             i_to_val(PRE_PITR_DATA_LEN),
         );
         step!("another writes for pitr done");
-        client_verify.verify_data_with_ref_store();
+        client.verify_data_with_ref_store();
         Some(ts.into_inner())
     } else {
         None
@@ -305,9 +301,9 @@ fn test_restore_keyspace_impl(
             i_to_val(PRE_BACKUP_DATA_LEN),
         );
         step!("another writes done");
-        client_verify.verify_data_with_ref_store();
+        client.verify_data_with_ref_store();
         assert!(
-            client_verify
+            client
                 .verify_data_with_given_ref_store(
                     &origin_ref_store,
                     None,
@@ -334,7 +330,7 @@ fn test_restore_keyspace_impl(
         )
         .expect("backup::backup_cluster");
         info!("backup_cluster result: {:?}", backup_meta);
-        client_verify.verify_data_with_ref_store();
+        client.verify_data_with_ref_store();
         step!("backup done");
 
         backup_meta
@@ -380,9 +376,9 @@ fn test_restore_keyspace_impl(
     // Put another data.
     client.put_kv(0..data_count, &i_to_key, i_to_val(POST_BACKUP_DATA_LEN));
     step!("another writes done");
-    client_verify.verify_data_with_ref_store();
+    client.verify_data_with_ref_store();
     assert!(
-        client_verify
+        client
             .verify_data_with_given_ref_store(&origin_ref_store, None, &RequestOptions::default())
             .is_err(),
         "case: {}:{}",
@@ -454,7 +450,7 @@ fn test_restore_keyspace_impl(
         let mut verify_res = vec![];
         for (range, opt) in verify_options {
             verify_res.push(
-                client_verify
+                client
                     .verify_data_with_given_ref_store(&origin_ref_store, range, &opt)
                     .unwrap(),
             );
@@ -483,7 +479,7 @@ fn test_restore_keyspace_impl(
         .unwrap();
         step!("restore (pitr on restored data) done");
 
-        let verify_res = client_verify
+        let verify_res = client
             .verify_data_with_given_ref_store(
                 &ref_store_pitr,
                 Some((&keyspace_start, &keyspace_end)),
@@ -503,10 +499,9 @@ fn test_restore_keyspace_impl(
         } else {
             BASIC_DATA_COUNT
         };
-        client.for_keyspace(id);
         client.put_kv(0..count, gen_keyspace_key(id), i_to_val(FINAL_DATA_LEN));
     }
-    client_verify.verify_data_with_ref_store();
+    client.verify_data_with_ref_store();
     step!("verify more writes done");
 }
 
@@ -562,7 +557,6 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
     cluster.wait_pd_region_count(KEYSPACE_COUNT + 2);
 
     for keyspace_id in 0..KEYSPACE_COUNT as u32 {
-        client.for_keyspace(keyspace_id);
         let i_to_key = gen_keyspace_key(keyspace_id);
 
         // To make secondary keys in another region.
@@ -620,9 +614,6 @@ fn test_restore_archived_keyspace_impl(
         txn_file_max_chunk_size: Some(1024),
         ..Default::default()
     });
-    client.for_keyspace(keyspace_id);
-    let mut client_verify = cluster.new_client();
-    client_verify.auto_detect_api_version();
     let i_to_key = gen_keyspace_key(keyspace_id);
 
     let backup_config = backup::BackupConfig {
@@ -678,9 +669,9 @@ fn test_restore_archived_keyspace_impl(
             .unwrap();
         step!("write done on {}", date_time.date());
 
-        client_verify.verify_data_with_ref_store();
+        client.verify_data_with_ref_store();
         assert!(
-            client_verify
+            client
                 .verify_data_with_given_ref_store(&last_ref_store, None, &RequestOptions::default())
                 .is_err(),
             "case: {}:{}:{}",
@@ -873,7 +864,7 @@ fn test_restore_archived_keyspace_impl(
             let mut verify_res = vec![];
             for (range, opt) in verify_options {
                 verify_res.push(
-                    client_verify
+                    client
                         .verify_data_with_given_ref_store(&ref_store_list[idx], range, &opt)
                         .unwrap(),
                 );
@@ -895,11 +886,10 @@ fn test_restore_archived_keyspace_impl(
         } else {
             BASIC_DATA_COUNT
         };
-        client.for_keyspace(id);
         client.put_kv(0..count, gen_keyspace_key(id), i_to_val(FINAL_DATA_LEN));
     }
-    client_verify.verify_data_with_ref_store();
-    step!("verify more writes done");
+    let verify_res = client.verify_data_with_ref_store();
+    step!("verify more writes done, verify result: {:?}", verify_res);
 }
 
 /// This test is to verify that `restore_keyspace` can resolve locks.
