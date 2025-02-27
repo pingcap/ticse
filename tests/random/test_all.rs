@@ -412,6 +412,7 @@ fn prepare_cluster(
     let mut data_keys = vec![];
     for _ in 0..initial_keyspace_count {
         // New keyspace must allocated by keyspace manager to avoid conflicts.
+        // TODO: test for default keyspace.
         let keyspace_id = cluster.keyspace_manager().new_keyspace_id(1);
         keyspaces.push(keyspace_id);
         keys.push(ApiV2::get_txn_keyspace_prefix(keyspace_id));
