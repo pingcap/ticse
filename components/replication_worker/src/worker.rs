@@ -14,7 +14,6 @@ use std::{
 };
 
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
-use bytes::Bytes;
 use cdc::{CdcEvent, Conn, ConnId};
 use futures::executor::block_on;
 use grpcio::{ChannelBuilder, EnvBuilder, ServerBuilder};
@@ -23,7 +22,7 @@ use hyper::http;
 use kvengine::{
     dfs::{Dfs, S3Fs},
     table::InnerKey,
-    Shard, UserMeta, LOCK_CF,
+    Shard, UserMeta, GLOBAL_SHARD_END_KEY, LOCK_CF,
 };
 use kvproto::{
     cdcpb::{
@@ -64,16 +63,36 @@ struct TaskContext {
     resolver: Resolver,
 }
 
+/// information about a ChangeDataRequest.
+struct RequestInfo {
+    conn_id: ConnId,
+    start_key: Vec<u8>,
+    end_key: Vec<u8>,
+}
+
+impl RequestInfo {
+    fn in_range(&self, key: &[u8]) -> bool {
+        key >= self.start_key.as_slice() && key < self.end_key.as_slice()
+    }
+}
+
 #[derive(Default)]
 struct RegionChange {
     keyspace_id: u32,
-    requests: HashMap<u64, ConnId>,
+    requests: HashMap<u64, RequestInfo>,
     events: Vec<Event>,
 }
 
 impl RegionChange {
-    fn add(&mut self, request_id: u64, conn_id: ConnId) {
-        self.requests.insert(request_id, conn_id);
+    fn add(&mut self, request: &ChangeDataRequest, conn_id: ConnId) {
+        let request_id = request.get_request_id();
+        let (start_key, end_key) = build_request_range(request);
+        let request_info = RequestInfo {
+            conn_id,
+            start_key,
+            end_key,
+        };
+        self.requests.insert(request_id, request_info);
     }
 }
 
@@ -311,7 +330,7 @@ impl ReplicationWorker {
         let conn = self.conns.get(&conn_id).unwrap();
         let region_changes = self.region_changes.entry(region_id).or_default();
         region_changes.keyspace_id = keyspace_id;
-        region_changes.add(request_id, conn_id);
+        region_changes.add(&request, conn_id);
         self.conn_regions
             .entry(conn_id)
             .or_default()
@@ -334,10 +353,10 @@ impl ReplicationWorker {
                 .unbounded_send(CdcEvent::Event(new_event), false)?;
             Ok(())
         };
-        let (start_key, end_key) = build_iterator_range(keyspace_id, &request);
+        let (start_key, end_key) = build_request_range_for_keyspace(keyspace_id, &request);
         // scan locks for resolver to track.
         let mut lock_iter = snap_access.new_iterator(LOCK_CF, false, false, None, false);
-        lock_iter.set_range(start_key.clone(), end_key.clone());
+        lock_iter.set_range(start_key.clone().into(), end_key.clone().into());
         while lock_iter.valid() {
             let mut event_row = EventRow::new();
             let lock_key = lock_iter.key();
@@ -430,7 +449,7 @@ impl ReplicationWorker {
         if let Some(conn_regions) = self.conn_regions.remove(&conn_id) {
             for region_id in conn_regions {
                 if let Some(region_change) = self.region_changes.get_mut(&region_id) {
-                    region_change.requests.retain(|_, &mut v| v != conn_id);
+                    region_change.requests.retain(|_, v| v.conn_id != conn_id);
                     if region_change.requests.is_empty() {
                         self.region_changes.remove(&region_id);
                         self.registered.wl().remove(&region_id);
@@ -474,15 +493,25 @@ impl ReplicationWorker {
         for (&region_id, region_change) in &mut self.region_changes {
             if !region_change.events.is_empty() {
                 let events = mem::take(&mut region_change.events);
-                for (&request_id, conn_id) in &region_change.requests {
-                    let conn = self.conns.get(conn_id).unwrap();
+                for (&request_id, req_info) in &region_change.requests {
+                    let conn = self.conns.get(&req_info.conn_id).unwrap();
                     for event in &events {
-                        let mut event = event.clone();
-                        event.set_request_id(request_id);
-                        event.set_region_id(region_id);
-                        info!("send event {:?}", event);
+                        let mut event_to_send = Event::new();
+                        if event.has_entries() {
+                            let entries_to_send = event_to_send.mut_entries().mut_entries();
+                            for entry in event.get_entries().get_entries() {
+                                if req_info.in_range(entry.get_key()) {
+                                    entries_to_send.push(entry.clone());
+                                }
+                            }
+                        } else {
+                            event_to_send = event.clone();
+                        }
+                        event_to_send.set_request_id(request_id);
+                        event_to_send.set_region_id(region_id);
+                        info!("send event {:?}", event_to_send);
                         conn.get_sink()
-                            .unbounded_send(CdcEvent::Event(event), false)
+                            .unbounded_send(CdcEvent::Event(event_to_send), false)
                             .unwrap();
                     }
                 }
@@ -494,12 +523,12 @@ impl ReplicationWorker {
         for (&region_id, region_change) in &mut self.region_changes {
             if let Some(task_ctx) = self.tasks.get_mut(&region_change.keyspace_id) {
                 let ts = task_ctx.resolver.resolved_ts();
-                for (&request_id, conn_id) in &region_change.requests {
+                for (&request_id, req_info) in &region_change.requests {
                     let mut resolved_ts = ResolvedTs::default();
                     resolved_ts.set_regions(vec![region_id]);
                     resolved_ts.set_request_id(request_id);
                     resolved_ts.set_ts(ts.into_inner());
-                    let conn = self.conns.get(conn_id).unwrap();
+                    let conn = self.conns.get(&req_info.conn_id).unwrap();
                     conn.get_sink()
                         .unbounded_send(CdcEvent::ResolvedTs(resolved_ts), false)
                         .unwrap();
@@ -739,22 +768,28 @@ impl ReplicationWorker {
     }
 }
 
-fn build_iterator_range(keyspace_id: u32, request: &ChangeDataRequest) -> (Bytes, Bytes) {
-    let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
-    let mut start_key = keyspace_prefix.clone();
+fn build_request_range(request: &ChangeDataRequest) -> (Vec<u8>, Vec<u8>) {
     let mut encoded_start_key = request.get_start_key();
-    let raw_start_key = decode_bytes(&mut encoded_start_key, false).unwrap_or_default();
-    start_key.extend_from_slice(&raw_start_key);
+    let start_key = decode_bytes(&mut encoded_start_key, false).unwrap_or_default();
     let end_key = if request.get_end_key().is_empty() {
-        ApiV2::get_keyspace_prefix_by_id(keyspace_id + 1)
+        GLOBAL_SHARD_END_KEY.to_vec()
     } else {
-        let mut end_key = keyspace_prefix.clone();
         let mut encoded_end_key = request.get_end_key();
-        let raw_end_key = decode_bytes(&mut encoded_end_key, false).unwrap_or_default();
-        end_key.extend_from_slice(&raw_end_key);
-        end_key
+        decode_bytes(&mut encoded_end_key, false).unwrap_or_default()
     };
-    (start_key.into(), end_key.into())
+    (start_key, end_key)
+}
+
+fn build_request_range_for_keyspace(
+    keyspace_id: u32,
+    request: &ChangeDataRequest,
+) -> (Vec<u8>, Vec<u8>) {
+    let (start_key, end_ekey) = build_request_range(request);
+    let mut prepended_start_key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    prepended_start_key.extend_from_slice(&start_key);
+    let mut prepended_end_key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    prepended_end_key.extend_from_slice(&end_ekey);
+    (prepended_start_key, prepended_end_key)
 }
 
 fn keyspace_prefix_len(keyspace_id: u32) -> usize {
