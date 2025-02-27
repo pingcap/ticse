@@ -9,6 +9,7 @@ use protobuf::Message;
 use slog_global::info;
 
 use crate::{
+    metrics::*,
     table::{self, memtable, InnerKey, TxnFile},
     util::TxnFileRefPropertyHelper,
     *,
@@ -103,6 +104,14 @@ impl WriteBatch {
         num
     }
 
+    pub fn size(&self) -> usize {
+        let mut size = 0;
+        for wb in &self.cf_batches {
+            size += wb.size();
+        }
+        size
+    }
+
     pub fn reset(&mut self, shard_id: u64) {
         for wb in &mut self.cf_batches {
             wb.reset();
@@ -157,6 +166,10 @@ impl Engine {
     }
 
     pub fn write(&self, wb: &mut WriteBatch) -> u64 {
+        let _t = ENGINE_WRITE_DURATION.start_timer();
+        ENGINE_WRITE_FLOW.keys.observe(wb.num_entries() as f64);
+        ENGINE_WRITE_FLOW.bytes.observe(wb.size() as f64);
+
         let shard = self.get_shard(wb.shard_id).unwrap_or_else(|| {
             let tag = ShardTag::new(self.get_engine_id(), IdVer::new(wb.shard_id, 0));
             panic!("{} unable to get shard", tag);
