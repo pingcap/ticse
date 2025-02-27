@@ -148,7 +148,7 @@ impl ReplicationWorker {
             .block_on(get_latest_backup_meta(&ctx.fs, cluster_id))
             .unwrap();
         let backup_ts = TimeStamp::new(cluster_backup.backup_ts);
-        let merged_engine = MergedEngine::new(ctx.clone(), cluster_backup);
+        let merged_engine = MergedEngine::new(ctx.clone(), cluster_backup).ok()?;
         let mut apply_ctx = ApplyContext::new(merged_engine.get_kv(), None);
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let registered = Arc::new(RwLock::new(HashSet::new()));
