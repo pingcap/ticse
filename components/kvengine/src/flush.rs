@@ -19,7 +19,7 @@ use tikv_util::{
     time::{monotonic_raw_now, timespec_to_ns},
     Either,
 };
-use tokio::sync::mpsc::{channel, unbounded_channel};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender as Sender};
 
 use crate::{
     table::{
@@ -113,7 +113,7 @@ impl InitialFlush {
 
 impl Engine {
     pub(crate) fn run_flush_worker(&self, rx: mpsc::Receiver<FlushMsg>) {
-        let concurrency = (SysQuota::cpu_cores_quota() as usize / 3).max(1);
+        let concurrency = (SysQuota::cpu_cores_quota() as usize / 3).max(2);
         let pool = tokio::runtime::Builder::new_multi_thread()
             .thread_name("flush-worker")
             .worker_threads(concurrency)
@@ -173,9 +173,9 @@ impl Engine {
             return Ok(cs);
         }
         let num_l0s = results.len();
-        let (tx, mut rx) = channel(num_l0s);
+        let (tx, mut rx) = unbounded_channel();
         for (l0_create, data) in results {
-            self.persist_table(l0_create, data, Sender::Bounded(tx.clone()), task.id_ver);
+            self.persist_table(l0_create, data, tx.clone(), task.id_ver);
         }
         let mut errs = vec![];
         for _ in 0..num_l0s {
@@ -346,7 +346,7 @@ impl Engine {
         for m in &flush.mem_tbls {
             let results = self.build_l0_tables(m, &task).await;
             for (l0_create, data) in results {
-                self.persist_table(l0_create, data, Sender::Unbounded(tx.clone()), task.id_ver);
+                self.persist_table(l0_create, data, tx.clone(), task.id_ver);
                 send_cnt += 1;
             }
         }
@@ -516,29 +516,15 @@ impl Engine {
                 )
                 .await;
             if let Err(e) = res {
-                tx.send(Err(e.into())).await;
+                let _ = tx
+                    .send(Err(e.into()))
+                    .map_err(|e| warn!("{} send error {:?}", id_ver, e));
                 return;
             }
-            tx.send(Ok(l0_create)).await;
+            let _ = tx
+                .send(Ok(l0_create))
+                .map_err(|e| warn!("{} send error {:?}", id_ver, e));
         });
-    }
-}
-
-pub(crate) enum Sender<T> {
-    Bounded(tokio::sync::mpsc::Sender<T>),
-    Unbounded(tokio::sync::mpsc::UnboundedSender<T>),
-}
-
-impl<T> Sender<T> {
-    pub async fn send(&self, t: T) {
-        let res = match self {
-            Sender::Bounded(sender) => sender.send(t).await,
-            Sender::Unbounded(sender) => sender.send(t),
-        };
-        if let Err(err) = res {
-            // Should happen only when the FlushWorker has been dropped.
-            warn!("flush worker: send failed {}", err);
-        }
     }
 }
 
