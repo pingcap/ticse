@@ -250,10 +250,7 @@ impl CompactionClient {
         } else {
             let mut retry_cnt = 0;
             loop {
-                match self
-                    .remote_compact(&req, &remote_compactor.remote_url)
-                    .await
-                {
+                match self.remote_compact(req, &remote_compactor.remote_url).await {
                     result @ Ok(_) => break result,
                     Err(e @ IncompatibleRemoteCompactor { .. }) => {
                         if self.allow_fallback_local {
