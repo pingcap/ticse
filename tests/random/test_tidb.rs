@@ -117,8 +117,7 @@ pub(crate) const MEMORY_CAPACITY_RATIO: f64 = 0.8; // Reserve 20% memory for PD,
 
 #[test]
 fn test_random_with_tidb() {
-    // let _logger_guard = test_util::init_log_for_test_async();
-    test_util::init_log_for_test();
+    let _logger_guard = test_util::init_log_for_test_async();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(4)

@@ -358,7 +358,7 @@ impl SchemaManager {
                     tokio::time::sleep(self_clone.config.keyspace_refresh_interval.0).await;
                     continue;
                 }
-                info!("schema manager: keyspace stats: {:?}", keyspace_stats);
+                debug!("schema manager: keyspace stats: {:?}", keyspace_stats);
                 // Refresh keyspaces schema version.
                 if let Err(e) = self_clone
                     .refresh_keyspace_schema(&keyspace_stats, &stores)
@@ -435,7 +435,7 @@ impl SchemaManager {
             // applied to kvengine.
             if let Ok(Some(schema_file)) = &local_schema_file {
                 let cur_restore_version = schema_file.get_restore_version();
-                info!(
+                debug!(
                     "keyspace_id: {}, schema_file_id: {}, schema_version: {}, restore_version: {}",
                     keyspace_id,
                     schema_file.get_file_id(),
@@ -483,7 +483,7 @@ impl SchemaManager {
                 schema::sync_schema(kv_getter, kv_scanner, keyspace_id, cur_schema_version)
                     .await
                     .map_err(|e| crate::error::Error::SchemaError(e))?;
-            info!(
+            debug!(
                 "schema_version: {}, table_infos: {:?}, cur_schema_version: {:?}",
                 schema_version, table_infos, cur_schema_version
             );
@@ -492,7 +492,7 @@ impl SchemaManager {
                 if cur_schema_version < checked_schema_version
                     && checked_schema_version == schema_version
                 {
-                    info!(
+                    debug!(
                         "skip checked schema_version, keyspace_id: {} cur_schema_version: {} checked_schema_version: {}",
                         keyspace_id, cur_schema_version, checked_schema_version
                     );
@@ -514,13 +514,12 @@ impl SchemaManager {
                     .map(|s| s.schema_restore_version)
                     .max()
                     .unwrap_or(0);
-                info!(
-                    "schema need to be rebuilt, keyspace: {} cur_schema_version: {} schema_version: {} schema_restore_version: {}, table_infos: {:?}",
-                    keyspace_id,
-                    cur_schema_version,
-                    schema_version,
-                    schema_restore_version,
-                    table_infos,
+                info!("schema need to be rebuilt";
+                    "keyspace" => keyspace_id,
+                    "cur_schema_version" => cur_schema_version,
+                    "schema_version" => schema_version,
+                    "schema_restore_version" => schema_restore_version,
+                    "table_infos" => ?table_infos,
                 );
                 // 3. Build the schema file and upload to S3.
                 let schemas = self.build_new_schema(
@@ -529,7 +528,7 @@ impl SchemaManager {
                     schema_version,
                     table_infos,
                 );
-                info!("build new schema"; "schemas" => ?schemas, "keyspace_id" => keyspace_id, "cur_schema_version" => cur_schema_version, "schema_version" => schema_version);
+                debug!("build new schema"; "schemas" => ?schemas, "keyspace_id" => keyspace_id, "cur_schema_version" => cur_schema_version, "schema_version" => schema_version);
                 if schemas.is_none() {
                     continue;
                 }

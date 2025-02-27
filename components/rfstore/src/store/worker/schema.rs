@@ -11,7 +11,9 @@ use kvengine::{
 };
 use kvproto::{metapb, metapb::Region};
 use schema::schema::StorageClass;
-use tikv_util::{codec::bytes::encode_bytes, info, time::Instant, warn, worker::Runnable, Either};
+use tikv_util::{
+    codec::bytes::encode_bytes, debug, info, time::Instant, warn, worker::Runnable, Either,
+};
 
 use crate::{
     store::{Callback, CasualMessage, PeerMsg, PeerTag, RegionIdVer, StoreMsg},
@@ -81,7 +83,7 @@ impl SchemaRunner {
             .get_shard_with_ver(region.get_id(), region.get_region_epoch().version)
         {
             if let Some(schema_file) = shard.get_schema_file() {
-                info!("{} handle storage class", tag; "schema_file" => ?schema_file);
+                debug!("{} handle storage class", tag; "schema_file" => ?schema_file);
                 if schema_version != schema_file.get_version() {
                     return;
                 }
@@ -100,7 +102,8 @@ impl SchemaRunner {
                         let start_time = Instant::now_coarse();
                         if self.update_storage_class(&tag, &shard, sc, schema_version) {
                             shard.set_checked_schema_ver(schema_version);
-                            info!("{} update storage class succeed", tag; "sc" => ?sc, "schema_version" => schema_version, "takes" => ?start_time.saturating_elapsed());
+                            info!("{} update storage class succeed", tag;
+                                "sc" => ?sc, "schema_version" => schema_version, "takes" => ?start_time.saturating_elapsed());
                         }
                     }
                     Either::Right(table_inner_keys) => {

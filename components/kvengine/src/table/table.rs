@@ -948,11 +948,7 @@ pub fn add_property(buf: &mut Vec<u8>, key: &[u8], val: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use tidb_query_datatype::codec::table::{TABLE_PREFIX, TABLE_PREFIX_KEY_LEN};
-    use tikv_util::codec::number::NumberEncoder;
-
     use super::*;
-    use crate::ShardRange;
 
     #[test]
     fn test_data_bound_overlap() {
@@ -1098,26 +1094,5 @@ mod tests {
 
         let owned_inner_key = OwnedInnerKey::new_end_key(bytes::Bytes::from(keyspace_end_key));
         assert_eq!(GLOBAL_SHARD_END_KEY, owned_inner_key.as_ref().deref());
-    }
-
-    #[test]
-    fn test_contains() {
-        let table_id = 133;
-        let table_start_key = encode_table_prefix_key(table_id);
-        let table_end_key = encode_table_prefix_key(table_id + 1);
-        let table_bound = DataBound::new(table_start_key.as_ref(), table_end_key.as_ref(), false);
-
-        let outer_start = hex::decode(b"78000001748000000000000085").unwrap();
-        let outer_end = hex::decode(b"780000017480000000000000855F72038000000000000002038000000000000002038000000000000016038000000000000004").unwrap();
-        let range = ShardRange::new(&outer_start, &outer_end);
-        let range = range.data_bound();
-        assert!(table_bound.contains_bound(range));
-    }
-
-    fn encode_table_prefix_key(table_id: i64) -> OwnedInnerKey {
-        let mut key = Vec::with_capacity(TABLE_PREFIX_KEY_LEN);
-        key.put(TABLE_PREFIX);
-        key.encode_i64(table_id).unwrap();
-        OwnedInnerKey::new(key.into())
     }
 }

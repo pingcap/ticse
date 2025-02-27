@@ -6,7 +6,7 @@ use api_version::ApiV2;
 use async_trait::async_trait;
 use tikv_util::{
     codec::{bytes::encode_bytes, number::NumberEncoder},
-    info, warn,
+    debug, info, warn,
 };
 
 use crate::{
@@ -30,7 +30,7 @@ pub async fn sync_schema(
 ) -> Result<(i64, Vec<TableInfo>), String> {
     // Get schema version key from meta.
     let schema_version_data = kv_getter.get(&schema_version_key(keyspace_id)).await?;
-    info!("sync_schema"; "keyspace_id" => keyspace_id, "cur_ver" => ?cur_version, "schema_version_data" => ?schema_version_data);
+    debug!("sync_schema"; "keyspace_id" => keyspace_id, "cur_ver" => ?cur_version, "schema_version_data" => ?schema_version_data);
     // This is a empty keyspace.
     if schema_version_data.is_none() {
         return Ok((0, vec![]));
@@ -52,7 +52,7 @@ pub async fn sync_schema(
             return sync_all_schemas(kv_scanner, keyspace_id, schema_version).await;
         }
 
-        info!(
+        debug!(
             "sync_schema, current version is {}, schema meta version {}",
             cur_version, schema_version
         );

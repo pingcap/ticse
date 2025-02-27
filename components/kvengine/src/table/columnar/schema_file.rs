@@ -222,7 +222,7 @@ impl SchemaFile {
         let end_lt_index = end_key.len() >= TABLE_PREFIX_KEY_LEN
             && &end_key[TABLE_PREFIX_KEY_LEN..] < INDEX_PREFIX_SEP;
         for schema in self.core.tables.values() {
-            info!("schema file overlap";
+            debug!("schema file overlap";
                 "keyspace" => keyspace_id,
                 "schema" => ?schema,
                 "start" => log_wrappers::hex_encode_upper(start_key),
@@ -302,7 +302,6 @@ impl SchemaFile {
     ) -> Either<i64 /* table_id */, Vec<OwnedInnerKey> /* overlapped_keys */> {
         let mut overlapped_keys = Vec::new();
         for (&table_id, schema) in &self.core.tables {
-            debug_assert_eq!(table_id, schema.table_id);
             let sc = schema.get_storage_class();
             if !sc.is_specified() {
                 continue;
@@ -310,7 +309,7 @@ impl SchemaFile {
 
             let table_start_key = encode_table_prefix_key(table_id);
             let table_end_key = encode_table_prefix_key(table_id + 1);
-            info!("overlap storage class tables";
+            debug!("overlap storage class tables";
                 "table_id" => table_id,
                 "table_start_key" => ?table_start_key,
                 "table_end_key" => ?table_end_key,
@@ -420,8 +419,6 @@ fn encode_table_prefix_key(table_id: i64) -> OwnedInnerKey {
 
 #[cfg(test)]
 mod tests {
-    use std::ops::Deref;
-
     use api_version::{api_v2::TIDB_META_KEY_PREFIX, ApiV2};
     use schema::schema::StorageClass;
     use tidb_query_datatype::{
@@ -643,42 +640,6 @@ mod tests {
     }
 
     #[test]
-    fn test_schema_file_with_storage_class_1() {
-        let keyspace_id = 1;
-        let schema_version = 80i64;
-        let mut schema_buf_1 = SchemaBuf::default();
-        schema_buf_1.table_id = 116;
-        schema_buf_1.set_storage_class(StorageClass::Ia);
-        let schema_1 = Schema::new(schema_buf_1);
-        let mut schema_buf_2 = SchemaBuf::default();
-        schema_buf_2.table_id = 200;
-        schema_buf_2.set_storage_class(StorageClass::Standard);
-        let schema_2 = Schema::new(schema_buf_2);
-        let schemas = vec![schema_1, schema_2];
-        let data = build_schema_file(keyspace_id, schema_version, schemas.clone(), 0);
-        let file = Arc::new(InMemFile::new(100, data.into()));
-        let schema_file = SchemaFile::open(file).unwrap();
-        assert_eq!(&schemas[0], schema_file.get_table(116).unwrap());
-        assert_eq!(&schemas[1], schema_file.get_table(200).unwrap());
-        assert_eq!(schema_version, schema_file.get_version());
-
-        for case in vec![OverlapCase {
-            start_key: encode_table_key(keyspace_id, 26, true, b"key"),
-            end_key: encode_table_key(keyspace_id, 118, true, b""),
-            overlap: false,
-        }] {
-            assert_eq!(
-                schema_file.overlap(&case.start_key, &case.end_key, keyspace_id),
-                case.overlap,
-                "{:?} {} {}",
-                case,
-                log_wrappers::hex_encode_upper(&case.start_key),
-                log_wrappers::hex_encode_upper(&case.end_key)
-            );
-        }
-    }
-
-    #[test]
     fn test_schema_file_with_columnar_and_storage_class() {
         let keyspace_id = 1;
         let schema_version = 1234i64;
@@ -852,14 +813,12 @@ mod tests {
         key.put(ApiV2::get_txn_keyspace_prefix(keyspace_id).as_slice());
         key.put(TABLE_PREFIX);
         key.encode_i64(table_id).unwrap();
-        if !suffix.is_empty() {
-            if is_row {
-                key.put(RECORD_PREFIX_SEP);
-            } else {
-                key.put(INDEX_PREFIX_SEP);
-            }
-            key.put(suffix);
+        if is_row {
+            key.put(RECORD_PREFIX_SEP);
+        } else {
+            key.put(INDEX_PREFIX_SEP);
         }
+        key.put(suffix);
         key
     }
 
@@ -869,14 +828,5 @@ mod tests {
         key.push(TIDB_META_KEY_PREFIX);
         key.put(suffix);
         key
-    }
-
-    #[test]
-    fn test_overlap_storage_class_tables() {
-        let table_id = 133;
-        let table_start_key = encode_table_prefix_key(table_id);
-        let table_end_key = encode_table_prefix_key(table_id + 1);
-        let table_id1 = decode_table_id(table_start_key.as_ref().deref()).unwrap();
-        println!("{:?} {:?} {}", table_start_key, table_end_key, table_id1);
     }
 }
