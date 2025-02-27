@@ -159,7 +159,7 @@ impl Default for ClusterClientOptions {
     fn default() -> Self {
         Self {
             with_lock_resolver: true,
-            api_version: Some(kvrpcpb::ApiVersion::V2),
+            api_version: None,
             txn_file_max_chunk_size: None,
         }
     }
@@ -521,7 +521,7 @@ impl ClusterClient {
         let timeout = Duration::from_secs(15);
         while start_time.saturating_elapsed() < timeout {
             let ctx = self
-                .new_rpc_ctx(region_id)
+                .new_rpc_ctx(region_id, &pk)
                 .filter(|x| x.get_region_epoch().get_version() == id_ver.ver());
             if ctx.is_none() {
                 return self.kv_prewrite(pk, secondary_keys, muts, ts);
@@ -667,7 +667,7 @@ impl ClusterClient {
         let timeout = Duration::from_secs(15);
         while start_time.saturating_elapsed() < timeout {
             let ctx = self
-                .new_rpc_ctx(region_id)
+                .new_rpc_ctx(region_id, &muts.primary())
                 .filter(|x| x.get_region_epoch().get_version() == id_ver.ver());
             if ctx.is_none() {
                 return self.kv_commit(muts, start_ts, commit_ts);
@@ -739,7 +739,7 @@ impl ClusterClient {
         let timeout = Duration::from_secs(15);
         while start_time.saturating_elapsed() < timeout {
             let ctx = self
-                .new_rpc_ctx(region_id)
+                .new_rpc_ctx(region_id, &muts.primary())
                 .filter(|x| x.get_region_epoch().get_version() == id_ver.ver());
             if ctx.is_none() {
                 return self.kv_rollback(muts, start_ts);
@@ -801,7 +801,7 @@ impl ClusterClient {
         let mut tag = ShardTag::default();
         while stat_time.saturating_elapsed() < timeout {
             let region_id = self.get_region_id(primary_key);
-            let ctx = self.new_rpc_ctx(region_id).unwrap();
+            let ctx = self.new_rpc_ctx(region_id, primary_key).unwrap();
             tag = Self::tag_from_ctx(&ctx);
             let client = self.get_kv_client(ctx.get_peer().get_store_id());
             let mut req = kvrpcpb::CheckTxnStatusRequest::default();
@@ -880,7 +880,7 @@ impl ClusterClient {
                 return Ok(());
             }
 
-            let ctx = self.new_rpc_ctx(region.id).unwrap();
+            let ctx = self.new_rpc_ctx(region.id, &key).unwrap();
             tag = Self::tag_from_ctx(&ctx);
             let client = self.get_kv_client(ctx.get_peer().get_store_id());
             req.set_context(ctx);
@@ -1313,8 +1313,8 @@ impl ClusterClient {
         self.channels.keys().copied().collect()
     }
 
-    pub fn new_rpc_ctx(&mut self, region_id: u64) -> Option<Context> {
-        self.new_rpc_ctx_opt(region_id, &RequestOptions::default())
+    pub fn new_rpc_ctx(&mut self, region_id: u64, key: &[u8]) -> Option<Context> {
+        self.new_rpc_ctx_opt(region_id, key, &RequestOptions::default())
     }
 
     fn tag_from_ctx(ctx: &Context) -> kvengine::ShardTag {
@@ -1346,7 +1346,12 @@ impl ClusterClient {
             })
     }
 
-    pub fn new_rpc_ctx_opt(&mut self, region_id: u64, options: &RequestOptions) -> Option<Context> {
+    pub fn new_rpc_ctx_opt(
+        &mut self,
+        region_id: u64,
+        key: &[u8],
+        options: &RequestOptions,
+    ) -> Option<Context> {
         if self.get_peer_for_request(region_id, options).is_none() {
             let ok = try_wait(
                 || {
@@ -1361,15 +1366,22 @@ impl ClusterClient {
         }
         let (region, peer) = self.get_peer_for_request(region_id, options).unwrap();
         let mut ctx = Context::new();
-        ctx.set_api_version(
-            self.api_version
-                .unwrap_or_else(|| api_version_of_region(region)),
-        );
+        ctx.set_api_version(self.api_version.unwrap_or_else(|| api_version_of_key(key)));
         ctx.set_region_id(region_id);
         ctx.set_region_epoch(region.epoch.clone());
         ctx.set_peer(peer.clone());
         ctx.set_replica_read(options.replica_read());
         Some(ctx)
+    }
+
+    pub fn detect_api_version(&mut self, key: &[u8]) {
+        // self.api_version.get_or_insert_with(|| {
+        //     let keyspace_id =
+        // ApiV2::get_u32_keyspace_id_by_key(key).unwrap_or_default();
+        //     api_version_of_keyspace(keyspace_id)
+        // });
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(key).unwrap_or_default();
+        self.for_keyspace(keyspace_id);
     }
 
     pub fn for_keyspace(&mut self, keyspace_id: u32) {
@@ -1389,7 +1401,7 @@ impl ClusterClient {
         let timeout = Duration::from_secs(timeout_secs as u64);
         while start.saturating_elapsed() < timeout {
             let region_id = self.get_region_id(key);
-            let ctx = self.new_rpc_ctx(region_id).unwrap();
+            let ctx = self.new_rpc_ctx(region_id, key).unwrap();
             let tag = Self::tag_from_ctx(&ctx);
             let client = self.get_kv_client(ctx.get_peer().get_store_id());
             let mut split_req = SplitRegionRequest::default();
@@ -1621,7 +1633,7 @@ impl ClusterClient {
         req.mut_context().set_isolation_level(IsolationLevel::Si);
 
         while start_time.saturating_elapsed() < timeout {
-            let ctx = self.new_rpc_ctx(region_id);
+            let ctx = self.new_rpc_ctx(region_id, req.get_ranges()[0].get_start());
 
             if ctx.is_none() {
                 continue;
@@ -1694,9 +1706,10 @@ impl ClusterClient {
         let timeout = Duration::from_secs(15);
         let mut tag = ShardTag::default();
         let mut store_id_errors = vec![];
+        // self.detect_api_version(key);
         while start_time.saturating_elapsed() < timeout {
             let region_id = self.get_region_id(key);
-            let ctx = self.new_rpc_ctx_opt(region_id, options);
+            let ctx = self.new_rpc_ctx_opt(region_id, key, options);
             if ctx.is_none() {
                 continue;
             }
@@ -2482,6 +2495,13 @@ fn api_version_of_keyspace(keyspace_id: u32) -> kvrpcpb::ApiVersion {
 
 fn api_version_of_region<R: RegionLike>(region: &R) -> kvrpcpb::ApiVersion {
     match ApiV2::parse_key_mode(region.start_key()) {
+        KeyMode::Txn | KeyMode::Raw => kvrpcpb::ApiVersion::V2,
+        _ => kvrpcpb::ApiVersion::V1,
+    }
+}
+
+fn api_version_of_key(key: &[u8]) -> kvrpcpb::ApiVersion {
+    match ApiV2::parse_key_mode(key) {
         KeyMode::Txn | KeyMode::Raw => kvrpcpb::ApiVersion::V2,
         _ => kvrpcpb::ApiVersion::V1,
     }

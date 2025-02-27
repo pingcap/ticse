@@ -17,6 +17,7 @@ pub const RAW_KEY_PREFIX_END: u8 = RAW_KEY_PREFIX + 1;
 pub const TXN_KEY_PREFIX: u8 = b'x';
 pub const TIDB_META_KEY_PREFIX: u8 = b'm';
 pub const TIDB_TABLE_KEY_PREFIX: u8 = b't';
+pub const DEFAULT_KEYSPACE_ID: u32 = 0;
 pub const DEFAULT_KEY_SPACE_ID: [u8; 3] = [0, 0, 0]; // reserve 3 bytes for key space id.
 pub const DEFAULT_KEY_SPACE_ID_END: [u8; 3] = [0, 0, 1];
 pub const KEYSPACE_ID_LEN: usize = DEFAULT_KEY_SPACE_ID.len();
@@ -286,7 +287,7 @@ impl ApiV2 {
 
     #[inline]
     pub fn is_default_keyspace(keyspace_id: u32) -> bool {
-        keyspace_id == 0
+        keyspace_id == DEFAULT_KEYSPACE_ID
     }
 
     pub fn get_keyspace_prefix_by_id(keyspace_id: u32) -> Vec<u8> {
