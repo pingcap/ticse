@@ -38,7 +38,7 @@ use rand::{thread_rng, Rng};
 use schema::schema::StorageClass;
 use tikv_util::{
     box_err,
-    codec::bytes::decode_bytes,
+    codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
     debug, error, info,
     store::{find_peer, is_learner, region_on_same_stores},
     time::duration_to_sec,
@@ -1544,17 +1544,17 @@ impl<'a> PeerMsgHandler<'a> {
         let update_schema_meta = change_set.mut_update_schema_meta();
         update_schema_meta.set_file_id(schema_file.get_file_id());
         update_schema_meta.set_version(schema_file.get_version());
-        if shard_meta.schema.schema_restore_ver != schema_file.get_restore_version() {
+        if shard_meta.schema.restore_ver() != schema_file.get_restore_version() {
             info!(
                 "{} skip stale schema file id {}, restore_version not match, expected {}, actual {}",
                 tag,
                 schema_file.get_file_id(),
-                shard_meta.schema.schema_restore_ver,
+                shard_meta.schema.restore_ver(),
                 schema_file.get_restore_version()
             );
             return;
         }
-        if shard_meta.schema.schema_file_ver >= schema_file.get_version() {
+        if shard_meta.schema.file_ver() >= schema_file.get_version() {
             info!("{} skip stale schema file", tag);
             return;
         }
@@ -1600,7 +1600,7 @@ impl<'a> PeerMsgHandler<'a> {
                 "checked_schema_ver" => shard.get_checked_schema_ver(),
             );
             let schema_version = schema_file.get_version();
-            if shard_meta.schema.schema_file_ver != schema_version {
+            if shard_meta.schema.file_ver() != schema_version {
                 return;
             }
             if shard.get_checked_schema_ver() >= schema_version {
@@ -2421,9 +2421,10 @@ impl<'a> PeerMsgHandler<'a> {
             callback.invoke_with_response(message_error("invalid changeset"));
             return;
         }
-        let encoded_start_key =
-            Key::from_raw(cs.get_restore_shard().get_outer_start()).into_encoded();
-        let encoded_end_key = Key::from_raw(cs.get_restore_shard().get_outer_end()).into_encoded();
+        // The start key of first region is b"", but `encode_bytes(b""") ==
+        // 0000000000000000F7`.
+        let encoded_start_key = encode_bytes_maybe_empty(cs.get_restore_shard().get_outer_start());
+        let encoded_end_key = encode_bytes(cs.get_restore_shard().get_outer_end());
         if encoded_start_key != region.get_start_key() || encoded_end_key != region.get_end_key() {
             let err_msg = format!(
                 "invalid snapshot range: [{:?},{:?}), expect: [{:?},{:?})",

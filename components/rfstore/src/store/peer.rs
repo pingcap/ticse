@@ -2093,7 +2093,7 @@ impl<'a> PreprocessRef<'a> {
                 return Err(Error::Other(box_err!(
                     "{} preprocess_pending_splits denied, ignore_columnar_table_load with schema_file_id: {}",
                     tag,
-                    shard_meta.schema.schema_file_id
+                    shard_meta.schema.file_id()
                 )));
             }
         }
