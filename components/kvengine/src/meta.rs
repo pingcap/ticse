@@ -1581,7 +1581,12 @@ impl SchemaFileMeta {
         assert_eq!(self.schema_restore_ver, sm.get_restore_version());
     }
 
-    pub fn update_by_restore(&mut self, new_file_id: u64, schema_file_ver: i64, schema_restore_ver: u64) {
+    pub fn update_by_restore(
+        &mut self,
+        new_file_id: u64,
+        schema_file_ver: i64,
+        schema_restore_ver: u64,
+    ) {
         self.schema_file_id = new_file_id;
         self.schema_file_ver = schema_file_ver;
         self.schema_restore_ver = schema_restore_ver;
