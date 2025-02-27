@@ -6,7 +6,7 @@ use api_version::ApiV2;
 use async_trait::async_trait;
 use tikv_util::{
     codec::{bytes::encode_bytes, number::NumberEncoder},
-    debug, info, warn,
+    info, warn,
 };
 
 use crate::{
