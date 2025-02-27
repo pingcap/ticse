@@ -696,6 +696,10 @@ pub(crate) async fn verify_cluster(
     switches: &Switches,
     tables: &[Arc<TableMeta>],
 ) {
+    if switches.ia_table_ratio > 0.0 {
+        check_storage_class(cluster, tables, Duration::from_secs(180));
+    }
+
     // Check statistics.
     // Check after verify data, to ensure that PD heartbeat have updated region
     // stats.
@@ -706,9 +710,6 @@ pub(crate) async fn verify_cluster(
     }
     if switches.jepsen_switch_on {
         check_jepsen();
-    }
-    if switches.ia_table_ratio > 0.0 {
-        check_storage_class(cluster, tables, Duration::from_secs(180));
     }
 }
 
