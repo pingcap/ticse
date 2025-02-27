@@ -593,7 +593,7 @@ impl Applier {
         ctx: &mut ApplyContext,
         req: &RaftCmdRequest,
     ) -> Result<(RaftCmdResponse, ApplyResult)> {
-        let request: &AdminRequest = req.get_admin_request();
+        let request = req.get_admin_request();
         let cmd_type = request.get_cmd_type();
         if cmd_type != AdminCmdType::CompactLog {
             info!(
