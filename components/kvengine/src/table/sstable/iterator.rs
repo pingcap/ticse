@@ -649,7 +649,7 @@ mod tests {
             let value = format!("value{}", i);
             builder.add_entry(
                 key.as_bytes(),
-                Value::new_from_bytes_with_version(value.as_bytes(), 0),
+                Value::new_with_version(value.as_bytes(), 0),
                 None,
             );
         }
