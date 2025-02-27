@@ -42,7 +42,9 @@ use resolved_ts::Resolver;
 use rfengine::RfEngine;
 use rfstore::store::ApplyContext;
 use security::SecurityConfig;
-use tikv_util::{codec, codec::bytes::decode_bytes, info, thd_name, warn, HandyRwLock};
+use tikv_util::{
+    codec, codec::bytes::decode_bytes, info, init_task_local_sync, thd_name, warn, HandyRwLock,
+};
 use txn_types::{LockType, TimeStamp};
 
 use crate::{
@@ -280,6 +282,11 @@ impl ReplicationWorker {
         if !self.tasks.contains_key(&keyspace_id) {
             self.tasks
                 .insert(keyspace_id, self.new_task_process(keyspace_id, &request));
+            init_task_local_sync(|| {
+                self.merged_engine
+                    .load_keyspaces(vec![keyspace_id])
+                    .unwrap();
+            })
         }
         let task_process = self.tasks.get_mut(&keyspace_id).unwrap();
         Self::report_store_to_pd(&task_process.pd_client, self.ctx.config.merged_store_id);

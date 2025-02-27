@@ -45,7 +45,7 @@ use serde_derive::{Deserialize, Serialize};
 use tikv::config::TikvConfig;
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
-    info, mpsc, warn,
+    info, init_task_local_sync, mpsc, warn,
 };
 
 use crate::{manifest::Manifest, preprocessor::Preprocessor};
@@ -213,14 +213,15 @@ impl MergedEngine {
             store_limiter,
             &mut meta_iter,
             recover_handler.clone(),
-        )
-        .unwrap();
-        Self::load_shards(
-            &ctx,
-            &kv,
-            recover_handler.clone(),
-            manifest.keyspace_ids.clone(),
         )?;
+        init_task_local_sync(|| {
+            Self::load_shards(
+                &ctx,
+                &kv,
+                recover_handler.clone(),
+                manifest.keyspace_ids.clone(),
+            )
+        })?;
         Ok(Self {
             ctx,
             manifest,
