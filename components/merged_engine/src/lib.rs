@@ -776,14 +776,22 @@ impl MergedEngine {
             let wb = mem::take(ctx.raft_wb);
             ctx.raft.write(wb)?;
             for &updated_region in remain_updated_regions.keys() {
-                let shard = self.kv.get_shard(updated_region).unwrap();
                 let preprocessor = self.preprocessors.get_mut(&updated_region).unwrap();
                 let preprocessor_ref = preprocessor.as_ref();
                 let shard_meta = preprocessor_ref.shard_meta.as_ref().unwrap();
-                shard.sync_data_sequence(shard_meta);
-                self.recover_handler
-                    .recover_with_apply_ctx(apply_ctx, &shard, shard_meta)
-                    .unwrap();
+                if let Some(shard) = self.kv.get_shard(updated_region) {
+                    shard.sync_data_sequence(shard_meta);
+                    self.recover_handler
+                        .recover_with_apply_ctx(apply_ctx, &shard, shard_meta)
+                        .unwrap();
+                } else {
+                    debug_assert!(
+                        !self
+                            .manifest
+                            .keyspace_ids
+                            .contains(&shard_meta.range.keyspace_id)
+                    );
+                }
             }
         }
         if !new_regions.is_empty() {
