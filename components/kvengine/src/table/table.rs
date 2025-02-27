@@ -252,6 +252,21 @@ impl Value {
         }
     }
 
+    #[cfg(test)]
+    pub fn new_from_bytes_with_version(data: &[u8], version: u64) -> Self {
+        let len = data.len() as u32;
+        let ptr = data.as_ptr();
+
+        Value {
+            ptr,
+            meta: 0,
+            user_meta_len: 0,
+            len,
+            version,
+            blob_ptr: std::ptr::null(),
+        }
+    }
+
     fn encode_preamble(buf: &mut [u8], meta: u8, version: u64, user_meta: &[u8]) -> usize {
         buf[0] = meta;
         buf[1] = user_meta.len() as u8;
