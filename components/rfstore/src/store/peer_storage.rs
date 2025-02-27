@@ -795,6 +795,20 @@ pub fn load_peer_raft_state(
     Some(raft_state)
 }
 
+pub fn load_peer_latest_raft_state(raft: &rfengine::RfEngine, peer_id: u64) -> Option<RaftState> {
+    let mut raft_state = None;
+    raft.iterate_peer_states(peer_id, true, |key, val| {
+        if key[0] != rfengine::RAFT_STATE_KEY_BYTE {
+            return true;
+        }
+        let mut state = RaftState::default();
+        state.unmarshal(val);
+        raft_state = Some(state);
+        false
+    });
+    raft_state
+}
+
 pub fn collect_prefix_regions(
     raft: &rfengine::RfEngine,
     prefix: &[u8],
