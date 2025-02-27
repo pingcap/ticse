@@ -9,7 +9,6 @@ use api_version::ApiV2;
 use clap::{Args, Subcommand};
 use futures::executor::block_on;
 use kvengine::table::OwnedInnerKey;
-use log_wrappers::hex_encode_upper;
 use native_br::common::create_pd_client;
 use pd_client::{
     pd_control::{PdControl, RegionInfo},
@@ -17,10 +16,8 @@ use pd_client::{
 };
 use security::{SecurityConfig, SecurityManager};
 use tidb_query_datatype::codec::table::decode_table_id;
-use tikv_util::{
-    codec::bytes::{decode_bytes, encode_bytes},
-    config::{ReadableDuration, ReadableSize},
-};
+use tikv_util::config::{ReadableDuration, ReadableSize};
+use txn_types::Key;
 
 #[derive(Args)]
 pub struct RegionCommand {
@@ -59,9 +56,9 @@ impl RegionCommandConfig {
         let mut config = Self::default();
         if path.exists() {
             let data = std::fs::read(path).expect("failed to read config file");
-            config = toml::from_slice(&data).unwrap();
+            config = toml::from_slice(&data).expect("failed to parse config file");
         }
-        // override from args and ENV
+        // Override from args and ENV
         if !pd.is_empty() {
             config.pd.endpoints = pd.split(',').map(|x| x.to_owned()).collect();
         }
@@ -107,30 +104,31 @@ pub fn execute_region_merge(args: RegionMergeArgs) {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _enter = runtime.enter();
 
-    let ks_start_key = encode_bytes(&ApiV2::get_keyspace_prefix_by_id(keyspace_id));
-    let ks_end_key = encode_bytes(&ApiV2::get_keyspace_prefix_by_id(keyspace_id + 1));
+    let ks_start_key = Key::from_raw(&ApiV2::get_keyspace_prefix_by_id(keyspace_id));
+    let ks_end_key = Key::from_raw(&ApiV2::get_keyspace_prefix_by_id(keyspace_id + 1));
     if args.verbose {
         println!(
             "Start region merge, keyspace_id: {}, start_key: {:?}, end_key: {:?}",
-            keyspace_id,
-            hex_encode_upper(&ks_start_key),
-            hex_encode_upper(&ks_end_key)
+            keyspace_id, ks_start_key, ks_end_key,
         );
     }
 
-    let security_mgr = Arc::new(SecurityManager::new(&config.security).unwrap());
-    let pd_ctl = PdControl::new(config.pd, security_mgr).unwrap();
+    let security_mgr =
+        Arc::new(SecurityManager::new(&config.security).expect("create security manager"));
+    let pd_ctl = PdControl::new(config.pd, security_mgr).expect("create PD control");
 
-    let mut current_region = block_on(pd_ctl.get_region(&ks_start_key)).unwrap().unwrap();
+    let mut current_region = block_on(pd_ctl.get_region(ks_start_key.as_encoded()))
+        .expect("get region")
+        .expect("region is unavailable");
 
-    while !current_region.end_key.is_empty() && current_region.end_key < ks_end_key {
+    while !current_region.end_key.is_empty() && &current_region.end_key < ks_end_key.as_encoded() {
         if args.verbose {
             println!("Current region: {:?}", current_region);
         }
 
         let next_region = block_on(pd_ctl.get_region(&current_region.end_key))
-            .unwrap()
-            .unwrap();
+            .expect("get next region")
+            .expect("next region is unavailable");
 
         if can_merge(&current_region, &next_region, target_region_size_mb, &args) {
             merge_region(&pd_ctl, &current_region, &next_region, &args);
@@ -139,8 +137,8 @@ pub fn execute_region_merge(args: RegionMergeArgs) {
                 break;
             }
             current_region = block_on(pd_ctl.get_region(&next_region.end_key))
-                .unwrap()
-                .unwrap();
+                .expect("get next region")
+                .expect("next region is unavailable");
 
             std::thread::sleep(args.interval.0);
         } else {
@@ -164,20 +162,23 @@ fn can_merge(
 }
 
 fn get_raw_inner_start_key(region: &RegionInfo) -> OwnedInnerKey {
-    if region.start_key.is_empty() {
-        return OwnedInnerKey::default();
-    }
-    let mut key = region.start_key.as_slice();
-    let raw_key = decode_bytes(&mut key, false).unwrap();
+    let raw_key = if region.start_key.is_empty() {
+        vec![]
+    } else {
+        Key::from_encoded_slice(&region.start_key)
+            .into_raw()
+            .expect("decode start key")
+    };
     OwnedInnerKey::new(raw_key.into())
 }
 
 fn get_raw_inner_end_key(region: &RegionInfo) -> OwnedInnerKey {
-    let mut key = region.end_key.as_slice();
-    let raw_key = if !key.is_empty() {
-        decode_bytes(&mut key, false).unwrap()
-    } else {
+    let raw_key = if region.end_key.is_empty() {
         vec![]
+    } else {
+        Key::from_encoded_slice(&region.end_key)
+            .into_raw()
+            .expect("decode end key")
     };
     OwnedInnerKey::new_end_key(raw_key.into())
 }
@@ -244,20 +245,21 @@ pub struct RegionSplitArgs {
 
 pub fn execute_region_split(args: RegionSplitArgs) {
     let split_key = if let Some(raw_key) = args.raw_key {
-        encode_bytes(&hex::decode(raw_key).unwrap())
+        Key::from_raw(&hex::decode(raw_key).expect("hex decode"))
     } else if let Some(encoded_key) = args.encoded_key {
-        hex::decode(encoded_key).unwrap()
+        Key::from_encoded(hex::decode(encoded_key).expect("hex decode"))
     } else {
-        panic!("either raw_key or encoded_key must be specified")
+        panic!("Either raw_key or encoded_key must be specified");
     };
-    println!("Split region by key: {}", hex_encode_upper(&split_key));
+    println!("Split region by key: {}", split_key);
 
     let config = RegionCommandConfig::from_args(&args.config, &args.pd);
 
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
-    let new_regions_id =
-        block_on(pd_client.split_regions_with_retry(vec![split_key], Duration::from_secs(30)))
-            .unwrap();
+    let new_regions_id = block_on(
+        pd_client.split_regions_with_retry(vec![split_key.into_encoded()], Duration::from_secs(30)),
+    )
+    .expect("split region");
     println!("New regions: {:?}", new_regions_id);
 }
 
