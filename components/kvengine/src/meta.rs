@@ -1222,7 +1222,7 @@ impl ShardMeta {
             ) {
                 self.set_property(DEL_PREFIXES_KEY, &new_del_prefixes);
             }
-            self.schema.merge_from(&source.schema);
+            self.schema.merge_from(&self.tag(), &source.schema);
         } else {
             info!(
                 "{} clear data of source region on merge, source: {:?}",
@@ -1608,11 +1608,20 @@ impl SchemaFileMeta {
         }
     }
 
-    pub fn merge_from(&mut self, source: &SchemaFileMeta) {
-        if source.schema_file_ver >= self.schema_file_ver {
+    pub fn merge_from(&mut self, tag: &ShardTag, source: &SchemaFileMeta) {
+        if source.schema_restore_ver == self.schema_restore_ver
+            && source.schema_file_ver >= self.schema_file_ver
+        {
             self.schema_file_id = source.schema_file_id;
             self.schema_file_ver = source.schema_file_ver;
-            // Check `schema_restore_ver` ?
+        } else if source.schema_restore_ver != self.schema_restore_ver
+            && source.schema_file_id > self.schema_file_id
+        {
+            // Happens during restore and only one of the source/target has been restored.
+            // The restored schema should have larger schema file id.
+            info!("{} merge schema file meta with different restore ver", tag;
+                "current" => ?self, "source" => ?source);
+            *self = source.clone();
         }
     }
 }
