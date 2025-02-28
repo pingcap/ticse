@@ -94,7 +94,7 @@ fn test_dr_auto_sync() {
 #[test]
 fn test_sync_recover_after_apply_snapshot() {
     let mut cluster = prepare_cluster();
-    configure_for_snapshot(&mut cluster);
+    configure_for_snapshot(&mut cluster.cfg);
     run_cluster(&mut cluster);
     let region = cluster.get_region(b"k1");
     cluster.add_send_filter(IsolationFilterFactory::new(3));
