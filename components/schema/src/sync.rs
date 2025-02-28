@@ -20,17 +20,18 @@ const TIDB_SCHEMA_DIFF_PREFIX: &[u8] = b"Diff";
 const TIDB_META_KEY_PREFIX: u8 = b'm';
 const STRING_DATA_TYPE: u8 = b's';
 const HASH_DATA_TYPE: u8 = b'h';
+const MAX_DIFF_VERSION: i64 = 50;
 
 // Sync schema for keyspace_id if needed.
 pub async fn sync_schema(
     kv_getter: Arc<dyn KvGetter>,
     kv_scanner: Arc<dyn KvScanner>,
     keyspace_id: u32,
-    cur_version: Option<i64>,
+    sync_start_version: Option<i64>,
 ) -> Result<(i64, Vec<TableInfo>), String> {
     // Get schema version key from meta.
     let schema_version_data = kv_getter.get(&schema_version_key(keyspace_id)).await?;
-    debug!("sync_schema"; "keyspace_id" => keyspace_id, "cur_ver" => ?cur_version, "schema_version_data" => ?schema_version_data);
+    debug!("{}: sync_schema", keyspace_id; "sync_start_" => ?sync_start_version, "schema_version_data" => ?schema_version_data);
     // This is a empty keyspace.
     if schema_version_data.is_none() {
         return Ok((0, vec![]));
@@ -39,24 +40,30 @@ pub async fn sync_schema(
         .unwrap()
         .parse::<i64>()
         .unwrap();
-    if let Some(cur_version) = cur_version {
-        if cur_version == schema_version {
+    if let Some(sync_start_version) = sync_start_version {
+        if sync_start_version == schema_version {
             return Ok((schema_version, vec![]));
         }
         let mut table_infos = vec![];
-        if cur_version > schema_version {
+        if sync_start_version > schema_version {
             warn!(
-                "sync_schema, but current version {} is greater than schema meta version {}, need full sync",
-                cur_version, schema_version
+                "{}: sync_schema, current version {} is greater than schema meta version {}, need full sync",
+                keyspace_id, sync_start_version, schema_version
+            );
+            return sync_all_schemas(kv_scanner, keyspace_id, schema_version).await;
+        } else if schema_version - sync_start_version > MAX_DIFF_VERSION {
+            info!(
+                "{}: sync_schema, full sync, diff too large", keyspace_id;
+                schema_version - sync_start_version
             );
             return sync_all_schemas(kv_scanner, keyspace_id, schema_version).await;
         }
 
         debug!(
             "sync_schema, current version is {}, schema meta version {}",
-            cur_version, schema_version
+            sync_start_version, schema_version
         );
-        let version_range = cur_version + 1..schema_version + 1;
+        let version_range = sync_start_version + 1..schema_version + 1;
         let schema_diffs = get_schema_diff(kv_getter.clone(), version_range, keyspace_id).await?;
         info!("sync_schema, schema diffs {:?}", schema_diffs);
         for diff in schema_diffs {

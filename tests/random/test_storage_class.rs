@@ -201,10 +201,11 @@ pub(crate) fn check_storage_class(
     }
 
     if !last_errs.is_empty() {
+        let errs_count = last_errs.len();
         for err_msg in last_errs {
             error!("{}", err_msg);
         }
-        panic!("check storage class failed");
+        panic!("check storage class failed: {}", errs_count);
     }
 
     ASYNC_SHARD_COUNTER.fetch_add(async_shards, Ordering::Relaxed);

@@ -57,11 +57,16 @@ pub struct TableInfo {
 }
 
 impl TableInfo {
-    pub fn with_columnar(&self) -> bool {
-        !self.cols.as_ref().map(|c| c.is_empty()).unwrap_or(true) && self.build_columnar()
+    #[inline]
+    pub fn with_necessary_changes(&self) -> bool {
+        self.with_columnar() || self.with_storage_class()
     }
 
-    pub fn build_columnar(&self) -> bool {
+    pub fn with_columnar(&self) -> bool {
+        self.cols.as_ref().is_some_and(|cols| !cols.is_empty()) && self.build_columnar()
+    }
+
+    fn build_columnar(&self) -> bool {
         if self.comment.contains("columnar_engine") {
             return true;
         }
