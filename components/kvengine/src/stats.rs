@@ -341,8 +341,6 @@ pub struct ShardStatsLite {
     pub total_size: u64,
     pub schema_version: i64,
     pub schema_restore_version: u64,
-    pub storage_class: StorageClass,
-    pub checked_schema_version: i64,
 }
 
 impl From<ShardStats> for ShardStatsLite {
@@ -356,8 +354,6 @@ impl From<ShardStats> for ShardStatsLite {
             total_size: s.total_size,
             schema_version: s.schema_version,
             schema_restore_version: s.schema_restore_version,
-            storage_class: s.storage_class,
-            checked_schema_version: s.checked_schema_version,
         }
     }
 }

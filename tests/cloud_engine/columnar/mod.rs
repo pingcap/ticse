@@ -175,7 +175,7 @@ fn test_schema_file() {
 }
 
 #[test]
-fn test_covert_row_to_columnar_with_ia_manager() {
+fn test_covert_row_to_columnar_with_ia() {
     test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_covert_row_to_columnar_with_ia");
@@ -300,7 +300,7 @@ fn test_covert_row_to_columnar_with_ia_manager() {
 }
 
 #[test]
-fn test_sst_and_columnar_with_ia_manager() {
+fn test_sst_and_columnar_with_ia() {
     test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_sst_and_columnar_with_ia");
