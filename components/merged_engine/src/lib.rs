@@ -313,6 +313,28 @@ impl MergedEngine {
                 let region_progress = region_progresses
                     .entry(region_id)
                     .or_insert(RegionProgress::new(keyspace_id));
+                if raft_state.get_last_index() > commit {
+                    let mut entry_buf = Vec::new();
+                    let low_idx = commit + 1;
+                    let high_idx = raft_state.get_last_index() + 1;
+                    if let Err(err) = origin.fetch_raft_entries_to(
+                        peer_id,
+                        low_idx,
+                        high_idx,
+                        None,
+                        &mut entry_buf,
+                    ) {
+                        panic!(
+                            "fetch raft entries failed for region {}, low: {}, high: {}, err: {}",
+                            region_id, low_idx, high_idx, err
+                        );
+                    }
+                    for entry in entry_buf.iter() {
+                        region_progress
+                            .entries
+                            .insert(entry.index, RaftLogOp::new(entry));
+                    }
+                }
                 if region_progress.commit_index >= commit {
                     continue;
                 }
