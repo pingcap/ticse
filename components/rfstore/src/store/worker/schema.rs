@@ -80,6 +80,7 @@ impl SchemaRunner {
             .kv
             .get_shard_with_ver(region.get_id(), region.get_region_epoch().version)
         {
+            let mut storage_class_property: Option<StorageClass> = None;
             if let Some(schema_file) = shard.get_schema_file() {
                 if schema_version != schema_file.get_version() {
                     return;
@@ -89,27 +90,34 @@ impl SchemaRunner {
                 }
 
                 info!("{} handle storage class", tag; "schema_version" => schema_version);
-                match schema_file.overlap_storage_class_tables(shard.range.data_bound(), None) {
+                match schema_file.overlap_storage_class_tables(shard.range.data_bound()) {
                     Either::Left(table_id) => {
                         // The table fully covers the region.
                         let schema = schema_file.get_table(table_id).unwrap();
-                        let sc = schema.get_storage_class();
-                        debug_assert!(sc.is_specified());
-                        if self.update_storage_class(&tag, &shard, sc, schema_version) {
-                            shard.set_checked_schema_ver(schema_version);
-                            info!("{} update shard storage class to {:?}", tag, shard.get_storage_class(); "schema_version" => schema_version);
+                        if shard.get_storage_class() != schema.get_storage_class() {
+                            storage_class_property = Some(schema.get_storage_class());
                         }
                     }
                     Either::Right(table_inner_keys) => {
                         if !table_inner_keys.is_empty() {
                             // The overlapped keys of tables require exclusive region.
                             self.split_regions_for_tables(&tag, &shard, &region, &table_inner_keys);
-                        } else {
-                            // No table requires exclusive region, nothing to do.
-                            shard.set_checked_schema_ver(schema_version);
+                            return;
+                        } else if shard.get_storage_class().is_specified() {
+                            storage_class_property = Some(StorageClass::Unspecified);
                         }
                     }
                 }
+            } else if shard.get_storage_class().is_specified() {
+                storage_class_property = Some(StorageClass::Unspecified);
+            }
+            if let Some(storage_class) = storage_class_property {
+                if self.update_storage_class(&tag, &shard, storage_class, schema_version) {
+                    shard.set_checked_schema_ver(schema_version);
+                    info!("{} update shard storage class to {:?}", tag, shard.get_storage_class(); "schema_version" => schema_version);
+                }
+            } else {
+                shard.set_checked_schema_ver(schema_version);
             }
         } else {
             info!("{} handle storage class: skip, shard not found/match", tag;
@@ -168,15 +176,7 @@ impl SchemaRunner {
                     }
                 }
                 let current = shard.get_storage_class();
-                // If the cs storage class is standard, do not set the storage class property to
-                // shard. In this case, if the shard storage class is unspecified, and the
-                // standard storage class has been updated.
-                let finish_updating_storage_class = if storage_class == StorageClass::Standard {
-                    !current.is_specified()
-                } else {
-                    current == storage_class
-                };
-                if finish_updating_storage_class {
+                if current == storage_class {
                     return true;
                 }
                 if begin.saturating_elapsed() < timeout {

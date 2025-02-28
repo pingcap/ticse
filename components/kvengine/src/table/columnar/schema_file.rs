@@ -5,7 +5,6 @@ use std::{collections::HashMap, ops::Deref, sync::Arc};
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut};
 use protobuf::Message;
-use schema::schema::StorageClass;
 use tidb_query_datatype::codec::table::{
     decode_table_id, INDEX_PREFIX_SEP, RECORD_PREFIX_SEP, TABLE_PREFIX, TABLE_PREFIX_KEY_LEN,
 };
@@ -292,19 +291,12 @@ impl SchemaFile {
     pub fn overlap_storage_class_tables(
         &self,
         range: DataBound<'_>,
-        specified_storage_class: Option<StorageClass>,
     ) -> Either<i64 /* table_id */, Vec<OwnedInnerKey> /* overlapped_keys */> {
         let mut overlapped_keys = Vec::new();
         for (&table_id, schema) in &self.core.tables {
             let sc = schema.get_storage_class();
             if !sc.is_specified() {
                 continue;
-            }
-            if let Some(storage_class) = specified_storage_class {
-                debug_assert!(storage_class.is_specified());
-                if storage_class != sc {
-                    continue;
-                }
             }
 
             let table_start_key = encode_table_prefix_key(table_id);
@@ -410,7 +402,7 @@ pub fn build_schema_file(
     data
 }
 
-fn encode_table_prefix_key(table_id: i64) -> OwnedInnerKey {
+pub fn encode_table_prefix_key(table_id: i64) -> OwnedInnerKey {
     let mut key = Vec::with_capacity(TABLE_PREFIX_KEY_LEN);
     key.put(TABLE_PREFIX);
     key.encode_i64(table_id).unwrap();

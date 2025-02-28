@@ -985,11 +985,11 @@ impl EngineCore {
             shard.set_data(builder.build());
         }
         let sc = StorageClass::unmarshal(Some(cs.get_property_value()));
-        // The standard storage class only reloads files, but does not set the storage
-        // class property.
-        if sc == StorageClass::Standard {
+        // The unspecified storage class only reloads files, but does not set the
+        // storage class property.
+        if !sc.is_specified() {
             info!(
-                "shard {} del storage class property, reload standard files {}",
+                "shard {} del storage class property, reload files {}",
                 shard.tag(),
                 cs.ln_tables.len(),
             );
