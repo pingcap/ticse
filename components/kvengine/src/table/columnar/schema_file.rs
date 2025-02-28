@@ -24,11 +24,12 @@ use crate::{
 pub const SCHEMA_FILE_MAGIC: u32 = 0x5353484D;
 pub const SCHEMA_FILE_FORMAT_VER: u16 = 1;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct SchemaFile {
     core: Arc<SchemaFileCore>,
 }
 
+#[derive(Debug)]
 pub(crate) struct SchemaFileCore {
     file_id: u64,
     keyspace_id: u32,
@@ -348,9 +349,12 @@ impl SchemaFile {
     }
 
     pub fn export_storage_class_schemas(&self) -> HashMap<i64, Schema> {
-        let mut tables = self.export_schemas();
-        tables.retain(|_, schema| schema.get_storage_class().is_specified());
-        tables
+        self.core
+            .tables
+            .iter()
+            .filter(|(_, schema)| schema.get_storage_class().is_specified())
+            .cloned()
+            .collect()
     }
 
     pub fn schema_count(&self) -> usize {

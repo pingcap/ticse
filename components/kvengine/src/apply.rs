@@ -960,6 +960,7 @@ impl EngineCore {
     }
 
     fn apply_update_schema_meta(&self, shard: &Shard, cs: &ChangeSet) {
+        info!("{} apply update schema meta", shard.tag(); "cs" => ?cs, "schema_file" => ?cs.schema_file);
         let old_data = shard.get_data();
         let mut builder = ShardDataBuilder::new(old_data);
         builder.set_schema_file(cs.schema_file.clone());
@@ -989,7 +990,7 @@ impl EngineCore {
         // storage class property.
         if !sc.is_specified() {
             info!(
-                "shard {} del storage class property, reload files {}",
+                "{} del storage class property, reload files {}",
                 shard.tag(),
                 cs.ln_tables.len(),
             );
@@ -999,7 +1000,7 @@ impl EngineCore {
         } else {
             shard.set_property(STORAGE_CLASS_KEY, cs.get_property_value());
             info!(
-                "shard {} set storage class to {:?}, reload files {}",
+                "{} set storage class to {:?}, reload files {}",
                 shard.tag(),
                 sc,
                 cs.ln_tables.len(),
