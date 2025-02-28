@@ -26,7 +26,7 @@ use kvengine::{
     limiter::StoreLimiter,
     table::{BoundedDataSet, DataBound, InnerKey},
     IdAllocator, IdVer, LoadTableFilterFn, ShardMeta, ShardRange, ShardStats, ShardTag,
-    ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, INITIAL_SNAP_VERSION,
+    ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY,
 };
 use kvenginepb as pb;
 use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
@@ -216,9 +216,9 @@ pub fn restore_keyspace(
     .unwrap();
     let working_path = working_dir.path().to_path_buf();
 
-    let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+    let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
     let (target_keyspace_start, target_keyspace_end) =
-        ApiV2::get_txn_keyspace_range(target_keyspace_id);
+        ApiV2::get_keyspace_range_by_id(target_keyspace_id);
 
     reporter.report_step(RestoreStep::LoadBackupMeta);
     let (cluster_backup, archive_reader) =
@@ -670,7 +670,7 @@ impl Drop for BackupCluster {
 
 impl BackupCluster {
     pub fn reset_keyspace(&mut self, keyspace_id: u32, target_keyspace_id: u32) -> Result<()> {
-        let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+        let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
         self.tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
         self.keyspace_id = keyspace_id;
         self.target_keyspace_id = target_keyspace_id;
@@ -721,7 +721,7 @@ impl BackupCluster {
         let (keyspace_start, keyspace_end) = if archiving {
             (Vec::default(), GLOBAL_SHARD_END_KEY.to_vec())
         } else {
-            ApiV2::get_txn_keyspace_range(keyspace_id)
+            ApiV2::get_keyspace_range_by_id(keyspace_id)
         };
         let security_conf = restore_conf.security.clone();
         let master_key = dfs.get_runtime().block_on(security_conf.new_master_key());
@@ -1995,20 +1995,22 @@ impl BackupCluster {
                 // And they will be adjusted at server side in `restore_shard` procedure.
                 meta.base_version = cmp::max(meta.base_version, shard.table_version());
                 properties_helper.merge_shard_meta(&shard.meta);
-                if shard.meta.schema_file_id > 0 {
+                if shard.meta.schema.is_valid() {
                     if new_schema_file_id.is_none() {
                         // Get the schema file and update schema_restore_version. Then put the new
                         // schema file to dfs.
                         new_schema_file_id = Some(
-                            self.update_schema_file_restore_version(shard.meta.schema_file_id)?,
+                            self.update_schema_file_restore_version(shard.meta.schema.file_id())?,
                         );
                     }
-                    meta.schema_file_id = new_schema_file_id.unwrap();
-                    meta.schema_file_ver = shard.meta.schema_file_ver;
-                    meta.schema_restore_ver = self.truncate_ts;
+                    meta.schema.update_by_restore(
+                        new_schema_file_id.unwrap(),
+                        shard.meta.schema.file_ver(),
+                        self.truncate_ts,
+                    );
                     // Update columnar_snap_version to initial value to guarantee the new flushed
                     // l0s can be added to unconverted_l0s in target shard.
-                    meta.columnar_snap_version = INITIAL_SNAP_VERSION;
+                    meta.columnar_table_ids = shard.meta.columnar_table_ids.clone();
                 }
             }
 
@@ -2114,10 +2116,10 @@ impl BackupCluster {
     }
 
     fn target_inner_key_off(&self) -> usize {
-        if self.target_keyspace_id > 0 {
-            KEYSPACE_PREFIX_LEN
-        } else {
+        if ApiV2::is_default_keyspace(self.target_keyspace_id) {
             0
+        } else {
+            KEYSPACE_PREFIX_LEN
         }
     }
 

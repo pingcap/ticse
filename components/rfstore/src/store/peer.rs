@@ -2089,11 +2089,11 @@ impl<'a> PreprocessRef<'a> {
             return Err(Error::KeyErrors(key_errs));
         }
         if let Some(kv) = ctx.kv {
-            if kv.opts.ignore_columnar_table_load && shard_meta.schema_file_id > 0 {
+            if kv.opts.ignore_columnar_table_load && shard_meta.schema.is_valid() {
                 return Err(Error::Other(box_err!(
                     "{} preprocess_pending_splits denied, ignore_columnar_table_load with schema_file_id: {}",
                     tag,
-                    shard_meta.schema_file_id
+                    shard_meta.schema.file_id()
                 )));
             }
         }
@@ -2246,6 +2246,10 @@ impl<'a> PreprocessRef<'a> {
                 "{} preprocess_prepare_merge denied, unconverted l0s : {:?}",
                 tag, shard_meta.unconverted_l0s
             );
+            // Send the prepare merge message to applier to make it wait for flush.
+            // Then unconverted l0 is added and the kvengine can correctly deny the prepare
+            // merge.
+            ctx.apply_msgs.msgs.push(ApplyMsg::PrepareMerge);
             return;
         }
 
