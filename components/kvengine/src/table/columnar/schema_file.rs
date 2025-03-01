@@ -24,12 +24,11 @@ use crate::{
 pub const SCHEMA_FILE_MAGIC: u32 = 0x5353484D;
 pub const SCHEMA_FILE_FORMAT_VER: u16 = 1;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SchemaFile {
     core: Arc<SchemaFileCore>,
 }
 
-#[derive(Debug)]
 pub(crate) struct SchemaFileCore {
     file_id: u64,
     keyspace_id: u32,
@@ -206,6 +205,9 @@ impl SchemaFile {
 
     // overlap checks if the Shard contains any rows in any of the schema tables.
     pub fn overlap(&self, mut start_key: &[u8], mut end_key: &[u8], keyspace_id: u32) -> bool {
+        if self.core.tables.is_empty() {
+            return false;
+        }
         if keyspace_id != self.get_keyspace_id() {
             return false;
         }
@@ -222,15 +224,6 @@ impl SchemaFile {
         let end_lt_index = end_key.len() >= TABLE_PREFIX_KEY_LEN
             && &end_key[TABLE_PREFIX_KEY_LEN..] < INDEX_PREFIX_SEP;
         for schema in self.core.tables.values() {
-            debug!("schema file overlap";
-                "keyspace" => keyspace_id,
-                "schema" => ?schema,
-                "start" => log_wrappers::hex_encode_upper(start_key),
-                "end" => log_wrappers::hex_encode_upper(end_key),
-                "start_table_id" => start_table_id,
-                "end_table_id" => end_table_id,
-                "end_lt_index" => end_lt_index,
-            );
             let table_id = schema.table_id;
             if schema.get_storage_class().is_specified() {
                 if start_table_id == end_table_id && table_id == start_table_id {
@@ -309,12 +302,6 @@ impl SchemaFile {
 
             let table_start_key = encode_table_prefix_key(table_id);
             let table_end_key = encode_table_prefix_key(table_id + 1);
-            debug!("overlap storage class tables";
-                "table_id" => table_id,
-                "table_start_key" => ?table_start_key,
-                "table_end_key" => ?table_end_key,
-                "range" => ?range,
-            );
             let table_bound =
                 DataBound::new(table_start_key.as_ref(), table_end_key.as_ref(), false);
             if table_bound.contains_bound(range) {
@@ -358,6 +345,12 @@ impl SchemaFile {
 
     pub fn export_schemas(&self) -> HashMap<i64, Schema> {
         self.core.tables.clone()
+    }
+
+    pub fn export_storage_class_schemas(&self) -> HashMap<i64, Schema> {
+        let mut tables = self.export_schemas();
+        tables.retain(|_, schema| schema.get_storage_class().is_specified());
+        tables
     }
 
     pub fn schema_count(&self) -> usize {
@@ -410,7 +403,7 @@ pub fn build_schema_file(
     data
 }
 
-fn encode_table_prefix_key(table_id: i64) -> OwnedInnerKey {
+pub fn encode_table_prefix_key(table_id: i64) -> OwnedInnerKey {
     let mut key = Vec::with_capacity(TABLE_PREFIX_KEY_LEN);
     key.put(TABLE_PREFIX);
     key.encode_i64(table_id).unwrap();

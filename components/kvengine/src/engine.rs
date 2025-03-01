@@ -1008,7 +1008,7 @@ fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
 }
 
 fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>) -> IaCtx {
-    if !opts.ia.mem_cap.is_zero() || !opts.ia.disk_cap.is_zero() {
+    if !opts.ia.mem_cap.is_zero() && !opts.ia.disk_cap.is_zero() {
         let ia_path = opts.local_dir.join("ia");
         let segment_path = ia_path.join("segment");
         std::fs::create_dir_all(&segment_path).unwrap();

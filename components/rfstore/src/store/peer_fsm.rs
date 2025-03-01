@@ -1582,39 +1582,37 @@ impl<'a> PeerMsgHandler<'a> {
         info!(
             "{} propose update schema file {}",
             tag,
-            schema_file.get_file_id()
+            update_schema_meta.get_file_id();
+            "schema_version" => update_schema_meta.get_version(),
         );
         self.propose_change_set(change_set);
     }
 
     fn check_schema(&mut self, shard: &Arc<Shard>) {
-        let tag = self.peer.tag();
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
-        if !shard_meta.schema.is_valid() {
+        if !shard_meta.schema.is_valid() && !shard_meta.get_storage_class().is_specified() {
             return;
         }
+        let schema_version = shard_meta.schema.file_ver();
         if let Some(schema_file) = shard.get_schema_file() {
-            info!("{} check schema", tag;
-                "meta" => ?shard_meta.schema,
-                "schema_file" => ?schema_file,
-                "checked_schema_ver" => shard.get_checked_schema_ver(),
-            );
-            let schema_version = schema_file.get_version();
-            if shard_meta.schema.file_ver() != schema_version {
+            if shard_meta.schema.file_ver() != schema_file.get_version() {
                 return;
             }
-            if shard.get_checked_schema_ver() >= schema_version {
-                return;
-            }
+        }
+        if shard.get_checked_schema_ver() >= schema_version {
+            return;
+        }
+        if !self.ctx.global.schema_scheduler.is_busy() {
             let task = SchemaTask::StorageClass {
                 region: self.region().clone(),
                 schema_version,
             };
-            if let Err(err) = self.ctx.global.schema_scheduler.schedule(task) {
-                info!("{} check schema: schedule task failed", tag; "err" => ?err, "schema_version" => schema_version);
+            if let Err(e) = self.ctx.global.schema_scheduler.schedule(task) {
+                error!("check schema failed";
+                    "region_id" => self.region_id(),
+                    "err" => ?e
+                );
             }
-        } else {
-            warn!("{} check schema: shard has no schema file", tag; "meta" => ?shard_meta.schema);
         }
     }
 

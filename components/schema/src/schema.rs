@@ -12,7 +12,7 @@ use tidb_query_datatype::{
     Collation, FieldTypeFlag, FieldTypeTp,
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DbInfo {
     #[serde(rename = "id")]
     pub id: i64,
@@ -35,7 +35,7 @@ pub struct CiStr {
 
 pub const STATE_PUBLIC: SchemaState = SchemaState(5);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TableInfo {
     pub id: i64,
     pub name: CiStr,
@@ -57,16 +57,11 @@ pub struct TableInfo {
 }
 
 impl TableInfo {
-    #[inline]
-    pub fn with_necessary_changes(&self) -> bool {
-        self.with_columnar() || self.with_storage_class()
-    }
-
     pub fn with_columnar(&self) -> bool {
-        self.cols.as_ref().is_some_and(|cols| !cols.is_empty()) && self.build_columnar()
+        !self.cols.as_ref().map(|c| c.is_empty()).unwrap_or(true) && self.build_columnar()
     }
 
-    fn build_columnar(&self) -> bool {
+    pub fn build_columnar(&self) -> bool {
         if self.comment.contains("columnar_engine") {
             return true;
         }
@@ -79,14 +74,21 @@ impl TableInfo {
     }
 
     pub fn with_storage_class(&self) -> bool {
-        self.storage_class_tier.as_ref().is_some()
+        self.storage_class() != StorageClass::Unspecified
     }
 
     pub fn storage_class(&self) -> StorageClass {
-        self.storage_class_tier
+        let mut storage_class = self
+            .storage_class_tier
             .as_deref()
             .and_then(|x| x.try_into().ok())
-            .unwrap_or(StorageClass::Unspecified)
+            .unwrap_or(StorageClass::Unspecified);
+        if storage_class == StorageClass::Standard {
+            // The standard storage class is not set to schema file and shard, need to be
+            // changed to unspecified.
+            storage_class = StorageClass::Unspecified;
+        }
+        storage_class
     }
 }
 
@@ -226,7 +228,7 @@ pub struct PartitionDefinition {
 
 // SchemaDiff contains the schema modification at a particular schema version.
 // It is used to reduce schema reload cost.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SchemaDiff {
     pub version: i64,
     #[serde(rename = "type")]
@@ -239,7 +241,7 @@ pub struct SchemaDiff {
     pub affected_opts: Option<Vec<AffectedOption>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ActionType(u8);
 
 // AffectedOption is used when a ddl affects multi tables.
@@ -258,11 +260,8 @@ pub struct SchemaVersionResponse {
     pub schemas: Vec<TableInfo>,
 }
 
-/// Storage class tier strings which are the same with TiDB.
 const STORAGE_CLASS_TIER_STANDARD: &str = "STANDARD";
 const STORAGE_CLASS_TIER_IA: &str = "IA";
-
-const STORAGE_CLASS_STR_UNSPECIFIED: &str = "UNSPECIFIED";
 
 #[repr(u8)]
 #[derive(PartialEq, Clone, Copy, Default, Serialize, Deserialize)]
@@ -285,9 +284,9 @@ pub enum StorageClass {
 impl StorageClass {
     pub fn display(&self) -> &'static str {
         match self {
-            Self::Unspecified => STORAGE_CLASS_STR_UNSPECIFIED,
-            Self::Standard => STORAGE_CLASS_TIER_STANDARD,
-            Self::Ia => STORAGE_CLASS_TIER_IA,
+            Self::Unspecified => "UNSPECIFIED",
+            Self::Standard => "STANDARD",
+            Self::Ia => "IA",
         }
     }
 
