@@ -53,8 +53,11 @@ pub(crate) async fn spawn_alter_storage_class(
         let target_sc = if table.storage_class() != StorageClass::Ia {
             StorageClass::Ia
         } else {
-            // TODO: Convert to non-IA.
-            continue;
+            if thread_rng().gen_bool(0.5) {
+                StorageClass::Standard
+            } else {
+                StorageClass::Unspecified
+            }
         };
         info!("alter storage class"; "table" => ?table, "target" => ?target_sc);
         retry_or_panic!(
