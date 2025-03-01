@@ -315,7 +315,7 @@ impl MergedEngine {
                     .or_insert(RegionProgress::new(keyspace_id));
                 if raft_state.get_last_index() > commit {
                     // Fetch uncommitted entries, and insert them into region progress, so that they
-                    // will be replayed commit index advances.
+                    // will be replayed when commit index advances (during sync_merged).
                     let mut entry_buf = Vec::new();
                     let low_idx = commit + 1;
                     let high_idx = raft_state.get_last_index() + 1;
@@ -342,6 +342,8 @@ impl MergedEngine {
                             .insert(entry.index, RaftLogOp::new(entry));
                     }
                 }
+                // Committed entries will be replayed right away during the recovery process
+                // below.
                 if region_progress.commit_index >= commit {
                     continue;
                 }
