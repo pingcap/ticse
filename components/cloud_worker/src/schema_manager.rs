@@ -38,7 +38,7 @@ use schema::schema::{
 use security::{SecurityConfig, SecurityManager};
 use tidb_query_datatype::VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC;
 use tikv_client::{BoundRange, Key, TransactionOptions, Value};
-use tikv_util::{box_err, config::ReadableDuration, debug, error, info, warn};
+use tikv_util::{box_err, config::ReadableDuration, debug, error, info};
 
 use crate::{
     error::{Error, Result},
@@ -545,8 +545,7 @@ impl SchemaManager {
                 "schema_restore_ver" => schema_restore_version,
                 "table_infos" => table_infos.len());
             // 3. Build the schema file and upload to S3.
-            let schemas =
-                self.build_new_schema(keyspace_id, &local_schema_file, schema_version, table_infos);
+            let schemas = self.build_new_schema(&local_schema_file, table_infos);
             debug!("{}: build new schema", keyspace_id; "schemas" => ?schemas, "cur_schema_ver" => ?cur_schema_version, "schema_ver" => schema_version);
             if schemas.is_none() {
                 self.meta_file
@@ -719,9 +718,7 @@ impl SchemaManager {
 
     fn build_new_schema(
         &self,
-        keyspace_id: u32,
         local_schema_file: &Result<Option<SchemaFile>>,
-        schema_version: i64,
         table_infos: Vec<TableInfo>,
     ) -> Option<Vec<Schema>> {
         // 3. Build the schema file and upload to S3.
