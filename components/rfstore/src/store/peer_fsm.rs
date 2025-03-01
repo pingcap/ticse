@@ -1589,6 +1589,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn check_schema(&mut self, shard: &Arc<Shard>) {
+        let tag = self.peer.tag();
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
         if !shard_meta.schema.is_valid() && !shard_meta.get_storage_class().is_specified() {
             return;
@@ -1602,17 +1603,12 @@ impl<'a> PeerMsgHandler<'a> {
         if shard.get_checked_schema_ver() >= schema_version {
             return;
         }
-        if !self.ctx.global.schema_scheduler.is_busy() {
-            let task = SchemaTask::StorageClass {
-                region: self.region().clone(),
-                schema_version,
-            };
-            if let Err(e) = self.ctx.global.schema_scheduler.schedule(task) {
-                error!("check schema failed";
-                    "region_id" => self.region_id(),
-                    "err" => ?e
-                );
-            }
+        let task = SchemaTask::StorageClass {
+            region: self.region().clone(),
+            schema_version,
+        };
+        if let Err(e) = self.ctx.global.schema_scheduler.schedule(task) {
+            info!("{} check schema: schedule task failed", tag; "err" => ?e, "schema_ver" => schema_version);
         }
     }
 
