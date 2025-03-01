@@ -495,11 +495,8 @@ impl SchemaManager {
                 schema::sync_schema(kv_getter, kv_scanner, keyspace_id, checked_version)
                     .await
                     .map_err(|e| Error::SchemaError(e))?;
-            if checked_version.is_some_and(|checked_version| {
-                debug_assert!(checked_version <= schema_version);
-                checked_version == schema_version
-            }) {
-                debug!("{}: schema is up-to-date, skip", keyspace_id; "schema_version" => schema_version,
+            if checked_version.is_some_and(|v| v == schema_version) {
+                debug!("{}: schema is up-to-date, skip", keyspace_id; "schema_ver" => schema_version,
                     "cur_ver" => ?cur_schema_version, "checked_ver" => ?checked_version);
                 if self.meta_file.get_checked_version(keyspace_id).is_none() {
                     self.meta_file

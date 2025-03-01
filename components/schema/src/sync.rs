@@ -46,6 +46,11 @@ pub async fn sync_schema(
         }
         let mut table_infos = vec![];
         if checked_version > schema_version {
+            debug_assert!(
+                false,
+                "{} {} {}",
+                keyspace_id, checked_version, schema_version
+            );
             warn!("{}: sync_schema: checked version > schema meta, need full sync", keyspace_id;
                 "checked_ver" => checked_version, "schema_ver" => schema_version);
             return sync_all_schemas(kv_scanner, keyspace_id, schema_version).await;
