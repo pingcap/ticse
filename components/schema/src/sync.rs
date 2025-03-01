@@ -21,14 +21,14 @@ const TIDB_META_KEY_PREFIX: u8 = b'm';
 const STRING_DATA_TYPE: u8 = b's';
 const HASH_DATA_TYPE: u8 = b'h';
 
-const MAX_DIFF_VERSION: i64 = 50;
+const MAX_DIFF_VERSION: i64 = 256;
 
 // Sync schema for keyspace_id if needed.
 pub async fn sync_schema(
     kv_getter: Arc<dyn KvGetter>,
     kv_scanner: Arc<dyn KvScanner>,
     keyspace_id: u32,
-    last_sync_version: Option<i64>,
+    checked_version: Option<i64>,
 ) -> Result<(i64, Vec<TableInfo>), String> {
     // Get schema version key from meta.
     let schema_version_data = kv_getter.get(&schema_version_key(keyspace_id)).await?;
@@ -40,32 +40,31 @@ pub async fn sync_schema(
         .unwrap()
         .parse::<i64>()
         .unwrap();
-    if let Some(last_sync_version) = last_sync_version {
-        if last_sync_version == schema_version {
+    if let Some(checked_version) = checked_version {
+        if checked_version == schema_version {
             return Ok((schema_version, vec![]));
         }
         let mut table_infos = vec![];
-        if last_sync_version > schema_version {
-            warn!(
-                "{}: sync_schema: last sync version {} is greater than schema meta version {}, need full sync",
-                keyspace_id, last_sync_version, schema_version
-            );
+        if checked_version > schema_version {
+            warn!("{}: sync_schema: checked version > schema meta, need full sync", keyspace_id;
+                "checked_ver" => checked_version, "schema_ver" => schema_version);
             return sync_all_schemas(kv_scanner, keyspace_id, schema_version).await;
-        } else if schema_version - last_sync_version > MAX_DIFF_VERSION {
-            info!(
-                "{}: sync_schema: diff too large, need full sync", keyspace_id;
-                "schema_ver" => schema_version, "last_sync_ver" => last_sync_versio,
-            );
+        } else if checked_version + MAX_DIFF_VERSION < schema_version {
+            info!("{}: sync_schema: diff too large, need full sync", keyspace_id;
+                "checked_ver" => checked_version, "schema_ver" => schema_version);
             return sync_all_schemas(kv_scanner, keyspace_id, schema_version).await;
         }
 
         debug!(
-            "sync_schema, last sync version is {}, schema meta version {}",
-            last_sync_version, schema_version
+            "{}: sync_schema: checked version {}, schema meta version {}",
+            keyspace_id, checked_version, schema_version
         );
-        let version_range = last_sync_version + 1..schema_version + 1;
+        let version_range = checked_version + 1..schema_version + 1;
         let schema_diffs = get_schema_diff(kv_getter.clone(), version_range, keyspace_id).await?;
-        debug!("sync_schema, schema diffs {:?}", schema_diffs);
+        debug!(
+            "{}: sync_schema: schema diffs {:?}",
+            keyspace_id, schema_diffs
+        );
         for diff in schema_diffs {
             if diff.regenerate_schema_map {
                 return sync_all_schemas(kv_scanner, keyspace_id, schema_version).await;
@@ -99,8 +98,8 @@ pub async fn sync_schema(
                 Err(err) => {
                     let val_str = String::from_utf8_lossy(&schema_data);
                     warn!(
-                        "invalid key {:?}, val {} err {:?}",
-                        schema_data_key, val_str, err
+                        "{}: invalid key {:?}, val {} err {:?}",
+                        keyspace_id, schema_data_key, val_str, err
                     );
                 }
             }

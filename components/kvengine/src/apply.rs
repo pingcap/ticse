@@ -990,7 +990,7 @@ impl EngineCore {
         // storage class property.
         if !sc.is_specified() {
             info!(
-                "{} del storage class property, reload files {}",
+                "shard {} del storage class property, reload files {}",
                 shard.tag(),
                 cs.ln_tables.len(),
             );
@@ -1000,7 +1000,7 @@ impl EngineCore {
         } else {
             shard.set_property(STORAGE_CLASS_KEY, cs.get_property_value());
             info!(
-                "{} set storage class to {:?}, reload files {}",
+                "shard {} set storage class to {:?}, reload files {}",
                 shard.tag(),
                 sc,
                 cs.ln_tables.len(),

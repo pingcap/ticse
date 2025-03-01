@@ -349,12 +349,9 @@ impl SchemaFile {
     }
 
     pub fn export_storage_class_schemas(&self) -> HashMap<i64, Schema> {
-        self.core
-            .tables
-            .iter()
-            .filter(|(_, schema)| schema.get_storage_class().is_specified())
-            .cloned()
-            .collect()
+        let mut tables = self.export_schemas();
+        tables.retain(|_, schema| schema.get_storage_class().is_specified());
+        tables
     }
 
     pub fn schema_count(&self) -> usize {

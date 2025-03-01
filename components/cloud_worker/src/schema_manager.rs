@@ -484,38 +484,38 @@ impl SchemaManager {
             // 2. Check the latest schema version compare with cache, if any
             // update, fetch all the new schemas and update to S3.
             let checked_version = self.meta_file.get_checked_version(keyspace_id);
-            let last_sync_version = checked_version.or(cur_schema_version);
             if let (Some(checked), Some(cur)) = (checked_version, cur_schema_version) {
-                debug_assert!(
-                    checked >= cur,
-                    "{}: checked: {}, cur: {}",
-                    keyspace_id,
-                    checked,
-                    cur
-                );
+                debug_assert!(checked >= cur, "{} {}", checked, cur);
             }
+            let checked_version = checked_version.or(cur_schema_version);
+
             let kv_scanner = Arc::new(self.clone());
             let kv_getter = Arc::new(self.clone());
             let (schema_version, table_infos) =
-                schema::sync_schema(kv_getter, kv_scanner, keyspace_id, last_sync_version)
+                schema::sync_schema(kv_getter, kv_scanner, keyspace_id, checked_version)
                     .await
-                    .map_err(|e| crate::error::Error::SchemaError(e))?;
-            debug!(
-                "{}: sync schema: schema_version: {}, table_infos: {:?}, last_sync_ver: {:?}",
-                keyspace_id, schema_version, table_infos, last_sync_version,
-            );
-            if last_sync_version.is_some_and(|last_sync_ver| {
-                debug_assert!(last_sync_ver <= schema_version);
-                last_sync_ver == schema_version
+                    .map_err(|e| Error::SchemaError(e))?;
+            if checked_version.is_some_and(|checked_version| {
+                debug_assert!(checked_version <= schema_version);
+                checked_version == schema_version
             }) {
-                info!("{}: schema is up-to-date, skip", keyspace_id; "schema_version" => schema_version,
+                debug!("{}: schema is up-to-date, skip", keyspace_id; "schema_version" => schema_version,
                     "cur_ver" => ?cur_schema_version, "checked_ver" => ?checked_version);
-                if checked_version.is_none() {
+                if self.meta_file.get_checked_version(keyspace_id).is_none() {
                     self.meta_file
                         .add_checked_version(keyspace_id, schema_version);
                 }
                 continue;
             }
+            info!(
+                "{}: sync schema: schema_version: {}, checked_version: {:?}, table_infos: {}",
+                keyspace_id,
+                schema_version,
+                checked_version,
+                table_infos.len()
+            );
+            debug!("{}: sync schema", keyspace_id; "schema_ver" => schema_version, "tables" => ?table_infos);
+
             let old_storage_class_schemas = if let Ok(Some(schema_file)) = &local_schema_file {
                 schema_file.export_storage_class_schemas()
             } else {
@@ -527,7 +527,7 @@ impl SchemaManager {
                 ti.with_required_changes() || old_storage_class_schemas.contains_key(&ti.id)
             });
             if cur_schema_version.is_none() && !need_update_schema {
-                info!("{}: schema has no required changes, skip", keyspace_id;
+                debug!("{}: schema has no required changes, skip", keyspace_id;
                     "schema_version" => schema_version, "tables" => ?table_infos);
                 self.meta_file
                     .add_checked_version(keyspace_id, schema_version);
@@ -539,10 +539,11 @@ impl SchemaManager {
                 .map(|s| s.schema_restore_version)
                 .max()
                 .unwrap_or(0);
-            info!(
-                "{}: schema need to be rebuilt, cur_schema_version: {:?} schema_version: {} schema_restore_version: {}",
-                keyspace_id, cur_schema_version, schema_version, schema_restore_version
-            );
+            info!("{}: sync schema: rebuild schema", keyspace_id;
+                "cur_schema_ver" => ?cur_schema_version,
+                "schema_ver" => schema_version,
+                "schema_restore_ver" => schema_restore_version,
+                "table_infos" => table_infos.len());
             // 3. Build the schema file and upload to S3.
             let schemas =
                 self.build_new_schema(keyspace_id, &local_schema_file, schema_version, table_infos);
