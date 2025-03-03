@@ -721,7 +721,16 @@ impl MergedEngine {
             let mut hs = eraftpb::HardState::default();
             let mut preprocessor_ref = preprocessor.as_ref();
             for log_index in low..high {
-                let mut entry = progress.entries.get(&log_index).unwrap().to_entry();
+                let mut entry = progress
+                    .entries
+                    .get(&log_index)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "entry not found for region {}, log index {}",
+                            updated_region, log_index
+                        )
+                    })
+                    .to_entry();
                 let admin_req = update_entry(&mut entry, merged_store_id);
                 let err = preprocessor_ref.preprocess_committed_entry(ctx, &entry);
                 if let Some(err) = err {
