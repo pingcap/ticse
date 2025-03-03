@@ -1125,14 +1125,14 @@ impl Engine {
         let mut biggest = data.l0_tbls[0].biggest();
         let mut estimated_blob_size = 0;
         let unconverted_l0s: HashSet<u64> = data.get_unconverted_l0s().iter().cloned().collect();
-        for l0 in &data.l0_tbls {
+        for l0 in data.l0_tbls.iter().rev() {
             // Skip unconverted l0s.
             // After region merge there may have l0s with l0.version() <
             // columnar_snap_version already converted exists and will not be added
             // to unconverted_l0s. So we need check the unconverted_l0s.
             if unconverted_l0s.contains(&l0.id()) {
                 info!("{} skip unconverted l0 {}", tag, l0.id());
-                continue;
+                break; // NOTE!
             }
 
             if smallest > l0.smallest() {
@@ -1156,6 +1156,7 @@ impl Engine {
             );
             return None;
         }
+        l0_tbls.reverse();
 
         for cf in 0..NUM_CFS {
             let lh = data.get_cf(cf).get_level(1);
@@ -1195,11 +1196,11 @@ impl Engine {
             if estimated_blob_size < build_opts.target_blob_table_size as u64 {
                 bt_config = None;
             }
+            info!(
+                "{} build blob in L0 compaction, estimated blob size {}, blob table build options {:?}",
+                tag, estimated_blob_size, bt_config
+            );
         }
-        info!(
-            "{} build blob in L0 compaction, estimated blob size {}, blob table build options {:?}",
-            tag, estimated_blob_size, bt_config
-        );
         let estimated_num_files = total_size as usize
             / bt_config.map_or(sst_config.max_table_size, |c| {
                 std::cmp::min(c.max_blob_table_size, sst_config.max_table_size)
@@ -1218,7 +1219,7 @@ impl Engine {
             bt_config,
         };
         req.compaction_tp = CompactionType::L0(l0_compaction);
-        info!("start compact L0 for {}", tag);
+        info!("start compact L0 for {}", tag; "req" => ?req);
         Some(self.comp_client.compact(req).await)
     }
 
@@ -4917,7 +4918,7 @@ impl CompactRunner {
                 self.compact(id_ver);
             }
             None => {
-                info!("shard {} got empty compaction result", tag);
+                debug!("shard {} got empty compaction result", tag);
                 // The compaction result can be none under complex situations. To avoid
                 // compaction not making progress, we trigger it actively.
                 if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {

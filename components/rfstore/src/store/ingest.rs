@@ -102,6 +102,7 @@ fn build_entries_iterator(
     Ok((ingest_id, EntriesIterator::new(entries)))
 }
 
+#[derive(Debug)]
 struct Entry {
     key: Vec<u8>,
     val: Vec<u8>,
@@ -119,6 +120,7 @@ fn encode_table_value(user_meta: UserMeta, val: &[u8]) -> Vec<u8> {
     Value::encode_buf(0, &user_meta.to_array(), user_meta.commit_ts, val)
 }
 
+#[derive(Debug)]
 struct EntriesIterator {
     entries: Vec<Entry>,
     idx: usize,

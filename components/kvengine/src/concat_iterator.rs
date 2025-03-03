@@ -7,7 +7,7 @@ use crate::{
     table::{
         search,
         sstable::{SsTable, TableIterator},
-        InnerKey, Iterator, Value,
+        InnerKey, Iterator, OwnedInnerKey, Value,
     },
     LevelHandler,
 };
@@ -187,6 +187,15 @@ impl Iterator for ConcatIterator {
             Some(x) => x.valid(),
             None => false,
         }
+    }
+
+    fn dump(&mut self) -> Vec<(String, Vec<(OwnedInnerKey, u64, Option<bytes::Bytes>)>)> {
+        let mut kvs = vec![];
+        for idx in 0..self.num_tables() {
+            self.set_idx(idx as i32);
+            kvs.extend(self.iter.as_mut().unwrap().dump());
+        }
+        kvs
     }
 }
 

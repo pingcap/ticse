@@ -86,6 +86,10 @@ async fn alter_storage_class(
         StorageClass::Standard => r#"{"storage_class": "STANDARD"}"#,
         StorageClass::Ia => r#"{"storage_class": "IA"}"#,
     };
+    let expect_sc = match storage_class {
+        StorageClass::Unspecified | StorageClass::Standard => StorageClass::Standard, /* TiDB will set STANDARD as default. */
+        StorageClass::Ia => StorageClass::Ia,
+    };
 
     let alter_table = format!(
         "ALTER TABLE `{}`.`{}` ENGINE_ATTRIBUTE = '{}'",
@@ -102,7 +106,7 @@ async fn alter_storage_class(
         .await
         .context("query_schema")?;
     assert_eq!(table.id(), schema.id);
-    assert_eq!(storage_class, schema.storage_class);
+    assert_eq!(expect_sc, schema.storage_class);
     table.set_storage_class(storage_class);
     Ok(())
 }
@@ -121,7 +125,10 @@ pub(crate) fn check_storage_class(
     while start_time.saturating_elapsed() < timeout {
         last_errs.clear();
         for table in tables {
-            let expect_sc = table.storage_class();
+            let expect_sc = match table.storage_class() {
+                StorageClass::Unspecified | StorageClass::Standard => StorageClass::Unspecified, /* CSE will convert STANDARD to UNSPECIFIED. */
+                StorageClass::Ia => StorageClass::Ia,
+            };
             let expect_sync = expect_sc.is_sync();
 
             let mut key = make_row_key(table.keyspace_id(), table.id(), b"");

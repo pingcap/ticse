@@ -825,6 +825,7 @@ impl TxnChunkInner {
     }
 }
 
+#[derive(Debug)]
 pub struct SkipOpTxnFileIterator {
     inner: TxnFileIterator,
     skip_lock: bool,

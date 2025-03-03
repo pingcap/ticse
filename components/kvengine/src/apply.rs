@@ -449,6 +449,11 @@ impl EngineCore {
     }
 
     fn apply_compaction(&self, shard: &Shard, cs: &ChangeSet) {
+        info!("{} apply compaction", shard.tag();
+            "cs" => ?cs,
+            "ln_tables" => ?cs.ln_tables,
+            "shard" => ?shard.new_snap_access().display(),
+        );
         let comp = cs.get_compaction();
         let mut del_files = HashMap::new();
         if comp.conflicted {
@@ -969,6 +974,10 @@ impl EngineCore {
 
     fn apply_update_storage_class(&self, shard: &Shard, cs: &ChangeSet) {
         assert_eq!(cs.get_property_key(), STORAGE_CLASS_KEY);
+        info!("{} apply update_storage_class", shard.tag();
+            "cs" => ?cs,
+            "ln_tables" => ?cs.ln_tables,
+            "shard" => ?shard.new_snap_access().display());
         if !cs.ln_tables.is_empty() {
             let old_data = shard.get_data();
             let mut scf_builder = ShardCfBuilder::new(WRITE_CF);

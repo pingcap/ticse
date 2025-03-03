@@ -60,7 +60,7 @@ macro_rules! next_version_async {
 }
 
 #[maybe_async::async_trait]
-pub trait Iterator: Send {
+pub trait Iterator: Send + std::fmt::Debug {
     // next returns the next entry with different key on the latest version.
     // If old version is needed, call next_version.
     // TODO: add `async`. The method without `async` is a special case that generate
@@ -122,6 +122,28 @@ pub trait Iterator: Send {
         if !next_version!(self).await {
             next!(self).await
         }
+    }
+
+    fn dump(&mut self) -> Vec<(String, Vec<(OwnedInnerKey, u64, Option<bytes::Bytes>)>)> {
+        use bytes::Bytes;
+        let mut kvs = vec![];
+        self.rewind();
+        while self.valid() {
+            let k = OwnedInnerKey::from(self.key());
+            let v = self.value();
+            let val = if v.is_deleted() {
+                None
+            } else {
+                Some(Bytes::copy_from_slice(v.get_value()))
+            };
+            kvs.push((k, v.version, val));
+            self.next_all_version();
+        }
+        vec![(self.tag(), kvs)]
+    }
+
+    fn tag(&self) -> String {
+        String::new()
     }
 }
 
@@ -428,6 +450,7 @@ impl Value {
     }
 }
 
+#[derive(Debug)]
 pub struct EmptyIterator;
 
 impl Iterator for EmptyIterator {

@@ -799,6 +799,12 @@ pub struct SkIterator {
     reversed: bool,
 }
 
+impl std::fmt::Debug for SkIterator {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("SkIterator").finish()
+    }
+}
+
 unsafe impl Send for SkIterator {}
 
 #[allow(dead_code)]
