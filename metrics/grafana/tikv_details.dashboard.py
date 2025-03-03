@@ -221,7 +221,7 @@ def Cluster() -> RowPanel:
                     target(
                         expr=expr_sum(
                             "tikv_store_size_bytes",
-                            label_selectors=['type = "used"'],
+                            label_selectors=['type = "all_used"'],
                         ),
                     ),
                 ],
@@ -1988,14 +1988,14 @@ def RaftIO() -> RowPanel:
     )
     layout.row(
         heatmap_panel_graph_panel_histogram_quantile_pairs(
-            heatmap_title="Store write loop duration",
-            heatmap_description="The time duration of store write loop when store-io-pool-size is not zero.",
-            graph_title="99% Store write loop duration per server",
-            graph_description="The time duration of store write loop on each TiKV instance when store-io-pool-size is not zero.",
+            heatmap_title="Store write send duration",
+            heatmap_description="The duration taken by sending raft logs to channels of followers.",
+            graph_title="99% Store write send duration per server",
+            graph_description="The duration taken by sending raft logs to channels of followers.",
             graph_by_labels=["instance"],
             graph_hides=["count", "avg"],
             yaxis_format=UNITS.SECONDS,
-            metric="tikv_raftstore_store_write_loop_duration_seconds",
+            metric="tikv_raftstore_store_write_send_duration_seconds",
         )
     )
     layout.row(
@@ -2007,7 +2007,7 @@ def RaftIO() -> RowPanel:
             graph_by_labels=["instance"],
             graph_hides=["count", "avg"],
             yaxis_format=UNITS.SECONDS,
-            metric="tikv_raftstore_append_log_duration_seconds",
+            metric="tikv_raftstore_store_write_raftdb_duration_seconds",
         )
     )
     layout.row(
