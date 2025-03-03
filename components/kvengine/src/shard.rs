@@ -942,40 +942,46 @@ impl Shard {
                 return;
             }
         }
-        // TODO: support columnar major compaction partial tables in the shard.
-        if data.has_files_need_major_compact() && data.columnar_table_ids.is_empty() {
-            let mut lock = self.compaction_priority.write().unwrap();
-            *lock = Some(CompactionPriority::ColumnarMajor { score: f64::MAX });
-            return;
-        }
-        if data.schema_file.is_none() && !data.columnar_table_ids.is_empty() {
-            let mut lock = self.compaction_priority.write().unwrap();
-            *lock = Some(CompactionPriority::ColumnarClear);
-            return;
-        }
-        // ColumnarMajor compaction must be done before converting L0 to columnar.
-        if data.schema_file.is_some() && !data.col_levels.unconverted_l0s.is_empty() {
-            // Schema is outdated, wait for update or clear columnar if there are too many
-            // unconverted L0.
-            if self.get_outdated_schema_ver() == data.schema_file.as_ref().unwrap().get_version() {
-                if data.col_levels.unconverted_l0s.len() > MAX_UNCONVERTED_L0_FILE_COUNTS {
-                    warn!(
-                        "{} schema is outdated and has {} unconverted L0 files, clear schema file and columnar files.",
-                        self.tag(),
-                        data.col_levels.unconverted_l0s.len()
-                    );
-                    let mut lock = self.compaction_priority.write().unwrap();
-                    *lock = Some(CompactionPriority::ColumnarClear);
-                    return;
-                } else {
-                    // Do nothing, give it a chance to update schema file.
-                    return;
-                }
+
+        if !self.opt.ignore_columnar_table_load {
+            // TODO: support columnar major compaction partial tables in the shard.
+            if data.has_files_need_major_compact() && data.columnar_table_ids.is_empty() {
+                let mut lock = self.compaction_priority.write().unwrap();
+                *lock = Some(CompactionPriority::ColumnarMajor { score: f64::MAX });
+                return;
             }
-            let mut lock = self.compaction_priority.write().unwrap();
-            *lock = Some(CompactionPriority::L0ToColumnar);
-            return;
+            if data.schema_file.is_none() && !data.columnar_table_ids.is_empty() {
+                let mut lock = self.compaction_priority.write().unwrap();
+                *lock = Some(CompactionPriority::ColumnarClear);
+                return;
+            }
+            // ColumnarMajor compaction must be done before converting L0 to columnar.
+            if data.schema_file.is_some() && !data.col_levels.unconverted_l0s.is_empty() {
+                // Schema is outdated, wait for update or clear columnar if there are too many
+                // unconverted L0.
+                if self.get_outdated_schema_ver()
+                    == data.schema_file.as_ref().unwrap().get_version()
+                {
+                    if data.col_levels.unconverted_l0s.len() > MAX_UNCONVERTED_L0_FILE_COUNTS {
+                        warn!(
+                            "{} schema is outdated and has {} unconverted L0 files, clear schema file and columnar files.",
+                            self.tag(),
+                            data.col_levels.unconverted_l0s.len()
+                        );
+                        let mut lock = self.compaction_priority.write().unwrap();
+                        *lock = Some(CompactionPriority::ColumnarClear);
+                        return;
+                    } else {
+                        // Do nothing, give it a chance to update schema file.
+                        return;
+                    }
+                }
+                let mut lock = self.compaction_priority.write().unwrap();
+                *lock = Some(CompactionPriority::L0ToColumnar);
+                return;
+            }
         }
+
         let mut score = 0.0;
         let mut cf_with_highest_score = -1;
         let mut level_with_highest_score = 0;
