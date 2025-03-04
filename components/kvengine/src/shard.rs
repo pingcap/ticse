@@ -1019,7 +1019,7 @@ impl Shard {
             // to avoid sst compaction being blocked by columnar major compaction.
             if data.has_files_need_major_compact() && data.columnar_table_ids.is_empty() {
                 let mut lock = self.compaction_priority.write().unwrap();
-                *lock = Some(CompactionPriority::ColumnarMajor { score: 1.5 });
+                *lock = Some(CompactionPriority::ColumnarMajor);
                 return;
             }
 
