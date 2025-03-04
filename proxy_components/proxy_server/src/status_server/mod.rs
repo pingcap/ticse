@@ -41,9 +41,10 @@ use openssl::{
 };
 use pin_project::pin_project;
 use profile::{
-    activate_heap_profile, deactivate_heap_profile, jeprof_heap_profile, list_heap_profiles,
-    read_file, start_one_cpu_profile, start_one_heap_profile,
+    activate_heap_profile, deactivate_heap_profile, dump_one_heap_profile, jeprof_heap_profile, list_heap_profiles,
+    read_file, start_one_cpu_profile
 };
+
 use raftstore::store::{transport::CasualRouter, CasualMessage, SignificantRouter};
 use regex::Regex;
 use security::{self, SecurityConfig};

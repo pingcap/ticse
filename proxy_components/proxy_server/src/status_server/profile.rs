@@ -8,6 +8,7 @@ use std::{
     sync::Mutex as StdMutex,
     time::{Duration, UNIX_EPOCH},
 };
+use std::io::Write;
 
 use chrono::{offset::Local, DateTime};
 use futures::{
@@ -22,6 +23,7 @@ use pprof::protos::Message;
 use regex::Regex;
 use tempfile::{NamedTempFile, TempDir};
 use tokio::sync::{Mutex, MutexGuard};
+use std::process::Stdio;
 
 #[cfg(test)]
 pub use self::test_utils::TEST_PROFILE_MUTEX;
@@ -98,29 +100,38 @@ impl<'a, I, T> Future for ProfileGuard<'a, I, T> {
     }
 }
 
-/// Trigger a heap profie and return the content.
-#[allow(dead_code)]
-pub async fn start_one_heap_profile<F>(end: F, use_jeprof: bool) -> Result<Vec<u8>, String>
-where
-    F: Future<Output = Result<(), String>> + Send + 'static,
-{
-    let on_start = || activate_prof().map_err(|e| format!("activate_prof: {}", e));
+// /// Trigger a heap profie and return the content.
+// #[allow(dead_code)]
+// pub async fn start_one_heap_profile<F>(
+//     end: F,
+//     use_jeprof: bool,
+//     output_format: String,
+// ) -> Result<Vec<u8>, String>
+// where
+//     F: Future<Output = Result<(), String>> + Send + 'static,
+// {
+//     let has_active = has_activate_prof();
+//     let on_start = || activate_prof().map_err(|e| format!("activate_prof: {}", e));
 
-    let on_end = move |_| {
-        deactivate_prof().map_err(|e| format!("deactivate_prof: {}", e))?;
-        let f = NamedTempFile::new().map_err(|e| format!("create tmp file fail: {}", e))?;
-        let path = f.path().to_str().unwrap();
-        dump_prof(path).map_err(|e| format!("dump_prof: {}", e))?;
-        if use_jeprof {
-            jeprof_heap_profile(path)
-        } else {
-            read_file(path)
-        }
-    };
+//     let on_end = move |_| {
+//         if !has_active {
+//             info!("disable prof.active after one heap profiling");
+//             deactivate_prof().map_err(|e| format!("deactivate_prof: {}", e))?;
+//         }
+//         let f = NamedTempFile::new().map_err(|e| format!("create tmp file fail: {}", e))?;
+//         let path = f.path().to_str().unwrap();
+//         dump_prof(path).map_err(|e| format!("dump_prof: {}", e))?;
+//         if use_jeprof {
+//             // Use jeprof to transform heap file into svg/raw/collapsed...
+//             jeprof_heap_profile(path, output_format)
+//         } else {
+//             // Juse return the heap file.
+//             read_file(path)
+//         }
+//     };
 
-    ProfileGuard::new(on_start, on_end, end.boxed())?.await
-}
-
+//     ProfileGuard::new(on_start, on_end, end.boxed())?.await
+// }
 
 /// Trigger a heap profie and return the content.
 #[allow(dead_code)]
