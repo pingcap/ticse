@@ -357,7 +357,10 @@ impl Engine {
         for _ in 0..send_cnt {
             match rx.recv().await.unwrap() {
                 Ok(l0_create) => {
-                    if initial_flush.has_schema_meta() && !self.opts.ignore_columnar_table_load {
+                    if !self.opts.ignore_columnar_table_load
+                        && initial_flush.has_schema_meta()
+                        && !initial_flush.get_columnar_table_ids().is_empty()
+                    {
                         initial_flush.mut_unconverted_l0s().push(l0_create.get_id());
                     }
                     initial_flush.mut_l0_creates().push(l0_create);
