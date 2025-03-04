@@ -943,37 +943,10 @@ impl Shard {
             }
         }
 
-        if !self.opt.ignore_columnar_table_load {
-            if data.schema_file.is_none() && !data.columnar_table_ids.is_empty() {
-                let mut lock = self.compaction_priority.write().unwrap();
-                *lock = Some(CompactionPriority::ColumnarClear);
-                return;
-            }
-            // ColumnarMajor compaction must be done before converting L0 to columnar.
-            if data.schema_file.is_some() && !data.col_levels.unconverted_l0s.is_empty() {
-                // Schema is outdated, wait for update or clear columnar if there are too many
-                // unconverted L0.
-                if self.get_outdated_schema_ver()
-                    == data.schema_file.as_ref().unwrap().get_version()
-                {
-                    if data.col_levels.unconverted_l0s.len() > MAX_UNCONVERTED_L0_FILE_COUNTS {
-                        warn!(
-                            "{} schema is outdated and has {} unconverted L0 files, clear schema file and columnar files.",
-                            self.tag(),
-                            data.col_levels.unconverted_l0s.len()
-                        );
-                        let mut lock = self.compaction_priority.write().unwrap();
-                        *lock = Some(CompactionPriority::ColumnarClear);
-                        return;
-                    } else {
-                        // Do nothing, give it a chance to update schema file.
-                        return;
-                    }
-                }
-                let mut lock = self.compaction_priority.write().unwrap();
-                *lock = Some(CompactionPriority::L0ToColumnar);
-                return;
-            }
+        if let Some(columnar_priority) = self.get_columnar_compaction_high_priority(&data) {
+            let mut lock = self.compaction_priority.write().unwrap();
+            *lock = Some(columnar_priority);
+            return;
         }
 
         let mut score = 0.0;
@@ -1038,6 +1011,41 @@ impl Shard {
 
         let mut lock = self.compaction_priority.write().unwrap();
         *lock = priority;
+    }
+
+    fn get_columnar_compaction_high_priority(
+        &self,
+        data: &ShardData,
+    ) -> Option<CompactionPriority> {
+        if self.opt.ignore_columnar_table_load {
+            return None;
+        }
+
+        if data.schema_file.is_none() && !data.columnar_table_ids.is_empty() {
+            return Some(CompactionPriority::ColumnarClear);
+        }
+
+        // ColumnarMajor compaction must be done before converting L0 to columnar.
+        if data.schema_file.is_some() && !data.col_levels.unconverted_l0s.is_empty() {
+            // Schema is outdated, wait for update or clear columnar if there are too many
+            // unconverted L0.
+            if self.get_outdated_schema_ver() == data.schema_file.as_ref().unwrap().get_version() {
+                if data.col_levels.unconverted_l0s.len() > MAX_UNCONVERTED_L0_FILE_COUNTS {
+                    warn!(
+                        "{} schema is outdated and has {} unconverted L0 files, clear schema file and columnar files.",
+                        self.tag(),
+                        data.col_levels.unconverted_l0s.len()
+                    );
+                    return Some(CompactionPriority::ColumnarClear);
+                } else {
+                    // Do nothing, give it a chance to update schema file.
+                    return None;
+                }
+            }
+            return Some(CompactionPriority::L0ToColumnar);
+        }
+
+        None
     }
 
     fn get_columnar_compaction_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
