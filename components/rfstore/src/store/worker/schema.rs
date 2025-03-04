@@ -89,8 +89,9 @@ impl SchemaRunner {
                     return;
                 }
 
-                info!("{} handle storage class", tag; "schema_version" => schema_version);
-                match schema_file.overlap_storage_class_tables(shard.range.data_bound()) {
+                let overlapped = schema_file.overlap_storage_class_tables(shard.range.data_bound());
+                info!("{} handle storage class", tag; "schema_version" => schema_version, "overlapped" => ?overlapped);
+                match overlapped {
                     Either::Left(table_id) => {
                         // The table fully covers the region.
                         let schema = schema_file.get_table(table_id).unwrap();
