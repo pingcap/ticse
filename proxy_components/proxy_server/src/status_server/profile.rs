@@ -356,3 +356,14 @@ fn extract_thread_name(thread_name: &str) -> String {
         })
         .unwrap_or_else(|| thread_name.to_owned())
 }
+
+#[cfg(unix)]
+fn last_change_epoch(metadata: &Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    metadata.ctime() as u64
+}
+
+#[cfg(not(unix))]
+fn last_change_epoch(metadata: &Metadata) -> u64 {
+    0
+}
