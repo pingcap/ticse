@@ -38,9 +38,6 @@ use crate::{
     *,
 };
 
-const LOG_MAX_SIZE_MB: u64 = 150; // Can be uploaded to GitHub after compressed.
-const LOG_MAX_BACKUPS: usize = 20;
-
 pub(crate) const REGION_SIZE: ReadableSize = ReadableSize::mb(1);
 // TiDB has records with 200kb+ size (see "mysql.stats_history"), so set bucket
 // size to 256kb.
@@ -189,24 +186,6 @@ fn test_random_with_tidb() {
         region_number,
         stats
     );
-}
-
-pub(crate) fn init_logger() {
-    let filename = std::env::temp_dir().join("tikv.log");
-    let log_config = tikv::config::LogConfig {
-        file: tikv::config::File {
-            filename: filename.to_str().unwrap().to_owned(),
-            max_size: LOG_MAX_SIZE_MB,
-            max_backups: LOG_MAX_BACKUPS,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let tikv_config = TikvConfig {
-        log: log_config,
-        ..Default::default()
-    };
-    cloud_server::setup::initial_logger(&tikv_config);
 }
 
 pub(crate) fn prepare_tidb_cluster(security_config: &SecurityConfig) -> TidbCluster {
