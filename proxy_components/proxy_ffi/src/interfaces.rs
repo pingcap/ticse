@@ -842,7 +842,7 @@ pub mod root {
                 arg3: root::DB::RawVoidPtr,
             ) -> u32;
         }
-        pub const RAFT_STORE_PROXY_VERSION: u64 = 6154171807435844089;
+        pub const RAFT_STORE_PROXY_VERSION: u64 = 2363059613298515644;
         pub const RAFT_STORE_PROXY_MAGIC_NUMBER: u32 = 324508639;
     }
 }

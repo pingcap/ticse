@@ -30,7 +30,7 @@ pub use self::test_utils::TEST_PROFILE_MUTEX;
 #[cfg(test)]
 use self::test_utils::{activate_prof, deactivate_prof, dump_prof};
 #[cfg(not(test))]
-use super::vendored_utils::{activate_prof, deactivate_prof, dump_prof};
+use super::vendored_utils::{activate_prof, deactivate_prof, has_activate_prof, dump_prof};
 
 // File name suffix for periodically dumped heap profiles.
 const HEAP_PROFILE_SUFFIX: &str = ".heap";
@@ -147,6 +147,19 @@ pub fn dump_one_heap_profile(use_jeprof: bool, output_format: String) -> Result<
         // Juse return the heap file.
         read_file(path)
     }
+}
+
+pub fn set_prof_active(val: bool) -> Result<(), String> {
+    let activate = has_activate_prof();
+    if activate == val {
+        return Ok(());
+    }
+    if val {
+        activate_prof().map_err(|e| format!("activate_prof: {}", e))?;
+    } else {
+        deactivate_prof().map_err(|e| format!("deactivate_prof: {}", e))?;
+    }
+    Ok(())
 }
 
 /// Activate heap profile and call `callback` if successfully.
@@ -273,10 +286,11 @@ pub fn jeprof_heap_profile(path: &str, output_format: String) -> Result<Vec<u8>,
     }
     let bin_str = &bin.as_os_str().to_string_lossy();
     info!(
-        "using jeprof to process {} bin {} bin_proxy {} exist {}",
+        "using jeprof to process {} bin {} bin_proxy {} output_format {} exist {}",
         path,
         bin_str,
         bin_proxy_str,
+        output_format,
         std::path::Path::new(path).exists()
     );
     let mut jeprof = if !bin_proxy_str.is_empty() {
