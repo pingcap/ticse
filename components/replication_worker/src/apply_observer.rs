@@ -2,20 +2,21 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    mem,
     sync::{Arc, RwLock},
 };
 
 use api_version::ApiV2;
 use kvengine::{UserMeta, WriteBatch, LOCK_CF, WRITE_CF};
 use kvproto::cdcpb;
+use kvproto::raft_cmdpb::AdminRequest;
 use rfstore::store::ApplyObserver;
-use tikv_util::error;
+use tikv_util::{error, info};
 use txn_types::{Lock, LockType};
 
 use crate::CdcMsg;
 
 pub(crate) struct CdcApplyObserver {
-    registered: Arc<RwLock<HashSet<u64>>>,
     #[allow(dead_code)]
     kv: kvengine::Engine, // TODO: get old value.
     sender: tikv_util::mpsc::Sender<CdcMsg>,
@@ -24,31 +25,54 @@ pub(crate) struct CdcApplyObserver {
 
 #[derive(Default)]
 pub struct RegionEvents {
+    pub(crate) region_version: u64,
     pub(crate) events: Vec<cdcpb::Event>,
     pub(crate) tracked_locks: Vec<(Vec<u8>, u64)>,
+}
+
+impl RegionEvents {
+    pub fn new(region_version: u64) -> Self {
+        Self {
+            region_version,
+            events: Vec::new(),
+            tracked_locks: Vec::new(),
+        }
+    }
 }
 
 impl CdcApplyObserver {
     pub(crate) fn new(
         kv: kvengine::Engine,
         sender: tikv_util::mpsc::Sender<CdcMsg>,
-        registered: Arc<RwLock<HashSet<u64>>>,
     ) -> Self {
         Self {
-            registered,
             kv,
             sender,
             region_events: HashMap::default(),
         }
     }
+
+    fn send_msg(
+        sender: &tikv_util::mpsc::Sender<CdcMsg>,
+        region_id: u64,
+        region_events: RegionEvents,
+    ) {
+        let msg = CdcMsg::Applied {
+            region_id,
+            region_events,
+        };
+        if let Err(e) = sender.send(msg) {
+            error!("send cdc event failed"; "error" => ?e);
+        }
+    }
 }
 
 impl ApplyObserver for CdcApplyObserver {
-    fn on_apply(&mut self, region_id: u64, log_index: u64, wb: &WriteBatch) {
-        if !self.registered.read().unwrap().contains(&region_id) {
-            return;
-        }
-        let events = self.region_events.entry(region_id).or_default();
+    fn on_apply(&mut self, region_id: u64, region_version: u64, log_index: u64, wb: &WriteBatch) {
+        let events = self
+            .region_events
+            .entry(region_id)
+            .or_insert_with(|| RegionEvents::new(region_version));
         let mut event = cdcpb::Event::new();
         event.set_index(log_index);
         event.set_region_id(region_id);
@@ -110,15 +134,26 @@ impl ApplyObserver for CdcApplyObserver {
         events.events.push(event);
     }
 
-    fn flush(&mut self) {
-        for (region_id, region_events) in self.region_events.drain() {
-            let msg = CdcMsg::Applied {
+    fn on_apply_admin(&mut self, region_id: u64, region_version: u64, log_index: u64, admin: &AdminRequest) {
+        if admin.has_splits() || admin.has_prepare_merge() || admin.has_commit_merge() || admin.has_rollback_merge() {
+            if let Some(region_events) = self.region_events.remove(&region_id) {
+                Self::send_msg(&self.sender, region_id, region_events);
+            }
+            info!("{}:{} on apply admin {:?}", region_id, region_version, admin);
+            let msg = CdcMsg::AppliedAdmin {
                 region_id,
-                region_events,
+                region_version,
+                admin: admin.clone(),
             };
             if let Err(e) = self.sender.send(msg) {
                 error!("send cdc event failed"; "error" => ?e);
             }
+        }
+    }
+
+    fn flush(&mut self) {
+        for (region_id, region_events) in self.region_events.drain() {
+            Self::send_msg(&self.sender, region_id, region_events);
         }
     }
 }

@@ -17,7 +17,7 @@ use bytes::Bytes;
 use futures::executor::block_on;
 use kvengine::{SnapAccess, WriteBatch, WRITE_CF};
 use kvenginepb::ChangeSet;
-use kvproto::kvrpcpb::Op;
+use kvproto::{kvrpcpb::Op, raft_cmdpb::AdminRequest};
 use pd_client::PdClient;
 use protobuf::Message;
 use rfstore::store::ApplyContext;
@@ -254,7 +254,7 @@ struct TestApplyObserver {
 }
 
 impl rfstore::store::ApplyObserver for TestApplyObserver {
-    fn on_apply(&mut self, _region_id: u64, log_index: u64, wb: &WriteBatch) {
+    fn on_apply(&mut self, _region_id: u64, _region_version: u64, log_index: u64, wb: &WriteBatch) {
         let wb_write = wb.get_cf(WRITE_CF);
         wb_write.iterate(|entry, buf| {
             let key = entry.key(buf);
@@ -263,6 +263,15 @@ impl rfstore::store::ApplyObserver for TestApplyObserver {
         });
         assert!(log_index >= self.log_index);
         self.log_index = log_index;
+    }
+
+    fn on_apply_admin(
+        &mut self,
+        _region_id: u64,
+        _region_version: u64,
+        _log_index: u64,
+        _admin_request: &AdminRequest,
+    ) {
     }
 
     fn flush(&mut self) {

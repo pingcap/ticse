@@ -20,6 +20,7 @@ use kvproto::{
     },
     tikvpb_grpc::Tikv,
 };
+use kvproto::raft_cmdpb::AdminRequest;
 use merged_engine::MergedEngineConfig;
 pub use scheduler::{handle_cdc_request, ChangefeedRequest, ReplicationScheduler};
 use serde_derive::{Deserialize, Serialize};
@@ -79,6 +80,11 @@ pub enum CdcMsg {
     Applied {
         region_id: u64,
         region_events: RegionEvents,
+    },
+    AppliedAdmin {
+        region_id: u64,
+        region_version: u64,
+        admin: AdminRequest,
     },
     Deregister(ConnId),
     RemoveTask {

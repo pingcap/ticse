@@ -636,6 +636,11 @@ impl Applier {
             _ => Err(box_err!("unsupported admin command type")),
         }?;
         response.set_cmd_type(cmd_type);
+        if let Some(observer) = &mut ctx.observer{
+            let region_id = req.get_header().get_region_id();
+            let region_version = req.get_header().get_region_epoch().get_version();
+            observer.on_apply_admin(region_id, region_version, ctx.exec_log_index, request);
+        }
 
         let mut resp = RaftCmdResponse::default();
         if !req.get_header().get_uuid().is_empty() {
@@ -760,7 +765,8 @@ impl Applier {
         }
         let mem_table_size = ctx.engine.write(wb, cl.get_raw());
         if let Some(observer) = &mut observer {
-            observer.on_apply(self.region_id(), log_index, wb);
+            let region_version = self.region.get_region_epoch().get_version();
+            observer.on_apply(self.region_id(), region_version, log_index, wb);
         }
         drop(wb_ref);
         ctx.observer = observer;
@@ -2020,7 +2026,7 @@ pub fn is_conf_change_cmd(msg: &RaftCmdRequest) -> bool {
     req.has_change_peer() || req.has_change_peer_v2()
 }
 
-pub(crate) fn split_gen_new_region_metas(
+pub fn split_gen_new_region_metas(
     store_id: u64,
     old_region: &metapb::Region,
     splits: &BatchSplitRequest,
@@ -2322,7 +2328,9 @@ pub(crate) struct ApplyRouter {}
 pub use kvengine::shard::TERM_KEY;
 
 pub trait ApplyObserver: Send {
-    fn on_apply(&mut self, region_id: u64, log_index: u64, wb: &WriteBatch);
+    fn on_apply(&mut self, region_id: u64, region_version: u64, log_index: u64, wb: &WriteBatch);
+
+    fn on_apply_admin(&mut self, region_id: u64, region_version: u64, log_index: u64, admin_request: &AdminRequest);
 
     fn flush(&mut self);
 }

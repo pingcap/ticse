@@ -716,22 +716,18 @@ impl MergedEngine {
                     preprocessor_ref.write_raft_state(ctx);
                     let wb = mem::take(ctx.raft_wb);
                     ctx.raft.write(wb)?;
-                    let shard = self.kv.get_shard(updated_region).unwrap();
-                    shard.sync_data_sequence(&shard_meta);
-                    self.recover_handler
-                        .recover_with_apply_ctx(apply_ctx, &shard, &shard_meta)?;
+                    if let Some(shard) = self.kv.get_shard(updated_region) {
+                        shard.sync_data_sequence(&shard_meta);
+                        self.recover_handler.recover_with_apply_ctx(
+                            apply_ctx,
+                            &shard,
+                            &shard_meta,
+                        )?;
+                    }
                 }
                 if let Some(admin_req) = admin_req {
-                    let shard = self.kv.get_shard(updated_region).unwrap();
-                    if admin_req.has_splits() {
-                        let pending_split = last_change_set.unwrap();
-                        self.kv.split(pending_split, RAFT_INIT_LOG_INDEX)?;
-                    } else if admin_req.has_prepare_merge() {
-                        self.kv.prepare_merge(shard.id, shard.ver, entry.index)?;
-                    } else if admin_req.has_rollback_merge() {
-                        self.kv.rollback_merge(shard.id, shard.ver, entry.index);
-                    } else if admin_req.has_commit_merge() {
-                        let source = last_change_set.unwrap();
+                    if admin_req.has_commit_merge() {
+                        let source = last_change_set.as_ref().unwrap();
                         ctx.raft
                             .iterate_peer_states(source.shard_id, false, |k, _| {
                                 ctx.raft_wb
@@ -742,16 +738,37 @@ impl MergedEngine {
                             source.shard_id,
                             TRUNCATE_ALL_INDEX,
                         );
-                        let source_cs = self.kv.prepare_change_set(
-                            source,
-                            false,
-                            false,
-                            None,
-                            None,
-                            shard.get_encryption_key(),
-                        )?;
-                        self.kv
-                            .commit_merge(shard.id, shard.ver, &source_cs, entry.index)?
+                    }
+                    if let Some(shard) = self.kv.get_shard(updated_region) {
+                        let region_version = shard.ver;
+                        if admin_req.has_splits() {
+                            let pending_split = last_change_set.unwrap();
+                            self.kv.split(pending_split, RAFT_INIT_LOG_INDEX)?;
+                        } else if admin_req.has_prepare_merge() {
+                            self.kv.prepare_merge(shard.id, shard.ver, entry.index)?;
+                        } else if admin_req.has_rollback_merge() {
+                            self.kv.rollback_merge(shard.id, shard.ver, entry.index);
+                        } else if admin_req.has_commit_merge() {
+                            let source = last_change_set.unwrap();
+                            let source_cs = self.kv.prepare_change_set(
+                                source,
+                                false,
+                                false,
+                                None,
+                                None,
+                                shard.get_encryption_key(),
+                            )?;
+                            self.kv
+                                .commit_merge(shard.id, shard.ver, &source_cs, entry.index)?
+                        }
+                        let mut observer = apply_ctx.take_apply_observer().unwrap();
+                        observer.on_apply_admin(
+                            updated_region,
+                            region_version,
+                            log_index,
+                            &admin_req,
+                        );
+                        apply_ctx.set_apply_observer(observer);
                     }
                     self.preprocessors.remove(&updated_region);
                     preprocessor = self.preprocessors.entry(updated_region).or_insert_with(|| {
@@ -879,6 +896,8 @@ fn merged_region_meta(origin_region: &metapb::Region, store_id: u64) -> metapb::
     merged_peer.set_id(origin_region.get_id());
     merged_peer.set_store_id(store_id);
     let mut merged_region = origin_region.clone();
+    let epoch = merged_region.mut_region_epoch();
+    epoch.set_conf_ver(1);
     merged_region.set_peers(vec![merged_peer].into());
     merged_region
 }

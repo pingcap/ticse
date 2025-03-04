@@ -7,14 +7,14 @@ use pd_client::pd_control::PdScheduleConfig;
 use replication_worker::{CdcMsg, ChangefeedRequest, ReplicationWorker, ReplicationWorkerConfig};
 use security::SecurityConfig;
 use sqlx::Row;
-use test_cloud_server::{
-    oss::prepare_dfs,
-    tidb::{PdServerMode, StartTidbOptions, TidbCluster, PD_CLIENT_UPDATE_INTERVAL},
-    ServerClusterBuilder,
-};
+use api_version::ApiV2;
+use test_cloud_server::{must_wait, oss::prepare_dfs, tidb::{PdServerMode, StartTidbOptions, TidbCluster, PD_CLIENT_UPDATE_INTERVAL}, ServerClusterBuilder};
+use test_cloud_server::util::{get_keyspace_split_keys};
 use test_pd_client::PdWrapper;
+use tidb_query_datatype::codec::table::encode_row_key;
+use tikv_util::codec::bytes::encode_bytes;
 use tikv_util::config::ReadableSize;
-
+use tikv_util::info;
 use crate::alloc_node_id_vec;
 
 #[test]
@@ -57,7 +57,11 @@ fn test_replication_worker() {
     })
     .pd(pd)
     .build();
-    cluster.wait_pd_region_count(1);
+    let pd_ctl = cluster.get_pd_control().unwrap();
+    must_wait(|| {
+        let region_count = block_on(pd_ctl.get_regions_number()).unwrap();
+        region_count == 7
+    }, 10, || "wait for region merge".into());
     let tidb_opts = StartTidbOptions::default();
     block_on(tc.start_tidb(1, Duration::from_secs(10), "info", tidb_opts));
     let params = tc.tidb.conn_params(1);
@@ -119,24 +123,48 @@ fn test_replication_worker() {
         keyspace_id: 1,
         request: rep_task,
     });
-    thread::sleep(Duration::from_secs(10));
     let create_table =
         format!("create table {table_name} (id int primary key, col_i int, col_s varchar(255))");
     block_on(sqlx::query(&create_table).execute(&pool)).unwrap();
+
+    let select_table_id =
+        format!("select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = '{table_name}'");
+    let row = block_on(sqlx::query(&select_table_id).fetch_one(&pool)).unwrap();
+    let table_id: i64 = row.get("tidb_table_id");
+
     for i in 1..=10 {
         let sql = format!("insert into `{table_name}` values ({i}, {i}, 'test_{i}')",);
         block_on(sqlx::query(&sql).execute(&pool)).unwrap();
-        thread::sleep(Duration::from_secs(1));
+        thread::sleep(Duration::from_millis(500));
     }
+
+    let pd_client = cluster.get_pure_pd_client();
+    let row_key_5 = encode_pd_table_key(table_id, 5);
+    let origin_region_id = pd_client.get_region(&row_key_5).unwrap().id;
+    block_on(pd_client.split_regions(vec![row_key_5.clone()])).unwrap();
+    let pd_ctl = cluster.get_pd_control().unwrap();
+    must_wait(|| {
+        let region_count = block_on(pd_ctl.get_regions_number()).unwrap();
+        region_count == 8
+    }, 10, || "wait for region split".into());
+    let row_key_1 = encode_pd_table_key(table_id, 1);
+    let new_region_id = pd_client.get_region(&row_key_1).unwrap().id;
     for i in 1..=10 {
         let sql = format!("update `{table_name}` set col_i = col_i + 1 where id = {i}");
         block_on(sqlx::query(&sql).execute(&pool)).unwrap();
-        thread::sleep(Duration::from_secs(1));
+        thread::sleep(Duration::from_millis(500));
     }
-    for i in 6..=10 {
+    info!("try to merge region {} to {}", origin_region_id, new_region_id);
+    block_on(pd_ctl.merge_regions(origin_region_id, new_region_id)).unwrap();
+    must_wait(|| {
+        let region_count = block_on(pd_ctl.get_regions_number()).unwrap();
+        info!("region count {} after merge", region_count);
+        region_count == 7
+    }, 10, || "wait for region merge".into());
+    for i in 4..=8 {
         let sql = format!("delete from `{table_name}` where id = {i}");
         block_on(sqlx::query(&sql).execute(&pool)).unwrap();
-        thread::sleep(Duration::from_secs(1));
+        thread::sleep(Duration::from_millis(500));
     }
     thread::sleep(Duration::from_secs(5));
     let opts2 = sqlx::mysql::MySqlConnectOptions::new()
@@ -146,13 +174,15 @@ fn test_replication_worker() {
         .database("test");
     let pool_downstream =
         block_on(sqlx::mysql::MySqlPoolOptions::new().connect_with(opts2)).unwrap();
-    let query2 = format!("select col_i from {table_name}");
+    let query2 = format!("select id, col_i from {table_name}");
     let result = block_on(sqlx::query(&query2).fetch_all(&pool_downstream)).unwrap();
-    assert_eq!(result.len(), 5);
-    for (idx, row) in result.iter().enumerate() {
-        let col_i: i32 = row.get(0);
-        assert_eq!(col_i, idx as i32 + 2);
+    for row in result.iter() {
+        let id: i32 = row.get("id");
+        let col_i: i32 = row.get("col_i");
+        info!("id: {}, col_i: {}", id, col_i);
+        assert_eq!(id + 1, col_i);
     }
+    assert_eq!(result.len(), 5);
     scheduler.schedule(CdcMsg::RemoveTask {
         change_feed_id: table_name.to_string(),
         keyspace_id: 1,
@@ -160,5 +190,12 @@ fn test_replication_worker() {
     scheduler.schedule(CdcMsg::Stop);
     tc.tidb.stop_all();
     tc.pd.stop_all();
-    thread::sleep(Duration::from_secs(1));
+    thread::sleep(Duration::from_secs(5));
+}
+
+fn encode_pd_table_key(table_id: i64, handle: i64) -> Vec<u8> {
+    let mut raw_split_key = ApiV2::get_keyspace_prefix_by_id(1);
+    let table_row_key = encode_row_key(table_id, handle);
+    raw_split_key.extend_from_slice(&table_row_key);
+    encode_bytes(&raw_split_key)
 }
