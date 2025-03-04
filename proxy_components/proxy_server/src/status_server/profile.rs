@@ -121,6 +121,23 @@ where
     ProfileGuard::new(on_start, on_end, end.boxed())?.await
 }
 
+
+/// Trigger a heap profie and return the content.
+#[allow(dead_code)]
+pub fn dump_one_heap_profile(use_jeprof: bool, output_format: String) -> Result<Vec<u8>, String> {
+    info!("dump_one_heap_profile"; "use_jeprof" => use_jeprof, "output_format" => &output_format);
+    let f = NamedTempFile::new().map_err(|e| format!("create tmp file fail: {}", e))?;
+    let path = f.path().to_str().unwrap();
+    dump_prof(path).map_err(|e| format!("dump_prof: {}", e))?;
+    if use_jeprof {
+        // Use jeprof to transform heap file into svg/raw/collapsed...
+        jeprof_heap_profile(path, output_format)
+    } else {
+        // Juse return the heap file.
+        read_file(path)
+    }
+}
+
 /// Activate heap profile and call `callback` if successfully.
 /// `deactivate_heap_profile` can only be called after it's notified from
 /// `callback`.
@@ -231,15 +248,63 @@ pub fn read_file(path: &str) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-pub fn jeprof_heap_profile(path: &str) -> Result<Vec<u8>, String> {
-    info!("using jeprof to process {}", path);
-    let output = Command::new("./jeprof")
-        .args(["--show_bytes", "./bin/tikv-server", path, "--svg"])
-        .output()
+pub fn jeprof_heap_profile(path: &str, output_format: String) -> Result<Vec<u8>, String> {
+    let bin = std::env::current_exe().map_err(|e| format!("get current exe path fail: {}", e))?;
+    let mut bin_proxy = bin.clone();
+    let mut bin_proxy_str = String::from("");
+    if bin_proxy.pop() {
+        bin_proxy.push("libtiflash_proxy.so");
+        if let Some(s) = &bin_proxy.to_str() {
+            if std::path::Path::new(s).exists() {
+                bin_proxy_str = s.to_string();
+            }
+        }
+    }
+    let bin_str = &bin.as_os_str().to_string_lossy();
+    info!(
+        "using jeprof to process {} bin {} bin_proxy {} exist {}",
+        path,
+        bin_str,
+        bin_proxy_str,
+        std::path::Path::new(path).exists()
+    );
+    let mut jeprof = if !bin_proxy_str.is_empty() {
+        Command::new("perl")
+            .args([
+                "/dev/stdin",
+                "--show_bytes",
+                bin_str,
+                path,
+                &output_format,
+                &format!("--add_lib={}", bin_proxy_str),
+            ])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("spawn jeprof fail: {}", e))
+    } else {
+        Command::new("perl")
+            .args(["/dev/stdin", "--show_bytes", bin_str, path, &output_format])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("spawn jeprof fail: {}", e))
+    }?;
+    jeprof
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(include_bytes!("jeprof.in"))
+        .unwrap();
+    let output = jeprof
+        .wait_with_output()
         .map_err(|e| format!("jeprof: {}", e))?;
     if !output.status.success() {
         let stderr = std::str::from_utf8(&output.stderr).unwrap_or("invalid utf8");
-        return Err(format!("jeprof stderr: {:?}", stderr));
+        let stdout = std::str::from_utf8(&output.stdout).unwrap_or("invalid utf8");
+        return Err(format!("jeprof stderr: {:?} stdout: {:?}", stderr, stdout));
     }
     Ok(output.stdout)
 }
