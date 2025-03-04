@@ -1076,7 +1076,7 @@ impl Shard {
             && (data.get_col_table_counts(1) > MAX_COL_L1_FILE_COUNTS
                 || (col_l0_score < col_l1_score && col_l1_score > 1.0))
         {
-            if let Some(priority) = Self::maybe_override_by_vector_index(&data) {
+            if let Some(priority) = Self::maybe_override_by_vector_index(data) {
                 Some(priority)
             } else {
                 Some(CompactionPriority::ColumnarL1 {
