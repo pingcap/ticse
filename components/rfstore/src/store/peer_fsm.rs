@@ -1200,7 +1200,7 @@ impl<'a> PeerMsgHandler<'a> {
     fn on_split_region_check_tick(&mut self) -> bool /* should_split */ {
         self.ticker.schedule(PEER_TICK_SPLIT_CHECK);
         if let Some(shard) = self.ctx.global.engines.kv.get_shard(self.region_id()) {
-            let mut estimated_size = shard.get_estimated_size();
+            let estimated_size = shard.get_estimated_size();
             let estimated_entries = shard.get_estimated_entries();
             let estimated_kv_size = shard.get_estimated_kv_size();
             // use 1 for empty size as 0 is for unknown size in PD.
@@ -1281,8 +1281,8 @@ impl<'a> PeerMsgHandler<'a> {
         if shard.get_storage_class() == StorageClass::Ia {
             // Adjust region size to prevent merge when the region is on the boundary of
             // table.
-            if !is_table_boundary_key(shard.inner_start()).is_some()
-                && !is_table_boundary_key(shard.inner_end()).is_some()
+            if is_table_boundary_key(shard.inner_start())
+                || is_table_boundary_key(shard.inner_end())
             {
                 peer_stat.approximate_size =
                     cmp::max(peer_stat.approximate_size, region_split_size);

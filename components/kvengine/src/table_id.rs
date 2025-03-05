@@ -88,13 +88,10 @@ pub fn encode_table_prefix_key(table_id: i64) -> OwnedInnerKey {
     OwnedInnerKey::new(key.into())
 }
 
-/// Return the table id if the key is a table boundary.
-pub fn is_table_boundary_key(key: InnerKey<'_>) -> Option<i64> {
-    if key.len() == TABLE_PREFIX_KEY_LEN {
-        decode_table_id(key.as_ref()).ok()
-    } else {
-        None
-    }
+/// Return whether the key is on a table boundary.
+#[inline]
+pub fn is_table_boundary_key(key: InnerKey<'_>) -> bool {
+    key.len() == TABLE_PREFIX_KEY_LEN && decode_table_id(key.as_ref()).is_ok()
 }
 
 #[cfg(test)]
@@ -152,16 +149,16 @@ mod tests {
 
     #[test]
     fn test_is_table_boundary_key() {
-        let cases: Vec<(&'static str, Option<i64>)> = vec![
-            ("748000000000000001", Some(1)),
-            ("7480000000000000015F728000000000000001", None),
-            ("758000000000000001", None),
+        let cases: Vec<(&'static str, bool)> = vec![
+            ("748000000000000001", true),
+            ("7480000000000000015F728000000000000001", false),
+            ("758000000000000001", false),
         ];
 
         for (k, expected) in cases {
             let key = hex::decode(k).unwrap();
             assert_eq!(
-                is_table_boundary_key(InnerKey::from_inner_buf(&key),),
+                is_table_boundary_key(InnerKey::from_inner_buf(&key)),
                 expected
             );
         }
