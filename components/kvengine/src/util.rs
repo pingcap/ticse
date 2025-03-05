@@ -531,6 +531,20 @@ pub fn new_columnar_create_pb(
     col_create
 }
 
+pub fn new_vector_index_file_pb(
+    id: u64,
+    snap_version: u64,
+    smallest: Vec<u8>,
+    biggest: Vec<u8>,
+) -> kvenginepb::VectorIndexFile {
+    let mut vec_idx_file = kvenginepb::VectorIndexFile::new();
+    vec_idx_file.set_id(id);
+    vec_idx_file.set_snap_version(snap_version);
+    vec_idx_file.set_smallest(smallest);
+    vec_idx_file.set_biggest(biggest);
+    vec_idx_file
+}
+
 #[cfg(any(test, feature = "testexport"))]
 pub mod test_util {
     use std::sync::Mutex;

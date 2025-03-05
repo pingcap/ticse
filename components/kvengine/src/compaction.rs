@@ -56,7 +56,9 @@ use crate::{
         vector_index::VectorIndexBuilder,
         BoundedDataSet, ChecksumType, DataBound, InnerKey,
     },
-    util::{new_blob_create_pb, new_columnar_create_pb, new_table_create_pb},
+    util::{
+        new_blob_create_pb, new_columnar_create_pb, new_table_create_pb, new_vector_index_file_pb,
+    },
     Error::{
         CompactionNotRetryable, FallbackLocalCompactorDisabled, IncompatibleRemoteCompactor,
         RemoteCompaction, TableError,
@@ -473,6 +475,18 @@ pub struct VectorIndexUpdate {
     schema_file_id: u64,
     col_file_ids: Vec<(u64, u32)>,
     remove_file_ids: Vec<u64>,
+}
+
+impl VectorIndexUpdate {
+    /// `added` field should be set outside of this function if needed.
+    pub fn to_pb_without_added(&self) -> pb::UpdateVectorIndex {
+        let mut update = pb::UpdateVectorIndex::new();
+        update.set_table_id(self.table_id);
+        update.set_index_id(self.index_id);
+        update.set_col_id(self.col_id);
+        update.set_removed(self.remove_file_ids.clone());
+        update
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -4615,11 +4629,7 @@ async fn update_vector_index(
         );
         readers.push(Box::new(reader));
     }
-    let mut ret = pb::UpdateVectorIndex::new();
-    ret.set_table_id(update_vec_idx.table_id);
-    ret.set_index_id(update_vec_idx.index_id);
-    ret.set_col_id(update_vec_idx.col_id);
-    ret.set_removed(update_vec_idx.remove_file_ids.clone());
+    let mut ret = update_vec_idx.to_pb_without_added();
     if readers.is_empty() {
         info!("update vector index result {:?}", ret);
         return Ok(ret);
@@ -4649,11 +4659,12 @@ async fn update_vector_index(
     let _enter = fs.get_runtime().enter();
     fs.create(file_id, buf.into(), opts.with_type(FileType::VectorIndex))
         .await?;
-    let mut vec_idx_file = pb::VectorIndexFile::new();
-    vec_idx_file.id = file_id;
-    vec_idx_file.snap_version = update_vec_idx.snap_version;
-    vec_idx_file.smallest = vec_builder.smallest.clone();
-    vec_idx_file.biggest = vec_builder.biggest.clone();
+    let vec_idx_file = new_vector_index_file_pb(
+        file_id,
+        update_vec_idx.snap_version,
+        vec_builder.smallest.clone(),
+        vec_builder.biggest.clone(),
+    );
     ret.set_added(vec![vec_idx_file].into());
     info!("update vector index result {:?}", ret);
     Ok(ret)

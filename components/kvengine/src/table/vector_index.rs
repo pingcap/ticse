@@ -164,12 +164,9 @@ impl VectorIndex {
         vec_idx_pb.set_index_id(self.index_id);
         vec_idx_pb.set_col_id(self.col_id);
         for vec_idx_file in &self.files {
-            let mut vec_idx_file_pb = kvenginepb::VectorIndexFile::new();
-            vec_idx_file_pb.set_id(vec_idx_file.file_id());
-            vec_idx_file_pb.set_smallest(vec_idx_file.smallest().to_vec());
-            vec_idx_file_pb.set_biggest(vec_idx_file.biggest().to_vec());
-            vec_idx_file_pb.set_snap_version(vec_idx_file.snap_version());
-            vec_idx_pb.mut_files().push(vec_idx_file_pb);
+            vec_idx_pb
+                .mut_files()
+                .push(vec_idx_file.to_vector_index_file_pb());
         }
         vec_idx_pb
     }
@@ -452,6 +449,15 @@ impl VectorIndexFile {
             results.push(item);
         }
         Ok(results)
+    }
+
+    pub fn to_vector_index_file_pb(&self) -> kvenginepb::VectorIndexFile {
+        let mut vec_idx_file_pb = kvenginepb::VectorIndexFile::new();
+        vec_idx_file_pb.set_id(self.file_id());
+        vec_idx_file_pb.set_snap_version(self.snap_version());
+        vec_idx_file_pb.set_smallest(self.smallest().to_vec());
+        vec_idx_file_pb.set_biggest(self.biggest().to_vec());
+        vec_idx_file_pb
     }
 }
 
