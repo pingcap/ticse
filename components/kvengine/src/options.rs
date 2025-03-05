@@ -2,7 +2,10 @@
 
 use std::{
     path::PathBuf,
-    sync::{atomic::AtomicBool, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -93,7 +96,7 @@ pub struct Options {
     /// for clear columnar replica in all shards when encounter critical issue.
     pub ignore_columnar_table_load: bool,
     /// Enable building columnar table.
-    pub build_columnar: AtomicBool,
+    build_columnar: AtomicBool,
     /// Enable columnar table read.
     pub read_columnar: bool,
 }
@@ -132,6 +135,16 @@ impl Default for Options {
             build_columnar: AtomicBool::new(false),
             read_columnar: false,
         }
+    }
+}
+
+impl Options {
+    pub fn build_columnar(&self) -> bool {
+        self.build_columnar.load(Ordering::Relaxed)
+    }
+
+    pub fn set_build_columnar(&self, switch: bool) -> bool /* previous */ {
+        self.build_columnar.swap(switch, Ordering::Relaxed)
     }
 }
 

@@ -1056,7 +1056,7 @@ impl Shard {
         }
 
         // TODO: support columnar major compaction partial tables in the shard.
-        if self.opt.build_columnar.load(Ordering::Relaxed)
+        if self.opt.build_columnar()
             && data.has_files_need_major_compact()
             && data.columnar_table_ids.is_empty()
         {

@@ -1627,13 +1627,13 @@ impl Engine {
         &self,
         shard: &Shard,
     ) -> Option<Result<pb::ChangeSet>> {
-        info!("trigger_columnar_major_compaction for {}", shard.tag());
+        info!("{} trigger_columnar_major_compaction", shard.tag());
         let mut req = self.new_compact_request_with_shard(shard);
         let data = shard.get_data();
-        if data.schema_file.is_none() {
+        if !shard.opt.build_columnar() || data.schema_file.is_none() {
             store_bool(&shard.compacting, false);
             warn!(
-                "trigger_columnar_major_compaction: no schema file found for {}, skip",
+                "{} trigger_columnar_major_compaction: disabled or no schema, skip",
                 shard.tag()
             );
             return None;

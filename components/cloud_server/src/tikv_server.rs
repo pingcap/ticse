@@ -1095,9 +1095,7 @@ impl TikvServer {
             });
 
         kv_opts.ignore_columnar_table_load = conf.kvengine.ignore_columnar_table_load;
-        kv_opts
-            .build_columnar
-            .store(conf.kvengine.build_columnar, Ordering::Relaxed);
+        kv_opts.set_build_columnar(conf.kvengine.build_columnar);
         kv_opts.read_columnar = conf.kvengine.read_columnar;
         kv_opts.columnar_build_options = conf.kvengine.columnar_table_build_options;
         kv_opts.vector_index_build_options = conf.kvengine.vector_index_build_options;
