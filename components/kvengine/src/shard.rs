@@ -440,10 +440,9 @@ impl Shard {
             );
         }
 
-        let opts = Options {
-            read_columnar: ctx.read_columnar,
-            ..Default::default()
-        };
+        let mut opts = Options::default();
+        opts.read_columnar = ctx.read_columnar;
+
         let mut shard = Shard::new_for_ingest(0, &cs, Arc::new(opts), &ctx.master_key);
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_mem_tbls(mem_tbls);
