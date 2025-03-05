@@ -1,6 +1,10 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{atomic::AtomicBool, Arc},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use dyn_clone::DynClone;
@@ -84,10 +88,12 @@ pub struct Options {
 
     /// Enable IA by setting `ia.mem_cap > 0 && ia.disk_cap > 0`.
     pub ia: IaConfig,
+
     /// Ignore columnar table load and ingest when start kvengine. This is used
     /// for clear columnar replica in all shards when encounter critical issue.
     pub ignore_columnar_table_load: bool,
-
+    /// Enable building columnar table.
+    pub build_columnar: AtomicBool,
     /// Enable columnar table read.
     pub read_columnar: bool,
 }
@@ -123,6 +129,7 @@ impl Default for Options {
             txn_file_worker_pool_size: 16,
             ia: Default::default(),
             ignore_columnar_table_load: false,
+            build_columnar: AtomicBool::new(false),
             read_columnar: false,
         }
     }
