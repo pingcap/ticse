@@ -7,7 +7,7 @@ use std::{
 
 use kvengine::{
     table::{columnar::SchemaFile, BoundedDataSet, OwnedInnerKey},
-    SchemaFileMeta, Shard, STORAGE_CLASS_KEY,
+    SchemaFileMeta, Shard, ShardMeta, STORAGE_CLASS_KEY,
 };
 use kvproto::{metapb, metapb::Region};
 use schema::schema::StorageClass;
@@ -86,7 +86,7 @@ impl SchemaRunner {
                     "schema_meta" => ?schema_meta, "schema_file" => ?schema_file);
                 return;
             }
-            if shard_is_updated_with_schema(shard.as_ref(), schema_file.as_ref()) {
+            if shard_is_matched_with_schema(shard.as_ref(), &schema_meta) {
                 info!("{} handle storage class: skip, shard is up-to-date", tag;
                     "schema_meta" => ?schema_meta, "checked_ver" => shard.get_checked_schema_ver());
                 return;
@@ -214,12 +214,19 @@ pub(crate) fn schema_file_is_matched_with_meta(
     }
 }
 
-pub(crate) fn shard_is_updated_with_schema(
-    shard: &Shard,
-    schema_file: Option<&SchemaFile>,
-) -> bool {
-    match schema_file {
-        Some(schema_file) => shard.get_checked_schema_ver() >= schema_file.get_version(),
-        None => !shard.get_storage_class().is_specified(),
+pub(crate) fn shard_is_matched_with_meta(shard: &Shard, shard_meta: &ShardMeta) -> bool {
+    let schema_meta = &shard_meta.schema;
+    if schema_meta.is_valid() {
+        shard.get_checked_schema_ver() >= schema_meta.file_ver()
+    } else {
+        !shard_meta.get_storage_class().is_specified()
+    }
+}
+
+pub(crate) fn shard_is_matched_with_schema(shard: &Shard, schema_meta: &SchemaFileMeta) -> bool {
+    if schema_meta.is_valid() {
+        shard.get_checked_schema_ver() >= schema_meta.file_ver()
+    } else {
+        !shard.get_storage_class().is_specified()
     }
 }

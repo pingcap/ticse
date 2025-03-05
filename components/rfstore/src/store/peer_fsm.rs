@@ -55,7 +55,7 @@ use crate::{
         msg::Callback,
         notify_req_region_removed,
         peer::{Peer, StaleState},
-        schema::{schema_file_is_matched_with_meta, shard_is_updated_with_schema},
+        schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util as _util, ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines,
         MsgApplyResult, MsgRegistration, PdTask, PeerMsg, PersistReady, RaftApplyState,
         RaftCommand, RaftContext, SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker,
@@ -1604,10 +1604,11 @@ impl<'a> PeerMsgHandler<'a> {
 
         if !schema_file_is_matched_with_meta(schema_file.as_ref(), schema_meta) {
             // Wait for schema file to be updated.
-            info!("{} check schema: skip, schema file is stale", tag; "schema_meta" => ?schema_meta, "schema_file" => ?schema_file);
+            info!("{} check schema: skip, schema file is stale", tag;
+                "schema_meta" => ?schema_meta, "schema_file" => ?schema_file);
             return;
         }
-        if shard_is_updated_with_schema(shard.as_ref(), schema_file.as_ref()) {
+        if shard_is_matched_with_meta(shard.as_ref(), shard_meta) {
             info!("{} check schema: skip, shard is up-to-date", tag);
             return;
         }
