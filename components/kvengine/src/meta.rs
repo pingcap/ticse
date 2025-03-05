@@ -287,7 +287,6 @@ impl ShardMeta {
             return;
         }
         if cs.has_update_schema_meta() {
-            info!("{} update schema meta: {:?}", self.tag(), cs);
             self.schema.update_from_schema_meta(cs);
             return;
         }
