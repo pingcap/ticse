@@ -751,6 +751,21 @@ impl MergedEngine {
                     .append_raft_log(updated_region, updated_region, &entry);
                 let last_change_set = ctx.apply_msgs.get_last_change_set();
                 if last_change_set.is_some() || admin_req.is_some() {
+                    if let Some(admin_req) = &admin_req {
+                        if admin_req.has_commit_merge() {
+                            let source = last_change_set.as_ref().unwrap();
+                            ctx.raft
+                                .iterate_peer_states(source.shard_id, false, |k, _| {
+                                    ctx.raft_wb
+                                        .set_state(source.shard_id, source.shard_id, k, &[]);
+                                });
+                            ctx.raft_wb.truncate_raft_log(
+                                source.shard_id,
+                                source.shard_id,
+                                TRUNCATE_ALL_INDEX,
+                            );
+                        }
+                    }
                     let shard_meta = rfstore::store::load_engine_meta(
                         &self.raft,
                         merged_store_id,
@@ -776,16 +791,6 @@ impl MergedEngine {
                         self.kv.rollback_merge(shard.id, shard.ver, entry.index);
                     } else if admin_req.has_commit_merge() {
                         let source = last_change_set.unwrap();
-                        ctx.raft
-                            .iterate_peer_states(source.shard_id, false, |k, _| {
-                                ctx.raft_wb
-                                    .set_state(source.shard_id, source.shard_id, k, &[]);
-                            });
-                        ctx.raft_wb.truncate_raft_log(
-                            source.shard_id,
-                            source.shard_id,
-                            TRUNCATE_ALL_INDEX,
-                        );
                         let source_cs = self.kv.prepare_change_set(
                             source,
                             false,
@@ -795,7 +800,8 @@ impl MergedEngine {
                             shard.get_encryption_key(),
                         )?;
                         self.kv
-                            .commit_merge(shard.id, shard.ver, &source_cs, entry.index)?
+                            .commit_merge(shard.id, shard.ver, &source_cs, entry.index)?;
+                        self.kv.remove_shard(source_cs.shard_id);
                     }
                     self.preprocessors.remove(&updated_region);
                     preprocessor = self.preprocessors.entry(updated_region).or_insert_with(|| {
