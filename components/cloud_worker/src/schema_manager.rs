@@ -880,11 +880,12 @@ impl schema::KvScanner for SchemaManager {
                 .await
                 .map_err(|e| e.to_string())?
                 .collect();
+            let batch_len = batch.len();
             for KvPair(key, val) in batch {
                 pairs.push((key.into(), val));
             }
 
-            if batch.len() < BATCH_SIZE as usize {
+            if batch_len < BATCH_SIZE as usize {
                 break;
             }
 
