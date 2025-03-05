@@ -881,6 +881,9 @@ impl schema::KvScanner for SchemaManager {
                 .map_err(|e| e.to_string())?
                 .collect();
             let batch_len = batch.len();
+            current_key = batch.last().unwrap().key().clone().into();
+            current_key.push(0);
+
             for KvPair(key, val) in batch {
                 pairs.push((key.into(), val));
             }
@@ -888,9 +891,6 @@ impl schema::KvScanner for SchemaManager {
             if batch_len < BATCH_SIZE as usize {
                 break;
             }
-
-            current_key = batch.last().unwrap().key().clone().into();
-            current_key.push(0);
         }
 
         Ok(pairs)
