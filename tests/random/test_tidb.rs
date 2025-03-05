@@ -320,7 +320,7 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
         conf.kvengine.block_cache_type = switches.block_cache_type;
 
-        conf.kvengine.ignore_columnar_table_load = !switches.columnar_switch_on;
+        conf.kvengine.build_columnar = switches.columnar_switch_on;
         conf.kvengine
             .columnar_table_build_options
             .pack_max_row_count = 32;

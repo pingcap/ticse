@@ -992,6 +992,8 @@ impl Shard {
             };
             Some(max_pri)
         } else {
+            // NOTE: the columnar compaction priority should be lower than sst compaction
+            // to avoid sst compaction being blocked by columnar major compaction.
             self.get_columnar_compaction_priority(&data)
                 .or_else(|| self.get_vector_index_priority(&data))
         };
@@ -1054,9 +1056,10 @@ impl Shard {
         }
 
         // TODO: support columnar major compaction partial tables in the shard.
-        // NOTE: we set the columnar major compaction priority lower than sst compaction
-        // to avoid sst compaction being blocked by columnar major compaction.
-        if data.has_files_need_major_compact() && data.columnar_table_ids.is_empty() {
+        if self.opt.build_columnar.load(Ordering::Relaxed)
+            && data.has_files_need_major_compact()
+            && data.columnar_table_ids.is_empty()
+        {
             return Some(CompactionPriority::ColumnarMajor);
         }
 
