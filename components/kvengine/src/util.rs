@@ -475,6 +475,62 @@ pub fn keys_belong_to_same_table(k0: InnerKey<'_>, k1: InnerKey<'_>) -> bool {
         && k0[..TABLE_PREFIX_KEY_LEN] == k1[..TABLE_PREFIX_KEY_LEN]
 }
 
+pub fn new_l0_create_pb(
+    id: u64,
+    smallest: Vec<u8>,
+    biggest: Vec<u8>,
+    size: u32,
+) -> kvenginepb::L0Create {
+    let mut l0_create = kvenginepb::L0Create::new();
+    l0_create.set_id(id);
+    l0_create.set_smallest(smallest);
+    l0_create.set_biggest(biggest);
+    l0_create.set_size(size);
+    l0_create
+}
+
+pub fn new_table_create_pb(
+    id: u64,
+    level: u32,
+    cf: i32,
+    smallest: Vec<u8>,
+    biggest: Vec<u8>,
+    meta_offset: u32,
+) -> kvenginepb::TableCreate {
+    let mut tbl_create = kvenginepb::TableCreate::new();
+    tbl_create.set_id(id);
+    tbl_create.set_level(level);
+    tbl_create.set_cf(cf);
+    tbl_create.set_smallest(smallest);
+    tbl_create.set_biggest(biggest);
+    tbl_create.set_meta_offset(meta_offset);
+    tbl_create
+}
+
+pub fn new_blob_create_pb(id: u64, smallest: Vec<u8>, biggest: Vec<u8>) -> kvenginepb::BlobCreate {
+    let mut blob_create = kvenginepb::BlobCreate::new();
+    blob_create.set_id(id);
+    blob_create.set_smallest(smallest);
+    blob_create.set_biggest(biggest);
+    blob_create
+}
+
+pub fn new_columnar_create_pb(
+    id: u64,
+    level: u32,
+    smallest: Vec<u8>,
+    biggest: Vec<u8>,
+    meta_offset: u32,
+) -> kvenginepb::ColumnarCreate {
+    let mut col_create = kvenginepb::ColumnarCreate::new();
+    col_create.set_id(id);
+    col_create.set_level(level);
+    col_create.set_smallest(smallest);
+    col_create.set_biggest(biggest);
+    col_create.set_meta_offset(meta_offset);
+    col_create
+}
+
 #[cfg(any(test, feature = "testexport"))]
 pub mod test_util {
     use std::sync::Mutex;

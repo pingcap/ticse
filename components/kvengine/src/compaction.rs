@@ -56,6 +56,7 @@ use crate::{
         vector_index::VectorIndexBuilder,
         BoundedDataSet, ChecksumType, DataBound, InnerKey,
     },
+    util::{new_blob_create_pb, new_columnar_create_pb, new_table_create_pb},
     Error::{
         CompactionNotRetryable, FallbackLocalCompactorDisabled, IncompatibleRemoteCompactor,
         RemoteCompaction, TableError,
@@ -1265,14 +1266,7 @@ impl Engine {
             {
                 continue;
             }
-            let mut table_create = pb::TableCreate::default();
-            table_create.set_id(l0_tbl.id());
-            table_create.set_level(1);
-            table_create.set_cf(WRITE_CF as i32);
-            table_create.set_smallest(l0_write_cf_tbl.smallest().to_vec());
-            table_create.set_biggest(l0_write_cf_tbl.biggest().to_vec());
-            table_create.set_meta_offset(l0_write_cf_tbl.meta_offset());
-            move_down_l0s.push(table_create);
+            move_down_l0s.push(l0_write_cf_tbl.to_table_create(WRITE_CF, 1));
         }
         if move_down_l0s.is_empty() {
             info!("{} no l0 to move down", tag);
@@ -1420,16 +1414,7 @@ impl Engine {
             comp.set_top_deletes(upper_level_table_ids);
             let tbl_creates = upper_level_candidates[upper_left_idx..upper_right_idx]
                 .iter()
-                .map(|top_tbl| {
-                    let mut tbl_create = pb::TableCreate::new();
-                    tbl_create.set_id(top_tbl.id());
-                    tbl_create.set_cf(cf as i32);
-                    tbl_create.set_level(level as u32 + 1);
-                    tbl_create.set_smallest(top_tbl.smallest().to_vec());
-                    tbl_create.set_biggest(top_tbl.biggest().to_vec());
-                    tbl_create.set_meta_offset(top_tbl.meta_offset());
-                    tbl_create
-                })
+                .map(|top_tbl| top_tbl.to_table_create(cf as usize, level + 1))
                 .collect::<Vec<_>>();
             comp.set_table_creates(tbl_creates.into());
             let mut cs = new_change_set(shard.id, shard.ver);
@@ -2585,13 +2570,7 @@ async fn compact_destroy_range(
                 .map_err(|e| Error::DfsError(e))
         });
         tasks.push(task);
-        let mut create = pb::TableCreate::new();
-        create.set_id(new_id);
-        create.set_level(level);
-        create.set_cf(cf);
-        create.set_smallest(smallest);
-        create.set_biggest(biggest);
-        create.set_meta_offset(meta_offset);
+        let create = new_table_create_pb(new_id, level, cf, smallest, biggest, meta_offset);
         creates.push(create);
 
         destroy.mut_file_ids_map().push(id);
@@ -2864,13 +2843,7 @@ async fn compact_truncate_ts(
         });
         tasks.push(task);
 
-        let mut create = pb::TableCreate::new();
-        create.set_id(new_id);
-        create.set_level(level);
-        create.set_cf(cf);
-        create.set_smallest(smallest);
-        create.set_biggest(biggest);
-        create.set_meta_offset(meta_offset);
+        let create = new_table_create_pb(new_id, level, cf, smallest, biggest, meta_offset);
         creates.push(create);
 
         table_change.mut_file_ids_map().push(id);
@@ -3120,13 +3093,7 @@ async fn compact_trim_over_bound(
         });
         tasks.push(task);
 
-        let mut create = pb::TableCreate::new();
-        create.set_id(new_id);
-        create.set_level(level);
-        create.set_cf(cf);
-        create.set_smallest(smallest);
-        create.set_biggest(biggest);
-        create.set_meta_offset(meta_offset);
+        let create = new_table_create_pb(new_id, level, cf, smallest, biggest, meta_offset);
         creates.push(create);
 
         table_change.mut_file_ids_map().push(id);
@@ -3341,13 +3308,14 @@ fn persist_sst(
 ) {
     let mut buf = Vec::with_capacity(builder.estimated_size());
     let res = builder.finish(0, &mut buf);
-    let mut tbl_create = pb::TableCreate::new();
-    tbl_create.set_id(id);
-    tbl_create.set_cf(cf as i32);
-    tbl_create.set_level(target_lvl);
-    tbl_create.set_smallest(res.smallest);
-    tbl_create.set_biggest(res.biggest);
-    tbl_create.set_meta_offset(res.meta_offset);
+    let tbl_create = new_table_create_pb(
+        id,
+        target_lvl,
+        cf as i32,
+        res.smallest,
+        res.biggest,
+        res.meta_offset,
+    );
 
     let fs_clone = fs.clone();
     fs.get_runtime().spawn(async move {
@@ -3371,11 +3339,8 @@ fn persist_blob_table(
     opts: dfs::Options,
 ) {
     let buf = builder.finish();
-    let mut blob_table_create = pb::BlobCreate::new();
-    blob_table_create.set_id(id);
     let (smallest, biggest) = builder.smallest_biggest_key();
-    blob_table_create.set_smallest(smallest.to_vec());
-    blob_table_create.set_biggest(biggest.to_vec());
+    let blob_table_create = new_blob_create_pb(id, smallest.to_vec(), biggest.to_vec());
     let fs_clone = fs.clone();
     fs.get_runtime().spawn(async move {
         let _ = tx
@@ -3399,12 +3364,13 @@ fn persist_columnar_file(
 ) {
     let id = builder.file_id;
     let (buf, meta_offset) = builder.build();
-    let mut columnar_create = pb::ColumnarCreate::new();
-    columnar_create.set_id(id);
-    columnar_create.set_smallest(builder.smallest.clone());
-    columnar_create.set_biggest(builder.biggest.clone());
-    columnar_create.set_level(target_lvl);
-    columnar_create.set_meta_offset(meta_offset as u32);
+    let columnar_create = new_columnar_create_pb(
+        id,
+        target_lvl,
+        builder.smallest.clone(),
+        builder.biggest.clone(),
+        meta_offset as u32,
+    );
     let fs_clone = fs.clone();
     fs.get_runtime().spawn(async move {
         let _ = tx
