@@ -81,7 +81,7 @@ impl SchemaRunner {
             .get_shard_with_ver(region.get_id(), region.get_region_epoch().version)
         {
             let schema_file = shard.get_schema_file();
-            if !schema_file_is_updated_with_meta(schema_file.as_ref(), &schema_meta) {
+            if !schema_file_is_matched_with_meta(schema_file.as_ref(), &schema_meta) {
                 info!("{} handle storage class: skip, schema file is changed", tag;
                     "schema_meta" => ?schema_meta, "schema_file" => ?schema_file);
                 return;
@@ -203,7 +203,7 @@ impl SchemaRunner {
     }
 }
 
-pub(crate) fn schema_file_is_updated_with_meta(
+pub(crate) fn schema_file_is_matched_with_meta(
     schema_file: Option<&SchemaFile>,
     schema_meta: &SchemaFileMeta,
 ) -> bool {
