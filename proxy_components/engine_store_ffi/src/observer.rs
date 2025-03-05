@@ -251,6 +251,17 @@ impl<T: Transport + 'static, ER: RaftEngine> ApplySnapshotObserver for TiFlashOb
             .post_apply_snapshot(ob_ctx.region(), peer_id, snap_key, snap)
     }
 
+    fn on_apply_snapshot_committed(
+        &self,
+        ob_ctx: &mut ObserverContext<'_>,
+        peer_id: u64,
+        snap_key: &store::SnapKey,
+        snap: &Vec<(Vec<u8>, ColumnFamilyType)>,
+    ) {
+        self.forwarder
+            .on_apply_snapshot_committed(ob_ctx.region(), peer_id, snap_key, snap)
+    }
+
     fn should_pre_apply_snapshot(&self) -> bool {
         self.forwarder.should_pre_apply_snapshot()
     }

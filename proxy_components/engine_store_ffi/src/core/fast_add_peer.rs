@@ -41,7 +41,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
     // Only use after phase 1 is finished.
     pub fn fap_fallback_to_slow(&self, region_id: u64) {
         self.engine_store_server_helper
-            .clear_fap_snapshot(region_id);
+            .clear_fap_snapshot(region_id, 0);
         let mut wb = self.raft_engine.log_batch(2);
         let raft_state = kvproto::raft_serverpb::RaftLocalState::default();
         let _ = self.raft_engine.clean(region_id, 0, &raft_state, &mut wb);
@@ -59,7 +59,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
     ) {
         if clean_fap_snapshot {
             self.engine_store_server_helper
-                .clear_fap_snapshot(region_id);
+                .clear_fap_snapshot(region_id, 0);
         }
         let mut wb = self.raft_engine.log_batch(2);
         let raft_state = kvproto::raft_serverpb::RaftLocalState::default();
