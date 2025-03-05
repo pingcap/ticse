@@ -880,9 +880,7 @@ impl schema::KvScanner for SchemaManager {
                 .await
                 .map_err(|e| e.to_string())?
                 .collect();
-            for kv_pair in &batch {
-                let key = kv_pair.key().clone();
-                let val = kv_pair.value().clone();
+            for KvPair(key, val) in batch {
                 pairs.push((key.into(), val));
             }
 
