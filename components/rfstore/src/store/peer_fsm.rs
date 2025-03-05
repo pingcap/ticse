@@ -1589,7 +1589,9 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn check_schema(&mut self, shard: &Arc<Shard>) {
+        let tag = self.peer.tag();
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
+        info!("{} check schema", tag; "schema" => ?shard_meta.schema, "storage_class" => ?shard_meta.get_storage_class());
         if !shard_meta.schema.is_valid() && !shard_meta.get_storage_class().is_specified() {
             return;
         }
@@ -1613,6 +1615,8 @@ impl<'a> PeerMsgHandler<'a> {
                     "err" => ?e
                 );
             }
+        } else {
+            info!("{} schema scheduler is busy", tag);
         }
     }
 
