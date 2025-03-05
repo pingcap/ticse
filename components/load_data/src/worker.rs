@@ -19,6 +19,7 @@ use hyper::Body;
 use kvengine::{
     dfs::Options,
     table::{sstable::Builder, InnerKey, Value},
+    util::new_table_create_pb,
     IdVer, ShardTag, UserMeta, WRITE_CF, WRITE_CF_BOTTOM_LEVEL,
 };
 use kvproto::{encryptionpb::EncryptionMethod, metapb, pdpb};
