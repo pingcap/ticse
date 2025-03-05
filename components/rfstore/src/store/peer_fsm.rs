@@ -1591,7 +1591,12 @@ impl<'a> PeerMsgHandler<'a> {
     fn check_schema(&mut self, shard: &Arc<Shard>) {
         let tag = self.peer.tag();
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
-        info!("{} check schema", tag; "schema" => ?shard_meta.schema, "storage_class" => ?shard_meta.get_storage_class());
+        info!("{} check schema", tag;
+            "schema" => ?shard_meta.schema,
+            "storage_class" => ?shard_meta.get_storage_class(),
+            "checked_schema_ver" => shard.get_checked_schema_ver(),
+            "schema_file" => ?shard.get_schema_file(),
+        );
         if !shard_meta.schema.is_valid() && !shard_meta.get_storage_class().is_specified() {
             return;
         }
