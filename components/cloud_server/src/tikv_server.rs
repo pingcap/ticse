@@ -18,10 +18,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Once,
-    },
+    sync::{atomic::AtomicU64, Arc, Once},
     thread, u64,
 };
 
