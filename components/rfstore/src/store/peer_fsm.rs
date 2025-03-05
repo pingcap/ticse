@@ -1290,7 +1290,7 @@ impl<'a> PeerMsgHandler<'a> {
             }
 
             // Reduce storage cost by half.
-            peer_stat.approximate_kv_size = peer_stat.approximate_kv_size / 2;
+            peer_stat.approximate_kv_size /= 2;
         }
     }
 
