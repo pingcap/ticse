@@ -1283,7 +1283,6 @@ impl Shard {
     }
 
     pub fn set_checked_schema_ver(&self, schema_ver: i64) {
-        debug!("{} set checked schema ver", self.tag(); "schema_ver" => schema_ver);
         self.checked_schema_ver.store(schema_ver, Ordering::Release);
     }
 
