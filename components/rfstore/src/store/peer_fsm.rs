@@ -1594,7 +1594,7 @@ impl<'a> PeerMsgHandler<'a> {
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
         let schema_meta = &shard_meta.schema;
         let schema_file = shard.get_schema_file();
-        info!("{} check schema", tag;
+        debug!("{} check schema", tag;
             "schema_file_meta" => ?schema_meta,
             "meta.storage_class" => ?shard_meta.get_storage_class(),
             "shard.storage_class" => ?shard.get_storage_class(),
@@ -1604,12 +1604,12 @@ impl<'a> PeerMsgHandler<'a> {
 
         if !schema_file_is_matched_with_meta(schema_file.as_ref(), schema_meta) {
             // Wait for schema file to be updated.
-            info!("{} check schema: skip, schema file is stale", tag;
+            debug!("{} check schema: skip, schema file is stale", tag;
                 "schema_meta" => ?schema_meta, "schema_file" => ?schema_file);
             return;
         }
         if shard_is_matched_with_meta(shard.as_ref(), shard_meta) {
-            info!("{} check schema: skip, shard is up-to-date", tag);
+            debug!("{} check schema: skip, shard is up-to-date", tag);
             return;
         }
 
@@ -1625,7 +1625,7 @@ impl<'a> PeerMsgHandler<'a> {
                 );
             }
         } else {
-            info!("{} schema scheduler is busy", tag);
+            debug!("{} schema scheduler is busy", tag);
         }
     }
 

@@ -11,7 +11,9 @@ use kvengine::{
 };
 use kvproto::{metapb, metapb::Region};
 use schema::schema::StorageClass;
-use tikv_util::{codec::bytes::encode_bytes, info, time::Instant, warn, worker::Runnable, Either};
+use tikv_util::{
+    codec::bytes::encode_bytes, debug, info, time::Instant, warn, worker::Runnable, Either,
+};
 
 use crate::{
     store::{Callback, CasualMessage, PeerMsg, PeerTag, RegionIdVer, StoreMsg},
@@ -82,12 +84,12 @@ impl SchemaRunner {
         {
             let schema_file = shard.get_schema_file();
             if !schema_file_is_matched_with_meta(schema_file.as_ref(), &schema_meta) {
-                info!("{} handle storage class: skip, schema file is changed", tag;
+                debug!("{} handle storage class: skip, schema file is changed", tag;
                     "schema_meta" => ?schema_meta, "schema_file" => ?schema_file);
                 return;
             }
             if shard_is_matched_with_schema(shard.as_ref(), &schema_meta) {
-                info!("{} handle storage class: skip, shard is up-to-date", tag;
+                debug!("{} handle storage class: skip, shard is up-to-date", tag;
                     "schema_meta" => ?schema_meta, "checked_ver" => shard.get_checked_schema_ver());
                 return;
             }
@@ -126,7 +128,7 @@ impl SchemaRunner {
                     info!("{} update shard storage class to {:?}", tag, shard.get_storage_class(); "schema_version" => schema_version);
                 }
             } else {
-                info!("{} handle storage class: skip, no need to update", tag;
+                debug!("{} handle storage class: skip, no need to update", tag;
                     "schema_meta" => ?schema_meta, "schema_version" => schema_version, "shard.sc" => ?shard.get_storage_class());
                 shard.set_checked_schema_ver(schema_version);
             }
