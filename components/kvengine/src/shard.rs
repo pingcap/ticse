@@ -1017,10 +1017,7 @@ impl Shard {
             // TODO: support columnar major compaction partial tables in the shard.
             // NOTE: we set the columnar major compaction priority lower than sst compaction
             // to avoid sst compaction being blocked by columnar major compaction.
-            if !self.opt.ignore_columnar_table_load
-                && data.has_files_need_major_compact()
-                && data.columnar_table_ids.is_empty()
-            {
+            if data.has_files_need_major_compact() && data.columnar_table_ids.is_empty() {
                 let mut lock = self.compaction_priority.write().unwrap();
                 *lock = Some(CompactionPriority::ColumnarMajor);
                 return;
