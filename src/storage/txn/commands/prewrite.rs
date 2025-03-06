@@ -521,10 +521,6 @@ impl<K: PrewriteKind> Prewriter<K> {
             (&None, false) => CommitKind::TwoPc,
         };
 
-        if matches!(commit_kind, CommitKind::OnePc(_) | CommitKind::Async(_)) {
-            info!("async/1pc: {:?}", commit_kind);
-        }
-
         let mut props = TransactionProperties {
             start_ts: self.start_ts,
             kind: self.kind.txn_kind(),

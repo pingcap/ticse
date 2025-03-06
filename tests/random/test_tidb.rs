@@ -14,7 +14,7 @@ use pd_client::{
 };
 use rand::prelude::*;
 use security::SecurityConfig;
-use sqlx::{ConnectOptions, Executor};
+use sqlx::{ConnectOptions, Executor, Row as _};
 use test_cloud_server::{
     oss::prepare_dfs, tidb::*, tikv_worker_cop_url, try_wait_async, ServerCluster,
     ServerClusterBuilder, TikvWorkerOptions,
@@ -420,26 +420,7 @@ pub(crate) fn prepare_workloads(
     switches: &Switches,
     runtime: &Runtime,
 ) {
-    let mut switch_sqls = vec![];
-    if !switches.global_use_txn_file {
-        switch_sqls.push("SET GLOBAL tidb_disable_txn_file = 'ON'");
-    }
-    if switches.async_commit_switch_on {
-        switch_sqls.push("SET GLOBAL tidb_enable_async_commit = 'ON'");
-        switch_sqls.push("SET GLOBAL tidb_enable_1pc = 'ON'");
-    }
-
-    if !switch_sqls.is_empty() {
-        runtime.block_on(async {
-            for keyspace_id in keyspace_manager.get_all_keyspaces() {
-                let pool = connect_tidb(tc, keyspace_manager, keyspace_id).await;
-                for &sql in &switch_sqls {
-                    info!("{} execute: {}", keyspace_id, sql);
-                    pool.execute(sql).await.unwrap();
-                }
-            }
-        });
-    }
+    runtime.block_on(prepare_tidb_variables(tc, keyspace_manager, switches));
 
     let mut prepare_tasks = vec![];
     if switches.tpc_switch_on {
@@ -482,6 +463,52 @@ pub(crate) fn prepare_workloads(
     runtime
         .block_on(futures::future::try_join_all(prepare_tasks))
         .unwrap();
+}
+
+async fn prepare_tidb_variables(
+    tc: &TidbCluster,
+    keyspace_manager: &KeyspaceManager,
+    switches: &Switches,
+) {
+    let mut switch_sqls = vec![];
+    if !switches.global_use_txn_file {
+        switch_sqls.push("SET GLOBAL tidb_disable_txn_file = 'ON'");
+    }
+    if switches.async_commit_switch_on {
+        switch_sqls.push("SET GLOBAL tidb_enable_async_commit = 'ON'");
+        switch_sqls.push("SET GLOBAL tidb_enable_1pc = 'ON'");
+    }
+
+    let variables = vec![
+        ("tidb_disable_txn_file", !switches.global_use_txn_file),
+        ("tidb_enable_async_commit", switches.async_commit_switch_on),
+        ("tidb_enable_1pc", switches.async_commit_switch_on),
+    ];
+
+    if !switch_sqls.is_empty() {
+        for keyspace_id in keyspace_manager.get_all_keyspaces() {
+            let pool = connect_tidb(tc, keyspace_manager, keyspace_id).await;
+
+            let mut conn = pool.acquire().await.unwrap();
+            for &sql in &switch_sqls {
+                info!("{}: TiDB var: {}", keyspace_id, sql);
+                conn.execute(sql).await.unwrap();
+            }
+            conn.detach(); // Drop the connection, as we set global variables only.    
+        }
+    }
+
+    // Verify variables.
+    for keyspace_id in keyspace_manager.get_all_keyspaces() {
+        let pool = connect_tidb(tc, keyspace_manager, keyspace_id).await;
+        for &(var, expect) in &variables {
+            let sql = format!("SELECT @@{var}");
+            let row = pool.fetch_one(sql.as_str()).await.unwrap();
+            let val: i64 = row.get(0);
+            info!("{}: TiDB var: {} = {}", keyspace_id, var, val);
+            assert_eq!(val, expect as i64, "{} {} {}", sql, val, expect);
+        }
+    }
 }
 
 pub(crate) fn start_workloads(
