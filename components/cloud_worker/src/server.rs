@@ -287,7 +287,7 @@ async fn handle_remote_coprocessor(
     let snap = RegionSnapshot::from_snapshot(snap_access);
     let process_start = Instant::now_coarse();
     let result = tikv::coprocessor::parse_request_and_handle_remote_cop(
-        cop_req,
+        cop_req.clone(),
         None,
         Duration::from_secs(60),
         ctx.quota_limiter.clone(),
@@ -295,7 +295,10 @@ async fn handle_remote_coprocessor(
     )
     .await;
     if let Err(err) = result {
-        error!("{} remote coprocessor failed, error {:?}", tag, err);
+        error!(
+            "{} remote coprocessor failed, error {:?}, req {:?}",
+            tag, err, cop_req
+        );
         let body = hyper::Body::from(format!("{:?}", err));
         return Ok(hyper::Response::builder().status(500).body(body).unwrap());
     }

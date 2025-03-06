@@ -382,10 +382,15 @@ impl RemoteDagDispatcher {
                 Err(err @ Error::DeadlineExceeded) => return Err(err),
                 Err(err) => {
                     error!(
-                        "{} dispatch remote coprocessor error {:?}, attempts {}",
+                        "{} dispatch remote coprocessor error {:?}, attempts {}, req {:?}",
                         self.tag,
                         err,
                         backoff.current_attempts(),
+                        self.req,
+                    );
+                    panic!(
+                        "dispatch remote coprocessor error {:?}, req {:?}",
+                        err, self.req
                     );
 
                     if deadline.check().is_err() {

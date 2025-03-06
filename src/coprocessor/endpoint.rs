@@ -236,6 +236,8 @@ impl<E: Engine> Endpoint<E> {
         fail_point!("coprocessor_parse_request", |_| Err(box_err!(
             "unsupported tp (failpoint)"
         )));
+        info!("req: {}: {:?}", req.start_ts, req);
+        
         let cop_req = if self.remote_ctx.is_some()
             && (req.get_tp() == REQ_TYPE_ANALYZE || req.get_tp() == REQ_TYPE_CHECKSUM)
         {
