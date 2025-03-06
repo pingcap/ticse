@@ -18,6 +18,19 @@ pub fn activate_prof() -> ProfResult<()> {
     Ok(())
 }
 
+pub fn has_activate_prof() -> bool {
+    let mut value: bool = false;
+    let mut len = std::mem::size_of_val(&value) as u64;
+    issue_mallctl_args(
+        "prof.active",
+        &mut value as *mut _ as *mut _,
+        &mut len as *mut _ as *mut _,
+        std::ptr::null_mut(),
+        0,
+    );
+    value
+}
+
 pub fn deactivate_prof() -> ProfResult<()> {
     {
         let mut value: bool = false;

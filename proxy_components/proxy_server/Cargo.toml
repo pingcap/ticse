@@ -41,6 +41,7 @@ external-jemalloc = ["engine_store_ffi/external-jemalloc"]
 [dependencies]
 api_version = { workspace = true }
 async-stream = "0.2"
+backtrace = "0.3"
 backup = { workspace = true, default-features = false }
 backup-stream = { workspace = true, default-features = false }
 causal_ts = { workspace = true }

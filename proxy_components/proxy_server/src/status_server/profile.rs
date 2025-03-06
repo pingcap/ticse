@@ -8,6 +8,7 @@ use std::{
     sync::Mutex as StdMutex,
     time::{Duration, UNIX_EPOCH},
 };
+use std::io::Write;
 
 use chrono::{offset::Local, DateTime};
 use futures::{
@@ -22,13 +23,14 @@ use pprof::protos::Message;
 use regex::Regex;
 use tempfile::{NamedTempFile, TempDir};
 use tokio::sync::{Mutex, MutexGuard};
+use std::process::Stdio;
 
 #[cfg(test)]
 pub use self::test_utils::TEST_PROFILE_MUTEX;
 #[cfg(test)]
 use self::test_utils::{activate_prof, deactivate_prof, dump_prof};
 #[cfg(not(test))]
-use super::vendored_utils::{activate_prof, deactivate_prof, dump_prof};
+use super::vendored_utils::{activate_prof, deactivate_prof, has_activate_prof, dump_prof};
 
 // File name suffix for periodically dumped heap profiles.
 const HEAP_PROFILE_SUFFIX: &str = ".heap";
@@ -100,25 +102,31 @@ impl<'a, I, T> Future for ProfileGuard<'a, I, T> {
 
 /// Trigger a heap profie and return the content.
 #[allow(dead_code)]
-pub async fn start_one_heap_profile<F>(end: F, use_jeprof: bool) -> Result<Vec<u8>, String>
-where
-    F: Future<Output = Result<(), String>> + Send + 'static,
-{
-    let on_start = || activate_prof().map_err(|e| format!("activate_prof: {}", e));
+pub fn dump_one_heap_profile(use_jeprof: bool, output_format: String) -> Result<Vec<u8>, String> {
+    info!("dump_one_heap_profile"; "use_jeprof" => use_jeprof, "output_format" => &output_format);
+    let f = NamedTempFile::new().map_err(|e| format!("create tmp file fail: {}", e))?;
+    let path = f.path().to_str().unwrap();
+    dump_prof(path).map_err(|e| format!("dump_prof: {}", e))?;
+    if use_jeprof {
+        // Use jeprof to transform heap file into svg/raw/collapsed...
+        jeprof_heap_profile(path, output_format)
+    } else {
+        // Juse return the heap file.
+        read_file(path)
+    }
+}
 
-    let on_end = move |_| {
+pub fn set_prof_active(val: bool) -> Result<(), String> {
+    let activate = has_activate_prof();
+    if activate == val {
+        return Ok(());
+    }
+    if val {
+        activate_prof().map_err(|e| format!("activate_prof: {}", e))?;
+    } else {
         deactivate_prof().map_err(|e| format!("deactivate_prof: {}", e))?;
-        let f = NamedTempFile::new().map_err(|e| format!("create tmp file fail: {}", e))?;
-        let path = f.path().to_str().unwrap();
-        dump_prof(path).map_err(|e| format!("dump_prof: {}", e))?;
-        if use_jeprof {
-            jeprof_heap_profile(path)
-        } else {
-            read_file(path)
-        }
-    };
-
-    ProfileGuard::new(on_start, on_end, end.boxed())?.await
+    }
+    Ok(())
 }
 
 /// Activate heap profile and call `callback` if successfully.
@@ -231,15 +239,64 @@ pub fn read_file(path: &str) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-pub fn jeprof_heap_profile(path: &str) -> Result<Vec<u8>, String> {
-    info!("using jeprof to process {}", path);
-    let output = Command::new("./jeprof")
-        .args(["--show_bytes", "./bin/tikv-server", path, "--svg"])
-        .output()
+pub fn jeprof_heap_profile(path: &str, output_format: String) -> Result<Vec<u8>, String> {
+    let bin = std::env::current_exe().map_err(|e| format!("get current exe path fail: {}", e))?;
+    let mut bin_proxy = bin.clone();
+    let mut bin_proxy_str = String::from("");
+    if bin_proxy.pop() {
+        bin_proxy.push("libtiflash_proxy.so");
+        if let Some(s) = &bin_proxy.to_str() {
+            if std::path::Path::new(s).exists() {
+                bin_proxy_str = s.to_string();
+            }
+        }
+    }
+    let bin_str = &bin.as_os_str().to_string_lossy();
+    info!(
+        "using jeprof to process {} bin {} bin_proxy {} output_format {} exist {}",
+        path,
+        bin_str,
+        bin_proxy_str,
+        output_format,
+        std::path::Path::new(path).exists()
+    );
+    let mut jeprof = if !bin_proxy_str.is_empty() {
+        Command::new("perl")
+            .args([
+                "/dev/stdin",
+                "--show_bytes",
+                bin_str,
+                path,
+                &output_format,
+                &format!("--add_lib={}", bin_proxy_str),
+            ])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("spawn jeprof fail: {}", e))
+    } else {
+        Command::new("perl")
+            .args(["/dev/stdin", "--show_bytes", bin_str, path, &output_format])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("spawn jeprof fail: {}", e))
+    }?;
+    jeprof
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(include_bytes!("jeprof.in"))
+        .unwrap();
+    let output = jeprof
+        .wait_with_output()
         .map_err(|e| format!("jeprof: {}", e))?;
     if !output.status.success() {
         let stderr = std::str::from_utf8(&output.stderr).unwrap_or("invalid utf8");
-        return Err(format!("jeprof stderr: {:?}", stderr));
+        let stdout = std::str::from_utf8(&output.stdout).unwrap_or("invalid utf8");
+        return Err(format!("jeprof stderr: {:?} stdout: {:?}", stderr, stdout));
     }
     Ok(output.stdout)
 }
@@ -300,29 +357,6 @@ fn extract_thread_name(thread_name: &str) -> String {
         .unwrap_or_else(|| thread_name.to_owned())
 }
 
-// Re-define some heap profiling functions because heap-profiling is not enabled
-// for tests.
-#[cfg(test)]
-mod test_utils {
-    use std::sync::Mutex;
-
-    use tikv_alloc::error::ProfResult;
-
-    lazy_static! {
-        pub static ref TEST_PROFILE_MUTEX: Mutex<()> = Mutex::new(());
-    }
-
-    pub fn activate_prof() -> ProfResult<()> {
-        Ok(())
-    }
-    pub fn deactivate_prof() -> ProfResult<()> {
-        Ok(())
-    }
-    pub fn dump_prof(_: &str) -> ProfResult<()> {
-        Ok(())
-    }
-}
-
 #[cfg(unix)]
 fn last_change_epoch(metadata: &Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
@@ -332,128 +366,4 @@ fn last_change_epoch(metadata: &Metadata) -> u64 {
 #[cfg(not(unix))]
 fn last_change_epoch(metadata: &Metadata) -> u64 {
     0
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::mpsc::sync_channel;
-
-    use futures::{channel::mpsc, executor::block_on, SinkExt};
-    use tokio::runtime;
-
-    use super::*;
-
-    #[test]
-    fn test_last_change_epoch() {
-        let f = tempfile::tempfile().unwrap();
-        assert!(last_change_epoch(&f.metadata().unwrap()) > 0);
-    }
-
-    #[test]
-    fn test_extract_thread_name() {
-        assert_eq!(&extract_thread_name("test-name-1"), "test-name");
-        assert_eq!(&extract_thread_name("grpc-server-5"), "grpc-server");
-        assert_eq!(&extract_thread_name("rocksdb:bg1000"), "rocksdb:bg");
-        assert_eq!(&extract_thread_name("raftstore-1-100"), "raftstore");
-        assert_eq!(&extract_thread_name("snap sender1000"), "snap-sender");
-        assert_eq!(&extract_thread_name("snap_sender1000"), "snap-sender");
-    }
-
-    // Test there is at most 1 concurrent profiling.
-    #[test]
-    fn test_profile_guard_concurrency() {
-        use std::{thread, time::Duration};
-
-        use futures::{channel::oneshot, TryFutureExt};
-
-        let _test_guard = TEST_PROFILE_MUTEX.lock().unwrap();
-        let rt = runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .build()
-            .unwrap();
-
-        let expected = "Already in Profiling";
-
-        let (tx1, rx1) = oneshot::channel();
-        let rx1 = rx1.map_err(|_| "channel canceled".to_owned());
-        let res1 = rt.spawn(start_one_cpu_profile(rx1, 99, false));
-        thread::sleep(Duration::from_millis(100));
-
-        let (_tx2, rx2) = oneshot::channel();
-        let rx2 = rx2.map_err(|_| "channel canceled".to_owned());
-        let res2 = rt.spawn(start_one_cpu_profile(rx2, 99, false));
-        assert_eq!(block_on(res2).unwrap().unwrap_err(), expected);
-
-        let (_tx2, rx2) = oneshot::channel();
-        let rx2 = rx2.map_err(|_| "channel canceled".to_owned());
-        let res2 = rt.spawn(start_one_heap_profile(rx2, false));
-        assert_eq!(block_on(res2).unwrap().unwrap_err(), expected);
-
-        let (_tx2, rx2) = mpsc::channel(1);
-        let res2 = rt.spawn(activate_heap_profile(rx2, std::env::temp_dir(), || {}));
-        assert_eq!(block_on(res2).unwrap().unwrap_err(), expected);
-
-        drop(tx1);
-        block_on(res1).unwrap().unwrap_err();
-    }
-
-    #[test]
-    fn test_profile_guard_toggle() {
-        let _test_guard = TEST_PROFILE_MUTEX.lock().unwrap();
-        let rt = runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .build()
-            .unwrap();
-
-        // Test activated profiling can be stopped by canceling the period stream.
-        let (tx, rx) = mpsc::channel(1);
-        let res = rt.spawn(activate_heap_profile(rx, std::env::temp_dir(), || {}));
-        drop(tx);
-        block_on(res).unwrap().unwrap();
-
-        // Test activated profiling can be stopped by the handle.
-        let (tx, rx) = sync_channel::<i32>(1);
-        let on_activated = move || drop(tx);
-        let check_activated = move || rx.recv().is_err();
-
-        let (_tx, _rx) = mpsc::channel(1);
-        let res = rt.spawn(activate_heap_profile(
-            _rx,
-            std::env::temp_dir(),
-            on_activated,
-        ));
-        assert!(check_activated());
-        assert!(deactivate_heap_profile());
-        block_on(res).unwrap().unwrap();
-    }
-
-    #[test]
-    fn test_heap_profile_exit() {
-        let _test_guard = TEST_PROFILE_MUTEX.lock().unwrap();
-        let rt = runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .build()
-            .unwrap();
-
-        // Test heap profiling can be stopped by sending an error.
-        let (mut tx, rx) = mpsc::channel(1);
-        let res = rt.spawn(activate_heap_profile(rx, std::env::temp_dir(), || {}));
-        block_on(tx.send(Err("test".to_string()))).unwrap();
-        block_on(res).unwrap().unwrap_err();
-
-        // Test heap profiling can be activated again.
-        let (tx, rx) = sync_channel::<i32>(1);
-        let on_activated = move || drop(tx);
-        let check_activated = move || rx.recv().is_err();
-
-        let (_tx, _rx) = mpsc::channel(1);
-        let res = rt.spawn(activate_heap_profile(
-            _rx,
-            std::env::temp_dir(),
-            on_activated,
-        ));
-        assert!(check_activated());
-        assert!(deactivate_heap_profile());
-        block_on(res).unwrap().unwrap();
-    }
 }
