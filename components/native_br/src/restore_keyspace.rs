@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
+use api_version::ApiV2;
 use bytes::Bytes;
 use cloud_encryption::{EncryptionKey, MasterKey};
 use cloud_server::{RestoreShardResponse, TikvServer};
@@ -2071,14 +2071,6 @@ impl BackupCluster {
             .meta
             .range
             .inner_key_off
-    }
-
-    fn target_inner_key_off(&self) -> usize {
-        if ApiV2::is_default_keyspace(self.target_keyspace_id) {
-            0
-        } else {
-            KEYSPACE_PREFIX_LEN
-        }
     }
 
     fn is_inplace_restore(&self) -> bool {
