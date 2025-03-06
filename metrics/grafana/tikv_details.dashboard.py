@@ -7657,7 +7657,6 @@ dashboard = Dashboard(
         RaftEngine(),
         KvEngine(),
         InMemoryEngine(),
-        # CloudServiceWorker
         CloudWorkerService(),
         # Scheduler and Read Pools
         FlowControl(),
