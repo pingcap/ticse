@@ -265,9 +265,7 @@ impl Engine {
         for blob in flush.shard_data.blob_tbl_map.values() {
             initial_flush.mut_blob_creates().push(blob.to_blob_create());
         }
-        if !self.opts.ignore_columnar_table_load
-            && let Some(schema_file) = &flush.shard_data.schema_file
-        {
+        if let Some(schema_file) = &flush.shard_data.schema_file {
             // After split, the schema file may not overlap the schema file anymore.
             if schema_file.overlap(
                 &task.range.outer_start,
@@ -275,38 +273,43 @@ impl Engine {
                 task.range.keyspace_id,
             ) {
                 initial_flush.set_schema_meta(schema_file.to_schema_meta());
-                // Filter out the unconverted_l0s not in the l0s created in this flush.
-                let unconverted_l0s = flush
-                    .shard_data
-                    .col_levels
-                    .unconverted_l0s
-                    .iter()
-                    .filter_map(|l0| {
-                        if l0_ids.contains(&l0.id()) {
-                            Some(l0.id())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                initial_flush.set_unconverted_l0s(unconverted_l0s);
 
-                flush.shard_data.for_each_columnar_level(|cl| {
-                    for col_file in cl.files.iter() {
-                        // TODO: check col_file has_overlap with task.range to avoid useless flush.
+                if !self.opts.ignore_columnar_table_load {
+                    // Filter out the unconverted_l0s not in the l0s created in this flush.
+                    let unconverted_l0s = flush
+                        .shard_data
+                        .col_levels
+                        .unconverted_l0s
+                        .iter()
+                        .filter_map(|l0| {
+                            if l0_ids.contains(&l0.id()) {
+                                Some(l0.id())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    initial_flush.set_unconverted_l0s(unconverted_l0s);
+
+                    flush.shard_data.for_each_columnar_level(|cl| {
+                        for col_file in cl.files.iter() {
+                            // TODO: check col_file has_overlap with task.range to avoid useless
+                            // flush.
+                            initial_flush
+                                .mut_columnar_creates()
+                                .push(col_file.to_columnar_create(cl.level));
+                        }
+                        false
+                    });
+
+                    initial_flush.set_columnar_table_ids(flush.columnar_table_ids.clone());
+                    for vec_idx in flush.shard_data.vector_indexes.get_all() {
                         initial_flush
-                            .mut_columnar_creates()
-                            .push(col_file.to_columnar_create(cl.level));
+                            .mut_vector_indexes()
+                            .push(vec_idx.to_vector_index_pb());
                     }
-                    false
-                });
+                }
             }
-        }
-        initial_flush.set_columnar_table_ids(flush.columnar_table_ids.clone());
-        for vec_idx in flush.shard_data.vector_indexes.get_all() {
-            initial_flush
-                .mut_vector_indexes()
-                .push(vec_idx.to_vector_index_pb());
         }
 
         let (tx, mut rx) = unbounded_channel();
@@ -322,7 +325,10 @@ impl Engine {
         for _ in 0..send_cnt {
             match rx.recv().await.unwrap() {
                 Ok(l0_create) => {
-                    if initial_flush.has_schema_meta() {
+                    if !self.opts.ignore_columnar_table_load
+                        && initial_flush.has_schema_meta()
+                        && !initial_flush.get_columnar_table_ids().is_empty()
+                    {
                         initial_flush.mut_unconverted_l0s().push(l0_create.get_id());
                     }
                     initial_flush.mut_l0_creates().push(l0_create);
