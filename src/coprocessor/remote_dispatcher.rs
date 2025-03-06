@@ -289,7 +289,10 @@ pub(crate) fn try_remote_dag_handler(
     cop_req.ranges = req_ctx.ranges.clone().into();
     // Set the `paging_size` to a large enough value to reduce the number of
     // requests.
-    cop_req.paging_size = u32::MAX as u64;
+    // cop_req.paging_size = u32::MAX as u64;
+    cop_req.paging_size = req_ctx.paging_size;
+    cop_req.is_cache_enabled = req_ctx.is_cache_enabled;
+    cop_req.schema_ver = req_ctx.schema_ver;
     Some(
         RemoteDagDispatcher::new(
             cop_req,

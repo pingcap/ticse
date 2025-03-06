@@ -236,8 +236,8 @@ impl<E: Engine> Endpoint<E> {
         fail_point!("coprocessor_parse_request", |_| Err(box_err!(
             "unsupported tp (failpoint)"
         )));
-        info!("req: {}: {:?}", req.start_ts, req);
-        
+        debug!("req: {}: {:?}", req.start_ts, req);
+
         let cop_req = if self.remote_ctx.is_some()
             && (req.get_tp() == REQ_TYPE_ANALYZE || req.get_tp() == REQ_TYPE_CHECKSUM)
         {
@@ -290,6 +290,9 @@ impl<E: Engine> Endpoint<E> {
                     tag,
                     context,
                     ranges,
+                    req.paging_size,
+                    req.is_cache_enabled,
+                    req.schema_ver,
                     self.max_handle_duration,
                     peer,
                     Some(is_desc_scan),
@@ -356,6 +359,9 @@ impl<E: Engine> Endpoint<E> {
                     tag,
                     context,
                     ranges,
+                    u32::MAX as u64,
+                    false,
+                    0,
                     self.max_handle_duration,
                     peer,
                     None,
@@ -407,6 +413,9 @@ impl<E: Engine> Endpoint<E> {
                     tag,
                     context,
                     ranges,
+                    u32::MAX as u64,
+                    false,
+                    0,
                     self.max_handle_duration,
                     peer,
                     None,
@@ -903,6 +912,9 @@ impl<E: Engine> Endpoint<E> {
             ReqTag::select,
             req.take_context(),
             key_ranges,
+            u32::MAX as u64,
+            false,
+            0,
             self.max_handle_duration,
             None,
             None,
@@ -988,7 +1000,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     } else {
         None
     };
-    let req_ctx: ReqContext;
+    let mut req_ctx: ReqContext;
     let mut handler = match req.get_tp() {
         REQ_TYPE_DAG => {
             let mut dag = DagRequest::default();
@@ -1015,6 +1027,9 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 tag,
                 context,
                 ranges,
+                req.paging_size,
+                req.is_cache_enabled,
+                req.schema_ver,
                 max_handle_duration,
                 peer,
                 Some(is_desc_scan),
@@ -1022,6 +1037,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 cache_match_version,
                 PerfLevel::Uninitialized,
             );
+            req_ctx.bypass_locks = TsSet::All;
             let data_version = snap.ext().get_data_version();
             let store = CloudStore::new(
                 snap,
@@ -1071,6 +1087,9 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 tag,
                 context,
                 ranges,
+                u32::MAX as u64,
+                false,
+                0,
                 max_handle_duration,
                 peer,
                 None,
@@ -1113,6 +1132,9 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 tag,
                 context,
                 ranges,
+                u32::MAX as u64,
+                false,
+                0,
                 max_handle_duration,
                 peer,
                 None,
@@ -1558,6 +1580,9 @@ mod tests {
             ReqTag::test,
             Default::default(),
             Vec::new(),
+            u32::MAX as u64,
+            false,
+            0,
             Duration::from_secs(0),
             None,
             None,
