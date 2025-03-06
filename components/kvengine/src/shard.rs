@@ -37,7 +37,8 @@ use crate::{
         vector_index::VectorIndexes,
         BoundedDataSet, DataBound, InnerKey, OwnedInnerKey, TxnFile,
     },
-    util::{evenly_distribute, get_table_id_from_data_bound, TxnFileRefPropertyHelper},
+    table_id::get_table_id_from_data_bound,
+    util::{evenly_distribute, TxnFileRefPropertyHelper},
     *,
 };
 
@@ -440,10 +441,9 @@ impl Shard {
             );
         }
 
-        let opts = Options {
-            read_columnar: ctx.read_columnar,
-            ..Default::default()
-        };
+        let mut opts = Options::default();
+        opts.read_columnar = ctx.read_columnar;
+
         let mut shard = Shard::new_for_ingest(0, &cs, Arc::new(opts), &ctx.master_key);
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_mem_tbls(mem_tbls);
@@ -1056,7 +1056,7 @@ impl Shard {
         }
 
         // TODO: support columnar major compaction partial tables in the shard.
-        if self.opt.build_columnar.load(Ordering::Relaxed)
+        if self.opt.build_columnar()
             && data.has_files_need_major_compact()
             && data.columnar_table_ids.is_empty()
         {
@@ -1307,7 +1307,6 @@ impl Shard {
     }
 
     pub fn set_checked_schema_ver(&self, schema_ver: i64) {
-        debug!("{} set checked schema ver", self.tag(); "schema_ver" => schema_ver);
         self.checked_schema_ver.store(schema_ver, Ordering::Release);
     }
 

@@ -1316,13 +1316,6 @@ impl Default for TryWaiter {
 }
 
 impl TryWaiter {
-    pub fn timeout(secs: usize) -> Self {
-        Self {
-            timeout: Duration::from_secs(secs as u64),
-            ..Default::default()
-        }
-    }
-
     pub fn timeout_dur(timeout: Duration) -> Self {
         Self {
             timeout,
@@ -1330,14 +1323,19 @@ impl TryWaiter {
         }
     }
 
-    pub fn interval(mut self, secs: usize) -> Self {
-        self.interval = Duration::from_secs(secs as u64);
-        self
+    pub fn timeout(secs: usize) -> Self {
+        Self::timeout_dur(Duration::from_secs(secs as u64))
     }
 
+    #[must_use]
     pub fn interval_dur(mut self, interval: Duration) -> Self {
         self.interval = interval;
         self
+    }
+
+    #[must_use]
+    pub fn interval(self, secs: usize) -> Self {
+        self.interval_dur(Duration::from_secs(secs as u64))
     }
 
     #[must_use]
