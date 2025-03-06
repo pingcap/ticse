@@ -65,7 +65,7 @@ pub mod root {
             NotFound = 2,
         }
         #[repr(u8)]
-        #[derive(Debug, Clone, Hash, PartialEq, Eq)]
+        #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
         pub enum WriteCmdType {
             Put = 0,
             Del = 1,

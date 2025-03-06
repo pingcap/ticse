@@ -275,18 +275,22 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
         &self,
         region: &Region,
         peer_id: u64,
-        snap_key: &crate::store::SnapKey,
+        snap_key: &store::SnapKey,
         _: &Vec<(Vec<u8>, ColumnFamilyType)>,
     ) {
         if self.packed_envs.engine_store_cfg.enable_unips {
             if self.engine_store_server_helper.query_fap_snapshot_state(
-                region.id(),
+                region.get_id(),
                 peer_id,
                 snap_key.idx,
                 snap_key.term,
             ) == proxy_ffi::interfaces_ffi::FapSnapshotState::Persisted
             {
-                self.engine_store_server_helper.clear_fap_snapshot(region.id(), 1);
+                info!("remove fap snapshot on success";
+                    "peer_id" => peer_id,
+                    "region_id" => region.get_id(),
+                );
+                self.engine_store_server_helper.clear_fap_snapshot(region.get_id(), 1);
             }
         }
     }
