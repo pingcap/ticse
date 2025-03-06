@@ -31,6 +31,8 @@ COLUMNAR_WORKLOAD=0
 RESTART_TSO_SVC=1
 ENABLE_INNER_KEY_OFF_RATIO=0.5
 IA_TABLE_RATIO=0.2
+ASYNC_COMMIT_RATIO=0.1
+
 UPGRADE_TEST_DURATION="60s"
 
 while [ $# -gt 0 ]; do
@@ -92,6 +94,10 @@ while [ $# -gt 0 ]; do
         IA_TABLE_RATIO="$2"
         shift
         ;;
+    --async-commit-ratio)
+        ASYNC_COMMIT_RATIO="$2"
+        shift
+        ;;
     --upgrade-test-duration)
         UPGRADE_TEST_DURATION="$2"
         shift
@@ -130,6 +136,7 @@ export COLUMNAR_WORKLOAD
 export RESTART_TSO_SVC
 export ENABLE_INNER_KEY_OFF_RATIO
 export IA_TABLE_RATIO
+export ASYNC_COMMIT_RATIO
 
 export TEST_DUR_BEFORE_UPGRADE="$UPGRADE_TEST_DURATION"
 export TEST_DUR_AFTER_UPGRADE="$UPGRADE_TEST_DURATION"

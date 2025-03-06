@@ -14,7 +14,7 @@ use pd_client::{
 };
 use rand::prelude::*;
 use security::SecurityConfig;
-use sqlx::ConnectOptions;
+use sqlx::{ConnectOptions, Executor};
 use test_cloud_server::{
     oss::prepare_dfs, tidb::*, tikv_worker_cop_url, try_wait_async, ServerCluster,
     ServerClusterBuilder, TikvWorkerOptions,
@@ -420,14 +420,23 @@ pub(crate) fn prepare_workloads(
     switches: &Switches,
     runtime: &Runtime,
 ) {
+    let mut switch_sqls = vec![];
     if !switches.global_use_txn_file {
+        switch_sqls.push("SET GLOBAL tidb_disable_txn_file = 'ON'");
+    }
+    if switches.async_commit_switch_on {
+        switch_sqls.push("SET GLOBAL tidb_enable_async_commit = 'ON'");
+        switch_sqls.push("SET GLOBAL tidb_enable_1pc = 'ON'");
+    }
+
+    if !switch_sqls.is_empty() {
         runtime.block_on(async {
             for keyspace_id in keyspace_manager.get_all_keyspaces() {
                 let pool = connect_tidb(tc, keyspace_manager, keyspace_id).await;
-                sqlx::query("SET GLOBAL tidb_disable_txn_file = 'ON'")
-                    .execute(&pool)
-                    .await
-                    .unwrap();
+                for &sql in &switch_sqls {
+                    info!("{} execute: {}", keyspace_id, sql);
+                    pool.execute(sql).await.unwrap();
+                }
             }
         });
     }
@@ -696,6 +705,7 @@ pub(crate) struct Switches {
     pub unique_workload_switch_on: bool,
     pub global_use_txn_file: bool,
     pub restart_tso_svc: bool,
+    pub async_commit_switch_on: bool,
 }
 
 impl Switches {
@@ -722,6 +732,7 @@ impl Switches {
         let global_use_txn_file = global_use_txn_file && rng.gen_bool(ENABLE_GLOBAL_TXN_FILE_RATIO);
 
         let restart_tso_svc = env_switch(RESTART_TSO_SVC_ENV_KEY);
+        let async_commit_switch_on = rng.gen_bool(env_param("ASYNC_COMMIT_RATIO", 0.1));
 
         Self {
             enable_inner_key_off,
@@ -735,6 +746,7 @@ impl Switches {
             unique_workload_switch_on,
             global_use_txn_file,
             restart_tso_svc,
+            async_commit_switch_on,
         }
     }
 }
