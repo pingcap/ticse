@@ -39,7 +39,7 @@ fn test_multi_early_apply() {
     cluster.pd_client.disable_default_operator();
     cluster.cfg.raft_store.store_batch_system.pool_size = 1;
     // So compact log will not be triggered automatically.
-    configure_for_request_snapshot(&mut cluster);
+    configure_for_request_snapshot(&mut cluster.cfg);
 
     cluster.run_conf_change();
     // Check mixed regions can be scheduled correctly.

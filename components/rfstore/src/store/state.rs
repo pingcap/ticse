@@ -7,7 +7,7 @@ use super::peer_storage::{RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM};
 use crate::store::TERM_KEY;
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct RaftApplyState {
+pub struct RaftApplyState {
     pub(crate) applied_index: u64,
     pub(crate) applied_index_term: u64,
 }
@@ -34,6 +34,14 @@ impl RaftApplyState {
         let term_val = kvengine::get_shard_property(TERM_KEY, snap.get_properties()).unwrap();
         let term = term_val.as_slice().get_u64_le();
         Self::new(index, term)
+    }
+
+    pub fn get_applied_index(&self) -> u64 {
+        self.applied_index
+    }
+
+    pub fn get_applied_index_term(&self) -> u64 {
+        self.applied_index_term
     }
 }
 
