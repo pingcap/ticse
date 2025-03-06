@@ -226,6 +226,26 @@ pub struct PartitionDefinition {
     pub storage_class_tier: Option<String>,
 }
 
+impl PartitionDefinition {
+    pub fn with_storage_class(&self) -> bool {
+        self.storage_class() != StorageClass::Unspecified
+    }
+
+    pub fn storage_class(&self) -> StorageClass {
+        let mut storage_class = self
+            .storage_class_tier
+            .as_deref()
+            .and_then(|x| x.try_into().ok())
+            .unwrap_or(StorageClass::Unspecified);
+        if storage_class == StorageClass::Standard {
+            // The standard storage class is not set to schema file and shard, need to be
+            // changed to unspecified.
+            storage_class = StorageClass::Unspecified;
+        }
+        storage_class
+    }
+}
+
 // SchemaDiff contains the schema modification at a particular schema version.
 // It is used to reduce schema reload cost.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

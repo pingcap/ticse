@@ -33,7 +33,8 @@ use kvproto::metapb::Store;
 use native_br::common::send_request_to_store_with_retry;
 use rfstore::store::PdIdAllocator;
 use schema::schema::{
-    convert_column_infos_to_tipb, ColumnInfo, IndexInfo, TableInfo, VectorIndexInfo,
+    convert_column_infos_to_tipb, ColumnInfo, IndexInfo, PartitionDefinition, TableInfo,
+    VectorIndexInfo,
 };
 use security::{SecurityConfig, SecurityManager};
 use tidb_query_datatype::VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC;
@@ -715,11 +716,21 @@ impl SchemaManager {
         };
         let mut to_be_removed = vec![];
         for ti in table_infos {
-            if !ti.with_columnar() && !ti.with_storage_class() {
-                to_be_removed.push(ti.id);
-                continue;
+            if let Some(pi) = &ti.partition {
+                for def in &pi.definitions {
+                    if !ti.with_columnar() && !def.with_storage_class() {
+                        to_be_removed.push(def.id);
+                        continue;
+                    }
+                    schemas.push(table_info_to_schema(&ti, Some(def)));
+                }
+            } else {
+                if !ti.with_columnar() && !ti.with_storage_class() {
+                    to_be_removed.push(ti.id);
+                    continue;
+                }
+                schemas.push(table_info_to_schema(&ti, None));
             }
-            schemas.push(table_info_to_schema(&ti));
         }
 
         if let Ok(Some(schema_file)) = &local_schema_file {
@@ -740,11 +751,13 @@ impl SchemaManager {
     }
 }
 
-fn table_info_to_schema(ti: &TableInfo) -> Schema {
-    let storage_class = ti.storage_class();
+fn table_info_to_schema(ti: &TableInfo, part_def: Option<&PartitionDefinition>) -> Schema {
+    let (id, storage_class) = part_def.map_or((ti.id, ti.storage_class()), |def| {
+        (def.id, def.storage_class())
+    });
     if !ti.with_columnar() {
         let mut schema_buf = SchemaBuf::default();
-        schema_buf.table_id = ti.id;
+        schema_buf.table_id = id;
         schema_buf.set_storage_class(storage_class);
         return schema_buf.into();
     }
@@ -777,7 +790,7 @@ fn table_info_to_schema(ti: &TableInfo) -> Schema {
     };
     let vector_indexes = parse_vector_indexes(ti_cols, ti.index_info.as_ref());
     let mut schema_buf = SchemaBuf {
-        table_id: ti.id,
+        table_id: id,
         handle_column,
         version_column: new_version_column_info(),
         columns,
