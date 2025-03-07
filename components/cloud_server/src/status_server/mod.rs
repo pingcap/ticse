@@ -1421,7 +1421,8 @@ impl StatusServer {
         }
         if config.range.is_some() {
             let range = config.range.as_ref().unwrap();
-            if range.0.is_empty() || range.1.is_empty() {
+            // For default keyspace, the range is [b"", b"0000"]
+            if range.1.is_empty() {
                 return Err(box_err!("Unsupported range {:?}", range));
             }
         }
@@ -1731,6 +1732,30 @@ impl StatusServer {
             "clear columnar success, shard_ids: {:?}\n",
             shard_ids
         ))))
+    }
+
+    /// Enable/disable to build columnar tables
+    ///
+    /// POST /build_columnar?switch=true|false
+    async fn handle_build_columnar(
+        req: Request<Body>,
+        engine: kvengine::Engine,
+    ) -> hyper::Result<Response<Body>> {
+        let query = req.uri().query().unwrap_or("");
+        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        if let Some(switch) = get_bool_param(&query_pairs, "switch") {
+            let previous = engine.opts.set_build_columnar(switch);
+            info!("build columnar switch: {} -> {}", previous, switch);
+            Ok(make_response(
+                StatusCode::OK,
+                format!("build columnar: {} -> {}", previous, switch),
+            ))
+        } else {
+            Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "param switch not found",
+            ))
+        }
     }
 
     pub fn stop(self) {
@@ -2083,6 +2108,9 @@ impl StatusServer {
                             }
                             (Method::POST, path) if path.starts_with("/clear_columnar") => {
                                 Self::handle_clear_columnar(req, router).await
+                            }
+                            (Method::POST, path) if path.starts_with("/build_columnar") => {
+                                Self::handle_build_columnar(req, engine).await
                             }
                             (Method::GET, path) if path.starts_with("/dfs/") => {
                                 Self::handle_dfs_file_read(req, engine).await

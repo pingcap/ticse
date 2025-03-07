@@ -25,7 +25,7 @@ use crate::{
     table::{
         columnar::ColumnarLevels, vector_index::VectorIndexes, BoundedDataSet, DataBound, InnerKey,
     },
-    util::{get_table_id_from_data_bound, keys_belong_to_same_table, merge_columnar_table_ids},
+    table_id::{get_table_id_from_data_bound, keys_belong_to_same_table, merge_columnar_table_ids},
     *,
 };
 
@@ -257,11 +257,6 @@ impl Engine {
         target_id: u64,
         target_ver: u64,
     ) -> Result<CheckMergeResult> {
-        if self.opts.ignore_columnar_table_load {
-            return Err(Error::CheckMerge(
-                "ignore_columnar_table_load is enabled, disable region merge".to_string(),
-            ));
-        }
         let source_shard = self.get_shard_with_ver(source_id, source_ver)?;
         if !source_shard.get_initial_flushed() {
             return Err(Error::CheckMerge("source not initial flushed".to_string()));
