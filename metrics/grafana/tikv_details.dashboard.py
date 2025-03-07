@@ -221,7 +221,7 @@ def Cluster() -> RowPanel:
                     target(
                         expr=expr_sum(
                             "tikv_store_size_bytes",
-                            label_selectors=['type = "all_used"'],
+                            label_selectors=['type="all_used"'],
                         ),
                     ),
                 ],
@@ -5205,7 +5205,7 @@ def RaftEngine() -> RowPanel:
                             "raft_engine_fetch_entries_duration_seconds_count",
                             by_labels=[],  # override default by instance.
                         ),
-                        legend_format="fetch_entry",
+                        legend_format="read",
                         additional_groupby=True,
                     ),
                 ],
@@ -5216,17 +5216,15 @@ def RaftEngine() -> RowPanel:
                 yaxes=yaxes(left_format=UNITS.SECONDS),
                 targets=[
                     target(
-                        expr=expr_sum_rate(
-                            "raft_engine_persist_duration_seconds",
-                            by_labels=[],  # override default by instance.
+                        expr=expr_histogram_quantile(
+                            0.99, "raft_engine_persist_duration_seconds"
                         ),
                         legend_format="write",
                         additional_groupby=True,
                     ),
                     target(
-                        expr=expr_sum_rate(
-                            "raft_engine_fetch_entries_duration_seconds",
-                            by_labels=[],  # override default by instance.
+                        expr=expr_histogram_quantile(
+                            0.99, "raft_engine_fetch_entries_duration_seconds"
                         ),
                         legend_format="read",
                         additional_groupby=True,
