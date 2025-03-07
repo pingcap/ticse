@@ -648,18 +648,17 @@ impl IoWorker {
             let mut total_estimated_size = task.raft_wb.estimated_size();
             tasks.push(task);
             for _ in 0..len {
+                if total_estimated_size >= MERGED_WRITE_BATCH_MAX_SIZE {
+                    break;
+                }
+
                 let task = self.receiver.recv().unwrap();
                 if task.is_none() {
                     return;
                 }
-
                 let task = task.unwrap();
                 total_estimated_size += task.raft_wb.estimated_size();
                 tasks.push(task);
-
-                if total_estimated_size >= MERGED_WRITE_BATCH_MAX_SIZE {
-                    break;
-                }
             }
             for task in &mut tasks {
                 if !task.raft_wb.is_empty() {
