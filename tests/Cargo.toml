@@ -75,6 +75,7 @@ testexport = [
     "tikv/testexport",
     "pd_client/testexport",
     "kvengine/testexport",
+    "schema/testexport",
     "rfstore/testexport",
 ]
 profiling = ["profiler/profiling"]
