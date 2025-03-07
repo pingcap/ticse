@@ -4,6 +4,8 @@ use std::{fs, time::Duration};
 
 use async_trait::async_trait;
 use chrono::Utc;
+use hyper::client::HttpConnector;
+use hyper_tls::HttpsConnector;
 use rusoto_credential::{
     AutoRefreshingProvider, AwsCredentials, CredentialsError, ProvideAwsCredentials,
 };
@@ -22,6 +24,7 @@ pub struct AssumeRoleWithOidcProvider {
     oidc_provider_arn: String,
     role_arn: String,
     oidc_token_file: String,
+    client: hyper::Client<HttpsConnector<HttpConnector>>,
 }
 
 #[derive(Serialize, Deserialize, Default, Debug)]
@@ -49,11 +52,13 @@ impl AssumeRoleWithOidcProvider {
             .map_err(|_| CredentialsError::new("failed to get role arn from env"))?;
         let oidc_token_file = std::env::var(TOKE_FILE)
             .map_err(|_| CredentialsError::new("failed to get oidc token file from env"))?;
+        let client = hyper::Client::builder().build(hyper_tls::HttpsConnector::new());
         Ok(AssumeRoleWithOidcProvider {
             region,
             oidc_provider_arn,
             role_arn,
             oidc_token_file,
+            client,
         })
     }
 }
@@ -61,7 +66,6 @@ impl AssumeRoleWithOidcProvider {
 #[async_trait]
 impl ProvideAwsCredentials for AssumeRoleWithOidcProvider {
     async fn credentials(&self) -> Result<AwsCredentials, CredentialsError> {
-        let http_client = hyper::Client::new();
         let token = String::from_utf8(fs::read(&self.oidc_token_file)?)?;
         let timestamp = Utc::now().to_rfc3339();
         let params = vec![
@@ -86,7 +90,7 @@ impl ProvideAwsCredentials for AssumeRoleWithOidcProvider {
         let request = hyper::Request::post(uri)
             .body(hyper::Body::empty())
             .unwrap();
-        let resp = http_client.request(request).await?;
+        let resp = self.client.request(request).await?;
         if !resp.status().is_success() {
             return Err(CredentialsError::new(format!(
                 "failed to AssumeRoleWithOIDC: {}",

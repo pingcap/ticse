@@ -91,6 +91,7 @@ dependencies = [
  "chrono",
  "http",
  "hyper",
+ "hyper-tls",
  "rusoto_core",
  "rusoto_credential",
  "serde",
