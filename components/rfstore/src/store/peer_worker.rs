@@ -32,7 +32,7 @@ use tikv_util::{
 use super::*;
 use crate::RaftRouter;
 
-const WRITE_BATCH_MAX_SIZE: usize = 4 * 1024 * 1024;
+const MERGED_WRITE_BATCH_MAX_SIZE: usize = 4 * 1024 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct PeerStates {
@@ -657,7 +657,7 @@ impl IoWorker {
                 total_estimated_size += task.raft_wb.estimated_size();
                 tasks.push(task);
 
-                if total_estimated_size >= WRITE_BATCH_MAX_SIZE {
+                if total_estimated_size >= MERGED_WRITE_BATCH_MAX_SIZE {
                     break;
                 }
             }
