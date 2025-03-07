@@ -13,7 +13,7 @@ use serde_derive::{Deserialize, Serialize};
 
 pub const OIDC_PROVIDER_ARN: &str = "ALIBABA_CLOUD_OIDC_PROVIDER_ARN";
 pub const ROLE_ARN: &str = "ALIBABA_CLOUD_ROLE_ARN";
-pub const TOKE_FILE: &str = "ALIBABA_CLOUD_OIDC_TOKEN_FILE";
+pub const TOKEN_FILE: &str = "ALIBABA_CLOUD_OIDC_TOKEN_FILE";
 pub const REGION_ID: &str = "ALIBABA_CLOUD_REGION_ID";
 pub const DOMAIN_STRING: &str = "aliyuncs.com";
 
@@ -50,7 +50,7 @@ impl AssumeRoleWithOidcProvider {
             .map_err(|_| CredentialsError::new("failed to get oidc provider arn from env"))?;
         let role_arn = std::env::var(ROLE_ARN)
             .map_err(|_| CredentialsError::new("failed to get role arn from env"))?;
-        let oidc_token_file = std::env::var(TOKE_FILE)
+        let oidc_token_file = std::env::var(TOKEN_FILE)
             .map_err(|_| CredentialsError::new("failed to get oidc token file from env"))?;
         let client = hyper::Client::builder().build(hyper_tls::HttpsConnector::new());
         Ok(AssumeRoleWithOidcProvider {
