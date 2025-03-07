@@ -32,7 +32,7 @@ use tikv_util::{
 use super::*;
 use crate::RaftRouter;
 
-const MERGED_WRITE_BATCH_MAX_SIZE: usize = 4 * 1024 * 1024;
+const MERGED_WRITE_BATCH_MAX_SIZE: usize = 4 * 1024 * 1024; // 4 MiB.
 
 #[derive(Clone)]
 pub(crate) struct PeerStates {
