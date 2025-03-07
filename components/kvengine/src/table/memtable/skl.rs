@@ -800,7 +800,7 @@ pub struct SkIterator {
 }
 
 impl std::fmt::Debug for SkIterator {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SkIterator").finish()
     }
 }
