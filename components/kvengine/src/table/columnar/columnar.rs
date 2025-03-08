@@ -1,6 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{convert::TryInto, ops::Deref, sync::Arc};
+use std::{collections::BTreeMap, convert::TryInto, ops::Deref, sync::Arc};
 
 use aligned_vec::{avec, AVec};
 use bytes::{Buf, BufMut};
@@ -32,12 +32,79 @@ pub const COLUMNAR_MAGIC: u32 = 0xc01e32ae;
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct SchemaBuf {
     pub table_id: i64,
+    pub inner: Arc<SchemaBufInner>,
+    pub properties: Properties,
+    pub partitions: Option<BTreeMap<i64, Properties>>,
+}
+
+impl Deref for SchemaBuf {
+    type Target = SchemaBufInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl SchemaBuf {
+    pub fn new(
+        table_id: i64,
+        handle_column: ColumnInfo,
+        version_column: ColumnInfo,
+        columns: Vec<ColumnInfo>,
+        pk_col_ids: Vec<i64>,
+        vector_indexes: Vec<VectorIndexDef>,
+        properties: Properties,
+        partitions: Option<BTreeMap<i64, Properties>>,
+    ) -> Self {
+        Self {
+            table_id,
+            inner: Arc::new(SchemaBufInner {
+                handle_column,
+                version_column,
+                columns,
+                pk_col_ids,
+                vector_indexes,
+            }),
+            properties,
+            partitions,
+        }
+    }
+
+    pub fn to_partition_schema(&self, partition_id: i64, properties: Properties) -> SchemaBuf {
+        SchemaBuf {
+            table_id: partition_id,
+            inner: self.inner.clone(),
+            properties,
+            partitions: None,
+        }
+    }
+
+    pub fn to_partition_schemas(&self) -> Vec<Schema> {
+        self.partitions
+            .as_ref()
+            .map(|btree| {
+                btree
+                    .iter()
+                    .map(|(id, properties)| {
+                        self.to_partition_schema(*id, properties.clone()).into()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn is_partition_table(&self) -> bool {
+        self.partitions.is_some()
+    }
+}
+
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct SchemaBufInner {
     pub handle_column: ColumnInfo,
     pub version_column: ColumnInfo,
     pub columns: Vec<ColumnInfo>,
     pub pk_col_ids: Vec<i64>,
     pub vector_indexes: Vec<VectorIndexDef>,
-    pub properties: Properties,
 }
 
 #[derive(Default, Clone, Debug, PartialEq)]
@@ -82,7 +149,15 @@ impl VectorIndexDef {
 impl SchemaBuf {
     pub fn remove_pk_col_from_columns(&mut self) {
         let handle_col_id = self.handle_column.get_column_id();
-        self.columns.retain(|c| c.get_column_id() != handle_col_id);
+        let mut columns = self.columns.clone();
+        columns.retain(|c| c.get_column_id() != handle_col_id);
+        self.inner = Arc::new(SchemaBufInner {
+            handle_column: self.handle_column.clone(),
+            version_column: self.version_column.clone(),
+            columns,
+            pk_col_ids: self.pk_col_ids.clone(),
+            vector_indexes: self.vector_indexes.clone(),
+        });
     }
 
     pub fn set_storage_class(&mut self, storage_class: StorageClass) {

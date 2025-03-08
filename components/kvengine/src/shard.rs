@@ -1951,11 +1951,17 @@ impl ShardDataCore {
         if self.schema_file.is_none() {
             return false;
         }
-        let schema_table_ids = self.schema_file.as_ref().unwrap().export_schemas();
+        let schemas = self
+            .schema_file
+            .as_ref()
+            .unwrap()
+            .export_backend_table_schemas();
         let (min_table_id, max_table_id) = get_table_id_from_data_bound(self.data_bound());
         let mut has_overlap = false;
-        for (table_id, table_schema) in schema_table_ids {
-            if table_schema.with_columnar() && table_id >= min_table_id && table_id <= max_table_id
+        for schema in schemas {
+            if schema.with_columnar()
+                && schema.table_id >= min_table_id
+                && schema.table_id <= max_table_id
             {
                 has_overlap = true;
                 break;
@@ -2355,6 +2361,26 @@ impl Properties {
     pub fn apply_schema_pb(self, schema: &kvenginepb::Schema) -> Self {
         let keys = schema.get_keys();
         let vals = schema.get_values();
+        for i in 0..keys.len() {
+            let key = &keys[i];
+            let val = &vals[i];
+            self.set(key, val.as_slice());
+        }
+        self
+    }
+
+    pub fn to_partition_pb(&self) -> kvenginepb::Partition {
+        let mut partition = kvenginepb::Partition::new();
+        self.m.iter().for_each(|r| {
+            partition.keys.push(r.key().clone());
+            partition.values.push(r.value().to_vec());
+        });
+        partition
+    }
+
+    pub fn apply_partition_pb(self, partition: &kvenginepb::Partition) -> Self {
+        let keys = partition.get_keys();
+        let vals = partition.get_values();
         for i in 0..keys.len() {
             let key = &keys[i];
             let val = &vals[i];

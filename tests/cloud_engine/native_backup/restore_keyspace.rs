@@ -1322,15 +1322,16 @@ fn test_restore_keyspace_with_schema() {
     // Set schema file
     let mut schemas = vec![];
     for i in 0..=10 {
-        let schema = SchemaBuf {
-            table_id: i,
-            handle_column: new_int_handle_column_info(),
-            version_column: new_version_column_info(),
-            columns: vec![new_int_handle_column_info()],
-            pk_col_ids: vec![],
-            vector_indexes: vec![],
-            properties: Properties::default(),
-        }
+        let schema = SchemaBuf::new(
+            i,
+            new_int_handle_column_info(),
+            new_version_column_info(),
+            vec![new_int_handle_column_info()],
+            vec![],
+            vec![],
+            Properties::default(),
+            None,
+        )
         .into();
         schemas.push(schema);
     }
