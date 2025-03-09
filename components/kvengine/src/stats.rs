@@ -463,6 +463,7 @@ impl StorageClassStats {
     pub fn add_ia_shard(&mut self, shard: &ShardStats) {
         self.num_shards += 1;
         if !shard.is_sync {
+            // Conversion to async would be later than storage class.
             shard.for_each_cf_level(|(cf, lv)| {
                 if ShardData::can_use_ia(cf, lv.level) {
                     self.num_tables += lv.num_tables;

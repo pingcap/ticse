@@ -78,7 +78,7 @@ lazy_static! {
     pub static ref ENGINE_IA_READ_SEGMENT_DURATION_HISTOGRAM: Histogram = register_histogram!(
         "kv_engine_ia_read_segment_duration_seconds",
         "Histogram of read IA segment duration",
-        exponential_buckets(5e-5, 2.0, 22).unwrap() // 50us ~ 104s
+        exponential_buckets(5e-5, 2.0, 20).unwrap() // 50us ~ 26s
     )
     .unwrap();
     pub static ref ENGINE_IA_READ_SEGMENT_CACHE_MISS: IntCounter = register_int_counter!(
