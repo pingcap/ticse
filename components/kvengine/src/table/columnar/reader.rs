@@ -1836,8 +1836,6 @@ pub mod tests {
     }
 
     pub fn new_schema(table_id: i64, common_handle: bool) -> Schema {
-        let mut schema_buf = SchemaBuf::default();
-        schema_buf.table_id = table_id;
         let handle_column = if common_handle {
             new_common_handle_column_info()
         } else {
