@@ -33,8 +33,7 @@ use tidb_query_datatype::{
     expr::EvalContext,
     EvalType, FieldTypeTp,
 };
-use tikv_util::buffer_vec::BufferVec;
-use tikv_util::info;
+use tikv_util::{buffer_vec::BufferVec, info};
 use tipb::TableScan;
 use txn_types::{Key, Lock, TsSet};
 
