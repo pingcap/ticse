@@ -334,9 +334,7 @@ impl ShardStats {
 pub struct ShardStatsLite {
     pub id: u64,
     pub ver: u64,
-    #[serde(serialize_with = "serialize_bytes_as_hex")]
     pub start: Bytes,
-    #[serde(serialize_with = "serialize_bytes_as_hex")]
     pub end: Bytes,
     pub inner_key_off: usize,
     // Total size of all SST files and blobs referenced by the shard (not blob table file size).
