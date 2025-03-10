@@ -5211,7 +5211,7 @@ def RaftEngine() -> RowPanel:
                 ],
             ),
             graph_panel(
-                title=" Read/Write Duration (99%)",
+                title="Read/Write Duration (99%)",
                 description="The time used in read/write operation",
                 yaxes=yaxes(left_format=UNITS.SECONDS),
                 targets=[
