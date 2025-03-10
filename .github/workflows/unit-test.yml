@@ -11,7 +11,7 @@ concurrency:
 
 jobs:
   dev:
-    name: Run unit tests
+    name: Run unit tests with coverage
     runs-on: amd64
     env:
       RUSTFLAGS: -Dwarnings
@@ -25,6 +25,7 @@ jobs:
       - uses: actions/checkout@v3
         with:
           ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
       - name: Check cmake & protoc # use local to work around github rate limit
         run: |
           cmake --version
@@ -37,6 +38,10 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2023-12-10
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
       - name: Set crates.io mirror # https://developer.aliyun.com/mirror/crates.io-index
         run: |
           mkdir -vp ${CARGO_HOME:-$HOME/.cargo}
@@ -46,14 +51,34 @@ jobs:
           [source.aliyun]
           registry = "sparse+https://mirrors.aliyun.com/crates.io-index/"
           EOF
-      - name: Run tests
+      - name: Run tests with coverage
         env:
           CARGO_INCREMENTAL: "0"
           LOG_FILE: ${{ runner.temp }}/run.log
           LOG_APPEND: "1"
+          # Disable tcmalloc to avoid compile issues
+          SYSTEM_ALLOC: "1"
         working-directory: ./
         run: |
-          make test-cloud-engine
+          cargo llvm-cov --all-features --lcov --output-path lcov.info \
+          -p kvengine -p rfstore -p rfengine \
+          -p cse-ctl -p tikv-worker -p cloud_worker \
+          -p test_cloud_server -p test_pd_client \
+          -p native_br -p load_data -p cloud_encryption \
+          -p cloud_server -p pd_client
+      - name: Upload coverage to Codecov
+        if: success()
+        uses: codecov/codecov-action@v3
+        with:
+          file: lcov.info
+          fail_ci_if_error: false
+      - name: Add coverage comment to PR
+        if: success() && github.event_name == 'pull_request'
+        uses: romeovs/lcov-reporter-action@v0.3.1
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          lcov-file: ./lcov.info
+          title: Code Coverage Report
       - name: Upload log on error
         if: failure()
         uses: actions/upload-artifact@v4
