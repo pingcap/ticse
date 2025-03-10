@@ -1,6 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::BTreeMap, convert::TryInto, ops::Deref, sync::Arc};
+use std::{convert::TryInto, ops::Deref, sync::Arc};
 
 use aligned_vec::{avec, AVec};
 use bytes::{Buf, BufMut};
@@ -11,18 +11,15 @@ use schema::schema::StorageClass;
 use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
 use tipb::ColumnInfo;
 
-use crate::{
-    table::{
-        columnar::builder::{
-            TableOffsets, ENCODING_TYPE_NONE, PACK_FORMAT, PROP_KEY_BIGGEST, PROP_KEY_MAX_VERSION,
-            PROP_KEY_SMALLEST, PROP_KEY_SNAP_VERSION,
-        },
-        file::File,
-        parse_prop_data, search,
-        sstable::{L0Table, PROP_KEY_ENCRYPTION_VER},
-        BoundedDataSet, DataBound, InnerKey, LZ4_COMPRESSION,
+use crate::table::{
+    columnar::builder::{
+        TableOffsets, ENCODING_TYPE_NONE, PACK_FORMAT, PROP_KEY_BIGGEST, PROP_KEY_MAX_VERSION,
+        PROP_KEY_SMALLEST, PROP_KEY_SNAP_VERSION,
     },
-    Properties, STORAGE_CLASS_KEY,
+    file::File,
+    parse_prop_data, search,
+    sstable::{L0Table, PROP_KEY_ENCRYPTION_VER},
+    BoundedDataSet, DataBound, InnerKey, LZ4_COMPRESSION,
 };
 
 pub const HANDLE_COL_ID: i32 = -1;
@@ -34,8 +31,9 @@ pub const COLUMNAR_MAGIC: u32 = 0xc01e32ae;
 pub struct SchemaBuf {
     pub table_id: i64,
     pub inner: Arc<SchemaBufInner>,
-    pub properties: Properties,
-    pub partitions: Option<BTreeMap<i64, Properties>>,
+    pub property_sc: StorageClass,
+    pub partitions: Option<Vec<(i64, StorageClass)>>,
+    pub is_sub_partition: bool,
 }
 
 impl Deref for SchemaBuf {
@@ -54,8 +52,8 @@ impl SchemaBuf {
         columns: Vec<ColumnInfo>,
         pk_col_ids: Vec<i64>,
         vector_indexes: Vec<VectorIndexDef>,
-        properties: Properties,
-        partitions: Option<BTreeMap<i64, Properties>>,
+        property_sc: StorageClass,
+        partitions: Option<Vec<(i64, StorageClass)>>,
     ) -> Self {
         Self {
             table_id,
@@ -66,17 +64,19 @@ impl SchemaBuf {
                 pk_col_ids,
                 vector_indexes,
             }),
-            properties,
+            property_sc,
             partitions,
+            is_sub_partition: false,
         }
     }
 
-    pub fn to_partition_schema(&self, partition_id: i64, properties: Properties) -> SchemaBuf {
+    pub fn to_partition_schema(&self, partition_id: i64, sc: StorageClass) -> SchemaBuf {
         SchemaBuf {
             table_id: partition_id,
             inner: self.inner.clone(),
-            properties,
+            property_sc: sc,
             partitions: None,
+            is_sub_partition: true,
         }
     }
 
@@ -86,9 +86,7 @@ impl SchemaBuf {
             .map(|btree| {
                 btree
                     .iter()
-                    .map(|(id, properties)| {
-                        self.to_partition_schema(*id, properties.clone()).into()
-                    })
+                    .map(|(id, sc)| self.to_partition_schema(*id, *sc).into())
                     .collect()
             })
             .unwrap_or_default()
@@ -162,16 +160,11 @@ impl SchemaBuf {
     }
 
     pub fn set_storage_class(&mut self, storage_class: StorageClass) {
-        if storage_class.is_specified() {
-            self.properties
-                .set(STORAGE_CLASS_KEY, &storage_class.marshal());
-        } else {
-            self.properties.remove(STORAGE_CLASS_KEY);
-        }
+        self.property_sc = storage_class;
     }
 
     pub fn get_storage_class(&self) -> StorageClass {
-        StorageClass::unmarshal(self.properties.get(STORAGE_CLASS_KEY).as_deref())
+        self.property_sc
     }
 }
 

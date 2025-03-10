@@ -6,9 +6,8 @@ use api_version::ApiV2;
 use bytes::Bytes;
 use codec::number::NumberEncoder;
 use hyper::{http, Body};
-use kvengine::{
-    table::columnar::{new_int_handle_column_info, new_version_column_info, Schema, SchemaBuf},
-    Properties,
+use kvengine::table::columnar::{
+    new_int_handle_column_info, new_version_column_info, Schema, SchemaBuf,
 };
 use kvproto::{
     kvrpcpb, metapb,
@@ -222,7 +221,7 @@ pub fn build_schemas(tables: &[TableSchemaOptions]) -> Vec<Schema> {
                 vec![c1, c2],
                 vec![],
                 vec![],
-                Properties::default(),
+                StorageClass::default(),
                 None,
             )
         }

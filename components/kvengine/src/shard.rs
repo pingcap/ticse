@@ -2348,46 +2348,6 @@ impl Properties {
         self
     }
 
-    pub fn to_schema_pb(&self) -> kvenginepb::Schema {
-        let mut schema = kvenginepb::Schema::new();
-        self.m.iter().for_each(|r| {
-            schema.keys.push(r.key().clone());
-            schema.values.push(r.value().to_vec());
-        });
-        schema
-    }
-
-    pub fn apply_schema_pb(self, schema: &kvenginepb::Schema) -> Self {
-        let keys = schema.get_keys();
-        let vals = schema.get_values();
-        for i in 0..keys.len() {
-            let key = &keys[i];
-            let val = &vals[i];
-            self.set(key, val.as_slice());
-        }
-        self
-    }
-
-    pub fn to_partition_pb(&self) -> kvenginepb::Partition {
-        let mut partition = kvenginepb::Partition::new();
-        self.m.iter().for_each(|r| {
-            partition.keys.push(r.key().clone());
-            partition.values.push(r.value().to_vec());
-        });
-        partition
-    }
-
-    pub fn apply_partition_pb(self, partition: &kvenginepb::Partition) -> Self {
-        let keys = partition.get_keys();
-        let vals = partition.get_values();
-        for i in 0..keys.len() {
-            let key = &keys[i];
-            let val = &vals[i];
-            self.set(key, val.as_slice());
-        }
-        self
-    }
-
     // Complement properties from `props` if it's currently not set in self.
     pub fn complement_merge(&mut self, props: Self) {
         for (k, v) in props.m.into_iter() {

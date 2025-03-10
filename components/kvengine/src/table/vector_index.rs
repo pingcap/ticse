@@ -585,7 +585,7 @@ impl VectorItemsReader {
             columns,
             origin_schema_buf.pk_col_ids.clone(),
             origin_schema_buf.vector_indexes.clone(),
-            origin_schema_buf.properties.clone(),
+            origin_schema_buf.property_sc,
             origin_schema_buf.partitions.clone(),
         )
         .into();
@@ -904,6 +904,7 @@ mod tests {
     use std::{fs, sync::Arc};
 
     use bstr::ByteSlice;
+    use schema::schema::StorageClass;
     use tidb_query_datatype::{
         codec::{
             data_type::VectorFloat32,
@@ -914,16 +915,13 @@ mod tests {
     };
     use tipb::ColumnInfo;
 
-    use crate::{
-        table::{
-            columnar::{
-                new_common_handle_column_info, new_int_handle_column_info, new_version_column_info,
-                Block, Schema, SchemaBuf,
-            },
-            file::LocalFile,
-            vector_index::{VectorIndex, VectorIndexBuilder, VectorIndexFile},
+    use crate::table::{
+        columnar::{
+            new_common_handle_column_info, new_int_handle_column_info, new_version_column_info,
+            Block, Schema, SchemaBuf,
         },
-        Properties,
+        file::LocalFile,
+        vector_index::{VectorIndex, VectorIndexBuilder, VectorIndexFile},
     };
 
     const TEST_DIMENSION: usize = 3;
@@ -1010,7 +1008,7 @@ mod tests {
             columns,
             vec![],
             vec![],
-            Properties::default(),
+            StorageClass::default(),
             None,
         );
         let schema = Schema::new(schema_buf);

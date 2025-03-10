@@ -11,9 +11,9 @@ use kvengine::{
         build_schema_file, new_int_handle_column_info, new_version_column_info, Block,
         ColumnarFilterReader, Schema, SchemaBuf, VectorIndexDef,
     },
-    Properties,
 };
 use pd_client::PdClient;
+use schema::schema::StorageClass;
 use test_cloud_server::{
     copr::{build_row_key, build_row_val},
     must_wait, ServerCluster,
@@ -254,7 +254,7 @@ fn build_vector_schema(table_id: i64) -> Schema {
         columns,
         pk_col_ids,
         vector_indexes,
-        Properties::default(),
+        StorageClass::default(),
         None,
     )
     .into()

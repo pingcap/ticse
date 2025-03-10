@@ -18,7 +18,7 @@ use kvengine::{
     table::columnar::{
         build_schema_file, new_int_handle_column_info, new_version_column_info, SchemaBuf,
     },
-    Properties, WRITE_CF,
+    WRITE_CF,
 };
 use kvproto::metapb;
 use native_br::{
@@ -33,6 +33,7 @@ use native_br::{
 use pd_client::PdClient;
 use rand::prelude::*;
 use rstest::rstest;
+use schema::schema::StorageClass;
 use security::{SecurityConfig, SecurityManager};
 use test_cloud_server::{
     client::{
@@ -1329,7 +1330,7 @@ fn test_restore_keyspace_with_schema() {
             vec![new_int_handle_column_info()],
             vec![],
             vec![],
-            Properties::default(),
+            StorageClass::default(),
             None,
         )
         .into();

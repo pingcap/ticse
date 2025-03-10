@@ -1378,7 +1378,7 @@ impl SnapAccessCore {
             columns,
             table_schema.pk_col_ids.clone(),
             table_schema.vector_indexes.clone(),
-            table_schema.properties.clone(),
+            table_schema.property_sc,
             None,
         );
         Some(Schema::new(schema_buf))

@@ -56,7 +56,7 @@ pub(crate) async fn prepare_columnar(
 
     let decimal_precision: u8 = rand::random::<u8>() % 50 + 10;
     let decimal_points: u8 = rand::random::<u8>() % decimal_precision.min(10);
-    let partition_table = if rand::random::<u8>() % 5 == 0 {
+    let partition_table = if rand::random::<u8>() % 2 == 0 {
         format!(
             "partition by KEY() partitions {}",
             rand::random::<u8>() % 4 + 1

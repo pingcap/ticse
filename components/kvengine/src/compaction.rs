@@ -4590,8 +4590,9 @@ async fn update_vector_index(
     let SchemaBuf {
         table_id,
         inner,
-        properties,
+        property_sc,
         partitions,
+        ..
     } = full_schema.to_schema_buf();
     let mut columns = inner.columns.clone();
     columns.retain(|c| c.get_column_id() == vec_idx_def.col_id);
@@ -4602,8 +4603,8 @@ async fn update_vector_index(
         columns,
         inner.pk_col_ids.clone(),
         inner.vector_indexes.clone(),
-        properties.clone(),
-        partitions.clone(),
+        property_sc,
+        partitions,
     );
 
     let vector_col_schema = Schema::new(schema_buf);

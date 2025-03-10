@@ -27,13 +27,13 @@ use kvengine::{
         file::{File, LocalFile},
         ChecksumType, NO_COMPRESSION,
     },
-    IdAllocator, Properties, ShardStatsLite, STORAGE_CLASS_KEY,
+    IdAllocator, ShardStatsLite,
 };
 use kvproto::metapb::Store;
 use native_br::common::send_request_to_store_with_retry;
 use rfstore::store::PdIdAllocator;
 use schema::schema::{
-    convert_column_infos_to_tipb, ColumnInfo, IndexInfo, TableInfo, VectorIndexInfo,
+    convert_column_infos_to_tipb, ColumnInfo, IndexInfo, StorageClass, TableInfo, VectorIndexInfo,
 };
 use security::{SecurityConfig, SecurityManager};
 use tidb_query_datatype::VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC;
@@ -748,22 +748,18 @@ impl SchemaManager {
     }
 }
 
-fn table_info_to_partition_properties(ti: &TableInfo) -> Option<BTreeMap<i64, Properties>> {
+fn table_info_to_partition_sc(ti: &TableInfo) -> Option<Vec<(i64, StorageClass)>> {
     ti.partition.as_ref().map(|p| {
         p.definitions
             .iter()
-            .map(|d| {
-                let partition = Properties::default();
-                partition.set(STORAGE_CLASS_KEY, d.storage_class().marshal().as_ref());
-                (d.id, partition)
-            })
-            .collect::<BTreeMap<_, _>>()
+            .map(|d| (d.id, d.storage_class()))
+            .collect::<Vec<_>>()
     })
 }
 
 fn table_info_to_schema(ti: &TableInfo) -> Schema {
     let storage_class = ti.storage_class();
-    let partitions = table_info_to_partition_properties(ti);
+    let partitions = table_info_to_partition_sc(ti);
     if !ti.with_columnar() {
         let mut schema_buf = SchemaBuf::default();
         schema_buf.table_id = ti.id;
@@ -806,7 +802,7 @@ fn table_info_to_schema(ti: &TableInfo) -> Schema {
         columns,
         pk_col_ids,
         vector_indexes,
-        Properties::default(),
+        StorageClass::default(),
         partitions,
     );
     schema_buf.set_storage_class(storage_class);
@@ -1159,15 +1155,13 @@ mod tests {
     use std::fs;
 
     use bytes::Bytes;
-    use kvengine::{
-        table::{
-            columnar::{
-                build_schema_file, new_int_handle_column_info, new_version_column_info, SchemaBuf,
-            },
-            file::LocalFile,
+    use kvengine::table::{
+        columnar::{
+            build_schema_file, new_int_handle_column_info, new_version_column_info, SchemaBuf,
         },
-        Properties,
+        file::LocalFile,
     };
+    use schema::schema::StorageClass;
     use tikv_util::info;
 
     use super::{
@@ -1208,7 +1202,7 @@ mod tests {
                 vec![new_int_handle_column_info()],
                 vec![],
                 vec![],
-                Properties::default(),
+                StorageClass::default(),
                 None,
             );
             schemas.push(schema.into());
@@ -1223,7 +1217,7 @@ mod tests {
                 vec![new_int_handle_column_info()],
                 vec![],
                 vec![],
-                Properties::default(),
+                StorageClass::default(),
                 None,
             )
             .into(),

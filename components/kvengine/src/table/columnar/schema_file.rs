@@ -6,6 +6,7 @@ use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut};
 use kvenginepb::SchemaMeta;
 use protobuf::Message;
+use schema::schema::StorageClass;
 use tidb_query_datatype::codec::table::{
     decode_table_id, INDEX_PREFIX_SEP, RECORD_PREFIX_SEP, TABLE_PREFIX, TABLE_PREFIX_KEY_LEN,
 };
@@ -19,7 +20,6 @@ use crate::{
         ChecksumType, DataBound, InnerKey, OwnedInnerKey, NO_COMPRESSION,
     },
     table_id::{encode_table_prefix_key, get_table_id_from_data_bound},
-    Properties,
 };
 
 pub const SCHEMA_FILE_MAGIC: u32 = 0x5353484D;
@@ -36,9 +36,6 @@ pub(crate) struct SchemaFileCore {
     keyspace_id: u32,
     version: i64,
     tables: BTreeMap<i64, Schema>,
-    // Partition tables no need to persist to schema file. It will be initialized in
-    // SchemaFile::open.
-    partiton_tables: BTreeMap<i64, Schema>,
     restore_version: u64,
 }
 
@@ -114,18 +111,17 @@ impl SchemaFile {
         let schema_version = data.get_i64_le();
         let restore_version = data.get_u64_le();
         let mut tables = BTreeMap::default();
-        let mut partiton_tables = BTreeMap::default();
         while !data.is_empty() {
             let schema_pb_len = data.get_u32_le() as usize;
             let mut schema_pb = kvenginepb::Schema::new();
             schema_pb.merge_from_bytes(&data[..schema_pb_len]).unwrap();
             data.advance(schema_pb_len);
             let table_id = schema_pb.get_table_id();
-            let properties = Properties::new().apply_schema_pb(&schema_pb);
+            let property_sc = StorageClass::from(&schema_pb);
             if schema_pb.columns.is_empty() {
                 let mut schema_buf = SchemaBuf::default();
                 schema_buf.table_id = table_id;
-                schema_buf.properties = properties;
+                schema_buf.property_sc = property_sc;
                 tables.insert(table_id, Schema::new(schema_buf));
                 continue;
             }
@@ -148,12 +144,11 @@ impl SchemaFile {
                 })
                 .collect();
             let partitions = if !schema_pb.partitions.is_empty() {
-                let mut partition_schemas = BTreeMap::default();
+                let mut partition_sc = Vec::with_capacity(schema_pb.partitions.len());
                 for partition in &schema_pb.partitions {
-                    let properties = Properties::new().apply_partition_pb(partition);
-                    partition_schemas.insert(partition.get_id(), properties);
+                    partition_sc.push((partition.get_id(), StorageClass::from(partition)));
                 }
-                Some(partition_schemas)
+                Some(partition_sc)
             } else {
                 None
             };
@@ -165,16 +160,15 @@ impl SchemaFile {
                 columns,
                 schema_pb.pk_col_ids,
                 vector_indexes,
-                properties,
+                property_sc,
                 partitions.clone(),
             );
-            // Add partitions to partition tables.
-            if let Some(ps) = partitions {
-                for (partition_id, properties) in ps {
-                    let partition_schema: Schema = schema_buf
-                        .to_partition_schema(partition_id, properties)
-                        .into();
-                    partiton_tables.insert(partition_id, partition_schema);
+            // Add partitions to tables.
+            if let Some(partitions) = partitions {
+                for (partition_id, sc) in partitions {
+                    let partition_schema: Schema =
+                        schema_buf.to_partition_schema(partition_id, sc).into();
+                    tables.insert(partition_id, partition_schema);
                 }
             }
             tables.insert(table_id, Schema::new(schema_buf));
@@ -185,7 +179,6 @@ impl SchemaFile {
             version: schema_version,
             restore_version,
             tables,
-            partiton_tables,
         };
         Ok(SchemaFile {
             core: Arc::new(core),
@@ -193,10 +186,7 @@ impl SchemaFile {
     }
 
     pub fn get_table(&self, table_id: i64) -> Option<&Schema> {
-        self.core
-            .tables
-            .get(&table_id)
-            .or_else(|| self.core.partiton_tables.get(&table_id))
+        self.core.tables.get(&table_id)
     }
 
     pub fn get_vector_index_schemas(&self) -> Vec<Schema> {
@@ -229,7 +219,6 @@ impl SchemaFile {
                 version: self.core.version,
                 restore_version,
                 tables: self.core.tables.clone(),
-                partiton_tables: self.core.partiton_tables.clone(),
             }),
         }
     }
@@ -244,7 +233,7 @@ impl SchemaFile {
 
     // overlap checks if the Shard contains any rows in any of the schema tables.
     pub fn overlap(&self, mut start_key: &[u8], mut end_key: &[u8], keyspace_id: u32) -> bool {
-        if self.core.tables.is_empty() && self.core.partiton_tables.is_empty() {
+        if self.core.tables.is_empty() {
             return false;
         }
         if keyspace_id != self.get_keyspace_id() {
@@ -262,12 +251,7 @@ impl SchemaFile {
         let mut end_table_id = decode_table_id(end_key).unwrap_or(i64::MAX);
         let end_lt_index = end_key.len() >= TABLE_PREFIX_KEY_LEN
             && &end_key[TABLE_PREFIX_KEY_LEN..] < INDEX_PREFIX_SEP;
-        for (&table_id, schema) in self
-            .core
-            .tables
-            .iter()
-            .chain(self.core.partiton_tables.iter())
-        {
+        for (&table_id, schema) in self.core.tables.iter() {
             if schema.get_storage_class().is_specified() {
                 if start_table_id == end_table_id && table_id == start_table_id {
                     return true;
@@ -296,12 +280,7 @@ impl SchemaFile {
                 return false;
             }
         }
-        for &table_id in self
-            .core
-            .tables
-            .keys()
-            .chain(self.core.partiton_tables.keys())
-        {
+        for &table_id in self.core.tables.keys() {
             if start_table_id <= table_id && table_id <= end_table_id {
                 return true;
             }
@@ -319,7 +298,6 @@ impl SchemaFile {
         self.core
             .tables
             .values()
-            .chain(self.core.partiton_tables.values())
             .filter_map(|schema| {
                 if schema.with_columnar()
                     && start_table_id <= schema.table_id
@@ -343,12 +321,7 @@ impl SchemaFile {
         range: DataBound<'_>,
     ) -> Either<i64 /* table_id */, Vec<OwnedInnerKey> /* overlapped_keys */> {
         let mut overlapped_keys = Vec::new();
-        for (&table_id, schema) in self
-            .core
-            .tables
-            .iter()
-            .chain(self.core.partiton_tables.iter())
-        {
+        for (&table_id, schema) in self.core.tables.iter() {
             let sc = schema.get_storage_class();
             if !sc.is_specified() {
                 continue;
@@ -390,19 +363,29 @@ impl SchemaFile {
 
     pub fn has_overlap_ids(&self, others: &[i64]) -> bool {
         for tbl_id in others {
-            if self.core.tables.contains_key(tbl_id)
-                || self.core.partiton_tables.contains_key(tbl_id)
-            {
+            if self.core.tables.contains_key(tbl_id) {
                 return true;
             }
         }
         false
     }
 
+    // Export all table schemas except the sub partition tables.
     pub fn export_schemas(&self) -> BTreeMap<i64, Schema> {
-        self.core.tables.clone()
+        self.core
+            .tables
+            .iter()
+            .filter_map(|(id, schema)| {
+                if schema.is_sub_partition {
+                    None
+                } else {
+                    Some((*id, schema.clone()))
+                }
+            })
+            .collect()
     }
 
+    // Export all table schemas except the parent partition tables.
     pub fn export_backend_table_schemas(&self) -> Vec<Schema> {
         self.core
             .tables
@@ -415,10 +398,10 @@ impl SchemaFile {
                     Some(schema.clone())
                 }
             })
-            .chain(self.core.partiton_tables.values().cloned())
             .collect::<Vec<_>>()
     }
 
+    // Export all table ids except the parent partition tables.
     pub fn export_backend_table_ids(&self) -> Vec<i64> {
         self.core
             .tables
@@ -430,7 +413,6 @@ impl SchemaFile {
                     Some(id)
                 }
             })
-            .chain(self.core.partiton_tables.keys().cloned())
             .collect::<Vec<_>>()
     }
 
@@ -473,7 +455,7 @@ pub fn build_schema_file(
     data.put_i64_le(schema_version);
     data.put_u64_le(restore_version);
     for schema in &tables {
-        let mut schema_pb = schema.properties.to_schema_pb();
+        let mut schema_pb: kvenginepb::Schema = schema.get_storage_class().into();
         schema_pb.table_id = schema.table_id;
         if schema.with_columnar() {
             let mut columns = Vec::with_capacity(schema.columns.len() + 1);
@@ -488,9 +470,9 @@ pub fn build_schema_file(
             }
         }
         if let Some(partitions) = &schema.partitions {
-            for (&partition_id, properties) in partitions {
-                let mut partition_pb = properties.to_partition_pb();
-                partition_pb.set_id(partition_id);
+            for &(id, sc) in partitions {
+                let mut partition_pb: kvenginepb::Partition = sc.into();
+                partition_pb.set_id(id);
                 schema_pb.mut_partitions().push(partition_pb);
             }
         }
@@ -515,12 +497,9 @@ mod tests {
     use tikv_util::codec::number::NumberEncoder;
 
     use super::*;
-    use crate::{
-        table::{
-            columnar::builder::{new_common_handle_column_info, new_int_handle_column_info},
-            file::InMemFile,
-        },
-        Properties,
+    use crate::table::{
+        columnar::builder::{new_common_handle_column_info, new_int_handle_column_info},
+        file::InMemFile,
     };
 
     fn new_column_info(id: i64, is_int: bool) -> tipb::ColumnInfo {
@@ -546,7 +525,7 @@ mod tests {
             vec![new_column_info(3, true), new_column_info(4, false)],
             vec![],
             vec![],
-            Properties::default(),
+            StorageClass::default(),
             None,
         ));
         let schema_2 = Schema::new(SchemaBuf::new(
@@ -556,7 +535,7 @@ mod tests {
             vec![new_column_info(3, false), new_column_info(4, true)],
             vec![],
             vec![],
-            Properties::default(),
+            StorageClass::default(),
             None,
         ));
         let schemas = vec![schema_1, schema_2];
@@ -740,7 +719,7 @@ mod tests {
             vec![new_column_info(3, true), new_column_info(4, false)],
             vec![],
             vec![],
-            Properties::default(),
+            StorageClass::default(),
             None,
         ));
         let mut schema_buf_2 = SchemaBuf::new(
@@ -750,7 +729,7 @@ mod tests {
             vec![new_column_info(3, false), new_column_info(4, true)],
             vec![],
             vec![],
-            Properties::default(),
+            StorageClass::default(),
             None,
         );
         schema_buf_2.set_storage_class(StorageClass::Standard);
@@ -860,7 +839,7 @@ mod tests {
             vec![new_column_info(3, true), new_column_info(4, false)],
             vec![],
             vec![],
-            Properties::default(),
+            StorageClass::default(),
             None,
         ));
         let schema_2 = Schema::new(SchemaBuf::new(
@@ -870,7 +849,7 @@ mod tests {
             vec![new_column_info(3, false), new_column_info(4, true)],
             vec![],
             vec![],
-            Properties::default(),
+            StorageClass::default(),
             None,
         ));
         let schema_3 = Schema::new(SchemaBuf::new(
@@ -880,7 +859,7 @@ mod tests {
             vec![new_column_info(3, false), new_column_info(4, true)],
             vec![],
             vec![],
-            Properties::default(),
+            StorageClass::default(),
             None,
         ));
         let schemas = vec![schema_1.clone(), schema_2.clone()];
@@ -907,13 +886,14 @@ mod tests {
             vec![new_column_info(3, true), new_column_info(4, false)],
             vec![],
             vec![],
-            Properties::default(),
+            StorageClass::default(),
             None,
         ));
-        let mut partitions = BTreeMap::default();
-        partitions.insert(21, Properties::default());
-        partitions.insert(22, Properties::default());
-        partitions.insert(23, Properties::default());
+        let partitions = vec![
+            (21, StorageClass::default()),
+            (22, StorageClass::default()),
+            (23, StorageClass::default()),
+        ];
         let schema_2 = Schema::new(SchemaBuf::new(
             20,
             new_int_handle_column_info(),
@@ -921,7 +901,7 @@ mod tests {
             vec![new_column_info(3, false), new_column_info(4, true)],
             vec![],
             vec![],
-            Properties::default(),
+            StorageClass::default(),
             Some(partitions),
         ));
         let schemas = vec![schema_1, schema_2];

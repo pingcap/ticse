@@ -290,6 +290,7 @@ const STORAGE_CLASS_TIER_STANDARD: &str = "STANDARD";
 const STORAGE_CLASS_TIER_IA: &str = "IA";
 
 const STORAGE_CLASS_STR_UNSPECIFIED: &str = "UNSPECIFIED";
+const STORAGE_CLASS_KEY: &str = "_storage_class";
 
 #[repr(u8)]
 #[derive(PartialEq, Clone, Copy, Default, Serialize, Deserialize)]
@@ -383,6 +384,54 @@ impl TryFrom<u8> for StorageClass {
                 Err(format!("Unknown storage class: {}", value))
             }
         }
+    }
+}
+
+impl From<&kvenginepb::Schema> for StorageClass {
+    fn from(value: &kvenginepb::Schema) -> Self {
+        let keys = value.get_keys();
+        let vals = value.get_values();
+        for i in 0..keys.len() {
+            let key = &keys[i];
+            let val = &vals[i];
+            if key == STORAGE_CLASS_KEY {
+                return StorageClass::unmarshal(Some(val.as_slice()));
+            }
+        }
+        StorageClass::Unspecified
+    }
+}
+
+impl From<StorageClass> for kvenginepb::Schema {
+    fn from(value: StorageClass) -> Self {
+        let mut schema = kvenginepb::Schema::new();
+        schema.mut_keys().push(STORAGE_CLASS_KEY.to_string());
+        schema.mut_values().push(value.marshal());
+        schema
+    }
+}
+
+impl From<&kvenginepb::Partition> for StorageClass {
+    fn from(value: &kvenginepb::Partition) -> Self {
+        let keys = value.get_keys();
+        let vals = value.get_values();
+        for i in 0..keys.len() {
+            let key = &keys[i];
+            let val = &vals[i];
+            if key == STORAGE_CLASS_KEY {
+                return StorageClass::unmarshal(Some(val.as_slice()));
+            }
+        }
+        StorageClass::Unspecified
+    }
+}
+
+impl From<StorageClass> for kvenginepb::Partition {
+    fn from(value: StorageClass) -> Self {
+        let mut partition = kvenginepb::Partition::new();
+        partition.mut_keys().push(STORAGE_CLASS_KEY.to_string());
+        partition.mut_values().push(value.marshal());
+        partition
     }
 }
 

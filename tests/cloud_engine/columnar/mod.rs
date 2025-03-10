@@ -30,7 +30,7 @@ use kvengine::{
         },
         sstable::{BlockCache, BlockCacheType},
     },
-    ColumnarStatusResp, Properties, SnapAccess, STORAGE_CLASS_KEY, WRITE_CF,
+    ColumnarStatusResp, SnapAccess, STORAGE_CLASS_KEY, WRITE_CF,
 };
 use kvproto::coprocessor::DelegateResponse;
 use pd_client::PdClient;
@@ -1137,7 +1137,7 @@ fn build_columnar_schema_buf(table_id: i64) -> SchemaBuf {
         vec![c1, c2],
         vec![],
         vec![],
-        Properties::default(),
+        StorageClass::default(),
         None,
     )
 }
