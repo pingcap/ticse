@@ -479,33 +479,97 @@ mod tests {
     }
 
     /// Test compression with different types and levels
-    #[rstest]
-    #[case::lz4_low(LZ4_COMPRESSION, 1)]
-    #[case::lz4_high(LZ4_COMPRESSION, 9)]
-    #[case::zstd_low(ZSTD_COMPRESSION, 1)]
-    #[case::zstd_high(ZSTD_COMPRESSION, 9)]
-    fn test_blob_compression_levels(#[case] compression_type: u8, #[case] compression_level: i32) {
-        let mut builder = BlobTableBuilder::new(1, compression_type, compression_level, 0, None);
-
-        // Add highly compressible data
-        let test_data = vec![b'a'; 10000]; // Repeating pattern
+    #[test]
+    fn test_blob_compression_effectiveness() {
+        // Create highly compressible data (repeating pattern)
+        let test_data = vec![b'a'; 10000];
         let encoded = Value::encode_buf(0, &[0], 0, &test_data);
         let value = Value::decode(encoded.as_slice());
-        let blob_ref = builder.add(InnerKey::from_inner_buf(b"test_key"), &value);
 
-        let file = Arc::new(InMemFile::new(1, builder.finish()));
-        let table = BlobTable::new(file).unwrap();
-        let mut decryption_buf = vec![];
+        // Test different compression configurations
+        let configs = [
+            (NO_COMPRESSION, 0, "no compression"),
+            (LZ4_COMPRESSION, 1, "LZ4 low level"),
+            (LZ4_COMPRESSION, 9, "LZ4 high level"),
+            (ZSTD_COMPRESSION, 1, "ZSTD low level"),
+            (ZSTD_COMPRESSION, 9, "ZSTD high level"),
+        ];
+
+        // Store compression results for comparison
+        let mut results = Vec::new();
+
+        for &(compression_type, compression_level, desc) in &configs {
+            let mut builder =
+                BlobTableBuilder::new(1, compression_type, compression_level, 0, None);
+            let blob_ref = builder.add(InnerKey::from_inner_buf(b"test_key"), &value);
+
+            let file = Arc::new(InMemFile::new(1, builder.finish()));
+            let table = BlobTable::new(file).unwrap();
+            let mut decryption_buf = vec![];
+
+            let decompressed = table.get(&blob_ref, &mut decryption_buf, None).unwrap();
+            assert_eq!(decompressed, test_data, "Data corrupted with {}", desc);
+
+            // Record compressed size for comparison
+            results.push((compression_type, compression_level, blob_ref.len, desc));
+        }
+
+        // Find uncompressed size as baseline
+        let uncompressed_size = results
+            .iter()
+            .find(|&&(tp, ..)| tp == NO_COMPRESSION)
+            .map(|&(_, _, size, _)| size)
+            .unwrap();
 
         // Verify compression effectiveness
-        let compressed_data = table.get(&blob_ref, &mut decryption_buf, None).unwrap();
-        assert_eq!(compressed_data, test_data);
-        assert!(
-            blob_ref.len < test_data.len() as u32,
-            "Compression with type {} level {} should reduce data size",
-            compression_type,
-            compression_level
-        );
+        for &(tp, level, size, desc) in &results {
+            if tp == NO_COMPRESSION {
+                continue;
+            }
+
+            // All compression should be better than no compression
+            assert!(
+                size < uncompressed_size,
+                "{} (size: {}) should be smaller than uncompressed (size: {})",
+                desc,
+                size,
+                uncompressed_size
+            );
+
+            // High compression levels should be better than or equal to low levels
+            if level == 9 {
+                let low_level_size = results
+                    .iter()
+                    .find(|&&(t, l, ..)| t == tp && l == 1)
+                    .map(|&(_, _, s, _)| s)
+                    .unwrap();
+
+                assert!(
+                    size <= low_level_size,
+                    "High level {} (size: {}) should be smaller than or equal to low level (size: {})",
+                    desc,
+                    size,
+                    low_level_size
+                );
+            }
+        }
+
+        // Compare different algorithms (optional, as one might not always be better)
+        let lz4_high = results
+            .iter()
+            .find(|&&(tp, level, ..)| tp == LZ4_COMPRESSION && level == 9)
+            .map(|&(_, _, size, _)| size)
+            .unwrap();
+
+        let zstd_high = results
+            .iter()
+            .find(|&&(tp, level, ..)| tp == ZSTD_COMPRESSION && level == 9)
+            .map(|&(_, _, size, _)| size)
+            .unwrap();
+
+        // Note that zstd does not always better, as it depends on data
+        // characteristics. But in this test workload, it works better.
+        assert!(zstd_high < lz4_high);
     }
 
     /// Test boundary keys (smallest_key and biggest_key methods)
