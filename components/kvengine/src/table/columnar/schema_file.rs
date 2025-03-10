@@ -896,6 +896,134 @@ mod tests {
         assert!(!schema_file.contains(&more_schema));
     }
 
+    #[test]
+    fn test_schema_file_with_partition_tables() {
+        let keyspace_id = 1;
+        let schema_version = 1234i64;
+        let schema_1 = Schema::new(SchemaBuf::new(
+            10,
+            new_common_handle_column_info(),
+            new_version_column_info(),
+            vec![new_column_info(3, true), new_column_info(4, false)],
+            vec![],
+            vec![],
+            Properties::default(),
+            None,
+        ));
+        let mut partitions = BTreeMap::default();
+        partitions.insert(21, Properties::default());
+        partitions.insert(22, Properties::default());
+        partitions.insert(23, Properties::default());
+        let schema_2 = Schema::new(SchemaBuf::new(
+            20,
+            new_int_handle_column_info(),
+            new_version_column_info(),
+            vec![new_column_info(3, false), new_column_info(4, true)],
+            vec![],
+            vec![],
+            Properties::default(),
+            Some(partitions),
+        ));
+        let schemas = vec![schema_1, schema_2];
+        let data = build_schema_file(keyspace_id, schema_version, schemas.clone(), 0);
+        let file = Arc::new(InMemFile::new(100, data.into()));
+        let schema_file = SchemaFile::open(file).unwrap();
+        assert_eq!(&schemas[0], schema_file.get_table(10).unwrap());
+        assert_eq!(&schemas[1], schema_file.get_table(20).unwrap());
+        assert_eq!(
+            schemas[1].columns,
+            schema_file.get_table(21).unwrap().columns
+        );
+        assert_eq!(
+            schemas[1].columns,
+            schema_file.get_table(22).unwrap().columns
+        );
+        assert_eq!(
+            schemas[1].columns,
+            schema_file.get_table(23).unwrap().columns
+        );
+        assert_eq!(schema_version, schema_file.get_version());
+        for case in vec![
+            OverlapCase {
+                start_key: ApiV2::get_txn_keyspace_prefix(keyspace_id),
+                end_key: encode_meta_key(keyspace_id, b"def"),
+                overlap: false,
+            },
+            OverlapCase {
+                start_key: ApiV2::get_txn_keyspace_prefix(keyspace_id),
+                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                overlap: true,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 20, false, b""),
+                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                overlap: true,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 21, true, b""),
+                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                overlap: true,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 23, true, b""),
+                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                overlap: true,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 24, true, b""),
+                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                overlap: false,
+            },
+            OverlapCase {
+                start_key: encode_meta_key(keyspace_id, b"abc"),
+                end_key: encode_meta_key(keyspace_id, b"def"),
+                overlap: false,
+            },
+            OverlapCase {
+                start_key: encode_meta_key(keyspace_id, b"abc"),
+                end_key: encode_table_key(keyspace_id, 13, true, b""),
+                overlap: true,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 1, true, b""),
+                end_key: encode_table_key(keyspace_id, 10, false, b""),
+                overlap: false,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 1, true, b""),
+                end_key: encode_table_key(keyspace_id, 10, true, b""),
+                overlap: false,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 1, true, b""),
+                end_key: encode_table_key(keyspace_id, 10, true, b"0"),
+                overlap: true,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 10, true, b""),
+                end_key: encode_table_key(keyspace_id, 13, false, b""),
+                overlap: true,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 10, false, b"012"),
+                end_key: encode_table_key(keyspace_id, 10, false, b"123"),
+                overlap: false,
+            },
+            OverlapCase {
+                start_key: encode_table_key(keyspace_id, 10, false, b"012"),
+                end_key: encode_table_key(keyspace_id, 10, true, b"123"),
+                overlap: true,
+            },
+        ] {
+            assert_eq!(
+                schema_file.overlap(&case.start_key, &case.end_key, keyspace_id),
+                case.overlap,
+                "{:?}",
+                case
+            );
+        }
+    }
+
     #[derive(Debug)]
     struct OverlapCase {
         start_key: Vec<u8>,
