@@ -26769,7 +26769,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": " Read/Write Duration (99%)",
+          "title": "Read/Write Duration (99%)",
           "tooltip": {
             "msResolution": true,
             "shared": true,
