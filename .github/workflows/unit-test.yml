@@ -72,12 +72,12 @@ jobs:
               --ignore "/*" \
               --ignore "tests/*" \
               -o lcov.info
-      - name: Upload coverage to Codecov
+      - name: Upload Coverage To Codecov ⬆️
         if: success()
-        uses: codecov/codecov-action@v3
+        uses: codecov/codecov-action@v1
         with:
-          file: lcov.info
-          fail_ci_if_error: false
+          files: lcov.info
+          fail_ci_if_error: true
       - name: Add coverage comment to PR
         if: success() && github.event_name == 'pull_request'
         uses: romeovs/lcov-reporter-action@v0.3.1
