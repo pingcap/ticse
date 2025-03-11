@@ -6579,6 +6579,7 @@ dependencies = [
  "kvenginepb",
  "kvproto",
  "lazy_static",
+ "log",
  "log_wrappers",
  "online_config",
  "pd_client",
