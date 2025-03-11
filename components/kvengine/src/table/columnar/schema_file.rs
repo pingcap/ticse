@@ -1,6 +1,9 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{btree_map::Range, BTreeMap},
+    sync::Arc,
+};
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut};
@@ -288,12 +291,7 @@ impl SchemaFile {
                 return false;
             }
         }
-        if start_table_id > end_table_id {
-            return false;
-        }
-        self.core
-            .tables
-            .range(start_table_id..=end_table_id)
+        self.range_tables(start_table_id, end_table_id)
             .next()
             .is_some()
     }
@@ -304,9 +302,7 @@ impl SchemaFile {
         if self.core.tables.is_empty() || start_table_id > end_table_id {
             return false;
         }
-        self.core
-            .tables
-            .range(start_table_id..=end_table_id)
+        self.range_tables(start_table_id, end_table_id)
             .any(|(_, schema)| schema.with_columnar())
     }
 
@@ -317,9 +313,7 @@ impl SchemaFile {
     ) -> Vec<i64> {
         let data_bound = DataBound::new(smallest, biggest, true);
         let (start_table_id, end_table_id) = get_table_id_from_data_bound(data_bound);
-        self.core
-            .tables
-            .range(start_table_id..=end_table_id)
+        self.range_tables(start_table_id, end_table_id)
             .filter_map(|(&id, schema)| {
                 if schema.with_columnar() {
                     Some(id)
@@ -328,6 +322,13 @@ impl SchemaFile {
                 }
             })
             .collect()
+    }
+
+    fn range_tables(&self, start_table_id: i64, end_table_id: i64) -> Range<'_, i64, Schema> {
+        if start_table_id > end_table_id {
+            return Range::default();
+        }
+        self.core.tables.range(start_table_id..=end_table_id)
     }
 
     /// Return:
