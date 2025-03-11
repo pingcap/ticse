@@ -1363,13 +1363,8 @@ impl SnapAccessCore {
         }
         let columns = columns
             .iter()
-            .filter_map(|c| {
-                if !c.get_pk_handle() && c.get_column_id() != HANDLE_COL_ID as i64 {
-                    Some(c.clone())
-                } else {
-                    None
-                }
-            })
+            .filter(|c| !c.get_pk_handle() && c.get_column_id() != HANDLE_COL_ID as i64)
+            .cloned()
             .collect::<Vec<_>>();
         let schema_buf = SchemaBuf::new(
             table_id,

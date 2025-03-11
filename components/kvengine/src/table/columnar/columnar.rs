@@ -70,6 +70,24 @@ impl SchemaBuf {
         }
     }
 
+    pub fn retain_columns<F>(&self, f: F) -> Self
+    where
+        F: FnMut(&ColumnInfo) -> bool,
+    {
+        let mut columns = self.inner.columns.clone();
+        columns.retain(f);
+        SchemaBuf::new(
+            self.table_id,
+            self.handle_column.clone(),
+            self.version_column.clone(),
+            columns,
+            self.pk_col_ids.clone(),
+            self.vector_indexes.clone(),
+            self.property_sc,
+            self.partitions.clone(),
+        )
+    }
+
     pub fn to_partition_schema(&self, partition_id: i64, sc: StorageClass) -> SchemaBuf {
         SchemaBuf {
             table_id: partition_id,

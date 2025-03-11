@@ -48,8 +48,8 @@ use crate::{
         columnar::{
             Block, ColumnarCompactReader, ColumnarConcatReader, ColumnarFileBuilder,
             ColumnarFilterReader, ColumnarMergeReader, ColumnarReader, ColumnarRowTableReader,
-            ColumnarTableBuildOptions, ColumnarTableBuilder, ColumnarTruncateTsReader, SchemaBuf,
-            SchemaFile, GLOBAL_COMMON_HANDLE_END,
+            ColumnarTableBuildOptions, ColumnarTableBuilder, ColumnarTruncateTsReader, SchemaFile,
+            GLOBAL_COMMON_HANDLE_END,
         },
         file::{File, InMemFile, LocalFile},
         sstable::{self, builder::TableBuilderOptions, BlockCache, L0Builder, SsTable},
@@ -4587,26 +4587,9 @@ async fn update_vector_index(
         .iter()
         .find(|idx| idx.index_id == update_vec_idx.index_id)
         .unwrap();
-    let storage_class = full_schema.get_storage_class();
-    let SchemaBuf {
-        table_id,
-        inner,
-        partitions,
-        ..
-    } = full_schema.to_schema_buf();
-    let mut columns = inner.columns.clone();
-    columns.retain(|c| c.get_column_id() == vec_idx_def.col_id);
-    let schema_buf = SchemaBuf::new(
-        table_id,
-        inner.handle_column.clone(),
-        inner.version_column.clone(),
-        columns,
-        inner.pk_col_ids.clone(),
-        inner.vector_indexes.clone(),
-        storage_class,
-        partitions,
-    );
-
+    let schema_buf = full_schema
+        .to_schema_buf()
+        .retain_columns(|c| c.get_column_id() == vec_idx_def.col_id);
     let vector_col_schema = Schema::new(schema_buf);
     let dimension = vector_col_schema.columns[0].get_column_len() as usize;
     let metric = vec_idx_def

@@ -11,7 +11,6 @@ use tidb_query_datatype::codec::{
 };
 use usearch::IndexOptions;
 
-use super::columnar::SchemaBuf;
 use crate::{
     table,
     table::{
@@ -575,20 +574,10 @@ impl VectorItemsReader {
             return None;
         }
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
-        let origin_schema_buf = schema.to_schema_buf();
-        let mut columns = origin_schema_buf.columns.clone();
-        columns.retain(|c| c.get_column_id() != vector_index.col_id);
-        let inner_schema: Schema = SchemaBuf::new(
-            origin_schema_buf.table_id,
-            origin_schema_buf.handle_column.clone(),
-            origin_schema_buf.version_column.clone(),
-            columns,
-            origin_schema_buf.pk_col_ids.clone(),
-            origin_schema_buf.vector_indexes.clone(),
-            origin_schema_buf.get_storage_class(),
-            origin_schema_buf.partitions.clone(),
-        )
-        .into();
+        let inner_schema: Schema = schema
+            .to_schema_buf()
+            .retain_columns(|c| c.get_column_id() != vector_index.col_id)
+            .into();
         for columnar_level in &col_levels.levels {
             if columnar_level.level == 2 {
                 let concat_reader = ColumnarConcatReader::new(
