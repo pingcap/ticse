@@ -32,7 +32,10 @@ use crate::{
         },
         util::{new_local_store, LocalStore},
     },
-    metrics::{ENGINE_IA_READ_SEGMENT_CACHE_MISS, ENGINE_IA_READ_SEGMENT_DURATION_HISTOGRAM},
+    metrics::{
+        ENGINE_IA_MAIN_QUEUE_CAPACITY, ENGINE_IA_READ_SEGMENT_CACHE_MISS,
+        ENGINE_IA_READ_SEGMENT_DURATION_HISTOGRAM, ENGINE_IA_SMALL_QUEUE_CAPACITY,
+    },
     table::{Error, Result},
     try_some,
     util::WorkerPool,
@@ -509,7 +512,7 @@ impl IaManagerCore {
         self.table_metas.remove(&file_id);
     }
 
-    pub fn notify_total_data_size(&self, total_data_size: usize) {
+    pub fn notify_total_data_size(&self, total_data_size: u64) {
         let main_queue_cap =
             (total_data_size as f64 * self.opts.cache_cap_to_total_data_size_ratio) as i64;
         self.adjust_queue_cap(main_queue_cap);
@@ -524,6 +527,9 @@ impl IaManagerCore {
 
         self.main_queue_cap.store(main_cap, Ordering::Relaxed);
         self.small_queue_cap.store(small_cap, Ordering::Relaxed);
+
+        ENGINE_IA_MAIN_QUEUE_CAPACITY.set(main_cap);
+        ENGINE_IA_SMALL_QUEUE_CAPACITY.set(small_cap);
     }
 
     fn persist_manifest(&self) {
@@ -740,7 +746,9 @@ mod tests {
 
         assert!(Manifest::read_from_path(dir.path()).unwrap().is_none());
 
-        let manifest = Manifest { main_queue_cap: 1024 };
+        let manifest = Manifest {
+            main_queue_cap: 1024,
+        };
         manifest
             .persist_to_path(dir.path())
             .expect("persist manifest");
