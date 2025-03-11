@@ -192,7 +192,7 @@ impl S3Fifo {
         segment_data_ctx: SegmentDataContext,
     ) -> Self {
         #[cfg(not(any(test, feature = "testexport")))]
-        assert!(small_cap > 0);
+        assert!(small_cap.load(Ordering::Relaxed) > 0);
 
         let main_queue_len = main_cap.load(Ordering::Relaxed) / avg_item_size;
         let mut ghost_queue = vec![];

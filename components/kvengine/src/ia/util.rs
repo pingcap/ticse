@@ -438,24 +438,35 @@ impl IaManagerOptionsBuilder {
     }
 
     pub fn build(mut self) -> Result<IaManagerOptions> {
-        let mut options = IaManagerOptions::default();
-
-        let cap = self.capacity.take().unwrap_or_default();
-        cap.build_options(&mut options)?;
-
-        options.segment_size = self.segment_size.unwrap_or(IA_SEGMENT_SIZE_DEF);
-        options.freq_update_interval = self
+        let segment_size = self.segment_size.unwrap_or(IA_SEGMENT_SIZE_DEF);
+        let freq_update_interval = self
             .freq_update_interval
             .unwrap_or(IA_FREQ_UPDATE_INTERVAL_DEF);
-        options.dfs_concurrency = self.dfs_concurrency.unwrap_or(IA_DFS_CONCURRENCY_DEF);
-        options.dfs_keyspace_concurrency = self
+        let dfs_concurrency = self.dfs_concurrency.unwrap_or(IA_DFS_CONCURRENCY_DEF);
+        let dfs_keyspace_concurrency = self
             .dfs_keyspace_concurrency
             .unwrap_or(IA_DFS_KEYSPACE_CONCURRENCY_DEF);
-        options.fd_cache_capacity = self.fd_cache_capacity.unwrap_or(IA_FD_CACHE_CAPACITY_DEF);
-        options.table_meta_mtime_interval = self
+        let fd_cache_capacity = self.fd_cache_capacity.unwrap_or(IA_FD_CACHE_CAPACITY_DEF);
+        let table_meta_mtime_interval = self
             .table_meta_mtime_interval
             .unwrap_or(IA_TABLE_META_MTIME_INTERVAL_DEF);
+        let cache_cap_to_total_data_size_ratio = self
+            .cache_cap_to_total_data_size_ratio
+            .unwrap_or(IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF);
 
+        let mut options = IaManagerOptions {
+            small_queue: QueueOptions::default(),
+            main_queue: QueueOptions::default(),
+            segment_size,
+            freq_update_interval,
+            dfs_concurrency,
+            dfs_keyspace_concurrency,
+            fd_cache_capacity,
+            table_meta_mtime_interval,
+            cache_cap_to_total_data_size_ratio,
+        };
+        let cap = self.capacity.take().unwrap_or_default();
+        cap.build_options(&mut options)?;
         Ok(options)
     }
 }

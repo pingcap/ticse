@@ -193,6 +193,7 @@ impl IaManager {
             fifo,
             dfs_concurrency,
             dfs_keyspace_concurrency: Default::default(),
+            last_persist_manifest_time: AtomicI64::new(Instant::now_coarse().second()),
         });
 
         let mgr = Self { core };
@@ -218,6 +219,8 @@ pub struct IaManagerCore {
 
     dfs_concurrency: Arc<Semaphore>,
     dfs_keyspace_concurrency: Arc<DashMap<u32 /* keyspace_id */, Arc<Semaphore>>>,
+
+    last_persist_manifest_time: AtomicI64,
 }
 
 impl IaManagerCore {
@@ -250,10 +253,14 @@ impl IaManagerCore {
             self.init_segments(segments)?;
         }
 
+        ENGINE_IA_MAIN_QUEUE_CAPACITY.set(self.main_queue_cap.load(Ordering::Relaxed));
+        ENGINE_IA_SMALL_QUEUE_CAPACITY.set(self.small_queue_cap.load(Ordering::Relaxed));
+
         Ok(())
     }
 
     fn init_from_manifest(&self, manifest: &Manifest) {
+        info!("init from manifest: {:?}", manifest);
         self.adjust_queue_cap(manifest.main_queue_cap);
     }
 
@@ -525,11 +532,17 @@ impl IaManagerCore {
         let small_cap = main_cap * self.opts.small_queue.max_cap / self.opts.main_queue.max_cap;
         let small_cap = small_cap.max(self.opts.small_queue.cap);
 
-        self.main_queue_cap.store(main_cap, Ordering::Relaxed);
-        self.small_queue_cap.store(small_cap, Ordering::Relaxed);
+        let old_main_cap = self.main_queue_cap.swap(main_cap, Ordering::Relaxed);
+        let old_small_cap = self.small_queue_cap.swap(small_cap, Ordering::Relaxed);
 
-        ENGINE_IA_MAIN_QUEUE_CAPACITY.set(main_cap);
-        ENGINE_IA_SMALL_QUEUE_CAPACITY.set(small_cap);
+        if old_main_cap != main_cap || old_small_cap != small_cap {
+            ENGINE_IA_MAIN_QUEUE_CAPACITY.set(main_cap);
+            ENGINE_IA_SMALL_QUEUE_CAPACITY.set(small_cap);
+            info!(
+                "adjust queue cap: small: {}->{}, main: {}->{}",
+                old_small_cap, small_cap, old_main_cap, main_cap
+            );
+        }
     }
 
     fn persist_manifest(&self) {
@@ -537,17 +550,14 @@ impl IaManagerCore {
             return;
         };
 
-        lazy_static::lazy_static! {
-            static ref LAST_PERSIST_INSTANT_SECONDS: AtomicI64 = AtomicI64::new(Instant::now_coarse().second());
-        }
-
-        let last_time_secs = LAST_PERSIST_INSTANT_SECONDS.load(Ordering::Relaxed);
-        let last_instant = Instant::from_timespec_second_coarse(last_time_secs);
-        if last_instant.saturating_elapsed() < Self::manifest_persist_interval() {
+        let last_time_secs = self.last_persist_manifest_time.load(Ordering::Relaxed);
+        if Instant::from_timespec_second_coarse(last_time_secs).saturating_elapsed()
+            < Self::manifest_persist_interval()
+        {
             return;
         }
-
-        if LAST_PERSIST_INSTANT_SECONDS
+        if self
+            .last_persist_manifest_time
             .compare_exchange_weak(
                 last_time_secs,
                 Instant::now_coarse().second(),
