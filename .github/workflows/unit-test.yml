@@ -38,7 +38,7 @@ jobs:
       - name: Install `rust` toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2023-12-10
+          toolchain: nightly-2023-12-28
           components: llvm-tools-preview
       - name: Install grcov
         run: cargo install grcov
