@@ -1,16 +1,24 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    io::{Read, Write},
     ops,
     ops::Deref,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicI64, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
-use bytes::Bytes;
+use bytes::{Buf, BufMut, Bytes};
 use dashmap::DashMap;
-use tikv_util::{deadline::Deadline, time::Instant};
+use tikv_util::{
+    codec::number::{I64_SIZE, U8_SIZE},
+    deadline::Deadline,
+    time::Instant,
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
@@ -29,6 +37,8 @@ use crate::{
     try_some,
     util::WorkerPool,
 };
+
+const MANIFEST_PERSIST_INTERVAL: Duration = Duration::from_secs(60);
 
 /// `buf` can be empty, which means to request the specified range of data but
 /// do not actually read it. Used to prefetch segments from remote.
@@ -90,6 +100,7 @@ pub struct QueueOptions {
     /// It means in memory when `path` is `None`.
     pub path: Option<PathBuf>,
     pub cap: i64,
+    pub max_cap: i64,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -111,6 +122,12 @@ pub struct IaManagerOptions {
     pub fd_cache_capacity: usize,
 
     pub table_meta_mtime_interval: Duration,
+
+    /// The ratio of cache capacity to total data size.
+    ///
+    /// Used to dynamic adjust the cache capacity when total data size of IA
+    /// changed.
+    pub cache_cap_to_total_data_size_ratio: f64,
 }
 
 impl IaManagerOptions {
@@ -140,16 +157,18 @@ impl IaManager {
         );
 
         info!("create IA manager"; "opts" => ?opts);
-        let main_store = new_local_store(opts.main_queue.path, opts.fd_cache_capacity);
+        let main_store = new_local_store(opts.main_queue.path.clone(), opts.fd_cache_capacity);
         let segments = Arc::new(LocalSegmentMap::default());
         let segment_data_ctx = SegmentDataContext {
             segments: segments.clone(),
             main_store: main_store.clone(),
         };
 
+        let small_queue_cap = Arc::new(AtomicI64::new(opts.small_queue.cap));
+        let main_queue_cap = Arc::new(AtomicI64::new(opts.main_queue.cap));
         let fifo = S3FifoHandle::new(
-            opts.small_queue.cap,
-            opts.main_queue.cap,
+            small_queue_cap.clone(),
+            main_queue_cap.clone(),
             opts.segment_size,
             opts.freq_update_interval,
             runtime.handle(),
@@ -159,17 +178,17 @@ impl IaManager {
         let dfs_concurrency = Arc::new(Semaphore::new(opts.dfs_concurrency));
 
         let core = Arc::new(IaManagerCore {
-            segment_size: opts.segment_size,
+            opts,
             fs,
             runtime,
             main_store,
             loading_segments: Default::default(),
             segments,
             table_metas: Default::default(),
-            table_meta_mtime_interval: opts.table_meta_mtime_interval,
+            small_queue_cap,
+            main_queue_cap,
             fifo,
             dfs_concurrency,
-            dfs_keyspace_concurrency_limit: opts.dfs_keyspace_concurrency,
             dfs_keyspace_concurrency: Default::default(),
         });
 
@@ -180,7 +199,7 @@ impl IaManager {
 }
 
 pub struct IaManagerCore {
-    segment_size: i64,
+    opts: IaManagerOptions,
     fs: Arc<dyn dfs::Dfs>,
     runtime: WorkerPool,
     main_store: Arc<dyn LocalStore>,
@@ -189,12 +208,12 @@ pub struct IaManagerCore {
     segments: Arc<LocalSegmentMap>,
 
     table_metas: Arc<DashMap<u64 /* file_id */, TableMetaInfo>>,
-    table_meta_mtime_interval: Duration,
 
+    small_queue_cap: Arc<AtomicI64>,
+    main_queue_cap: Arc<AtomicI64>,
     fifo: S3FifoHandle,
 
     dfs_concurrency: Arc<Semaphore>,
-    dfs_keyspace_concurrency_limit: usize,
     dfs_keyspace_concurrency: Arc<DashMap<u32 /* keyspace_id */, Arc<Semaphore>>>,
 }
 
@@ -208,10 +227,20 @@ impl IaManagerCore {
     }
 
     pub(crate) fn segment_size(&self) -> i64 {
-        self.segment_size
+        self.opts.segment_size
     }
 
     fn init(&self) -> Result<()> {
+        if let Some(path) = self.main_store.path() {
+            match Manifest::read_from_path(path) {
+                Ok(Some(manifest)) => {
+                    self.init_from_manifest(&manifest);
+                }
+                Ok(None) => {}
+                Err(err) => warn!("open manifest failed: {:?}", err),
+            }
+        }
+
         self.main_store.init()?;
         let mut entries = self.main_store.scan()?;
         if let Some(segments) = entries.remove("seg") {
@@ -219,6 +248,10 @@ impl IaManagerCore {
         }
 
         Ok(())
+    }
+
+    fn init_from_manifest(&self, manifest: &Manifest) {
+        self.adjust_queue_cap(manifest.main_queue_cap);
     }
 
     // TODO: take snapshot for queue & restore from it.
@@ -415,9 +448,7 @@ impl IaManagerCore {
                 let sem = self
                     .dfs_keyspace_concurrency
                     .entry(keyspace_id)
-                    .or_insert_with(|| {
-                        Arc::new(Semaphore::new(self.dfs_keyspace_concurrency_limit))
-                    })
+                    .or_insert_with(|| Arc::new(Semaphore::new(self.opts.dfs_keyspace_concurrency)))
                     .clone();
                 Some(sem.acquire_owned().await.unwrap())
             }
@@ -462,7 +493,9 @@ impl IaManagerCore {
                 let now = Instant::now_coarse();
                 let last_set_mtime =
                     Instant::from_timespec_second_coarse(meta.last_set_mtime_instant_sec);
-                if now.saturating_duration_since(last_set_mtime) >= self.table_meta_mtime_interval {
+                if now.saturating_duration_since(last_set_mtime)
+                    >= self.opts.table_meta_mtime_interval
+                {
                     meta.last_set_mtime_instant_sec = now.second();
                     true
                 } else {
@@ -474,6 +507,57 @@ impl IaManagerCore {
 
     pub fn remove_table_meta(&self, file_id: u64) {
         self.table_metas.remove(&file_id);
+    }
+
+    pub fn notify_total_data_size(&self, total_data_size: usize) {
+        let main_queue_cap =
+            (total_data_size as f64 * self.opts.cache_cap_to_total_data_size_ratio) as i64;
+        self.adjust_queue_cap(main_queue_cap);
+        self.persist_manifest();
+    }
+
+    fn adjust_queue_cap(&self, main_queue_cap: i64) {
+        let main_cap = main_queue_cap.clamp(self.opts.main_queue.cap, self.opts.main_queue.max_cap);
+
+        let small_cap = main_cap * self.opts.small_queue.max_cap / self.opts.main_queue.max_cap;
+        let small_cap = small_cap.max(self.opts.small_queue.cap);
+
+        self.main_queue_cap.store(main_cap, Ordering::Relaxed);
+        self.small_queue_cap.store(small_cap, Ordering::Relaxed);
+    }
+
+    fn persist_manifest(&self) {
+        let Some(path) = self.main_store.path() else {
+            return;
+        };
+
+        lazy_static::lazy_static! {
+            static ref LAST_PERSIST_INSTANT_SECONDS: AtomicI64 = AtomicI64::new(Instant::now_coarse().second());
+        }
+
+        let last_time_secs = LAST_PERSIST_INSTANT_SECONDS.load(Ordering::Relaxed);
+        let last_instant = Instant::from_timespec_second_coarse(last_time_secs);
+        if last_instant.saturating_elapsed() < MANIFEST_PERSIST_INTERVAL {
+            return;
+        }
+
+        if LAST_PERSIST_INSTANT_SECONDS
+            .compare_exchange_weak(
+                last_time_secs,
+                Instant::now_coarse().second(),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return;
+        }
+
+        let main_queue_cap = self.main_queue_cap.load(Ordering::Relaxed);
+        let manifest = Manifest { main_queue_cap };
+        if let Err(err) = manifest.persist_to_path(path) {
+            warn!("persist manifest failed"; "err" => ?err);
+        }
     }
 }
 
@@ -579,5 +663,60 @@ impl SegmentDataContext {
             main_store: Arc::new(crate::ia::util::LocalMemoryStore::default()),
             segments: Arc::new(LocalSegmentMap::default()),
         }
+    }
+}
+
+const MANIFEST_FORMAT_VER: u8 = 1;
+const MANIFEST_FILE_NAME: &str = "manifest";
+
+struct Manifest {
+    main_queue_cap: i64,
+    // TODO: main queue snapshot
+}
+
+impl Manifest {
+    fn marshal(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(U8_SIZE /* ver */ + I64_SIZE /* main_queue_cap */);
+        buf.put_u8(MANIFEST_FORMAT_VER);
+        buf.put_i64_le(self.main_queue_cap);
+        buf
+    }
+
+    fn unmarshal(mut data: &[u8]) -> Result<Self> {
+        if data.len() < U8_SIZE + I64_SIZE {
+            return Err(Error::IaMgr("manifest data too small".to_string()));
+        }
+
+        let ver = data.get_u8();
+        if ver != MANIFEST_FORMAT_VER {
+            return Err(Error::IaMgr(format!("manifest version not match: {ver}")));
+        }
+
+        let main_queue_cap = data.get_i64_le();
+        Ok(Self { main_queue_cap })
+    }
+
+    fn persist_to_path(&self, path: &Path) -> std::io::Result<()> {
+        let mut f = tempfile::Builder::new()
+            .prefix(MANIFEST_FILE_NAME)
+            .tempfile_in(path)?;
+        f.write_all(&self.marshal())?;
+        f.flush()?;
+        f.persist(path.join(MANIFEST_FILE_NAME))?;
+        Ok(())
+    }
+
+    fn read_from_path(path: &Path) -> Result<Option<Self>> {
+        let mut f = match std::fs::File::open(path.join(MANIFEST_FILE_NAME)) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(err) => return Err(Error::IaMgr(format!("open manifest error {err:?}"))),
+        };
+        let mut data = vec![];
+        f.read_to_end(&mut data)
+            .map_err(|e| Error::IaMgr(format!("read manifest error {e:?}")))?;
+        Ok(Some(Self::unmarshal(&data)?))
     }
 }
