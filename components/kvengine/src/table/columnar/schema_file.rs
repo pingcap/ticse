@@ -455,7 +455,10 @@ pub fn build_schema_file(
     data.put_i64_le(schema_version);
     data.put_u64_le(restore_version);
     for schema in &tables {
-        let mut schema_pb: kvenginepb::Schema = schema.get_storage_class().into();
+        let mut schema_pb = kvenginepb::Schema::default();
+        schema
+            .get_storage_class()
+            .apply_to_schema_pb(&mut schema_pb);
         schema_pb.table_id = schema.table_id;
         if schema.with_columnar() {
             let mut columns = Vec::with_capacity(schema.columns.len() + 1);
@@ -471,7 +474,8 @@ pub fn build_schema_file(
         }
         if let Some(partitions) = &schema.partitions {
             for &(id, sc) in partitions {
-                let mut partition_pb: kvenginepb::Partition = sc.into();
+                let mut partition_pb = kvenginepb::Partition::default();
+                sc.apply_to_partition_pb(&mut partition_pb);
                 partition_pb.set_id(id);
                 schema_pb.mut_partitions().push(partition_pb);
             }

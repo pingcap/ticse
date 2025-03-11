@@ -352,6 +352,16 @@ impl StorageClass {
     pub fn is_sync(&self) -> bool {
         matches!(self, Self::Unspecified | Self::Standard)
     }
+
+    pub fn apply_to_schema_pb(&self, schema: &mut kvenginepb::Schema) {
+        schema.mut_keys().push(STORAGE_CLASS_KEY.to_string());
+        schema.mut_values().push(self.marshal());
+    }
+
+    pub fn apply_to_partition_pb(&self, partition: &mut kvenginepb::Partition) {
+        partition.mut_keys().push(STORAGE_CLASS_KEY.to_string());
+        partition.mut_values().push(self.marshal());
+    }
 }
 
 impl TryFrom<&str> for StorageClass {
@@ -402,15 +412,6 @@ impl From<&kvenginepb::Schema> for StorageClass {
     }
 }
 
-impl From<StorageClass> for kvenginepb::Schema {
-    fn from(value: StorageClass) -> Self {
-        let mut schema = kvenginepb::Schema::new();
-        schema.mut_keys().push(STORAGE_CLASS_KEY.to_string());
-        schema.mut_values().push(value.marshal());
-        schema
-    }
-}
-
 impl From<&kvenginepb::Partition> for StorageClass {
     fn from(value: &kvenginepb::Partition) -> Self {
         let keys = value.get_keys();
@@ -423,15 +424,6 @@ impl From<&kvenginepb::Partition> for StorageClass {
             }
         }
         StorageClass::Unspecified
-    }
-}
-
-impl From<StorageClass> for kvenginepb::Partition {
-    fn from(value: StorageClass) -> Self {
-        let mut partition = kvenginepb::Partition::new();
-        partition.mut_keys().push(STORAGE_CLASS_KEY.to_string());
-        partition.mut_values().push(value.marshal());
-        partition
     }
 }
 
