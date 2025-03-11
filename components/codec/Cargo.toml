@@ -15,5 +15,5 @@ tikv_alloc = { workspace = true }
 [dev-dependencies]
 bytes = "1.0"
 panic_hook = { workspace = true }
-protobuf = "2"
+protobuf = "3"
 rand = "0.8"

@@ -77,7 +77,7 @@ pnet_datalink = "0.23"
 prometheus = { version = "0.13", features = ["nightly"] }
 prometheus-static-metric = "0.5"
 promptly = "0.3.0"
-protobuf = "2.8"
+protobuf = "3.0"
 raft = { version = "0.7.0", default-features = false, features = ["protobuf-codec"] }
 raft_log_engine = { path = "../raft_log_engine", default-features = false }
 raftstore = { path = "../raftstore", default-features = false }

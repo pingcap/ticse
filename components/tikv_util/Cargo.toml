@@ -41,7 +41,7 @@ openssl = "0.10"
 pin-project = "1.0"
 prometheus = { version = "0.13", features = ["nightly"] }
 prometheus-static-metric = "0.5"
-protobuf = "2"
+protobuf = "3"
 rand = "0.8"
 rusoto_core = "0.46.0"
 serde = { version = "1.0", features = ["derive"] }
@@ -71,7 +71,7 @@ procfs = { version = "0.12", default-features = false }
 [dev-dependencies]
 gag = "1.0"
 panic_hook = { workspace = true }
-protobuf = "2"
+protobuf = "3"
 regex = "1.5"
 tempfile = "3.0"
 toml = "0.5"

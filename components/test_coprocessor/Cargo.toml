@@ -18,7 +18,7 @@ concurrency_manager = { workspace = true }
 engine_rocks = { workspace = true }
 futures = "0.3"
 kvproto = { workspace = true }
-protobuf = "2"
+protobuf = "3"
 resource_metering = { workspace = true }
 security = { workspace = true }
 test_storage = { workspace = true }

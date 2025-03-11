@@ -18,7 +18,7 @@ match-template = "0.0.1"
 num = { version = "0.3", default-features = false }
 num-traits = "0.2"
 openssl = { version = "0.10" }
-protobuf = "2"
+protobuf = "3"
 rand = "0.8.3"
 regex = "1.5"
 safemem = { version = "0.3", default-features = false }

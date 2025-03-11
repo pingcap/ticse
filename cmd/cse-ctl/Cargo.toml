@@ -23,7 +23,7 @@ kvproto = { git = "https://github.com/pingcap/kvproto.git" }
 log_wrappers = { workspace = true }
 native_br = { workspace = true }
 pd_client = { workspace = true }
-protobuf = "2.8"
+protobuf = "3.0"
 raft-proto = { version = "0.7.0", default-features = false }
 rfengine = { workspace = true }
 rfenginepb = { workspace = true }

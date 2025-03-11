@@ -37,7 +37,7 @@ moka = { workspace = true }
 native_br = { path = "../../components/native_br" }
 pd_client = { path = "../../components/pd_client", default-features = false }
 prometheus = { version = "0.13", features = ["nightly"] }
-protobuf = "2.8"
+protobuf = "3.0"
 rand = "0.8"
 replication_worker = { workspace = true }
 rfenginepb = { path = "../../components/rfenginepb" }
