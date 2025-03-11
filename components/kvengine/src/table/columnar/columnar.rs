@@ -29,12 +29,11 @@ pub const COLUMNAR_MAGIC: u32 = 0xc01e32ae;
 
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct SchemaBuf {
-    pub table_id: i64,
     pub inner: Arc<SchemaBufInner>,
     pub partitions: Option<Vec<(i64, StorageClass)>>,
-    // Combine property_sc and is_sub_partition into a single u8 field
-    // The highest bit is used for is_sub_partition, the rest for property_sc
-    pub flags: u8,
+    pub table_id: i64,
+    pub property_sc: StorageClass,
+    pub is_sub_partition: bool,
 }
 
 impl Deref for SchemaBuf {
@@ -46,9 +45,6 @@ impl Deref for SchemaBuf {
 }
 
 impl SchemaBuf {
-    const SUB_PARTITION_BIT: u8 = 0x80; // 10000000 in binary
-    const SC_MASK: u8 = 0x7F; // 01111111 in binary
-
     pub fn new(
         table_id: i64,
         handle_column: ColumnInfo,
@@ -69,7 +65,8 @@ impl SchemaBuf {
                 vector_indexes,
             }),
             partitions,
-            flags: property_sc as u8, // Initially set is_sub_partition to false
+            property_sc,
+            is_sub_partition: false,
         }
     }
 
@@ -78,7 +75,8 @@ impl SchemaBuf {
             table_id: partition_id,
             inner: self.inner.clone(),
             partitions: None,
-            flags: sc as u8 | Self::SUB_PARTITION_BIT, // Set is_sub_partition to true
+            property_sc: sc,
+            is_sub_partition: true,
         }
     }
 
@@ -96,19 +94,17 @@ impl SchemaBuf {
 
     #[inline]
     pub fn is_sub_partition(&self) -> bool {
-        (self.flags & Self::SUB_PARTITION_BIT) != 0
+        self.is_sub_partition
     }
 
     #[inline]
     pub fn set_storage_class(&mut self, storage_class: StorageClass) {
-        // Preserve the is_sub_partition bit while updating storage_class
-        self.flags = (self.flags & Self::SUB_PARTITION_BIT) | (storage_class as u8 & Self::SC_MASK);
+        self.property_sc = storage_class;
     }
 
     #[inline]
     pub fn get_storage_class(&self) -> StorageClass {
-        // Extract only the storage class bits
-        (self.flags & Self::SC_MASK).try_into().unwrap_or_default()
+        self.property_sc
     }
 
     #[inline]
