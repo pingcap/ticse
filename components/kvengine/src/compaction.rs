@@ -4587,10 +4587,10 @@ async fn update_vector_index(
         .iter()
         .find(|idx| idx.index_id == update_vec_idx.index_id)
         .unwrap();
+    let storage_class = full_schema.get_storage_class();
     let SchemaBuf {
         table_id,
         inner,
-        property_sc,
         partitions,
         ..
     } = full_schema.to_schema_buf();
@@ -4603,7 +4603,7 @@ async fn update_vector_index(
         columns,
         inner.pk_col_ids.clone(),
         inner.vector_indexes.clone(),
-        property_sc,
+        storage_class,
         partitions,
     );
 

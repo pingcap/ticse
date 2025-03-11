@@ -585,7 +585,7 @@ impl VectorItemsReader {
             columns,
             origin_schema_buf.pk_col_ids.clone(),
             origin_schema_buf.vector_indexes.clone(),
-            origin_schema_buf.property_sc,
+            origin_schema_buf.get_storage_class(),
             origin_schema_buf.partitions.clone(),
         )
         .into();

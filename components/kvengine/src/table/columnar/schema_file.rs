@@ -118,11 +118,28 @@ impl SchemaFile {
             data.advance(schema_pb_len);
             let table_id = schema_pb.get_table_id();
             let property_sc = StorageClass::from(&schema_pb);
+            let partitions = if !schema_pb.partitions.is_empty() {
+                let mut partition_sc = Vec::with_capacity(schema_pb.partitions.len());
+                for partition in &schema_pb.partitions {
+                    partition_sc.push((partition.get_id(), StorageClass::from(partition)));
+                }
+                Some(partition_sc)
+            } else {
+                None
+            };
             if schema_pb.columns.is_empty() {
                 let mut schema_buf = SchemaBuf::default();
                 schema_buf.table_id = table_id;
-                schema_buf.property_sc = property_sc;
-                tables.insert(table_id, Schema::new(schema_buf));
+                schema_buf.set_storage_class(property_sc);
+                tables.insert(table_id, Schema::new(schema_buf.clone()));
+                // Add partitions to tables.
+                if let Some(partitions) = partitions {
+                    for (partition_id, sc) in partitions {
+                        let partition_schema: Schema =
+                            schema_buf.to_partition_schema(partition_id, sc).into();
+                        tables.insert(partition_id, partition_schema);
+                    }
+                }
                 continue;
             }
             let mut columns = Vec::with_capacity(schema_pb.columns.len());
@@ -143,15 +160,6 @@ impl SchemaFile {
                     VectorIndexDef::from_pb(vec_col.get_column_len() as usize, vec_idx)
                 })
                 .collect();
-            let partitions = if !schema_pb.partitions.is_empty() {
-                let mut partition_sc = Vec::with_capacity(schema_pb.partitions.len());
-                for partition in &schema_pb.partitions {
-                    partition_sc.push((partition.get_id(), StorageClass::from(partition)));
-                }
-                Some(partition_sc)
-            } else {
-                None
-            };
 
             let schema_buf = SchemaBuf::new(
                 table_id,
@@ -280,12 +288,26 @@ impl SchemaFile {
                 return false;
             }
         }
-        for &table_id in self.core.tables.keys() {
-            if start_table_id <= table_id && table_id <= end_table_id {
-                return true;
-            }
+        if start_table_id > end_table_id {
+            return false;
         }
-        false
+        self.core
+            .tables
+            .range(start_table_id..=end_table_id)
+            .next()
+            .is_some()
+    }
+
+    // Check if the schema contains any tables in the range of [start_table_id,
+    // end_table_id]
+    pub fn overlap_columnar_table_ids(&self, start_table_id: i64, end_table_id: i64) -> bool {
+        if self.core.tables.is_empty() || start_table_id > end_table_id {
+            return false;
+        }
+        self.core
+            .tables
+            .range(start_table_id..=end_table_id)
+            .any(|(_, schema)| schema.with_columnar())
     }
 
     pub fn overlap_columnar_tables(
@@ -297,13 +319,10 @@ impl SchemaFile {
         let (start_table_id, end_table_id) = get_table_id_from_data_bound(data_bound);
         self.core
             .tables
-            .values()
-            .filter_map(|schema| {
-                if schema.with_columnar()
-                    && start_table_id <= schema.table_id
-                    && schema.table_id <= end_table_id
-                {
-                    Some(schema.table_id)
+            .range(start_table_id..=end_table_id)
+            .filter_map(|(&id, schema)| {
+                if schema.with_columnar() {
+                    Some(id)
                 } else {
                     None
                 }
@@ -376,7 +395,7 @@ impl SchemaFile {
             .tables
             .iter()
             .filter_map(|(id, schema)| {
-                if schema.is_sub_partition {
+                if schema.is_sub_partition() {
                     None
                 } else {
                     Some((*id, schema.clone()))
@@ -385,29 +404,13 @@ impl SchemaFile {
             .collect()
     }
 
-    // Export all table schemas except the parent partition tables.
-    pub fn export_backend_table_schemas(&self) -> Vec<Schema> {
-        self.core
-            .tables
-            .values()
-            .filter_map(|schema| {
-                // Filter out partition parent tables.
-                if schema.is_partition_table() {
-                    None
-                } else {
-                    Some(schema.clone())
-                }
-            })
-            .collect::<Vec<_>>()
-    }
-
     // Export all table ids except the parent partition tables.
     pub fn export_backend_table_ids(&self) -> Vec<i64> {
         self.core
             .tables
             .iter()
             .filter_map(|(&id, schema)| {
-                if schema.is_partition_table() {
+                if schema.is_partitioned_table() {
                     None
                 } else {
                     Some(id)

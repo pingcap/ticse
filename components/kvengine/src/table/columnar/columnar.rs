@@ -31,9 +31,10 @@ pub const COLUMNAR_MAGIC: u32 = 0xc01e32ae;
 pub struct SchemaBuf {
     pub table_id: i64,
     pub inner: Arc<SchemaBufInner>,
-    pub property_sc: StorageClass,
     pub partitions: Option<Vec<(i64, StorageClass)>>,
-    pub is_sub_partition: bool,
+    // Combine property_sc and is_sub_partition into a single u8 field
+    // The highest bit is used for is_sub_partition, the rest for property_sc
+    pub flags: u8,
 }
 
 impl Deref for SchemaBuf {
@@ -45,6 +46,9 @@ impl Deref for SchemaBuf {
 }
 
 impl SchemaBuf {
+    const SUB_PARTITION_BIT: u8 = 0x80; // 10000000 in binary
+    const SC_MASK: u8 = 0x7F; // 01111111 in binary
+
     pub fn new(
         table_id: i64,
         handle_column: ColumnInfo,
@@ -64,9 +68,8 @@ impl SchemaBuf {
                 pk_col_ids,
                 vector_indexes,
             }),
-            property_sc,
             partitions,
-            is_sub_partition: false,
+            flags: property_sc as u8, // Initially set is_sub_partition to false
         }
     }
 
@@ -74,9 +77,8 @@ impl SchemaBuf {
         SchemaBuf {
             table_id: partition_id,
             inner: self.inner.clone(),
-            property_sc: sc,
             partitions: None,
-            is_sub_partition: true,
+            flags: sc as u8 | Self::SUB_PARTITION_BIT, // Set is_sub_partition to true
         }
     }
 
@@ -92,8 +94,39 @@ impl SchemaBuf {
             .unwrap_or_default()
     }
 
-    pub fn is_partition_table(&self) -> bool {
+    #[inline]
+    pub fn is_sub_partition(&self) -> bool {
+        (self.flags & Self::SUB_PARTITION_BIT) != 0
+    }
+
+    #[inline]
+    pub fn set_storage_class(&mut self, storage_class: StorageClass) {
+        // Preserve the is_sub_partition bit while updating storage_class
+        self.flags = (self.flags & Self::SUB_PARTITION_BIT) | (storage_class as u8 & Self::SC_MASK);
+    }
+
+    #[inline]
+    pub fn get_storage_class(&self) -> StorageClass {
+        // Extract only the storage class bits
+        (self.flags & Self::SC_MASK).try_into().unwrap_or_default()
+    }
+
+    #[inline]
+    pub fn is_partitioned_table(&self) -> bool {
         self.partitions.is_some()
+    }
+
+    pub fn remove_pk_col_from_columns(&mut self) {
+        let handle_col_id = self.handle_column.get_column_id();
+        let mut columns = self.columns.clone();
+        columns.retain(|c| c.get_column_id() != handle_col_id);
+        self.inner = Arc::new(SchemaBufInner {
+            handle_column: self.handle_column.clone(),
+            version_column: self.version_column.clone(),
+            columns,
+            pk_col_ids: self.pk_col_ids.clone(),
+            vector_indexes: self.vector_indexes.clone(),
+        });
     }
 }
 
@@ -142,29 +175,6 @@ impl VectorIndexDef {
             index_kind: vec_idx_pb.index_kind.clone(),
             specs,
         }
-    }
-}
-
-impl SchemaBuf {
-    pub fn remove_pk_col_from_columns(&mut self) {
-        let handle_col_id = self.handle_column.get_column_id();
-        let mut columns = self.columns.clone();
-        columns.retain(|c| c.get_column_id() != handle_col_id);
-        self.inner = Arc::new(SchemaBufInner {
-            handle_column: self.handle_column.clone(),
-            version_column: self.version_column.clone(),
-            columns,
-            pk_col_ids: self.pk_col_ids.clone(),
-            vector_indexes: self.vector_indexes.clone(),
-        });
-    }
-
-    pub fn set_storage_class(&mut self, storage_class: StorageClass) {
-        self.property_sc = storage_class;
-    }
-
-    pub fn get_storage_class(&self) -> StorageClass {
-        self.property_sc
     }
 }
 

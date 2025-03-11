@@ -1950,23 +1950,14 @@ impl ShardDataCore {
         if self.schema_file.is_none() {
             return false;
         }
-        let schemas = self
+
+        let (min_table_id, max_table_id) = get_table_id_from_data_bound(self.data_bound());
+        if !self
             .schema_file
             .as_ref()
             .unwrap()
-            .export_backend_table_schemas();
-        let (min_table_id, max_table_id) = get_table_id_from_data_bound(self.data_bound());
-        let mut has_overlap = false;
-        for schema in schemas {
-            if schema.with_columnar()
-                && schema.table_id >= min_table_id
-                && schema.table_id <= max_table_id
-            {
-                has_overlap = true;
-                break;
-            }
-        }
-        if !has_overlap {
+            .overlap_columnar_table_ids(min_table_id, max_table_id)
+        {
             return false;
         }
 
