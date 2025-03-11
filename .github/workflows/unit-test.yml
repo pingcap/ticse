@@ -64,8 +64,7 @@ jobs:
           -p cse-ctl -p tikv-worker -p cloud_worker \
           -p test_cloud_server -p test_pd_client \
           -p native_br -p load_data -p cloud_encryption \
-          -p cloud_server -p pd_client \
-          --no-default-features --features "portable,sse,failpoints,test-engine-kv-rocksdb,test-engine-raft-raft-engine,cloud-aws,cloud-gcp,cloud-azure"
+          -p cloud_server -p pd_client 
       - name: Generate coverage report
         if: success()
         run: |
