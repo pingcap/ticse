@@ -26,6 +26,9 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
+      - name: Install system dependencies
+        run: |
+          sudo apt-get install -y autoconf automake
       - name: Check cmake & protoc # use local to work around github rate limit
         run: |
           cmake --version
