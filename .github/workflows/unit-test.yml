@@ -14,7 +14,8 @@ jobs:
     name: Run unit tests with coverage
     runs-on: amd64
     env:
-      RUSTFLAGS: -Dwarnings
+      RUSTFLAGS: -Zinstrument-coverage -Dwarnings
+      LLVM_PROFILE_FILE: "coverage-%p-%m.profraw"
       FAIL_POINT: "1"
       ROCKSDB_SYS_SSE: "1"
       RUST_BACKTRACE: "1"
@@ -42,9 +43,8 @@ jobs:
         with:
           toolchain: nightly-2023-12-10
           components: llvm-tools-preview
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-llvm-cov
+      - name: Install grcov
+        run: cargo install grcov
       - name: Set crates.io mirror # https://developer.aliyun.com/mirror/crates.io-index
         run: |
           mkdir -vp ${CARGO_HOME:-$HOME/.cargo}
@@ -59,16 +59,27 @@ jobs:
           CARGO_INCREMENTAL: "0"
           LOG_FILE: ${{ runner.temp }}/run.log
           LOG_APPEND: "1"
-          # Disable tcmalloc to avoid compile issues
           SYSTEM_ALLOC: "1"
         working-directory: ./
         run: |
-          cargo llvm-cov --all-features --lcov --output-path lcov.info \
+          cargo test \
           -p kvengine -p rfstore -p rfengine \
           -p cse-ctl -p tikv-worker -p cloud_worker \
           -p test_cloud_server -p test_pd_client \
           -p native_br -p load_data -p cloud_encryption \
-          -p cloud_server -p pd_client
+          -p cloud_server -p pd_client \
+          --no-default-features --features "portable,sse,failpoints,test-engine-kv-rocksdb,test-engine-raft-raft-engine,cloud-aws,cloud-gcp,cloud-azure"
+      - name: Generate coverage report
+        if: success()
+        run: |
+          grcov . --binary-path ./target/debug/ \
+              -s . \
+              -t lcov \
+              --branch \
+              --ignore-not-existing \
+              --ignore "/*" \
+              --ignore "tests/*" \
+              -o lcov.info
       - name: Upload coverage to Codecov
         if: success()
         uses: codecov/codecov-action@v3
