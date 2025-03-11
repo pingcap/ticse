@@ -537,7 +537,7 @@ impl IaManagerCore {
 
         let last_time_secs = LAST_PERSIST_INSTANT_SECONDS.load(Ordering::Relaxed);
         let last_instant = Instant::from_timespec_second_coarse(last_time_secs);
-        if last_instant.saturating_elapsed() < MANIFEST_PERSIST_INTERVAL {
+        if last_instant.saturating_elapsed() < Self::manifest_persist_interval() {
             return;
         }
 
@@ -558,6 +558,14 @@ impl IaManagerCore {
         if let Err(err) = manifest.persist_to_path(path) {
             warn!("persist manifest failed"; "err" => ?err);
         }
+    }
+
+    #[inline]
+    fn manifest_persist_interval() -> Duration {
+        if cfg!(debug_assertion) {
+            return Duration::from_secs(3);
+        }
+        MANIFEST_PERSIST_INTERVAL
     }
 }
 
@@ -669,6 +677,7 @@ impl SegmentDataContext {
 const MANIFEST_FORMAT_VER: u8 = 1;
 const MANIFEST_FILE_NAME: &str = "manifest";
 
+#[derive(Debug, PartialEq)]
 struct Manifest {
     main_queue_cap: i64,
     // TODO: main queue snapshot
@@ -718,5 +727,25 @@ impl Manifest {
         f.read_to_end(&mut data)
             .map_err(|e| Error::IaMgr(format!("read manifest error {e:?}")))?;
         Ok(Some(Self::unmarshal(&data)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+
+        assert!(Manifest::read_from_path(dir.path()).unwrap().is_none());
+
+        let manifest = Manifest { main_queue_cap: 1024 };
+        manifest
+            .persist_to_path(dir.path())
+            .expect("persist manifest");
+
+        let manifest1 = Manifest::read_from_path(dir.path()).unwrap().unwrap();
+        assert_eq!(manifest1, manifest);
     }
 }
