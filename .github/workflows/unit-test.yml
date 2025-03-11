@@ -14,7 +14,7 @@ jobs:
     name: Run unit tests with coverage
     runs-on: amd64
     env:
-      RUSTFLAGS: -Zinstrument-coverage -Dwarnings
+      RUSTFLAGS: -Cinstrument-coverage
       LLVM_PROFILE_FILE: "coverage-%p-%m.profraw"
       FAIL_POINT: "1"
       ROCKSDB_SYS_SSE: "1"
