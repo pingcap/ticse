@@ -504,6 +504,32 @@ impl kvengine::MetaIterator for RecoverHandler {
                     }
                 }
 
+                if cs.shard_id == 368967008 {
+                    let region = region_local_state.get_region();
+                    if region.get_region_epoch().conf_ver < 188 {
+                        let is_drop_peer = |p: &metapb::Peer| {
+                            p.id == 368967010
+                                && p.store_id == 355821466
+                                && p.role == metapb::PeerRole::Learner
+                        };
+                        let mut region_local_state_fix = region_local_state.clone();
+                        let peers = region_local_state_fix.mut_region().take_peers().to_vec();
+                        for peer in peers.into_iter().filter(|p| !is_drop_peer(p)) {
+                            region_local_state_fix.mut_region().peers.push(peer);
+                        }
+
+                        warn!(
+                            "FIX REGION (drop peer): local state: {:?} -> {:?}",
+                            region_local_state, region_local_state_fix
+                        );
+                        if std::env::var("FIX_REGION").is_ok() {
+                            let state_key = region_state_key(region.get_region_epoch().version);
+                            let state_bin = region_local_state_fix.write_to_bytes().unwrap();
+                            wb.set_state(peer_id, region_id, &state_key, &state_bin);
+                        }
+                    }
+                }
+
                 f(cs);
             }
         }
