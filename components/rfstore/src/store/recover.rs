@@ -420,26 +420,6 @@ impl kvengine::MetaIterator for RecoverHandler {
                         continue;
                     }
                 }
-                if let Some(black_list) = self.black_list.as_mut() {
-                    let snap = cs.get_snapshot();
-                    if black_list.check_blocked(cs.shard_id, snap.get_outer_start()) {
-                        warn!("region {} blocked by black list", cs.shard_id);
-                        // Collect all file ids for blacklisted region.
-                        snap.get_l0_creates().iter().for_each(|f| {
-                            self.files_in_blacklist.push(f.get_id());
-                        });
-                        snap.get_table_creates().iter().for_each(|f| {
-                            self.files_in_blacklist.push(f.get_id());
-                        });
-                        snap.get_blob_creates().iter().for_each(|f| {
-                            self.files_in_blacklist.push(f.get_id());
-                        });
-                        snap.get_columnar_creates().iter().for_each(|f| {
-                            self.files_in_blacklist.push(f.get_id());
-                        });
-                        continue;
-                    }
-                }
 
                 // FIX REGION!!
                 let old_start_key = vec![120, 2, 2, 171, 116, 128, 0, 0, 0, 0, 0, 0, 130, 95, 114]; // 780202AB7480000000000000825F72
@@ -527,6 +507,28 @@ impl kvengine::MetaIterator for RecoverHandler {
                             let state_bin = region_local_state_fix.write_to_bytes().unwrap();
                             wb.set_state(peer_id, region_id, &state_key, &state_bin);
                         }
+                    }
+                }
+                // FIX REGION!!
+
+                if let Some(black_list) = self.black_list.as_mut() {
+                    let snap = cs.get_snapshot();
+                    if black_list.check_blocked(cs.shard_id, snap.get_outer_start()) {
+                        warn!("region {} blocked by black list", cs.shard_id);
+                        // Collect all file ids for blacklisted region.
+                        snap.get_l0_creates().iter().for_each(|f| {
+                            self.files_in_blacklist.push(f.get_id());
+                        });
+                        snap.get_table_creates().iter().for_each(|f| {
+                            self.files_in_blacklist.push(f.get_id());
+                        });
+                        snap.get_blob_creates().iter().for_each(|f| {
+                            self.files_in_blacklist.push(f.get_id());
+                        });
+                        snap.get_columnar_creates().iter().for_each(|f| {
+                            self.files_in_blacklist.push(f.get_id());
+                        });
+                        continue;
                     }
                 }
 
