@@ -277,7 +277,8 @@ const IA_DFS_CONCURRENCY_DEF: usize = 64;
 const IA_DFS_KEYSPACE_CONCURRENCY_DEF: usize = 20;
 const IA_FD_CACHE_CAPACITY_DEF: usize = 102400; // 100k
 const IA_TABLE_META_MTIME_INTERVAL_DEF: Duration = Duration::from_secs(3600); // 1 hour
-const IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF: f64 = 0.05; // 5%
+const IA_DYNAMIC_CACHE_CAPACITY_DEF: bool = false;
+const IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF: f64 = 0.2; // 20%
 
 const MAIN_QUEUE_CAPACITY_FACTOR: i64 = 10; // Main queue is 10x larger than small queue.
 
@@ -293,13 +294,6 @@ pub enum IaCapacity {
         PathBuf,
         AbsoluteOrPercentSize, // disk_cap
     ),
-    MemoryAndDiskRangeCap {
-        mem_cap: AbsoluteOrPercentSize,
-        mem_max_cap: AbsoluteOrPercentSize,
-        path: PathBuf,
-        disk_cap: AbsoluteOrPercentSize,
-        disk_max_cap: AbsoluteOrPercentSize,
-    },
 }
 
 impl Default for IaCapacity {
@@ -336,29 +330,6 @@ impl IaCapacity {
                 options.main_queue.path = Some(local_dir);
                 options.main_queue.cap = disk_cap as i64;
             }
-            IaCapacity::MemoryAndDiskRangeCap {
-                mem_cap,
-                mem_max_cap,
-                path,
-                disk_cap,
-                disk_max_cap,
-            } => {
-                let mem_cap = mem_cap.as_memory_size();
-                let mem_max_cap = mem_max_cap.as_memory_size();
-                options.small_queue.path = None;
-                options.small_queue.cap = mem_cap as i64;
-                options.small_queue.max_cap = mem_max_cap.max(mem_cap) as i64;
-
-                let disk_cap = disk_cap
-                    .as_disk_size(&path)
-                    .map_err(|err| Error::Io(format!("get disk capacity failed: {err:?}")))?;
-                let disk_max_cap = disk_max_cap
-                    .as_disk_size(&path)
-                    .map_err(|err| Error::Io(format!("get disk capacity failed: {err:?}")))?;
-                options.main_queue.path = Some(path);
-                options.main_queue.cap = disk_cap as i64;
-                options.main_queue.max_cap = disk_max_cap.max(disk_cap) as i64;
-            }
         }
         Ok(())
     }
@@ -377,11 +348,8 @@ impl IaCapacity {
                     *path = parent.join(&path);
                 }
             }
-            IaCapacity::MemoryAndDiskCap(_, path, _) => {
-                *path = parent.join(&path);
-            }
-            IaCapacity::MemoryAndDiskRangeCap { path, .. } => {
-                *path = parent.join(&path);
+            IaCapacity::MemoryAndDiskCap(_, dir, _) => {
+                *dir = parent.join(&dir);
             }
             IaCapacity::MemoryCap(..) => {}
         }
@@ -397,6 +365,7 @@ pub struct IaManagerOptionsBuilder {
     dfs_keyspace_concurrency: Option<usize>,
     fd_cache_capacity: Option<usize>,
     table_meta_mtime_interval: Option<Duration>,
+    dynamic_capacity: bool,
     cache_cap_to_total_data_size_ratio: Option<f64>,
 }
 
@@ -432,6 +401,11 @@ impl IaManagerOptionsBuilder {
         self
     }
 
+    pub fn dynamic_capacity(mut self, enable: bool) -> Self {
+        self.dynamic_capacity = enable;
+        self
+    }
+
     pub fn cache_cap_to_total_data_size_ratio(mut self, ratio: f64) -> Self {
         self.cache_cap_to_total_data_size_ratio = Some(ratio);
         self
@@ -463,6 +437,7 @@ impl IaManagerOptionsBuilder {
             dfs_keyspace_concurrency,
             fd_cache_capacity,
             table_meta_mtime_interval,
+            dynamic_capacity: self.dynamic_capacity,
             cache_cap_to_total_data_size_ratio,
         };
         let cap = self.capacity.take().unwrap_or_default();
@@ -478,15 +453,14 @@ impl IaManagerOptionsBuilder {
 #[serde(rename_all = "kebab-case")]
 pub struct IaConfig {
     pub mem_cap: AbsoluteOrPercentSize,
-    pub mem_max_cap: AbsoluteOrPercentSize,
     pub disk_cap: AbsoluteOrPercentSize,
-    pub disk_max_cap: AbsoluteOrPercentSize,
     pub segment_size: i64,
     pub freq_update_interval: ReadableDuration,
     pub dfs_concurrency: usize,
     pub dfs_keyspace_concurrency: usize,
     pub fd_cache_capacity: usize,
     pub table_meta_mtime_interval: ReadableDuration,
+    pub dynamic_capacity: bool,
     pub cache_cap_to_total_data_size_ratio: f64,
 }
 
@@ -494,29 +468,22 @@ impl Default for IaConfig {
     fn default() -> Self {
         Self {
             mem_cap: Default::default(),
-            mem_max_cap: Default::default(),
             disk_cap: Default::default(),
-            disk_max_cap: Default::default(),
             segment_size: IA_SEGMENT_SIZE_DEF,
             freq_update_interval: ReadableDuration(IA_FREQ_UPDATE_INTERVAL_DEF),
             dfs_concurrency: IA_DFS_CONCURRENCY_DEF,
             dfs_keyspace_concurrency: IA_DFS_KEYSPACE_CONCURRENCY_DEF,
             fd_cache_capacity: IA_FD_CACHE_CAPACITY_DEF,
             table_meta_mtime_interval: ReadableDuration(IA_TABLE_META_MTIME_INTERVAL_DEF),
+            dynamic_capacity: IA_DYNAMIC_CACHE_CAPACITY_DEF,
             cache_cap_to_total_data_size_ratio: IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF,
         }
     }
 }
 
 impl IaConfig {
-    pub fn to_manager_options(&self, path: PathBuf) -> Result<IaManagerOptions> {
-        let cap = IaCapacity::MemoryAndDiskRangeCap {
-            mem_cap: self.mem_cap,
-            mem_max_cap: self.mem_max_cap,
-            path,
-            disk_cap: self.disk_cap,
-            disk_max_cap: self.disk_max_cap,
-        };
+    pub fn to_manager_options(&self, data_path: PathBuf) -> Result<IaManagerOptions> {
+        let cap = IaCapacity::MemoryAndDiskCap(self.mem_cap, data_path, self.disk_cap);
         IaManagerOptionsBuilder::default()
             .capacity(cap)
             .segment_size(self.segment_size)
@@ -524,6 +491,7 @@ impl IaConfig {
             .dfs_concurrency(self.dfs_concurrency, self.dfs_keyspace_concurrency)
             .fd_cache_capacity(self.fd_cache_capacity)
             .table_meta_mtime_interval(self.table_meta_mtime_interval.0)
+            .dynamic_capacity(self.dynamic_capacity)
             .cache_cap_to_total_data_size_ratio(self.cache_cap_to_total_data_size_ratio)
             .build()
     }

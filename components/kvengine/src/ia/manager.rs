@@ -43,6 +43,9 @@ use crate::{
 
 const MANIFEST_PERSIST_INTERVAL: Duration = Duration::from_secs(60);
 
+const SMALL_QUEUE_MIN_SEGMENT_COUNT: i64 = 64;
+const MAIN_QUEUE_MIN_SEGMENT_COUNT: i64 = 256;
+
 /// `buf` can be empty, which means to request the specified range of data but
 /// do not actually read it. Used to prefetch segments from remote.
 pub(crate) struct ReadAt<'a> {
@@ -103,7 +106,6 @@ pub struct QueueOptions {
     /// It means in memory when `path` is `None`.
     pub path: Option<PathBuf>,
     pub cap: i64,
-    pub max_cap: i64,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -126,6 +128,9 @@ pub struct IaManagerOptions {
 
     pub table_meta_mtime_interval: Duration,
 
+    /// Whether to enable dynamic capacity adjustment.
+    pub dynamic_capacity: bool,
+
     /// The ratio of cache capacity to total data size.
     ///
     /// Used to dynamic adjust the cache capacity when total data size of IA
@@ -136,6 +141,24 @@ pub struct IaManagerOptions {
 impl IaManagerOptions {
     pub fn total_capacity(&self) -> i64 {
         self.small_queue.cap + self.main_queue.cap
+    }
+
+    #[inline]
+    pub fn small_queue_min_cap(&self) -> i64 {
+        if self.dynamic_capacity {
+            (self.segment_size * SMALL_QUEUE_MIN_SEGMENT_COUNT).min(self.small_queue.cap)
+        } else {
+            self.small_queue.cap
+        }
+    }
+
+    #[inline]
+    pub fn main_queue_min_cap(&self) -> i64 {
+        if self.dynamic_capacity {
+            (self.segment_size * MAIN_QUEUE_MIN_SEGMENT_COUNT).min(self.main_queue.cap)
+        } else {
+            self.main_queue.cap
+        }
     }
 }
 
@@ -167,8 +190,8 @@ impl IaManager {
             main_store: main_store.clone(),
         };
 
-        let small_queue_cap = Arc::new(AtomicI64::new(opts.small_queue.cap));
-        let main_queue_cap = Arc::new(AtomicI64::new(opts.main_queue.cap));
+        let small_queue_cap = Arc::new(AtomicI64::new(opts.small_queue_min_cap()));
+        let main_queue_cap = Arc::new(AtomicI64::new(opts.main_queue_min_cap()));
         let fifo = S3FifoHandle::new(
             small_queue_cap.clone(),
             main_queue_cap.clone(),
@@ -527,10 +550,15 @@ impl IaManagerCore {
     }
 
     fn adjust_queue_cap(&self, main_queue_cap: i64) {
-        let main_cap = main_queue_cap.clamp(self.opts.main_queue.cap, self.opts.main_queue.max_cap);
+        if !self.opts.dynamic_capacity {
+            return;
+        }
 
-        let small_cap = main_cap * self.opts.small_queue.max_cap / self.opts.main_queue.max_cap;
-        let small_cap = small_cap.max(self.opts.small_queue.cap);
+        let main_cap =
+            main_queue_cap.clamp(self.opts.main_queue_min_cap(), self.opts.main_queue.cap);
+
+        let small_cap = main_cap * self.opts.small_queue.cap / self.opts.main_queue.cap;
+        let small_cap = small_cap.max(self.opts.small_queue_min_cap());
 
         let old_main_cap = self.main_queue_cap.swap(main_cap, Ordering::Relaxed);
         let old_small_cap = self.small_queue_cap.swap(small_cap, Ordering::Relaxed);
