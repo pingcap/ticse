@@ -6469,7 +6469,6 @@ dependencies = [
  "futures 0.3.28",
  "futures-util",
  "grpcio",
- "hex 0.4.3",
  "keys",
  "kvengine",
  "kvenginepb",

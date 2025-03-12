@@ -442,15 +442,15 @@ impl kvengine::MetaIterator for RecoverHandler {
                 }
 
                 // FIX REGION!!
-                if cs.shard_id == 368967011 && cs.shard_ver == 117041 {
+                let old_start_key = vec![120, 2, 2, 171, 116, 128, 0, 0, 0, 0, 0, 0, 130, 95, 114]; // 780202AB7480000000000000825F72
+                let new_start_key = vec![120, 2, 2, 171];
+                if cs.shard_id == 368967011
+                    && cs.shard_ver == 117041
+                    && cs.get_snapshot().get_outer_start() == &old_start_key
+                {
                     let mut cs_fix = cs.clone();
                     cs_fix.shard_ver = cs_fix.shard_ver + 1;
-                    let snap = cs_fix.mut_snapshot();
-                    if snap.get_outer_start()
-                        == &hex::decode("780202AB7480000000000000825F72").unwrap()
-                    {
-                        snap.set_outer_start(hex::decode("780202AB").unwrap());
-                    }
+                    cs_fix.mut_snapshot().set_outer_start(new_start_key);
 
                     warn!("FIX REGION: {:?} -> {:?}", cs, cs_fix);
                     if std::env::var("FIX_REGION").is_ok() {
