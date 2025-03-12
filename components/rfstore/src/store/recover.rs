@@ -446,7 +446,7 @@ impl kvengine::MetaIterator for RecoverHandler {
                 let new_start_key = vec![120, 2, 2, 171];
                 if cs.shard_id == 368967011
                     && cs.shard_ver == 117041
-                    && cs.get_snapshot().get_outer_start() == &old_start_key
+                    && cs.get_snapshot().get_outer_start() == old_start_key
                 {
                     let mut cs_fix = cs.clone();
                     cs_fix.shard_ver += 1;
