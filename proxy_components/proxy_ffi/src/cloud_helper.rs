@@ -772,18 +772,18 @@ impl CloudColumnarReader {
         };
         let schema_file = snap_access.get_schema_file().unwrap();
         let table_schema = schema_file.get_table(table_id).unwrap();
-        let mut schema_buf = SchemaBuf {
+        let mut columns = columns.to_vec();
+        columns.retain(|c| !c.get_pk_handle() && c.get_column_id() != HANDLE_COL_ID as i64);
+        let mut schema_buf = SchemaBuf::new(
             table_id,
-            handle_column: table_schema.handle_column.clone(),
-            version_column: table_schema.version_column.clone(),
-            columns: columns.to_vec(),
-            pk_col_ids: table_schema.pk_col_ids.clone(),
-            vector_indexes: table_schema.vector_indexes.clone(),
-            properties: table_schema.properties.clone(),
-        };
-        schema_buf
-            .columns
-            .retain(|c| !c.get_pk_handle() && c.get_column_id() != HANDLE_COL_ID as i64);
+            table_schema.handle_column.clone(),
+            table_schema.version_column.clone(),
+            columns,
+            table_schema.pk_col_ids.clone(),
+            table_schema.vector_indexes.clone(),
+            table_schema.get_storage_class(),
+            table_schema.partitions.clone(),
+        );
         let schema = Schema::new(schema_buf);
         let block = Block::new(&schema);
 
@@ -907,6 +907,7 @@ impl CloudColumnarReader {
         let mut data = vec![];
         let col_info = self.schema.find_column_by_id(col_id).unwrap();
         if col_info.get_pk_handle() {
+            info!("read_column, col_id: {}, col_info: {:?}", col_id, col_info);
             self.block.get_handle_buf().serialize_for_tiflash(
                 &mut data,
                 col_info.get_tp() as i32,
@@ -914,6 +915,7 @@ impl CloudColumnarReader {
                 col_info.get_column_len() as usize,
             );
         } else {
+            info!("read_column, col_id: {}, col_info: {:?}", col_id, col_info);
             self.block.get_column(col_id).serialize_for_tiflash(
                 &mut data,
                 col_info.get_tp() as i32,

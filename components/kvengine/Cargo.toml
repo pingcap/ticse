@@ -18,6 +18,7 @@ debug-trace-mem-table = []
 
 [dependencies]
 aligned-vec = "0.6.1"
+aliyun = { workspace = true }
 api_version = { path = "../api_version" }
 arrow-buffer = "53.1.0"
 async-recursion = "1.1"
@@ -110,7 +111,7 @@ zstd-sys = "2.0.9"
 git = "https://github.com/tikv/rust-rocksdb.git"
 package = "rocksdb"
 features = ["encryption"]
-#branch = "tikv-6.5"
+# branch = "tikv-6.5"
 
 [dev-dependencies]
 anyhow = "1.0.26"

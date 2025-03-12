@@ -1,22 +1,16 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashSet, future::Future, ops::Deref};
+use std::future::Future;
 
 use bytes::{Buf, Bytes};
 use collections::HashMap;
 use kvproto::kvrpcpb;
 use log_wrappers::Value;
 use protobuf::Message;
-use tidb_query_datatype::codec::table::{
-    decode_table_id, RECORD_PREFIX_SEP, TABLE_PREFIX, TABLE_PREFIX_KEY_LEN,
-};
 use tikv_util::box_err;
 use tokio::task::JoinHandle;
 
-use crate::{
-    table::{DataBound, TxnFile},
-    DeletePrefixes, ShardMeta, ShardTag, UserMeta, DEL_PREFIXES_KEY,
-};
+use crate::{table::TxnFile, DeletePrefixes, ShardMeta, ShardTag, UserMeta, DEL_PREFIXES_KEY};
 
 /// A helper function to evenly distribute `total` into `count` parts.
 /// Note: when `total` <= `count`, return `[1; total]`.
@@ -32,6 +26,76 @@ pub fn evenly_distribute(total: usize, count: usize) -> Vec<usize> {
         ret[i] += 1;
     }
     ret
+}
+
+pub fn new_l0_create_pb(
+    id: u64,
+    smallest: Vec<u8>,
+    biggest: Vec<u8>,
+    size: u32,
+) -> kvenginepb::L0Create {
+    let mut l0_create = kvenginepb::L0Create::new();
+    l0_create.set_id(id);
+    l0_create.set_smallest(smallest);
+    l0_create.set_biggest(biggest);
+    l0_create.set_size(size);
+    l0_create
+}
+
+pub fn new_table_create_pb(
+    id: u64,
+    level: u32,
+    cf: i32,
+    smallest: Vec<u8>,
+    biggest: Vec<u8>,
+    meta_offset: u32,
+) -> kvenginepb::TableCreate {
+    let mut tbl_create = kvenginepb::TableCreate::new();
+    tbl_create.set_id(id);
+    tbl_create.set_level(level);
+    tbl_create.set_cf(cf);
+    tbl_create.set_smallest(smallest);
+    tbl_create.set_biggest(biggest);
+    tbl_create.set_meta_offset(meta_offset);
+    tbl_create
+}
+
+pub fn new_blob_create_pb(id: u64, smallest: Vec<u8>, biggest: Vec<u8>) -> kvenginepb::BlobCreate {
+    let mut blob_create = kvenginepb::BlobCreate::new();
+    blob_create.set_id(id);
+    blob_create.set_smallest(smallest);
+    blob_create.set_biggest(biggest);
+    blob_create
+}
+
+pub fn new_columnar_create_pb(
+    id: u64,
+    level: u32,
+    smallest: Vec<u8>,
+    biggest: Vec<u8>,
+    meta_offset: u32,
+) -> kvenginepb::ColumnarCreate {
+    let mut col_create = kvenginepb::ColumnarCreate::new();
+    col_create.set_id(id);
+    col_create.set_level(level);
+    col_create.set_smallest(smallest);
+    col_create.set_biggest(biggest);
+    col_create.set_meta_offset(meta_offset);
+    col_create
+}
+
+pub fn new_vector_index_file_pb(
+    id: u64,
+    snap_version: u64,
+    smallest: Vec<u8>,
+    biggest: Vec<u8>,
+) -> kvenginepb::VectorIndexFile {
+    let mut vec_idx_file = kvenginepb::VectorIndexFile::new();
+    vec_idx_file.set_id(id);
+    vec_idx_file.set_snap_version(snap_version);
+    vec_idx_file.set_smallest(smallest);
+    vec_idx_file.set_biggest(biggest);
+    vec_idx_file
 }
 
 /// Helper for merging or splitting properties.
@@ -404,65 +468,6 @@ impl WorkerPoolHandle {
         self.handle
             .spawn_blocking(move || tikv_util::init_task_local_sync(func))
     }
-}
-
-pub fn merge_columnar_table_ids(
-    source_table_ids: &[i64],
-    target_table_ids: &[i64],
-    source_bound: DataBound<'_>,
-    target_bound: DataBound<'_>,
-) -> Vec<i64> {
-    let (min_source_table_id, max_source_table_id) = get_table_id_from_data_bound(source_bound);
-    let (min_target_table_id, max_target_table_id) = get_table_id_from_data_bound(target_bound);
-    let source_table_ids: HashSet<_> = source_table_ids.iter().cloned().collect();
-    let target_table_ids: HashSet<_> = target_table_ids.iter().cloned().collect();
-    let common_table_ids: HashSet<_> = source_table_ids
-        .intersection(&target_table_ids)
-        .cloned()
-        .collect();
-    let mut only_in_source: HashSet<_> = source_table_ids
-        .difference(&target_table_ids)
-        .cloned()
-        .collect();
-    only_in_source
-        .retain(|&table_id| table_id < min_target_table_id || table_id > max_target_table_id);
-    let mut only_in_target: HashSet<_> = target_table_ids
-        .difference(&source_table_ids)
-        .cloned()
-        .collect();
-    only_in_target
-        .retain(|&table_id| table_id < min_source_table_id || table_id > max_source_table_id);
-    let mut merged_table_ids = common_table_ids
-        .union(&only_in_source)
-        .cloned()
-        .collect::<HashSet<_>>()
-        .union(&only_in_target)
-        .cloned()
-        .collect::<Vec<_>>();
-    merged_table_ids.sort();
-    merged_table_ids
-}
-
-/// Try to get the table id from the data bound.
-///
-/// If the data bound is not a table id, min table id is 0 and max table id is
-/// i64::MAX. If the upper bound is starts with "m", max table id should be 0.
-pub fn get_table_id_from_data_bound(data_bound: DataBound<'_>) -> (i64, i64) {
-    let data_upper_bound = data_bound.upper_bound.deref();
-    let start_table_id = decode_table_id(data_bound.lower_bound.deref()).unwrap_or(0);
-    let end_table_id = if !data_upper_bound.is_empty() && data_upper_bound < TABLE_PREFIX {
-        0
-    } else {
-        let mut table_id = decode_table_id(data_upper_bound).unwrap_or(i64::MAX);
-        if data_upper_bound.len() >= TABLE_PREFIX_KEY_LEN
-            && &data_upper_bound[TABLE_PREFIX_KEY_LEN..] <= RECORD_PREFIX_SEP
-        {
-            table_id -= 1;
-        }
-        table_id
-    };
-
-    (start_table_id, end_table_id)
 }
 
 #[cfg(any(test, feature = "testexport"))]
