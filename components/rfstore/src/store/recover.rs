@@ -457,9 +457,18 @@ impl kvengine::MetaIterator for RecoverHandler {
                     region.mut_region_epoch().set_version(cs_fix.shard_ver);
                     region.set_start_key(encode_bytes(&new_start_key));
 
+                    let raft_key = raft_state_key(cs.shard_ver);
+                    let raft_bin = self.rf_engine.get_state(peer_id, &raft_key).unwrap();
+                    let raft_new_key = raft_state_key(cs_fix.shard_ver);
+
                     warn!(
-                        "FIX REGION: cs: {:?} -> {:?}, local state: {:?} -> {:?}",
-                        cs, cs_fix, region_local_state, region_local_state_fix
+                        "FIX REGION: cs: {:?} -> {:?}, local state: {:?} -> {:?}, raft key: {:?} -> {:?}",
+                        cs,
+                        cs_fix,
+                        region_local_state,
+                        region_local_state_fix,
+                        raft_key,
+                        raft_new_key
                     );
                     if std::env::var("FIX_REGION").is_ok() {
                         wb.set_state(
@@ -473,7 +482,27 @@ impl kvengine::MetaIterator for RecoverHandler {
                         let state_bin = region_local_state_fix.write_to_bytes().unwrap();
                         wb.set_state(peer_id, region_id, &state_key, &state_bin);
 
+                        wb.set_state(peer_id, region_id, &raft_new_key, &raft_bin);
+
                         cs = cs_fix;
+                    }
+                }
+
+                if cs.shard_id == 368967011 && cs.shard_ver == 117042 {
+                    let raft_key = raft_state_key(cs.shard_ver - 1);
+                    match self.rf_engine.get_state(peer_id, &raft_key) {
+                        Some(raft_state_bin) => {
+                            let raft_new_key = raft_state_key(cs.shard_ver);
+
+                            warn!(
+                                "FIX REGION RAFT: raft key: {:?} -> {:?}",
+                                raft_key, raft_new_key
+                            );
+                            if std::env::var("FIX_REGION").is_ok() {
+                                wb.set_state(peer_id, region_id, &raft_new_key, &raft_state_bin);
+                            }
+                        }
+                        None => warn!("FIX REGION RAFT: raft key {:?} not found", raft_key),
                     }
                 }
 
