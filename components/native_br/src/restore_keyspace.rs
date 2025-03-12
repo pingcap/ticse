@@ -204,9 +204,9 @@ pub fn restore_keyspace(
 
     let inplace_restore = target_keyspace_id == keyspace_id;
 
-    let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+    let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
     let (target_keyspace_start, target_keyspace_end) =
-        ApiV2::get_txn_keyspace_range(target_keyspace_id);
+        ApiV2::get_keyspace_range_by_id(target_keyspace_id);
 
     let keyspace_tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
 
@@ -680,7 +680,7 @@ impl BackupCluster {
         let (keyspace_start, keyspace_end) = if archiving {
             (Vec::default(), GLOBAL_SHARD_END_KEY.to_vec())
         } else {
-            ApiV2::get_txn_keyspace_range(keyspace_id)
+            ApiV2::get_keyspace_range_by_id(keyspace_id)
         };
         let security_conf = restore_conf.security.clone();
         let master_key = dfs.get_runtime().block_on(security_conf.new_master_key());
