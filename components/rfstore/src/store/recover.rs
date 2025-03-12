@@ -21,7 +21,7 @@ use rfengine::{
     TRUNCATE_ALL_INDEX,
 };
 use slog_global::info;
-use tikv_util::{debug, warn};
+use tikv_util::{codec::bytes::encode_bytes, debug, warn};
 
 use crate::store::{
     is_change_set_affect_mem_table, is_property_change_set, load_raft_truncated_state,
@@ -449,10 +449,18 @@ impl kvengine::MetaIterator for RecoverHandler {
                     && cs.get_snapshot().get_outer_start() == &old_start_key
                 {
                     let mut cs_fix = cs.clone();
-                    cs_fix.shard_ver = cs_fix.shard_ver + 1;
-                    cs_fix.mut_snapshot().set_outer_start(new_start_key);
+                    cs_fix.shard_ver += 1;
+                    cs_fix.mut_snapshot().set_outer_start(new_start_key.clone());
 
-                    warn!("FIX REGION: {:?} -> {:?}", cs, cs_fix);
+                    let mut region_local_state_fix = region_local_state.clone();
+                    let region = region_local_state_fix.mut_region();
+                    region.mut_region_epoch().set_version(cs_fix.shard_ver);
+                    region.set_start_key(encode_bytes(&new_start_key));
+
+                    warn!(
+                        "FIX REGION: cs: {:?} -> {:?}, local state: {:?} -> {:?}",
+                        cs, cs_fix, region_local_state, region_local_state_fix
+                    );
                     if std::env::var("FIX_REGION").is_ok() {
                         wb.set_state(
                             peer_id,
@@ -460,6 +468,11 @@ impl kvengine::MetaIterator for RecoverHandler {
                             KV_ENGINE_META_KEY,
                             &cs_fix.write_to_bytes().unwrap(),
                         );
+
+                        let state_key = region_state_key(cs_fix.shard_ver);
+                        let state_bin = region_local_state_fix.write_to_bytes().unwrap();
+                        wb.set_state(peer_id, region_id, &state_key, &state_bin);
+
                         cs = cs_fix;
                     }
                 }
