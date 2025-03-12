@@ -440,6 +440,30 @@ impl kvengine::MetaIterator for RecoverHandler {
                         continue;
                     }
                 }
+
+                // FIX REGION!!
+                if cs.shard_id == 368967011 && cs.shard_ver == 117041 {
+                    let mut cs_fix = cs.clone();
+                    cs_fix.shard_ver = cs_fix.shard_ver + 1;
+                    let snap = cs_fix.mut_snapshot();
+                    if snap.get_outer_start()
+                        == &hex::decode("780202AB7480000000000000825F72").unwrap()
+                    {
+                        snap.set_outer_start(hex::decode("780202AB").unwrap());
+                    }
+
+                    warn!("FIX REGION: {:?} -> {:?}", cs, cs_fix);
+                    if std::env::var("FIX_REGION").is_ok() {
+                        wb.set_state(
+                            peer_id,
+                            region_id,
+                            KV_ENGINE_META_KEY,
+                            &cs_fix.write_to_bytes().unwrap(),
+                        );
+                        cs = cs_fix;
+                    }
+                }
+
                 f(cs);
             }
         }
