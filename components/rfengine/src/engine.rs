@@ -1217,7 +1217,7 @@ mod tests {
         let tmp_dir = tempfile::tempdir().unwrap();
         let cfg = Config::new(128 * 1024_usize);
         let engine = RfEngine::open(tmp_dir.path(), &cfg, None, None).unwrap();
-        assert_eq!(engine.is_empty(), true);
+        assert!(engine.is_empty());
 
         let init_stats = engine.get_engine_stats();
         assert_eq!(init_stats.total_mem_size, 0);
@@ -1234,7 +1234,7 @@ mod tests {
             wb.set_state(peer_id, region_id, key.chunk(), val.chunk());
         }
         engine.write(wb).unwrap();
-        assert_eq!(engine.is_empty(), false);
+        assert!(!engine.is_empty());
 
         let mut truncated_regions = vec![];
         let mut truncated_idx = 0;
