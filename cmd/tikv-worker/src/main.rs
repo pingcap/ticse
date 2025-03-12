@@ -12,7 +12,7 @@ use std::{
 use clap::{App, Arg, ArgMatches};
 use cloud_worker::Config;
 use grpcio::EnvBuilder;
-use pd_client::RpcClient;
+use pd_client::{PdClient, RpcClient};
 use security::SecurityManager;
 use slog::Level;
 use slog_global::{error, info};
@@ -180,6 +180,13 @@ fn main() {
                      default is 30(s)",
                 ),
         )
+        .arg(
+            Arg::with_name("alloc-id")
+                .long("alloc-id")
+                .takes_value(true)
+                .value_name("COUNT")
+                .help("Allocate ids"),
+        )
         .get_matches();
 
     let mut config_file_path = None;
@@ -232,6 +239,17 @@ fn main() {
 
     let build_timestamp = option_env!("TIKV_BUILD_TIME");
     tikv::log_tikv_info("TiKV worker", build_timestamp);
+    // Alloc 100 ids
+    if let Some(count) = matches.value_of("alloc-id") {
+        let count = count.parse().unwrap();
+        let mut ids = Vec::with_capacity(count);
+        for _ in 0..count {
+            let id = pd.alloc_id().unwrap();
+            ids.push(id);
+        }
+        println!("Allocated IDs: {:?}", ids);
+        return;
+    }
 
     info!("config is {:?}", &config);
     cloud_worker::run_cloud_worker(config, config_file_path, pd);
