@@ -240,6 +240,7 @@ members = [
   "components/causal_ts",
   "components/cdc",
   "components/cloud",
+  "components/cloud/aliyun",
   "components/cloud/aws",
   "components/cloud/azure",
   "components/cloud/gcp",
@@ -318,6 +319,7 @@ members = [
 default-members = ["raftstore-proxy"]
 
 [workspace.dependencies]
+aliyun = { path = "components/cloud/aliyun" }
 api_version = { path = "components/api_version" }
 aws = { path = "components/cloud/aws" }
 azure = { path = "components/cloud/azure" }

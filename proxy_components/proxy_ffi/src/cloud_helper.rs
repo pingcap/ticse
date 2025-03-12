@@ -64,6 +64,10 @@ use crate::{
 const CF_WRITE_IDX: usize = 0;
 const CF_LOCK_IDX: usize = 1;
 
+const BACKOFF_INITIAL: Duration = Duration::from_millis(100);
+const BACKOFF_MAX: Duration = Duration::from_secs(10);
+const BACKOFF_RETRY_COUNT: usize = 5;
+
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("pd client error {0}")]
@@ -371,7 +375,6 @@ impl CloudHelper {
                 shard_id,
                 shard_ver,
                 start_ts,
-                Duration::from_secs(10),
                 &master_key_clone.unwrap(),
             ));
             tx.send(snap).unwrap();
@@ -427,16 +430,19 @@ async fn request_snapshot_from_leader(
     shard_id: u64,
     shard_ver: u64,
     start_ts: u64,
-    timeout: Duration,
     master_key: &MasterKey,
 ) -> Result<SnapAccess, Error> {
-    let start_time = Instant::now_coarse();
     let mut last_err = None;
     let mut leader_changed = true;
     let tag = format!("{}:{}", shard_id, shard_ver);
     let mut store = None;
     info!("{} request_snapshot_from_leader", tag);
-    while start_time.saturating_elapsed() < timeout {
+    let mut backoff = tikv_util::backoff::ExponentialBackoff::new(
+        BACKOFF_INITIAL,
+        BACKOFF_MAX,
+        BACKOFF_RETRY_COUNT,
+    );
+    while let Ok(next_delay) = backoff.next_delay() {
         if leader_changed {
             let store_res = pd_client.get_leader_store_by_region_id(shard_id).await;
             match store_res {
@@ -453,7 +459,7 @@ async fn request_snapshot_from_leader(
                     );
                     last_err = Some(e);
                     pd_client.evict_region_cache(shard_id);
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    tokio::time::sleep(next_delay).await;
                     continue;
                 }
             }
@@ -472,7 +478,7 @@ async fn request_snapshot_from_leader(
                     pd_client.evict_region_cache(shard_id);
                     leader_changed = true;
                     last_err = Some(Error::RegionError(delegate_resp.take_region_error()));
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    tokio::time::sleep(next_delay).await;
                     continue;
                 }
                 if delegate_resp.get_region_error().has_epoch_not_match() {
@@ -517,7 +523,7 @@ async fn request_snapshot_from_leader(
                 // region maybe merged and destroyed, set leader_changed and get region from pd.
                 leader_changed = true;
                 pd_client.evict_region_cache(shard_id);
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(next_delay).await;
             }
         }
     }
@@ -772,18 +778,18 @@ impl CloudColumnarReader {
         };
         let schema_file = snap_access.get_schema_file().unwrap();
         let table_schema = schema_file.get_table(table_id).unwrap();
-        let mut schema_buf = SchemaBuf {
+        let mut columns = columns.to_vec();
+        columns.retain(|c| !c.get_pk_handle() && c.get_column_id() != HANDLE_COL_ID as i64);
+        let mut schema_buf = SchemaBuf::new(
             table_id,
-            handle_column: table_schema.handle_column.clone(),
-            version_column: table_schema.version_column.clone(),
-            columns: columns.to_vec(),
-            pk_col_ids: table_schema.pk_col_ids.clone(),
-            vector_indexes: table_schema.vector_indexes.clone(),
-            properties: table_schema.properties.clone(),
-        };
-        schema_buf
-            .columns
-            .retain(|c| !c.get_pk_handle() && c.get_column_id() != HANDLE_COL_ID as i64);
+            table_schema.handle_column.clone(),
+            table_schema.version_column.clone(),
+            columns,
+            table_schema.pk_col_ids.clone(),
+            table_schema.vector_indexes.clone(),
+            table_schema.get_storage_class(),
+            table_schema.partitions.clone(),
+        );
         let schema = Schema::new(schema_buf);
         let block = Block::new(&schema);
 
@@ -907,6 +913,7 @@ impl CloudColumnarReader {
         let mut data = vec![];
         let col_info = self.schema.find_column_by_id(col_id).unwrap();
         if col_info.get_pk_handle() {
+            info!("read_column, col_id: {}, col_info: {:?}", col_id, col_info);
             self.block.get_handle_buf().serialize_for_tiflash(
                 &mut data,
                 col_info.get_tp() as i32,
@@ -914,6 +921,7 @@ impl CloudColumnarReader {
                 col_info.get_column_len() as usize,
             );
         } else {
+            info!("read_column, col_id: {}, col_info: {:?}", col_id, col_info);
             self.block.get_column(col_id).serialize_for_tiflash(
                 &mut data,
                 col_info.get_tp() as i32,
