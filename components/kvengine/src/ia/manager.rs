@@ -557,7 +557,9 @@ impl IaManagerCore {
         let main_cap =
             main_queue_cap.clamp(self.opts.main_queue_min_cap(), self.opts.main_queue.cap);
 
-        let small_cap = main_cap * self.opts.small_queue.cap / self.opts.main_queue.cap;
+        // Should use f64. Otherwise, overflow may happen.
+        let small_cap = (main_cap as f64 / self.opts.main_queue.cap as f64
+            * self.opts.small_queue.cap as f64) as i64;
         let small_cap = small_cap.max(self.opts.small_queue_min_cap());
 
         let old_main_cap = self.main_queue_cap.swap(main_cap, Ordering::Relaxed);
