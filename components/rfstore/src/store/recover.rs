@@ -486,9 +486,7 @@ impl kvengine::MetaIterator for RecoverHandler {
 
                         cs = cs_fix;
                     }
-                }
-
-                if cs.shard_id == 368967011 && cs.shard_ver == 117042 {
+                } else if cs.shard_id == 368967011 && cs.shard_ver == 117042 {
                     let raft_key = raft_state_key(cs.shard_ver - 1);
                     match self.rf_engine.get_state(peer_id, &raft_key) {
                         Some(raft_state_bin) => {
