@@ -34,6 +34,8 @@ const RETRY_MAX_ATTEMPTS: usize = 10;
 const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 
+const CONTENT_TYPE_PROTOBUF: &str = "application/protobuf";
+
 #[derive(Default, Debug)]
 pub struct RemoteRequest {
     pub key: String,
@@ -52,7 +54,7 @@ pub async fn remote_request(
         .method(hyper::Method::POST)
         .uri(remote_addr)
         .header(header::CONTENT_TYPE, "application/octet-stream")
-        .header(header::ACCEPT, "application/protobuf")
+        .header(header::ACCEPT, CONTENT_TYPE_PROTOBUF)
         .body(hyper::Body::from(req_body))
         .map_err(|e| Error::Other(e.to_string()))?;
     let client = remote_ctx.client.clone();
@@ -67,7 +69,7 @@ pub async fn remote_request(
                 let headers = response.headers();
                 let is_pb_resp = headers
                     .get(header::CONTENT_TYPE)
-                    .is_some_and(|x| x == "application/protobuf");
+                    .is_some_and(|x| x == CONTENT_TYPE_PROTOBUF);
                 let success = response.status().is_success();
                 let body = hyper::body::to_bytes(response.into_body())
                     .await
@@ -260,7 +262,13 @@ pub(crate) fn try_remote_dag_handler(
         return None;
     }
     COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
-    let tag = format!("ks{}:{}:{}", keyspace_id, snap.get_id(), snap.get_version());
+    let tag = format!(
+        "ks{}:{}:{}:{}",
+        keyspace_id,
+        snap.get_id(),
+        snap.get_version(),
+        req_ctx.txn_start_ts.into_inner()
+    );
     info!(
         "{} send remote coprocessor blocks_size:{}",
         tag, blocks_size
@@ -364,20 +372,17 @@ impl RemoteDagDispatcher {
             .await
             {
                 Ok(data) => return Ok(data),
-                Err(err @ Error::DeadlineExceeded) => return Err(err),
-                Err(err) => {
+                Err(err @ Error::RemoteNetwork(_)) => {
+                    let dur_left: Duration =
+                        deadline.check().map_err(|_| Error::DeadlineExceeded)?;
+
                     error!(
-                        "{} dispatch remote coprocessor error {:?}, attempts {}",
+                        "{} dispatch remote coprocessor error {:?}, attempts {}, {:?} until deadline",
                         self.tag,
                         err,
                         backoff.current_attempts(),
+                        dur_left,
                     );
-
-                    if deadline.check().is_err() {
-                        return Err(Error::DeadlineExceeded);
-                    }
-
-                    // TODO: distinguish from retryable and not retryable error.
                     if let Ok(delay) = backoff.next_delay() {
                         sleep_async(delay).await;
                     } else {
@@ -386,6 +391,7 @@ impl RemoteDagDispatcher {
                         return Err(err);
                     }
                 }
+                Err(err) => return Err(err),
             }
         }
     }

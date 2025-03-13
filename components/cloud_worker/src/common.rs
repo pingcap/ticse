@@ -61,7 +61,7 @@ where
 
 pub(crate) const CONTENT_TYPE_PROTOBUF: &str = "application/protobuf";
 
-pub(crate) fn accept_protobuf(headers: &hyper::HeaderMap) -> bool {
+pub(crate) fn is_accept_protobuf(headers: &hyper::HeaderMap) -> bool {
     headers
         .get_all(header::ACCEPT)
         .iter()
