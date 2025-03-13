@@ -273,6 +273,10 @@ impl Manifest {
     pub(crate) fn should_snapshot(&self) -> bool {
         self.epoch_id % 4 == 0
     }
+
+    pub(crate) fn next_snapshot_epoch(epoch_id: u32) -> u32 {
+        (epoch_id + 4) / 4
+    }
 }
 
 pub(crate) fn manifest_path(dir: &Path) -> PathBuf {
