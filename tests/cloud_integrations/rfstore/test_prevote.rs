@@ -7,11 +7,11 @@ use std::{
 };
 
 use raft::eraftpb::MessageType;
-use test_raftstore::{configure_for_lease_read, new_peer, new_region_leader_cmd, 
-    new_status_request,
+use test_raftstore::{
+    configure_for_lease_read, new_peer, new_region_leader_cmd, new_status_request,
 };
 use test_rfstore::*;
-use tikv_util::{HandyRwLock, debug, config::ReadableDuration};
+use tikv_util::{config::ReadableDuration, debug, HandyRwLock};
 
 enum FailureType<'a> {
     Partition(&'a [u64], &'a [u64]),
