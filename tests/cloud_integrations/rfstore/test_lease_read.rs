@@ -13,9 +13,8 @@ use more_asserts::assert_le;
 use pd_client::PdClient;
 use raft::eraftpb::{ConfChangeType, MessageType};
 use test_raftstore::{
-    configure_for_lease_read, new_admin_request,
-    new_change_peer_request, new_get_cmd, new_peer, new_read_index_cmd, new_request, peer_on_store,
-    sleep_ms,
+    configure_for_lease_read, new_admin_request, new_change_peer_request, new_get_cmd, new_peer,
+    new_read_index_cmd, new_request, peer_on_store, sleep_ms,
 };
 use test_rfstore::*;
 use tikv_util::{config::*, time::Instant, HandyRwLock};
