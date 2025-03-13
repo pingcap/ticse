@@ -3,8 +3,7 @@
 //! A module contains test cases for lease read on Raft leader.
 
 use std::{
-    mem,
-    sync::{atomic::*, mpsc, Arc, Mutex},
+    sync::{atomic::*, mpsc, Arc},
     thread,
     time::Duration,
 };
@@ -13,14 +12,13 @@ use kvproto::{metapb, raft_serverpb::RaftMessage};
 use more_asserts::assert_le;
 use pd_client::PdClient;
 use raft::eraftpb::{ConfChangeType, MessageType};
-use rfstore::{store::Callback, RaftStoreRouter};
 use test_raftstore::{
-    configure_for_lease_read, configure_for_request_snapshot, new_admin_request,
+    configure_for_lease_read, new_admin_request,
     new_change_peer_request, new_get_cmd, new_peer, new_read_index_cmd, new_request, peer_on_store,
     sleep_ms,
 };
 use test_rfstore::*;
-use tikv_util::{config::*, future::block_on_timeout, time::Instant, HandyRwLock};
+use tikv_util::{config::*, time::Instant, HandyRwLock};
 
 // A helper function for testing the lease reads and lease renewing.
 // The leader keeps a record of its leader lease, and uses the system's
