@@ -56,7 +56,7 @@ use tikv_util::{
 
 use crate::{manifest::Manifest, preprocessor::Preprocessor};
 
-const RAFT_WRITE_BATCH_BATCH_SIZE: usize = 4 * 1024 * 1024;
+const RAFT_WRITE_BATCH_SIZE: usize = 4 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct MergedEngineContext {
@@ -799,7 +799,7 @@ impl MergedEngine {
             ctx.raft.apply(&mut wb);
             merged_wb_estimated_size += wb.estimated_size();
             merged_wb.merge_write_batch(wb);
-            if merged_wb_estimated_size > RAFT_WRITE_BATCH_BATCH_SIZE {
+            if merged_wb_estimated_size > RAFT_WRITE_BATCH_SIZE {
                 ctx.raft.persist(merged_wb)?;
                 merged_wb = WriteBatch::new();
             }
