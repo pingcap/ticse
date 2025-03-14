@@ -214,18 +214,21 @@ impl ShardMeta {
         self.files.insert(id, file_meta);
     }
 
-    fn delete_file(&mut self, id: u64, level: u32) {
-        if self.has_file_at_level(id, level) {
+    fn delete_file(&mut self, id: u64, level: u32, ft: FileType) {
+        if self.has_file_at_level(id, level, ft) {
             self.files.remove(&id);
         }
     }
 
-    fn has_file_at_level(&self, id: u64, level: u32) -> bool {
-        self.file_level(id) == Some(level)
+    fn has_file_at_level(&self, id: u64, level: u32, ft: FileType) -> bool {
+        self.file_level(id, ft) == Some(level)
     }
 
-    fn file_level(&self, id: u64) -> Option<u32> {
-        self.files.get(&id).map(|fm| fm.get_level())
+    fn file_level(&self, id: u64, ft: FileType) -> Option<u32> {
+        self.files
+            .get(&id)
+            .filter(|fm| fm.file_type == ft)
+            .map(|fm| fm.get_level())
     }
 
     pub fn get_property(&self, key: &str) -> Option<Bytes> {
@@ -371,20 +374,61 @@ impl ShardMeta {
     }
 
     pub fn is_duplicated_major_compaction(&self, comp: &mut pb::MajorCompaction) -> bool {
-        let ssts_already_deleted = comp
-            .get_sstable_change()
-            .get_table_deletes()
-            .iter()
-            .any(|sst_delete| !self.has_file_at_level(sst_delete.get_id(), sst_delete.get_level()));
+        let ssts_already_deleted =
+            comp.get_sstable_change()
+                .get_table_deletes()
+                .iter()
+                .any(|sst_delete| {
+                    !self.has_file_at_level(
+                        sst_delete.get_id(),
+                        sst_delete.get_level(),
+                        FileType::Sst,
+                    )
+                });
         let blobs_already_deleted = comp
             .get_old_blob_tables()
             .iter()
-            .any(|blob_tbl_delete| !self.has_file_at_level(*blob_tbl_delete, 0));
+            .any(|blob_tbl_delete| !self.has_file_at_level(*blob_tbl_delete, 0, FileType::Blob));
         if ssts_already_deleted || blobs_already_deleted {
             info!("{} skip duplicated major compaction {:?}", self.tag(), comp);
             // set compaction to be conflicted, so that newly created files will be GCed.
             comp.conflicted = true;
             return true;
+        }
+        false
+    }
+
+    pub fn is_duplicated_columnar_compaction(&self, comp: &pb::ColumnarCompaction) -> bool {
+        match comp.get_target_level() {
+            0 => {
+                // L0 to columnar compaction.
+                let unconverted_l0s = self.unconverted_l0s.iter().collect::<HashSet<_>>();
+                if comp
+                    .get_row_l0s()
+                    .iter()
+                    .any(|l0| !unconverted_l0s.contains(l0))
+                {
+                    return true;
+                }
+            }
+            1 | 2 => {
+                // L0/L1 or major columnar compaction.
+                let col_already_deleted = comp
+                    .get_columnar_change()
+                    .get_columnar_deletes()
+                    .iter()
+                    .any(|delete| {
+                        !self.has_file_at_level(
+                            delete.get_id(),
+                            delete.get_level(),
+                            FileType::Columnar,
+                        )
+                    });
+                if col_already_deleted {
+                    return true;
+                }
+            }
+            _ => {}
         }
         false
     }
@@ -430,6 +474,16 @@ impl ShardMeta {
             if self.is_duplicated_major_compaction(comp) {
                 return true;
             }
+        }
+        if cs.has_columnar_compaction()
+            && self.is_duplicated_columnar_compaction(cs.get_columnar_compaction())
+        {
+            info!(
+                "{} skip duplicated columnar compaction {:?}",
+                self.tag(),
+                cs
+            );
+            return true;
         }
         if cs.has_destroy_range() && self.is_duplicated_table_change(cs.get_destroy_range()) {
             info!("{} skip duplicated destroy range {:?}", self.tag(), cs);
@@ -488,7 +542,7 @@ impl ShardMeta {
     }
 
     fn is_compaction_file_deleted(&self, id: u64, level: u32, comp: &mut pb::Compaction) -> bool {
-        if !self.has_file_at_level(id, level) {
+        if !self.has_file_at_level(id, level, FileType::Sst) {
             info!(
                 "{} skip duplicated compaction file {} at level {}, already deleted.",
                 self.tag(),
@@ -646,10 +700,10 @@ impl ShardMeta {
             return;
         }
         for id in comp.get_top_deletes() {
-            self.delete_file(*id, comp.level);
+            self.delete_file(*id, comp.level, FileType::Sst);
         }
         for id in comp.get_bottom_deletes() {
-            self.delete_file(*id, comp.level + 1);
+            self.delete_file(*id, comp.level + 1, FileType::Sst);
         }
         for tbl in comp.get_table_creates() {
             self.add_file(tbl.get_id(), FileMeta::from_table(tbl));
@@ -662,13 +716,13 @@ impl ShardMeta {
     fn apply_major_compaction(&mut self, cs: &pb::ChangeSet) {
         let comp = cs.get_major_compaction();
         for delete in comp.get_sstable_change().get_table_deletes() {
-            self.delete_file(delete.get_id(), delete.get_level());
+            self.delete_file(delete.get_id(), delete.get_level(), FileType::Sst);
         }
         for create in comp.get_sstable_change().get_table_creates() {
             self.add_file(create.id, FileMeta::from_table(create));
         }
         for delete in comp.get_old_blob_tables() {
-            self.delete_file(*delete, 0);
+            self.delete_file(*delete, 0, FileType::Blob);
         }
         for create in comp.get_new_blob_tables() {
             self.add_file(create.get_id(), FileMeta::from_blob_table(create));
@@ -688,13 +742,11 @@ impl ShardMeta {
     }
 
     fn is_duplicated_table_change(&self, tc: &pb::TableChange) -> bool {
-        tc.get_table_deletes()
-            .iter()
-            .any(|deleted| !self.has_file_at_level(deleted.get_id(), deleted.get_level()))
-            || tc
-                .get_columnar_deletes()
-                .iter()
-                .any(|deleted| !self.has_file_at_level(deleted.get_id(), deleted.get_level()))
+        tc.get_table_deletes().iter().any(|deleted| {
+            !self.has_file_at_level(deleted.get_id(), deleted.get_level(), FileType::Sst)
+        }) || tc.get_columnar_deletes().iter().any(|deleted| {
+            !self.has_file_at_level(deleted.get_id(), deleted.get_level(), FileType::Columnar)
+        })
     }
 
     pub fn is_empty_table_change(tc: &pb::TableChange) -> bool {
@@ -706,13 +758,13 @@ impl ShardMeta {
 
     fn apply_table_change(&mut self, tc: &pb::TableChange) {
         for deleted in tc.get_table_deletes() {
-            self.delete_file(deleted.get_id(), deleted.get_level());
+            self.delete_file(deleted.get_id(), deleted.get_level(), FileType::Sst);
         }
         for created in tc.get_table_creates() {
             self.add_file(created.get_id(), FileMeta::from_table(created));
         }
         for deleted in tc.get_columnar_deletes() {
-            self.delete_file(deleted.get_id(), deleted.get_level());
+            self.delete_file(deleted.get_id(), deleted.get_level(), FileType::Columnar);
         }
         for created in tc.get_columnar_creates() {
             self.add_file(created.get_id(), FileMeta::from_columnar_table(created));
@@ -1016,9 +1068,7 @@ impl ShardMeta {
         });
     }
 
-    pub fn to_change_set(&self) -> pb::ChangeSet {
-        let mut cs = new_change_set(self.id, self.ver);
-        cs.set_sequence(self.seq);
+    fn new_snapshop_pb(&self) -> pb::Snapshot {
         let mut snap = pb::Snapshot::new();
         snap.set_outer_start(self.range.outer_start.to_vec());
         snap.set_outer_end(self.range.outer_end.to_vec());
@@ -1028,50 +1078,35 @@ impl ShardMeta {
         snap.set_data_sequence(self.data_sequence);
         snap.set_max_ts(self.max_ts);
         snap.set_columnar_table_ids(self.columnar_table_ids.clone());
-        for (k, v) in self.files.iter() {
+        self.schema.to_snapshot(&mut snap);
+        snap.set_unconverted_l0s(self.unconverted_l0s.clone());
+        snap.set_vector_indexes(self.vector_indexes.clone().into());
+        snap
+    }
+
+    pub fn to_change_set(&self) -> pb::ChangeSet {
+        let mut cs = new_change_set(self.id, self.ver);
+        cs.set_sequence(self.seq);
+        let mut snap = self.new_snapshop_pb();
+        for (&k, v) in self.files.iter() {
             match v.file_type {
                 FileType::Sst => {
                     if v.get_level() == 0 {
-                        let mut l0 = pb::L0Create::new();
-                        l0.set_id(*k);
-                        l0.set_smallest(v.smallest.to_vec());
-                        l0.set_biggest(v.biggest.to_vec());
-                        l0.set_size(v.l0_size);
-                        snap.mut_l0_creates().push(l0);
+                        snap.mut_l0_creates().push(v.to_l0_create(k));
                     } else {
-                        let mut tbl = pb::TableCreate::new();
-                        tbl.set_id(*k);
-                        tbl.set_cf(v.cf as i32);
-                        tbl.set_level(v.get_level());
-                        tbl.set_smallest(v.smallest.to_vec());
-                        tbl.set_biggest(v.biggest.to_vec());
-                        tbl.set_meta_offset(v.table_meta_off);
-                        snap.mut_table_creates().push(tbl);
+                        snap.mut_table_creates().push(v.to_table_create(k));
                     }
                 }
                 FileType::TxnChunk | FileType::Schema => unreachable!("not loaded to file meta"),
                 FileType::Columnar => {
-                    let mut col_file = pb::ColumnarCreate::new();
-                    col_file.set_id(*k);
-                    col_file.set_level(v.get_level());
-                    col_file.set_smallest(v.smallest.to_vec());
-                    col_file.set_biggest(v.biggest.to_vec());
-                    col_file.set_meta_offset(v.table_meta_off);
-                    snap.mut_columnar_creates().push(col_file);
+                    snap.mut_columnar_creates().push(v.to_columnar_create(k));
                 }
                 FileType::Blob => {
-                    let mut blob = pb::BlobCreate::new();
-                    blob.set_id(*k);
-                    blob.set_smallest(v.smallest.to_vec());
-                    blob.set_biggest(v.biggest.to_vec());
-                    snap.mut_blob_creates().push(blob);
+                    snap.mut_blob_creates().push(v.to_blob_create(k));
                 }
                 FileType::VectorIndex => {} // already handled in vector_indexes.
             }
         }
-        self.schema.to_snapshot(&mut snap);
-        snap.set_unconverted_l0s(self.unconverted_l0s.clone());
-        snap.set_vector_indexes(self.vector_indexes.clone().into());
         cs.set_snapshot(snap);
         if let Some(parent) = &self.parent {
             cs.set_parent(parent.to_change_set());
@@ -1329,17 +1364,10 @@ impl ShardMeta {
     ) -> Option<pb::Snapshot> {
         debug_assert_eq!(cs.get_property_key(), STORAGE_CLASS_KEY);
         let mut snap = pb::Snapshot::new();
-        for (k, v) in self.files.iter() {
+        for (&k, v) in self.files.iter() {
             if v.file_type == FileType::Sst && v.get_level() > 0 && v.get_cf() as usize == WRITE_CF
             {
-                let mut tbl = pb::TableCreate::new();
-                tbl.set_id(*k);
-                tbl.set_cf(v.cf as i32);
-                tbl.set_level(v.get_level());
-                tbl.set_smallest(v.smallest.to_vec());
-                tbl.set_biggest(v.biggest.to_vec());
-                tbl.set_meta_offset(v.table_meta_off);
-                snap.mut_table_creates().push(tbl);
+                snap.mut_table_creates().push(v.to_table_create(k));
             }
         }
         if snap.table_creates.is_empty() {
@@ -1505,6 +1533,44 @@ impl FileMeta {
 
     pub fn from_schema_meta() -> Self {
         Self::new(0, 0, FileType::Schema, &[], &[], 0, 0)
+    }
+
+    pub fn to_l0_create(&self, id: u64) -> kvenginepb::L0Create {
+        let mut l0_create = kvenginepb::L0Create::new();
+        l0_create.set_id(id);
+        l0_create.set_smallest(self.smallest.to_vec());
+        l0_create.set_biggest(self.biggest.to_vec());
+        l0_create.set_size(self.l0_size);
+        l0_create
+    }
+
+    pub fn to_table_create(&self, id: u64) -> kvenginepb::TableCreate {
+        let mut table_create = kvenginepb::TableCreate::new();
+        table_create.set_id(id);
+        table_create.set_cf(self.cf as i32);
+        table_create.set_level(self.get_level());
+        table_create.set_smallest(self.smallest.to_vec());
+        table_create.set_biggest(self.biggest.to_vec());
+        table_create.set_meta_offset(self.table_meta_off);
+        table_create
+    }
+
+    pub fn to_columnar_create(&self, id: u64) -> kvenginepb::ColumnarCreate {
+        let mut columnar_create = kvenginepb::ColumnarCreate::new();
+        columnar_create.set_id(id);
+        columnar_create.set_level(self.get_level());
+        columnar_create.set_smallest(self.smallest.to_vec());
+        columnar_create.set_biggest(self.biggest.to_vec());
+        columnar_create.set_meta_offset(self.table_meta_off);
+        columnar_create
+    }
+
+    pub fn to_blob_create(&self, id: u64) -> kvenginepb::BlobCreate {
+        let mut blob_create = kvenginepb::BlobCreate::new();
+        blob_create.set_id(id);
+        blob_create.set_smallest(self.smallest.to_vec());
+        blob_create.set_biggest(self.biggest.to_vec());
+        blob_create
     }
 }
 

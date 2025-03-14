@@ -57,11 +57,16 @@ pub struct TableInfo {
 }
 
 impl TableInfo {
-    pub fn with_columnar(&self) -> bool {
-        !self.cols.as_ref().map(|c| c.is_empty()).unwrap_or(true) && self.build_columnar()
+    #[inline]
+    pub fn with_required_changes(&self) -> bool {
+        self.with_columnar() || self.with_storage_class()
     }
 
-    pub fn build_columnar(&self) -> bool {
+    pub fn with_columnar(&self) -> bool {
+        self.cols.as_ref().is_some_and(|cols| !cols.is_empty()) && self.build_columnar()
+    }
+
+    fn build_columnar(&self) -> bool {
         if self.comment.contains("columnar_engine") {
             return true;
         }
@@ -74,7 +79,7 @@ impl TableInfo {
     }
 
     pub fn with_storage_class(&self) -> bool {
-        self.storage_class() != StorageClass::Unspecified
+        self.storage_class().is_specified()
     }
 
     pub fn storage_class(&self) -> StorageClass {
@@ -226,6 +231,26 @@ pub struct PartitionDefinition {
     pub storage_class_tier: Option<String>,
 }
 
+impl PartitionDefinition {
+    pub fn with_storage_class(&self) -> bool {
+        self.storage_class() != StorageClass::Unspecified
+    }
+
+    pub fn storage_class(&self) -> StorageClass {
+        let mut storage_class = self
+            .storage_class_tier
+            .as_deref()
+            .and_then(|x| x.try_into().ok())
+            .unwrap_or(StorageClass::Unspecified);
+        if storage_class == StorageClass::Standard {
+            // The standard storage class is not set to schema file and shard, need to be
+            // changed to unspecified.
+            storage_class = StorageClass::Unspecified;
+        }
+        storage_class
+    }
+}
+
 // SchemaDiff contains the schema modification at a particular schema version.
 // It is used to reduce schema reload cost.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -260,8 +285,12 @@ pub struct SchemaVersionResponse {
     pub schemas: Vec<TableInfo>,
 }
 
+/// Storage class tier strings which are the same with TiDB.
 const STORAGE_CLASS_TIER_STANDARD: &str = "STANDARD";
 const STORAGE_CLASS_TIER_IA: &str = "IA";
+
+const STORAGE_CLASS_STR_UNSPECIFIED: &str = "UNSPECIFIED";
+const STORAGE_CLASS_KEY: &str = "_storage_class";
 
 #[repr(u8)]
 #[derive(PartialEq, Clone, Copy, Default, Serialize, Deserialize)]
@@ -284,9 +313,9 @@ pub enum StorageClass {
 impl StorageClass {
     pub fn display(&self) -> &'static str {
         match self {
-            Self::Unspecified => "UNSPECIFIED",
-            Self::Standard => "STANDARD",
-            Self::Ia => "IA",
+            Self::Unspecified => STORAGE_CLASS_STR_UNSPECIFIED,
+            Self::Standard => STORAGE_CLASS_TIER_STANDARD,
+            Self::Ia => STORAGE_CLASS_TIER_IA,
         }
     }
 
@@ -317,6 +346,21 @@ impl StorageClass {
     #[inline]
     pub fn require_exclusive_region(&self) -> bool {
         matches!(self, Self::Ia)
+    }
+
+    #[inline]
+    pub fn is_sync(&self) -> bool {
+        matches!(self, Self::Unspecified | Self::Standard)
+    }
+
+    pub fn apply_to_schema_pb(&self, schema: &mut kvenginepb::Schema) {
+        schema.mut_keys().push(STORAGE_CLASS_KEY.to_string());
+        schema.mut_values().push(self.marshal());
+    }
+
+    pub fn apply_to_partition_pb(&self, partition: &mut kvenginepb::Partition) {
+        partition.mut_keys().push(STORAGE_CLASS_KEY.to_string());
+        partition.mut_values().push(self.marshal());
     }
 }
 
@@ -350,6 +394,36 @@ impl TryFrom<u8> for StorageClass {
                 Err(format!("Unknown storage class: {}", value))
             }
         }
+    }
+}
+
+impl From<&kvenginepb::Schema> for StorageClass {
+    fn from(value: &kvenginepb::Schema) -> Self {
+        let keys = value.get_keys();
+        let vals = value.get_values();
+        for i in 0..keys.len() {
+            let key = &keys[i];
+            let val = &vals[i];
+            if key == STORAGE_CLASS_KEY {
+                return StorageClass::unmarshal(Some(val.as_slice()));
+            }
+        }
+        StorageClass::Unspecified
+    }
+}
+
+impl From<&kvenginepb::Partition> for StorageClass {
+    fn from(value: &kvenginepb::Partition) -> Self {
+        let keys = value.get_keys();
+        let vals = value.get_values();
+        for i in 0..keys.len() {
+            let key = &keys[i];
+            let val = &vals[i];
+            if key == STORAGE_CLASS_KEY {
+                return StorageClass::unmarshal(Some(val.as_slice()));
+            }
+        }
+        StorageClass::Unspecified
     }
 }
 

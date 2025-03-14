@@ -236,8 +236,6 @@ impl<E: Engine> Endpoint<E> {
         fail_point!("coprocessor_parse_request", |_| Err(box_err!(
             "unsupported tp (failpoint)"
         )));
-        debug!("req: {}: {:?}", req.start_ts, req);
-
         let cop_req = if self.remote_ctx.is_some()
             && (req.get_tp() == REQ_TYPE_ANALYZE || req.get_tp() == REQ_TYPE_CHECKSUM)
         {
@@ -1285,6 +1283,10 @@ macro_rules! make_error_response_common {
                 $tag = "overload_protection";
                 $resp.set_other_error($e.to_string());
             }
+            Error::RemoteNetwork(_) => {
+                $tag = "remote_network";
+                $resp.set_other_error($e.to_string());
+            }
             Error::Other(_) => {
                 $tag = "other";
                 warn!("unexpected other error encountered processing coprocessor task";
@@ -1306,7 +1308,7 @@ fn make_error_batch_response(batch_resp: &mut coppb::StoreBatchTaskResponse, e: 
     make_error_response_common!(batch_resp, tag, e);
 }
 
-fn make_error_response(e: Error) -> coppb::Response {
+pub fn make_error_response(e: Error) -> coppb::Response {
     debug!(
         "error-response";
         "err" => %e
@@ -1348,6 +1350,10 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
         }
         Error::OverloadProtection(_) => {
             tag = "overload_protection";
+            resp.set_other_error(e.to_string());
+        }
+        Error::RemoteNetwork(_) => {
+            tag = "remote_network";
             resp.set_other_error(e.to_string());
         }
         Error::Other(_) => {

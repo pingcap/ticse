@@ -480,6 +480,7 @@ impl Shard {
                         fm.file_type,
                         fm.table_meta_off as u64,
                         data_dir.deref(),
+                        opts,
                         ia_mgr,
                     )
                     .await?;
@@ -772,9 +773,8 @@ impl Shard {
 
     // return STANDARD ids, IA ids
     pub fn get_local_sst_files(&self) -> (Vec<u64>, Vec<u64>) {
-        let use_ia = self.use_ia();
         let data = self.get_data();
-        data.get_local_sst_files(use_ia)
+        data.get_local_sst_files()
     }
 
     pub fn get_txn_chunks(&self) -> Vec<u64> {
@@ -1219,6 +1219,9 @@ impl Shard {
             if priority.is_some() {
                 return false;
             }
+
+            info!("{} trigger major compaction for tombstones", self.tag();
+                "tombs" => tombs, "write_entries" => write_entries, "ratio" => tombs_ratio, "safe_ts" => safe_ts);
             *priority = Some(CompactionPriority::Major { score: tombs_ratio });
             return true;
         }
@@ -1630,6 +1633,11 @@ impl ShardData {
             }),
         }
     }
+
+    #[inline]
+    pub fn can_use_ia(cf: usize, level: usize) -> bool {
+        cf == WRITE_CF && level > 0
+    }
 }
 
 pub(crate) struct ShardDataCore {
@@ -1670,49 +1678,44 @@ impl ShardDataCore {
     }
 
     pub(crate) fn get_all_sst_files(&self) -> Vec<u64> {
-        let mut files = Vec::new();
-        for l0 in &self.l0_tbls {
-            files.push(l0.id());
-        }
-        for blob_tbl_id in self.blob_tbl_map.keys() {
-            files.push(*blob_tbl_id);
-        }
-        self.for_each_level(|_cf, lh| {
-            for tbl in lh.tables.iter() {
-                files.push(tbl.id())
-            }
-            false
-        });
+        let (mut files, async_files) = self.get_local_sst_files();
+        files.extend(async_files);
         files.sort_unstable();
         files
     }
 
     // return STANDARD ids, IA ids
-    pub(crate) fn get_local_sst_files(&self, use_ia: bool) -> (Vec<u64>, Vec<u64>) {
+    pub(crate) fn get_local_sst_files(&self) -> (Vec<u64> /* files */, Vec<u64> /* async_files */) {
         let mut files = Vec::new();
-        let mut ia_files = Vec::new();
+        let mut async_files = Vec::new();
         for l0 in &self.l0_tbls {
             files.push(l0.id());
         }
         for blob_tbl_id in self.blob_tbl_map.keys() {
             files.push(*blob_tbl_id);
         }
+        let mut is_sync: Option<bool> = None;
         self.for_each_level(|cf, lh| {
-            if cf != WRITE_CF || !use_ia {
+            if !ShardData::can_use_ia(cf, lh.level) {
                 for tbl in lh.tables.iter() {
                     files.push(tbl.id())
                 }
             } else {
                 for tbl in lh.tables.iter() {
-                    assert!(!tbl.is_sync());
-                    ia_files.push(tbl.id())
+                    let is_sync = *is_sync.get_or_insert(tbl.is_sync());
+                    debug_assert_eq!(is_sync, tbl.is_sync());
+                    if is_sync {
+                        files.push(tbl.id());
+                    } else {
+                        async_files.push(tbl.id())
+                    }
                 }
             }
             false
         });
         files.sort_unstable();
-        ia_files.sort_unstable();
-        (files, ia_files)
+        async_files.sort_unstable();
+        (files, async_files)
     }
 
     pub(crate) fn get_txn_chunks(&self) -> Vec<u64> {
@@ -1951,17 +1954,14 @@ impl ShardDataCore {
         if self.schema_file.is_none() {
             return false;
         }
-        let schema_table_ids = self.schema_file.as_ref().unwrap().export_schemas();
+
         let (min_table_id, max_table_id) = get_table_id_from_data_bound(self.data_bound());
-        let mut has_overlap = false;
-        for (table_id, table_schema) in schema_table_ids {
-            if table_schema.with_columnar() && table_id >= min_table_id && table_id <= max_table_id
-            {
-                has_overlap = true;
-                break;
-            }
-        }
-        if !has_overlap {
+        if !self
+            .schema_file
+            .as_ref()
+            .unwrap()
+            .overlap_columnar_table_ids(min_table_id, max_table_id)
+        {
             return false;
         }
 
@@ -2335,26 +2335,6 @@ impl Properties {
     pub fn apply_pb(self, props: &kvenginepb::Properties) -> Self {
         let keys = props.get_keys();
         let vals = props.get_values();
-        for i in 0..keys.len() {
-            let key = &keys[i];
-            let val = &vals[i];
-            self.set(key, val.as_slice());
-        }
-        self
-    }
-
-    pub fn to_schema_pb(&self) -> kvenginepb::Schema {
-        let mut schema = kvenginepb::Schema::new();
-        self.m.iter().for_each(|r| {
-            schema.keys.push(r.key().clone());
-            schema.values.push(r.value().to_vec());
-        });
-        schema
-    }
-
-    pub fn apply_schema_pb(self, schema: &kvenginepb::Schema) -> Self {
-        let keys = schema.get_keys();
-        let vals = schema.get_values();
         for i in 0..keys.len() {
             let key = &keys[i];
             let val = &vals[i];
