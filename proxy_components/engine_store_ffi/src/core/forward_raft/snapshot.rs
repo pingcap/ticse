@@ -290,7 +290,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                     "peer_id" => peer_id,
                     "region_id" => region.get_id(),
                 );
-                self.engine_store_server_helper.clear_fap_snapshot(region.get_id(), 1);
+                self.engine_store_server_helper.clear_fap_snapshot(region.get_id(), 1); // 1 for success
             }
         }
     }
