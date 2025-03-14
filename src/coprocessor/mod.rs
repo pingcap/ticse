@@ -115,10 +115,6 @@ pub struct ReqContext {
     /// Scan ranges of this request
     pub ranges: Vec<coppb::KeyRange>,
 
-    pub paging_size: u64,
-    pub is_cache_enabled: bool,
-    pub schema_ver: i64,
-
     /// The deadline of the request
     pub deadline: Deadline,
 
@@ -162,9 +158,6 @@ impl ReqContext {
         tag: ReqTag,
         context: kvrpcpb::Context, // Must be immutable. It's also used by remote cop.
         ranges: Vec<coppb::KeyRange>,
-        paging_size: u64,
-        is_cache_enabled: bool,
-        schema_ver: i64,
         max_handle_duration: Duration,
         peer: Option<String>,
         is_desc_scan: Option<bool>,
@@ -196,9 +189,6 @@ impl ReqContext {
             is_desc_scan,
             txn_start_ts,
             ranges,
-            paging_size,
-            is_cache_enabled,
-            schema_ver,
             bypass_locks,
             access_locks,
             cache_match_version,
@@ -214,9 +204,6 @@ impl ReqContext {
             ReqTag::test,
             Default::default(),
             Vec::new(),
-            u32::MAX as u64,
-            false,
-            0,
             Duration::from_secs(100),
             None,
             None,
@@ -286,9 +273,6 @@ mod tests {
             ReqTag::test,
             context,
             Vec::new(),
-            u32::MAX as u64,
-            false,
-            0,
             max_handle_duration,
             None,
             None,
