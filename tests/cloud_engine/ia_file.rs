@@ -3,10 +3,11 @@
 use std::{assert_matches::assert_matches, fs, path::PathBuf, sync::Arc, time::Duration};
 
 use bytes::{Buf, Bytes};
-use cloud_worker::local_gc::{LocalGcConfig, LocalGcRunner};
 use kvengine::{
+    dfs,
     dfs::{FileType, S3Fs},
     ia::{
+        gc::{IaGcConfig, IaGcRunner},
         ia_file::{table_meta_file_local_path, IaFile},
         manager::IaManager,
         types::{FileSegmentData, FileSegmentIdent},
@@ -88,10 +89,17 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
         .unwrap();
 
         let mgr = IaManager::new(options, Arc::new(s3fs.clone()), rt.into()).unwrap();
-        let table_meta_data =
-            IaFile::prepare_table_meta(file_id, file_type, table_meta_off, temp_dir, &mgr)
-                .await
-                .unwrap();
+        let dfs_opts = dfs::Options::default().with_shard(1, 1);
+        let table_meta_data = IaFile::prepare_table_meta(
+            file_id,
+            file_type,
+            table_meta_off,
+            temp_dir,
+            &dfs_opts,
+            &mgr,
+        )
+        .await
+        .unwrap();
         let table_meta_file = InMemFile::new(file_id, table_meta_data);
         let ia_file =
             IaFile::open(file_id, file_type, Arc::new(table_meta_file), mgr.clone()).unwrap();
@@ -180,10 +188,18 @@ fn test_init() {
                 files.push((file_id, file_type, table_meta_off));
             }
 
+            let dfs_opts = dfs::Options::default().with_shard(1, 1);
             for (file_id, file_type, table_meta_off) in files {
-                IaFile::prepare_table_meta(file_id, file_type, table_meta_off, &local_path, &mgr)
-                    .await
-                    .unwrap();
+                IaFile::prepare_table_meta(
+                    file_id,
+                    file_type,
+                    table_meta_off,
+                    &local_path,
+                    &dfs_opts,
+                    &mgr,
+                )
+                .await
+                .unwrap();
             }
 
             let ia1 = IaFile::open_in_path(1, file_type, &local_path, mgr.clone()).unwrap();
@@ -276,10 +292,17 @@ fn test_abnormal_local_file() {
         let mgr = IaManager::new(options, Arc::new(s3fs.clone()), rt.into()).unwrap();
 
         {
-            let table_meta_data =
-                IaFile::prepare_table_meta(file_id, file_type, table_meta_off, &local_path, &mgr)
-                    .await
-                    .unwrap();
+            let dfs_opts = dfs::Options::default().with_shard(1, 1);
+            let table_meta_data = IaFile::prepare_table_meta(
+                file_id,
+                file_type,
+                table_meta_off,
+                &local_path,
+                &dfs_opts,
+                &mgr,
+            )
+            .await
+            .unwrap();
             let table_meta_file = InMemFile::new(file_id, table_meta_data);
             let ia_file =
                 IaFile::open(file_id, file_type, Arc::new(table_meta_file), mgr.clone()).unwrap();
@@ -311,9 +334,17 @@ fn test_abnormal_local_file() {
             // First open file failed due to local meta not found.
             IaFile::open_in_path(file_id, file_type, &local_path, mgr.clone()).unwrap_err();
             // Prepare again.
-            IaFile::prepare_table_meta(file_id, file_type, table_meta_off, &local_path, &mgr)
-                .await
-                .unwrap();
+            let dfs_opts = dfs::Options::default().with_shard(1, 1);
+            IaFile::prepare_table_meta(
+                file_id,
+                file_type,
+                table_meta_off,
+                &local_path,
+                &dfs_opts,
+                &mgr,
+            )
+            .await
+            .unwrap();
             let ia_file =
                 IaFile::open_in_path(file_id, file_type, &local_path, mgr.clone()).unwrap();
 
@@ -378,10 +409,18 @@ fn test_local_gc() {
             files.push((file_id, file_type, table_meta_off));
         }
 
+        let dfs_opts = dfs::Options::default().with_shard(1, 1);
         for (file_id, file_type, table_meta_off) in files {
-            IaFile::prepare_table_meta(file_id, file_type, table_meta_off, &meta_path, &mgr)
-                .await
-                .unwrap();
+            IaFile::prepare_table_meta(
+                file_id,
+                file_type,
+                table_meta_off,
+                &meta_path,
+                &dfs_opts,
+                &mgr,
+            )
+            .await
+            .unwrap();
         }
 
         let ia1 = IaFile::open_in_path(1, file_type, &meta_path, mgr.clone()).unwrap();
@@ -397,19 +436,19 @@ fn test_local_gc() {
 
         // No meta is GCed.
         {
-            let config = LocalGcConfig::default();
-            let mut local_gc_runner = LocalGcRunner::new(config, mgr.clone(), meta_path.clone());
-            assert_eq!(local_gc_runner.meta_file_gc().unwrap(), 0);
+            let config = IaGcConfig::default();
+            let mut gc_runner = IaGcRunner::new(config, mgr.clone(), meta_path.clone());
+            assert_eq!(gc_runner.meta_file_gc(|_| false).unwrap(), 0);
         }
 
         // All metas are GCed.
         {
-            let config = LocalGcConfig {
+            let config = IaGcConfig {
                 meta_lifetime: ReadableDuration::ZERO,
                 ..Default::default()
             };
-            let mut local_gc_runner = LocalGcRunner::new(config, mgr.clone(), meta_path.clone());
-            assert_eq!(local_gc_runner.meta_file_gc().unwrap(), file_count);
+            let mut gc_runner = IaGcRunner::new(config, mgr.clone(), meta_path.clone());
+            assert_eq!(gc_runner.meta_file_gc(|_| false).unwrap(), file_count);
 
             // Opened IA files are not affected.
             assert_eq!(ia1.multi_read_async(5, 10).await.unwrap(), data1_5_10);
@@ -418,12 +457,12 @@ fn test_local_gc() {
 
         // No segment is GCed.
         {
-            let config = LocalGcConfig {
+            let config = IaGcConfig {
                 segment_interval: ReadableDuration::ZERO,
                 ..Default::default()
             };
-            let mut local_gc_runner = LocalGcRunner::new(config, mgr.clone(), meta_path.clone());
-            assert_eq!(local_gc_runner.segment_gc().unwrap(), 0);
+            let mut gc_runner = IaGcRunner::new(config, mgr.clone(), meta_path.clone());
+            assert_eq!(gc_runner.segment_gc(|_| false).unwrap(), 0);
 
             assert_eq!(ia1.multi_read_async(5, 10).await.unwrap(), data1_5_10);
             assert_eq!(ia2.multi_read_async(100, 64).await.unwrap(), data2_100_64);
@@ -443,13 +482,13 @@ fn test_local_gc() {
                 .unwrap();
             let mgr = IaManager::new(options, Arc::new(s3fs.clone()), rt.clone().into()).unwrap();
 
-            let config = LocalGcConfig {
+            let config = IaGcConfig {
                 segment_interval: ReadableDuration::ZERO,
                 ..Default::default()
             };
-            let mut local_gc_runner = LocalGcRunner::new(config, mgr, meta_path.clone());
-            local_gc_runner.set_segment_path(segment_path.clone()); // Change to original path which has segments.
-            assert!(local_gc_runner.segment_gc().unwrap() > 0); // The number of segments is not determined.
+            let mut gc_runner = IaGcRunner::new(config, mgr, meta_path.clone());
+            gc_runner.set_segment_path(segment_path.clone()); // Change to original path which has segments.
+            assert!(gc_runner.segment_gc(|_| false).unwrap() > 0); // The number of segments is not determined.
 
             assert!(fs::read_dir(&segment_path).unwrap().next().is_none());
         }
@@ -460,22 +499,21 @@ fn test_local_gc() {
             assert!(fs::read_dir(&segment_path).unwrap().next().is_some());
 
             {
-                let config = LocalGcConfig::default();
-                let mut local_gc_runner =
-                    LocalGcRunner::new(config, mgr.clone(), meta_path.clone());
-                local_gc_runner.set_segment_path(segment_path.clone());
-                assert_eq!(local_gc_runner.segment_gc().unwrap(), 0);
+                let config = IaGcConfig::default();
+                let mut gc_runner = IaGcRunner::new(config, mgr.clone(), meta_path.clone());
+                gc_runner.set_segment_path(segment_path.clone());
+                assert_eq!(gc_runner.segment_gc(|_| false).unwrap(), 0);
             }
 
             {
-                let config = LocalGcConfig {
+                let config = IaGcConfig {
                     segment_interval: ReadableDuration::ZERO,
                     segment_tmp_lifetime: ReadableDuration::ZERO,
                     ..Default::default()
                 };
-                let mut local_gc_runner = LocalGcRunner::new(config, mgr, meta_path.clone());
-                local_gc_runner.set_segment_path(segment_path.clone());
-                assert_eq!(local_gc_runner.segment_gc().unwrap(), 1);
+                let mut gc_runner = IaGcRunner::new(config, mgr, meta_path.clone());
+                gc_runner.set_segment_path(segment_path.clone());
+                assert_eq!(gc_runner.segment_gc(|_| false).unwrap(), 1);
                 assert!(fs::read_dir(&segment_path).unwrap().next().is_none());
             }
         }

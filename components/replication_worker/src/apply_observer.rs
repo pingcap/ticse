@@ -8,8 +8,7 @@ use std::{
 
 use api_version::ApiV2;
 use kvengine::{UserMeta, WriteBatch, LOCK_CF, WRITE_CF};
-use kvproto::cdcpb;
-use kvproto::raft_cmdpb::AdminRequest;
+use kvproto::{cdcpb, raft_cmdpb::AdminRequest};
 use rfstore::store::ApplyObserver;
 use tikv_util::{error, info};
 use txn_types::{Lock, LockType};
@@ -41,10 +40,7 @@ impl RegionEvents {
 }
 
 impl CdcApplyObserver {
-    pub(crate) fn new(
-        kv: kvengine::Engine,
-        sender: tikv_util::mpsc::Sender<CdcMsg>,
-    ) -> Self {
+    pub(crate) fn new(kv: kvengine::Engine, sender: tikv_util::mpsc::Sender<CdcMsg>) -> Self {
         Self {
             kv,
             sender,
@@ -134,12 +130,25 @@ impl ApplyObserver for CdcApplyObserver {
         events.events.push(event);
     }
 
-    fn on_apply_admin(&mut self, region_id: u64, region_version: u64, log_index: u64, admin: &AdminRequest) {
-        if admin.has_splits() || admin.has_prepare_merge() || admin.has_commit_merge() || admin.has_rollback_merge() {
+    fn on_apply_admin(
+        &mut self,
+        region_id: u64,
+        region_version: u64,
+        log_index: u64,
+        admin: &AdminRequest,
+    ) {
+        if admin.has_splits()
+            || admin.has_prepare_merge()
+            || admin.has_commit_merge()
+            || admin.has_rollback_merge()
+        {
             if let Some(region_events) = self.region_events.remove(&region_id) {
                 Self::send_msg(&self.sender, region_id, region_events);
             }
-            info!("{}:{} on apply admin {:?}", region_id, region_version, admin);
+            info!(
+                "{}:{} on apply admin {:?}",
+                region_id, region_version, admin
+            );
             let msg = CdcMsg::AppliedAdmin {
                 region_id,
                 region_version,

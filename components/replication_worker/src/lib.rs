@@ -18,9 +18,9 @@ use kvproto::{
     kvrpcpb::{
         GetRequest, GetResponse, ScanLockRequest, ScanLockResponse, ScanRequest, ScanResponse,
     },
+    raft_cmdpb::AdminRequest,
     tikvpb_grpc::Tikv,
 };
-use kvproto::raft_cmdpb::AdminRequest;
 use merged_engine::MergedEngineConfig;
 pub use scheduler::{handle_cdc_request, ChangefeedRequest, ReplicationScheduler};
 use serde_derive::{Deserialize, Serialize};

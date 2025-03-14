@@ -55,10 +55,8 @@ impl EngineCore {
         encryption_key: Option<EncryptionKey>, /* encryption_key will be ignored if cs is
                                                 * snapshot or restore_shard */
     ) -> Result<ChangeSet> {
-        let ignore_columnar = self.opts.ignore_columnar_table_load;
         let mut ids: HashMap<u64, FileMeta> = HashMap::new();
         let mut lock_txn_file_refs: Vec<TxnFileRef> = vec![];
-        let mut schema_file = None;
         let mut cs = ChangeSet::new(cs);
         let mut snap = None;
         let mut schema_meta = None;
@@ -184,19 +182,21 @@ impl EngineCore {
                 schema_meta = Some(snap.get_schema_meta());
             }
         }
-        if let Some(schema_meta) = schema_meta {
+        let schema_file = if let Some(schema_meta) = schema_meta {
             let schema_file_id = schema_meta.get_file_id();
             if schema_file_id == 0 {
                 // Set schema_file to None if schema file id is 0, no need to mark tombstone.
-                schema_file = None;
-            } else if !ignore_columnar {
-                schema_file = Some(
+                None
+            } else {
+                Some(
                     self.fs
                         .get_runtime()
                         .block_on(self.load_schema_file(schema_file_id))?,
-                );
+                )
             }
-        }
+        } else {
+            None
+        };
 
         let tag = ShardTag::new(self.get_engine_id(), IdVer::from_change_set(&cs));
         if let Some(table_filter) = table_filter {
@@ -209,17 +209,17 @@ impl EngineCore {
                 .collect();
         }
 
-        if ignore_columnar {
+        if self.opts.ignore_columnar_table_load {
             ids.retain(|_, meta| {
                 meta.file_type != FileType::Columnar && meta.file_type != FileType::VectorIndex
             });
-            schema_file = None;
         }
 
         info!(
             "{} is preparing change set, loading file by ids", tag;
             "ids" => ?ids.keys(),
             "encryption_key" => ?encryption_key,
+            "shard_use_ia" => shard_use_ia,
         );
         self.load_tables_by_ids(
             cs.shard_id,
@@ -337,7 +337,7 @@ impl EngineCore {
                         .await
                         .map(|data| (data, None)),
                     IaCtx::Enabled(ia_mgr, data_dir) => {
-                        let opts = dfs::Options::default()
+                        let opts = opts
                             .with_type(fm.file_type)
                             .with_start_off(fm.table_meta_off as u64);
                         fs.read_file(id, opts)
@@ -670,7 +670,7 @@ impl EngineCore {
     }
 }
 
-pub(crate) fn collect_snap_lock_txn_file_refs(snap: &kvenginepb::Snapshot) -> Vec<TxnFileRef> {
+pub fn collect_snap_lock_txn_file_refs(snap: &kvenginepb::Snapshot) -> Vec<TxnFileRef> {
     let props = snap.get_properties();
     debug_assert_eq!(props.keys.len(), props.values.len());
     for (key, val) in props.get_keys().iter().zip(props.get_values().iter()) {

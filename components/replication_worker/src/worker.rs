@@ -19,7 +19,12 @@ use futures::executor::block_on;
 use grpcio::{ChannelBuilder, EnvBuilder, ServerBuilder};
 use grpcio_health::{create_health, HealthService, ServingStatus};
 use hyper::http;
-use kvengine::{dfs::{Dfs, S3Fs}, next_version, table::InnerKey, Shard, UserMeta, GLOBAL_SHARD_END_KEY, LOCK_CF, WRITE_CF};
+use kvengine::{
+    dfs::{Dfs, S3Fs},
+    next_version,
+    table::InnerKey,
+    Shard, UserMeta, GLOBAL_SHARD_END_KEY, LOCK_CF, WRITE_CF,
+};
 use kvproto::{
     cdcpb,
     cdcpb::{
@@ -152,10 +157,10 @@ impl ReplicationWorker {
             .unwrap();
         let backup_ts = TimeStamp::new(cluster_backup.backup_ts);
         let merged_engine = MergedEngine::new(ctx.clone(), cluster_backup).ok()?;
-        let mut apply_ctx = ApplyContext::new(merged_engine.get_kv(), None);
+        let mut apply_ctx =
+            ApplyContext::new(merged_engine.get_kv(), Some(merged_engine.get_router()));
         let (tx, rx) = tikv_util::mpsc::unbounded();
-        let apply_observer =
-            CdcApplyObserver::new(merged_engine.get_kv(), tx.clone());
+        let apply_observer = CdcApplyObserver::new(merged_engine.get_kv(), tx.clone());
         apply_ctx.set_apply_observer(Box::new(apply_observer));
         let mut worker = Self {
             data_dir,

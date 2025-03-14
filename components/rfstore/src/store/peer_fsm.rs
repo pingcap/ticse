@@ -16,9 +16,9 @@ use bytes::Buf;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
-    table::columnar::SchemaFile, CheckMergeResult, IdVer, Shard, TruncateTs, DEL_PREFIXES_KEY,
-    MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE,
-    TRUNCATE_TS_KEY,
+    table::columnar::SchemaFile, table_id::is_table_boundary_key, CheckMergeResult, IdVer, Shard,
+    TruncateTs, DEL_PREFIXES_KEY, MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE,
+    MANUAL_MAJOR_COMPACTION_ENABLE, TRUNCATE_TS_KEY,
 };
 use kvproto::{
     import_sstpb::SwitchMode,
@@ -46,7 +46,7 @@ use tikv_util::{
 };
 use txn_types::{Key, WriteBatchFlags};
 
-use super::{RequestInspector, SchemaTask};
+use super::{PeerStat, RequestInspector, SchemaTask};
 use crate::{
     store::{
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
@@ -55,6 +55,7 @@ use crate::{
         msg::Callback,
         notify_req_region_removed,
         peer::{Peer, StaleState},
+        schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util as _util, ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines,
         MsgApplyResult, MsgRegistration, PdTask, PeerMsg, PersistReady, RaftApplyState,
         RaftCommand, RaftContext, SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker,
@@ -1200,16 +1201,20 @@ impl<'a> PeerMsgHandler<'a> {
     fn on_split_region_check_tick(&mut self) -> bool /* should_split */ {
         self.ticker.schedule(PEER_TICK_SPLIT_CHECK);
         if let Some(shard) = self.ctx.global.engines.kv.get_shard(self.region_id()) {
-            let mut estimated_size = shard.get_estimated_size();
+            let estimated_size = shard.get_estimated_size();
             let estimated_entries = shard.get_estimated_entries();
             let estimated_kv_size = shard.get_estimated_kv_size();
-            if shard.get_storage_class() == StorageClass::Ia {
-                estimated_size = cmp::max(estimated_size, self.ctx.cfg.region_split_size.0);
-            }
             // use 1 for empty size as 0 is for unknown size in PD.
             self.peer.peer_stat.approximate_size = cmp::max(estimated_size, 1);
             self.peer.peer_stat.approximate_keys = estimated_entries;
             self.peer.peer_stat.approximate_kv_size = estimated_kv_size;
+            let region_split_size = self.ctx.cfg.region_split_size.0;
+            Self::adjust_peer_stat_for_storage_class(
+                &mut self.peer.peer_stat,
+                shard.as_ref(),
+                region_split_size,
+            );
+
             if !self.fsm.peer.is_leader() {
                 return false;
             }
@@ -1267,6 +1272,23 @@ impl<'a> PeerMsgHandler<'a> {
             }
         }
         false
+    }
+
+    fn adjust_peer_stat_for_storage_class(
+        peer_stat: &mut PeerStat,
+        shard: &Shard,
+        region_split_size: u64,
+    ) {
+        if shard.get_storage_class() == StorageClass::Ia {
+            // Adjust region size to prevent merge when the region is on the boundary of
+            // table.
+            if is_table_boundary_key(shard.inner_start())
+                || is_table_boundary_key(shard.inner_end())
+            {
+                peer_stat.approximate_size =
+                    cmp::max(peer_stat.approximate_size, region_split_size);
+            }
+        }
     }
 
     fn schedule_ask_split(&mut self, split_keys: Vec<Vec<u8>>) {
@@ -1582,35 +1604,49 @@ impl<'a> PeerMsgHandler<'a> {
         info!(
             "{} propose update schema file {}",
             tag,
-            schema_file.get_file_id()
+            update_schema_meta.get_file_id();
+            "schema_version" => update_schema_meta.get_version(),
         );
         self.propose_change_set(change_set);
     }
 
     fn check_schema(&mut self, shard: &Arc<Shard>) {
+        let tag = self.peer.tag();
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
-        if !shard_meta.schema.is_valid() {
+        let schema_meta = &shard_meta.schema;
+        let schema_file = shard.get_schema_file();
+        debug!("{} check schema", tag;
+            "schema_file_meta" => ?schema_meta,
+            "meta.storage_class" => ?shard_meta.get_storage_class(),
+            "shard.storage_class" => ?shard.get_storage_class(),
+            "checked_schema_ver" => shard.get_checked_schema_ver(),
+            "schema_file" => ?schema_file,
+        );
+
+        if !schema_file_is_matched_with_meta(schema_file.as_ref(), schema_meta) {
+            // Wait for schema file to be updated.
+            debug!("{} check schema: skip, schema file is stale", tag;
+                "schema_meta" => ?schema_meta, "schema_file" => ?schema_file);
             return;
         }
-        if let Some(schema_file) = shard.get_schema_file() {
-            if shard_meta.schema.file_ver() != schema_file.get_version() {
-                return;
+        if shard_is_matched_with_meta(shard.as_ref(), shard_meta) {
+            debug!("{} check schema: skip, shard is up-to-date", tag);
+            return;
+        }
+
+        if !self.ctx.global.schema_scheduler.is_busy() {
+            let task = SchemaTask::StorageClass {
+                region: self.region().clone(),
+                schema_meta: schema_meta.clone(),
+            };
+            if let Err(e) = self.ctx.global.schema_scheduler.schedule(task) {
+                error!("check schema failed";
+                    "region_id" => self.region_id(),
+                    "err" => ?e
+                );
             }
-            if shard.get_checked_schema_ver() >= schema_file.get_version() {
-                return;
-            }
-            if !self.ctx.global.schema_scheduler.is_busy() {
-                let task = SchemaTask::StorageClass {
-                    region: self.region().clone(),
-                    schema_version: schema_file.get_version(),
-                };
-                if let Err(e) = self.ctx.global.schema_scheduler.schedule(task) {
-                    error!("check schema failed";
-                        "region_id" => self.region_id(),
-                        "err" => ?e
-                    );
-                }
-            }
+        } else {
+            debug!("{} schema scheduler is busy", tag);
         }
     }
 

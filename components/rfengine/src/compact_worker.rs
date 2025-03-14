@@ -6,7 +6,9 @@ use std::{
     collections::HashMap,
     fmt::{Display, Formatter},
     fs,
+    fs::File,
     io::{Read, Seek, SeekFrom, Write},
+    mem,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -14,6 +16,7 @@ use std::{
     },
     thread,
     thread::JoinHandle,
+    time::Duration,
 };
 
 use api_version::ApiV2;
@@ -29,6 +32,7 @@ use rfenginepb::{
 };
 use slog_global::*;
 use tikv_util::{
+    backoff,
     mpsc::{Receiver, Sender},
     sys::thread::StdThreadBuildWrapper,
     time::Instant,
@@ -48,6 +52,8 @@ const MAX_WAL_CHUNK_SIZE: u64 = 128 * 1024 * 1024;
 // S3, which is 5 GiB.
 const MAX_SNAPSHOT_SIZE: u64 = 4500 * 1024 * 1024; // 4.5 GiB
 
+const COMPACT_RETRY_TIMES: usize = 30;
+
 pub(crate) struct WorkerHandle {
     pub(crate) task_sender: Sender<CompactTask>,
     pub(crate) handle: Option<JoinHandle<()>>,
@@ -66,6 +72,9 @@ pub(crate) struct CompactWorker {
     // Used to cache small rlogs to reduce disk IO when taking snapshot.
     rlog_cache: RlogCache,
     healthy: Healthy,
+
+    sync_concurrency: usize,
+    files_to_sync: Vec<File>,
 }
 
 impl CompactWorker {
@@ -77,6 +86,7 @@ impl CompactWorker {
         lightweight_backup_cfg: Option<&LightweightBackupConfig>,
         s3fs: Option<Arc<S3Fs>>,
         healthy: Healthy,
+        sync_concurrency: usize,
     ) -> Self {
         // Create new thread for object storage worker if lightweight backup enabled.
         let rlog_cache = if let Some(config) = lightweight_backup_cfg {
@@ -96,6 +106,8 @@ impl CompactWorker {
             last_snap_epoch_id: 0,
             rlog_cache,
             healthy,
+            sync_concurrency,
+            files_to_sync: vec![],
         }
     }
 
@@ -134,6 +146,34 @@ impl CompactWorker {
         }
     }
 
+    fn handle_compact_with_backoff(&mut self, epoch_id: u32) {
+        let mut back_off = backoff::ExponentialBackoff::new(
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+            COMPACT_RETRY_TIMES,
+        );
+        let engine_id = self.manifest.get_engine_id();
+        loop {
+            let next_delay = back_off.next_delay();
+            if next_delay.is_err() {
+                panic!("compact epoch {} retry times exceeded", epoch_id);
+            }
+            match self.compact(epoch_id) {
+                Ok(_) => break,
+                Err(err) => {
+                    error!(
+                        "{}: failed to compact epoch {} retry_times: {}, {:?}",
+                        engine_id,
+                        epoch_id,
+                        back_off.current_attempts(),
+                        err
+                    );
+                    thread::sleep(next_delay.unwrap());
+                }
+            }
+        }
+    }
+
     fn handle_compact(&mut self, epoch_id: u32) {
         info!("handle compact {}", epoch_id);
         if let Err(err) = self.compact(epoch_id) {
@@ -142,6 +182,8 @@ impl CompactWorker {
                 "{}: failed to compact epoch {} {:?}",
                 engine_id, epoch_id, err
             );
+            self.handle_compact_with_backoff(epoch_id);
+            info!("handle compact {} success after retry", epoch_id);
         }
 
         if self.manifest.should_snapshot() {
@@ -189,6 +231,7 @@ impl CompactWorker {
             }
             change_set.mut_peers().push(peer_meta_pb);
         }
+        self.sync_files();
         let _ = file_system::sync_dir(self.dir.as_path());
 
         self.manifest.handle_compaction(change_set)?;
@@ -237,7 +280,8 @@ impl CompactWorker {
         }
         let mut file = fs::File::create(filename)?;
         file.write_all(&self.buf)?;
-        file.sync_data()?;
+        // delay the files_to_sync to sync files in parallel.
+        self.files_to_sync.push(file);
         let mut file = rfenginepb::RaftLogFile::default();
         file.first_index = first;
         file.last_index = last;
@@ -614,6 +658,35 @@ impl CompactWorker {
             backup_callback(task, Ok(backup_meta), "incr_success", ob_start_time);
         });
     }
+
+    fn sync_files(&mut self) {
+        if self.files_to_sync.is_empty() {
+            return;
+        }
+        let group_size = (self.files_to_sync.len() / self.sync_concurrency) + 1;
+        let mut group_files = vec![];
+        let mut join_handles = vec![];
+        for file in self.files_to_sync.drain(..) {
+            group_files.push(file);
+            if group_files.len() == group_size {
+                let files = mem::take(&mut group_files);
+                let handle = thread::spawn(|| {
+                    for file in files {
+                        file.sync_data().unwrap()
+                    }
+                });
+                join_handles.push(handle);
+            }
+        }
+        if !group_files.is_empty() {
+            for file in group_files {
+                file.sync_data().unwrap()
+            }
+        }
+        for handle in join_handles {
+            handle.join().unwrap();
+        }
+    }
 }
 
 /// Magic Number of rlog files. It's picked by running
@@ -941,6 +1014,7 @@ mod tests {
             None,
             None,
             dfs_worker::Healthy::default(),
+            1,
         );
         worker.rlog_cache = if with_cache {
             RlogCache::new(RANDOM_STR_MAX_LEN * 80, RANDOM_STR_MAX_LEN / 2)
@@ -1069,6 +1143,7 @@ mod tests {
             None,
             None,
             dfs_worker::Healthy::default(),
+            1,
         );
         worker.rlog_cache = if with_cache {
             RlogCache::new(RANDOM_STR_MAX_LEN * 100 * 5, RANDOM_STR_MAX_LEN * 100 / 2)
@@ -1159,6 +1234,7 @@ mod tests {
             1024,
             AtomicU32::new(cs.epoch_id + 1).into(),
             WriterType::Sync,
+            cfg.write_throttle_duration.0,
         );
         wal_writer.open_file(cs.epoch_id + 1, 0).unwrap();
         // checksum inner should succeeds.

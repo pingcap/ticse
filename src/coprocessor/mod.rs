@@ -39,7 +39,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 pub use checksum::checksum_crc64_xor;
-pub use endpoint::{parse_request_and_handle_remote_cop, prefetch_ia_remote_segments};
+pub use endpoint::{
+    make_error_response, parse_request_and_handle_remote_cop, prefetch_ia_remote_segments,
+};
 use engine_traits::PerfLevel;
 use kvproto::{coprocessor as coppb, kvrpcpb};
 use lazy_static::lazy_static;
@@ -106,6 +108,8 @@ pub struct ReqContext {
     pub tag: ReqTag,
 
     /// The rpc context carried in the request
+    ///
+    /// NOTE: Must be immutable. It's also used by remote cop.
     pub context: kvrpcpb::Context,
 
     /// Scan ranges of this request
@@ -152,7 +156,7 @@ pub struct ReqContext {
 impl ReqContext {
     pub fn new(
         tag: ReqTag,
-        mut context: kvrpcpb::Context,
+        context: kvrpcpb::Context, // Must be immutable. It's also used by remote cop.
         ranges: Vec<coppb::KeyRange>,
         max_handle_duration: Duration,
         peer: Option<String>,
@@ -166,8 +170,8 @@ impl ReqContext {
             deadline_duration = Duration::from_millis(context.max_execution_duration_ms);
         }
         let deadline = Deadline::from_now(deadline_duration);
-        let bypass_locks = TsSet::from_u64s(context.take_resolved_locks());
-        let access_locks = TsSet::from_u64s(context.take_committed_locks());
+        let bypass_locks = TsSet::from_u64s(context.get_resolved_locks().to_vec());
+        let access_locks = TsSet::from_u64s(context.get_committed_locks().to_vec());
         let lower_bound = match ranges.first().as_ref() {
             Some(range) => range.start.clone(),
             None => vec![],
