@@ -60,7 +60,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
     ) {
         if clean_fap_snapshot {
             self.engine_store_server_helper
-                .clear_fap_snapshot(region_id, 0);
+                .clear_fap_snapshot(region_id, 0); // 0 for fallback
         }
         let mut wb = self.raft_engine.log_batch(2);
         let raft_state = kvproto::raft_serverpb::RaftLocalState::default();
