@@ -42,7 +42,7 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
     // otherwise, just call `fallback_to_slow_path` and let `post_apply_snapshot` to decide.
     pub fn fap_fallback_to_slow(&self, region_id: u64) {
         self.engine_store_server_helper
-            .clear_fap_snapshot(region_id, 0);
+            .clear_fap_snapshot(region_id, 0); // 0 for fallback
         let mut wb = self.raft_engine.log_batch(2);
         let raft_state = kvproto::raft_serverpb::RaftLocalState::default();
         let _ = self.raft_engine.clean(region_id, 0, &raft_state, &mut wb);
