@@ -225,7 +225,7 @@ procinfo = { git = "https://github.com/tikv/procinfo-rs", rev = "6599eb9dca74229
 kvproto = { git = "https://github.com/tidbcloud/kvproto.git", branch = "release-7.5-serverless" }
 
 [patch.'https://github.com/tikv/client-rust']
-tikv-client = { git = "https://github.com/pingyu/client-rust.git", branch = "txn-file" }
+tikv-client = { git = "https://github.com/pingyu/client-rust.git", branch = "handle-no-leader" }
 
 [workspace]
 # See https://github.com/rust-lang/rfcs/blob/master/text/2957-cargo-features2.md

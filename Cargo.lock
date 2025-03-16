@@ -1476,6 +1476,7 @@ dependencies = [
  "kvproto",
  "lazy_static",
  "load_data",
+ "log_wrappers",
  "moka",
  "native_br",
  "pd_client",
@@ -8925,7 +8926,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.3.0"
-source = "git+https://github.com/pingyu/client-rust.git?branch=txn-file#83ad8119f53fed3ff4548d717068df6624ff8a84"
+source = "git+https://github.com/pingyu/client-rust.git?branch=handle-no-leader#fe252d1cc348713ed7c2d58782e4ab5b5ac3ddd1"
 dependencies = [
  "async-recursion 0.3.2",
  "async-trait",
