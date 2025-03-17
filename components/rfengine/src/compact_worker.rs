@@ -63,7 +63,14 @@ pub(crate) struct CompactWorker {
     dir: PathBuf,
     manifest: Manifest,
     task_rx: Receiver<CompactTask>,
-    snap_task_handle: Option<JoinHandle<std::result::Result<u32, (u32, String)>>>,
+    snap_task_handle: Option<
+        JoinHandle<
+            std::result::Result<
+                u32,           // epoch_id
+                (u32, String), // epoch_id, err
+            >,
+        >,
+    >,
     buf: Vec<u8>,
     compacted_epoch: Arc<AtomicU32>,
     s3fs: Option<Arc<S3Fs>>,

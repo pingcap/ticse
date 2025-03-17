@@ -186,7 +186,7 @@ impl ObjectStorageWorker {
             Err(err) => {
                 // Disable lightweight backup if init failed.
                 error!("dfs worker init failed, set unhealthy"; "err" => ?err);
-                self.healthy.set_unhealthy(1, "init");
+                self.healthy.set_unhealthy(self.epoch_id, "init");
             }
         }
         while let Ok(task) = self.task_rx.recv() {
@@ -560,7 +560,9 @@ impl ObjectStorageTask {
 }
 
 #[derive(Clone)]
-pub(crate) struct Healthy(Arc<AtomicU32>);
+pub(crate) struct Healthy(
+    Arc<AtomicU32>, // The epoch id DFS worker is healthy starts from.
+);
 
 impl Default for Healthy {
     fn default() -> Self {
@@ -571,6 +573,7 @@ impl Default for Healthy {
 impl Healthy {
     pub(crate) fn set_healthy(&self) {
         RFENGINE_DFS_WORKER_HEALTHY_GAUGE.set(1);
+        self.0.store(0, Ordering::Release);
     }
 
     pub(crate) fn set_unhealthy(&self, current_epoch: u32, ctx: &str) {
@@ -582,7 +585,7 @@ impl Healthy {
     }
 
     pub(crate) fn is_healthy(&self, current_epoch: u32) -> bool {
-        self.0.load(Ordering::Acquire) >= current_epoch
+        current_epoch >= self.0.load(Ordering::Acquire)
     }
 
     pub(crate) fn check_healthy(&self, current_epoch: u32) -> bool {
