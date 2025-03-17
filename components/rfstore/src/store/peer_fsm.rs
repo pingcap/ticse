@@ -735,7 +735,7 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    fn handle_gc_peer_msg(&mut self, msg: &RaftMessage) {
+    pub(crate) fn handle_gc_peer_msg(&mut self, msg: &RaftMessage) {
         let from_epoch = msg.get_region_epoch();
         if !util::is_epoch_stale(self.fsm.peer.region().get_region_epoch(), from_epoch) {
             return;
@@ -1550,7 +1550,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.propose_raft_command(cmd, callback, None);
     }
 
-    fn on_update_schema_file(&mut self, schema_file: SchemaFile) {
+    pub(crate) fn on_update_schema_file(&mut self, schema_file: SchemaFile) {
         if !self.peer.is_leader() {
             return;
         }
@@ -1669,7 +1669,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.propose_change_set(change_set);
     }
 
-    fn on_check_leader(&mut self, shard_ver: u64, callback: Callback) {
+    pub(crate) fn on_check_leader(&mut self, shard_ver: u64, callback: Callback) {
         let mut resp = RaftCmdResponse::default();
         // If the peer is not leader or not applied to current term, return not_leader
         // error. The client should sleep and retry.
@@ -1695,7 +1695,7 @@ impl<'a> PeerMsgHandler<'a> {
         callback.invoke_with_response(resp);
     }
 
-    fn on_ingest_files(&mut self, cs: kvenginepb::ChangeSet, callback: Callback) {
+    pub(crate) fn on_ingest_files(&mut self, cs: kvenginepb::ChangeSet, callback: Callback) {
         if !self.peer.is_leader() {
             let mut resp = RaftCmdResponse::default();
             let header = resp.mut_header();
