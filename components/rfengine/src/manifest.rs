@@ -275,7 +275,7 @@ impl Manifest {
     }
 
     pub(crate) fn next_snapshot_epoch(epoch_id: u32) -> u32 {
-        (epoch_id + 4) / 4
+        (epoch_id + 4) / 4 * 4
     }
 }
 

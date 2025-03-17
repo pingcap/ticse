@@ -190,6 +190,11 @@ impl ObjectStorageWorker {
             }
         }
         while let Ok(task) = self.task_rx.recv() {
+            if let ObjectStorageTask::Close = task {
+                info!("ObjectStorageWorker close");
+                return;
+            }
+
             // If dfs worker is unhealthy, skip handle some tasks and downgrade to disable
             // lightweight backup.
             // Try to recover when receive snapshot task.
@@ -230,10 +235,7 @@ impl ObjectStorageWorker {
                         self.healthy.set_unhealthy(self.epoch_id, "handle flush");
                     }
                 }
-                ObjectStorageTask::Close => {
-                    info!("ObjectStorageWorker close");
-                    return;
-                }
+                ObjectStorageTask::Close => unreachable!(),
             }
         }
     }
@@ -581,7 +583,7 @@ impl Healthy {
         let next_snapshot_epoch = Manifest::next_snapshot_epoch(current_epoch);
         self.0.fetch_max(next_snapshot_epoch, Ordering::Release);
         warn!("dfs worker unhealthy"; "ctx" => ctx,
-            "current" => current_epoch, "next_snapshot" => next_snapshot_epoch);
+            "current_epoch" => current_epoch, "next_snapshot" => next_snapshot_epoch);
     }
 
     pub(crate) fn is_healthy(&self, current_epoch: u32) -> bool {
@@ -591,6 +593,7 @@ impl Healthy {
     pub(crate) fn check_healthy(&self, current_epoch: u32) -> bool {
         let ok = self.is_healthy(current_epoch);
         if ok {
+            info!("dfs worker become healthy"; "epoch" => current_epoch);
             RFENGINE_DFS_WORKER_HEALTHY_GAUGE.set(1);
         }
         ok
