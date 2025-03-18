@@ -27,7 +27,6 @@ use tikv::config::TikvConfig;
 use tikv_util::{
     codec::bytes::encode_bytes,
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
-    info,
 };
 
 use crate::{
