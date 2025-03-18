@@ -526,21 +526,22 @@ impl SchemaManager {
                 checked_version,
                 table_infos.len()
             );
-            debug!("{}: sync schema", keyspace_id; "schema_ver" => schema_version, "tables" => ?table_infos);
+            info!("{}: sync schema", keyspace_id; "schema_ver" => schema_version, "tables" => ?table_infos);
 
-            let old_storage_class_schemas = if let Some(schema_file) = &local_schema_file {
-                schema_file.export_storage_class_schemas()
-            } else {
-                BTreeMap::default()
-            };
+            let old_storage_class_tables = local_schema_file
+                .as_ref()
+                .map(|schema_file| schema_file.tables_with_storage_class());
             // If the old specified storage class becomes unspecified, the storage class is
             // removed from the schema file.
             let need_update_schema = table_infos.iter().any(|ti| {
-                ti.with_required_changes() || old_storage_class_schemas.contains_key(&ti.id)
+                ti.with_required_changes()
+                    || old_storage_class_tables
+                        .as_ref()
+                        .is_some_and(|tables| tables.contains(&ti.id))
             });
             if local_schema_file.is_some() && !need_update_schema {
-                debug!("{}: schema has no required changes, skip", keyspace_id;
-                    "schema_version" => schema_version, "tables" => ?table_infos);
+                info!("{}: schema has no required changes, skip", keyspace_id;
+                    "schema_version" => schema_version, "tables" => ?table_infos, "old_sc_tables" => ?old_storage_class_tables);
                 self.meta_file
                     .add_checked_version(keyspace_id, schema_version);
                 continue;
@@ -558,7 +559,7 @@ impl SchemaManager {
                 "table_infos" => table_infos.len());
             // 3. Build the schema file and upload to S3.
             let schemas = self.build_new_schema(local_schema_file.as_ref(), table_infos);
-            debug!("{}: build new schema", keyspace_id; "schemas" => ?schemas, "cur_schema_ver" => ?cur_schema_version, "schema_ver" => schema_version);
+            info!("{}: build new schema", keyspace_id; "schemas" => ?schemas, "cur_schema_ver" => ?cur_schema_version, "schema_ver" => schema_version);
             if schemas.is_none() {
                 self.meta_file
                     .add_checked_version(keyspace_id, schema_version);
