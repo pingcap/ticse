@@ -563,7 +563,7 @@ impl ObjectStorageTask {
 
 #[derive(Clone)]
 pub(crate) struct Healthy(
-    Arc<AtomicU32>, // The epoch id DFS worker is healthy starts from.
+    Arc<AtomicU32>, // The epoch id since which DFS worker is healthy.
 );
 
 impl Default for Healthy {
