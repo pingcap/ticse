@@ -19,7 +19,9 @@ use tikv_util::Either;
 use crate::{
     table::{
         self,
-        columnar::{builder::new_version_column_info, columnar::Schema, SchemaBuf, VectorIndexDef},
+        columnar::{
+            builder::new_version_column_info, columnar::Schema, SchemaBufBuilder, VectorIndexDef,
+        },
         file::File,
         ChecksumType, DataBound, InnerKey, OwnedInnerKey, NO_COMPRESSION,
     },
@@ -131,51 +133,42 @@ impl SchemaFile {
             } else {
                 None
             };
-            if schema_pb.columns.is_empty() {
-                let mut schema_buf = SchemaBuf::default();
-                schema_buf.table_id = table_id;
-                schema_buf.set_storage_class(property_sc);
-                schema_buf.partitions = partitions.clone();
-                tables.insert(table_id, Schema::new(schema_buf.clone()));
-                // Add partitions to tables.
-                if let Some(partitions) = partitions {
-                    for (partition_id, sc) in partitions {
-                        let partition_schema: Schema =
-                            schema_buf.to_partition_schema(partition_id, sc).into();
-                        tables.insert(partition_id, partition_schema);
-                    }
-                }
-                continue;
-            }
-            let mut columns = Vec::with_capacity(schema_pb.columns.len());
-            for col_data in &schema_pb.columns {
-                let mut column_info = tipb::ColumnInfo::new();
-                column_info.merge_from_bytes(col_data).unwrap();
-                columns.push(column_info);
-            }
-            let handle_column = columns.pop().unwrap();
-            let vector_indexes = schema_pb
-                .vector_indexes
-                .iter()
-                .map(|vec_idx| {
-                    let vec_col = columns
-                        .iter()
-                        .find(|c| c.get_column_id() == vec_idx.col_id)
-                        .unwrap();
-                    VectorIndexDef::from_pb(vec_col.get_column_len() as usize, vec_idx)
-                })
-                .collect();
 
-            let schema_buf = SchemaBuf::new(
-                table_id,
-                handle_column,
-                new_version_column_info(),
-                columns,
-                schema_pb.pk_col_ids,
-                vector_indexes,
-                property_sc,
-                partitions.clone(),
-            );
+            let mut builder = SchemaBufBuilder::new(table_id);
+            builder.storage_class(property_sc);
+            builder.partitions(partitions.clone());
+
+            if !schema_pb.columns.is_empty() {
+                let mut columns = Vec::with_capacity(schema_pb.columns.len());
+                for col_data in &schema_pb.columns {
+                    let mut column_info = tipb::ColumnInfo::new();
+                    column_info.merge_from_bytes(col_data).unwrap();
+                    columns.push(column_info);
+                }
+                let handle_column = columns.pop().unwrap();
+                let vector_indexes = schema_pb
+                    .vector_indexes
+                    .iter()
+                    .map(|vec_idx| {
+                        let vec_col = columns
+                            .iter()
+                            .find(|c| c.get_column_id() == vec_idx.col_id)
+                            .unwrap();
+                        VectorIndexDef::from_pb(vec_col.get_column_len() as usize, vec_idx)
+                    })
+                    .collect();
+
+                builder.columns(
+                    handle_column,
+                    new_version_column_info(),
+                    columns,
+                    schema_pb.pk_col_ids,
+                    vector_indexes,
+                );
+            }
+
+            let schema_buf = builder.build();
+
             // Add partitions to tables.
             if let Some(partitions) = partitions {
                 for (partition_id, sc) in partitions {
@@ -526,7 +519,10 @@ mod tests {
 
     use super::*;
     use crate::table::{
-        columnar::builder::{new_common_handle_column_info, new_int_handle_column_info},
+        columnar::{
+            builder::{new_common_handle_column_info, new_int_handle_column_info},
+            SchemaBuf,
+        },
         file::InMemFile,
     };
 

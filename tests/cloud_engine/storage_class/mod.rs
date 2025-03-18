@@ -201,7 +201,6 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
     client.verify_data_with_ref_store();
 
     // Change IA files to Local files
-    info!("Change IA files to Local files");
     update_schema(&mut client, StorageClass::Unspecified);
     must_wait(
         || {
@@ -281,7 +280,7 @@ fn test_region_split_and_merge_with_storage_class(#[case] partitioned: bool) {
     let mut update_schema =
         |client: &mut ClusterClient, storage_class: StorageClass, backend_table_id: i64| {
             let (table_id, partition_id) = if partitioned {
-                (1 << 20, Some(backend_table_id))
+                (65535, Some(backend_table_id))
             } else {
                 (backend_table_id, None)
             };
