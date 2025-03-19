@@ -1627,6 +1627,8 @@ impl Applier {
         ctx: &mut ApplyContext,
         source: kvenginepb::ChangeSet,
         commit_index: u64,
+        reload_snap: Option<kvenginepb::Snapshot>,
+        shard_use_ia: bool,
     ) {
         self.maybe_pause_for_merge();
         let is_leader = self.is_leader();
@@ -1640,8 +1642,14 @@ impl Applier {
         let encryption_key = self.encryption_key.clone();
         std::thread::spawn(move || {
             tikv_util::set_current_region(source.shard_id);
-            let res =
-                engine.prepare_change_set(source, !is_leader, false, None, None, encryption_key);
+            let res = engine.prepare_change_set(
+                source,
+                !is_leader,
+                shard_use_ia,
+                reload_snap,
+                None,
+                encryption_key,
+            );
             router.send(
                 region_id,
                 PeerMsg::PrepareCommitMergeResult(res, commit_index),
@@ -1834,8 +1842,16 @@ impl Applier {
             ApplyMsg::PrepareCommitMerge {
                 source,
                 commit_index,
+                reload_snap,
+                shard_use_ia,
             } => {
-                self.handle_prepare_commit_merge(ctx, source, commit_index);
+                self.handle_prepare_commit_merge(
+                    ctx,
+                    source,
+                    commit_index,
+                    reload_snap,
+                    shard_use_ia,
+                );
             }
             ApplyMsg::ResumeCommitMerge {
                 source,

@@ -1952,7 +1952,7 @@ impl<'a> PreprocessRef<'a> {
         // `shard_use_ia` and applied normally.
         let reload_snap =
             if !cs.get_property_key().is_empty() && cs.get_property_key() == STORAGE_CLASS_KEY {
-                shard_meta.collect_files_for_storage_class(&cs)
+                shard_meta.collect_files_for_storage_class()
             } else {
                 None
             };
@@ -2338,9 +2338,24 @@ impl<'a> PreprocessRef<'a> {
             PeerState::Tombstone,
             Some(merge_state),
         );
+
+        let source_sc = source_meta.get_storage_class();
+        let target_sc = new_meta.get_storage_class();
+        let reload_snap = if source_sc != target_sc {
+            let reload_snap = source_meta.collect_files_for_storage_class();
+            warn!("{} preprocess_commit_merge: storage class mismatch", self.tag();
+                "source" => ?source_sc, "target" => ?target_sc, "reload_snap" => ?reload_snap);
+            reload_snap
+        } else {
+            None
+        };
+        let shard_use_ia = new_meta.use_ia();
+
         let apply_msg = ApplyMsg::PrepareCommitMerge {
             source,
             commit_index: entry.index,
+            reload_snap,
+            shard_use_ia,
         };
         ctx.apply_msgs.msgs.push(apply_msg);
     }
