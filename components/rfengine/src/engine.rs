@@ -199,6 +199,7 @@ impl RfEngineCore {
             compression_threshold,
             compacted_epoch.clone(),
             writer_type,
+            cfg.write_throttle_duration.0,
         );
 
         let dfs_worker_healthy = dfs_worker::Healthy::default();
@@ -228,6 +229,7 @@ impl RfEngineCore {
                     compression_threshold,
                     compacted_epoch.clone(),
                     WriterType::Async,
+                    cfg.write_throttle_duration.0,
                 );
                 async_wal_writer.open_file(manifest.epoch_id + 1, async_offset)?;
                 Some(async_wal_writer)
@@ -270,6 +272,7 @@ impl RfEngineCore {
                 async_wal_writer,
                 lightweight_backup_config,
                 dfs_worker_healthy,
+                cfg.compact_wal_sync_concurrency,
             );
             let join_handle = thread::spawn(move || worker.run());
             en.worker_handle.lock().unwrap().handle = Some(join_handle);
