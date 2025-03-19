@@ -6,7 +6,9 @@ use std::{
     collections::HashMap,
     fmt::{Display, Formatter},
     fs,
+    fs::File,
     io::{Read, Seek, SeekFrom, Write},
+    mem,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -61,7 +63,14 @@ pub(crate) struct CompactWorker {
     dir: PathBuf,
     manifest: Manifest,
     task_rx: Receiver<CompactTask>,
-    snap_task_handle: Option<JoinHandle<std::result::Result<u32, String>>>,
+    snap_task_handle: Option<
+        JoinHandle<
+            std::result::Result<
+                u32,           // epoch_id
+                (u32, String), // epoch_id, err
+            >,
+        >,
+    >,
     buf: Vec<u8>,
     compacted_epoch: Arc<AtomicU32>,
     s3fs: Option<Arc<S3Fs>>,
@@ -70,6 +79,9 @@ pub(crate) struct CompactWorker {
     // Used to cache small rlogs to reduce disk IO when taking snapshot.
     rlog_cache: RlogCache,
     healthy: Healthy,
+
+    sync_concurrency: usize,
+    files_to_sync: Vec<File>,
 }
 
 impl CompactWorker {
@@ -81,6 +93,7 @@ impl CompactWorker {
         lightweight_backup_cfg: Option<&LightweightBackupConfig>,
         s3fs: Option<Arc<S3Fs>>,
         healthy: Healthy,
+        sync_concurrency: usize,
     ) -> Self {
         // Create new thread for object storage worker if lightweight backup enabled.
         let rlog_cache = if let Some(config) = lightweight_backup_cfg {
@@ -100,6 +113,8 @@ impl CompactWorker {
             last_snap_epoch_id: 0,
             rlog_cache,
             healthy,
+            sync_concurrency,
+            files_to_sync: vec![],
         }
     }
 
@@ -223,6 +238,7 @@ impl CompactWorker {
             }
             change_set.mut_peers().push(peer_meta_pb);
         }
+        self.sync_files();
         let _ = file_system::sync_dir(self.dir.as_path());
 
         self.manifest.handle_compaction(change_set)?;
@@ -271,7 +287,8 @@ impl CompactWorker {
         }
         let mut file = fs::File::create(filename)?;
         file.write_all(&self.buf)?;
-        file.sync_data()?;
+        // delay the files_to_sync to sync files in parallel.
+        self.files_to_sync.push(file);
         let mut file = rfenginepb::RaftLogFile::default();
         file.first_index = first;
         file.last_index = last;
@@ -286,10 +303,11 @@ impl CompactWorker {
         self.try_join_snap_task();
         let engine_id = self.manifest.get_engine_id();
         if self.has_unfinished_snap_task() {
-            self.healthy.set_unhealthy();
+            self.healthy
+                .set_unhealthy(self.manifest.epoch_id, "snapshot task unfinished");
             warn!("{}: snapshot task unfinished", engine_id);
         }
-        if !self.healthy.is_healthy() {
+        if !self.healthy.check_healthy(self.manifest.epoch_id) {
             warn!("{}: skip unhealthy snapshot backup", engine_id);
             return;
         }
@@ -306,7 +324,8 @@ impl CompactWorker {
                 engine_id,
                 rlog_obj_res.unwrap_err()
             );
-            self.healthy.set_unhealthy();
+            self.healthy
+                .set_unhealthy(self.manifest.epoch_id, "create snapshot rlog");
             return;
         }
         let rlog_obj = rlog_obj_res.unwrap();
@@ -338,8 +357,8 @@ impl CompactWorker {
             .spawn_wrapper(move || {
                 for obj in [meta_obj, rlog_obj] {
                     if let Err(err) = s3fs.put_objects(vec![obj]) {
-                        error!("{} put snapshot object failed", engine_id; "err" => ?err);
-                        return Err(err);
+                        error!("{} put snapshot object failed", engine_id; "err" => ?err, "epoch" => epoch_id);
+                        return Err((epoch_id, err));
                     }
                 }
                 Ok(epoch_id)
@@ -360,8 +379,8 @@ impl CompactWorker {
                 Ok(epoch_id) => {
                     self.last_snap_epoch_id = epoch_id;
                 }
-                Err(err) => {
-                    self.healthy.set_unhealthy();
+                Err((epoch_id, err)) => {
+                    self.healthy.set_unhealthy(epoch_id, "join snapshot task");
                     let engine_id = self.manifest.get_engine_id();
                     error!("{} joined snapshot task failed {:?}", engine_id, err);
                 }
@@ -647,6 +666,35 @@ impl CompactWorker {
             }
             backup_callback(task, Ok(backup_meta), "incr_success", ob_start_time);
         });
+    }
+
+    fn sync_files(&mut self) {
+        if self.files_to_sync.is_empty() {
+            return;
+        }
+        let group_size = (self.files_to_sync.len() / self.sync_concurrency) + 1;
+        let mut group_files = vec![];
+        let mut join_handles = vec![];
+        for file in self.files_to_sync.drain(..) {
+            group_files.push(file);
+            if group_files.len() == group_size {
+                let files = mem::take(&mut group_files);
+                let handle = thread::spawn(|| {
+                    for file in files {
+                        file.sync_data().unwrap()
+                    }
+                });
+                join_handles.push(handle);
+            }
+        }
+        if !group_files.is_empty() {
+            for file in group_files {
+                file.sync_data().unwrap()
+            }
+        }
+        for handle in join_handles {
+            handle.join().unwrap();
+        }
     }
 }
 
@@ -975,6 +1023,7 @@ mod tests {
             None,
             None,
             dfs_worker::Healthy::default(),
+            1,
         );
         worker.rlog_cache = if with_cache {
             RlogCache::new(RANDOM_STR_MAX_LEN * 80, RANDOM_STR_MAX_LEN / 2)
@@ -1103,6 +1152,7 @@ mod tests {
             None,
             None,
             dfs_worker::Healthy::default(),
+            1,
         );
         worker.rlog_cache = if with_cache {
             RlogCache::new(RANDOM_STR_MAX_LEN * 100 * 5, RANDOM_STR_MAX_LEN * 100 / 2)
@@ -1193,6 +1243,7 @@ mod tests {
             1024,
             AtomicU32::new(cs.epoch_id + 1).into(),
             WriterType::Sync,
+            cfg.write_throttle_duration.0,
         );
         wal_writer.open_file(cs.epoch_id + 1, 0).unwrap();
         // checksum inner should succeeds.

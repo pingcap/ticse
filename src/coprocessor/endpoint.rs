@@ -986,7 +986,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     } else {
         None
     };
-    let req_ctx: ReqContext;
+    let mut req_ctx: ReqContext;
     let mut handler = match req.get_tp() {
         REQ_TYPE_DAG => {
             let mut dag = DagRequest::default();
@@ -1020,6 +1020,9 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 cache_match_version,
                 PerfLevel::Uninitialized,
             );
+            // FIXME: Fix the `Locked` error of async commit.
+            req_ctx.bypass_locks = TsSet::All;
+
             let data_version = snap.ext().get_data_version();
             let store = CloudStore::new(
                 snap,
@@ -1261,6 +1264,10 @@ macro_rules! make_error_response_common {
                 $tag = "overload_protection";
                 $resp.set_other_error($e.to_string());
             }
+            Error::RemoteNetwork(_) => {
+                $tag = "remote_network";
+                $resp.set_other_error($e.to_string());
+            }
             Error::Other(_) => {
                 $tag = "other";
                 warn!("unexpected other error encountered processing coprocessor task";
@@ -1282,7 +1289,7 @@ fn make_error_batch_response(batch_resp: &mut coppb::StoreBatchTaskResponse, e: 
     make_error_response_common!(batch_resp, tag, e);
 }
 
-fn make_error_response(e: Error) -> coppb::Response {
+pub fn make_error_response(e: Error) -> coppb::Response {
     debug!(
         "error-response";
         "err" => %e
@@ -1324,6 +1331,10 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
         }
         Error::OverloadProtection(_) => {
             tag = "overload_protection";
+            resp.set_other_error(e.to_string());
+        }
+        Error::RemoteNetwork(_) => {
+            tag = "remote_network";
             resp.set_other_error(e.to_string());
         }
         Error::Other(_) => {

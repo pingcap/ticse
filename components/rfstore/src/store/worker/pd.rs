@@ -17,7 +17,7 @@ use engine_traits::{CfNamesExt, MiscExt};
 #[cfg(feature = "failpoints")]
 use fail::fail_point;
 use futures::{compat::Future01CompatExt, FutureExt};
-use kvengine::GLOBAL_SHARD_END_KEY;
+use kvengine::{context::IaCtx, GLOBAL_SHARD_END_KEY};
 use kvproto::{
     metapb,
     metapb::Region,
@@ -823,6 +823,9 @@ impl PdRunner {
         store_info
             .kv_engine
             .notify_memtables_size(kv_engine_stats.mem_tables_size);
+        if let IaCtx::Enabled(mgr, _) = store_info.kv_engine.ia_ctx() {
+            mgr.notify_total_data_size(kv_engine_stats.ia.data_size);
+        }
         for &id_ver in &kv_engine_stats.ready_destroy_range_shards {
             store_info.kv_engine.trigger_compact(id_ver);
         }
@@ -844,6 +847,13 @@ impl PdRunner {
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "table_filter"])
             .set(kv_engine_stats.in_mem_filter_size as i64);
+
+        STORE_ENGINE_SIZE_GAUGE_VEC
+            .with_label_values(&["kv", "ia"])
+            .set(kv_engine_stats.ia.data_size as i64);
+        STORE_ENGINE_SIZE_GAUGE_VEC
+            .with_label_values(&["kv", "ia_kv"])
+            .set(kv_engine_stats.ia.kv_size as i64);
 
         let rf_engine_stats = store_info.rf_engine.get_engine_stats();
         STORE_ENGINE_SIZE_GAUGE_VEC

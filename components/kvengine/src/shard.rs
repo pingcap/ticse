@@ -88,8 +88,11 @@ pub struct Shard {
     pub(crate) estimated_kv_size: AtomicU64,
 
     pub(crate) sst_max_ts: AtomicU64, // the max_ts of sst files (mem-tables excluded)
-    pub(crate) tombs: AtomicU64,      // number of tombstone entries
-    pub(crate) entries_write_cf: AtomicU64, // number of entries in WRITE_CF
+
+    // Used for tombstone gc. Stats are collected from WRITE_CF & level 2+ only.
+    pub(crate) lv2plus_max_ts: AtomicU64, // the max_ts of sst files
+    pub(crate) lv2plus_tombs: AtomicU64,  // number of tombstone entries
+    pub(crate) lv2plus_entries_write_cf: AtomicU64, // number of entries in WRITE_CF
 
     // meta_seq is the raft log index of the applied change set.
     // Because change set are applied in the worker thread, the value is usually smaller
@@ -208,8 +211,9 @@ impl Shard {
             max_ts: Default::default(),
             estimated_kv_size: Default::default(),
             sst_max_ts: Default::default(),
-            tombs: Default::default(),
-            entries_write_cf: Default::default(),
+            lv2plus_max_ts: Default::default(),
+            lv2plus_tombs: Default::default(),
+            lv2plus_entries_write_cf: Default::default(),
             meta_seq: Default::default(),
             write_sequence: Default::default(),
             snap_version: Default::default(),
@@ -480,6 +484,7 @@ impl Shard {
                         fm.file_type,
                         fm.table_meta_off as u64,
                         data_dir.deref(),
+                        opts,
                         ia_mgr,
                     )
                     .await?;
@@ -559,8 +564,13 @@ impl Shard {
             std::cmp::max(lv_stats.max_ts, data.get_mem_table_max_ts()),
         );
         store_u64(&self.estimated_kv_size, lv_stats.kv_size);
-        store_u64(&self.tombs, lv_stats.tombs);
-        store_u64(&self.entries_write_cf, lv_stats.entries_write_cf);
+
+        store_u64(&self.lv2plus_max_ts, lv_stats.lv2plus_max_ts);
+        store_u64(&self.lv2plus_tombs, lv_stats.lv2plus_tombs);
+        store_u64(
+            &self.lv2plus_entries_write_cf,
+            lv_stats.lv2plus_entries_write_cf,
+        );
 
         data.refresh_for_limiter(&self.tag());
     }
@@ -1200,17 +1210,22 @@ impl Shard {
             return false;
         }
 
-        let sst_max_ts = self.sst_max_ts.load(Ordering::Relaxed);
-        if sst_max_ts > safe_ts {
+        let lv2plus_max_ts = self.lv2plus_max_ts.load(Ordering::Relaxed);
+        if lv2plus_max_ts > safe_ts {
             return false;
         }
 
-        let tombs = self.tombs.load(Ordering::Relaxed);
+        let tombs = self.lv2plus_tombs.load(Ordering::Relaxed);
         if tombs < self.opt.compaction_tombs_count {
             return false;
         }
 
-        let write_entries = self.entries_write_cf.load(Ordering::Relaxed);
+        let write_entries = self.lv2plus_entries_write_cf.load(Ordering::Relaxed);
+        if write_entries < tombs {
+            // To handle the corner case that entries & tombs are not consistent.
+            return false;
+        }
+
         let tombs_ratio = tombs as f64 / write_entries as f64;
         if tombs_ratio >= self.opt.compaction_tombs_ratio && !self.get_data().has_unconverted_l0s()
         {
@@ -1218,6 +1233,10 @@ impl Shard {
             if priority.is_some() {
                 return false;
             }
+
+            info!("{} trigger major compaction for tombstones", self.tag();
+                "tombs" => tombs, "write_entries" => write_entries, "ratio" => tombs_ratio,
+                "max_ts" => lv2plus_max_ts, "safe_ts" => safe_ts);
             *priority = Some(CompactionPriority::Major { score: tombs_ratio });
             return true;
         }
@@ -1629,6 +1648,11 @@ impl ShardData {
             }),
         }
     }
+
+    #[inline]
+    pub fn can_use_ia(cf: usize, level: usize) -> bool {
+        cf == WRITE_CF && level > 0
+    }
 }
 
 pub(crate) struct ShardDataCore {
@@ -1687,7 +1711,7 @@ impl ShardDataCore {
         }
         let mut is_sync: Option<bool> = None;
         self.for_each_level(|cf, lh| {
-            if !Self::can_use_ia(cf, lh) {
+            if !ShardData::can_use_ia(cf, lh.level) {
                 for tbl in lh.tables.iter() {
                     files.push(tbl.id())
                 }
@@ -1769,11 +1793,6 @@ impl ShardDataCore {
         }
     }
 
-    #[inline]
-    fn can_use_ia(cf: usize, _lv: &LevelHandler) -> bool {
-        cf == WRITE_CF
-    }
-
     pub(crate) fn for_each_columnar_level<F>(&self, mut f: F)
     where
         F: FnMut(&ColumnarLevel) -> bool, // stopped
@@ -1839,14 +1858,10 @@ impl ShardDataCore {
                 stats.data_size += l0.size();
                 stats.entries += l0.entries();
                 stats.kv_size += l0.kv_size();
-                stats.tombs += l0.tombs();
-                stats.entries_write_cf += l0.entries_write_cf();
             } else {
                 stats.data_size += l0.size() / 2;
                 stats.entries += l0.entries() / 2;
                 stats.kv_size += l0.kv_size() / 2;
-                stats.tombs += l0.tombs() / 2;
-                stats.entries_write_cf += l0.entries_write_cf() / 2;
             }
             stats.max_ts = cmp::max(stats.max_ts, l0.max_ts());
         });
@@ -1862,8 +1877,11 @@ impl ShardDataCore {
                 stats.entries += tbl.entries as u64 / 2;
                 if cf == WRITE_CF {
                     stats.kv_size += tbl.kv_size / 2;
-                    stats.tombs += tbl.tombs as u64 / 2;
-                    stats.entries_write_cf += tbl.entries as u64 / 2;
+                    if level.level >= 2 {
+                        stats.lv2plus_max_ts = cmp::max(stats.lv2plus_max_ts, tbl.max_ts);
+                        stats.lv2plus_tombs += tbl.tombs as u64 / 2;
+                        stats.lv2plus_entries_write_cf += tbl.entries as u64 / 2;
+                    }
                 }
             } else {
                 stats.data_size += tbl.size();
@@ -1871,8 +1889,11 @@ impl ShardDataCore {
                 stats.entries += tbl.entries as u64;
                 if cf == WRITE_CF {
                     stats.kv_size += tbl.kv_size;
-                    stats.tombs += tbl.tombs as u64;
-                    stats.entries_write_cf += tbl.entries as u64;
+                    if level.level >= 2 {
+                        stats.lv2plus_max_ts = cmp::max(stats.lv2plus_max_ts, tbl.max_ts);
+                        stats.lv2plus_tombs += tbl.tombs as u64;
+                        stats.lv2plus_entries_write_cf += tbl.entries as u64;
+                    }
                 }
             }
             stats.max_ts = cmp::max(stats.max_ts, tbl.max_ts);
@@ -1950,17 +1971,14 @@ impl ShardDataCore {
         if self.schema_file.is_none() {
             return false;
         }
-        let schema_table_ids = self.schema_file.as_ref().unwrap().export_schemas();
+
         let (min_table_id, max_table_id) = get_table_id_from_data_bound(self.data_bound());
-        let mut has_overlap = false;
-        for (table_id, table_schema) in schema_table_ids {
-            if table_schema.with_columnar() && table_id >= min_table_id && table_id <= max_table_id
-            {
-                has_overlap = true;
-                break;
-            }
-        }
-        if !has_overlap {
+        if !self
+            .schema_file
+            .as_ref()
+            .unwrap()
+            .overlap_columnar_table_ids(min_table_id, max_table_id)
+        {
             return false;
         }
 
@@ -2334,26 +2352,6 @@ impl Properties {
     pub fn apply_pb(self, props: &kvenginepb::Properties) -> Self {
         let keys = props.get_keys();
         let vals = props.get_values();
-        for i in 0..keys.len() {
-            let key = &keys[i];
-            let val = &vals[i];
-            self.set(key, val.as_slice());
-        }
-        self
-    }
-
-    pub fn to_schema_pb(&self) -> kvenginepb::Schema {
-        let mut schema = kvenginepb::Schema::new();
-        self.m.iter().for_each(|r| {
-            schema.keys.push(r.key().clone());
-            schema.values.push(r.value().to_vec());
-        });
-        schema
-    }
-
-    pub fn apply_schema_pb(self, schema: &kvenginepb::Schema) -> Self {
-        let keys = schema.get_keys();
-        let vals = schema.get_values();
         for i in 0..keys.len() {
             let key = &keys[i];
             let val = &vals[i];

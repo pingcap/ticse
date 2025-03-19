@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use bstr::ByteSlice;
 use bytes::{Buf, Bytes};
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
+use fail::fail_point;
 use farmhash::fingerprint64;
 use futures::StreamExt;
 use http::{header::CONTENT_RANGE, StatusCode};
@@ -132,14 +133,24 @@ impl S3FsCore {
             let https_connector = HttpsConnector::new_with_connector(http_connector);
             let http_client = HttpClient::from_connector_with_config(https_connector, config);
             if key_id.is_empty() {
-                rusoto_core::Client::new_with(default_provider, http_client)
+                if endpoint.contains(aliyun::DOMAIN_STRING) {
+                    let ali_provider = aliyun::new_credential_provider().unwrap();
+                    rusoto_core::Client::new_with(ali_provider, http_client)
+                } else {
+                    rusoto_core::Client::new_with(default_provider, http_client)
+                }
             } else {
                 rusoto_core::Client::new_with(static_provider, http_client)
             }
         } else {
             let http_client = HttpClient::from_connector_with_config(http_connector, config);
             if key_id.is_empty() {
-                rusoto_core::Client::new_with(default_provider, http_client)
+                if endpoint.contains(aliyun::DOMAIN_STRING) {
+                    let ali_provider = aliyun::new_credential_provider().unwrap();
+                    rusoto_core::Client::new_with(ali_provider, http_client)
+                } else {
+                    rusoto_core::Client::new_with(default_provider, http_client)
+                }
             } else {
                 rusoto_core::Client::new_with(static_provider, http_client)
             }
@@ -658,6 +669,14 @@ impl S3FsCore {
         storage_class: Option<&str>,
         checksum: Option<u32>, // checksum saved in big-endian order
     ) -> crate::dfs::Result<()> {
+        fail_point!(
+            "s3fs_put_wal_chunks_error",
+            key.contains("wal_chunks"),
+            |_| Err(Error::Other(
+                "s3fs_put_wal_chunks_error failpoint".to_string(),
+            ))
+        );
+
         let mut retry_cnt = 0;
         let start_time = Instant::now();
         let data_len = data.len();

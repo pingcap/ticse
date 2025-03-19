@@ -77,6 +77,7 @@ impl ServiceWorker {
         compacted_epoch: Arc<AtomicU32>,
         lightweight_backup_config: Option<LightweightBackupConfig>,
         healthy: Healthy,
+        compact_wal_sync_concurrency: usize,
     ) -> Self {
         let s3fs = lightweight_backup_config.as_ref().map(|cfg| {
             let s3fs = kvengine::dfs::S3Fs::new_from_config(cfg.dfs_config.clone());
@@ -92,6 +93,7 @@ impl ServiceWorker {
             lightweight_backup_config.as_ref(),
             s3fs.clone(),
             healthy.clone(),
+            compact_wal_sync_concurrency,
         );
         let handle = std::thread::Builder::new()
             .name("compact-wal-worker".to_string())
@@ -330,7 +332,9 @@ impl ServiceWorker {
                 Instant::now(),
             );
         }
-        if !self.dfs_worker_healthy.is_healthy() {
+        let async_writer = self.async_wal_writer.as_ref().unwrap();
+
+        if !self.dfs_worker_healthy.is_healthy(async_writer.epoch_id) {
             return backup_callback(
                 task,
                 Err("dfs worker unhealthy".to_string()),
@@ -339,7 +343,6 @@ impl ServiceWorker {
             );
         }
 
-        let async_writer = self.async_wal_writer.as_ref().unwrap();
         let mut backup_meta = StoreBackupMeta::default();
         backup_meta.set_store_id(self.engine_id.load(Ordering::SeqCst));
         backup_meta.set_epoch(async_writer.epoch_id);

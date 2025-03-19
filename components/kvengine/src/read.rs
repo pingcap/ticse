@@ -1372,23 +1372,29 @@ impl SnapAccessCore {
     }
 
     pub fn new_schema_from_columns(&self, table_id: i64, columns: &[ColumnInfo]) -> Option<Schema> {
+        if !self.read_columnar || !self.data.columnar_table_ids.contains(&table_id) {
+            return None;
+        }
         let schema_file = self.data.schema_file.as_ref()?;
         let table_schema = schema_file.get_table(table_id)?;
         if !table_schema.with_columnar() {
             return None;
         }
-        let mut schema_buf = SchemaBuf {
+        let columns = columns
+            .iter()
+            .filter(|c| !c.get_pk_handle() && c.get_column_id() != HANDLE_COL_ID as i64)
+            .cloned()
+            .collect::<Vec<_>>();
+        let schema_buf = SchemaBuf::new(
             table_id,
-            handle_column: table_schema.handle_column.clone(),
-            version_column: table_schema.version_column.clone(),
-            columns: columns.to_vec(),
-            pk_col_ids: table_schema.pk_col_ids.clone(),
-            vector_indexes: table_schema.vector_indexes.clone(),
-            properties: table_schema.properties.clone(),
-        };
-        schema_buf
-            .columns
-            .retain(|c| !c.get_pk_handle() && c.get_column_id() != HANDLE_COL_ID as i64);
+            table_schema.handle_column.clone(),
+            table_schema.version_column.clone(),
+            columns,
+            table_schema.pk_col_ids.clone(),
+            table_schema.vector_indexes.clone(),
+            table_schema.get_storage_class(),
+            None,
+        );
         Some(Schema::new(schema_buf))
     }
 
@@ -1399,9 +1405,6 @@ impl SnapAccessCore {
         scan_ctx: Option<&TableScanCtx>,
         read_ts: u64,
     ) -> Option<ColumnarMvccReader> {
-        if !self.data.columnar_table_ids.contains(&table_id) || !self.read_columnar {
-            return None;
-        }
         let schema = self.new_schema_from_columns(table_id, columns)?;
         let filter_op = scan_ctx.map(|ctx| ctx.to_filter_operator());
         let mut readers = self.collect_column_row_readers(&schema);
