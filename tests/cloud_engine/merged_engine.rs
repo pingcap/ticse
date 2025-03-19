@@ -88,7 +88,9 @@ fn test_merged_engine_once() {
         security_config: Arc::new(cluster.get_node_config(node_ids[0]).security.clone()),
     };
     let mut merged_engine = MergedEngine::new(ctx.clone(), backup_meta.clone()).unwrap();
-    merged_engine.load_keyspaces(vec![keyspace_id]).unwrap();
+    merged_engine
+        .set_keyspace_states(keyspace_id, vec![0].into())
+        .unwrap();
     let merged_kv = merged_engine.get_kv();
     let all_shards = merged_kv.get_all_shard_id_vers();
     assert_eq!(all_shards.len(), 2);

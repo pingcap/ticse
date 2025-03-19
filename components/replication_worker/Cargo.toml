@@ -17,6 +17,7 @@ kvengine = { workspace = true }
 kvproto = { workspace = true }
 merged_engine = { workspace = true }
 native_br = { workspace = true }
+nix = "0.24"
 pd_client = { workspace = true }
 resolved_ts = { workspace = true }
 rfengine = { workspace = true }

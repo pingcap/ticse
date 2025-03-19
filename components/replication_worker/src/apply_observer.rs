@@ -1,10 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::{HashMap, HashSet},
-    mem,
-    sync::{Arc, RwLock},
-};
+use std::collections::HashMap;
 
 use api_version::ApiV2;
 use kvengine::{UserMeta, WriteBatch, LOCK_CF, WRITE_CF};
@@ -24,19 +20,8 @@ pub(crate) struct CdcApplyObserver {
 
 #[derive(Default)]
 pub struct RegionEvents {
-    pub(crate) region_version: u64,
     pub(crate) events: Vec<cdcpb::Event>,
     pub(crate) tracked_locks: Vec<(Vec<u8>, u64)>,
-}
-
-impl RegionEvents {
-    pub fn new(region_version: u64) -> Self {
-        Self {
-            region_version,
-            events: Vec::new(),
-            tracked_locks: Vec::new(),
-        }
-    }
 }
 
 impl CdcApplyObserver {
@@ -64,11 +49,11 @@ impl CdcApplyObserver {
 }
 
 impl ApplyObserver for CdcApplyObserver {
-    fn on_apply(&mut self, region_id: u64, region_version: u64, log_index: u64, wb: &WriteBatch) {
+    fn on_apply(&mut self, region_id: u64, _region_version: u64, log_index: u64, wb: &WriteBatch) {
         let events = self
             .region_events
             .entry(region_id)
-            .or_insert_with(|| RegionEvents::new(region_version));
+            .or_insert_with(|| RegionEvents::default());
         let mut event = cdcpb::Event::new();
         event.set_index(log_index);
         event.set_region_id(region_id);
@@ -134,7 +119,7 @@ impl ApplyObserver for CdcApplyObserver {
         &mut self,
         region_id: u64,
         region_version: u64,
-        log_index: u64,
+        _log_index: u64,
         admin: &AdminRequest,
     ) {
         if admin.has_splits()

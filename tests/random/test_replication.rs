@@ -12,7 +12,6 @@ use test_cloud_server::{
     must_wait,
     oss::prepare_dfs,
     tidb::{PdServerMode, StartTidbOptions, TidbCluster, PD_CLIENT_UPDATE_INTERVAL},
-    util::get_keyspace_split_keys,
     ServerClusterBuilder,
 };
 use test_pd_client::PdWrapper;
@@ -112,10 +111,10 @@ fn test_replication_worker() {
     rep_config.merged_engine.mem_table_size = ReadableSize::kb(16);
     let mut rep_worker = ReplicationWorker::new(
         cluster.get_pure_pd_client(),
-        s3fs,
-        rep_dir,
+        s3fs.clone(),
+        rep_dir.clone(),
         cluster.get_node_config(node_ids[0]).security.clone(),
-        rep_config,
+        rep_config.clone(),
     )
     .unwrap();
     let scheduler = rep_worker.scheduler();
@@ -181,6 +180,23 @@ fn test_replication_worker() {
         10,
         || "wait for region merge".into(),
     );
+
+    scheduler.schedule(CdcMsg::Stop);
+    thread::sleep(Duration::from_secs(1));
+
+    // restart the replication worker.
+    let mut rep_worker = ReplicationWorker::new(
+        cluster.get_pure_pd_client(),
+        s3fs,
+        rep_dir,
+        cluster.get_node_config(node_ids[0]).security.clone(),
+        rep_config,
+    )
+    .unwrap();
+    let scheduler = rep_worker.scheduler();
+    thread::spawn(move || {
+        rep_worker.run();
+    });
     for i in 4..=8 {
         let sql = format!("delete from `{table_name}` where id = {i}");
         block_on(sqlx::query(&sql).execute(&pool)).unwrap();

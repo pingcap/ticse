@@ -6345,6 +6345,7 @@ dependencies = [
  "kvproto",
  "merged_engine",
  "native_br",
+ "nix 0.24.3",
  "pd_client",
  "resolved_ts",
  "rfengine",

@@ -230,7 +230,7 @@ impl MergedEngine {
                 &ctx,
                 &kv,
                 recover_handler.clone(),
-                manifest.keyspace_ids.clone(),
+                &manifest.keyspace_states,
             )
         })?;
 
@@ -253,21 +253,33 @@ impl MergedEngine {
         })
     }
 
-    pub fn load_keyspaces(&mut self, keyspace_ids: Vec<u32>) -> Result<()> {
-        let mut new_keyspaces = HashSet::new();
-        for keyspace_id in keyspace_ids {
-            if self.manifest.add_keyspace_id(keyspace_id) {
-                new_keyspaces.insert(keyspace_id);
-            }
+    pub fn set_keyspace_states(&mut self, keyspace_id: u32, states: Bytes) -> Result<()> {
+        let old = self
+            .manifest
+            .set_keyspace_states(keyspace_id, states.clone());
+        if old == Some(states.clone()) {
+            return Ok(()); // no change
         }
-        info!("load keyspaces {:?}", new_keyspaces);
-        self.manifest.persist()?;
-        Self::load_shards(
-            &self.ctx,
-            &self.kv,
-            self.recover_handler.clone(),
-            new_keyspaces,
-        )
+        if old.is_none() {
+            info!("load keyspace {:?}", keyspace_id);
+            let mut states_map = HashMap::new();
+            states_map.insert(keyspace_id, states);
+            Self::load_shards(
+                &self.ctx,
+                &self.kv,
+                self.recover_handler.clone(),
+                &states_map,
+            )?;
+        }
+        self.manifest.persist()
+    }
+
+    pub fn get_keyspaces(&self) -> Vec<u32> {
+        self.manifest.keyspace_states.keys().cloned().collect()
+    }
+
+    pub fn get_keyspace_states(&self, keyspace_id: u32) -> Option<Bytes> {
+        self.manifest.keyspace_states.get(&keyspace_id).cloned()
     }
 
     pub fn get_router(&self) -> RaftRouter {
@@ -278,13 +290,13 @@ impl MergedEngine {
         ctx: &MergedEngineContext,
         kv: &kvengine::Engine,
         mut recoverer: RecoverHandler,
-        keyspace_ids: HashSet<u32>,
+        keyspace_ids: &HashMap<u32, Bytes>,
     ) -> Result<()> {
         let engine_id = ctx.config.merged_store_id;
         let mut metas = HashMap::new();
         recoverer.iterate(|cs| {
             let meta = ShardMeta::new(engine_id, &cs);
-            if keyspace_ids.contains(&meta.range.keyspace_id) {
+            if keyspace_ids.contains_key(&meta.range.keyspace_id) {
                 info!("load keyspace insert cs {:?}", cs);
                 metas.insert(meta.id, meta);
             }
@@ -694,6 +706,7 @@ impl MergedEngine {
         destroyed_regions: &mut HashSet<u64>,
         prepared_msgs: &mut HashMap<u64, Vec<(u64, Box<PeerMsg>)>>,
     ) -> Result<()> {
+        info!("sync merged for regions {:?}", updated_regions);
         let mut update_queue = VecDeque::from(updated_regions.to_vec());
         let merged_store_id = self.ctx.config.merged_store_id;
         let mut merged_wb = rfengine::WriteBatch::new();
@@ -784,8 +797,6 @@ impl MergedEngine {
                             source.shard_id,
                             TRUNCATE_ALL_INDEX,
                         );
-                        // the source must have been applied already, we can remove it now.
-                        self.kv.remove_shard(source.shard_id);
                     }
                 }
                 entries.push(entry);
