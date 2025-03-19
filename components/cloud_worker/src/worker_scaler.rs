@@ -64,13 +64,13 @@ pub const LOAD_DATA_WORKER_WORKER_NUM_ENV: &str = "TIKV_LOAD_DATA_WORKER_WORKER_
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
-struct StsConfig {
+pub struct StsConfig {
     // The following fields are used to generate sts.
-    core_num: f64,
-    storage_size_gb: usize,
-    enable_node_group: bool,
+    pub core_num: f64,
+    pub storage_size_gb: usize,
+    pub enable_node_group: bool,
     // The following fields are used to configure the load-data-worker.
-    worker_num: usize,
+    pub worker_num: usize,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -117,9 +117,25 @@ impl WorkerScalerConfig {
         format!("{}={}", K8S_LABEL_NAME, self.name)
     }
 
-    fn merge_sts_configs(&mut self, mut sts_configs: HashMap<usize, StsConfig>) {
-        for (k, v) in sts_configs {
-            self.sts_configs.entry(k).or_insert(v);
+    fn merge_sts_configs(&mut self, sts_configs: HashMap<usize, StsConfig>) {
+        for (k, sts_config) in sts_configs {
+            self.sts_configs
+                .entry(k)
+                .and_modify(|cur| {
+                    if cur.core_num == 0.0 {
+                        cur.core_num = sts_config.core_num;
+                    }
+                    if cur.storage_size_gb == 0 {
+                        cur.storage_size_gb = sts_config.storage_size_gb;
+                    }
+                    if cur.worker_num == 0 {
+                        cur.worker_num = sts_config.worker_num;
+                    }
+                    if !cur.enable_node_group {
+                        cur.enable_node_group = sts_config.enable_node_group;
+                    }
+                })
+                .or_insert(sts_config.clone());
         }
     }
 }
@@ -926,11 +942,11 @@ fn gen_default_sts_configs() -> HashMap<usize, StsConfig> {
     ];
 
     let sts_configs_map: HashMap<usize, _> = sts_configs_list.into_iter().collect();
-    return sts_configs_map;
+    sts_configs_map
 }
 
 fn get_sts_config(data_size_gb: usize, config: &WorkerScalerConfig) -> StsConfig {
-    let key = calculate_key(data_size_gb);
+    let key = calculate_sts_config_key(data_size_gb);
     let mut sts_config = config.sts_configs.get(&key).unwrap().clone();
     if sts_config.storage_size_gb == 0 {
         sts_config.storage_size_gb = data_size_gb / sts_config.worker_num * 3;
@@ -940,7 +956,7 @@ fn get_sts_config(data_size_gb: usize, config: &WorkerScalerConfig) -> StsConfig
     sts_config
 }
 
-fn calculate_key(data_size_gb: usize) -> usize {
+fn calculate_sts_config_key(data_size_gb: usize) -> usize {
     match data_size_gb {
         1001.. => 1000,
         501..=1000 => 500,
@@ -958,8 +974,9 @@ mod tests {
     use load_data::task::LoadTaskStates;
 
     use crate::worker_scaler::{
-        new_worker_pod_name, new_worker_svc_name, parse_task_id_by_pod_name,
-        parse_task_id_by_pvc_name, WorkerPod, WORKER_SCALER_QUERY_FAILURES_LIMIT,
+        gen_default_sts_configs, new_worker_pod_name, new_worker_svc_name,
+        parse_task_id_by_pod_name, parse_task_id_by_pvc_name, StsConfig, WorkerPod,
+        WorkerScalerConfig, WORKER_SCALER_QUERY_FAILURES_LIMIT,
     };
 
     fn new_worker_pvc_name(pvc_template_name: &str, task_id: &str) -> String {
@@ -1051,5 +1068,40 @@ mod tests {
             assert_eq!(task_id, parse_task_id_by_pod_name(pod_name.as_str()));
             assert_eq!(task_id, parse_task_id_by_pvc_name(pvc_name.as_str()));
         }
+    }
+
+    #[test]
+    fn test_config_merge_sts_configs() {
+        let mut config = WorkerScalerConfig::default();
+
+        // config core_num
+        config.sts_configs.insert(
+            10,
+            StsConfig {
+                core_num: 100.0,
+                enable_node_group: false,
+                worker_num: 0,
+                storage_size_gb: 0,
+            },
+        );
+        // config worker_num
+        config.sts_configs.insert(
+            100,
+            StsConfig {
+                core_num: 0.0,
+                enable_node_group: false,
+                worker_num: 100,
+                storage_size_gb: 0,
+            },
+        );
+
+        let mut target_sts_configs = gen_default_sts_configs();
+        config.merge_sts_configs(target_sts_configs.clone());
+
+        let sts_config = target_sts_configs.get_mut(&10).unwrap();
+        sts_config.core_num = 100.0;
+        let sts_config = target_sts_configs.get_mut(&100).unwrap();
+        sts_config.worker_num = 100;
+        assert_eq!(config.sts_configs, target_sts_configs);
     }
 }
