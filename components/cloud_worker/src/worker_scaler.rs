@@ -49,10 +49,11 @@ const K8S_LABEL_SERVICE: &str = "app.kubernetes.io/service";
 const K8S_LABEL_COMPONENT: &str = "app.kubernetes.io/component";
 const K8S_NAMESPACE_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/namespace";
 
-const LOAD_DATA_WORKER_NODE_GROUP_NAME: &str = "load-data-worker";
+const LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_NAME: &str = "load-data-worker";
+const LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_NUM: f64 = 48.0;
 // In order to let the load data worker pod exclusively occupy the node of the
 // node group, we use one-half of the node's CPU number as the request.
-const LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM: f64 = 48.0 / 2.0 + 1.0;
+const LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_REQUEST_NUM: f64 = 48.0 / 2.0 + 1.0;
 
 const NETWORK_PROTOCOL: &str = "TCP";
 
@@ -66,9 +67,12 @@ pub const LOAD_DATA_WORKER_WORKER_NUM_ENV: &str = "TIKV_LOAD_DATA_WORKER_WORKER_
 #[serde(rename_all = "kebab-case")]
 pub struct StsConfig {
     // The following fields are used to generate sts.
-    pub core_num: f64,
+    pub request_cpu: f64,
+    pub request_memory: f64,
+    pub limit_cpu: f64,
+    pub limit_memory: f64,
     pub storage_size_gb: usize,
-    pub enable_node_group: bool,
+    pub node_group: String,
     // The following fields are used to configure the load-data-worker.
     pub worker_num: usize,
 }
@@ -89,7 +93,7 @@ pub struct WorkerScalerConfig {
     pub expire_seconds: i64,
     pub worker_min_storage_gb: usize,
     pub worker_count_limit: usize,
-    pub sts_configs: HashMap<usize, StsConfig>,
+    pub sts_configs: HashMap<String, StsConfig>, // data_size_gb, sts_config
 }
 
 impl Default for WorkerScalerConfig {
@@ -117,13 +121,22 @@ impl WorkerScalerConfig {
         format!("{}={}", K8S_LABEL_NAME, self.name)
     }
 
-    fn merge_sts_configs(&mut self, sts_configs: HashMap<usize, StsConfig>) {
+    fn merge_sts_configs(&mut self, sts_configs: HashMap<String, StsConfig>) {
         for (k, sts_config) in sts_configs {
             self.sts_configs
                 .entry(k)
                 .and_modify(|cur| {
-                    if cur.core_num == 0.0 {
-                        cur.core_num = sts_config.core_num;
+                    if cur.request_cpu == 0.0 {
+                        cur.request_cpu = sts_config.request_cpu;
+                    }
+                    if cur.request_memory == 0.0 {
+                        cur.request_memory = sts_config.request_memory;
+                    }
+                    if cur.limit_cpu == 0.0 {
+                        cur.limit_cpu = sts_config.limit_cpu;
+                    }
+                    if cur.limit_memory == 0.0 {
+                        cur.limit_memory = sts_config.limit_memory;
                     }
                     if cur.storage_size_gb == 0 {
                         cur.storage_size_gb = sts_config.storage_size_gb;
@@ -131,8 +144,8 @@ impl WorkerScalerConfig {
                     if cur.worker_num == 0 {
                         cur.worker_num = sts_config.worker_num;
                     }
-                    if !cur.enable_node_group {
-                        cur.enable_node_group = sts_config.enable_node_group;
+                    if cur.node_group.is_empty() {
+                        cur.node_group = sts_config.node_group.clone();
                     }
                 })
                 .or_insert(sts_config.clone());
@@ -304,6 +317,12 @@ impl WorkerScaler {
         cluster_id: u64,
         security_mgr: Arc<SecurityManager>,
     ) -> kube::Result<Self> {
+        let mut config = cfg.clone();
+        config.merge_sts_configs(gen_default_sts_configs());
+        info!(
+            "init worker scaler with sts configs map: {:?}",
+            config.sts_configs
+        );
         let kube_client = KubeClient::try_default().await?;
         let pvc_api: Api<PersistentVolumeClaim> =
             Api::namespaced(kube_client.clone(), &cfg.namespace);
@@ -312,8 +331,6 @@ impl WorkerScaler {
         let pod_api: Api<Pod> = Api::namespaced(kube_client.clone(), &cfg.namespace);
         let sts_template = sts_api.get(&cfg.template_sts_name).await?;
         let in_k8s = fs::read(K8S_NAMESPACE_PATH).is_ok();
-        let mut config = cfg.clone();
-        config.merge_sts_configs(gen_default_sts_configs());
         let worker_scaler = Self {
             core: Arc::new(WorkerScalerCore {
                 sts_template,
@@ -479,49 +496,36 @@ impl WorkerScaler {
         labels.insert(K8S_LABEL_SERVICE.to_string(), sts_name.clone());
         pod_metadata.labels = Some(labels);
         let pod_template_spec = pod_template.spec.as_mut().unwrap();
-        if sts_config.enable_node_group {
+
+        if !sts_config.node_group.is_empty() {
             pod_template_spec.node_selector = Some(
                 serde_json::from_value(json!({
-                    "serverless.tidbcloud.com/node": LOAD_DATA_WORKER_NODE_GROUP_NAME,
+                    "serverless.tidbcloud.com/node": sts_config.node_group,
                 }))
                 .unwrap(),
             );
             let tolerations = pod_template_spec.tolerations.as_mut().unwrap();
-            tolerations.first_mut().unwrap().value =
-                Some(LOAD_DATA_WORKER_NODE_GROUP_NAME.to_string());
+            tolerations.first_mut().unwrap().value = Some(sts_config.node_group);
         }
 
         let pod_container = pod_template_spec.containers.first_mut().unwrap();
-        let core_num = sts_config.core_num;
-        let request_cpu = format!("{}", core_num);
-        let request_memory = format!("{}Gi", core_num * 4.0);
-        let limit_cpu = format!("{}", core_num);
-        let limit_memory = format!("{}Gi", core_num * 4.0);
-        let resources = if sts_config.enable_node_group {
-            // If the pod use `LOAD_DATA_WORKER_NODE_GROUP_NAME`, the pod will
-            // exclusively occupy the node, so we don't need to set limits.
-            serde_json::from_value(json!({
-                "requests": {
-                    "cpu": request_cpu,
-                    "memory": request_memory
-                },
-            }))
-            .unwrap()
-        } else {
-            serde_json::from_value(json!({
-                "requests": {
-                    "cpu": request_cpu,
-                    "memory": request_memory
-                },
-                "limits": {
-                    "cpu": limit_cpu,
-                    "memory": limit_memory
-                },
-            }))
-            .unwrap()
-        };
-
+        let request_cpu = format!("{}", sts_config.request_cpu);
+        let request_memory = format!("{}Gi", sts_config.request_memory);
+        let limit_cpu = format!("{}", sts_config.limit_cpu);
+        let limit_memory = format!("{}Gi", sts_config.limit_memory);
+        let resources = serde_json::from_value(json!({
+            "requests": {
+                "cpu": request_cpu,
+                "memory": request_memory
+            },
+            "limits": {
+                "cpu": limit_cpu,
+                "memory": limit_memory
+            },
+        }))
+        .unwrap();
         pod_container.resources = Some(resources);
+
         // disable liveness probe because we don't want the pod to be restarted by k8s.
         pod_container.liveness_probe = None;
         // add environment variable to prevent the load-data-worker to run
@@ -874,74 +878,119 @@ async fn get_proc_output(mut attached: AttachedProcess) -> String {
     out
 }
 
-fn gen_default_sts_configs() -> HashMap<usize, StsConfig> {
+fn gen_default_sts_configs() -> HashMap<String, StsConfig> {
     let sts_configs_list = vec![
         (
-            1000,
+            "10000gb".to_string(),
             StsConfig {
-                core_num: LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM,
-                enable_node_group: true,
+                request_cpu: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_REQUEST_NUM,
+                request_memory: 0.0,
+                limit_cpu: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_NUM,
+                limit_memory: 0.0,
+                node_group: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_NAME.to_string(),
                 worker_num: 16,
                 storage_size_gb: 0,
             },
         ),
         (
-            500,
+            "5000gb".to_string(),
             StsConfig {
-                core_num: LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM,
-                enable_node_group: true,
+                request_cpu: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_REQUEST_NUM,
+                request_memory: 0.0,
+                limit_cpu: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_NUM,
+                limit_memory: 0.0,
+                node_group: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_NAME.to_string(),
                 worker_num: 16,
                 storage_size_gb: 0,
             },
         ),
         (
-            100,
+            "1000gb".to_string(),
             StsConfig {
-                core_num: 14.0,
-                enable_node_group: false,
+                request_cpu: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_REQUEST_NUM,
+                request_memory: 0.0,
+                limit_cpu: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_NUM,
+                limit_memory: 0.0,
+                node_group: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_NAME.to_string(),
+                worker_num: 16,
+                storage_size_gb: 0,
+            },
+        ),
+        (
+            "500gb".to_string(),
+            StsConfig {
+                request_cpu: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_REQUEST_NUM,
+                request_memory: 0.0,
+                limit_cpu: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_NUM,
+                limit_memory: 0.0,
+                node_group: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_NAME.to_string(),
+                worker_num: 16,
+                storage_size_gb: 0,
+            },
+        ),
+        (
+            "100gb".to_string(),
+            StsConfig {
+                request_cpu: 14.0,
+                request_memory: 0.0,
+                limit_cpu: 14.0,
+                limit_memory: 0.0,
+                node_group: "".to_string(),
                 worker_num: 4,
                 storage_size_gb: 0,
             },
         ),
         (
-            50,
+            "50gb".to_string(),
             StsConfig {
-                core_num: 8.0,
-                enable_node_group: false,
+                request_cpu: 8.0,
+                request_memory: 0.0,
+                limit_cpu: 8.0,
+                limit_memory: 0.0,
+                node_group: "".to_string(),
                 worker_num: 1,
                 storage_size_gb: 0,
             },
         ),
         (
-            10,
+            "10gb".to_string(),
             StsConfig {
-                core_num: 4.0,
-                enable_node_group: false,
+                request_cpu: 4.0,
+                request_memory: 0.0,
+                limit_cpu: 4.0,
+                limit_memory: 0.0,
+                node_group: "".to_string(),
                 worker_num: 1,
                 storage_size_gb: 0,
             },
         ),
         (
-            5,
+            "5gb".to_string(),
             StsConfig {
-                core_num: 2.0,
-                enable_node_group: false,
+                request_cpu: 2.0,
+                request_memory: 0.0,
+                limit_cpu: 2.0,
+                limit_memory: 0.0,
+                node_group: "".to_string(),
                 worker_num: 1,
                 storage_size_gb: 0,
             },
         ),
         (
-            1,
+            "1gb".to_string(),
             StsConfig {
-                core_num: 1.0,
-                enable_node_group: false,
+                request_cpu: 1.0,
+                request_memory: 0.0,
+                limit_cpu: 1.0,
+                limit_memory: 0.0,
+                node_group: "".to_string(),
                 worker_num: 1,
                 storage_size_gb: 0,
             },
         ),
     ];
 
-    let sts_configs_map: HashMap<usize, _> = sts_configs_list.into_iter().collect();
+    let sts_configs_map: HashMap<_, _> = sts_configs_list.into_iter().collect();
     sts_configs_map
 }
 
@@ -951,21 +1000,30 @@ fn get_sts_config(data_size_gb: usize, config: &WorkerScalerConfig) -> StsConfig
     if sts_config.storage_size_gb == 0 {
         sts_config.storage_size_gb = data_size_gb / sts_config.worker_num * 3;
     }
-    sts_config.core_num = config.worker_max_cores.min(sts_config.core_num);
+    sts_config.request_cpu = config.worker_max_cores.min(sts_config.request_cpu);
+    if sts_config.request_memory == 0.0 {
+        sts_config.request_memory = sts_config.request_cpu * 4.0;
+    }
+    if sts_config.limit_memory == 0.0 {
+        sts_config.limit_memory = sts_config.limit_cpu * 4.0;
+    }
     sts_config.storage_size_gb = config.worker_min_storage_gb.min(sts_config.storage_size_gb);
     sts_config
 }
 
-fn calculate_sts_config_key(data_size_gb: usize) -> usize {
-    match data_size_gb {
-        1001.. => 1000,
-        501..=1000 => 500,
-        101..=500 => 100,
-        51..=100 => 50,
-        11..=50 => 10,
-        6..=10 => 5,
-        _ => 1,
-    }
+fn calculate_sts_config_key(data_size_gb: usize) -> String {
+    let key_num = match data_size_gb {
+        10001.. => "10000",
+        5001..=10000 => "5000",
+        1001..=5000 => "1000",
+        501..=1000 => "500",
+        101..=500 => "100",
+        51..=100 => "50",
+        11..=50 => "10",
+        6..=10 => "5",
+        _ => "1",
+    };
+    format!("{}gb", key_num)
 }
 
 #[cfg(test)]
@@ -1073,35 +1131,87 @@ mod tests {
     #[test]
     fn test_config_merge_sts_configs() {
         let mut config = WorkerScalerConfig::default();
-
-        // config core_num
+        // config request_cpu and request_memory
         config.sts_configs.insert(
-            10,
+            "10gb".to_string(),
             StsConfig {
-                core_num: 100.0,
-                enable_node_group: false,
+                request_cpu: 100.0,
+                request_memory: 10.0,
+                limit_cpu: 0.0,
+                limit_memory: 0.0,
+                node_group: "".to_string(),
+                worker_num: 0,
+                storage_size_gb: 0,
+            },
+        );
+        // config limit_cpu and limit_memory
+        config.sts_configs.insert(
+            "50gb".to_string(),
+            StsConfig {
+                request_cpu: 0.0,
+                request_memory: 0.0,
+                limit_cpu: 100.0,
+                limit_memory: 10.0,
+                node_group: "".to_string(),
+                worker_num: 0,
+                storage_size_gb: 0,
+            },
+        );
+        // config node_group
+        config.sts_configs.insert(
+            "100gb".to_string(),
+            StsConfig {
+                request_cpu: 0.0,
+                request_memory: 0.0,
+                limit_cpu: 0.0,
+                limit_memory: 0.0,
+                node_group: "load-data-worker".to_string(),
                 worker_num: 0,
                 storage_size_gb: 0,
             },
         );
         // config worker_num
         config.sts_configs.insert(
-            100,
+            "500gb".to_string(),
             StsConfig {
-                core_num: 0.0,
-                enable_node_group: false,
-                worker_num: 100,
+                request_cpu: 0.0,
+                request_memory: 0.0,
+                limit_cpu: 0.0,
+                limit_memory: 0.0,
+                node_group: "".to_string(),
+                worker_num: 16,
                 storage_size_gb: 0,
+            },
+        );
+        // config storage_size_gb
+        config.sts_configs.insert(
+            "1000gb".to_string(),
+            StsConfig {
+                request_cpu: 0.0,
+                request_memory: 0.0,
+                limit_cpu: 0.0,
+                limit_memory: 0.0,
+                node_group: "".to_string(),
+                worker_num: 16,
+                storage_size_gb: 10,
             },
         );
 
         let mut target_sts_configs = gen_default_sts_configs();
         config.merge_sts_configs(target_sts_configs.clone());
 
-        let sts_config = target_sts_configs.get_mut(&10).unwrap();
-        sts_config.core_num = 100.0;
-        let sts_config = target_sts_configs.get_mut(&100).unwrap();
-        sts_config.worker_num = 100;
+        let sts_config = target_sts_configs.get_mut(&"10gb".to_string()).unwrap();
+        sts_config.request_cpu = 100.0;
+        sts_config.request_memory = 10.0;
+        let sts_config = target_sts_configs.get_mut(&"50gb".to_string()).unwrap();
+        sts_config.limit_cpu = 100.0;
+        sts_config.limit_memory = 10.0;
+        let sts_config = target_sts_configs.get_mut(&"100gb".to_string()).unwrap();
+        sts_config.node_group = "load-data-worker".to_string();
+        let sts_config = target_sts_configs.get_mut(&"500gb".to_string()).unwrap();
+        sts_config.worker_num = 16;
+        let sts_config = target_sts_configs.get_mut(&"1000gb".to_string()).unwrap();
+        sts_config.storage_size_gb = 10;
         assert_eq!(config.sts_configs, target_sts_configs);
     }
 }
