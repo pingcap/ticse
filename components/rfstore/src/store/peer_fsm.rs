@@ -332,7 +332,7 @@ impl<'a> PeerMsgHandler<'a> {
                 major_compact,
                 columnar,
                 callback,
-            } => self.on_manual_major_compact(major_compact, columnar, callback),
+            } => self.on_manual_major_compact_internal(major_compact, columnar, callback),
             CasualMessage::UpdateSchemaFile(schema_file) => self.on_update_schema_file(schema_file),
             CasualMessage::CheckLeader {
                 shard_ver,
@@ -1221,7 +1221,7 @@ impl<'a> PeerMsgHandler<'a> {
         });
     }
 
-    fn on_schedule_half_split_region(
+    pub(crate) fn on_schedule_half_split_region(
         &mut self,
         region_epoch: RegionEpoch,
         policy: CheckPolicy,
@@ -1494,7 +1494,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.ctx.global.pd_scheduler.schedule(task).unwrap();
     }
 
-    fn validate_split_region(
+    pub(crate) fn validate_split_region(
         &mut self,
         epoch: &metapb::RegionEpoch,
         split_keys: &[Vec<u8>],
@@ -1596,7 +1596,12 @@ impl<'a> PeerMsgHandler<'a> {
         Ok(())
     }
 
-    fn on_delete_prefix(&mut self, region_version: u64, prefix: Vec<u8>, callback: Callback) {
+    pub(crate) fn on_delete_prefix(
+        &mut self,
+        region_version: u64,
+        prefix: Vec<u8>,
+        callback: Callback,
+    ) {
         if !self.peer.is_leader() {
             // As delete prefix requests are sent to all stores, not leader error can be
             // ignored.
@@ -1624,7 +1629,12 @@ impl<'a> PeerMsgHandler<'a> {
         self.propose_raft_command(cmd, callback, None);
     }
 
-    fn on_manual_major_compact(&mut self, major_compact: bool, columnar: bool, callback: Callback) {
+    fn on_manual_major_compact_internal(
+        &mut self,
+        major_compact: bool,
+        columnar: bool,
+        callback: Callback,
+    ) {
         if !self.peer.is_leader() {
             callback.invoke_with_response(RaftCmdResponse::default());
             return;
@@ -1646,6 +1656,10 @@ impl<'a> PeerMsgHandler<'a> {
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
         self.propose_raft_command(cmd, callback, None);
+    }
+
+    pub(crate) fn on_manual_major_compact(&mut self, major_compact: bool, callback: Callback) {
+        self.on_manual_major_compact_internal(major_compact, false, callback);
     }
 
     fn on_force_switch_mem_table(&mut self, current_size: u64, callback: Callback) {
@@ -2660,7 +2674,7 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    fn on_restore_shard(&mut self, mut cs: kvenginepb::ChangeSet, callback: Callback) {
+    pub(crate) fn on_restore_shard(&mut self, mut cs: kvenginepb::ChangeSet, callback: Callback) {
         let tag = self.peer.tag();
         let region = self.peer.get_preprocessed_region();
 
