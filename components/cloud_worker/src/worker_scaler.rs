@@ -1,8 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::HashMap, default::Default, fs, ops::Deref, str::FromStr, sync::Arc, time::Duration,
-};
+use std::{cmp::max, default::Default, fs, ops::Deref, str::FromStr, sync::Arc, time::Duration};
 
 use dashmap::{mapref::entry::Entry, DashMap};
 use futures::StreamExt;
@@ -30,7 +28,7 @@ use tokio::sync::RwLock;
 use crate::metrics::WORKER_SCALER_QUERY_FAILURES_COUNTER_VEC;
 
 const CLEAN_UP_WORKER_TICK_INTERVAL: u64 = 60;
-const DEFAULT_WORKER_MIN_STORAGE_GB: usize = 20;
+const WORKER_MIN_STORAGE_GB: usize = 20;
 const DEFAULT_LOAD_DATA_WORKER_NAME: &str = "load-data-worker";
 const DEFAULT_LOAD_DATA_WORKER_PORT: u16 = 19500;
 const DEFAULT_MAX_SIZE: ReadableSize = ReadableSize::gb(1024);
@@ -61,18 +59,6 @@ const WORKER_SCALER_QUERY_FAILURES_LIMIT: usize = 10;
 pub const LOAD_DATA_WORKER_ENV: &str = "TIKV_LOAD_DATA_WORKER";
 pub const LOAD_DATA_WORKER_WORKER_NUM_ENV: &str = "TIKV_LOAD_DATA_WORKER_WORKER_NUM_ENV";
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
-#[serde(default)]
-#[serde(rename_all = "kebab-case")]
-struct StsConfig {
-    // The following fields are used to generate sts.
-    core_num: f64,
-    storage_size_gb: usize,
-    enable_node_group: bool,
-    // The following fields are used to configure the load-data-worker.
-    worker_num: usize,
-}
-
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -87,9 +73,7 @@ pub struct WorkerScalerConfig {
     pub spawn_running_tasks: usize,
     pub worker_max_cores: f64,
     pub expire_seconds: i64,
-    pub worker_min_storage_gb: usize,
     pub worker_count_limit: usize,
-    pub sts_configs: HashMap<usize, StsConfig>,
 }
 
 impl Default for WorkerScalerConfig {
@@ -105,8 +89,6 @@ impl Default for WorkerScalerConfig {
             spawn_running_tasks: DEFAULT_SPAWN_RUNNING_TASKS,
             worker_max_cores: DEFAULT_WORKER_MAX_CORES,
             expire_seconds: DEFAULT_EXPIRE_SECONDS,
-            worker_min_storage_gb: DEFAULT_WORKER_MIN_STORAGE_GB,
-            sts_configs: HashMap::default(),
             worker_count_limit: DEFAULT_WORKER_COUNT_LIMIT,
         }
     }
@@ -115,12 +97,6 @@ impl Default for WorkerScalerConfig {
 impl WorkerScalerConfig {
     fn label_selector(&self) -> String {
         format!("{}={}", K8S_LABEL_NAME, self.name)
-    }
-
-    fn merge_sts_configs(&mut self, mut sts_configs: HashMap<usize, StsConfig>) {
-        for (k, v) in sts_configs {
-            self.sts_configs.entry(k).or_insert(v);
-        }
     }
 }
 
@@ -149,6 +125,16 @@ pub(crate) struct WorkerScalerCore {
     http_client: security::HttpClient,
     pods_map: DashMap<String, Arc<RwLock<WorkerPod>>>,
     security_mgr: Arc<SecurityManager>,
+}
+
+struct StsConfig {
+    // The following fields are used to generate sts.
+    core_num: f64,
+    storage_size_gb: usize,
+    enable_node_group: bool,
+
+    // The following fields are used to configure the load-data-worker.
+    worker_num: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -296,8 +282,6 @@ impl WorkerScaler {
         let pod_api: Api<Pod> = Api::namespaced(kube_client.clone(), &cfg.namespace);
         let sts_template = sts_api.get(&cfg.template_sts_name).await?;
         let in_k8s = fs::read(K8S_NAMESPACE_PATH).is_ok();
-        let mut config = cfg.clone();
-        config.merge_sts_configs(gen_default_sts_configs());
         let worker_scaler = Self {
             core: Arc::new(WorkerScalerCore {
                 sts_template,
@@ -306,7 +290,7 @@ impl WorkerScaler {
                 pvc_api,
                 pod_api,
                 pods_map: dashmap::DashMap::default(),
-                config,
+                config: cfg.clone(),
                 cluster_id,
                 in_k8s,
                 http_client: security_mgr.http_client(hyper::Client::builder()).unwrap(),
@@ -406,7 +390,7 @@ impl WorkerScaler {
         }
 
         if create_worker {
-            let sts_config = get_sts_config(data_size_gb, &self.config);
+            let sts_config = gen_sts_config(data_size_gb, self.config.worker_max_cores);
             let sts_name = new_worker_sts_name(task_id);
             let svc_name = new_worker_svc_name(task_id);
             self.create_sts(task_id, sts_name.clone(), sts_config)
@@ -858,98 +842,47 @@ async fn get_proc_output(mut attached: AttachedProcess) -> String {
     out
 }
 
-fn gen_default_sts_configs() -> HashMap<usize, StsConfig> {
-    let sts_configs_list = vec![
-        (
-            1000,
-            StsConfig {
-                core_num: LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM,
-                enable_node_group: true,
-                worker_num: 16,
-                storage_size_gb: 0,
-            },
-        ),
-        (
-            500,
-            StsConfig {
-                core_num: LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM,
-                enable_node_group: true,
-                worker_num: 16,
-                storage_size_gb: 0,
-            },
-        ),
-        (
-            100,
-            StsConfig {
-                core_num: 14.0,
-                enable_node_group: false,
-                worker_num: 4,
-                storage_size_gb: 0,
-            },
-        ),
-        (
-            50,
-            StsConfig {
-                core_num: 8.0,
-                enable_node_group: false,
-                worker_num: 1,
-                storage_size_gb: 0,
-            },
-        ),
-        (
-            10,
-            StsConfig {
-                core_num: 4.0,
-                enable_node_group: false,
-                worker_num: 1,
-                storage_size_gb: 0,
-            },
-        ),
-        (
-            5,
-            StsConfig {
-                core_num: 2.0,
-                enable_node_group: false,
-                worker_num: 1,
-                storage_size_gb: 0,
-            },
-        ),
-        (
-            1,
-            StsConfig {
-                core_num: 1.0,
-                enable_node_group: false,
-                worker_num: 1,
-                storage_size_gb: 0,
-            },
-        ),
-    ];
+fn gen_sts_config(data_size_gb: usize, max_cores: f64) -> StsConfig {
+    let core_num = calculate_num_cores(data_size_gb, max_cores);
+    let worker_num = calculate_num_workers(core_num);
+    let storage_size_gb = max(data_size_gb / worker_num * 3, WORKER_MIN_STORAGE_GB);
 
-    let sts_configs_map: HashMap<usize, _> = sts_configs_list.into_iter().collect();
-    return sts_configs_map;
+    // align with `calculate_num_cores`
+    let enable_node_group = core_num == LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM;
+    StsConfig {
+        core_num,
+        storage_size_gb,
+        enable_node_group,
+        worker_num,
+    }
 }
 
-fn get_sts_config(data_size_gb: usize, config: &WorkerScalerConfig) -> StsConfig {
-    let key = calculate_key(data_size_gb);
-    let mut sts_config = config.sts_configs.get(&key).unwrap().clone();
-    if sts_config.storage_size_gb == 0 {
-        sts_config.storage_size_gb = data_size_gb / sts_config.worker_num * 3;
+fn calculate_num_workers(core_num: f64) -> usize {
+    // align with `calculate_num_cores`
+    if core_num == LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM {
+        16
+    } else if core_num == 14.0 {
+        8
+    } else {
+        1
     }
-    sts_config.core_num = config.worker_max_cores.min(sts_config.core_num);
-    sts_config.storage_size_gb = config.worker_min_storage_gb.min(sts_config.storage_size_gb);
-    sts_config
 }
 
-fn calculate_key(data_size_gb: usize) -> usize {
-    match data_size_gb {
-        1001.. => 1000,
-        501..=1000 => 500,
-        101..=500 => 100,
-        51..=100 => 50,
-        11..=50 => 10,
-        6..=10 => 5,
-        _ => 1,
-    }
+fn calculate_num_cores(data_size_gb: usize, max_cores: f64) -> f64 {
+    let cores: f64 = if data_size_gb > 500 {
+        LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM
+    } else if data_size_gb > 100 {
+        14.0
+    } else if data_size_gb > 50 {
+        8.0
+    } else if data_size_gb > 10 {
+        4.0
+    } else if data_size_gb > 5 {
+        2.0
+    } else {
+        1.0
+    };
+    cores.min(max_cores)
 }
 
 #[cfg(test)]
