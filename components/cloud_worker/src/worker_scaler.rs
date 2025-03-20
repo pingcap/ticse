@@ -30,7 +30,7 @@ use tokio::sync::RwLock;
 use crate::metrics::WORKER_SCALER_QUERY_FAILURES_COUNTER_VEC;
 
 const CLEAN_UP_WORKER_TICK_INTERVAL: u64 = 60;
-const DEFAULT_WORKER_MIN_STORAGE_GB: usize = 20;
+const DEFAULT_LOAD_DATA_WORKER_MIN_STORAGE_GB: usize = 20;
 const DEFAULT_LOAD_DATA_WORKER_NAME: &str = "load-data-worker";
 const DEFAULT_LOAD_DATA_WORKER_PORT: u16 = 19500;
 const DEFAULT_MAX_SIZE: ReadableSize = ReadableSize::gb(1024);
@@ -93,7 +93,7 @@ pub struct WorkerScalerConfig {
     pub expire_seconds: i64,
     pub worker_min_storage_gb: usize,
     pub worker_count_limit: usize,
-    pub sts_configs: HashMap<String, StsConfig>, // data_size_gb, sts_config
+    pub sts_configs: HashMap<String /* data_size_gb */, StsConfig>,
 }
 
 impl Default for WorkerScalerConfig {
@@ -109,7 +109,7 @@ impl Default for WorkerScalerConfig {
             spawn_running_tasks: DEFAULT_SPAWN_RUNNING_TASKS,
             worker_max_cores: DEFAULT_WORKER_MAX_CORES,
             expire_seconds: DEFAULT_EXPIRE_SECONDS,
-            worker_min_storage_gb: DEFAULT_WORKER_MIN_STORAGE_GB,
+            worker_min_storage_gb: DEFAULT_LOAD_DATA_WORKER_MIN_STORAGE_GB,
             sts_configs: HashMap::default(),
             worker_count_limit: DEFAULT_WORKER_COUNT_LIMIT,
         }
@@ -317,12 +317,6 @@ impl WorkerScaler {
         cluster_id: u64,
         security_mgr: Arc<SecurityManager>,
     ) -> kube::Result<Self> {
-        let mut config = cfg.clone();
-        config.merge_sts_configs(gen_default_sts_configs());
-        info!(
-            "init worker scaler with sts configs map: {:?}",
-            config.sts_configs
-        );
         let kube_client = KubeClient::try_default().await?;
         let pvc_api: Api<PersistentVolumeClaim> =
             Api::namespaced(kube_client.clone(), &cfg.namespace);
@@ -331,6 +325,8 @@ impl WorkerScaler {
         let pod_api: Api<Pod> = Api::namespaced(kube_client.clone(), &cfg.namespace);
         let sts_template = sts_api.get(&cfg.template_sts_name).await?;
         let in_k8s = fs::read(K8S_NAMESPACE_PATH).is_ok();
+        let mut config = cfg.clone();
+        config.merge_sts_configs(gen_default_sts_configs());
         let worker_scaler = Self {
             core: Arc::new(WorkerScalerCore {
                 sts_template,
@@ -1000,6 +996,8 @@ fn get_sts_config(data_size_gb: usize, config: &WorkerScalerConfig) -> StsConfig
     if sts_config.storage_size_gb == 0 {
         sts_config.storage_size_gb = data_size_gb / sts_config.worker_num * 3;
     }
+    sts_config.storage_size_gb = config.worker_min_storage_gb.max(sts_config.storage_size_gb);
+
     sts_config.request_cpu = config.worker_max_cores.min(sts_config.request_cpu);
     if sts_config.request_memory == 0.0 {
         sts_config.request_memory = sts_config.request_cpu * 4.0;
@@ -1007,7 +1005,6 @@ fn get_sts_config(data_size_gb: usize, config: &WorkerScalerConfig) -> StsConfig
     if sts_config.limit_memory == 0.0 {
         sts_config.limit_memory = sts_config.limit_cpu * 4.0;
     }
-    sts_config.storage_size_gb = config.worker_min_storage_gb.min(sts_config.storage_size_gb);
     sts_config
 }
 
@@ -1192,7 +1189,7 @@ mod tests {
                 limit_cpu: 0.0,
                 limit_memory: 0.0,
                 node_group: "".to_string(),
-                worker_num: 16,
+                worker_num: 0,
                 storage_size_gb: 10,
             },
         );
