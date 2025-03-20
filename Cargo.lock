@@ -6472,6 +6472,7 @@ dependencies = [
  "raftstore",
  "rand 0.8.5",
  "rfengine",
+ "rstest",
  "security",
  "serde",
  "serde_derive",
