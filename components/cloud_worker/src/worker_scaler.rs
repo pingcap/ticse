@@ -51,9 +51,6 @@ const K8S_NAMESPACE_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/
 
 const LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_NAME: &str = "load-data-worker";
 const LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_NUM: f64 = 48.0;
-// In order to let the load data worker pod exclusively occupy the node of the
-// node group, we use one-half of the node's CPU number as the request.
-const LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_REQUEST_NUM: f64 = 48.0 / 2.0 + 1.0;
 
 const NETWORK_PROTOCOL: &str = "TCP";
 
@@ -875,11 +872,14 @@ async fn get_proc_output(mut attached: AttachedProcess) -> String {
 }
 
 fn gen_default_sts_configs() -> HashMap<String, StsConfig> {
+    // In order to let the load data worker pod exclusively occupy the node of the
+    // node group, we use one-half of the node's CPU number as the request.
+    let large_data_request_cpu = LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_NUM / 2.0 + 1.0;
     let sts_configs_list = vec![
         (
             "10000gb".to_string(),
             StsConfig {
-                request_cpu: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_REQUEST_NUM,
+                request_cpu: large_data_request_cpu,
                 request_memory: 0.0,
                 limit_cpu: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_NUM,
                 limit_memory: 0.0,
@@ -891,7 +891,7 @@ fn gen_default_sts_configs() -> HashMap<String, StsConfig> {
         (
             "5000gb".to_string(),
             StsConfig {
-                request_cpu: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_REQUEST_NUM,
+                request_cpu: large_data_request_cpu,
                 request_memory: 0.0,
                 limit_cpu: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_NUM,
                 limit_memory: 0.0,
@@ -903,7 +903,7 @@ fn gen_default_sts_configs() -> HashMap<String, StsConfig> {
         (
             "1000gb".to_string(),
             StsConfig {
-                request_cpu: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_REQUEST_NUM,
+                request_cpu: large_data_request_cpu,
                 request_memory: 0.0,
                 limit_cpu: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_NUM,
                 limit_memory: 0.0,
@@ -915,7 +915,7 @@ fn gen_default_sts_configs() -> HashMap<String, StsConfig> {
         (
             "500gb".to_string(),
             StsConfig {
-                request_cpu: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_REQUEST_NUM,
+                request_cpu: large_data_request_cpu,
                 request_memory: 0.0,
                 limit_cpu: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_NUM,
                 limit_memory: 0.0,
