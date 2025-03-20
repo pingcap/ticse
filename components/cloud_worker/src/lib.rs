@@ -53,7 +53,7 @@ use slog_global::{error, info, warn};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     quota_limiter::QuotaLimiter,
-    sys::{record_global_memory_usage, SysQuota},
+    sys::{record_global_memory_usage, thread::ThreadBuildWrapper, SysQuota},
     time::Instant,
 };
 use tokio::{runtime::Runtime, task::JoinHandle};
@@ -105,6 +105,7 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
             .enable_all()
             .worker_threads(SysQuota::cpu_cores_quota() as usize)
             .thread_name("worker-server")
+            .with_sys_hooks()
             .build()
             .unwrap(),
     );
@@ -406,6 +407,7 @@ impl CloudWorker {
                 .enable_all()
                 .worker_threads(threads_cnt)
                 .thread_name("worker-server")
+                .with_sys_hooks()
                 .build()
                 .unwrap(),
         );

@@ -384,15 +384,11 @@ pub fn build_tokio_pool<E: Engine, R: FlowStatsReporter>(
             let engine = raftkv.lock().unwrap().clone();
             set_tls_engine(engine);
             set_reporter_ticker(ticker.clone());
-            tikv_alloc::add_thread_memory_accessor();
             tikv_util::thread_group::set_properties(props.clone());
         })
-        .before_stop_wrapper(|| {
-            unsafe {
-                destroy_tls_engine::<E>();
-                destroy_reporter_ticker::<R>();
-            }
-            tikv_alloc::remove_thread_memory_accessor();
+        .before_stop_wrapper(|| unsafe {
+            destroy_tls_engine::<E>();
+            destroy_reporter_ticker::<R>();
         })
         .on_thread_park(move || unsafe {
             try_tick_reporter_ticker::<R>();
