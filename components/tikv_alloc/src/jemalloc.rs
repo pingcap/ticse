@@ -257,7 +257,13 @@ mod tests {
         let error = diff as f64 / base as f64;
         assert!(
             error < delta,
-            "{name}: the error is too huge: a={a}, b={b}, base={base}, diff={diff}, error={error}"
+            "{}: the error is too huge: a={}, b={}, base={}, diff={}, error={}",
+            name,
+            a,
+            b,
+            base,
+            diff,
+            error
         );
     }
     #[test]
