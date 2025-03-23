@@ -1718,22 +1718,18 @@ impl ShardDataCore {
             } else {
                 for tbl in lh.tables.iter() {
                     let is_sync = *is_sync.get_or_insert(tbl.is_sync());
-                    debug_assert_eq!(
-                        is_sync,
-                        tbl.is_sync(),
-                        "cf {}, lv {}, is_sync {}, tbl {:?}, files {:?}, async_files {:?}",
-                        cf,
-                        lh.level,
-                        is_sync,
-                        tbl,
-                        files,
-                        async_files
-                    );
                     if is_sync {
                         files.push(tbl.id());
                     } else {
                         async_files.push(tbl.id())
                     }
+                    debug_assert_eq!(
+                        is_sync,
+                        tbl.is_sync(),
+                        "files {:?}, async_files {:?}",
+                        files,
+                        async_files
+                    );
                 }
             }
             false

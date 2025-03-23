@@ -466,15 +466,9 @@ impl Engine {
             );
             let target_sc = old_shard.get_storage_class();
             if source_sc != target_sc {
-                debug_assert!(
-                    false,
-                    "{} commit merge: storage class mismatch: source {:?}, target {:?}",
-                    old_shard.tag(),
-                    source,
-                    target_sc
-                );
                 warn!("{} commit merge: storage class mismatch", old_shard.tag();
                     "source" => ?source, "target" => ?target_sc);
+                debug_assert!(false);
             }
 
             // merge shard data
