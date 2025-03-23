@@ -51,7 +51,23 @@ impl Deref for ChangeSet {
 
 impl Debug for ChangeSet {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        self.change_set.fmt(f)
+        f.debug_struct("ChangeSet")
+            .field("change_set", &self.change_set)
+            .field("l0_tables", &self.l0_tables.keys())
+            .field("ln_tables", &self.ln_tables.keys())
+            .field("blob_tables", &self.blob_tables.keys())
+            .field("unloaded_tables", &self.unloaded_tables.keys())
+            .field(
+                "lock_txn_files",
+                &self.lock_txn_files.iter().map(|x| x.id()),
+            )
+            .field(
+                "schema_file",
+                &self.schema_file.as_ref().map(|x| x.get_file_id()),
+            )
+            .field("col_files", &self.col_files.keys())
+            .field("vec_index_files", &self.vec_index_files.keys())
+            .finish()
     }
 }
 

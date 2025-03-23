@@ -1361,7 +1361,11 @@ impl ShardMeta {
         debug!("{} recover txn file locks from shard", self.tag(); "locks" => ?self.txn_file_locks);
     }
 
-    pub fn collect_files_for_storage_class(&self) -> Option<pb::Snapshot> {
+    pub fn collect_files_for_storage_class(
+        &mut self,
+        cs: &kvenginepb::ChangeSet,
+    ) -> Option<pb::Snapshot> {
+        debug_assert_eq!(cs.get_property_key(), STORAGE_CLASS_KEY);
         let mut snap = pb::Snapshot::new();
         for (&k, v) in self.files.iter() {
             if v.file_type == FileType::Sst && v.get_level() > 0 && v.get_cf() as usize == WRITE_CF

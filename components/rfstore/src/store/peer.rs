@@ -15,7 +15,8 @@ use collections::{HashMap, HashSet};
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
-    get_shard_property, util::PropertiesHelper, ShardMeta, ENCRYPTION_KEY, STORAGE_CLASS_KEY,
+    get_shard_property, set_shard_property, util::PropertiesHelper, ShardMeta, ENCRYPTION_KEY,
+    STORAGE_CLASS_KEY,
 };
 use kvproto::{
     disk_usage::DiskUsage,
@@ -1952,7 +1953,7 @@ impl<'a> PreprocessRef<'a> {
         // `shard_use_ia` and applied normally.
         let reload_snap =
             if !cs.get_property_key().is_empty() && cs.get_property_key() == STORAGE_CLASS_KEY {
-                shard_meta.collect_files_for_storage_class()
+                shard_meta.collect_files_for_storage_class(&cs)
             } else {
                 None
             };
@@ -2339,23 +2340,23 @@ impl<'a> PreprocessRef<'a> {
             Some(merge_state),
         );
 
+        // Get storage class after `new_meta.commit_merge`. As storage class would be
+        // changed in there.
         let source_sc = source_meta.get_storage_class();
         let target_sc = new_meta.get_storage_class();
-        let reload_snap = if source_sc != target_sc {
-            let reload_snap = source_meta.collect_files_for_storage_class();
-            warn!("{} preprocess_commit_merge: storage class mismatch", self.tag();
-                "source" => ?source_sc, "target" => ?target_sc, "reload_snap" => ?reload_snap);
-            reload_snap
-        } else {
-            None
-        };
-        let shard_use_ia = new_meta.use_ia();
+        if source_sc != target_sc {
+            set_shard_property(
+                STORAGE_CLASS_KEY,
+                source.mut_snapshot().mut_properties(),
+                target_sc.marshal(),
+            );
+            warn!("{} preprocess commit merge: storage class mismatch", self.tag();
+                "source" => ?source_sc, "target" => ?target_sc, "source cs" => ?source);
+        }
 
         let apply_msg = ApplyMsg::PrepareCommitMerge {
             source,
             commit_index: entry.index,
-            reload_snap,
-            shard_use_ia,
         };
         ctx.apply_msgs.msgs.push(apply_msg);
     }

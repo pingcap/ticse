@@ -91,8 +91,6 @@ pub(crate) enum ApplyMsg {
     PrepareCommitMerge {
         source: kvenginepb::ChangeSet,
         commit_index: u64,
-        reload_snap: Option<kvenginepb::Snapshot>,
-        shard_use_ia: bool,
     },
     ResumeCommitMerge {
         source: kvengine::ChangeSet,
