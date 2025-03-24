@@ -2360,7 +2360,7 @@ pub trait ApplyObserver: Send {
         region_id: u64,
         region_version: u64,
         log_index: u64,
-        admin_request: &AdminRequest,
+        admin: &AdminRequest,
     );
 
     fn flush(&mut self);

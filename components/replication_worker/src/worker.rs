@@ -576,79 +576,6 @@ impl ReplicationWorker {
         }
     }
 
-    fn handle_applied(&mut self, region_id: u64, region_events: RegionEvents) -> cdc::Result<()> {
-        if let Some(region_requests) = self.region_requests.get_mut(&region_id) {
-            for (&request_id, req_info) in &mut region_requests.requests {
-                let conn = self.conns.get(&req_info.conn_id).unwrap();
-                for event in &region_events.events {
-                    let mut event_to_send = Event::new();
-                    event_to_send.set_request_id(request_id);
-                    event_to_send.set_region_id(region_id);
-                    event_to_send.set_index(event.get_index());
-                    if event.has_entries() {
-                        let entries_to_send = event_to_send.mut_entries().mut_entries();
-                        for entry in event.get_entries().get_entries() {
-                            if req_info.in_range(entry.get_key()) {
-                                entries_to_send.push(entry.clone());
-                            }
-                        }
-                    }
-                    conn.get_sink()
-                        .unbounded_send(CdcEvent::Event(event_to_send), false)?;
-                }
-            }
-            let task_ctx = self.tasks.get_mut(&region_requests.keyspace_id).unwrap();
-            for (track_key, start_ts) in region_events.tracked_locks {
-                if start_ts == 0 {
-                    task_ctx.resolver.untrack_lock(&track_key, None);
-                } else {
-                    task_ctx
-                        .resolver
-                        .track_lock(start_ts.into(), track_key, None);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn handle_applied_admin(&mut self, region_id: u64, region_version: u64, admin: AdminRequest) {
-        let raft = self.merged_engine.get_raft();
-        let keyspace_id = self.get_keyspace_id(region_id);
-        let task_ctx = self.tasks.get(&keyspace_id).unwrap();
-        Self::report_region_to_pd(&raft, &task_ctx.pd_client, region_id);
-        if admin.has_splits() {
-            let split = admin.get_splits();
-            for req in split.get_requests() {
-                Self::report_region_to_pd(&raft, &task_ctx.pd_client, req.get_new_region_id());
-            }
-        }
-        if let Some(region_requests) = self.region_requests.get_mut(&region_id) {
-            let mut requests_to_remove = vec![];
-            for (&request_id, request) in &region_requests.requests {
-                if request.region_version <= region_version {
-                    requests_to_remove.push(request_id);
-                }
-            }
-            for request_id in requests_to_remove {
-                let request = region_requests.requests.remove(&request_id).unwrap();
-                let conn = self.conns.get(&request.conn_id).unwrap();
-                let mut event = Event::new();
-                event.set_region_id(region_id);
-                event.set_request_id(request_id);
-                let mut error = cdcpb::Error::new();
-                error.set_epoch_not_match(EpochNotMatch::new());
-                event.set_error(error);
-                info!("{} send error event {:?}", region_id, event);
-                conn.get_sink()
-                    .unbounded_send(CdcEvent::Event(event), false)
-                    .unwrap();
-            }
-            if region_requests.requests.is_empty() {
-                self.region_requests.remove(&region_id);
-            }
-        }
-    }
-
     fn get_keyspace_id(&mut self, region_id: u64) -> u32 {
         *self.region_to_keyspace.entry(region_id).or_insert_with(|| {
             self.merged_engine
@@ -885,6 +812,79 @@ impl ReplicationWorker {
 
     fn local_tidb_status_port(&self, keyspace_id: u32) -> u16 {
         self.config.base_port + 4000 + keyspace_id as u16
+    }
+
+    fn handle_applied(&mut self, region_id: u64, region_events: RegionEvents) -> cdc::Result<()> {
+        if let Some(region_requests) = self.region_requests.get_mut(&region_id) {
+            for (&request_id, req_info) in &mut region_requests.requests {
+                let conn = self.conns.get(&req_info.conn_id).unwrap();
+                for event in &region_events.events {
+                    let mut event_to_send = Event::new();
+                    event_to_send.set_request_id(request_id);
+                    event_to_send.set_region_id(region_id);
+                    event_to_send.set_index(event.get_index());
+                    if event.has_entries() {
+                        let entries_to_send = event_to_send.mut_entries().mut_entries();
+                        for entry in event.get_entries().get_entries() {
+                            if req_info.in_range(entry.get_key()) {
+                                entries_to_send.push(entry.clone());
+                            }
+                        }
+                    }
+                    conn.get_sink()
+                        .unbounded_send(CdcEvent::Event(event_to_send), false)?;
+                }
+            }
+            let task_ctx = self.tasks.get_mut(&region_requests.keyspace_id).unwrap();
+            for (track_key, start_ts) in region_events.tracked_locks {
+                if start_ts == 0 {
+                    task_ctx.resolver.untrack_lock(&track_key, None);
+                } else {
+                    task_ctx
+                        .resolver
+                        .track_lock(start_ts.into(), track_key, None);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_applied_admin(&mut self, region_id: u64, region_version: u64, admin: AdminRequest) {
+        let raft = self.merged_engine.get_raft();
+        let keyspace_id = self.get_keyspace_id(region_id);
+        let task_ctx = self.tasks.get(&keyspace_id).unwrap();
+        Self::report_region_to_pd(&raft, &task_ctx.pd_client, region_id);
+        if admin.has_splits() {
+            let split = admin.get_splits();
+            for req in split.get_requests() {
+                Self::report_region_to_pd(&raft, &task_ctx.pd_client, req.get_new_region_id());
+            }
+        }
+        if let Some(region_requests) = self.region_requests.get_mut(&region_id) {
+            let mut requests_to_remove = vec![];
+            for (&request_id, request) in &region_requests.requests {
+                if request.region_version <= region_version {
+                    requests_to_remove.push(request_id);
+                }
+            }
+            for request_id in requests_to_remove {
+                let request = region_requests.requests.remove(&request_id).unwrap();
+                let conn = self.conns.get(&request.conn_id).unwrap();
+                let mut event = Event::new();
+                event.set_region_id(region_id);
+                event.set_request_id(request_id);
+                let mut error = cdcpb::Error::new();
+                error.set_epoch_not_match(EpochNotMatch::new());
+                event.set_error(error);
+                info!("{} send error event {:?}", region_id, event);
+                conn.get_sink()
+                    .unbounded_send(CdcEvent::Event(event), false)
+                    .unwrap();
+            }
+            if region_requests.requests.is_empty() {
+                self.region_requests.remove(&region_id);
+            }
+        }
     }
 }
 

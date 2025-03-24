@@ -11,7 +11,7 @@ use txn_types::{Lock, LockType};
 
 use crate::CdcMsg;
 
-pub(crate) struct CdcApplyObserver {
+pub struct CdcApplyObserver {
     #[allow(dead_code)]
     kv: kvengine::Engine, // TODO: get old value.
     sender: tikv_util::mpsc::Sender<CdcMsg>,
@@ -20,12 +20,12 @@ pub(crate) struct CdcApplyObserver {
 
 #[derive(Default)]
 pub struct RegionEvents {
-    pub(crate) events: Vec<cdcpb::Event>,
-    pub(crate) tracked_locks: Vec<(Vec<u8>, u64)>,
+    pub events: Vec<cdcpb::Event>,
+    pub tracked_locks: Vec<(Vec<u8>, u64)>,
 }
 
 impl CdcApplyObserver {
-    pub(crate) fn new(kv: kvengine::Engine, sender: tikv_util::mpsc::Sender<CdcMsg>) -> Self {
+    pub fn new(kv: kvengine::Engine, sender: tikv_util::mpsc::Sender<CdcMsg>) -> Self {
         Self {
             kv,
             sender,

@@ -6,6 +6,7 @@ mod scheduler;
 mod worker;
 
 use api_version::ApiV2;
+pub use apply_observer::{CdcApplyObserver, RegionEvents};
 use bytes::Bytes;
 use cdc::{Conn, ConnId, MemoryQuota};
 use futures::{future, SinkExt, TryFutureExt, TryStreamExt};
@@ -26,8 +27,6 @@ pub use scheduler::{handle_cdc_request, ChangefeedRequest, ReplicationScheduler}
 use serde_derive::{Deserialize, Serialize};
 use tikv_util::{error, info, warn};
 pub use worker::ReplicationWorker;
-
-use crate::apply_observer::RegionEvents;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
 #[serde(default)]
