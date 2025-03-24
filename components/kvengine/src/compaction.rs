@@ -56,7 +56,7 @@ use crate::{
         vector_index::VectorIndexBuilder,
         BoundedDataSet, ChecksumType, DataBound, InnerKey,
     },
-    table_id::get_table_id_from_data_bound,
+    table_id::{get_table_id_from_data_bound, is_bound_overlap_with_table_ids},
     util::{
         new_blob_create_pb, new_columnar_create_pb, new_table_create_pb, new_vector_index_file_pb,
     },
@@ -448,6 +448,7 @@ pub struct ColumnarMajorCompaction {
                                       * need to clear columnar) */
     columnar_config: ColumnarTableBuildOptions,
     snap_version: u64,
+    target_level: u32, // target level for columnar tables create
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -1588,6 +1589,7 @@ impl Engine {
             table_ids: (vec![], vec![]),
             snap_version: 0,
             columnar_config: self.opts.columnar_build_options,
+            target_level: 0,
         };
         req.compaction_tp = CompactionType::ColumnarMajor(columnar_major_compaction);
         info!("start remove columnar for {}", tag);
@@ -1647,7 +1649,7 @@ impl Engine {
         let (tables_to_add, tables_to_clear) = &table_ids;
         let mut req = self.new_compact_request_with_shard(shard);
         let data = shard.get_data();
-        let snap_version = shard.get_snap_version();
+        let mut snap_version = shard.get_snap_version();
         if !shard.opt.build_columnar() || data.schema_file.is_none() {
             store_bool(&shard.compacting, false);
             warn!(
@@ -1687,6 +1689,11 @@ impl Engine {
             total_size += lh.tables.iter().map(|t| t.size()).sum::<u64>();
         }
 
+        // Check if columnar file in level 2 overlaps with the tables to add.
+        let has_columnar_file_overlap = data.col_levels.levels[2].files.iter().any(|col| {
+            let data_bound = col.data_bound();
+            is_bound_overlap_with_table_ids(data_bound, tables_to_add)
+        });
         // NOTE: add the columnar table to old_columnar_tables if the columnar file
         // contains the table.
         let mut old_columnar_tables = vec![];
@@ -1709,14 +1716,21 @@ impl Engine {
                 tables_to_add
                     .iter()
                     .any(|&id| id >= min_table_id && id <= max_table_id)
+                    && !data.get_unconverted_l0s().contains(&t.id())
             })
             .collect::<Vec<_>>();
 
-        let snap_version = l0_tbls
-            .iter()
-            .map(|t| t.version())
-            .max()
-            .unwrap_or(snap_version);
+        let target_level = if !has_columnar_file_overlap {
+            // If target_level is 2, snap_version should be updated.
+            snap_version = l0_tbls
+                .iter()
+                .map(|t| t.version())
+                .max()
+                .unwrap_or(snap_version);
+            2
+        } else {
+            1
+        };
 
         let blob_tbls = data
             .blob_tbl_map
@@ -1750,6 +1764,7 @@ impl Engine {
             table_ids,
             columnar_config,
             snap_version,
+            target_level,
         };
         req.compaction_tp = CompactionType::ColumnarMajor(major_compaction);
         info!(
@@ -4148,7 +4163,7 @@ async fn columnar_major_compact_for_add_tables(
         Some(Arc::new(blob_tbls)),
         overlap_tables,
         &schema_file,
-        2,
+        major_compaction.target_level,
         &major_compaction.columnar_config,
         id_allocator,
     )
@@ -4189,7 +4204,6 @@ async fn columnar_major_compact_for_clear_tables(
         .collect::<HashMap<_, _>>();
     let mut creates = vec![];
     let mut deletes = vec![];
-    // TODO: file_ids is useless.
     let (tx, mut rx) = mpsc::channel(major_compaction.old_columnar_tables.len());
     let schema_file = &schema_file;
     let mut cnt = 0;
@@ -4274,7 +4288,7 @@ async fn columnar_major_compact(
 ) -> Result<pb::ColumnarCompaction> {
     let mut ret = pb::ColumnarCompaction::new();
     ret.set_snap_version(major_compaction.snap_version);
-    ret.set_target_level(2);
+    ret.set_target_level(major_compaction.target_level);
     // Clear all columnar tables.
     if major_compaction.snap_version == 0 {
         let columnar_changes = ret.mut_columnar_change();

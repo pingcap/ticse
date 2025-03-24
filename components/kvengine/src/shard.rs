@@ -1074,9 +1074,8 @@ impl Shard {
             .as_ref()
             .map(|schema| {
                 schema
-                    .export_backend_table_ids()
-                    .iter()
-                    .cloned()
+                    .overlap_columnar_tables(data.range.inner_start(), data.range.inner_end())
+                    .into_iter()
                     .collect::<HashSet<_>>()
             })
             .unwrap_or_default();
