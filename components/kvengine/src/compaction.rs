@@ -1691,9 +1691,6 @@ impl Engine {
         // contains the table.
         let mut old_columnar_tables = vec![];
         data.col_levels.levels.iter().for_each(|col_level| {
-            col_level.files.iter().for_each(|table| {
-                old_columnar_tables.push((col_level.level, table.get_file().id()));
-            });
             col_level
                 .files
                 .iter()
@@ -4091,8 +4088,9 @@ async fn columnar_major_compact_for_add_tables(
     let fs = &ctx.dfs;
     let opts = dfs::Options::default()
         .with_shard(ctx.req.shard_id, ctx.req.shard_ver)
-        .with_type(FileType::Sst);
+        .with_type(FileType::Blob);
     let blob_tbls = load_blob_tables(fs.clone(), &major_compaction.blob_tables, opts).await?;
+    let opts = opts.with_type(FileType::Sst);
     let l0_files = load_table_files(
         &major_compaction.l0_tables,
         fs.clone(),
@@ -4216,7 +4214,7 @@ async fn columnar_major_compact_for_clear_tables(
         }
         let mut file_builder = ColumnarFileBuilder::new(
             id_allocator.alloc_id().await,
-            Some(columnar_table.get_l0_version().unwrap()),
+            columnar_table.get_l0_version(),
             ctx.encryption_key.clone(),
         );
         // The table_ids_to_clear not exist in overlap_tables, so after the compaction,
@@ -4310,11 +4308,13 @@ async fn columnar_major_compact(
     .pop()
     .unwrap();
     let schema_file = SchemaFile::open(schema_file_data)?;
+    let (table_ids_to_add, table_ids_to_clear) = &major_compaction.table_ids;
+    ret.set_columnar_table_ids(table_ids_to_add.clone());
+    ret.set_columnar_table_ids_to_clear(table_ids_to_clear.clone());
     // TiDB table ids that need to add or clear columnar. For table ids needed to
     // add columnar, we filter out the sst tables overlapped with the table range
     // and create new columnar tables. For table ids needed to clear columnar, we
     // delete the existing columnar tables through columnar inplace compaction.
-    let (table_ids_to_add, table_ids_to_clear) = &major_compaction.table_ids;
     let mut add_table_changes = if !table_ids_to_add.is_empty() {
         columnar_major_compact_for_add_tables(
             ctx,
@@ -4332,6 +4332,7 @@ async fn columnar_major_compact(
     } else {
         pb::TableChange::new()
     };
+
     let columnar_changes = ret.mut_columnar_change();
     columnar_changes.set_columnar_creates(add_table_changes.take_columnar_creates());
     clear_table_changes
