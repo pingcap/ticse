@@ -274,6 +274,10 @@ impl MergedEngine {
         self.manifest.persist()
     }
 
+    pub fn remove_keyspace(&mut self, keyspace_id: u32) {
+        self.manifest.keyspace_states.remove(&keyspace_id);
+    }
+
     pub fn get_keyspaces(&self) -> Vec<u32> {
         self.manifest.keyspace_states.keys().cloned().collect()
     }

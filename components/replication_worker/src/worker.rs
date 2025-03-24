@@ -166,6 +166,7 @@ pub struct ReplicationWorker {
     grpc_server: Option<grpcio::Server>,
 
     tasks: HashMap<u32, TaskContext>,
+    cdc_addrs: Arc<dashmap::DashMap<u32, String>>,
 
     conns: HashMap<ConnId, Conn>,
 
@@ -212,9 +213,11 @@ impl ReplicationWorker {
         let merged_engine = MergedEngine::new(ctx.clone(), cluster_backup).ok()?;
         let keyspace_ids = merged_engine.get_keyspaces();
         let mut tasks = HashMap::new();
+        let cdc_addrs = Arc::new(dashmap::DashMap::new());
         for keyspace_id in keyspace_ids {
             let states_bin = merged_engine.get_keyspace_states(keyspace_id).unwrap();
             let states: TaskStates = serde_json::from_slice(&states_bin).unwrap();
+            cdc_addrs.insert(keyspace_id, states.cdc_addr.clone());
             let pd_client = new_task_pd_client(states.pd_url.clone());
             let task_ctx = TaskContext::new(states, pd_client);
             tasks.insert(keyspace_id, task_ctx);
@@ -232,6 +235,7 @@ impl ReplicationWorker {
             merged_engine,
             grpc_server: None,
             tasks,
+            cdc_addrs,
             conns: Default::default(),
             tx: tx.clone(),
             rx,
@@ -275,7 +279,7 @@ impl ReplicationWorker {
     }
 
     pub fn scheduler(&self) -> ReplicationScheduler {
-        ReplicationScheduler::new(self.tx.clone())
+        ReplicationScheduler::new(self.tx.clone(), self.cdc_addrs.clone())
     }
 
     pub fn run(&mut self) {
@@ -336,10 +340,19 @@ impl ReplicationWorker {
                 let task_ctx = self.tasks.get_mut(&keyspace_id).unwrap();
                 task_ctx.states.feeds.remove(&change_feed_id);
                 if task_ctx.states.feeds.is_empty() {
+                    self.cdc_addrs.remove(&keyspace_id);
                     task_ctx.kill_cdc_process()?;
                     task_ctx.kill_tidb_process()?;
                     task_ctx.kill_pd_process()?;
                     self.tasks.remove(&keyspace_id);
+                    let keyspace_regions = self.merged_engine.get_keyspace_regions(keyspace_id);
+                    let kv = self.merged_engine.get_kv();
+                    keyspace_regions.iter().for_each(|region_id| {
+                        self.region_to_keyspace.remove(region_id);
+                        self.region_requests.remove(region_id);
+                        kv.remove_shard(*region_id);
+                    });
+                    self.merged_engine.remove_keyspace(keyspace_id);
                 }
             }
             CdcMsg::Stop => {
@@ -352,10 +365,10 @@ impl ReplicationWorker {
     fn handle_new_task(&mut self, keyspace_id: u32, request: ChangefeedRequest) {
         #[allow(clippy::map_entry)]
         if !self.tasks.contains_key(&keyspace_id) {
-            self.tasks
-                .insert(keyspace_id, self.new_task_context(keyspace_id, &request));
+            let task_ctx = self.new_task_context(keyspace_id, &request);
+            let states = task_ctx.states.marshal();
+            self.tasks.insert(keyspace_id, task_ctx);
             init_task_local_sync(|| {
-                let states = self.tasks.get(&keyspace_id).unwrap().states.marshal();
                 self.merged_engine
                     .set_keyspace_states(keyspace_id, states)
                     .unwrap();
@@ -374,8 +387,8 @@ impl ReplicationWorker {
             .get_security_mgr()
             .http_client(hyper::Client::builder())
             .unwrap();
-        let cdc_addr = self.local_cdc_server_addr(keyspace_id);
-        let new_cdc_task_uri = format!("http://{}/api/v2/changefeeds", cdc_addr);
+        let cdc_addr = task_ctx.states.cdc_addr.clone();
+        let new_cdc_task_uri = format!("http://{}/api/v2/changefeeds", &cdc_addr);
         let new_cdc_task_body = serde_json::to_string(&request).unwrap();
         info!(
             "create new cdc task {} {}",
@@ -395,6 +408,7 @@ impl ReplicationWorker {
                 String::from_utf8_lossy(&body)
             );
         }
+        self.cdc_addrs.insert(keyspace_id, cdc_addr);
     }
 
     fn handle_open_conn(&mut self, conn: Conn) {

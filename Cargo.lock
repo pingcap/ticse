@@ -6340,6 +6340,7 @@ dependencies = [
  "bytes",
  "cdc",
  "chrono",
+ "dashmap 5.1.0",
  "futures 0.3.28",
  "grpcio",
  "grpcio-health",
