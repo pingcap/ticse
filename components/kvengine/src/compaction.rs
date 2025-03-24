@@ -4083,7 +4083,6 @@ async fn columnar_major_compact_for_add_tables(
     id_allocator: &mut LocalIdAllocator,
     schema_file: SchemaFile,
 ) -> Result<pb::TableChange> {
-    let tag = ctx.req.get_tag();
     let mut table_changes = pb::TableChange::new();
     let fs = &ctx.dfs;
     let opts = dfs::Options::default()
@@ -4157,10 +4156,6 @@ async fn columnar_major_compact_for_add_tables(
     for columnar_create in columnar_creates {
         table_changes.mut_columnar_creates().push(columnar_create);
     }
-    info!(
-        "{} columnar_major_compaction, tbl_changes: {:?}",
-        tag, table_changes
-    );
     Ok(table_changes)
 }
 
