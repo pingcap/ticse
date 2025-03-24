@@ -1589,7 +1589,7 @@ impl Engine {
             table_ids: (vec![], vec![]),
             snap_version: 0,
             columnar_config: self.opts.columnar_build_options,
-            target_level: 0,
+            target_level: 2, // Set target level to 2 for clear columnar to reset l2_snap_version.
         };
         req.compaction_tp = CompactionType::ColumnarMajor(columnar_major_compaction);
         info!("start remove columnar for {}", tag);
