@@ -159,7 +159,8 @@ task_local! {
 
 pub fn set_current_region(region_id: u64) {
     if tokio::runtime::Handle::try_current().is_ok() {
-        debug_assert!(TASK_CURRENT_REGION.try_with(|c| c.set(region_id)).is_ok());
+        let try_ok = TASK_CURRENT_REGION.try_with(|c| c.set(region_id)).is_ok();
+        debug_assert!(try_ok);
     } else {
         CURRENT_REGION.with(|c| c.set(region_id))
     }
@@ -468,6 +469,20 @@ where
         match self {
             Self::Left(l) => l.as_ref(),
             Self::Right(r) => r.as_ref(),
+        }
+    }
+}
+
+impl<L, R> PartialEq for Either<L, R>
+where
+    L: PartialEq,
+    R: PartialEq,
+{
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Either::Left(l), Either::Left(r)) => l == r,
+            (Either::Right(l), Either::Right(r)) => l == r,
+            _ => false,
         }
     }
 }
