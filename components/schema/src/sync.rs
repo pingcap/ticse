@@ -169,11 +169,13 @@ async fn get_schema_diff(
     {
         if schema_diff.is_none() {
             if skip_diff_not_found {
-                warn!("{}: sync_schema: schema diff not found, skip", keyspace_id; "ver" => ver, "key" => LogValue::key(diff_key));
+                warn!("{}: sync_schema: schema diff not found, skip", keyspace_id;
+                    "ver" => ver, "key" => LogValue::key(diff_key));
                 continue;
             } else {
                 let last_ver = ver - 1;
-                warn!("{}: sync_schema: schema diff not found, retry", keyspace_id; "ver" => ver, "key" => LogValue::key(key), "last_ver" => last_ver);
+                warn!("{}: sync_schema: schema diff not found, retry", keyspace_id;
+                    "ver" => ver, "key" => LogValue::key(diff_key), "last_ver" => last_ver);
                 return Ok((last_ver, schema_diffs_res));
             }
         }
