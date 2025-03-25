@@ -1649,7 +1649,6 @@ impl Engine {
         let (tables_to_add, tables_to_clear) = &table_ids;
         let mut req = self.new_compact_request_with_shard(shard);
         let data = shard.get_data();
-        let mut snap_version = shard.get_snap_version();
         if !shard.opt.build_columnar() || data.schema_file.is_none() {
             store_bool(&shard.compacting, false);
             warn!(
@@ -1720,13 +1719,16 @@ impl Engine {
             })
             .collect::<Vec<_>>();
 
+        let mut snap_version = shard.get_columnar_l2_snap_version();
         let target_level = if !has_columnar_file_overlap {
-            // If target_level is 2, snap_version should be updated.
-            snap_version = l0_tbls
-                .iter()
-                .map(|t| t.version())
-                .max()
-                .unwrap_or(snap_version);
+            // If target_level is 2 and snap_version is 0, snap_version should be updated.
+            if snap_version == 0 {
+                snap_version = l0_tbls
+                    .iter()
+                    .map(|t| t.version())
+                    .max()
+                    .unwrap_or(snap_version);
+            }
             2
         } else {
             1
@@ -4161,7 +4163,8 @@ async fn columnar_major_compact_for_add_tables(
     let snap_version = if major_compaction.target_level == 2 {
         None
     } else {
-        // Level 1 columnar file need sort by snap_version.
+        // Level 1 columnar file need sort by snap_version. Use the shard's
+        // l2_snap_version as the new columnar file l0_version.
         Some(major_compaction.snap_version)
     };
     let columnar_creates = transform_for_columnar(

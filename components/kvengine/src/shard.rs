@@ -829,6 +829,10 @@ impl Shard {
         self.get_data().get_columnar_snap_version()
     }
 
+    pub fn get_columnar_l2_snap_version(&self) -> u64 {
+        self.get_data().col_levels.l2_snap_version
+    }
+
     pub fn get_columnar_table_ids(&self) -> Vec<i64> {
         self.get_data().columnar_table_ids.clone()
     }
