@@ -4024,6 +4024,7 @@ async fn transform_for_columnar(
     overlap_tables: Vec<i64>,
     schema_file: &SchemaFile,
     target_lvl: u32,
+    snap_version: Option<u64>,
     columnar_config: &ColumnarTableBuildOptions,
     id_allocator: &mut LocalIdAllocator,
 ) -> Result<Vec<ColumnarCreate>> {
@@ -4034,7 +4035,7 @@ async fn transform_for_columnar(
     let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
     let mut file_builder = ColumnarFileBuilder::new(
         id_allocator.alloc_id().await,
-        None,
+        snap_version,
         ctx.encryption_key.clone(),
     );
     let mut cnt = 0;
@@ -4157,6 +4158,12 @@ async fn columnar_major_compact_for_add_tables(
         InnerKey::from_inner_buf(smallest.as_ref().unwrap()),
         InnerKey::from_inner_buf(biggest.as_ref().unwrap()),
     );
+    let snap_version = if major_compaction.target_level == 2 {
+        None
+    } else {
+        // Level 1 columnar file need sort by snap_version.
+        Some(major_compaction.snap_version)
+    };
     let columnar_creates = transform_for_columnar(
         ctx,
         &tbls,
@@ -4164,6 +4171,7 @@ async fn columnar_major_compact_for_add_tables(
         overlap_tables,
         &schema_file,
         major_compaction.target_level,
+        snap_version,
         &major_compaction.columnar_config,
         id_allocator,
     )
