@@ -1727,7 +1727,7 @@ impl Engine {
                     .iter()
                     .map(|t| t.version())
                     .max()
-                    .unwrap_or(snap_version);
+                    .unwrap_or(shard.get_snap_version());
             }
             2
         } else {
