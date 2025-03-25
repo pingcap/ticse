@@ -940,7 +940,7 @@ impl SchemaManagerCore {
 
     fn set_diff_not_found_retry_times(&self, keyspace_id: u32, retry_times: Option<usize>) {
         match retry_times {
-            Some(retry_times) if retry_times == 0 => {
+            Some(0) => {
                 self.diff_not_found_retry_times.remove(&keyspace_id);
             }
             Some(retry_times) => {
