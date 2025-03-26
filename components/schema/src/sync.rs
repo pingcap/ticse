@@ -62,12 +62,15 @@ pub async fn sync_schema(
             keyspace_id, cur_version, schema_version
         );
         let version_range = cur_version + 1..=schema_version;
-        let (last_diff_ver, schema_diffs) =
-            get_schema_diff(kv_getter.clone(), version_range, keyspace_id).await?;
+        let schema_diffs = get_schema_diff(kv_getter.clone(), version_range, keyspace_id).await?;
         debug!(
             "{}: sync_schema: schema diffs {:?}",
             keyspace_id, schema_diffs
         );
+        let last_diff_ver = schema_diffs
+            .last()
+            .map(|diff| diff.version)
+            .unwrap_or(cur_version);
         if last_diff_ver < schema_version {
             warn!("{}: sync_schema: some schema diffs not synced", keyspace_id;
                 "schema_ver" => schema_version, "last_diff_ver" => last_diff_ver);
@@ -138,7 +141,7 @@ async fn get_schema_diff(
     kv_getter: Arc<dyn KvGetter>,
     range: impl IntoIterator<Item = i64>,
     keyspace_id: u32,
-) -> Result<(i64, Vec<SchemaDiff>), String> {
+) -> Result<Vec<SchemaDiff>, String> {
     let schema_vers = range.into_iter().collect::<Vec<_>>();
     let mut schema_diff_keys = Vec::with_capacity(schema_vers.len());
     schema_vers.iter().for_each(|&ver| {
@@ -147,7 +150,6 @@ async fn get_schema_diff(
     let schema_diffs = kv_getter.batch_get(&schema_diff_keys).await?;
     debug_assert_eq!(schema_diff_keys.len(), schema_diffs.len());
 
-    let mut last_ver = *schema_vers.first().unwrap() - 1;
     let mut schema_diffs_res = Vec::with_capacity(schema_diffs.len());
     for ((&ver, diff_key), schema_diff) in schema_vers
         .iter()
@@ -163,7 +165,11 @@ async fn get_schema_diff(
         let res: serde_json::Result<SchemaDiff> = serde_json::from_slice(&schema_diff);
         match res {
             Ok(schema_diff) => {
-                last_ver = ver;
+                debug_assert_eq!(
+                    schema_diff.version, ver,
+                    "schema diff version mismatch: {:?}",
+                    schema_diff
+                );
                 schema_diffs_res.push(schema_diff);
             }
             Err(err) => {
@@ -173,7 +179,7 @@ async fn get_schema_diff(
             }
         }
     }
-    Ok((last_ver, schema_diffs_res))
+    Ok(schema_diffs_res)
 }
 
 fn schema_version_key(keyspace_id: u32) -> Vec<u8> {
