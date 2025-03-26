@@ -207,17 +207,11 @@ where
     Fut: Future<Output = T> + Send + 'static,
     T: Send + 'static + std::fmt::Debug,
 {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    thread_pool.spawn(async move {
-        let res = f().await;
-        if let Err(err) = tx.send(res) {
-            error!("send result to channel failed: {:?}", err);
-        }
-    });
-    match rx.await {
+    let handle = thread_pool.spawn(tikv_util::init_task_local(async move { f().await }));
+    match handle.await {
         Ok(res) => res,
         Err(err) => {
-            panic!("receive result from channel failed: {:?}", err);
+            panic!("spawn and await failed: {:?}", err);
         }
     }
 }
