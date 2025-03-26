@@ -132,7 +132,7 @@ pub(crate) fn check_storage_class(
             let mut key = make_row_key(table.keyspace_id(), table.id(), b"");
             let end_key = make_row_key(table.keyspace_id(), table.id() + 1, b"");
             while key < end_key {
-                info!("check storage class";
+                debug!("check storage class";
                     "table" => ?table,
                     "expect_sc" => ?expect_sc,
                     "expect_sync" => expect_sync,
@@ -165,8 +165,8 @@ pub(crate) fn check_storage_class(
                             }
                         };
                         let ok = ok && check_sync();
-                        info!("{} check storage class", id_ver;
-                            "ok" => ok, "table" => ?table, "snap" => ?snap.display(),
+                        info!("{} check storage class: ok: {}", id_ver, ok;
+                            "table" => ?table, "snap" => ?snap.display(),
                             "expect_sc" => ?expect_sc, "sc" => ?shard.get_storage_class(),
                             "expect_sync" => expect_sync, "sync" => snap.is_sync(), "write_cf_level_n_is_empty" => snap.write_cf_level_n_is_empty(),
                         );
