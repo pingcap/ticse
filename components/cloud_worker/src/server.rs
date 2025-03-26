@@ -210,9 +210,16 @@ where
     let (tx, rx) = tokio::sync::oneshot::channel();
     thread_pool.spawn(async move {
         let res = f().await;
-        tx.send(res).unwrap();
+        if let Err(err) = tx.send(res) {
+            error!("send result to channel failed: {:?}", err);
+        }
     });
-    rx.await.unwrap()
+    match rx.await {
+        Ok(res) => res,
+        Err(err) => {
+            panic!("receive result from channel failed: {:?}", err);
+        }
+    }
 }
 
 async fn handle_coprocessor(
