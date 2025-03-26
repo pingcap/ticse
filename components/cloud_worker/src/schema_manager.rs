@@ -506,17 +506,10 @@ impl SchemaManager {
 
             let kv_scanner = Arc::new(self.clone());
             let kv_getter = Arc::new(self.clone());
-            let mut diff_not_found_retry_times = self.get_diff_not_found_retry_times(keyspace_id);
-            let (schema_version, table_infos) = schema::sync_schema(
-                kv_getter,
-                kv_scanner,
-                keyspace_id,
-                checked_version,
-                &mut diff_not_found_retry_times,
-            )
-            .await
-            .map_err(|e| Error::SchemaError(e))?;
-            self.set_diff_not_found_retry_times(keyspace_id, diff_not_found_retry_times);
+            let (schema_version, table_infos) =
+                schema::sync_schema(kv_getter, kv_scanner, keyspace_id, checked_version)
+                    .await
+                    .map_err(|e| Error::SchemaError(e))?;
             if checked_version.is_some_and(|v| v == schema_version) {
                 debug!("{}: schema is up-to-date, skip", keyspace_id; "schema_ver" => schema_version,
                     "cur_ver" => ?cur_schema_version, "checked_ver" => ?checked_version);
@@ -849,7 +842,6 @@ pub struct SchemaManagerCore {
     meta_file: MetaFile,
     id_allocator: Arc<dyn IdAllocator>,
     whitelist_keyspaces: Option<HashSet<u32>>,
-    diff_not_found_retry_times: DashMap<u32 /* keyspace_id */, usize>,
 }
 
 impl SchemaManagerCore {
@@ -887,7 +879,6 @@ impl SchemaManagerCore {
             meta_file,
             id_allocator,
             whitelist_keyspaces,
-            diff_not_found_retry_times: DashMap::new(),
         };
 
         if !mgr.config.tikv_stores_tier.is_empty() {
@@ -929,25 +920,6 @@ impl SchemaManagerCore {
             })
         } else {
             (all_stores, vec![])
-        }
-    }
-
-    fn get_diff_not_found_retry_times(&self, keyspace_id: u32) -> Option<usize> {
-        self.diff_not_found_retry_times
-            .get(&keyspace_id)
-            .map(|r| *r.value())
-    }
-
-    fn set_diff_not_found_retry_times(&self, keyspace_id: u32, retry_times: Option<usize>) {
-        match retry_times {
-            Some(retry_times) if retry_times == 0 => {
-                self.diff_not_found_retry_times.remove(&keyspace_id);
-            }
-            Some(retry_times) => {
-                self.diff_not_found_retry_times
-                    .insert(keyspace_id, retry_times);
-            }
-            None => {}
         }
     }
 }
