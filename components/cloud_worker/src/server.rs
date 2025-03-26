@@ -201,13 +201,12 @@ where
 }
 
 // Helper function to spawn a task on the thread pool and await its result
-async fn spawn_and_await<F, Fut, T>(thread_pool: tokio::runtime::Handle, f: F) -> T
+async fn spawn_and_await<F, T>(thread_pool: tokio::runtime::Handle, f: F) -> T
 where
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: Future<Output = T> + Send + 'static,
+    F: Future<Output = T> + Send + 'static,
     T: Send + 'static + std::fmt::Debug,
 {
-    let handle = thread_pool.spawn(tikv_util::init_task_local(f()));
+    let handle = thread_pool.spawn(tikv_util::init_task_local(f));
     match handle.await {
         Ok(res) => res,
         Err(err) => {
@@ -220,10 +219,7 @@ async fn handle_coprocessor(
     ctx: Arc<Context>,
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
-    spawn_and_await(ctx.thread_pool.clone(), || {
-        handle_remote_coprocessor(ctx, req)
-    })
-    .await
+    spawn_and_await(ctx.thread_pool.clone(), handle_remote_coprocessor(ctx, req)).await
 }
 
 async fn handle_load_data(
@@ -231,9 +227,10 @@ async fn handle_load_data(
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let load_data_manager = ctx.load_manager.clone();
-    spawn_and_await(ctx.thread_pool.clone(), || {
-        load_data::handle_load_data(load_data_manager, req)
-    })
+    spawn_and_await(
+        ctx.thread_pool.clone(),
+        load_data::handle_load_data(load_data_manager, req),
+    )
     .await
 }
 
@@ -242,9 +239,10 @@ async fn handle_restore_keyspace(
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let br_manager = ctx.br_manager.clone();
-    spawn_and_await(ctx.thread_pool.clone(), || {
-        native_br::handle_restore_keyspace(br_manager, req)
-    })
+    spawn_and_await(
+        ctx.thread_pool.clone(),
+        native_br::handle_restore_keyspace(br_manager, req),
+    )
     .await
 }
 
@@ -252,15 +250,16 @@ async fn handle_txn_chunk(
     ctx: Arc<Context>,
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
-    spawn_and_await(ctx.thread_pool.clone(), || {
-        txn_chunk::handle_txn_chunk(ctx, req)
-    })
+    spawn_and_await(
+        ctx.thread_pool.clone(),
+        txn_chunk::handle_txn_chunk(ctx, req),
+    )
     .await
 }
 
 // Debug API to sleep for 60 seconds
 async fn handle_sleep(ctx: Arc<Context>) -> hyper::Result<hyper::Response<hyper::Body>> {
-    spawn_and_await(ctx.thread_pool.clone(), || async move {
+    spawn_and_await(ctx.thread_pool.clone(), async move {
         info!("sleep for 60 seconds");
         std::thread::sleep(Duration::from_secs(60));
         info!("sleep done");
