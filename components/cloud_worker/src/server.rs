@@ -207,7 +207,7 @@ where
     Fut: Future<Output = T> + Send + 'static,
     T: Send + 'static + std::fmt::Debug,
 {
-    let handle = thread_pool.spawn(tikv_util::init_task_local(async move { f().await }));
+    let handle = thread_pool.spawn(tikv_util::init_task_local(f()));
     match handle.await {
         Ok(res) => res,
         Err(err) => {
