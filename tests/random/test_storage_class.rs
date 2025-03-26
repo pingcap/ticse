@@ -165,7 +165,11 @@ pub(crate) fn check_storage_class(
                             }
                         };
                         let ok = ok && check_sync();
-                        info!("{} check storage class", id_ver; "table" => ?table, "snap" => ?snap.display(), "ok" => ok);
+                        info!("{} check storage class", id_ver;
+                            "ok" => ok, "table" => ?table, "snap" => ?snap.display(),
+                            "expect_sc" => ?expect_sc, "sc" => ?shard.get_storage_class(),
+                            "expect_sync" => expect_sync, "sync" => snap.is_sync(), "write_cf_level_n_is_empty" => snap.write_cf_level_n_is_empty(),
+                        );
                         if ok {
                             success_shards.insert(id_ver);
                             if !expect_sync {
