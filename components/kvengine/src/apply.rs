@@ -150,12 +150,14 @@ impl ChangeSet {
             schema_file.get_version()
         } else if self.has_update_schema_meta() {
             self.get_update_schema_meta().get_version()
-        } else {
-            if let Some(snap) = kvenginepb::get_any_snap_from_changeset(&self.change_set) {
-                if snap.has_schema_meta() {
-                    return snap.get_schema_meta().get_version();
-                }
+        } else if let Some(snap) = kvenginepb::get_any_snap_from_changeset(&self.change_set) {
+            if snap.has_schema_meta() {
+                snap.get_schema_meta().get_version()
+            } else {
+                0
             }
+        } else {
+            debug_assert!(false, "changeset has no schema: {:?}", self);
             0
         }
     }
