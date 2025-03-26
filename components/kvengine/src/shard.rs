@@ -1490,7 +1490,7 @@ pub(crate) struct ShardDataBuilder {
     unloaded_tbls: Option<HashMap<u64, FileMeta>>,
     blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
     lock_txn_files: Option<Vec<TxnFile>>,
-    schema: Option<(i64, Option<SchemaFile>)>,
+    schema: Option<(i64 /* schema_version */, Option<SchemaFile>)>,
     columnar_levels: Option<ColumnarLevels>,
     vector_indexes: Option<VectorIndexes>,
     columnar_table_ids: Option<Vec<i64>>,
@@ -1629,9 +1629,10 @@ impl fmt::Debug for ShardData {
             .field("mem_table_size", &self.get_mem_table_size())
             .field("l0_total_size", &self.get_l0_total_size())
             .field("unloaded_tbls", &self.unloaded_tbls)
+            .field("update_counter", &self.update_counter)
             .field("schema_version", &self.schema_version)
             .field("schema_file", &self.schema_file)
-            .field("update_counter", &self.update_counter)
+            .field("columnar_table_ids", &self.columnar_table_ids)
             .finish()
     }
 }
