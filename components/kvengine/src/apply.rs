@@ -156,6 +156,7 @@ impl ChangeSet {
                     return snap.get_schema_meta().get_version();
                 }
             }
+            debug_assert!(false, "changeset has no schema: {:?}", self);
             0
         }
     }
