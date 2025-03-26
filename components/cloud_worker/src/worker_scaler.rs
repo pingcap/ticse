@@ -63,6 +63,7 @@ pub const LOAD_DATA_WORKER_WORKER_NUM_ENV: &str = "TIKV_LOAD_DATA_WORKER_WORKER_
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct StsConfig {
+    pub min_data_size_gb: usize,
     // The following fields are used to generate sts.
     pub request_cpu: f64,
     pub request_memory: f64,
@@ -90,7 +91,7 @@ pub struct WorkerScalerConfig {
     pub expire_seconds: i64,
     pub worker_min_storage_gb: usize,
     pub worker_count_limit: usize,
-    pub sts_configs: HashMap<String /* data_size_gb */, StsConfig>,
+    pub sts_configs: Vec<StsConfig>,
 }
 
 impl Default for WorkerScalerConfig {
@@ -107,7 +108,7 @@ impl Default for WorkerScalerConfig {
             worker_max_cores: DEFAULT_WORKER_MAX_CORES,
             expire_seconds: DEFAULT_EXPIRE_SECONDS,
             worker_min_storage_gb: DEFAULT_LOAD_DATA_WORKER_MIN_STORAGE_GB,
-            sts_configs: HashMap::default(),
+            sts_configs: vec![],
             worker_count_limit: DEFAULT_WORKER_COUNT_LIMIT,
         }
     }
@@ -118,35 +119,20 @@ impl WorkerScalerConfig {
         format!("{}={}", K8S_LABEL_NAME, self.name)
     }
 
-    fn merge_sts_configs(&mut self, sts_configs: HashMap<String, StsConfig>) {
-        for (k, sts_config) in sts_configs {
-            self.sts_configs
-                .entry(k)
-                .and_modify(|cur| {
-                    if cur.request_cpu == 0.0 {
-                        cur.request_cpu = sts_config.request_cpu;
-                    }
-                    if cur.request_memory == 0.0 {
-                        cur.request_memory = sts_config.request_memory;
-                    }
-                    if cur.limit_cpu == 0.0 {
-                        cur.limit_cpu = sts_config.limit_cpu;
-                    }
-                    if cur.limit_memory == 0.0 {
-                        cur.limit_memory = sts_config.limit_memory;
-                    }
-                    if cur.storage_size_gb == 0 {
-                        cur.storage_size_gb = sts_config.storage_size_gb;
-                    }
-                    if cur.worker_num == 0 {
-                        cur.worker_num = sts_config.worker_num;
-                    }
-                    if cur.node_group.is_empty() {
-                        cur.node_group = sts_config.node_group.clone();
-                    }
-                })
-                .or_insert(sts_config.clone());
+    fn merge_sts_configs(&mut self, mut sts_configs: HashMap<usize, StsConfig>) {
+        for sts_config in self.sts_configs.drain(..) {
+            // make sure stst_config is valid
+            if sts_config.request_cpu == 0.0
+                || sts_config.limit_cpu == 0.0
+                || sts_config.worker_num == 0
+            {
+                continue;
+            }
+            sts_configs.insert(sts_config.min_data_size_gb, sts_config);
         }
+        let mut sts_configs_list: Vec<_> = sts_configs.into_iter().map(|c| c.1).collect();
+        sts_configs_list.sort_by(|a, b| a.min_data_size_gb.cmp(&b.min_data_size_gb));
+        self.sts_configs = sts_configs_list;
     }
 }
 
@@ -871,128 +857,81 @@ async fn get_proc_output(mut attached: AttachedProcess) -> String {
     out
 }
 
-fn gen_default_sts_configs() -> HashMap<String, StsConfig> {
+fn gen_default_sts_configs() -> HashMap<usize, StsConfig> {
     // In order to let the load data worker pod exclusively occupy the node of the
     // node group, we use one-half of the node's CPU number as the request.
     let large_data_request_cpu = LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_NUM / 2.0 + 1.0;
     let sts_configs_list = vec![
-        (
-            "10000gb".to_string(),
-            StsConfig {
-                request_cpu: large_data_request_cpu,
-                request_memory: 0.0,
-                limit_cpu: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_NUM,
-                limit_memory: 0.0,
-                node_group: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_NAME.to_string(),
-                worker_num: 16,
-                storage_size_gb: 0,
-            },
-        ),
-        (
-            "5000gb".to_string(),
-            StsConfig {
-                request_cpu: large_data_request_cpu,
-                request_memory: 0.0,
-                limit_cpu: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_NUM,
-                limit_memory: 0.0,
-                node_group: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_NAME.to_string(),
-                worker_num: 16,
-                storage_size_gb: 0,
-            },
-        ),
-        (
-            "1000gb".to_string(),
-            StsConfig {
-                request_cpu: large_data_request_cpu,
-                request_memory: 0.0,
-                limit_cpu: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_NUM,
-                limit_memory: 0.0,
-                node_group: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_NAME.to_string(),
-                worker_num: 16,
-                storage_size_gb: 0,
-            },
-        ),
-        (
-            "500gb".to_string(),
-            StsConfig {
-                request_cpu: large_data_request_cpu,
-                request_memory: 0.0,
-                limit_cpu: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_NUM,
-                limit_memory: 0.0,
-                node_group: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_NAME.to_string(),
-                worker_num: 16,
-                storage_size_gb: 0,
-            },
-        ),
-        (
-            "100gb".to_string(),
-            StsConfig {
-                request_cpu: 14.0,
-                request_memory: 0.0,
-                limit_cpu: 14.0,
-                limit_memory: 0.0,
-                node_group: "".to_string(),
-                worker_num: 4,
-                storage_size_gb: 0,
-            },
-        ),
-        (
-            "50gb".to_string(),
-            StsConfig {
-                request_cpu: 8.0,
-                request_memory: 0.0,
-                limit_cpu: 8.0,
-                limit_memory: 0.0,
-                node_group: "".to_string(),
-                worker_num: 1,
-                storage_size_gb: 0,
-            },
-        ),
-        (
-            "10gb".to_string(),
-            StsConfig {
-                request_cpu: 4.0,
-                request_memory: 0.0,
-                limit_cpu: 4.0,
-                limit_memory: 0.0,
-                node_group: "".to_string(),
-                worker_num: 1,
-                storage_size_gb: 0,
-            },
-        ),
-        (
-            "5gb".to_string(),
-            StsConfig {
-                request_cpu: 2.0,
-                request_memory: 0.0,
-                limit_cpu: 2.0,
-                limit_memory: 0.0,
-                node_group: "".to_string(),
-                worker_num: 1,
-                storage_size_gb: 0,
-            },
-        ),
-        (
-            "1gb".to_string(),
-            StsConfig {
-                request_cpu: 1.0,
-                request_memory: 0.0,
-                limit_cpu: 1.0,
-                limit_memory: 0.0,
-                node_group: "".to_string(),
-                worker_num: 1,
-                storage_size_gb: 0,
-            },
-        ),
+        StsConfig {
+            min_data_size_gb: 500,
+            request_cpu: large_data_request_cpu,
+            request_memory: 0.0,
+            limit_cpu: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_NUM,
+            limit_memory: 0.0,
+            node_group: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_NAME.to_string(),
+            worker_num: 16,
+            storage_size_gb: 0,
+        },
+        StsConfig {
+            min_data_size_gb: 100,
+            request_cpu: 14.0,
+            request_memory: 0.0,
+            limit_cpu: 14.0,
+            limit_memory: 0.0,
+            node_group: "".to_string(),
+            worker_num: 4,
+            storage_size_gb: 0,
+        },
+        StsConfig {
+            min_data_size_gb: 50,
+            request_cpu: 8.0,
+            request_memory: 0.0,
+            limit_cpu: 8.0,
+            limit_memory: 0.0,
+            node_group: "".to_string(),
+            worker_num: 1,
+            storage_size_gb: 0,
+        },
+        StsConfig {
+            min_data_size_gb: 10,
+            request_cpu: 4.0,
+            request_memory: 0.0,
+            limit_cpu: 4.0,
+            limit_memory: 0.0,
+            node_group: "".to_string(),
+            worker_num: 1,
+            storage_size_gb: 0,
+        },
+        StsConfig {
+            min_data_size_gb: 5,
+            request_cpu: 2.0,
+            request_memory: 0.0,
+            limit_cpu: 2.0,
+            limit_memory: 0.0,
+            node_group: "".to_string(),
+            worker_num: 1,
+            storage_size_gb: 0,
+        },
+        StsConfig {
+            min_data_size_gb: 0,
+            request_cpu: 1.0,
+            request_memory: 0.0,
+            limit_cpu: 1.0,
+            limit_memory: 0.0,
+            node_group: "".to_string(),
+            worker_num: 1,
+            storage_size_gb: 0,
+        },
     ];
-
-    let sts_configs_map: HashMap<_, _> = sts_configs_list.into_iter().collect();
+    let sts_configs_map: HashMap<_, _> = sts_configs_list
+        .into_iter()
+        .map(|c| (c.min_data_size_gb, c))
+        .collect();
     sts_configs_map
 }
 
 fn get_sts_config(data_size_gb: usize, config: &WorkerScalerConfig) -> StsConfig {
-    let key = calculate_sts_config_key(data_size_gb);
-    let mut sts_config = config.sts_configs.get(&key).unwrap().clone();
+    let mut sts_config = find_sts_config(data_size_gb, config);
     if sts_config.storage_size_gb == 0 {
         sts_config.storage_size_gb = data_size_gb / sts_config.worker_num * 3;
     }
@@ -1008,28 +947,21 @@ fn get_sts_config(data_size_gb: usize, config: &WorkerScalerConfig) -> StsConfig
     sts_config
 }
 
-fn calculate_sts_config_key(data_size_gb: usize) -> String {
-    let key_num = match data_size_gb {
-        10001.. => "10000",
-        5001..=10000 => "5000",
-        1001..=5000 => "1000",
-        501..=1000 => "500",
-        101..=500 => "100",
-        51..=100 => "50",
-        11..=50 => "10",
-        6..=10 => "5",
-        _ => "1",
-    };
-    format!("{}gb", key_num)
+fn find_sts_config(data_size_gb: usize, config: &WorkerScalerConfig) -> StsConfig {
+    let index = config
+        .sts_configs
+        .partition_point(|c| c.min_data_size_gb <= data_size_gb);
+    config.sts_configs[index - 1].clone()
 }
 
 #[cfg(test)]
 mod tests {
     use k8s_openapi::{api::core::v1::Pod, apimachinery::pkg::apis::meta::v1::Time};
     use load_data::task::LoadTaskStates;
+    use rand::prelude::*;
 
     use crate::worker_scaler::{
-        gen_default_sts_configs, new_worker_pod_name, new_worker_svc_name,
+        find_sts_config, gen_default_sts_configs, new_worker_pod_name, new_worker_svc_name,
         parse_task_id_by_pod_name, parse_task_id_by_pvc_name, StsConfig, WorkerPod,
         WorkerScalerConfig, WORKER_SCALER_QUERY_FAILURES_LIMIT,
     };
@@ -1128,87 +1060,95 @@ mod tests {
     #[test]
     fn test_config_merge_sts_configs() {
         let mut config = WorkerScalerConfig::default();
-        // config request_cpu and request_memory
-        config.sts_configs.insert(
-            "10gb".to_string(),
-            StsConfig {
-                request_cpu: 100.0,
-                request_memory: 10.0,
-                limit_cpu: 0.0,
-                limit_memory: 0.0,
-                node_group: "".to_string(),
-                worker_num: 0,
-                storage_size_gb: 0,
-            },
+        // test override default config
+        config.sts_configs.push(StsConfig {
+            min_data_size_gb: 10,
+            request_cpu: 100.0,
+            request_memory: 0.0,
+            limit_cpu: 100.0,
+            limit_memory: 0.0,
+            node_group: "".to_string(),
+            worker_num: 1,
+            storage_size_gb: 0,
+        });
+        // test invalid config
+        config.sts_configs.push(StsConfig {
+            min_data_size_gb: 50,
+            request_cpu: 0.0,
+            request_memory: 0.0,
+            limit_cpu: 200.0,
+            limit_memory: 0.0,
+            node_group: "".to_string(),
+            worker_num: 0,
+            storage_size_gb: 0,
+        });
+        // test new config
+        config.sts_configs.push(StsConfig {
+            min_data_size_gb: 200,
+            request_cpu: 200.0,
+            request_memory: 0.0,
+            limit_cpu: 200.0,
+            limit_memory: 0.0,
+            node_group: "load-data-worker".to_string(),
+            worker_num: 1,
+            storage_size_gb: 0,
+        });
+
+        let mut sts_configs_map = gen_default_sts_configs();
+        config.merge_sts_configs(sts_configs_map.clone());
+        assert!(
+            config.sts_configs.first().unwrap().min_data_size_gb
+                < config.sts_configs.last().unwrap().min_data_size_gb
         );
-        // config limit_cpu and limit_memory
-        config.sts_configs.insert(
-            "50gb".to_string(),
+
+        let sts_config = sts_configs_map.get_mut(&10).unwrap();
+        sts_config.request_cpu = 100.0;
+        sts_config.limit_cpu = 100.0;
+        sts_config.worker_num = 1;
+        sts_configs_map.insert(
+            200,
             StsConfig {
-                request_cpu: 0.0,
+                min_data_size_gb: 200,
+                request_cpu: 200.0,
                 request_memory: 0.0,
-                limit_cpu: 100.0,
-                limit_memory: 10.0,
-                node_group: "".to_string(),
-                worker_num: 0,
-                storage_size_gb: 0,
-            },
-        );
-        // config node_group
-        config.sts_configs.insert(
-            "100gb".to_string(),
-            StsConfig {
-                request_cpu: 0.0,
-                request_memory: 0.0,
-                limit_cpu: 0.0,
+                limit_cpu: 200.0,
                 limit_memory: 0.0,
                 node_group: "load-data-worker".to_string(),
-                worker_num: 0,
+                worker_num: 1,
                 storage_size_gb: 0,
             },
         );
-        // config worker_num
-        config.sts_configs.insert(
-            "500gb".to_string(),
-            StsConfig {
-                request_cpu: 0.0,
-                request_memory: 0.0,
-                limit_cpu: 0.0,
-                limit_memory: 0.0,
-                node_group: "".to_string(),
-                worker_num: 16,
-                storage_size_gb: 0,
-            },
-        );
-        // config storage_size_gb
-        config.sts_configs.insert(
-            "1000gb".to_string(),
-            StsConfig {
-                request_cpu: 0.0,
-                request_memory: 0.0,
-                limit_cpu: 0.0,
-                limit_memory: 0.0,
-                node_group: "".to_string(),
-                worker_num: 0,
-                storage_size_gb: 10,
-            },
-        );
 
-        let mut target_sts_configs = gen_default_sts_configs();
-        config.merge_sts_configs(target_sts_configs.clone());
-
-        let sts_config = target_sts_configs.get_mut(&"10gb".to_string()).unwrap();
-        sts_config.request_cpu = 100.0;
-        sts_config.request_memory = 10.0;
-        let sts_config = target_sts_configs.get_mut(&"50gb".to_string()).unwrap();
-        sts_config.limit_cpu = 100.0;
-        sts_config.limit_memory = 10.0;
-        let sts_config = target_sts_configs.get_mut(&"100gb".to_string()).unwrap();
-        sts_config.node_group = "load-data-worker".to_string();
-        let sts_config = target_sts_configs.get_mut(&"500gb".to_string()).unwrap();
-        sts_config.worker_num = 16;
-        let sts_config = target_sts_configs.get_mut(&"1000gb".to_string()).unwrap();
-        sts_config.storage_size_gb = 10;
+        let mut target_sts_configs: Vec<_> = sts_configs_map.into_iter().map(|c| c.1).collect();
+        target_sts_configs.sort_by(|a, b| a.min_data_size_gb.cmp(&b.min_data_size_gb));
         assert_eq!(config.sts_configs, target_sts_configs);
+    }
+
+    #[test]
+    fn test_find_sts_config() {
+        let mut rng = thread_rng();
+        let mut test_cases = vec![];
+        let n = rng.gen_range(0..100);
+        for i in 0..n {
+            test_cases.push(rng.gen_range(0..i * 10 + 1));
+        }
+
+        let mut config = WorkerScalerConfig::default();
+        let default_sts_configs = gen_default_sts_configs();
+        config.merge_sts_configs(default_sts_configs.clone());
+
+        for data_size_gb in test_cases.drain(..) {
+            let sts_config = find_sts_config(data_size_gb, &config);
+            let key: usize = match data_size_gb {
+                500.. => 500,
+                100..=499 => 100,
+                50..=99 => 50,
+                10..=49 => 10,
+                5..=9 => 5,
+                _ => 0,
+            };
+            let target_sts_config = default_sts_configs.get(&key).unwrap().clone();
+            assert_eq!(sts_config, target_sts_config);
+        }
     }
 }
