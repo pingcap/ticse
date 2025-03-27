@@ -133,7 +133,10 @@ impl WorkerScalerConfig {
         let mut sts_configs_list: Vec<_> = sts_configs.into_iter().map(|c| c.1).collect();
         sts_configs_list.sort_by(|a, b| a.min_data_size_gb.cmp(&b.min_data_size_gb));
         self.sts_configs = sts_configs_list;
-        info!("worker scaler config final sts configs: {:?}", self.sts_configs);
+        info!(
+            "worker scaler config final sts configs: {:?}",
+            self.sts_configs
+        );
     }
 }
 
