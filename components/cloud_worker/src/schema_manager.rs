@@ -606,17 +606,13 @@ impl SchemaManager {
         for _ in 0..spawn_task_count {
             let (keyspace_id, file_id, schema_version, data, res) = rx.recv().unwrap();
             if let Err(err) = res {
-                error!(
-                    "{}: failed to update schema file, file_id: {} err: {:?}",
-                    keyspace_id, file_id, err
-                );
+                error!("{}: failed to update schema file", keyspace_id;
+                    "file_id" => file_id, "schema_ver" => schema_version, "err" => ?err);
                 continue;
             }
             // 4. Callback TiKV to update the new schema file to shard meta.
-            info!(
-                "{}: broadcast schema update to stores, file_id: {} schema_version: {}",
-                keyspace_id, file_id, schema_version
-            );
+            info!("{}: broadcast schema update to stores", keyspace_id;
+                "file_id" => file_id, "schema_ver" => schema_version);
             if let Err(err) = broadcast_schema_update_to_all_stores(
                 stores,
                 self.security_mgr.clone(),
@@ -626,19 +622,14 @@ impl SchemaManager {
             )
             .await
             {
-                error!(
-                    "{}: failed to broadcast schema update, file_id: {} err: {:?}",
-                    keyspace_id, file_id, err
-                );
-                continue;
+                error!("{}: failed to broadcast schema update", keyspace_id;
+                    "file_id" => file_id, "schema_ver" => schema_version, "err" => ?err);
             }
             if let Err(err) =
                 write_schema_file_to_local(&self.config.dir, keyspace_id, file_id, data)
             {
-                error!(
-                    "{}: failed to write schema file to local, file_id: {} err: {:?}",
-                    keyspace_id, file_id, err
-                );
+                error!("{}: failed to write schema file to local", keyspace_id;
+                    "file_id" => file_id, "schema_ver" => schema_version);
                 continue;
             }
             self.meta_file
