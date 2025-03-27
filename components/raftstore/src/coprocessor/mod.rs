@@ -235,6 +235,16 @@ pub trait ApplySnapshotObserver: Coprocessor {
     ) {
     }
 
+    // Hook when apply snapshot is committed on disk.
+    fn on_apply_snapshot_committed(
+        &self,
+        _: &mut ObserverContext<'_>,
+        _: u64,
+        _: &crate::store::SnapKey,
+        _snapshot: &Vec<(Vec<u8>, ColumnFamilyType)>,
+    ) {
+    }
+
     /// We call pre_apply_snapshot only when one of the observer returns true.
     fn should_pre_apply_snapshot(&self) -> bool {
         false

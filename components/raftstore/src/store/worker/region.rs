@@ -486,11 +486,15 @@ where
         wb.write().unwrap_or_else(|e| {
             panic!("{} failed to save apply_snap result: {:?}", region_id, e);
         });
+
         info!(
             "apply new data";
             "region_id" => region_id,
             "time_takes" => ?timer.saturating_elapsed(),
         );
+
+        self.coprocessor_host
+            .on_apply_snapshot_committed(&region, peer_id, &snap_key, &sst_views);
         Ok(())
     }
 
