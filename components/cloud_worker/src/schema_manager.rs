@@ -697,14 +697,25 @@ impl SchemaManager {
     ) -> bool {
         let mut need_broadcast = false;
         for shard_stats in keyspace_shard_stats {
-            let start_key = shard_stats.start.to_vec();
-            let end_key = shard_stats.end.to_vec();
-            if schema_file.overlap(&start_key, &end_key, keyspace_id)
-                && cur_schema_version > shard_stats.schema_version
+            if cur_schema_version <= shard_stats.schema_version {
+                debug_assert_eq!(
+                    cur_schema_version, shard_stats.schema_version,
+                    "invalid schema version: {:?}, cur: {}",
+                    shard_stats, cur_schema_version,
+                );
+                continue;
+            }
+
+            // When shard is `with_schema` but not overlapped with schema file, it means
+            // that the schema has changed to having no required changes (i.e.
+            // storage class & columnar) for the shard, but the relevant data
+            // has not been cleared.
+            if shard_stats.with_schema()
+                || schema_file.overlap(&shard_stats.start, &shard_stats.end, keyspace_id)
             {
                 info!(
-                    "store has stale schema version, keyspace_id: {} shard_id: {} set cur_schema_version from {} to {}",
-                    keyspace_id, shard_stats.id, shard_stats.schema_version, cur_schema_version
+                    "{}: meet stale schema version", keyspace_id;
+                    "shard_ver" => shard_stats.schema_version, "cur_ver" => cur_schema_version, "shard" => ?shard_stats,
                 );
                 need_broadcast = true;
                 break;
