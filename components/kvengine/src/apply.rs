@@ -788,8 +788,6 @@ impl EngineCore {
         let mut del_files = HashMap::new();
         let mut builder = ShardDataBuilder::new(data.clone());
         self.get_tables_from_table_change(&mut builder, &data, cs, tc, &mut del_files);
-        let columnar_table_ids = tc.get_columnar_table_ids();
-        builder.set_columnar_table_ids(columnar_table_ids.to_vec());
         shard.set_data(builder.build());
         shard.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_DISABLE);
         self.remove_dfs_files(shard, del_files);
@@ -1062,7 +1060,7 @@ impl EngineCore {
         info!("{} shard apply clear_columnar", shard.tag());
         let old_data = shard.get_data();
         let mut builder = ShardDataBuilder::new(old_data);
-        builder.set_schema(0, None);
+        builder.clear_schema();
         builder.set_columnar_levels(ColumnarLevels::new());
         builder.set_vector_indexes(VectorIndexes::default());
         builder.set_columnar_table_ids(vec![]);
@@ -1104,9 +1102,16 @@ impl EngineCore {
             new_col_levels.unconverted_l0s.extend(new_flushed_l0_tbls);
         }
         let mut columnar_table_ids = old_data.columnar_table_ids.clone();
+        let mut clear_schema = false;
         if col_comp.get_snap_version() == 0 {
             new_col_levels.unconverted_l0s.clear();
             columnar_table_ids.clear();
+
+            // Clear the schema to re-sync.
+            // TODO: Clear only when schema is outdated.
+            clear_schema = true;
+            warn!("{} apply columnar compaction: clear schema", shard.tag();
+                "schema" => ?old_data.schema_file, "schema_version" => old_data.schema_version);
         } else {
             columnar_table_ids.extend_from_slice(col_comp.get_columnar_table_ids());
             columnar_table_ids.sort_unstable();
@@ -1115,6 +1120,9 @@ impl EngineCore {
                 .retain(|id| !col_comp.get_columnar_table_ids_to_clear().contains(id));
         };
         let mut builder = ShardDataBuilder::new(old_data);
+        if clear_schema {
+            builder.clear_schema();
+        }
         builder.set_columnar_levels(new_col_levels);
         builder.set_columnar_table_ids(columnar_table_ids);
         shard.set_data(builder.build());

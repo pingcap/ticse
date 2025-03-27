@@ -1556,6 +1556,11 @@ impl ShardDataBuilder {
         self.schema = Some((schema_version, schema_file));
     }
 
+    #[inline]
+    pub(crate) fn clear_schema(&mut self) {
+        self.set_schema(0, None);
+    }
+
     pub(crate) fn set_columnar_levels(&mut self, columnar_levels: ColumnarLevels) {
         self.columnar_levels = Some(columnar_levels);
     }

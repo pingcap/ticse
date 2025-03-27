@@ -18,7 +18,7 @@ use test_cloud_server::{
     tidb::TidbCluster,
     ServerCluster, TryWaiter,
 };
-use tikv_util::{codec::bytes::decode_bytes, error, info, time::Instant};
+use tikv_util::{codec::bytes::decode_bytes, debug, error, info, time::Instant};
 
 use crate::{
     sql_util::retry_or_panic,
