@@ -997,11 +997,6 @@ impl Engine {
             col_overlaps.len(),
         );
 
-        let mut columnar_table_ids = shard.get_columnar_table_ids();
-        let shard_bound = shard.data_bound();
-        let (min_table_id, max_table_id) = get_table_id_from_data_bound(shard_bound);
-        columnar_table_ids.retain(|&table_id| table_id >= min_table_id && table_id <= max_table_id);
-
         let mut cs = if overlaps.is_empty() && col_overlaps.is_empty() {
             let mut cs = pb::ChangeSet::default();
             cs.mut_trim_over_bound().set_table_deletes(deletes.into());
@@ -1032,8 +1027,7 @@ impl Engine {
             tc.set_columnar_deletes(columnar_deletes.into());
             cs
         };
-        cs.mut_trim_over_bound()
-            .set_columnar_table_ids(columnar_table_ids);
+
         cs.set_shard_id(shard.id);
         cs.set_shard_ver(shard.ver);
         cs.set_property_key(TRIM_OVER_BOUND.to_string());
