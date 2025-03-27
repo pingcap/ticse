@@ -10,9 +10,13 @@ use kvenginepb::TxnFileRef;
 use kvproto::{
     metapb,
     pdpb::CheckPolicy,
-    raft_cmdpb::{CmdType, RaftCmdRequest, Request},
-    raft_serverpb::RaftMessage,
+    raft_cmdpb::{
+        AdminCmdType, AdminRequest, CmdType, CommitMergeRequest, PrepareMergeRequest,
+        RaftCmdRequest, Request,
+    },
+    raft_serverpb::{PeerState, RaftMessage, RegionLocalState},
 };
+use protobuf::Message;
 use raft::StateRole::{Follower, Leader};
 
 use super::*;
@@ -31,13 +35,24 @@ struct TestConfig {
 fn build_test_env(cfg: TestConfig) -> (PeerFsm, RaftContext, TempDir) {
     let (engines, tmp_dir) = new_test_engines();
     let mut region = initial_region(1, 1, 1);
-    region.mut_peers().push(new_peer(2, 2));
-    region.mut_peers().push(new_peer(3, 3));
+    append_peer(&mut region, 2, 2);
+    append_peer(&mut region, 3, 3);
 
     // Build the peer FSM
     let fsm = new_test_peer_fsm(engines.clone(), &region).expect("Failed to create test PeerFsm");
     let raft_ctx = new_test_raft_ctx(engines, cfg.pd_scheduler);
     (fsm, raft_ctx, tmp_dir)
+}
+
+fn set_region_epoch(region: &mut metapb::Region, version: u64, conf_ver: u64) {
+    let mut epoch = metapb::RegionEpoch::new();
+    epoch.set_version(version);
+    epoch.set_conf_ver(conf_ver);
+    region.set_region_epoch(epoch);
+}
+
+fn append_peer(region: &mut metapb::Region, store_id: u64, peer_id: u64) {
+    region.mut_peers().push(new_peer(store_id, peer_id));
 }
 
 #[test]
@@ -81,6 +96,11 @@ fn test_validate_raft_msg() {
 
     raft_msg.set_region_epoch(metapb::RegionEpoch::default());
     assert!(handler.validate_raft_msg(&raft_msg));
+
+    let mut msg = raft::eraftpb::Message::default();
+    msg.set_term(5);
+    raft_msg.set_message(msg);
+    assert!(MsgDebug(&raft_msg).to_string().contains("term: 5"));
 }
 
 #[test]
@@ -773,7 +793,7 @@ fn test_on_check_leader(
     }
 
     if not_applied_to_current_term {
-        let mut apply_state = fsm.peer.get_store().apply_state().clone();
+        let mut apply_state = fsm.peer.get_store().apply_state();
         apply_state.applied_index_term = fsm.peer.raft_group.raft.term.saturating_sub(1);
         fsm.peer.mut_store().set_applied_state(apply_state);
     }
@@ -806,8 +826,7 @@ fn test_on_ingest_files(
     }
 
     if not_initial_flushed {
-        fsm.peer.mut_store().shard_meta.as_mut().unwrap().parent =
-            Some(Box::new(kvengine::ShardMeta::default()));
+        fsm.peer.mut_store().shard_meta.as_mut().unwrap().parent = Some(Box::default());
         assert!(!fsm.get_peer().get_store().initial_flushed());
     }
 
@@ -895,5 +914,129 @@ fn test_on_restore_shard(
         proposed, expect_proposal,
         "expect_proposal={}, but got {}",
         expect_proposal, proposed
+    );
+}
+
+#[rstest]
+#[case::missing_local_state(None, false)]
+#[case::local_epoch_is_newer(Some((PeerState::Normal, 10)), true)]
+#[case::local_tombstone(Some((PeerState::Tombstone, 5)), true)]
+#[case::local_not_tombstone(Some((PeerState::Normal, 5)), false)]
+fn test_is_merge_target_region_stale(
+    #[case] local_state_info: Option<(PeerState, u64)>, // peer_state, epoch version
+    #[case] expected_is_stale: bool,
+) {
+    test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let target_peer_id = 1001;
+    let store_id = fsm.peer.get_store().store_id;
+    raft_ctx.global.store.set_id(store_id);
+
+    // Write the local target peer state into rfengine.
+    if let Some((peer_state, ver)) = local_state_info {
+        let mut local_state = RegionLocalState::new();
+        local_state.set_state(peer_state);
+
+        let mut region = metapb::Region::new();
+        set_region_epoch(&mut region, ver, ver);
+        append_peer(&mut region, store_id, target_peer_id);
+        local_state.set_region(region);
+
+        let encoded = local_state.write_to_bytes().unwrap();
+        let key = rfengine::region_state_key(target_peer_id);
+        let mut wb = rfengine::WriteBatch::new();
+        wb.set_state(target_peer_id, 0, &key, &encoded);
+        raft_ctx.global.engines.raft.write(wb).unwrap();
+    }
+
+    let mut target_region = metapb::Region::new();
+    set_region_epoch(&mut target_region, 5, 5);
+    append_peer(&mut target_region, store_id, target_peer_id);
+
+    let handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    let res = handler
+        .is_merge_target_region_stale(&target_region)
+        .unwrap();
+    assert_eq!(
+        res, expected_is_stale,
+        "local_state={:?}, expected_is_stale={}",
+        local_state_info, expected_is_stale
+    );
+}
+
+#[rstest]
+#[case::mismatch(true)]
+#[case::correct(false)]
+fn test_on_prepared_txn_file(#[case] mismatch: bool) {
+    test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let mut peer_id = fsm.peer.peer.get_id();
+    if mismatch {
+        peer_id += 1;
+    }
+
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    handler.on_prepared_txn_file(123, peer_id);
+    let pushed = !raft_ctx.apply_msgs.msgs.is_empty();
+    assert_eq!(pushed, !mismatch);
+}
+
+#[rstest]
+#[case::prepare_not_sibling(AdminCmdType::PrepareMerge, false)]
+#[case::prepare_not_same_stores(AdminCmdType::PrepareMerge, true)]
+#[case::commit_not_sibling(AdminCmdType::CommitMerge, false)]
+#[case::commit_not_same_stores(AdminCmdType::CommitMerge, true)]
+fn test_check_merge_proposal(#[case] cmd_type: AdminCmdType, #[case] is_sibling: bool) {
+    test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp) = build_test_env(TestConfig::default());
+
+    let mut fsm_region = fsm.peer.region().clone();
+    fsm_region.set_start_key(tikv_util::codec::bytes::encode_bytes(b"k00000"));
+    fsm_region.set_end_key(tikv_util::codec::bytes::encode_bytes(b"k00001"));
+    fsm.peer.mut_store().set_region(fsm_region.clone());
+
+    let mut store_meta = StoreMeta::new(0);
+    store_meta.cop_host = Some(CoprocessorHost::default());
+
+    let mut region = metapb::Region::default();
+    if is_sibling {
+        region.set_start_key(tikv_util::codec::bytes::encode_bytes(b"k00001"));
+        region.set_end_key(tikv_util::codec::bytes::encode_bytes(b"k00002"));
+    }
+
+    let mut admin_req = AdminRequest::default();
+    admin_req.set_cmd_type(cmd_type);
+    match cmd_type {
+        AdminCmdType::PrepareMerge => {
+            let target_region = region.clone();
+            let mut prep = PrepareMergeRequest::default();
+            prep.set_target(target_region.clone());
+            admin_req.set_prepare_merge(prep);
+            store_meta.region_map.put(target_region);
+        }
+        AdminCmdType::CommitMerge => {
+            let source_region = region.clone();
+            let mut cm = CommitMergeRequest::default();
+            cm.set_source(source_region);
+            admin_req.set_commit_merge(cm);
+        }
+        _ => {}
+    }
+
+    let mut req = RaftCmdRequest::default();
+    req.set_admin_request(admin_req);
+
+    // In this test, an error is always expected, either due to regions not being
+    // siblings or a mismatch in store configurations.
+    let expect_err_substr = if !is_sibling { "sibling" } else { "match" };
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    let err_str = handler
+        .check_merge_proposal(&req, Some(&mut store_meta))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_str.contains(expect_err_substr),
+        "unexpected error: {:?}",
+        err_str
     );
 }

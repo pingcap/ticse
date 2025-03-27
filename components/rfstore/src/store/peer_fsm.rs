@@ -29,7 +29,7 @@ use kvproto::{
     pdpb::CheckPolicy,
     raft_cmdpb::{
         AdminCmdType, AdminRequest, CmdType, RaftCmdRequest, RaftCmdResponse, RaftRequestHeader,
-        Request, StatusCmdType, StatusResponse,
+        StatusCmdType, StatusResponse,
     },
     raft_serverpb::{ExtraMessageType, PeerState, RaftMessage},
 };
@@ -797,7 +797,7 @@ impl<'a> PeerMsgHandler<'a> {
 
     /// Check if a request is valid if it has valid prepare_merge/commit_merge
     /// proposal.
-    fn check_merge_proposal(
+    pub(crate) fn check_merge_proposal(
         &mut self,
         msg: &RaftCmdRequest,
         store_meta: Option<&mut StoreMeta>,
@@ -2150,7 +2150,10 @@ impl<'a> PeerMsgHandler<'a> {
     /// If everything is ok, the answer should always be true because PD should
     /// ensure all target peers exist. So if not, error log will be printed
     /// and return false.
-    fn is_merge_target_region_stale(&self, target_region: &metapb::Region) -> Result<bool> {
+    pub(crate) fn is_merge_target_region_stale(
+        &self,
+        target_region: &metapb::Region,
+    ) -> Result<bool> {
         let target_peer_id = find_peer(target_region, self.ctx.store_id())
             .unwrap()
             .get_id();
@@ -2560,20 +2563,6 @@ impl<'a> PeerMsgHandler<'a> {
                 .inc();
         }
     }
-}
-
-pub fn new_read_index_request(
-    region_id: u64,
-    region_epoch: RegionEpoch,
-    peer: metapb::Peer,
-) -> RaftCmdRequest {
-    let mut request = RaftCmdRequest::default();
-    request.mut_header().set_region_id(region_id);
-    request.mut_header().set_region_epoch(region_epoch);
-    request.mut_header().set_peer(peer);
-    let mut cmd = Request::default();
-    cmd.set_cmd_type(CmdType::ReadIndex);
-    request
 }
 
 pub fn new_admin_request(region_id: u64, peer: metapb::Peer) -> RaftCmdRequest {
