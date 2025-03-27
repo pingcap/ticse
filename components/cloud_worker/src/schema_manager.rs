@@ -693,6 +693,13 @@ impl SchemaManager {
         let mut need_broadcast = false;
         for shard_stats in keyspace_shard_stats {
             if cur_schema_version <= shard_stats.schema_version {
+                // Schema version fallback will happen in production env, e.g. re-deploy the
+                // schema manager.
+                debug_assert_eq!(
+                    cur_schema_version, shard_stats.schema_version,
+                    "schema version fallback: {:?}, cur: {}",
+                    shard_stats, cur_schema_version,
+                );
                 continue;
             }
 
