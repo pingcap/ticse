@@ -133,6 +133,7 @@ impl WorkerScalerConfig {
         let mut sts_configs_list: Vec<_> = sts_configs.into_iter().map(|c| c.1).collect();
         sts_configs_list.sort_by(|a, b| a.min_data_size_gb.cmp(&b.min_data_size_gb));
         self.sts_configs = sts_configs_list;
+        info!("worker scaler config final sts configs: {:?}", self.sts_configs);
     }
 }
 
@@ -884,9 +885,9 @@ fn gen_default_sts_configs() -> HashMap<usize, StsConfig> {
         },
         StsConfig {
             min_data_size_gb: 50,
-            request_cpu: 8.0,
+            request_cpu: 7.0,
             request_memory: 0.0,
-            limit_cpu: 8.0,
+            limit_cpu: 7.0,
             limit_memory: 0.0,
             node_group: "".to_string(),
             worker_num: 1,
@@ -894,16 +895,16 @@ fn gen_default_sts_configs() -> HashMap<usize, StsConfig> {
         },
         StsConfig {
             min_data_size_gb: 10,
-            request_cpu: 4.0,
+            request_cpu: 3.5,
             request_memory: 0.0,
-            limit_cpu: 4.0,
+            limit_cpu: 3.5,
             limit_memory: 0.0,
             node_group: "".to_string(),
             worker_num: 1,
             storage_size_gb: 0,
         },
         StsConfig {
-            min_data_size_gb: 5,
+            min_data_size_gb: 1,
             request_cpu: 2.0,
             request_memory: 0.0,
             limit_cpu: 2.0,
@@ -1144,7 +1145,7 @@ mod tests {
                 100..=499 => 100,
                 50..=99 => 50,
                 10..=49 => 10,
-                5..=9 => 5,
+                1..=9 => 1,
                 _ => 0,
             };
             let target_sts_config = default_sts_configs.get(&key).unwrap().clone();
