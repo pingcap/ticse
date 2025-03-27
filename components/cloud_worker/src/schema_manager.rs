@@ -610,6 +610,14 @@ impl SchemaManager {
                     "file_id" => file_id, "schema_ver" => schema_version, "err" => ?err);
                 continue;
             }
+            if let Err(err) =
+                write_schema_file_to_local(&self.config.dir, keyspace_id, file_id, data)
+            {
+                error!("{}: failed to write schema file to local", keyspace_id;
+                    "file_id" => file_id, "schema_ver" => schema_version, "err" => ?err);
+                continue;
+            }
+
             // 4. Callback TiKV to update the new schema file to shard meta.
             info!("{}: broadcast schema update to stores", keyspace_id;
                 "file_id" => file_id, "schema_ver" => schema_version);
@@ -622,16 +630,12 @@ impl SchemaManager {
             )
             .await
             {
+                // Go on to save checked version on error as it would be partial successful.
+                // `check_store_schema_version` in next round will update the failed stores.
                 error!("{}: failed to broadcast schema update", keyspace_id;
                     "file_id" => file_id, "schema_ver" => schema_version, "err" => ?err);
             }
-            if let Err(err) =
-                write_schema_file_to_local(&self.config.dir, keyspace_id, file_id, data)
-            {
-                error!("{}: failed to write schema file to local", keyspace_id;
-                    "file_id" => file_id, "schema_ver" => schema_version);
-                continue;
-            }
+
             self.meta_file
                 .add_file(keyspace_id, file_id, schema_version);
             self.meta_file
@@ -689,11 +693,6 @@ impl SchemaManager {
         let mut need_broadcast = false;
         for shard_stats in keyspace_shard_stats {
             if cur_schema_version <= shard_stats.schema_version {
-                debug_assert_eq!(
-                    cur_schema_version, shard_stats.schema_version,
-                    "invalid schema version: {:?}, cur: {}",
-                    shard_stats, cur_schema_version,
-                );
                 continue;
             }
 
@@ -705,7 +704,7 @@ impl SchemaManager {
                 || schema_file.overlap(&shard_stats.start, &shard_stats.end, keyspace_id)
             {
                 info!(
-                    "{}: meet stale schema version", keyspace_id;
+                    "{}: store has stale schema version", keyspace_id;
                     "shard_ver" => shard_stats.schema_version, "cur_ver" => cur_schema_version, "shard" => ?shard_stats,
                 );
                 need_broadcast = true;
