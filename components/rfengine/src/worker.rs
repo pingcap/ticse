@@ -345,8 +345,11 @@ impl Worker {
         }
     }
 
-    #[cfg(test)]
     fn check_async_compact_wb(&self, epoch_id: u32, wb: &WriteBatch) {
+        // only verify in memory WriteBatch with disk file in test environment.
+        if !cfg!(test) {
+            return;
+        }
         fn verify_peer_meta(m1: &PeerMeta, m2: &PeerMeta) -> bool {
             if m1.region_id != m2.region_id || m1.truncated_idx != m2.truncated_idx {
                 return false;
@@ -412,11 +415,7 @@ impl Worker {
         let timer = Instant::now_coarse();
         let batch = if self.compact_wb.is_some() {
             let wb = self.compact_wb.take().unwrap();
-            // verify the equality of WriteBatch from memory and disk.
-            #[cfg(test)]
-            {
-                self.check_async_compact_wb(epoch_id, &wb);
-            }
+            self.check_async_compact_wb(epoch_id, &wb);
             wb
         } else {
             self.load_wal(epoch_id)?
