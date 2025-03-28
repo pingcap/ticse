@@ -876,7 +876,7 @@ impl MergedEngine {
                     if let Some(shard_meta) = preprocessor.as_ref().shard_meta {
                         if shard_meta.data_sequence < progress.truncated_index {
                             shard_meta.data_sequence = progress.truncated_index;
-                            write_engine_meta(raft_wb, region_id, &shard_meta);
+                            write_engine_meta(raft_wb, region_id, shard_meta);
                         }
                     }
                 }
