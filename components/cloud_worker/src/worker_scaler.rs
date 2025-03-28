@@ -50,7 +50,7 @@ const K8S_NAMESPACE_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/
 const LOAD_DATA_WORKER_NODE_GROUP_NAME: &str = "load-data-worker";
 // In order to let the load data worker pod exclusively occupy the node of the
 // node group, we use one-half of the node's CPU number as the request.
-const LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM: f64 = 48.0 / 2.0 + 1.0;
+const LOAD_DATA_WORKER_NODE_GROUP_CORES_NUM: f64 = 128.0 / 2.0 + 1.0;
 
 const NETWORK_PROTOCOL: &str = "TCP";
 
