@@ -496,8 +496,6 @@ impl EngineCore {
     }
 
     fn apply_compaction(&self, shard: &Shard, cs: &ChangeSet) {
-        info!("{} apply compaction", shard.tag();
-            "cs" => ?cs, "shard" => ?shard.new_snap_access().display());
         let comp = cs.get_compaction();
         let mut del_files = HashMap::new();
         if comp.conflicted {

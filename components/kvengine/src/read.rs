@@ -261,7 +261,7 @@ impl SnapAccess {
     }
 }
 
-// #[cfg(any(test, feature = "testexport"))]
+#[cfg(any(test, feature = "testexport"))]
 impl SnapAccess {
     pub fn display(&self) -> pb::ChangeSet {
         let outer_range = (self.data.outer_start.clone(), self.data.outer_end.clone());

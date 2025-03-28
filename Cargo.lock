@@ -8523,7 +8523,6 @@ dependencies = [
  "native_br",
  "online_config",
  "panic_hook",
- "parking_lot 0.12.0",
  "paste",
  "pd_client",
  "perfcnt",

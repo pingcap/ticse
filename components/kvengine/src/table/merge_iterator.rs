@@ -25,7 +25,6 @@ impl fmt::Debug for MergeIteratorChild<'_> {
         if self.valid {
             de.field("key", &self.iter.key());
         }
-        // de.field("iter", &self.iter);
         de.finish()
     }
 }
@@ -81,9 +80,7 @@ impl Iterator for MergeIterator<'_> {
             return false;
         }
         if self.smaller.ver == self.bigger.ver {
-            let current_self = format!("{:?}", self);
-            let dump = self.dump();
-            debug_assert!(false, "ver is equal: {}, dump: {:?}", current_self, dump);
+            debug_assert!(false, "ver is equal: {:?}", self);
             // have duplicated key in the two iterators.
             if self.bigger.iter.next_version() {
                 self.bigger.reset();
@@ -123,13 +120,6 @@ impl Iterator for MergeIterator<'_> {
     fn valid(&self) -> bool {
         self.smaller.valid
     }
-
-    fn dump(&mut self) -> Vec<(String, Vec<(OwnedInnerKey, u64, Option<bytes::Bytes>)>)> {
-        let mut kvs = vec![];
-        kvs.extend(self.smaller.iter.dump());
-        kvs.extend(self.bigger.iter.dump());
-        kvs
-    }
 }
 
 impl<'a> MergeIterator<'a> {
@@ -154,11 +144,11 @@ impl<'a> MergeIterator<'a> {
             match self.smaller.iter.key().cmp(&self.bigger.iter.key()) {
                 Equal => {
                     self.same_key = true;
-                    if self.smaller.ver == self.bigger.ver {
-                        let current_self = format!("{:?}", self);
-                        let dump = self.dump();
-                        debug_assert!(false, "ver is equal: {}, dump: {:?}", current_self, dump);
-                    }
+                    debug_assert!(
+                        self.smaller.ver != self.bigger.ver,
+                        "ver is equal: {:?}",
+                        self
+                    );
                     if self.smaller.ver < self.bigger.ver {
                         self.swap();
                     }

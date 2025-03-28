@@ -329,7 +329,7 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.raft_store.pd_heartbeat_tick_interval = ReadableDuration::secs(5);
         conf.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(500);
 
-        conf.rocksdb.writecf.block_size = ReadableSize::kb(4);
+        conf.rocksdb.writecf.block_size = ReadableSize::kb(2);
         conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(32);
 
         conf.rfengine.target_file_size = ReadableSize::mb(8);
