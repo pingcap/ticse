@@ -34,7 +34,7 @@ use kvproto::{
 use log_wrappers::Value;
 use pd_client::{check_regions_boundary, pd_control, PdClient};
 use rfstore::{
-    store::{cmd_resp::message_error, Callback, CustomBuilder, RAFT_INIT_LOG_INDEX},
+    store::{cmd_resp::message_error, Callback, CustomBuilder},
     RaftStoreRouter,
 };
 use security::{SecurityConfig, SecurityManager};
@@ -1726,13 +1726,12 @@ impl RegionShardStats {
                 continue;
             }
             let &truncated_index = self.truncated_index.get(store_id).unwrap();
-            let expect_index = (shard_stat.write_sequence - 1).max(RAFT_INIT_LOG_INDEX);
-            if truncated_index != expect_index {
+            if truncated_index != shard_stat.write_sequence {
                 bail!(
                     "{}:{}: empty mem-table shard not truncated, expect: {}, got: {}",
                     store_id,
                     self.region_id,
-                    expect_index,
+                    shard_stat.write_sequence,
                     truncated_index
                 );
             }
