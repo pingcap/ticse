@@ -335,11 +335,14 @@ impl RfEngineCore {
         if rotated {
             self.current_epoch_id
                 .store(writer.epoch_id, Ordering::SeqCst);
-            self.task_sender.send(Task::Rotate { epoch_id }).unwrap();
+            self.task_sender
+                .send(Task::Rotate {
+                    epoch_id,
+                    cache_write_for_compact: true,
+                })
+                .unwrap();
         }
-        if self.is_async_wal_enabled() {
-            self.task_sender.send(Task::Write { wb }).unwrap();
-        }
+        self.task_sender.send(Task::Write { wb }).unwrap();
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         Ok(size)
     }
