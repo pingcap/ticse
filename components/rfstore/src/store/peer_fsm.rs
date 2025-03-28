@@ -2043,16 +2043,24 @@ impl<'a> PeerMsgHandler<'a> {
             // smaller. All the entries between persisted_log_idx and last_idx are no kv
             // entries, there is no chance to trigger flush, the data sequence fall behind.
             if let Some(shard) = self.ctx.global.engines.kv.get_shard(self.region_id()) {
-                if shard.data_all_persisted() {
-                    //  Advance the data sequence to the last index.
-                    let last_term = self.peer.get_store().last_term();
+                let shard_write_sequence = shard.get_write_sequence();
+                if shard.data_all_persisted() && shard_write_sequence > persisted_log_idx {
+                    // Advance the data sequence to the shard write sequence.
+                    //
+                    // The leader change empty entry doesn't update the shard write sequence.
+                    // So there can be many empty entries that can not be GCed.
+
+                    // Update data sequence to shard write sequence instead of last index because
+                    // we don't want to pay the cost to rewrite shard meta on each leader change.
+                    let store = self.peer.mut_store();
+                    let term = store.term(shard_write_sequence).unwrap();
                     // workaround for borrow checker.
-                    let mut shard_meta = self.peer.mut_store().shard_meta.take().unwrap();
-                    shard_meta.data_sequence = last_idx;
-                    shard_meta.set_property(TERM_KEY, &last_term.to_le_bytes());
+                    let mut shard_meta = store.shard_meta.take().unwrap();
+                    shard_meta.data_sequence = shard_write_sequence;
+                    shard_meta.set_property(TERM_KEY, &term.to_le_bytes());
                     write_engine_meta(&mut self.ctx.raft_wb, peer_id, &shard_meta);
                     self.peer.mut_store().shard_meta = Some(shard_meta);
-                    persisted_log_idx = last_idx;
+                    persisted_log_idx = shard_write_sequence;
                     info!(
                         "{} shard meta advanced data sequence to {}",
                         self.peer.tag(),
