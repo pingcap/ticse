@@ -52,7 +52,7 @@ pub const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 
 pub const ALLOCATE_ID_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub const RETRY_SLEEP_DURATION: Duration = Duration::from_secs(1);
-pub const MAX_RETRY_TIMES: usize = 10;
+pub const MAX_RETRY_TIMES: usize = 10000;
 pub const MAX_SLEEP_DURATION: Duration = Duration::from_secs(30);
 
 // the following constants are used to calculate RU consumption
