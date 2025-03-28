@@ -124,8 +124,9 @@ pub trait Iterator: Send {
         }
     }
 
+    // NOTE: `rewind_and_dump` has side effect. Use with Caution.
     #[cfg(debug_assertions)]
-    fn dump(&mut self) -> Vec<(String, Vec<DumpKv>)> {
+    fn rewind_and_dump(&mut self) -> Vec<(String, Vec<DumpKv>)> {
         use bytes::Bytes;
         let mut kvs = vec![];
         self.rewind();

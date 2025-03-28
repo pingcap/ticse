@@ -190,11 +190,11 @@ impl Iterator for ConcatIterator {
     }
 
     #[cfg(debug_assertions)]
-    fn dump(&mut self) -> Vec<(String, Vec<crate::table::DumpKv>)> {
+    fn rewind_and_dump(&mut self) -> Vec<(String, Vec<crate::table::DumpKv>)> {
         let mut kvs = vec![];
         for idx in 0..self.num_tables() {
             self.set_idx(idx as i32);
-            kvs.extend(self.iter.as_mut().unwrap().dump());
+            kvs.extend(self.iter.as_mut().unwrap().rewind_and_dump());
         }
         kvs
     }
