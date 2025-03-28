@@ -592,13 +592,15 @@ impl ServerCluster {
         for server in self.servers.values() {
             let store_id = server.get_store_id();
             let kv_engine = server.get_kv_engine();
-            stats.add(store_id, kv_engine.get_all_shard_stats_ext(skip_shards));
+            let all_shard_stats = kv_engine.get_all_shard_stats_ext(skip_shards);
+            stats.add(store_id, all_shard_stats.clone());
             let raft = server.get_raft_engine();
             let rpm = raft.get_region_peer_map();
             let mut truncated_indexes = vec![];
-            for (region_id, peer) in rpm {
-                let truncated_idx = raft.get_truncated_index(peer).unwrap_or_default();
-                truncated_indexes.push((region_id, truncated_idx));
+            for shard_stat in all_shard_stats {
+                let &peer_id = rpm.get(&shard_stat.id).unwrap();
+                let truncated_idx = raft.get_truncated_index(peer_id).unwrap_or_default();
+                truncated_indexes.push((shard_stat.id, truncated_idx));
             }
             stats.add_truncated_index(store_id, truncated_indexes);
         }
