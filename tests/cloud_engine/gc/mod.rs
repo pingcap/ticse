@@ -251,7 +251,7 @@ fn test_raft_log_gc() {
         .find(|(_, &peer_id)| peer_id == leader_peer_id)
         .unwrap()
         .0;
-    let mut leader_truncate_idx = cluster
+    let leader_truncate_idx = cluster
         .get_rfengine(leader_peer_node)
         .get_peer_stats(leader_peer_id)
         .truncated_idx;
@@ -259,14 +259,20 @@ fn test_raft_log_gc() {
     // Wait for marking down peer.
     must_wait(
         || {
-            leader_truncate_idx = cluster
+            let leader_truncate_idx = cluster
                 .get_rfengine(leader_peer_node)
                 .get_peer_stats(leader_peer_id)
                 .truncated_idx;
             leader_truncate_idx > curr_truncated_idxes[0]
         },
         10,
-        || format!("{:?} {:?}", leader_truncate_idx, curr_truncated_idxes[0]),
+        || {
+            let leader_truncate_idx = cluster
+                .get_rfengine(leader_peer_node)
+                .get_peer_stats(leader_peer_id)
+                .truncated_idx;
+            format!("{:?} {:?}", leader_truncate_idx, curr_truncated_idxes[0])
+        },
     );
     cluster.stop();
 }
