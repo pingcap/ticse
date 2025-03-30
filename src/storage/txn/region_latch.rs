@@ -127,11 +127,40 @@ struct RegionTxnLatch {
 }
 
 #[derive(Debug)]
-struct TxnFileLatch {
+struct TxnFileLatchInner {
     start_ts: u64,
-    txn_file: TxnFile,
+    txn_file: Option<TxnFile>,
     cid: u64,
-    waiting_tasks: VecDeque<u64>,
+}
+
+impl TxnFileLatchInner {
+    fn from_lock(lock: &Lock, who: u64) -> Self {
+        Self {
+            start_ts: lock.start_ts,
+            txn_file: lock.txn_file.clone(),
+            cid: who,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct TxnFileLatch {
+    inner: TxnFileLatchInner,
+    waiting_tasks: VecDeque<TxnFileLatchInner>,
+}
+
+impl std::ops::Deref for TxnFileLatch {
+    type Target = TxnFileLatchInner;
+
+    fn deref(&self) -> &TxnFileLatchInner {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for TxnFileLatch {
+    fn deref_mut(&mut self) -> &mut TxnFileLatchInner {
+        &mut self.inner
+    }
 }
 
 impl RegionTxnLatch {
@@ -140,13 +169,13 @@ impl RegionTxnLatch {
             if txn_file_latch.cid == who && self.before_txn_cmd_count == 0 {
                 return true;
             }
-            txn_file_latch.waiting_tasks.push_back(who);
+            txn_file_latch
+                .waiting_tasks
+                .push_back(TxnFileLatchInner::from_lock(lock, who));
             return false;
         }
         let txn_file_latch = TxnFileLatch {
-            start_ts: lock.start_ts,
-            txn_file: lock.txn_file.clone().unwrap(),
-            cid: who,
+            inner: TxnFileLatchInner::from_lock(lock, who),
             waiting_tasks: VecDeque::new(),
         };
         self.txn_file_latch = Some(txn_file_latch);
@@ -160,7 +189,9 @@ impl RegionTxnLatch {
                 .key_hash_exists(&lock.required_hashes)
             {
                 // If the lock conflict with the txn latch, it waits for the txn file.
-                txn_file_latch.waiting_tasks.push_back(who);
+                txn_file_latch
+                    .waiting_tasks
+                    .push_back(TxnFileLatchInner::from_lock(lock, who));
                 return true;
             }
         }
@@ -182,13 +213,16 @@ impl RegionTxnLatch {
         assert_eq!(txn_file_latch.cid, who);
 
         let waiting_task = txn_file_latch.waiting_tasks.pop_front();
+        let waiting_cid = waiting_task.as_ref().map(|task| task.cid);
 
         if txn_file_latch.waiting_tasks.is_empty() {
             self.before_txn_cmd_count = self.checked_txn_cmd_count;
             self.checked_txn_cmd_count = 0;
             self.txn_file_latch = None;
+        } else if let Some(waiting_task) = waiting_task {
+            txn_file_latch.inner = waiting_task;
         }
-        waiting_task.into_iter().collect()
+        waiting_cid.into_iter().collect()
     }
 }
 
