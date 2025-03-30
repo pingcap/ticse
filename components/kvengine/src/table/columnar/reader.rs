@@ -765,20 +765,6 @@ impl ColumnarFilterReader for ColumnarMvccReader {
         let filtered_rows = self.filter.do_filter(read_row, block);
         Ok((filtered_rows, false))
     }
-
-    async fn read_block(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize> {
-        loop {
-            let (read_row, drained) = self.try_read_block(block, limit).await?;
-            if drained {
-                return Ok(0);
-            }
-            if read_row > 0 {
-                return Ok(read_row);
-            }
-            // If all rows are filtered, we should try to read next block.
-            continue;
-        }
-    }
 }
 
 pub struct ColumnarCompactReader {
