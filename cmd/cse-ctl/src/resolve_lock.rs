@@ -6,7 +6,10 @@ use clap::Args;
 use native_br::common::create_pd_client;
 use pd_client::{util::RegionLike, PdClient};
 use security::SecurityConfig;
-use tikv_client::transaction::{Client as TiKVClient, ResolveLocksOptions};
+use tikv_client::{
+    transaction::{Client as TiKVClient, ResolveLocksOptions},
+    Timestamp,
+};
 use tikv_util::codec::bytes::decode_bytes;
 
 #[derive(Args)]
@@ -97,7 +100,13 @@ async fn resolve_lock_for_region(
         .await
         .unwrap();
 
-    let safepoint = tikv_client.current_timestamp().await.unwrap();
+    let now = tikv_client.current_timestamp().await.unwrap();
+    let physical = now.physical - 3600 * 1000; // 1 hour ago.
+    let safepoint = Timestamp {
+        physical,
+        logical: 0,
+        suffix_bits: now.suffix_bits,
+    };
     let options = ResolveLocksOptions {
         ..Default::default()
     };
