@@ -129,7 +129,7 @@ struct RegionTxnLatch {
 #[derive(Debug)]
 struct TxnFileLatchInner {
     start_ts: u64,
-    txn_file: Option<TxnFile>,
+    txn_file: Option<TxnFile>, // `None` for normal task.
     cid: u64,
 }
 
@@ -145,7 +145,7 @@ impl TxnFileLatchInner {
 
 #[derive(Debug)]
 struct TxnFileLatch {
-    inner: TxnFileLatchInner,
+    inner: TxnFileLatchInner, // Must be txn file task.
     waiting_tasks: VecDeque<TxnFileLatchInner>,
 }
 
@@ -165,6 +165,7 @@ impl std::ops::DerefMut for TxnFileLatch {
 
 impl RegionTxnLatch {
     fn acquire_txn_lock(&mut self, lock: &mut Lock, who: u64) -> bool {
+        debug_assert!(lock.txn_file.is_some());
         if let Some(txn_file_latch) = self.txn_file_latch.as_mut() {
             if txn_file_latch.cid == who && self.before_txn_cmd_count == 0 {
                 return true;
@@ -186,6 +187,8 @@ impl RegionTxnLatch {
         if let Some(txn_file_latch) = self.txn_file_latch.as_mut() {
             if txn_file_latch
                 .txn_file
+                .as_ref()
+                .unwrap()
                 .key_hash_exists(&lock.required_hashes)
             {
                 // If the lock conflict with the txn latch, it waits for the txn file.
@@ -212,17 +215,24 @@ impl RegionTxnLatch {
         assert_eq!(lock.start_ts, txn_file_latch.start_ts);
         assert_eq!(txn_file_latch.cid, who);
 
-        let waiting_task = txn_file_latch.waiting_tasks.pop_front();
-        let waiting_cid = waiting_task.as_ref().map(|task| task.cid);
+        let mut wake_ups = vec![];
+        let mut waiting_txn_task = None;
+        while let Some(task) = txn_file_latch.waiting_tasks.pop_front() {
+            wake_ups.push(task.cid); // TODO: Add cid of normal txn to normal waiting list.
+            if task.txn_file.is_some() {
+                waiting_txn_task = Some(task);
+                break;
+            }
+        }
 
-        if txn_file_latch.waiting_tasks.is_empty() {
+        if let Some(txn_task) = waiting_txn_task {
+            txn_file_latch.inner = txn_task;
+        } else if txn_file_latch.waiting_tasks.is_empty() {
             self.before_txn_cmd_count = self.checked_txn_cmd_count;
             self.checked_txn_cmd_count = 0;
             self.txn_file_latch = None;
-        } else if let Some(waiting_task) = waiting_task {
-            txn_file_latch.inner = waiting_task;
         }
-        waiting_cid.into_iter().collect()
+        wake_ups
     }
 }
 
