@@ -3,12 +3,13 @@
 use std::path::PathBuf;
 
 use clap::Args;
+use log_wrappers::Value as LogValue;
 use native_br::common::create_pd_client;
 use pd_client::{util::RegionLike, PdClient};
 use security::SecurityConfig;
 use tikv_client::{
     transaction::{Client as TiKVClient, ResolveLocksOptions},
-    Timestamp,
+    Timestamp, TimestampExt,
 };
 use tikv_util::codec::bytes::decode_bytes;
 
@@ -85,7 +86,6 @@ async fn resolve_lock_for_region(
     } else {
         decode_bytes(&mut region.end_key(), false).unwrap()
     };
-    let range = start_key..end_key;
 
     let tikv_client_config = if config.security.ca_path.is_empty() {
         tikv_client::Config::default()
@@ -107,16 +107,21 @@ async fn resolve_lock_for_region(
         logical: 0,
         suffix_bits: now.suffix_bits,
     };
-    let options = ResolveLocksOptions {
-        ..Default::default()
-    };
 
     println!(
-        "Resolve lock for region: {:?}, range: {:?}, safepoint: {:?}",
-        region, range, safepoint
+        "Resolve lock for region: {:?}, range: {} - {}, safepoint: {:?}",
+        region,
+        LogValue::key(&start_key),
+        LogValue::key(&end_key),
+        safepoint.version()
     );
 
     if !dry_run {
+        let options = ResolveLocksOptions {
+            ..Default::default()
+        };
+        let range = start_key..end_key;
+
         let result = tikv_client
             .cleanup_locks(range, &safepoint, options)
             .await
