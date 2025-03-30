@@ -11,7 +11,7 @@ use tikv_client::{
     transaction::{Client as TiKVClient, ResolveLocksOptions},
     Timestamp, TimestampExt,
 };
-use tikv_util::codec::bytes::decode_bytes;
+use tikv_util::{codec::bytes::decode_bytes, config::ReadableDuration};
 
 #[derive(Args)]
 pub struct ResolveLockArgs {
@@ -34,6 +34,8 @@ pub struct ResolveLockArgs {
     pub region_id: u64,
     #[clap(long)]
     pub dry_run: bool,
+    #[clap(long, default_value = "60m")]
+    pub safepoint_lifetime: ReadableDuration,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
@@ -58,6 +60,7 @@ pub fn execute_resolve_lock(args: ResolveLockArgs) {
             &config,
             &pd_client,
             args.region_id,
+            args.safepoint_lifetime,
             args.dry_run,
         ))
         .unwrap_or_else(|e| {
@@ -69,6 +72,7 @@ async fn resolve_lock_for_region(
     config: &ResolveLockConfig,
     pd_client: &dyn PdClient,
     region_id: u64,
+    safepoint_lifetime: ReadableDuration,
     dry_run: bool,
 ) -> Result<(), String> {
     let region = pd_client.get_region_by_id(region_id).await.unwrap();
@@ -101,7 +105,7 @@ async fn resolve_lock_for_region(
         .unwrap();
 
     let now = tikv_client.current_timestamp().await.unwrap();
-    let physical = now.physical - 3600 * 1000; // 1 hour ago.
+    let physical = now.physical - safepoint_lifetime.as_millis() as i64;
     let safepoint = Timestamp {
         physical,
         logical: 0,
