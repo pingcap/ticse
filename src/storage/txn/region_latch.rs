@@ -1,6 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 
 use crossbeam::utils::CachePadded;
 use dashmap::DashMap;
@@ -131,7 +131,7 @@ struct TxnFileLatch {
     start_ts: u64,
     txn_file: TxnFile,
     cid: u64,
-    waiting_tasks: Vec<u64>,
+    waiting_tasks: VecDeque<u64>,
 }
 
 impl RegionTxnLatch {
@@ -140,14 +140,14 @@ impl RegionTxnLatch {
             if txn_file_latch.cid == who && self.before_txn_cmd_count == 0 {
                 return true;
             }
-            txn_file_latch.waiting_tasks.push(who);
+            txn_file_latch.waiting_tasks.push_back(who);
             return false;
         }
         let txn_file_latch = TxnFileLatch {
             start_ts: lock.start_ts,
             txn_file: lock.txn_file.clone().unwrap(),
             cid: who,
-            waiting_tasks: vec![],
+            waiting_tasks: VecDeque::new(),
         };
         self.txn_file_latch = Some(txn_file_latch);
         self.before_txn_cmd_count == 0
@@ -160,7 +160,7 @@ impl RegionTxnLatch {
                 .key_hash_exists(&lock.required_hashes)
             {
                 // If the lock conflict with the txn latch, it waits for the txn file.
-                txn_file_latch.waiting_tasks.push(who);
+                txn_file_latch.waiting_tasks.push_back(who);
                 return true;
             }
         }
@@ -168,17 +168,27 @@ impl RegionTxnLatch {
     }
 
     fn release_txn_lock(&mut self, lock: &Lock, who: u64) -> Vec<u64> {
-        self.before_txn_cmd_count = self.checked_txn_cmd_count;
-        self.checked_txn_cmd_count = 0;
-        let txn_file_latch = self.txn_file_latch.take().unwrap_or_else(|| {
-            panic!(
-                "release_txn_lock: txn file latch not exist, region_id: {}, lock: {:?}, who: {}, self: {:?}",
-                lock.region_id, lock, who, self
-            );
-        });
+        assert!(
+            self.txn_file_latch.is_some(),
+            "release_txn_lock: txn file latch not exist, region_id: {}, lock: {:?}, who: {}, self: {:?}",
+            lock.region_id,
+            lock,
+            who,
+            self,
+        );
+
+        let txn_file_latch = self.txn_file_latch.as_mut().unwrap();
         assert_eq!(lock.start_ts, txn_file_latch.start_ts);
         assert_eq!(txn_file_latch.cid, who);
-        txn_file_latch.waiting_tasks
+
+        let waiting_task = txn_file_latch.waiting_tasks.pop_front();
+
+        if txn_file_latch.waiting_tasks.is_empty() {
+            self.before_txn_cmd_count = self.checked_txn_cmd_count;
+            self.checked_txn_cmd_count = 0;
+            self.txn_file_latch = None;
+        }
+        waiting_task.into_iter().collect()
     }
 }
 
