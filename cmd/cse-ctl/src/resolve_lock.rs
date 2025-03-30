@@ -6,7 +6,6 @@ use clap::Args;
 use native_br::common::create_pd_client;
 use pd_client::{util::RegionLike, PdClient};
 use security::SecurityConfig;
-use slog_global::info;
 use tikv_client::transaction::{Client as TiKVClient, ResolveLocksOptions};
 use tikv_util::codec::bytes::decode_bytes;
 
@@ -29,6 +28,8 @@ pub struct ResolveLockArgs {
     pub key: PathBuf,
     #[clap(long)]
     pub region_id: u64,
+    #[clap(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
@@ -49,7 +50,12 @@ pub fn execute_resolve_lock(args: ResolveLockArgs) {
         .unwrap();
 
     runtime
-        .block_on(resolve_lock_for_region(&config, &pd_client, args.region_id))
+        .block_on(resolve_lock_for_region(
+            &config,
+            &pd_client,
+            args.region_id,
+            args.dry_run,
+        ))
         .unwrap_or_else(|e| {
             panic!("resolve lock failed: {:?}", e);
         });
@@ -59,6 +65,7 @@ async fn resolve_lock_for_region(
     config: &ResolveLockConfig,
     pd_client: &dyn PdClient,
     region_id: u64,
+    dry_run: bool,
 ) -> Result<(), String> {
     let region = pd_client.get_region_by_id(region_id).await.unwrap();
     if region.is_none() {
@@ -94,14 +101,22 @@ async fn resolve_lock_for_region(
     let options = ResolveLocksOptions {
         ..Default::default()
     };
-    let result = tikv_client
-        .cleanup_locks(range, &safepoint, options)
-        .await
-        .unwrap();
-    info!(
-        "resolve lock succeed, resolved locks: {}",
-        result.resolved_locks
+
+    println!(
+        "Resolve lock for region: {:?}, range: {:?}, safepoint: {:?}",
+        region, range, safepoint
     );
+
+    if !dry_run {
+        let result = tikv_client
+            .cleanup_locks(range, &safepoint, options)
+            .await
+            .unwrap();
+        println!(
+            "resolve lock succeed, resolved locks: {}",
+            result.resolved_locks
+        );
+    }
     Ok(())
 }
 
@@ -111,6 +126,7 @@ fn get_resolve_lock_config_from_args(args: &ResolveLockArgs) -> ResolveLockConfi
         let data = std::fs::read(args.config.clone()).expect("failed to read config file");
         config = toml::from_slice(&data).unwrap();
     }
+    config.security.override_from_env();
     // override from args
     if !args.pd.is_empty() {
         config.pd.endpoints = args.pd.split(',').map(|x| x.to_owned()).collect();
