@@ -382,20 +382,23 @@ impl Worker {
                 );
             }
 
-            let mem_first = peer_data.raft_logs.iter().next().map(|e| e.index);
-            let mem_last = peer_data.raft_logs.iter().last().map(|e| e.index);
-
-            let disk_first = peer_disk.raft_logs.iter().next().map(|e| e.index);
-            let disk_last = peer_disk.raft_logs.iter().last().map(|e| e.index);
-
-            if mem_first != disk_first || mem_last != disk_last {
+            if peer_data.raft_logs.len() != peer_disk.raft_logs.len() {
                 panic!(
-                    "[epoch {}] peer {} raft log mismatch: mem: {:?}, disk: {:?}",
+                    "[epoch {}] peer {} raft logs length mismatch: mem: {}, disk: {}",
                     epoch_id,
                     *id,
-                    (mem_first, mem_last),
-                    (disk_first, disk_last)
+                    peer_data.raft_logs.len(),
+                    peer_disk.raft_logs.len(),
                 );
+            }
+
+            for (log_mem, log_disk) in peer_data.raft_logs.iter().zip(&peer_data.raft_logs) {
+                if log_mem != log_disk {
+                    panic!(
+                        "[epoch {}] peer {} raft logs mismatch: mem: {:?}, disk: {:?}",
+                        epoch_id, *id, log_mem, log_disk,
+                    );
+                }
             }
         }
     }
