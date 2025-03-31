@@ -1658,6 +1658,7 @@ impl BuildingWorker {
         match err {
             Error::RegionNotFound(_)
             | Error::LeaderNotFound(_)
+            | Error::StoreDiskFull(_)
             | Error::RegionError(..)
             | Error::PdError(_)
             | Error::HyperError(_)
@@ -1681,6 +1682,14 @@ impl BuildingWorker {
             usize::MAX,
         ))?;
         verify_regions_boundary(&outer_first_key, &outer_last_key, &regions)?;
+        let region_ids = regions
+            .iter()
+            .map(|r| r.get_region().id)
+            .collect::<Vec<_>>();
+        if let Err(err) = self.ctx.pd.scatter_regions_by_id(region_ids.clone()) {
+            warn!("{} worker-{} scatter regions failed", self.task_ctx.task_id, self.worker_id;
+                "regions" => ?region_ids, "err" => ?err);
+        }
         if !success_ranges.is_empty() {
             regions.retain(|region| {
                 !success_ranges
@@ -1847,6 +1856,8 @@ pub async fn ingest_files_to_leader(
                 .starts_with(rfstore::errors::INGEST_OVERLAP_ERROR_TAG)
             {
                 return Err(Error::IngestOverlap(errpb.take_message()));
+            } else if errpb.has_disk_full() {
+                return Err(Error::StoreDiskFull(errpb.take_disk_full().store_id));
             } else {
                 return Err(Error::RegionError(region.get_id(), errpb));
             }
