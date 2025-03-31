@@ -162,7 +162,7 @@ impl S3FsCore {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
-            .thread_name("s3")
+            .thread_name("s3-client")
             .with_sys_hooks()
             .build()
             .unwrap();

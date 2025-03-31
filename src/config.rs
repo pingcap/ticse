@@ -2832,7 +2832,6 @@ impl MemoryConfig {
                 error!("failed to set heap profiling sample"; "err" => ?e);
                 return;
             }
-            tikv_alloc::set_thread_exclusive_arena(self.enable_thread_exclusive_arena);
             info!(
                 "heap profiling is enabled";
                 "sample_per_bytes" => ?self.profiling_sample_per_bytes,
@@ -2840,6 +2839,7 @@ impl MemoryConfig {
         } else {
             info!("heap profiling is not enabled");
         }
+        tikv_alloc::set_thread_exclusive_arena(self.enable_thread_exclusive_arena);
     }
 }
 
