@@ -2064,7 +2064,7 @@ impl<'a> PeerMsgHandler<'a> {
                     info!(
                         "{} shard meta advanced data sequence to {}",
                         self.peer.tag(),
-                        last_idx
+                        shard_write_sequence
                     );
                 }
             }

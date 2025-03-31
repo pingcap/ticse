@@ -593,7 +593,7 @@ impl ServerCluster {
             let store_id = server.get_store_id();
             let kv_engine = server.get_kv_engine();
             let all_shard_stats = kv_engine.get_all_shard_stats_ext(skip_shards);
-            let filtered_shards: HashSet<u64> = all_shard_stats.iter().map(|s| s.id).collect();
+            let filtered_shards: Vec<u64> = all_shard_stats.iter().map(|s| s.id).collect();
             stats.add(store_id, all_shard_stats);
             let raft = server.get_raft_engine();
             let rpm = raft.get_region_peer_map();
