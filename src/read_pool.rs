@@ -377,7 +377,7 @@ pub fn build_tokio_pool<E: Engine, R: FlowStatsReporter>(
         .thread_name_fn(|| {
             static ATOMIC_ID: AtomicUsize = AtomicUsize::new(0);
             let id = ATOMIC_ID.fetch_add(1, Ordering::SeqCst);
-            format!("unified_read_pool_{}", id)
+            format!("{}-{}", &unified_read_pool_name, id)
         })
         .worker_threads(worker_threads)
         .after_start_wrapper(move || {
