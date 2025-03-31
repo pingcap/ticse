@@ -232,7 +232,9 @@ impl RegionTxnLatch {
                     latch.waiting_tasks.push(task);
                 } else {
                     // Wake up the first txn task in waiting_tasks.
-                    wakeup_list.push(task.cid);
+                    if self.before_txn_cmd_count == 0 {
+                        wakeup_list.push(task.cid);
+                    }
                     self.txn_file_latch = Some(TxnFileLatch {
                         inner: task,
                         waiting_tasks: vec![],

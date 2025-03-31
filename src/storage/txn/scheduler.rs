@@ -387,7 +387,9 @@ impl<L: LockManager> SchedulerInner<L> {
         cid: u64,
     ) -> Result<Option<Task>, (u64 /* region_id */, StorageError)> {
         let mut task_slot = self.get_task_slot(cid);
-        let tctx = task_slot.get_mut(&cid).unwrap();
+        let tctx = task_slot.get_mut(&cid).unwrap_or_else(|| {
+            panic!("cid {} is not in the slot", cid);
+        });
         if self.latches.acquire(&mut tctx.lock, cid) {
             // Check deadline early.
             // TODO: implement a fast path to release without acquiring the latch.
