@@ -49,7 +49,7 @@ const K8S_LABEL_SERVICE: &str = "app.kubernetes.io/service";
 const K8S_LABEL_COMPONENT: &str = "app.kubernetes.io/component";
 const K8S_NAMESPACE_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/namespace";
 
-const LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_NAME: &str = "load-data-worker";
+const LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_NAME: &str = "load-data-worker-x12xl";
 const LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_NUM: f64 = 48.0;
 
 const NETWORK_PROTOCOL: &str = "TCP";
@@ -483,7 +483,7 @@ impl WorkerScaler {
         if !sts_config.node_group.is_empty() {
             pod_template_spec.node_selector = Some(
                 serde_json::from_value(json!({
-                    "serverless.tidbcloud.com/node": sts_config.node_group,
+                    "serverless.tidbcloud.com/nodegroup": sts_config.node_group,
                 }))
                 .unwrap(),
             );
