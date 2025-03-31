@@ -29,6 +29,7 @@ impl GlobalLatches {
     }
 
     pub fn acquire(&self, lock: &mut Lock, who: u64) -> bool {
+        info!("acquire {}", who; "lock" => ?lock);
         if !lock.count_added {
             let region_latch = self
                 .regions
@@ -78,6 +79,7 @@ impl GlobalLatches {
         who: u64,
         _keep_latches_for_next_cmd: Option<(u64, &Lock)>,
     ) -> Vec<u64> {
+        info!("release {}", who; "lock" => ?lock);
         let region_latch = self
             .regions
             .entry(lock.region_id)
@@ -110,6 +112,7 @@ impl GlobalLatches {
                 wakeup_list.push(wakeup);
             }
         }
+        info!("release {}", who; "wakeup_list" => ?wakeup_list);
         wakeup_list
     }
 
@@ -165,6 +168,7 @@ impl std::ops::DerefMut for TxnFileLatch {
 
 impl RegionTxnLatch {
     fn acquire_txn_lock(&mut self, lock: &mut Lock, who: u64) -> bool {
+        info!("acquire_txn_lock {}", who; "lock" => ?lock);
         debug_assert!(lock.txn_file.is_some());
         if let Some(txn_file_latch) = self.txn_file_latch.as_mut() {
             if txn_file_latch.cid == who && self.before_txn_cmd_count == 0 {
@@ -207,6 +211,7 @@ impl RegionTxnLatch {
     }
 
     fn release_txn_lock(&mut self, lock: &Lock, who: u64) -> Vec<u64> {
+        info!("release_txn_lock: {}", who; "lock" => ?lock);
         debug_assert_eq!(self.before_txn_cmd_count, 0);
         self.before_txn_cmd_count = self.checked_txn_cmd_count;
         self.checked_txn_cmd_count = 0;
@@ -219,7 +224,7 @@ impl RegionTxnLatch {
         assert_eq!(txn_file_latch.start_ts, lock.start_ts);
         assert_eq!(txn_file_latch.cid, who);
 
-        let mut wake_ups = vec![];
+        let mut wakeup_list = vec![];
         for task in txn_file_latch.waiting_tasks {
             if task.txn_file.is_some() {
                 if let Some(latch) = self.txn_file_latch.as_mut() {
@@ -227,7 +232,7 @@ impl RegionTxnLatch {
                     latch.waiting_tasks.push(task);
                 } else {
                     // Wake up the first txn task in waiting_tasks.
-                    wake_ups.push(task.cid);
+                    wakeup_list.push(task.cid);
                     self.txn_file_latch = Some(TxnFileLatch {
                         inner: task,
                         waiting_tasks: vec![],
@@ -236,11 +241,12 @@ impl RegionTxnLatch {
             } else {
                 // Wake up all normal tasks, as they would be not conflicted with the new txn
                 // latch.
-                wake_ups.push(task.cid);
+                wakeup_list.push(task.cid);
             }
         }
 
-        wake_ups
+        info!("release_txn_lock: {}", who; "wakeup_list" => ?wakeup_list);
+        wakeup_list
     }
 }
 
