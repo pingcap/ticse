@@ -72,6 +72,7 @@ use tikv::{
 };
 use tikv_util::{
     codec::bytes::decode_bytes,
+    config::ReadableSize,
     future::paired_future_callback,
     logger::set_log_level,
     metrics::{dump, dump_to},
@@ -792,6 +793,7 @@ impl StatusServer {
         info!("[{}] receive ingest_files request: {:?}", shard_id, cs);
 
         if let Err(errpb) = check_available_space(&engine) {
+            warn!("[{}] reject ingest files, low space", shard_id);
             return Ok(make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 errpb.write_to_bytes().unwrap(),
@@ -2423,7 +2425,10 @@ fn check_available_space(
     if engine.is_low_space() {
         let disk_full = kvproto::errorpb::DiskFull {
             store_id: vec![engine.get_engine_id()],
-            reason: format!("available disk is low: {}", engine.available_space()),
+            reason: format!(
+                "available space is low: {}",
+                ReadableSize(engine.available_space()).as_mb_f64()
+            ),
             ..Default::default()
         };
         let mut errpb = kvproto::errorpb::Error::default();

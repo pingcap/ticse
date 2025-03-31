@@ -1103,7 +1103,10 @@ impl TikvServer {
             .storage
             .low_space_threshold
             .as_disk_size(&kv_opts.local_dir)
-            .unwrap();
+            .unwrap_or_else(|err| {
+                warn!("get disk size of local dir failed: {:?}", err; "path" => ?kv_opts.local_dir);
+                0
+            });
 
         let opts = Arc::new(kv_opts);
         let id_allocator = Arc::new(PdIdAllocator::new(pd.clone()));
