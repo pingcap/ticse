@@ -1682,14 +1682,6 @@ impl BuildingWorker {
             usize::MAX,
         ))?;
         verify_regions_boundary(&outer_first_key, &outer_last_key, &regions)?;
-        let region_ids = regions
-            .iter()
-            .map(|r| r.get_region().id)
-            .collect::<Vec<_>>();
-        if let Err(err) = self.ctx.pd.scatter_regions_by_id(region_ids.clone()) {
-            warn!("{} worker-{} scatter regions failed", self.task_ctx.task_id, self.worker_id;
-                "regions" => ?region_ids, "err" => ?err);
-        }
         if !success_ranges.is_empty() {
             regions.retain(|region| {
                 !success_ranges
@@ -1700,6 +1692,15 @@ impl BuildingWorker {
             "{} worker-{} scanned and filtered regions {:?}",
             self.task_ctx.task_id, self.worker_id, regions
         );
+
+        let region_ids = regions
+            .iter()
+            .map(|r| r.get_region().id)
+            .collect::<Vec<_>>();
+        if let Err(err) = self.ctx.pd.scatter_regions_by_id(region_ids.clone()) {
+            warn!("{} worker-{} scatter regions failed", self.task_ctx.task_id, self.worker_id;
+                "regions" => ?region_ids, "err" => ?err);
+        }
 
         let mut errors = vec![];
         let mut handle_ingest_res = |res: Result<metapb::Region>| match res {
