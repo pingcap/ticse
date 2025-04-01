@@ -76,8 +76,6 @@ fn test_random_all() {
     let switches = Switches::from_env();
     info!("switches: {:?}", switches);
 
-    assert!(false, "assert false");
-
     // Prepare.
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("oss_");
     let security_conf = new_security_config();
