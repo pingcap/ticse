@@ -1997,7 +1997,7 @@ pub fn new_region_key(outer_key_prefix: &[u8], raw_key: &[u8]) -> Vec<u8> {
 pub fn get_ssts_in_range(ssts: &[SstMeta], start: InnerKey<'_>, end: InnerKey<'_>) -> Vec<SstMeta> {
     let position = ssts
         .binary_search_by(|sst| InnerKey::from_inner_buf(&sst.smallest).cmp(&start))
-        .unwrap();
+        .unwrap_or_else(|not_found_pos| not_found_pos);
     let mut matched = vec![];
     for i in position..ssts.len() {
         let sst = &ssts[i];
