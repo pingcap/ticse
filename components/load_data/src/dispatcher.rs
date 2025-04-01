@@ -40,7 +40,7 @@ use crate::{
     },
 };
 
-pub const GET_SHARD_META_TIMEOUT: Duration = Duration::from_secs(60);
+pub const GET_SHARD_META_TIMEOUT: Duration = Duration::from_secs(36000);
 const TOTAL_CREATE_FILE_CONCURRENCY: usize = 128;
 const TOTAL_INGEST_CONCURRENCY: usize = 16;
 const MAX_CREATE_FILE_CONCURRENCY_PER_WORKER: usize = 32;
