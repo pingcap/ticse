@@ -2056,7 +2056,7 @@ impl PdClient for TestPdClient {
 
     fn scatter_regions_by_id(&self, regions_id: Vec<u64>) -> Result<()> {
         self.check_bootstrap()?;
-        debug!("scatter regions: {:?}", regions_id);
+        info!("scatter regions: {:?}", regions_id);
         // TODO: implement this method
         Ok(())
     }
