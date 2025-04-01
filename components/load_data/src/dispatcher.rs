@@ -693,7 +693,12 @@ pub async fn get_shard_meta(
         match http_client.request(req).await {
             Ok(resp) => {
                 if resp.status().is_success() {
-                    let body = hyper::body::to_bytes(resp.into_body()).await?;
+                    let result = hyper::body::to_bytes(resp.into_body()).await;
+                    if result.is_err() {
+                        error!("get_shard_meta failed, error: {:?}", result.unwrap_err());
+                        continue;
+                    }
+                    let body = result.unwrap();
                     let mut cs = kvenginepb::ChangeSet::default();
                     cs.merge_from_bytes(&body)?;
                     if cs.shard_id == 0 {
