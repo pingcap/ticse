@@ -26,6 +26,7 @@ use crate::{
     context::{IaCtx, PrepareType, SnapCtx},
     ia::{ia_file::IaFile, types::FileSegmentIdent},
     limiter::RegionLimiter,
+    metrics::ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S,
     table::{
         self,
         blobtable::blobtable::BlobTable,
@@ -458,7 +459,7 @@ impl Shard {
             ignore_lock,
             ctx.prepare_type,
         );
-        builder.set_schema_file(cs.schema_file.clone());
+        builder.set_schema(cs.get_schema_version(), cs.get_schema_file());
         shard.id = cs.shard_id;
         shard.set_data(builder.build());
         Ok(shard)
@@ -1049,7 +1050,8 @@ impl Shard {
             // Schema is outdated, wait for update or clear columnar if there are too many
             // unconverted L0.
             if self.get_outdated_schema_ver() == data.schema_file.as_ref().unwrap().get_version() {
-                if data.col_levels.unconverted_l0s.len() > MAX_UNCONVERTED_L0_FILE_COUNTS {
+                if data.has_too_many_unconverted_l0s() {
+                    ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S.inc();
                     warn!(
                         "{} schema is outdated and has {} unconverted L0 files, clear schema file and columnar files.",
                         self.tag(),
@@ -1490,7 +1492,7 @@ pub(crate) struct ShardDataBuilder {
     unloaded_tbls: Option<HashMap<u64, FileMeta>>,
     blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
     lock_txn_files: Option<Vec<TxnFile>>,
-    schema_file: Option<Option<SchemaFile>>,
+    schema: Option<(i64 /* schema_version */, Option<SchemaFile>)>,
     columnar_levels: Option<ColumnarLevels>,
     vector_indexes: Option<VectorIndexes>,
     columnar_table_ids: Option<Vec<i64>>,
@@ -1508,7 +1510,7 @@ impl ShardDataBuilder {
             unloaded_tbls: None,
             blob_tbls: None,
             lock_txn_files: None,
-            schema_file: None,
+            schema: None,
             columnar_levels: None,
             vector_indexes: None,
             columnar_table_ids: None,
@@ -1547,8 +1549,18 @@ impl ShardDataBuilder {
         self.lock_txn_files = Some(lock_txn_files);
     }
 
-    pub(crate) fn set_schema_file(&mut self, schema_file: Option<SchemaFile>) {
-        self.schema_file = Some(schema_file);
+    pub(crate) fn set_schema(&mut self, schema_version: i64, schema_file: Option<SchemaFile>) {
+        debug_assert!(
+            schema_file
+                .as_ref()
+                .map_or(true, |x| x.get_version() == schema_version)
+        );
+        self.schema = Some((schema_version, schema_file));
+    }
+
+    #[inline]
+    pub(crate) fn clear_schema(&mut self) {
+        self.set_schema(0, None);
     }
 
     pub(crate) fn set_columnar_levels(&mut self, columnar_levels: ColumnarLevels) {
@@ -1564,6 +1576,10 @@ impl ShardDataBuilder {
     }
 
     pub(crate) fn build(mut self) -> ShardData {
+        let (schema_version, schema_file) = self
+            .schema
+            .take()
+            .unwrap_or_else(|| (self.old.schema_version, self.old.schema_file.clone()));
         ShardData::new(
             self.range.take().unwrap_or_else(|| self.old.range.clone()),
             self.inner_key_off
@@ -1587,9 +1603,8 @@ impl ShardDataBuilder {
                 .unwrap_or_else(|| self.old.lock_txn_files.clone()),
             self.old.limiter.clone(),
             self.old.update_counter + 1,
-            self.schema_file
-                .take()
-                .unwrap_or_else(|| self.old.schema_file.clone()),
+            schema_version,
+            schema_file,
             self.columnar_levels
                 .take()
                 .unwrap_or_else(|| self.old.col_levels.clone()),
@@ -1622,6 +1637,9 @@ impl fmt::Debug for ShardData {
             .field("l0_total_size", &self.get_l0_total_size())
             .field("unloaded_tbls", &self.unloaded_tbls)
             .field("update_counter", &self.update_counter)
+            .field("schema_version", &self.schema_version)
+            .field("schema_file", &self.schema_file)
+            .field("columnar_table_ids", &self.columnar_table_ids)
             .finish()
     }
 }
@@ -1657,6 +1675,7 @@ impl ShardData {
             vec![],
             limiter,
             INITIAL_UPDATE_COUNTER,
+            0,
             None,
             ColumnarLevels::new(),
             VectorIndexes::default(),
@@ -1675,6 +1694,7 @@ impl ShardData {
         lock_txn_files: Vec<TxnFile>,
         limiter: RegionLimiter,
         update_counter: u64,
+        schema_version: i64,
         schema_file: Option<SchemaFile>,
         col_levels: ColumnarLevels,
         vector_indexes: VectorIndexes,
@@ -1694,6 +1714,7 @@ impl ShardData {
                 unloaded_tbls,
                 limiter,
                 update_counter,
+                schema_version,
                 schema_file,
                 col_levels,
                 vector_indexes,
@@ -1720,6 +1741,9 @@ pub(crate) struct ShardDataCore {
     pub(crate) unloaded_tbls: HashMap<u64, FileMeta>,
     pub limiter: RegionLimiter,
     pub update_counter: u64,
+    /// `schema_version` is used to indicate the schema version even if the
+    /// `schema_file` is None.
+    pub(crate) schema_version: i64,
     pub(crate) schema_file: Option<SchemaFile>,
     pub(crate) col_levels: ColumnarLevels,
     pub(crate) vector_indexes: VectorIndexes,
@@ -1975,7 +1999,7 @@ impl ShardDataCore {
     }
 
     pub fn all_persisted(&self) -> bool {
-        self.mem_tbls.len() == 1 && self.mem_tbls[0].size() == 0
+        self.mem_tbls.len() == 1 && self.mem_tbls[0].size() == 0 && !self.has_txn_file_locks()
     }
 
     pub(crate) fn has_mem_over_bound_data(&self) -> bool {
@@ -2068,6 +2092,10 @@ impl ShardDataCore {
 
     pub fn has_unconverted_l0s(&self) -> bool {
         !self.col_levels.unconverted_l0s.is_empty()
+    }
+
+    pub(crate) fn has_too_many_unconverted_l0s(&self) -> bool {
+        self.col_levels.unconverted_l0s.len() > MAX_UNCONVERTED_L0_FILE_COUNTS
     }
 
     pub(crate) fn is_sync(&self) -> bool {
