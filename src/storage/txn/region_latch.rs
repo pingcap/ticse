@@ -29,7 +29,7 @@ impl GlobalLatches {
     }
 
     pub fn acquire(&self, lock: &mut Lock, who: u64) -> bool {
-        info!("acquire {}", who; "lock" => ?lock);
+        debug!("acquire {}", who; "lock" => ?lock);
         if !lock.count_added {
             let region_latch = self
                 .regions
@@ -79,7 +79,7 @@ impl GlobalLatches {
         who: u64,
         _keep_latches_for_next_cmd: Option<(u64, &Lock)>,
     ) -> Vec<u64> {
-        info!("release {}", who; "lock" => ?lock);
+        debug!("release {}", who; "lock" => ?lock);
         let region_latch = self
             .regions
             .entry(lock.region_id)
@@ -112,7 +112,7 @@ impl GlobalLatches {
                 wakeup_list.push(wakeup);
             }
         }
-        info!("release {}", who; "wakeup_list" => ?wakeup_list);
+        debug!("release {}", who; "wakeup_list" => ?wakeup_list);
         wakeup_list
     }
 
@@ -168,7 +168,7 @@ impl std::ops::DerefMut for TxnFileLatch {
 
 impl RegionTxnLatch {
     fn acquire_txn_lock(&mut self, lock: &mut Lock, who: u64) -> bool {
-        info!("acquire_txn_lock {}", who; "lock" => ?lock);
+        debug!("acquire_txn_lock {}", who; "lock" => ?lock);
         debug_assert!(lock.txn_file.is_some());
         if let Some(txn_file_latch) = self.txn_file_latch.as_mut() {
             if txn_file_latch.cid == who && self.before_txn_cmd_count == 0 {
@@ -211,7 +211,7 @@ impl RegionTxnLatch {
     }
 
     fn release_txn_lock(&mut self, lock: &Lock, who: u64) -> Vec<u64> {
-        info!("release_txn_lock: {}", who; "lock" => ?lock);
+        debug!("release_txn_lock: {}", who; "lock" => ?lock);
         debug_assert_eq!(self.before_txn_cmd_count, 0);
         self.before_txn_cmd_count = self.checked_txn_cmd_count;
         self.checked_txn_cmd_count = 0;
@@ -247,7 +247,7 @@ impl RegionTxnLatch {
             }
         }
 
-        info!("release_txn_lock: {}", who; "wakeup_list" => ?wakeup_list);
+        debug!("release_txn_lock: {}", who; "wakeup_list" => ?wakeup_list);
         wakeup_list
     }
 }
