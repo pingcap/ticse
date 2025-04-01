@@ -913,6 +913,8 @@ impl EngineCore {
     }
 
     pub fn is_low_space(&self) -> bool {
+        fail::fail_point!("engine_is_low_space", |_| true);
+
         self.available_space() < self.opts.low_space_threshold
     }
 
