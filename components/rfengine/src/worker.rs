@@ -350,23 +350,6 @@ impl Worker {
         if !cfg!(test) {
             return;
         }
-        fn verify_peer_meta(m1: &PeerMeta, m2: &PeerMeta) -> bool {
-            if m1.region_id != m2.region_id || m1.truncated_idx != m2.truncated_idx {
-                return false;
-            }
-
-            for (k, v) in &m1.states {
-                if let Some(v2) = m2.states.get(k) {
-                    if v != v2 {
-                        return false;
-                    }
-                } else {
-                    return false;
-                };
-            }
-
-            true
-        }
 
         let wb_disk = self.load_wal(epoch_id).unwrap();
         assert_eq!(wb.peers.len(), wb_disk.peers.len());
@@ -375,7 +358,7 @@ impl Worker {
                 panic!("[epoch {}] peer {} not found in disk", epoch_id, *id);
             };
 
-            if !verify_peer_meta(&peer_data.meta, &peer_disk.meta) {
+            if peer_data.meta != peer_disk.meta {
                 panic!(
                     "[epoch {}] peer {} meta mismatch: mem: {:?}, disk: {:?}",
                     epoch_id, *id, peer_data.meta, peer_disk.meta
@@ -986,7 +969,7 @@ fn dump_wal_chunk(dir: &Path, epoch_id: u32, start_off: u64, end_off: u64) -> Re
 pub(crate) enum Task {
     Rotate {
         epoch_id: u32,
-        // Whether to cache new WriteBatch in momery for compaction.
+        // Whether to cache new WriteBatch in memory for compaction.
         cache_write_for_compact: bool,
     },
     Truncates(Vec<Vec<RaftLogBlock>>),

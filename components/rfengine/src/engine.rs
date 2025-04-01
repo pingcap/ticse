@@ -1025,7 +1025,7 @@ pub fn load_store_ident(rf: &RfEngine) -> Option<StoreIdent> {
     Some(ident)
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct PeerMeta {
     pub(crate) region_id: u64,
     pub(crate) truncated_idx: u64,
