@@ -462,25 +462,28 @@ impl RegionMap {
     }
 
     fn current_region_is_newer(current_region: &Region, new_region: &Region) -> bool {
+        use std::cmp::Ordering::{Equal, Greater, Less};
         let current_epoch = current_region.get_region_epoch();
         let new_epoch = new_region.get_region_epoch();
-        if current_epoch.version > new_epoch.version {
-            warn!(
-                "region {:?} overlap {:?} has newer epoch version",
-                new_region, current_region
-            );
-            true
-        } else if current_epoch.version == new_epoch.version {
-            if current_epoch.conf_ver >= new_epoch.conf_ver {
+        match current_epoch.version.cmp(&new_epoch.version) {
+            Greater => {
                 warn!(
-                    "region {:?} overlap {:?} has newer or equal conf_ver",
+                    "region {:?} overlap {:?} has newer epoch version",
                     new_region, current_region
                 );
+                true
             }
-            // Return true to indicate that the current region do not need to be removed.
-            true
-        } else {
-            false
+            Equal => {
+                if current_epoch.conf_ver >= new_epoch.conf_ver {
+                    warn!(
+                        "region {:?} overlap {:?} has newer or equal conf_ver",
+                        new_region, current_region
+                    );
+                }
+                // Return true to indicate that the current region do not need to be removed.
+                true
+            }
+            Less => false,
         }
     }
 
