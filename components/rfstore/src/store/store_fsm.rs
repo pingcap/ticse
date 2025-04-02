@@ -444,16 +444,12 @@ impl RegionMap {
                 outdated_keys.push(range_end_key.clone());
                 continue;
             }
-            let region = self.regions.get(region_id).unwrap();
+            let region = region.unwrap();
             let region_start_key = raw_start_key(region);
             if region_start_key >= end_key {
                 break;
             }
             if Self::current_region_is_newer(region, new_region) {
-                warn!(
-                    "region {:?} overlap {:?} has newer epoch version",
-                    new_region, region
-                );
                 return None;
             }
             let raw_end_key = raw_end_key(region);
@@ -468,9 +464,24 @@ impl RegionMap {
     fn current_region_is_newer(current_region: &Region, new_region: &Region) -> bool {
         let current_epoch = current_region.get_region_epoch();
         let new_epoch = new_region.get_region_epoch();
-        current_epoch.version > new_epoch.version
-            || current_epoch.version == new_epoch.version
-                && current_epoch.conf_ver >= new_epoch.conf_ver
+        if current_epoch.version > new_epoch.version {
+            warn!(
+                "region {:?} overlap {:?} has newer epoch version",
+                new_region, current_region
+            );
+            true
+        } else if current_epoch.version == new_epoch.version {
+            if current_epoch.conf_ver >= new_epoch.conf_ver {
+                warn!(
+                    "region {:?} overlap {:?} has newer or equal conf_ver",
+                    new_region, current_region
+                );
+            }
+            // Return true to indicate that the current region do not need to be removed.
+            true
+        } else {
+            false
+        }
     }
 
     pub fn remove(&mut self, region_id: u64) {
