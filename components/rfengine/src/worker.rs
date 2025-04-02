@@ -375,7 +375,7 @@ impl Worker {
                 );
             }
 
-            for (log_mem, log_disk) in peer_data.raft_logs.iter().zip(&peer_data.raft_logs) {
+            for (log_mem, log_disk) in peer_data.raft_logs.iter().zip(&peer_disk.raft_logs) {
                 if log_mem != log_disk {
                     panic!(
                         "[epoch {}] peer {} raft logs mismatch: mem: {:?}, disk: {:?}",
