@@ -277,13 +277,26 @@ pub struct ProxyConfig {
     pub init_only: bool,
 }
 
+#[cfg(target_os = "macos")]
+fn update_default_ia_config(ia: &mut IaConfig) {
+    // In MacOS, a relative directory size cannot be correctly calculated.
+    // So we use a fixed value by default.
+    ia.mem_cap = AbsoluteOrPercentSize::Abs(ReadableSize::mb(100));
+    ia.disk_cap = AbsoluteOrPercentSize::Abs(ReadableSize::mb(100));
+}
+
+#[cfg(target_os = "linux")]
+fn update_default_ia_config(ia: &mut IaConfig) {
+    ia.mem_cap = AbsoluteOrPercentSize::Percent(20.0);
+    ia.disk_cap = AbsoluteOrPercentSize::Percent(70.0);
+}
+
 /// We use custom default, in case of later non-ordinary config items.
 #[allow(clippy::derivable_impls)]
 impl Default for ProxyConfig {
     fn default() -> Self {
         let mut ia = IaConfig::default();
-        ia.mem_cap = AbsoluteOrPercentSize::Percent(20.0);
-        ia.disk_cap = AbsoluteOrPercentSize::Percent(70.0);
+        update_default_ia_config(&mut ia);
         ProxyConfig {
             raft_store: RaftstoreConfig::default(),
             server: ServerConfig::default(),
