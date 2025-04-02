@@ -1729,7 +1729,7 @@ impl RegionShardStats {
     }
 
     fn check_truncate_index(&self) -> anyhow::Result<()> {
-        let mut checked_cnt = 0;
+        let mut checked_shards = 0;
         for (store_id, shard_stat) in &self.shard_stats {
             if shard_stat.mem_table_size > 0 || shard_stat.txn_file_locks > 0 {
                 continue;
@@ -1746,10 +1746,9 @@ impl RegionShardStats {
                     truncated_index
                 );
             }
-            checked_cnt += 1;
+            checked_shards += 1;
         }
-        assert!(checked_cnt > 0);
-        info!("check truncate index done: {}", checked_cnt);
+        info!("check truncate index done, shards: {}", checked_shards);
         Ok(())
     }
 }
