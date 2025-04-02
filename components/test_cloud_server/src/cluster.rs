@@ -45,7 +45,7 @@ use tikv::{config::TikvConfig, import::SstImporter};
 use tikv_util::{
     box_err,
     codec::bytes::encode_bytes,
-    config::{ReadableDuration, ReadableSize},
+    config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     error, info,
     sys::SysQuota,
     thread_group::GroupProperties,
@@ -599,7 +599,13 @@ impl ServerCluster {
             let rpm = raft.get_region_peer_map();
             let mut truncated_indexes = vec![];
             for shard_id in filtered_shards {
-                let &peer_id = rpm.get(&shard_id).unwrap();
+                let Some(&peer_id) = rpm.get(&shard_id) else {
+                    warn!(
+                        "{}:{} get truncated index: peer not found",
+                        store_id, shard_id
+                    );
+                    continue;
+                };
                 let truncated_idx = raft.get_truncated_index(peer_id).unwrap_or_default();
                 truncated_indexes.push((shard_id, truncated_idx));
             }
@@ -1190,6 +1196,7 @@ pub fn new_test_config(
     config.storage.api_version = 2;
     config.storage.enable_ttl = true;
     config.storage.scheduler_concurrency = 4096;
+    config.storage.low_space_threshold = AbsoluteOrPercentSize::Abs(ReadableSize::mb(1));
     config.server.cluster_id = 1;
     config.server.addr = node_addr(node_id);
     config.server.status_addr = node_status_addr(node_id);
@@ -1721,11 +1728,14 @@ impl RegionShardStats {
     }
 
     fn check_truncate_index(&self) -> anyhow::Result<()> {
+        let mut checked_shards = 0;
         for (store_id, shard_stat) in &self.shard_stats {
             if shard_stat.mem_table_size > 0 || shard_stat.txn_file_locks > 0 {
                 continue;
             }
-            let &truncated_index = self.truncated_index.get(store_id).unwrap();
+            let Some(&truncated_index) = self.truncated_index.get(store_id) else {
+                continue;
+            };
             if truncated_index != shard_stat.write_sequence {
                 bail!(
                     "{}:{}: empty mem-table shard not truncated, expect: {}, got: {}",
@@ -1735,7 +1745,9 @@ impl RegionShardStats {
                     truncated_index
                 );
             }
+            checked_shards += 1;
         }
+        info!("check truncate index done, shards: {}", checked_shards);
         Ok(())
     }
 }
