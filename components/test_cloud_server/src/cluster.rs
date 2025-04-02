@@ -599,10 +599,13 @@ impl ServerCluster {
             let rpm = raft.get_region_peer_map();
             let mut truncated_indexes = vec![];
             for shard_id in filtered_shards {
-                let &peer_id = rpm.get(&shard_id).unwrap();
+                let Some(&peer_id) = rpm.get(&shard_id) else {
+                    continue;
+                };
                 let truncated_idx = raft.get_truncated_index(peer_id).unwrap_or_default();
                 truncated_indexes.push((shard_id, truncated_idx));
             }
+            assert!(!truncated_indexes.is_empty());
             stats.add_truncated_index(store_id, truncated_indexes);
         }
         stats
@@ -1722,11 +1725,14 @@ impl RegionShardStats {
     }
 
     fn check_truncate_index(&self) -> anyhow::Result<()> {
+        let mut checked_cnt = 0;
         for (store_id, shard_stat) in &self.shard_stats {
             if shard_stat.mem_table_size > 0 || shard_stat.txn_file_locks > 0 {
                 continue;
             }
-            let &truncated_index = self.truncated_index.get(store_id).unwrap();
+            let Some(&truncated_index) = self.truncated_index.get(store_id) else {
+                continue;
+            };
             if truncated_index != shard_stat.write_sequence {
                 bail!(
                     "{}:{}: empty mem-table shard not truncated, expect: {}, got: {}",
@@ -1736,7 +1742,10 @@ impl RegionShardStats {
                     truncated_index
                 );
             }
+            checked_cnt += 1;
         }
+        assert!(checked_cnt > 0);
+        info!("check truncate index done: {}", checked_cnt);
         Ok(())
     }
 }
