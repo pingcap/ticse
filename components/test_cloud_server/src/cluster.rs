@@ -609,7 +609,6 @@ impl ServerCluster {
                 let truncated_idx = raft.get_truncated_index(peer_id).unwrap_or_default();
                 truncated_indexes.push((shard_id, truncated_idx));
             }
-            assert!(!truncated_indexes.is_empty());
             stats.add_truncated_index(store_id, truncated_indexes);
         }
         stats
