@@ -600,6 +600,10 @@ impl ServerCluster {
             let mut truncated_indexes = vec![];
             for shard_id in filtered_shards {
                 let Some(&peer_id) = rpm.get(&shard_id) else {
+                    warn!(
+                        "{}:{} get truncated index: peer not found",
+                        store_id, shard_id
+                    );
                     continue;
                 };
                 let truncated_idx = raft.get_truncated_index(peer_id).unwrap_or_default();
