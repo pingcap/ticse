@@ -1524,6 +1524,9 @@ impl BuildingWorker {
             let inner_start_key = InnerKey::from_outer_key(&raw_start_key);
             let inner_end_key = InnerKey::from_outer_end_key(&raw_end_key);
             let group_ssts = get_ssts_in_range(&sst_metas, inner_start_key, inner_end_key);
+            if group_ssts.is_empty() {
+                continue;
+            }
             self.ingest_group(group_ssts)?;
         }
         info!(
