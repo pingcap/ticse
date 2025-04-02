@@ -87,16 +87,30 @@ impl TestEngine {
 }
 
 fn new_test_engine() -> (TestEngine, mpsc::Sender<ApplyTask>) {
-    new_test_engine_opt(false, DEF_BLOCK_SIZE, "")
+    new_test_engine_opt(TestEngineOpts::default())
 }
 
-fn new_test_engine_opt(
+struct TestEngineOpts {
     enable_inner_key_off: bool,
     block_size: usize,
-    key_prefix: &str,
-) -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    key_prefix: String,
+    for_restore: bool, // Can be used to disable compaction.
+}
+
+impl Default for TestEngineOpts {
+    fn default() -> Self {
+        Self {
+            enable_inner_key_off: false,
+            block_size: DEF_BLOCK_SIZE,
+            key_prefix: "".to_string(),
+            for_restore: false,
+        }
+    }
+}
+
+fn new_test_engine_opt(opts: TestEngineOpts) -> (TestEngine, mpsc::Sender<ApplyTask>) {
     let (listener_tx, listener_rx) = mpsc::unbounded();
-    let tester = EngineTester::new(enable_inner_key_off, block_size);
+    let tester = EngineTester::new(opts.enable_inner_key_off, opts.block_size, opts.for_restore);
     let meta_change_listener = Box::new(TestMetaChangeListener {
         sender: listener_tx,
     });
@@ -131,8 +145,8 @@ fn new_test_engine_opt(
     thread::spawn(move || {
         applier.run();
     });
-    let keyspace_id = if enable_inner_key_off { 1 } else { 0 };
-    let key_builder = KeyBuilder::new(keyspace_id, key_prefix);
+    let keyspace_id = if opts.enable_inner_key_off { 1 } else { 0 };
+    let key_builder = KeyBuilder::new(keyspace_id, &opts.key_prefix);
     (
         TestEngine {
             engine,
@@ -330,12 +344,15 @@ fn test_destroy_range() {
 #[test]
 fn test_truncate_ts_request() {
     ::test_util::init_log_for_test();
-    // TODO: disable compaction, otherwise this case would be unstable.
-    let (engine, applier_tx) = new_test_engine();
+    // `for_restore: true` to disable.
+    let (engine, applier_tx) = new_test_engine_opt(TestEngineOpts {
+        for_restore: true,
+        ..Default::default()
+    });
     let version = 1000;
     load_data(
         10,
-        50,
+        11,
         version,
         applier_tx.clone(),
         engine.opts.blob_table_build_options.min_blob_size,
@@ -1400,7 +1417,7 @@ impl Deref for EngineTester {
 }
 
 impl EngineTester {
-    fn new(enable_inner_key_off: bool, block_size: usize) -> Self {
+    fn new(enable_inner_key_off: bool, block_size: usize, for_restore: bool) -> Self {
         let initial_cs = new_initial_cs(enable_inner_key_off);
         let initial_meta = ShardMeta::new(1, &initial_cs);
         let metas = dashmap::DashMap::new();
@@ -1662,6 +1679,7 @@ fn new_test_options(
     path: impl AsRef<Path>,
     enable_inner_key_off: bool,
     block_size: usize,
+    for_restore: bool,
 ) -> Options {
     let min_blob_size: u32 = match env::var("MIN_BLOB_SIZE") {
         Ok(val) => match val.trim().parse() {
@@ -1687,6 +1705,7 @@ fn new_test_options(
     opts.blob_table_build_options.min_blob_size = min_blob_size;
     opts.max_del_range_delay = Duration::from_secs(1);
     opts.enable_inner_key_offset = enable_inner_key_off;
+    opts.for_restore = for_restore;
     opts.read_columnar = true;
     opts
 }
