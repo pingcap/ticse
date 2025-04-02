@@ -648,19 +648,16 @@ impl KvPairsWorker {
             return Err(Error::Canceled);
         }
 
-        if !self.kv_pairs.is_empty() || self.l0_file_metas.len() < self.l0_file_idx {
-            error!(
-                "{} worker-{} has {} not yet flushed kv pairs, {} unhandled files",
-                self.task_ctx.task_id,
-                self.worker_id,
-                self.kv_pairs.len(),
-                self.l0_file_idx - self.l0_file_metas.len()
-            );
-            return Err(Error::CheckError(format!(
-                "has {} not yet flushed kv pairs, {} unhandled files",
-                self.kv_pairs.len(),
-                self.l0_file_idx - self.l0_file_metas.len()
-            )));
+        if !self.kv_pairs.is_empty() {
+            self.flush_mem_buf();
+        }
+
+        if self.l0_file_metas.len() + self.flush_file_errs.len() < self.l0_file_idx {
+            let recv_count = self.l0_file_idx
+                - self.flush_file_errs.len()
+                - self.l0_file_metas.len()
+                - self.unhandled_flush_files.len();
+            self.recv_flush_file(recv_count)?;
         }
 
         if skip_sort {
@@ -1524,15 +1521,10 @@ impl BuildingWorker {
             let inner_start_key = InnerKey::from_outer_key(&raw_start_key);
             let inner_end_key = InnerKey::from_outer_end_key(&raw_end_key);
             let group_ssts = get_ssts_in_range(&sst_metas, inner_start_key, inner_end_key);
-            assert!(
-                !group_ssts.is_empty(),
-                "raw start {:?}, raw end {:?}, inner start {:?}, inner end {:?}, ssts {:?}",
-                raw_start_key,
-                raw_end_key,
-                inner_start_key,
-                inner_end_key,
-                sst_metas
-            );
+            if group_ssts.is_empty() {
+                // It's possible that the range between two bound keys has no sst files.
+                continue;
+            }
             self.ingest_group(group_ssts)?;
         }
         info!(
