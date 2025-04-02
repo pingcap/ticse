@@ -16,7 +16,7 @@ use crate::{
         OP_PUT,
     },
     tests::{
-        generate_encryption_key, new_test_engine_opt, write_data, TestEngine, DEF_BLOCK_SIZE,
+        generate_encryption_key, new_test_engine_opt, write_data, TestEngine, TestEngineOpts,
         TABLE_KEY_PREFIX,
     },
     util::test_util::KeyBuilder,
@@ -31,7 +31,11 @@ use crate::{
 fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_key_off: bool) {
     ::test_util::init_log_for_test();
     let enc_key = enc_key.as_ref();
-    let (engine, tx) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+    let (engine, tx) = new_test_engine_opt(TestEngineOpts {
+        enable_inner_key_off,
+        key_prefix: TABLE_KEY_PREFIX,
+        ..Default::default()
+    });
     let kb = engine.key_builder();
 
     let build_chunk =
@@ -273,7 +277,11 @@ fn test_txn_file_multiple(
 ) {
     ::test_util::init_log_for_test();
     let enc_key = enc_key.as_ref();
-    let (engine, tx) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+    let (engine, tx) = new_test_engine_opt(TestEngineOpts {
+        enable_inner_key_off,
+        key_prefix: TABLE_KEY_PREFIX,
+        ..Default::default()
+    });
     let kb = engine.key_builder();
 
     let chunks_id: Vec<u64> = (100..500).step_by(10).collect();

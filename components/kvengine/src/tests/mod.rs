@@ -90,19 +90,19 @@ fn new_test_engine() -> (TestEngine, mpsc::Sender<ApplyTask>) {
     new_test_engine_opt(TestEngineOpts::default())
 }
 
-struct TestEngineOpts {
+struct TestEngineOpts<'a> {
     enable_inner_key_off: bool,
     block_size: usize,
-    key_prefix: String,
+    key_prefix: &'a str,
     for_restore: bool, // Can be used to disable compaction.
 }
 
-impl Default for TestEngineOpts {
+impl<'a> Default for TestEngineOpts<'a> {
     fn default() -> Self {
         Self {
             enable_inner_key_off: false,
             block_size: DEF_BLOCK_SIZE,
-            key_prefix: "".to_string(),
+            key_prefix: "",
             for_restore: false,
         }
     }
@@ -743,8 +743,11 @@ fn test_lock_cf_repeatable_read() {
     let enable_inner_key_off = true;
 
     ::test_util::init_log_for_test();
-    let (engine, applier_tx) =
-        new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+    let (engine, applier_tx) = new_test_engine_opt(TestEngineOpts {
+        enable_inner_key_off,
+        key_prefix: TABLE_KEY_PREFIX,
+        ..Default::default()
+    });
     let kb = engine.key_builder();
     let shard = engine.get_shard(1).unwrap();
 
@@ -883,7 +886,10 @@ fn test_lock_cf_repeatable_read() {
 #[case::disable_key_off(false)]
 fn test_level_overlapping_tables(#[case] enable_inner_key_off: bool) {
     ::test_util::init_log_for_test();
-    let (engine, _) = new_test_engine_opt(enable_inner_key_off, DEF_BLOCK_SIZE, "");
+    let (engine, _) = new_test_engine_opt(TestEngineOpts {
+        enable_inner_key_off,
+        ..Default::default()
+    });
     let shard = engine.get_shard(1).unwrap();
 
     let mut cf_builder = ShardCfBuilder::new(0);
@@ -958,7 +964,10 @@ fn test_level_overlapping_tables(#[case] enable_inner_key_off: bool) {
 #[case::disable_key_off(false)]
 fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
     ::test_util::init_log_for_test();
-    let (engine, _) = new_test_engine_opt(enable_inner_key_off, 4096, "");
+    let (engine, _) = new_test_engine_opt(TestEngineOpts {
+        enable_inner_key_off,
+        ..Default::default()
+    });
     let shard = engine.get_shard(1).unwrap();
 
     let range = ShardRange::new(
@@ -1074,7 +1083,10 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
 #[case::disable_key_off(false)]
 fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
     ::test_util::init_log_for_test();
-    let (engine, _) = new_test_engine_opt(enable_inner_key_off, 4096, "");
+    let (engine, _) = new_test_engine_opt(TestEngineOpts {
+        enable_inner_key_off,
+        ..Default::default()
+    });
     let shard = engine.get_shard(1).unwrap();
 
     let range = ShardRange::new(
@@ -1254,7 +1266,10 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
 #[test]
 fn test_refresh_stats() {
     ::test_util::init_log_for_test();
-    let (engine, _) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let (engine, _) = new_test_engine_opt(TestEngineOpts {
+        enable_inner_key_off: true,
+        ..Default::default()
+    });
     let shard = engine.get_shard(1).unwrap();
 
     let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
@@ -1423,7 +1438,12 @@ impl EngineTester {
         let metas = dashmap::DashMap::new();
         metas.insert(1, Arc::new(initial_meta));
         let tmp_dir = TempDir::new().unwrap();
-        let opts = new_test_options(tmp_dir.path(), enable_inner_key_off, block_size);
+        let opts = new_test_options(
+            tmp_dir.path(),
+            enable_inner_key_off,
+            block_size,
+            for_restore,
+        );
         let config = KvEngineConfig::default();
 
         Self {

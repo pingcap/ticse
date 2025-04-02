@@ -36,7 +36,7 @@ use crate::{
     },
     tests::{
         keyspace_prefix, new_test_engine_opt, prepare_table_region, try_wait, Splitter, TestEngine,
-        DEF_BLOCK_SIZE, KEYSPACE_ID,
+        TestEngineOpts, KEYSPACE_ID,
     },
     DeletePrefixes, IdVer, LevelHandler, SnapAccess, TruncateTs, DEL_PREFIXES_KEY, EXTRA_CF,
     LOCK_CF, WRITE_CF,
@@ -53,7 +53,10 @@ fn test_columnar_l0_compaction() {
         file_id += 1;
         file_id
     };
-    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let (engine, apply_tx) = new_test_engine_opt(TestEngineOpts {
+        enable_inner_key_off: true,
+        ..Default::default()
+    });
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
     let schema = new_schema(table_id, true);
@@ -169,7 +172,10 @@ fn test_columnar_l1_compaction() {
         file_id += 1;
         file_id
     };
-    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let (engine, apply_tx) = new_test_engine_opt(TestEngineOpts {
+        enable_inner_key_off: true,
+        ..Default::default()
+    });
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
     let schema = new_schema(table_id, true);
@@ -294,7 +300,10 @@ fn test_columnar_major_compaction() {
         file_id += 1;
         file_id
     };
-    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let (engine, apply_tx) = new_test_engine_opt(TestEngineOpts {
+        enable_inner_key_off: true,
+        ..Default::default()
+    });
     engine.opts.set_build_columnar(true);
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
@@ -449,7 +458,10 @@ fn test_columnar_major_compaction_multiple_tables() {
     };
 
     ::test_util::init_log_for_test();
-    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let (engine, apply_tx) = new_test_engine_opt(TestEngineOpts {
+        enable_inner_key_off: true,
+        ..Default::default()
+    });
     engine.opts.set_build_columnar(true);
     let keyspace_id = KEYSPACE_ID;
     let table_ids = vec![1, 2, 3, 4, 5];
@@ -715,7 +727,10 @@ fn test_columnar_destroy_range() {
         file_id += 1;
         file_id
     };
-    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let (engine, apply_tx) = new_test_engine_opt(TestEngineOpts {
+        enable_inner_key_off: true,
+        ..Default::default()
+    });
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
     let schema = new_schema(table_id, true);
@@ -802,7 +817,10 @@ fn test_columnar_truncate_ts() {
         file_id += 1;
         file_id
     };
-    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let (engine, apply_tx) = new_test_engine_opt(TestEngineOpts {
+        enable_inner_key_off: true,
+        ..Default::default()
+    });
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
     let schema = new_schema(table_id, false);
@@ -892,7 +910,10 @@ fn test_columnar_trim_over_bound() {
         file_id += 1;
         file_id
     };
-    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let (engine, apply_tx) = new_test_engine_opt(TestEngineOpts {
+        enable_inner_key_off: true,
+        ..Default::default()
+    });
     let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
     let shard = engine.get_shard(shard_id).unwrap();
     let schema = new_schema(table_id, false);
