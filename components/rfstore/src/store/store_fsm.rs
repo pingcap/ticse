@@ -1987,7 +1987,7 @@ mod tests {
         // (current: (ver, conf_ver), new: (ver, conf_ver), expect)
         let cases = vec![
             ((2080, 74240), (2081, 74240), (false, true)),
-            ((100, 1001), (100, 1000), (true, false)),
+            ((100, 1001), (100, 1000), (true, true)), // Consider newer when version is equal.
             ((100, 1000), (100, 1000), (true, true)),
         ];
 
@@ -2010,11 +2010,11 @@ mod tests {
 
             assert_eq!(
                 RegionMap::current_region_is_newer(&current_region, &new_region),
-                expect.0
+                expect.0,
             );
             assert_eq!(
                 RegionMap::current_region_is_newer(&new_region, &current_region),
-                expect.1
+                expect.1,
             );
         }
     }
