@@ -16,21 +16,6 @@ else
   echo "INFO: frame pointer is disabled"
 fi
 
-if [[ $(uname -s) == "Darwin" ]]; then
-  # use the openssl 1.1 lib from system
-  export OPENSSL_DIR=${OPENSSL_DIR:-$(brew --prefix openssl@1.1)}  # for openssl-sys
-  export OPENSSL_ROOT_DIR=${OPENSSL_DIR}  # for Cmake
-
-  if [[ -z ${OPENSSL_DIR} ]]; then
-    echo "Not found openssl installed by Homebrew or env 'OPENSSL_DIR', please install openssl by 'brew install openssl@1.1'"
-    exit -1
-  fi
-
-  echo "INFO: OPENSSL_DIR=${OPENSSL_DIR}"
-  export OPENSSL_NO_VENDOR=1  # for openssl-sys
-  export OPENSSL_STATIC=1     # for openssl-sys
-fi
-
 CARGO_EXTRA_ARGS=""
 
 if [[ "${PROXY_PROFILE}" == "release" ]]; then
