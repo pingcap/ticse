@@ -378,7 +378,7 @@ impl LocalFileCheckpointStorage {
 
     pub fn update_first_key(&mut self, first_key: Bytes) -> Result<()> {
         self.checkpoint_ctx.first_key = first_key;
-        self.flush_checkpoint_ctx()
+        self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::AddingChunks)
     }
 
     pub fn update_l0_flushed_info(
@@ -397,7 +397,7 @@ impl LocalFileCheckpointStorage {
         worker_ctx.key_comm_prefix = key_comm_prefix;
         worker_ctx.l0_file_metas.append(&mut l0_file_metas);
 
-        self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::AddingChunks)
+        self.flush_checkpoint_ctx()
     }
 
     pub fn update_l1_flushed_info(
@@ -414,7 +414,7 @@ impl LocalFileCheckpointStorage {
         worker_ctx.l1_file_metas = l1_file_metas;
         worker_ctx.duplicated_entries = duplicated_entries;
 
-        self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::BuildingSst)
+        self.flush_checkpoint_ctx()
     }
 
     pub fn update_sst_metas(
@@ -431,7 +431,7 @@ impl LocalFileCheckpointStorage {
 
         worker_ctx.sst_metas = sst_metas;
         worker_ctx.duplicated_entries = duplicated_entries;
-        self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::BuildingSst)
+        self.flush_checkpoint_ctx()
     }
 
     pub fn set_worker_ingested(&mut self, worker_id: u64) -> Result<()> {
@@ -441,13 +441,12 @@ impl LocalFileCheckpointStorage {
             .get_mut(&worker_id)
             .unwrap();
         worker_ctx.ingested = true;
-        self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::BuildingSst)
+        self.flush_checkpoint_ctx()
     }
 
     pub fn set_ingested(&mut self, duplicated_entries: Vec<DuplicateEntry>) -> Result<()> {
         self.checkpoint_ctx.duplicated_entries = duplicated_entries;
-        self.checkpoint_ctx.state = LoadDataWorkerState::IngestedSst;
-        self.flush_checkpoint_ctx()
+        self.flush_checkpoint_ctx_with_state(LoadDataWorkerState::IngestedSst)
     }
 }
 
