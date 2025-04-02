@@ -25,8 +25,8 @@ use tikv_util::{retry::try_wait_result_async, timer::GLOBAL_TIMER_HANDLE};
 use crate::{
     common::{
         create_pd_client, generate_etcd_connect_opt, get_all_stores_except_tiflash,
-        get_latest_backup_meta, send_request_to_store, INCREMENTAL_BACKUP_FILE_NAME_FORMAT,
-        INCREMENTAL_BACKUP_FOLDER_FORMAT,
+        get_latest_backup_meta, send_request_to_store_with_retry,
+        INCREMENTAL_BACKUP_FILE_NAME_FORMAT, INCREMENTAL_BACKUP_FOLDER_FORMAT,
     },
     error::{Error, SharedError},
 };
@@ -60,6 +60,8 @@ const BACKUP_SERVICE_SAFEPOINT_TTL: Duration = Duration::from_secs(12 * 60 * 60)
 
 // Backup must not have more than 1 tolerated error of store.
 const BACKUP_MAX_TOLERATED_ERROR: usize = 1;
+
+const BACKUP_STORE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub type SharedResult<T> = std::result::Result<T, SharedError>;
@@ -418,8 +420,14 @@ async fn backup_store(
         .unwrap();
     info!("Start backup with config {}", config);
     let json_string = serde_json::to_string(&config).unwrap();
-    let req = Request::post(uri).body(Body::from(json_string)).unwrap();
-    match send_request_to_store(req, &store, security_mgr.as_ref()).await {
+    let req = || {
+        Request::post(uri.clone())
+            .body(Body::from(json_string.clone()))
+            .unwrap()
+    };
+    match send_request_to_store_with_retry(req, &store, security_mgr.as_ref(), BACKUP_STORE_TIMEOUT)
+        .await
+    {
         Ok(resp) => {
             let mut store_backup_meta = StoreBackupMeta::default();
             store_backup_meta.merge_from_bytes(&resp).unwrap();
