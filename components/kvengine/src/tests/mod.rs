@@ -108,7 +108,7 @@ impl<'a> Default for TestEngineOpts<'a> {
     }
 }
 
-fn new_test_engine_opt(opts: TestEngineOpts) -> (TestEngine, mpsc::Sender<ApplyTask>) {
+fn new_test_engine_opt(opts: TestEngineOpts<'_>) -> (TestEngine, mpsc::Sender<ApplyTask>) {
     let (listener_tx, listener_rx) = mpsc::unbounded();
     let tester = EngineTester::new(opts.enable_inner_key_off, opts.block_size, opts.for_restore);
     let meta_change_listener = Box::new(TestMetaChangeListener {
@@ -146,7 +146,7 @@ fn new_test_engine_opt(opts: TestEngineOpts) -> (TestEngine, mpsc::Sender<ApplyT
         applier.run();
     });
     let keyspace_id = if opts.enable_inner_key_off { 1 } else { 0 };
-    let key_builder = KeyBuilder::new(keyspace_id, &opts.key_prefix);
+    let key_builder = KeyBuilder::new(keyspace_id, opts.key_prefix);
     (
         TestEngine {
             engine,
@@ -344,7 +344,7 @@ fn test_destroy_range() {
 #[test]
 fn test_truncate_ts_request() {
     ::test_util::init_log_for_test();
-    // `for_restore: true` to disable.
+    // `for_restore: true` to disable compaction.
     let (engine, applier_tx) = new_test_engine_opt(TestEngineOpts {
         for_restore: true,
         ..Default::default()
