@@ -43,7 +43,7 @@ impl GlobalLatches {
             if guard.conflict_with_txn_latch(lock, who) {
                 return false;
             }
-            if let Some(txn_latch) = &guard.txn_file_latch {
+            if let Some(txn_latch) = &guard.waiting_tasks.first() {
                 lock.checked_txn_cid = txn_latch.cid;
                 guard.checked_txn_cmd_count += 1;
             } else {
@@ -90,7 +90,7 @@ impl GlobalLatches {
             return guard.release_txn_lock(lock, who);
         }
         let mut wakeup_list = vec![];
-        if let Some(txn_file_latch) = &guard.txn_file_latch {
+        if let Some(txn_file_latch) = &guard.waiting_tasks.first() {
             let txn_latch_cid = txn_file_latch.cid;
             if txn_latch_cid == lock.checked_txn_cid {
                 guard.checked_txn_cmd_count -= 1;
@@ -126,17 +126,17 @@ impl GlobalLatches {
 struct RegionTxnLatch {
     before_txn_cmd_count: usize,
     checked_txn_cmd_count: usize,
-    txn_file_latch: Option<TxnFileLatch>,
+    waiting_tasks: Vec<TxnFileLatch>, // The first task must be a txn file task.
 }
 
 #[derive(Debug)]
-struct TxnFileLatchInner {
+struct TxnFileLatch {
     start_ts: u64,
     txn_file: Option<TxnFile>, // `None` for normal task.
     cid: u64,
 }
 
-impl TxnFileLatchInner {
+impl TxnFileLatch {
     fn from_lock(lock: &Lock, who: u64) -> Self {
         Self {
             start_ts: lock.start_ts,
@@ -146,53 +146,26 @@ impl TxnFileLatchInner {
     }
 }
 
-#[derive(Debug)]
-struct TxnFileLatch {
-    inner: TxnFileLatchInner, // Must be txn file task.
-    waiting_tasks: Vec<TxnFileLatchInner>,
-}
-
-impl std::ops::Deref for TxnFileLatch {
-    type Target = TxnFileLatchInner;
-
-    fn deref(&self) -> &TxnFileLatchInner {
-        &self.inner
-    }
-}
-
-impl std::ops::DerefMut for TxnFileLatch {
-    fn deref_mut(&mut self) -> &mut TxnFileLatchInner {
-        &mut self.inner
-    }
-}
-
 impl RegionTxnLatch {
     fn acquire_txn_lock(&mut self, lock: &mut Lock, who: u64) -> bool {
         debug!("acquire_txn_lock {}", who; "lock" => ?lock);
         debug_assert!(lock.txn_file.is_some());
-        if let Some(txn_file_latch) = self.txn_file_latch.as_mut() {
-            if txn_file_latch.cid == who && self.before_txn_cmd_count == 0 {
-                return true;
-            }
-            txn_file_latch
+        if !self.waiting_tasks.first().is_some_and(|latch| latch.cid == who) {
+            self
                 .waiting_tasks
-                .push(TxnFileLatchInner::from_lock(lock, who));
-            return false;
+                .push(TxnFileLatch::from_lock(lock, who));
         }
-        let txn_file_latch = TxnFileLatch {
-            inner: TxnFileLatchInner::from_lock(lock, who),
-            waiting_tasks: vec![],
-        };
-        self.txn_file_latch = Some(txn_file_latch);
-        self.before_txn_cmd_count == 0
+        let first_task = self.waiting_tasks.first().unwrap();
+        debug_assert!(first_task.txn_file.is_some());
+        first_task.cid == who && self.before_txn_cmd_count == 0
     }
 
     fn conflict_with_txn_latch(&mut self, lock: &mut Lock, who: u64) -> bool {
-        if let Some(txn_file_latch) = self.txn_file_latch.as_mut() {
+        if let Some(txn_file_latch) = self.waiting_tasks.first() {
             debug_assert!(
                 txn_file_latch.txn_file.is_some(),
                 "Not a txn latch: {:?}",
-                self.txn_file_latch
+                txn_file_latch
             );
             if txn_file_latch
                 .txn_file
@@ -201,9 +174,9 @@ impl RegionTxnLatch {
                 .key_hash_exists(&lock.required_hashes)
             {
                 // If the lock conflict with the txn latch, it waits for the txn file.
-                txn_file_latch
+                self
                     .waiting_tasks
-                    .push(TxnFileLatchInner::from_lock(lock, who));
+                    .push(TxnFileLatch::from_lock(lock, who));
                 return true;
             }
         }
@@ -215,7 +188,7 @@ impl RegionTxnLatch {
         debug_assert_eq!(self.before_txn_cmd_count, 0);
         self.before_txn_cmd_count = self.checked_txn_cmd_count;
         self.checked_txn_cmd_count = 0;
-        let txn_file_latch = self.txn_file_latch.take().unwrap_or_else(|| {
+        let txn_file_latch = self.waiting_tasks.first().unwrap_or_else(|| {
             panic!(
                 "release_txn_lock: txn file latch not exist, region_id: {}, lock: {:?}, who: {}, self: {:?}",
                 lock.region_id, lock, who, self
@@ -224,22 +197,15 @@ impl RegionTxnLatch {
         assert_eq!(txn_file_latch.start_ts, lock.start_ts);
         assert_eq!(txn_file_latch.cid, who);
 
+        let waiting_tasks = std::mem::take(&mut self.waiting_tasks);
         let mut wakeup_list = vec![];
-        for task in txn_file_latch.waiting_tasks {
+        for task in waiting_tasks.into_iter().skip(1) {
             if task.txn_file.is_some() {
-                if let Some(latch) = self.txn_file_latch.as_mut() {
-                    // Keep other txn tasks in waiting_tasks.
-                    latch.waiting_tasks.push(task);
-                } else {
+                if self.waiting_tasks.is_empty() && self.before_txn_cmd_count == 0 {
                     // Wake up the first txn task in waiting_tasks.
-                    if self.before_txn_cmd_count == 0 {
-                        wakeup_list.push(task.cid);
-                    }
-                    self.txn_file_latch = Some(TxnFileLatch {
-                        inner: task,
-                        waiting_tasks: vec![],
-                    })
+                    wakeup_list.push(task.cid);
                 }
+                self.waiting_tasks.push(task);
             } else {
                 // Wake up all normal tasks, as they would be not conflicted with the new txn
                 // latch.
@@ -341,7 +307,8 @@ mod tests {
         assert!(!global_latches.acquire(&mut txn_lock_2, txn_lock_2_cid));
 
         let wakes = global_latches.release(&txn_lock, txn_lock_cid, None);
-        assert_eq!(wakes, vec![normal_conflict_cid, txn_lock_2_cid]);
+        // txn_lock_2_cid is not wake up as it is blocked by normal_conflict_cid
+        assert_eq!(wakes, vec![normal_conflict_cid]);
 
         assert!(global_latches.acquire(&mut normal_lock_conflict, normal_conflict_cid));
 
