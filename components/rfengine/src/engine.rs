@@ -335,11 +335,14 @@ impl RfEngineCore {
         if rotated {
             self.current_epoch_id
                 .store(writer.epoch_id, Ordering::SeqCst);
-            self.task_sender.send(Task::Rotate { epoch_id }).unwrap();
+            self.task_sender
+                .send(Task::Rotate {
+                    epoch_id,
+                    cache_write_for_compact: true,
+                })
+                .unwrap();
         }
-        if self.is_async_wal_enabled() {
-            self.task_sender.send(Task::Write { wb }).unwrap();
-        }
+        self.task_sender.send(Task::Write { wb }).unwrap();
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         Ok(size)
     }
@@ -1022,7 +1025,7 @@ pub fn load_store_ident(rf: &RfEngine) -> Option<StoreIdent> {
     Some(ident)
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct PeerMeta {
     pub(crate) region_id: u64,
     pub(crate) truncated_idx: u64,
