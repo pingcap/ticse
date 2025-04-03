@@ -542,18 +542,19 @@ impl SchemaManager {
                         .is_some_and(|tables| tables.contains(&ti.id))
             });
             let columnar_need_update_schema = table_infos.iter().any(|ti| {
-                let schema_file = local_schema_file
-                    .as_ref()
-                    .map(|schema_file| schema_file.get_table(ti.id));
-                // If tiflash replica changed, we need to update the schema.
-                (ti.with_columnar()
-                    && schema_file
-                        .map(|schema| schema.map(|s| !s.with_columnar()).unwrap_or(true))
-                        .unwrap_or(true))
-                    || (!ti.with_columnar()
-                        && schema_file
-                            .map(|schema| schema.map(|s| s.with_columnar()).unwrap_or(true))
-                            .unwrap_or(true))
+                // local schema file not exist, need to update.
+                if local_schema_file.is_none() {
+                    return true;
+                }
+                // If ti has columnar or schema has columnar or the table not in schema file,
+                // need to update.
+                ti.with_columnar()
+                    || local_schema_file
+                        .as_ref()
+                        .unwrap()
+                        .get_table(ti.id)
+                        .map(|s| s.with_columnar())
+                        .unwrap_or(true)
             });
 
             if local_schema_file.is_some() && !sc_need_update_schema && !columnar_need_update_schema
