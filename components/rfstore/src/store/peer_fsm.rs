@@ -42,9 +42,9 @@ use tidb_query_datatype::codec::table::decode_table_id;
 use tikv_util::{
     box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
-    debug, error, info,
+    debug, error, info, spawn_anonymous_thread_with,
     store::{find_peer, is_learner, region_on_same_stores},
-    sys::thread::spawn_anonymous_thread_with,
+    sys::thread::StdThreadBuildWrapper,
     time::duration_to_sec,
     trace, warn,
 };

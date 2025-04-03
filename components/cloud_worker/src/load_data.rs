@@ -350,7 +350,8 @@ impl LoadDataManager {
             .name("cleanup-worker".into())
             .spawn_wrapper(move || {
                 cleanup_worker.run();
-            });
+            })
+            .unwrap();
 
         // recover tasks from checkpoint files
         let files = fs::read_dir(checkpoint_dir).unwrap();
@@ -412,7 +413,8 @@ impl LoadDataManager {
                 .name(DISPATCH_WORKER_NAME.into())
                 .spawn_wrapper(move || {
                     dispatcher.run();
-                });
+                })
+                .unwrap();
             (scheduler, thread_handle)
         } else {
             let mut worker = LoadTaskWorker::new(
@@ -426,7 +428,8 @@ impl LoadDataManager {
                 .name(LOAD_DATA_WORKER_NAME.into())
                 .spawn_wrapper(move || {
                     worker.run();
-                });
+                })
+                .unwrap();
             (scheduler, thread_handle)
         };
 
@@ -454,7 +457,8 @@ impl LoadDataManager {
                         .name(DISPATCH_WORKER_NAME.into())
                         .spawn_wrapper(move || {
                             dispatcher.run();
-                        });
+                        })
+                        .unwrap();
                     (scheduler, thread_handle)
                 } else {
                     let mut worker = LoadTaskWorker::new(
@@ -468,7 +472,8 @@ impl LoadDataManager {
                         .name(LOAD_DATA_WORKER_NAME.into())
                         .spawn_wrapper(move || {
                             worker.run();
-                        });
+                        })
+                        .unwrap();
 
                     (scheduler, thread_handle)
                 };

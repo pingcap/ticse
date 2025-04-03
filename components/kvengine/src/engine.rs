@@ -25,9 +25,7 @@ use fslock;
 use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{
-    box_err, mpsc,
-    sys::thread::{spawn_anonymous_thread_with, StdThreadBuildWrapper},
-    HandyRwLock,
+    box_err, mpsc, spawn_anonymous_thread_with, sys::thread::StdThreadBuildWrapper, HandyRwLock,
 };
 use txn_chunk_manager::with_pool_size;
 

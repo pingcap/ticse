@@ -13,8 +13,8 @@ use fail::fail_point;
 use kvenginepb as pb;
 use kvenginepb::{L0Create, SchemaMeta};
 use tikv_util::{
-    info, mpsc,
-    sys::thread::spawn_anonymous_thread_with,
+    info, mpsc, spawn_anonymous_thread_with,
+    sys::thread::StdThreadBuildWrapper,
     time::{monotonic_raw_now, timespec_to_ns},
     Either,
 };

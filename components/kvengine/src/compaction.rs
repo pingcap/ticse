@@ -36,7 +36,7 @@ use tidb_query_datatype::{
     },
     VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC,
 };
-use tikv_util::{mpsc, sys::thread::spawn_anonymous_thread_with};
+use tikv_util::{mpsc, spawn_anonymous_thread_with, sys::thread::StdThreadBuildWrapper};
 
 use crate::{
     dfs,

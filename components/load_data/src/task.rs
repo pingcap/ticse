@@ -38,7 +38,8 @@ use tikv_util::{
     debug, error, info,
     merge_range::MergeRanges,
     mpsc::{Receiver, Sender},
-    sys::thread::spawn_anonymous_thread_with,
+    spawn_anonymous_thread_with,
+    sys::thread::StdThreadBuildWrapper,
     time::Instant,
     warn,
 };

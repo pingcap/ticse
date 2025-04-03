@@ -462,18 +462,9 @@ macro_rules! spawn_anonymous_thread_with {
         std::thread::Builder::new()
             .name(stdext::function_name!().into())
             .spawn_wrapper($body)
+            .unwrap()
     }};
 }
-// pub fn spawn_anonymous_thread_with(f: F) -> io::Result<thread::JoinHandle<T>>
-// where
-//     F: FnOnce() -> T,
-//     F: Send + 'static,
-//     T: Send + 'static,
-// {
-//     std::thread::Builder::new()
-//         .name(stdext::function_name!().into())
-//         .spawn_wrapper(f)
-// }
 
 impl ThreadBuildWrapper for tokio::runtime::Builder {
     fn with_sys_and_custom_hooks<F1, F2>(&mut self, start: F1, end: F2) -> &mut Self
@@ -728,11 +719,11 @@ mod tests {
         assert_eq!(name, thread_name);
 
         // test anonymous std::thread
-        let anonymous_func = move || {
-            block_on(spawn_anonymous_thread_with!(get_name)).unwrap();
+        let closure_func = move || {
+            spawn_anonymous_thread_with!(get_name);
         };
-        anonymous_func();
+        closure_func();
         let name = rx.recv().unwrap();
-        assert_eq!(name.contains("anonymous_func"));
+        assert!(name.contains("{{closure}}") && name.contains("tests::"));
     }
 }

@@ -303,7 +303,8 @@ fn start_server(
                     );
                     std::thread::sleep(duration);
                 }
-            });
+            })
+            .unwrap();
     }
 
     let mut cop_server_opt = None;
@@ -481,7 +482,8 @@ fn spawn_br_background_worker(br_manager: Arc<NativeBrManager>, path: Option<Pat
 
                 std::thread::sleep(BACKGROUND_WORKER_INTERVAL);
             }
-        });
+        })
+        .unwrap();
 }
 
 fn update_native_br_config(br_manager: Arc<NativeBrManager>, path: &Path) {

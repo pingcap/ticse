@@ -10,7 +10,8 @@ use kvengine::{get_shard_property, ENCRYPTION_KEY};
 use tikv_util::{
     error, info,
     mpsc::{Receiver, Sender},
-    sys::thread::spawn_anonymous_thread_with,
+    spawn_anonymous_thread_with,
+    sys::thread::StdThreadBuildWrapper,
     time::Instant,
 };
 

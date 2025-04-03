@@ -75,7 +75,8 @@ use tikv_util::{
     future::paired_future_callback,
     logger::set_log_level,
     metrics::{dump, dump_to},
-    sys::thread::{spawn_anonymous_thread_with, StdThreadBuildWrapper, ThreadBuildWrapper},
+    spawn_anonymous_thread_with,
+    sys::thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
     time::InstantExt,
     timer::GLOBAL_TIMER_HANDLE,
 };
@@ -1231,7 +1232,7 @@ impl StatusServer {
         let id = id_opt.unwrap();
         let (file_type, start_off) = Self::get_dfs_read_args(&req);
         let (callback, future) = paired_future_callback();
-        std::thread::spawn_wrapper(move || {
+        spawn_anonymous_thread_with!(move || {
             let res = match file_type {
                 FileType::TxnChunk => {
                     debug_assert_eq!(start_off, 0);

@@ -332,7 +332,8 @@ impl TikvServer {
             .name("overload-protect-worker".into())
             .spawn_wrapper(move || {
                 overload_protector_worker.run();
-            });
+            })
+            .unwrap();
         info!("created tikv server");
         TikvServer {
             config,
