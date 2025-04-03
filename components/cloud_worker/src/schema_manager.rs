@@ -546,15 +546,9 @@ impl SchemaManager {
                 if local_schema_file.is_none() {
                     return true;
                 }
-                // If ti has columnar or schema has columnar or the table not in schema file,
-                // need to update.
-                ti.with_columnar()
-                    || local_schema_file
-                        .as_ref()
-                        .unwrap()
-                        .get_table(ti.id)
-                        .map(|s| s.with_columnar())
-                        .unwrap_or(true)
+                // If ti has columnar or schema has columnar, need to update.
+                let local_schema = local_schema_file.as_ref().unwrap().get_table(ti.id);
+                ti.with_columnar() || local_schema.map(|s| s.with_columnar()).unwrap_or_default()
             });
 
             if local_schema_file.is_some() && !sc_need_update_schema && !columnar_need_update_schema
