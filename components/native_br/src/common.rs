@@ -94,6 +94,7 @@ pub async fn send_request_to_store(
     security_mgr: &SecurityManager,
     timeout: Duration,
 ) -> Result<Bytes> {
+    debug_assert!(!timeout.is_zero());
     let client = security_mgr.http_client(hyper::Client::builder())?;
     let uri_str = format!("{}", req.uri());
     let resp = tokio::time::timeout(timeout, client.request(req))
@@ -142,11 +143,8 @@ pub async fn send_request_to_store_with_retry<F>(
 where
     F: Fn() -> Request<Body>,
 {
-    let is_error_retryable = |err: &Error| match err {
-        Error::HttpRequestError(_) | Error::Timeout(..) => true,
-        Error::HttpError(status, _) => status.is_server_error(),
-        _ => false,
-    };
+    let is_error_retryable =
+        |err: &Error| matches!(err, Error::HttpRequestError(_) | Error::Timeout(..));
     let mut last_err: Option<Error> = None;
     let start_time = Instant::now_coarse();
     while start_time.saturating_elapsed() < timeout {

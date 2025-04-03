@@ -25,7 +25,7 @@ use crate::{
 
 const MAX_WAIT_TRUNCATE_TS_CNT: usize = 10;
 const TRUNCATE_TS_QUERY_INTERVAL: Duration = Duration::from_secs(10);
-const TRUNCATE_TS_STORE_TIMEOUT: Duration = Duration::from_secs(60);
+const TRUNCATE_TS_STORE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub type Result<T> = std::result::Result<T, Error>;
 

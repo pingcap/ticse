@@ -202,7 +202,7 @@ fn update_merged_engine(
                 req,
                 &store,
                 &security_mgr,
-                Duration::from_secs(30),
+                Duration::from_secs(10),
             ))
             .unwrap();
         merged_engine
