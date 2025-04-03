@@ -86,7 +86,9 @@ use tikv_util::{
     get_panic_region_count, mpsc,
     quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
     sys::{
-        disk::get_disk_capacity, register_memory_usage_high_water, thread::ThreadBuildWrapper,
+        disk::get_disk_capacity,
+        register_memory_usage_high_water,
+        thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
         SysQuota,
     },
     thread_group::GroupProperties,
@@ -326,9 +328,11 @@ impl TikvServer {
         ));
         let mut overload_protector_worker = OverloadProtectorWorker::new(config.overload.clone());
         let overload_protector = overload_protector_worker.get_protector();
-        std::thread::spawn(move || {
-            overload_protector_worker.run();
-        });
+        std::thread::Builder::new()
+            .name("overload-protect-worker".into())
+            .spawn_wrapper(move || {
+                overload_protector_worker.run();
+            });
         info!("created tikv server");
         TikvServer {
             config,

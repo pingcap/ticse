@@ -36,7 +36,7 @@ use tidb_query_datatype::{
     },
     VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC,
 };
-use tikv_util::mpsc;
+use tikv_util::{mpsc, sys::thread::spawn_anonymous_thread_with};
 
 use crate::{
     dfs,
@@ -2221,7 +2221,7 @@ pub async fn handle_remote_compaction(
         checksum_type,
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
+    spawn_anonymous_thread_with!(move || {
         tikv_util::set_current_region(ctx.req.shard_id);
         let result = local_compact(&ctx);
         if let Err(err) = tx.send(result) {
@@ -4742,7 +4742,7 @@ impl CompactRunner {
         self.running.insert(id_ver, task_id);
         self.pending.remove(&id_ver); // Remove from pending if it's there.
         let engine = self.engine.clone();
-        std::thread::spawn(move || {
+        spawn_anonymous_thread_with!(move || {
             tikv_util::set_current_region(id_ver.id);
             let result = Box::new(engine.compact(shard));
             engine.send_compact_msg(CompactMsg::Finish {

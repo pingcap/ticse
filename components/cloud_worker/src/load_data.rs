@@ -26,12 +26,15 @@ use load_data::{
     },
 };
 use pd_client::PdClient;
-use tikv_util::{debug, info};
+use tikv_util::{debug, info, sys::thread::StdThreadBuildWrapper};
 
 use crate::{
     common::{get_body, get_param, make_response},
     worker_scaler::{WorkerScaler, WorkerScalerConfig},
 };
+
+const DISPATCH_WORKER_NAME: &str = "dispatch-worker";
+const LOAD_DATA_WORKER_NAME: &str = "load-data-worker";
 
 /// Remote load data worker API:
 ///
@@ -343,9 +346,11 @@ impl LoadDataManager {
             CANCELLED_TASK_EXPIRE_SEC,
             IDLE_TASK_EXPIRE_SEC,
         );
-        std::thread::spawn(move || {
-            cleanup_worker.run();
-        });
+        std::thread::Builder::new()
+            .name("cleanup-worker".into())
+            .spawn_wrapper(move || {
+                cleanup_worker.run();
+            });
 
         // recover tasks from checkpoint files
         let files = fs::read_dir(checkpoint_dir).unwrap();
@@ -403,9 +408,11 @@ impl LoadDataManager {
                 checkpoint_ctx,
             );
             let scheduler = dispatcher.get_scheduler();
-            let thread_handle = std::thread::spawn(move || {
-                dispatcher.run();
-            });
+            let thread_handle = std::thread::Builder::new()
+                .name(DISPATCH_WORKER_NAME.into())
+                .spawn_wrapper(move || {
+                    dispatcher.run();
+                });
             (scheduler, thread_handle)
         } else {
             let mut worker = LoadTaskWorker::new(
@@ -415,9 +422,11 @@ impl LoadDataManager {
                 checkpoint_ctx,
             );
             let scheduler = worker.get_scheduler();
-            let thread_handle = std::thread::spawn(move || {
-                worker.run();
-            });
+            let thread_handle = std::thread::Builder::new()
+                .name(LOAD_DATA_WORKER_NAME.into())
+                .spawn_wrapper(move || {
+                    worker.run();
+                });
             (scheduler, thread_handle)
         };
 
@@ -441,9 +450,11 @@ impl LoadDataManager {
                         checkpoint_ctx,
                     );
                     let scheduler = dispatcher.get_scheduler();
-                    let thread_handle = std::thread::spawn(move || {
-                        dispatcher.run();
-                    });
+                    let thread_handle = std::thread::Builder::new()
+                        .name(DISPATCH_WORKER_NAME.into())
+                        .spawn_wrapper(move || {
+                            dispatcher.run();
+                        });
                     (scheduler, thread_handle)
                 } else {
                     let mut worker = LoadTaskWorker::new(
@@ -453,9 +464,11 @@ impl LoadDataManager {
                         checkpoint_ctx,
                     );
                     let scheduler = worker.get_scheduler();
-                    let thread_handle = std::thread::spawn(move || {
-                        worker.run();
-                    });
+                    let thread_handle = std::thread::Builder::new()
+                        .name(LOAD_DATA_WORKER_NAME.into())
+                        .spawn_wrapper(move || {
+                            worker.run();
+                        });
 
                     (scheduler, thread_handle)
                 };

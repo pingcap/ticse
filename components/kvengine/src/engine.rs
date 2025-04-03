@@ -24,7 +24,11 @@ use file_system::IoRateLimiter;
 use fslock;
 use security::SecurityManager;
 use slog_global::info;
-use tikv_util::{box_err, mpsc, sys::thread::StdThreadBuildWrapper, HandyRwLock};
+use tikv_util::{
+    box_err, mpsc,
+    sys::thread::{spawn_anonymous_thread_with, StdThreadBuildWrapper},
+    HandyRwLock,
+};
 use txn_chunk_manager::with_pool_size;
 
 use crate::{
@@ -252,7 +256,7 @@ impl Engine {
                     .unwrap()
             });
             let load_table_filter = load_table_filter.clone();
-            std::thread::spawn(move || {
+            spawn_anonymous_thread_with!(move || {
                 tikv_util::set_current_region(meta.id);
                 let shard = engine
                     .load_and_ingest_shard(&meta, load_table_filter)

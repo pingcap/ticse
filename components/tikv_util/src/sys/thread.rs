@@ -451,6 +451,30 @@ impl StdThreadBuildWrapper for std::thread::Builder {
     }
 }
 
+/// Creates and spawns a new thread with an automatically generated name based
+/// on the calling function. This is a convenience wrapper around
+/// std::thread::Builder that:
+/// - Sets the thread name to the calling function's name
+/// - Handles the thread spawning details
+#[macro_export]
+macro_rules! spawn_anonymous_thread_with {
+    ($body:expr) => {{
+        std::thread::Builder::new()
+            .name(stdext::function_name!().into())
+            .spawn_wrapper($body)
+    }};
+}
+// pub fn spawn_anonymous_thread_with(f: F) -> io::Result<thread::JoinHandle<T>>
+// where
+//     F: FnOnce() -> T,
+//     F: Send + 'static,
+//     T: Send + 'static,
+// {
+//     std::thread::Builder::new()
+//         .name(stdext::function_name!().into())
+//         .spawn_wrapper(f)
+// }
+
 impl ThreadBuildWrapper for tokio::runtime::Builder {
     fn with_sys_and_custom_hooks<F1, F2>(&mut self, start: F1, end: F2) -> &mut Self
     where
@@ -689,7 +713,7 @@ mod tests {
         assert_eq!(name, thread_name);
 
         // test tokio thread builder on sys hooks
-        let get_name_fn = get_name;
+        let get_name_fn = get_name.clone();
         block_on(
             tokio::runtime::Builder::new_multi_thread()
                 .thread_name(thread_name)
@@ -702,5 +726,13 @@ mod tests {
 
         let name = rx.recv().unwrap();
         assert_eq!(name, thread_name);
+
+        // test anonymous std::thread
+        let anonymous_func = move || {
+            block_on(spawn_anonymous_thread_with!(get_name)).unwrap();
+        };
+        anonymous_func();
+        let name = rx.recv().unwrap();
+        assert_eq!(name.contains("anonymous_func"));
     }
 }

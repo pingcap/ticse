@@ -10,6 +10,7 @@ use kvengine::{get_shard_property, ENCRYPTION_KEY};
 use tikv_util::{
     error, info,
     mpsc::{Receiver, Sender},
+    sys::thread::spawn_anonymous_thread_with,
     time::Instant,
 };
 
@@ -287,7 +288,7 @@ impl Dispatcher {
                     self.scheduler.clone(),
                     self.checkpoint_store.clone(),
                 );
-                std::thread::spawn(move || {
+                spawn_anonymous_thread_with!(move || {
                     worker.run();
                 });
                 sender
@@ -502,7 +503,7 @@ impl Dispatcher {
                         self.scheduler.clone(),
                         self.checkpoint_store.clone(),
                     );
-                    std::thread::spawn(move || {
+                    spawn_anonymous_thread_with!(move || {
                         worker.run();
                     });
                     sender

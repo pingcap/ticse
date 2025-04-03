@@ -14,6 +14,7 @@ use kvenginepb as pb;
 use kvenginepb::{L0Create, SchemaMeta};
 use tikv_util::{
     info, mpsc,
+    sys::thread::spawn_anonymous_thread_with,
     time::{monotonic_raw_now, timespec_to_ns},
     Either,
 };
@@ -576,7 +577,7 @@ impl FlushWorker {
 
     fn spawn_flush_task(&mut self, task: FlushTask, term: u64) {
         let engine = self.engine.clone();
-        std::thread::spawn(move || {
+        spawn_anonymous_thread_with!(move || {
             let table_version = task.table_version();
             let id_ver = task.id_ver;
             tikv_util::set_current_region(id_ver.id);

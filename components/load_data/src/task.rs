@@ -38,6 +38,7 @@ use tikv_util::{
     debug, error, info,
     merge_range::MergeRanges,
     mpsc::{Receiver, Sender},
+    sys::thread::spawn_anonymous_thread_with,
     time::Instant,
     warn,
 };
@@ -1031,7 +1032,7 @@ impl LoadTaskWorker {
         self.in_mem_size = 0;
         self.file_idx += 1;
         self.scheduler.set_flushed_files(self.file_idx);
-        std::thread::spawn(move || {
+        spawn_anonymous_thread_with!(move || {
             let start = Instant::now();
             let task_id = task_ctx.task_id.clone();
             let res = flush_to_local_file(kv_pairs, task_ctx, file_path.clone(), batch_size);
