@@ -196,11 +196,7 @@ fn test_schema_file() {
                     table_ids[1],
                 ));
             info!("columnar status: {:#?}", columnar_status);
-            if columnar_status.total > 0 && columnar_status.ready == columnar_status.total {
-                true
-            } else {
-                false
-            }
+            columnar_status.total > 0 && columnar_status.ready == columnar_status.total
         },
         5,
         || "columnar status is not ready".to_string(),
