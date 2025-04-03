@@ -18,7 +18,7 @@ use raft_proto::eraftpb;
 use raftstore::store::util::KeysInfoFormatter;
 use tikv_util::time::Instant;
 
-use super::{Peer, RaftApplyState};
+use super::{IdlePeer, Peer, RaftApplyState};
 use crate::store::{
     ApplyMetrics, ExecResult, Proposal, RegionIdVer, RegionSnapshot, TrimOverBoundParameter,
 };
@@ -50,6 +50,8 @@ pub enum PeerMsg {
         peer_id: u64,
     },
     Persisted(PersistReady),
+    Idle(IdlePeer),
+    Wakeup(IdlePeer),
 }
 
 impl PeerMsg {

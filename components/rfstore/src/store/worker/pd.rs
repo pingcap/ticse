@@ -1600,6 +1600,7 @@ fn send_admin_request(
     callback: Callback,
 ) {
     let req = new_admin_command(region_id, epoch, peer, request);
+    info!("send admin request"; "region_id" => region_id, "request" => ?req);
     router.send_command(req, callback);
 }
 
