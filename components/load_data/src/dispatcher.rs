@@ -226,6 +226,7 @@ impl Dispatcher {
                     cb,
                 } => {
                     if self.scheduler.is_canceled() || self.scheduler.is_finished() {
+                        cb();
                         continue;
                     }
                     self.build(compression_type, cb);
