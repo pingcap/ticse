@@ -654,6 +654,7 @@ impl KvPairsWorker {
                 self.worker_id,
                 self.kv_pairs.len()
             );
+            self.kv_pairs.clear();
         }
 
         if self.l0_file_metas.len() + self.flush_file_errs.len() < self.l0_file_idx {
