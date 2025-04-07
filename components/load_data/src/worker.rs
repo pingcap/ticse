@@ -219,15 +219,11 @@ impl KvPairsWorker {
                             "{} worker-{} error: {:?}",
                             self.task_ctx.task_id, self.worker_id, err
                         ));
-                        if self.l0_file_idx
-                            > self.flush_file_errs.len()
-                                + self.l0_file_metas.len()
-                                + self.unhandled_flush_files.len()
-                        {
-                            let recv_count = self.l0_file_idx
-                                - self.l0_file_metas.len()
-                                - self.flush_file_errs.len()
-                                - self.unhandled_flush_files.len();
+                        let recv_count = self.l0_file_idx
+                            - self.flush_file_errs.len()
+                            - self.l0_file_metas.len()
+                            - self.unhandled_flush_files.len();
+                        if recv_count > 0 {
                             let _ = self.recv_flush_files(recv_count, false);
                         }
                     }
