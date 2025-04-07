@@ -292,7 +292,8 @@ impl RaftWorker {
                 idle_sender
                     .send((idle_region, Box::new(PeerMsg::Idle(idle))))
                     .unwrap();
-                debug!("region {} is idle", idle_region);
+                let store_id = self.ctx.store_id();
+                info!("{}:{}: region is idle", store_id, idle_region);
                 self.idle_regions.insert(idle_region);
             }
             let process_inbox_duration = loop_start.saturating_elapsed();
@@ -470,6 +471,7 @@ impl RaftWorker {
     fn append_msg(&mut self, inboxes: &mut Inboxes, region_id: u64, msg: Box<PeerMsg>) {
         if let PeerMsg::Wakeup(idle_peer) = *msg {
             self.idle_regions.remove(&region_id);
+            self.batch_msg_count += idle_peer.messages.len();
             inboxes.inboxes.insert(
                 region_id,
                 PeerInbox {
@@ -826,7 +828,7 @@ impl IdlePeer {
                 MessageType::MsgHeartbeat | MessageType::MsgHeartbeatResponse
             ),
             _ => {
-                info!("not heartbeat msg {:?}", msg);
+                debug!("not heartbeat msg {:?}", msg);
                 false
             }
         }
@@ -889,15 +891,16 @@ impl RaftIdleWorker {
             for region_id in &update_regions {
                 let idle_peer = self.idle_peers.get(region_id).unwrap();
                 if idle_peer.need_wake_up() {
+                    let store_id = self.ctx.store_id();
                     let idle_peer = self.idle_peers.remove(region_id).unwrap();
-                    debug!("region {} wake up", region_id);
+                    info!("{}:{}: wake up", store_id, region_id);
                     self.ctx
                         .global
                         .router
                         .send(*region_id, PeerMsg::Wakeup(idle_peer));
-                    IDLE_PEER_COUNT.set(self.idle_peers.len() as i64);
                 }
             }
+            IDLE_PEER_COUNT.set(self.idle_peers.len() as i64);
             let tick_interval = self.ctx.cfg.raft_base_tick_interval.as_millis();
             let elapsed = self.last_tick.saturating_elapsed().as_millis() as u64;
             if elapsed >= tick_interval {
@@ -929,10 +932,10 @@ impl RaftIdleWorker {
     ) -> Result<tikv_util::time::Instant, RecvTimeoutError> {
         let res = self.rx.recv_timeout(Duration::from_millis(10));
         let receive_time = tikv_util::time::Instant::now();
-        let mut messges = vec![];
+        let mut messages = vec![];
         match res {
             Ok((region_id, msg)) => {
-                messges.push((region_id, msg));
+                messages.push((region_id, msg));
             }
             Err(RecvTimeoutError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
             Err(RecvTimeoutError::Timeout) => {}
@@ -940,9 +943,9 @@ impl RaftIdleWorker {
         let msg_len = self.rx.len();
         for _ in 0..msg_len {
             let (region_id, msg) = self.rx.recv()?;
-            messges.push((region_id, msg));
+            messages.push((region_id, msg));
         }
-        for (region_id, message) in messges {
+        for (region_id, message) in messages {
             if let Some(idle_peer) = self.idle_peers.get_mut(&region_id) {
                 idle_peer.messages.push(message);
                 update_regions.insert(region_id);
