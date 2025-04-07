@@ -293,7 +293,7 @@ impl RaftWorker {
                     .send((idle_region, Box::new(PeerMsg::Idle(idle))))
                     .unwrap();
                 let store_id = self.ctx.store_id();
-                debug!("{}:{}: region is idle", store_id, idle_region);
+                info!("{}:{}: region is idle", store_id, idle_region);
                 self.idle_regions.insert(idle_region);
             }
             let process_inbox_duration = loop_start.saturating_elapsed();
@@ -893,7 +893,10 @@ impl RaftIdleWorker {
                 if idle_peer.need_wake_up() {
                     let store_id = self.ctx.store_id();
                     let idle_peer = self.idle_peers.remove(region_id).unwrap();
-                    debug!("{}:{}: wake up", store_id, region_id);
+                    let mut peer_fsm = idle_peer.peer_states.peer_fsm.lock().unwrap();
+                    peer_fsm.peer.last_active_time = tikv_util::time::Instant::now_coarse();
+                    drop(peer_fsm);
+                    info!("{}:{}: wake up", store_id, region_id);
                     self.ctx
                         .global
                         .router
