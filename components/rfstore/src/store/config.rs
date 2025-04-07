@@ -247,7 +247,7 @@ impl Config {
             cfg.aux_worker_max_util = 12;
 
             cfg.schema_worker_count = cfg.schema_worker_count.max(2);
-            cfg.peer_idle_duration = ReadableDuration::secs(5);
+            cfg.peer_idle_duration = ReadableDuration::days(1);
         }
 
         cfg.capacity = old.capacity;
