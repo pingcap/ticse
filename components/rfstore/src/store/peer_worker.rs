@@ -180,8 +180,6 @@ pub(crate) struct RaftWorker {
     // worker count.
     cpu_util: Arc<AtomicUsize>,
     active_aux_count: usize,
-    idle_regions: HashSet<u64>,
-    idle_sender: Option<Sender<(u64, Box<PeerMsg>)>>,
     idle_handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -225,8 +223,6 @@ impl RaftWorker {
                 aux_handles: vec![],
                 cpu_util,
                 active_aux_count: 0,
-                idle_regions: HashSet::new(),
-                idle_sender: None,
                 idle_handle: None,
             },
             apply_receivers,
@@ -260,7 +256,7 @@ impl RaftWorker {
             .name("raftstore_idle".to_string())
             .spawn_wrapper(move || idle_worker.run())
             .unwrap();
-        self.idle_sender = Some(idle_sender);
+        self.ctx.idle_sender = Some(idle_sender);
         self.idle_handle = Some(idle_handle);
         loop {
             self.handle_store_msg();
@@ -288,13 +284,13 @@ impl RaftWorker {
             for idle_region in mem::take(&mut self.ctx.pending_idles) {
                 let peer_state = self.ctx.get_peer(idle_region);
                 let idle = IdlePeer::new(idle_region, peer_state);
-                let idle_sender = self.idle_sender.as_ref().unwrap();
+                let idle_sender = self.ctx.idle_sender.as_ref().unwrap();
                 idle_sender
                     .send((idle_region, Box::new(PeerMsg::Idle(idle))))
                     .unwrap();
                 let store_id = self.ctx.store_id();
                 info!("{}:{}: region is idle", store_id, idle_region);
-                self.idle_regions.insert(idle_region);
+                self.ctx.idle_regions.insert(idle_region);
             }
             let process_inbox_duration = loop_start.saturating_elapsed();
             if process_inbox_duration > Duration::from_millis(50) {
@@ -382,7 +378,7 @@ impl RaftWorker {
         for handle in self.aux_handles.drain(..) {
             let _ = handle.join();
         }
-        self.idle_sender.take();
+        self.ctx.idle_sender.take();
         if let Some(handle) = self.idle_handle.take() {
             let _ = handle.join();
         }
@@ -440,7 +436,7 @@ impl RaftWorker {
         for seg_idx in self.tick_seg_idx..next_tick_seg_idx {
             let peer_map = &self.ctx.peers[seg_idx];
             for (region_id, peer) in peer_map.iter() {
-                if self.idle_regions.contains(region_id) {
+                if self.ctx.idle_regions.contains(region_id) {
                     continue;
                 }
                 match inboxes.inboxes.entry(*region_id) {
@@ -469,8 +465,8 @@ impl RaftWorker {
     }
 
     fn append_msg(&mut self, inboxes: &mut Inboxes, region_id: u64, msg: Box<PeerMsg>) {
-        if let PeerMsg::Wakeup(idle_peer) = *msg {
-            self.idle_regions.remove(&region_id);
+        if let PeerMsg::WakeUp(idle_peer) = *msg {
+            self.ctx.idle_regions.remove(&region_id);
             self.batch_msg_count += idle_peer.messages.len();
             inboxes.inboxes.insert(
                 region_id,
@@ -481,8 +477,8 @@ impl RaftWorker {
             );
             return;
         }
-        if self.idle_regions.contains(&region_id) {
-            let idle_sender = self.idle_sender.as_ref().unwrap();
+        if self.ctx.idle_regions.contains(&region_id) {
+            let idle_sender = self.ctx.idle_sender.as_ref().unwrap();
             idle_sender.send((region_id, msg)).unwrap();
             return;
         }
@@ -526,7 +522,8 @@ impl RaftWorker {
             PeerMsg::PrepareCommitMergeResult(..) => {}
             PeerMsg::PrepareTxnFileResult { .. } => {}
             PeerMsg::Idle(_) => {}
-            PeerMsg::Wakeup(_) => {}
+            PeerMsg::WakeUp(_) => {}
+            PeerMsg::StoreMsgForWakeUp(_) => unreachable!("included in wakeup"),
         }
     }
 
@@ -900,7 +897,7 @@ impl RaftIdleWorker {
                     self.ctx
                         .global
                         .router
-                        .send(*region_id, PeerMsg::Wakeup(idle_peer));
+                        .send(*region_id, PeerMsg::WakeUp(idle_peer));
                 }
             }
             IDLE_PEER_COUNT.set(self.idle_peers.len() as i64);

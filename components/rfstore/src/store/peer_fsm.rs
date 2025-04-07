@@ -286,11 +286,14 @@ impl<'a> PeerMsgHandler<'a> {
                 } => {
                     self.on_prepared_txn_file(entry_index, peer_id);
                 }
-                PeerMsg::Wakeup(_) => {
+                PeerMsg::WakeUp(_) => {
                     unreachable!("wakeup idle peer should be handled in raft worker");
                 }
                 PeerMsg::Idle(_) => {
                     unreachable!("idle peer should be handled in raft idle worker");
+                }
+                PeerMsg::StoreMsgForWakeUp(store_msg) => {
+                    self.ctx.global.router.send_store(store_msg);
                 }
             }
         }

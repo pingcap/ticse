@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Debug, sync::Arc};
+use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Formatter, sync::Arc};
 
 use cloud_encryption::EncryptionKey;
 use kvengine::table::columnar::SchemaFile;
@@ -51,7 +51,8 @@ pub enum PeerMsg {
     },
     Persisted(PersistReady),
     Idle(IdlePeer),
-    Wakeup(IdlePeer),
+    WakeUp(IdlePeer),
+    StoreMsgForWakeUp(StoreMsg),
 }
 
 impl PeerMsg {
@@ -151,6 +152,13 @@ pub enum StoreMsg {
     },
     CheckMerge(u64),
     Stop,
+}
+
+impl fmt::Debug for StoreMsg {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        // dummy implementation for debug peer message.
+        write!(f, "StoreMsg")
+    }
 }
 
 #[derive(Debug)]
