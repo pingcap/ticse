@@ -12,7 +12,7 @@ use api_version::{
 };
 use bytes::{Buf, Bytes};
 use kvenginepb as pb;
-use kvenginepb::{SchemaMeta, TxnFileRef, VectorIndex};
+use kvenginepb::{get_any_snap_from_changeset, SchemaMeta, TxnFileRef, VectorIndex};
 use protobuf::Message;
 use schema::schema::StorageClass;
 use slog_global::*;
@@ -76,17 +76,14 @@ pub struct ShardMeta {
 impl ShardMeta {
     pub fn new(engine_id: u64, cs: &pb::ChangeSet) -> Self {
         assert!(cs.has_snapshot() || cs.has_initial_flush() || cs.has_restore_shard());
-        let snap = if cs.has_snapshot() {
-            cs.get_snapshot()
-        } else if cs.has_initial_flush() {
-            cs.get_initial_flush()
-        } else if cs.has_restore_shard() {
-            cs.get_restore_shard()
-        } else {
-            unreachable!();
-        };
-
+        let snap = get_any_snap_from_changeset(cs).unwrap();
         let properties = Properties::new().apply_pb(snap.get_properties());
+
+        // To fix the issue that `MANUAL_MAJOR_COMPACTION` is not removed after apply
+        // major compaction.
+        // TODO: remove after next upgrade.
+        properties.remove(MANUAL_MAJOR_COMPACTION);
+
         let txn_file_locks = TxnFileRefPropertyHelper::from_property(properties.get(TXN_FILE_REF))
             .unwrap()
             .into_txn_file_locks(snap.data_sequence);
@@ -735,6 +732,8 @@ impl ShardMeta {
         for create in comp.get_new_blob_tables() {
             self.add_file(create.get_id(), FileMeta::from_blob_table(create));
         }
+        self.del_property(MANUAL_MAJOR_COMPACTION);
+
         if comp.update_inner_key_offset && self.range.keyspace_id > 0 && self.inner_key_off == 0 {
             self.inner_key_off = KEYSPACE_PREFIX_LEN;
             debug_assert!(
@@ -856,8 +855,6 @@ impl ShardMeta {
         assert!(cs.has_trim_over_bound());
         self.apply_table_change(cs.get_trim_over_bound());
         self.apply_table_change_to_unconverted_l0s(cs.get_trim_over_bound());
-        let columnar_table_ids = cs.get_trim_over_bound().get_columnar_table_ids();
-        self.columnar_table_ids = columnar_table_ids.to_vec();
         self.set_property(TRIM_OVER_BOUND, TRIM_OVER_BOUND_DISABLE);
     }
 
@@ -1035,9 +1032,11 @@ impl ShardMeta {
             self.unconverted_l0s.clear();
         } else {
             self.columnar_table_ids
-                .extend_from_slice(&comp.columnar_table_ids);
+                .extend_from_slice(comp.get_columnar_table_ids());
             self.columnar_table_ids.sort_unstable();
             self.columnar_table_ids.dedup();
+            self.columnar_table_ids
+                .retain(|id| !comp.get_columnar_table_ids_to_clear().contains(id));
         }
     }
 

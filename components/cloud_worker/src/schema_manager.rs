@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::{ApiV2, KeyMode, KvFormat};
+use api_version::{api_v2::DEFAULT_KEYSPACE_ID, ApiV2, KeyMode, KvFormat};
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};
 use dashmap::DashMap;
@@ -427,7 +427,9 @@ impl SchemaManager {
         for (&keyspace_id, keyspace_shard_stats) in keyspace_stats.iter().filter(|(_, v)| {
             v.iter().map(|s| s.total_size).sum::<u64>() > self.config.schema_refresh_threshold
         }) {
-            if !self.in_whitelist(keyspace_id) {
+            // Skip the default keyspace. The tikv-client not support the default keyspace
+            // with ApiV2NoPrefixCodec.
+            if !self.in_whitelist(keyspace_id) || keyspace_id == DEFAULT_KEYSPACE_ID {
                 continue;
             }
             // 1. Try to read schema file from local.
@@ -533,13 +535,24 @@ impl SchemaManager {
                 .map(|schema_file| schema_file.tables_with_storage_class());
             // If the old specified storage class becomes unspecified, the storage class is
             // removed from the schema file.
-            let need_update_schema = table_infos.iter().any(|ti| {
-                ti.with_required_changes()
+            let sc_need_update_schema = table_infos.iter().any(|ti| {
+                ti.with_storage_class()
                     || old_storage_class_tables
                         .as_ref()
                         .is_some_and(|tables| tables.contains(&ti.id))
             });
-            if local_schema_file.is_some() && !need_update_schema {
+            let columnar_need_update_schema = table_infos.iter().any(|ti| {
+                // local schema file not exist, need to update.
+                if local_schema_file.is_none() {
+                    return true;
+                }
+                // If ti has columnar or schema has columnar, need to update.
+                let local_schema = local_schema_file.as_ref().unwrap().get_table(ti.id);
+                ti.with_columnar() || local_schema.map(|s| s.with_columnar()).unwrap_or_default()
+            });
+
+            if local_schema_file.is_some() && !sc_need_update_schema && !columnar_need_update_schema
+            {
                 debug!("{}: schema has no required changes, skip", keyspace_id;
                     "schema_version" => schema_version, "tables" => ?table_infos, "old_sc_tables" => ?old_storage_class_tables);
                 self.meta_file
@@ -606,17 +619,21 @@ impl SchemaManager {
         for _ in 0..spawn_task_count {
             let (keyspace_id, file_id, schema_version, data, res) = rx.recv().unwrap();
             if let Err(err) = res {
-                error!(
-                    "{}: failed to update schema file, file_id: {} err: {:?}",
-                    keyspace_id, file_id, err
-                );
+                error!("{}: failed to update schema file", keyspace_id;
+                    "file_id" => file_id, "schema_ver" => schema_version, "err" => ?err);
                 continue;
             }
+            if let Err(err) =
+                write_schema_file_to_local(&self.config.dir, keyspace_id, file_id, data)
+            {
+                error!("{}: failed to write schema file to local", keyspace_id;
+                    "file_id" => file_id, "schema_ver" => schema_version, "err" => ?err);
+                continue;
+            }
+
             // 4. Callback TiKV to update the new schema file to shard meta.
-            info!(
-                "{}: broadcast schema update to stores, file_id: {} schema_version: {}",
-                keyspace_id, file_id, schema_version
-            );
+            info!("{}: broadcast schema update to stores", keyspace_id;
+                "file_id" => file_id, "schema_ver" => schema_version);
             if let Err(err) = broadcast_schema_update_to_all_stores(
                 stores,
                 self.security_mgr.clone(),
@@ -626,21 +643,12 @@ impl SchemaManager {
             )
             .await
             {
-                error!(
-                    "{}: failed to broadcast schema update, file_id: {} err: {:?}",
-                    keyspace_id, file_id, err
-                );
-                continue;
+                // Go on to save checked version on error as it would be partial successful.
+                // `check_store_schema_version` in next round will update the failed stores.
+                error!("{}: failed to broadcast schema update", keyspace_id;
+                    "file_id" => file_id, "schema_ver" => schema_version, "err" => ?err);
             }
-            if let Err(err) =
-                write_schema_file_to_local(&self.config.dir, keyspace_id, file_id, data)
-            {
-                error!(
-                    "{}: failed to write schema file to local, file_id: {} err: {:?}",
-                    keyspace_id, file_id, err
-                );
-                continue;
-            }
+
             self.meta_file
                 .add_file(keyspace_id, file_id, schema_version);
             self.meta_file
@@ -697,14 +705,27 @@ impl SchemaManager {
     ) -> bool {
         let mut need_broadcast = false;
         for shard_stats in keyspace_shard_stats {
-            let start_key = shard_stats.start.to_vec();
-            let end_key = shard_stats.end.to_vec();
-            if schema_file.overlap(&start_key, &end_key, keyspace_id)
-                && cur_schema_version > shard_stats.schema_version
+            if cur_schema_version <= shard_stats.schema_version {
+                // Schema version fallback will happen in production env, e.g. re-deploy the
+                // schema manager.
+                debug_assert_eq!(
+                    cur_schema_version, shard_stats.schema_version,
+                    "schema version fallback: {:?}, cur: {}",
+                    shard_stats, cur_schema_version,
+                );
+                continue;
+            }
+
+            // When shard is `with_schema` but not overlapped with schema file, it means
+            // that the schema has changed to having no required changes (i.e.
+            // storage class & columnar) for the shard, but the relevant data
+            // has not been cleared.
+            if shard_stats.with_schema()
+                || schema_file.overlap(&shard_stats.start, &shard_stats.end, keyspace_id)
             {
                 info!(
-                    "store has stale schema version, keyspace_id: {} shard_id: {} set cur_schema_version from {} to {}",
-                    keyspace_id, shard_stats.id, shard_stats.schema_version, cur_schema_version
+                    "{}: store has stale schema version", keyspace_id;
+                    "shard_ver" => shard_stats.schema_version, "cur_ver" => cur_schema_version, "shard" => ?shard_stats,
                 );
                 need_broadcast = true;
                 break;

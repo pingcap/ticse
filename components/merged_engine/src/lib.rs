@@ -41,8 +41,8 @@ use rfstore::{
     store::{
         get_preprocess_cmd,
         state::{RaftApplyState, RaftState},
-        Applier, ApplyContext, ApplyMsgs, MetaChangeListener, PdIdAllocator, PeerMsg,
-        PreprocessContext, PreprocessRef, RecoverHandler, StoreMsg, RAFT_INIT_LOG_INDEX,
+        write_engine_meta, Applier, ApplyContext, ApplyMsgs, MetaChangeListener, PdIdAllocator,
+        PeerMsg, PreprocessContext, PreprocessRef, RecoverHandler, StoreMsg, RAFT_INIT_LOG_INDEX,
     },
     RaftRouter,
 };
@@ -349,15 +349,15 @@ impl MergedEngine {
                 let region_version = region_state.get_region().get_region_epoch().get_version();
                 let raft_state =
                     rfstore::store::load_peer_raft_state(&origin, peer_id, region_version).unwrap();
-                let commit = raft_state.get_commit();
+                let preprocess_index = raft_state.get_last_preprocessed_index();
                 let region_progress = region_progresses
                     .entry(region_id)
                     .or_insert(RegionProgress::new(keyspace_id));
-                if raft_state.get_last_index() > commit {
+                if raft_state.get_last_index() > preprocess_index {
                     // Fetch uncommitted entries, and insert them into region progress, so that they
                     // will be replayed when commit index advances (during sync_merged).
                     let mut entry_buf = Vec::new();
-                    let low_idx = commit + 1;
+                    let low_idx = preprocess_index + 1;
                     let high_idx = raft_state.get_last_index() + 1;
                     if let Err(err) = origin.fetch_raft_entries_to(
                         peer_id,
@@ -384,12 +384,13 @@ impl MergedEngine {
                 }
                 // Committed entries will be replayed right away during the recovery process
                 // below.
+                let commit = raft_state.get_commit();
                 if region_progress.commit_index >= commit {
                     continue;
                 }
                 let merged_commit_index = region_progress.commit_index;
                 region_progress.commit_index = commit;
-                region_progress.synced_index = raft_state.get_last_preprocessed_index();
+                region_progress.synced_index = preprocess_index;
                 let truncated_index = max(
                     region_progress.truncated_index,
                     origin
@@ -889,6 +890,14 @@ impl MergedEngine {
             let progress = self.region_progresses.get_mut(&region_id).unwrap();
             let truncated_idx = self.raft.get_truncated_index(region_id).unwrap();
             if progress.truncated_index > truncated_idx {
+                if let Some(preprocessor) = self.preprocessors.get_mut(&region_id) {
+                    if let Some(shard_meta) = preprocessor.as_ref().shard_meta {
+                        if shard_meta.data_sequence < progress.truncated_index {
+                            shard_meta.data_sequence = progress.truncated_index;
+                            write_engine_meta(raft_wb, region_id, shard_meta);
+                        }
+                    }
+                }
                 raft_wb.truncate_raft_log(region_id, region_id, progress.truncated_index);
             }
             let commit_index = progress.commit_index;

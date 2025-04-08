@@ -18,7 +18,7 @@ use fail::fail_point;
 use kvengine::{
     table::columnar::SchemaFile, table_id::is_table_boundary_key, CheckMergeResult, IdVer, Shard,
     TruncateTs, DEL_PREFIXES_KEY, MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE,
-    MANUAL_MAJOR_COMPACTION_ENABLE, TRUNCATE_TS_KEY,
+    MANUAL_MAJOR_COMPACTION_ENABLE, TERM_KEY, TRUNCATE_TS_KEY,
 };
 use kvproto::{
     import_sstpb::SwitchMode,
@@ -46,7 +46,7 @@ use tikv_util::{
 };
 use txn_types::{Key, WriteBatchFlags};
 
-use super::{PeerStat, RequestInspector, SchemaTask};
+use super::{write_engine_meta, PeerStat, RequestInspector, SchemaTask};
 use crate::{
     store::{
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
@@ -63,8 +63,8 @@ use crate::{
         PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_SPLIT_CHECK,
         PEER_TICK_SWITCH_MEM_TABLE_CHECK,
     },
-    DiscardReason, Error, RaftStoreRouter, Result, MERGE_REGION_WITH_INCONSISTENT_STORAGE_CLASS,
-    MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG, MERGE_REGION_WITH_UNCONVERTED_L0S_ERR_MSG,
+    DiscardReason, Error, RaftStoreRouter, Result, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG,
+    MERGE_REGION_WITH_UNCONVERTED_L0S_ERR_MSG,
 };
 
 /// Limits the maximum number of regions returned by error.
@@ -285,6 +285,15 @@ impl<'a> PeerMsgHandler<'a> {
                     peer_id,
                 } => {
                     self.on_prepared_txn_file(entry_index, peer_id);
+                }
+                PeerMsg::WakeUp(_) => {
+                    unreachable!("wakeup idle peer should be handled in raft worker");
+                }
+                PeerMsg::Idle(_) => {
+                    unreachable!("idle peer should be handled in raft idle worker");
+                }
+                PeerMsg::StoreMsgForWakeUp(store_msg) => {
+                    self.ctx.global.router.send_store(store_msg);
                 }
             }
         }
@@ -547,6 +556,12 @@ impl<'a> PeerMsgHandler<'a> {
             "peer_id" => self.fsm.peer_id(),
             "message" => %msg_debug,
         );
+        if !matches!(
+            msg.get_message().get_msg_type(),
+            MessageType::MsgHeartbeat | MessageType::MsgHeartbeatResponse
+        ) {
+            self.peer.last_active_time = tikv_util::time::Instant::now_coarse();
+        }
 
         if !self.validate_raft_msg(&msg) {
             return Ok(());
@@ -1057,7 +1072,7 @@ impl<'a> PeerMsgHandler<'a> {
             notify_req_region_removed(self.region_id(), cb);
             return;
         }
-
+        self.peer.last_active_time = tikv_util::time::Instant::now_coarse();
         match self.pre_propose_raft_command(&msg) {
             Ok(Some(resp)) => {
                 cb.invoke_with_response(resp);
@@ -1459,20 +1474,21 @@ impl<'a> PeerMsgHandler<'a> {
 
         if let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() {
             if shard_meta.has_txn_file_locks() {
-                info!("prepare split: txn file locks exist, retry later";
-                    "tag" => self.peer.tag(),
-                    "txn_file_locks" => ?shard_meta.txn_file_locks(),
+                let tag = self.peer.tag();
+                info!("{} prepare split: txn file locks exist, retry later", tag;
+                    "txn_file_locks" => %shard_meta.txn_file_locks(),
                 );
                 let raw_key =
                     decode_bytes(&mut split_keys.first().unwrap().as_slice(), false).unwrap();
                 let key_errs = shard_meta
                     .txn_file_locks()
-                    .get_key_errors(&raw_key).map_err(|err| {
-                    error!("{} validate_split_region: get txn file key errors failed", self.peer.tag();
+                    .get_key_errors(&raw_key)
+                    .map_err(|err| {
+                        error!("{} validate_split_region: get txn file key errors failed", tag;
                         "txn_file_locks" => ?shard_meta.txn_file_locks(),
                         "err" => ?err);
-                    Error::Other(box_err!("get txn file key errors failed"))
-                })?;
+                        Error::Other(box_err!("get txn file key errors failed"))
+                    })?;
                 return Err(Error::KeyErrors(key_errs));
             }
         }
@@ -1634,19 +1650,12 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
 
-        if !self.ctx.global.schema_scheduler.is_busy() {
-            let task = SchemaTask::StorageClass {
-                region: self.region().clone(),
-                schema_meta: schema_meta.clone(),
-            };
-            if let Err(e) = self.ctx.global.schema_scheduler.schedule(task) {
-                error!("check schema failed";
-                    "region_id" => self.region_id(),
-                    "err" => ?e
-                );
-            }
-        } else {
-            debug!("{} schema scheduler is busy", tag);
+        let task = SchemaTask::StorageClass {
+            region: self.region().clone(),
+            schema_meta: schema_meta.clone(),
+        };
+        if let Err(e) = self.ctx.global.schema_scheduler.schedule(task) {
+            info!("{} check schema: schedule task failed", tag; "err" => ?e, "schema_meta" => ?schema_meta);
         }
     }
 
@@ -2023,8 +2032,9 @@ impl<'a> PeerMsgHandler<'a> {
             // index to followers.
             last_idx
         };
+        let peer_id = self.peer_id();
         let size_limit_index = engines.raft.index_to_truncate_to_size(
-            self.peer_id(),
+            peer_id,
             self.ctx.cfg.raft_log_gc_size_limit.unwrap().0 as usize,
         );
 
@@ -2036,7 +2046,38 @@ impl<'a> PeerMsgHandler<'a> {
         to_truncate_idx = cmp::min(to_truncate_idx, applied_idx);
 
         // Shouldn't truncate unpersisted logs.
-        let persisted_log_idx = self.peer.get_store().data_persisted_log_index().unwrap();
+        let mut persisted_log_idx = self.peer.get_store().data_persisted_log_index().unwrap();
+        if persisted_log_idx < to_truncate_idx && applied_idx == last_idx {
+            // It's possible that the shard mem-table is empty but the data sequence is
+            // smaller. All the entries between persisted_log_idx and last_idx are no kv
+            // entries, there is no chance to trigger flush, the data sequence fall behind.
+            if let Some(shard) = self.ctx.global.engines.kv.get_shard(self.region_id()) {
+                let shard_write_sequence = shard.get_write_sequence();
+                if shard.data_all_persisted() && shard_write_sequence > persisted_log_idx {
+                    // Advance the data sequence to the shard write sequence.
+                    //
+                    // The leader change empty entry doesn't update the shard write sequence.
+                    // So there can be many empty entries that can not be GCed.
+
+                    // Update data sequence to shard write sequence instead of last index because
+                    // we don't want to pay the cost to rewrite shard meta on each leader change.
+                    let store = self.peer.mut_store();
+                    let term = store.term(shard_write_sequence).unwrap();
+                    // workaround for borrow checker.
+                    let mut shard_meta = store.shard_meta.take().unwrap();
+                    shard_meta.data_sequence = shard_write_sequence;
+                    shard_meta.set_property(TERM_KEY, &term.to_le_bytes());
+                    write_engine_meta(&mut self.ctx.raft_wb, peer_id, &shard_meta);
+                    self.peer.mut_store().shard_meta = Some(shard_meta);
+                    persisted_log_idx = shard_write_sequence;
+                    info!(
+                        "{} shard meta advanced data sequence to {}",
+                        self.peer.tag(),
+                        shard_write_sequence
+                    );
+                }
+            }
+        }
         to_truncate_idx = cmp::min(to_truncate_idx, persisted_log_idx);
 
         // Check if we need to handle pending_truncate.
@@ -2286,12 +2327,16 @@ impl<'a> PeerMsgHandler<'a> {
             let state = self.fsm.peer.pending_merge_state.as_ref().unwrap();
             let expect_region = state.get_target();
 
+            // NOTE: Should NOT check the validation of merge with target region.
+            // The state of target region would not be consistent between peers, and lead to
+            // the merge be rollback & commit at the same time.
+            // See https://github.com/tidbcloud/cloud-storage-engine/issues/2503.
             if let Some(source_meta) = self.fsm.peer.get_store().shard_meta.as_ref() {
                 if source_meta.has_txn_file_locks() {
                     let tag = self.peer.tag();
                     info!("{} fail to schedule merge: source region has txn file locks", tag;
                         "target" => ?expect_region,
-                        "txn_file_locks" => ?source_meta.txn_file_locks(),
+                        "txn_file_locks" => %source_meta.txn_file_locks(),
                     );
                     return Err(box_err!(
                         "{}: {}",
@@ -2311,22 +2356,6 @@ impl<'a> PeerMsgHandler<'a> {
                         tag,
                         MERGE_REGION_WITH_UNCONVERTED_L0S_ERR_MSG
                     ));
-                }
-
-                if let Some(shard) = self.ctx.global.engines.kv.get_shard(expect_region.get_id()) {
-                    let source_sc = source_meta.get_storage_class();
-                    let target_sc = shard.get_storage_class();
-                    if source_sc != target_sc {
-                        let tag = self.peer.tag();
-                        info!("{} fail to schedule merge: source and target storage class not match", tag;
-                            "source" => ?source_sc, "target" => ?target_sc,
-                        );
-                        return Err(box_err!(
-                            "{}: {}",
-                            tag,
-                            MERGE_REGION_WITH_INCONSISTENT_STORAGE_CLASS
-                        ));
-                    }
                 }
             }
 
@@ -2546,6 +2575,9 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn check_gc_tombstones(&self) {
+        if !self.peer.is_leader() {
+            return;
+        }
         let kv = &self.ctx.global.engines.kv;
         if let Some(shard) = kv.get_shard(self.region_id()) {
             let safe_ts = kv.get_keyspace_gc_safepoint_v2(shard.keyspace_id);
