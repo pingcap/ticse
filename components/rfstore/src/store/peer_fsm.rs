@@ -286,6 +286,15 @@ impl<'a> PeerMsgHandler<'a> {
                 } => {
                     self.on_prepared_txn_file(entry_index, peer_id);
                 }
+                PeerMsg::WakeUp(_) => {
+                    unreachable!("wakeup idle peer should be handled in raft worker");
+                }
+                PeerMsg::Idle(_) => {
+                    unreachable!("idle peer should be handled in raft idle worker");
+                }
+                PeerMsg::StoreMsgForWakeUp(store_msg) => {
+                    self.ctx.global.router.send_store(store_msg);
+                }
             }
         }
     }
@@ -547,6 +556,12 @@ impl<'a> PeerMsgHandler<'a> {
             "peer_id" => self.fsm.peer_id(),
             "message" => %msg_debug,
         );
+        if !matches!(
+            msg.get_message().get_msg_type(),
+            MessageType::MsgHeartbeat | MessageType::MsgHeartbeatResponse
+        ) {
+            self.peer.last_active_time = tikv_util::time::Instant::now_coarse();
+        }
 
         if !self.validate_raft_msg(&msg) {
             return Ok(());
@@ -1057,7 +1072,7 @@ impl<'a> PeerMsgHandler<'a> {
             notify_req_region_removed(self.region_id(), cb);
             return;
         }
-
+        self.peer.last_active_time = tikv_util::time::Instant::now_coarse();
         match self.pre_propose_raft_command(&msg) {
             Ok(Some(resp)) => {
                 cb.invoke_with_response(resp);
@@ -1459,20 +1474,21 @@ impl<'a> PeerMsgHandler<'a> {
 
         if let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() {
             if shard_meta.has_txn_file_locks() {
-                info!("prepare split: txn file locks exist, retry later";
-                    "tag" => self.peer.tag(),
-                    "txn_file_locks" => ?shard_meta.txn_file_locks(),
+                let tag = self.peer.tag();
+                info!("{} prepare split: txn file locks exist, retry later", tag;
+                    "txn_file_locks" => %shard_meta.txn_file_locks(),
                 );
                 let raw_key =
                     decode_bytes(&mut split_keys.first().unwrap().as_slice(), false).unwrap();
                 let key_errs = shard_meta
                     .txn_file_locks()
-                    .get_key_errors(&raw_key).map_err(|err| {
-                    error!("{} validate_split_region: get txn file key errors failed", self.peer.tag();
+                    .get_key_errors(&raw_key)
+                    .map_err(|err| {
+                        error!("{} validate_split_region: get txn file key errors failed", tag;
                         "txn_file_locks" => ?shard_meta.txn_file_locks(),
                         "err" => ?err);
-                    Error::Other(box_err!("get txn file key errors failed"))
-                })?;
+                        Error::Other(box_err!("get txn file key errors failed"))
+                    })?;
                 return Err(Error::KeyErrors(key_errs));
             }
         }
@@ -2320,7 +2336,7 @@ impl<'a> PeerMsgHandler<'a> {
                     let tag = self.peer.tag();
                     info!("{} fail to schedule merge: source region has txn file locks", tag;
                         "target" => ?expect_region,
-                        "txn_file_locks" => ?source_meta.txn_file_locks(),
+                        "txn_file_locks" => %source_meta.txn_file_locks(),
                     );
                     return Err(box_err!(
                         "{}: {}",
