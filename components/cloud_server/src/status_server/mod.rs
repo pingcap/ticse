@@ -72,6 +72,7 @@ use tikv::{
 };
 use tikv_util::{
     codec::bytes::decode_bytes,
+    config::ReadableSize,
     future::paired_future_callback,
     logger::set_log_level,
     metrics::{dump, dump_to},
@@ -129,6 +130,7 @@ struct SyncRegionByIdRequest {
 
 pub struct StatusServer {
     thread_pool: Runtime,
+    hyper_pool: Arc<Runtime>,
     tx: Sender<()>,
     rx: Option<Receiver<()>>,
     addr: Option<SocketAddr>,
@@ -155,10 +157,18 @@ impl StatusServer {
             .after_start_wrapper(|| debug!("Status server started"))
             .before_stop_wrapper(|| debug!("stopping status server"))
             .build()?;
+        let hyper_pool = Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(status_thread_pool_size)
+            .thread_name("status-hyper")
+            .after_start_wrapper(|| debug!("Hyper server started"))
+            .before_stop_wrapper(|| debug!("stopping hyper server"))
+            .build()?;
 
         let (tx, rx) = oneshot::channel::<()>();
         Ok(StatusServer {
             thread_pool,
+            hyper_pool: Arc::new(hyper_pool),
             tx,
             rx: Some(rx),
             addr: None,
@@ -782,10 +792,22 @@ impl StatusServer {
         Ok(cs)
     }
 
-    async fn ingest_files(req: Request<Body>, router: RaftRouter) -> hyper::Result<Response<Body>> {
+    async fn ingest_files(
+        req: Request<Body>,
+        router: RaftRouter,
+        engine: kvengine::Engine,
+    ) -> hyper::Result<Response<Body>> {
         let cs = Self::get_change_set_request(req).await?;
         let shard_id = cs.get_shard_id();
         info!("[{}] receive ingest_files request: {:?}", shard_id, cs);
+
+        if let Err(errpb) = check_available_space(&engine) {
+            warn!("[{}] reject ingest files, low space", shard_id);
+            return Ok(make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                errpb.write_to_bytes().unwrap(),
+            ));
+        }
 
         let (cb, fut) = paired_future_callback();
         let callback = Callback::write(Box::new(move |res| {
@@ -2038,6 +2060,13 @@ impl StatusServer {
                                 info!("debug fail point API finish");
                                 Ok(Response::default())
                             }
+                            #[cfg(debug_assertions)]
+                            (Method::GET, "/debug/sleep") => {
+                                info!("sleep for 5 seconds");
+                                std::thread::sleep(Duration::from_secs(5));
+                                info!("sleep done");
+                                Ok(Response::default())
+                            }
                             (Method::GET, path) if path.starts_with("/region") => {
                                 Self::dump_region_meta(req, router).await
                             }
@@ -2095,7 +2124,7 @@ impl StatusServer {
                                 Self::add_remote_compactor(req, engine.comp_client.clone()).await
                             }
                             (Method::POST, path) if path.starts_with("/ingest_files") => {
-                                Self::ingest_files(req, router).await
+                                Self::ingest_files(req, router, engine).await
                             }
                             (Method::POST, path) if path.starts_with("/unsafe_recover") => {
                                 Self::unsafe_recover(req, rfengine, engine).await
@@ -2135,14 +2164,17 @@ impl StatusServer {
                 let _ = rx.await;
             })
             .map_err(|e| error!("Status server error: {:?}", e));
-        self.thread_pool.spawn(graceful);
+        let hyper_pool = self.hyper_pool.clone();
+        std::thread::spawn(move || {
+            let _ = hyper_pool.block_on(graceful);
+        });
     }
 
     pub fn start(&mut self, status_addr: String) -> Result<()> {
         let addr = SocketAddr::from_str(&status_addr)?;
 
         let incoming = {
-            let _enter = self.thread_pool.enter();
+            let _enter = self.hyper_pool.enter();
             AddrIncoming::bind(&addr)
         }?;
         self.addr = Some(incoming.local_addr());
@@ -2404,6 +2436,26 @@ where
         .status(status_code)
         .body(message.into())
         .unwrap()
+}
+
+fn check_available_space(
+    engine: &kvengine::Engine,
+) -> std::result::Result<(), kvproto::errorpb::Error> {
+    if engine.is_low_space() {
+        let disk_full = kvproto::errorpb::DiskFull {
+            store_id: vec![engine.get_engine_id()],
+            reason: format!(
+                "available space is low: {}",
+                ReadableSize(engine.available_space()).as_mb_f64()
+            ),
+            ..Default::default()
+        };
+        let mut errpb = kvproto::errorpb::Error::default();
+        errpb.set_disk_full(disk_full);
+        Err(errpb)
+    } else {
+        Ok(())
+    }
 }
 
 #[derive(Debug)]

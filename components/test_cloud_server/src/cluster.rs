@@ -45,7 +45,7 @@ use tikv::{config::TikvConfig, import::SstImporter};
 use tikv_util::{
     box_err,
     codec::bytes::encode_bytes,
-    config::{ReadableDuration, ReadableSize},
+    config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     error, info,
     sys::SysQuota,
     thread_group::GroupProperties,
@@ -592,7 +592,24 @@ impl ServerCluster {
         for server in self.servers.values() {
             let store_id = server.get_store_id();
             let kv_engine = server.get_kv_engine();
-            stats.add(store_id, kv_engine.get_all_shard_stats_ext(skip_shards));
+            let all_shard_stats = kv_engine.get_all_shard_stats_ext(skip_shards);
+            let filtered_shards: Vec<u64> = all_shard_stats.iter().map(|s| s.id).collect();
+            stats.add(store_id, all_shard_stats);
+            let raft = server.get_raft_engine();
+            let rpm = raft.get_region_peer_map();
+            let mut truncated_indexes = vec![];
+            for shard_id in filtered_shards {
+                let Some(&peer_id) = rpm.get(&shard_id) else {
+                    warn!(
+                        "{}:{} get truncated index: peer not found",
+                        store_id, shard_id
+                    );
+                    continue;
+                };
+                let truncated_idx = raft.get_truncated_index(peer_id).unwrap_or_default();
+                truncated_indexes.push((shard_id, truncated_idx));
+            }
+            stats.add_truncated_index(store_id, truncated_indexes);
         }
         stats
     }
@@ -1184,6 +1201,7 @@ pub fn new_test_config(
     config.storage.api_version = 2;
     config.storage.enable_ttl = true;
     config.storage.scheduler_concurrency = 4096;
+    config.storage.low_space_threshold = AbsoluteOrPercentSize::Abs(ReadableSize::mb(1));
     config.server.cluster_id = 1;
     config.server.addr = node_addr(node_id);
     config.server.status_addr = node_status_addr(node_id);
@@ -1490,6 +1508,18 @@ impl ClusterDataStats {
         }
     }
 
+    fn add_truncated_index(&mut self, store_id: u64, truncated_indexes: Vec<(u64, u64)>) {
+        for (region_id, truncated_idx) in truncated_indexes {
+            let region_shard_stats = self
+                .regions
+                .entry(region_id)
+                .or_insert_with(|| RegionShardStats::new(region_id));
+            region_shard_stats
+                .truncated_index
+                .insert(store_id, truncated_idx);
+        }
+    }
+
     pub fn check_data(
         &self,
     ) -> Result<
@@ -1634,6 +1664,8 @@ pub struct RegionShardStats {
     region_id: u64,
     // store_id -> ShardStats
     shard_stats: HashMap<u64, ShardStats>,
+    // store_id -> truncated index
+    truncated_index: HashMap<u64, u64>,
 }
 
 impl RegionShardStats {
@@ -1641,6 +1673,7 @@ impl RegionShardStats {
         Self {
             region_id,
             shard_stats: Default::default(),
+            truncated_index: Default::default(),
         }
     }
 
@@ -1695,7 +1728,32 @@ impl RegionShardStats {
         if stats.compaction_score > 2.0 {
             bail!("compaction score too large: {}", stats.compaction_score);
         }
+        self.check_truncate_index()?;
         Ok(stats)
+    }
+
+    fn check_truncate_index(&self) -> anyhow::Result<()> {
+        let mut checked_shards = 0;
+        for (store_id, shard_stat) in &self.shard_stats {
+            if shard_stat.mem_table_size > 0 || shard_stat.mem_table_unpersisted_props_size > 0 {
+                continue;
+            }
+            let Some(&truncated_index) = self.truncated_index.get(store_id) else {
+                continue;
+            };
+            if truncated_index != shard_stat.write_sequence {
+                bail!(
+                    "{}:{}: empty mem-table shard not truncated, expect: {}, got: {}",
+                    store_id,
+                    self.region_id,
+                    shard_stat.write_sequence,
+                    truncated_index
+                );
+            }
+            checked_shards += 1;
+        }
+        info!("check truncate index done, shards: {}", checked_shards);
+        Ok(())
     }
 }
 

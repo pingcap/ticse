@@ -183,17 +183,15 @@ pub struct Config {
     #[doc(hidden)]
     pub simplify_metrics: bool,
 
-    // Server labels to specify some attributes about this server.
     #[online_config(skip)]
-    pub labels: HashMap<String, String>,
-
-    #[online_config(skip)]
-    #[serde(skip_serializing)]
     pub push_metrics_addr: String,
 
     #[online_config(skip)]
-    #[serde(skip_serializing)]
     pub push_metrics_interval: ReadableDuration,
+
+    // Server labels to specify some attributes about this server.
+    #[online_config(skip)]
+    pub labels: HashMap<String, String>,
 
     // deprecated. use readpool.coprocessor.xx_concurrency.
     #[doc(hidden)]
@@ -225,7 +223,7 @@ impl Default for Config {
             advertise_addr: DEFAULT_ADVERTISE_LISTENING_ADDR.to_owned(),
             status_addr: DEFAULT_STATUS_ADDR.to_owned(),
             advertise_status_addr: DEFAULT_ADVERTISE_LISTENING_ADDR.to_owned(),
-            status_thread_pool_size: 1,
+            status_thread_pool_size: 2,
             max_grpc_send_msg_len: DEFAULT_MAX_GRPC_SEND_MSG_LEN,
             raft_client_grpc_send_msg_buffer: 512 * 1024,
             raft_client_queue_size: 8192,
