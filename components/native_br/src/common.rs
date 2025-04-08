@@ -133,7 +133,7 @@ pub async fn send_request_to_store(
     }
 }
 
-/// Send request with timeout of `timeout / 3` for each retry.
+/// Send request with timeout of `timeout / 2` for each retry.
 pub async fn send_request_to_store_with_retry<F>(
     build_req: F,
     store: &Store,
@@ -149,7 +149,7 @@ where
     let start_time = Instant::now_coarse();
     while start_time.saturating_elapsed() < timeout {
         let req = build_req();
-        match send_request_to_store(req, store, security_mgr, timeout / 3).await {
+        match send_request_to_store(req, store, security_mgr, timeout / 2).await {
             Ok(resp) => return Ok(resp),
             Err(err) if is_error_retryable(&err) => {
                 last_err = Some(err);
