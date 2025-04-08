@@ -2648,7 +2648,7 @@ mod tests {
             Case::new(1).check_at(25 * 60 * 60).result(true),
         ];
         for case in cases {
-            let mut states = MemTableState::new(case.size_kb * 1024, BYTES_MB);
+            let mut states = MemTableState::new(case.size_kb * 1024, 0usize, BYTES_MB);
             states.proposed_time = case
                 .propose_time
                 .map(|secs| Instant::now() + Duration::from_secs(secs));
