@@ -167,6 +167,18 @@ pub struct LoadTaskScheduler {
 
 impl LoadTaskScheduler {
     pub fn cancel(&self, err: String) {
+        let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
+        if checkpoint_guard.checkpoint_ctx.canceled {
+            return;
+        }
+        // We should update the checkpoint first to avoid the `scheduler.states`
+        // regression when the worker restarts while updating the checkpoint.
+        checkpoint_guard
+            .update_cancel_and_errmsg(true, err.clone())
+            .unwrap();
+        let task_id = &checkpoint_guard.checkpoint_ctx.task_id;
+
+        // NOTE: here we hold two locks!
         let mut states = self.states.write().unwrap();
         if states.canceled {
             return;
@@ -174,13 +186,6 @@ impl LoadTaskScheduler {
         warn!("{} canceled {}", states.task_id, err);
         states.canceled = true;
         states.error = err.clone();
-        drop(states);
-
-        let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
-        checkpoint_guard
-            .update_cancel_and_errmsg(true, err)
-            .unwrap();
-        let task_id = &checkpoint_guard.checkpoint_ctx.task_id;
 
         let ts = Utc::now().timestamp();
         LOAD_DATA_TASK_STATE

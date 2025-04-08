@@ -778,14 +778,18 @@ impl KvPairsWorker {
             );
             self.dup_entries = merge_iter.duplicated_entries;
         }
-        self.scheduler.add_flushed_files(self.l1_file_metas.len());
 
+        // We should update the checkpoint first to avoid the `scheduler.states` regression 
+        // when the worker restarts while updating the checkpoint.
         let mut checkpoint_guard = self.checkpoint.lock().unwrap();
         checkpoint_guard.update_l1_flushed_info(
             self.worker_id,
             self.l1_file_metas.clone(),
             self.dup_entries.clone(),
         )?;
+        drop(checkpoint_guard);
+
+        self.scheduler.add_flushed_files(self.l1_file_metas.len());
         info!(
             "{} worker-{} finish sorting, takes {:?}",
             self.task_ctx.task_id,
@@ -1334,15 +1338,18 @@ impl BuildingWorker {
             );
             self.dup_entries = merge_iter.duplicated_entries;
         }
-        self.scheduler.add_created_files(self.sst_metas.len());
 
+        // We should update the checkpoint first to avoid the `scheduler.states` regression 
+        // when the worker restarts while updating the checkpoint.
         let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
         checkpoint_guard.update_sst_metas(
             self.worker_id,
             self.sst_metas.clone(),
             self.dup_entries.clone(),
         )?;
+        drop(checkpoint_guard);
 
+        self.scheduler.add_created_files(self.sst_metas.len());
         info!(
             "{} worker-{} finish building, sst metas: {}, duplicated entries: {}, takes {:?}",
             self.task_ctx.task_id,

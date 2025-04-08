@@ -428,6 +428,9 @@ impl Dispatcher {
                     "{} dispatcher failed to update build msg: {:?}",
                     self.task_ctx.task_id, err
                 );
+                // drop the guard before call `scheduler.cancel`
+                drop(checkpoint_guard);
+                cb(());
                 self.scheduler.cancel(format!(
                     "{} dispatcher error: {:?}",
                     self.task_ctx.task_id, err
