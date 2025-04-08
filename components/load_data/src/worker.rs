@@ -779,8 +779,8 @@ impl KvPairsWorker {
             self.dup_entries = merge_iter.duplicated_entries;
         }
 
-        // We should update the checkpoint first to avoid the `scheduler.states` regression 
-        // when the worker restarts while updating the checkpoint.
+        // We should update the checkpoint first to avoid the `scheduler.states`
+        // regression when the worker restarts while updating the checkpoint.
         let mut checkpoint_guard = self.checkpoint.lock().unwrap();
         checkpoint_guard.update_l1_flushed_info(
             self.worker_id,
@@ -1339,8 +1339,8 @@ impl BuildingWorker {
             self.dup_entries = merge_iter.duplicated_entries;
         }
 
-        // We should update the checkpoint first to avoid the `scheduler.states` regression 
-        // when the worker restarts while updating the checkpoint.
+        // We should update the checkpoint first to avoid the `scheduler.states`
+        // regression when the worker restarts while updating the checkpoint.
         let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
         checkpoint_guard.update_sst_metas(
             self.worker_id,
