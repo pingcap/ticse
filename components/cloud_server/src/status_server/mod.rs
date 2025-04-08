@@ -130,9 +130,10 @@ struct SyncRegionByIdRequest {
 
 pub struct StatusServer {
     thread_pool: Runtime,
-    hyper_pool: Runtime,
+    hyper_pool: Arc<Runtime>,
     close_tx: Sender<()>,
     close_rx: Option<Receiver<()>>,
+    close_handle: Option<std::thread::JoinHandle<()>>,
     addr: Option<SocketAddr>,
     cfg_controller: ConfigController,
     router: RaftRouter,
@@ -168,9 +169,10 @@ impl StatusServer {
         let (close_tx, close_rx) = oneshot::channel::<()>();
         Ok(StatusServer {
             thread_pool,
-            hyper_pool,
+            hyper_pool: Arc::new(hyper_pool),
             close_tx,
             close_rx: Some(close_rx),
+            close_handle: None,
             addr: None,
             cfg_controller,
             router,
@@ -1783,6 +1785,7 @@ impl StatusServer {
 
     pub fn stop(self) {
         let _ = self.close_tx.send(());
+        let _ = self.close_handle.unwrap().join();
     }
 
     // Return listening address, this may only be used for outer test
@@ -2206,14 +2209,18 @@ impl StatusServer {
         }));
 
         let close_rx = self.close_rx.take().unwrap();
-        self.hyper_pool.block_on(async move {
-            tokio::select! {
-                res = server => {
-                    res.expect("status server exit with error");
+        let hyper_pool = self.hyper_pool.clone();
+        let close_handle = std::thread::spawn(move || {
+            hyper_pool.block_on(async move {
+                tokio::select! {
+                    res = server => {
+                        res.expect("status server exit with error");
+                    }
+                    _ = close_rx => {}
                 }
-                _ = close_rx => {}
-            }
+            })
         });
+        self.close_handle = Some(close_handle);
     }
 
     pub fn start(&mut self, status_addr: String) -> Result<()> {
