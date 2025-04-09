@@ -878,6 +878,14 @@ impl Shard {
         })
     }
 
+    fn ready_to_truncate_ts(truncate_ts: &Option<u64>, shard_data: &ShardData) -> bool {
+        truncate_ts.is_some()
+        // No memtable contains data with version > truncate_ts.
+        && !shard_data.mem_tbls.iter().any(|mem_tbl| {
+            mem_tbl.data_max_ts() > truncate_ts.unwrap()
+        })
+    }
+
     fn ready_to_trim_over_bound(trim_over_bound: bool, shard_data: &ShardData) -> bool {
         trim_over_bound && !shard_data.has_mem_over_bound_data()
     }
@@ -888,6 +896,9 @@ impl Shard {
 
         if Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data) {
             *self.compaction_priority.write().unwrap() = Some(CompactionPriority::DestroyRange);
+            return;
+        } else if Self::ready_to_truncate_ts(&pending_ops.truncate_ts, &data) {
+            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::TruncateTs);
             return;
         } else if Self::ready_to_trim_over_bound(pending_ops.trim_over_bound, &data) {
             *self.compaction_priority.write().unwrap() = Some(CompactionPriority::TrimOverBound);
