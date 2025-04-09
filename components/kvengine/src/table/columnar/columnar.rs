@@ -144,6 +144,66 @@ impl SchemaBuf {
     }
 }
 
+#[derive(Default)]
+pub struct SchemaBufBuilder {
+    table_id: i64,
+    handle_column: Option<ColumnInfo>,
+    version_column: Option<ColumnInfo>,
+    columns: Vec<ColumnInfo>,
+    pk_col_ids: Vec<i64>,
+    vector_indexes: Vec<VectorIndexDef>,
+    property_sc: StorageClass,
+    partitions: Option<Vec<(i64, StorageClass)>>,
+}
+
+impl SchemaBufBuilder {
+    pub fn new(table_id: i64) -> Self {
+        Self {
+            table_id,
+            ..Default::default()
+        }
+    }
+
+    pub fn storage_class(&mut self, sc: StorageClass) -> &mut Self {
+        self.property_sc = sc;
+        self
+    }
+
+    pub fn partitions(&mut self, partitions: Option<Vec<(i64, StorageClass)>>) -> &mut Self {
+        self.partitions = partitions;
+        self
+    }
+
+    pub fn columns(
+        &mut self,
+        handle_column: ColumnInfo,
+        version_column: ColumnInfo,
+        columns: Vec<ColumnInfo>,
+        pk_col_ids: Vec<i64>,
+        vector_indexes: Vec<VectorIndexDef>,
+    ) -> &mut Self {
+        self.handle_column = Some(handle_column);
+        self.version_column = Some(version_column);
+        self.columns = columns;
+        self.pk_col_ids = pk_col_ids;
+        self.vector_indexes = vector_indexes;
+        self
+    }
+
+    pub fn build(self) -> SchemaBuf {
+        SchemaBuf::new(
+            self.table_id,
+            self.handle_column.unwrap_or_default(),
+            self.version_column.unwrap_or_default(),
+            self.columns,
+            self.pk_col_ids,
+            self.vector_indexes,
+            self.property_sc,
+            self.partitions,
+        )
+    }
+}
+
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct SchemaBufInner {
     pub handle_column: ColumnInfo,
@@ -394,6 +454,14 @@ impl MinMaxIndex {
         self.has_value_marks.push(has_value as u8);
     }
 
+    pub(crate) fn has_null_marks(&self, pack_idx: usize) -> bool {
+        self.has_null_marks[pack_idx] == 1
+    }
+
+    pub(crate) fn has_value_marks(&self, pack_idx: usize) -> bool {
+        self.has_value_marks[pack_idx] == 1
+    }
+
     pub(crate) fn parse(&mut self, mut buf: &[u8]) {
         self.min_max.reset();
         buf = self.min_max.parse(buf);
@@ -419,7 +487,7 @@ impl MinMaxIndex {
         field_type: FieldTypeTp,
         is_unsigned: bool,
     ) -> bool {
-        if self.has_value_marks[pack_idx] == 0 {
+        if !self.has_value_marks(pack_idx) {
             return false;
         }
         let min = self.min_max.get_not_null_value(pack_idx * 2);
@@ -436,8 +504,11 @@ impl MinMaxIndex {
         field_type: FieldTypeTp,
         is_unsigned: bool,
     ) -> bool {
-        if self.has_value_marks[pack_idx] == 0 {
+        if !self.has_value_marks(pack_idx) {
             return false;
+        }
+        if self.has_null_marks(pack_idx) {
+            return true;
         }
         let min = self.min_max.get_not_null_value(pack_idx * 2);
         let max = self.min_max.get_not_null_value(pack_idx * 2 + 1);
@@ -453,7 +524,7 @@ impl MinMaxIndex {
         field_type: FieldTypeTp,
         is_unsigned: bool,
     ) -> bool {
-        if self.has_value_marks[pack_idx] == 0 {
+        if !self.has_value_marks(pack_idx) {
             return false;
         }
         let min = self.min_max.get_not_null_value(pack_idx * 2);
@@ -468,7 +539,7 @@ impl MinMaxIndex {
         field_type: FieldTypeTp,
         is_unsigned: bool,
     ) -> bool {
-        if self.has_value_marks[pack_idx] == 0 {
+        if !self.has_value_marks(pack_idx) {
             return false;
         }
         let min = self.min_max.get_not_null_value(pack_idx * 2);
@@ -483,7 +554,7 @@ impl MinMaxIndex {
         field_type: FieldTypeTp,
         is_unsigned: bool,
     ) -> bool {
-        if self.has_value_marks[pack_idx] == 0 {
+        if !self.has_value_marks(pack_idx) {
             return false;
         }
         let max = self.min_max.get_not_null_value(pack_idx * 2 + 1);
@@ -498,7 +569,7 @@ impl MinMaxIndex {
         field_type: FieldTypeTp,
         is_unsigned: bool,
     ) -> bool {
-        if self.has_value_marks[pack_idx] == 0 {
+        if !self.has_value_marks(pack_idx) {
             return false;
         }
         let max = self.min_max.get_not_null_value(pack_idx * 2 + 1);
@@ -509,11 +580,11 @@ impl MinMaxIndex {
     pub(crate) fn check_in(
         &self,
         pack_idx: usize,
-        values: &Vec<Vec<u8>>,
+        values: &[Vec<u8>],
         field_type: FieldTypeTp,
         is_unsigned: bool,
     ) -> bool {
-        if self.has_value_marks[pack_idx] == 0 {
+        if !self.has_value_marks(pack_idx) {
             return false;
         }
         for value in values {
@@ -527,21 +598,40 @@ impl MinMaxIndex {
     pub(crate) fn check_not_in(
         &self,
         pack_idx: usize,
-        values: &Vec<Vec<u8>>,
+        values: &[Vec<u8>],
         field_type: FieldTypeTp,
         is_unsigned: bool,
     ) -> bool {
-        if self.has_value_marks[pack_idx] == 0 {
+        if !self.has_value_marks(pack_idx) {
             return false;
         }
-        !self.check_in(pack_idx, values, field_type, is_unsigned)
+        if self.has_null_marks(pack_idx) {
+            return true;
+        }
+        let min = self.min_max.get_not_null_value(pack_idx * 2);
+        let max = self.min_max.get_not_null_value(pack_idx * 2 + 1);
+
+        // Special case: if min and max are equal, and that value is in the list,
+        // then the pack only contains that one value.
+        if field_cmp(min, max, field_type, is_unsigned) == std::cmp::Ordering::Equal {
+            for value in values {
+                if field_cmp(min, value, field_type, is_unsigned) == std::cmp::Ordering::Equal {
+                    return false;
+                }
+            }
+        }
+
+        // For the general case, we can't be sure if the pack contains only values from
+        // the list without scanning or having more detailed statistics, so we
+        // return true to be safe.
+        true
     }
 
     pub(crate) fn check_is_null(&self, pack_idx: usize) -> bool {
-        if self.has_value_marks[pack_idx] == 0 {
+        if !self.has_value_marks(pack_idx) {
             return false;
         }
-        if self.has_null_marks[pack_idx] == 0 {
+        if !self.has_null_marks(pack_idx) {
             return false;
         }
         true

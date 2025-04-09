@@ -163,6 +163,7 @@ impl Engine {
                     new_cfs[cf].set_level(new_level);
                 }
             }
+            let schema_version = old_data.schema_version;
             let schema_file = old_data.schema_file.clone();
             let mut new_col_levels = ColumnarLevels::new();
             new_col_levels.unconverted_l0s = new_unconverted_l0s;
@@ -195,7 +196,7 @@ impl Engine {
             builder.set_blob_tbls(new_blob_tbl_map);
             builder.set_cfs(new_cfs);
             builder.set_unloaded_tbls(old_data.unloaded_tbls.clone());
-            builder.set_schema_file(schema_file);
+            builder.set_schema(schema_version, schema_file);
             builder.set_columnar_levels(new_col_levels);
             builder.set_vector_indexes(new_vec_indexes);
             builder.set_columnar_table_ids(columnar_table_ids);
@@ -395,22 +396,10 @@ impl Engine {
         self.prepare_update_shard_version(&old_shard, sequence, true);
         let source_snap = source.get_snapshot();
 
-        let mut source_properties = Properties::new();
-        source_properties = source_properties.apply_pb(source_snap.get_properties());
-        let source_storage_class = source_properties.get(STORAGE_CLASS_KEY);
-        let old_storage_class = old_shard.get_property(STORAGE_CLASS_KEY);
-
         let belongs_to_same_keyspace =
             ApiV2::is_belongs_to_same_keyspace(&source_snap.outer_start, &old_shard.outer_start);
         if !belongs_to_same_keyspace {
             old_shard.del_property(ENCRYPTION_KEY);
-        } else if source_storage_class.is_some() && old_storage_class.is_some() {
-            let source_storage_class = source_storage_class.unwrap();
-            let target_storage_class = old_storage_class.unwrap();
-            // If two shards have storage class property, only the same IA table can be
-            // merged in the previous merge check.
-            assert!(source_storage_class.eq(&target_storage_class));
-            old_shard.set_property(STORAGE_CLASS_KEY, &target_storage_class);
         }
 
         let (clear_source, clear_target) =
@@ -423,6 +412,8 @@ impl Engine {
                 old_shard.range,
             );
             old_shard.set_property(DEL_PREFIXES_KEY, &[]);
+            let source_sc = get_shard_property(STORAGE_CLASS_KEY, source_snap.get_properties());
+            old_shard.set_property(STORAGE_CLASS_KEY, source_sc.as_deref().unwrap_or_default());
             old_shard.set_data_opt(
                 ShardData::new_empty(
                     old_shard.range.clone(),
@@ -469,6 +460,16 @@ impl Engine {
                 new_shard.keyspace_id,
             ) {
                 new_shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes);
+            }
+
+            let source_sc = StorageClass::unmarshal(
+                get_shard_property(STORAGE_CLASS_KEY, source_snap.get_properties()).as_deref(),
+            );
+            let target_sc = old_shard.get_storage_class();
+            if source_sc != target_sc {
+                warn!("{} commit merge: storage class mismatch", old_shard.tag();
+                    "source" => ?source, "target" => ?target_sc);
+                debug_assert!(false);
             }
 
             // merge shard data
@@ -536,10 +537,12 @@ impl Engine {
                     vector_indexes.add_index_file(vec_idx_file);
                 }
             }
+            let mut schema_version = old_data.schema_version;
             let mut schema_file = old_data.schema_file.clone();
             // If the target shard has no schema file and the source has schema file, we
             // should merge the schema file to target.
             if schema_file.is_none() && source.schema_file.is_some() {
+                schema_version = source.schema_file.as_ref().unwrap().get_version();
                 schema_file = source.schema_file.clone();
             }
             let source_data_bound = DataBound::new(
@@ -566,7 +569,7 @@ impl Engine {
             builder.set_unloaded_tbls(unloaded_tbls);
             builder.set_lock_txn_files(lock_txn_files);
             builder.set_columnar_levels(columnar_levels);
-            builder.set_schema_file(schema_file);
+            builder.set_schema(schema_version, schema_file);
             builder.set_vector_indexes(vector_indexes);
             builder.set_columnar_table_ids(columnar_table_ids);
             builder.build()

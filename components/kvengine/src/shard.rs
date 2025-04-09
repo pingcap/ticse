@@ -26,6 +26,7 @@ use crate::{
     context::{IaCtx, PrepareType, SnapCtx},
     ia::{ia_file::IaFile, types::FileSegmentIdent},
     limiter::RegionLimiter,
+    metrics::ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S,
     table::{
         self,
         blobtable::blobtable::BlobTable,
@@ -88,8 +89,11 @@ pub struct Shard {
     pub(crate) estimated_kv_size: AtomicU64,
 
     pub(crate) sst_max_ts: AtomicU64, // the max_ts of sst files (mem-tables excluded)
-    pub(crate) tombs: AtomicU64,      // number of tombstone entries
-    pub(crate) entries_write_cf: AtomicU64, // number of entries in WRITE_CF
+
+    // Used for tombstone gc. Stats are collected from WRITE_CF & level 2+ only.
+    pub(crate) lv2plus_max_ts: AtomicU64, // the max_ts of sst files
+    pub(crate) lv2plus_tombs: AtomicU64,  // number of tombstone entries
+    pub(crate) lv2plus_entries_write_cf: AtomicU64, // number of entries in WRITE_CF
 
     // meta_seq is the raft log index of the applied change set.
     // Because change set are applied in the worker thread, the value is usually smaller
@@ -152,6 +156,19 @@ pub fn is_property_need_flush(key: &str) -> bool {
     matches!(key, TERM_KEY) || is_property_need_initial_flush(key)
 }
 
+// The properties must persist before advance data sequence.
+// See `ShardData::all_persisted` and `PeerMsgHandler::on_raft_log_gc_tick`.
+// Some properties in `is_property_need_flush` are not considered as "must
+// persist" for performance:
+// - TERM_KEY: Specially handle in `PeerMsgHandler::on_raft_log_gc_tick`.
+// - INGEST_ID_KEY: deprecated for legacy import.
+// - TRIM_OVER_BOUND: safe to ignore.
+// - MANUAL_MAJOR_COMPACTION: safe to ignore.
+#[inline]
+pub fn is_property_must_persist(key: &str) -> bool {
+    matches!(key, TXN_FILE_REF)
+}
+
 // Properties will change in parent shard during recovery.
 // See `Shard::add_parent_data`.
 const PROPERTIES_COPY_FROM_PARENT_IN_RECOVERY: &[&str] = &[DEL_PREFIXES_KEY, TXN_FILE_REF];
@@ -208,8 +225,9 @@ impl Shard {
             max_ts: Default::default(),
             estimated_kv_size: Default::default(),
             sst_max_ts: Default::default(),
-            tombs: Default::default(),
-            entries_write_cf: Default::default(),
+            lv2plus_max_ts: Default::default(),
+            lv2plus_tombs: Default::default(),
+            lv2plus_entries_write_cf: Default::default(),
             meta_seq: Default::default(),
             write_sequence: Default::default(),
             snap_version: Default::default(),
@@ -454,7 +472,7 @@ impl Shard {
             ignore_lock,
             ctx.prepare_type,
         );
-        builder.set_schema_file(cs.schema_file.clone());
+        builder.set_schema(cs.get_schema_version(), cs.get_schema_file());
         shard.id = cs.shard_id;
         shard.set_data(builder.build());
         Ok(shard)
@@ -560,8 +578,13 @@ impl Shard {
             std::cmp::max(lv_stats.max_ts, data.get_mem_table_max_ts()),
         );
         store_u64(&self.estimated_kv_size, lv_stats.kv_size);
-        store_u64(&self.tombs, lv_stats.tombs);
-        store_u64(&self.entries_write_cf, lv_stats.entries_write_cf);
+
+        store_u64(&self.lv2plus_max_ts, lv_stats.lv2plus_max_ts);
+        store_u64(&self.lv2plus_tombs, lv_stats.lv2plus_tombs);
+        store_u64(
+            &self.lv2plus_entries_write_cf,
+            lv_stats.lv2plus_entries_write_cf,
+        );
 
         data.refresh_for_limiter(&self.tag());
     }
@@ -718,6 +741,7 @@ impl Shard {
     }
 
     pub fn set_property(&self, key: &str, val: &[u8]) {
+        // TODO: remove property if available.
         self.properties.set(key, val);
         // sync shard pending ops when set shard property.
         match key {
@@ -737,6 +761,9 @@ impl Shard {
                 pending_ops.trim_over_bound = !val.is_empty();
             }
             MANUAL_MAJOR_COMPACTION => {
+                if val.is_empty() {
+                    self.properties.remove(MANUAL_MAJOR_COMPACTION);
+                }
                 let mut pending_ops = self.pending_ops.write().unwrap();
                 pending_ops.manual_major_compaction = !val.is_empty();
             }
@@ -827,6 +854,10 @@ impl Shard {
 
     pub fn get_columnar_snap_version(&self) -> u64 {
         self.get_data().get_columnar_snap_version()
+    }
+
+    pub fn get_columnar_l2_snap_version(&self) -> u64 {
+        self.get_data().col_levels.l2_snap_version
     }
 
     pub fn get_columnar_table_ids(&self) -> Vec<i64> {
@@ -1032,7 +1063,8 @@ impl Shard {
             // Schema is outdated, wait for update or clear columnar if there are too many
             // unconverted L0.
             if self.get_outdated_schema_ver() == data.schema_file.as_ref().unwrap().get_version() {
-                if data.col_levels.unconverted_l0s.len() > MAX_UNCONVERTED_L0_FILE_COUNTS {
+                if data.has_too_many_unconverted_l0s() {
+                    ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S.inc();
                     warn!(
                         "{} schema is outdated and has {} unconverted L0 files, clear schema file and columnar files.",
                         self.tag(),
@@ -1050,17 +1082,62 @@ impl Shard {
         None
     }
 
+    fn get_table_ids_need_columnar_major_compaction(
+        &self,
+        data: &ShardData,
+    ) -> (
+        Vec<i64>, // table ids that need to add columnar
+        Vec<i64>, // table ids that need to clear columnar
+    ) {
+        if self.get_schema_file().is_none() {
+            // Return empty table ids means no table need to add or clear columnar.
+            return (vec![], vec![]);
+        }
+        // Collect table ids that exists only in shard or schema file. If table id only
+        // exists in schema file, it means the table need to add columnar; If table id
+        // only exists in shard, it means the table need to clear columnar.
+        let tables_in_shard = data
+            .columnar_table_ids
+            .iter()
+            .cloned()
+            .collect::<HashSet<_>>();
+        let tables_in_schema = self
+            .get_schema_file()
+            .as_ref()
+            .map(|schema| {
+                schema
+                    .overlap_columnar_tables(data.range.inner_start(), data.range.inner_end())
+                    .into_iter()
+                    .collect::<HashSet<_>>()
+            })
+            .unwrap_or_default();
+        (
+            tables_in_schema
+                .difference(&tables_in_shard)
+                .cloned()
+                .collect(),
+            tables_in_shard
+                .difference(&tables_in_schema)
+                .cloned()
+                .collect(),
+        )
+    }
+
     fn get_columnar_compaction_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
         if self.opt.ignore_columnar_table_load {
             return None;
         }
 
-        // TODO: support columnar major compaction partial tables in the shard.
+        let (table_ids_to_add, table_ids_to_clear) =
+            self.get_table_ids_need_columnar_major_compaction(data);
         if self.opt.build_columnar()
             && data.has_files_need_major_compact()
-            && data.columnar_table_ids.is_empty()
+            && (!table_ids_to_add.is_empty() || !table_ids_to_clear.is_empty())
         {
-            return Some(CompactionPriority::ColumnarMajor);
+            return Some(CompactionPriority::ColumnarMajor {
+                table_ids_to_add,
+                table_ids_to_clear,
+            });
         }
 
         // TODO: use dependent base_size for columnar
@@ -1201,17 +1278,22 @@ impl Shard {
             return false;
         }
 
-        let sst_max_ts = self.sst_max_ts.load(Ordering::Relaxed);
-        if sst_max_ts > safe_ts {
+        let lv2plus_max_ts = self.lv2plus_max_ts.load(Ordering::Relaxed);
+        if lv2plus_max_ts > safe_ts {
             return false;
         }
 
-        let tombs = self.tombs.load(Ordering::Relaxed);
+        let tombs = self.lv2plus_tombs.load(Ordering::Relaxed);
         if tombs < self.opt.compaction_tombs_count {
             return false;
         }
 
-        let write_entries = self.entries_write_cf.load(Ordering::Relaxed);
+        let write_entries = self.lv2plus_entries_write_cf.load(Ordering::Relaxed);
+        if write_entries < tombs {
+            // To handle the corner case that entries & tombs are not consistent.
+            return false;
+        }
+
         let tombs_ratio = tombs as f64 / write_entries as f64;
         if tombs_ratio >= self.opt.compaction_tombs_ratio && !self.get_data().has_unconverted_l0s()
         {
@@ -1221,7 +1303,8 @@ impl Shard {
             }
 
             info!("{} trigger major compaction for tombstones", self.tag();
-                "tombs" => tombs, "write_entries" => write_entries, "ratio" => tombs_ratio, "safe_ts" => safe_ts);
+                "tombs" => tombs, "write_entries" => write_entries, "ratio" => tombs_ratio,
+                "max_ts" => lv2plus_max_ts, "safe_ts" => safe_ts);
             *priority = Some(CompactionPriority::Major { score: tombs_ratio });
             return true;
         }
@@ -1259,14 +1342,19 @@ impl Shard {
         SnapAccess::new(self)
     }
 
-    pub fn get_writable_mem_table_size(&self) -> u64 {
+    pub fn get_writable_mem_table_state(
+        &self,
+    ) -> (
+        u64,   // mem_table_size
+        usize, // unpersisted_props_size
+    ) {
         let guard = self.data.read().unwrap();
         let mem_tbl = &guard.mem_tbls[0];
         let mut size = mem_tbl.size();
         if guard.prepend_keyspace_id().is_some() {
             size += (mem_tbl.skip_list_entries() * KEYSPACE_PREFIX_LEN) as u64;
         }
-        size
+        (size, mem_tbl.unpersisted_props_size())
     }
 
     pub fn has_over_bound_data(&self) -> bool {
@@ -1315,6 +1403,11 @@ impl Shard {
 
     pub fn get_schema_file(&self) -> Option<SchemaFile> {
         self.data.read().unwrap().schema_file.clone()
+    }
+
+    pub fn has_columnar_table(&self, table_id: i64) -> bool {
+        let data = self.get_data();
+        data.schema_file.is_some() && data.columnar_table_ids.contains(&table_id)
     }
 
     pub fn has_unconverted_l0s(&self) -> bool {
@@ -1422,7 +1515,7 @@ pub(crate) struct ShardDataBuilder {
     unloaded_tbls: Option<HashMap<u64, FileMeta>>,
     blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
     lock_txn_files: Option<Vec<TxnFile>>,
-    schema_file: Option<Option<SchemaFile>>,
+    schema: Option<(i64 /* schema_version */, Option<SchemaFile>)>,
     columnar_levels: Option<ColumnarLevels>,
     vector_indexes: Option<VectorIndexes>,
     columnar_table_ids: Option<Vec<i64>>,
@@ -1440,7 +1533,7 @@ impl ShardDataBuilder {
             unloaded_tbls: None,
             blob_tbls: None,
             lock_txn_files: None,
-            schema_file: None,
+            schema: None,
             columnar_levels: None,
             vector_indexes: None,
             columnar_table_ids: None,
@@ -1479,8 +1572,18 @@ impl ShardDataBuilder {
         self.lock_txn_files = Some(lock_txn_files);
     }
 
-    pub(crate) fn set_schema_file(&mut self, schema_file: Option<SchemaFile>) {
-        self.schema_file = Some(schema_file);
+    pub(crate) fn set_schema(&mut self, schema_version: i64, schema_file: Option<SchemaFile>) {
+        debug_assert!(
+            schema_file
+                .as_ref()
+                .map_or(true, |x| x.get_version() == schema_version)
+        );
+        self.schema = Some((schema_version, schema_file));
+    }
+
+    #[inline]
+    pub(crate) fn clear_schema(&mut self) {
+        self.set_schema(0, None);
     }
 
     pub(crate) fn set_columnar_levels(&mut self, columnar_levels: ColumnarLevels) {
@@ -1496,6 +1599,10 @@ impl ShardDataBuilder {
     }
 
     pub(crate) fn build(mut self) -> ShardData {
+        let (schema_version, schema_file) = self
+            .schema
+            .take()
+            .unwrap_or_else(|| (self.old.schema_version, self.old.schema_file.clone()));
         ShardData::new(
             self.range.take().unwrap_or_else(|| self.old.range.clone()),
             self.inner_key_off
@@ -1519,9 +1626,8 @@ impl ShardDataBuilder {
                 .unwrap_or_else(|| self.old.lock_txn_files.clone()),
             self.old.limiter.clone(),
             self.old.update_counter + 1,
-            self.schema_file
-                .take()
-                .unwrap_or_else(|| self.old.schema_file.clone()),
+            schema_version,
+            schema_file,
             self.columnar_levels
                 .take()
                 .unwrap_or_else(|| self.old.col_levels.clone()),
@@ -1554,6 +1660,9 @@ impl fmt::Debug for ShardData {
             .field("l0_total_size", &self.get_l0_total_size())
             .field("unloaded_tbls", &self.unloaded_tbls)
             .field("update_counter", &self.update_counter)
+            .field("schema_version", &self.schema_version)
+            .field("schema_file", &self.schema_file)
+            .field("columnar_table_ids", &self.columnar_table_ids)
             .finish()
     }
 }
@@ -1589,6 +1698,7 @@ impl ShardData {
             vec![],
             limiter,
             INITIAL_UPDATE_COUNTER,
+            0,
             None,
             ColumnarLevels::new(),
             VectorIndexes::default(),
@@ -1607,6 +1717,7 @@ impl ShardData {
         lock_txn_files: Vec<TxnFile>,
         limiter: RegionLimiter,
         update_counter: u64,
+        schema_version: i64,
         schema_file: Option<SchemaFile>,
         col_levels: ColumnarLevels,
         vector_indexes: VectorIndexes,
@@ -1626,6 +1737,7 @@ impl ShardData {
                 unloaded_tbls,
                 limiter,
                 update_counter,
+                schema_version,
                 schema_file,
                 col_levels,
                 vector_indexes,
@@ -1652,6 +1764,9 @@ pub(crate) struct ShardDataCore {
     pub(crate) unloaded_tbls: HashMap<u64, FileMeta>,
     pub limiter: RegionLimiter,
     pub update_counter: u64,
+    /// `schema_version` is used to indicate the schema version even if the
+    /// `schema_file` is None.
+    pub(crate) schema_version: i64,
     pub(crate) schema_file: Option<SchemaFile>,
     pub(crate) col_levels: ColumnarLevels,
     pub(crate) vector_indexes: VectorIndexes,
@@ -1703,12 +1818,18 @@ impl ShardDataCore {
             } else {
                 for tbl in lh.tables.iter() {
                     let is_sync = *is_sync.get_or_insert(tbl.is_sync());
-                    debug_assert_eq!(is_sync, tbl.is_sync());
                     if is_sync {
                         files.push(tbl.id());
                     } else {
                         async_files.push(tbl.id())
                     }
+                    debug_assert_eq!(
+                        is_sync,
+                        tbl.is_sync(),
+                        "files {:?}, async_files {:?}",
+                        files,
+                        async_files
+                    );
                 }
             }
             false
@@ -1843,14 +1964,10 @@ impl ShardDataCore {
                 stats.data_size += l0.size();
                 stats.entries += l0.entries();
                 stats.kv_size += l0.kv_size();
-                stats.tombs += l0.tombs();
-                stats.entries_write_cf += l0.entries_write_cf();
             } else {
                 stats.data_size += l0.size() / 2;
                 stats.entries += l0.entries() / 2;
                 stats.kv_size += l0.kv_size() / 2;
-                stats.tombs += l0.tombs() / 2;
-                stats.entries_write_cf += l0.entries_write_cf() / 2;
             }
             stats.max_ts = cmp::max(stats.max_ts, l0.max_ts());
         });
@@ -1866,8 +1983,11 @@ impl ShardDataCore {
                 stats.entries += tbl.entries as u64 / 2;
                 if cf == WRITE_CF {
                     stats.kv_size += tbl.kv_size / 2;
-                    stats.tombs += tbl.tombs as u64 / 2;
-                    stats.entries_write_cf += tbl.entries as u64 / 2;
+                    if level.level >= 2 {
+                        stats.lv2plus_max_ts = cmp::max(stats.lv2plus_max_ts, tbl.max_ts);
+                        stats.lv2plus_tombs += tbl.tombs as u64 / 2;
+                        stats.lv2plus_entries_write_cf += tbl.entries as u64 / 2;
+                    }
                 }
             } else {
                 stats.data_size += tbl.size();
@@ -1875,8 +1995,11 @@ impl ShardDataCore {
                 stats.entries += tbl.entries as u64;
                 if cf == WRITE_CF {
                     stats.kv_size += tbl.kv_size;
-                    stats.tombs += tbl.tombs as u64;
-                    stats.entries_write_cf += tbl.entries as u64;
+                    if level.level >= 2 {
+                        stats.lv2plus_max_ts = cmp::max(stats.lv2plus_max_ts, tbl.max_ts);
+                        stats.lv2plus_tombs += tbl.tombs as u64;
+                        stats.lv2plus_entries_write_cf += tbl.entries as u64;
+                    }
                 }
             }
             stats.max_ts = cmp::max(stats.max_ts, tbl.max_ts);
@@ -1899,7 +2022,9 @@ impl ShardDataCore {
     }
 
     pub fn all_persisted(&self) -> bool {
-        self.mem_tbls.len() == 1 && self.mem_tbls[0].size() == 0
+        self.mem_tbls.len() == 1
+            && self.mem_tbls[0].size() == 0
+            && self.mem_tbls[0].unpersisted_props_size() == 0
     }
 
     pub(crate) fn has_mem_over_bound_data(&self) -> bool {
@@ -1992,6 +2117,10 @@ impl ShardDataCore {
 
     pub fn has_unconverted_l0s(&self) -> bool {
         !self.col_levels.unconverted_l0s.is_empty()
+    }
+
+    pub(crate) fn has_too_many_unconverted_l0s(&self) -> bool {
+        self.col_levels.unconverted_l0s.len() > MAX_UNCONVERTED_L0_FILE_COUNTS
     }
 
     pub(crate) fn is_sync(&self) -> bool {
@@ -2382,6 +2511,7 @@ impl PartialEq for Properties {
 }
 
 pub fn get_shard_property(key: &str, props: &kvenginepb::Properties) -> Option<Vec<u8>> {
+    debug_assert_eq!(props.get_keys().len(), props.get_values().len());
     let keys = props.get_keys();
     for i in 0..keys.len() {
         if key == keys[i] {
@@ -2389,6 +2519,19 @@ pub fn get_shard_property(key: &str, props: &kvenginepb::Properties) -> Option<V
         }
     }
     None
+}
+
+pub fn set_shard_property(key: &str, props: &mut kvenginepb::Properties, val: Vec<u8>) {
+    debug_assert_eq!(props.get_keys().len(), props.get_values().len());
+    let keys = props.get_keys();
+    for i in 0..keys.len() {
+        if key == keys[i] {
+            props.values[i] = val;
+            return;
+        }
+    }
+    props.keys.push(key.to_string());
+    props.values.push(val);
 }
 
 /// Returns the ingest id if it is a legacy ingest request from the TiDB BR
