@@ -618,21 +618,19 @@ impl MinMaxIndex {
         // We do this by checking if [min, max] is completely covered by values in the
         // list.
 
-        // First, sort the values for more efficient range checking.
-        let mut sorted_values = values.to_owned();
-        sorted_values.sort_by(|a, b| field_cmp(a, b, field_type, is_unsigned));
-        sorted_values
-            .dedup_by(|a, b| field_cmp(a, b, field_type, is_unsigned) == std::cmp::Ordering::Equal);
+        let min_value = values
+            .iter()
+            .min_by(|&a, &b| field_cmp(a, b, field_type, is_unsigned))
+            .unwrap();
+        let max_value = values
+            .iter()
+            .max_by(|&a, &b| field_cmp(a, b, field_type, is_unsigned))
+            .unwrap();
 
         // Check if min is less than the smallest value or max is greater than the
         // largest value.
-        if field_cmp(min, &sorted_values[0], field_type, is_unsigned) < std::cmp::Ordering::Equal
-            || field_cmp(
-                max,
-                &sorted_values[sorted_values.len() - 1],
-                field_type,
-                is_unsigned,
-            ) > std::cmp::Ordering::Equal
+        if field_cmp(min, min_value, field_type, is_unsigned) < std::cmp::Ordering::Equal
+            || field_cmp(max, max_value, field_type, is_unsigned) > std::cmp::Ordering::Equal
         {
             return true;
         }
@@ -640,7 +638,7 @@ impl MinMaxIndex {
         // Special case: if min and max are equal, and that value is in the list,
         // then the pack only contains that one value.
         if field_cmp(min, max, field_type, is_unsigned) == std::cmp::Ordering::Equal {
-            for value in &sorted_values {
+            for value in values {
                 if field_cmp(min, value, field_type, is_unsigned) == std::cmp::Ordering::Equal {
                     return false;
                 }
