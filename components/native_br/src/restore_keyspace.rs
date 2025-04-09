@@ -23,6 +23,7 @@ use hyper::Body;
 use itertools::Itertools;
 use kvengine::{
     dfs::{self, Dfs, FileType, S3Fs},
+    ia::util::IaConfig,
     limiter::StoreLimiter,
     table::{BoundedDataSet, DataBound, InnerKey},
     IdAllocator, IdVer, LoadTableFilterFn, ShardMeta, ShardRange, ShardStats, ShardTag,
@@ -1113,6 +1114,7 @@ impl BackupCluster {
 
         config.raft_engine.enable = false;
         config.rfengine.lightweight_backup = false;
+        config.kvengine.ia = IaConfig::disabled(); // TODO: Use IA ?
 
         TikvServer::init_config(config).get_current()
     }
@@ -2030,7 +2032,7 @@ impl BackupCluster {
             .expect("Could not find shard with meta");
         let keyspace_id = self.keyspace_id;
         let mut res_cs = kvengine
-            .truncate_with_ts(&shard, self.truncate_ts.into())
+            .truncate_with_ts(&shard, self.truncate_ts)
             .await?
             .unwrap();
         if res_cs.has_truncate_ts() && !ShardMeta::is_empty_table_change(res_cs.get_truncate_ts()) {
