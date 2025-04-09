@@ -1088,7 +1088,7 @@ impl Shard {
         Vec<i64>, // table ids that need to add columnar
         Vec<i64>, // table ids that need to clear columnar
     ) {
-        if self.get_schema_file().is_none() {
+        if data.schema_file.is_none() {
             // Return empty table ids means no table need to add or clear columnar.
             return (vec![], vec![]);
         }
@@ -1100,8 +1100,8 @@ impl Shard {
             .iter()
             .cloned()
             .collect::<HashSet<_>>();
-        let tables_in_schema = self
-            .get_schema_file()
+        let tables_in_schema = data
+            .schema_file
             .as_ref()
             .map(|schema| {
                 schema
