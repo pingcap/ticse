@@ -1131,7 +1131,7 @@ impl Shard {
         let (table_ids_to_add, table_ids_to_clear) =
             self.get_table_ids_need_columnar_major_compaction(data);
         if self.opt.build_columnar()
-            && data.has_files_need_major_compact()
+            && data.is_need_major_compact()
             && (!table_ids_to_add.is_empty() || !table_ids_to_clear.is_empty())
         {
             return Some(CompactionPriority::ColumnarMajor {
@@ -2075,9 +2075,14 @@ impl ShardDataCore {
         self.limiter.update_usage(tag, mem_table_size);
     }
 
-    pub fn has_files_need_major_compact(&self) -> bool {
+    pub fn is_need_major_compact(&self) -> bool {
         if self.schema_file.is_none() {
             return false;
+        }
+
+        // If columnar_table_ids is empty, we trigger columnar major compaction asap.
+        if self.columnar_table_ids.is_empty() {
+            return true;
         }
 
         let (min_table_id, max_table_id) = get_table_id_from_data_bound(self.data_bound());
