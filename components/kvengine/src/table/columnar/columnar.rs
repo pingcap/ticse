@@ -608,32 +608,8 @@ impl MinMaxIndex {
         if self.has_null_marks(pack_idx) {
             return true;
         }
-        if values.is_empty() {
-            return true;
-        }
         let min = self.min_max.get_not_null_value(pack_idx * 2);
         let max = self.min_max.get_not_null_value(pack_idx * 2 + 1);
-
-        // Check if [min, max] range might contain values not in the provided list.
-        // We do this by checking if [min, max] is completely covered by values in the
-        // list.
-
-        let min_value = values
-            .iter()
-            .min_by(|&a, &b| field_cmp(a, b, field_type, is_unsigned))
-            .unwrap();
-        let max_value = values
-            .iter()
-            .max_by(|&a, &b| field_cmp(a, b, field_type, is_unsigned))
-            .unwrap();
-
-        // Check if min is less than the smallest value or max is greater than the
-        // largest value.
-        if field_cmp(min, min_value, field_type, is_unsigned) < std::cmp::Ordering::Equal
-            || field_cmp(max, max_value, field_type, is_unsigned) > std::cmp::Ordering::Equal
-        {
-            return true;
-        }
 
         // Special case: if min and max are equal, and that value is in the list,
         // then the pack only contains that one value.
@@ -643,7 +619,6 @@ impl MinMaxIndex {
                     return false;
                 }
             }
-            return true;
         }
 
         // For the general case, we can't be sure if the pack contains only values from
