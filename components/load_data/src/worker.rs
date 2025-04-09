@@ -224,7 +224,7 @@ impl KvPairsWorker {
                             - self.l0_file_metas.len()
                             - self.unhandled_flush_files.len();
                         if recv_count > 0 {
-                            let _ = self.recv_flush_files(recv_count, false);
+                            let _ = self.recv_flush_files(recv_count);
                         }
                     }
                 }
@@ -421,7 +421,9 @@ impl KvPairsWorker {
                     + self.unhandled_flush_files.len()
                     + self.flush_file_concurrency
             {
-                self.recv_flush_files(1, true)?;
+                self.recv_flush_files(1)?;
+                // handle received flush files
+                self.handle_flush_files()?;
             }
         }
         self.try_recv_flush_files()
@@ -560,7 +562,7 @@ impl KvPairsWorker {
                         - self.l0_file_metas.len()
                         - self.unhandled_flush_files.len();
                     if recv_count > 0 {
-                        let _ = self.recv_flush_files(recv_count, false);
+                        let _ = self.recv_flush_files(recv_count);
                     }
                     return;
                 }
@@ -606,7 +608,7 @@ impl KvPairsWorker {
         self.try_recv_flush_files()
     }
 
-    fn recv_flush_files(&mut self, mut recv_count: usize, handle_flush_files: bool) -> Result<()> {
+    fn recv_flush_files(&mut self, mut recv_count: usize) -> Result<()> {
         while recv_count != 0 {
             match self.file_rx.recv().unwrap() {
                 Ok(flush_file) => {
@@ -620,9 +622,6 @@ impl KvPairsWorker {
         }
         if !self.flush_file_errs.is_empty() {
             return Err(self.flush_file_errs.pop().unwrap());
-        }
-        if handle_flush_files {
-            self.handle_flush_files()?;
         }
         Ok(())
     }
@@ -664,7 +663,7 @@ impl KvPairsWorker {
                 - self.l0_file_metas.len()
                 - self.flush_file_errs.len()
                 - self.unhandled_flush_files.len();
-            let _ = self.recv_flush_files(recv_count, false);
+            let _ = self.recv_flush_files(recv_count);
         }
 
         if skip_sort {
