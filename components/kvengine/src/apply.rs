@@ -333,7 +333,7 @@ impl EngineCore {
             } else if cs.has_destroy_range() {
                 self.apply_destroy_range(&shard, cs);
             } else if cs.has_truncate_ts() {
-                self.apply_truncate_ts(&shard, cs);
+                unreachable!();
             } else if cs.has_trim_over_bound() {
                 self.apply_trim_over_bound(&shard, cs);
             } else if cs.has_major_compaction() {
@@ -756,25 +756,6 @@ impl EngineCore {
         let del_prefixes = shard.get_del_prefixes();
         let new_del_prefixes = del_prefixes.split(&done);
         shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes.marshal());
-        self.remove_dfs_files(shard, del_files);
-    }
-
-    fn apply_truncate_ts(&self, shard: &Shard, cs: &ChangeSet) {
-        debug!("apply truncate ts in engine, shard {:?}", shard.tag());
-        assert!(cs.has_truncate_ts());
-        let data = shard.get_data();
-        let tc = cs.get_truncate_ts();
-        let mut del_files = HashMap::new();
-        let mut builder = ShardDataBuilder::new(data.clone());
-        self.get_tables_from_table_change(&mut builder, &data, cs, tc, &mut del_files);
-        assert_eq!(cs.get_property_key(), TRUNCATE_TS_KEY);
-        shard.set_data(builder.build());
-        let truncated_ts = TruncateTs::unmarshal(cs.get_property_value());
-        // if applied truncate_ts is smaller than truncate ts in shard, remove it.
-        let old_truncated_ts = shard.get_truncate_ts();
-        if need_update_truncate_ts(old_truncated_ts, truncated_ts) {
-            shard.set_property(TRUNCATE_TS_KEY, b"");
-        }
         self.remove_dfs_files(shard, del_files);
     }
 
