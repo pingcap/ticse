@@ -1115,8 +1115,6 @@ impl BackupCluster {
         config.raft_engine.enable = false;
         config.rfengine.lightweight_backup = false;
         config.kvengine.ia = IaConfig::disabled(); // TODO: Use IA ?
-        config.kvengine.build_columnar = false;
-        config.kvengine.read_columnar = false;
 
         TikvServer::init_config(config).get_current()
     }
