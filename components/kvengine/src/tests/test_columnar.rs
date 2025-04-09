@@ -1030,8 +1030,8 @@ fn test_min_max_index_not_in() {
     ];
     for (condition_values, data, has_null, expected) in cases {
         let mut min_max_index = MinMaxIndex::new(1, 8, true);
-        let min = data.iter().min().unwrap().clone();
-        let max = data.iter().max().unwrap().clone();
+        let min = *data.iter().min().unwrap();
+        let max = *data.iter().max().unwrap();
         min_max_index.push_value(&min.to_le_bytes());
         min_max_index.push_value(&max.to_le_bytes());
         let values = condition_values
