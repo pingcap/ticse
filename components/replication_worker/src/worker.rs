@@ -6,7 +6,6 @@ use std::{
     net::SocketAddr,
     ops::Deref,
     path::PathBuf,
-    process::{Child, Command},
     str::FromStr,
     sync::Arc,
     thread::sleep,
@@ -32,94 +31,31 @@ use kvproto::{
     },
     errorpb::EpochNotMatch,
     metapb,
-    metapb::{NodeState, RegionEpoch},
     pdpb::StoreStats,
     raft_cmdpb::AdminRequest,
     tikvpb::create_tikv,
 };
 use merged_engine::{MergedEngine, MergedEngineContext};
 use native_br::common::{get_latest_backup_meta, send_request_to_store};
-use nix::{
-    sys::signal::{kill, Signal},
-    unistd::Pid,
-};
 use pd_client::{PdClient, RegionStat, RpcClient};
-use resolved_ts::Resolver;
 use rfengine::{RfEngine, TRUNCATE_ALL_INDEX};
 use rfstore::store::ApplyContext;
 use security::{SecurityConfig, SecurityManager};
-use serde_derive::{Deserialize, Serialize};
-use tikv_util::{codec, codec::bytes::decode_bytes, info, init_task_local_sync, thd_name, warn};
+use tikv_util::{
+    codec, codec::bytes::decode_bytes, error, info, init_task_local_sync, thd_name, warn,
+};
 use txn_types::{LockType, TimeStamp};
 
 use crate::{
     apply_observer::{CdcApplyObserver, RegionEvents},
+    kube::{is_in_k8s, KubeApi, TaskKubeService},
+    local::TaskLocalService,
     scheduler::ChangefeedRequest,
-    CdcMsg, ReplicationScheduler, ReplicationService, ReplicationWorkerConfig,
+    CdcMsg, ReplicationScheduler, ReplicationService, ReplicationWorkerConfig, Result, TaskService,
+    TaskStates,
 };
 
 const MAX_INITIALIZE_SCAN_BATCH_BYTES: usize = 1024 * 1024;
-
-struct TaskContext {
-    states: TaskStates,
-    pd_client: Arc<dyn PdClient>,
-    resolver: Resolver,
-}
-
-impl TaskContext {
-    fn new(states: TaskStates, pd_client: Arc<dyn PdClient>) -> Self {
-        Self {
-            states,
-            pd_client,
-            resolver: Resolver::new(0),
-        }
-    }
-
-    fn kill_pd_process(&self) -> cdc::Result<()> {
-        self.kill_process(self.states.pd_pid)
-    }
-
-    fn kill_cdc_process(&self) -> cdc::Result<()> {
-        self.kill_process(self.states.cdc_pid)
-    }
-
-    fn kill_tidb_process(&self) -> cdc::Result<()> {
-        self.kill_process(self.states.tidb_pid)
-    }
-
-    fn kill_process(&self, pid: i32) -> cdc::Result<()> {
-        if pid > 0 {
-            let pid = Pid::from_raw(pid);
-            kill(pid, Signal::SIGTERM).map_err(|e| cdc::Error::Io(e.into()))?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-struct TaskStates {
-    feeds: HashMap<String, ChangefeedRequest>,
-    pd_url: String,
-    cdc_addr: String,
-
-    // used in local mode.
-    pd_pid: i32,
-    cdc_pid: i32,
-
-    // used in k8s.
-    pd_sts_name: String,
-    cdc_sts_name: String,
-
-    // used for test
-    tidb_port: Option<u16>,
-    tidb_pid: i32,
-}
-
-impl TaskStates {
-    fn marshal(&self) -> bytes::Bytes {
-        serde_json::to_vec(self).unwrap().into()
-    }
-}
 
 /// information about a ChangeDataRequest.
 struct RequestInfo {
@@ -164,8 +100,9 @@ pub struct ReplicationWorker {
     config: ReplicationWorkerConfig,
     merged_engine: MergedEngine,
     grpc_server: Option<grpcio::Server>,
+    kube_api: Option<KubeApi>,
 
-    tasks: HashMap<u32, TaskContext>,
+    tasks: HashMap<u32, Box<dyn TaskService>>,
     cdc_addrs: Arc<dashmap::DashMap<u32, String>>,
 
     conns: HashMap<ConnId, Conn>,
@@ -190,7 +127,7 @@ impl ReplicationWorker {
         data_dir: String,
         security: SecurityConfig,
         config: ReplicationWorkerConfig,
-    ) -> Option<Self> {
+    ) -> Result<Self> {
         let data_dir = PathBuf::from(data_dir);
         let merged_engine_dir = data_dir.join("merged_engine");
         fs::create_dir_all(merged_engine_dir.as_path()).unwrap();
@@ -206,11 +143,9 @@ impl ReplicationWorker {
 
         let cluster_id = ctx.pd.get_cluster_id().unwrap();
         let runtime = ctx.fs.get_runtime();
-        let cluster_backup = runtime
-            .block_on(get_latest_backup_meta(&ctx.fs, cluster_id))
-            .unwrap();
+        let cluster_backup = runtime.block_on(get_latest_backup_meta(&ctx.fs, cluster_id))?;
         let backup_ts = TimeStamp::new(cluster_backup.backup_ts);
-        let merged_engine = MergedEngine::new(ctx.clone(), cluster_backup).ok()?;
+        let merged_engine = MergedEngine::new(ctx.clone(), cluster_backup)?;
         let keyspace_ids = merged_engine.get_keyspaces();
         let mut tasks = HashMap::new();
         let cdc_addrs = Arc::new(dashmap::DashMap::new());
@@ -218,9 +153,17 @@ impl ReplicationWorker {
             let states_bin = merged_engine.get_keyspace_states(keyspace_id).unwrap();
             let states: TaskStates = serde_json::from_slice(&states_bin).unwrap();
             cdc_addrs.insert(keyspace_id, states.cdc_addr.clone());
-            let pd_client = new_task_pd_client(states.pd_url.clone());
-            let task_ctx = TaskContext::new(states, pd_client);
-            tasks.insert(keyspace_id, task_ctx);
+            let task_service: Box<dyn TaskService> = if states.is_local() {
+                Box::new(TaskLocalService::new(
+                    keyspace_id,
+                    data_dir.clone(),
+                    &config,
+                    states,
+                ))
+            } else {
+                Box::new(TaskKubeService::new(keyspace_id, config.namespace.clone()))
+            };
+            tasks.insert(keyspace_id, task_service);
         }
 
         let mut apply_ctx =
@@ -234,6 +177,7 @@ impl ReplicationWorker {
             ctx,
             merged_engine,
             grpc_server: None,
+            kube_api: None,
             tasks,
             cdc_addrs,
             conns: Default::default(),
@@ -275,7 +219,7 @@ impl ReplicationWorker {
         let mut grpc_server = sb.build().unwrap();
         grpc_server.start();
         worker.grpc_server = Some(grpc_server);
-        Some(worker)
+        Ok(worker)
     }
 
     pub fn scheduler(&self) -> ReplicationScheduler {
@@ -288,9 +232,13 @@ impl ReplicationWorker {
             let res = self.rx.recv_timeout(Duration::from_millis(100));
             match res {
                 Ok(msg) => {
-                    self.handle_msg(msg).unwrap();
+                    if let Err(err) = self.handle_msg(msg) {
+                        error!("handle msg error"; "err" => ?err);
+                    }
                     while let Ok(msg) = self.rx.try_recv() {
-                        self.handle_msg(msg).unwrap();
+                        if let Err(err) = self.handle_msg(msg) {
+                            error!("handle msg error"; "err" => ?err);
+                        }
                     }
                 }
                 Err(err) => {
@@ -302,17 +250,21 @@ impl ReplicationWorker {
             if self.stop {
                 return;
             }
-            self.send_resolved_ts();
-            self.maybe_update_merged_engine();
+            if let Err(err) = self.send_resolved_ts() {
+                error!("send resolved ts error"; "err" => ?err);
+            }
+            if let Err(err) = self.maybe_update_merged_engine() {
+                error!("update merged engine error"; "err" => ?err);
+            }
         }
     }
 
-    fn handle_msg(&mut self, msg: CdcMsg) -> cdc::Result<()> {
+    fn handle_msg(&mut self, msg: CdcMsg) -> Result<()> {
         match msg {
             CdcMsg::NewTask {
                 keyspace_id,
                 request,
-            } => self.handle_new_task(keyspace_id, request),
+            } => self.handle_new_task(keyspace_id, request)?,
             CdcMsg::OpenConn(conn) => self.handle_open_conn(conn),
             CdcMsg::Register { request, conn_id } => {
                 self.handle_register(request, conn_id)?;
@@ -331,19 +283,18 @@ impl ReplicationWorker {
                 region_version,
                 admin,
             } => {
-                self.handle_applied_admin(region_id, region_version, admin);
+                self.handle_applied_admin(region_id, region_version, admin)?;
             }
             CdcMsg::RemoveTask {
                 keyspace_id,
                 change_feed_id,
             } => {
                 let task_ctx = self.tasks.get_mut(&keyspace_id).unwrap();
-                task_ctx.states.feeds.remove(&change_feed_id);
-                if task_ctx.states.feeds.is_empty() {
+                task_ctx.get_states_mut().feeds.remove(&change_feed_id);
+                if task_ctx.get_states().feeds.is_empty() {
                     self.cdc_addrs.remove(&keyspace_id);
-                    task_ctx.kill_cdc_process()?;
-                    task_ctx.kill_tidb_process()?;
-                    task_ctx.kill_pd_process()?;
+                    let runtime = self.ctx.fs.get_runtime();
+                    runtime.block_on(task_ctx.destroy())?;
                     self.tasks.remove(&keyspace_id);
                     let keyspace_regions = self.merged_engine.get_keyspace_regions(keyspace_id);
                     let kv = self.merged_engine.get_kv();
@@ -362,32 +313,37 @@ impl ReplicationWorker {
         Ok(())
     }
 
-    fn handle_new_task(&mut self, keyspace_id: u32, request: ChangefeedRequest) {
+    fn handle_new_task(&mut self, keyspace_id: u32, request: ChangefeedRequest) -> Result<()> {
+        info!("{} handle new task {:?}", keyspace_id, request);
         #[allow(clippy::map_entry)]
         if !self.tasks.contains_key(&keyspace_id) {
-            let task_ctx = self.new_task_context(keyspace_id, &request);
-            let states = task_ctx.states.marshal();
-            self.tasks.insert(keyspace_id, task_ctx);
-            init_task_local_sync(|| {
-                self.merged_engine
-                    .set_keyspace_states(keyspace_id, states)
-                    .unwrap();
-            })
+            let task_svc = self.new_task_service(keyspace_id)?;
+            self.tasks.insert(keyspace_id, task_svc);
         }
-        let task_ctx = self.tasks.get_mut(&keyspace_id).unwrap();
-        Self::report_store_to_pd(&task_ctx.pd_client, self.ctx.config.merged_store_id);
+        let task_svc = self.tasks.get_mut(&keyspace_id).unwrap();
+        let pd_client = task_svc.get_pd_client();
+        Self::report_store_to_pd(&pd_client, self.ctx.config.merged_store_id);
         let keyspace_region_ids = self.merged_engine.get_keyspace_regions(keyspace_id);
         let raft = self.merged_engine.get_raft();
         for region_id in keyspace_region_ids {
-            Self::report_region_to_pd(&raft, &task_ctx.pd_client, region_id);
+            Self::report_region_to_pd(&raft, &pd_client, region_id);
         }
+        let states = task_svc.get_states_mut();
+        states
+            .feeds
+            .insert(request.changefeed_id.clone().unwrap(), request.clone());
+        init_task_local_sync(|| {
+            self.merged_engine
+                .set_keyspace_states(keyspace_id, states.marshal())
+                .unwrap();
+        });
         let client = self
             .ctx
             .pd
             .get_security_mgr()
             .http_client(hyper::Client::builder())
             .unwrap();
-        let cdc_addr = task_ctx.states.cdc_addr.clone();
+        let cdc_addr = states.cdc_addr.clone();
         let new_cdc_task_uri = format!("http://{}/api/v2/changefeeds", &cdc_addr);
         let new_cdc_task_body = serde_json::to_string(&request).unwrap();
         info!(
@@ -409,6 +365,7 @@ impl ReplicationWorker {
             );
         }
         self.cdc_addrs.insert(keyspace_id, cdc_addr);
+        Ok(())
     }
 
     fn handle_open_conn(&mut self, conn: Conn) {
@@ -448,7 +405,7 @@ impl ReplicationWorker {
         let snap_access = shard.new_snap_access();
         let keyspace_prefix_len = keyspace_prefix_len(keyspace_id);
         let task_ctx = self.tasks.get_mut(&keyspace_id).unwrap();
-        let resolver = &mut task_ctx.resolver;
+        let resolver = task_ctx.get_resolver();
         let mut entries_bytes = 0;
         let do_send_rows = |event_rows: &mut Vec<EventRow>| -> cdc::Result<()> {
             let mut new_event = Event::new();
@@ -585,13 +542,13 @@ impl ReplicationWorker {
         })
     }
 
-    fn send_resolved_ts(&mut self) {
+    fn send_resolved_ts(&mut self) -> Result<()> {
         for task in self.tasks.values_mut() {
-            task.resolver.resolve(self.last_update_time);
+            task.get_resolver().resolve(self.last_update_time);
         }
         for (&region_id, region_request) in &mut self.region_requests {
             if let Some(task_ctx) = self.tasks.get_mut(&region_request.keyspace_id) {
-                let ts = task_ctx.resolver.resolved_ts();
+                let ts = task_ctx.get_resolver().resolved_ts();
                 for (&request_id, req_info) in &mut region_request.requests {
                     if req_info.resolved_ts != ts {
                         let mut resolved_ts = ResolvedTs::default();
@@ -605,24 +562,24 @@ impl ReplicationWorker {
                         let conn = self.conns.get(&req_info.conn_id).unwrap();
                         conn.get_sink()
                             .unbounded_send(CdcEvent::ResolvedTs(resolved_ts), false)
-                            .unwrap();
+                            .map_err(|e| cdc::Error::from(e))?;
                         req_info.resolved_ts = ts;
                     }
                 }
             };
         }
+        Ok(())
     }
 
-    fn maybe_update_merged_engine(&mut self) {
+    fn maybe_update_merged_engine(&mut self) -> Result<()> {
         if TimeStamp::physical_now() - self.last_update_time.physical() < 3000 {
-            return;
+            return Ok(());
         }
         let _enter = self.ctx.fs.get_runtime().enter();
         let new_timestamp = block_on(self.ctx.pd.get_tso()).unwrap();
 
         let security_mgr = self.ctx.pd.get_security_mgr();
-        let stores =
-            native_br::common::get_all_stores_except_tiflash(self.ctx.pd.as_ref()).unwrap();
+        let stores = native_br::common::get_all_stores_except_tiflash(self.ctx.pd.as_ref())?;
         for store in stores {
             let store_id = store.get_id();
             let store_progress = self.merged_engine.get_store_progress(store_id).unwrap();
@@ -637,14 +594,14 @@ impl ReplicationWorker {
             let req = http::Request::get(uri.clone())
                 .body(hyper::Body::empty())
                 .unwrap();
-            let data = block_on(send_request_to_store(req, &store, &security_mgr)).unwrap();
+            let data = block_on(send_request_to_store(req, &store, &security_mgr))?;
             self.merged_engine
-                .update_wal(store_id, epoch, start_off, data)
-                .unwrap();
+                .update_wal(store_id, epoch, start_off, data)?;
         }
-        self.merged_engine.sync_merged(&mut self.apply_ctx).unwrap();
+        self.merged_engine.sync_merged(&mut self.apply_ctx)?;
         self.apply_ctx.flush_observer();
         self.last_update_time = new_timestamp;
+        Ok(())
     }
 
     fn report_store_to_pd(pd_client: &Arc<dyn PdClient>, store_id: u64) {
@@ -694,127 +651,26 @@ impl ReplicationWorker {
         }
     }
 
-    fn new_task_context(&self, keyspace_id: u32, feed: &ChangefeedRequest) -> TaskContext {
-        let pd_process = self.start_local_pd(keyspace_id);
-        let pd_url = local_proc_url(self.local_pd_client_port(keyspace_id));
-        let pd_client = new_task_pd_client(pd_url.clone());
-        let mut store = metapb::Store::new();
-        store.set_id(self.ctx.config.merged_store_id);
-        store.set_node_state(NodeState::Serving);
-        store.set_address(self.config.grpc_addr.clone());
-        store.set_version("7.5.0".to_string());
-        let mut initial_region = metapb::Region::new();
-        initial_region.set_id(1);
-        let mut initial_peer = metapb::Peer::new();
-        initial_peer.set_id(1);
-        initial_peer.set_store_id(self.ctx.config.merged_store_id);
-        initial_region.set_peers(vec![initial_peer].into());
-        let mut initial_epoch = RegionEpoch::new();
-        initial_epoch.set_version(1);
-        initial_epoch.set_conf_ver(1);
-        initial_region.set_region_epoch(initial_epoch);
-        pd_client.bootstrap_cluster(store, initial_region).unwrap();
-        let cdc_addr = self.local_cdc_server_addr(keyspace_id);
-        let cdc_process = self.start_local_cdc(keyspace_id, &cdc_addr, &pd_url);
-        let tidb_process = self.start_local_tidb(keyspace_id);
-        let mut states = TaskStates::default();
-        let feed_id = feed
-            .changefeed_id
-            .clone()
-            .unwrap_or(keyspace_id.to_string());
-        states.feeds.insert(feed_id, feed.clone());
-        states.pd_url = pd_url;
-        states.cdc_addr = cdc_addr;
-        states.tidb_port = Some(self.local_tidb_port(keyspace_id));
-        states.pd_pid = pd_process.id() as i32;
-        states.cdc_pid = cdc_process.id() as i32;
-        states.tidb_pid = tidb_process.id() as i32;
-        TaskContext::new(states, pd_client)
-    }
-
-    fn start_local_pd(&self, keyspace_id: u32) -> Child {
-        let name = format!("pd-{}", keyspace_id);
-        let data_dir = self.data_dir.join(&name);
-        fs::create_dir_all(&data_dir).unwrap();
-        let log_file = self.data_dir.join(format!("{}.log", name));
-        let initial_cluster = format!("pd={}", self.local_pd_peer_url(keyspace_id));
-        let config_file = self.data_dir.join(format!("{}.toml", name));
-        fs::write(&config_file, PD_CONFIG).unwrap();
-        let mut cmd = Command::new(&self.config.pd_bin_path);
-        cmd.arg("--name=pd")
-            .arg(format!("--data-dir={}", data_dir.display()))
-            .arg(format!("--log-file={}", log_file.display()))
-            .arg(format!(
-                "--client-urls={}",
-                local_proc_url(self.local_pd_client_port(keyspace_id)),
+    fn new_task_service(&self, keyspace_id: u32) -> Result<Box<dyn TaskService>> {
+        let mut task_service: Box<dyn TaskService> = if is_in_k8s() {
+            Box::new(TaskKubeService::new(
+                keyspace_id,
+                self.config.namespace.clone(),
             ))
-            .arg(format!(
-                "--peer-urls={}",
-                self.local_pd_peer_url(keyspace_id)
+        } else {
+            Box::new(TaskLocalService::new(
+                keyspace_id,
+                self.data_dir.clone(),
+                &self.config,
+                TaskStates::default(),
             ))
-            .arg(format!("--initial-cluster={}", initial_cluster))
-            .arg(format!("--config={}", config_file.display()));
-        info!("start pd-server"; "cmd" => ?cmd);
-        cmd.spawn().unwrap()
+        };
+        let runtime = self.ctx.fs.get_runtime();
+        runtime.block_on(task_service.start())?;
+        Ok(task_service)
     }
 
-    fn local_pd_client_port(&self, keyspace_id: u32) -> u16 {
-        self.config.base_port + keyspace_id as u16
-    }
-
-    fn local_pd_peer_port(&self, keyspace_id: u32) -> u16 {
-        self.config.base_port + 1000 + keyspace_id as u16
-    }
-
-    fn local_pd_peer_url(&self, keyspace_id: u32) -> String {
-        local_proc_url(self.local_pd_peer_port(keyspace_id))
-    }
-
-    fn start_local_cdc(&self, keyspace_id: u32, cdc_addr: &str, pd_url: &str) -> Child {
-        let data_dir = self.data_dir.join(format!("cdc-{keyspace_id}"));
-        let log_file = self.data_dir.join(format!("cdc-{keyspace_id}.log"));
-        let mut cmd = Command::new(&self.config.cdc_bin_path);
-        cmd.arg("server")
-            .arg(format!("--addr={}", cdc_addr))
-            .arg(format!("--log-file={}", log_file.display()))
-            .arg(format!("--data-dir={}", data_dir.display()))
-            .arg(format!("--pd={}", pd_url));
-        info!("start cdc-server"; "cmd" => ?cmd);
-        cmd.spawn().unwrap()
-    }
-
-    fn local_cdc_server_port(&self, keyspace_id: u32) -> u16 {
-        self.config.base_port + 2000 + keyspace_id as u16
-    }
-
-    fn local_cdc_server_addr(&self, keyspace_id: u32) -> String {
-        format!("127.0.0.1:{}", self.local_cdc_server_port(keyspace_id))
-    }
-
-    fn start_local_tidb(&self, keyspace_id: u32) -> Child {
-        let mut cmd = Command::new(&self.config.tidb_bin_path);
-        let path = self.data_dir.join(format!("tidb-{keyspace_id}"));
-        let log_file = self.data_dir.join(format!("tidb-{keyspace_id}.log"));
-        cmd.arg(format!("--P={}", self.local_tidb_port(keyspace_id)))
-            .arg(format!("--log-file={}", log_file.display()))
-            .arg(format!("--path={}", path.display()))
-            .arg(format!(
-                "--status={}",
-                self.local_tidb_status_port(keyspace_id)
-            ));
-        info!("start tidb-server"; "cmd" => ?cmd);
-        cmd.spawn().unwrap()
-    }
-
-    fn local_tidb_port(&self, keyspace_id: u32) -> u16 {
-        self.config.base_port + 3000 + keyspace_id as u16
-    }
-
-    fn local_tidb_status_port(&self, keyspace_id: u32) -> u16 {
-        self.config.base_port + 4000 + keyspace_id as u16
-    }
-
-    fn handle_applied(&mut self, region_id: u64, region_events: RegionEvents) -> cdc::Result<()> {
+    fn handle_applied(&mut self, region_id: u64, region_events: RegionEvents) -> Result<()> {
         if let Some(region_requests) = self.region_requests.get_mut(&region_id) {
             for (&request_id, req_info) in &mut region_requests.requests {
                 let conn = self.conns.get(&req_info.conn_id).unwrap();
@@ -832,32 +688,38 @@ impl ReplicationWorker {
                         }
                     }
                     conn.get_sink()
-                        .unbounded_send(CdcEvent::Event(event_to_send), false)?;
+                        .unbounded_send(CdcEvent::Event(event_to_send), false)
+                        .map_err(|e| cdc::Error::from(e))?;
                 }
             }
             let task_ctx = self.tasks.get_mut(&region_requests.keyspace_id).unwrap();
+            let resolver = task_ctx.get_resolver();
             for (track_key, start_ts) in region_events.tracked_locks {
                 if start_ts == 0 {
-                    task_ctx.resolver.untrack_lock(&track_key, None);
+                    resolver.untrack_lock(&track_key, None);
                 } else {
-                    task_ctx
-                        .resolver
-                        .track_lock(start_ts.into(), track_key, None);
+                    resolver.track_lock(start_ts.into(), track_key, None);
                 }
             }
         }
         Ok(())
     }
 
-    fn handle_applied_admin(&mut self, region_id: u64, region_version: u64, admin: AdminRequest) {
+    fn handle_applied_admin(
+        &mut self,
+        region_id: u64,
+        region_version: u64,
+        admin: AdminRequest,
+    ) -> Result<()> {
         let raft = self.merged_engine.get_raft();
         let keyspace_id = self.get_keyspace_id(region_id);
         let task_ctx = self.tasks.get(&keyspace_id).unwrap();
-        Self::report_region_to_pd(&raft, &task_ctx.pd_client, region_id);
+        let pd_client = task_ctx.get_pd_client();
+        Self::report_region_to_pd(&raft, &pd_client, region_id);
         if admin.has_splits() {
             let split = admin.get_splits();
             for req in split.get_requests() {
-                Self::report_region_to_pd(&raft, &task_ctx.pd_client, req.get_new_region_id());
+                Self::report_region_to_pd(&raft, &pd_client, req.get_new_region_id());
             }
         }
         if let Some(region_requests) = self.region_requests.get_mut(&region_id) {
@@ -879,12 +741,13 @@ impl ReplicationWorker {
                 info!("{} send error event {:?}", region_id, event);
                 conn.get_sink()
                     .unbounded_send(CdcEvent::Event(event), false)
-                    .unwrap();
+                    .map_err(|e| cdc::Error::from(e))?;
             }
             if region_requests.requests.is_empty() {
                 self.region_requests.remove(&region_id);
             }
         }
+        Ok(())
     }
 }
 
@@ -912,7 +775,7 @@ fn build_request_range_for_keyspace(
     (prepended_start_key, prepended_end_key)
 }
 
-fn new_task_pd_client(pd_url: String) -> Arc<RpcClient> {
+pub(crate) fn new_task_pd_client(pd_url: String) -> Arc<RpcClient> {
     let sec_mgr = Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap());
     Arc::new(RpcClient::new(&pd_client::Config::new(vec![pd_url]), None, sec_mgr).unwrap())
 }
@@ -925,15 +788,7 @@ fn keyspace_prefix_len(keyspace_id: u32) -> usize {
     }
 }
 
-fn local_proc_addr(port: u16) -> String {
-    format!("127.0.0.1:{}", port)
-}
-
-fn local_proc_url(port: u16) -> String {
-    format!("http://{}", local_proc_addr(port))
-}
-
-const PD_CONFIG: &str = r#"
+pub(crate) const PD_CONFIG: &str = r#"
 [replication]
 max-replicas = 1
 "#;

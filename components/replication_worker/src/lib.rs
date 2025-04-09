@@ -2,13 +2,20 @@
 
 mod apply_observer;
 mod config;
+mod error;
+mod kube;
+mod local;
 mod scheduler;
 mod worker;
 
+use std::{collections::HashMap, sync::Arc};
+
 use api_version::ApiV2;
 pub use apply_observer::{CdcApplyObserver, RegionEvents};
+use async_trait::async_trait;
 use bytes::Bytes;
 use cdc::{Conn, ConnId, MemoryQuota};
+pub use error::{Error, Result};
 use futures::{future, SinkExt, TryFutureExt, TryStreamExt};
 use grpcio::{DuplexSink, RequestStream, RpcContext, RpcStatus, RpcStatusCode, UnarySink};
 use kvengine::{Shard, WRITE_CF};
@@ -23,6 +30,8 @@ use kvproto::{
     tikvpb_grpc::Tikv,
 };
 use merged_engine::MergedEngineConfig;
+use pd_client::PdClient;
+use resolved_ts::Resolver;
 pub use scheduler::{handle_cdc_request, ChangefeedRequest, ReplicationScheduler};
 use serde_derive::{Deserialize, Serialize};
 use tikv_util::{error, info, warn};
@@ -46,6 +55,7 @@ pub struct ReplicationWorkerConfig {
     // used for k8s mode.
     pub pd_sts_name: String,
     pub cdc_sts_name: String,
+    pub namespace: String,
 
     pub merged_engine: MergedEngineConfig,
 }
@@ -64,6 +74,50 @@ impl ReplicationWorkerConfig {
             *val = v;
         }
     }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub(crate) struct TaskStates {
+    pub(crate) feeds: HashMap<String, ChangefeedRequest>,
+    pub(crate) pd_url: String,
+    pub(crate) cdc_addr: String,
+
+    // used in local mode.
+    pub(crate) pd_pid: i32,
+    pub(crate) cdc_pid: i32,
+
+    // used in k8s.
+    pub(crate) pd_sts_name: String,
+    pub(crate) cdc_sts_name: String,
+
+    // used for test
+    pub(crate) tidb_port: Option<u16>,
+    pub(crate) tidb_pid: i32,
+}
+
+impl TaskStates {
+    pub(crate) fn marshal(&self) -> Bytes {
+        serde_json::to_vec(self).unwrap().into()
+    }
+
+    pub(crate) fn is_local(&self) -> bool {
+        self.pd_pid > 0
+    }
+}
+
+#[async_trait]
+pub(crate) trait TaskService: Send {
+    async fn start(&mut self) -> Result<()>;
+
+    async fn destroy(&mut self) -> Result<()>;
+
+    fn get_states(&self) -> &TaskStates;
+
+    fn get_states_mut(&mut self) -> &mut TaskStates;
+
+    fn get_pd_client(&self) -> Arc<dyn PdClient>;
+
+    fn get_resolver(&mut self) -> &mut Resolver;
 }
 
 pub enum CdcMsg {

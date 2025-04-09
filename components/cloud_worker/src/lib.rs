@@ -272,6 +272,10 @@ fn start_server(
             thread::spawn(move || replication_worker.run());
             scheduler
         })
+        .map_err(|e| {
+            error!("failed to create replication worker"; "err" => ?e);
+        })
+        .ok()
     } else {
         None
     };

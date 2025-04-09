@@ -6336,6 +6336,7 @@ name = "replication_worker"
 version = "0.1.0"
 dependencies = [
  "api_version",
+ "async-trait",
  "bytes",
  "cdc",
  "chrono",
@@ -6344,6 +6345,8 @@ dependencies = [
  "grpcio",
  "grpcio-health",
  "hyper",
+ "k8s-openapi",
+ "kube",
  "kvengine",
  "kvproto",
  "merged_engine",
@@ -6362,6 +6365,7 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
+ "thiserror",
  "tidb_query_datatype",
  "tikv",
  "tikv_kv",
