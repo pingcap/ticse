@@ -25,7 +25,8 @@ use protobuf::Message;
 use raft_proto::{eraftpb, eraftpb::Entry};
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta, StoreRaftLogBackupMeta};
 use tikv_util::{
-    error, info, mpsc::Sender, panic_mark_dfs_worker_file_exists, time::Instant, warn,
+    error, info, mpsc::Sender, panic_mark_dfs_worker_file_exists,
+    sys::thread::StdThreadBuildWrapper, time::Instant, warn,
 };
 
 use crate::{
@@ -274,7 +275,10 @@ impl RfEngineCore {
                 dfs_worker_healthy,
                 cfg.compact_wal_sync_concurrency,
             );
-            let join_handle = thread::spawn(move || worker.run());
+            let join_handle = thread::Builder::new()
+                .name("rfengine-worker".into())
+                .spawn_wrapper(move || worker.run())
+                .unwrap();
             en.worker_handle.lock().unwrap().handle = Some(join_handle);
         }
 
