@@ -513,6 +513,7 @@ pub(crate) struct Peer {
     pub check_stale_peers: Vec<metapb::Peer>,
     pub(crate) encryption_key: Option<EncryptionKey>,
     pub(crate) encryption_buf: Vec<u8>,
+    pub(crate) last_active_time: tikv_util::time::Instant,
 }
 
 impl Peer {
@@ -608,6 +609,7 @@ impl Peer {
             check_stale_peers: vec![],
             encryption_key,
             encryption_buf: vec![],
+            last_active_time: tikv_util::time::Instant::now_coarse(),
         };
         // If this region has only one peer and I am the one, campaign directly.
         if region.get_peers().len() == 1 && region.get_peers()[0].get_store_id() == store_id {
@@ -1307,7 +1309,7 @@ impl Peer {
         }
     }
 
-    fn on_role_changed(&mut self, ctx: &mut RaftContext, ready: &Ready) {
+    pub(crate) fn on_role_changed(&mut self, ctx: &mut RaftContext, ready: &Ready) {
         // Update leader lease when the Raft state changes.
         if let Some(ss) = ready.ss() {
             match ss.raft_state {
@@ -2021,7 +2023,7 @@ impl<'a> PreprocessRef<'a> {
         }
         if shard_meta.has_txn_file_locks() {
             warn!("{} preprocess_pending_splits denied, shard has txn file locks", tag;
-                "txn_file_locks" => ?self.shard_meta().txn_file_locks(),
+                "txn_file_locks" => %self.shard_meta().txn_file_locks(),
             );
             let mut first_split_key = req
                 .get_admin_request()
