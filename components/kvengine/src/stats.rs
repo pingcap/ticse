@@ -239,7 +239,7 @@ impl super::Engine {
                     false,
                 );
                 if shard.get_data().keyspace_id == keyspace_id && shard.overlap_bound(table_bound) {
-                    if shard.get_schema_file().is_some() {
+                    if shard.has_columnar_table(table_id) {
                         ready += 1;
                     }
                     total += 1;
@@ -267,6 +267,7 @@ pub struct ShardStats {
     pub flushed: bool,
     pub mem_table_count: usize,
     pub mem_table_size: u64,
+    pub mem_table_unpersisted_props_size: usize,
     pub l0_table_count: usize,
     pub blob_table_count: usize,
     pub in_use_blob_size: u64,
@@ -313,6 +314,7 @@ pub struct ShardStats {
     // Columnar Stats
     pub schema_version: i64,
     pub schema_restore_version: u64,
+    pub columnar_tables: usize,
     pub columnar_levels: Vec<ColumnarLevelStats>,
     pub vector_indexes: VectorIndexStats,
 }
@@ -355,6 +357,8 @@ pub struct ShardStatsLite {
     pub total_size: u64,
     pub schema_version: i64,
     pub schema_restore_version: u64,
+    pub storage_class: StorageClass,
+    pub columnar_tables: usize,
 }
 
 impl From<ShardStats> for ShardStatsLite {
@@ -368,7 +372,15 @@ impl From<ShardStats> for ShardStatsLite {
             total_size: s.total_size,
             schema_version: s.schema_version,
             schema_restore_version: s.schema_restore_version,
+            storage_class: s.storage_class,
+            columnar_tables: s.columnar_tables,
         }
+    }
+}
+
+impl ShardStatsLite {
+    pub fn with_schema(&self) -> bool {
+        self.storage_class.is_specified() || self.columnar_tables > 0
     }
 }
 
@@ -402,8 +414,10 @@ pub struct LevelStatsLite {
     pub entries: u64,
     // The followings are for WRITE_CF only.
     pub kv_size: u64,
-    pub tombs: u64,
-    pub entries_write_cf: u64,
+    // The followings are for WRITE_CF & level 2+ only.
+    pub lv2plus_max_ts: u64,
+    pub lv2plus_tombs: u64,
+    pub lv2plus_entries_write_cf: u64,
     // The following is for WRITE_CF & EXTRA_CF
     pub max_ts: u64,
     // The following is for Columnar.
@@ -417,8 +431,9 @@ impl LevelStatsLite {
         self.entries += other.entries;
         if cf == WRITE_CF {
             self.kv_size += other.kv_size;
-            self.tombs += other.tombs;
-            self.entries_write_cf += other.entries_write_cf;
+            self.lv2plus_max_ts = cmp::max(self.lv2plus_max_ts, other.lv2plus_max_ts);
+            self.lv2plus_tombs += other.lv2plus_tombs;
+            self.lv2plus_entries_write_cf += other.lv2plus_entries_write_cf;
             self.columnar_size += other.columnar_size;
         }
         self.max_ts = max_ts_by_cf(self.max_ts, cf, other.max_ts);
@@ -501,8 +516,10 @@ impl super::Shard {
         let data = self.get_data();
         let mem_table_count = data.mem_tbls.len();
         let mut mem_table_size = 0;
+        let mut mem_table_unpersisted_props_size = 0;
         for mem_tbl in data.mem_tbls.as_slice() {
             mem_table_size += mem_tbl.size();
+            mem_table_unpersisted_props_size = mem_tbl.unpersisted_props_size();
             max_ts = cmp::max(max_ts, mem_tbl.data_max_ts());
         }
         total_size += mem_table_size;
@@ -643,16 +660,13 @@ impl super::Shard {
         let compaction_score = priority.as_ref().map_or(0f64, |x| x.score());
         let pending_ops = self.pending_ops.read().unwrap().clone();
         let txn_file_locks = data.lock_txn_files.len();
-        let schema_version = data
-            .schema_file
-            .as_ref()
-            .map(|sf| sf.get_version())
-            .unwrap_or_default();
+        let schema_version = data.schema_version;
         let schema_restore_version = data
             .schema_file
             .as_ref()
             .map(|sf| sf.get_restore_version())
             .unwrap_or_default();
+        let columnar_tables = data.columnar_table_ids.len();
         let mut columnar_levels = vec![ColumnarLevelStats::default(); COLUMNAR_LEVELS];
         for (i, l) in data.col_levels.levels.iter().enumerate() {
             columnar_levels[i].num_files = l.files.len();
@@ -677,6 +691,7 @@ impl super::Shard {
             flushed: self.get_initial_flushed(),
             mem_table_count,
             mem_table_size,
+            mem_table_unpersisted_props_size,
             l0_table_count,
             blob_table_count,
             l0_table_size,
@@ -718,6 +733,7 @@ impl super::Shard {
             txn_file_locks,
             schema_version,
             schema_restore_version,
+            columnar_tables,
             columnar_levels,
             vector_indexes,
         }
@@ -769,14 +785,16 @@ mod tests {
             blob_size: 20000,
             kv_size: 8000,
             entries: 2000,
-            tombs: 1000,
-            entries_write_cf: 1500,
+            lv2plus_max_ts: 50,
+            lv2plus_tombs: 1000,
+            lv2plus_entries_write_cf: 1500,
             max_ts: 100,
             columnar_size: 30000,
         };
         let mut stats2 = stats1.clone();
 
         stats2.max_ts = 110;
+        stats2.lv2plus_max_ts = 60;
         stats1.add(&stats2, WRITE_CF);
         assert_eq!(
             stats1,
@@ -785,14 +803,16 @@ mod tests {
                 blob_size: 40000,
                 kv_size: 16000,
                 entries: 4000,
-                tombs: 2000,
-                entries_write_cf: 3000,
+                lv2plus_max_ts: 60,
+                lv2plus_tombs: 2000,
+                lv2plus_entries_write_cf: 3000,
                 max_ts: 110,
                 columnar_size: 60000,
             }
         );
 
         stats2.max_ts = 120;
+        stats2.lv2plus_max_ts = 70;
         stats1.add(&stats2, LOCK_CF);
         assert_eq!(
             stats1,
@@ -801,9 +821,10 @@ mod tests {
                 blob_size: 60000,
                 kv_size: 16000, // unchanged
                 entries: 6000,
-                tombs: 2000,            // unchanged
-                entries_write_cf: 3000, // unchanged
-                max_ts: 110,            // unchanged
+                lv2plus_max_ts: 60,
+                lv2plus_tombs: 2000,            // unchanged
+                lv2plus_entries_write_cf: 3000, // unchanged
+                max_ts: 110,                    // unchanged
                 columnar_size: 60000,
             }
         );
@@ -817,8 +838,9 @@ mod tests {
                 blob_size: 80000,
                 kv_size: 16000, // unchanged
                 entries: 8000,
-                tombs: 2000,            // unchanged
-                entries_write_cf: 3000, // unchanged
+                lv2plus_max_ts: 60,             // unchanged
+                lv2plus_tombs: 2000,            // unchanged
+                lv2plus_entries_write_cf: 3000, // unchanged
                 max_ts: 130,
                 columnar_size: 60000,
             }
@@ -830,13 +852,14 @@ mod tests {
         assert_eq!(
             stats1,
             LevelStatsLite {
-                data_size: 40000,       // unchanged
-                blob_size: 80000,       // unchanged
-                kv_size: 16000,         // unchanged
-                entries: 8000,          // unchanged
-                tombs: 2000,            // unchanged
-                entries_write_cf: 3000, // unchanged
-                max_ts: 130,            // unchanged
+                data_size: 40000,               // unchanged
+                blob_size: 80000,               // unchanged
+                kv_size: 16000,                 // unchanged
+                entries: 8000,                  // unchanged
+                lv2plus_max_ts: 60,             // unchanged
+                lv2plus_tombs: 2000,            // unchanged
+                lv2plus_entries_write_cf: 3000, // unchanged
+                max_ts: 130,                    // unchanged
                 columnar_size: 70000,
             }
         );
