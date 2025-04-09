@@ -637,24 +637,20 @@ impl MinMaxIndex {
             return true;
         }
 
-        // Check if the range is completely covered by the values in the list
-        if sorted_values.len() == 1
-            && (field_cmp(min, &sorted_values[0], field_type, is_unsigned)
-                == std::cmp::Ordering::Equal
-                || field_cmp(max, &sorted_values[0], field_type, is_unsigned)
-                    == std::cmp::Ordering::Equal)
-        {
-            return false;
-        }
-        if sorted_values.len() == 2
-            && (field_cmp(min, &sorted_values[0], field_type, is_unsigned)
-                == std::cmp::Ordering::Equal
-                && field_cmp(max, &sorted_values[1], field_type, is_unsigned)
-                    == std::cmp::Ordering::Equal)
-        {
-            return false;
+        // Special case: if min and max are equal, and that value is in the list,
+        // then the pack only contains that one value.
+        if field_cmp(min, max, field_type, is_unsigned) == std::cmp::Ordering::Equal {
+            for value in &sorted_values {
+                if field_cmp(min, value, field_type, is_unsigned) == std::cmp::Ordering::Equal {
+                    return false;
+                }
+            }
+            return true;
         }
 
+        // For the general case, we can't be sure if the pack contains only values from
+        // the list without scanning or having more detailed statistics, so we
+        // return true to be safe.
         true
     }
 
