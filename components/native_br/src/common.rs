@@ -1,7 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 use std::{
     cell::Cell,
-    collections::HashMap,
     fmt::{self, Formatter},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -10,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use collections::HashMap;
 use bstr::ByteSlice;
 use bytes::{Buf, Bytes};
 use chrono::{NaiveTime, Utc};

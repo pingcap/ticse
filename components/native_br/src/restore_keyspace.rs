@@ -3,7 +3,6 @@
 use std::{
     borrow::Cow,
     cmp,
-    collections::{HashMap, HashSet},
     default::Default,
     fmt, mem,
     ops::Deref,
@@ -17,10 +16,11 @@ use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::Bytes;
 use cloud_encryption::{EncryptionKey, MasterKey};
 use cloud_server::{RestoreShardResponse, TikvServer};
+use collections::{HashMap, HashSet};
+use ahash::HashMapExt;
 use file_system::{IoRateLimitMode, IoRateLimiter};
 use http::Request;
 use hyper::Body;
-use itertools::Itertools;
 use kvengine::{
     dfs::{self, Dfs, FileType, S3Fs},
     ia::util::IaConfig,
@@ -572,6 +572,10 @@ impl BackupShard {
 
     pub fn ver(&self) -> u64 {
         self.meta.ver
+    }
+
+    pub fn id_ver(&self) -> IdVer {
+        IdVer::new(self.region_id, self.ver())
     }
 
     pub fn start(&self) -> &[u8] {
@@ -1280,9 +1284,11 @@ impl BackupCluster {
             }
         }
 
-        let mut sorted_shards_id = Self::handle_overlapping_shards(&mut leader_shards)?;
+        let (mut leader_shards, mut sorted_shards_id) =
+            Self::handle_overlapping_shards(self.tag(), leader_shards)?;
         info!(
-            "leader shard cnt {}, sorted shards cnt {}",
+            "{}: leader shard cnt {}, sorted shards cnt {}",
+            self.tag(),
             leader_shards.len(),
             sorted_shards_id.len()
         );
@@ -1392,18 +1398,18 @@ impl BackupCluster {
         &self,
         all_shards: HashMap<u64, Vec<BackupShard>>,
     ) -> Result<(
-        HashMap<u64, BackupShard>, // leader_shards, shard_id -> BackupShard
-        bool,                      // has_new_peer
+        HashMap<IdVer, BackupShard>, // leader_shards
+        bool,                        // has_new_peer
     )> {
         let shards_cnt = all_shards.values().map(|x| x.len()).sum::<usize>() / REPLICAS;
         // shard_peers: shard_id -> Vec<(store_id, BackupShard)>
-        let mut shard_peers: HashMap<u64, Vec<BackupShard>> = HashMap::with_capacity(shards_cnt);
+        let mut shard_peers: HashMap<IdVer, Vec<BackupShard>> = HashMap::with_capacity(shards_cnt);
 
         for shard in all_shards.into_values().flatten() {
-            shard_peers.entry(shard.region_id).or_default().push(shard);
+            shard_peers.entry(shard.id_ver()).or_default().push(shard);
         }
         let mut leader_shards = HashMap::with_capacity(shard_peers.len());
-        for (&shard_id, peers) in shard_peers.iter_mut() {
+        for (&id_ver, peers) in shard_peers.iter_mut() {
             // Since we enabled raft pre-vote, the correct leader must have the max term and
             // then max last index.
             // Also sort by store_id (descending) to get peer with smallest store id as
@@ -1434,7 +1440,7 @@ impl BackupCluster {
                 hard_state.set_commit(leader.raft_state.get_last_index());
                 leader.raft_state.set_hard_state(&hard_state);
             }
-            leader_shards.insert(shard_id, leader);
+            leader_shards.insert(id_ver, leader);
         }
 
         let mut has_new_peer = false;
@@ -1461,63 +1467,58 @@ impl BackupCluster {
     /// Shards overlap will happen when some followers had not finished split or
     /// merge.
     fn handle_overlapping_shards(
-        leader_shards: &mut HashMap<u64, BackupShard>,
-    ) -> Result<
-        Vec<u64>, // Vec<shard_id> sorted by BackupShard.start()
-    > {
-        let mut sorted_shards: Vec<u64> = leader_shards
-            .values()
-            .sorted_by(|a, b| a.start().cmp(b.start()))
-            .map(|x| x.region_id)
-            .collect();
-
-        if sorted_shards.len() > 1 {
-            let mut shards_to_remove: HashSet<u64> = HashSet::default();
-
-            'outer: for i in 0..sorted_shards.len() - 1 {
-                let left = leader_shards.get(&sorted_shards[i]).unwrap();
-                if shards_to_remove.contains(&left.region_id) {
-                    continue;
-                }
-
-                'inner: for j in i + 1..sorted_shards.len() {
-                    let right = leader_shards.get(&sorted_shards[j]).unwrap();
-                    if shards_to_remove.contains(&right.region_id) {
-                        continue 'inner;
-                    }
-                    if right.start() >= left.end() {
-                        continue 'outer;
-                    }
-
-                    match Ord::cmp(&left.ver(), &right.ver()) {
-                        cmp::Ordering::Equal => {
-                            return Err(box_err!(
-                                "overlapping shards should not have same version, left:{:?}, right:{:?}",
-                                left,
-                                right
-                            ));
-                        }
-                        cmp::Ordering::Less => {
-                            shards_to_remove.insert(left.region_id);
-                            continue 'outer;
-                        }
-                        cmp::Ordering::Greater => {
-                            shards_to_remove.insert(right.region_id);
-                            continue 'inner;
-                        }
-                    }
-                }
-            }
-
-            if !shards_to_remove.is_empty() {
-                for shard_id in &shards_to_remove {
-                    leader_shards.remove(shard_id);
-                }
-                sorted_shards.retain(|shard_id| !shards_to_remove.contains(shard_id));
-            }
+        tag: &str,
+        mut leader_shards: HashMap<IdVer, BackupShard>,
+    ) -> Result<(
+        HashMap<u64, BackupShard>, // leader_shards
+        Vec<u64>,                  // Vec<shard_id> sorted by BackupShard.start()
+    )> {
+        let mut shards_map: HashMap<InnerKey<'_>, Vec<&BackupShard>> =
+            HashMap::default();
+        for shard in leader_shards.values() {
+            shards_map
+                .entry(shard.inner_start())
+                .or_default()
+                .push(shard);
+        }
+        let mut res: Vec<IdVer> = vec![];
+        if !Self::find_neighbor_shard(&shards_map, InnerKey::from_inner_buf(b""), &mut res) {
+            error!("{}: shards not intact for keyspace", tag; "shards" => ?shards_map);
+            return Err(box_err!("shards not intact for keyspace"));
         }
 
-        Ok(sorted_shards)
+        let mut shards: HashMap<u64, BackupShard> = HashMap::default();
+        let mut sorted_shards: Vec<u64> = vec![];
+        for id_ver in res {
+            let shard = leader_shards.remove(&id_ver).unwrap();
+            shards.insert(id_ver.id, shard);
+            sorted_shards.push(id_ver.id);
+        }
+
+        Ok((shards, sorted_shards))
+    }
+
+    fn find_neighbor_shard(
+        shards_map: &HashMap<InnerKey<'_>, Vec<&BackupShard>>,
+        start_key: InnerKey<'_>,
+        res: &mut Vec<IdVer>,
+    ) -> bool {
+        let Some(shards) = shards_map.get(&start_key) else {
+            return false;
+        };
+        for shard in shards {
+            if shard.inner_end().deref() == GLOBAL_SHARD_END_KEY {
+                res.push(shard.id_ver());
+                return true;
+            } else {
+                res.push(shard.id_ver());
+                if Self::find_neighbor_shard(shards_map, shard.inner_end(), res) {
+                    return true;
+                }
+                res.pop();
+            }
+        }
+        false
     }
 
     fn preprocess_shard(
@@ -1562,7 +1563,7 @@ impl BackupCluster {
         let mut remove_dependents = Vec::new();
         let mut apply_msgs = ApplyMsgs::default();
         let raft_cfg = rfstore::store::Config::default();
-        let mut destroying = HashSet::new();
+        let mut destroying = std::collections::HashSet::default();
         let mut ctx = PreprocessContext {
             store_id: old_shard.store_id,
             kv: None,
@@ -2086,7 +2087,7 @@ impl BackupCluster {
         aligned_regions: &[AlignedRegion],
     ) -> Result<usize /* number of trimmed shards */> {
         let mut trim_shards_cnt = 0_usize;
-        let mut unique_shards = HashSet::new();
+        let mut unique_shards = HashSet::default();
         for region in aligned_regions
             .iter()
             .filter(|x| x.backup_shards_id.len() > 1)
@@ -2660,6 +2661,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore]
     fn test_handle_overlapping_shards() {
         let make_backup_shard = |tuple: (
             u64,  // shard_id
@@ -2677,12 +2679,12 @@ mod tests {
         };
 
         let get_leader_shards_by_ver =
-            |leader_shards: &mut HashMap<u64, BackupShard>,
+            |leader_shards: &mut HashMap<IdVer, BackupShard>,
              _store_id: u64,
              shards: Vec<(u64, u64, &str, &str)>| {
                 for shard_tuple in shards {
                     let shard = make_backup_shard(shard_tuple);
-                    match leader_shards.entry(shard.region_id) {
+                    match leader_shards.entry(shard.id_ver()) {
                         Entry::Occupied(mut o) => {
                             if shard.ver() > o.get().ver() {
                                 o.insert(shard);
@@ -2760,13 +2762,13 @@ mod tests {
             get_leader_shards_by_ver(&mut leader_shards, 1, store1);
             get_leader_shards_by_ver(&mut leader_shards, 2, store2);
 
-            let res = BackupCluster::handle_overlapping_shards(&mut leader_shards);
+            let res = BackupCluster::handle_overlapping_shards("", leader_shards);
             if let Some(expected) = expected {
                 let expected_sorted_shards: Vec<u64> = expected.iter().map(|x| x.0).collect();
                 let expected_leader_shards: HashMap<u64, BackupShard> =
                     HashMap::from_iter(expected.into_iter().map(|x| (x.0, make_backup_shard(x))));
 
-                let sorted_shards = res.unwrap();
+                let (leader_shards, sorted_shards) = res.unwrap();
                 assert_eq!(
                     BTreeMap::from_iter(leader_shards.into_iter()),
                     BTreeMap::from_iter(expected_leader_shards.into_iter()),

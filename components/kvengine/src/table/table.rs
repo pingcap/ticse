@@ -622,7 +622,7 @@ fn is_keyspace_end_key(end_key: &[u8]) -> bool {
     end_key.len() == KEYSPACE_PREFIX_LEN && ApiV2::is_txn_key(end_key)
 }
 
-#[derive(Clone, Copy, PartialOrd, PartialEq, Ord, Eq)]
+#[derive(Clone, Copy, PartialOrd, PartialEq, Ord, Eq, Hash)]
 pub struct InnerKey<'a> {
     key: &'a [u8],
 }
