@@ -47,6 +47,7 @@ use crate::{
 };
 
 const DEFAULT_TIMEOUT: ReadableDuration = ReadableDuration::secs(5);
+const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 16 * 1024 * 1024; // 16MB
 const KEYSPACE_REFRESH_INTERVAL: ReadableDuration = ReadableDuration::secs(30);
 const SCHEMA_REFRESH_THRESHOLD: u64 = 256 * 1024 * 1024;
 
@@ -318,7 +319,8 @@ impl SchemaManager {
         endpoints: &[String],
     ) -> Self {
         let runtime = ctx.s3fs.get_runtime();
-        let mut client_config = tikv_client::Config::default();
+        let mut client_config = tikv_client::Config::default()
+            .with_grpc_max_decoding_message_size(DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE);
         if !security_config.ca_path.is_empty()
             || !security_config.cert_path.is_empty()
             || !security_config.key_path.is_empty()
