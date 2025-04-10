@@ -1286,12 +1286,7 @@ impl BackupCluster {
 
         let (mut intact_shards, mut sorted_shards_id) =
             Self::handle_overlapping_shards(self.tag(), leader_shards)?;
-        info!(
-            "{}: intact shard cnt {}, sorted shards cnt {}",
-            self.tag(),
-            intact_shards.len(),
-            sorted_shards_id.len()
-        );
+        info!("{}: shards cnt {}", self.tag(), intact_shards.len());
         self.shards = mem::take(&mut intact_shards);
         self.sorted_shards = mem::take(&mut sorted_shards_id);
         debug!(
