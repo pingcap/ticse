@@ -1260,10 +1260,11 @@ impl<'a> StoreMsgHandler<'a> {
         let id = peer.peer.region().id;
         let tag = peer.peer.tag();
         info!(
-            "register region {}, peer {}, encryption_key {:?}",
+            "register region {}, peer {}, encryption_key {:?}, apply_states {:?}",
             tag,
             peer.peer.peer_id(),
             peer.peer.encryption_key,
+            peer.peer.get_store().apply_state(),
         );
         let applier = Applier::new_from_peer(&peer);
         let new_peer = PeerStates::new(applier, peer);

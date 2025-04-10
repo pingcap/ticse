@@ -1,6 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    cmp::Ordering as CmpOrdering,
     collections::{HashMap, VecDeque},
     fs,
     fs::{File, OpenOptions},
@@ -24,6 +25,7 @@ use crate::{
 };
 
 const REWRITE_DIFF: u32 = 10;
+pub const IN_MEM_COMPACTED_EPOCH_COUNT: u32 = 2;
 
 #[derive(Debug)]
 pub(crate) struct Manifest {
@@ -36,9 +38,20 @@ pub(crate) struct Manifest {
     first_epoch: u32,
 }
 
+pub(crate) struct EntryRange {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+}
+
+impl EntryRange {
+    pub(crate) fn new(start: u64, end: u64) -> Self {
+        Self { start, end }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PeerMetaFiles {
-    meta: PeerMeta,
+    pub(crate) meta: PeerMeta,
     pub(crate) files: VecDeque<PeerFile>,
 }
 
@@ -70,12 +83,57 @@ impl PeerMetaFiles {
             .map(|f| f.last_index <= self.truncated_idx)
             .unwrap_or_default()
     }
+
+    pub(crate) fn get_rlog_by_entry_index(&self, idx: u64) -> Option<PeerFile> {
+        // We must process the rlog files in reverse order, because the newer
+        // rlog files content overwrite older ones.
+        for file in self.files.iter().rev() {
+            if file.last_index < idx {
+                return None;
+            }
+            if file.first_index <= idx {
+                return Some(*file);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn get_rlog_entries_mapping(&self) -> Vec<(EntryRange, PeerFile)> {
+        let mut stack: Vec<(EntryRange, PeerFile)> = Vec::new();
+        for file in self.files.iter() {
+            // Process the rlog files in order. Maintain continous ranges in the stack.
+            // The logic here is similar to RaftLogs::append
+            if let Some((r, _)) = stack.last() {
+                let next_index = r.end + 1;
+                let incoming_index = file.first_index;
+                match incoming_index.cmp(&next_index) {
+                    CmpOrdering::Greater => {
+                        // There is gap between existing logs and next log, clear all.
+                        stack.clear();
+                    }
+                    CmpOrdering::Less => {
+                        while let Some((EntryRange { start, .. }, file)) = stack.pop() {
+                            if start < incoming_index {
+                                stack.push((EntryRange::new(start, incoming_index - 1), file));
+                                break;
+                            }
+                        }
+                    }
+                    CmpOrdering::Equal => {}
+                }
+            }
+            stack.push((EntryRange::new(file.first_index, file.last_index), *file));
+        }
+        stack
+    }
 }
 
 #[derive(Debug, Default, Copy, Clone)]
 pub struct PeerFile {
     pub first_index: u64,
     pub last_index: u64,
+    pub last_term: u32,
+    pub epoch_id: u32,
 }
 
 impl From<&rfenginepb::RaftLogFile> for PeerFile {
@@ -83,6 +141,8 @@ impl From<&rfenginepb::RaftLogFile> for PeerFile {
         Self {
             first_index: file.first_index,
             last_index: file.last_index,
+            last_term: file.last_term,
+            epoch_id: file.epoch_id,
         }
     }
 }
@@ -221,6 +281,7 @@ impl Manifest {
                 let mut raft_log_file = rfenginepb::RaftLogFile::default();
                 raft_log_file.set_first_index(file.first_index);
                 raft_log_file.set_last_index(file.last_index);
+                raft_log_file.set_epoch_id(file.epoch_id);
                 meta_pb.mut_files().push(raft_log_file);
             }
             cs.mut_peers().push(meta_pb);

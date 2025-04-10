@@ -20,6 +20,7 @@ use std::{
 };
 
 use api_version::ApiV2;
+use arc_swap::ArcSwap;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
 use kvengine::dfs::S3Fs;
@@ -40,7 +41,7 @@ use tikv_util::{
 };
 
 use crate::{
-    manifest::Manifest,
+    manifest::{Manifest, PeerMetaFiles},
     metrics::{RFENGINE_BACKUP_COUNTER, RFENGINE_BACKUP_DURATION_HISTOGRAM},
     write_batch::PeerBatch,
     *,
@@ -85,6 +86,9 @@ pub(crate) struct CompactWorker {
     // track the number of pending compaction tasks with cached WriteBatch
     // to control the memory usage of cached WriteBatch.
     pending_compact_wb_count: Arc<AtomicUsize>,
+
+    // Written by the worker. Consumed by RfEngineCore.
+    peer_meta_files: Arc<ArcSwap<HashMap<u64, PeerMetaFiles>>>,
 }
 
 impl CompactWorker {
@@ -98,6 +102,7 @@ impl CompactWorker {
         healthy: Healthy,
         sync_concurrency: usize,
         pending_compact_wb_count: Arc<AtomicUsize>,
+        peer_meta_files: Arc<ArcSwap<HashMap<u64, PeerMetaFiles>>>,
     ) -> Self {
         // Create new thread for object storage worker if lightweight backup enabled.
         let rlog_cache = if let Some(config) = lightweight_backup_cfg {
@@ -120,6 +125,7 @@ impl CompactWorker {
             sync_concurrency,
             files_to_sync: vec![],
             pending_compact_wb_count,
+            peer_meta_files,
         }
     }
 
@@ -293,7 +299,7 @@ impl CompactWorker {
             }
             peer_batch.truncate(peer_batch.truncated_idx);
             if !peer_batch.raft_logs.is_empty() {
-                let (file, is_cached) = self.write_raft_log_file(peer_batch)?;
+                let (file, is_cached) = self.write_raft_log_file(peer_batch, epoch_id)?;
                 peer_meta_pb.mut_files().push(file);
                 generated_files += 1;
                 cached_files += is_cached as usize;
@@ -304,6 +310,10 @@ impl CompactWorker {
         let _ = file_system::sync_dir(self.dir.as_path());
 
         self.manifest.handle_compaction(change_set)?;
+
+        // Update the peer_meta_files that is shared with rfengine core.
+        self.peer_meta_files
+            .store(Arc::new(self.manifest.peers.clone()));
 
         let engine_id = self.manifest.get_engine_id();
         let duration = timer.saturating_elapsed();
@@ -327,9 +337,11 @@ impl CompactWorker {
     fn write_raft_log_file(
         &mut self,
         peer_batch: PeerBatch,
+        epoch_id: u32,
     ) -> Result<(rfenginepb::RaftLogFile, bool /* is_cached */)> {
         let first = peer_batch.raft_logs.front().unwrap().index;
         let last = peer_batch.raft_logs.back().unwrap().index;
+        let last_term = peer_batch.raft_logs.back().unwrap().term;
         let filename = raft_log_file_name(self.dir.as_path(), peer_batch.peer_id, first, last);
         self.buf.truncate(0);
         let header = RlogHeader::new(peer_batch.raft_logs.len() as u32);
@@ -353,6 +365,8 @@ impl CompactWorker {
         let mut file = rfenginepb::RaftLogFile::default();
         file.first_index = first;
         file.last_index = last;
+        file.last_term = last_term;
+        file.epoch_id = epoch_id;
 
         let is_cached = self
             .rlog_cache
@@ -1089,6 +1103,7 @@ mod tests {
             dfs_worker::Healthy::default(),
             1,
             Arc::new(AtomicUsize::default()),
+            Arc::new(ArcSwap::default()),
         );
         worker.rlog_cache = if with_cache {
             RlogCache::new(RANDOM_STR_MAX_LEN * 80, RANDOM_STR_MAX_LEN / 2)
@@ -1195,7 +1210,7 @@ mod tests {
             peer_batch.append_raft_log(op.clone());
             raft_logs.append(op);
         }
-        worker.write_raft_log_file(peer_batch).unwrap()
+        worker.write_raft_log_file(peer_batch, 1).unwrap()
     }
 
     #[rstest::rstest]
@@ -1219,6 +1234,7 @@ mod tests {
             dfs_worker::Healthy::default(),
             1,
             Arc::new(AtomicUsize::default()),
+            Arc::new(ArcSwap::default()),
         );
         worker.rlog_cache = if with_cache {
             RlogCache::new(RANDOM_STR_MAX_LEN * 100 * 5, RANDOM_STR_MAX_LEN * 100 / 2)

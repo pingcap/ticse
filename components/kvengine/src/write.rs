@@ -292,6 +292,7 @@ impl Engine {
         if need_refresh_shard_states {
             self.refresh_shard_states(&shard);
         }
+
         store_u64(&shard.write_sequence, wb.sequence);
         let mut size = mem_tbl.size();
         let skip_list_entries = mem_tbl.skip_list_entries();

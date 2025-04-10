@@ -169,6 +169,10 @@ pub(crate) struct RaftLogs {
 }
 
 impl RaftLogs {
+    pub(crate) fn len(&self) -> usize {
+        self.blocks.iter().fold(0, |acc, b| acc + b.logs.len())
+    }
+
     pub(crate) fn size(&self) -> usize {
         self.blocks.iter().fold(0, |acc, b| acc + b.size)
     }

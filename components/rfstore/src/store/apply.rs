@@ -1272,6 +1272,13 @@ impl Applier {
         // must re-propose these commands again.
         let mut results = VecDeque::<ExecResult>::new();
         for entry in committed_entries_drainer {
+            if self.tag().to_string().contains("11641") {
+                info!(
+                    "peer 11641: PeerStorage::new, apply_state -> {:?}",
+                    self.apply_state
+                );
+            }
+
             if self.pending_remove {
                 // This peer is about to be destroyed, skip everything.
                 break;
