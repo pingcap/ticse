@@ -1503,7 +1503,7 @@ impl BackupCluster {
 
         let mut stack: Vec<&BackupShard> = Vec::with_capacity(shards_map.len());
         stack.extend(shards);
-        let mut res: Vec<IdVer> = Vec::with_capacity(shards_map.len());
+        let mut candidates: Vec<IdVer> = Vec::with_capacity(shards_map.len());
         let mut visited: HashSet<InnerKey<'_>> = HashSet::default();
 
         while !stack.is_empty() {
@@ -1511,20 +1511,20 @@ impl BackupCluster {
 
             let next_key = curr.inner_end();
             if next_key.deref() == GLOBAL_SHARD_END_KEY {
-                res.push(curr.id_ver());
-                return Some(res);
+                candidates.push(curr.id_ver());
+                return Some(candidates);
             }
 
             if !visited.contains(&next_key) {
                 if let Some(shards) = shards_map.get(&next_key) {
                     stack.extend(shards);
-                    res.push(curr.id_ver());
+                    candidates.push(curr.id_ver());
                     visited.insert(next_key);
                     continue;
                 }
             }
 
-            res.pop();
+            candidates.pop();
         }
         None
     }
