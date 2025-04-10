@@ -4939,26 +4939,7 @@ def Threads() -> RowPanel:
 
 
 def KvEngine() -> RowPanel:
-    layout = Layout(title="KV Engine")
-    layout.row(
-        [
-            graph_panel(
-                title="Memory Usage",
-                description="The memory usage of KV Engine",
-                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
-                targets=[
-                    target(
-                        expr=expr_avg(
-                            "kv_engine_mem_size_bytes",
-                            label_selectors=['db="kv"'],  # only select `kv` db
-                            by_labels=["type"],
-                        ),
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-        ]
-    )
+    layout = Layout(title="Kv Engine")
     layout.row(
         [
             graph_panel(
