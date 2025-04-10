@@ -1506,9 +1506,7 @@ impl BackupCluster {
         let mut candidates: Vec<IdVer> = Vec::with_capacity(shards_map.len());
         let mut visited: HashSet<InnerKey<'_>> = HashSet::default();
 
-        while !stack.is_empty() {
-            let curr = stack.pop().unwrap();
-
+        while let Some(curr) = stack.pop() {
             let next_key = curr.inner_end();
             if next_key.deref() == GLOBAL_SHARD_END_KEY {
                 candidates.push(curr.id_ver());
