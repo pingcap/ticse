@@ -12,12 +12,12 @@ use std::{
     time::Duration,
 };
 
+use ahash::HashMapExt;
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::Bytes;
 use cloud_encryption::{EncryptionKey, MasterKey};
 use cloud_server::{RestoreShardResponse, TikvServer};
 use collections::{HashMap, HashSet};
-use ahash::HashMapExt;
 use file_system::{IoRateLimitMode, IoRateLimiter};
 use http::Request;
 use hyper::Body;
@@ -1473,13 +1473,17 @@ impl BackupCluster {
         HashMap<u64, BackupShard>, // leader_shards
         Vec<u64>,                  // Vec<shard_id> sorted by BackupShard.start()
     )> {
-        let mut shards_map: HashMap<InnerKey<'_>, Vec<&BackupShard>> =
-            HashMap::default();
+        let mut shards_map: HashMap<InnerKey<'_>, Vec<&BackupShard>> = HashMap::default();
         for shard in leader_shards.values() {
             shards_map
                 .entry(shard.inner_start())
                 .or_default()
                 .push(shard);
+        }
+        // Greedily try smaller version first to have less chance to truncate ts, and
+        // make result determined.
+        for shards in shards_map.values_mut() {
+            shards.sort_by(|a, b| a.ver().cmp(&b.ver()));
         }
         let mut res: Vec<IdVer> = vec![];
         if !Self::find_neighbor_shard(&shards_map, InnerKey::from_inner_buf(b""), &mut res) {
@@ -2654,93 +2658,103 @@ impl PeerPreprocessor {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{hash_map::Entry, BTreeMap};
+    use std::collections::BTreeMap;
 
     use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 
     use super::*;
 
     #[test]
-    #[ignore]
     fn test_handle_overlapping_shards() {
+        const KEYSPACE_ID: u32 = 42;
         let make_backup_shard = |tuple: (
             u64,  // shard_id
             u64,  // ver
-            &str, // start
-            &str, // end
+            &str, // start, "00" for start of keyspace
+            &str, // end, "99" for end of keyspace
         )|
          -> BackupShard {
             let mut shard = BackupShard::default();
             shard.region_id = tuple.0;
             shard.meta.ver = tuple.1;
-            shard.meta.range = ShardRange::new(tuple.2.as_bytes(), tuple.3.as_bytes());
-            shard.meta.inner_key_off = 0;
+            let outer_start = if tuple.2 == "00" {
+                ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID)
+            } else {
+                [
+                    ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID),
+                    tuple.2.as_bytes().to_vec(),
+                ]
+                .concat()
+            };
+            let outer_end = if tuple.3 == "99" {
+                ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID + 1)
+            } else {
+                [
+                    ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID),
+                    tuple.3.as_bytes().to_vec(),
+                ]
+                .concat()
+            };
+            shard.meta.range = ShardRange::new(&outer_start, &outer_end);
+            shard.meta.inner_key_off = 4;
             shard
         };
 
-        let get_leader_shards_by_ver =
+        let add_leader_shard =
             |leader_shards: &mut HashMap<IdVer, BackupShard>,
              _store_id: u64,
              shards: Vec<(u64, u64, &str, &str)>| {
                 for shard_tuple in shards {
                     let shard = make_backup_shard(shard_tuple);
-                    match leader_shards.entry(shard.id_ver()) {
-                        Entry::Occupied(mut o) => {
-                            if shard.ver() > o.get().ver() {
-                                o.insert(shard);
-                            }
-                        }
-                        Entry::Vacant(v) => {
-                            v.insert(shard);
-                        }
-                    }
+                    leader_shards.insert(shard.id_ver(), shard);
                 }
             };
 
         let cases = vec![
             (
-                vec![(1, 100, "00", "01")], // store0: Vec<(shard_id, ver, start, end)>
-                vec![(1, 100, "00", "01")], // store1
-                vec![(1, 100, "00", "01")], // store2
+                vec![(1, 100, "00", "99")], // Vec<(shard_id, ver, start, end)>
+                vec![(1, 100, "00", "99")],
+                vec![(1, 100, "00", "99")],
                 // expected: Option<Vec<(shard_id, ver, start,end)>>, None means error
-                Some(vec![(1, 100, "00", "01")]),
+                Some(vec![(1, 100, "00", "99")]),
             ),
             (
-                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
-                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
-                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
-                Some(vec![(1, 100, "00", "01"), (2, 200, "01", "02")]),
+                vec![(1, 100, "00", "01"), (2, 200, "01", "99")],
+                vec![(1, 100, "00", "01"), (2, 200, "01", "99")],
+                vec![(1, 100, "00", "01"), (2, 200, "01", "99")],
+                Some(vec![(1, 100, "00", "01"), (2, 200, "01", "99")]),
             ),
             (
-                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
-                vec![(1, 201, "00", "02")], // merge from shard 1 & 2
-                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
-                Some(vec![(1, 201, "00", "02")]),
+                vec![(1, 100, "00", "01"), (2, 200, "01", "99")],
+                vec![(1, 201, "00", "99")], // merge from shard 1 & 2
+                vec![(1, 100, "00", "01"), (2, 200, "01", "99")],
+                Some(vec![(1, 100, "00", "01"), (2, 200, "01", "99")]),
             ),
             (
-                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
-                vec![(2, 201, "00", "02")], // merge from shard 1 & 2
-                vec![(1, 100, "00", "01"), (2, 200, "01", "02")],
-                Some(vec![(2, 201, "00", "02")]),
+                vec![(1, 100, "00", "01"), (2, 200, "01", "99")],
+                vec![(2, 201, "00", "99")], // merge from shard 1 & 2
+                vec![(1, 100, "00", "01"), (2, 200, "01", "99")],
+                Some(vec![(1, 100, "00", "01"), (2, 200, "01", "99")]),
             ),
             (
-                vec![(1, 101, "00", "01"), (2, 101, "01", "02")], // split from shard 1
-                vec![(1, 100, "00", "02")],
-                vec![(1, 100, "00", "02")],
-                Some(vec![(1, 101, "00", "01"), (2, 101, "01", "02")]),
+                vec![(1, 101, "00", "01"), (2, 101, "01", "99")], // split from shard 1
+                vec![(1, 100, "00", "99")],
+                vec![(1, 100, "00", "99")],
+                Some(vec![(1, 100, "00", "99")]),
             ),
             (
                 vec![(2, 100, "01", "02")],
                 vec![(1, 100, "00", "01")],
-                vec![(3, 100, "02", "03")],
+                vec![(3, 100, "02", "99")],
                 Some(vec![
                     (1, 100, "00", "01"),
                     (2, 100, "01", "02"),
-                    (3, 100, "02", "03"),
+                    (3, 100, "02", "99"),
                 ]),
             ),
             (
                 vec![(1, 100, "00", "01")],
+
                 vec![(2, 100, "00", "02")], // error as overlapping with same ver
                 vec![(1, 100, "00", "01")],
                 None,
@@ -2758,9 +2772,9 @@ mod tests {
 
         for (case_idx, (store0, store1, store2, expected)) in cases.into_iter().enumerate() {
             let mut leader_shards = HashMap::default();
-            get_leader_shards_by_ver(&mut leader_shards, 0, store0);
-            get_leader_shards_by_ver(&mut leader_shards, 1, store1);
-            get_leader_shards_by_ver(&mut leader_shards, 2, store2);
+            add_leader_shard(&mut leader_shards, 0, store0);
+            add_leader_shard(&mut leader_shards, 1, store1);
+            add_leader_shard(&mut leader_shards, 2, store2);
 
             let res = BackupCluster::handle_overlapping_shards("", leader_shards);
             if let Some(expected) = expected {
@@ -2768,7 +2782,9 @@ mod tests {
                 let expected_leader_shards: HashMap<u64, BackupShard> =
                     HashMap::from_iter(expected.into_iter().map(|x| (x.0, make_backup_shard(x))));
 
-                let (leader_shards, sorted_shards) = res.unwrap();
+                let (leader_shards, sorted_shards) = res.unwrap_or_else(|err| {
+                    panic!("case: {}: {:?}", case_idx, err);
+                });
                 assert_eq!(
                     BTreeMap::from_iter(leader_shards.into_iter()),
                     BTreeMap::from_iter(expected_leader_shards.into_iter()),
