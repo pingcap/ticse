@@ -1284,15 +1284,15 @@ impl BackupCluster {
             }
         }
 
-        let (mut leader_shards, mut sorted_shards_id) =
+        let (mut intact_shards, mut sorted_shards_id) =
             Self::handle_overlapping_shards(self.tag(), leader_shards)?;
         info!(
-            "{}: leader shard cnt {}, sorted shards cnt {}",
+            "{}: intact shard cnt {}, sorted shards cnt {}",
             self.tag(),
-            leader_shards.len(),
+            intact_shards.len(),
             sorted_shards_id.len()
         );
-        self.shards = mem::take(&mut leader_shards);
+        self.shards = mem::take(&mut intact_shards);
         self.sorted_shards = mem::take(&mut sorted_shards_id);
         debug!(
             "Keyspace {} BackupCluster.load_shards: {:?}",
@@ -1470,7 +1470,7 @@ impl BackupCluster {
         tag: &str,
         mut leader_shards: HashMap<IdVer, BackupShard>,
     ) -> Result<(
-        HashMap<u64, BackupShard>, // leader_shards
+        HashMap<u64, BackupShard>, // intact_shards
         Vec<u64>,                  // Vec<shard_id> sorted by BackupShard.start()
     )> {
         let mut shards_map: HashMap<InnerKey<'_>, Vec<&BackupShard>> = HashMap::default();
@@ -1480,20 +1480,17 @@ impl BackupCluster {
                 .or_default()
                 .push(shard);
         }
-        // Greedily try smaller version first to have less chance to truncate ts, and
-        // make result determined.
+        // Increasingly sort as `find_intact_shards` will try the last shard first.
         for shards in shards_map.values_mut() {
             shards.sort_by(|a, b| a.ver().cmp(&b.ver()));
         }
-        let mut res: Vec<IdVer> = vec![];
-        if !Self::find_neighbor_shard(&shards_map, InnerKey::from_inner_buf(b""), &mut res) {
+        let Some(intact_shards) = Self::find_intact_shards(&shards_map) else {
             error!("{}: shards not intact for keyspace", tag; "shards" => ?shards_map);
             return Err(box_err!("shards not intact for keyspace"));
-        }
-
+        };
         let mut shards: HashMap<u64, BackupShard> = HashMap::default();
         let mut sorted_shards: Vec<u64> = vec![];
-        for id_ver in res {
+        for id_ver in intact_shards {
             let shard = leader_shards.remove(&id_ver).unwrap();
             shards.insert(id_ver.id, shard);
             sorted_shards.push(id_ver.id);
@@ -1502,27 +1499,39 @@ impl BackupCluster {
         Ok((shards, sorted_shards))
     }
 
-    fn find_neighbor_shard(
+    // Consider as a DAG, where the start/end keys are the nodes, and the shards are
+    // the edges.
+    fn find_intact_shards(
         shards_map: &HashMap<InnerKey<'_>, Vec<&BackupShard>>,
-        start_key: InnerKey<'_>,
-        res: &mut Vec<IdVer>,
-    ) -> bool {
-        let Some(shards) = shards_map.get(&start_key) else {
-            return false;
-        };
-        for shard in shards {
-            if shard.inner_end().deref() == GLOBAL_SHARD_END_KEY {
-                res.push(shard.id_ver());
-                return true;
-            } else {
-                res.push(shard.id_ver());
-                if Self::find_neighbor_shard(shards_map, shard.inner_end(), res) {
-                    return true;
-                }
-                res.pop();
+    ) -> Option<Vec<IdVer>> {
+        let shards = shards_map.get(&InnerKey::default())?;
+
+        let mut stack: Vec<&BackupShard> = Vec::with_capacity(shards_map.len());
+        stack.extend(shards);
+        let mut res: Vec<IdVer> = Vec::with_capacity(shards_map.len());
+        let mut visited: HashSet<InnerKey<'_>> = HashSet::default();
+
+        while !stack.is_empty() {
+            let curr = stack.pop().unwrap();
+
+            let next_key = curr.inner_end();
+            if next_key.deref() == GLOBAL_SHARD_END_KEY {
+                res.push(curr.id_ver());
+                return Some(res);
             }
+
+            if !visited.contains(&next_key) {
+                if let Some(shards) = shards_map.get(&next_key) {
+                    stack.extend(shards);
+                    res.push(curr.id_ver());
+                    visited.insert(next_key);
+                    continue;
+                }
+            }
+
+            res.pop();
         }
-        false
+        None
     }
 
     fn preprocess_shard(
@@ -1646,6 +1655,8 @@ impl BackupCluster {
         Ok(has_new_peer)
     }
 
+    // Not necessary as `find_intact_shards` already check the shards.
+    // TODO: remove when `find_intact_shards` is stable.
     fn verify_shards(&self) -> Result<()> {
         debug_assert!(!self.sorted_shards.is_empty());
         if self.is_full_range() {
@@ -2728,19 +2739,19 @@ mod tests {
                 vec![(1, 100, "00", "01"), (2, 200, "01", "99")],
                 vec![(1, 201, "00", "99")], // merge from shard 1 & 2
                 vec![(1, 100, "00", "01"), (2, 200, "01", "99")],
-                Some(vec![(1, 100, "00", "01"), (2, 200, "01", "99")]),
+                Some(vec![(1, 201, "00", "99")]),
             ),
             (
                 vec![(1, 100, "00", "01"), (2, 200, "01", "99")],
                 vec![(2, 201, "00", "99")], // merge from shard 1 & 2
                 vec![(1, 100, "00", "01"), (2, 200, "01", "99")],
-                Some(vec![(1, 100, "00", "01"), (2, 200, "01", "99")]),
+                Some(vec![(2, 201, "00", "99")]),
             ),
             (
                 vec![(1, 101, "00", "01"), (2, 101, "01", "99")], // split from shard 1
                 vec![(1, 100, "00", "99")],
                 vec![(1, 100, "00", "99")],
-                Some(vec![(1, 100, "00", "99")]),
+                Some(vec![(1, 101, "00", "01"), (2, 101, "01", "99")]),
             ),
             (
                 vec![(2, 100, "01", "02")],
@@ -2753,20 +2764,49 @@ mod tests {
                 ]),
             ),
             (
-                vec![(1, 100, "00", "01")],
-
-                vec![(2, 100, "00", "02")], // error as overlapping with same ver
-                vec![(1, 100, "00", "01")],
-                None,
+                vec![(1, 100, "00", "99")],
+                vec![(1, 100, "00", "99")],
+                vec![(1, 101, "01", "99")],
+                Some(vec![(1, 100, "00", "99")]),
+            ),
+            (
+                vec![(1, 100, "00", "99")],
+                vec![(1, 100, "00", "99")],
+                vec![(1, 101, "00", "01")],
+                Some(vec![(1, 100, "00", "99")]),
+            ),
+            (
+                vec![(1, 102, "00", "01"), (2, 102, "01", "02")],
+                vec![(1, 101, "00", "01")], // "01" is visited.
+                vec![(1, 100, "00", "99")],
+                Some(vec![(1, 100, "00", "99")]),
             ),
             #[cfg_attr(rustfmt, rustfmt_skip)]
             (
-                vec![(1, 100, "00", "01"), (2, 100, "01", "03"), (3, 100, "03", "04"), (4, 100, "04", "06"), (7, 102, "06", "07"), (8, 102, "07", "08")],
-                vec![(1, 100, "00", "01"), (2, 101, "01", "02"), (3, 101, "02", "04"), (4, 100, "04", "05"), (5, 100, "05", "08")],
+                vec![(1, 100, "00", "01"), (2, 100, "01", "03"), (3, 100, "03", "04"), (4, 100, "04", "06"), (7, 102, "06", "07"), (8, 102, "07", "99")],
+                vec![(1, 100, "00", "01"), (2, 101, "01", "02"), (3, 101, "02", "04"), (4, 100, "04", "05"), (5, 100, "05", "99")],
                 vec![(1, 100, "00", "01"), (2, 100, "01", "03"), (3, 100, "03", "04"), (5, 101, "04", "06"), (6, 101, "06", "07")],
                 Some(vec![
-                    (1, 100, "00", "01"), (2, 101, "01", "02"), (3, 101, "02", "04"), (5, 101, "04", "06"), (7, 102, "06", "07"), (8, 102, "07", "08"),
+                    (1, 100, "00", "01"), (2, 101, "01", "02"), (3, 101, "02", "04"), (5, 101, "04", "06"), (7, 102, "06", "07"), (8, 102, "07", "99"),
                 ]),
+            ),
+            (
+                vec![(1, 100, "00", "01")],
+                vec![(2, 100, "00", "02")],
+                vec![(1, 100, "00", "01")],
+                None,
+            ),
+            (
+                vec![(1, 100, "01", "02")],
+                vec![(1, 100, "01", "02")],
+                vec![(1, 100, "01", "02")],
+                None,
+            ),
+            (
+                vec![(1, 100, "01", "99")],
+                vec![(1, 100, "01", "99")],
+                vec![(1, 100, "01", "99")],
+                None,
             ),
         ];
 
