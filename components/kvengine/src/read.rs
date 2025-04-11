@@ -31,9 +31,9 @@ use crate::{
     table::{
         blobtable::blobtable::BlobPrefetcher,
         columnar::{
-            filter::TableScanCtx, ColumnarConcatReader, ColumnarMergeReader, ColumnarMvccReader,
-            ColumnarReader, ColumnarRowTableReader, ColumnarTableReader, Schema, SchemaBuf,
-            SchemaFile, HANDLE_COL_ID,
+            filter::TableScanCtx, ColumnarConcatReader, ColumnarFile, ColumnarMergeReader,
+            ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader, ColumnarTableReader,
+            Schema, SchemaBuf, SchemaFile, HANDLE_COL_ID,
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         sstable::SsTable,
@@ -1548,7 +1548,6 @@ impl SnapAccessCore {
     }
 
     /// Get IA segments which are in DFS. Used to prefetch in parallel.
-    // TODO: Support columnar tables
     pub fn get_ia_remote_segments(
         &self,
         outer_range: (&[u8], &[u8]),

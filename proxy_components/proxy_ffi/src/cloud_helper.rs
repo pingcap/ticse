@@ -383,6 +383,7 @@ impl CloudHelper {
             Ok(Ok(snap)) => {
                 match CloudColumnarReader::new(
                     snap,
+                    self.ia_ctx.clone(),
                     table_id,
                     ranges,
                     columns,
@@ -723,6 +724,7 @@ pub struct CloudColumnarReader {
 impl CloudColumnarReader {
     pub fn new(
         snap_access: SnapAccess,
+        ia_ctx: IaCtx,
         table_id: i64,
         ranges: Vec<tipb::KeyRange>,
         columns: &[ColumnInfo],
@@ -803,6 +805,13 @@ impl CloudColumnarReader {
             serialize_cost: 0.0,
         };
         futures::executor::block_on(reader.update_range_handle());
+        if let IaCtx::Enabled(ia_mgr, _) = &ia_ctx {
+            futures::executor::block_on(reader.reader.prefetch_ia_remote_segments(
+                &reader.tag,
+                &ia_mgr,
+                snap_access.get_keyspace_id(),
+            ));
+        }
         Ok(reader)
     }
 
