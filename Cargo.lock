@@ -8929,7 +8929,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.3.0"
-source = "git+https://github.com/pingyu/client-rust.git?branch=grpc-decode-msg-len#b545f253aef2a97b67ef8c645d24a4621fbb34b7"
+source = "git+https://github.com/tikv/client-rust.git?branch=cse#1aebfa56ad4678cf08121e264cbd623c0a7b6582"
 dependencies = [
  "async-recursion 0.3.2",
  "async-trait",
