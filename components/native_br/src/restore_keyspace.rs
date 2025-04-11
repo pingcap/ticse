@@ -318,10 +318,11 @@ pub fn restore_keyspace(
     let resolved_locks = runtime.block_on(lock_resolver.resolve_locks())?;
     cluster.add_shards_need_flush(&resolved_locks.resolved_shards);
     step!(
-        "Keyspace {keyspace_tag} resolve {} locks / {} lock_txn_files of shards {:?}",
+        "Keyspace {keyspace_tag} resolve {} locks / {} lock_txn_files of shards {:?} min resolved ts {:?}",
         resolved_locks.total_normal_locks_cnt,
         resolved_locks.total_lock_txn_files_cnt,
-        resolved_locks.resolved_shards
+        resolved_locks.resolved_shards,
+        resolved_locks.resolved_ts,
     );
 
     // Trigger initial flush & flush mem-table to S3
