@@ -47,7 +47,7 @@ use crate::{
 };
 
 const DEFAULT_TIMEOUT: ReadableDuration = ReadableDuration::secs(5);
-const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 16 * 1024 * 1024; // 16MB
+const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 32 * 1024 * 1024; // 32MB
 const KEYSPACE_REFRESH_INTERVAL: ReadableDuration = ReadableDuration::secs(30);
 const SCHEMA_REFRESH_THRESHOLD: u64 = 256 * 1024 * 1024;
 
@@ -957,7 +957,7 @@ impl SchemaManagerCore {
     }
 }
 
-const SCAN_BATCH_SIZE: u32 = 1024;
+const SCAN_BATCH_SIZE: u32 = 4096;
 
 #[async_trait]
 impl schema::KvScanner for SchemaManager {
