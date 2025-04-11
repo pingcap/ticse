@@ -1474,7 +1474,7 @@ impl BackupCluster {
     /// merge.
     fn handle_overlapping_shards(
         tag: &str,
-        leader_shards: HashMap<IdVer, BackupShard>,
+        mut leader_shards: HashMap<IdVer, BackupShard>,
     ) -> Result<(
         HashMap<u64, BackupShard>, // intact_shards
         Vec<u64>,                  // Vec<shard_id> sorted by BackupShard.start()
@@ -1494,15 +1494,12 @@ impl BackupCluster {
             error!("{}: shards not intact for keyspace", tag; "shards" => ?shards_map);
             return Err(box_err!("shards not intact for keyspace"));
         };
+        info!("{}: intact shards: {:?}", tag, intact_shards); // TODO: debug log.
         let mut shards: HashMap<u64, BackupShard> = HashMap::default();
         let mut sorted_shards: Vec<u64> = vec![];
-        for &id_ver in &intact_shards {
-            let shard = leader_shards.get(&id_ver).unwrap_or_else(|| {
-                panic!("shard not found: id_ver: {}, leader_shards: {:?}, shards_map: {:?}, intact_shards: {:?}",
-                       id_ver, leader_shards, shards_map, intact_shards
-                )
-            });
-            shards.insert(id_ver.id, shard.clone());
+        for id_ver in intact_shards {
+            let shard = leader_shards.remove(&id_ver).unwrap();
+            shards.insert(id_ver.id, shard);
             sorted_shards.push(id_ver.id);
         }
 
