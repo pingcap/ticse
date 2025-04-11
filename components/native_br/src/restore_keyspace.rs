@@ -1455,7 +1455,7 @@ impl BackupCluster {
                     has_new_peer = true;
                 }
 
-                if shard.id_ver() != id_ver {
+                if shard.ver() != id_ver.ver {
                     ver_changed.push(id_ver);
                 }
             }
