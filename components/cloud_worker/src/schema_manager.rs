@@ -957,6 +957,8 @@ impl SchemaManagerCore {
     }
 }
 
+const SCAN_BATCH_SIZE: u32 = 1024;
+
 #[async_trait]
 impl schema::KvScanner for SchemaManager {
     async fn scan(
@@ -973,14 +975,13 @@ impl schema::KvScanner for SchemaManager {
             .txn_client
             .snapshot(start_ts, TransactionOptions::new_pessimistic());
 
-        const BATCH_SIZE: u32 = 10240;
         let mut pairs = Vec::new();
         let mut current_key = start.to_vec();
 
         loop {
             let scan_range: BoundRange = (current_key.clone()..end.to_vec()).into();
             let batch: Vec<KvPair> = snapshot
-                .scan(scan_range, BATCH_SIZE)
+                .scan(scan_range, SCAN_BATCH_SIZE)
                 .await
                 .map_err(|e| e.to_string())?
                 .collect();
@@ -995,7 +996,7 @@ impl schema::KvScanner for SchemaManager {
             for KvPair(key, val) in batch {
                 pairs.push((key.into(), val));
             }
-            if batch_len < BATCH_SIZE as usize {
+            if batch_len < SCAN_BATCH_SIZE as usize {
                 // end of scan, no need to continue
                 break;
             }
