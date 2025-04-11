@@ -51,13 +51,13 @@ pub struct ResolvedLocks {
     pub total_normal_locks_cnt: usize,
     pub total_lock_txn_files_cnt: usize, // Number of lock txn files resolved.
     pub resolved_shards: Vec<u64>,       // The shards that have locks which are resolved.
-    pub resolved_ts: MaxResolvedTS,
+    pub resolved_ts: MaxResolvedTs,
 }
 
 #[derive(Default)]
 pub struct ShardResolvedLocks {
     pub total_resolved_locks: usize,
-    pub max_resolved_ts: MaxResolvedTS,
+    pub max_resolved_ts: MaxResolvedTs,
 }
 
 impl ShardResolvedLocks {
@@ -66,7 +66,7 @@ impl ShardResolvedLocks {
     }
 }
 
-type MaxResolvedTS = Option<Reverse<u64>>;
+type MaxResolvedTs = Option<Reverse<u64>>;
 
 impl LockResolver {
     pub fn new(
@@ -102,7 +102,7 @@ impl LockResolver {
             total_normal_locks_cnt: 0,
             total_lock_txn_files_cnt: 0,
             resolved_shards: vec![],
-            resolved_ts: MaxResolvedTS::default(),
+            resolved_ts: MaxResolvedTs::default(),
         };
         let shards = self.shards.clone();
         let mut js = tokio::task::JoinSet::new();
@@ -157,7 +157,7 @@ impl LockResolver {
     ) -> Result<(
         usize,         // normal_locks_cnt
         usize,         // txn_file_locks_cnt
-        MaxResolvedTS, // max_resolved_ts
+        MaxResolvedTs, // max_resolved_ts
     )> {
         // Resolve txn file locks first. Otherwise, txn file locks will be met during
         // resolving normal locks.
