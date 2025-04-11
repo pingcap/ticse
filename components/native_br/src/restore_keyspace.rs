@@ -3,6 +3,7 @@
 use std::{
     borrow::Cow,
     cmp,
+    collections::hash_map::Entry,
     default::Default,
     fmt, mem,
     ops::Deref,
@@ -1527,10 +1528,10 @@ impl BackupCluster {
                 return Some(edges);
             }
 
-            if !visited.contains_key(&next_key) {
+            if let Entry::Vacant(e) = visited.entry(next_key) {
                 if let Some(shards) = shards_map.get(&next_key) {
                     stack.extend(shards);
-                    visited.insert(next_key, curr);
+                    e.insert(curr);
                     continue;
                 }
             }
