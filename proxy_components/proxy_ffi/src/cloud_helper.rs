@@ -932,7 +932,6 @@ impl CloudColumnarReader {
         let mut data = vec![];
         let col_info = self.schema.find_column_by_id(col_id).unwrap();
         if col_info.get_pk_handle() {
-            info!("read_column, col_id: {}, col_info: {:?}", col_id, col_info);
             self.block.get_handle_buf().serialize_for_tiflash(
                 &mut data,
                 col_info.get_tp() as i32,
@@ -940,7 +939,6 @@ impl CloudColumnarReader {
                 col_info.get_column_len() as usize,
             );
         } else {
-            info!("read_column, col_id: {}, col_info: {:?}", col_id, col_info);
             self.block.get_column(col_id).serialize_for_tiflash(
                 &mut data,
                 col_info.get_tp() as i32,
