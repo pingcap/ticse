@@ -157,6 +157,10 @@ impl ColumnarTableReader {
             columns_readers,
         }
     }
+
+    pub fn get_file(&self) -> Arc<dyn File> {
+        self.handle_reader.pack_loader.file.clone()
+    }
 }
 
 #[async_trait]
@@ -288,31 +292,22 @@ impl ColumnarReader for ColumnarTableReader {
 
     fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
         let mut col_idents = vec![];
+        let file = self.get_file();
         // handle segment
-        let (start_off, end_off) = self.handle_reader.col_meta.pack_offsets.get(0);
-        let (idents, count) = self
-            .handle_reader
-            .pack_loader
-            .file
-            .get_remote_segments(start_off as u64, end_off as u64)?;
+        let (start_off, _) = self.handle_reader.col_meta.pack_offsets.get(0);
+        let (idents, count) = file.get_remote_segments(start_off as u64, start_off as u64 + 1)?;
         assert_eq!(count, 1);
         col_idents.extend(idents);
         // version segment
-        let (start_off, end_off) = self.version_reader.col_meta.pack_offsets.get(0);
-        let (idents, count) = self
-            .version_reader
-            .pack_loader
-            .file
-            .get_remote_segments(start_off as u64, end_off as u64)?;
+        let (start_off, _) = self.version_reader.col_meta.pack_offsets.get(0);
+        let (idents, count) = file.get_remote_segments(start_off as u64, start_off as u64 + 1)?;
         assert_eq!(count, 1);
         col_idents.extend(idents);
         // column segments
         for col in &self.columns_readers {
-            let (start_off, end_off) = col.col_meta.pack_offsets.get(0);
-            let (idents, count) = col
-                .pack_loader
-                .file
-                .get_remote_segments(start_off as u64, end_off as u64)?;
+            let (start_off, _) = col.col_meta.pack_offsets.get(0);
+            let (idents, count) =
+                file.get_remote_segments(start_off as u64, start_off as u64 + 1)?;
             assert_eq!(count, 1);
             col_idents.extend(idents);
         }
@@ -727,9 +722,9 @@ impl ColumnarMvccReader {
     ) -> crate::table::Result<Option<f64>> {
         let (idents, total_segments) = self.src.get_remote_segments()?;
         if idents.is_empty() {
-            return Ok(None);
+            // No need to prefetch, return 1.0 cache hit.
+            return Ok(Some(1.0));
         }
-        info!("{} prefetch_ia_remote_segments: {:?}", tag, idents);
 
         let _enter = ia_mgr.enter_runtime();
         let mut tasks = vec![];

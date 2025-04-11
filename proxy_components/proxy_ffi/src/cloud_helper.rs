@@ -58,6 +58,10 @@ use txn_types::{Key, WriteType};
 
 use crate::{
     interfaces_ffi::{BaseBuffView, EngineIteratorSeekType},
+    metrics::{
+        COLUMNAR_FETCH_SNAPSHOT_HISTOGRAM, COLUMNAR_FETCH_SNAPSHOT_RETRY_COUNTER,
+        COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM, COLUMNAR_PREFETCH_HISTOGRAM,
+    },
     RaftStoreProxyEngineTrait,
 };
 
@@ -392,7 +396,9 @@ impl CloudHelper {
                     start_ts,
                 ) {
                     Ok(reader) => {
-                        info!("make columnar reader"; "shard_id" => shard_id, "shard_ver" => shard_ver, "table_id" => table_id, "cost" => start.saturating_elapsed_secs());
+                        let elapsed = start.saturating_elapsed_secs();
+                        info!("make columnar reader"; "shard_id" => shard_id, "shard_ver" => shard_ver, "table_id" => table_id, "cost" => elapsed);
+                        COLUMNAR_FETCH_SNAPSHOT_HISTOGRAM.observe(elapsed);
                         Ok(reader)
                     }
                     Err(err) => {
@@ -460,6 +466,7 @@ async fn request_snapshot_from_leader(
                     );
                     last_err = Some(e);
                     pd_client.evict_region_cache(shard_id);
+                    COLUMNAR_FETCH_SNAPSHOT_RETRY_COUNTER.inc();
                     tokio::time::sleep(next_delay).await;
                     continue;
                 }
@@ -524,6 +531,7 @@ async fn request_snapshot_from_leader(
                 // region maybe merged and destroyed, set leader_changed and get region from pd.
                 leader_changed = true;
                 pd_client.evict_region_cache(shard_id);
+                COLUMNAR_FETCH_SNAPSHOT_RETRY_COUNTER.inc();
                 tokio::time::sleep(next_delay).await;
             }
         }
@@ -782,7 +790,7 @@ impl CloudColumnarReader {
         let table_schema = schema_file.get_table(table_id).unwrap();
         let mut columns = columns.to_vec();
         columns.retain(|c| !c.get_pk_handle() && c.get_column_id() != HANDLE_COL_ID as i64);
-        let mut schema_buf = SchemaBuf::new(
+        let schema_buf = SchemaBuf::new(
             table_id,
             table_schema.handle_column.clone(),
             table_schema.version_column.clone(),
@@ -804,14 +812,20 @@ impl CloudColumnarReader {
             read_block_cost: 0.0,
             serialize_cost: 0.0,
         };
-        futures::executor::block_on(reader.update_range_handle());
         if let IaCtx::Enabled(ia_mgr, _) = &ia_ctx {
-            futures::executor::block_on(reader.reader.prefetch_ia_remote_segments(
+            let start = Instant::now_coarse();
+            let prefetch = futures::executor::block_on(reader.reader.prefetch_ia_remote_segments(
                 &reader.tag,
                 &ia_mgr,
                 snap_access.get_keyspace_id(),
-            ));
+            ))
+            .map_err(|e| {
+                crate::Error::Other(format!("prefetch_ia_remote_segments failed: {:?}", e))
+            })?;
+            COLUMNAR_PREFETCH_HISTOGRAM.observe(start.saturating_elapsed_secs());
+            COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM.observe(prefetch.unwrap_or(1.0) * 100.0);
         }
+        futures::executor::block_on(reader.update_range_handle());
         Ok(reader)
     }
 
@@ -864,10 +878,6 @@ impl CloudColumnarReader {
     ) -> kvengine::table::Result<usize> {
         loop {
             let read_count = self.reader.read_block(&mut self.block, read_limit).await?;
-            info!(
-                "{} read_block_with_range, read_count: {}, read_limit: {}",
-                self.tag, read_count, read_limit
-            );
             if read_count > 0 {
                 return Ok(read_count);
             }
