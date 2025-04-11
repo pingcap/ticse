@@ -1284,11 +1284,11 @@ impl BackupCluster {
             }
         }
 
-        let (mut intact_shards, mut sorted_shards_id) =
+        let (intact_shards, sorted_shards_id) =
             Self::handle_overlapping_shards(self.tag(), leader_shards)?;
         info!("{}: shards cnt {}", self.tag(), intact_shards.len());
-        self.shards = mem::take(&mut intact_shards);
-        self.sorted_shards = mem::take(&mut sorted_shards_id);
+        self.shards = intact_shards;
+        self.sorted_shards = sorted_shards_id;
         debug!(
             "Keyspace {} BackupCluster.load_shards: {:?}",
             self.tag(),
@@ -1397,7 +1397,6 @@ impl BackupCluster {
         bool,                        // has_new_peer
     )> {
         let shards_cnt = all_shards.values().map(|x| x.len()).sum::<usize>() / REPLICAS;
-        // shard_peers: shard_id -> Vec<(store_id, BackupShard)>
         let mut shard_peers: HashMap<IdVer, Vec<BackupShard>> = HashMap::with_capacity(shards_cnt);
 
         for shard in all_shards.into_values().flatten() {
@@ -1463,7 +1462,7 @@ impl BackupCluster {
     /// merge.
     fn handle_overlapping_shards(
         tag: &str,
-        mut leader_shards: HashMap<IdVer, BackupShard>,
+        leader_shards: HashMap<IdVer, BackupShard>,
     ) -> Result<(
         HashMap<u64, BackupShard>, // intact_shards
         Vec<u64>,                  // Vec<shard_id> sorted by BackupShard.start()
@@ -1485,9 +1484,13 @@ impl BackupCluster {
         };
         let mut shards: HashMap<u64, BackupShard> = HashMap::default();
         let mut sorted_shards: Vec<u64> = vec![];
-        for id_ver in intact_shards {
-            let shard = leader_shards.remove(&id_ver).unwrap();
-            shards.insert(id_ver.id, shard);
+        for &id_ver in &intact_shards {
+            let shard = leader_shards.get(&id_ver).unwrap_or_else(|| {
+                panic!("shard not found: id_ver: {}, leader_shards: {:?}, shards_map: {:?}, intact_shards: {:?}",
+                       id_ver, leader_shards, shards_map, intact_shards
+                )
+            });
+            shards.insert(id_ver.id, shard.clone());
             sorted_shards.push(id_ver.id);
         }
 
@@ -1503,26 +1506,34 @@ impl BackupCluster {
 
         let mut stack: Vec<&BackupShard> = Vec::with_capacity(shards_map.len());
         stack.extend(shards);
-        let mut candidates: Vec<IdVer> = Vec::with_capacity(shards_map.len());
-        let mut visited: HashSet<InnerKey<'_>> = HashSet::default();
+        let mut visited: HashMap<InnerKey<'_>, &BackupShard> = HashMap::default();
 
         while let Some(curr) = stack.pop() {
             let next_key = curr.inner_end();
             if next_key.deref() == GLOBAL_SHARD_END_KEY {
-                candidates.push(curr.id_ver());
-                return Some(candidates);
+                let mut edges = vec![];
+                let mut curr = curr;
+                loop {
+                    edges.push(curr.id_ver());
+                    let prev_key = curr.inner_start();
+                    if prev_key.is_empty() {
+                        break;
+                    } else {
+                        curr = *visited.get(&prev_key).unwrap()
+                    }
+                }
+
+                edges.reverse();
+                return Some(edges);
             }
 
-            if !visited.contains(&next_key) {
+            if !visited.contains_key(&next_key) {
                 if let Some(shards) = shards_map.get(&next_key) {
                     stack.extend(shards);
-                    candidates.push(curr.id_ver());
-                    visited.insert(next_key);
+                    visited.insert(next_key, curr);
                     continue;
                 }
             }
-
-            candidates.pop();
         }
         None
     }
@@ -2773,6 +2784,12 @@ mod tests {
                 vec![(1, 101, "00", "01")], // "01" is visited.
                 vec![(1, 100, "00", "99")],
                 Some(vec![(1, 100, "00", "99")]),
+            ),
+            (
+                vec![(1, 100, "00", "01"), (2, 100, "01", "99")],
+                vec![(2, 101, "01", "02"), (3, 101, "02", "03")],
+                vec![(2, 101, "01", "02"), (3, 102, "02", "04")],
+                Some(vec![(1, 100, "00", "01"), (2, 100, "01", "99")]),
             ),
             #[cfg_attr(rustfmt, rustfmt_skip)]
             (
