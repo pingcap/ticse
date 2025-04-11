@@ -143,7 +143,7 @@ impl Collation {
 
     /// Parse from collation name.
     ///
-    /// Must be consistency with `from_i32`.
+    /// Must be consistent with `from_i32`.
     ///
     /// Find the name from `Collactions`, https://github.com/tidbcloud/tidb-cse/blob/release-7.5-keyspace/pkg/parser/mysql/charset.go.
     pub fn from_name(name: &str) -> Result<Self, DataTypeError> {
