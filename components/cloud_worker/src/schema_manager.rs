@@ -47,7 +47,7 @@ use crate::{
 };
 
 const DEFAULT_TIMEOUT: ReadableDuration = ReadableDuration::secs(5);
-const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 16 * 1024 * 1024; // 16MB
+const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 32 * 1024 * 1024; // 32MB
 const KEYSPACE_REFRESH_INTERVAL: ReadableDuration = ReadableDuration::secs(30);
 const SCHEMA_REFRESH_THRESHOLD: u64 = 256 * 1024 * 1024;
 
@@ -957,7 +957,7 @@ impl SchemaManagerCore {
     }
 }
 
-const SCAN_BATCH_SIZE: u32 = 1024;
+const SCAN_BATCH_SIZE: u32 = 4096;
 
 #[async_trait]
 impl schema::KvScanner for SchemaManager {
@@ -977,14 +977,22 @@ impl schema::KvScanner for SchemaManager {
 
         let mut pairs = Vec::new();
         let mut current_key = start.to_vec();
-
+        let mut batch_size = SCAN_BATCH_SIZE;
         loop {
             let scan_range: BoundRange = (current_key.clone()..end.to_vec()).into();
-            let batch: Vec<KvPair> = snapshot
-                .scan(scan_range, SCAN_BATCH_SIZE)
-                .await
-                .map_err(|e| e.to_string())?
-                .collect();
+            let batch: Vec<KvPair> = match snapshot.scan(scan_range, batch_size).await {
+                Ok(batch) => batch.collect(),
+                Err(e) if is_grpc_out_of_range_err(&e) => {
+                    // The response is too big to decode.
+                    warn!("schema manager: scan response too big: {:?}", e; "batch_size" => batch_size);
+                    batch_size /= 2;
+                    if batch_size == 0 {
+                        return Err(format!("kv scan: {e:?}"));
+                    }
+                    continue;
+                }
+                Err(e) => return Err(format!("kv scan: {e:?}")),
+            };
             let batch_len = batch.len();
             if batch_len == 0 {
                 // end of scan
@@ -996,13 +1004,22 @@ impl schema::KvScanner for SchemaManager {
             for KvPair(key, val) in batch {
                 pairs.push((key.into(), val));
             }
-            if batch_len < SCAN_BATCH_SIZE as usize {
+            if batch_len < batch_size as usize {
                 // end of scan, no need to continue
                 break;
             }
+
+            batch_size = SCAN_BATCH_SIZE.min(batch_size + batch_size);
         }
 
         Ok(pairs)
+    }
+}
+
+fn is_grpc_out_of_range_err(err: &tikv_client::Error) -> bool {
+    match err {
+        tikv_client::Error::GrpcAPI(status) => status.code() == tonic::Code::OutOfRange,
+        _ => false,
     }
 }
 
