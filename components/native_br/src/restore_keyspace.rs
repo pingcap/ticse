@@ -1439,7 +1439,8 @@ impl BackupCluster {
         }
 
         let mut has_new_peer = false;
-        for shard in leader_shards.values_mut() {
+        let mut ver_changed = vec![];
+        for (&id_ver, shard) in leader_shards.iter_mut() {
             // Preprocess if needed.
             if shard.raft_state.get_commit() > shard.raft_state.get_last_preprocessed_index() {
                 info!(
@@ -1453,8 +1454,18 @@ impl BackupCluster {
                 if self.preprocess_shard(rf_engine, shard)? {
                     has_new_peer = true;
                 }
+
+                if shard.id_ver() != id_ver {
+                    ver_changed.push(id_ver);
+                }
             }
         }
+
+        for id_ver in ver_changed {
+            let shard = leader_shards.remove(&id_ver).unwrap();
+            leader_shards.insert(shard.id_ver(), shard);
+        }
+
         Ok((leader_shards, has_new_peer))
     }
 
