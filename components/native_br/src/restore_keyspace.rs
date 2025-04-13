@@ -771,7 +771,11 @@ impl BackupCluster {
         let fetch_wal_timeout = restore_conf.timeout_fetch_wal.0;
 
         let is_error_can_tolerate = |err: &Error| -> bool {
-            if matches!(err, Error::RfengineHttpRequestError(_)) {
+            if matches!(
+                err,
+                Error::RfengineHttpRequestError(_)
+                    | Error::PdError(pd_client::Error::StoreTombstone(_))
+            ) {
                 true
             } else if !restore_conf.strict_tolerate {
                 crate::metrics::NATIVE_BR_RESTORE_ERROR
