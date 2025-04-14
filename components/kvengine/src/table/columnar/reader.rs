@@ -291,27 +291,20 @@ impl ColumnarReader for ColumnarTableReader {
     }
 
     fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
-        let mut col_idents = vec![];
         let file = self.get_file();
+        let mut ranges = vec![];
         // handle segment
         let (start_off, _) = self.handle_reader.col_meta.pack_offsets.get(0);
-        let (idents, count) = file.get_remote_segments(start_off as u64, start_off as u64 + 1)?;
-        debug_assert_eq!(count, 1);
-        col_idents.extend(idents);
+        ranges.push((start_off as u64, start_off as u64 + 1));
         // version segment
         let (start_off, _) = self.version_reader.col_meta.pack_offsets.get(0);
-        let (idents, count) = file.get_remote_segments(start_off as u64, start_off as u64 + 1)?;
-        debug_assert_eq!(count, 1);
-        col_idents.extend(idents);
+        ranges.push((start_off as u64, start_off as u64 + 1));
         // column segments
         for col in &self.columns_readers {
             let (start_off, _) = col.col_meta.pack_offsets.get(0);
-            let (idents, count) =
-                file.get_remote_segments(start_off as u64, start_off as u64 + 1)?;
-            debug_assert_eq!(count, 1);
-            col_idents.extend(idents);
+            ranges.push((start_off as u64, start_off as u64 + 1));
         }
-        Ok((col_idents, self.columns_readers.len() + 2))
+        file.get_remote_segments(&ranges)
     }
 }
 
