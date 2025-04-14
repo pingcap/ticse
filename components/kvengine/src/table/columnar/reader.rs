@@ -296,19 +296,19 @@ impl ColumnarReader for ColumnarTableReader {
         // handle segment
         let (start_off, _) = self.handle_reader.col_meta.pack_offsets.get(0);
         let (idents, count) = file.get_remote_segments(start_off as u64, start_off as u64 + 1)?;
-        assert_eq!(count, 1);
+        debug_assert_eq!(count, 1);
         col_idents.extend(idents);
         // version segment
         let (start_off, _) = self.version_reader.col_meta.pack_offsets.get(0);
         let (idents, count) = file.get_remote_segments(start_off as u64, start_off as u64 + 1)?;
-        assert_eq!(count, 1);
+        debug_assert_eq!(count, 1);
         col_idents.extend(idents);
         // column segments
         for col in &self.columns_readers {
             let (start_off, _) = col.col_meta.pack_offsets.get(0);
             let (idents, count) =
                 file.get_remote_segments(start_off as u64, start_off as u64 + 1)?;
-            assert_eq!(count, 1);
+            debug_assert_eq!(count, 1);
             col_idents.extend(idents);
         }
         Ok((col_idents, self.columns_readers.len() + 2))
@@ -1110,8 +1110,8 @@ impl ColumnarReaderBuffer {
         self.block.handles.get_int_handle_value(self.row_idx)
     }
 
-    pub fn inner_reader(&self) -> &Box<dyn ColumnarReader> {
-        &self.reader
+    pub fn inner_reader(&self) -> &dyn ColumnarReader {
+        self.reader.as_ref()
     }
 
     pub fn reset(&mut self) {
