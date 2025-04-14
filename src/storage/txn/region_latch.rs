@@ -184,6 +184,10 @@ impl TxnFileLatch {
             deadline: lock.deadline,
         }
     }
+
+    fn deadline_exceeded(&self) -> bool {
+        self.deadline.is_some_and(|x| x.check().is_err())
+    }
 }
 
 impl RegionTxnLatch {
@@ -233,7 +237,7 @@ impl RegionTxnLatch {
         let waiting_tasks = std::mem::take(&mut self.waiting_tasks);
         let mut wakeup_list = vec![];
         for task in waiting_tasks.into_iter().skip(1) {
-            if task.txn_file.is_some() {
+            if task.txn_file.is_some() && !task.deadline_exceeded() {
                 if self.waiting_tasks.is_empty() && self.before_txn_cmd_count == 0 {
                     // Wake up the first txn task in waiting_tasks.
                     wakeup_list.push(WakeupTask::new(task.cid, task.deadline));
