@@ -31,9 +31,9 @@ use crate::{
     table::{
         blobtable::blobtable::BlobPrefetcher,
         columnar::{
-            filter::TableScanCtx, ColumnarConcatReader, ColumnarFile, ColumnarMergeReader,
-            ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader, ColumnarTableReader,
-            Schema, SchemaBuf, SchemaFile, HANDLE_COL_ID,
+            filter::TableScanCtx, ColumnarConcatReader, ColumnarMergeReader, ColumnarMvccReader,
+            ColumnarReader, ColumnarRowTableReader, ColumnarTableReader, Schema, SchemaBuf,
+            SchemaFile, HANDLE_COL_ID,
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         sstable::SsTable,
