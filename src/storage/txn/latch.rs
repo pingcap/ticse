@@ -7,6 +7,7 @@ use api_version::ApiV2;
 use crossbeam::utils::CachePadded;
 use kvengine::table::TxnFile;
 use parking_lot::{Mutex, MutexGuard};
+use tikv_util::deadline::Deadline;
 use txn_types::Key;
 
 const WAITING_LIST_SHRINK_SIZE: usize = 8;
@@ -125,11 +126,13 @@ pub struct Lock {
     pub txn_file: Option<TxnFile>,
 
     pub count_added: bool,
+
+    pub deadline: Option<Deadline>,
 }
 
 impl Lock {
     /// Creates a lock specifing all the required latches for a command.
-    pub fn new<'a, I>(mut keyspace_id: u32, keys: I) -> Lock
+    pub fn new<'a, I>(mut keyspace_id: u32, keys: I, deadline: Option<Deadline>) -> Lock
     where
         I: IntoIterator<Item = &'a Key>,
     {
@@ -171,6 +174,7 @@ impl Lock {
             start_ts: 0,
             checked_txn_cid: 0,
             count_added: false,
+            deadline,
         }
     }
 

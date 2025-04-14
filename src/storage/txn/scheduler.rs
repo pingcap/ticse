@@ -653,12 +653,15 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     fn fast_fail_wake_up(&self, task: WakeupTask) {
         debug_assert!(!task.in_waiting_list);
         let cid = task.cid;
-        let (tag, deadline) = {
-            let task_slot = self.inner.get_task_slot(cid);
-            let tctx = task_slot.get(&cid).unwrap_or_else(|| {
-                panic!("cid {} is not in the slot", cid);
-            });
-            (tctx.tag, tctx.task.as_ref().unwrap().cmd.deadline())
+        let (tag, deadline) = match task.deadline {
+            Some(deadline) => (CommandKind::unknown, deadline),
+            None => {
+                let task_slot = self.inner.get_task_slot(cid);
+                let tctx = task_slot.get(&cid).unwrap_or_else(|| {
+                    panic!("cid {} is not in the slot", cid);
+                });
+                (tctx.tag, tctx.task.as_ref().unwrap().cmd.deadline())
+            }
         };
 
         if let Err(e) = deadline.check() {
@@ -953,7 +956,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         keyspace_id: u32,
         entries: impl IntoIterator<Item = &'a Box<LockWaitEntry>>,
     ) -> Lock {
-        Lock::new(keyspace_id, entries.into_iter().map(|entry| &entry.key))
+        Lock::new(
+            keyspace_id,
+            entries.into_iter().map(|entry| &entry.key),
+            None,
+        )
     }
 
     /// Event handler for the request of waiting for lock

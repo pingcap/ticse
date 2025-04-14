@@ -6,29 +6,41 @@ use crossbeam::utils::CachePadded;
 use dashmap::DashMap;
 use kvengine::table::TxnFile;
 use parking_lot::{Mutex, MutexGuard};
+use tikv_util::deadline::Deadline;
 
 use crate::storage::txn::{latch::Latch, Lock};
 
-#[derive(PartialEq, Eq, Debug)]
+#[derive(Debug)]
 pub struct WakeupTask {
     pub cid: u64,
+    pub deadline: Option<Deadline>,
 
     /// When the task is not in waiting list, it can be dropped without try to
     /// release the latch.
     pub in_waiting_list: bool,
 }
 
+impl PartialEq for WakeupTask {
+    fn eq(&self, other: &Self) -> bool {
+        self.cid == other.cid && self.in_waiting_list == other.in_waiting_list
+    }
+}
+
+impl Eq for WakeupTask {}
+
 impl WakeupTask {
-    pub fn new(cid: u64) -> Self {
+    pub fn new(cid: u64, deadline: Option<Deadline>) -> Self {
         Self {
             cid,
+            deadline,
             in_waiting_list: true,
         }
     }
 
-    pub fn not_in_waiting_list(cid: u64) -> Self {
+    pub fn not_in_waiting_list(cid: u64, deadline: Option<Deadline>) -> Self {
         Self {
             cid,
+            deadline,
             in_waiting_list: false,
         }
     }
@@ -117,12 +129,13 @@ impl GlobalLatches {
         let mut wakeup_list = vec![];
         if let Some(txn_file_latch) = &guard.waiting_tasks.first() {
             let txn_latch_cid = txn_file_latch.cid;
+            let txn_latch_deadline = txn_file_latch.deadline;
             if txn_latch_cid == lock.checked_txn_cid {
                 guard.checked_txn_cmd_count -= 1;
             } else {
                 guard.before_txn_cmd_count -= 1;
                 if guard.before_txn_cmd_count == 0 {
-                    wakeup_list.push(WakeupTask::new(txn_latch_cid));
+                    wakeup_list.push(WakeupTask::new(txn_latch_cid, txn_latch_deadline));
                 }
             }
         } else {
@@ -134,7 +147,7 @@ impl GlobalLatches {
             assert_eq!(front, who);
             assert_eq!(v, key_hash);
             if let Some(wakeup) = latch.get_first_req_by_hash(ks, key_hash) {
-                wakeup_list.push(WakeupTask::new(wakeup));
+                wakeup_list.push(WakeupTask::new(wakeup, None));
             }
         }
         debug!("release {}", who; "wakeup_list" => ?wakeup_list);
@@ -159,6 +172,7 @@ struct TxnFileLatch {
     start_ts: u64,
     txn_file: Option<TxnFile>, // `None` for normal task.
     cid: u64,
+    deadline: Option<Deadline>,
 }
 
 impl TxnFileLatch {
@@ -167,6 +181,7 @@ impl TxnFileLatch {
             start_ts: lock.start_ts,
             txn_file: lock.txn_file.clone(),
             cid: who,
+            deadline: lock.deadline,
         }
     }
 }
@@ -221,14 +236,14 @@ impl RegionTxnLatch {
             if task.txn_file.is_some() {
                 if self.waiting_tasks.is_empty() && self.before_txn_cmd_count == 0 {
                     // Wake up the first txn task in waiting_tasks.
-                    wakeup_list.push(WakeupTask::new(task.cid));
+                    wakeup_list.push(WakeupTask::new(task.cid, task.deadline));
                 }
                 self.waiting_tasks.push(task);
             } else {
                 // Wake up all normal tasks, as they would be not conflicted with the new txn
                 // latch.
                 // Indicate not in waiting list for fast wakeup.
-                wakeup_list.push(WakeupTask::not_in_waiting_list(task.cid));
+                wakeup_list.push(WakeupTask::not_in_waiting_list(task.cid, task.deadline));
             }
         }
 
@@ -261,21 +276,22 @@ mod tests {
         let key_1_str = "x001abc";
         let keyspace_1 =
             ApiV2::get_u32_keyspace_id_by_key(key_1_str.as_bytes()).unwrap_or_default();
-        let mut lock_1 = Lock::new(keyspace_1, &[Key::from_raw(key_1_str.as_bytes())]);
+        let mut lock_1 = Lock::new(keyspace_1, &[Key::from_raw(key_1_str.as_bytes())], None);
         assert!(global_latches.acquire(&mut lock_1, 1));
 
-        let mut lock_1_conflict = Lock::new(keyspace_1, &[Key::from_raw(key_1_str.as_bytes())]);
+        let mut lock_1_conflict =
+            Lock::new(keyspace_1, &[Key::from_raw(key_1_str.as_bytes())], None);
         assert!(!global_latches.acquire(&mut lock_1_conflict, 2));
 
         let wakes = global_latches.release(&lock_1, 1, None);
         assert_eq!(wakes.len(), 1);
-        assert_eq!(wakes[0], WakeupTask::new(2));
+        assert_eq!(wakes[0], WakeupTask::new(2, None));
         assert!(global_latches.acquire(&mut lock_1_conflict, 2));
 
         let key_2_str = "x002abc";
         let keyspace_2 =
             ApiV2::get_u32_keyspace_id_by_key(key_2_str.as_bytes()).unwrap_or_default();
-        let mut lock_2 = Lock::new(keyspace_2, &[Key::from_raw(key_2_str.as_bytes())]);
+        let mut lock_2 = Lock::new(keyspace_2, &[Key::from_raw(key_2_str.as_bytes())], None);
 
         // The key hash is calculated with keyspace prefix trimmed, so the hashes should
         // be equal.
@@ -306,7 +322,7 @@ mod tests {
         assert!(!global_latches.acquire(&mut txn_lock, txn_lock_cid));
 
         let wakes = global_latches.release(&normal_lock, normal_cid, None);
-        assert_eq!(wakes, vec![WakeupTask::new(2)]);
+        assert_eq!(wakes, vec![WakeupTask::new(2, None)]);
         assert!(global_latches.acquire(&mut txn_lock, txn_lock_cid));
 
         // non conflicting lock will not block by txn lock.
@@ -334,8 +350,8 @@ mod tests {
         assert_eq!(
             wakes,
             vec![
-                WakeupTask::not_in_waiting_list(normal_conflict_cid),
-                WakeupTask::not_in_waiting_list(normal_conflict_cid_2),
+                WakeupTask::not_in_waiting_list(normal_conflict_cid, None),
+                WakeupTask::not_in_waiting_list(normal_conflict_cid_2, None),
             ]
         );
 
@@ -350,7 +366,7 @@ mod tests {
         assert!(!global_latches.acquire(&mut txn_lock_2, txn_lock_2_cid));
 
         let wakes = global_latches.release(&normal_lock_no_conflict, normal_no_conflict_cid, None);
-        assert_eq!(wakes, vec![WakeupTask::new(txn_lock_2_cid)]);
+        assert_eq!(wakes, vec![WakeupTask::new(txn_lock_2_cid, None)]);
         assert!(global_latches.acquire(&mut txn_lock_2, txn_lock_2_cid));
     }
 
@@ -389,13 +405,13 @@ mod tests {
 
     fn make_normal_lock(raw_key: &[u8], start_ts: u64) -> Lock {
         let key = Key::from_raw(raw_key);
-        let mut lock = Lock::new(KEYSPACE_ID, &[key]);
+        let mut lock = Lock::new(KEYSPACE_ID, &[key], None);
         lock.set_region_id_start_ts(1, start_ts);
         lock
     }
 
     fn make_txn_lock(txn_file: TxnFile) -> Lock {
-        let mut lock = Lock::new(KEYSPACE_ID, &[]);
+        let mut lock = Lock::new(KEYSPACE_ID, &[], None);
         lock.set_region_id_start_ts(1, txn_file.start_ts());
         lock.txn_file = Some(txn_file);
         lock
