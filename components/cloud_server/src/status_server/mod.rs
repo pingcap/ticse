@@ -129,8 +129,7 @@ struct SyncRegionByIdRequest {
 }
 
 pub struct StatusServer {
-    thread_pool: Runtime,
-    hyper_pool: Arc<Runtime>,
+    thread_pool: Arc<Runtime>,
     close_tx: Sender<()>,
     close_rx: Option<Receiver<()>>,
     close_handle: Option<std::thread::JoinHandle<()>>,
@@ -158,18 +157,10 @@ impl StatusServer {
             .after_start_wrapper(|| debug!("Status server started"))
             .before_stop_wrapper(|| debug!("stopping status server"))
             .build()?;
-        let hyper_pool = Builder::new_multi_thread()
-            .enable_all()
-            .worker_threads(status_thread_pool_size)
-            .thread_name("status-hyper")
-            .after_start_wrapper(|| debug!("Hyper server started"))
-            .before_stop_wrapper(|| debug!("stopping hyper server"))
-            .build()?;
 
         let (close_tx, close_rx) = oneshot::channel::<()>();
         Ok(StatusServer {
-            thread_pool,
-            hyper_pool: Arc::new(hyper_pool),
+            thread_pool: Arc::new(thread_pool),
             close_tx,
             close_rx: Some(close_rx),
             close_handle: None,
@@ -1696,18 +1687,6 @@ impl StatusServer {
     pub fn listening_addr(&self) -> SocketAddr {
         self.addr.unwrap()
     }
-
-    async fn spawn<F>(thread_pool: &tokio::runtime::Handle, f: F) -> hyper::Result<Response<Body>>
-    where
-        F: Future<Output = hyper::Result<Response<Body>>> + Send + 'static,
-    {
-        thread_pool.spawn(f).await.unwrap_or_else(|err| {
-            Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Internal Server Error {}", err),
-            ))
-        })
-    }
 }
 
 #[cfg(debug_assertions)]
@@ -1892,7 +1871,6 @@ impl StatusServer {
         let router = self.router.clone();
         let engine = self.kvengine.clone();
         let rfengine = self.rfengine.clone();
-        let thread_pool = self.thread_pool.handle().clone();
         // Start to serve.
         let server = builder.serve(make_service_fn(move |conn: &C| {
             let x509 = conn.get_x509();
@@ -1901,7 +1879,6 @@ impl StatusServer {
             let router = router.clone();
             let engine = engine.clone();
             let rfengine = rfengine.clone();
-            let thread_pool = thread_pool.clone();
             async move {
                 // Create a status service.
                 Ok::<_, hyper::Error>(service_fn(move |req: Request<Body>| {
@@ -1912,7 +1889,6 @@ impl StatusServer {
                     let router = router.clone();
                     let engine = engine.clone();
                     let rfengine = rfengine.clone();
-                    let thread_pool = thread_pool.clone();
                     tikv_util::init_task_local(async move {
                         let path = req.uri().path().to_owned();
                         let method = req.method().to_owned();
@@ -1991,10 +1967,6 @@ impl StatusServer {
                             }
                             #[cfg(debug_assertions)]
                             (Method::GET, "/debug/sleep") => Self::handle_debug_sleep().await,
-                            #[cfg(debug_assertions)]
-                            (Method::GET, "/debug/spawn_sleep") => {
-                                Self::spawn(&thread_pool, async move { Self::handle_debug_sleep().await }).await
-                            }
                             (Method::GET, path) if path.starts_with("/region") => {
                                 Self::dump_region_meta(req, router).await
                             }
@@ -2032,7 +2004,7 @@ impl StatusServer {
                             }
                             (Method::GET, path) if path.starts_with("/rfengine") => {
                                 if path.starts_with("/rfengine/wal_chunk") {
-                                    let res = Self::spawn(&thread_pool, async move { Self::rfengine_wal_chunk(req, rfengine).await }).await;
+                                    let res = Self::rfengine_wal_chunk(req, rfengine).await;
                                     STATUS_REQ_HISTOGRAM_STATIC
                                         .rf_wal_chunk
                                         .observe(start.saturating_elapsed().as_secs_f64());
@@ -2043,14 +2015,14 @@ impl StatusServer {
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/backup") => {
                                 let dfs_conf = cfg_controller.get_current().dfs.clone();
-                                let res = Self::spawn(&thread_pool, async move { Self::backup_rfengine(req, rfengine, dfs_conf).await }).await;
+                                let res = Self::backup_rfengine(req, rfengine, dfs_conf).await;
                                 STATUS_REQ_HISTOGRAM_STATIC
                                     .rf_backup
                                     .observe(start.saturating_elapsed().as_secs_f64());
                                 res
                             }
                             (Method::POST, path) if path.starts_with("/restore-shard") => {
-                                let res = Self::spawn(&thread_pool, async move { Self::restore_shard(req, router, engine).await }).await;
+                                let res = Self::restore_shard(req, router, engine).await;
                                 STATUS_REQ_HISTOGRAM_STATIC
                                     .restore_shard
                                     .observe(start.saturating_elapsed().as_secs_f64());
@@ -2060,7 +2032,7 @@ impl StatusServer {
                                 Self::add_remote_compactor(req, engine.comp_client.clone()).await
                             }
                             (Method::POST, path) if path.starts_with("/ingest_files") => {
-                                let res = Self::spawn(&thread_pool, async move { Self::ingest_files(req, router, engine).await }).await;
+                                let res = Self::ingest_files(req, router, engine).await;
                                 STATUS_REQ_HISTOGRAM_STATIC
                                     .ingest_files
                                     .observe(start.saturating_elapsed().as_secs_f64());
@@ -2073,7 +2045,7 @@ impl StatusServer {
                                 Self::major_compact(req, rfengine, router).await
                             }
                             (Method::POST, path) if path.starts_with("/schema_file") => {
-                                let res = Self::spawn(&thread_pool, async move { Self::handle_schema_file(req, router, engine).await }).await;
+                                let res = Self::handle_schema_file(req, router, engine).await;
                                 STATUS_REQ_HISTOGRAM_STATIC
                                     .schema_file
                                     .observe(start.saturating_elapsed().as_secs_f64());
@@ -2103,9 +2075,9 @@ impl StatusServer {
         }));
 
         let close_rx = self.close_rx.take().unwrap();
-        let hyper_pool = self.hyper_pool.clone();
+        let thread_pool = self.thread_pool.clone();
         let close_handle = std::thread::spawn(move || {
-            hyper_pool.block_on(async move {
+            thread_pool.block_on(async move {
                 tokio::select! {
                     res = server => {
                         res.expect("status server exit with error");
@@ -2121,7 +2093,7 @@ impl StatusServer {
         let addr = SocketAddr::from_str(&status_addr)?;
 
         let incoming = {
-            let _enter = self.hyper_pool.enter();
+            let _enter = self.thread_pool.enter();
             AddrIncoming::bind(&addr)
         }?;
         self.addr = Some(incoming.local_addr());
