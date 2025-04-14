@@ -2200,7 +2200,7 @@ mod tests {
             read_pool,
         );
 
-        let mut lock = Lock::new(0, &[Key::from_raw(b"b")]);
+        let mut lock = Lock::new(0, &[Key::from_raw(b"b")], None);
         let cid = scheduler.inner.gen_id();
         assert!(scheduler.inner.latches.acquire(&mut lock, cid));
 
@@ -2249,7 +2249,7 @@ mod tests {
         block_on(f).unwrap().unwrap();
 
         // Acquire the latch, so that next command(req2) can't require all latches.
-        let mut lock = Lock::new(0, &[Key::from_raw(b"d")]);
+        let mut lock = Lock::new(0, &[Key::from_raw(b"d")], None);
         let cid = scheduler.inner.gen_id();
         assert!(scheduler.inner.latches.acquire(&mut lock, cid));
 
@@ -2444,7 +2444,7 @@ mod tests {
             read_pool,
         );
 
-        let mut lock = Lock::new(0, &[Key::from_raw(b"b")]);
+        let mut lock = Lock::new(0, &[Key::from_raw(b"b")], None);
         let cid = scheduler.inner.gen_id();
         assert!(scheduler.inner.latches.acquire(&mut lock, cid));
 
