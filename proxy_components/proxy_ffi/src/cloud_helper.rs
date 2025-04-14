@@ -818,6 +818,7 @@ impl CloudColumnarReader {
                 &reader.tag,
                 &ia_mgr,
                 snap_access.get_keyspace_id(),
+                Duration::from_secs(600), // 10 minutes is enough for prefetching one region.
             ))
             .map_err(|e| {
                 crate::Error::Other(format!("prefetch_ia_remote_segments failed: {:?}", e))

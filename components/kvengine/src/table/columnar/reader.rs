@@ -719,6 +719,7 @@ impl ColumnarMvccReader {
         tag: &str,
         ia_mgr: &IaManager,
         keyspace_id: u32,
+        timeout: Duration,
     ) -> crate::table::Result<Option<f64>> {
         let (idents, total_segments) = self.src.get_remote_segments()?;
         if idents.is_empty() {
@@ -728,7 +729,7 @@ impl ColumnarMvccReader {
 
         let _enter = ia_mgr.enter_runtime();
         let mut tasks = vec![];
-        let deadline = Deadline::from_now(Duration::from_secs(3600));
+        let deadline = Deadline::from_now(timeout);
         let prefetch_segments = idents.len();
         for ident in idents {
             let mgr = ia_mgr.clone();
