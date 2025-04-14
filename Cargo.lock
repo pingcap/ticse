@@ -5068,6 +5068,7 @@ dependencies = [
  "openssl",
  "parking_lot 0.12.1",
  "pd_client",
+ "prometheus",
  "protobuf",
  "raftstore",
  "security",
