@@ -725,6 +725,10 @@ pub struct CloudColumnarReader {
     ranges: Vec<tipb::KeyRange>,
     block: Block,
     schema: Schema,
+    keyspace_id: u32,
+    ia_ctx: IaCtx,
+    inited: bool,
+
     read_block_cost: f64,
     serialize_cost: f64,
 }
@@ -803,21 +807,29 @@ impl CloudColumnarReader {
         let schema = Schema::new(schema_buf);
         let block = Block::new(&schema);
 
-        let mut reader = Self {
+        let reader = Self {
             tag: snap_access.get_tag().to_string(),
             reader: Box::new(mvcc_reader),
             ranges,
             block,
             schema: schema.clone(),
+            keyspace_id: snap_access.get_keyspace_id(),
             read_block_cost: 0.0,
             serialize_cost: 0.0,
+            ia_ctx,
+            inited: false,
         };
-        if let IaCtx::Enabled(ia_mgr, _) = &ia_ctx {
+        // Do not call init here to avoid blocking the dispatch thread.
+        Ok(reader)
+    }
+
+    fn init(&mut self) -> Result<(), crate::Error> {
+        if let IaCtx::Enabled(ia_mgr, _) = &self.ia_ctx {
             let start = Instant::now_coarse();
-            let prefetch = futures::executor::block_on(reader.reader.prefetch_ia_remote_segments(
-                &reader.tag,
+            let prefetch = futures::executor::block_on(self.reader.prefetch_ia_remote_segments(
+                &self.tag,
                 &ia_mgr,
-                snap_access.get_keyspace_id(),
+                self.keyspace_id,
                 Duration::from_secs(600), // 10 minutes is enough for prefetching one region.
             ))
             .map_err(|e| {
@@ -826,8 +838,9 @@ impl CloudColumnarReader {
             COLUMNAR_PREFETCH_HISTOGRAM.observe(start.saturating_elapsed_secs());
             COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM.observe(prefetch.unwrap_or(1.0) * 100.0);
         }
-        futures::executor::block_on(reader.update_range_handle());
-        Ok(reader)
+        futures::executor::block_on(self.update_range_handle());
+        self.inited = true;
+        Ok(())
     }
 
     // Set next range handle.
@@ -866,6 +879,11 @@ impl CloudColumnarReader {
     }
 
     pub fn ffi_read_block(&mut self, read_limit: usize) -> kvengine::table::Result<usize> {
+        if !self.inited {
+            // Postpone the initialization to here to use concurrent threads.
+            self.init()
+                .map_err(|e| kvengine::table::Error::Other(e.to_string()))?;
+        }
         self.block.reset();
         let start = Instant::now_coarse();
         let ret = futures::executor::block_on(self.read_block_with_range(read_limit));
