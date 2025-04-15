@@ -401,7 +401,7 @@ async fn backup_stores(
     let cluster_id = cluster_backup_meta.cluster_id;
     debug_assert!(cluster_id > 0);
     for store in stores {
-        let rf_config = get_backup_config(&cluster_backup_meta, cluster_id, store.id, backup_type);
+        let rf_config = get_backup_config(cluster_backup_meta, cluster_id, store.id, backup_type);
         if let Some(rf_config) = rf_config {
             let security_mgr = pd_client.get_security_mgr();
             let task = async move {
@@ -432,7 +432,7 @@ async fn backup_stores(
     }
 
     let stores = get_all_stores_except_tiflash(pd_client)?;
-    match check_backup_meta_intact(&cluster_backup_meta, stores) {
+    match check_backup_meta_intact(cluster_backup_meta, stores) {
         Ok(()) => Ok(0),
         Err(missing_stores) => {
             let missing_store_ids = missing_stores.iter().map(|s| s.id).collect::<Vec<_>>();
@@ -440,7 +440,7 @@ async fn backup_stores(
                 info!("backup stores: tolerate error"; "missing_stores" => ?missing_store_ids);
                 Ok(missing_stores.len())
             } else {
-                warn!("backup stores failed"; "missing_stores" => ?missing_store_ids);
+                warn!("backup stores: not intact"; "missing_stores" => ?missing_store_ids);
                 Err(Error::BackupErrorOnStores(missing_stores))
             }
         }
