@@ -583,6 +583,28 @@ fn callback_expect_region_not_initialized() -> Callback {
     }))
 }
 
+fn callback_expect_not_leader() -> Callback {
+    Callback::write(Box::new(|resp| {
+        let header = resp.response.get_header();
+        assert!(
+            header.get_error().has_not_leader(),
+            "expected NotLeader error, got: {:?}",
+            header.get_error()
+        );
+    }))
+}
+
+fn callback_expect_region_not_initialized() -> Callback {
+    Callback::write(Box::new(|resp| {
+        let header = resp.response.get_header();
+        assert!(
+            header.get_error().has_region_not_initialized(),
+            "expected RegionNotInitialized error, got: {:?}",
+            header.get_error()
+        );
+    }))
+}
+
 fn callback_expect_epoch_not_match() -> Callback {
     Callback::write(Box::new(|resp| {
         let header = resp.response.get_header();
