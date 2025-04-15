@@ -2,7 +2,6 @@
 
 use std::{
     path::Path,
-    sync::{mpsc::SyncSender, Arc},
     time::{Duration, Instant as StdInstant, SystemTime, UNIX_EPOCH},
 };
 
@@ -28,10 +27,10 @@ use tikv_util::{
 use crate::{
     common::{
         create_pd_client, generate_etcd_connect_opt, get_all_stores_except_tiflash,
-        get_latest_backup_meta, send_request_to_store, send_request_to_store_with_retry,
-        INCREMENTAL_BACKUP_FILE_NAME_FORMAT, INCREMENTAL_BACKUP_FOLDER_FORMAT,
+        get_latest_backup_meta, send_request_to_store, INCREMENTAL_BACKUP_FILE_NAME_FORMAT,
+        INCREMENTAL_BACKUP_FOLDER_FORMAT,
     },
-    error::{Error, Error::BackupError, SharedError},
+    error::{Error, SharedError},
 };
 
 const MAX_BATCH_GET_CNT: i64 = 1024;
@@ -266,7 +265,8 @@ pub fn backup_cluster_with_ts(
     let cluster_id = pd_client.get_cluster_id()?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(8)
+        .thread_name("backup-cluster")
+        .worker_threads(2)
         .enable_all()
         .build()
         .unwrap();
@@ -329,29 +329,28 @@ pub fn backup_cluster_with_ts(
     }
 
     let start_time = Instant::now_coarse();
-    let mut back_off =
-        backoff::ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(10), 10);
-    let mut tolerated_errs = 0;
-    loop {
+    let mut bo = backoff::ExponentialBackoff::new(
+        Duration::from_secs(1),
+        Duration::from_secs(10),
+        usize::MAX,
+    );
+    let tolerated_errs = loop {
         match runtime.block_on(backup_stores(
             &config,
             backup_type,
             pd_client,
-            cluster_id,
             stores.clone(),
-            pd_client.get_security_mgr(),
             config.timeout.0 / 2,
             &mut cluster_backup_meta,
         )) {
-            Ok(errs) => {
-                tolerated_errs = errs;
-                break;
+            Ok(tolerated_errs) => {
+                break tolerated_errs;
             }
             Err(err) => {
                 if start_time.saturating_elapsed() > config.timeout.0 {
                     return Err(err);
                 }
-                let next_delay = back_off.next_delay();
+                let next_delay = bo.next_delay();
                 if next_delay.is_err() {
                     return Err(err);
                 }
@@ -361,7 +360,7 @@ pub fn backup_cluster_with_ts(
                 std::thread::sleep(next_delay.unwrap());
             }
         }
-    }
+    };
 
     let alloc_id = pd_client.alloc_id()?;
     let safe_ts = runtime.block_on(pd_client.get_gc_safe_point())?;
@@ -394,37 +393,29 @@ async fn backup_stores(
     config: &BackupConfig,
     backup_type: BackupType,
     pd_client: &dyn PdClient,
-    cluster_id: u64,
     stores: Vec<Store>,
-    security_mgr: Arc<SecurityManager>,
     timeout: Duration,
     cluster_backup_meta: &mut ClusterBackupMeta,
 ) -> Result<usize /* tolerated_errs */> {
     let mut tasks = tokio::task::JoinSet::new();
+    let cluster_id = cluster_backup_meta.cluster_id;
+    debug_assert!(cluster_id > 0);
     for store in stores {
-        let task = async {
-            let store_id = store.id;
-            let rf_config = get_backup_config(
-                &cluster_backup_meta,
-                cluster_id,
-                store_id,
-                backup_type.clone(),
-            );
-            if let Some(rf_config) = rf_config {
-                let res =
-                    backup_store(rf_config, store, security_mgr.clone(), config.timeout.0).await;
-                (store_id, res)
-            } else {
-                // Treat tolerated error in incremental backup as error, to make sure that
-                // the `config.tolerate_err` will not be violated.
-                info!("incremental backup: last_backup.tolerated_err > 0"; "store_id" => store.id, "backup" => ?cluster_backup_meta);
-                (
-                    store_id,
-                    Err(Error::IncrementalBackupToleratedError(store.id)),
-                )
-            }
-        };
-        tasks.spawn(task);
+        let rf_config = get_backup_config(&cluster_backup_meta, cluster_id, store.id, backup_type);
+        if let Some(rf_config) = rf_config {
+            let security_mgr = pd_client.get_security_mgr();
+            let task = async move {
+                let res = backup_store(rf_config, &store, &security_mgr, timeout).await;
+                (store.id, res)
+            };
+            tasks.spawn(task);
+        } else {
+            // Treat tolerated error in incremental backup as error, to make sure that
+            // the `config.tolerate_err` will not be violated.
+            // TODO: remove incremental backup.
+            info!("incremental backup: last_backup.tolerated_err > 0"; "store_id" => store.id, "backup" => ?cluster_backup_meta);
+            return Err(Error::IncrementalBackupToleratedError(store.id));
+        }
     }
 
     while let Some(res) = tasks.join_next().await {
@@ -435,7 +426,7 @@ async fn backup_stores(
                 merge_store_backup_meta(cluster_backup_meta, store_backup_meta);
             }
             Err(err) => {
-                warn!("backup store failed"; "store_id" => store_id, "err" => ?err);
+                warn!("backup store failed"; "store" => store_id, "err" => ?err);
             }
         }
     }
@@ -444,11 +435,12 @@ async fn backup_stores(
     match check_backup_meta_intact(&cluster_backup_meta, stores) {
         Ok(()) => Ok(0),
         Err(missing_stores) => {
+            let missing_store_ids = missing_stores.iter().map(|s| s.id).collect::<Vec<_>>();
             if missing_stores.len() <= config.tolerate_err {
-                info!("backup stores: tolerate error"; "missing_stores" => ?missing_stores);
+                info!("backup stores: tolerate error"; "missing_stores" => ?missing_store_ids);
                 Ok(missing_stores.len())
             } else {
-                warn!("backup stores failed"; "missing_stores" => ?missing_stores);
+                warn!("backup stores failed"; "missing_stores" => ?missing_store_ids);
                 Err(Error::BackupErrorOnStores(missing_stores))
             }
         }
@@ -457,8 +449,8 @@ async fn backup_stores(
 
 async fn backup_store(
     config: rfengine::BackupConfig,
-    store: Store,
-    security_mgr: Arc<SecurityManager>,
+    store: &Store,
+    security_mgr: &SecurityManager,
     timeout: Duration,
 ) -> Result<StoreBackupMeta> {
     let uri = security_mgr
@@ -469,7 +461,7 @@ async fn backup_store(
     let req = Request::post(uri.clone())
         .body(Body::from(json_string.clone()))
         .unwrap();
-    match send_request_to_store(req, &store, security_mgr.as_ref(), timeout).await {
+    match send_request_to_store(req, store, security_mgr, timeout).await {
         Ok(resp) => {
             let mut store_backup_meta = StoreBackupMeta::default();
             store_backup_meta.merge_from_bytes(&resp).unwrap();
