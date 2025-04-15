@@ -56,6 +56,7 @@ use crate::{
 };
 
 const MAX_INITIALIZE_SCAN_BATCH_BYTES: usize = 1024 * 1024;
+const FETCH_WAL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// information about a ChangeDataRequest.
 struct RequestInfo {
@@ -100,7 +101,7 @@ pub struct ReplicationWorker {
     config: ReplicationWorkerConfig,
     merged_engine: MergedEngine,
     grpc_server: Option<grpcio::Server>,
-    kube_api: Option<KubeApi>,
+    kube_api: Option<Arc<KubeApi>>,
 
     tasks: HashMap<u32, Box<dyn TaskService>>,
     cdc_addrs: Arc<dashmap::DashMap<u32, String>>,
@@ -149,6 +150,7 @@ impl ReplicationWorker {
         let keyspace_ids = merged_engine.get_keyspaces();
         let mut tasks = HashMap::new();
         let cdc_addrs = Arc::new(dashmap::DashMap::new());
+        let kube_api = None;
         for keyspace_id in keyspace_ids {
             let states_bin = merged_engine.get_keyspace_states(keyspace_id).unwrap();
             let states: TaskStates = serde_json::from_slice(&states_bin).unwrap();
@@ -161,7 +163,10 @@ impl ReplicationWorker {
                     states,
                 ))
             } else {
-                Box::new(TaskKubeService::new(keyspace_id, config.namespace.clone()))
+                Box::new(TaskKubeService::new(
+                    keyspace_id,
+                    kube_api.cloned().unwrap(),
+                ))
             };
             tasks.insert(keyspace_id, task_service);
         }
@@ -594,7 +599,7 @@ impl ReplicationWorker {
             let req = http::Request::get(uri.clone())
                 .body(hyper::Body::empty())
                 .unwrap();
-            let data = block_on(send_request_to_store(req, &store, &security_mgr))?;
+            let data = block_on(send_request_to_store(req, &store, &security_mgr, FETCH_WAL_TIMEOUT))?;
             self.merged_engine
                 .update_wal(store_id, epoch, start_off, data)?;
         }
@@ -653,9 +658,10 @@ impl ReplicationWorker {
 
     fn new_task_service(&self, keyspace_id: u32) -> Result<Box<dyn TaskService>> {
         let mut task_service: Box<dyn TaskService> = if is_in_k8s() {
+            let kube_api = self.kube_api.clone().unwrap();
             Box::new(TaskKubeService::new(
                 keyspace_id,
-                self.config.namespace.clone(),
+                kube_api,
             ))
         } else {
             Box::new(TaskLocalService::new(

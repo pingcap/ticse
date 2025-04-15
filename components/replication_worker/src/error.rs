@@ -10,6 +10,8 @@ pub enum Error {
     BrError(#[from] native_br::error::Error),
     #[error("merged engine error {0}")]
     MergedEngineError(#[from] merged_engine::Error),
+    #[error("kube error {0}")]
+    KubeError(#[from] kube::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

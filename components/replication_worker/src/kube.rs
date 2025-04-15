@@ -1,16 +1,20 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
-use k8s_openapi::api::{
-    apps::v1::StatefulSet,
-    core::v1::{PersistentVolumeClaim, Service},
+use k8s_openapi::{
+    api::{
+        apps::v1::StatefulSet,
+        core::v1::{PersistentVolumeClaim, Service, ServicePort, ServiceSpec},
+    },
+    apimachinery::pkg::{apis::meta::v1::ObjectMeta, util::intstr::IntOrString},
+    Metadata,
 };
-use kube::Api;
+use kube::{api::PostParams, Api, ResourceExt};
 use pd_client::PdClient;
 use resolved_ts::Resolver;
-use tikv_util::warn;
+use tikv_util::{info, warn};
 
 use crate::{ChangefeedRequest, Error, Result, TaskService, TaskStates};
 
@@ -20,18 +24,34 @@ pub(crate) const K8S_LABEL_COMPONENT: &str = "app.kubernetes.io/component";
 pub(crate) const K8S_NAMESPACE_PATH: &str =
     "/var/run/secrets/kubernetes.io/serviceaccount/namespace";
 
+pub(crate) const PD_PORT: i32 = 2379;
+pub(crate) const CDC_PORT: i32 = 8300;
+
 pub(crate) struct TaskKubeService {
     keyspace_id: u32,
     namespace: String,
-    kube_api: Option<KubeApi>,
+    pd_sts_template_name: String,
+    cdc_sts_template_name: String,
+    kube_api: Arc<KubeApi>,
+    task_states: TaskStates,
+    resolver: Resolver,
+    pd_client: Option<Arc<dyn PdClient>>,
 }
 
 impl TaskKubeService {
-    pub(crate) fn new(keyspace_id: u32, namespace: String) -> Self {
+    pub(crate) fn new(
+        keyspace_id: u32,
+        kube_api: Arc<KubeApi>,
+    ) -> Self {
         Self {
             keyspace_id,
             namespace,
-            kube_api: None,
+            pd_sts_template_name,
+            cdc_sts_template_name,
+            kube_api,
+            task_states: TaskStates::default(),
+            resolver: Resolver::new(0),
+            pd_client: None,
         }
     }
 }
@@ -39,19 +59,30 @@ impl TaskKubeService {
 #[async_trait]
 impl TaskService for TaskKubeService {
     async fn start(&mut self) -> Result<()> {
-        todo!()
+        let api = &self.kube_api;
+        api.create_pd(self.keyspace_id).await?;
+        api.create_cdc(self.keyspace_id).await?;
+        let pd_sts_name = api.pd_sts_name(self.keyspace_id);
+        let cdc_sts_name = api.cdc_sts_name(self.keyspace_id);
+        self.task_states.pd_url = api.compose_url(&pd_sts_name, PD_PORT);
+        self.task_states.pd_sts_name = pd_sts_name;
+        self.task_states.cdc_addr = api.compose_addr(&cdc_sts_name, CDC_PORT);
+        self.task_states.cdc_sts_name = cdc_sts_name;
+        Ok(())
     }
 
     async fn destroy(&mut self) -> Result<()> {
-        todo!()
+        self.kube_api.delete_cdc(self.keyspace_id).await?;
+        self.kube_api.delete_pd(self.keyspace_id).await?;
+        Ok(())
     }
 
     fn get_states(&self) -> &TaskStates {
-        todo!()
+        &self.task_states
     }
 
     fn get_states_mut(&mut self) -> &mut TaskStates {
-        todo!()
+        &mut self.task_states
     }
 
     fn get_pd_client(&self) -> Arc<dyn PdClient> {
@@ -67,19 +98,175 @@ pub(crate) struct KubeApi {
     sts_api: Api<StatefulSet>,
     svc_api: Api<Service>,
     pvc_api: Api<PersistentVolumeClaim>,
+    pd_sts_template_name: String,
+    cdc_sts_template_name: String,
+    namespace: String,
 }
 
 impl KubeApi {
-    pub(crate) async fn new(namespace: &str) -> Self {
+    pub(crate) async fn new(
+        pd_sts_template_name: String,
+        cdc_sts_template_name: String,
+        namespace: String,
+    ) -> Self {
         let client = kube::Client::try_default().await.unwrap();
-        let sts_api = Api::namespaced(client.clone(), namespace);
-        let svc_api = Api::namespaced(client.clone(), namespace);
-        let pvc_api = Api::namespaced(client.clone(), namespace);
+        let sts_api = Api::namespaced(client.clone(), &namespace);
+        let svc_api = Api::namespaced(client.clone(), &namespace);
+        let pvc_api = Api::namespaced(client.clone(), &namespace);
         Self {
             sts_api,
             svc_api,
             pvc_api,
+            pd_sts_template_name,
+            cdc_sts_template_name,
+            namespace,
         }
+    }
+
+    pub(crate) async fn create_pd(&self, keyspace_id: u32) -> Result<()> {
+        let pd_sts_name = self.pd_sts_name(keyspace_id);
+        self.create_svc(pd_sts_name.clone(), 2379).await?;
+        let mut pd_sts = self.sts_api.get(&self.pd_sts_template_name).await?;
+        pd_sts.metadata.name = Some(pd_sts_name.clone());
+        pd_sts.metadata.resource_version = None;
+        let spec = pd_sts.spec.as_mut().unwrap();
+        spec.replicas = Some(1);
+        spec.service_name = pd_sts_name.clone();
+        spec.selector.match_labels = Some(Self::create_label(&pd_sts_name));
+        let metadata = spec.template.metadata.as_mut().unwrap();
+        metadata.labels = Some(Self::create_label(&pd_sts_name));
+        match self.sts_api.create(&Default::default(), &pd_sts).await {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                warn!("Failed to create StatefulSet"; "keyspace id" => keyspace_id, "error" => ?e);
+                Err(Error::KubeError(e))
+            }
+        }?;
+        Ok(())
+    }
+
+    pub(crate) async fn create_cdc(&self, keyspace_id: u32) -> Result<()> {
+        let cdc_sts_name = self.cdc_sts_name(keyspace_id);
+        self.create_svc(cdc_sts_name.clone(), CDC_PORT).await?;
+        let mut cdc_sts = self.sts_api.get(&self.cdc_sts_template_name).await?;
+        cdc_sts.metadata.name = Some(cdc_sts_name.clone());
+        cdc_sts.metadata.resource_version = None;
+        let spec = cdc_sts.spec.as_mut().unwrap();
+        spec.replicas = Some(1);
+        spec.service_name = cdc_sts_name.clone();
+        spec.selector.match_labels = Some(Self::create_label(&cdc_sts_name));
+        let metadata = spec.template.metadata.as_mut().unwrap();
+        metadata.labels = Some(Self::create_label(&cdc_sts_name));
+        let pod_spec = spec.template.spec.as_mut().unwrap();
+        let container = pod_spec.containers.first_mut().unwrap();
+        let command = container.command.as_mut().unwrap();
+        let pd_sts_name = self.pd_sts_name(keyspace_id);
+        command.push(format!(
+            "--addr={}",
+            self.compose_addr(&cdc_sts_name, CDC_PORT)
+        ));
+        command.push(format!("--pd={}", self.compose_url(&pd_sts_name, PD_PORT)));
+        match self.sts_api.create(&Default::default(), &cdc_sts).await {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                warn!("Failed to create StatefulSet"; "keyspace_id" => keyspace_id, "error" => ?e);
+                Err(Error::KubeError(e))
+            }
+        }
+    }
+
+    fn compose_url(&self, sts_name: &str, port: i32) -> String {
+        format!("http://{}", self.compose_addr(sts_name, port))
+    }
+
+    fn compose_addr(&self, sts_name: &str, port: i32) -> String {
+        format!(
+            "{}.{},{}.svc.cluster.local:{}",
+            Self::pod_name(sts_name),
+            sts_name,
+            self.namespace,
+            port
+        )
+    }
+
+    fn create_btree_map(pairs: &[(String, String)]) -> BTreeMap<String, String> {
+        pairs.iter().cloned().collect()
+    }
+
+    fn create_label(sts_name: &str) -> BTreeMap<String, String> {
+        BTreeMap::from_iter(vec![(K8S_LABEL_NAME.to_string(), sts_name.to_string())])
+    }
+
+    fn pod_name(sts_name: &str) -> String {
+        format!("{}-0", sts_name)
+    }
+
+    fn pvc_name(sts_name: &str) -> String {
+        format!("data-{}", Self::pod_name(sts_name))
+    }
+
+    pub(crate) async fn create_svc(&self, sts_name: String, port: i32) -> kube::Result<()> {
+        let mut svc = Service::default();
+        let metadata = svc.metadata_mut();
+        metadata.name = Some(sts_name.clone());
+        let mut service_port = ServicePort::default();
+        service_port.port = port;
+        service_port.target_port = Some(IntOrString::Int(port));
+        svc.spec = Some(ServiceSpec {
+            cluster_ip: Some("None".to_string()),
+            selector: Some(Self::create_label(&sts_name)),
+            ports: Some(vec![service_port]),
+            ..Default::default()
+        });
+        self.svc_api.create(&PostParams::default(), &svc).await?;
+        info!("create svc {:?}", sts_name);
+        Ok(())
+    }
+
+    pub(crate) async fn delete_sts_svc_pvc(&self, sts_name: &str) -> kube::Result<()> {
+        self.delete_sts(sts_name).await?;
+        self.delete_svc(sts_name).await?;
+        self.delete_pvc(sts_name).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn delete_sts(&self, sts_name: &str) -> kube::Result<()> {
+        self.sts_api.delete(&sts_name, &Default::default()).await?;
+        info!("delete sts {:?}", sts_name);
+        Ok(())
+    }
+
+    pub(crate) async fn delete_svc(&self, sts_name: &str) -> kube::Result<()> {
+        self.svc_api.delete(sts_name, &Default::default()).await?;
+        info!("delete svc {:?}", sts_name);
+        Ok(())
+    }
+
+    pub(crate) async fn delete_pvc(&self, sts_name: &str) -> kube::Result<()> {
+        let pvc_name = Self::pvc_name(sts_name);
+        self.pvc_api.delete(&pvc_name, &Default::default()).await?;
+        info!("delete pvc {:?}", pvc_name);
+        Ok(())
+    }
+
+    pub(crate) async fn delete_pd(&self, keyspace_id: u32) -> Result<()> {
+        let pd_sts_name = self.pd_sts_name(keyspace_id);
+        self.delete_sts_svc_pvc(&pd_sts_name).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn delete_cdc(&self, keyspace_id: u32) -> Result<()> {
+        let cdc_sts_name = self.cdc_sts_name(keyspace_id);
+        self.delete_sts_svc_pvc(&cdc_sts_name).await?;
+        Ok(())
+    }
+
+    fn cdc_sts_name(&self, keyspace_id: u32) -> String {
+        format!("{}-ks{}", self.cdc_sts_template_name, keyspace_id)
+    }
+
+    fn pd_sts_name(&self, keyspace_id: u32) -> String {
+        format!("{}-ks{}", self.pd_sts_template_name, keyspace_id)
     }
 }
 
@@ -87,26 +274,31 @@ pub(crate) fn is_in_k8s() -> bool {
     std::fs::metadata(K8S_NAMESPACE_PATH).is_ok()
 }
 
-fn new_cdc_server_sts_name(keyspace_id: u32) -> String {
-    format!("cdc-server-{}", keyspace_id)
-}
+#[test]
+fn test_create_sts() {
+    test_util::init_log_for_test();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let f = async {
+        let api = KubeApi::new("rep-pd".into(), "rep-cdc".into(), "default".to_string()).await;
+        api.create_pd(1).await.unwrap();
+        let pd_name = api.pd_sts_name(1);
+        let sts_res = api.sts_api.get(&pd_name).await;
+        info!("pd_sts: {:?}", sts_res);
+        let svc_res = api.svc_api.get(&pd_name).await;
+        info!("pd_svc: {:?}", svc_res);
+        let pvc_res = api.pvc_api.get(&KubeApi::pvc_name(&pd_name)).await;
+        info!("pd_pvc: {:?}", pvc_res);
 
-fn new_cdc_server_svc_name(keyspace_id: u32) -> String {
-    format!("{}-service", new_cdc_server_sts_name(keyspace_id))
-}
+        api.create_cdc(1).await.unwrap();
+        let cdc_name = api.cdc_sts_name(1);
+        let sts_res = api.sts_api.get(&cdc_name).await;
+        info!("cdc_sts: {:?}", sts_res);
+        let svc_res = api.svc_api.get(&cdc_name).await;
+        info!("cdc_svc: {:?}", svc_res);
+        let pvc_res = api.pvc_api.get(&KubeApi::pvc_name(&cdc_name)).await;
+        info!("cdc_pvc: {:?}", pvc_res);
 
-fn new_cdc_server_pod_name(keyspace_id: u32) -> String {
-    format!("{}-0", new_cdc_server_sts_name(keyspace_id))
-}
-
-fn new_cdc_pd_sts_name(keyspace_id: u32) -> String {
-    format!("cdc-pd-{}", keyspace_id)
-}
-
-fn new_cdc_pd_svc_name(keyspace_id: u32) -> String {
-    format!("{}-service", new_cdc_pd_sts_name(keyspace_id))
-}
-
-fn new_cdc_pd_pod_name(keyspace_id: u32) -> String {
-    format!("{}-0", new_cdc_pd_sts_name(keyspace_id))
+        // api.delete_pd(1).await.unwrap();
+    };
+    rt.block_on(f);
 }
