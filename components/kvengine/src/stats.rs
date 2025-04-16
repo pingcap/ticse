@@ -343,12 +343,6 @@ impl ShardStats {
     }
 }
 
-pub struct MemoryStats {
-    pub mem_table_size: [u64; NUM_CFS],
-    pub in_mem_filter_size: NUM_CFS,
-    pub in_mem_index_size: u64,
-}
-
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]

@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, RwLock,
     },
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
 };
 
 use bytes::{Buf, Bytes};
@@ -25,7 +25,8 @@ use protobuf::Message;
 use raft_proto::{eraftpb, eraftpb::Entry};
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta, StoreRaftLogBackupMeta};
 use tikv_util::{
-    error, info, mpsc::Sender, panic_mark_dfs_worker_file_exists, time::Instant, warn,
+    error, info, mpsc::Sender, panic_mark_dfs_worker_file_exists,
+    sys::thread::StdThreadBuildWrapper, time::Instant, warn,
 };
 
 use crate::{
@@ -268,7 +269,8 @@ impl RfEngineCore {
             );
             let join_handle = std::thread::Builder::new()
                 .name("rfengine-tmp".into())
-                .spawn_wrapper(true, move || service_worker.run());
+                .spawn_wrapper(true, move || service_worker.run())
+                .unwrap();
             let mut guard = en.service_worker_handle.lock().unwrap();
             *guard = Some(join_handle);
         }
@@ -1811,7 +1813,7 @@ mod tests {
                 ok = true;
                 break;
             }
-            thread::sleep(Duration::from_secs(1));
+            std::thread::sleep(Duration::from_secs(1));
         }
 
         assert!(ok);

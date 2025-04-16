@@ -1287,7 +1287,7 @@ impl StatusServer {
                     _ => engine.read_local_file(id, file_type, start_off, end_off),
                 };
                 callback(res)
-            });
+            }).unwrap();
         let res = future.await.unwrap();
         Ok(match res {
             Ok(data) => Response::builder()
@@ -1323,7 +1323,7 @@ impl StatusServer {
                     _ => engine.write_local_file_if_not_exists(id, data, file_type),
                 };
                 callback(res);
-            });
+            }).unwrap();
         let res = future.await.unwrap();
         Ok(match res {
             Ok(_) => make_response(StatusCode::OK, ""),
@@ -2072,7 +2072,7 @@ impl StatusServer {
             .name("status-server-tmp".into())
             .spawn_wrapper(true, move || {
                 let _ = hyper_pool.block_on(graceful);
-            });
+            }).unwrap();
     }
 
     pub fn start(&mut self, status_addr: String) -> Result<()> {

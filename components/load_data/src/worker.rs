@@ -845,7 +845,7 @@ impl KvPairsWorker {
                 file_idx,
                 start.saturating_elapsed(),
             );
-        });
+        }).unwrap();
     }
 
     fn flush_batches(
@@ -893,7 +893,7 @@ impl KvPairsWorker {
                     file_idx,
                     start.saturating_elapsed(),
                 );
-            });
+            }).unwrap();
     }
 
     fn read_batch(

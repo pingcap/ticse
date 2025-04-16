@@ -58,7 +58,6 @@ slog-envlogger = { version = "2.2.0", optional = true }
 slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
 slog-json = "2.3"
 slog-term = "2.4"
-stdext = "0.3"
 sysinfo = "0.26"
 thiserror = "1.0"
 tikv_alloc = { workspace = true }

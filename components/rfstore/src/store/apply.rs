@@ -1577,7 +1577,7 @@ impl Applier {
                     encryption_key,
                 );
                 router.send(id, PeerMsg::PrepareChangeSetResult(res, peer_id));
-            });
+            }).unwrap();
     }
 
     fn mut_mem_table_state(&mut self, engine: &Engine) -> &mut MemTableState {
@@ -1664,7 +1664,7 @@ impl Applier {
                     region_id,
                     PeerMsg::PrepareCommitMergeResult(res, commit_index),
                 );
-            });
+            }).unwrap();
     }
 
     // When region split, the leader must have already initial flushed, but the

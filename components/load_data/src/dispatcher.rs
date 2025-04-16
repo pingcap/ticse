@@ -19,7 +19,7 @@ use tikv_util::{
     codec::bytes::encode_bytes,
     error, info,
     mpsc::{Receiver, Sender},
-    sys::SysQuota,
+    sys::{SysQuota, thread::StdThreadBuildWrapper},
     time::Instant,
 };
 
@@ -337,7 +337,7 @@ impl Dispatcher {
                     .name("load-data-tmp".into())
                     .spawn_wrapper(true, move || {
                         worker.run();
-                    });
+                    }).unwrap();
                 sender
             });
         sender
@@ -556,7 +556,7 @@ impl Dispatcher {
                         .name("load-data-tmp".into())
                         .spawn_wrapper(true, move || {
                             worker.run();
-                        });
+                        }).unwrap();
                     sender
                 });
 

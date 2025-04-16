@@ -1145,7 +1145,7 @@ impl<'a> PeerMsgHandler<'a> {
                         cb.invoke_with_response(new_error(e));
                     }
                 }
-            });
+            }).unwrap();
     }
 
     pub(crate) fn on_schedule_half_split_region(

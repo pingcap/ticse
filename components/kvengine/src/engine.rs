@@ -277,7 +277,7 @@ impl Engine {
                     }
                     recoverer.recover(&engine, &shard, &meta).unwrap();
                     token_tx.send(true).unwrap();
-                });
+                }).unwrap();
         }
         for _ in 0..concurrency {
             token_rx.recv().unwrap();
