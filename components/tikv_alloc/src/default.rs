@@ -55,3 +55,7 @@ pub fn iterate_arena_allocation_stats(_f: impl FnMut(&str, u64, u64, u64)) {}
 pub fn thread_allocate_exclusive_arena() -> ProfResult<()> {
     Ok(())
 }
+
+pub fn thread_allocate_shared_exclusive_arena() -> ProfResult<()> {
+    Ok(())
+}
