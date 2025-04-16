@@ -103,9 +103,7 @@ impl PeerInbox {
             peer_batch
                 .applying_cnt
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            apply_senders[peer_fsm.apply_worker_idx]
-                .send(Some(peer_batch))
-                .unwrap();
+            let _ = apply_senders[peer_fsm.apply_worker_idx].send(Some(peer_batch));
         }
         if statistics.is_none() {
             return;
