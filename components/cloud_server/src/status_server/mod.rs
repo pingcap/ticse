@@ -1474,6 +1474,14 @@ impl StatusServer {
         let shard_id = req.cs.get_shard_id();
         debug!("[{}] receive restore_shard request: {:?}", shard_id, req);
 
+        if let Err(errpb) = check_available_space(&engine) {
+            warn!("[{}] reject restore shard, low space", shard_id);
+            return Ok(make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                errpb.write_to_bytes().unwrap(),
+            ));
+        }
+
         let (cb, fut) = paired_future_callback();
         let callback = Callback::write(Box::new(move |res| {
             cb(res);
