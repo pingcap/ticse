@@ -598,7 +598,7 @@ impl<E: CfNamesExt + FlowControlFactorsExt + Send + 'static> FlowChecker<E> {
     fn start(self, rx: Receiver<Msg>, flow_info_receiver: Receiver<FlowInfo>) -> JoinHandle<()> {
         Builder::new()
             .name(thd_name!("flow-checker"))
-            .spawn_wrapper(move || {
+            .spawn_wrapper(false, move || {
                 let mut checker = self;
                 let mut deadline = std::time::Instant::now();
                 let mut enabled = true;

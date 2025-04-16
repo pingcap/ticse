@@ -39,7 +39,7 @@ use schema::schema::StorageClass;
 use tikv_util::{
     box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
-    debug, error, info, spawn_anonymous_thread_with,
+    debug, error, info,
     store::{find_peer, is_learner, region_on_same_stores},
     sys::thread::StdThreadBuildWrapper,
     time::duration_to_sec,
@@ -1127,23 +1127,25 @@ impl<'a> PeerMsgHandler<'a> {
         let router = self.ctx.global.router.clone();
         let kv = self.ctx.global.engines.kv.clone();
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap().clone();
-        spawn_anonymous_thread_with!(move || {
-            tikv_util::set_current_region(shard_meta.id);
-            match convert_sst(kv, importer, &msg, shard_meta) {
-                Ok(cs) => {
-                    // Make ingest command.
-                    let mut cmd = RaftCmdRequest::default();
-                    cmd.set_header(msg.get_header().clone());
-                    let mut custom_builder = CustomBuilder::new();
-                    custom_builder.set_change_set(&cs);
-                    cmd.set_custom_request(custom_builder.build());
-                    router.send_command(cmd, cb);
+        std::thread::Builder::new()
+            .name("rfstore-tmp".into())
+            .spawn_wrapper(true, move || {
+                tikv_util::set_current_region(shard_meta.id);
+                match convert_sst(kv, importer, &msg, shard_meta) {
+                    Ok(cs) => {
+                        // Make ingest command.
+                        let mut cmd = RaftCmdRequest::default();
+                        cmd.set_header(msg.get_header().clone());
+                        let mut custom_builder = CustomBuilder::new();
+                        custom_builder.set_change_set(&cs);
+                        cmd.set_custom_request(custom_builder.build());
+                        router.send_command(cmd, cb);
+                    }
+                    Err(e) => {
+                        cb.invoke_with_response(new_error(e));
+                    }
                 }
-                Err(e) => {
-                    cb.invoke_with_response(new_error(e));
-                }
-            }
-        });
+            });
     }
 
     pub(crate) fn on_schedule_half_split_region(

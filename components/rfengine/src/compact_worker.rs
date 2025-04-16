@@ -354,7 +354,7 @@ impl CompactWorker {
         // work.
         let snap_task_handle = thread::Builder::new()
             .name(DFS_WORKER_THREAD_NAME.into())
-            .spawn_wrapper(move || {
+            .spawn_wrapper(false, move || {
                 for obj in [meta_obj, rlog_obj] {
                     if let Err(err) = s3fs.put_objects(vec![obj]) {
                         error!("{} put snapshot object failed", engine_id; "err" => ?err, "epoch" => epoch_id);

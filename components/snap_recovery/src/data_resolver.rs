@@ -94,7 +94,7 @@ impl DataResolverManager {
 
         let handle = std::thread::Builder::new()
             .name("cleanup_lock".to_string())
-            .spawn_wrapper(move || {
+            .spawn_wrapper(false, move || {
                 tikv_util::thread_group::set_properties(props);
 
                 worker
@@ -118,7 +118,7 @@ impl DataResolverManager {
 
         let handle = std::thread::Builder::new()
             .name("resolve_write".to_string())
-            .spawn_wrapper(move || {
+            .spawn_wrapper(false, move || {
                 tikv_util::thread_group::set_properties(props);
 
                 if let Err(e) = worker.resolve_write(&mut wb) {

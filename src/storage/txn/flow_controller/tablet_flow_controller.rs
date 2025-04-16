@@ -96,7 +96,7 @@ impl FlowInfoDispatcher {
     ) -> JoinHandle<()> {
         Builder::new()
             .name(thd_name!("flow-checker"))
-            .spawn_wrapper(move || {
+            .spawn_wrapper(false, move || {
                 let mut deadline = std::time::Instant::now();
                 let mut enabled = true;
                 loop {

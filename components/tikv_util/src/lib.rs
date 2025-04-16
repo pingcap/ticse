@@ -600,7 +600,7 @@ pub fn set_panic_hook(panic_abort: bool, data_dir: &str) {
     // Caching is slow, spawn it in another thread to speed up.
     thread::Builder::new()
         .name(thd_name!("backtrace-loader"))
-        .spawn_wrapper(::backtrace::Backtrace::new)
+        .spawn_wrapper(false, ::backtrace::Backtrace::new)
         .unwrap();
 
     let data_dir = data_dir.to_string();

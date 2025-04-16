@@ -563,7 +563,7 @@ where
         }
         let h = Builder::new()
             .name(thd_name!("stats-monitor"))
-            .spawn_wrapper(move || {
+            .spawn_wrapper(false, move || {
                 tikv_util::thread_group::set_properties(props);
                 // Create different `ThreadInfoStatistics` for different purposes to
                 // make sure the record won't be disturbed.

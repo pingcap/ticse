@@ -68,7 +68,7 @@ macro_rules! define_new_tso {
             // Start a background thread to handle TSO requests and responses
             thread::Builder::new()
                 .name("tso-worker".into())
-                .spawn_wrapper(move || {
+                .spawn_wrapper(false, move || {
                     block_on($run_tso(
                         cluster_id,
                         rpc_sender.sink_err_into(),

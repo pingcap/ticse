@@ -9,6 +9,7 @@ use std::{io, io::Result, sync::Mutex, thread};
 use collections::HashMap;
 use tikv_alloc::{
     add_thread_memory_accessor, remove_thread_memory_accessor, thread_allocate_exclusive_arena,
+    thread_allocate_shared_exclusive_arena,
 };
 
 /// A cross-platform CPU statistics data structure.
@@ -368,7 +369,7 @@ pub fn current_thread_stat() -> io::Result<ThreadStat> {
 }
 
 pub trait StdThreadBuildWrapper {
-    fn spawn_wrapper<F, T>(self, f: F) -> io::Result<thread::JoinHandle<T>>
+    fn spawn_wrapper<F, T>(self, share_arena: bool, f: F) -> io::Result<thread::JoinHandle<T>>
     where
         F: FnOnce() -> T,
         F: Send + 'static,
@@ -429,18 +430,23 @@ pub(crate) fn remove_thread_name_from_map() {
 }
 
 impl StdThreadBuildWrapper for std::thread::Builder {
-    fn spawn_wrapper<F, T>(self, f: F) -> Result<std::thread::JoinHandle<T>>
+    fn spawn_wrapper<F, T>(self, share_arena: bool, f: F) -> Result<std::thread::JoinHandle<T>>
     where
         F: FnOnce() -> T,
         F: Send + 'static,
         T: Send + 'static,
     {
         #[allow(clippy::disallowed_methods)]
-        self.spawn(|| {
+        self.spawn(move || {
             call_thread_start_hooks();
             // SAFETY: we will call `remove_thread_memory_accessor` at defer.
             unsafe { add_thread_memory_accessor() };
-            thread_allocate_exclusive_arena().unwrap();
+            if share_arena {
+                // Binds this thread to a shared arena.
+                thread_allocate_shared_exclusive_arena().unwrap();
+            } else {
+                thread_allocate_exclusive_arena().unwrap();
+            }
             add_thread_name_to_map();
             defer! {{
                 remove_thread_name_from_map();
@@ -449,21 +455,6 @@ impl StdThreadBuildWrapper for std::thread::Builder {
             f()
         })
     }
-}
-
-/// Creates and spawns a new thread with an automatically generated name based
-/// on the calling function. This is a convenience wrapper around
-/// std::thread::Builder that:
-/// - Sets the thread name to the calling function's name
-/// - Handles the thread spawning details
-#[macro_export]
-macro_rules! spawn_anonymous_thread_with {
-    ($body:expr) => {{
-        std::thread::Builder::new()
-            .name(stdext::function_name!().into())
-            .spawn_wrapper($body)
-            .unwrap()
-    }};
 }
 
 impl ThreadBuildWrapper for tokio::runtime::Builder {
@@ -663,7 +654,7 @@ mod tests {
         // test std thread builder
         std::thread::Builder::new()
             .name(thread_name.to_string())
-            .spawn_wrapper(get_name.clone())
+            .spawn_wrapper(false, get_name.clone())
             .unwrap()
             .join()
             .unwrap();
@@ -720,10 +711,13 @@ mod tests {
 
         // test anonymous std::thread
         let closure_func = move || {
-            spawn_anonymous_thread_with!(get_name);
+            std::thread::Builder::new()
+                .name("anonymous-tmp".into())
+                .spawn_wrapper(true, get_name)
+                .unwrap();
         };
         closure_func();
         let name = rx.recv().unwrap();
-        assert!(name.contains("{{closure}}") && name.contains("tests::"));
+        assert_eq!(name, "anonymous-tmp");
     }
 }

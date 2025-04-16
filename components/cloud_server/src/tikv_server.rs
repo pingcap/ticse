@@ -330,7 +330,7 @@ impl TikvServer {
         let overload_protector = overload_protector_worker.get_protector();
         std::thread::Builder::new()
             .name("overload-protect-worker".into())
-            .spawn_wrapper(move || {
+            .spawn_wrapper(false, move || {
                 overload_protector_worker.run();
             })
             .unwrap();

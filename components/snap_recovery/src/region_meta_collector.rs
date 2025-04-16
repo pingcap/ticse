@@ -53,7 +53,7 @@ impl<ER: RaftEngine> RegionMetaCollector<ER> {
         *self.worker_handle.borrow_mut() = Some(
             std::thread::Builder::new()
                 .name("collector_region_meta".to_string())
-                .spawn_wrapper(move || {
+                .spawn_wrapper(false, move || {
                     tikv_util::thread_group::set_properties(props);
 
                     worker

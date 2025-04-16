@@ -154,7 +154,7 @@ impl Monitor {
         let (tx, rx) = mpsc::channel();
         let h = Builder::new()
             .name(thd_name!("time-monitor"))
-            .spawn_wrapper(move || {
+            .spawn_wrapper(false, move || {
                 crate::thread_group::set_properties(props);
                 while rx.try_recv().is_err() {
                     let before = now();

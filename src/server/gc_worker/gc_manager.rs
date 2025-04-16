@@ -287,7 +287,7 @@ impl<S: GcSafePointProvider, R: RegionInfoProvider + 'static, E: KvEngine> GcMan
         let props = tikv_util::thread_group::current_properties();
         let res: Result<_> = ThreadBuilder::new()
             .name(thd_name!("gc-manager"))
-            .spawn_wrapper(move || {
+            .spawn_wrapper(false, move || {
                 tikv_util::thread_group::set_properties(props);
                 self.run();
             })
@@ -827,7 +827,7 @@ mod tests {
 
         let (tx, rx) = channel();
         ThreadBuilder::new()
-            .spawn_wrapper(move || {
+            .spawn_wrapper(false, move || {
                 let safe_point = gc_manager.wait_for_next_safe_point().unwrap();
                 tx.send(safe_point).unwrap();
             })

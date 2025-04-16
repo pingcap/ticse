@@ -203,8 +203,8 @@ impl RaftBatchSystem {
         );
         let props = tikv_util::thread_group::current_properties();
         let handle = std::thread::Builder::new()
-            .name("raft_io".to_string())
-            .spawn_wrapper(move || {
+            .name("raft-io".to_string())
+            .spawn_wrapper(false, move || {
                 tikv_util::thread_group::set_properties(props);
                 io_worker.run();
             })
@@ -222,8 +222,8 @@ impl RaftBatchSystem {
         );
         let props = tikv_util::thread_group::current_properties();
         let handle = std::thread::Builder::new()
-            .name("raftstore-0".to_string())
-            .spawn_wrapper(move || {
+            .name("rfstore-0".to_string())
+            .spawn_wrapper(false, move || {
                 tikv_util::thread_group::set_properties(props);
                 rw.run();
             })
@@ -241,7 +241,7 @@ impl RaftBatchSystem {
                 ApplyWorker::new(ctx.engines.kv.clone(), ctx.router.clone(), apply_receiver);
             let handle = std::thread::Builder::new()
                 .name(thread_name)
-                .spawn_wrapper(move || {
+                .spawn_wrapper(false, move || {
                     tikv_util::thread_group::set_properties(props);
                     aw.run();
                 })

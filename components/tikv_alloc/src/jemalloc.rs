@@ -28,6 +28,9 @@ lazy_static! {
 
     // thread id -> (thread name, arena index)
     static ref THREAD_ARENA_MAP: Mutex<HashMap<ThreadId, (String, usize)>> = Mutex::new(HashMap::new());
+
+    // thread_prefix -> arena index
+    static ref SHARED_THREAD_ARENA_MAP: Mutex<HashMap<String, usize>> = Mutex::new(HashMap::new());
 }
 
 /// The struct for tracing the statistic of another thread.
@@ -349,7 +352,7 @@ mod profiling {
         ENABLE_THREAD_EXCLUSIVE_ARENA.store(enable, Ordering::Relaxed);
     }
 
-    // Set exclusive arena for the current thread to avoid contention.
+    /// Set exclusive arena for the current thread to avoid contention.
     pub fn thread_allocate_exclusive_arena() -> ProfResult<()> {
         if !ENABLE_THREAD_EXCLUSIVE_ARENA.load(Ordering::Relaxed) {
             return Ok(());
@@ -385,6 +388,51 @@ mod profiling {
                     index as usize,
                 ),
             );
+        }
+        Ok(())
+    }
+
+    /// Set shared exclusive arena for the current anonymous thread to avoid
+    /// contention.
+    pub fn thread_allocate_shared_exclusive_arena() -> ProfResult<()> {
+        if !ENABLE_THREAD_EXCLUSIVE_ARENA.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+
+        unsafe {
+            let shared_prefix = std::thread::current()
+                .name()
+                .unwrap_or("unknown")
+                .to_string();
+            let mut tmp_thread_memory_map = super::SHARED_THREAD_ARENA_MAP.lock().unwrap();
+            let index = tmp_thread_memory_map
+                .entry(&shared_prefix)
+                .or_insert_with(|| {
+                    // Create new arena if the shared prefix is new
+                    let index = tikv_jemalloc_ctl::raw::read(ARENAS_CREATE).map_err(|e| {
+                        ProfError::JemallocError(format!("failed to create arena: {}", e))
+                    })?;
+                    if let Err(e) = tikv_jemalloc_ctl::raw::write(THREAD_ARENA, index) {
+                        return Err(ProfError::JemallocError(format!(
+                            "failed to set thread's arena: {}",
+                            e
+                        )));
+                    }
+                    // This thread is the first thread belonging to this thread prefix, regarding
+                    // this thread as the leader of this prefix. And
+                    // adds it to the arena map with its thread id.
+                    super::THREAD_ARENA_MAP
+                        .lock()
+                        .unwrap()
+                        .insert(std::thread::current().id(), (shared_prefix, index as usize));
+                    index
+                });
+            if let Err(e) = tikv_jemalloc_ctl::raw::write(THREAD_ARENA, index) {
+                return Err(ProfError::JemallocError(format!(
+                    "failed to set thread's arena: {}",
+                    e
+                )));
+            }
         }
         Ok(())
     }
@@ -592,6 +640,9 @@ mod profiling {
         false
     }
     pub fn thread_allocate_exclusive_arena() -> ProfResult<()> {
+        Ok(())
+    }
+    pub fn thread_allocate_shared_exclusive_arena() -> ProfResult<()> {
         Ok(())
     }
     pub fn set_thread_exclusive_arena(_enable: bool) {
