@@ -332,7 +332,7 @@ impl ColumnarColumnReader {
         encryption_ver: u32,
         packs_filter: Option<Arc<FilterOpResults>>,
     ) -> ColumnarColumnReader {
-        let pack_loader = PackLoader::new(file, encryption_key, encryption_ver);
+        let pack_loader = PackLoader::new(file, col_meta.clone(), encryption_key, encryption_ver);
         let pack_buffer = ColumnBuffer::new_from_col_info(&col_meta.col_info);
         let default_val = if is_default_val {
             parse_default_val(&col_meta.col_info)
@@ -501,8 +501,10 @@ impl ColumnarColumnReader {
 
 struct PackLoader {
     file: Arc<dyn File>,
+    col_meta: Arc<ColumnMeta>,
     segment_ident: FileSegmentIdent,
     segment_content: Vec<u8>,
+    segment_content_offset: u32,
     compressed_buf: Vec<u8>,
     uncompressed_buf: AVec<u8>,
     encryption_key: Option<EncryptionKey>,
@@ -512,13 +514,16 @@ struct PackLoader {
 impl PackLoader {
     pub fn new(
         file: Arc<dyn File>,
+        col_meta: Arc<ColumnMeta>,
         encryption_key: Option<EncryptionKey>,
         encryption_ver: u32,
     ) -> PackLoader {
         PackLoader {
             file,
+            col_meta,
             segment_ident: FileSegmentIdent::new(0, 0, 0),
             segment_content: vec![],
+            segment_content_offset: 0,
             encryption_key,
             encryption_ver,
             compressed_buf: vec![],
@@ -529,19 +534,24 @@ impl PackLoader {
     async fn read_from_segment_cache(
         &mut self,
         buf: Option<&mut [u8]>, // None means read to compressed_buf
-        pack_offset: u64,
+        pack_offset: u32,
     ) -> crate::table::Result<()> {
-        let segment_ident = self.file.get_segment_ident(pack_offset)?;
+        let segment_ident = self.file.get_segment_ident(pack_offset as u64)?;
         if segment_ident != self.segment_ident {
-            self.segment_content
-                .resize(segment_ident.size() as usize, 0);
+            let mut segment_content = vec![0; segment_ident.size() as usize];
             self.file
-                .read_at_async(&mut self.segment_content, segment_ident.start_off)
+                .read_at_async(&mut segment_content, segment_ident.start_off)
                 .await?;
+            let (pack_start_offset, _) = self.col_meta.pack_offsets.get(0);
+            let (pack_end_offset, _) = self.col_meta.pack_offsets.end_offset();
+            let lower_bound = pack_start_offset as usize - segment_ident.start_off as usize;
+            let upper_bound = pack_end_offset as usize - segment_ident.start_off as usize;
+            self.segment_content = segment_content[lower_bound..upper_bound].to_vec();
+            self.segment_content_offset = pack_start_offset;
             self.segment_ident = segment_ident;
         }
         // Copy content from segment_content to buf.
-        let start_off = pack_offset - self.segment_ident.start_off;
+        let start_off = pack_offset - self.segment_content_offset;
         if let Some(buf) = buf {
             let data_len = buf.len();
             buf.copy_from_slice(
@@ -572,7 +582,7 @@ impl PackLoader {
                 self.file.read_at(decryption_buf, pack_offset as u64)?;
             } else {
                 // Try to read from segment cache, if not found, load it.
-                self.read_from_segment_cache(Some(decryption_buf), pack_offset as u64)
+                self.read_from_segment_cache(Some(decryption_buf), pack_offset)
                     .await?;
             }
             self.compressed_buf.clear();
@@ -591,8 +601,7 @@ impl PackLoader {
                     .read_at(&mut self.compressed_buf, pack_offset as u64)?;
             } else {
                 // Try to read from segment cache, if not found, load it.
-                self.read_from_segment_cache(None, pack_offset as u64)
-                    .await?;
+                self.read_from_segment_cache(None, pack_offset).await?;
             }
         }
         decompress_pack(&self.compressed_buf, &mut self.uncompressed_buf);
