@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crossbeam::channel::RecvTimeoutError;
 use bytes::BufMut;
 use cloud_encryption::MasterKey;
 use collections::HashSet;
@@ -1029,29 +1030,41 @@ pub(crate) enum FreeMemMsg {
 }
 
 fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
+    let mut tables = vec![];
+    
+    let check_and_free_mem = |tables: &mut Vec<CfTable>| {
+        tables.retain(|tbl| {
+            if Arc::strong_count(&tbl.core) > 1 {
+                return true;
+            }
+            for txn_file in tbl.get_cf(WRITE_CF).get_txn_files() {
+                txn_file.expire_ttl_cache();
+            }
+            false
+        });
+    };
+
     loop {
         let cnt = free_rx.len();
-        let mut tables = Vec::with_capacity(cnt);
-        let mut txn_files = vec![];
         for _ in 0..cnt {
-            match free_rx.recv().unwrap() {
-                FreeMemMsg::FreeMem(tbl) => {
-                    for txn_file in tbl.get_cf(WRITE_CF).get_txn_files() {
-                        txn_files.push(txn_file);
-                    }
+            match free_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(FreeMemMsg::FreeMem(tbl)) => {
                     tables.push(tbl);
+                    check_and_free_mem(&mut tables);
                 }
-                FreeMemMsg::Stop => {
+                Ok(FreeMemMsg::Stop) => {
                     drop(tables);
                     info!("Engine free mem worker receive stop msg and stop now");
                     return;
                 }
+                Err(RecvTimeoutError::Timeout) => {
+                    check_and_free_mem(&mut tables);
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    info!("Engine free mem worker channel disconnected, stopping");
+                    return;
+                }
             }
-        }
-        drop(tables);
-        thread::sleep(Duration::from_secs(5));
-        for txn_file in txn_files {
-            txn_file.expire_ttl_cache();
         }
     }
 }
