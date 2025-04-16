@@ -366,6 +366,8 @@ pub struct CompactionRequest {
 
     pub safe_ts: u64,
     pub exported_encryption_key: Vec<u8>,
+
+    pub table_size: u64,
 }
 
 impl CompactionRequest {
@@ -728,6 +730,7 @@ impl Engine {
         // Tables that partially covered by delete-prefixes.
         let mut overlaps = vec![];
         let mut col_overlaps = vec![];
+        let mut total_size = 0;
         for t in &data.l0_tbls {
             if del_prefixes.cover_range(t.smallest(), t.biggest()) {
                 let mut delete = pb::TableDelete::default();
@@ -740,6 +743,7 @@ impl Engine {
                 .any(|bound| t.has_data_in_bound(bound))
             {
                 overlaps.push((t.id(), 0, -1));
+                total_size += t.size();
             }
         }
         for cf in 0..NUM_CFS {
@@ -757,6 +761,7 @@ impl Engine {
                         .await
                     {
                         overlaps.push((t.id(), lh.level as u32, cf as i32));
+                        total_size += t.size();
                     }
                 }
             }
@@ -787,19 +792,21 @@ impl Engine {
                     }
                 }) {
                     col_overlaps.push((t.id(), cl.level as u32));
+                    total_size += t.size();
                 }
             }
             false
         });
 
         info!(
-            "start destroying range for {}, {:?}, destroyed: {}, columnar destroyed: {}, overlaps: {}, columnar overlaps: {}",
+            "start destroying range for {}, {:?}, destroyed: {}, columnar destroyed: {}, overlaps: {}, columnar overlaps: {}, total size: {}",
             shard.tag(),
             del_prefixes,
             deletes.len(),
             columnar_deletes.len(),
             overlaps.len(),
             col_overlaps.len(),
+            total_size,
         );
 
         let mut cs = if overlaps.is_empty() && col_overlaps.is_empty() {
@@ -824,6 +831,7 @@ impl Engine {
                 schema_file_id: shard.get_schema_file().map(|f| f.get_file_id()),
                 spec: in_place_compaction_type,
             };
+            req.table_size = total_size;
             req.compaction_tp = CompactionType::InPlaceWithColumnar(in_place_compaction);
             let mut cs = self.comp_client.compact(req).await?;
             let dr = cs.mut_destroy_range();
@@ -856,15 +864,18 @@ impl Engine {
 
         let mut overlaps = vec![];
         let mut col_overlaps = vec![];
+        let mut total_size = 0;
         for t in &data.l0_tbls {
             if truncate_ts < t.max_ts() {
                 overlaps.push((t.id(), 0, -1));
+                total_size += t.size();
             }
         }
         data.for_each_level(|cf, lh| {
             for t in lh.tables.iter() {
                 if truncate_ts < t.max_ts {
                     overlaps.push((t.id(), lh.level as u32, cf as i32));
+                    total_size += t.size();
                 }
             }
             false
@@ -874,17 +885,19 @@ impl Engine {
             for t in cl.files.iter() {
                 if truncate_ts < t.get_max_version() {
                     col_overlaps.push((t.id(), cl.level as u32));
+                    total_size += t.size();
                 }
             }
             false
         });
 
         info!(
-            "start truncate ts for {}, truncate_ts: {}, overlaps: {}, columnar overlaps: {}",
+            "start truncate ts for {}, truncate_ts: {}, overlaps: {}, columnar overlaps: {}, total size: {}",
             shard.tag(),
             truncate_ts,
             overlaps.len(),
             col_overlaps.len(),
+            total_size,
         );
 
         let mut cs = if overlaps.is_empty() && col_overlaps.is_empty() {
@@ -908,6 +921,7 @@ impl Engine {
                 schema_file_id: shard.get_schema_file().map(|f| f.get_file_id()),
                 spec: in_place_compaction,
             };
+            req.table_size = total_size;
             req.compaction_tp = CompactionType::InPlaceWithColumnar(in_place_compaction_ctx);
             self.comp_client.compact(req).await?
         };
@@ -933,20 +947,19 @@ impl Engine {
         // Tables that are partially over bound.
         let mut overlaps = vec![];
         let mut col_overlaps = vec![];
+        let mut total_size = 0;
         let shard_bound = shard.data_bound();
         for t in &data.l0_tbls {
             let table_bound = t.data_bound();
             if !shard_bound.overlap_bound(table_bound) {
-                // -----smallest-----biggest-----[start----------end)
-                // [start----------end)-----smallest-----biggest-----
                 let mut delete = pb::TableDelete::default();
                 delete.set_id(t.id());
                 delete.set_level(0);
                 delete.set_cf(-1);
                 deletes.push(delete);
             } else if !shard_bound.contains_bound(table_bound) {
-                // -----smallest-----[start----------end)-----biggest-----
                 overlaps.push((t.id(), 0, -1));
+                total_size += t.size();
             }
         }
         data.for_each_level(|cf, lh| {
@@ -1248,7 +1261,8 @@ impl Engine {
             bt_config,
         };
         req.compaction_tp = CompactionType::L0(l0_compaction);
-        info!("start compact L0 for {}", tag);
+        req.table_size = total_size;
+        info!("start compact L0 for {}", tag; "table_size" => total_size);
         Some(self.comp_client.compact(req).await)
     }
 
