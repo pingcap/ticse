@@ -501,6 +501,8 @@ impl ColumnarColumnReader {
 
 struct PackLoader {
     file: Arc<dyn File>,
+    segment_ident: FileSegmentIdent,
+    segment_content: Vec<u8>,
     compressed_buf: Vec<u8>,
     uncompressed_buf: AVec<u8>,
     encryption_key: Option<EncryptionKey>,
@@ -515,11 +517,44 @@ impl PackLoader {
     ) -> PackLoader {
         PackLoader {
             file,
+            segment_ident: FileSegmentIdent::new(0, 0, 0),
+            segment_content: vec![],
             encryption_key,
             encryption_ver,
             compressed_buf: vec![],
             uncompressed_buf: avec![],
         }
+    }
+
+    async fn read_from_segment_cache(
+        &mut self,
+        buf: Option<&mut [u8]>, // None means read to compressed_buf
+        pack_offset: u64,
+    ) -> crate::table::Result<()> {
+        let segment_ident = self.file.get_segment_ident(pack_offset)?;
+        if segment_ident != self.segment_ident {
+            self.segment_content
+                .resize(segment_ident.size() as usize, 0);
+            self.file
+                .read_at_async(&mut self.segment_content, segment_ident.start_off)
+                .await?;
+            self.segment_ident = segment_ident;
+        }
+        // Copy content from segment_content to buf.
+        let start_off = pack_offset - self.segment_ident.start_off;
+        if let Some(buf) = buf {
+            let data_len = buf.len();
+            buf.copy_from_slice(
+                &self.segment_content[start_off as usize..start_off as usize + data_len],
+            );
+        } else {
+            let data_len = self.compressed_buf.len();
+            self.compressed_buf.copy_from_slice(
+                &self.segment_content[start_off as usize..start_off as usize + data_len],
+            );
+        }
+
+        Ok(())
     }
 
     pub async fn load_pack(
@@ -530,14 +565,14 @@ impl PackLoader {
         decryption_buf: &mut Vec<u8>,
     ) -> crate::table::Result<()> {
         let length = (pack_end_offset - pack_offset) as usize;
-        if let Some(encryption_key) = &self.encryption_key {
+        if let Some(encryption_key) = self.encryption_key.clone() {
             decryption_buf.resize(length, 0);
             if self.file.is_sync() {
                 // InMemFile should always be sync.
                 self.file.read_at(decryption_buf, pack_offset as u64)?;
             } else {
-                self.file
-                    .read_at_async(decryption_buf, pack_offset as u64)
+                // Try to read from segment cache, if not found, load it.
+                self.read_from_segment_cache(Some(decryption_buf), pack_offset as u64)
                     .await?;
             }
             self.compressed_buf.clear();
@@ -555,8 +590,8 @@ impl PackLoader {
                 self.file
                     .read_at(&mut self.compressed_buf, pack_offset as u64)?;
             } else {
-                self.file
-                    .read_at_async(&mut self.compressed_buf, pack_offset as u64)
+                // Try to read from segment cache, if not found, load it.
+                self.read_from_segment_cache(None, pack_offset as u64)
                     .await?;
             }
         }

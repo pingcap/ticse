@@ -90,6 +90,10 @@ pub trait File: Sync + Send {
     ) -> table::Result<(Vec<FileSegmentIdent>, usize /* total_segments */)> {
         Ok((vec![], 0))
     }
+
+    fn get_segment_ident(&self, offset: u64) -> table::Result<FileSegmentIdent> {
+        Ok(FileSegmentIdent::new(0, 0, 0))
+    }
 }
 
 pub enum MmapData {
