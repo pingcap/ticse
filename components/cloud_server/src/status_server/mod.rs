@@ -1475,11 +1475,9 @@ impl StatusServer {
         debug!("[{}] receive restore_shard request: {:?}", shard_id, req);
 
         if let Err(errpb) = check_available_space(&engine) {
-            warn!("[{}] reject restore shard, low space", shard_id);
-            return Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                errpb.write_to_bytes().unwrap(),
-            ));
+            warn!("[{}] reject restore shard, low space", shard_id; "err" => ?errpb);
+            let err_msg = format!("{} restore_shard rejected by low space", shard_id);
+            return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, err_msg));
         }
 
         let (cb, fut) = paired_future_callback();
