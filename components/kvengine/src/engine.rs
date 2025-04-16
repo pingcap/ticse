@@ -16,10 +16,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossbeam::channel::RecvTimeoutError;
 use bytes::BufMut;
 use cloud_encryption::MasterKey;
 use collections::HashSet;
+use crossbeam::channel::RecvTimeoutError;
 use dashmap::{mapref::entry::Entry, DashMap};
 use file_system::IoRateLimiter;
 use fslock;
@@ -1031,7 +1031,7 @@ pub(crate) enum FreeMemMsg {
 
 fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
     let mut tables = vec![];
-    
+
     let check_and_free_mem = |tables: &mut Vec<CfTable>| {
         tables.retain(|tbl| {
             if Arc::strong_count(&tbl.core) > 1 {
