@@ -883,6 +883,11 @@ impl Peer {
 
     #[inline]
     pub fn send_raft_messages(&mut self, ctx: &mut RaftContext, msgs: Vec<RaftMessage>) {
+        let trans = if ctx.worker_type == WorkerType::Idle {
+            &mut ctx.global.trans_idle
+        } else {
+            &mut ctx.global.trans
+        };
         for msg in msgs {
             let msg_type = msg.get_message().get_msg_type();
             if msg_type == MessageType::MsgSnapshot {
@@ -943,7 +948,7 @@ impl Peer {
                 "msg_index" => msg.get_message().get_index(),
             );
 
-            if let Err(e) = ctx.global.trans.send(msg) {
+            if let Err(e) = trans.send(msg) {
                 // We use metrics to observe failure on production.
                 debug!(
                     "failed to send msg to other peer";
@@ -1637,6 +1642,14 @@ impl Peer {
         let mut persist_messages = self.build_raft_messages(ctx, ready.take_persisted_messages());
         if !ready.snapshot().is_empty() {
             self.mut_store().on_apply_snapshot_msgs = std::mem::take(&mut persist_messages);
+        }
+        if ctx.worker_type == WorkerType::Idle {
+            // avoid persist ready message to wake up idle peer.
+            self.send_raft_messages(ctx, persist_messages);
+            let ready_number = ready.number();
+            self.raft_group.advance_append_async(ready);
+            self.raft_group.on_persist_ready(ready_number);
+            return;
         }
         ctx.persist_readies.push(PersistReady {
             region_id: self.region_id,
