@@ -1045,25 +1045,39 @@ fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
     };
 
     loop {
-        let cnt = free_rx.len();
-        for _ in 0..cnt {
-            match free_rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(FreeMemMsg::FreeMem(tbl)) => {
-                    tables.push(tbl);
-                    check_and_free_mem(&mut tables);
-                }
-                Ok(FreeMemMsg::Stop) => {
-                    drop(tables);
-                    info!("Engine free mem worker receive stop msg and stop now");
+        let msg = if tables.is_empty() {
+            // No tables to free, block until a message is received.
+            match free_rx.recv() {
+                Ok(msg) => msg,
+                Err(_) => {
+                    info!("Engine free mem worker channel disconnected, stopping");
                     return;
                 }
+            }
+        } else {
+            // There are tables to check, use timeout.
+            match free_rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(msg) => msg,
                 Err(RecvTimeoutError::Timeout) => {
                     check_and_free_mem(&mut tables);
+                    continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     info!("Engine free mem worker channel disconnected, stopping");
                     return;
                 }
+            }
+        };
+
+        match msg {
+            FreeMemMsg::FreeMem(tbl) => {
+                tables.push(tbl);
+                check_and_free_mem(&mut tables);
+            }
+            FreeMemMsg::Stop => {
+                drop(tables);
+                info!("Engine free mem worker receive stop msg and stop now");
+                return;
             }
         }
     }
