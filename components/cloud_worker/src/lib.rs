@@ -79,8 +79,6 @@ const RG_CONFIG_PATH: &str = "resource_group/controller";
 
 const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(600);
 const SERVER_TCP_KEEPALIVE: Duration = Duration::from_secs(120);
-const SERVER_HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(60);
-const SERVER_HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(90);
 
 struct ServerFuture {
     http_server: Box<dyn Future<Output = hyper::Result<()>> + Send + Unpin>,

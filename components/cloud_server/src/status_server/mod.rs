@@ -106,8 +106,6 @@ static FAIL_POINTS_REQUEST_PATH: &str = "/fail";
 
 const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(600);
 const SERVER_TCP_KEEPALIVE: Duration = Duration::from_secs(120);
-const SERVER_HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(60);
-const SERVER_HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(90);
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -2125,16 +2123,11 @@ impl StatusServer {
             }
             let acceptor = acceptor.build();
             let tls_incoming = tls_incoming(acceptor, incoming);
-            let server = Server::builder(tls_incoming)
-                .http1_header_read_timeout(SERVER_READ_TIMEOUT)
-                .http2_keep_alive_interval(Some(SERVER_HTTP2_KEEPALIVE_INTERVAL))
-                .http2_keep_alive_timeout(SERVER_HTTP2_KEEPALIVE_TIMEOUT);
+            let server =
+                Server::builder(tls_incoming).http1_header_read_timeout(SERVER_READ_TIMEOUT);
             self.start_serve(server);
         } else {
-            let server = Server::builder(incoming)
-                .http1_header_read_timeout(SERVER_READ_TIMEOUT)
-                .http2_keep_alive_interval(Some(SERVER_HTTP2_KEEPALIVE_INTERVAL))
-                .http2_keep_alive_timeout(SERVER_HTTP2_KEEPALIVE_TIMEOUT);
+            let server = Server::builder(incoming).http1_header_read_timeout(SERVER_READ_TIMEOUT);
             self.start_serve(server);
         }
         Ok(())
