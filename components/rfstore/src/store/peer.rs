@@ -1648,7 +1648,7 @@ impl Peer {
             self.send_raft_messages(ctx, persist_messages);
             let ready_number = ready.number();
             self.raft_group.advance_append_async(ready);
-            self.raft_group.on_persist_ready(ready_number);
+            self.on_persist_ready(ctx, ready_number);
             return;
         }
         ctx.persist_readies.push(PersistReady {
@@ -1659,6 +1659,31 @@ impl Peer {
             raft_messages: persist_messages,
         });
         self.raft_group.advance_append_async(ready)
+    }
+
+    pub(crate) fn on_persist_ready(&mut self, ctx: &mut RaftContext, ready_number: u64) {
+        // If peer is set `pending_remove`, no need to update persist index.
+        if !self.pending_remove {
+            self.raft_group.on_persist_ready(ready_number);
+        }
+
+        let store = self.mut_store();
+        let is_snapshot_ready = store
+            .restored_snapshot
+            .as_ref()
+            .map(|(_, number)| *number == ready_number)
+            .unwrap_or_default();
+        if is_snapshot_ready {
+            let change_set = store.restored_snapshot.take().unwrap().0;
+            let reg = MsgRegistration::new(self);
+            ctx.apply_msgs.msgs.push(ApplyMsg::Registration(reg));
+            ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
+                cs: change_set,
+                encryption_key: self.encryption_key.clone(),
+                reload_snap: None,
+                shard_use_ia: false, // reset by snapshot
+            });
+        }
     }
 
     pub(crate) fn handle_raft_committed_entries(
