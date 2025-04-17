@@ -1477,12 +1477,11 @@ impl StatusServer {
 
         if let Err(errpb) = check_available_space(&engine) {
             warn!("[{}] reject restore shard, low space", shard_id; "err" => ?errpb);
-            if !accept_pb {
-                let err_msg = format!("{} restore_shard rejected by low space", shard_id);
-                return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, err_msg));
-            } else {
-                return Ok(make_errpb_response(StatusCode::INTERNAL_SERVER_ERROR, &errpb));
-            }
+            return Ok(make_errpb_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &errpb,
+                accept_pb,
+            ));
         }
 
         let (cb, fut) = paired_future_callback();
@@ -1511,21 +1510,11 @@ impl StatusServer {
                 shard_id,
                 res.response.get_header().get_error()
             );
-            if !accept_pb {
-                Ok(make_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    res.response
-                        .get_header()
-                        .get_error()
-                        .get_message()
-                        .to_string(),
-                ))
-            } else {
-                Ok(make_errpb_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    res.response.get_header().get_error()
-                ))
-            }
+            Ok(make_errpb_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                res.response.get_header().get_error(),
+                accept_pb,
+            ))
         } else {
             let stat = engine.get_shard_stat(shard_id);
             let resp = RestoreShardResponse {
@@ -2375,15 +2364,20 @@ where
         .unwrap()
 }
 
-fn make_errpb_response<T>(status_code: StatusCode, errpb: &kvproto::errorpb::Error) -> Response<Body>
-where
-    T: Into<Body>,
-{
-    Response::builder()
-        .status(status_code)
-        .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
-        .body(errpb.write_to_bytes().unwrap().into())
-        .unwrap()
+fn make_errpb_response(
+    status_code: StatusCode,
+    errpb: &kvproto::errorpb::Error,
+    accept_pb: bool,
+) -> Response<Body> {
+    if !accept_pb {
+        make_response(status_code, errpb.get_message().to_string())
+    } else {
+        Response::builder()
+            .status(status_code)
+            .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+            .body(errpb.write_to_bytes().unwrap().into())
+            .unwrap()
+    }
 }
 
 fn check_available_space(

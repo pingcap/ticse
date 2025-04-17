@@ -31,7 +31,7 @@ use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::store::state::RaftState;
 use security::{SecurityConfig, SecurityManager};
 use slog_global::{error, warn};
-use tikv_util::{box_err, box_try, codec::bytes::decode_bytes, debug, info, time::Instant, Either};
+use tikv_util::{box_err, codec::bytes::decode_bytes, debug, info, time::Instant, Either};
 
 use crate::{
     archive::{get_archived_wal_addresses, get_archived_wals_from_addresses, StoreMeta},
@@ -110,7 +110,8 @@ pub async fn send_request_to_store(
         return Err(HttpRequestError::Http(uri_str, err).into());
     }
     let resp = resp.unwrap();
-    let is_pb_resp = resp.headers()
+    let is_pb_resp = resp
+        .headers()
         .get(header::CONTENT_TYPE)
         .is_some_and(|x| x == CONTENT_TYPE_PROTOBUF);
     let status = resp.status();
@@ -132,18 +133,22 @@ pub async fn send_request_to_store(
                 store.id, status, uri_str
             );
             let mut err = kvproto::errorpb::Error::default();
-            box_try!(err.merge_from_bytes(body.as_ref()));
+            err.merge_from_bytes(body.as_ref()).map_err(|e| -> Error {
+                debug_assert!(false, "body: {:?}: {:?}", body, e);
+                box_err!("unmarshal error: {:?}", e)
+            })?;
             return Err(Error::HttpPbError(status, err));
         }
     }
     match body {
         Ok(body) => Ok(body),
         Err(err) => {
-            error!("convert response failed, store {}, err {:?}, uri {:?}",
+            error!(
+                "convert response failed, store {}, err {:?}, uri {:?}",
                 store.id, err, uri_str,
             );
             Err(HttpRequestError::Http(uri_str, err).into())
-        },
+        }
     }
 }
 

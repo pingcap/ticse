@@ -31,7 +31,7 @@ use kvengine::{
     ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY,
 };
 use kvenginepb as pb;
-use kvproto::{errorpb, metapb, metapb::PeerRole, raft_serverpb::MergeState};
+use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
 use pd_client::{pd_control::PdControl, PdClient};
 use protobuf::Message;
 use raft::eraftpb;
@@ -56,7 +56,7 @@ use crate::{
     common::{
         collect_snapshot_meta_rlog_files, load_peer_raft_state, load_rf_engine_meta, now,
         replay_wal_logs, retain_sst_files, send_request_to_store, RawRegion, RegionMetaGetter,
-        ReplayWalLogsContext, StorePeer, TableFile,
+        ReplayWalLogsContext, StorePeer, TableFile, CONTENT_TYPE_PROTOBUF,
     },
     error::{
         Error,
@@ -68,7 +68,6 @@ use crate::{
     step,
     tiflash::remove_tiflash_replia_of_keyspace,
 };
-use crate::common::CONTENT_TYPE_PROTOBUF;
 
 const WORKING_PATH_PREFIX: &str = "keyspace-restore";
 const ZSTD_COMPRESSION_LEVEL: &str = "5"; // The same as ZSTD_COMPRESSION_LEVEL_FOR_REMOTE.
@@ -429,7 +428,7 @@ pub fn restore_keyspace(
         let snapshots = cluster.generate_snapshots(target_shards);
         let snapshots_count = snapshots.len();
         let ret = restore_snapshots(
-            target_keyspace_id,
+            &keyspace_tag,
             runtime,
             pd_client.clone(),
             snapshots,
@@ -514,7 +513,14 @@ fn split_target_keyspace(
         .map(|key| Key::from_raw(key.as_slice()).into_encoded())
         .collect::<Vec<_>>();
     if !enc_split_keys.is_empty() {
-        runtime.block_on(pd_client.split_regions_with_retry(enc_split_keys, timeout))?;
+        let new_regions =
+            runtime.block_on(pd_client.split_regions_with_retry(enc_split_keys, timeout))?;
+        if let Err(err) = pd_client.scatter_regions_by_id(new_regions) {
+            warn!(
+                "Keyspace {} scatter regions failed: {:?}",
+                keyspace_tag, err
+            );
+        }
     }
 
     Ok(())
@@ -2485,7 +2491,7 @@ fn verify_regions_boundary(start_key: &[u8], end_key: &[u8], regions: &[RawRegio
 }
 
 fn restore_snapshots(
-    keyspace_id: u32,
+    tag: &str,
     runtime: &Runtime,
     pd_client: Arc<dyn PdClient>,
     snapshots: Vec<pb::ChangeSet>,
@@ -2508,6 +2514,7 @@ fn restore_snapshots(
         )
     };
 
+    let mut disk_full_regions = vec![];
     let mut restored = RestoredSnapshots::default();
     for (h, start, end) in handles {
         match runtime.block_on(h).unwrap() {
@@ -2516,21 +2523,28 @@ fn restore_snapshots(
                 restored.count += 1;
                 restored.restore_bytes += resp.restore_bytes;
             }
+            Err(Error::StoreDiskFull(_, shard_id)) => {
+                disk_full_regions.push(shard_id);
+            }
             Err(e) if is_error_retryable(&e) => {
-                info!(
-                    "Keyspace {} request_restore_snapshot error: {:?}, retry in next loop",
-                    keyspace_id, e
-                );
+                info!("{} request_restore_snapshot error: {:?}, retry", tag, e);
             }
             Err(e) => {
-                error!(
-                    "Keyspace {} request_restore_snapshot error: {:?}",
-                    keyspace_id, e
-                );
+                error!("{} request_restore_snapshot error: {:?}", tag, e);
                 return Err(e);
             }
         }
     }
+
+    if disk_full_regions.is_empty() {
+        warn!("{} scatter regions due to disk full", tag;
+            "regions" => ?disk_full_regions);
+        if let Err(err) = pd_client.scatter_regions_by_id(disk_full_regions.clone()) {
+            warn!("{} scatter regions failed", tag;
+                    "regions" => ?disk_full_regions, "err" => ?err);
+        }
+    }
+
     Ok(restored)
 }
 
@@ -2580,7 +2594,29 @@ async fn request_restore_snapshot(
                 debug!("{} request_restore_snapshot succeed", tag);
                 return Ok(resp);
             }
-            Err(Error::HttpPbError(_, err)) => {
+            Err(Error::HttpPbError(status, mut err)) => {
+                warn!("{} request_restore_snapshot failed: {:?}", tag, err);
+                if err.has_disk_full() {
+                    return Err(Error::StoreDiskFull(
+                        err.take_disk_full().take_store_id(),
+                        cs.shard_id,
+                    ));
+                } else if err.has_epoch_not_match() {
+                    return Err(Error::RegionVerNotMatch {
+                        expected: shard_ver,
+                        actual: err
+                            .get_epoch_not_match()
+                            .get_current_regions()
+                            .first()
+                            .map_or(0, |r| r.get_region_epoch().get_version()),
+                    });
+                } else if err.has_not_leader() && err.get_not_leader().has_leader() {
+                    continue 'retry;
+                } else {
+                    last_err = Some(Err(Error::HttpPbError(status, err)));
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    continue 'retry;
+                }
             }
             Err(e) => {
                 let err_msg = format!(
