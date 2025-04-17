@@ -8,6 +8,7 @@ pub mod backup;
 pub mod backup_worker;
 pub mod common;
 pub mod error;
+pub mod fail_util;
 pub mod lock;
 pub mod metrics;
 pub mod restore;
