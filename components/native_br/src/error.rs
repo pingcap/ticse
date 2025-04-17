@@ -56,6 +56,8 @@ pub enum Error {
     HttpRequestError(#[from] HttpRequestError),
     #[error("HTTP error {0}:{1}")]
     HttpError(http::StatusCode, String),
+    #[error("HTTP error {0}:{:1}")]
+    HttpPbError(http::StatusCode, kvproto::errorpb::Error),
     #[error("Retry limit exceeded, last error {0}")]
     RetryLimitExceeded(Box<Error>),
     #[error("Restore other keyspace from/to default keyspace")]

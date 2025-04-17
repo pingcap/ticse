@@ -20,7 +20,7 @@ use cloud_encryption::{EncryptionKey, MasterKey};
 use cloud_server::{RestoreShardResponse, TikvServer};
 use collections::{HashMap, HashSet};
 use file_system::{IoRateLimitMode, IoRateLimiter};
-use http::Request;
+use http::{header, Request};
 use hyper::Body;
 use kvengine::{
     dfs::{self, Dfs, FileType, S3Fs},
@@ -31,7 +31,7 @@ use kvengine::{
     ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY,
 };
 use kvenginepb as pb;
-use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
+use kvproto::{errorpb, metapb, metapb::PeerRole, raft_serverpb::MergeState};
 use pd_client::{pd_control::PdControl, PdClient};
 use protobuf::Message;
 use raft::eraftpb;
@@ -68,6 +68,7 @@ use crate::{
     step,
     tiflash::remove_tiflash_replia_of_keyspace,
 };
+use crate::common::CONTENT_TYPE_PROTOBUF;
 
 const WORKING_PATH_PREFIX: &str = "keyspace-restore";
 const ZSTD_COMPRESSION_LEVEL: &str = "5"; // The same as ZSTD_COMPRESSION_LEVEL_FOR_REMOTE.
@@ -2570,6 +2571,7 @@ async fn request_restore_snapshot(
         let security_mgr = pd_client.get_security_mgr();
         let uri = security_mgr.build_uri(format!("{}/restore-shard", &store.status_address))?;
         let req = Request::post(uri)
+            .header(header::ACCEPT, CONTENT_TYPE_PROTOBUF)
             .body(Body::from(post_data.clone()))
             .unwrap();
         match send_request_to_store(req, &store, security_mgr.as_ref(), timeout / 2).await {
@@ -2577,6 +2579,8 @@ async fn request_restore_snapshot(
                 let resp: RestoreShardResponse = serde_json::from_slice(&resp).unwrap();
                 debug!("{} request_restore_snapshot succeed", tag);
                 return Ok(resp);
+            }
+            Err(Error::HttpPbError(_, err)) => {
             }
             Err(e) => {
                 let err_msg = format!(

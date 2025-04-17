@@ -1470,14 +1470,19 @@ impl StatusServer {
         router: RaftRouter,
         engine: kvengine::Engine,
     ) -> hyper::Result<Response<Body>> {
+        let accept_pb = is_accept_protobuf(req.headers());
         let req = Self::get_restore_shard_request(req).await?;
         let shard_id = req.cs.get_shard_id();
         debug!("[{}] receive restore_shard request: {:?}", shard_id, req);
 
         if let Err(errpb) = check_available_space(&engine) {
             warn!("[{}] reject restore shard, low space", shard_id; "err" => ?errpb);
-            let err_msg = format!("{} restore_shard rejected by low space", shard_id);
-            return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, err_msg));
+            if !accept_pb {
+                let err_msg = format!("{} restore_shard rejected by low space", shard_id);
+                return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, err_msg));
+            } else {
+                return Ok(make_errpb_response(StatusCode::INTERNAL_SERVER_ERROR, &errpb));
+            }
         }
 
         let (cb, fut) = paired_future_callback();
@@ -1506,14 +1511,21 @@ impl StatusServer {
                 shard_id,
                 res.response.get_header().get_error()
             );
-            Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                res.response
-                    .get_header()
-                    .get_error()
-                    .get_message()
-                    .to_string(),
-            ))
+            if !accept_pb {
+                Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    res.response
+                        .get_header()
+                        .get_error()
+                        .get_message()
+                        .to_string(),
+                ))
+            } else {
+                Ok(make_errpb_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    res.response.get_header().get_error()
+                ))
+            }
         } else {
             let stat = engine.get_shard_stat(shard_id);
             let resp = RestoreShardResponse {
@@ -2363,6 +2375,17 @@ where
         .unwrap()
 }
 
+fn make_errpb_response<T>(status_code: StatusCode, errpb: &kvproto::errorpb::Error) -> Response<Body>
+where
+    T: Into<Body>,
+{
+    Response::builder()
+        .status(status_code)
+        .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+        .body(errpb.write_to_bytes().unwrap().into())
+        .unwrap()
+}
+
 fn check_available_space(
     engine: &kvengine::Engine,
 ) -> std::result::Result<(), kvproto::errorpb::Error> {
@@ -2381,6 +2404,15 @@ fn check_available_space(
     } else {
         Ok(())
     }
+}
+
+const CONTENT_TYPE_PROTOBUF: &str = "application/protobuf";
+
+fn is_accept_protobuf(headers: &hyper::HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .any(|v| v == CONTENT_TYPE_PROTOBUF)
 }
 
 #[derive(Debug)]
