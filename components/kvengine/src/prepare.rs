@@ -285,6 +285,7 @@ impl EngineCore {
         let runtime = self.fs.get_runtime();
         let opts = dfs::Options::default().with_shard(shard_id, shard_ver);
         let mut msg_count = 0;
+        let mut permits = vec![];
         for (&id, fm) in ids {
             let fs = self.fs.clone();
             let use_ia_file = self.ia_ctx.is_enabled() && fm.use_ia(shard_use_ia);
@@ -330,6 +331,8 @@ impl EngineCore {
             };
             let tx = result_tx.clone();
             let fm = fm.clone();
+            let permit = runtime.block_on(self.dfs_load_limiter.acquire_permit());
+            permits.push(permit);
             runtime.spawn(async move {
                 let res = match ia_ctx {
                     IaCtx::Disabled => fs
@@ -351,10 +354,12 @@ impl EngineCore {
                 msg_count += 1;
             } else {
                 self.recv_file_data(cs, use_direct_io, &result_rx, encryption_key.clone())?;
+                permits.pop();
             }
         }
         for _ in 0..msg_count {
             self.recv_file_data(cs, use_direct_io, &result_rx, encryption_key.clone())?;
+            permits.pop();
         }
         Ok(())
     }
