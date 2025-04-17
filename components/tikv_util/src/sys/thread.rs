@@ -369,7 +369,21 @@ pub fn current_thread_stat() -> io::Result<ThreadStat> {
 }
 
 pub trait StdThreadBuildWrapper {
-    fn spawn_wrapper<F, T>(self, share_arena: bool, f: F) -> io::Result<thread::JoinHandle<T>>
+    /// Extends thread spawning functionality with additional control over arena
+    /// sharing.
+    ///
+    /// # Arguments
+    ///
+    /// * `share_arena` - Boolean flag indicating whether to share the memory
+    ///   arena with the new thread
+    /// * `f` - The closure to be executed in the new thread
+    fn spawn_wrapper_ext<F, T>(self, share_arena: bool, f: F) -> io::Result<thread::JoinHandle<T>>
+    where
+        F: FnOnce() -> T,
+        F: Send + 'static,
+        T: Send + 'static;
+
+    fn spawn_wrapper<F, T>(self, f: F) -> io::Result<thread::JoinHandle<T>>
     where
         F: FnOnce() -> T,
         F: Send + 'static,
@@ -430,7 +444,7 @@ pub(crate) fn remove_thread_name_from_map() {
 }
 
 impl StdThreadBuildWrapper for std::thread::Builder {
-    fn spawn_wrapper<F, T>(self, share_arena: bool, f: F) -> Result<std::thread::JoinHandle<T>>
+    fn spawn_wrapper_ext<F, T>(self, share_arena: bool, f: F) -> io::Result<thread::JoinHandle<T>>
     where
         F: FnOnce() -> T,
         F: Send + 'static,
@@ -455,6 +469,37 @@ impl StdThreadBuildWrapper for std::thread::Builder {
             f()
         })
     }
+
+    fn spawn_wrapper<F, T>(self, f: F) -> Result<std::thread::JoinHandle<T>>
+    where
+        F: FnOnce() -> T,
+        F: Send + 'static,
+        T: Send + 'static,
+    {
+        self.spawn_wrapper_ext(false, f)
+    }
+}
+
+/// Creates and spawns a new thread with an automatically generated name based
+/// on the calling crate name. This is a convenience wrapper around
+/// std::thread::Builder that:
+/// - Sets the thread name to the calling crate name
+/// - Handles the thread spawning details
+#[macro_export]
+macro_rules! spawn_anonymous_thread_with {
+    ($body:expr) => {{
+        const THREAD_PREFIX: &'static str = "tmp";
+
+        let thread_name = format!(
+            "{}-{}",
+            std::env::var("CARGO_PKG_NAME").unwrap(),
+            THREAD_PREFIX
+        );
+        std::thread::Builder::new()
+            .name(thread_name.into())
+            .spawn_wrapper_ext(true, $body)
+            .unwrap()
+    }};
 }
 
 impl ThreadBuildWrapper for tokio::runtime::Builder {
@@ -654,7 +699,7 @@ mod tests {
         // test std thread builder
         std::thread::Builder::new()
             .name(thread_name.to_string())
-            .spawn_wrapper(false, get_name.clone())
+            .spawn_wrapper(get_name.clone())
             .unwrap()
             .join()
             .unwrap();
@@ -711,13 +756,11 @@ mod tests {
 
         // test anonymous std::thread
         let closure_func = move || {
-            std::thread::Builder::new()
-                .name("anonymous-tmp".into())
-                .spawn_wrapper(true, get_name)
-                .unwrap();
+            spawn_anonymous_thread_with!(get_name);
         };
+        let tmp_name = format!("{}-tmp", std::env::var("CARGO_PKG_NAME").unwrap(),);
         closure_func();
         let name = rx.recv().unwrap();
-        assert_eq!(name, "anonymous-tmp");
+        assert_eq!(name, tmp_name);
     }
 }

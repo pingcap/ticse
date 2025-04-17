@@ -455,7 +455,7 @@ impl<ER: RaftEngine> Debugger<ER> {
             let props = tikv_util::thread_group::current_properties();
             let thread = ThreadBuilder::new()
                 .name(format!("mvcc-recover-thread-{}", thread_index))
-                .spawn_wrapper(false, move || {
+                .spawn_wrapper(move || {
                     tikv_util::thread_group::set_properties(props);
                     info!(
                         "thread {}: started on range [{}, {})",

@@ -102,7 +102,7 @@ pub fn start_global_timer(name: &str) -> Handle {
     let props = crate::thread_group::current_properties();
     Builder::new()
         .name(thd_name!(name))
-        .spawn_wrapper(false, move || {
+        .spawn_wrapper(move || {
             crate::thread_group::set_properties(props);
 
             let mut timer = tokio_timer::Timer::default();
@@ -201,7 +201,7 @@ fn start_global_steady_timer() -> SteadyTimer {
     let clock_ = clock.clone();
     Builder::new()
         .name(thd_name!("steady-timer"))
-        .spawn_wrapper(false, move || {
+        .spawn_wrapper(move || {
             let c = Clock::new_with_now(clock_);
             let mut timer = tokio_timer::Timer::new_with_now(ParkThread::new(), c);
             tx.send(timer.handle()).unwrap();

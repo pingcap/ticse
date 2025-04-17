@@ -49,7 +49,7 @@ impl S3FifoHandle {
         let task_tx_clone = task_tx.clone();
         let handle = std::thread::Builder::new()
             .name("s3fifo".to_string())
-            .spawn_wrapper(false, move || {
+            .spawn_wrapper(move || {
                 let mut fifo = S3Fifo::new(
                     small_cap,
                     main_cap,

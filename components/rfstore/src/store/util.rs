@@ -496,7 +496,7 @@ mod tests {
             let sleep_micros = sleep_micros.clone();
             let handle = std::thread::Builder::new()
                 .name(format!("cpu_util_test_{}", i))
-                .spawn_wrapper(false, move || {
+                .spawn_wrapper(move || {
                     let mut counter = 0u64;
                     loop {
                         // Busy work: incrementing a counter

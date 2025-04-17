@@ -97,7 +97,7 @@ impl ServiceWorker {
         );
         let handle = std::thread::Builder::new()
             .name("compact-wal-worker".to_string())
-            .spawn_wrapper(false, move || compact_worker.run())
+            .spawn_wrapper(move || compact_worker.run())
             .unwrap();
         let compact_worker_handle = WorkerHandle {
             task_sender: compact_worker_tx.clone(),
@@ -116,7 +116,7 @@ impl ServiceWorker {
             );
             let handle = std::thread::Builder::new()
                 .name(DFS_WORKER_THREAD_NAME.to_string())
-                .spawn_wrapper(false, move || dfs_worker.run())
+                .spawn_wrapper(move || dfs_worker.run())
                 .unwrap();
             Some(ObjectStorageWorkerHandle {
                 task_sender: dfs_worker_tx,

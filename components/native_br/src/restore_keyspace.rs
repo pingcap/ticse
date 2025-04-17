@@ -1044,7 +1044,7 @@ impl BackupCluster {
             self.meta_sender = Some(sender);
             std::thread::Builder::new()
                 .name("native-br-handler".into())
-                .spawn_wrapper(false, move || {
+                .spawn_wrapper(move || {
                     meta_applier.run();
                 })
                 .unwrap();

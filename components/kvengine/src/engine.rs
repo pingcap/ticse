@@ -24,7 +24,9 @@ use file_system::IoRateLimiter;
 use fslock;
 use security::SecurityManager;
 use slog_global::info;
-use tikv_util::{box_err, mpsc, sys::thread::StdThreadBuildWrapper, HandyRwLock};
+use tikv_util::{
+    box_err, mpsc, spawn_anonymous_thread_with, sys::thread::StdThreadBuildWrapper, HandyRwLock,
+};
 use txn_chunk_manager::with_pool_size;
 
 use crate::{
@@ -182,7 +184,7 @@ impl Engine {
         en.add_worker_handle(
             thread::Builder::new()
                 .name("flush".to_string())
-                .spawn_wrapper(false, move || {
+                .spawn_wrapper(move || {
                     flush_en.run_flush_worker(flush_rx);
                 })
                 .unwrap(),
@@ -193,7 +195,7 @@ impl Engine {
             en.add_worker_handle(
                 thread::Builder::new()
                     .name("compaction".to_string())
-                    .spawn_wrapper(false, move || {
+                    .spawn_wrapper(move || {
                         compact_en.run_compaction(compact_rx);
                     })
                     .unwrap(),
@@ -204,7 +206,7 @@ impl Engine {
         en.add_worker_handle(
             thread::Builder::new()
                 .name("free-mem".to_string())
-                .spawn_wrapper(false, move || {
+                .spawn_wrapper(move || {
                     free_mem(free_rx);
                 })
                 .unwrap(),
@@ -265,19 +267,17 @@ impl Engine {
                     .unwrap()
             });
             let load_table_filter = load_table_filter.clone();
-            std::thread::Builder::new()
-                .name("kvengine-tmp".into())
-                .spawn_wrapper(true, move || {
-                    tikv_util::set_current_region(meta.id);
-                    let shard = engine
-                        .load_and_ingest_shard(&meta, load_table_filter)
-                        .unwrap();
-                    if let Some(parent) = parent_shard {
-                        shard.add_parent_data(parent)
-                    }
-                    recoverer.recover(&engine, &shard, &meta).unwrap();
-                    token_tx.send(true).unwrap();
-                }).unwrap();
+            spawn_anonymous_thread_with!(move || {
+                tikv_util::set_current_region(meta.id);
+                let shard = engine
+                    .load_and_ingest_shard(&meta, load_table_filter)
+                    .unwrap();
+                if let Some(parent) = parent_shard {
+                    shard.add_parent_data(parent)
+                }
+                recoverer.recover(&engine, &shard, &meta).unwrap();
+                token_tx.send(true).unwrap();
+            });
         }
         for _ in 0..concurrency {
             token_rx.recv().unwrap();

@@ -915,12 +915,11 @@ where
                 cfg,
             );
             info!("starting store writer {}", i);
-            let t =
-                thread::Builder::new()
-                    .name(thd_name!(tag))
-                    .spawn_wrapper(false, move || {
-                        worker.run();
-                    })?;
+            let t = thread::Builder::new()
+                .name(thd_name!(tag))
+                .spawn_wrapper(move || {
+                    worker.run();
+                })?;
             self.writers.push(tx);
             self.handlers.push(t);
         }

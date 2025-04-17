@@ -348,7 +348,7 @@ impl LoadDataManager {
         );
         std::thread::Builder::new()
             .name("cleanup-worker".into())
-            .spawn_wrapper(false, move || {
+            .spawn_wrapper(move || {
                 cleanup_worker.run();
             })
             .unwrap();
@@ -415,7 +415,7 @@ impl LoadDataManager {
         let mut scheduler = dispatcher.get_scheduler();
         let thread_handle = std::thread::Builder::new()
             .name(LOAD_DATA_WORKER_NAME.into())
-            .spawn_wrapper(false, move || {
+            .spawn_wrapper(move || {
                 dispatcher.run();
             })
             .unwrap();
@@ -441,7 +441,7 @@ impl LoadDataManager {
                 let mut scheduler = dispatcher.get_scheduler();
                 let thread_handle = std::thread::Builder::new()
                     .name(LOAD_DATA_WORKER_NAME.into())
-                    .spawn_wrapper(false, move || {
+                    .spawn_wrapper(move || {
                         dispatcher.run();
                     })
                     .unwrap();

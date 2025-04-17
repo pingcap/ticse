@@ -158,7 +158,7 @@ fn compact(engine: RocksEngine) -> Result<()> {
         let kv_db = engine.clone();
         let h = Builder::new()
             .name(format!("compact-{}", cf))
-            .spawn_wrapper(false, move || {
+            .spawn_wrapper(move || {
                 info!("recovery starts manual compact"; "cf" => cf.clone());
 
                 let db = kv_db.as_inner();

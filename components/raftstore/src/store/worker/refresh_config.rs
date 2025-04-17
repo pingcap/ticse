@@ -72,7 +72,7 @@ where
                     name_prefix,
                     i + self.state.id_base,
                 )))
-                .spawn_wrapper(false, move || {
+                .spawn_wrapper(move || {
                     tikv_util::thread_group::set_properties(props);
                     set_io_type(IoType::ForegroundWrite);
                     poller.poll();

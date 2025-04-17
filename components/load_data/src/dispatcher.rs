@@ -19,7 +19,8 @@ use tikv_util::{
     codec::bytes::encode_bytes,
     error, info,
     mpsc::{Receiver, Sender},
-    sys::{SysQuota, thread::StdThreadBuildWrapper},
+    spawn_anonymous_thread_with,
+    sys::{thread::StdThreadBuildWrapper, SysQuota},
     time::Instant,
 };
 
@@ -333,11 +334,9 @@ impl Dispatcher {
                     self.scheduler.clone(),
                     self.checkpoint_store.clone(),
                 );
-                std::thread::Builder::new()
-                    .name("load-data-tmp".into())
-                    .spawn_wrapper(true, move || {
-                        worker.run();
-                    }).unwrap();
+                spawn_anonymous_thread_with!(move || {
+                    worker.run();
+                });
                 sender
             });
         sender
@@ -552,11 +551,9 @@ impl Dispatcher {
                         self.scheduler.clone(),
                         self.checkpoint_store.clone(),
                     );
-                    std::thread::Builder::new()
-                        .name("load-data-tmp".into())
-                        .spawn_wrapper(true, move || {
-                            worker.run();
-                        }).unwrap();
+                    spawn_anonymous_thread_with!(move || {
+                        worker.run();
+                    });
                     sender
                 });
 

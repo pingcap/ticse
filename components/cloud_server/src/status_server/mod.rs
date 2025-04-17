@@ -76,6 +76,7 @@ use tikv_util::{
     future::paired_future_callback,
     logger::set_log_level,
     metrics::{dump, dump_to},
+    spawn_anonymous_thread_with,
     sys::thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
     time::InstantExt,
     timer::GLOBAL_TIMER_HANDLE,
@@ -1276,18 +1277,16 @@ impl StatusServer {
         let id = id_opt.unwrap();
         let (file_type, start_off, end_off) = Self::get_dfs_read_args(&req);
         let (callback, future) = paired_future_callback();
-        std::thread::Builder::new()
-            .name("status-server-tmp".into())
-            .spawn_wrapper(true, move || {
-                let res = match file_type {
-                    FileType::TxnChunk => {
-                        debug_assert_eq!(start_off, 0);
-                        engine.get_txn_chunk_manager().read_local_chunk(id)
-                    }
-                    _ => engine.read_local_file(id, file_type, start_off, end_off),
-                };
-                callback(res)
-            }).unwrap();
+        spawn_anonymous_thread_with!(move || {
+            let res = match file_type {
+                FileType::TxnChunk => {
+                    debug_assert_eq!(start_off, 0);
+                    engine.get_txn_chunk_manager().read_local_chunk(id)
+                }
+                _ => engine.read_local_file(id, file_type, start_off, end_off),
+            };
+            callback(res)
+        });
         let res = future.await.unwrap();
         Ok(match res {
             Ok(data) => Response::builder()
@@ -1313,17 +1312,13 @@ impl StatusServer {
         let (file_type, ..) = Self::get_dfs_read_args(&req);
         let data = hyper::body::to_bytes(req.into_body()).await?;
         let (callback, future) = paired_future_callback();
-        std::thread::Builder::new()
-            .name("status-server-tmp".into())
-            .spawn_wrapper(true, move || {
-                let res = match file_type {
-                    FileType::TxnChunk => {
-                        engine.get_txn_chunk_manager().write_local_chunk(id, data)
-                    }
-                    _ => engine.write_local_file_if_not_exists(id, data, file_type),
-                };
-                callback(res);
-            }).unwrap();
+        spawn_anonymous_thread_with!(move || {
+            let res = match file_type {
+                FileType::TxnChunk => engine.get_txn_chunk_manager().write_local_chunk(id, data),
+                _ => engine.write_local_file_if_not_exists(id, data, file_type),
+            };
+            callback(res);
+        });
         let res = future.await.unwrap();
         Ok(match res {
             Ok(_) => make_response(StatusCode::OK, ""),
@@ -2068,11 +2063,9 @@ impl StatusServer {
             })
             .map_err(|e| error!("Status server error: {:?}", e));
         let hyper_pool = self.hyper_pool.clone();
-        std::thread::Builder::new()
-            .name("status-server-tmp".into())
-            .spawn_wrapper(true, move || {
-                let _ = hyper_pool.block_on(graceful);
-            }).unwrap();
+        spawn_anonymous_thread_with!(move || {
+            let _ = hyper_pool.block_on(graceful);
+        });
     }
 
     pub fn start(&mut self, status_addr: String) -> Result<()> {

@@ -56,7 +56,7 @@ mod tests {
         let _ths = (0..8)
             .map(|_| {
                 let tx_clone = tx.clone();
-                std::thread::Builder::new().spawn_wrapper(false, move || {
+                std::thread::Builder::new().spawn_wrapper(move || {
                     set_io_type(IoType::ForegroundWrite);
                     tx_clone.send(()).unwrap();
                 })
@@ -74,7 +74,7 @@ mod tests {
         let _ths = (0..8)
             .map(|_| {
                 let tx_clone = tx.clone();
-                std::thread::Builder::new().spawn_wrapper(false, move || {
+                std::thread::Builder::new().spawn_wrapper(move || {
                     set_io_type(IoType::ForegroundWrite);
                     tx_clone.send(()).unwrap();
                 })

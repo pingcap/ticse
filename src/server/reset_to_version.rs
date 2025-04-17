@@ -227,7 +227,7 @@ impl ResetToVersionManager {
         *self.worker_handle.borrow_mut() = Some(
             std::thread::Builder::new()
                 .name("reset_to_version".to_string())
-                .spawn_wrapper(false, move || {
+                .spawn_wrapper(move || {
                     tikv_util::thread_group::set_properties(props);
 
                     while worker

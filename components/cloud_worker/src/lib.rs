@@ -325,7 +325,7 @@ fn start_server(
         let duration = config.update_interval.0;
         std::thread::Builder::new()
             .name("upd-remote-compact-worker".into())
-            .spawn_wrapper(false, move || {
+            .spawn_wrapper(move || {
                 loop {
                     register_compactor_to_all_stores(
                         pd.clone(),
@@ -529,7 +529,7 @@ impl CloudWorker {
 fn spawn_br_background_worker(br_manager: Arc<NativeBrManager>, path: Option<PathBuf>) {
     std::thread::Builder::new()
         .name("br-bg-worker".into())
-        .spawn_wrapper(false, move || {
+        .spawn_wrapper(move || {
             info!("start br background worker");
             loop {
                 if let Some(path) = path.as_ref() {
