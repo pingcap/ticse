@@ -20,6 +20,7 @@ use regex::Regex;
 use tikv_util::{
     box_err,
     config::ReadableDuration,
+    sys::thread::ThreadBuildWrapper,
     time::Instant,
     worker_pool::{WorkerPool, WorkerPoolHandle},
 };
@@ -110,6 +111,7 @@ pub fn with_pool_size(pool_size: usize) -> WorkerPool {
             .worker_threads(1) // for gc worker.
             .max_blocking_threads(pool_size)
             .enable_all()
+            .with_sys_hooks()
             .build()
             .unwrap(),
     )
