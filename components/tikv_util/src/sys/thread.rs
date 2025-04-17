@@ -492,7 +492,7 @@ macro_rules! spawn_anonymous_thread_with {
 
         let thread_name = format!(
             "{}-{}",
-            std::env::var("CARGO_PKG_NAME").unwrap(),
+            std::env::var("CARGO_PKG_NAME").unwrap_or("unknown".into()),
             THREAD_PREFIX
         );
         std::thread::Builder::new()
@@ -758,7 +758,7 @@ mod tests {
         let closure_func = move || {
             spawn_anonymous_thread_with!(get_name);
         };
-        let tmp_name = format!("{}-tmp", std::env::var("CARGO_PKG_NAME").unwrap(),);
+        let tmp_name = format!("{}-tmp", std::env::var("CARGO_PKG_NAME").unwrap());
         closure_func();
         let name = rx.recv().unwrap();
         assert_eq!(name, tmp_name);
