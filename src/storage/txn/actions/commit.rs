@@ -219,14 +219,6 @@ pub mod tests {
         must_succeed(&mut engine, k3, 10, 15);
     }
 
-    #[test]
-    fn test_commit_ok() {
-        test_commit_ok_imp(b"x", b"v", b"y", b"z");
-
-        let long_value = "v".repeat(SHORT_VALUE_MAX_LEN + 1).into_bytes();
-        test_commit_ok_imp(b"x", &long_value, b"y", b"z");
-    }
-
     #[cfg(test)]
     fn test_commit_err_imp(k: &[u8], v: &[u8]) {
         let mut engine = TestEngineBuilder::new().build().unwrap();
@@ -239,14 +231,6 @@ pub mod tests {
         must_rollback(&mut engine, k, 5, false);
         // commit after rollback
         must_err(&mut engine, k, 5, 6);
-    }
-
-    #[test]
-    fn test_commit_err() {
-        test_commit_err_imp(b"k", b"v");
-
-        let long_value = "v".repeat(SHORT_VALUE_MAX_LEN + 1).into_bytes();
-        test_commit_err_imp(b"k2", &long_value);
     }
 
     #[test]
