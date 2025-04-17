@@ -163,7 +163,7 @@ impl Engine {
             txn_chunk_mgr,
             ia_ctx,
             schema_files: Arc::new(DashMap::new()),
-            dfs_load_limiter: dfs_load_limiter,
+            dfs_load_limiter,
             available_space_bytes: AtomicU64::new(0),
             worker_handles: Default::default(),
         };
