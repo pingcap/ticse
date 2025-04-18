@@ -1309,14 +1309,14 @@ fn load_black_list(conf: &TikvConfig) -> Option<BlackList> {
     // Load additional keyspace list from blacklist file.
     black_list_conf
         .keyspace_ids
-        .extend(load_keyspace_list(&conf, BLACKLIST_KEYSPACE_FILE));
+        .extend(load_keyspace_list(conf, BLACKLIST_KEYSPACE_FILE));
     black_list_conf.keyspace_ids.sort();
     black_list_conf.keyspace_ids.dedup();
     // Load additional keyspace list from whitelist file, and remove the keyspace
     // ids in blacklist.
     // NOTE: The keyspace ids in whitelist has higher priority than the keyspace ids
     // in blacklist.
-    let whitelist_keyspace_ids = load_keyspace_list(&conf, WHITELIST_KEYSPACE_FILE);
+    let whitelist_keyspace_ids = load_keyspace_list(conf, WHITELIST_KEYSPACE_FILE);
     black_list_conf
         .keyspace_ids
         .retain(|id| !whitelist_keyspace_ids.contains(id));
