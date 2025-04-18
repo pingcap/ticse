@@ -26,7 +26,7 @@ use crate::{
     dfs_worker::{Healthy, LightweightBackupConfig, ObjectStorageTask, ObjectStorageWorker},
     log_batch::RaftLogBlock,
     manifest::Manifest,
-    metrics::ENGINE_COMPACT_CACHE_WB_SKIPPED_COUNTER,
+    metrics::ENGINE_COMPACT_CACHE_WAL_SKIPPED_COUNTER,
     write_batch::WriteBatch,
     writer::WalWriter,
     BackupTask, Error,
@@ -320,7 +320,7 @@ impl ServiceWorker {
                 self.compact_wb = Some(WriteBatch::default());
                 self.pending_compact_wb_count.fetch_add(1, Ordering::SeqCst);
             } else {
-                ENGINE_COMPACT_CACHE_WB_SKIPPED_COUNTER.inc();
+                ENGINE_COMPACT_CACHE_WAL_SKIPPED_COUNTER.inc();
             }
         }
     }

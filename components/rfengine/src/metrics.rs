@@ -72,8 +72,8 @@ lazy_static! {
         exponential_buckets(0.0005, 1.8, 26).unwrap()
     )
     .unwrap();
-    pub static ref ENGINE_COMPACT_CACHE_WB_SKIPPED_COUNTER: IntCounter = register_int_counter!(
-        "raft_engine_compact_cached_wb_skipped_counter",
+    pub static ref ENGINE_COMPACT_CACHE_WAL_SKIPPED_COUNTER: IntCounter = register_int_counter!(
+        "raft_engine_compact_cached_wal_skipped_counter",
         "Counter of rfengine skipped cached compact write batches",
     )
     .unwrap();
