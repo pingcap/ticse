@@ -74,7 +74,7 @@ lazy_static! {
     .unwrap();
     pub static ref ENGINE_COMPACT_CACHE_WAL_SKIPPED_COUNTER: IntCounter = register_int_counter!(
         "raft_engine_compact_cached_wal_skipped_counter",
-        "Counter of rfengine skipped cached compact write batches",
+        "Counter of rfengine WAL caching for compact was skipped",
     )
     .unwrap();
     pub static ref ENGINE_TOTAL_WALS_GAUGE: IntGauge = register_int_gauge!(
