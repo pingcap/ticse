@@ -9,8 +9,12 @@ use std::{
     time::Duration,
 };
 
+use collections::HashMap;
 use kvengine::dfs::S3Fs;
-use kvproto::metapb;
+use kvproto::{
+    metapb,
+    metapb::StoreState::{Offline, Tombstone, Up},
+};
 use native_br::{
     backup,
     restore::RestoreConfig,
@@ -61,12 +65,14 @@ fn test_backup_on_scaling_up() {
 
     let stores = nodes
         .iter()
-        .map(|&node_id| pd_client.get_store(cluster.get_store_id(node_id)).unwrap())
-        .collect::<Vec<_>>();
+        .map(|&node_id| {
+            let store = pd_client.get_store(cluster.get_store_id(node_id)).unwrap();
+            (node_id, store)
+        })
+        .collect::<HashMap<_, _>>();
 
-    // Stop 3 ~ 5.
-    for idx in 3..=5 {
-        stop_node(&mut cluster, nodes[idx], stores[idx].clone());
+    for idx in [3, 4, 5] {
+        stop_node(&mut cluster, nodes[idx], &stores, Tombstone);
     }
 
     let i_to_key = i_to_keyspace_key(KEYSPACE_ID);
@@ -88,6 +94,8 @@ fn test_backup_on_scaling_up() {
     // Perform backup.
     let backup_name = generate_backup_name();
     thread::scope(|s| {
+        stop_node(&mut cluster, nodes[0], &stores, Offline);
+
         let backup_config = backup_config.clone();
         let backup_name = backup_name.clone();
         let pd_client = pd_client.clone();
@@ -106,7 +114,7 @@ fn test_backup_on_scaling_up() {
         thread::sleep(Duration::from_secs(2));
 
         // This topology change will be tolerated.
-        start_node(&mut cluster, nodes[3], stores[3].clone());
+        start_node(&mut cluster, nodes[3], &stores, Up);
         fail::cfg(get_all_stores_fp, "off").unwrap();
 
         let (_, backup_meta) = h.join().unwrap().expect("backup");
@@ -128,6 +136,8 @@ fn test_backup_on_scaling_up() {
     // Perform backup.
     let backup_name_2 = generate_backup_name();
     thread::scope(|s| {
+        start_node(&mut cluster, nodes[0], &stores, Up);
+
         let backup_name = backup_name_2.clone();
         let backup_ts = client.get_ts().into_inner();
         let h = s.spawn(move || {
@@ -144,8 +154,8 @@ fn test_backup_on_scaling_up() {
         thread::sleep(Duration::from_secs(2));
 
         // This topology change can not be tolerated, then retry to succeed.
-        for idx in 4..=5 {
-            start_node(&mut cluster, nodes[idx], stores[idx].clone());
+        for idx in [4, 5] {
+            start_node(&mut cluster, nodes[idx], &stores, Up);
         }
         fail::cfg(get_all_stores_fp, "off").unwrap();
 
@@ -211,22 +221,37 @@ fn generate_backup_name() -> String {
     format!("{:04}", BACKUP_ID.fetch_add(1, Ordering::Relaxed))
 }
 
-fn stop_node(cluster: &mut ServerCluster, node_id: u16, mut store: metapb::Store) {
+fn stop_node(
+    cluster: &mut ServerCluster,
+    node_id: u16,
+    stores: &HashMap<u16, metapb::Store>,
+    state: metapb::StoreState,
+) {
     cluster.stop_node(node_id);
-
-    let store_id = store.id;
-    store.state = metapb::StoreState::Tombstone;
-    cluster.get_pd_client().put_store(store).unwrap();
-
-    info!("node stopped"; "node" => node_id, "store" => store_id);
+    let store_id = set_store_state(cluster, node_id, stores, state.clone());
+    info!("node stopped"; "node" => node_id, "store" => store_id, "state" => ?state);
 }
 
-fn start_node(cluster: &mut ServerCluster, node_id: u16, mut store: metapb::Store) {
-    let store_id = store.id;
-    store.state = metapb::StoreState::Up;
-    cluster.get_pd_client().put_store(store).unwrap();
-
+fn start_node(
+    cluster: &mut ServerCluster,
+    node_id: u16,
+    stores: &HashMap<u16, metapb::Store>,
+    state: metapb::StoreState,
+) {
+    let store_id = set_store_state(cluster, node_id, stores, state.clone());
     cluster.start_node(node_id, |_, _| {});
+    info!("node started"; "node" => node_id, "store" => store_id, "state" => ?state);
+}
 
-    info!("node started"; "node" => node_id, "store" => store_id);
+fn set_store_state(
+    cluster: &ServerCluster,
+    node_id: u16,
+    stores: &HashMap<u16, metapb::Store>,
+    state: metapb::StoreState,
+) -> u64 /* store_id */ {
+    let mut store = stores.get(&node_id).unwrap().clone();
+    let store_id = store.id;
+    store.state = state;
+    cluster.get_pd_client().put_store(store).unwrap();
+    store_id
 }

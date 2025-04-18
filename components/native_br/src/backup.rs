@@ -406,7 +406,7 @@ async fn backup_stores(
             let security_mgr = pd_client.get_security_mgr();
             let task = async move {
                 let res = backup_store(rf_config, &store, &security_mgr, timeout).await;
-                (store.id, res)
+                (store, res)
             };
             tasks.spawn(task);
         } else {
@@ -418,31 +418,40 @@ async fn backup_stores(
         }
     }
 
+    let mut error_stores = vec![];
     while let Some(res) = tasks.join_next().await {
-        let (store_id, res) =
+        let (store, res) =
             res.map_err(|e| Error::BackupError(format!("backup stores: join task failed: {e:?}")))?;
         match res {
             Ok(store_backup_meta) => {
                 merge_store_backup_meta(cluster_backup_meta, store_backup_meta);
             }
             Err(err) => {
-                warn!("backup store failed"; "store" => store_id, "err" => ?err);
+                warn!("backup store failed"; "store" => store.id, "err" => ?err);
+                error_stores.push(store);
             }
         }
     }
 
     let stores = get_all_stores_except_tiflash(pd_client)?;
-    match check_backup_meta_intact(cluster_backup_meta, stores) {
-        Ok(()) => Ok(0),
-        Err(missing_stores) => {
-            let missing_store_ids = missing_stores.iter().map(|s| s.id).collect::<Vec<_>>();
-            if missing_stores.len() <= config.tolerate_err {
-                info!("backup stores: tolerate error"; "missing_stores" => ?missing_store_ids);
-                Ok(missing_stores.len())
-            } else {
-                warn!("backup stores: not intact"; "missing_stores" => ?missing_store_ids);
-                Err(Error::BackupErrorOnStores(missing_stores))
+    if let Err(missing_stores) = check_backup_meta_intact(cluster_backup_meta, stores) {
+        for store in missing_stores {
+            if !error_stores.iter().any(|s| s.id == store.id) {
+                error_stores.push(store);
             }
+        }
+    }
+
+    if error_stores.is_empty() {
+        Ok(0)
+    } else {
+        let store_ids = error_stores.iter().map(|s| s.id).collect::<Vec<_>>();
+        if error_stores.len() <= config.tolerate_err {
+            info!("backup stores: tolerated error: {}", error_stores.len(); "error_stores" => ?store_ids);
+            Ok(error_stores.len())
+        } else {
+            warn!("backup stores: not intact"; "error_stores" => ?store_ids);
+            Err(Error::BackupErrorOnStores(error_stores))
         }
     }
 }
