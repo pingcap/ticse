@@ -37,7 +37,7 @@ use crate::{
 // consuming too much memory.
 // TODO: maybe we should better control the memory usage based on
 // the process memory usage.
-const MAX_PENDING_COMPACT_WB_NUM: usize = 3;
+const MAX_PENDING_COMPACT_WB_NUM: usize = 4;
 
 pub(crate) struct ObjectStorageWorkerHandle {
     task_sender: Sender<ObjectStorageTask>,
