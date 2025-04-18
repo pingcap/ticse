@@ -385,7 +385,7 @@ impl CmdEpochChecker {
 
 impl Drop for CmdEpochChecker {
     fn drop(&mut self) {
-        if tikv_util::thread_group::is_shutdown(!cfg!(test)) {
+        if tikv_util::thread_group::is_shutdown(cfg!(debug_assertions)) {
             for mut state in self.proposed_admin_cmd.drain(..) {
                 state.cbs.clear();
             }
