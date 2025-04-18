@@ -34,7 +34,10 @@ use tidb_query_datatype::{
     },
     VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC,
 };
-use tikv_util::{box_err, retry::sleep_async, sys::thread::ThreadBuildWrapper, time::Instant};
+use tikv_util::{
+    box_err, memory::MemoryLimiter, retry::sleep_async, sys::thread::ThreadBuildWrapper,
+    time::Instant,
+};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -62,7 +65,7 @@ use crate::{
     },
     Error::{
         CompactionNotRetryable, FallbackLocalCompactorDisabled, IncompatibleRemoteCompactor,
-        RemoteCompaction, TableError,
+        RemoteCompaction, RemoteCompactorIsBusy, TableError,
     },
     Iterator, EXTRA_CF, LOCK_CF, WRITE_CF, *,
 };
@@ -324,6 +327,8 @@ impl CompactionClient {
                     url: remote_url.to_string(),
                     msg: err_msg,
                 })
+            } else if status == StatusCode::SERVICE_UNAVAILABLE {
+                Err(RemoteCompactorIsBusy(err_msg))
             } else {
                 Err(RemoteCompaction(err_msg))
             };
@@ -367,7 +372,8 @@ pub struct CompactionRequest {
     pub safe_ts: u64,
     pub exported_encryption_key: Vec<u8>,
 
-    pub table_size: u64,
+    /// The size in bytes of input tables used as source of compaction.
+    pub input_size: u64,
 }
 
 impl CompactionRequest {
@@ -712,6 +718,7 @@ impl Engine {
             compactor_version: self.opts.compaction_request_version,
             safe_ts: self.get_keyspace_gc_safepoint_v2(range.keyspace_id),
             exported_encryption_key,
+            input_size: 0,
         }
     }
 
@@ -799,14 +806,12 @@ impl Engine {
         });
 
         info!(
-            "start destroying range for {}, {:?}, destroyed: {}, columnar destroyed: {}, overlaps: {}, columnar overlaps: {}, total size: {}",
-            shard.tag(),
-            del_prefixes,
-            deletes.len(),
-            columnar_deletes.len(),
-            overlaps.len(),
-            col_overlaps.len(),
-            total_size,
+            "start destroying range for {}, {:?}", shard.tag(), del_prefixes;
+            "destroyed" => deletes.len(),
+            "columnar_destroyed" => columnar_deletes.len(),
+            "overlaps" => overlaps.len(),
+            "columnar_overlaps" => col_overlaps.len(),
+            "input_size" => total_size,
         );
 
         let mut cs = if overlaps.is_empty() && col_overlaps.is_empty() {
@@ -831,7 +836,7 @@ impl Engine {
                 schema_file_id: shard.get_schema_file().map(|f| f.get_file_id()),
                 spec: in_place_compaction_type,
             };
-            req.table_size = total_size;
+            req.input_size = total_size;
             req.compaction_tp = CompactionType::InPlaceWithColumnar(in_place_compaction);
             let mut cs = self.comp_client.compact(req).await?;
             let dr = cs.mut_destroy_range();
@@ -892,12 +897,11 @@ impl Engine {
         });
 
         info!(
-            "start truncate ts for {}, truncate_ts: {}, overlaps: {}, columnar overlaps: {}, total size: {}",
-            shard.tag(),
-            truncate_ts,
-            overlaps.len(),
-            col_overlaps.len(),
-            total_size,
+            "start truncate ts for {}", shard.tag();
+            "truncate_ts" => truncate_ts,
+            "overlaps" => overlaps.len(),
+            "col_overlaps" => col_overlaps.len(),
+            "input_size" => total_size,
         );
 
         let mut cs = if overlaps.is_empty() && col_overlaps.is_empty() {
@@ -921,7 +925,7 @@ impl Engine {
                 schema_file_id: shard.get_schema_file().map(|f| f.get_file_id()),
                 spec: in_place_compaction,
             };
-            req.table_size = total_size;
+            req.input_size = total_size;
             req.compaction_tp = CompactionType::InPlaceWithColumnar(in_place_compaction_ctx);
             self.comp_client.compact(req).await?
         };
@@ -966,16 +970,14 @@ impl Engine {
             for t in lh.tables.iter() {
                 let table_bound = t.data_bound();
                 if !shard_bound.overlap_bound(table_bound) {
-                    // -----smallest-----biggest-----[start----------end)
-                    // [start----------end)-----smallest-----biggest-----
                     let mut delete = pb::TableDelete::default();
                     delete.set_id(t.id());
                     delete.set_level(lh.level as u32);
                     delete.set_cf(cf as i32);
                     deletes.push(delete);
                 } else if !shard_bound.contains_bound(table_bound) {
-                    // -----smallest-----[start----------end)-----biggest-----
                     overlaps.push((t.id(), lh.level as u32, cf as i32));
+                    total_size += t.size();
                 }
             }
             false
@@ -992,20 +994,20 @@ impl Engine {
                     delete.set_level(cl.level as u32);
                     columnar_deletes.push(delete);
                 } else if !shard_bound.contains_bound(table_bound) {
-                    // -----smallest-----[start----------end)-----biggest-----
                     col_overlaps.push((t.id(), cl.level as u32));
+                    total_size += t.size();
                 }
             }
             false
         });
 
         info!(
-            "start trim_over_bound for {}, destroyed: {}, columnar destroyed: {}, overlaps: {}, columnar overlaps: {}",
-            shard.tag(),
-            deletes.len(),
-            columnar_deletes.len(),
-            overlaps.len(),
-            col_overlaps.len(),
+            "start trim_over_bound for {}", shard.tag();
+            "destroyed" => deletes.len(),
+            "col_destroyed" => columnar_deletes.len(),
+            "overlaps" => overlaps.len(),
+            "col_overlaps" => col_overlaps.len(),
+            "input_size" => total_size,
         );
 
         let mut cs = if overlaps.is_empty() && col_overlaps.is_empty() {
@@ -1029,6 +1031,7 @@ impl Engine {
                 schema_file_id: shard.get_schema_file().map(|f| f.get_file_id()),
                 spec: InPlaceCompaction::TrimOverBound,
             };
+            req.input_size = total_size;
             req.compaction_tp = CompactionType::InPlaceWithColumnar(inplace_compaction);
             let mut cs = self.comp_client.compact(req).await?;
             let tc = cs.mut_trim_over_bound();
@@ -1053,6 +1056,7 @@ impl Engine {
         // Tables that are partially over bound.
         let mut over_bounds = vec![];
         let mut col_over_bounds = vec![];
+        let mut total_size = 0;
         for (&id, f) in &meta.files {
             let shard_bound = meta.range.data_bound();
             let file_bound = f.data_bound();
@@ -1075,17 +1079,21 @@ impl Engine {
                 } else {
                     over_bounds.push((id, f.level as u32, f.cf as i32));
                 }
+                total_size += if f.is_l0_sst_with_size() {
+                    f.l0_size
+                } else {
+                    f.table_meta_off
+                } as u64;
             }
         }
 
         debug!(
-            "start trim_over_bound_by_meta for {}:{}, destroyed: {}, columnar destroyed: {}, overlaps: {}, columnar overlaps: {}",
-            meta.id,
-            meta.ver,
-            deletes.len(),
-            columnar_deletes.len(),
-            over_bounds.len(),
-            col_over_bounds.len()
+            "start trim_over_bound_by_meta for {}:{}", meta.id, meta.ver;
+            "destroyed" => deletes.len(),
+            "col_destroyed" => columnar_deletes.len(),
+            "overlaps" => over_bounds.len(),
+            "col_overlaps" => col_over_bounds.len(),
+            "input_size" => total_size,
         );
 
         let mut res_cs = if over_bounds.is_empty() && col_over_bounds.is_empty() {
@@ -1113,6 +1121,7 @@ impl Engine {
                 schema_file_id: Some(meta.schema.file_id()),
                 spec: InPlaceCompaction::TrimOverBound,
             };
+            req.input_size = total_size;
             req.compaction_tp = CompactionType::InPlaceWithColumnar(in_place_compaction_ctx);
             let mut cs = self.comp_client.compact(req).await?;
             let tc = cs.mut_trim_over_bound();
@@ -1260,9 +1269,9 @@ impl Engine {
             sst_config,
             bt_config,
         };
+        req.input_size = total_size;
         req.compaction_tp = CompactionType::L0(l0_compaction);
-        req.table_size = total_size;
-        info!("start compact L0 for {}", tag; "table_size" => total_size);
+        info!("start compact L0 for {}", tag; "input_size" => total_size);
         Some(self.comp_client.compact(req).await)
     }
 
@@ -1485,12 +1494,13 @@ impl Engine {
             lower_level: lower_level_table_ids,
             sst_config,
         };
+        req.input_size = upper_size + lower_size;
         req.compaction_tp = CompactionType::L1Plus(l1_plus);
         info!(
-            "start compact L{} CF{} for {}, num_ids: {}, input_size: {}",
+            "{} start compact L{} CF{}, num_ids: {}, input_size: {}",
+            tag,
             level,
             cf,
-            tag,
             req.file_ids.len(),
             upper_size + lower_size,
         );
@@ -1558,9 +1568,10 @@ impl Engine {
             sst_config,
             bt_config,
         };
+        req.input_size = total_size;
         req.compaction_tp = CompactionType::Major(major_compaction);
         info!(
-            "start major compact for {}, num_ids: {}, input_size: {}",
+            "{} start major compact, num_ids: {}, input_size: {}",
             shard.tag(),
             req.file_ids.len(),
             total_size,
@@ -1599,8 +1610,9 @@ impl Engine {
             columnar_config: self.opts.columnar_build_options,
             target_level: 2, // Set target level to 2 for clear columnar to reset l2_snap_version.
         };
+        req.input_size = 0;
         req.compaction_tp = CompactionType::ColumnarMajor(columnar_major_compaction);
-        info!("start remove columnar for {}", tag);
+        info!("{} start remove columnar", tag);
         Some(self.comp_client.compact(req).await)
     }
 
@@ -1618,9 +1630,11 @@ impl Engine {
         let mut req = self.new_compact_request_with_shard(shard);
         let mut source_row_tables = vec![];
         let mut snap_version = 0;
+        let mut total_size = 0;
         for l0 in &data.col_levels.unconverted_l0s {
             source_row_tables.push((0, l0.id()));
             snap_version = snap_version.max(l0.version());
+            total_size += l0.size();
         }
         let num_l0s = source_row_tables.len();
         let columnar_compaction = ColumnarCompaction {
@@ -1632,12 +1646,13 @@ impl Engine {
             schema_file_id: schema_file.get_file_id(),
             columnar_config: self.opts.columnar_build_options,
         };
+        req.input_size = total_size;
         req.compaction_tp = CompactionType::Columnar(columnar_compaction);
         self.set_alloc_ids_for_request(&mut req, num_l0s, num_l0s)
             .await;
         info!(
-            "start covert L0 to columnar for {}, num_l0s {}",
-            tag, num_l0s
+            "{} start covert L0 to columnar, num_l0s {}, total size {}",
+            tag, num_l0s, total_size
         );
         Some(self.comp_client.compact(req).await)
     }
@@ -1774,9 +1789,10 @@ impl Engine {
             snap_version,
             target_level,
         };
+        req.input_size = total_size;
         req.compaction_tp = CompactionType::ColumnarMajor(major_compaction);
         info!(
-            "start columnar major compact for columnar {}, num_ids: {}, input_size: {}",
+            "{} start columnar major compact, num_ids: {}, input_size: {}",
             shard.tag(),
             req.file_ids.len(),
             total_size,
@@ -1839,8 +1855,9 @@ impl Engine {
             schema_file_id,
             columnar_config,
         };
+        req.input_size = total_size;
         req.compaction_tp = CompactionType::Columnar(col_compaction);
-        info!("start columnar compact L0 for {}", tag);
+        info!("{} start columnar compact L0", tag; "total_size" => total_size);
         Some(self.comp_client.compact(req).await)
     }
 
@@ -1926,9 +1943,10 @@ impl Engine {
             schema_file_id,
             columnar_config,
         };
+        req.input_size = total_size;
         req.compaction_tp = CompactionType::Columnar(columnar_compaction);
         info!(
-            "start compact columnar L{} for {}, num_ids: {}, input_size: {}",
+            "{} start compact columnar L{}, num_ids: {}, input_size: {}",
             level,
             tag,
             req.file_ids.len(),
@@ -1946,7 +1964,6 @@ impl Engine {
         rebuild: bool,
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
-        info!("{} trigger vector index update", tag);
         let data = shard.get_data();
         let snap_version = shard.get_columnar_snap_version();
         let schema_file = data.schema_file.as_ref()?;
@@ -1970,15 +1987,19 @@ impl Engine {
                 0
             };
         let mut col_file_ids = vec![];
+        let mut total_size = 0;
         for col_lvl in &data.col_levels.levels {
             for col_file in &col_lvl.files {
                 let l0_version = col_file.get_l0_version().unwrap_or(1);
                 if col_file.has_table(table_id) && l0_version > old_idx_ver {
-                    col_file_ids.push((col_file.get_file().id(), col_lvl.level as u32));
+                    let f = col_file.get_file();
+                    col_file_ids.push((f.id(), col_lvl.level as u32));
+                    total_size += f.size();
                 }
             }
         }
         let mut req = self.new_compact_request_with_shard(shard);
+        req.input_size = total_size;
         req.compaction_tp = CompactionType::VectorIndex(VectorIndexUpdate {
             table_id,
             index_id,
@@ -1988,6 +2009,7 @@ impl Engine {
             col_file_ids,
             remove_file_ids,
         });
+        info!("{} trigger vector index update", tag; "total_size" => total_size);
         Some(self.comp_client.compact(req).await)
     }
 
@@ -2300,6 +2322,7 @@ pub async fn handle_remote_compaction(
     checksum_type: ChecksumType,
     id_allocator: Arc<dyn IdAllocator>,
     master_key: MasterKey,
+    memory_limiter: MemoryLimiter,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let req_body = hyper::body::to_bytes(req.into_body()).await?;
     let result = serde_json::from_slice(req_body.chunk());
@@ -2344,6 +2367,10 @@ pub async fn handle_remote_compaction(
     };
     let task = thread_pool.spawn(tikv_util::init_task_local(async move {
         tikv_util::set_current_region(ctx.req.shard_id);
+        debug_assert!(ctx.req.input_size > 0, "req: {:?}", ctx.req);
+        let _guard = memory_limiter
+            .acquire(ctx.req.input_size)
+            .map_err(|size| Error::MemoryLimitExceeded(size))?;
         local_compact(&ctx).await
     }));
     match task.await {
@@ -2354,11 +2381,23 @@ pub async fn handle_remote_compaction(
                 .body(data.into())
                 .unwrap())
         }
+        Ok(Err(Error::MemoryLimitExceeded(size))) => {
+            let err_str = format!("memory limit exceeded {}", size);
+            error!("{}", err_str);
+            let body = hyper::Body::from(err_str);
+            Ok(hyper::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(body)
+                .unwrap())
+        }
         err @ Err(_) | err @ Ok(Err(_)) => {
             let err_str = format!("{:?}", err);
             error!("compaction failed {}", err_str);
             let body = hyper::Body::from(err_str);
-            Ok(hyper::Response::builder().status(500).body(body).unwrap())
+            Ok(hyper::Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(body)
+                .unwrap())
         }
     }
 }
