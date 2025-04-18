@@ -93,7 +93,7 @@ pub async fn send_request_to_store(
     store: &Store,
     security_mgr: &SecurityManager,
     timeout: Duration,
-) -> Result<Bytes> {
+) -> Result<(StatusCode, Bytes)> {
     debug_assert!(!timeout.is_zero());
     let client = security_mgr.http_client(hyper::Client::builder())?;
     let uri_str = format!("{}", req.uri());
@@ -123,7 +123,7 @@ pub async fn send_request_to_store(
         return Err(Error::HttpError(status, err_msg));
     }
     match body {
-        Ok(body) => Ok(body),
+        Ok(body) => Ok((status, body)),
         Err(e) => Err(box_err!("{:?} {:?}", store, e)),
     }
 }
@@ -134,7 +134,7 @@ pub async fn send_request_to_store_with_retry<F>(
     store: &Store,
     security_mgr: &SecurityManager,
     timeout: Duration,
-) -> Result<Bytes>
+) -> Result<(StatusCode, Bytes)>
 where
     F: Fn() -> Request<Body>,
 {
@@ -345,7 +345,7 @@ async fn fetch_rfengine_wal_chunk(
     end_off: u64,
     security_mgr: &SecurityManager,
     timeout: Duration,
-) -> Result<Bytes> {
+) -> Result<(StatusCode, Bytes)> {
     let uri = security_mgr.build_uri(format!(
         "{}/rfengine/wal_chunk?epoch_id={}&start_off={}&end_off={}",
         store.status_address, epoch_id, start_off, end_off
@@ -670,7 +670,7 @@ fn collect_wal_chunk_keys_with_online_rfengine(
     let security_mgr = ctx.pd_client.get_security_mgr();
     let fetch = || -> Result<Either<Bytes, Vec<String>>> {
         if !rf_epoch_unavailable.get() {
-            let last_chunk = runtime.block_on(fetch_rfengine_wal_chunk(
+            let (_, last_chunk) = runtime.block_on(fetch_rfengine_wal_chunk(
                 &store,
                 backup_epoch,
                 last_end_off,

@@ -6,6 +6,7 @@ use std::{
     process::{Child, Command},
     sync::Arc,
 };
+
 use async_trait::async_trait;
 use kvproto::{
     metapb,
@@ -19,7 +20,7 @@ use pd_client::PdClient;
 use resolved_ts::Resolver;
 use tikv_util::info;
 
-use crate::{worker::new_task_pd_client, ReplicationWorkerConfig, TaskService, TaskStates, Result};
+use crate::{worker::new_task_pd_client, ReplicationWorkerConfig, Result, TaskService, TaskStates};
 
 pub(crate) struct TaskLocalService {
     keyspace_id: u32,
@@ -37,17 +38,12 @@ impl TaskLocalService {
         conf: &ReplicationWorkerConfig,
         states: TaskStates,
     ) -> Self {
-        let pd_client: Option<Arc<dyn PdClient>> = if !states.pd_url.is_empty() {
-            Some(new_task_pd_client(states.pd_url.clone()))
-        } else {
-            None
-        };
         Self {
             keyspace_id,
             data_dir,
             conf: conf.clone(),
             states,
-            pd_client,
+            pd_client: None,
             resolver: Resolver::new(0),
         }
     }
@@ -143,7 +139,7 @@ impl TaskService for TaskLocalService {
     async fn start(&mut self) -> Result<()> {
         let pd_child = self.start_local_pd();
         let pd_url = local_proc_url(self.local_pd_client_port());
-        let pd_client = new_task_pd_client(pd_url.clone());
+        let pd_client = new_task_pd_client(pd_url.clone()).await;
         let mut store = metapb::Store::new();
         store.set_id(self.conf.merged_engine.merged_store_id);
         store.set_node_state(NodeState::Serving);

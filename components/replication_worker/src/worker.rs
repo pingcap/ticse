@@ -17,7 +17,7 @@ use cdc::{CdcEvent, Conn, ConnId};
 use futures::executor::block_on;
 use grpcio::{ChannelBuilder, EnvBuilder, ServerBuilder};
 use grpcio_health::{create_health, HealthService, ServingStatus};
-use hyper::http;
+use hyper::{http, StatusCode};
 use kvengine::{
     dfs::{Dfs, S3Fs},
     table::InnerKey,
@@ -150,7 +150,17 @@ impl ReplicationWorker {
         let keyspace_ids = merged_engine.get_keyspaces();
         let mut tasks = HashMap::new();
         let cdc_addrs = Arc::new(dashmap::DashMap::new());
-        let kube_api = None;
+        let kube_api = if is_in_k8s() {
+            info!("init k8s api");
+            let api = runtime.block_on(KubeApi::new(
+                config.pd_sts_name.clone(),
+                config.cdc_sts_name.clone(),
+                config.namespace.clone(),
+            ));
+            Some(Arc::new(api))
+        } else {
+            None
+        };
         for keyspace_id in keyspace_ids {
             let states_bin = merged_engine.get_keyspace_states(keyspace_id).unwrap();
             let states: TaskStates = serde_json::from_slice(&states_bin).unwrap();
@@ -163,10 +173,7 @@ impl ReplicationWorker {
                     states,
                 ))
             } else {
-                Box::new(TaskKubeService::new(
-                    keyspace_id,
-                    kube_api.cloned().unwrap(),
-                ))
+                Box::new(TaskKubeService::new(keyspace_id, kube_api.clone().unwrap()))
             };
             tasks.insert(keyspace_id, task_service);
         }
@@ -182,7 +189,7 @@ impl ReplicationWorker {
             ctx,
             merged_engine,
             grpc_server: None,
-            kube_api: None,
+            kube_api,
             tasks,
             cdc_addrs,
             conns: Default::default(),
@@ -233,6 +240,7 @@ impl ReplicationWorker {
 
     pub fn run(&mut self) {
         let _enter = self.ctx.fs.get_runtime().enter();
+        info!("replication worker started");
         loop {
             let res = self.rx.recv_timeout(Duration::from_millis(100));
             match res {
@@ -265,6 +273,7 @@ impl ReplicationWorker {
     }
 
     fn handle_msg(&mut self, msg: CdcMsg) -> Result<()> {
+        info!("handle msg");
         match msg {
             CdcMsg::NewTask {
                 keyspace_id,
@@ -583,13 +592,23 @@ impl ReplicationWorker {
         let _enter = self.ctx.fs.get_runtime().enter();
         let new_timestamp = block_on(self.ctx.pd.get_tso()).unwrap();
 
-        let security_mgr = self.ctx.pd.get_security_mgr();
         let stores = native_br::common::get_all_stores_except_tiflash(self.ctx.pd.as_ref())?;
         for store in stores {
-            let store_id = store.get_id();
-            let store_progress = self.merged_engine.get_store_progress(store_id).unwrap();
-            let epoch = store_progress.epoch;
-            let start_off = store_progress.offset;
+            self.update_store_wal(store)?;
+        }
+        self.merged_engine.sync_merged(&mut self.apply_ctx)?;
+        self.apply_ctx.flush_observer();
+        self.last_update_time = new_timestamp;
+        Ok(())
+    }
+
+    fn update_store_wal(&mut self, store: metapb::Store) -> Result<()> {
+        let security_mgr = self.ctx.pd.get_security_mgr();
+        let store_id = store.get_id();
+        let store_progress = self.merged_engine.get_store_progress(store_id).unwrap();
+        let mut epoch = store_progress.epoch;
+        let mut start_off = store_progress.offset;
+        loop {
             let uri = security_mgr
                 .build_uri(format!(
                     "{}/rfengine/wal_chunk?epoch_id={}&start_off={}&end_off=0",
@@ -599,14 +618,22 @@ impl ReplicationWorker {
             let req = http::Request::get(uri.clone())
                 .body(hyper::Body::empty())
                 .unwrap();
-            let data = block_on(send_request_to_store(req, &store, &security_mgr, FETCH_WAL_TIMEOUT))?;
+            let (status, data) = block_on(send_request_to_store(
+                req,
+                &store,
+                &security_mgr,
+                FETCH_WAL_TIMEOUT,
+            ))?;
+            let rotate = status == StatusCode::PARTIAL_CONTENT;
             self.merged_engine
-                .update_wal(store_id, epoch, start_off, data)?;
+                .update_wal(store_id, epoch, start_off, data, rotate)?;
+            if rotate {
+                epoch += 1;
+                start_off = 0;
+                continue;
+            }
+            return Ok(());
         }
-        self.merged_engine.sync_merged(&mut self.apply_ctx)?;
-        self.apply_ctx.flush_observer();
-        self.last_update_time = new_timestamp;
-        Ok(())
     }
 
     fn report_store_to_pd(pd_client: &Arc<dyn PdClient>, store_id: u64) {
@@ -659,10 +686,7 @@ impl ReplicationWorker {
     fn new_task_service(&self, keyspace_id: u32) -> Result<Box<dyn TaskService>> {
         let mut task_service: Box<dyn TaskService> = if is_in_k8s() {
             let kube_api = self.kube_api.clone().unwrap();
-            Box::new(TaskKubeService::new(
-                keyspace_id,
-                kube_api,
-            ))
+            Box::new(TaskKubeService::new(keyspace_id, kube_api))
         } else {
             Box::new(TaskLocalService::new(
                 keyspace_id,
@@ -671,9 +695,12 @@ impl ReplicationWorker {
                 TaskStates::default(),
             ))
         };
-        let runtime = self.ctx.fs.get_runtime();
-        runtime.block_on(task_service.start())?;
-        Ok(task_service)
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        tokio::spawn(async move {
+            let res = task_service.start().await;
+            tx.send(res.map(|_| task_service)).unwrap();
+        });
+        rx.recv().unwrap()
     }
 
     fn handle_applied(&mut self, region_id: u64, region_events: RegionEvents) -> Result<()> {
@@ -781,9 +808,13 @@ fn build_request_range_for_keyspace(
     (prepended_start_key, prepended_end_key)
 }
 
-pub(crate) fn new_task_pd_client(pd_url: String) -> Arc<RpcClient> {
+pub(crate) async fn new_task_pd_client(pd_url: String) -> Arc<RpcClient> {
     let sec_mgr = Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap());
-    Arc::new(RpcClient::new(&pd_client::Config::new(vec![pd_url]), None, sec_mgr).unwrap())
+    Arc::new(
+        RpcClient::new_async(&pd_client::Config::new(vec![pd_url]), None, sec_mgr)
+            .await
+            .unwrap(),
+    )
 }
 
 fn keyspace_prefix_len(keyspace_id: u32) -> usize {

@@ -4,6 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use api_version::ApiV2;
 use futures::executor::block_on;
+use http::StatusCode;
 use kvengine::{dfs::S3Fs, table::BIT_DELETE, WRITE_CF};
 use merged_engine::{MergedEngine, MergedEngineConfig, MergedEngineContext};
 use native_br::{backup, backup::BackupType, common::send_request_to_store};
@@ -199,7 +200,7 @@ fn update_merged_engine(
             .body(hyper::Body::empty())
             .unwrap();
         let runtime = dfs.get_runtime();
-        let data = runtime
+        let (status, data) = runtime
             .block_on(send_request_to_store(
                 req,
                 &store,
@@ -208,7 +209,13 @@ fn update_merged_engine(
             ))
             .unwrap();
         merged_engine
-            .update_wal(store_id, epoch, start_off, data)
+            .update_wal(
+                store_id,
+                epoch,
+                start_off,
+                data,
+                status == StatusCode::PARTIAL_CONTENT,
+            )
             .unwrap();
     }
     let router = merged_engine.get_router();

@@ -575,9 +575,10 @@ impl MergedEngine {
     pub fn update_wal(
         &mut self,
         store_id: u64,
-        epoch_id: u32,
+        mut epoch_id: u32,
         offset: u64,
         data: Bytes,
+        rotate: bool,
     ) -> Result<()> {
         let cur_offset = if let Some(store_progress) = self.manifest.store_progresses.get(&store_id)
         {
@@ -601,7 +602,7 @@ impl MergedEngine {
             ))
             .into());
         };
-        let new_offset = cur_offset + data.len() as u64;
+        let mut new_offset = cur_offset + data.len() as u64;
         let mut wal_iterator = WalIterator::new_from_chunks(data, epoch_id, offset);
         let mut origin_batches = Vec::new();
         wal_iterator.iterate_write_batch(|origin_wb| {
@@ -610,6 +611,9 @@ impl MergedEngine {
         for mut origin_wb in origin_batches {
             let region_peer_map = origin_wb.get_region_peer_map();
             for (&region_id, &peer_id) in &region_peer_map {
+                if region_id == 0 {
+                    continue;
+                }
                 let progress = self.region_progresses.entry(region_id).or_insert_with(|| {
                     let bin = origin_wb
                         .get_latest_state(peer_id, region_id, REGION_META_KEY_PREFIX)
@@ -657,6 +661,10 @@ impl MergedEngine {
                 });
                 self.updated_regions.insert(region_id);
             }
+        }
+        if rotate {
+            epoch_id += 1;
+            new_offset = 0;
         }
         self.manifest
             .update_store_progress(store_id, epoch_id, new_offset);
@@ -727,6 +735,7 @@ impl MergedEngine {
             if self.raft.get_truncated_index(updated_region).is_none() {
                 // region is newly inserted, should process parent first.
                 update_queue.push_back(updated_region);
+                info!("newly inserted region {}", updated_region);
                 continue;
             }
             let preprocessor = self.preprocessors.entry(updated_region).or_insert_with(|| {

@@ -1231,7 +1231,7 @@ async fn get_keyspace_stats_from_store(
         .build_uri(format!("{}/kvengine/active_lite", status_addr))
         .unwrap();
     let req = || Request::get(uri.clone()).body(Body::empty()).unwrap();
-    let resp_bytes =
+    let (_, resp_bytes) =
         send_request_to_store_with_retry(req, store, security_mgr.as_ref(), timeout).await?;
     let resp: Vec<ShardStatsLite> = serde_json::from_slice(&resp_bytes)?;
     Ok(resp)

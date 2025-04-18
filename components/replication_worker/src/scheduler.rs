@@ -7,6 +7,7 @@ use hyper::{
     client::HttpConnector, http, Body, Method, Request, Response, Result, StatusCode, Uri,
 };
 use serde::{Deserialize, Serialize};
+use tikv_util::info;
 
 use crate::{config::ReplicaConfig, CdcMsg};
 
@@ -235,6 +236,7 @@ impl ReplicationScheduler {
     }
 
     fn handle_create_changefeed(&self, keyspace_id: u32, body_bytes: &[u8]) -> Response<Body> {
+        info!("handle create change feed");
         match serde_json::from_slice::<ChangefeedRequest>(body_bytes) {
             Ok(request) => {
                 if request.sink_uri.is_empty() {
@@ -254,10 +256,11 @@ impl ReplicationScheduler {
                     }
                     None
                 });
-                let _ = self.sender.send(CdcMsg::NewTask {
+                let res = self.sender.send(CdcMsg::NewTask {
                     keyspace_id,
                     request: request.clone(),
                 });
+                info!("send change feed {:?}", res);
                 let response = ChangefeedResponse {
                     admin_job_type: 0,
                     checkpoint_time: "0".to_string(),

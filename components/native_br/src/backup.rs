@@ -428,7 +428,7 @@ async fn backup_store(
             .unwrap()
     };
     match send_request_to_store_with_retry(req, &store, security_mgr.as_ref(), timeout).await {
-        Ok(resp) => {
+        Ok((_, resp)) => {
             let mut store_backup_meta = StoreBackupMeta::default();
             store_backup_meta.merge_from_bytes(&resp).unwrap();
             tx.send(Ok(store_backup_meta)).unwrap()

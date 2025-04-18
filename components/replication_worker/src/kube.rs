@@ -8,30 +8,26 @@ use k8s_openapi::{
         apps::v1::StatefulSet,
         core::v1::{PersistentVolumeClaim, Service, ServicePort, ServiceSpec},
     },
-    apimachinery::pkg::{apis::meta::v1::ObjectMeta, util::intstr::IntOrString},
+    apimachinery::pkg::util::intstr::IntOrString,
     Metadata,
 };
-use kube::{api::PostParams, Api, ResourceExt};
+use kube::{api::PostParams, Api};
 use pd_client::PdClient;
 use resolved_ts::Resolver;
 use tikv_util::{info, warn};
 
-use crate::{ChangefeedRequest, Error, Result, TaskService, TaskStates};
+use crate::{
+    worker::new_task_pd_client, Error, Result, TaskService, TaskStates,
+};
 
 pub(crate) const K8S_LABEL_NAME: &str = "app.kubernetes.io/name";
-pub(crate) const K8S_LABEL_SERVICE: &str = "app.kubernetes.io/service";
-pub(crate) const K8S_LABEL_COMPONENT: &str = "app.kubernetes.io/component";
-pub(crate) const K8S_NAMESPACE_PATH: &str =
-    "/var/run/secrets/kubernetes.io/serviceaccount/namespace";
+pub(crate) const K8S_SERVICE_HOST: &str = "KUBERNETES_SERVICE_HOST";
 
 pub(crate) const PD_PORT: i32 = 2379;
 pub(crate) const CDC_PORT: i32 = 8300;
 
 pub(crate) struct TaskKubeService {
     keyspace_id: u32,
-    namespace: String,
-    pd_sts_template_name: String,
-    cdc_sts_template_name: String,
     kube_api: Arc<KubeApi>,
     task_states: TaskStates,
     resolver: Resolver,
@@ -39,17 +35,16 @@ pub(crate) struct TaskKubeService {
 }
 
 impl TaskKubeService {
-    pub(crate) fn new(
-        keyspace_id: u32,
-        kube_api: Arc<KubeApi>,
-    ) -> Self {
+    pub(crate) fn new(keyspace_id: u32, kube_api: Arc<KubeApi>) -> Self {
+        let mut task_states = TaskStates::default();
+        task_states.pd_sts_name = kube_api.pd_sts_name(keyspace_id);
+        task_states.cdc_sts_name = kube_api.cdc_sts_name(keyspace_id);
+        task_states.pd_url = kube_api.compose_url(&task_states.pd_sts_name, PD_PORT);
+        task_states.cdc_addr = kube_api.compose_addr(&task_states.cdc_sts_name, CDC_PORT);
         Self {
             keyspace_id,
-            namespace,
-            pd_sts_template_name,
-            cdc_sts_template_name,
             kube_api,
-            task_states: TaskStates::default(),
+            task_states,
             resolver: Resolver::new(0),
             pd_client: None,
         }
@@ -62,12 +57,9 @@ impl TaskService for TaskKubeService {
         let api = &self.kube_api;
         api.create_pd(self.keyspace_id).await?;
         api.create_cdc(self.keyspace_id).await?;
-        let pd_sts_name = api.pd_sts_name(self.keyspace_id);
-        let cdc_sts_name = api.cdc_sts_name(self.keyspace_id);
-        self.task_states.pd_url = api.compose_url(&pd_sts_name, PD_PORT);
-        self.task_states.pd_sts_name = pd_sts_name;
-        self.task_states.cdc_addr = api.compose_addr(&cdc_sts_name, CDC_PORT);
-        self.task_states.cdc_sts_name = cdc_sts_name;
+        let pd_url = self.task_states.pd_url.clone();
+        let pd_client = new_task_pd_client(pd_url).await;
+        self.pd_client = Some(pd_client);
         Ok(())
     }
 
@@ -86,11 +78,11 @@ impl TaskService for TaskKubeService {
     }
 
     fn get_pd_client(&self) -> Arc<dyn PdClient> {
-        todo!()
+        self.pd_client.clone().unwrap()
     }
 
     fn get_resolver(&mut self) -> &mut Resolver {
-        todo!()
+        &mut self.resolver
     }
 }
 
@@ -135,6 +127,11 @@ impl KubeApi {
         spec.selector.match_labels = Some(Self::create_label(&pd_sts_name));
         let metadata = spec.template.metadata.as_mut().unwrap();
         metadata.labels = Some(Self::create_label(&pd_sts_name));
+        let pod_spec = spec.template.spec.as_mut().unwrap();
+        let container = pod_spec.containers.first_mut().unwrap();
+        let command = container.command.as_mut().unwrap();
+        let pd_client_url = self.compose_url(&pd_sts_name, PD_PORT);
+        command.push(format!("--advertise-client-urls={}", pd_client_url));
         match self.sts_api.create(&Default::default(), &pd_sts).await {
             Ok(_) => Ok(()),
             Err(e) => {
@@ -181,16 +178,12 @@ impl KubeApi {
 
     fn compose_addr(&self, sts_name: &str, port: i32) -> String {
         format!(
-            "{}.{},{}.svc.cluster.local:{}",
+            "{}.{}.{}.svc.cluster.local:{}",
             Self::pod_name(sts_name),
             sts_name,
             self.namespace,
             port
         )
-    }
-
-    fn create_btree_map(pairs: &[(String, String)]) -> BTreeMap<String, String> {
-        pairs.iter().cloned().collect()
     }
 
     fn create_label(sts_name: &str) -> BTreeMap<String, String> {
@@ -224,9 +217,18 @@ impl KubeApi {
     }
 
     pub(crate) async fn delete_sts_svc_pvc(&self, sts_name: &str) -> kube::Result<()> {
-        self.delete_sts(sts_name).await?;
-        self.delete_svc(sts_name).await?;
-        self.delete_pvc(sts_name).await?;
+        let res = self.delete_sts(sts_name).await;
+        if res.is_err() {
+            warn!("Failed to delete StatefulSet"; "sts_name" => sts_name, "error" => ?res);
+        }
+        let res = self.delete_svc(sts_name).await;
+        if res.is_err() {
+            warn!("Failed to delete Service"; "sts_name" => sts_name, "error" => ?res);
+        }
+        let res = self.delete_pvc(sts_name).await;
+        if res.is_err() {
+            warn!("Failed to delete PVC"; "sts_name" => sts_name, "error" => ?res);
+        }
         Ok(())
     }
 
@@ -271,11 +273,11 @@ impl KubeApi {
 }
 
 pub(crate) fn is_in_k8s() -> bool {
-    std::fs::metadata(K8S_NAMESPACE_PATH).is_ok()
+    std::env::var(K8S_SERVICE_HOST).is_ok()
 }
 
 #[test]
-fn test_create_sts() {
+fn test_sts_create() {
     test_util::init_log_for_test();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let f = async {
@@ -299,6 +301,20 @@ fn test_create_sts() {
         info!("cdc_pvc: {:?}", pvc_res);
 
         // api.delete_pd(1).await.unwrap();
+    };
+    rt.block_on(f);
+}
+
+#[test]
+fn test_sts_delete() {
+    test_util::init_log_for_test();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let f = async {
+        let api = KubeApi::new("rep-pd".into(), "rep-cdc".into(), "default".to_string()).await;
+        let res = api.delete_pd(1).await;
+        info!("delete pd {}", res.is_ok());
+        let res = api.delete_cdc(1).await;
+        info!("delete cdc {}", res.is_ok());
     };
     rt.block_on(f);
 }
