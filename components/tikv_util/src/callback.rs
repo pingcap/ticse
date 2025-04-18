@@ -45,7 +45,7 @@ where
     fn drop(&mut self) {
         if let (Some(callback), Some(arg_on_drop)) = (self.callback.take(), self.arg_on_drop.take())
         {
-            if !crate::thread_group::is_shutdown(cfg!(debug_assertions)) {
+            if !crate::thread_group::is_shutdown(true) {
                 callback(arg_on_drop());
             }
         }
