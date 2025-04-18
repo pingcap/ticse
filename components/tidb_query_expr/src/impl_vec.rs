@@ -178,11 +178,7 @@ mod tests {
                 Some(vec![-1.0, -1.0]),
                 Some(1.99999999954358),
             ),
-            (
-                Some(vec![1.0, 1.0]),
-                Some(vec![1.1, 1.1]),
-                Some(0.0),
-            ),
+            (Some(vec![1.0, 1.0]), Some(vec![1.1, 1.1]), Some(0.0)),
             (
                 Some(vec![1.0, 1.0]),
                 Some(vec![-1.1, -1.1]),
