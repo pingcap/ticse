@@ -52,12 +52,27 @@ impl PeerStates {
 }
 
 #[allow(clippy::vec_box)]
-pub(crate) struct PeerInbox {
+pub struct PeerInbox {
     pub(crate) peer: PeerStates,
     pub(crate) msgs: Vec<Box<PeerMsg>>,
 }
 
+impl Debug for PeerInbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerInbox")
+            .field("messages", &self.msgs.len())
+            .finish()
+    }
+}
+
 impl PeerInbox {
+    pub(crate) fn new(peer_state: PeerStates) -> Self {
+        PeerInbox {
+            peer: peer_state,
+            msgs: vec![],
+        }
+    }
+
     pub(crate) fn process(
         &mut self,
         ctx: &mut RaftContext,
@@ -88,15 +103,13 @@ impl PeerInbox {
             peer_batch
                 .applying_cnt
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            apply_senders[peer_fsm.apply_worker_idx]
-                .send(Some(peer_batch))
-                .unwrap();
+            let _ = apply_senders[peer_fsm.apply_worker_idx].send(Some(peer_batch));
         }
         if statistics.is_none() {
             return;
         }
         // We are in main raft worker thread, so we can check the idle time.
-        if ctx.is_main_worker
+        if ctx.worker_type == WorkerType::Main
             && start.saturating_duration_since(peer_fsm.peer.last_active_time)
                 > ctx.cfg.peer_idle_duration.0
             && !peer_fsm.peer.pending_remove
@@ -243,18 +256,27 @@ impl RaftWorker {
             self.aux_task_senders.push(aux_task_tx);
             self.aux_res_receivers.push(aux_result_rx);
             self.sent_aux_task.push(false);
+            let props = tikv_util::thread_group::current_properties();
             let aux_handle = std::thread::Builder::new()
                 .name(format!("raftstore_{}", i + 1))
-                .spawn_wrapper(move || aux_worker.run())
+                .spawn_wrapper(move || {
+                    tikv_util::thread_group::set_properties(props);
+                    aux_worker.run()
+                })
                 .unwrap();
             self.aux_handles.push(aux_handle);
         }
-        let idle_ctx = RaftContext::new(self.ctx.global.clone(), false);
+        let idle_ctx = RaftContext::new(self.ctx.global.clone(), WorkerType::Idle);
         let (idle_sender, idle_receiver) = tikv_util::mpsc::unbounded();
-        let mut idle_worker = RaftIdleWorker::new(idle_ctx, idle_receiver);
+        let mut idle_worker =
+            RaftIdleWorker::new(idle_ctx, idle_receiver, self.apply_senders.clone());
+        let props = tikv_util::thread_group::current_properties();
         let idle_handle = std::thread::Builder::new()
             .name("raftstore_idle".to_string())
-            .spawn_wrapper(move || idle_worker.run())
+            .spawn_wrapper(move || {
+                tikv_util::thread_group::set_properties(props);
+                idle_worker.run()
+            })
             .unwrap();
         self.ctx.idle_sender = Some(idle_sender);
         self.idle_handle = Some(idle_handle);
@@ -283,7 +305,7 @@ impl RaftWorker {
             });
             for idle_region in mem::take(&mut self.ctx.pending_idles) {
                 let peer_state = self.ctx.get_peer(idle_region);
-                let idle = IdlePeer::new(idle_region, peer_state);
+                let idle = PeerInbox::new(peer_state);
                 let idle_sender = self.ctx.idle_sender.as_ref().unwrap();
                 idle_sender
                     .send((idle_region, Box::new(PeerMsg::Idle(idle))))
@@ -467,14 +489,8 @@ impl RaftWorker {
     fn append_msg(&mut self, inboxes: &mut Inboxes, region_id: u64, msg: Box<PeerMsg>) {
         if let PeerMsg::WakeUp(idle_peer) = *msg {
             self.ctx.idle_regions.remove(&region_id);
-            self.batch_msg_count += idle_peer.messages.len();
-            inboxes.inboxes.insert(
-                region_id,
-                PeerInbox {
-                    peer: idle_peer.peer_states,
-                    msgs: idle_peer.messages,
-                },
-            );
+            self.batch_msg_count += idle_peer.msgs.len();
+            inboxes.inboxes.insert(region_id, idle_peer);
             return;
         }
         if self.ctx.idle_regions.contains(&region_id) {
@@ -586,7 +602,7 @@ impl RaftAuxWorker {
         apply_senders: Vec<Sender<Option<ApplyBatch>>>,
         io_sender: Sender<Option<IoTask>>,
     ) -> (Self, Receiver<()>) {
-        let ctx = RaftContext::new(ctx, false);
+        let ctx = RaftContext::new(ctx, WorkerType::Aux);
         let (task_tx, task_rx) = tikv_util::mpsc::bounded(1);
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(1);
         (
@@ -789,33 +805,87 @@ impl IoWorker {
     }
 }
 
-pub struct IdlePeer {
-    pub(crate) region_id: u64,
-    pub(crate) peer_states: PeerStates,
-    #[allow(clippy::vec_box)]
-    pub(crate) messages: Vec<Box<PeerMsg>>,
+struct SegmentTicker {
+    segments: Vec<HashSet<u64>>,
+    tick_interval_ms: u64,
+    last_tick: Instant,
+    tick_segment_idx: usize,
 }
 
-impl Debug for IdlePeer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("IdlePeer")
-            .field("region_id", &self.region_id)
-            .field("messages", &self.messages.len())
-            .finish()
-    }
-}
-
-impl IdlePeer {
-    fn new(region_id: u64, peer_states: PeerStates) -> Self {
-        IdlePeer {
-            region_id,
-            peer_states,
-            messages: vec![],
+impl SegmentTicker {
+    fn new(tick_interval_ms: u64, segment_count: usize) -> Self {
+        Self {
+            segments: vec![HashSet::default(); segment_count],
+            tick_interval_ms,
+            last_tick: Instant::now(),
+            tick_segment_idx: 0,
         }
     }
 
-    fn need_wake_up(&self) -> bool {
-        self.messages.iter().any(|msg| !Self::is_heartbeat(msg))
+    fn tick(&mut self) -> &[HashSet<u64>] {
+        let segment_count = self.segments.len();
+        let tick_elapsed_millis = self.last_tick.saturating_elapsed().as_millis() as u64;
+        let current_tick_seg_idx = self.tick_segment_idx;
+        let next_tick_seg_idx = min(
+            (tick_elapsed_millis * segment_count as u64 / self.tick_interval_ms) as usize,
+            segment_count,
+        );
+        if next_tick_seg_idx == segment_count {
+            self.last_tick = Instant::now();
+            self.tick_segment_idx = 0;
+        } else {
+            self.tick_segment_idx = next_tick_seg_idx;
+        }
+        &self.segments[current_tick_seg_idx..next_tick_seg_idx]
+    }
+
+    fn insert(&mut self, region_id: u64) {
+        let seg_idx = self.region_segment_idx(region_id);
+        self.segments[seg_idx].insert(region_id);
+    }
+
+    fn remove(&mut self, region_id: u64) {
+        let seg_idx = self.region_segment_idx(region_id);
+        self.segments[seg_idx].remove(&region_id);
+    }
+
+    fn region_segment_idx(&self, region_id: u64) -> usize {
+        crc32c::crc32c(&region_id.to_le_bytes()) as usize % self.segments.len()
+    }
+}
+
+const IDLE_SEGMENTS: usize = 64;
+
+pub(crate) struct RaftIdleWorker {
+    ctx: RaftContext,
+    rx: Receiver<(u64, Box<PeerMsg>)>,
+    apply_senders: Vec<Sender<Option<ApplyBatch>>>,
+    idle_peers: HashMap<u64, PeerInbox>,
+    ticker: SegmentTicker,
+}
+
+impl RaftIdleWorker {
+    fn new(
+        ctx: RaftContext,
+        rx: Receiver<(u64, Box<PeerMsg>)>,
+        apply_senders: Vec<Sender<Option<ApplyBatch>>>,
+    ) -> Self {
+        let ticker = SegmentTicker::new(ctx.cfg.raft_base_tick_interval.as_millis(), IDLE_SEGMENTS);
+        RaftIdleWorker {
+            ctx,
+            rx,
+            apply_senders,
+            idle_peers: HashMap::default(),
+            ticker,
+        }
+    }
+
+    fn need_wake_up(idle_peer: &PeerInbox) -> Option<String> {
+        idle_peer
+            .msgs
+            .iter()
+            .find(|msg| !Self::is_heartbeat(msg))
+            .map(|msg| msg.type_str().to_string())
     }
 
     fn is_heartbeat(msg: &PeerMsg) -> bool {
@@ -831,54 +901,6 @@ impl IdlePeer {
         }
     }
 
-    fn process(&mut self, ctx: &mut RaftContext) {
-        let mut peer_fsm = self.peer_states.peer_fsm.lock().unwrap();
-        if peer_fsm.stopped {
-            return;
-        }
-        tikv_util::set_current_region_thread_local(self.region_id);
-        PeerMsgHandler::new(&mut peer_fsm, ctx).handle_msgs(&mut self.messages);
-        if peer_fsm.peer.raft_group.has_ready() {
-            let mut ready = peer_fsm.peer.raft_group.ready();
-            peer_fsm.peer.on_role_changed(ctx, &ready);
-            let raft_messages = if !ready.messages().is_empty() {
-                let leader_messages = ready.take_messages();
-                peer_fsm.peer.build_raft_messages(ctx, leader_messages)
-            } else if !ready.persisted_messages().is_empty() {
-                // We only have heart beat message in the ready, there is nothing to persist,
-                // so we can send messages directly without go through IoTask.
-                let follower_messages = ready.take_persisted_messages();
-                peer_fsm.peer.build_raft_messages(ctx, follower_messages)
-            } else {
-                vec![]
-            };
-            let ready_number = ready.number();
-            peer_fsm.peer.raft_group.advance_append_async(ready);
-            peer_fsm.peer.raft_group.on_persist_ready(ready_number);
-            for raft_message in raft_messages {
-                ctx.global.trans.send(raft_message).unwrap();
-            }
-        }
-    }
-}
-
-pub(crate) struct RaftIdleWorker {
-    ctx: RaftContext,
-    rx: Receiver<(u64, Box<PeerMsg>)>,
-    idle_peers: HashMap<u64, IdlePeer>,
-    last_tick: Instant,
-}
-
-impl RaftIdleWorker {
-    fn new(ctx: RaftContext, rx: Receiver<(u64, Box<PeerMsg>)>) -> Self {
-        RaftIdleWorker {
-            ctx,
-            rx,
-            idle_peers: HashMap::default(),
-            last_tick: Instant::now(),
-        }
-    }
-
     fn run(&mut self) {
         let mut update_regions = HashSet::new();
         loop {
@@ -888,13 +910,14 @@ impl RaftIdleWorker {
             };
             for region_id in &update_regions {
                 let idle_peer = self.idle_peers.get(region_id).unwrap();
-                if idle_peer.need_wake_up() {
+                if let Some(msg_type) = Self::need_wake_up(idle_peer) {
                     let store_id = self.ctx.store_id();
                     let idle_peer = self.idle_peers.remove(region_id).unwrap();
-                    let mut peer_fsm = idle_peer.peer_states.peer_fsm.lock().unwrap();
+                    self.ticker.remove(*region_id);
+                    let mut peer_fsm = idle_peer.peer.peer_fsm.lock().unwrap();
                     peer_fsm.peer.last_active_time = tikv_util::time::Instant::now_coarse();
                     drop(peer_fsm);
-                    info!("{}:{}: wake up", store_id, region_id);
+                    info!("{}:{}: wake up by {}", store_id, region_id, msg_type);
                     self.ctx
                         .global
                         .router
@@ -902,27 +925,35 @@ impl RaftIdleWorker {
                 }
             }
             IDLE_PEER_COUNT.set(self.idle_peers.len() as i64);
-            let tick_interval = self.ctx.cfg.raft_base_tick_interval.as_millis();
-            let elapsed = self.last_tick.saturating_elapsed().as_millis() as u64;
-            if elapsed >= tick_interval {
-                for idle_peer in self.idle_peers.values_mut() {
-                    idle_peer.messages.push(Box::new(PeerMsg::Tick));
-                    idle_peer.process(&mut self.ctx);
-                }
-                self.last_tick = Instant::now();
-            } else {
-                for region_id in update_regions.iter() {
+            for segment in self.ticker.tick() {
+                for region_id in segment {
                     if let Some(idle_peer) = self.idle_peers.get_mut(region_id) {
-                        idle_peer.process(&mut self.ctx);
+                        idle_peer.msgs.push(Box::new(PeerMsg::Tick));
+                        idle_peer.process(&mut self.ctx, &self.apply_senders, None);
+                        update_regions.remove(region_id);
                     }
                 }
             }
-            update_regions.clear();
-            if self.ctx.global.trans.need_flush() {
-                self.ctx.global.trans.flush();
+            for region_id in update_regions.drain() {
+                if let Some(idle_peer) = self.idle_peers.get_mut(&region_id) {
+                    idle_peer.process(&mut self.ctx, &self.apply_senders, None);
+                }
             }
-            if loop_start.saturating_elapsed() > Duration::from_millis(100) {
-                info!("raft idle worker batch loop takes {:?}", loop_start);
+            if !self.ctx.raft_wb.is_empty() {
+                // It is possible the idle peers did raft log gc, we should persist it.
+                let wb = mem::take(&mut self.ctx.raft_wb);
+                self.ctx.global.engines.raft.write(wb).unwrap();
+            }
+            let process_duration = loop_start.saturating_elapsed();
+            if self.ctx.global.trans_idle.need_flush() {
+                self.ctx.global.trans_idle.flush();
+            }
+            let loop_duration = loop_start.saturating_elapsed();
+            if loop_duration > Duration::from_millis(100) {
+                info!(
+                    "raft idle worker batch loop takes {:?}, process {:?}",
+                    loop_duration, process_duration
+                );
             }
         }
     }
@@ -948,10 +979,11 @@ impl RaftIdleWorker {
         }
         for (region_id, message) in messages {
             if let Some(idle_peer) = self.idle_peers.get_mut(&region_id) {
-                idle_peer.messages.push(message);
+                idle_peer.msgs.push(message);
                 update_regions.insert(region_id);
             } else if let PeerMsg::Idle(idle_peer) = *message {
                 self.idle_peers.insert(region_id, idle_peer);
+                self.ticker.insert(region_id);
                 IDLE_PEER_COUNT.set(self.idle_peers.len() as i64);
             } else {
                 // The peer has been waked up, resend the message to main thread.

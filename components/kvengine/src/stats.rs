@@ -267,6 +267,7 @@ pub struct ShardStats {
     pub flushed: bool,
     pub mem_table_count: usize,
     pub mem_table_size: u64,
+    pub mem_table_unpersisted_props_size: usize,
     pub l0_table_count: usize,
     pub blob_table_count: usize,
     pub in_use_blob_size: u64,
@@ -302,7 +303,6 @@ pub struct ShardStats {
     pub has_over_bound_data: bool,
     pub has_del_prefixes: bool,
     pub ready_to_destroy_range: bool,
-    pub truncate_ts: Option<u64>,
     pub trim_over_bound: bool,
     pub manual_major_compaction: bool,
     pub storage_class: StorageClass,
@@ -515,8 +515,10 @@ impl super::Shard {
         let data = self.get_data();
         let mem_table_count = data.mem_tbls.len();
         let mut mem_table_size = 0;
+        let mut mem_table_unpersisted_props_size = 0;
         for mem_tbl in data.mem_tbls.as_slice() {
             mem_table_size += mem_tbl.size();
+            mem_table_unpersisted_props_size = mem_tbl.unpersisted_props_size();
             max_ts = cmp::max(max_ts, mem_tbl.data_max_ts());
         }
         total_size += mem_table_size;
@@ -688,6 +690,7 @@ impl super::Shard {
             flushed: self.get_initial_flushed(),
             mem_table_count,
             mem_table_size,
+            mem_table_unpersisted_props_size,
             l0_table_count,
             blob_table_count,
             l0_table_size,
@@ -720,7 +723,6 @@ impl super::Shard {
             has_over_bound_data: data.has_over_bound_data(),
             has_del_prefixes: !pending_ops.del_prefixes.is_empty(),
             ready_to_destroy_range: Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data),
-            truncate_ts: pending_ops.truncate_ts.map(|x| x.inner()),
             trim_over_bound: pending_ops.trim_over_bound,
             manual_major_compaction: pending_ops.manual_major_compaction,
             storage_class: pending_ops.storage_class,

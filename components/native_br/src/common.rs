@@ -1,7 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 use std::{
     cell::Cell,
-    collections::HashMap,
     fmt::{self, Formatter},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -13,6 +12,7 @@ use std::{
 use bstr::ByteSlice;
 use bytes::{Buf, Bytes};
 use chrono::{NaiveTime, Utc};
+use collections::HashMap;
 use engine_traits::{GetObjectOptions, ObjectStorage};
 use etcd_client::{ConnectOptions, OpenSslClientConfig};
 use grpcio::EnvBuilder;
@@ -36,7 +36,7 @@ use tikv_util::{box_err, codec::bytes::decode_bytes, debug, info, time::Instant,
 use crate::{
     archive::{get_archived_wal_addresses, get_archived_wals_from_addresses, StoreMeta},
     backup::IncrementalBackupFile,
-    error::{Error, Result},
+    error::{Error, HttpRequestError, Result},
     metrics::NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR,
 };
 
@@ -92,34 +92,43 @@ pub async fn send_request_to_store(
     req: Request<Body>,
     store: &Store,
     security_mgr: &SecurityManager,
+    timeout: Duration,
 ) -> Result<Bytes> {
+    debug_assert!(!timeout.is_zero());
     let client = security_mgr.http_client(hyper::Client::builder())?;
     let uri_str = format!("{}", req.uri());
-    let resp = client.request(req).await;
+    let resp = tokio::time::timeout(timeout, client.request(req))
+        .await
+        .map_err(|_| HttpRequestError::Timeout(format!("send request to {uri_str}"), timeout))?;
     if let Err(err) = resp {
         error!(
             "send request to store failed, store {}, err {:?}, uri {:?}",
             store.id, err, uri_str
         );
-        return Err(err.into());
+        return Err(HttpRequestError::Http(uri_str, err).into());
     }
     let resp = resp.unwrap();
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
-        let err_msg = body.to_str_lossy().to_string();
+    let status = resp.status();
+    let body = tokio::time::timeout(timeout, hyper::body::to_bytes(resp.into_body()))
+        .await
+        .map_err(|_| HttpRequestError::Timeout(format!("read response from {uri_str}"), timeout))?;
+    if !status.is_success() {
+        let err_msg = body
+            .map(|x| x.to_str_lossy().to_string())
+            .unwrap_or_default();
         error!(
             "send request to store failed, store {}, status {:?}, err {}, uri {:?}",
             store.id, status, err_msg, uri_str
         );
         return Err(Error::HttpError(status, err_msg));
     }
-    match hyper::body::to_bytes(resp.into_body()).await {
+    match body {
         Ok(body) => Ok(body),
         Err(e) => Err(box_err!("{:?} {:?}", store, e)),
     }
 }
 
+/// Send request with timeout of `timeout / 2` for each retry.
 pub async fn send_request_to_store_with_retry<F>(
     build_req: F,
     store: &Store,
@@ -134,7 +143,7 @@ where
     let start_time = Instant::now_coarse();
     while start_time.saturating_elapsed() < timeout {
         let req = build_req();
-        match send_request_to_store(req, store, security_mgr).await {
+        match send_request_to_store(req, store, security_mgr, timeout / 2).await {
             Ok(resp) => return Ok(resp),
             Err(err) if is_error_retryable(&err) => {
                 last_err = Some(err);

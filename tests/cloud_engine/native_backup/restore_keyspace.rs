@@ -1471,34 +1471,21 @@ enum RestoreResult {
     DependsOnTolerateErr,
 }
 
-#[test]
-fn test_restore_keyspace_with_failed_store() {
-    test_util::init_log_for_test();
-    let cases = vec![
-        // fail_on_backup, fail_on_restore, fail_on_same_node, expected
-        (true, false, false, RestoreResult::AlwaysSucceed),
-        (false, true, false, RestoreResult::DependsOnTolerateErr),
-        (true, true, false, RestoreResult::AlwaysFail),
-        (true, true, true, RestoreResult::AlwaysSucceed),
-    ];
-    for (fail_on_backup, fail_on_restore, fail_on_same_node, expected) in cases {
-        test_restore_keyspace_with_failed_store_impl(
-            fail_on_backup,
-            fail_on_restore,
-            fail_on_same_node,
-            expected,
-        );
-    }
-}
-
-// fail_on_same_node: whether backup and restore fail on the same node.
-fn test_restore_keyspace_with_failed_store_impl(
-    fail_on_backup: bool,
-    fail_on_restore: bool,
-    fail_on_same_node: bool,
-    expected: RestoreResult,
+// Arguments: (fail_on_backup, fail_on_restore, fail_on_same_node, expected)
+// fail_on_same_node: Whether backup and restore fail on the same node.
+#[rstest]
+#[case::fail_on_backup(true, false, false, RestoreResult::AlwaysSucceed)]
+#[case::fail_on_restore(false, true, false, RestoreResult::DependsOnTolerateErr)]
+#[case::both(true, true, false, RestoreResult::AlwaysFail)]
+#[case::fail_on_same_node(true, true, true, RestoreResult::AlwaysSucceed)]
+fn test_restore_keyspace_with_failed_store(
+    #[case] fail_on_backup: bool,
+    #[case] fail_on_restore: bool,
+    #[case] fail_on_same_node: bool,
+    #[case] expected: RestoreResult,
 ) {
-    info!("test_restore_keyspace_with_failed_store_impl";
+    test_util::init_log_for_test();
+    info!("test_restore_keyspace_with_failed_store";
         "fail_on_backup" => fail_on_backup,
         "fail_on_restore" => fail_on_restore,
         "fail_on_same_node" => fail_on_same_node,
@@ -1545,11 +1532,12 @@ fn test_restore_keyspace_with_failed_store_impl(
             dfs: dfs_config,
             tolerate_err: 1,
             skip_keyspace_meta: true,
+            timeout: ReadableDuration::secs(3),
             ..Default::default()
         };
 
         let failed_node_id = if fail_on_backup {
-            Some(stop_node(&mut cluster, true, None))
+            Some(stop_node(&mut cluster, true, false, None))
         } else {
             None
         };
@@ -1590,13 +1578,16 @@ fn test_restore_keyspace_with_failed_store_impl(
             }
             _ => None,
         };
-        stop_node(&mut cluster, true, restore_failed_node);
+        let store_tombstone = thread_rng().gen_bool(0.5);
+        stop_node(&mut cluster, true, store_tombstone, restore_failed_node);
     }
 
+    // Set small timeouts to make the test faster.
     let mut restore_config = RestoreConfig {
         tolerate_err: 0,
-        timeout_fetch_wal: ReadableDuration::secs(1), /* Set a small timeout to make the test
-                                                       * faster. */
+        timeout_fetch_wal: ReadableDuration::secs(1),
+        timeout_restore_snapshot: ReadableDuration::secs(3),
+        strict_tolerate: true,
         ..Default::default()
     };
 
@@ -1657,7 +1648,12 @@ fn test_restore_keyspace_with_failed_store_impl(
 }
 
 // Stop random node when `node_id` is `None`.
-fn stop_node(cluster: &mut ServerCluster, force: bool, node_id: Option<u16>) -> u16 {
+fn stop_node(
+    cluster: &mut ServerCluster,
+    force: bool,
+    store_tombstone: bool,
+    node_id: Option<u16>,
+) -> u16 {
     let failed_node_id = node_id.unwrap_or_else(|| {
         let node_ids = cluster.get_nodes();
         let mut rng = rand::thread_rng();
@@ -1666,7 +1662,12 @@ fn stop_node(cluster: &mut ServerCluster, force: bool, node_id: Option<u16>) -> 
     let store_id = cluster.get_store_id(failed_node_id);
 
     cluster.stop_node_force(failed_node_id, force);
-    info!("node stopped"; "node_id" => failed_node_id, "store_id" => store_id);
+    if store_tombstone {
+        let mut store = cluster.get_pd_client().get_store(store_id).unwrap();
+        store.state = metapb::StoreState::Tombstone;
+        cluster.get_pd_client().put_store(store).unwrap();
+    }
+    info!("node stopped"; "node_id" => failed_node_id, "store_id" => store_id, "tombstone" => store_tombstone);
 
     failed_node_id
 }
