@@ -7518,9 +7518,9 @@ dependencies = [
 
 [[package]]
 name = "simsimd"
-version = "6.4.1"
+version = "6.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d6863fe1100462eec1ca02b895fa610b9fba65ad42e800690f61e3f458a8c9a"
+checksum = "56838e1a0aceaef39fc1327227033efa84a294f54a39b356eefa5c60c885e9f0"
 dependencies = [
  "cc",
 ]
