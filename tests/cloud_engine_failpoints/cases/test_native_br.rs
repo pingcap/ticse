@@ -228,7 +228,7 @@ fn stop_node(
     state: metapb::StoreState,
 ) {
     cluster.stop_node(node_id);
-    let store_id = set_store_state(cluster, node_id, stores, state.clone());
+    let store_id = set_store_state(cluster, node_id, stores, state);
     info!("node stopped"; "node" => node_id, "store" => store_id, "state" => ?state);
 }
 
@@ -238,7 +238,7 @@ fn start_node(
     stores: &HashMap<u16, metapb::Store>,
     state: metapb::StoreState,
 ) {
-    let store_id = set_store_state(cluster, node_id, stores, state.clone());
+    let store_id = set_store_state(cluster, node_id, stores, state);
     cluster.start_node(node_id, |_, _| {});
     info!("node started"; "node" => node_id, "store" => store_id, "state" => ?state);
 }
