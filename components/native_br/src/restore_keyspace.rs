@@ -46,7 +46,10 @@ use security::SecurityConfig;
 use slog_global::{debug, error, info, warn};
 use tempdir::TempDir;
 use tikv::{config::TikvConfig, storage::mvcc::Key};
-use tikv_util::{box_err, box_try, merge_range::MergeRanges, mpsc, time::Instant, HandyRwLock};
+use tikv_util::{
+    box_err, box_try, http::CONTENT_TYPE_PROTOBUF, merge_range::MergeRanges, mpsc, time::Instant,
+    HandyRwLock,
+};
 use tokio::runtime::Runtime;
 
 use crate::{
@@ -57,7 +60,7 @@ use crate::{
     common::{
         collect_snapshot_meta_rlog_files, load_peer_raft_state, load_rf_engine_meta, now,
         replay_wal_logs, retain_sst_files, send_request_to_store, RawRegion, RegionMetaGetter,
-        ReplayWalLogsContext, StorePeer, TableFile, CONTENT_TYPE_PROTOBUF,
+        ReplayWalLogsContext, StorePeer, TableFile,
     },
     error::{
         Error,
@@ -514,14 +517,7 @@ fn split_target_keyspace(
         .map(|key| Key::from_raw(key.as_slice()).into_encoded())
         .collect::<Vec<_>>();
     if !enc_split_keys.is_empty() {
-        let new_regions =
-            runtime.block_on(pd_client.split_regions_with_retry(enc_split_keys, timeout))?;
-        if let Err(err) = pd_client.scatter_regions_by_id(new_regions) {
-            warn!(
-                "Keyspace {} scatter regions failed: {:?}",
-                keyspace_tag, err
-            );
-        }
+        runtime.block_on(pd_client.split_regions_with_retry(enc_split_keys, timeout))?;
     }
 
     Ok(())
@@ -2582,7 +2578,7 @@ fn restore_snapshots(
             "regions" => ?disk_full_regions);
         if let Err(err) = pd_client.scatter_regions_by_id(disk_full_regions.clone()) {
             warn!("{} scatter regions failed", tag;
-                    "regions" => ?disk_full_regions, "err" => ?err);
+                "regions" => ?disk_full_regions, "err" => ?err);
         }
     }
 

@@ -16,7 +16,7 @@ use collections::HashMap;
 use engine_traits::{GetObjectOptions, ObjectStorage};
 use etcd_client::{ConnectOptions, OpenSslClientConfig};
 use grpcio::EnvBuilder;
-use http::{header, Request, StatusCode};
+use http::{Request, StatusCode};
 use hyper::Body;
 use kvengine::dfs::{self, Dfs, S3Fs};
 use kvproto::{metapb, metapb::Store};
@@ -31,7 +31,10 @@ use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::store::state::RaftState;
 use security::{SecurityConfig, SecurityManager};
 use slog_global::{error, warn};
-use tikv_util::{box_err, codec::bytes::decode_bytes, debug, info, time::Instant, Either};
+use tikv_util::{
+    box_err, codec::bytes::decode_bytes, debug, http::is_content_type_protobuf, info,
+    time::Instant, Either,
+};
 
 use crate::{
     archive::{get_archived_wal_addresses, get_archived_wals_from_addresses, StoreMeta},
@@ -43,8 +46,6 @@ use crate::{
 const MAX_S3_REQ_BATCH_SIZE: usize = 1024;
 pub const INCREMENTAL_BACKUP_FOLDER_FORMAT: &str = "%Y%m%d";
 pub const INCREMENTAL_BACKUP_FILE_NAME_FORMAT: &str = "%H%M%S";
-
-pub(crate) const CONTENT_TYPE_PROTOBUF: &str = "application/protobuf";
 
 pub fn create_pd_client(security_conf: &SecurityConfig, pd_conf: &pd_client::Config) -> RpcClient {
     let security_mgr = Arc::new(
@@ -110,10 +111,7 @@ pub async fn send_request_to_store(
         return Err(HttpRequestError::Http(uri_str, err).into());
     }
     let resp = resp.unwrap();
-    let is_pb_resp = resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .is_some_and(|x| x == CONTENT_TYPE_PROTOBUF);
+    let is_pb_resp = is_content_type_protobuf(resp.headers());
     let status = resp.status();
     let body = tokio::time::timeout(timeout, hyper::body::to_bytes(resp.into_body()))
         .await
@@ -128,15 +126,15 @@ pub async fn send_request_to_store(
             );
             return Err(Error::HttpError(status, err_msg));
         } else {
-            error!(
-                "send request to store failed, store {}, status {:?}, uri {:?}",
-                store.id, status, uri_str
-            );
             let mut err = kvproto::errorpb::Error::default();
             err.merge_from_bytes(body.as_ref()).map_err(|e| -> Error {
                 debug_assert!(false, "body: {:?}: {:?}", body, e);
                 box_err!("unmarshal error: {:?}", e)
             })?;
+            error!(
+                "send request to store failed, store {}, status {:?}, err {:?}, uri {:?}",
+                store.id, status, err, uri_str
+            );
             return Err(Error::HttpPbError(status, err));
         }
     }

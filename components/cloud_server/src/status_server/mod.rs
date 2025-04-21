@@ -74,6 +74,7 @@ use tikv_util::{
     codec::bytes::decode_bytes,
     config::ReadableSize,
     future::paired_future_callback,
+    http::{is_accept_protobuf, CONTENT_TYPE_PROTOBUF},
     logger::set_log_level,
     metrics::{dump, dump_to},
     sys::thread::ThreadBuildWrapper,
@@ -799,7 +800,11 @@ impl StatusServer {
         info!("[{}] receive ingest_files request: {:?}", shard_id, cs);
 
         if let Err(errpb) = check_available_space(&engine) {
-            warn!("[{}] reject ingest files, low space", shard_id);
+            let engine_id = engine.get_engine_id();
+            warn!(
+                "[{}:{}] reject ingest files, low space",
+                engine_id, shard_id
+            );
             return Ok(make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 errpb.write_to_bytes().unwrap(),
@@ -1481,7 +1486,8 @@ impl StatusServer {
         debug!("[{}] receive restore_shard request: {:?}", shard_id, req);
 
         if let Err(errpb) = check_available_space(&engine) {
-            warn!("[{}] reject restore shard, low space", shard_id; "err" => ?errpb);
+            let engine_id = engine.get_engine_id();
+            warn!("[{}:{}] reject restore shard, low space", engine_id, shard_id; "err" => ?errpb);
             return Ok(make_errpb_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &errpb,
@@ -2408,15 +2414,6 @@ fn check_available_space(
     } else {
         Ok(())
     }
-}
-
-const CONTENT_TYPE_PROTOBUF: &str = "application/protobuf";
-
-fn is_accept_protobuf(headers: &hyper::HeaderMap) -> bool {
-    headers
-        .get_all(header::ACCEPT)
-        .iter()
-        .any(|v| v == CONTENT_TYPE_PROTOBUF)
 }
 
 #[derive(Debug)]

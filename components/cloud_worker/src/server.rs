@@ -38,7 +38,9 @@ use tikv::{
 };
 use tikv_util::{
     deadline::Deadline,
-    error, info,
+    error,
+    http::{is_accept_protobuf, CONTENT_TYPE_PROTOBUF},
+    info,
     metrics::{dump, dump_to},
     quota_limiter::QuotaLimiter,
     time::Instant,
@@ -46,7 +48,6 @@ use tikv_util::{
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
-    common::{is_accept_protobuf, CONTENT_TYPE_PROTOBUF},
     load_data::{self, LoadDataManager},
     metrics::*,
     native_br::{self, NativeBrManager},
