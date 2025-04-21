@@ -186,7 +186,7 @@ impl CloudHelper {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .thread_name("cloud_helper")
-                .worker_threads(4)
+                .worker_threads(8)
                 .enable_all()
                 .build()
                 .unwrap(),
@@ -351,7 +351,6 @@ impl CloudHelper {
         ann_query_info: tipb::AnnQueryInfo,
         master_key: Option<MasterKey>,
     ) -> Result<CloudColumnarReader, Error> {
-        let runtime = self.runtime.clone();
         let dfs = self.dfs.clone();
         let pd_client = self.pd_client.as_ref().unwrap().clone();
         let schema_files = self.schema_files.clone();
@@ -369,8 +368,8 @@ impl CloudHelper {
         let scan_ctx = TableScanCtx::new(table_scan, filter_conditions);
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         let start = Instant::now_coarse();
-        self.runtime.spawn_blocking(move || {
-            let snap = runtime.block_on(request_snapshot_from_leader(
+        self.runtime.spawn(async move {
+            let snap = request_snapshot_from_leader(
                 pd_client,
                 dfs,
                 ia_ctx,
@@ -380,7 +379,8 @@ impl CloudHelper {
                 shard_ver,
                 start_ts,
                 &master_key_clone.unwrap(),
-            ));
+            )
+            .await;
             tx.send(snap).unwrap();
         });
         match rx.recv() {
