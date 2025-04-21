@@ -538,15 +538,13 @@ impl PackLoader {
     ) -> crate::table::Result<()> {
         let segment_ident = self.file.get_segment_ident(pack_offset as u64)?;
         if segment_ident != self.segment_ident {
-            let mut segment_content = vec![0; segment_ident.size() as usize];
-            self.file
-                .read_at_async(&mut segment_content, segment_ident.start_off)
-                .await?;
             let (pack_start_offset, _) = self.col_meta.pack_offsets.get(0);
             let (pack_end_offset, _) = self.col_meta.pack_offsets.end_offset();
-            let lower_bound = pack_start_offset as usize - segment_ident.start_off as usize;
-            let upper_bound = pack_end_offset as usize - segment_ident.start_off as usize;
-            self.segment_content = segment_content[lower_bound..upper_bound].to_vec();
+            self.segment_content
+                .resize((pack_end_offset - pack_start_offset) as usize, 0);
+            self.file
+                .read_at_async(&mut self.segment_content, pack_start_offset as u64)
+                .await?;
             self.segment_content_offset = pack_start_offset;
             self.segment_ident = segment_ident;
         }
