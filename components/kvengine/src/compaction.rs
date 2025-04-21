@@ -612,7 +612,9 @@ impl Engine {
             Some(CompactionPriority::L1Plus { cf, level, .. }) => {
                 self.trigger_l1_plus_compaction(&shard, cf, level).await
             }
-            Some(CompactionPriority::Major { .. }) => self.trigger_major_compaction(&shard).await,
+            Some(CompactionPriority::Major { is_manual, .. }) => {
+                self.trigger_major_compaction(&shard, is_manual).await
+            }
             Some(CompactionPriority::DestroyRange) => self.destroy_range(&shard).await.transpose(),
             Some(CompactionPriority::TruncateTs) => self.truncate_ts(&shard).await.transpose(),
             Some(CompactionPriority::TrimOverBound) => {
@@ -1516,6 +1518,7 @@ impl Engine {
     pub(crate) async fn trigger_major_compaction(
         &self,
         shard: &Shard,
+        is_manual: bool,
     ) -> Option<Result<pb::ChangeSet>> {
         if self.opts.compaction_request_version < MAJOR_COMPACTION_MIN_REQUEST_VERSION {
             return Some(Err(CompactionNotRetryable(format!(
@@ -1559,7 +1562,20 @@ impl Engine {
         total_size += update_inner_key_offset as u64;
 
         if total_size == 0 {
-            return None;
+            info!(
+                "{} trigger_major_compaction skipped, no tables to compact", shard.tag();
+                "is_manual" => is_manual,
+            );
+            if is_manual {
+                // Return empty change set to remove the manual compaction property.
+                let mut cs = pb::ChangeSet::new();
+                cs.set_shard_id(shard.id);
+                cs.set_shard_ver(shard.ver);
+                cs.set_major_compaction(pb::MajorCompaction::new());
+                return Some(Ok(cs));
+            } else {
+                return None;
+            }
         }
 
         let sst_config = self.opts.table_builder_options;
@@ -2043,6 +2059,7 @@ pub(crate) enum CompactionPriority {
     },
     Major {
         score: f64,
+        is_manual: bool,
     },
     DestroyRange,
     TruncateTs,
@@ -2073,7 +2090,7 @@ impl CompactionPriority {
         match self {
             CompactionPriority::L0 { score } => *score,
             CompactionPriority::L1Plus { score, .. } => *score,
-            CompactionPriority::Major { score } => *score,
+            CompactionPriority::Major { score, .. } => *score,
             CompactionPriority::DestroyRange => f64::MAX,
             CompactionPriority::TruncateTs => f64::MAX,
             CompactionPriority::TrimOverBound => f64::MAX,
