@@ -1525,7 +1525,7 @@ impl Engine {
         }
         let data = shard.get_data();
         // We checked the unconverted_l0s in `refresh_compaction_priority`, but new l0s
-        // may be added after the check. The comapct is running in the background, so we
+        // may be added after the check. The compact is running in the background, so we
         // need to check it again.
         if data.has_unconverted_l0s() {
             info!(
@@ -1553,6 +1553,15 @@ impl Engine {
         }
         total_size += data.l0_tbls.iter().map(|t| t.size()).sum::<u64>();
         total_size += data.blob_tbl_map.values().map(|t| t.size()).sum::<u64>();
+
+        let update_inner_key_offset =
+            self.opts.update_inner_key_offset && data.prepend_keyspace_id().is_some();
+        total_size += update_inner_key_offset as u64;
+
+        if total_size == 0 {
+            return None;
+        }
+
         let sst_config = self.opts.table_builder_options;
         let bt_config = self.get_blob_table_build_options_or_none(shard);
         let estimated_num_files = total_size as usize
@@ -1582,8 +1591,6 @@ impl Engine {
             req.file_ids.len(),
             total_size,
         );
-        let update_inner_key_offset =
-            self.opts.update_inner_key_offset && data.prepend_keyspace_id().is_some();
         Some(self.comp_client.compact(req).await.map(|mut cs| {
             let major_compaction = cs.mut_major_compaction();
             major_compaction.set_update_inner_key_offset(update_inner_key_offset);
