@@ -64,6 +64,8 @@ pub enum Error {
     RetryLimitExceeded(Box<Error>),
     #[error("Restore other keyspace from/to default keyspace")]
     RestoreWithDefaultKeyspace,
+    #[error("Restore snapshot error")]
+    RestoreSnapshot,
     #[error("Backup for keyspace {0} is empty")]
     BackupEmptyForKeyspace(u32 /* keyspace id */),
     #[error("Reach concurrency limit {0}")]

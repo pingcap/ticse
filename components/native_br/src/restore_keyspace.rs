@@ -47,8 +47,8 @@ use slog_global::{debug, error, info, warn};
 use tempdir::TempDir;
 use tikv::{config::TikvConfig, storage::mvcc::Key};
 use tikv_util::{
-    box_err, box_try, http::CONTENT_TYPE_PROTOBUF, merge_range::MergeRanges, mpsc, time::Instant,
-    HandyRwLock,
+    backoff::ExponentialBackoff, box_err, box_try, http::CONTENT_TYPE_PROTOBUF,
+    merge_range::MergeRanges, mpsc, time::Instant, HandyRwLock,
 };
 use tokio::runtime::Runtime;
 
@@ -340,6 +340,11 @@ pub fn restore_keyspace(
 
     let mut success_ranges = MergeRanges::default();
     let mut retry = 0;
+    let mut bo = ExponentialBackoff::new(
+        Duration::from_secs(1),
+        Duration::from_secs(10),
+        config.max_retry,
+    );
     // TODO: split regions for inplace restore.
     let mut need_split_regions = !inplace_restore;
     let mut last_error = None;
@@ -438,6 +443,7 @@ pub fn restore_keyspace(
             snapshots,
             &mut success_ranges,
             config.timeout_restore_snapshot.0,
+            &mut bo,
         )?;
         restore_bytes += ret.restore_bytes;
         step!(
@@ -448,6 +454,7 @@ pub fn restore_keyspace(
         if success_ranges.covered(&target_keyspace_start, &target_keyspace_end) {
             break;
         } else {
+            last_error = Some(Error::RestoreSnapshot);
             step!("Keyspace {keyspace_tag} restore retry {retry}");
         }
     }
@@ -2534,6 +2541,7 @@ fn restore_snapshots(
     snapshots: Vec<pb::ChangeSet>,
     success_ranges: &mut MergeRanges,
     timeout: Duration,
+    bo: &mut ExponentialBackoff,
 ) -> Result<RestoredSnapshots> {
     let mut handles = Vec::with_capacity(snapshots.len());
     for snap in snapshots {
@@ -2573,7 +2581,14 @@ fn restore_snapshots(
         }
     }
 
-    if disk_full_regions.is_empty() {
+    if !disk_full_regions.is_empty() {
+        match bo.next_delay() {
+            Ok(delay) => thread::sleep(delay),
+            Err(_) => {
+                return Err(RetryLimitExceeded(Box::new(Error::RestoreSnapshot)));
+            }
+        }
+
         warn!("{} scatter regions due to disk full", tag;
             "regions" => ?disk_full_regions);
         if let Err(err) = pd_client.scatter_regions_by_id(disk_full_regions.clone()) {
