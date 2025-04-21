@@ -810,8 +810,8 @@ impl ServerCluster {
             let memory_upper_threshold = if idx & 1 == 0 {
                 AbsoluteOrPercentSize::Percent(20.0)
             } else {
-                // Small threshold to cover the process to handle memory limit exceeded.
-                (opts.kv_target_file_size.0 * 16).into()
+                // Small threshold to cover the process of handling memory limit exceeded.
+                (opts.kv_target_file_size.0 * 32).into()
             };
 
             let tikv_worker_conf = cloud_worker::Config {

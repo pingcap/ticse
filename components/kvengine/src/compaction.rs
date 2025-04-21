@@ -2382,14 +2382,15 @@ pub async fn handle_remote_compaction(
         "input_size not set: {:?}",
         comp_req
     );
-    let mem_limiter_guard = match memory_limiter.acquire(comp_req.input_size) {
+    let request_size = comp_req.input_size * 2; // The memory usage is 2x input size for both reading and writing.
+    let mem_limiter_guard = match memory_limiter.acquire(request_size) {
         Ok(guard) => guard,
-        Err(size) => {
+        Err(exceeded_size) => {
             ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER.inc();
             warn!("{} memory limit exceeded", comp_req.get_tag();
-                "input_size" => comp_req.input_size, "limiter" => ?memory_limiter);
-            let err_msg = format!("memory limit exceeded (input size:{})", size);
-            let body = hyper::Body::from(err_msg);
+                "request_size" => request_size, "exceeded" => exceeded_size,
+                "limiter" => ?memory_limiter);
+            let body = hyper::Body::from("memory limit exceeded");
             return Ok(hyper::Response::builder()
                 .status(StatusCode::SERVICE_UNAVAILABLE)
                 .body(body)
