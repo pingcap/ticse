@@ -92,7 +92,7 @@ pub trait File: Sync + Send {
     }
 
     fn get_segment_ident(&self, _offset: u64) -> table::Result<FileSegmentIdent> {
-        Ok(FileSegmentIdent::new(0, 0, 0))
+        unimplemented!()
     }
 }
 
