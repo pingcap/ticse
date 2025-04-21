@@ -64,6 +64,7 @@ use crate::{
 };
 
 pub const GLOBAL_COMMON_HANDLE_END: &[u8] = &[255];
+const PACK_CACHE_THRESHOLD: usize = 256 * 1024; // 256KB
 
 #[async_trait]
 pub trait ColumnarReader: Send {
@@ -537,26 +538,53 @@ impl PackLoader {
         pack_offset: u32,
     ) -> crate::table::Result<()> {
         let segment_ident = self.file.get_segment_ident(pack_offset as u64)?;
-        if segment_ident != self.segment_ident {
-            let (pack_start_offset, _) = self.col_meta.pack_offsets.get(0);
+        let data_len = if let Some(buf) = &buf {
+            buf.len()
+        } else {
+            self.compressed_buf.len()
+        };
+
+        // For large packs (>256KB), don't use cache, read directly
+        if data_len > PACK_CACHE_THRESHOLD {
+            // Read directly from file for large packs
+            if let Some(buf) = buf {
+                self.file.read_at_async(buf, pack_offset as u64).await?;
+            } else {
+                self.compressed_buf.resize(data_len, 0);
+                self.file
+                    .read_at_async(&mut self.compressed_buf, pack_offset as u64)
+                    .await?;
+            }
+            return Ok(());
+        }
+
+        // For smaller packs, check if it's in our current cache
+        let is_in_current_segment = segment_ident == self.segment_ident
+            && pack_offset >= self.segment_content_offset
+            && (pack_offset as usize + data_len)
+                <= (self.segment_content_offset as usize + self.segment_content.len());
+
+        if !is_in_current_segment {
             let (pack_end_offset, _) = self.col_meta.pack_offsets.end_offset();
-            self.segment_content
-                .resize((pack_end_offset - pack_start_offset) as usize, 0);
+            let read_size = std::cmp::min(
+                PACK_CACHE_THRESHOLD,
+                (pack_end_offset - pack_offset) as usize,
+            );
+            self.segment_content.resize(read_size, 0);
             self.file
-                .read_at_async(&mut self.segment_content, pack_start_offset as u64)
+                .read_at_async(&mut self.segment_content, pack_offset as u64)
                 .await?;
-            self.segment_content_offset = pack_start_offset;
+            self.segment_content_offset = pack_offset;
             self.segment_ident = segment_ident;
         }
-        // Copy content from segment_content to buf.
+
         let start_off = pack_offset - self.segment_content_offset;
+        // Copy content from segment_content to buf
         if let Some(buf) = buf {
-            let data_len = buf.len();
             buf.copy_from_slice(
                 &self.segment_content[start_off as usize..start_off as usize + data_len],
             );
         } else {
-            let data_len = self.compressed_buf.len();
             self.compressed_buf.copy_from_slice(
                 &self.segment_content[start_off as usize..start_off as usize + data_len],
             );
