@@ -1,7 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    mem,
+    fmt, mem,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -78,6 +78,15 @@ pub struct MemoryLimiter {
     used: Arc<AtomicU64>,
 }
 
+impl fmt::Debug for MemoryLimiter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryLimiter")
+            .field("cap", &self.cap)
+            .field("used", &self.used())
+            .finish()
+    }
+}
+
 impl MemoryLimiter {
     pub fn new(cap: u64) -> Self {
         Self {
@@ -110,7 +119,6 @@ impl MemoryLimiter {
         }
     }
 
-    #[cfg(test)]
     pub fn used(&self) -> u64 {
         self.used.load(Ordering::Relaxed)
     }
@@ -134,7 +142,7 @@ mod tests {
     #[test]
     fn test_memory_limiter() {
         let cap = 1024;
-        let mut limiter = MemoryLimiter::new(cap);
+        let limiter = MemoryLimiter::new(cap);
         assert_eq!(limiter.used(), 0);
         assert_eq!(limiter.cap, cap);
 

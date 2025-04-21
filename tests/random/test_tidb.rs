@@ -315,6 +315,7 @@ pub(crate) fn generate_update_conf_fn<'a>(
     move |_node_id: u16, conf: &mut TikvConfig| {
         let mut rng = thread_rng();
         conf.dfs = dfs_config.clone();
+        conf.dfs.allow_fallback_local = false;
         conf.enable_inner_key_offset = true;
         conf.security = security_conf.clone();
 

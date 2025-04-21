@@ -35,14 +35,15 @@ use tidb_query_datatype::{
     VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC,
 };
 use tikv_util::{
-    box_err, memory::MemoryLimiter, retry::sleep_async, sys::thread::ThreadBuildWrapper,
-    time::Instant,
+    backoff::ExponentialBackoff, box_err, memory::MemoryLimiter, retry::sleep_async,
+    sys::thread::ThreadBuildWrapper, time::Instant,
 };
 use tokio::sync::mpsc;
 
 use crate::{
     dfs,
     dfs::FileType,
+    metrics::ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
     table::{
         blobtable::{
             blobtable::BlobTable,
@@ -250,11 +251,13 @@ impl CompactionClient {
             for_restore: self.for_restore,
         };
         let req = &ctx.req;
+        let tag = ShardTag::from_comp_req(req.as_ref());
         let mut remote_compactor = self.get_remote_compactor();
         if remote_compactor.remote_url.is_empty() {
             local_compact(&ctx).await
         } else {
-            let mut retry_cnt = 0;
+            let mut bo =
+                ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(10), 5);
             loop {
                 match self.remote_compact(req, &remote_compactor.remote_url).await {
                     result @ Ok(_) => break result,
@@ -270,31 +273,34 @@ impl CompactionClient {
                         }
                     }
                     Err(e) => {
-                        retry_cnt += 1;
-                        let tag = ShardTag::from_comp_req(req);
                         error!(
-                            "shard {}, req {:?}, remote compaction failed {:?}, retrying {} remote compactor {}",
-                            tag, req, e, retry_cnt, remote_compactor.remote_url
+                            "{} remote compaction failed", tag;
+                            "req" => ?req,
+                            "err" => ?e,
+                            "retry" => bo.current_attempts(),
+                            "remote_compactor" => &remote_compactor.remote_url,
                         );
 
-                        if !remote_compactor.permanent && retry_cnt >= 3 {
-                            retry_cnt = 0;
-                            self.delete_remote_compactor(&remote_compactor);
-                            remote_compactor = self.get_remote_compactor();
-                        }
-                        if remote_compactor.remote_url.is_empty()
-                            || (remote_compactor.permanent && retry_cnt >= 5)
-                        {
-                            if self.allow_fallback_local {
-                                break local_compact(&ctx).await;
-                            } else {
-                                warn!(
-                                    "no remote compactor available and local compaction is not allowed"
-                                );
-                                break Err(FallbackLocalCompactorDisabled);
+                        match bo.next_delay() {
+                            Ok(dur) => {
+                                if matches!(e, RemoteCompactorIsBusy(_)) {
+                                    remote_compactor = self.get_remote_compactor();
+                                } else if !remote_compactor.permanent && bo.current_attempts() >= 3
+                                {
+                                    self.delete_remote_compactor(&remote_compactor);
+                                    remote_compactor = self.get_remote_compactor();
+                                }
+
+                                sleep_async(dur).await;
+                            }
+                            Err(_) => {
+                                if self.allow_fallback_local {
+                                    break local_compact(&ctx).await;
+                                } else {
+                                    break Err(e);
+                                }
                             }
                         }
-                        sleep_async(Duration::from_secs(1)).await;
                     }
                 }
             }
@@ -897,7 +903,7 @@ impl Engine {
         });
 
         info!(
-            "start truncate ts for {}", shard.tag();
+            "{} start truncate ts", shard.tag();
             "truncate_ts" => truncate_ts,
             "overlaps" => overlaps.len(),
             "col_overlaps" => col_overlaps.len(),
@@ -1610,7 +1616,7 @@ impl Engine {
             columnar_config: self.opts.columnar_build_options,
             target_level: 2, // Set target level to 2 for clear columnar to reset l2_snap_version.
         };
-        req.input_size = 0;
+        req.input_size = 1; // To help for detect that all `input_size` are set.
         req.compaction_tp = CompactionType::ColumnarMajor(columnar_major_compaction);
         info!("{} start remove columnar", tag);
         Some(self.comp_client.compact(req).await)
@@ -2346,6 +2352,27 @@ pub async fn handle_remote_compaction(
             .body(err_str.into())
             .unwrap());
     }
+
+    debug_assert!(
+        comp_req.input_size > 0,
+        "input_size not set: {:?}",
+        comp_req
+    );
+    let mem_limiter_guard = match memory_limiter.acquire(comp_req.input_size) {
+        Ok(guard) => guard,
+        Err(size) => {
+            ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER.inc();
+            warn!("{} memory limit exceeded", comp_req.get_tag();
+                "input_size" => comp_req.input_size, "limiter" => ?memory_limiter);
+            let err_msg = format!("memory limit exceeded (input size:{})", size);
+            let body = hyper::Body::from(err_msg);
+            return Ok(hyper::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(body)
+                .unwrap());
+        }
+    };
+
     let encryption_key = if comp_req.exported_encryption_key.is_empty() {
         None
     } else {
@@ -2367,10 +2394,7 @@ pub async fn handle_remote_compaction(
     };
     let task = thread_pool.spawn(tikv_util::init_task_local(async move {
         tikv_util::set_current_region(ctx.req.shard_id);
-        debug_assert!(ctx.req.input_size > 0, "req: {:?}", ctx.req);
-        let _guard = memory_limiter
-            .acquire(ctx.req.input_size)
-            .map_err(|size| Error::MemoryLimitExceeded(size))?;
+        let _guard = mem_limiter_guard;
         local_compact(&ctx).await
     }));
     match task.await {
@@ -2379,15 +2403,6 @@ pub async fn handle_remote_compaction(
             Ok(hyper::Response::builder()
                 .status(200)
                 .body(data.into())
-                .unwrap())
-        }
-        Ok(Err(Error::MemoryLimitExceeded(size))) => {
-            let err_str = format!("memory limit exceeded {}", size);
-            error!("{}", err_str);
-            let body = hyper::Body::from(err_str);
-            Ok(hyper::Response::builder()
-                .status(StatusCode::SERVICE_UNAVAILABLE)
-                .body(body)
                 .unwrap())
         }
         err @ Err(_) | err @ Ok(Err(_)) => {
