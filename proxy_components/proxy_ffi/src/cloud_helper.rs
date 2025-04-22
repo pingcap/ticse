@@ -126,31 +126,40 @@ impl PdClientWithCache {
 
     // Get the leader store by region id.
     pub async fn get_leader_store_by_region_id(&self, region_id: u64) -> Result<Store, Error> {
-        let peer = match self.region_cache.entry(region_id) {
-            Entry::Occupied(entry) => entry.get().clone(),
-            Entry::Vacant(entry) => {
-                let (_, peer) = self
-                    .pd_client
-                    .get_region_leader_by_id(region_id)
-                    .await?
-                    .ok_or_else(|| {
-                        let mut error = kvproto::errorpb::Error::default();
-                        error.mut_region_not_found().set_region_id(region_id);
-                        Error::RegionError(error)
-                    })?;
-                entry.insert(peer.clone());
-                peer
+        // First check if we have the peer in cache
+        if let Some(peer) = self.region_cache.get(&region_id) {
+            let peer = peer.clone();
+            let store_id = peer.get_store_id();
+
+            // Check if we have the store in cache
+            if let Some(store) = self.store_cache.get(&store_id) {
+                return Ok(store.clone());
             }
-        };
+
+            // Get store and update cache
+            let store = self.pd_client.get_store(store_id)?;
+            self.store_cache.insert(store_id, store.clone());
+            return Ok(store);
+        }
+
+        // If not in cache, fetch from PD
+        let (_, peer) = self
+            .pd_client
+            .get_region_leader_by_id(region_id)
+            .await?
+            .ok_or_else(|| {
+                let mut error = kvproto::errorpb::Error::default();
+                error.mut_region_not_found().set_region_id(region_id);
+                Error::RegionError(error)
+            })?;
+
+        // Update cache after async operation
+        self.region_cache.insert(region_id, peer.clone());
+
         let store_id = peer.get_store_id();
-        let store = match self.store_cache.entry(store_id) {
-            Entry::Occupied(entry) => entry.get().clone(),
-            Entry::Vacant(entry) => {
-                let store = self.pd_client.get_store(store_id)?;
-                entry.insert(store.clone());
-                store
-            }
-        };
+        let store = self.pd_client.get_store(store_id)?;
+        self.store_cache.insert(store_id, store.clone());
+
         Ok(store)
     }
 
@@ -186,7 +195,7 @@ impl CloudHelper {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .thread_name("cloud_helper")
-                .worker_threads(4)
+                .worker_threads(8)
                 .enable_all()
                 .build()
                 .unwrap(),
@@ -351,7 +360,6 @@ impl CloudHelper {
         ann_query_info: tipb::AnnQueryInfo,
         master_key: Option<MasterKey>,
     ) -> Result<CloudColumnarReader, Error> {
-        let runtime = self.runtime.clone();
         let dfs = self.dfs.clone();
         let pd_client = self.pd_client.as_ref().unwrap().clone();
         let schema_files = self.schema_files.clone();
@@ -369,8 +377,8 @@ impl CloudHelper {
         let scan_ctx = TableScanCtx::new(table_scan, filter_conditions);
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         let start = Instant::now_coarse();
-        self.runtime.spawn_blocking(move || {
-            let snap = runtime.block_on(request_snapshot_from_leader(
+        self.runtime.spawn(async move {
+            let snap = request_snapshot_from_leader(
                 pd_client,
                 dfs,
                 ia_ctx,
@@ -380,7 +388,8 @@ impl CloudHelper {
                 shard_ver,
                 start_ts,
                 &master_key_clone.unwrap(),
-            ));
+            )
+            .await;
             tx.send(snap).unwrap();
         });
         match rx.recv() {
@@ -725,6 +734,10 @@ pub struct CloudColumnarReader {
     ranges: Vec<tipb::KeyRange>,
     block: Block,
     schema: Schema,
+    keyspace_id: u32,
+    ia_ctx: IaCtx,
+    inited: bool,
+
     read_block_cost: f64,
     serialize_cost: f64,
 }
@@ -803,21 +816,29 @@ impl CloudColumnarReader {
         let schema = Schema::new(schema_buf);
         let block = Block::new(&schema);
 
-        let mut reader = Self {
+        let reader = Self {
             tag: snap_access.get_tag().to_string(),
             reader: Box::new(mvcc_reader),
             ranges,
             block,
             schema: schema.clone(),
+            keyspace_id: snap_access.get_keyspace_id(),
             read_block_cost: 0.0,
             serialize_cost: 0.0,
+            ia_ctx,
+            inited: false,
         };
-        if let IaCtx::Enabled(ia_mgr, _) = &ia_ctx {
+        // Do not call init here to avoid blocking the dispatch thread.
+        Ok(reader)
+    }
+
+    fn init(&mut self) -> Result<(), crate::Error> {
+        if let IaCtx::Enabled(ia_mgr, _) = &self.ia_ctx {
             let start = Instant::now_coarse();
-            let prefetch = futures::executor::block_on(reader.reader.prefetch_ia_remote_segments(
-                &reader.tag,
+            let prefetch = futures::executor::block_on(self.reader.prefetch_ia_remote_segments(
+                &self.tag,
                 &ia_mgr,
-                snap_access.get_keyspace_id(),
+                self.keyspace_id,
                 Duration::from_secs(600), // 10 minutes is enough for prefetching one region.
             ))
             .map_err(|e| {
@@ -826,8 +847,9 @@ impl CloudColumnarReader {
             COLUMNAR_PREFETCH_HISTOGRAM.observe(start.saturating_elapsed_secs());
             COLUMNAR_PREFETCH_CACHE_HIT_HISTOGRAM.observe(prefetch.unwrap_or(1.0) * 100.0);
         }
-        futures::executor::block_on(reader.update_range_handle());
-        Ok(reader)
+        futures::executor::block_on(self.update_range_handle());
+        self.inited = true;
+        Ok(())
     }
 
     // Set next range handle.
@@ -866,6 +888,11 @@ impl CloudColumnarReader {
     }
 
     pub fn ffi_read_block(&mut self, read_limit: usize) -> kvengine::table::Result<usize> {
+        if !self.inited {
+            // Postpone the initialization to here to use concurrent threads.
+            self.init()
+                .map_err(|e| kvengine::table::Error::Other(e.to_string()))?;
+        }
         self.block.reset();
         let start = Instant::now_coarse();
         let ret = futures::executor::block_on(self.read_block_with_range(read_limit));
