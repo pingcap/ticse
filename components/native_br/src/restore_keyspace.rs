@@ -22,6 +22,7 @@ use collections::{HashMap, HashSet};
 use file_system::{IoRateLimitMode, IoRateLimiter};
 use http::Request;
 use hyper::Body;
+use itertools::Itertools;
 use kvengine::{
     dfs::{self, Dfs, FileType, S3Fs},
     ia::util::IaConfig,
@@ -449,7 +450,7 @@ pub fn restore_keyspace(
     }
 
     reporter.report_step(RestoreStep::RetainSstFiles);
-    let files = cluster.get_all_shard_files(None);
+    let files = cluster.get_all_shard_files(None, None);
     match retain_sst_files(files, &s3fs) {
         Err(e) => {
             return Err(box_err!(
@@ -1281,11 +1282,26 @@ impl BackupCluster {
             }
         }
 
-        let (intact_shards, sorted_shards_id) =
-            Self::handle_overlapping_shards(self.tag(), leader_shards)?;
-        info!("{}: shards cnt {}", self.tag(), intact_shards.len());
-        self.shards = intact_shards;
-        self.sorted_shards = sorted_shards_id;
+        if is_full_range {
+            // Reserve all the leader shards for archiving.
+            let mut shards: HashMap<u64, BackupShard> = HashMap::new();
+            let sorted_shards = leader_shards
+                .values()
+                .sorted_by(|a, b| a.start().cmp(b.start()))
+                .map(|x| x.region_id)
+                .collect();
+            shards.extend(leader_shards.into_iter().map(|(k, v)| (k.id, v)));
+            self.shards = shards;
+            self.sorted_shards = sorted_shards;
+        } else {
+            // The `find_intact_shards` in the following methods can only handle the shards
+            // of a single keyspace.
+            let (intact_shards, sorted_shards_id) =
+                Self::handle_overlapping_shards(self.tag(), leader_shards)?;
+            self.shards = intact_shards;
+            self.sorted_shards = sorted_shards_id;
+        }
+        info!("{}: shards cnt {}", self.tag(), self.shards.len());
         debug!(
             "Keyspace {} BackupCluster.load_shards: {:?}",
             self.tag(),
@@ -1340,12 +1356,37 @@ impl BackupCluster {
     }
 
     // Should be called after load_shard & collect_txn_chunks_in_wal.
-    pub fn get_all_shard_files(&self, skip_shards: Option<HashSet<u64>>) -> Vec<TableFile> {
+    pub fn get_all_shard_files(
+        &self,
+        skip_shards: Option<HashSet<u64>>,
+        skip_keyspace_ids: Option<HashSet<u32>>,
+    ) -> Vec<TableFile> {
         let mut files = vec![];
         for shard in self.shards.values() {
             if let Some(skip_shards) = &skip_shards {
                 if skip_shards.contains(&shard.region_id) {
+                    info!(
+                        "skip shard {} files {}",
+                        shard.tag(),
+                        shard.meta.all_files().len()
+                    );
                     continue;
+                }
+            }
+            if let Some(skip_keyspace_ids) = &skip_keyspace_ids {
+                if let Some(keyspace_id) = ApiV2::get_u32_keyspace_id_by_key(shard.start()) {
+                    if skip_keyspace_ids.contains(&keyspace_id) {
+                        let keyspace_end_key = ApiV2::get_keyspace_end_by_id(keyspace_id);
+                        if shard.end() <= keyspace_end_key.as_slice() {
+                            info!(
+                                "skip keyspace {} shard {} files {}",
+                                keyspace_id,
+                                shard.tag(),
+                                shard.meta.all_files().len()
+                            );
+                            continue;
+                        }
+                    }
                 }
             }
             files.extend(shard.meta.all_files().iter().map(|(&id, fm)| TableFile {
@@ -1379,7 +1420,7 @@ impl BackupCluster {
     // Should be called after load_shard and before setup_kv_engine.
     pub fn check_all_shard_files(&self) -> Result<()> {
         if let Some(archive_reader) = &self.archive_reader {
-            let files = self.get_all_shard_files(None);
+            let files = self.get_all_shard_files(None, None);
             let not_found_files = get_not_found_files(&self.dfs, files)?;
             archive_reader.restore_files(not_found_files)?;
         }
