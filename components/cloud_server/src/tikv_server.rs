@@ -1204,6 +1204,7 @@ impl TikvServer {
         let data_path = PathBuf::from(data_dir);
         match get_disk_capacity(&data_path) {
             Ok(cap) => {
+                info!("capacity of data dir: {}", cap; "path" => data_path.display());
                 if cap < K8S_MIN_DISK_CAPACITY {
                     fatal!(
                         "insufficient disk space for k8s deploy, at least {} bytes required, but got {} bytes",
