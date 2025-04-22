@@ -1,7 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    cmp,
     cmp::Ordering as CmpOrdering,
     collections::HashMap,
     fmt::{self, Display, Formatter},
