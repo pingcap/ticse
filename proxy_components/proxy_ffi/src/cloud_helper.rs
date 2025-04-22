@@ -126,31 +126,40 @@ impl PdClientWithCache {
 
     // Get the leader store by region id.
     pub async fn get_leader_store_by_region_id(&self, region_id: u64) -> Result<Store, Error> {
-        let peer = match self.region_cache.entry(region_id) {
-            Entry::Occupied(entry) => entry.get().clone(),
-            Entry::Vacant(entry) => {
-                let (_, peer) = self
-                    .pd_client
-                    .get_region_leader_by_id(region_id)
-                    .await?
-                    .ok_or_else(|| {
-                        let mut error = kvproto::errorpb::Error::default();
-                        error.mut_region_not_found().set_region_id(region_id);
-                        Error::RegionError(error)
-                    })?;
-                entry.insert(peer.clone());
-                peer
+        // First check if we have the peer in cache
+        if let Some(peer) = self.region_cache.get(&region_id) {
+            let peer = peer.clone();
+            let store_id = peer.get_store_id();
+
+            // Check if we have the store in cache
+            if let Some(store) = self.store_cache.get(&store_id) {
+                return Ok(store.clone());
             }
-        };
+
+            // Get store and update cache
+            let store = self.pd_client.get_store(store_id)?;
+            self.store_cache.insert(store_id, store.clone());
+            return Ok(store);
+        }
+
+        // If not in cache, fetch from PD
+        let (_, peer) = self
+            .pd_client
+            .get_region_leader_by_id(region_id)
+            .await?
+            .ok_or_else(|| {
+                let mut error = kvproto::errorpb::Error::default();
+                error.mut_region_not_found().set_region_id(region_id);
+                Error::RegionError(error)
+            })?;
+
+        // Update cache after async operation
+        self.region_cache.insert(region_id, peer.clone());
+
         let store_id = peer.get_store_id();
-        let store = match self.store_cache.entry(store_id) {
-            Entry::Occupied(entry) => entry.get().clone(),
-            Entry::Vacant(entry) => {
-                let store = self.pd_client.get_store(store_id)?;
-                entry.insert(store.clone());
-                store
-            }
-        };
+        let store = self.pd_client.get_store(store_id)?;
+        self.store_cache.insert(store_id, store.clone());
+
         Ok(store)
     }
 
