@@ -176,10 +176,15 @@ impl BuiltinDfs {
         ))
         .unwrap();
         let resp = self.http_client.get(uri).await?;
-        if !resp.status().is_success() {
+        let status = resp.status();
+        if !status.is_success() {
+            let err_msg = hyper::body::to_bytes(resp.into_body())
+                .await
+                .map(|b| String::from_utf8_lossy(&b).to_string())
+                .unwrap_or_default();
             return Err(dfs::Error::Other(format!(
-                "read file failed: {}",
-                resp.status()
+                "read file failed: {}: {}, file id {}",
+                status, err_msg, file_id
             )));
         }
         let data = hyper::body::to_bytes(resp.into_body()).await?;
