@@ -1871,10 +1871,10 @@ impl ClusterClient {
             if resp.has_region_error() {
                 let region_err = resp.get_region_error();
                 store_id_errors.push((store_id, format!("{:?}", region_err)));
-                if self.handle_retryable_error(&tag, &region_err) {
+                if self.handle_retryable_error(&tag, region_err) {
                     continue;
                 }
-                if self.handle_region_epoch_not_match_or_not_found(&region_err) {
+                if self.handle_region_epoch_not_match_or_not_found(region_err) {
                     continue;
                 }
 
