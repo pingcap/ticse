@@ -43,6 +43,7 @@ use kvengine::{
 use kvproto::metapb::Store;
 #[cfg(feature = "testexport")]
 pub use metrics::REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM;
+use metrics::WORKER_MEMORY_LIMITER_CURRENT_USED;
 use pd_client::PdClient;
 use prometheus::labels;
 use replication_worker::{ReplicationWorker, ReplicationWorkerConfig};
@@ -252,7 +253,10 @@ fn start_server(
     let worker_limiter = WorkerLimiter::new(config.worker_limiter.clone());
 
     let memory_upper_threshold = config.memory_upper_threshold.as_memory_size();
-    let memory_limiter = MemoryLimiter::new(memory_upper_threshold);
+    let memory_limiter = MemoryLimiter::new(
+        memory_upper_threshold,
+        Some(WORKER_MEMORY_LIMITER_CURRENT_USED.clone()),
+    );
 
     let ia_ctx =
         create_ia_ctx(&config, &s3fs, thread_pool.handle()).expect("create IA context failed");

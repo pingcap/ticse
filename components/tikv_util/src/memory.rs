@@ -76,6 +76,7 @@ impl HeapSize for RaftCmdRequest {
 pub struct MemoryLimiter {
     cap: u64,
     used: Arc<AtomicU64>,
+    metric: Option<prometheus::IntGauge>,
 }
 
 impl fmt::Debug for MemoryLimiter {
@@ -88,10 +89,11 @@ impl fmt::Debug for MemoryLimiter {
 }
 
 impl MemoryLimiter {
-    pub fn new(cap: u64) -> Self {
+    pub fn new(cap: u64, metric: Option<prometheus::IntGauge>) -> Self {
         Self {
             cap,
             used: Default::default(),
+            metric,
         }
     }
 
@@ -103,9 +105,10 @@ impl MemoryLimiter {
         if request > 0 {
             let after = self.used.fetch_add(request, Ordering::AcqRel) + request;
             if after > self.cap {
-                self.release(request);
+                self.release(request, false);
                 return Err(after - self.cap);
             }
+            self.set_metric(after);
         }
         Ok(MemoryLimiterGuard {
             limiter: self.clone(),
@@ -113,9 +116,21 @@ impl MemoryLimiter {
         })
     }
 
-    fn release(&self, request: u64) {
+    fn release(&self, request: u64, set_metric: bool) {
         if request > 0 {
-            self.used.fetch_sub(request, Ordering::AcqRel);
+            let after = self
+                .used
+                .fetch_sub(request, Ordering::AcqRel)
+                .saturating_sub(request);
+            if set_metric {
+                self.set_metric(after);
+            }
+        }
+    }
+
+    fn set_metric(&self, current: u64) {
+        if let Some(ref metric) = self.metric {
+            metric.set(current as i64);
         }
     }
 
@@ -131,7 +146,7 @@ pub struct MemoryLimiterGuard {
 
 impl Drop for MemoryLimiterGuard {
     fn drop(&mut self) {
-        self.limiter.release(self.request);
+        self.limiter.release(self.request, true);
     }
 }
 
@@ -142,7 +157,7 @@ mod tests {
     #[test]
     fn test_memory_limiter() {
         let cap = 1024;
-        let limiter = MemoryLimiter::new(cap);
+        let limiter = MemoryLimiter::new(cap, None);
         assert_eq!(limiter.used(), 0);
         assert_eq!(limiter.cap, cap);
 

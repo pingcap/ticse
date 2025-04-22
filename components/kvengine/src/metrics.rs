@@ -104,7 +104,7 @@ lazy_static! {
 
     pub static ref ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER: IntCounter = register_int_counter!(
         "kv_engine_remote_compact_exceed_memory_limit_counter",
-        "Total counter of remote compaction requests that exceed memory limit",
+        "Total number of remote compaction requests that exceed memory limit",
     ).unwrap();
 }
 

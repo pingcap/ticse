@@ -251,11 +251,11 @@ impl CompactionClient {
             for_restore: self.for_restore,
         };
         let req = &ctx.req;
-        let tag = ShardTag::from_comp_req(req.as_ref());
         let mut remote_compactor = self.get_remote_compactor();
         if remote_compactor.remote_url.is_empty() {
             local_compact(&ctx).await
         } else {
+            let tag = ShardTag::from_comp_req(req.as_ref());
             let mut bo =
                 ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(10), 5);
             loop {
@@ -263,11 +263,12 @@ impl CompactionClient {
                     result @ Ok(_) => break result,
                     Err(e @ IncompatibleRemoteCompactor { .. }) => {
                         if self.allow_fallback_local {
-                            warn!("fall back to local compactor due to error: {:?}", e);
+                            warn!("{} fall back to local compactor due to error: {:?}", tag, e);
                             break local_compact(&ctx).await;
                         } else {
                             warn!(
-                                "remote compactor is incompatible and local compaction is not allowed"
+                                "{} remote compactor is incompatible and local compaction is not allowed",
+                                tag
                             );
                             break Err(FallbackLocalCompactorDisabled);
                         }
@@ -281,26 +282,28 @@ impl CompactionClient {
                             "remote_compactor" => &remote_compactor.remote_url,
                         );
 
-                        match bo.next_delay() {
-                            Ok(dur) => {
-                                if matches!(e, RemoteCompactorIsBusy(_)) {
-                                    remote_compactor = self.get_remote_compactor();
-                                } else if !remote_compactor.permanent && bo.current_attempts() >= 3
-                                {
-                                    self.delete_remote_compactor(&remote_compactor);
-                                    remote_compactor = self.get_remote_compactor();
-                                }
-
-                                sleep_async(dur).await;
-                            }
-                            Err(_) => {
-                                if self.allow_fallback_local {
-                                    break local_compact(&ctx).await;
-                                } else {
-                                    break Err(e);
-                                }
+                        let delay = bo.next_delay();
+                        if delay.is_ok() {
+                            if matches!(e, RemoteCompactorIsBusy(_)) {
+                                remote_compactor = self.get_remote_compactor();
+                            } else if !remote_compactor.permanent && bo.current_attempts() % 3 == 0
+                            {
+                                self.delete_remote_compactor(&remote_compactor);
+                                remote_compactor = self.get_remote_compactor();
                             }
                         }
+
+                        if delay.is_err() || remote_compactor.remote_url.is_empty() {
+                            if self.allow_fallback_local {
+                                break local_compact(&ctx).await;
+                            } else {
+                                warn!(
+                                    "no remote compactor available and local compaction is not allowed"
+                                );
+                                break Err(FallbackLocalCompactorDisabled);
+                            }
+                        }
+                        sleep_async(delay.unwrap()).await;
                     }
                 }
             }
@@ -814,7 +817,7 @@ impl Engine {
         });
 
         info!(
-            "start destroying range for {}, {:?}", shard.tag(), del_prefixes;
+            "{} start destroying range: {:?}", shard.tag(), del_prefixes;
             "destroyed" => deletes.len(),
             "columnar_destroyed" => columnar_deletes.len(),
             "overlaps" => overlaps.len(),
@@ -1010,7 +1013,7 @@ impl Engine {
         });
 
         info!(
-            "start trim_over_bound for {}", shard.tag();
+            "{} start trim_over_bound", shard.tag();
             "destroyed" => deletes.len(),
             "col_destroyed" => columnar_deletes.len(),
             "overlaps" => overlaps.len(),
@@ -1096,7 +1099,7 @@ impl Engine {
         }
 
         debug!(
-            "start trim_over_bound_by_meta for {}:{}", meta.id, meta.ver;
+            "{}:{} start trim_over_bound_by_meta", meta.id, meta.ver;
             "destroyed" => deletes.len(),
             "col_destroyed" => columnar_deletes.len(),
             "overlaps" => over_bounds.len(),
@@ -1279,7 +1282,7 @@ impl Engine {
         };
         req.input_size = total_size;
         req.compaction_tp = CompactionType::L0(l0_compaction);
-        info!("start compact L0 for {}", tag; "input_size" => total_size);
+        info!("{} start compact L0", tag; "input_size" => total_size);
         Some(self.comp_client.compact(req).await)
     }
 
