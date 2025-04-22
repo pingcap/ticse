@@ -2582,6 +2582,8 @@ fn restore_snapshots(
     }
 
     if !disk_full_regions.is_empty() {
+        warn!("{} request_restore_snapshot error: disk full", tag;
+            "regions" => ?disk_full_regions);
         match bo.next_delay() {
             Ok(delay) => thread::sleep(delay),
             Err(_) => {
@@ -2589,8 +2591,6 @@ fn restore_snapshots(
             }
         }
 
-        warn!("{} scatter regions due to disk full", tag;
-            "regions" => ?disk_full_regions);
         if let Err(err) = pd_client.scatter_regions_by_id(disk_full_regions.clone()) {
             warn!("{} scatter regions failed", tag;
                 "regions" => ?disk_full_regions, "err" => ?err);
@@ -2648,7 +2648,7 @@ async fn request_restore_snapshot(
             }
             Err(Error::HttpPbError(status, mut err)) => {
                 warn!("{} request_restore_snapshot failed: {:?}", tag, err);
-                if err.has_disk_full() {
+                let sleep_dur = if err.has_disk_full() {
                     return Err(Error::StoreDiskFull(
                         err.take_disk_full().take_store_id(),
                         cs.shard_id,
@@ -2663,12 +2663,13 @@ async fn request_restore_snapshot(
                             .map_or(0, |r| r.get_region_epoch().get_version()),
                     });
                 } else if err.has_not_leader() && err.get_not_leader().has_leader() {
-                    continue 'retry;
+                    Duration::from_millis(50)
                 } else {
-                    last_err = Some(Err(Error::HttpPbError(status, err)));
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    continue 'retry;
-                }
+                    Duration::from_millis(500)
+                };
+                tokio::time::sleep(sleep_dur).await;
+                last_err = Some(Err(Error::HttpPbError(status, err)));
+                continue 'retry;
             }
             Err(e) => {
                 let err_msg = format!(

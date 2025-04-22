@@ -32,8 +32,7 @@ use rfstore::store::state::RaftState;
 use security::{SecurityConfig, SecurityManager};
 use slog_global::{error, warn};
 use tikv_util::{
-    box_err, codec::bytes::decode_bytes, debug, http::is_content_type_protobuf, info,
-    time::Instant, Either,
+    box_err, codec::bytes::decode_bytes, debug, http::HeaderExt, info, time::Instant, Either,
 };
 
 use crate::{
@@ -111,7 +110,7 @@ pub async fn send_request_to_store(
         return Err(HttpRequestError::Http(uri_str, err).into());
     }
     let resp = resp.unwrap();
-    let is_pb_resp = is_content_type_protobuf(resp.headers());
+    let is_pb_resp = resp.headers().is_content_type_protobuf();
     let status = resp.status();
     let body = tokio::time::timeout(timeout, hyper::body::to_bytes(resp.into_body()))
         .await
@@ -129,7 +128,7 @@ pub async fn send_request_to_store(
             let mut err = kvproto::errorpb::Error::default();
             err.merge_from_bytes(body.as_ref()).map_err(|e| -> Error {
                 debug_assert!(false, "body: {:?}: {:?}", body, e);
-                box_err!("unmarshal error: {:?}", e)
+                box_err!("invalid errorpb::Error: {:?}", e)
             })?;
             error!(
                 "send request to store failed, store {}, status {:?}, err {:?}, uri {:?}",

@@ -41,14 +41,7 @@ fn test_backup_on_scaling_up() {
     let get_all_stores_fp = "test_pd::get_all_stores";
 
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("t_");
-    let s3fs = Arc::new(S3Fs::new(
-        dfs_config.prefix.clone(),
-        dfs_config.s3_endpoint.clone(),
-        dfs_config.s3_key_id.clone(),
-        dfs_config.s3_secret_key.clone(),
-        dfs_config.s3_region.clone(),
-        dfs_config.s3_bucket.clone(),
-    ));
+    let s3fs = Arc::new(S3Fs::new_from_config(dfs_config.clone()));
     let reporter = Arc::new(DummyStepReporter::default());
     let runtime = Runtime::new().unwrap();
 
@@ -219,14 +212,7 @@ fn test_restore_on_disk_full() {
     let low_space_fp = "engine_is_low_space";
 
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("t_");
-    let s3fs = Arc::new(S3Fs::new(
-        dfs_config.prefix.clone(),
-        dfs_config.s3_endpoint.clone(),
-        dfs_config.s3_key_id.clone(),
-        dfs_config.s3_secret_key.clone(),
-        dfs_config.s3_region.clone(),
-        dfs_config.s3_bucket.clone(),
-    ));
+    let s3fs = Arc::new(S3Fs::new_from_config(dfs_config.clone()));
     let reporter = Arc::new(DummyStepReporter::default());
     let runtime = Runtime::new().unwrap();
 
@@ -248,7 +234,6 @@ fn test_restore_on_disk_full() {
 
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
-        tolerate_err: 1,
         skip_keyspace_meta: true,
         ..Default::default()
     };
@@ -277,11 +262,6 @@ fn test_restore_on_disk_full() {
 
     fail::cfg(low_space_fp, "return").unwrap();
 
-    let restore_config = RestoreConfig {
-        tolerate_err: 0,
-        strict_tolerate: true,
-        ..Default::default()
-    };
     thread::scope(|s| {
         let pd_client = cluster.get_pd_client();
         let h = s.spawn(move || {
@@ -291,11 +271,11 @@ fn test_restore_on_disk_full() {
                 &backup_name,
                 None,
                 s3fs.clone(),
-                restore_config.clone(),
+                RestoreConfig::default(),
                 pd_client,
                 &runtime,
                 None,
-                reporter.clone(),
+                reporter,
             )
         });
 

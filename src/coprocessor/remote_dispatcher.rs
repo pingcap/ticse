@@ -15,7 +15,7 @@ use tikv_kv::Statistics;
 use tikv_util::{
     backoff::ExponentialBackoff,
     deadline::Deadline,
-    http::{is_content_type_protobuf, CONTENT_TYPE_PROTOBUF},
+    http::{HeaderExt, CONTENT_TYPE_PROTOBUF},
     retry::sleep_async,
 };
 use tipb::DagRequest;
@@ -69,8 +69,7 @@ pub async fn remote_request(
                     .request(req)
                     .await
                     .map_err(|e| Error::RemoteNetwork(e.to_string()))?;
-                let headers = response.headers();
-                let is_pb_resp = is_content_type_protobuf(headers);
+                let is_pb_resp = response.headers().is_content_type_protobuf();
                 let success = response.status().is_success();
                 let body = hyper::body::to_bytes(response.into_body())
                     .await
