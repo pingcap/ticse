@@ -1236,7 +1236,7 @@ impl Shard {
     ///
     /// Due to high costs of major compaction, the current strategies are
     /// relatively conservative.
-    pub fn check_need_gc_tombstones(&self, safe_ts: u64) -> bool {
+    pub fn check_need_gc_tombstones(&self, gc_safe_point: u64) -> bool {
         if self.is_compacting()
             || self.get_compaction_priority().is_some()
             || self.pending_ops.read().unwrap().manual_major_compaction
@@ -1245,7 +1245,7 @@ impl Shard {
         }
 
         let lv2plus_max_ts = self.lv2plus_max_ts.load(Ordering::Relaxed);
-        if lv2plus_max_ts > safe_ts {
+        if lv2plus_max_ts > gc_safe_point {
             return false;
         }
 

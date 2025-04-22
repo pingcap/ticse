@@ -24,7 +24,7 @@ use kvenginepb::{self as pb, ColumnarCreate};
 use pb::{BlobCreate, TableCreate};
 use protobuf::Message;
 use security::SecurityManager;
-use slog_global::error;
+use slog_global::{error, warn};
 use table::columnar::{ColumnarFile, ColumnarTableReader, Schema};
 use tidb_query_common::util::convert_to_prefix_next;
 use tidb_query_datatype::{
@@ -36,6 +36,7 @@ use tidb_query_datatype::{
 };
 use tikv_util::{box_err, retry::sleep_async, sys::thread::ThreadBuildWrapper, time::Instant};
 use tokio::sync::mpsc;
+use txn_types::{ClusterGcStates, TimeStamp};
 
 use crate::{
     dfs,
@@ -364,7 +365,7 @@ pub struct CompactionRequest {
     /// Must be set to `CURRENT_COMPACTOR_VERSION`.
     pub compactor_version: u32,
 
-    pub safe_ts: u64,
+    pub gc_safe_point: u64,
     pub exported_encryption_key: Vec<u8>,
 }
 
@@ -395,7 +396,7 @@ impl CompactionRequest {
 
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct MajorCompaction {
-    safe_ts: u64,
+    gc_safe_point: u64,
     l0_tables: Vec<u64>,
     // L1 plus sstables of all cfs, map from cf id to sstables that are organized by level.
     ln_tables: HashMap<usize, Vec<(usize, Vec<u64>)>>,
@@ -406,7 +407,7 @@ pub struct MajorCompaction {
 
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct L0Compaction {
-    safe_ts: u64,
+    gc_safe_point: u64,
     l0_tables: Vec<u64>,
     multi_cf_l1_tables: Vec<Vec<u64>>,
     sst_config: TableBuilderOptions,
@@ -417,7 +418,7 @@ pub struct L0Compaction {
 pub struct L1PlusCompaction {
     cf: isize,
     level: usize,
-    safe_ts: u64,
+    gc_safe_point: u64,
     // Whether to keep the latest tombstone before the safe ts.
     keep_latest_obsolete_tombstone: bool,
     upper_level: Vec<u64>,
@@ -428,7 +429,7 @@ pub struct L1PlusCompaction {
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct ColumnarCompaction {
     level: u32,
-    safe_ts: u64,
+    gc_safe_point: u64,
     snap_version: u64,
     source_row_files: Vec<(u32, u64)>,      // (level, id)
     source_columnar_files: Vec<(u32, u64)>, // (level, id)
@@ -438,7 +439,7 @@ pub struct ColumnarCompaction {
 
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct ColumnarMajorCompaction {
-    safe_ts: u64,
+    gc_safe_point: u64,
     l0_tables: Vec<u64>,
     ln_tables: Vec<(usize /* level */, Vec<u64> /* file ids */)>,
     blob_tables: Vec<u64>,
@@ -514,71 +515,36 @@ pub enum CompactionType {
 const MAX_COMPACTION_EXPAND_SIZE: u64 = 256 * 1024 * 1024;
 
 impl Engine {
-    pub fn update_managed_safe_ts(&self, ts: u64) {
-        loop {
-            let old = load_u64(&self.managed_safe_ts);
-            if old < ts
-                && self
-                    .managed_safe_ts
-                    .compare_exchange(old, ts, Ordering::Release, Ordering::Relaxed)
-                    .is_err()
-            {
-                continue;
-            }
-            break;
-        }
+    pub fn update_cluster_gc_states_cache(&self, gc_states: ClusterGcStates) {
+        self.cluster_gc_states.put(Arc::new(gc_states));
     }
 
-    pub fn get_managed_safe_ts(&self, keyspace_id: u32) -> u64 {
-        let gc_safe_point_ts = load_u64(&self.managed_safe_ts);
-        debug!(
-            "Get gc safe point v1, keyspace_id:{:?}, gc safepoint:{}",
-            keyspace_id, gc_safe_point_ts,
-        );
-        gc_safe_point_ts
-    }
-
-    pub fn get_keyspace_gc_safepoint_v2(&self, keyspace_id: u32) -> u64 {
-        match &self.ks_safepoint_v2 {
-            Some(sp_map) => {
-                if keyspace_id > 0 {
-                    // Api v2 key.
-                    let keyspace_sp_ts = sp_map.get(&keyspace_id);
-                    match keyspace_sp_ts {
-                        None => {
-                            if self.opts.disable_safe_point_fallback_v1 {
-                                debug!(
-                                    "Can not get gc safe point v2, and refuse to get gc safe point v1, keyspace_id:{}",
-                                    keyspace_id
-                                );
-                                return 0;
-                            }
-                            debug!(
-                                "Can not get gc safe point v2, get gc safe point v1, keyspace_id:{}",
-                                keyspace_id
-                            );
-                            // Api v1 key.
-                            self.get_managed_safe_ts(keyspace_id)
-                        }
-                        Some(ks2sp) => {
-                            let ks_gc_sp = *ks2sp.value();
-                            debug!(
-                                "Get gc safe point v2, keyspace_id:{}, gc safepoint:{}",
-                                keyspace_id, ks_gc_sp
-                            );
-                            ks_gc_sp
-                        }
-                    }
+    pub fn get_gc_safe_point(&self, keyspace_id: u32) -> TimeStamp {
+        let gc_states = self.cluster_gc_states.get_cloned();
+        let keyspace_gc_state = gc_states
+            .keyspace_gc_states
+            .get(&keyspace_id)
+            .and_then(|gc_state| {
+                // If keyspace level GC is not enabled for this keyspace, fallback to the null
+                // keyspace.
+                if gc_state.keyspace_id != txn_types::NULL_KEYSPACE_ID
+                    && !gc_state.is_keyspace_level_gc
+                {
+                    warn!("a keyspace is still using unified GC"; "keyspace_id" => keyspace_id);
+                    gc_states
+                        .keyspace_gc_states
+                        .get(&txn_types::NULL_KEYSPACE_ID)
                 } else {
-                    // Api v1 key.
-                    self.get_managed_safe_ts(keyspace_id)
+                    Some(gc_state)
                 }
-            }
-            None => {
-                // Api v1 key.
-                self.get_managed_safe_ts(keyspace_id)
-            }
-        }
+            })
+            .map(|gc_state| gc_state.gc_safe_point)
+            .unwrap_or_else(|| {
+                // Unable to get the gc state of the keyspace, which is unexpected.
+                // Do not do any GC operation in this case for safety.
+                TimeStamp::zero()
+            });
+        keyspace_gc_state
     }
 
     pub(crate) fn run_compaction(&self, compact_rx: tikv_util::mpsc::Receiver<CompactMsg>) {
@@ -708,7 +674,7 @@ impl Engine {
             file_ids: vec![],
             compaction_tp: CompactionType::Unknown,
             compactor_version: self.opts.compaction_request_version,
-            safe_ts: self.get_keyspace_gc_safepoint_v2(range.keyspace_id),
+            gc_safe_point: self.get_gc_safe_point(range.keyspace_id).into_inner(),
             exported_encryption_key,
         }
     }
@@ -1241,7 +1207,7 @@ impl Engine {
         )
         .await;
         let l0_compaction = L0Compaction {
-            safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
+            gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
             l0_tables: l0_tbls,
             multi_cf_l1_tables: multi_cfs_l1_tbls,
             sst_config,
@@ -1465,7 +1431,7 @@ impl Engine {
         let l1_plus: L1PlusCompaction = L1PlusCompaction {
             cf,
             level,
-            safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
+            gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
             keep_latest_obsolete_tombstone: has_overlap,
             upper_level: upper_level_table_ids,
             lower_level: lower_level_table_ids,
@@ -1537,7 +1503,7 @@ impl Engine {
         )
         .await;
         let major_compaction = MajorCompaction {
-            safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
+            gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
             l0_tables: data.l0_tbls.iter().map(|t| t.id()).collect(),
             ln_tables,
             blob_tables: data.blob_tbl_map.keys().copied().collect(),
@@ -1574,7 +1540,7 @@ impl Engine {
         });
         let mut req = self.new_compact_request_with_shard(shard);
         let columnar_major_compaction = ColumnarMajorCompaction {
-            safe_ts: 0,
+            gc_safe_point: 0,
             l0_tables: vec![],
             ln_tables: vec![],
             blob_tables: vec![],
@@ -1611,7 +1577,7 @@ impl Engine {
         let num_l0s = source_row_tables.len();
         let columnar_compaction = ColumnarCompaction {
             level: 0,
-            safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
+            gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
             snap_version,
             source_row_files: source_row_tables,
             source_columnar_files: vec![],
@@ -1749,7 +1715,7 @@ impl Engine {
         )
         .await;
         let major_compaction = ColumnarMajorCompaction {
-            safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
+            gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
             l0_tables: l0_tbls.iter().map(|t| t.id()).collect(),
             ln_tables,
             blob_tables: blob_tbls.iter().map(|t| t.id()).collect(),
@@ -1818,7 +1784,7 @@ impl Engine {
             .await;
         let col_compaction = ColumnarCompaction {
             level: 0,
-            safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
+            gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
             snap_version,
             source_row_files: vec![],
             source_columnar_files: l0_tbl_ids,
@@ -1905,7 +1871,7 @@ impl Engine {
         let schema_file_id = data.schema_file.as_ref().unwrap().get_file_id();
         let columnar_compaction = ColumnarCompaction {
             level,
-            safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
+            gc_safe_point: self.get_gc_safe_point(shard.keyspace_id).into_inner(),
             snap_version,
             source_row_files: vec![],
             source_columnar_files: [l1_tbl_ids, l2_tbl_ids].concat(),
@@ -2780,7 +2746,7 @@ async fn compact_destroy_range_for_columnar(
                 ctx.encryption_key.clone(),
             );
             let mut compact_reader =
-                ColumnarCompactReader::new(Box::new(reader), level, schema, req.safe_ts);
+                ColumnarCompactReader::new(Box::new(reader), level, schema, req.gc_safe_point);
             compact_reader.set_unbounded_handle_range().await?;
             compact_table_for_columnar(
                 ctx,
@@ -3302,7 +3268,7 @@ async fn compact_trim_over_bound_for_columnar(
                 ctx.encryption_key.clone(),
             );
             let mut compact_reader =
-                ColumnarCompactReader::new(Box::new(reader), level, schema, req.safe_ts);
+                ColumnarCompactReader::new(Box::new(reader), level, schema, req.gc_safe_point);
             if schema.is_common_handle() {
                 let start_handle = if bound_start > row_key_prefix.as_slice() {
                     decode_common_handle(bound_start).unwrap()
@@ -3774,7 +3740,7 @@ async fn l0_compact(
         let (sst_creates, bt_creates) = compact_for_cf(
             ctx,
             &mut iter,
-            l0_compaction.safe_ts,
+            l0_compaction.gc_safe_point,
             opts,
             cf,
             1,
@@ -3829,7 +3795,7 @@ async fn l1_plus_compact(
     let (sst_creates, _) = compact_for_cf(
         ctx,
         &mut iter,
-        l1_plus_compaction.safe_ts,
+        l1_plus_compaction.gc_safe_point,
         opts,
         l1_plus_compaction.cf as usize,
         l1_plus_compaction.level as u32 + 1,
@@ -3919,7 +3885,7 @@ async fn major_compact(
         let (sst_creates, blob_table_creates) = compact_for_cf(
             ctx,
             &mut iter,
-            major_compaction.safe_ts,
+            major_compaction.gc_safe_point,
             opts,
             cf,
             CF_LEVELS[cf] as u32,
@@ -4040,8 +4006,12 @@ async fn transform_for_columnar(
             columnar_readers.push(Box::new(reader));
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
-        let mut compact_reader =
-            ColumnarCompactReader::new(Box::new(merge_reader), target_lvl, schema, ctx.req.safe_ts);
+        let mut compact_reader = ColumnarCompactReader::new(
+            Box::new(merge_reader),
+            target_lvl,
+            schema,
+            ctx.req.gc_safe_point,
+        );
         compact_reader.set_unbounded_handle_range().await?;
         compact_table_for_columnar(
             ctx,
@@ -4231,8 +4201,12 @@ async fn columnar_major_compact_for_clear_tables(
                 None,
                 ctx.encryption_key.clone(),
             );
-            let mut compact_reader =
-                ColumnarCompactReader::new(Box::new(reader), level as u32, schema, ctx.req.safe_ts);
+            let mut compact_reader = ColumnarCompactReader::new(
+                Box::new(reader),
+                level as u32,
+                schema,
+                ctx.req.gc_safe_point,
+            );
             compact_reader.set_unbounded_handle_range().await?;
             compact_table_for_columnar(
                 ctx,
@@ -4444,7 +4418,7 @@ async fn convert_row_file_to_columnar_file(
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
         let mut compact_reader =
-            ColumnarCompactReader::new(Box::new(merge_reader), 0, schema, ctx.req.safe_ts);
+            ColumnarCompactReader::new(Box::new(merge_reader), 0, schema, ctx.req.gc_safe_point);
         compact_reader.set_unbounded_handle_range().await?;
         compact_table_for_columnar(
             ctx,
@@ -4590,7 +4564,7 @@ async fn compact_columnar_l0_files(
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
         let mut compact_reader =
-            ColumnarCompactReader::new(Box::new(merge_reader), 1, schema, ctx.req.safe_ts);
+            ColumnarCompactReader::new(Box::new(merge_reader), 1, schema, ctx.req.gc_safe_point);
         compact_reader.set_unbounded_handle_range().await?;
         compact_table_for_columnar(
             ctx,
@@ -4743,7 +4717,7 @@ async fn compact_columnar_l1_files(
         readers.push(Box::new(concat_reader));
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
         let mut compact_reader =
-            ColumnarCompactReader::new(Box::new(merge_reader), 2, schema, ctx.req.safe_ts);
+            ColumnarCompactReader::new(Box::new(merge_reader), 2, schema, ctx.req.gc_safe_point);
         compact_reader.set_unbounded_handle_range().await?;
         compact_table_for_columnar(
             ctx,

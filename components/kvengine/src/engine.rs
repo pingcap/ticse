@@ -29,6 +29,7 @@ use tikv_util::{
     box_err, mpsc, spawn_anonymous_thread_with, sys::thread::StdThreadBuildWrapper, HandyRwLock,
 };
 use txn_chunk_manager::with_pool_size;
+use txn_types::{ClusterGcStates, TimeStamp};
 
 use crate::{
     apply::ChangeSet,
@@ -321,14 +322,16 @@ pub struct EngineCore {
     pub(crate) cache: BlockCache,
     pub comp_client: CompactionClient,
     pub(crate) id_allocator: Arc<dyn IdAllocator>,
-    pub(crate) managed_safe_ts: AtomicU64,
+    // pub(crate) managed_safe_ts: AtomicU64,
     pub(crate) rate_limiter: Arc<IoRateLimiter>,
     pub(crate) store_limiter: Arc<StoreLimiter>,
     pub(crate) free_tx: mpsc::Sender<FreeMemMsg>,
     pub(crate) loaded: AtomicBool,
     pub(crate) file_locks: Vec<Mutex<()>>,
     pub(crate) shutting_down: AtomicBool,
-    pub(crate) ks_safepoint_v2: Option<Arc<DashMap<u32, u64>>>,
+    // pub(crate) ks_safepoint_v2: Option<Arc<DashMap<u32, u64>>>,
+    pub(crate) cluster_gc_states:
+        tikv_util::rolling_retriever::RollingRetriever<Arc<ClusterGcStates>>,
     pub(crate) master_key: MasterKey,
     pub(crate) txn_chunk_mgr: TxnChunkManager,
     pub(crate) ia_ctx: IaCtx,

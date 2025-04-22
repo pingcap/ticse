@@ -64,3 +64,4 @@ tokio-util = "0.7"
 toml = "0.5"
 url = "2"
 zipf = "7.0"
+txn_types = { workspace = true }

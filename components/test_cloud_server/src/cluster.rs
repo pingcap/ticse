@@ -52,6 +52,7 @@ use tikv_util::{
     time::Instant,
     warn,
 };
+use txn_types::{ClusterGcStates, GcState, NULL_KEYSPACE_ID};
 
 use crate::{
     alloc_node_id_vec,
@@ -678,9 +679,16 @@ impl ServerCluster {
     }
 
     pub fn set_gc_safe_point(&self, ts: u64) {
+        let now = Instant::now();
+        let mut cluster_gc_states = ClusterGcStates::new(HashMap::default(), now);
+        cluster_gc_states.keyspace_gc_states.insert(
+            NULL_KEYSPACE_ID,
+            GcState::new(NULL_KEYSPACE_ID, false, 104.into(), 104.into(), vec![], now),
+        );
         let _ = self.get_pd_client().set_gc_safe_point(ts).unwrap();
         for node_id in self.get_nodes() {
-            self.get_kvengine(node_id).update_managed_safe_ts(ts);
+            self.get_kvengine(node_id)
+                .update_cluster_gc_states_cache(cluster_gc_states.clone());
         }
     }
 

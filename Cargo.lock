@@ -3992,7 +3992,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/tidbcloud/kvproto.git?branch=release-7.5-serverless#63716e09027ada60979b8f1e418fb76754cb830f"
+source = "git+https://github.com/MyonKeminta/cloudkvproto?branch=m/new-gc-api-cse#02b74fccd1173b5419d415730283049ad229dbf2"
 dependencies = [
  "futures 0.3.28",
  "grpcio",
@@ -8329,6 +8329,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
+ "txn_types",
  "url",
  "zipf 7.0.0",
 ]

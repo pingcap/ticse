@@ -43,7 +43,7 @@ use tikv_util::{
     warn,
     worker::{Runnable, Scheduler},
 };
-use txn_types::Key;
+use txn_types::{Key, NULL_KEYSPACE_ID};
 use yatp::Remote;
 
 use crate::{
@@ -1202,14 +1202,23 @@ impl PdRunner {
         let pd_client = self.pd_client.clone();
         let kv = self.kv.clone();
         let f = async move {
-            match pd_client.get_gc_safe_point().await {
-                Ok(ts) => {
-                    kv.update_managed_safe_ts(ts);
-                    raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE.set(ts as i64);
-                    info!("update safe ts {}", ts);
+            match pd_client.get_all_keyspaces_gc_states().await {
+                Ok(cluster_gc_states) => {
+                    if let Some(gc_safe_point) = cluster_gc_states
+                        .keyspace_gc_states
+                        .get(&NULL_KEYSPACE_ID)
+                        .map(|s| s.gc_safe_point)
+                    {
+                        // Observe the GC safe point of null keyspace for behavior consistency.
+                        // Other keyspaces are omitted as it might be too verbose.
+                        raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE
+                            .set(gc_safe_point.into_inner() as i64);
+                        info!("update gc_safe_point {} (null_keyspace)", ts);
+                    }
+                    kv.update_cluster_gc_states_cache(cluster_gc_states);
                 }
                 Err(err) => {
-                    warn!("failed to update safe ts {:?}", err);
+                    warn!("failed to update gc_safe_point (null_keyspace) {:?}", err);
                 }
             }
         };
