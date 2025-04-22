@@ -84,5 +84,5 @@ pub fn get_disk_status(_store_id: u64) -> DiskUsage {
 }
 
 pub fn get_disk_capacity(dir: impl AsRef<Path>) -> io::Result<u64> {
-    fs2::statvfs(dir).map(|s| s.available_space())
+    fs2::total_space(dir)
 }

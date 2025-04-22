@@ -55,7 +55,7 @@ use slog_global::{error, info, warn};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     quota_limiter::QuotaLimiter,
-    sys::{disk::get_disk_capacity, record_global_memory_usage, SysQuota},
+    sys::{record_global_memory_usage, SysQuota},
     time::Instant,
 };
 use tokio::runtime::Runtime;
@@ -226,9 +226,10 @@ fn start_server(
     if !config.data_dir.is_empty() {
         fs::create_dir_all(&config.data_dir).unwrap();
 
-        match get_disk_capacity(PathBuf::from(&config.data_dir)) {
-            Ok(cap) => {
-                info!("capacity for data dir: {}", cap; "path" => &config.data_dir);
+        match fs2::statvfs(PathBuf::from(&config.data_dir)) {
+            Ok(stats) => {
+                info!("capacity for data dir: {}, available: {}", stats.total_space(), stats.available_space();
+                    "path" => &config.data_dir);
             }
             Err(err) => {
                 warn!("get disk capacity failed: {:?}", err; "path" => &config.data_dir);
