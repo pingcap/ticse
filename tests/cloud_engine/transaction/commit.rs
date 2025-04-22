@@ -223,4 +223,5 @@ fn test_commit_err() {
     cluster.stop();
 }
 
-// TODO: migrate test_min_commit_ts, which requires adding min_commit_ts to MvccInfo
+// TODO: migrate test_min_commit_ts, which requires adding min_commit_ts to
+// MvccInfo
