@@ -263,21 +263,17 @@ impl CompactionClient {
                     result @ Ok(_) => break result,
                     Err(e @ IncompatibleRemoteCompactor { .. }) => {
                         if self.allow_fallback_local {
-                            warn!("{} fall back to local compactor due to error: {:?}", tag, e);
+                            warn!("{} fall back to local compact: {:?}", tag, e);
                             break local_compact(&ctx).await;
                         } else {
-                            warn!(
-                                "{} remote compactor is incompatible and local compaction is not allowed",
-                                tag
-                            );
+                            warn!("{} remote compactor is incompatible: {:?}", tag, e);
                             break Err(FallbackLocalCompactorDisabled);
                         }
                     }
                     Err(e) => {
                         error!(
-                            "{} remote compaction failed", tag;
+                            "{} remote compaction failed: {:?}", tag, e;
                             "req" => ?req,
-                            "err" => ?e,
                             "retry" => bo.current_attempts(),
                             "remote_compactor" => &remote_compactor.remote_url,
                         );
@@ -297,9 +293,7 @@ impl CompactionClient {
                             if self.allow_fallback_local {
                                 break local_compact(&ctx).await;
                             } else {
-                                warn!(
-                                    "no remote compactor available and local compaction is not allowed"
-                                );
+                                warn!("{} no remote compactor available", tag);
                                 break Err(FallbackLocalCompactorDisabled);
                             }
                         }
@@ -1093,6 +1087,7 @@ impl Engine {
                 total_size += if f.is_l0_sst_with_size() {
                     f.l0_size
                 } else {
+                    debug_assert!(f.table_meta_off > 0, "f: {:?}", f);
                     f.table_meta_off
                 } as u64;
             }
