@@ -88,20 +88,22 @@ pub(crate) fn execute_show_txn_log(args: ShowTxnLogArgs) {
         stores.retain(|store| store.get_store_id() == store_id);
         cluster_backup.set_stores(stores.into());
     }
-    if args.start_ts.is_none() && args.key_prefix.is_none() {
-        panic!("key_prefix or start_ts must be specified");
-    }
-    let filter: Box<dyn LogFilter> =
-        if let Ok(key_prefix) = hex::decode(args.key_prefix.unwrap_or_default()) {
+    let filter: Box<dyn LogFilter> = if let Some(key_prefix) = args.key_prefix {
+        if let Ok(key_prefix) = hex::decode(key_prefix) {
             Box::new(KeyRangeFilter {
                 key_prefix: key_prefix.to_vec(),
             })
         } else {
-            Box::new(TxnFilter {
-                start_ts: args.start_ts.unwrap_or_default(),
-                commit_ts: args.commit_ts.unwrap_or_default(),
-            })
-        };
+            panic!("key_prefix must be hex encoded");
+        }
+    } else if let Some(start_ts) = args.start_ts {
+        Box::new(TxnFilter {
+            start_ts,
+            commit_ts: args.commit_ts.unwrap_or_default(),
+        })
+    } else {
+        panic!("key_prefix or start_ts must be specified");
+    };
     let cluster = BackupCluster::new(
         &cluster_backup,
         PathBuf::from(&config.data_dir),
