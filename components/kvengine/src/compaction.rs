@@ -1974,8 +1974,8 @@ impl Engine {
         req.compaction_tp = CompactionType::Columnar(columnar_compaction);
         info!(
             "{} start compact columnar L{}, num_ids: {}, input_size: {}",
-            level,
             tag,
+            level,
             req.file_ids.len(),
             total_size,
         );
