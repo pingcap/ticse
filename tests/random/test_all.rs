@@ -100,6 +100,7 @@ fn test_random_all() {
             backup_config.clone(),
             pd_client.clone(),
             INSTANT_BACKUP_INTERVAL,
+            INSTANT_BACKUP_INTERVAL,
             100,
         ))
     };

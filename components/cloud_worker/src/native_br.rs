@@ -852,6 +852,7 @@ pub struct NativeBrConfig {
 
     /// The timeout for instant backup.
     pub instant_backup_timeout: ReadableDuration,
+    pub periodic_backup_interval: ReadableDuration,
 
     /// Whether to tolerate unavailability of no more than one store when
     /// backup.
@@ -871,6 +872,7 @@ impl Default for NativeBrConfig {
             restore_timeout_fetch_wal: restore::DEFAULT_TIMEOUT_FETCH_WAL,
             restore_max_retry: restore::DEFAULT_RESTORE_MAX_RETRY,
             instant_backup_timeout: backup_worker::DEFAULT_TIMEOUT_INSTANT_BACKUP,
+            periodic_backup_interval: ReadableDuration::ZERO,
             backup_tolerate_err: false,
             restore_tolerate_err: false,
         }
@@ -891,10 +893,17 @@ impl NativeBrManager {
         config: Config,
     ) -> Self {
         let backup_config = config.to_backup_config();
+        let periodic_backup_interval = config.native_br.periodic_backup_interval.0;
+        let run_interval = if periodic_backup_interval.is_zero() {
+            INSTANT_BACKUP_INTERVAL
+        } else {
+            periodic_backup_interval.min(INSTANT_BACKUP_INTERVAL)
+        };
         let backup_worker = BackupWorker::new(
             backup_config,
             pd_client.clone(),
-            INSTANT_BACKUP_INTERVAL,
+            run_interval,
+            periodic_backup_interval,
             MAX_RESTORE_CONCURRENCY,
         );
         Self {
