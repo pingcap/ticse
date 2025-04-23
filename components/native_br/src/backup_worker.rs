@@ -21,8 +21,8 @@ use crate::{
     backup,
     backup::{BackupConfig, BackupType, IncrementalBackupFile, Result, SharedResult},
     error::{Error, SharedError},
+    metrics::{NATIVE_BR_BACKUP_ERROR, NATIVE_BR_BACKUP_SUCCESS},
 };
-use crate::metrics::{NATIVE_BR_BACKUP_ERROR, NATIVE_BR_BACKUP_SUCCESS};
 
 pub const DEFAULT_TIMEOUT_INSTANT_BACKUP: ReadableDuration = ReadableDuration::secs(60);
 
@@ -158,10 +158,13 @@ impl BackupRunner {
 
     fn handle_periodic_backup(&mut self) {
         debug_assert!(self.periodic_backup_enabled());
-        if self.last_periodic_backup_time.is_some_and(|t| t.saturating_elapsed() < self.periodic_backup_interval) {
+        if self
+            .last_periodic_backup_time
+            .is_some_and(|t| t.saturating_elapsed() < self.periodic_backup_interval)
+        {
             return;
         }
-        self.last_periodic_backup_time = Some(Instant::now());
+        self.last_periodic_backup_time = Some(Instant::now() - Duration::from_secs(3)); // 3s: To work around the time error.
 
         match self.do_lightweight_backup() {
             Ok(backup_path) => {
@@ -214,7 +217,8 @@ impl BackupRunner {
             "".to_string(),
             self.pd_client.as_ref(),
             last_backup_meta,
-        ).map_err(|err| {
+        )
+        .map_err(|err| {
             NATIVE_BR_BACKUP_ERROR.inc();
             err
         })?;
