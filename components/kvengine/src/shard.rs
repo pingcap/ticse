@@ -1270,7 +1270,7 @@ impl Shard {
 
             info!("{} trigger major compaction for tombstones", self.tag();
                 "tombs" => tombs, "write_entries" => write_entries, "ratio" => tombs_ratio,
-                "max_ts" => lv2plus_max_ts, "safe_ts" => safe_ts);
+                "max_ts" => lv2plus_max_ts, "gc_safe_point" => gc_safe_point);
             *priority = Some(CompactionPriority::Major { score: tombs_ratio });
             return true;
         }

@@ -1213,7 +1213,7 @@ impl PdRunner {
                         // Other keyspaces are omitted as it might be too verbose.
                         raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE
                             .set(gc_safe_point.into_inner() as i64);
-                        info!("update gc_safe_point {} (null_keyspace)", ts);
+                        info!("update gc_safe_point {} (null_keyspace)", gc_safe_point);
                     }
                     kv.update_cluster_gc_states_cache(cluster_gc_states);
                 }

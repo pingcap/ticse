@@ -9263,6 +9263,7 @@ dependencies = [
  "openssl",
  "page_size",
  "panic_hook",
+ "parking_lot 0.12.0",
  "pin-project",
  "procfs",
  "procinfo",

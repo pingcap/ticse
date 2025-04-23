@@ -1,9 +1,11 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Mutex, RwLock,
+use std::{
+    ops::Deref,
+    sync::atomic::{AtomicUsize, Ordering},
 };
+
+use parking_lot::{Mutex, RwLock};
 
 /// An alternative util to simple RwLock. It allows writing not blocking
 /// reading, at the expense of linearizability between reads and writes.
@@ -24,15 +26,25 @@ pub struct RollingRetriever<T> {
 
 impl<T: Default> RollingRetriever<T> {
     pub fn new() -> Self {
-        Self {
-            content: [RwLock::new(T::default()), RwLock::new(T::default())],
-            current_index: AtomicUsize::new(0),
-            write_mutex: Mutex::new(()),
-        }
+        Self::new_with(T::default)
+    }
+}
+
+impl<T: Default> Default for RollingRetriever<T> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 impl<T> RollingRetriever<T> {
+    pub fn new_with(initializer: impl Fn() -> T) -> Self {
+        Self {
+            content: [RwLock::new(initializer()), RwLock::new(initializer())],
+            current_index: AtomicUsize::new(0),
+            write_mutex: Mutex::new(()),
+        }
+    }
+
     #[inline]
     pub fn put(&self, new_value: T) {
         self.put_with(|| new_value)

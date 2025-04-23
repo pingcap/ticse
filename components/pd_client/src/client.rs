@@ -44,8 +44,8 @@ use yatp::{task::future::TaskCell, ThreadPool};
 use super::{
     metrics::*,
     util::{call_option_inner, check_resp_header, sync_request, Client, PdConnector},
-    BucketStat, ClusterGCStates, Config, Error, FeatureGate, PdClient, PdFuture, RegionInfo,
-    RegionStat, Result, UnixSecs, REQUEST_TIMEOUT,
+    BucketStat, Config, Error, FeatureGate, PdClient, PdFuture, RegionInfo, RegionStat, Result,
+    UnixSecs, REQUEST_TIMEOUT,
 };
 use crate::BucketMeta;
 

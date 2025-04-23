@@ -1,6 +1,9 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    time::Duration,
+};
 
 use kvproto::pdpb;
 use tikv_util::time::Instant;
@@ -12,6 +15,7 @@ pub struct GcBarrier {
     pub barrier_id: String,
     pub barrier_ts: TimeStamp,
     pub ttl: Option<Duration>,
+    #[allow(dead_code)]
     fetched_start_time: Instant,
 }
 
@@ -61,6 +65,7 @@ pub struct GcState {
     pub gc_safe_point: TimeStamp,
     pub txn_safe_point: TimeStamp,
     pub gc_barriers: Vec<GcBarrier>,
+    #[allow(dead_code)]
     fetched_start_time: Instant,
 }
 
@@ -102,6 +107,7 @@ impl GcState {
 #[derive(Clone)]
 pub struct ClusterGcStates {
     pub keyspace_gc_states: HashMap<u32, GcState>,
+    #[allow(dead_code)]
     fetched_start_time: Instant,
 }
 

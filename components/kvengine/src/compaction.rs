@@ -7,7 +7,7 @@ use std::{
     iter::Iterator as StdIterator,
     ops::{Deref, Sub},
     path::{Path, PathBuf},
-    sync::{atomic::Ordering, Arc, Mutex},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 

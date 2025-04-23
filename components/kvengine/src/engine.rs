@@ -26,10 +26,11 @@ use fslock;
 use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{
-    box_err, mpsc, spawn_anonymous_thread_with, sys::thread::StdThreadBuildWrapper, HandyRwLock,
+    box_err, mpsc, rolling_retriever::RollingRetriever, spawn_anonymous_thread_with,
+    sys::thread::StdThreadBuildWrapper, HandyRwLock,
 };
 use txn_chunk_manager::with_pool_size;
-use txn_types::{ClusterGcStates, TimeStamp};
+use txn_types::ClusterGcStates;
 
 use crate::{
     apply::ChangeSet,
@@ -90,7 +91,8 @@ impl Engine {
         meta_change_listener: Box<dyn MetaChangeListener>,
         rate_limiter: Arc<IoRateLimiter>,
         store_limiter: Arc<StoreLimiter>,
-        ks_gc_sp_map: Option<Arc<DashMap<u32, u64>>>,
+        // TODO: Remove this
+        _ks_gc_sp_map: Option<Arc<DashMap<u32, u64>>>,
         master_key: MasterKey,
         security_mgr: Arc<SecurityManager>,
     ) -> Result<Engine> {
@@ -153,7 +155,6 @@ impl Engine {
                 opts.for_restore,
             ),
             id_allocator,
-            managed_safe_ts: AtomicU64::new(0),
             rate_limiter,
             store_limiter,
             free_tx,
@@ -161,7 +162,9 @@ impl Engine {
             file_locks,
             files_in_blacklist: Arc::new(files_in_blacklist),
             shutting_down: AtomicBool::new(false),
-            ks_safepoint_v2: ks_gc_sp_map,
+            cluster_gc_states: RollingRetriever::new_with(|| {
+                Arc::new(ClusterGcStates::new(HashMap::default(), tikv_util::time::Instant::now()))
+            }),
             master_key,
             txn_chunk_mgr,
             ia_ctx,
