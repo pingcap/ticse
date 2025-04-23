@@ -163,7 +163,10 @@ impl Engine {
             files_in_blacklist: Arc::new(files_in_blacklist),
             shutting_down: AtomicBool::new(false),
             cluster_gc_states: RollingRetriever::new_with(|| {
-                Arc::new(ClusterGcStates::new(HashMap::default(), tikv_util::time::Instant::now()))
+                Arc::new(ClusterGcStates::new(
+                    HashMap::default(),
+                    tikv_util::time::Instant::now(),
+                ))
             }),
             master_key,
             txn_chunk_mgr,
