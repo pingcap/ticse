@@ -501,6 +501,8 @@ pub struct RestoreConfig {
     pub timeout_pd_control: ReadableDuration,
     /// Concurrency on number of TiKV stores when perform restoration.
     pub store_concurrency: usize,
+    /// The number of regions for coarse split regions for target keyspace.
+    pub coarse_split_regions_count: usize,
 }
 
 impl Default for RestoreConfig {
@@ -520,6 +522,7 @@ impl Default for RestoreConfig {
             tolerate_err: 0,
             strict_tolerate: false,
             store_concurrency: RESTORE_RFENGINE_CONCURRENCY,
+            coarse_split_regions_count: 64, // It's 32 GiB when region size is 512 MiB.
         }
     }
 }

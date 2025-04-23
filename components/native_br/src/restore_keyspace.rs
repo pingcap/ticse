@@ -51,7 +51,7 @@ use tikv_util::{
     merge_range::MergeRanges, mpsc, time::Instant, HandyRwLock,
 };
 use tokio::runtime::Runtime;
-
+use tikv_util::retry::try_wait_result_async;
 use crate::{
     archive::{
         get_cluster_backup_file_and_meta, get_incremental_backup_with_name, get_not_found_files,
@@ -79,6 +79,9 @@ const ZSTD_COMPRESSION_LEVEL: &str = "5"; // The same as ZSTD_COMPRESSION_LEVEL_
 const REPLICAS: usize = 3; // Number of replicas for each region.
 
 const RESOLVE_LOCKS_BATCH_SIZE: usize = 1024;
+
+const SPLIT_REGIONS_BATCH_SIZE: usize = 1024;
+const SPLIT_REGIONS_TIMEOUT_PER_KEY: Duration = Duration::from_secs(1);
 
 pub const RESTORE_RFENGINE_CONCURRENCY: usize = 3;
 
@@ -336,7 +339,13 @@ pub fn restore_keyspace(
         cluster.truncate_ts
     );
 
-    let inner_split_keys = cluster.get_region_split_keys(&target_keyspace_start);
+    // Pre-split & scatter target keyspace regions
+    reporter.report_step(RestoreStep::SplitRegions);
+    if inplace_restore {
+        cluster.split_regions_for_inplace_restore(&config, runtime)?;
+    } else {
+        cluster.split_regions_for_outplace_restore(&config, runtime)?;
+    }
 
     let mut success_ranges = MergeRanges::default();
     let mut retry = 0;
@@ -345,8 +354,6 @@ pub fn restore_keyspace(
         Duration::from_secs(10),
         config.max_retry,
     );
-    // TODO: split regions for inplace restore.
-    let mut need_split_regions = !inplace_restore;
     let mut last_error = None;
     let mut restore_bytes = 0;
     loop {
@@ -368,38 +375,6 @@ pub fn restore_keyspace(
                 continue;
             }
         };
-
-        if need_split_regions {
-            reporter.report_step(RestoreStep::SplitRegions);
-
-            // Try split target keyspace regions according to backup keyspace regions if
-            // needed.
-            // No need check keyspace split in retry.
-            split_target_keyspace(
-                &inner_split_keys,
-                &target_regions,
-                &keyspace_tag,
-                pd_client.clone(),
-                config.timeout_split_regions.0,
-                runtime,
-            )?;
-            need_split_regions = false;
-
-            // Update target regions after split.
-            target_regions = match runtime.block_on(get_target_regions(
-                pd_client.as_ref(),
-                &target_keyspace_start,
-                &target_keyspace_end,
-            )) {
-                Ok(regions) => regions,
-                Err(err) => {
-                    warn!("get target regions failed: {:?}, retry again", err);
-                    last_error = Some(err);
-                    thread::sleep(Duration::from_millis(200));
-                    continue;
-                }
-            };
-        }
 
         let target_regions_total_cnt = target_regions.len();
         if !success_ranges.is_empty() {
@@ -1955,6 +1930,72 @@ impl BackupCluster {
         Ok((aligned_regions, trimmed_shards_cnt))
     }
 
+    fn split_regions_for_outplace_restore(&self, config: &RestoreConfig, runtime: &Runtime) -> Result<()> {
+        let (target_keyspace_start, target_keyspace_end) =
+            ApiV2::get_keyspace_range_by_id(self.target_keyspace_id);
+
+        let target_regions = runtime.block_on(get_target_regions_with_retry(self.pd_client.as_ref(), &target_keyspace_start, &target_keyspace_end, config.timeout_restore_snapshot.0))?;
+        let existed_keys: HashSet<Vec<u8>> = target_regions.into_iter().skip(1).map(|r| r.raw_start).collect();
+
+        let mut coarse_split_keys = Vec::with_capacity(self.sorted_shards.len() / config.coarse_split_regions_count);
+        let mut split_keys = Vec::with_capacity(self.sorted_shards.len() - 1);
+        for (idx, &shard_id) in self.sorted_shards.iter().skip(1).enumerate() {
+            let shard = self.get_shard(shard_id).unwrap();
+            let split_key = [target_keyspace_start.clone(), shard.inner_start().to_vec()].concat();
+            if existed_keys.contains(&split_key) {
+                continue;
+            }
+            
+            if idx % config.coarse_split_regions_count == 0 {
+                coarse_split_keys.push(split_key);
+            } else {
+                split_keys.push(split_key);
+            }
+        }
+
+        if !coarse_split_keys.is_empty() {
+            info!("{} coarse split regions for outplace restore", self.tag(); "keys" => ?coarse_split_keys);
+            self.split_regions_with_retry(coarse_split_keys, true, config.timeout_split_regions.0, runtime)?;
+        }
+        if !split_keys.is_empty() {
+            info!("{} split regions for outplace restore", self.tag(); "keys" => ?split_keys);
+            self.split_regions_with_retry(split_keys, false, config.timeout_split_regions.0, runtime)?;
+        }
+
+        Ok(())
+    }
+
+    fn split_regions_for_inplace_restore(&self, config: &RestoreConfig, runtime: &Runtime) -> Result<()> {
+        let (target_keyspace_start, target_keyspace_end) =
+            ApiV2::get_keyspace_range_by_id(self.target_keyspace_id);
+        let target_regions = runtime.block_on(get_target_regions_with_retry(self.pd_client.as_ref(), &target_keyspace_start, &target_keyspace_end, config.timeout_restore_snapshot.0))?;
+
+        Ok(())
+    }
+
+    fn split_regions_with_retry(&self, raw_keys: Vec<Vec<u8>>, scatter: bool, timeout: Duration, runtime: &Runtime) -> Result<()> {
+        for batch in raw_keys.chunks(SPLIT_REGIONS_BATCH_SIZE) {
+            let encoded_keys = batch
+                .iter()
+                .map(|key| {
+                    Key::from_raw(key).into_encoded()
+                })
+                .collect::<Vec<_>>();
+            let timeout = cmp::max(SPLIT_REGIONS_TIMEOUT_PER_KEY * encoded_keys.len() as u32, timeout);
+            info!("{} split regions: {}", self.tag(), encoded_keys.len());
+            let regions = runtime.block_on(self.pd_client.split_regions_with_retry(encoded_keys, timeout)).map_err(|e| Error::SpitRegionsError(e))?;
+            if scatter {
+                info!("{} scatter regions: {}", self.tag(), regions.len());
+                if let Err(err) = self.pd_client.scatter_regions_by_id(regions) {
+                    warn!("{} scatter regions failed: {:?}", self.tag(), err);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+
     pub fn get_region_split_keys(&self, keyspace_prefix: &[u8]) -> Vec<Vec<u8>> {
         let mut split_keys = Vec::with_capacity(self.sorted_shards.len() - 1);
         for shard_id in &self.sorted_shards {
@@ -2498,6 +2539,19 @@ async fn get_target_regions(
 
     verify_regions_boundary(start_key, end_key, &regions)?;
     Ok(regions)
+}
+
+async fn get_target_regions_with_retry(
+    pd_client: &dyn PdClient,
+    start_key: &[u8],
+    end_key: &[u8],
+    timeout: Duration,
+) -> Result<Vec<RawRegion>> {
+    try_wait_result_async(
+        || Box::pin(get_target_regions(pd_client, start_key, end_key)),
+        timeout,
+        || Duration::from_millis(500),
+    ).await
 }
 
 fn verify_regions_boundary(start_key: &[u8], end_key: &[u8], regions: &[RawRegion]) -> Result<()> {
