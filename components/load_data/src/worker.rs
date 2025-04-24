@@ -14,7 +14,7 @@ use std::{
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut, Bytes};
 use encryption::{DecrypterReader, EncrypterWriter, Iv};
-use futures::executor::{block_on, ThreadPoolBuilder};
+use futures::executor::block_on;
 use http::Request;
 use hyper::Body;
 use keys::next_key;
@@ -1796,15 +1796,12 @@ pub fn build_readers(
 ) -> Vec<KvPairsReader> {
     let table_prefix_offset = KEYSPACE_PREFIX_LEN - task_ctx.inner_key_off.unwrap();
     let mut readers = Vec::with_capacity(file_metas.len());
-    let pool_size = (file_metas.len() / 10 + 1).min(100);
 
-    let thread_pool = ThreadPoolBuilder::new()
-        .pool_size(pool_size)
-        .stack_size(4096)
-        .create()
-        .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
     for file_meta in file_metas {
-        let file = block_on(tokio::fs::File::open(file_meta.file_path)).unwrap();
+        let file = rt
+            .block_on(tokio::fs::File::open(file_meta.file_path))
+            .unwrap();
         let (method, key) = if let Some(key) = &task_ctx.encryption_key {
             (EncryptionMethod::Aes256Ctr, key.current_key.as_slice())
         } else {
@@ -1839,7 +1836,6 @@ pub fn build_readers(
             lower_bound_suffix,
             upper_bound_suffix,
             table_prefix_offset,
-            thread_pool.clone(),
         );
         readers.push(reader);
     }

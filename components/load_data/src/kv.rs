@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use encryption::DecrypterReader;
-use futures::executor::{block_on, ThreadPool};
+use futures::executor::block_on;
 use rfengine::decompress_lz4;
 use serde_derive::{Deserialize, Serialize};
 use tidb_query_datatype::codec::table::{TABLE_PREFIX_KEY_LEN, TABLE_PREFIX_LEN};
@@ -52,11 +52,10 @@ impl KvPairsReader {
         lower_bound_suffix: Vec<u8>,
         upper_bound_suffix: Vec<u8>,
         table_prefix_offset: usize,
-        thread_pool: ThreadPool,
     ) -> Self {
         let (buf_tx, buf_rx) = async_channel::bounded(0);
 
-        thread_pool.spawn_ok(async move {
+        tokio::spawn(async move {
             let mut compressed_size_buf = [0u8; 4];
             let mut compressed_buf: Vec<u8> = vec![];
             loop {
