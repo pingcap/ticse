@@ -10,10 +10,10 @@ use futures_util::{
     io::AsyncRead,
     task::{Context, Poll},
 };
-use tokio::io::ReadBuf;
 use kvproto::encryptionpb::EncryptionMethod;
 use openssl::symm::{Cipher as OCipher, Crypter as OCrypter, Mode};
 use tikv_util::box_err;
+use tokio::io::ReadBuf;
 
 use crate::{Iv, Result};
 
@@ -131,7 +131,6 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for DecrypterReader<R
         unsafe { self.map_unchecked_mut(|r| &mut r.0) }.poll_read(cx, buf)
     }
 }
-
 
 /// Encrypt content as data being written.
 pub struct EncrypterWriter<W>(CrypterWriter<W>);

@@ -6,7 +6,10 @@ use futures::executor::{block_on, ThreadPool};
 use rfengine::decompress_lz4;
 use serde_derive::{Deserialize, Serialize};
 use tidb_query_datatype::codec::table::{TABLE_PREFIX_KEY_LEN, TABLE_PREFIX_LEN};
-use tokio::{fs::File, io::{ErrorKind, AsyncReadExt}};
+use tokio::{
+    fs::File,
+    io::{AsyncReadExt, ErrorKind},
+};
 
 use crate::error::{Error, Result};
 
