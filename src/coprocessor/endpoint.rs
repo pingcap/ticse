@@ -45,7 +45,7 @@ use crate::{
         tracker::Tracker,
         Error, *,
     },
-    read_pool::ReadPoolHandle,
+    read_pool::{ReadPoolHandle, TaskCategory},
     server::Config,
     storage::{
         self,
@@ -602,6 +602,7 @@ impl<E: Engine> Endpoint<E> {
                     .in_resource_metering_tag(resource_tag),
                 priority,
                 task_id,
+                TaskCategory::Coprocessor,
             )
             .map_err(|_| Error::MaxPendingTasksExceeded);
         async move { res.await? }
@@ -857,6 +858,7 @@ impl<E: Engine> Endpoint<E> {
                     }),
                 priority,
                 task_id,
+                TaskCategory::Coprocessor,
             )
             .map_err(|_| Error::MaxPendingTasksExceeded)?;
         Ok(rx)
@@ -936,6 +938,7 @@ impl<E: Engine> Endpoint<E> {
                 },
                 priority,
                 task_id,
+                TaskCategory::Coprocessor,
             )
             .map_err(|_| Error::MaxPendingTasksExceeded);
         async move {

@@ -32,7 +32,10 @@ use yatp::{
 use self::metrics::*;
 use crate::{
     config::{UnifiedReadPoolConfig, UNIFIED_READPOOL_MIN_CONCURRENCY},
-    storage::kv::{destroy_tls_engine, set_tls_engine, Engine, FlowStatsReporter},
+    storage::{
+        kv::{destroy_tls_engine, set_tls_engine, Engine, FlowStatsReporter},
+        metrics::UNIFIED_READ_POOL_RUNNING_TASKS_BY_CATEGORY,
+    },
 };
 
 // the duration to check auto-scale unified-thread-pool's thread
@@ -45,6 +48,41 @@ const READ_POOL_THREAD_HIGH_THRESHOLD: f64 = 0.8;
 const READ_POOL_THREAD_LOW_THRESHOLD: f64 = 0.7;
 // avg running tasks per-thread that indicates read-pool is busy
 const RUNNING_TASKS_PER_THREAD_THRESHOLD: i64 = 3;
+
+/// Enum to categorize tasks submitted to the read pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskCategory {
+    // Txn write commands
+    TxnCommand,
+    // Txn read commands, e.g. get, scan, etc.
+    TxnRead,
+    // Raw read and write commands
+    RawCommand,
+    UnsafeDestroyRange,
+    Coprocessor,
+    DeadlineCheck,
+    LockWakeup,
+    ErrorHandling,
+    TxnFileBuild,
+    Other,
+}
+
+impl TaskCategory {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TaskCategory::TxnCommand => "txn_command",
+            TaskCategory::TxnRead => "txn_read",
+            TaskCategory::RawCommand => "raw_command",
+            TaskCategory::Coprocessor => "coprocessor",
+            TaskCategory::DeadlineCheck => "deadline_check",
+            TaskCategory::LockWakeup => "lock_wakeup",
+            TaskCategory::ErrorHandling => "error_handle",
+            TaskCategory::TxnFileBuild => "txn_file_build",
+            TaskCategory::Other => "other",
+            TaskCategory::UnsafeDestroyRange => "unsafe_destroy_range",
+        }
+    }
+}
 
 pub enum ReadPool {
     FuturePools {
@@ -136,10 +174,19 @@ pub enum ReadPoolHandle {
 }
 
 impl ReadPoolHandle {
-    pub fn spawn<F>(&self, f: F, priority: CommandPri, task_id: u64) -> Result<(), ReadPoolError>
+    pub fn spawn<F>(
+        &self,
+        f: F,
+        priority: CommandPri,
+        task_id: u64,
+        category: TaskCategory,
+    ) -> Result<(), ReadPoolError>
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        let category_gauge =
+            UNIFIED_READ_POOL_RUNNING_TASKS_BY_CATEGORY.with_label_values(&[category.as_str()]);
+
         match self {
             ReadPoolHandle::FuturePools {
                 read_pool_high,
@@ -152,7 +199,11 @@ impl ReadPoolHandle {
                     CommandPri::Low => read_pool_low,
                 };
 
-                pool.spawn(f)?;
+                category_gauge.inc();
+                pool.spawn(async move {
+                    f.await;
+                    category_gauge.dec();
+                })?;
             }
             ReadPoolHandle::Yatp {
                 remote,
@@ -170,6 +221,8 @@ impl ReadPoolHandle {
                 }
 
                 running_tasks.inc();
+                category_gauge.inc();
+
                 let fixed_level = match priority {
                     CommandPri::High => Some(0),
                     CommandPri::Normal => None,
@@ -180,6 +233,7 @@ impl ReadPoolHandle {
                     TrackedFuture::new(async move {
                         f.await;
                         running_tasks.dec();
+                        category_gauge.dec();
                     }),
                     extras,
                 );
@@ -200,10 +254,14 @@ impl ReadPoolHandle {
                     // TODO: uncomment it when scheduler leak issue is fixed.
                     // return Err(ReadPoolError::UnifiedReadPoolFull);
                 }
+
                 running_tasks.inc();
+                category_gauge.inc();
+
                 let tracked = TrackedFuture::new(async move {
                     tikv_util::init_task_local(f).await;
                     running_tasks.dec();
+                    category_gauge.dec();
                 });
                 runtime.spawn(tracked);
             }
@@ -216,6 +274,7 @@ impl ReadPoolHandle {
         f: F,
         priority: CommandPri,
         task_id: u64,
+        category: TaskCategory,
     ) -> impl Future<Output = Result<T, ReadPoolError>>
     where
         F: Future<Output = T> + Send + 'static,
@@ -229,7 +288,9 @@ impl ReadPoolHandle {
             },
             priority,
             task_id,
+            category,
         );
+
         async move {
             res?;
             rx.map_err(ReadPoolError::from).await
@@ -757,11 +818,15 @@ mod tests {
         let (task4, _tx4) = gen_task();
         let (task5, _tx5) = gen_task();
 
-        handle.spawn(task1, CommandPri::Normal, 1).unwrap();
-        handle.spawn(task2, CommandPri::Normal, 2).unwrap();
+        handle
+            .spawn(task1, CommandPri::Normal, 1, TaskCategory::TxnCommand)
+            .unwrap();
+        handle
+            .spawn(task2, CommandPri::Normal, 2, TaskCategory::TxnCommand)
+            .unwrap();
 
         thread::sleep(Duration::from_millis(300));
-        match handle.spawn(task3, CommandPri::Normal, 3) {
+        match handle.spawn(task3, CommandPri::Normal, 3, TaskCategory::TxnCommand) {
             Err(ReadPoolError::UnifiedReadPoolFull) => {}
             _ => panic!("should return full error"),
         }
@@ -769,10 +834,12 @@ mod tests {
         handle.scale_pool_size(3);
         assert_eq!(handle.get_normal_pool_size(), 3);
 
-        handle.spawn(task4, CommandPri::Normal, 4).unwrap();
+        handle
+            .spawn(task4, CommandPri::Normal, 4, TaskCategory::TxnCommand)
+            .unwrap();
 
         thread::sleep(Duration::from_millis(300));
-        match handle.spawn(task5, CommandPri::Normal, 5) {
+        match handle.spawn(task5, CommandPri::Normal, 5, TaskCategory::TxnCommand) {
             Err(ReadPoolError::UnifiedReadPoolFull) => {}
             _ => panic!("should return full error"),
         }
@@ -806,11 +873,15 @@ mod tests {
         let (task4, _tx4) = gen_task();
         let (task5, _tx5) = gen_task();
 
-        handle.spawn(task1, CommandPri::Normal, 1).unwrap();
-        handle.spawn(task2, CommandPri::Normal, 2).unwrap();
+        handle
+            .spawn(task1, CommandPri::Normal, 1, TaskCategory::TxnCommand)
+            .unwrap();
+        handle
+            .spawn(task2, CommandPri::Normal, 2, TaskCategory::TxnCommand)
+            .unwrap();
 
         thread::sleep(Duration::from_millis(300));
-        match handle.spawn(task3, CommandPri::Normal, 3) {
+        match handle.spawn(task3, CommandPri::Normal, 3, TaskCategory::TxnCommand) {
             Err(ReadPoolError::UnifiedReadPoolFull) => {}
             _ => panic!("should return full error"),
         }
@@ -822,10 +893,12 @@ mod tests {
         handle.scale_pool_size(1);
         assert_eq!(handle.get_normal_pool_size(), 1);
 
-        handle.spawn(task4, CommandPri::Normal, 4).unwrap();
+        handle
+            .spawn(task4, CommandPri::Normal, 4, TaskCategory::TxnCommand)
+            .unwrap();
 
         thread::sleep(Duration::from_millis(300));
-        match handle.spawn(task5, CommandPri::Normal, 5) {
+        match handle.spawn(task5, CommandPri::Normal, 5, TaskCategory::TxnCommand) {
             Err(ReadPoolError::UnifiedReadPoolFull) => {}
             _ => panic!("should return full error"),
         }

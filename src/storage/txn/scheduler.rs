@@ -62,7 +62,7 @@ use txn_types::TimeStamp;
 
 use crate::{
     command_process_read, command_process_write,
-    read_pool::ReadPoolHandle,
+    read_pool::{ReadPoolHandle, TaskCategory},
     server::lock_manager::waiter_manager,
     storage::{
         config::Config,
@@ -614,6 +614,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 }
             },
             cid,
+            TaskCategory::DeadlineCheck,
         );
     }
 
@@ -638,6 +639,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         this.finish_with_err(cid, err);
                     },
                     cid,
+                    TaskCategory::ErrorHandling,
                 );
             }
         }
@@ -670,24 +672,30 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         &self.inner.worker_pool
     }
 
-    fn try_spawn<F>(&self, f: F, priority: CommandPri, cid: u64, tag: CommandKind)
-    where
+    fn try_spawn<F>(
+        &self,
+        f: F,
+        priority: CommandPri,
+        cid: u64,
+        tag: CommandKind,
+        category: TaskCategory,
+    ) where
         F: Future<Output = ()> + Send + 'static,
     {
-        if let Err(err) = self.get_sched_pool().spawn(f, priority, cid) {
+        if let Err(err) = self.get_sched_pool().spawn(f, priority, cid, category) {
             debug!("try spawn task failed"; "cid" => cid, "err" => ?err);
             SCHED_TOO_BUSY_COUNTER_VEC.get(tag).inc();
             self.finish_with_err(cid, StorageError::from(StorageErrorInner::SchedTooBusy));
         }
     }
 
-    pub fn force_spawn<F>(&self, f: F, cid: u64)
+    pub fn force_spawn<F>(&self, f: F, cid: u64, category: TaskCategory)
     where
         F: Future<Output = ()> + Send + 'static,
     {
         // Spawn high priority task must succeed.
         self.get_sched_pool()
-            .spawn(f, CommandPri::High, cid)
+            .spawn(f, CommandPri::High, cid, category)
             .unwrap()
     }
 
@@ -770,6 +778,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             pri,
             cid,
             tag,
+            TaskCategory::TxnCommand,
         );
     }
 
@@ -1050,10 +1059,12 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                             }
                         },
                         0,
+                        TaskCategory::LockWakeup,
                     );
                 }
             },
             0,
+            TaskCategory::LockWakeup,
         );
     }
 
@@ -1840,6 +1851,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 }
             },
             cid,
+            TaskCategory::TxnFileBuild,
         );
     }
 
@@ -2263,6 +2275,7 @@ mod tests {
                 async { thread::sleep(Duration::from_millis(500)) },
                 CommandPri::Normal,
                 1,
+                TaskCategory::Other,
             )
             .unwrap();
 

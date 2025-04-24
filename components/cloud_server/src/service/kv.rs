@@ -458,7 +458,9 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             GRPC_MSG_FAIL_COUNTER.unsafe_destroy_range.inc();
         })
         .map(|_| ());
-        self.storage.get_scheduler().force_spawn(task, 0);
+        self.storage
+            .get_scheduler()
+            .force_spawn(task, 0, TaskCategory::UnsafeDestroyRange);
     }
 
     fn coprocessor_stream(
@@ -1838,7 +1840,10 @@ pub mod batch_commands_request {
 
 use protobuf::RepeatedField;
 use rfstore::store::StoreMsg;
-use tikv::server::service::{GrpcRequestDuration, MeasuredBatchResponse, MeasuredSingleResponse};
+use tikv::{
+    read_pool::TaskCategory,
+    server::service::{GrpcRequestDuration, MeasuredBatchResponse, MeasuredSingleResponse},
+};
 use tikv_alloc::MemoryTraceGuard;
 use tikv_util::timer::GLOBAL_TIMER_HANDLE;
 

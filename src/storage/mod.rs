@@ -38,7 +38,7 @@
 //!   and deadlock management,
 //! * [`gc_worker`](crate::server::gc_worker), which drives garbage collection
 //!   of old values,
-//! * the [`txn_types](::txn_types) crate, some important types for this
+//! * the [`txn_types`](::txn_types) crate, some important types for this
 //!   module's interface,
 //! * the [`kvproto`](::kvproto) crate, which defines TiKV's protobuf API and
 //!   includes some documentation of the commands implemented here,
@@ -117,7 +117,7 @@ pub use self::{
 };
 use self::{kv::SnapContext, test_util::latest_feature_gate};
 use crate::{
-    read_pool::{ReadPool, ReadPoolHandle},
+    read_pool::{ReadPool, ReadPoolHandle, TaskCategory},
     server::lock_manager::waiter_manager,
     storage::{
         config::Config,
@@ -732,6 +732,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
+            TaskCategory::TxnRead,
         );
         async move {
             res.map_err(|_| Error::from(ErrorInner::SchedTooBusy))
@@ -937,6 +938,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
+            TaskCategory::TxnRead,
         );
         async move {
             res.map_err(|_| Error::from(ErrorInner::SchedTooBusy))
@@ -1116,6 +1118,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
+            TaskCategory::TxnRead,
         );
 
         async move {
@@ -1304,6 +1307,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
+            TaskCategory::TxnRead,
         );
 
         async move {
@@ -1453,6 +1457,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
+            TaskCategory::TxnRead,
         );
         async move {
             res.map_err(|_| Error::from(ErrorInner::SchedTooBusy))
@@ -1554,7 +1559,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         SCHED_STAGE_COUNTER_VEC.get(tag).new.inc();
         self.sched
             .get_sched_pool()
-            .spawn(future, CommandPri::Normal, 0)
+            .spawn(future, CommandPri::Normal, 0, TaskCategory::RawCommand)
             .map_err(|_| Error::from(ErrorInner::SchedTooBusy))
     }
 
@@ -1693,6 +1698,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
+            TaskCategory::RawCommand,
         );
 
         async move {
@@ -1827,6 +1833,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
+            TaskCategory::RawCommand,
         );
         async move {
             res.map_err(|_| Error::from(ErrorInner::SchedTooBusy))
@@ -1926,6 +1933,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
+            TaskCategory::RawCommand,
         );
 
         async move {
@@ -2443,6 +2451,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
+            TaskCategory::RawCommand,
         );
 
         async move {
@@ -2602,6 +2611,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
+            TaskCategory::RawCommand,
         );
 
         async move {
@@ -2684,6 +2694,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
+            TaskCategory::RawCommand,
         );
 
         async move {
@@ -2865,6 +2876,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .in_resource_metering_tag(resource_tag),
             priority,
             thread_rng().next_u64(),
+            TaskCategory::RawCommand,
         );
 
         async move {

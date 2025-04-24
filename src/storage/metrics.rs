@@ -620,4 +620,11 @@ lazy_static! {
     .unwrap();
     pub static ref SCHED_TXN_FILE_HISTOGRAM_VEC_STATIC: SchedTxnFileDurationVec =
         auto_flush_from!(SCHED_TXN_FILE_HISTOGRAM_VEC, SchedTxnFileDurationVec);
+
+    /// Gauge for Unified Read Pool running tasks, categorized by category.
+    pub static ref UNIFIED_READ_POOL_RUNNING_TASKS_BY_CATEGORY: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_unified_read_pool_running_tasks_by_category",
+        "The number of running tasks in the unified read pool, categorized by category",
+        &["category"]
+    ).unwrap();
 }
