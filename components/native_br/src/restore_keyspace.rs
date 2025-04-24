@@ -81,7 +81,7 @@ const REPLICAS: usize = 3; // Number of replicas for each region.
 const RESOLVE_LOCKS_BATCH_SIZE: usize = 1024;
 
 const SPLIT_REGIONS_BATCH_SIZE: usize = 256;
-const SPLIT_REGIONS_TIMEOUT_PER_KEY: Duration = Duration::from_secs(1);
+const SPLIT_REGIONS_TIMEOUT_PER_KEY: Duration = Duration::from_millis(100);
 
 pub const RESTORE_RFENGINE_CONCURRENCY: usize = 3;
 
@@ -339,14 +339,11 @@ pub fn restore_keyspace(
         cluster.truncate_ts
     );
 
-    // Pre-split & scatter target keyspace regions
+    // Pre-split & scatter target keyspace regions.
     reporter.report_step(RestoreStep::SplitRegions);
-    if inplace_restore {
-        cluster.split_regions_for_inplace_restore(&config, runtime)?;
-    } else {
-        cluster.split_regions_for_outplace_restore(&config, runtime)?;
-    }
+    cluster.pre_split_and_scatter_regions(&config, runtime)?;
 
+    // Restore snapshot.
     let mut success_ranges = MergeRanges::default();
     let mut retry = 0;
     let mut bo = ExponentialBackoff::new(
@@ -1886,52 +1883,7 @@ impl BackupCluster {
         Self::align_target_regions_impl(&self.sorted_shards, &self.shards, sorted_target_regions)
     }
 
-    fn split_regions_for_outplace_restore(
-        &self,
-        config: &RestoreConfig,
-        runtime: &Runtime,
-    ) -> Result<()> {
-        let (target_keyspace_start, target_keyspace_end) =
-            ApiV2::get_keyspace_range_by_id(self.target_keyspace_id);
-
-        let target_regions = runtime.block_on(get_target_regions_with_retry(
-            self.pd_client.as_ref(),
-            &target_keyspace_start,
-            &target_keyspace_end,
-            config.timeout_restore_snapshot.0,
-        ))?;
-        let existed_keys: HashSet<Vec<u8>> = target_regions
-            .into_iter()
-            .skip(1)
-            .map(|r| r.raw_start)
-            .collect();
-
-        let mut coarse_split_keys =
-            Vec::with_capacity(self.sorted_shards.len() / config.coarse_split_regions_factor);
-        let mut split_keys = Vec::with_capacity(self.sorted_shards.len() - 1);
-        for (idx, &shard_id) in self.sorted_shards.iter().enumerate().skip(1) {
-            let shard = self.get_shard(shard_id).unwrap();
-            let split_key = [target_keyspace_start.clone(), shard.inner_start().to_vec()].concat();
-            if existed_keys.contains(&split_key) {
-                continue;
-            }
-
-            if idx % config.coarse_split_regions_factor == 0 {
-                coarse_split_keys.push(split_key);
-            } else {
-                split_keys.push(split_key);
-            }
-        }
-
-        self.split_regions_for_keys(
-            coarse_split_keys,
-            split_keys,
-            config.timeout_split_regions.0,
-            runtime,
-        )
-    }
-
-    fn split_regions_for_inplace_restore(
+    fn pre_split_and_scatter_regions(
         &self,
         config: &RestoreConfig,
         runtime: &Runtime,
@@ -1946,24 +1898,16 @@ impl BackupCluster {
         ))?;
         let aligned_regions = self.align_target_regions(target_regions);
 
-        let coarse_factor =
-            (config.coarse_split_regions_factor / config.split_regions_factor).max(1);
         let mut coarse_split_keys =
             Vec::with_capacity(self.sorted_shards.len() / config.coarse_split_regions_factor);
-        let mut split_keys =
-            Vec::with_capacity(self.sorted_shards.len() / config.split_regions_factor);
+        let mut split_keys = Vec::with_capacity(self.sorted_shards.len() - 1);
         for r in aligned_regions {
-            for (idx, shards) in r
-                .backup_shards_id
-                .chunks(config.split_regions_factor)
-                .enumerate()
-                .skip(1)
-            {
-                let shard = self.get_shard(shards[0]).unwrap();
+            for (idx, &shard_id) in r.backup_shards_id.iter().enumerate().skip(1) {
+                let shard = self.get_shard(shard_id).unwrap();
                 let split_key =
                     [target_keyspace_start.clone(), shard.inner_start().to_vec()].concat();
 
-                if idx % coarse_factor == 0 {
+                if idx % config.coarse_split_regions_factor == 0 {
                     coarse_split_keys.push(split_key);
                 } else {
                     split_keys.push(split_key);
@@ -1987,11 +1931,11 @@ impl BackupCluster {
         runtime: &Runtime,
     ) -> Result<()> {
         if !coarse_split_keys.is_empty() {
-            info!("{} coarse split regions", self.tag(); "keys" => ?coarse_split_keys);
+            debug!("{} coarse split regions", self.tag(); "keys" => ?coarse_split_keys);
             self.split_regions_with_retry(coarse_split_keys, true, timeout, runtime)?;
         }
         if !split_keys.is_empty() {
-            info!("{} split regions", self.tag(); "keys" => ?split_keys);
+            debug!("{} split regions", self.tag(); "keys" => ?split_keys);
             self.split_regions_with_retry(split_keys, false, timeout, runtime)?;
         }
         Ok(())

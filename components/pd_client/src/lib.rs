@@ -684,7 +684,7 @@ fn check_update_service_safe_point_resp(
 
 // It's a empirical value that split regions with 256 keys cost 10s, 39ms for
 // each.
-const SPLIT_REGIONS_REQUEST_TIMEOUT_PER_KEY: Duration = Duration::from_millis(50); // 50ms
+const SPLIT_REGIONS_REQUEST_TIMEOUT_PER_KEY: Duration = Duration::from_millis(50);
 
 fn request_timeout_for_split_regions(keys_count: usize) -> Duration {
     (SPLIT_REGIONS_REQUEST_TIMEOUT_PER_KEY * keys_count as u32)

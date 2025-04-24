@@ -501,13 +501,8 @@ pub struct RestoreConfig {
     pub timeout_pd_control: ReadableDuration,
     /// Concurrency on number of TiKV stores when perform restoration.
     pub store_concurrency: usize,
-
-    /// Split regions when the target region cover more than the factor * number
-    /// of regions in backup.
-    pub split_regions_factor: usize,
     /// Coarse split regions when the target region cover more than the factor *
-    /// number of regions in backup. Should be multiple of
-    /// `split_regions_factor`.
+    /// number of regions in backup.
     pub coarse_split_regions_factor: usize,
 }
 
@@ -528,8 +523,7 @@ impl Default for RestoreConfig {
             tolerate_err: 0,
             strict_tolerate: false,
             store_concurrency: RESTORE_RFENGINE_CONCURRENCY,
-            split_regions_factor: 4,
-            coarse_split_regions_factor: 64, // It's 32 GiB when region size is 512 MiB.
+            coarse_split_regions_factor: 64, // It's about 32 GiB when region size is 500 MiB.
         }
     }
 }
