@@ -38,7 +38,7 @@ use hyper::{
 };
 use kvengine::{
     dfs::{DFSConfig, FileType},
-    Shard, ShardStats, GLOBAL_SHARD_END_KEY,
+    IdVer, Shard, ShardStats, ShardTag, GLOBAL_SHARD_END_KEY,
 };
 use kvproto::{coprocessor::DelegateResponse, raft_serverpb::StoreIdent};
 use online_config::OnlineConfig;
@@ -74,6 +74,7 @@ use tikv_util::{
     codec::bytes::decode_bytes,
     config::ReadableSize,
     future::paired_future_callback,
+    http::{HeaderExt, CONTENT_TYPE_PROTOBUF},
     logger::set_log_level,
     metrics::{dump, dump_to},
     sys::thread::ThreadBuildWrapper,
@@ -103,6 +104,9 @@ static MISSING_NAME: &[u8] = b"Missing param name";
 static MISSING_ACTIONS: &[u8] = b"Missing param actions";
 #[cfg(feature = "failpoints")]
 static FAIL_POINTS_REQUEST_PATH: &str = "/fail";
+
+const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(600);
+const SERVER_TCP_KEEPALIVE: Duration = Duration::from_secs(120);
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -792,11 +796,11 @@ impl StatusServer {
         engine: kvengine::Engine,
     ) -> hyper::Result<Response<Body>> {
         let cs = Self::get_change_set_request(req).await?;
-        let shard_id = cs.get_shard_id();
-        info!("[{}] receive ingest_files request: {:?}", shard_id, cs);
+        let tag = tag_from_cs(&engine, &cs);
+        info!("[{}] receive ingest_files request: {:?}", tag, cs);
 
         if let Err(errpb) = check_available_space(&engine) {
-            warn!("[{}] reject ingest files, low space", shard_id);
+            warn!("[{}] reject ingest files, low space", tag);
             return Ok(make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 errpb.write_to_bytes().unwrap(),
@@ -815,7 +819,7 @@ impl StatusServer {
         let res = match fut.await {
             Ok(res) => res,
             Err(e) => {
-                let err_msg = format!("{} ingest_files channel error: {:?}", shard_id, e);
+                let err_msg = format!("{} ingest_files channel error: {:?}", tag, e);
                 error!("{}", err_msg);
                 // Return "not leader" to let callers retry.
                 let mut errpb = kvproto::errorpb::Error::default();
@@ -830,7 +834,7 @@ impl StatusServer {
         if res.response.get_header().has_error() {
             error!(
                 "{} ingest_files error: {:?}",
-                shard_id,
+                tag,
                 res.response.get_header().get_error()
             );
             let err_data = res
@@ -1035,7 +1039,9 @@ impl StatusServer {
             };
             let raft_state_last_index = old_raft_state.get_last_index();
             let raft_log_last_index = rf.get_last_index(peer_id).unwrap_or(RAFT_INIT_LOG_INDEX);
-            let last_index = std::cmp::max(raft_state_last_index, raft_log_last_index);
+            let origin_last_index = std::cmp::max(raft_state_last_index, raft_log_last_index);
+            // Add a delta to last_index 3 to replicate empty snapshot to followers.
+            let last_index = origin_last_index + 3;
             info!(
                 "unsafe_recover region: {} peer: {} truncate raft log to {}",
                 region_id, peer_id, last_index
@@ -1043,7 +1049,7 @@ impl StatusServer {
             wb.truncate_raft_log(peer_id, region_id, last_index);
 
             let raft_log_term = rf
-                .get_term(peer_id, last_index)
+                .get_term(peer_id, origin_last_index)
                 .unwrap_or(RAFT_INIT_LOG_TERM);
             let old_kv_engine_meta = match rf.get_state(peer_id, KV_ENGINE_META_KEY) {
                 Some(meta) => meta,
@@ -1470,9 +1476,20 @@ impl StatusServer {
         router: RaftRouter,
         engine: kvengine::Engine,
     ) -> hyper::Result<Response<Body>> {
+        let accept_pb = req.headers().is_accept_protobuf();
         let req = Self::get_restore_shard_request(req).await?;
+        let tag = tag_from_cs(&engine, &req.cs);
         let shard_id = req.cs.get_shard_id();
-        debug!("[{}] receive restore_shard request: {:?}", shard_id, req);
+        debug!("[{}] receive restore_shard request: {:?}", tag, req);
+
+        if let Err(errpb) = check_available_space(&engine) {
+            warn!("[{}] reject restore shard, low space", tag; "err" => ?errpb);
+            return Ok(make_errpb_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &errpb,
+                accept_pb,
+            ));
+        }
 
         let (cb, fut) = paired_future_callback();
         let callback = Callback::write(Box::new(move |res| {
@@ -1497,16 +1514,13 @@ impl StatusServer {
         if res.response.get_header().has_error() {
             error!(
                 "{} restore_shard error: {:?}",
-                shard_id,
+                tag,
                 res.response.get_header().get_error()
             );
-            Ok(make_response(
+            Ok(make_errpb_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                res.response
-                    .get_header()
-                    .get_error()
-                    .get_message()
-                    .to_string(),
+                res.response.get_header().get_error(),
+                accept_pb,
             ))
         } else {
             let stat = engine.get_shard_stat(shard_id);
@@ -2092,10 +2106,14 @@ impl StatusServer {
     pub fn start(&mut self, status_addr: String) -> Result<()> {
         let addr = SocketAddr::from_str(&status_addr)?;
 
-        let incoming = {
+        let mut incoming = {
             let _enter = self.thread_pool.enter();
             AddrIncoming::bind(&addr)
         }?;
+
+        incoming.set_keepalive(Some(SERVER_TCP_KEEPALIVE));
+        incoming.set_nodelay(true);
+
         self.addr = Some(incoming.local_addr());
         if !self.security_config.cert_path.is_empty()
             && !self.security_config.key_path.is_empty()
@@ -2110,10 +2128,11 @@ impl StatusServer {
             }
             let acceptor = acceptor.build();
             let tls_incoming = tls_incoming(acceptor, incoming);
-            let server = Server::builder(tls_incoming);
+            let server =
+                Server::builder(tls_incoming).http1_header_read_timeout(SERVER_READ_TIMEOUT);
             self.start_serve(server);
         } else {
-            let server = Server::builder(incoming);
+            let server = Server::builder(incoming).http1_header_read_timeout(SERVER_READ_TIMEOUT);
             self.start_serve(server);
         }
         Ok(())
@@ -2357,6 +2376,22 @@ where
         .unwrap()
 }
 
+fn make_errpb_response(
+    status_code: StatusCode,
+    errpb: &kvproto::errorpb::Error,
+    accept_pb: bool,
+) -> Response<Body> {
+    if !accept_pb {
+        make_response(status_code, errpb.get_message().to_string())
+    } else {
+        Response::builder()
+            .status(status_code)
+            .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+            .body(errpb.write_to_bytes().unwrap().into())
+            .unwrap()
+    }
+}
+
 fn check_available_space(
     engine: &kvengine::Engine,
 ) -> std::result::Result<(), kvproto::errorpb::Error> {
@@ -2397,4 +2432,11 @@ pub struct TruncateTsConfig {
     pub cluster_id: u64,
     pub ts: u64,
     pub range: Option<(Vec<u8>, Vec<u8>)>, // None means apply to all keyspaces.
+}
+
+fn tag_from_cs(engine: &kvengine::Engine, cs: &kvenginepb::ChangeSet) -> ShardTag {
+    ShardTag::new(
+        engine.get_engine_id(),
+        IdVer::new(cs.shard_id, cs.shard_ver),
+    )
 }

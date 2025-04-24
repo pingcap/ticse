@@ -85,10 +85,7 @@ use tikv_util::{
     config::{ensure_dir_exist, ReadableDuration, ReadableSize, VersionTrack},
     get_panic_region_count, mpsc,
     quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
-    sys::{
-        disk::get_disk_capacity, register_memory_usage_high_water, thread::ThreadBuildWrapper,
-        SysQuota,
-    },
+    sys::{register_memory_usage_high_water, thread::ThreadBuildWrapper, SysQuota},
     thread_group::GroupProperties,
     time::{Duration, Instant, Monitor},
     worker::{Builder as WorkerBuilder, LazyWorker, Worker},
@@ -115,6 +112,9 @@ const ZSTD_COMPRESSION_LEVEL_FOR_LOCAL: &str = "3";
 const PD_CLIENT_RETRY_COUNT: usize = 10;
 const ENV_K8S_HOST: &str = "KUBERNETES_SERVICE_HOST";
 const K8S_MIN_DISK_CAPACITY: u64 = ReadableSize::gb(50).0;
+
+const BLACKLIST_KEYSPACE_FILE: &str = "blacklist_keyspace.json";
+const WHITELIST_KEYSPACE_FILE: &str = "whitelist_keyspace.json";
 
 /// A complete TiKV server.
 pub struct TikvServer {
@@ -723,6 +723,7 @@ impl TikvServer {
             self.config.kvengine.remote_worker_addr.clone(),
             self.config.kvengine.remote_coprocessor_addr.clone(),
             self.config.kvengine.remote_coprocessor_min_blocks_size,
+            self.config.kvengine.remote_coprocessor_num_ranges,
         );
         // Create server
         let server = Server::new(
@@ -781,6 +782,7 @@ impl TikvServer {
         node.start(
             self.raw_engines.clone(),
             Box::new(server.transport()),
+            Box::new(server.transport_idle()),
             pd_worker,
             engines.store_meta.take().unwrap(),
             self.coprocessor_host.clone().unwrap(),
@@ -1197,8 +1199,11 @@ impl TikvServer {
             return;
         }
         let data_path = PathBuf::from(data_dir);
-        match get_disk_capacity(&data_path) {
-            Ok(cap) => {
+        match fs2::statvfs(&data_path) {
+            Ok(stats) => {
+                let cap = stats.total_space();
+                info!("capacity of data dir: {}, available: {}", cap, stats.available_space();
+                    "path" => data_path.display());
                 if cap < K8S_MIN_DISK_CAPACITY {
                     fatal!(
                         "insufficient disk space for k8s deploy, at least {} bytes required, but got {} bytes",
@@ -1301,12 +1306,54 @@ fn load_black_list(conf: &TikvConfig) -> Option<BlackList> {
     black_list_conf
         .keyspace_ids
         .extend_from_slice(&recovery_black_list);
+
+    // Load additional keyspace list from blacklist file.
+    black_list_conf
+        .keyspace_ids
+        .extend(load_keyspace_list(conf, BLACKLIST_KEYSPACE_FILE));
     black_list_conf.keyspace_ids.sort();
     black_list_conf.keyspace_ids.dedup();
+    // Load additional keyspace list from whitelist file, and remove the keyspace
+    // ids in blacklist.
+    // NOTE: The keyspace ids in whitelist has higher priority than the keyspace ids
+    // in blacklist.
+    let whitelist_keyspace_ids = load_keyspace_list(conf, WHITELIST_KEYSPACE_FILE);
+    black_list_conf
+        .keyspace_ids
+        .retain(|id| !whitelist_keyspace_ids.contains(id));
+
+    info!(
+        "load_black_list, keyspace_id count: {}, region_id count: {}, keyspace_ids: {:?} region_ids: {:?}",
+        black_list_conf.keyspace_ids.len(),
+        black_list_conf.region_ids.len(),
+        black_list_conf.keyspace_ids,
+        black_list_conf.region_ids
+    );
     Some(BlackList::new(
         black_list_conf.keyspace_ids,
         black_list_conf.region_ids,
     ))
+}
+
+fn load_keyspace_list(conf: &TikvConfig, file_name: &str) -> Vec<u32> {
+    let path = PathBuf::from(&conf.storage.data_dir).join(file_name);
+    if !path.exists() {
+        return vec![];
+    }
+    if let Ok(data) = fs::read(&path) {
+        return match serde_json::from_slice::<Vec<u32>>(&data) {
+            Ok(keyspace_ids) => keyspace_ids,
+            Err(err) => {
+                error!(
+                    "failed to load additional keyspace list file {:?} {:?}",
+                    path.display(),
+                    err
+                );
+                vec![]
+            }
+        };
+    }
+    vec![]
 }
 
 fn _get_store_regions(
