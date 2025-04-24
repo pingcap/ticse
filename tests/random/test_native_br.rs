@@ -90,8 +90,7 @@ pub(crate) fn spawn_backup(
             //    keyspaces are never restored.
             let keyspace_id = {
                 let mut rng = rand::thread_rng();
-                let keyspace_id = keyspace_manager.get_uniform_random_keyspace(&mut rng);
-                keyspace_id
+                keyspace_manager.get_uniform_random_keyspace(&mut rng)
             };
 
             let lock = keyspace_manager.get_keyspace_lock(keyspace_id);
