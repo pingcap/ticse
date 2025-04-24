@@ -56,8 +56,6 @@ use super::*;
 pub const INIT_EPOCH_CONF_VER: u64 = 1;
 pub const INIT_EPOCH_VER: u64 = 1;
 
-const LEADER_CHANGE_RETRY: usize = 10; // Ref: pd_client::LEADER_CHANGE_RETRY.
-
 struct Store {
     store: metapb::Store,
     region_ids: HashSet<u64>,
@@ -1804,7 +1802,12 @@ impl PdClient for TestPdClient {
     // The number of returned region_ids would be less then number of keys.
     // Since split_regions is not an atomic operation, a latter splitted region
     // would has the same region id with a former one.
-    fn split_regions(&self, keys: Vec<Vec<u8>>) -> BoxFuture<'_, Result<Vec<u64>>> {
+    fn split_regions_opt(
+        &self,
+        keys: Vec<Vec<u8>>,
+        _request_timeout: Duration,
+        retry_limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<u64>>> {
         let mut keys_set: HashSet<Vec<u8>> = HashSet::from_iter(keys);
         let mut region_ids: HashSet<u64> = HashSet::default();
 
@@ -1812,7 +1815,7 @@ impl PdClient for TestPdClient {
         let start = Instant::now_coarse();
         let mut retry = 0;
         Box::pin(async move {
-            while !keys_set.is_empty() && retry < LEADER_CHANGE_RETRY {
+            while !keys_set.is_empty() && retry < retry_limit {
                 retry += 1;
                 let mut region_map: HashMap<
                     u64, // region_id
