@@ -252,8 +252,10 @@ impl ColumnarReader for ColumnarTableReader {
                 }
                 total_read_row += read_row;
             } else {
-                let (handle_read_row, handle_is_skipped, _) =
-                    self.handle_reader.read(&mut block.handles, limit).await?;
+                let (handle_read_row, handle_is_skipped, _) = self
+                    .handle_reader
+                    .read(&mut block.handles, read_row)
+                    .await?;
                 assert_eq!(
                     read_row,
                     handle_read_row,
@@ -269,7 +271,7 @@ impl ColumnarReader for ColumnarTableReader {
                 assert!(!handle_is_skipped);
                 for (i, col) in self.columns_readers.iter_mut().enumerate() {
                     let (col_read_row, col_is_skipped, _) =
-                        col.read(&mut block.columns[i], limit).await?;
+                        col.read(&mut block.columns[i], read_row).await?;
                     assert_eq!(
                         read_row,
                         col_read_row,
