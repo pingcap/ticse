@@ -333,9 +333,23 @@ impl Dispatcher {
                     self.scheduler.clone(),
                     self.checkpoint_store.clone(),
                 );
-                std::thread::spawn(move || {
-                    worker.run();
-                });
+                // TODO: make code better
+                loop {
+                    match std::thread::Builder::new().spawn(move || {
+                        worker.run();
+                    }) {
+                        Ok(_) => {}
+                        Err(ref err) if err.kind() == ErrorKind::WouldBlock => {
+                            if !stuck {
+                                warn!("dispatcher meet WouldBlock error");
+                            }
+                            sleep(Duration::from_millis(100));
+                        }
+                        Err(e) => {
+                            panic!("dispatcher error {:?}", e.kind());
+                        }
+                    }
+                }
                 sender
             });
         sender
@@ -550,9 +564,22 @@ impl Dispatcher {
                         self.scheduler.clone(),
                         self.checkpoint_store.clone(),
                     );
-                    std::thread::spawn(move || {
-                        worker.run();
-                    });
+                    loop {
+                        match std::thread::Builder::new().spawn(move || {
+                            worker.run();
+                        }) {
+                            Ok(_) => {}
+                            Err(ref err) if err.kind() == ErrorKind::WouldBlock => {
+                                if !stuck {
+                                    warn!("dispatcher meet WouldBlock error");
+                                }
+                                sleep(Duration::from_millis(100));
+                            }
+                            Err(e) => {
+                                panic!("dispatcher error {:?}", e.kind());
+                            }
+                        }
+                    }
                     sender
                 });
 

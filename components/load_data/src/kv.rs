@@ -57,30 +57,43 @@ impl KvPairsReader {
     ) -> Self {
         let (buf_tx, buf_rx) = bounded(0);
 
-        thread::spawn(move || {
-            let mut compressed_size_buf = [0u8; 4];
-            let mut compressed_buf: Vec<u8> = vec![];
-            loop {
-                if let Err(err) = reader.read_exact(&mut compressed_size_buf[..]) {
-                    if err.kind() != ErrorKind::UnexpectedEof {
-                        let _ = buf_tx.send(Err(Error::IoError(err)));
+        loop {
+            match std::thread::Builder::new().stack_size(4096).spawn({
+                let mut compressed_size_buf = [0u8; 4];
+                let mut compressed_buf: Vec<u8> = vec![];
+                loop {
+                    if let Err(err) = reader.read_exact(&mut compressed_size_buf[..]) {
+                        if err.kind() != ErrorKind::UnexpectedEof {
+                            let _ = buf_tx.send(Err(Error::IoError(err)));
+                        }
+                        return;
                     }
-                    return;
-                }
 
-                let compressed_size = u32::from_le_bytes(compressed_size_buf) as usize;
-                compressed_buf.resize(compressed_size, 0);
-                if let Err(err) = reader.read_exact(&mut compressed_buf) {
-                    let _ = buf_tx.send(Err(Error::IoError(err)));
-                    return;
-                }
-                let buf = decompress_lz4(&compressed_buf[0..compressed_size]).unwrap();
+                    let compressed_size = u32::from_le_bytes(compressed_size_buf) as usize;
+                    compressed_buf.resize(compressed_size, 0);
+                    if let Err(err) = reader.read_exact(&mut compressed_buf) {
+                        let _ = buf_tx.send(Err(Error::IoError(err)));
+                        return;
+                    }
+                    let buf = decompress_lz4(&compressed_buf[0..compressed_size]).unwrap();
 
-                if buf_tx.send(Ok(buf)).is_err() {
-                    return;
+                    if buf_tx.send(Ok(buf)).is_err() {
+                        return;
+                    }
+                }
+            }) {
+                Ok(_) => {}
+                Err(ref err) if err.kind() == ErrorKind::WouldBlock => {
+                    if !stuck {
+                        warn!("KVPairsReader meet WouldBlock error");
+                    }
+                    sleep(Duration::from_millis(100));
+                }
+                Err(e) => {
+                    panic!("KVPairsReader error {:?}", e.kind());
                 }
             }
-        });
+        }
 
         Self {
             key_buf_len: 0,
