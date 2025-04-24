@@ -10,6 +10,7 @@ use futures_util::{
     io::AsyncRead,
     task::{Context, Poll},
 };
+use tokio::io::ReadBuf;
 use kvproto::encryptionpb::EncryptionMethod;
 use openssl::symm::{Cipher as OCipher, Crypter as OCrypter, Mode};
 use tikv_util::box_err;
@@ -64,6 +65,17 @@ impl<R: AsyncRead + Unpin> AsyncRead for EncrypterReader<R> {
     }
 }
 
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for EncrypterReader<R> {
+    #[inline]
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<IoResult<()>> {
+        unsafe { self.map_unchecked_mut(|r| &mut r.0) }.poll_read(cx, buf)
+    }
+}
+
 /// Decrypt content as data being read.
 pub struct DecrypterReader<R>(CrypterReader<R>);
 
@@ -108,6 +120,18 @@ impl<R: AsyncRead + Unpin> AsyncRead for DecrypterReader<R> {
         unsafe { self.map_unchecked_mut(|r| &mut r.0) }.poll_read(cx, buf)
     }
 }
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for DecrypterReader<R> {
+    #[inline]
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<IoResult<()>> {
+        unsafe { self.map_unchecked_mut(|r| &mut r.0) }.poll_read(cx, buf)
+    }
+}
+
 
 /// Encrypt content as data being written.
 pub struct EncrypterWriter<W>(CrypterWriter<W>);
@@ -287,6 +311,34 @@ impl<R: AsyncRead + Unpin> AsyncRead for CrypterReader<R> {
             }
         }
         Poll::Ready(Ok(read_count))
+    }
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for CrypterReader<R> {
+    #[inline]
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<IoResult<()>> {
+        let inner = Pin::into_inner(self);
+
+        let poll = Pin::new(&mut inner.reader).poll_read(cx, buf);
+
+        match poll {
+            Poll::Ready(Ok(())) => {
+                let filled = buf.filled_mut();
+                if !filled.is_empty() {
+                    if let Some(crypter) = inner.crypter.as_mut() {
+                        if let Err(e) = crypter.do_crypter_in_place(filled) {
+                            return Poll::Ready(Err(e));
+                        }
+                    }
+                }
+                Poll::Ready(Ok(()))
+            }
+            _ => poll,
+        }
     }
 }
 

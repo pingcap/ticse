@@ -14,6 +14,7 @@ use std::{
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut, Bytes};
 use encryption::{DecrypterReader, EncrypterWriter, Iv};
+use futures::executor::{block_on, ThreadPoolBuilder};
 use http::Request;
 use hyper::Body;
 use keys::next_key;
@@ -1395,7 +1396,7 @@ impl BuildingWorker {
         let start = Instant::now();
         let count = 64;
         loop {
-            match futures::executor::block_on(self.ctx.pd.batch_get_tso(count as u32)) {
+            match block_on(self.ctx.pd.batch_get_tso(count as u32)) {
                 Ok(ts) => {
                     let last = ts.into_inner();
                     let first = last - count as u64 + 1;
@@ -1795,8 +1796,15 @@ pub fn build_readers(
 ) -> Vec<KvPairsReader> {
     let table_prefix_offset = KEYSPACE_PREFIX_LEN - task_ctx.inner_key_off.unwrap();
     let mut readers = Vec::with_capacity(file_metas.len());
+    let pool_size = (file_metas.len() / 10).min(100);
+
+    let thread_pool = ThreadPoolBuilder::new()
+        .pool_size(pool_size)
+        .stack_size(4096)
+        .create()
+        .unwrap();
     for file_meta in file_metas {
-        let file = File::open(file_meta.file_path).unwrap();
+        let file = block_on(tokio::fs::File::open(file_meta.file_path)).unwrap();
         let (method, key) = if let Some(key) = &task_ctx.encryption_key {
             (EncryptionMethod::Aes256Ctr, key.current_key.as_slice())
         } else {
@@ -1810,6 +1818,7 @@ pub fn build_readers(
         } else {
             Iv::Empty
         };
+
         let decrypter_reader = DecrypterReader::new(file, method, key, iv).unwrap();
 
         let lower_bound_suffix = if !lower_bound.is_empty() && lower_bound > file_meta.first_key {
@@ -1830,6 +1839,7 @@ pub fn build_readers(
             lower_bound_suffix,
             upper_bound_suffix,
             table_prefix_offset,
+            thread_pool.clone(),
         );
         readers.push(reader);
     }

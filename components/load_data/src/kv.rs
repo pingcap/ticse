@@ -1,21 +1,14 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    fs::File,
-    io::{ErrorKind, Read},
-};
-
 use bytes::Bytes;
 use encryption::DecrypterReader;
+use futures::executor::{block_on, ThreadPool};
 use rfengine::decompress_lz4;
 use serde_derive::{Deserialize, Serialize};
 use tidb_query_datatype::codec::table::{TABLE_PREFIX_KEY_LEN, TABLE_PREFIX_LEN};
-use tikv_util::mpsc::{bounded, Receiver};
+use tokio::{fs::File, io::{ErrorKind, AsyncReadExt}};
 
-use crate::{
-    dispatcher::spawn_thread,
-    error::{Error, Result},
-};
+use crate::error::{Error, Result};
 
 const MAX_DUP_SIZE: usize = 64 * 1024 * 1024;
 
@@ -41,7 +34,7 @@ pub struct KvPairsReader {
     buf: Vec<u8>,
     offset: usize,
     next_offset: usize,
-    buf_rx: Receiver<Result<Vec<u8>>>,
+    buf_rx: async_channel::Receiver<Result<Vec<u8>>>,
     key_comm_prefix_len: usize,
     lower_bound_suffix: Vec<u8>,
     upper_bound_suffix: Vec<u8>,
@@ -56,37 +49,34 @@ impl KvPairsReader {
         lower_bound_suffix: Vec<u8>,
         upper_bound_suffix: Vec<u8>,
         table_prefix_offset: usize,
+        thread_pool: ThreadPool,
     ) -> Self {
-        let (buf_tx, buf_rx) = bounded(0);
+        let (buf_tx, buf_rx) = async_channel::bounded(0);
 
-        spawn_thread(
-            move || {
-                let mut compressed_size_buf = [0u8; 4];
-                let mut compressed_buf: Vec<u8> = vec![];
-                loop {
-                    if let Err(err) = reader.read_exact(&mut compressed_size_buf[..]) {
-                        if err.kind() != ErrorKind::UnexpectedEof {
-                            let _ = buf_tx.send(Err(Error::IoError(err)));
-                        }
-                        return;
+        thread_pool.spawn_ok(async move {
+            let mut compressed_size_buf = [0u8; 4];
+            let mut compressed_buf: Vec<u8> = vec![];
+            loop {
+                if let Err(err) = reader.read_exact(&mut compressed_size_buf[..]).await {
+                    if err.kind() != ErrorKind::UnexpectedEof {
+                        let _ = buf_tx.send(Err(Error::IoError(err))).await;
                     }
-
-                    let compressed_size = u32::from_le_bytes(compressed_size_buf) as usize;
-                    compressed_buf.resize(compressed_size, 0);
-                    if let Err(err) = reader.read_exact(&mut compressed_buf) {
-                        let _ = buf_tx.send(Err(Error::IoError(err)));
-                        return;
-                    }
-                    let buf = decompress_lz4(&compressed_buf[0..compressed_size]).unwrap();
-
-                    if buf_tx.send(Ok(buf)).is_err() {
-                        return;
-                    }
+                    return;
                 }
-            },
-            "filed_reader",
-            4096,
-        );
+
+                let compressed_size = u32::from_le_bytes(compressed_size_buf) as usize;
+                compressed_buf.resize(compressed_size, 0);
+                if let Err(err) = reader.read_exact(&mut compressed_buf).await {
+                    let _ = buf_tx.send(Err(Error::IoError(err))).await;
+                    return;
+                }
+                let buf = decompress_lz4(&compressed_buf[0..compressed_size]).unwrap();
+
+                if buf_tx.send(Ok(buf)).await.is_err() {
+                    return;
+                }
+            }
+        });
 
         Self {
             key_buf_len: 0,
@@ -154,7 +144,7 @@ impl KvPairsReader {
 
         self.offset = self.next_offset;
         if self.offset == self.buf.len() {
-            let buf = self.buf_rx.recv().unwrap();
+            let buf = block_on(self.buf_rx.recv()).unwrap();
             match buf {
                 Ok(buf) => {
                     self.buf = buf;
