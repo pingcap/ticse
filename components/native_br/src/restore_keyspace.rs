@@ -1909,14 +1909,14 @@ impl BackupCluster {
         let mut coarse_split_keys =
             Vec::with_capacity(self.sorted_shards.len() / config.coarse_split_regions_factor);
         let mut split_keys = Vec::with_capacity(self.sorted_shards.len() - 1);
-        for (idx, &shard_id) in self.sorted_shards.iter().skip(1).enumerate() {
+        for (idx, &shard_id) in self.sorted_shards.iter().enumerate().skip(1) {
             let shard = self.get_shard(shard_id).unwrap();
             let split_key = [target_keyspace_start.clone(), shard.inner_start().to_vec()].concat();
             if existed_keys.contains(&split_key) {
                 continue;
             }
 
-            if idx + 1 % config.coarse_split_regions_factor == 0 {
+            if idx % config.coarse_split_regions_factor == 0 {
                 coarse_split_keys.push(split_key);
             } else {
                 split_keys.push(split_key);
@@ -1956,14 +1956,14 @@ impl BackupCluster {
             for (idx, shards) in r
                 .backup_shards_id
                 .chunks(config.split_regions_factor)
-                .skip(1)
                 .enumerate()
+                .skip(1)
             {
                 let shard = self.get_shard(shards[0]).unwrap();
                 let split_key =
                     [target_keyspace_start.clone(), shard.inner_start().to_vec()].concat();
 
-                if idx + 1 % coarse_factor == 0 {
+                if idx % coarse_factor == 0 {
                     coarse_split_keys.push(split_key);
                 } else {
                     split_keys.push(split_key);
