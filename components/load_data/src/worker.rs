@@ -1796,7 +1796,7 @@ pub fn build_readers(
 ) -> Vec<KvPairsReader> {
     let table_prefix_offset = KEYSPACE_PREFIX_LEN - task_ctx.inner_key_off.unwrap();
     let mut readers = Vec::with_capacity(file_metas.len());
-    let pool_size = (file_metas.len() / 10).min(100);
+    let pool_size = (file_metas.len() / 10 + 1).min(100);
 
     let thread_pool = ThreadPoolBuilder::new()
         .pool_size(pool_size)
