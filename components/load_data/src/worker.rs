@@ -44,6 +44,7 @@ use tikv_util::{
 
 use crate::{
     checkpoint::{FileMeta, LocalFileCheckpointStorage},
+    dispatcher::spawn_thread,
     error::{Error, Result},
     kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta},
     metrics::{
@@ -811,8 +812,8 @@ impl KvPairsWorker {
         let in_mem_size = self.in_mem_size;
         self.in_mem_size = 0;
         self.l0_file_idx += 1;
-        loop {
-            match std::thread::Builder::new().spawn(move || {
+        spawn_thread(
+            move || {
                 let task_id = task_ctx.task_id.clone();
                 let start = Instant::now();
                 match flush_l0_file_to_local(kv_pairs, task_ctx, file_path.clone(), batch_size) {
@@ -843,19 +844,10 @@ impl KvPairsWorker {
                     file_idx,
                     start.saturating_elapsed(),
                 );
-            }) {
-                Ok(_) => {}
-                Err(ref err) if err.kind() == ErrorKind::WouldBlock => {
-                    if !stuck {
-                        warn!("{} worker-{} meet WouldBlock error", task_id, worker_id);
-                    }
-                    sleep(Duration::from_millis(100));
-                }
-                Err(e) => {
-                    panic!("{} worker-{} error {:?}", task_id, worker_id, e.kind());
-                }
-            }
-        }
+            },
+            "flush_l0_thread",
+            4096,
+        );
     }
 
     fn flush_batches(
@@ -873,8 +865,8 @@ impl KvPairsWorker {
         let worker_id = self.worker_id;
 
         self.l1_file_idx += 1;
-        loop {
-            match std::thread::Builder::new().spawn(move || {
+        spawn_thread(
+            move || {
                 let first_batch = &batches[0];
                 let first_key_len = (&first_batch[0..]).get_u16_le();
                 let first_key = first_batch[2..2 + first_key_len as usize].to_vec();
@@ -902,19 +894,10 @@ impl KvPairsWorker {
                     file_idx,
                     start.saturating_elapsed(),
                 );
-            }) {
-                Ok(_) => {}
-                Err(ref err) if err.kind() == ErrorKind::WouldBlock => {
-                    if !stuck {
-                        warn!("{} worker-{} meet WouldBlock error", task_id, worker_id);
-                    }
-                    sleep(Duration::from_millis(100));
-                }
-                Err(e) => {
-                    panic!("{} worker-{} error {:?}", task_id, worker_id, e.kind());
-                }
-            }
-        }
+            },
+            "flush_l1_thread",
+            4096,
+        );
     }
 
     fn read_batch(

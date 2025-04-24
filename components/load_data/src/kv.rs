@@ -3,7 +3,6 @@
 use std::{
     fs::File,
     io::{ErrorKind, Read},
-    thread,
 };
 
 use bytes::Bytes;
@@ -13,7 +12,10 @@ use serde_derive::{Deserialize, Serialize};
 use tidb_query_datatype::codec::table::{TABLE_PREFIX_KEY_LEN, TABLE_PREFIX_LEN};
 use tikv_util::mpsc::{bounded, Receiver};
 
-use crate::error::{Error, Result};
+use crate::{
+    dispatcher::spawn_thread,
+    error::{Error, Result},
+};
 
 const MAX_DUP_SIZE: usize = 64 * 1024 * 1024;
 
@@ -57,8 +59,8 @@ impl KvPairsReader {
     ) -> Self {
         let (buf_tx, buf_rx) = bounded(0);
 
-        loop {
-            match std::thread::Builder::new().stack_size(4096).spawn({
+        spawn_thread(
+            move || {
                 let mut compressed_size_buf = [0u8; 4];
                 let mut compressed_buf: Vec<u8> = vec![];
                 loop {
@@ -81,19 +83,10 @@ impl KvPairsReader {
                         return;
                     }
                 }
-            }) {
-                Ok(_) => {}
-                Err(ref err) if err.kind() == ErrorKind::WouldBlock => {
-                    if !stuck {
-                        warn!("KVPairsReader meet WouldBlock error");
-                    }
-                    sleep(Duration::from_millis(100));
-                }
-                Err(e) => {
-                    panic!("KVPairsReader error {:?}", e.kind());
-                }
-            }
-        }
+            },
+            "filed_reader",
+            4096,
+        );
 
         Self {
             key_buf_len: 0,
