@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    cmp,
+    cmp::{self, Reverse},
     collections::{HashMap, HashSet},
     default::Default,
     fmt, mem,
@@ -46,6 +46,7 @@ use tempdir::TempDir;
 use tikv::{config::TikvConfig, storage::mvcc::Key};
 use tikv_util::{box_err, box_try, merge_range::MergeRanges, mpsc, time::Instant, HandyRwLock};
 use tokio::runtime::Runtime;
+use txn_types::TimeStamp;
 
 use crate::{
     archive::{
@@ -84,6 +85,7 @@ pub struct RestoredKeyspace {
     pub ts: u64,
     pub restore_bytes: u64,
     pub tolerated_err: usize,
+    pub actually_restored_ts: TimeStamp,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -309,21 +311,37 @@ pub fn restore_keyspace(
     // This is likely to happen because the timestamp of restored data is generally
     // smaller than the GC safepoint at that time.
     reporter.report_step(RestoreStep::ResolveLocks);
-    let lock_resolver = LockResolver::new(
-        &keyspace_tag,
-        cluster.get_kvengine(),
-        RESOLVE_LOCKS_BATCH_SIZE,
-        cluster.get_shard_meta_getter(),
-    );
-    let resolved_locks = runtime.block_on(lock_resolver.resolve_locks())?;
-    cluster.add_shards_need_flush(&resolved_locks.resolved_shards);
-    step!(
-        "Keyspace {keyspace_tag} resolve {} locks / {} lock_txn_files of shards {:?} min resolved ts {:?}",
-        resolved_locks.total_normal_locks_cnt,
-        resolved_locks.total_lock_txn_files_cnt,
-        resolved_locks.resolved_shards,
-        resolved_locks.resolved_ts,
-    );
+    loop {
+        let lock_resolver = LockResolver::new(
+            &keyspace_tag,
+            cluster.get_kvengine(),
+            RESOLVE_LOCKS_BATCH_SIZE,
+            cluster.get_shard_meta_getter(),
+        );
+        let resolved_locks = runtime.block_on(lock_resolver.resolve_locks())?;
+        cluster.add_shards_need_flush(&resolved_locks.resolved_shards);
+        step!(
+            "Keyspace {keyspace_tag} resolve {} locks / {} lock_txn_files of shards {:?} min resolved ts {:?}",
+            resolved_locks.total_normal_locks_cnt,
+            resolved_locks.total_lock_txn_files_cnt,
+            resolved_locks.resolved_shards,
+            resolved_locks.resolved_ts,
+        );
+
+        if let Some(Reverse(rts)) = resolved_locks.resolved_ts {
+            if rts < cluster.truncate_ts {
+                step!(
+                    "The minimal safe resolved ts was less than truncate ts, will reset to that TS and retry resolve lock: resolved ts {}, truncate_ts {}",
+                    rts,
+                    cluster.truncate_ts
+                );
+                cluster.truncate_ts = rts;
+                cluster.reset_keyspace(cluster.keyspace_id, cluster.target_keyspace_id)?;
+                continue;
+            }
+        }
+        break;
+    }
 
     // Trigger initial flush & flush mem-table to S3
     // NOTE: `cluster.shards` is NOT available before `flush_shards` finished.
@@ -477,6 +495,7 @@ pub fn restore_keyspace(
         ts: truncate_ts,
         restore_bytes,
         tolerated_err: cluster.tolerated_err(),
+        actually_restored_ts: cluster.truncate_ts.into(),
     };
     Ok(restore_ret)
 }

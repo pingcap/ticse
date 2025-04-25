@@ -20,7 +20,7 @@ use kvengine::{
     },
     WRITE_CF,
 };
-use kvproto::metapb;
+use kvproto::{kvrpcpb::Op, metapb};
 use native_br::{
     archive, backup,
     common::now,
@@ -38,11 +38,13 @@ use security::{SecurityConfig, SecurityManager};
 use test_cloud_server::{
     client::{
         ClusterClientOptions, CommitAction, MutateOptions, RequestOptions, RequestPeerRole,
-        TxnWriteMethod,
+        TxnMutations, TxnWriteMethod,
     },
     must_wait,
     oss::prepare_dfs,
-    try_wait, ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
+    try_wait,
+    util::Mutation,
+    ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
 };
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
@@ -56,7 +58,8 @@ use tokio::runtime::Runtime;
 use txn_types::TimeStamp;
 
 use crate::{
-    alloc_node_id_vec, new_security_config, request_major_compaction, wait_for_keyspace_stats,
+    alloc_node_id_vec, new_security_config, random_value, request_major_compaction,
+    wait_for_keyspace_stats,
 };
 
 const BASIC_DATA_COUNT: usize = 10;
@@ -1645,6 +1648,114 @@ fn test_restore_keyspace_with_failed_store(
     oss.shutdown();
 }
 
+#[test]
+fn test_restore_with_unfinished_txn() {
+    test_util::init_log_for_test();
+    const KEYSPACE_ID: u32 = 1;
+    const DATA_LEN: usize = 100;
+    const VALUE_SIZE: usize = 128;
+
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("t_");
+    let s3fs = Arc::new(S3Fs::new(
+        dfs_config.prefix.clone(),
+        dfs_config.s3_endpoint.clone(),
+        dfs_config.s3_key_id.clone(),
+        dfs_config.s3_secret_key.clone(),
+        dfs_config.s3_region.clone(),
+        dfs_config.s3_bucket.clone(),
+    ));
+    let reporter = Arc::new(DummyStepReporter::default());
+    let runtime = Runtime::new().unwrap();
+
+    let nodes = alloc_node_id_vec(3);
+    let mut cluster = ServerCluster::new(nodes.clone(), |_, conf: &mut TikvConfig| {
+        conf.dfs = dfs_config.clone();
+        conf.rfengine.lightweight_backup = true;
+        conf.enable_inner_key_offset = true;
+    });
+    cluster.wait_region_replicated(&[], 3);
+    let pd_client = cluster.get_pd_client();
+    let mut client = cluster.new_client();
+    client.split_keyspace(KEYSPACE_ID);
+
+    let i_to_key = gen_keyspace_key(KEYSPACE_ID);
+    client.put_kv(0..DATA_LEN, &i_to_key, i_to_val(VALUE_SIZE));
+    client.verify_data_with_ref_store();
+    let pk = i_to_key(DATA_LEN);
+    let start_ts = client.get_ts();
+    let muts = vec![put(pk.clone(), random_value(VALUE_SIZE))];
+    let txn = TxnMutations::from_normal(muts.clone());
+    client
+        .kv_prewrite(Bytes::copy_from_slice(&pk), None, txn.clone(), start_ts)
+        .unwrap();
+    let commit_ts = client.get_ts();
+
+    let backup_config = backup::BackupConfig {
+        dfs: dfs_config.clone(),
+        tolerate_err: 1,
+        skip_keyspace_meta: true,
+        ..Default::default()
+    };
+
+    // Perform backup.
+    let backup_name = generate_backup_name();
+    std::thread::scope(|s| {
+        let backup_config = backup_config.clone();
+        let backup_name = backup_name.clone();
+        let pd_client = pd_client.clone();
+        let backup_ts = client.get_ts().into_inner();
+
+        let h = s.spawn(move || {
+            backup::backup_cluster_with_ts(
+                backup_config,
+                backup::BackupType::Lightweight,
+                backup_name,
+                pd_client.as_ref(),
+                backup_ts,
+                None,
+            )
+        });
+
+        let (_, backup_meta) = h.join().unwrap().expect("backup");
+        info!("backup cluster result: {}", backup_meta);
+    });
+    client.kv_commit(txn, start_ts, commit_ts).unwrap();
+    let origin_ref_store = client.dump_ref_store();
+
+    // Perform restore to verify backup.
+    let restore_config = RestoreConfig {
+        tolerate_err: 0,
+        strict_tolerate: true,
+        ..Default::default()
+    };
+    let res = restore_keyspace::restore_keyspace(
+        KEYSPACE_ID,
+        KEYSPACE_ID,
+        &backup_name,
+        None,
+        s3fs.clone(),
+        restore_config.clone(),
+        cluster.get_pd_client(),
+        &runtime,
+        None,
+        reporter.clone(),
+    )
+    .expect("restore");
+    info!(
+        "restore keyspace result for backup {}: {:?}",
+        backup_name, res
+    );
+    let (existed, deleted) = client
+        .verify_data_with_given_ref_store(&origin_ref_store, None, &RequestOptions::default())
+        .unwrap();
+    assert_eq!(existed, DATA_LEN);
+    assert_eq!(deleted, 0);
+    assert_eq!(res.actually_restored_ts, start_ts);
+
+    cluster.stop();
+    oss.shutdown();
+}
+
 // Stop random node when `node_id` is `None`.
 fn stop_node(cluster: &mut ServerCluster, force: bool, node_id: Option<u16>) -> u16 {
     let failed_node_id = node_id.unwrap_or_else(|| {
@@ -1780,4 +1891,12 @@ struct DummyStepReporter {}
 
 impl ReportRestoreStepTrait for DummyStepReporter {
     fn report_step(&self, _step: RestoreStep) {}
+}
+
+fn put(k: Vec<u8>, v: Vec<u8>) -> Mutation {
+    let mut m = Mutation::default();
+    m.set_op(Op::Put);
+    m.set_key(k);
+    m.set_value(v);
+    m
 }
