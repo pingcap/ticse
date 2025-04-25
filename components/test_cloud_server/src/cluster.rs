@@ -547,6 +547,7 @@ impl ServerCluster {
             .txn_file_max_chunk_size
             .and_then(|size| self.new_txn_client_helper(size));
         ClusterClient {
+            opts: options,
             pd_client: self.pd_client.clone(),
             channels: self.channels.clone(),
             region_ranges: Default::default(),
