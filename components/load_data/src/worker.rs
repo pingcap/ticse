@@ -848,7 +848,7 @@ impl KvPairsWorker {
                 );
             },
             "flush_l0_thread",
-            4096,
+            0,
         );
     }
 
@@ -898,7 +898,7 @@ impl KvPairsWorker {
                 );
             },
             "flush_l1_thread",
-            4096,
+            0,
         );
     }
 
