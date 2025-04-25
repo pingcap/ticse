@@ -65,6 +65,10 @@ impl Error {
             | Error::ClusterBootstrapped(_)
             | Error::Incompatible
             | Error::UnsafeServiceGcSafePoint { .. } => false,
+            e @ Error::SplitRegionsNotFinished { .. } => {
+                debug_assert!(false, "unreachable: {:?}", e);
+                false
+            }
         }
     }
 }
