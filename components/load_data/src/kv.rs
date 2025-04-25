@@ -1,5 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use encryption::DecrypterReader;
 use futures::executor::block_on;
@@ -9,6 +11,7 @@ use tidb_query_datatype::codec::table::{TABLE_PREFIX_KEY_LEN, TABLE_PREFIX_LEN};
 use tokio::{
     fs::File,
     io::{AsyncReadExt, ErrorKind},
+    runtime::Runtime,
 };
 
 use crate::error::{Error, Result};
@@ -52,10 +55,11 @@ impl KvPairsReader {
         lower_bound_suffix: Vec<u8>,
         upper_bound_suffix: Vec<u8>,
         table_prefix_offset: usize,
+        io_runtime: Arc<Runtime>,
     ) -> Self {
-        let (buf_tx, buf_rx) = async_channel::bounded(0);
+        let (buf_tx, buf_rx) = async_channel::bounded(1);
 
-        tokio::spawn(async move {
+        io_runtime.spawn(async move {
             let mut compressed_size_buf = [0u8; 4];
             let mut compressed_buf: Vec<u8> = vec![];
             loop {
@@ -370,7 +374,7 @@ impl MergeIterator {
 
 #[cfg(test)]
 mod tests {
-    use std::{path::PathBuf, thread::sleep, time::Duration};
+    use std::{path::PathBuf, sync::Arc, thread::sleep, time::Duration};
 
     use api_version::api_v2::KEYSPACE_PREFIX_LEN;
     use bytes::Bytes;
@@ -407,6 +411,7 @@ mod tests {
             Utc::now().timestamp_millis()
         ));
 
+        let io_runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
         let mock_task_ctx = generate_mock_task_ctx();
         let (file_meta, key_comm_prefix) =
             generate_file_meta(&mock_task_ctx, kv_pairs, path.clone(), kv_pair_size);
@@ -416,6 +421,7 @@ mod tests {
             key_comm_prefix.len(),
             vec![],
             vec![],
+            io_runtime.clone(),
         )
         .pop()
         .unwrap();
@@ -476,12 +482,14 @@ mod tests {
 
             sleep(Duration::from_millis(3));
         }
+        let io_runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
         let readers = build_readers(
             &mock_task_ctx,
             file_metas,
             last_key_comm_prefix.len(),
             vec![],
             vec![],
+            io_runtime.clone(),
         );
         let mut merge_iter = MergeIterator::new(readers, "".as_bytes()).unwrap();
 

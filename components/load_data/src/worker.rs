@@ -42,6 +42,7 @@ use tikv_util::{
     time::Instant,
     warn,
 };
+use tokio::runtime::Runtime;
 
 use crate::{
     checkpoint::{FileMeta, LocalFileCheckpointStorage},
@@ -703,6 +704,7 @@ impl KvPairsWorker {
             self.key_comm_prefix.len(),
             vec![],
             vec![],
+            self.scheduler.io_runtime.clone(),
         );
         let mut merge_iter = MergeIterator::new(readers, &self.task_ctx.outer_key_prefix)?;
 
@@ -1283,6 +1285,7 @@ impl BuildingWorker {
             self.key_comm_prefix.len(),
             start_key,
             end_key,
+            self.scheduler.io_runtime.clone(),
         );
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
@@ -1370,7 +1373,6 @@ impl BuildingWorker {
             let key_len = key.len();
             let val = merge_iter.value();
             let val_len = val.len();
-
             if buf.len() + 2 + key_len + 4 + val_len > buf.capacity() && !buf.is_empty() {
                 return Ok(buf);
             }
@@ -1793,13 +1795,13 @@ pub fn build_readers(
     key_comm_prefix_len: usize,
     lower_bound: Vec<u8>,
     upper_bound: Vec<u8>,
+    io_runtime: Arc<Runtime>,
 ) -> Vec<KvPairsReader> {
     let table_prefix_offset = KEYSPACE_PREFIX_LEN - task_ctx.inner_key_off.unwrap();
     let mut readers = Vec::with_capacity(file_metas.len());
 
-    let rt = tokio::runtime::Runtime::new().unwrap();
     for file_meta in file_metas {
-        let file = rt
+        let file = io_runtime
             .block_on(tokio::fs::File::open(file_meta.file_path))
             .unwrap();
         let (method, key) = if let Some(key) = &task_ctx.encryption_key {
@@ -1817,7 +1819,6 @@ pub fn build_readers(
         };
 
         let decrypter_reader = DecrypterReader::new(file, method, key, iv).unwrap();
-
         let lower_bound_suffix = if !lower_bound.is_empty() && lower_bound > file_meta.first_key {
             lower_bound.as_slice()[key_comm_prefix_len..].to_vec()
         } else {
@@ -1836,6 +1837,7 @@ pub fn build_readers(
             lower_bound_suffix,
             upper_bound_suffix,
             table_prefix_offset,
+            io_runtime.clone(), // Pass the shared runtime
         );
         readers.push(reader);
     }
