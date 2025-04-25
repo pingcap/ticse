@@ -1958,7 +1958,7 @@ impl BackupCluster {
                 timeout,
             );
             step!(
-                "{} split regions for {} keys",
+                "Keyspace {} split regions for {} keys",
                 self.tag(),
                 encoded_keys.len()
             );
@@ -1969,7 +1969,7 @@ impl BackupCluster {
                 )
                 .map_err(|e| Error::SpitRegionsError(e))?;
             if scatter {
-                step!("{} scatter {} regions", self.tag(), regions.len());
+                step!("Keyspace {} scatter {} regions", self.tag(), regions.len());
                 if let Err(err) = self.pd_client.scatter_regions_by_id(regions) {
                     warn!("{} scatter regions failed: {:?}", self.tag(), err);
                 }

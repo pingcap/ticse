@@ -1321,7 +1321,7 @@ impl PdClient for RpcClient {
         keys: Vec<Vec<u8>>,
         request_timeout: Duration,
         retry_limit: usize,
-    ) -> PdFuture<Vec<u64>> {
+    ) -> PdFuture<(Vec<u64>, u64 /* finished_percent */)> {
         let timer = Instant::now();
         let mut req = pdpb::SplitRegionsRequest::default();
         req.set_header(self.header());
@@ -1346,7 +1346,7 @@ impl PdClient for RpcClient {
                     .with_label_values(&["split_regions"])
                     .observe(duration_to_sec(timer.saturating_elapsed()));
                 check_resp_header(resp.get_header())?;
-                Ok(resp.take_regions_id())
+                Ok((resp.take_regions_id(), resp.finished_percentage))
             }) as PdFuture<_>
         };
         self.pd_client.request(req, executor, retry_limit).execute()

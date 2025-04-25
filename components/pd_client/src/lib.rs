@@ -572,19 +572,35 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    /// `retry_limit`: Used for both request retry & server side retry.
+    ///
+    /// Note that the PD server has backoff between retries with interval:
+    /// `min(1m, pow(retry, 2) * 100ms)`
     fn split_regions_opt(
         &self,
         _keys: Vec<Vec<u8>>,
         _request_timeout: Duration,
         _retry_limit: usize,
-    ) -> BoxFuture<'_, Result<Vec<u64>>> {
+    ) -> BoxFuture<'_, Result<(Vec<u64>, u64 /* finished_percent */)>> {
         unimplemented!();
     }
 
     /// tikv-worker uses this to load data.
     fn split_regions(&self, keys: Vec<Vec<u8>>) -> BoxFuture<'_, Result<Vec<u64>>> {
         let request_timeout = request_timeout_for_split_regions(keys.len());
-        self.split_regions_opt(keys, request_timeout, LEADER_CHANGE_RETRY)
+        Box::pin(async move {
+            let (regions_id, finished_percent) = self
+                .split_regions_opt(keys, request_timeout, LEADER_CHANGE_RETRY)
+                .await?;
+            if finished_percent < 100 {
+                Err(Error::SplitRegionsNotFinished {
+                    regions_id: regions_id.clone(),
+                    finished_percent,
+                })
+            } else {
+                Ok(regions_id)
+            }
+        })
     }
 
     fn split_regions_with_retry(
@@ -604,10 +620,20 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
                     .split_regions_opt(keys.clone(), request_timeout, RETRY_LIMIT)
                     .await
                 {
-                    Ok(region_ids) => return Ok(region_ids),
-                    Err(e) => {
+                    Ok((regions_id, finished_percent)) if finished_percent >= 100 => {
+                        return Ok(regions_id);
+                    }
+                    res => {
                         if start.saturating_elapsed() >= timeout {
-                            return Err(e);
+                            return match res {
+                                Ok((regions_id, finished_percent)) => {
+                                    Err(Error::SplitRegionsNotFinished {
+                                        regions_id,
+                                        finished_percent,
+                                    })
+                                }
+                                Err(e) => Err(e),
+                            };
                         }
                         let deadline = std::time::Instant::now() + Duration::from_millis(retry_ms);
                         timer.delay(deadline).compat().await.unwrap();
