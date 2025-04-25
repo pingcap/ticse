@@ -56,8 +56,7 @@ impl Error {
             | Error::StreamDisconnect(_)
             | Error::ChannelDrop
             | Error::TsoServerNotFound
-            | Error::DataCompacted(_)
-            | Error::SplitRegionsNotFinished { .. } => true,
+            | Error::DataCompacted(_) => true,
             Error::Other(_)
             | Error::RegionNotFound(_)
             | Error::StoreTombstone(_)
