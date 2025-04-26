@@ -63,6 +63,7 @@ impl KvPairsReader {
         io_runtime.spawn(async move {
             let mut compressed_size_buf = [0u8; 4];
             let mut compressed_buf: Vec<u8> = vec![];
+            let mut first_batch = true;
             loop {
                 if let Err(err) = reader.read_exact(&mut compressed_size_buf[..]).await {
                     if err.kind() != ErrorKind::UnexpectedEof {
@@ -78,21 +79,22 @@ impl KvPairsReader {
                     return;
                 }
                 let result = decompress_lz4(&compressed_buf[0..compressed_size]);
-                if result.is_err() {
+                if first_batch {
                     let size = (compressed_buf[0] as i32)
                         | (compressed_buf[1] as i32) << 8
                         | (compressed_buf[2] as i32) << 16
                         | (compressed_buf[3] as i32) << 24;
                     info!(
-                        "compressed_buf [0]: {}, [1]: {}, [2]: {}, [3]: {}, size: {}",
+                        "{} read first batch compressed_buf [0]: {}, [1]: {}, [2]: {}, [3]: {}, size: {}, compressed_size: {}",
+                        count,
                         compressed_buf[0],
                         compressed_buf[1],
                         compressed_buf[2],
                         compressed_buf[3],
                         size,
+                        compressed_size,
                     );
-                    let _ = buf_tx.send(Err(Error::IoError(result.unwrap_err())));
-                    return;
+                    first_batch = false;
                 }
                 let buf = result.unwrap();
 
@@ -168,7 +170,11 @@ impl KvPairsReader {
 
         self.offset = self.next_offset;
         if self.offset == self.buf.len() {
-            let buf = block_on(self.buf_rx.recv()).unwrap();
+            let result = block_on(self.buf_rx.recv());
+            if result.is_err() {
+                return Err(Error::Canceled);
+            }
+            let buf = result.unwrap();
             match buf {
                 Ok(buf) => {
                     self.buf = buf;

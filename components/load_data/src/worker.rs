@@ -1002,11 +1002,13 @@ pub fn flush_l0_file_to_local(
     let first_key = kv_pairs.first().unwrap().key.to_vec();
     let last_key = kv_pairs.last().unwrap().key.to_vec();
     let key_comm_prefix = get_common_prefix(&first_key, &last_key);
+    let count = kv_pairs.len();
 
     let mut writer = new_file_writer(task_ctx, path)?;
     let mut kv_size = 0;
     let mut buf: Vec<u8> = Vec::with_capacity(batch_size + batch_size / 8);
     let mut compressed_buf: Vec<u8> = Vec::with_capacity(batch_size + batch_size / 8);
+    let mut first_batch = true;
     for pair in &kv_pairs {
         buf.put_u16_le(pair.key.len() as u16);
         buf.extend_from_slice(pair.key.chunk());
@@ -1017,6 +1019,23 @@ pub fn flush_l0_file_to_local(
 
         if buf.len() >= batch_size {
             let compressed_size = compress_lz4(&buf, &mut compressed_buf)? as u32;
+            if first_batch {
+                let size = (compressed_buf[0] as i32)
+                    | (compressed_buf[1] as i32) << 8
+                    | (compressed_buf[2] as i32) << 16
+                    | (compressed_buf[3] as i32) << 24;
+                info!(
+                    "{} flush first batch, compressed_buf [0]: {}, [1]: {}, [2]: {}, [3]: {}, size: {}, compressed_size: {}",
+                    count,
+                    compressed_buf[0],
+                    compressed_buf[1],
+                    compressed_buf[2],
+                    compressed_buf[3],
+                    size,
+                    compressed_size,
+                );
+                first_batch = false;
+            }
             writer.write_all(&compressed_size.to_le_bytes())?;
             writer.write_all(&compressed_buf)?;
             kv_size += buf.len();
