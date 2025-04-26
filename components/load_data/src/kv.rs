@@ -8,6 +8,7 @@ use futures::executor::block_on;
 use rfengine::decompress_lz4;
 use serde_derive::{Deserialize, Serialize};
 use tidb_query_datatype::codec::table::{TABLE_PREFIX_KEY_LEN, TABLE_PREFIX_LEN};
+use tikv_util::info;
 use tokio::{
     fs::File,
     io::{AsyncReadExt, ErrorKind},
@@ -76,7 +77,24 @@ impl KvPairsReader {
                     let _ = buf_tx.send(Err(Error::IoError(err))).await;
                     return;
                 }
-                let buf = decompress_lz4(&compressed_buf[0..compressed_size]).unwrap();
+                let result = decompress_lz4(&compressed_buf[0..compressed_size]);
+                if result.is_err() {
+                    let size = (compressed_buf[0] as i32)
+                        | (compressed_buf[1] as i32) << 8
+                        | (compressed_buf[2] as i32) << 16
+                        | (compressed_buf[3] as i32) << 24;
+                    info!(
+                        "compressed_buf [0]: {}, [1]: {}, [2]: {}, [3]: {}, size: {}",
+                        compressed_buf[0],
+                        compressed_buf[1],
+                        compressed_buf[2],
+                        compressed_buf[3],
+                        size,
+                    );
+                    let _ = buf_tx.send(Err(Error::IoError(result.unwrap_err())));
+                    return;
+                }
+                let buf = result.unwrap();
 
                 if buf_tx.send(Ok(buf)).await.is_err() {
                     return;
