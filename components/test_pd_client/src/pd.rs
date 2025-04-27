@@ -1829,7 +1829,11 @@ impl PdClient for TestPdClient {
                     };
                     if key.as_slice() == region.get_start_key() {
                         keys_set.remove(&key);
-                        region_ids.insert(region.get_id());
+                        if retry > 1 {
+                            // The region is already split will not be returned.
+                            // Ref: RegionSplitter.groupKeysByRegion (https://github.com/tidbcloud/pd-cse/blob/release-8.1-keyspace/pkg/schedule/splitter/region_splitter.go)
+                            region_ids.insert(region.get_id());
+                        }
                         continue;
                     }
 
