@@ -40,7 +40,8 @@ use collections::HashMap;
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard};
 use crossbeam::utils::CachePadded;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
-use futures::{compat::Future01CompatExt, StreamExt};
+use futures::{channel::oneshot, compat::Future01CompatExt, StreamExt};
+use futures_util::FutureExt;
 use kvproto::{
     kvrpcpb::{self, CommandPri, Context, DiskFullOpt, ExtraOp},
     pdpb::QueryKind,
@@ -48,7 +49,7 @@ use kvproto::{
 use parking_lot::{Mutex, MutexGuard, RwLockWriteGuard};
 use pd_client::{Feature, FeatureGate};
 use raftstore::store::{FlowStatsReporter, TxnExt};
-use resource_metering::{FutureExt, ResourceTagFactory};
+use resource_metering::{FutureExt as ResourceFutureExt, ResourceTagFactory};
 use smallvec::{smallvec, SmallVec};
 use tikv_kv::{Modify, Snapshot, SnapshotExt, WriteData, WriteEvent};
 use tikv_util::{
@@ -146,6 +147,8 @@ struct TaskContext {
     cb: Option<SchedulerTaskCallback>,
     pr: Option<ProcessResult>,
     woken_up_resumable_lock_requests: SVec<Box<LockWaitEntry>>,
+    // Use oneshot Sender for cancellation.
+    deadline_check_canceller: Option<oneshot::Sender<()>>,
     // The one who sets `owned` from false to true is allowed to take
     // `cb` and `pr` safely.
     owned: AtomicBool,
@@ -186,6 +189,7 @@ impl TaskContext {
             cb: Some(cb),
             pr: None,
             woken_up_resumable_lock_requests: smallvec![],
+            deadline_check_canceller: None,
             owned: AtomicBool::new(false),
             write_bytes,
             tag,
@@ -328,13 +332,18 @@ impl<L: LockManager> SchedulerInner<L> {
     }
 
     fn dequeue_task_context(&self, cid: u64) -> TaskContext {
-        let tctx = self.get_task_slot(cid).remove(&cid).unwrap();
+        let mut tctx = self.get_task_slot(cid).remove(&cid).unwrap();
 
         let running_write_bytes = self
             .running_write_bytes
             .fetch_sub(tctx.write_bytes, Ordering::AcqRel) as i64;
         SCHED_WRITING_BYTES_GAUGE.set(running_write_bytes - tctx.write_bytes as i64);
         SCHED_CONTEX_GAUGE.dec();
+
+        if let Some(canceller) = tctx.deadline_check_canceller.take() {
+            // We don't care if receiver is already gone.
+            let _ = canceller.send(());
+        }
 
         tctx
     }
@@ -398,6 +407,10 @@ impl<L: LockManager> SchedulerInner<L> {
                     .inc();
                 debug!("acquire_lock_on_wakeup: deadline exceeded"; "cid" => cid, "lock" => ?tctx.lock);
                 return Err((tctx.lock.region_id, e.into()));
+            }
+            if let Some(canceller) = tctx.deadline_check_canceller.take() {
+                // We don't care if receiver is already gone.
+                let _ = canceller.send(());
             }
             tctx.on_schedule();
             return Ok(tctx.task.take());
@@ -598,17 +611,50 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     }
                     Ok(()) => {
                         SCHED_STAGE_COUNTER_VEC.get(tag).precheck_write_ok.inc();
-                        // Check deadline in background.
-                        GLOBAL_TIMER_HANDLE
+
+                        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+
+                        // Store the sender in the task context.
+                        let canceller_stored = {
+                            let mut task_slot = sched.inner.get_task_slot(cid);
+                            if let Some(tctx) = task_slot.get_mut(&cid) {
+                                if tctx.deadline_check_canceller.is_none() {
+                                    tctx.deadline_check_canceller = Some(cancel_tx);
+                                    true
+                                } else {
+                                    // Already cancelled or another check is running.
+                                    false
+                                }
+                            } else {
+                                // Task finished or cancelled between initial check and now.
+                                false
+                            }
+                        };
+
+                        if !canceller_stored {
+                            debug!("deadline check cancelled before starting wait (failed to store sender)"; "cid" => cid);
+                            return;
+                        }
+
+                        let timer_future = GLOBAL_TIMER_HANDLE
                             .delay(deadline.to_std_instant())
-                            .compat()
-                            .await
-                            .unwrap();
-                        let cb = sched.inner.try_own_and_take_cb(cid);
-                        if let Some(cb) = cb {
-                            cb.execute(ProcessResult::Failed {
-                                err: StorageErrorInner::DeadlineExceeded.into(),
-                            })
+                            .compat(); // Assuming compat() makes it a std Future
+
+                        let mut fused_timer = timer_future.fuse();
+                        let mut fused_cancel_rx = cancel_rx.fuse();
+
+                        let timer_expired = futures::select! {
+                            _ = fused_timer => true, // timer expired
+                            _ = fused_cancel_rx => false, // either by drop or send
+                        };
+
+                        if timer_expired {
+                            let cb = sched.inner.try_own_and_take_cb(cid);
+                            if let Some(cb) = cb {
+                                cb.execute(ProcessResult::Failed {
+                                    err: StorageErrorInner::DeadlineExceeded.into(),
+                                })
+                            }
                         }
                     }
                 }
@@ -1255,7 +1301,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let mut pr = Some(pr);
 
         if !lock_info.is_empty() {
-            if tag == CommandKind::acquire_pessimistic_lock {
+            if matches!(tag, CommandKind::acquire_pessimistic_lock) {
                 assert_eq!(lock_info.len(), 1);
                 let lock_info = lock_info.into_iter().next().unwrap();
 
@@ -1279,7 +1325,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         });
                     }
                 }
-            } else if tag == CommandKind::acquire_pessimistic_lock_resumed {
+            } else if matches!(tag, CommandKind::acquire_pessimistic_lock_resumed) {
                 // Some requests meets lock again after waiting and resuming.
                 scheduler.on_wait_for_lock_after_resuming(cid, pr.as_mut().unwrap(), lock_info);
             } else {
@@ -1306,8 +1352,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             return;
         }
 
-        if (tag == CommandKind::acquire_pessimistic_lock
-            || tag == CommandKind::acquire_pessimistic_lock_resumed)
+        if (matches!(tag, CommandKind::acquire_pessimistic_lock)
+            || matches!(tag, CommandKind::acquire_pessimistic_lock_resumed))
             && pessimistic_lock_mode == PessimisticLockMode::InMemory
             && self.try_write_in_memory_pessimistic_locks(
                 txn_ext.as_deref(),
