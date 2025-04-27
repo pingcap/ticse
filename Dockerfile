@@ -19,7 +19,7 @@
 
 
 # The prepare image avoid ruining the cache of the builder
-FROM alibaba-cloud-linux-3-registry.cn-hangzhou.cr.aliyuncs.com/alinux3/alinux3:latest as prepare
+FROM amazonlinux:2023.5.20241001.1 as prepare
 WORKDIR /tikv
 
 RUN yum install -y findutils
@@ -35,12 +35,12 @@ RUN for component in $(find . -type f -name 'Cargo.toml' -exec dirname {} \; | s
   ; done
 
 
-FROM alibaba-cloud-linux-3-registry.cn-hangzhou.cr.aliyuncs.com/alinux3/alinux3:latest as builder
+FROM amazonlinux:2023.5.20241001.1 as builder
 
 RUN yum clean all && yum makecache
 
 RUN yum install -y \
-  make glibc-devel gcc patch git glibc g++\
+  make glibc-devel gcc patch \
   perl cmake3 && \
   yum clean all
 
@@ -97,13 +97,16 @@ ENV TIKV_BUILD_GIT_HASH=${GIT_HASH}
 ENV TIKV_BUILD_GIT_BRANCH=${GIT_BRANCH}
 
 # Use --mount=type=cache for the dependencies. Ref: https://github.com/moby/buildkit/blob/v0.10/frontend/dockerfile/docs/syntax.md#run---mounttypecache
-RUN make release \
+RUN --mount=type=cache,target=/root/.cargo/registry \
+  --mount=type=cache,target=/root/.cargo/git \
+  --mount=type=cache,target=/tikv/target,sharing=locked \
+  make release \
   && cp /tikv/target/release/tikv-server /tikv-server \
   && cp /tikv/target/release/cse-ctl /cse-ctl \
   && cp /tikv/target/release/tikv-worker /tikv-worker
 
 # Export to a clean image
-FROM alibaba-cloud-linux-3-registry.cn-hangzhou.cr.aliyuncs.com/alinux3/alinux3:latest
+FROM amazonlinux:2023.5.20241001.1
 
 RUN dnf update -y && dnf install -y procps-ng
 
