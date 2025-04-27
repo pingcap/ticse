@@ -19,7 +19,7 @@
 
 
 # The prepare image avoid ruining the cache of the builder
-FROM amazonlinux:2023.5.20241001.1 as prepare
+FROM alibaba-cloud-linux-3-registry.cn-hangzhou.cr.aliyuncs.com/alinux3/alinux3:latest as prepare
 WORKDIR /tikv
 
 RUN yum install -y findutils
@@ -35,7 +35,7 @@ RUN for component in $(find . -type f -name 'Cargo.toml' -exec dirname {} \; | s
   ; done
 
 
-FROM amazonlinux:2023.5.20241001.1 as builder
+FROM alibaba-cloud-linux-3-registry.cn-hangzhou.cr.aliyuncs.com/alinux3/alinux3:latest as builder
 
 RUN yum clean all && yum makecache
 
@@ -106,7 +106,7 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
   && cp /tikv/target/release/tikv-worker /tikv-worker
 
 # Export to a clean image
-FROM amazonlinux:2023.5.20241001.1
+FROM alibaba-cloud-linux-3-registry.cn-hangzhou.cr.aliyuncs.com/alinux3/alinux3:latest
 
 RUN dnf update -y && dnf install -y procps-ng
 
