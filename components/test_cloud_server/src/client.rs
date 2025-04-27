@@ -1835,6 +1835,10 @@ impl ClusterClient {
         self.async_commit = true;
     }
 
+    pub fn set_req_timeout(&mut self, timeout: Duration) {
+        self.opts.req_timeout = timeout;
+    }
+
     pub fn txn_file_helper(&self) -> Option<Arc<TxnFileHelper>> {
         self.txn_file_helper.clone()
     }
@@ -1855,6 +1859,7 @@ impl tikv_client::codec::Codec for ApiV2NoPrefixCodec {
 type TxnClient = tikv_client::TransactionClient<ApiV2NoPrefixCodec>;
 
 /// ClusterTxnClient provides transaction operations.
+#[derive(Clone)]
 pub struct ClusterTxnClient {
     pub inner: TxnClient,
 

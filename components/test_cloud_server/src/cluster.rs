@@ -1474,16 +1474,16 @@ where
     false
 }
 
-pub async fn try_wait_result_async<F, E>(mut f: F, seconds: usize) -> std::result::Result<(), E>
+pub async fn try_wait_result_async<T, F, E>(mut f: F, seconds: usize) -> std::result::Result<T, E>
 where
-    F: FnMut() -> futures::future::BoxFuture<'static, std::result::Result<(), E>>,
+    F: FnMut() -> futures::future::BoxFuture<'static, std::result::Result<T, E>>,
 {
     let begin = Instant::now_coarse();
     let timeout = Duration::from_secs(seconds as u64);
     let mut last_err: Option<E> = None;
     while begin.saturating_elapsed() < timeout {
         match f().await {
-            Ok(()) => return Ok(()),
+            Ok(t) => return Ok(t),
             Err(err) => {
                 last_err = Some(err);
                 tokio::time::sleep(Duration::from_millis(100)).await;
