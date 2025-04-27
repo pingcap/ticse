@@ -39,8 +39,6 @@ FROM alibaba-cloud-linux-3-registry.cn-hangzhou.cr.aliyuncs.com/alinux3/alinux3:
 
 RUN yum clean all && yum makecache
 
-RUN yum install https://rpms.remirepo.net/enterprise/remi-release-7.rpm
-RUN yum update
 RUN yum install -y \
   make glibc-devel gcc patch git musl-devel\
   perl cmake3 && \
