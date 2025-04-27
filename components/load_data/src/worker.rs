@@ -1019,19 +1019,24 @@ pub fn flush_l0_file_to_local(
 
         if buf.len() >= batch_size {
             let compressed_size = compress_lz4(&buf, &mut compressed_buf)? as u32;
+            let compressed_size_buf = compressed_size.to_le_bytes();
             if first_batch {
                 let size = (compressed_buf[0] as i32)
                     | (compressed_buf[1] as i32) << 8
                     | (compressed_buf[2] as i32) << 16
                     | (compressed_buf[3] as i32) << 24;
                 info!(
-                    "{} flush first batch, compressed_buf [0]: {}, [1]: {}, [2]: {}, [3]: {}, size: {}, compressed_size: {}",
+                    "{} read first batch compressed_buf [0]: {}, [1]: {}, [2]: {}, [3]: {}, size: {}, compressed_size_buf: [0]: {}, [1]: {}, [2]: {}, [3]: {}, compressed_size: {}",
                     count,
                     compressed_buf[0],
                     compressed_buf[1],
                     compressed_buf[2],
                     compressed_buf[3],
                     size,
+                    compressed_size_buf[0],
+                    compressed_size_buf[1],
+                    compressed_size_buf[2],
+                    compressed_size_buf[3],
                     compressed_size,
                 );
                 first_batch = false;
