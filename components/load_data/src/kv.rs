@@ -61,18 +61,18 @@ impl KvPairsReader {
         let (buf_tx, buf_rx) = async_channel::bounded(1);
 
         io_runtime.spawn(async move {
-            let mut compressed_size_buf = [0u8; 4];
+            let mut compressed_size_buf: Vec<u8> = Vec::with_capacity(4);
             let mut compressed_buf: Vec<u8> = vec![];
             let mut first_batch = true;
             loop {
-                if let Err(err) = reader.read_exact(&mut compressed_size_buf[..]).await {
+                if let Err(err) = reader.read_exact(&mut compressed_size_buf).await {
                     if err.kind() != ErrorKind::UnexpectedEof {
                         let _ = buf_tx.send(Err(Error::IoError(err))).await;
                     }
                     return;
                 }
 
-                let compressed_size = u32::from_le_bytes(compressed_size_buf) as usize;
+                let compressed_size = u32::from_le_bytes([compressed_size_buf[0], compressed_size_buf[1], compressed_size_buf[2], compressed_size_buf[3]]) as usize;
                 compressed_buf.resize(compressed_size, 0);
                 if let Err(err) = reader.read_exact(&mut compressed_buf).await {
                     let _ = buf_tx.send(Err(Error::IoError(err))).await;
