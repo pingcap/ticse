@@ -8,13 +8,14 @@ publish = false
 
 [features]
 pprof-fp = ["tikv/pprof-fp"]
-failpoints = [ "fail/failpoints", "tikv/failpoints" ]
+failpoints = ["fail/failpoints", "tikv/failpoints"]
 
 [dependencies]
 api_version = { workspace = true }
 bstr = "0.2"
 byteorder = "1.2"
 bytes = "1.0"
+cfg-if = "1"
 chrono = "0.4"
 cloud_encryption = { workspace = true }
 cloud_server = { workspace = true }
@@ -22,6 +23,7 @@ concurrency_manager = { workspace = true }
 dashmap = "4.0"
 engine_traits = { workspace = true }
 etcd-client = { git = "https://github.com/pingcap/etcd-client", rev = "14a6f8731f1890d5fd2f6e16a9f0d0a306b0599e", features = ["pub-response-field", "tls-openssl-vendored"] }
+fail = "0.5"
 file_system = { workspace = true }
 futures = "0.3"
 grpcio = { version = "0.10", default-features = false, features = ["openssl-vendored", "protobuf-codec"] }
@@ -29,7 +31,6 @@ hex = "0.4"
 http = "0.2.8"
 hyper = "0.14"
 itertools = "0.10"
-fail = "0.5"
 kvengine = { workspace = true }
 kvenginepb = { workspace = true }
 kvproto = { git = "https://github.com/pingcap/kvproto.git" }
@@ -58,7 +59,6 @@ tikv-client = { workspace = true }
 tikv_util = { workspace = true }
 tokio = { version = "1.12", features = ["full"] }
 txn_types = { workspace = true }
-cfg-if = "1"
 url = "2"
 
 [dev-dependencies]
