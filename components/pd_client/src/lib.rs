@@ -633,7 +633,6 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
                     res => {
                         let res = res.map(|(regions_id, _)| {
                             new_regions.extend(regions_id);
-                            ()
                         });
                         if start.saturating_elapsed() >= timeout {
                             return match res {
