@@ -272,8 +272,8 @@ impl Clone for ClusterClient {
 }
 
 impl ClusterClient {
-    pub fn pd_client(&self) -> Arc<dyn test_pd_client::PdClientExt> {
-        self.pd_client.clone()
+    pub fn pd_client(&self) -> &Arc<dyn test_pd_client::PdClientExt> {
+        &self.pd_client
     }
 
     pub fn get_ts(&self) -> TimeStamp {

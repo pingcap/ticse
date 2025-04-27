@@ -228,7 +228,12 @@ impl ServerCluster {
         let store_id = server.get_store_id();
         if let std::collections::hash_map::Entry::Vacant(e) = self.channels.entry(store_id) {
             let addr = node_addr(node_id);
-            let channel = ChannelBuilder::new(self.env.clone()).connect(&addr);
+            let channel = ChannelBuilder::new(self.env.clone())
+                .keepalive_time(Duration::from_secs(1))
+                .keepalive_timeout(Duration::from_secs(1))
+                .max_reconnect_backoff(Duration::from_secs(1))
+                .initial_reconnect_backoff(Duration::from_secs(1))
+                .connect(&addr);
             e.insert(channel);
         }
         self.servers.insert(node_id, server);
