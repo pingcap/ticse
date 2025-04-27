@@ -1,36 +1,26 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    cell::RefCell,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
     thread,
-    time::{Duration, Instant},
 };
 
-use api_version::ApiV2;
 use bytes::Bytes;
 use fail::cfg_callback;
-use futures::{executor::block_on, lock::Mutex, FutureExt};
 use kvengine::dfs::S3Fs;
-use kvproto::{
-    kvrpcpb::{Op, PessimisticLockRequest},
-    metapb,
-};
+use kvproto::kvrpcpb::Op;
 use native_br::{
     backup,
     restore::RestoreConfig,
     restore_keyspace,
     restore_keyspace::{ReportRestoreStepTrait, RestoreStep},
 };
-use pd_client::PdClient;
 use test_cloud_server::{
     alloc_node_id_vec,
-    client::{
-        ClusterClient, MutateOptions, PessimisticLockExt, PrewriteExt, RequestOptions, TxnMutations,
-    },
+    client::{PessimisticLockExt, PrewriteExt, RequestOptions, TxnMutations},
     oss::prepare_dfs,
     util::Mutation,
     ServerCluster,
@@ -46,7 +36,7 @@ use txn_types::Key;
 use crate::cases::{i_to_keyspace_key, random_value};
 
 #[test]
-fn test_backup_on_scaling_up() {
+fn test_backup_pessimistic_lock() {
     test_util::init_log_for_test();
     const KEYSPACE_ID: u32 = 1;
     const DATA_LEN: usize = 100;

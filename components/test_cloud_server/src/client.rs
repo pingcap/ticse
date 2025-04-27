@@ -33,7 +33,6 @@ use kvproto::{
     },
     metapb,
     metapb::Peer,
-    pdpb::Timestamp,
     tikvpb::TikvClient,
 };
 use log_wrappers::Value;
