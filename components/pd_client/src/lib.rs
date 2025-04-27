@@ -638,8 +638,7 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
                         if start.saturating_elapsed() >= timeout {
                             return match res {
                                 Ok(()) => {
-                                    let regions_id =
-                                        new_regions.into_iter().collect::<Vec<_>>();
+                                    let regions_id = new_regions.into_iter().collect::<Vec<_>>();
                                     let finished_percent = regions_id.len() * 100 / keys.len();
                                     Err(Error::SplitRegionsNotFinished {
                                         regions_id,
