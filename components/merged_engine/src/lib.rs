@@ -465,11 +465,11 @@ impl MergedEngine {
         )?;
         rfengine::lightweight_restore(
             store_id,
+            None,
             Path::new(&store_config.raft_store.raftdb_path),
             rlog_files.snap_epoch,
             rlog_files.snap_meta,
             rlog_files.snap_rlog,
-            None,
         )?;
         let raft_db_path = Path::new(&store_config.raft_store.raftdb_path);
         let data_dir = Path::new(&store_config.storage.data_dir);

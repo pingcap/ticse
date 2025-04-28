@@ -262,11 +262,11 @@ fn setup_raft_engine(
         )?;
         rfengine::lightweight_restore(
             store_id,
+            None,
             Path::new(&conf.raft_store.raftdb_path),
             rlog_files.snap_epoch,
             rlog_files.snap_meta,
             rlog_files.snap_rlog,
-            None,
         )
         .map_err(|x| Error::RfEngine(x))?;
         Some(rlog_files.snap_epoch)

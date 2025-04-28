@@ -715,14 +715,14 @@ fn restore_all_raft_logs(
         .get_objects(vec![(raft_file_key, GetObjectOptions::default())])
         .unwrap();
     let (_, rlog_data) = raft_file.first().unwrap();
-    restore_all_raft_logs_with_snap_rlog_file(store_meta, dir, rlog_data, None)
+    restore_all_raft_logs_with_snap_rlog_file(None, store_meta, dir, rlog_data)
 }
 
 fn restore_all_raft_logs_with_snap_rlog_file(
+    keyspace_id: Option<u32>,
     store_meta: &StoreBackupMeta,
     dir: &Path,
     rlog_data: &Bytes,
-    keyspace_id: Option<u32>,
 ) -> Result<()> {
     let mut raft_meta = StoreRaftLogBackupMeta::default();
     let size = rlog_data.len();
@@ -857,11 +857,11 @@ pub fn find_latest_snapshot(
 // to epoch of the backup.
 pub fn lightweight_restore(
     store_id: u64,
+    keyspace_id: Option<u32>,
     dir: &Path,
     snap_epoch: u32,
     snap_meta: Bytes,
     snap_rlog: Bytes,
-    keyspace_id: Option<u32>,
 ) -> Result<u32> {
     let start_time = Instant::now_coarse();
 
@@ -871,7 +871,7 @@ pub fn lightweight_restore(
     if snap_epoch > 0 {
         snap_store_meta.merge_from_bytes(snap_meta.chunk()).unwrap();
         assert_eq!(snap_epoch, snap_store_meta.get_manifest().epoch_id);
-        restore_all_raft_logs_with_snap_rlog_file(&snap_store_meta, dir, &snap_rlog, keyspace_id)?;
+        restore_all_raft_logs_with_snap_rlog_file(keyspace_id, &snap_store_meta, dir, &snap_rlog)?;
     }
     let dur_restore_rlogs = start_time.saturating_elapsed();
 
@@ -882,14 +882,31 @@ pub fn lightweight_restore(
         .write(true)
         .open(manifest_path(dir))
         .ctx("open manifest")?;
-
+    if let Some(keyspace_id) = keyspace_id {
+        let before = snap_store_meta.get_manifest().peers.len();
+        filter_manifest_peers_for_keyspace(snap_store_meta.mut_manifest(), keyspace_id);
+        let after = snap_store_meta.get_manifest().peers.len();
+        info!("{} filter manifest peers: {} -> {}", store_id, before, after; "keyspace" => keyspace_id);
+    }
     persist_change_set(&manifest_file, 0, snap_store_meta.get_manifest())
-        .ctx("persist_change_set")?;
+        .ctx("persist change set")?;
     let dur_persist_manifest = start_time.saturating_elapsed() - dur_restore_rlogs;
 
     info!("{} restore rfengine", store_id;
         "restore_rlogs" => ?dur_restore_rlogs, "persist_manifest" => ?dur_persist_manifest);
     Ok(snap_store_meta.get_manifest().epoch_id)
+}
+
+fn filter_manifest_peers_for_keyspace(cs: &mut rfenginepb::ChangeSet, keyspace_id: u32) {
+    let peers = cs.take_peers();
+    peers
+        .into_iter()
+        .filter(|peer| {
+            peer.region_id == 0
+                || peer.peer_id == 0
+                || get_keyspace_id_from_peer(peer).is_some_and(|x| x == keyspace_id)
+        })
+        .for_each(|peer| cs.mut_peers().push(peer));
 }
 
 // If keyspace is none, restore all keyspaces, else, only restore given one.

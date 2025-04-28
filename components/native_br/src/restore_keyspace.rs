@@ -854,11 +854,11 @@ impl BackupCluster {
         };
         rfengine::lightweight_restore(
             store_id,
+            (!archiving).then_some(keyspace_id),
             Path::new(&conf.raft_store.raftdb_path),
             rlog_files.snap_epoch,
             rlog_files.snap_meta,
             rlog_files.snap_rlog,
-            (!archiving).then_some(keyspace_id),
         )
         .map_err(|x| Error::RfEngine(x))?;
 
