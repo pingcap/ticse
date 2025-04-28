@@ -335,7 +335,7 @@ impl TxnChunkManagerCore {
         path: PathBuf,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<TxnChunk> {
-        let file = LocalFile::open(txn_chunk_id, path.as_path(), false)?;
+        let file = LocalFile::open(txn_chunk_id, path, None, false)?;
         let txn_chunk = TxnChunk::new(Arc::new(file), self.cache.clone(), encryption_key)?;
         Ok(txn_chunk)
     }

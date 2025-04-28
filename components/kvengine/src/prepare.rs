@@ -599,7 +599,8 @@ impl EngineCore {
         let _guard = self.lock_file(id);
         Ok(LocalFile::open(
             id,
-            file_path.as_path(),
+            file_path,
+            Some(self.fd_cache.clone()),
             self.loaded.load(Relaxed),
         )?)
     }

@@ -36,6 +36,7 @@ use crate::{
     meta::ShardMeta,
     table::{
         columnar::SchemaFile,
+        file::FdCache,
         memtable::CfTable,
         sstable::{BlockCache, MAGIC_NUMBER},
         BoundedDataSet, DataBound, InnerKey, ZSTD_COMPRESSION,
@@ -109,6 +110,7 @@ impl Engine {
             max_capacity as u64,
             opts.table_builder_options.block_size,
         );
+        let fd_cache = FdCache::new(config.fd_cache_capacity);
         let (flush_tx, flush_rx) = mpsc::unbounded();
         let (compact_tx, compact_rx) = mpsc::unbounded();
         let (free_tx, free_rx) = mpsc::unbounded();
@@ -137,6 +139,7 @@ impl Engine {
             compact_tx,
             fs: fs.clone(),
             cache,
+            fd_cache,
             comp_client: CompactionClient::new(
                 fs.clone(),
                 opts.remote_compactor_addr.clone(),
@@ -313,6 +316,7 @@ pub struct EngineCore {
     pub(crate) compact_tx: mpsc::Sender<CompactMsg>,
     pub(crate) fs: Arc<dyn dfs::Dfs>,
     pub(crate) cache: BlockCache,
+    pub(crate) fd_cache: FdCache,
     pub comp_client: CompactionClient,
     pub(crate) id_allocator: Arc<dyn IdAllocator>,
     pub(crate) managed_safe_ts: AtomicU64,
