@@ -1816,6 +1816,7 @@ impl PdClient for TestPdClient {
         let timer = self.timer.clone();
         let start = Instant::now_coarse();
         let mut retry = 0;
+        let mut retry_dur = Duration::from_millis(100);
         Box::pin(async move {
             while !keys_set.is_empty() && retry < retry_limit {
                 retry += 1;
@@ -1845,14 +1846,19 @@ impl PdClient for TestPdClient {
                         .push(key);
                 }
 
+                if region_map.is_empty() {
+                    debug_assert!(keys_set.is_empty());
+                    break;
+                }
                 for (region, keys) in region_map.into_values() {
                     self.split_region(region, CheckPolicy::Usekey, keys);
                 }
                 timer
-                    .delay(std::time::Instant::now() + Duration::from_millis(100))
+                    .delay(std::time::Instant::now() + retry_dur)
                     .compat()
                     .await
                     .unwrap();
+                retry_dur = (retry_dur * 2).min(Duration::from_secs(30));
             }
 
             if !keys_set.is_empty() {
