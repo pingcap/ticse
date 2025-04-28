@@ -148,11 +148,7 @@ impl KvPairsReader {
 
         self.offset = self.next_offset;
         if self.offset == self.buf.len() {
-            let result = executor::block_on(self.buf_rx.recv());
-            if result.is_err() {
-                return Err(Error::Canceled);
-            }
-            let buf = result.unwrap();
+            let buf = executor::block_on(self.buf_rx.recv()).unwrap();
             match buf {
                 Ok(buf) => {
                     self.buf = buf;
