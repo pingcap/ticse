@@ -34,6 +34,7 @@ use kvproto::{
 };
 use pdpb::{LoadGlobalConfigRequest, QueryStats, WatchGlobalConfigResponse};
 use tikv_util::{
+    info,
     time::{Instant, UnixSecs},
     timer::GLOBAL_TIMER_HANDLE,
 };
@@ -623,6 +624,7 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
                     .await
                 {
                     Ok((regions_id, finished_percent)) if finished_percent >= 100 => {
+                        info!("split regions: {:?}: {}%", regions_id, finished_percent);
                         return Ok(if new_regions.is_empty() {
                             regions_id
                         } else {
@@ -631,6 +633,7 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
                         });
                     }
                     res => {
+                        info!("split regions: {:?}", res);
                         let res = res.map(|(regions_id, _)| {
                             new_regions.extend(regions_id);
                         });
