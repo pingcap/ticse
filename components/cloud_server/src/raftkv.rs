@@ -414,7 +414,7 @@ impl Engine for RaftKv {
                 let tx = tx.clone();
                 Some(Box::new(move || tx.notify_committed()) as store::ExtCallback)
             };
-            let applied_tx = tx;
+            let applied_tx = tx.clone();
             let applied_cb = must_call(
                 Box::new(move |resp: WriteResponse| {
                     fail_point!("applied_cb_return_undetermined_err", |_| {
@@ -444,6 +444,12 @@ impl Engine for RaftKv {
 
             // TODO: do we need to support deadline?
             self.router.send_command(cmd, cb);
+        }
+        if res.is_err() {
+            // Note that `on_applied` is not called in this case. We send a message to the
+            // channel here to notify the caller that the writing ended, like
+            // how the `applied_cb` does.
+            tx.notify(res);
         }
         rx.inspect(move |ev| {
             let WriteEvent::Finished(res) = ev else {
