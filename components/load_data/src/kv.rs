@@ -5,6 +5,7 @@ use std::{
     io::{ErrorKind, Read},
 };
 
+use async_channel::{bounded, Receiver};
 use bytes::Bytes;
 use encryption::DecrypterReader;
 use futures::executor;
@@ -38,7 +39,7 @@ pub struct KvPairsReader {
     buf: Vec<u8>,
     offset: usize,
     next_offset: usize,
-    buf_rx: async_channel::Receiver<Result<Vec<u8>>>,
+    buf_rx: Receiver<Result<Vec<u8>>>,
     key_comm_prefix_len: usize,
     lower_bound_suffix: Vec<u8>,
     upper_bound_suffix: Vec<u8>,
@@ -55,7 +56,7 @@ impl KvPairsReader {
         table_prefix_offset: usize,
         io_thread_pool: executor::ThreadPool,
     ) -> Self {
-        let (buf_tx, buf_rx) = async_channel::bounded(1);
+        let (buf_tx, buf_rx) = bounded(1);
 
         io_thread_pool.spawn_ok(async move {
             let mut compressed_size_buf = [0u8; 4];
@@ -377,10 +378,10 @@ mod tests {
     use api_version::api_v2::KEYSPACE_PREFIX_LEN;
     use bytes::Bytes;
     use chrono::Utc;
+    use futures::executor;
     use rand::{seq::SliceRandom, thread_rng};
     use tempfile::TempDir;
     use tidb_query_datatype::codec::table;
-    use futures::executor;
 
     use super::*;
     use crate::{
