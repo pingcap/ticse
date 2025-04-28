@@ -285,6 +285,7 @@ impl Simulator<TiFlashEngine> for NodeCluster {
             system,
             &cfg.server,
             Arc::new(VersionTrack::new(raft_store)),
+            &cfg.pd,
             cfg.storage.api_version(),
             Arc::clone(&self.pd_client),
             Arc::default(),

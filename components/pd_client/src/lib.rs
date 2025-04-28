@@ -7,13 +7,13 @@ extern crate tikv_alloc;
 
 mod client;
 mod client_v2;
-mod feature_gate;
-pub mod metrics;
-mod tso;
-mod util;
-
 mod config;
 pub mod errors;
+mod feature_gate;
+pub mod metrics;
+pub mod pd_control;
+mod tso;
+mod util;
 use std::{cmp::Ordering, ops::Deref, sync::Arc, time::Duration};
 
 use cloud_encryption::KeyspaceEncryptionConfig;

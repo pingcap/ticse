@@ -929,6 +929,7 @@ where
             self.system.take().unwrap(),
             &server_config.value().clone(),
             raft_store.clone(),
+            &self.config.pd,
             self.config.storage.api_version(),
             self.pd_client.clone(),
             state,
