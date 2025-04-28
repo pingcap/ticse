@@ -78,6 +78,7 @@ pub(crate) struct CompactWorker {
 
     // Used to cache small rlogs to reduce disk IO when taking snapshot.
     rlog_cache: RlogCache,
+    rlog_compression_type: CompressionType,
     healthy: Healthy,
 
     sync_concurrency: usize,
@@ -100,10 +101,13 @@ impl CompactWorker {
         pending_compact_wb_count: Arc<AtomicUsize>,
     ) -> Self {
         // Create new thread for object storage worker if lightweight backup enabled.
-        let rlog_cache = if let Some(config) = lightweight_backup_cfg {
-            RlogCache::new(config.rlog_cache_capacity, config.rlog_cache_size_threshold)
+        let (rlog_cache, compress_type) = if let Some(config) = lightweight_backup_cfg {
+            (
+                RlogCache::new(config.rlog_cache_capacity, config.rlog_cache_size_threshold),
+                config.compression_type,
+            )
         } else {
-            RlogCache::none()
+            (RlogCache::none(), CompressionType::NoCompression)
         };
 
         Self {
@@ -116,6 +120,7 @@ impl CompactWorker {
             s3fs,
             last_snap_epoch_id: 0,
             rlog_cache,
+            rlog_compression_type: compress_type,
             healthy,
             sync_concurrency,
             files_to_sync: vec![],
@@ -603,10 +608,18 @@ impl CompactWorker {
                     self.rlog_cache.add_rlog(peer_id, file, &data);
                     Cow::from(data)
                 };
+                let compress_data = match self.rlog_compression_type {
+                    CompressionType::Lz4Compression => {
+                        let mut chunk = Vec::with_capacity(data.len());
+                        compress_lz4(&data, &mut chunk)?;
+                        Cow::Owned(chunk)
+                    }
+                    _ => Cow::Borrowed(data.as_ref()),
+                };
                 let mut backup_file = RaftLogBackupFile::default();
                 backup_file.peer_id = peer_id;
                 backup_file.start_off = object.len() as u64;
-                object.put_slice(data.as_ref());
+                object.put_slice(compress_data.as_ref());
                 backup_file.end_off = object.len() as u64;
                 backup_file.first_index = file.first_index;
                 backup_file.last_index = file.last_index;
@@ -624,7 +637,18 @@ impl CompactWorker {
         store_meta.raft_meta_start_off = object.len() as u64;
         let meta = rlog_meta.write_to_bytes().unwrap();
         object.put_slice(&meta);
-        Ok((object_key, object.freeze()))
+
+        let uncompress_object_bytes = object.freeze();
+        // encode compress type to header anyway
+        let object_bytes = {
+            let chunk_header = ChunkHeader::new(self.rlog_compression_type);
+            let mut chunk = Vec::with_capacity(ChunkHeader::len() + uncompress_object_bytes.len());
+            chunk_header.encode_to(&mut chunk);
+            chunk.extend_from_slice(&uncompress_object_bytes);
+            Bytes::from(chunk)
+        };
+
+        Ok((object_key, object_bytes))
     }
 
     fn backup_wal(

@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     fmt::{Display, Formatter},
     fs,
@@ -746,6 +747,19 @@ fn restore_all_raft_logs(
     restore_all_raft_logs_with_snap_rlog_file(store_meta, dir, rlog_data);
 }
 
+fn decompress_snap_rlog_file<'a>(
+    compression_type: CompressionType,
+    content: &'a [u8],
+) -> Result<Cow<'a, [u8]>> {
+    match compression_type {
+        CompressionType::Lz4Compression => {
+            let decompressed = decompress_lz4(content).map_err(Error::from)?;
+            Ok(Cow::Owned(decompressed))
+        }
+        CompressionType::NoCompression => Ok(Cow::Borrowed(content)),
+    }
+}
+
 fn restore_all_raft_logs_with_snap_rlog_file(
     store_meta: &StoreBackupMeta,
     dir: &Path,
@@ -753,18 +767,21 @@ fn restore_all_raft_logs_with_snap_rlog_file(
 ) {
     let mut raft_meta = StoreRaftLogBackupMeta::default();
     let size = rlog_data.len();
-    debug_assert!(size as u64 > store_meta.raft_meta_start_off);
+    debug_assert!(size as u64 > store_meta.raft_meta_start_off + ChunkHeader::len() as u64);
+
+    let header = ChunkHeader::decode(rlog_data.slice(0..ChunkHeader::len()).chunk()).unwrap();
     raft_meta
         .merge_from_bytes(&rlog_data.chunk()[store_meta.raft_meta_start_off as usize..size])
         .unwrap();
     for (_, keyspace_meta) in raft_meta.raft_logs {
         for file in keyspace_meta.get_files() {
             let path = raft_log_file_name(dir, file.peer_id, file.first_index, file.last_index);
-            fs::write(
-                path,
+            let content = decompress_snap_rlog_file(
+                header.compression_type,
                 &rlog_data.chunk()[file.start_off as usize..file.end_off as usize],
             )
             .unwrap();
+            fs::write(path, content).unwrap();
         }
     }
 }
@@ -803,7 +820,7 @@ fn restore_keyspace_raft_logs(
     if raft_files.is_empty() {
         return;
     }
-    let option = GetObjectOptions {
+    let option: GetObjectOptions = GetObjectOptions {
         start_off: Some(raft_files.first().unwrap().start_off),
         end_off: Some(raft_files.last().unwrap().end_off),
     };
