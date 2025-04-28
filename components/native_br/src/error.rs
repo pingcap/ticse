@@ -40,6 +40,8 @@ pub enum Error {
     PitrTsError(u64, u64, u64),
     #[error("PD error {0}")]
     PdError(pd_client::Error),
+    #[error("Split regions error {0}")]
+    SpitRegionsError(pd_client::Error),
     #[error("Etcd error {0}")]
     EtcdError(etcd_client::Error),
     #[error("TiKV error {0}")]
@@ -53,7 +55,7 @@ pub enum Error {
     #[error("Region {0} not found or no leader")]
     RegionNotFoundOrNoLeader(u64 /* region id */),
     #[error("TiKV store disk full {0:?}")]
-    StoreDiskFull(Vec<u64> /* stores id */, u64 /* region id */),
+    StoreDiskFull(Vec<u64> /* stores id */),
     #[error(transparent)]
     HttpRequestError(#[from] HttpRequestError),
     #[error("HTTP error {0}:{1}")]
