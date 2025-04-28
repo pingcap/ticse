@@ -90,7 +90,7 @@ pub enum Error {
     #[error("Key errors {0:?}")]
     KeyErrors(Vec<kvrpcpb::KeyError>),
     #[error("Build RPC context failure region:{0:?}")]
-    RPCContext(u64),
+    RpcContext(u64),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -602,7 +602,7 @@ impl ClusterClient {
             .new_rpc_ctx(region_id.id(), &pk)
             .filter(|x| x.get_region_epoch().get_version() == region_id.ver());
         if ctx.is_none() {
-            return Err(Error::RPCContext(region_id.id()));
+            return Err(Error::RpcContext(region_id.id()));
         }
         let ctx = ctx.unwrap();
         let store_id = ctx.get_peer().get_store_id();
