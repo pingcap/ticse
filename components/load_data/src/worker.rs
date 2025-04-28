@@ -14,6 +14,7 @@ use std::{
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut, Bytes};
 use encryption::{DecrypterReader, EncrypterWriter, Iv};
+use futures::executor;
 use http::Request;
 use hyper::Body;
 use keys::next_key;
@@ -41,11 +42,9 @@ use tikv_util::{
     time::Instant,
     warn,
 };
-use tokio::runtime::Runtime;
 
 use crate::{
     checkpoint::{FileMeta, LocalFileCheckpointStorage},
-    dispatcher::spawn_thread,
     error::{Error, Result},
     kv::{DuplicateEntry, KvPair, KvPairsReader, MergeIterator, SstMeta},
     metrics::{
@@ -64,6 +63,7 @@ pub const ALLOCATE_ID_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub const RETRY_SLEEP_DURATION: Duration = Duration::from_secs(1);
 pub const MAX_RETRY_TIMES: usize = 1000;
 pub const MAX_SLEEP_DURATION: Duration = Duration::from_secs(30);
+pub const MAX_THREAD_POO_SIZE: usize = 100;
 
 // the following constants are used to calculate RU consumption
 pub const DEFAULT_AVG_BATCH_PROPORTION: f64 = 0.5;
@@ -697,13 +697,19 @@ impl KvPairsWorker {
         let mut recv_count = 0;
 
         let file_metas = mem::take(&mut self.l0_file_metas);
+        let pool_size = MAX_THREAD_POO_SIZE.min(file_metas.len() / 10);
+        let io_thread_pool = executor::ThreadPoolBuilder::new()
+            .pool_size(pool_size)
+            .stack_size(4096)
+            .create()
+            .unwrap();
         let readers = build_readers(
             &self.task_ctx,
             file_metas,
             self.key_comm_prefix.len(),
             vec![],
             vec![],
-            self.scheduler.io_runtime.clone(),
+            io_thread_pool,
         );
         let mut merge_iter = MergeIterator::new(readers, &self.task_ctx.outer_key_prefix)?;
 
@@ -814,42 +820,38 @@ impl KvPairsWorker {
         let in_mem_size = self.in_mem_size;
         self.in_mem_size = 0;
         self.l0_file_idx += 1;
-        spawn_thread(
-            move || {
-                let task_id = task_ctx.task_id.clone();
-                let start = Instant::now();
-                match flush_l0_file_to_local(kv_pairs, task_ctx, file_path.clone(), batch_size) {
-                    Ok((first_key, last_key, key_comm_prefix, kv_size)) => {
-                        tx.send(Ok(UnhandledFlushFile {
-                            handled_chunk_ids,
-                            file_idx,
-                            key_comm_prefix,
-                            file_meta: FileMeta {
-                                file_path,
-                                kv_count,
-                                kv_size,
-                                first_key,
-                                last_key,
-                            },
-                        }))
-                        .unwrap();
-                    }
-                    Err(err) => {
-                        tx.send(Err(err)).unwrap();
-                    }
+        std::thread::spawn(move || {
+            let task_id = task_ctx.task_id.clone();
+            let start = Instant::now();
+            match flush_l0_file_to_local(kv_pairs, task_ctx, file_path.clone(), batch_size) {
+                Ok((first_key, last_key, key_comm_prefix, kv_size)) => {
+                    tx.send(Ok(UnhandledFlushFile {
+                        handled_chunk_ids,
+                        file_idx,
+                        key_comm_prefix,
+                        file_meta: FileMeta {
+                            file_path,
+                            kv_count,
+                            kv_size,
+                            first_key,
+                            last_key,
+                        },
+                    }))
+                    .unwrap();
                 }
-                info!(
-                    "{} worker-{} flush to local file on in_mem_size {}, file index: {}, takes {:?}",
-                    task_id,
-                    worker_id,
-                    in_mem_size,
-                    file_idx,
-                    start.saturating_elapsed(),
-                );
-            },
-            "flush_l0_thread",
-            0,
-        );
+                Err(err) => {
+                    tx.send(Err(err)).unwrap();
+                }
+            }
+            info!(
+                "{} worker-{} flush to local file on in_mem_size {}, file index: {}, takes {:?}",
+                task_id,
+                worker_id,
+                in_mem_size,
+                file_idx,
+                start.saturating_elapsed(),
+            );
+        });
     }
 
     fn flush_batches(
@@ -867,39 +869,35 @@ impl KvPairsWorker {
         let worker_id = self.worker_id;
 
         self.l1_file_idx += 1;
-        spawn_thread(
-            move || {
-                let first_batch = &batches[0];
-                let first_key_len = (&first_batch[0..]).get_u16_le();
-                let first_key = first_batch[2..2 + first_key_len as usize].to_vec();
-                let task_id = task_ctx.task_id.clone();
-                let start = Instant::now();
-                match flush_l1_file_to_local(batches, task_ctx, file_path.clone()) {
-                    Ok(()) => {
-                        tx.send(Ok(FileMeta {
-                            file_path,
-                            kv_count,
-                            kv_size,
-                            first_key,
-                            last_key,
-                        }))
-                        .unwrap();
-                    }
-                    Err(err) => {
-                        tx.send(Err(err)).unwrap();
-                    }
+        std::thread::spawn(move || {
+            let first_batch = &batches[0];
+            let first_key_len = (&first_batch[0..]).get_u16_le();
+            let first_key = first_batch[2..2 + first_key_len as usize].to_vec();
+            let task_id = task_ctx.task_id.clone();
+            let start = Instant::now();
+            match flush_l1_file_to_local(batches, task_ctx, file_path.clone()) {
+                Ok(()) => {
+                    tx.send(Ok(FileMeta {
+                        file_path,
+                        kv_count,
+                        kv_size,
+                        first_key,
+                        last_key,
+                    }))
+                    .unwrap();
                 }
-                info!(
-                    "{} worker-{} flush batches to local disk, file index: {}, takes {:?}",
-                    task_id,
-                    worker_id,
-                    file_idx,
-                    start.saturating_elapsed(),
-                );
-            },
-            "flush_l1_thread",
-            0,
-        );
+                Err(err) => {
+                    tx.send(Err(err)).unwrap();
+                }
+            }
+            info!(
+                "{} worker-{} flush batches to local disk, file index: {}, takes {:?}",
+                task_id,
+                worker_id,
+                file_idx,
+                start.saturating_elapsed(),
+            );
+        });
     }
 
     fn read_batch(
@@ -1002,13 +1000,11 @@ pub fn flush_l0_file_to_local(
     let first_key = kv_pairs.first().unwrap().key.to_vec();
     let last_key = kv_pairs.last().unwrap().key.to_vec();
     let key_comm_prefix = get_common_prefix(&first_key, &last_key);
-    let count = kv_pairs.len();
 
     let mut writer = new_file_writer(task_ctx, path)?;
     let mut kv_size = 0;
     let mut buf: Vec<u8> = Vec::with_capacity(batch_size + batch_size / 8);
     let mut compressed_buf: Vec<u8> = Vec::with_capacity(batch_size + batch_size / 8);
-    let mut first_batch = true;
     for pair in &kv_pairs {
         buf.put_u16_le(pair.key.len() as u16);
         buf.extend_from_slice(pair.key.chunk());
@@ -1019,28 +1015,6 @@ pub fn flush_l0_file_to_local(
 
         if buf.len() >= batch_size {
             let compressed_size = compress_lz4(&buf, &mut compressed_buf)? as u32;
-            let compressed_size_buf = compressed_size.to_le_bytes();
-            if first_batch {
-                let size = (compressed_buf[0] as i32)
-                    | (compressed_buf[1] as i32) << 8
-                    | (compressed_buf[2] as i32) << 16
-                    | (compressed_buf[3] as i32) << 24;
-                info!(
-                    "{} read first batch compressed_buf [0]: {}, [1]: {}, [2]: {}, [3]: {}, size: {}, compressed_size_buf: [0]: {}, [1]: {}, [2]: {}, [3]: {}, compressed_size: {}",
-                    count,
-                    compressed_buf[0],
-                    compressed_buf[1],
-                    compressed_buf[2],
-                    compressed_buf[3],
-                    size,
-                    compressed_size_buf[0],
-                    compressed_size_buf[1],
-                    compressed_size_buf[2],
-                    compressed_size_buf[3],
-                    compressed_size,
-                );
-                first_batch = false;
-            }
             writer.write_all(&compressed_size.to_le_bytes())?;
             writer.write_all(&compressed_buf)?;
             kv_size += buf.len();
@@ -1301,6 +1275,13 @@ impl BuildingWorker {
             "{} worker-{} start to build sst with key common prefix {:?}",
             self.task_ctx.task_id, self.worker_id, self.key_comm_prefix
         );
+        let pool_size = 100.min(file_metas.len() / 10);
+        let io_thread_pool = executor::ThreadPoolBuilder::new()
+            .pool_size(pool_size)
+            .stack_size(4096)
+            .create()
+            .unwrap();
+
         let start = Instant::now();
         let readers = build_readers(
             &self.task_ctx,
@@ -1308,7 +1289,7 @@ impl BuildingWorker {
             self.key_comm_prefix.len(),
             start_key,
             end_key,
-            self.scheduler.io_runtime.clone(),
+            io_thread_pool,
         );
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
@@ -1422,7 +1403,7 @@ impl BuildingWorker {
         let start = Instant::now();
         let count = 64;
         loop {
-            match futures::executor::block_on(self.ctx.pd.batch_get_tso(count as u32)) {
+            match executor::block_on(self.ctx.pd.batch_get_tso(count as u32)) {
                 Ok(ts) => {
                     let last = ts.into_inner();
                     let first = last - count as u64 + 1;
@@ -1819,14 +1800,12 @@ pub fn build_readers(
     key_comm_prefix_len: usize,
     lower_bound: Vec<u8>,
     upper_bound: Vec<u8>,
-    io_runtime: Arc<Runtime>,
+    io_thread_pool: executor::ThreadPool,
 ) -> Vec<KvPairsReader> {
     let table_prefix_offset = KEYSPACE_PREFIX_LEN - task_ctx.inner_key_off.unwrap();
     let mut readers = Vec::with_capacity(file_metas.len());
     for file_meta in file_metas {
-        let file = io_runtime
-            .block_on(tokio::fs::File::open(file_meta.file_path))
-            .unwrap();
+        let file = File::open(file_meta.file_path).unwrap();
         let (method, key) = if let Some(key) = &task_ctx.encryption_key {
             (EncryptionMethod::Aes256Ctr, key.current_key.as_slice())
         } else {
@@ -1860,7 +1839,7 @@ pub fn build_readers(
             lower_bound_suffix,
             upper_bound_suffix,
             table_prefix_offset,
-            io_runtime.clone(),
+            io_thread_pool.clone(),
         );
         readers.push(reader);
     }

@@ -19,8 +19,7 @@ use tikv_util::{
     codec::bytes::encode_bytes,
     error, info,
     mpsc::{Receiver, Sender},
-    sys::{thread::StdThreadBuildWrapper, SysQuota},
-    thd_name,
+    sys::SysQuota,
     time::Instant,
 };
 
@@ -291,7 +290,6 @@ impl Dispatcher {
                         .keyspace_id
                         .map(|keyspace_id| keyspace_id.to_string());
                     remove_metrics(&self.task_ctx.task_id, keyspace_id);
-
                     return;
                 }
             }
@@ -341,7 +339,9 @@ impl Dispatcher {
                     self.scheduler.clone(),
                     self.checkpoint_store.clone(),
                 );
-                spawn_thread(move || worker.run(), "kvpairs_worker", 0);
+                std::thread::spawn(move || {
+                    worker.run();
+                });
                 sender
             });
         sender
@@ -556,7 +556,9 @@ impl Dispatcher {
                         self.scheduler.clone(),
                         self.checkpoint_store.clone(),
                     );
-                    spawn_thread(move || worker.run(), "building_worker", 0);
+                    std::thread::spawn(move || {
+                        worker.run();
+                    });
                     sender
                 });
 
@@ -744,38 +746,6 @@ fn calculate_flush_file_concurrency(mem: u64) -> usize {
         2
     } else {
         1
-    }
-}
-
-pub fn spawn_thread<F>(f: F, name: &str, stack_size: usize) -> std::thread::JoinHandle<()>
-where
-    F: FnOnce(),
-    F: Send + 'static,
-{
-    loop {
-        let (tx, rx) = tikv_util::mpsc::bounded::<F>(0);
-        let mut builder = std::thread::Builder::new();
-        if stack_size != 0 {
-            builder = builder.stack_size(stack_size);
-        }
-
-        match builder.name(thd_name!(name)).spawn_wrapper(move || {
-            if let Ok(f) = rx.recv() {
-                f();
-            }
-        }) {
-            Ok(handle) => {
-                let _ = tx.send(f);
-                return handle;
-            }
-            Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                error!("meet WouldBlock error!");
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(e) => {
-                panic!("spawn thread error {:?}", e.kind());
-            }
-        }
     }
 }
 

@@ -1,19 +1,16 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
+use std::{
+    fs::File,
+    io::{ErrorKind, Read},
+};
 
 use bytes::Bytes;
 use encryption::DecrypterReader;
-use futures::executor::block_on;
+use futures::executor;
 use rfengine::decompress_lz4;
 use serde_derive::{Deserialize, Serialize};
 use tidb_query_datatype::codec::table::{TABLE_PREFIX_KEY_LEN, TABLE_PREFIX_LEN};
-use tikv_util::info;
-use tokio::{
-    fs::File,
-    io::{AsyncReadExt, ErrorKind},
-    runtime::Runtime,
-};
 
 use crate::error::{Error, Result};
 
@@ -56,57 +53,29 @@ impl KvPairsReader {
         lower_bound_suffix: Vec<u8>,
         upper_bound_suffix: Vec<u8>,
         table_prefix_offset: usize,
-        io_runtime: Arc<Runtime>,
+        io_thread_pool: executor::ThreadPool,
     ) -> Self {
         let (buf_tx, buf_rx) = async_channel::bounded(1);
 
-        io_runtime.spawn(async move {
-            let mut compressed_size_buf: Vec<u8> = vec![0, 0, 0, 0];
+        io_thread_pool.spawn_ok(async move {
+            let mut compressed_size_buf = [0u8; 4];
             let mut compressed_buf: Vec<u8> = vec![];
-            let mut first_batch = true;
             loop {
-                if let Err(err) = reader.read_exact(&mut compressed_size_buf).await {
+                if let Err(err) = reader.read_exact(&mut compressed_size_buf[..]) {
                     if err.kind() != ErrorKind::UnexpectedEof {
                         let _ = buf_tx.send(Err(Error::IoError(err))).await;
                     }
                     return;
                 }
 
-                let compressed_size = u32::from_le_bytes([compressed_size_buf[0], compressed_size_buf[1], compressed_size_buf[2], compressed_size_buf[3]]) as usize;
+                let compressed_size = u32::from_le_bytes(compressed_size_buf) as usize;
                 compressed_buf.resize(compressed_size, 0);
-                if let Err(err) = reader.read_exact(&mut compressed_buf).await {
+                if let Err(err) = reader.read_exact(&mut compressed_buf) {
                     let _ = buf_tx.send(Err(Error::IoError(err))).await;
                     return;
                 }
-                if first_batch {
-                    let size = (compressed_buf[0] as i32)
-                        | (compressed_buf[1] as i32) << 8
-                        | (compressed_buf[2] as i32) << 16
-                        | (compressed_buf[3] as i32) << 24;
-                    info!(
-                        "{} read first batch compressed_buf [0]: {}, [1]: {}, [2]: {}, [3]: {}, size: {}, compressed_size_buf: [0]: {}, [1]: {}, [2]: {}, [3]: {}, compressed_size: {}",
-                        count,
-                        compressed_buf[0],
-                        compressed_buf[1],
-                        compressed_buf[2],
-                        compressed_buf[3],
-                        size,
-                        compressed_size_buf[0],
-                        compressed_size_buf[1],
-                        compressed_size_buf[2],
-                        compressed_size_buf[3],
-                        compressed_size,
-                    );
-                    first_batch = false;
-                }
-                let result = decompress_lz4(&compressed_buf[0..compressed_size]);
-                if result.is_err() {
-                    let _ = buf_tx.send(Err(Error::IoError(result.unwrap_err()))).await;
-                    return
-                }
 
-                let buf = result.unwrap();
-
+                let buf = decompress_lz4(&compressed_buf[0..compressed_size]).unwrap();
                 if buf_tx.send(Ok(buf)).await.is_err() {
                     return;
                 }
@@ -179,7 +148,7 @@ impl KvPairsReader {
 
         self.offset = self.next_offset;
         if self.offset == self.buf.len() {
-            let result = block_on(self.buf_rx.recv());
+            let result = executor::block_on(self.buf_rx.recv());
             if result.is_err() {
                 return Err(Error::Canceled);
             }
@@ -407,7 +376,7 @@ impl MergeIterator {
 
 #[cfg(test)]
 mod tests {
-    use std::{path::PathBuf, sync::Arc, thread::sleep, time::Duration};
+    use std::{path::PathBuf, thread::sleep, time::Duration};
 
     use api_version::api_v2::KEYSPACE_PREFIX_LEN;
     use bytes::Bytes;
@@ -415,6 +384,7 @@ mod tests {
     use rand::{seq::SliceRandom, thread_rng};
     use tempfile::TempDir;
     use tidb_query_datatype::codec::table;
+    use futures::executor;
 
     use super::*;
     use crate::{
@@ -444,7 +414,7 @@ mod tests {
             Utc::now().timestamp_millis()
         ));
 
-        let io_runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let io_thread_pool = executor::ThreadPool::new().unwrap();
         let mock_task_ctx = generate_mock_task_ctx();
         let (file_meta, key_comm_prefix) =
             generate_file_meta(&mock_task_ctx, kv_pairs, path.clone(), kv_pair_size);
@@ -454,7 +424,7 @@ mod tests {
             key_comm_prefix.len(),
             vec![],
             vec![],
-            io_runtime.clone(),
+            io_thread_pool,
         )
         .pop()
         .unwrap();
@@ -515,14 +485,14 @@ mod tests {
 
             sleep(Duration::from_millis(3));
         }
-        let io_runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let io_thread_pool = executor::ThreadPool::new().unwrap();
         let readers = build_readers(
             &mock_task_ctx,
             file_metas,
             last_key_comm_prefix.len(),
             vec![],
             vec![],
-            io_runtime.clone(),
+            io_thread_pool,
         );
         let mut merge_iter = MergeIterator::new(readers, "".as_bytes()).unwrap();
 
