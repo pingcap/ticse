@@ -122,10 +122,6 @@ impl Dispatcher {
         let checkpoint_store = Arc::new(Mutex::new(checkpoint_store));
 
         let (sender, receiver) = tikv_util::mpsc::unbounded();
-            .thread_name("file reader")
-            .enable_all()
-            .build()
-            .unwrap();
         let scheduler = LoadTaskScheduler {
             sender,
             states: Arc::new(RwLock::new(states)),
