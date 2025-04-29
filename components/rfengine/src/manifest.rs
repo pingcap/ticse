@@ -21,7 +21,7 @@ use tikv_util::{error, info, warn};
 use crate::{
     metrics::RFENGINE_RLOG_GC_SIZE,
     raft_log_file_name,
-    writer::{EPOCH_ROTATE_LEN, EPOCH_SNAPSHOT_LEN},
+    writer::EPOCH_SNAPSHOT_LEN,
     PeerMeta, TRUNCATE_ALL_INDEX,
 };
 
