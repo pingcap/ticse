@@ -7,6 +7,7 @@ use std::{
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
 use cloud_server::status_server::SstMeta;
+use futures::StreamExt;
 use http::StatusCode;
 use hyper::{Body, Request, Response, Result};
 use kvengine::{
@@ -82,33 +83,58 @@ pub async fn handle_write_sst(
         );
 
         let mut entries = 0;
-        let mut offset = 0;
         let mut uncompressed_size = 0;
         let um = UserMeta::new(commit_ts, commit_ts);
         let mut val_buf = Value::encode_buf(0, &um.to_array(), commit_ts, &[]);
 
-        let body = hyper::body::to_bytes(req.into_body()).await?;
-        let batch = &body[..];
+        let mut stream = req.into_body();
         let base_val_len = val_buf.len();
 
-        // parse chunk: key_len(2), key, val_len(4), value
-        while offset < batch.len() {
-            let key_len = (&batch[offset..]).get_u16_le() as usize;
-            offset += 2;
-            let key = &batch[offset..offset + key_len];
-            offset += key_len;
-            uncompressed_size += key_len;
-            let val_len = (&batch[offset..]).get_u32_le() as usize;
-            offset += 4;
-            let val = &batch[offset..offset + val_len];
-            offset += val_len;
-            uncompressed_size += base_val_len + val_len;
-            val_buf.resize(base_val_len, 0);
-            val_buf.extend_from_slice(val);
+        while let Some(chunk) = stream.next().await {
+            let mut chunk = chunk?;
 
-            let inner_key = InnerKey::from_outer_key(key);
-            builder.add(inner_key, &Value::decode(&val_buf), None);
-            entries += 1;
+            // parse chunk: key_len(2), key, val_len(4), value
+            loop {
+                // At least 6 bytes are needed to parse key_len + val_len
+                if chunk.len() < 6 {
+                    if !chunk.is_empty() {
+                        return Ok(make_response(
+                            StatusCode::BAD_REQUEST,
+                            "chunk is incomplete".to_string(),
+                        ));
+                    }
+                    break;
+                }
+                let key_len = (&chunk[..2]).get_u16_le() as usize;
+                // Check if we have enough data for key + next 4 bytes (val_len)
+                if chunk.len() < 2 + key_len + 4 {
+                    return Ok(make_response(
+                        StatusCode::BAD_REQUEST,
+                        "chunk is incomplete".to_string(),
+                    ));
+                }
+                let key = &chunk[2..2 + key_len];
+                let val_len = (&chunk[2 + key_len..2 + key_len + 4]).get_u32_le() as usize;
+                let total_len = 2 + key_len + 4 + val_len;
+                if chunk.len() < total_len {
+                    return Ok(make_response(
+                        StatusCode::BAD_REQUEST,
+                        "chunk is incomplete".to_string(),
+                    ));
+                }
+                let val_start = 2 + key_len + 4;
+                let val = &chunk[val_start..val_start + val_len];
+
+                uncompressed_size += key_len + base_val_len + val_len;
+                val_buf.resize(base_val_len, 0);
+                val_buf.extend_from_slice(val);
+
+                let inner_key = InnerKey::from_outer_key(key);
+                builder.add(inner_key, &Value::decode(&val_buf), None);
+                entries += 1;
+
+                chunk.advance(total_len);
+            }
         }
         let mut buf = vec![];
         let res = builder.finish(0, &mut buf);
@@ -119,9 +145,9 @@ pub async fn handle_write_sst(
             biggest: builder.get_biggest().to_vec(),
             meta_offset: res.meta_offset,
             commit_ts,
-            size,
+            size: data.len(),
             uncompressed_size,
-            keys,
+            keys: entries,
         };
         info!("finish building sst file {:?}", sst_meta);
         let opts = Options::default();
