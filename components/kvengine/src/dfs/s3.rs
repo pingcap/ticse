@@ -359,12 +359,10 @@ impl S3FsCore {
                 params.put("max-keys", &max_keys.to_string());
             }
             req.set_params(params);
-            let mut result = self
-                .dispatch(req, ListObjectsV2Error::from_response, retry_cnt)
-                .await;
+            let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
             if result.is_ok() {
                 let mut response = result.unwrap();
-                let body_res = self.read_body(&mut response, retry_cnt).await;
+                let body_res = self.read_body(&mut response).await;
                 if body_res.is_ok() {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
@@ -410,12 +408,10 @@ impl S3FsCore {
             params.put("prefix", &prefix);
             params.put("delimiter", delimiter);
             req.set_params(params);
-            let mut result = self
-                .dispatch(req, ListObjectsV2Error::from_response, retry_cnt)
-                .await;
+            let mut result = self.dispatch(req, ListObjectsV2Error::from_response).await;
             if result.is_ok() {
                 let mut response = result.unwrap();
-                let body_res = self.read_body(&mut response, retry_cnt).await;
+                let body_res = self.read_body(&mut response).await;
                 if body_res.is_ok() {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
@@ -452,11 +448,11 @@ impl S3FsCore {
         loop {
             let req = self.new_tagging_request("GET", file_key);
             let mut result = self
-                .dispatch(req, GetObjectTaggingError::from_response, retry_cnt)
+                .dispatch(req, GetObjectTaggingError::from_response)
                 .await;
             if result.is_ok() {
                 let mut resp = result.unwrap();
-                let body_res = self.read_body(&mut resp, retry_cnt).await;
+                let body_res = self.read_body(&mut resp).await;
                 if body_res.is_ok() {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
@@ -494,9 +490,7 @@ impl S3FsCore {
         let mut retry_cnt = 0;
         loop {
             let req = self.new_request("HEAD", &key);
-            let result = self
-                .dispatch(req, HeadObjectError::from_response, retry_cnt)
-                .await;
+            let result = self.dispatch(req, HeadObjectError::from_response).await;
             if result.is_ok() {
                 return Ok(true);
             }
@@ -544,11 +538,12 @@ impl S3FsCore {
         &self,
         mut req: SignedRequest,
         from_response: fn(BufferedHttpResponse) -> RusotoError<E>,
-        retry_cnt: u32,
     ) -> Result<Response, RusotoError<E>> {
         req.set_hostname(Some(self.hostname.clone()));
-        let timeout = self.opts.dispatch_timeout.0 * retry_cnt.max(1);
-        let mut resp = self.s3c.sign_and_dispatch_timeout(req, timeout).await?;
+        let mut resp = self
+            .s3c
+            .sign_and_dispatch_timeout(req, self.opts.dispatch_timeout.0)
+            .await?;
         if !resp.status.is_success() {
             let buffered = resp.buffer().await.map_err(RusotoError::HttpDispatch)?;
             return Err(from_response(buffered));
@@ -556,19 +551,14 @@ impl S3FsCore {
         Ok(Response { resp })
     }
 
-    async fn read_body(
-        &self,
-        resp: &mut Response,
-        retry_cnt: u32,
-    ) -> Result<Bytes, HttpDispatchError> {
-        let timeout = self.opts.read_body_timeout.0 * retry_cnt.max(1);
+    async fn read_body(&self, resp: &mut Response) -> Result<Bytes, HttpDispatchError> {
         let cap = resp
             .headers
             .remove("Content-Length")
             .map(|value| value.parse::<usize>().unwrap())
             .unwrap_or_default();
         let mut buf = Vec::with_capacity(cap);
-        while let Some(res) = tokio::time::timeout(timeout, resp.body.next())
+        while let Some(res) = tokio::time::timeout(self.opts.read_body_timeout.0, resp.body.next())
             .await
             .map_err(|e| HttpDispatchError::new(format!("read body timeout {:?}", e)))?
         {
@@ -602,13 +592,11 @@ impl S3FsCore {
             if !opts.is_full_range() {
                 req.add_header("Range", &format!("bytes={}", opts.range_string()));
             }
-            let mut result = self
-                .dispatch(req, GetObjectError::from_response, retry_cnt)
-                .await;
+            let mut result = self.dispatch(req, GetObjectError::from_response).await;
 
             if result.is_ok() {
                 let mut resp = result.unwrap();
-                let body = self.read_body(&mut resp, retry_cnt).await;
+                let body = self.read_body(&mut resp).await;
                 match body {
                     Ok(data) => {
                         info!(
@@ -728,9 +716,7 @@ impl S3FsCore {
             let data = data.clone();
             let stream = futures::stream::once(async move { Ok(data) });
             req.set_payload_stream(rusoto_core::ByteStream::new(stream));
-            let result = self
-                .dispatch(req, PutObjectError::from_response, retry_cnt)
-                .await;
+            let result = self.dispatch(req, PutObjectError::from_response).await;
             if result.is_ok() {
                 info!(
                     "create file {}, size {}, takes {:?}, retry {}",
@@ -777,9 +763,7 @@ impl S3FsCore {
         let start_time = Instant::now();
         loop {
             let req = self.new_request("DELETE", &key);
-            let result = self
-                .dispatch(req, DeleteObjectError::from_response, retry_cnt)
-                .await;
+            let result = self.dispatch(req, DeleteObjectError::from_response).await;
             if result.is_ok() {
                 info!(
                     "delete file {}, takes {:?}, retry {}",
@@ -856,10 +840,7 @@ impl S3FsCore {
                     );
                 }
             }
-            if let Err(err) = self
-                .dispatch(req, CopyObjectError::from_response, retry_cnt)
-                .await
-            {
+            if let Err(err) = self.dispatch(req, CopyObjectError::from_response).await {
                 if retry_cnt < self.opts.max_retry_count {
                     retry_cnt += 1;
                     let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
