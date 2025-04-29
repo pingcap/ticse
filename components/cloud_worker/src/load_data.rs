@@ -264,7 +264,7 @@ pub(crate) async fn handle_load_data(
                 get_param::<i64>(&query_pairs, "import_task_id").unwrap_or_default();
             let keyspace_id = get_param::<u32>(&query_pairs, "keyspace_id").unwrap_or_default();
             // Handle bulk delete by import_task_id and keyspace_id if provided
-            if !import_task_id.is_non_zero() && !keyspace_id.is_non_zero() {
+            if import_task_id.is_non_zero() && keyspace_id.is_non_zero() {
                 manager.delete_by_import_task_id(&keyspace_id, &import_task_id);
                 return Ok(make_response(StatusCode::OK, ""));
             }
