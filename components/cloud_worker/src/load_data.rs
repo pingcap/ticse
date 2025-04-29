@@ -90,7 +90,9 @@ pub(crate) async fn handle_load_data(
                 .body(json.into())
                 .unwrap());
         }
-        return Ok(make_response(StatusCode::BAD_REQUEST, "task_id is missing"));
+        if *req.method() != Method::DELETE {
+            return Ok(make_response(StatusCode::BAD_REQUEST, "task_id is missing"));
+        }
     }
     match *req.method() {
         Method::GET => {
@@ -256,6 +258,21 @@ pub(crate) async fn handle_load_data(
                 .unwrap())
         }
         Method::DELETE => {
+            let import_id = get_param::<String>(&query_pairs, "import_id").unwrap_or_default();
+            let keyspace_id = get_param::<String>(&query_pairs, "keyspace_id").unwrap_or_default();
+            // Handle bulk delete by import_id and keyspace_id if provided
+            if !import_id.is_empty() && !keyspace_id.is_empty() {
+                manager.delete_by_import_id(&keyspace_id, &import_id);
+                return Ok(make_response(StatusCode::OK, ""));
+            }
+
+            // For single task deletion, validate task_id
+            if task_id.is_empty() {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    "task_id is required",
+                ));
+            }
             if !manager.has_task(&task_id) {
                 Ok(make_response(StatusCode::NOT_FOUND, ""))
             } else {
@@ -516,5 +533,15 @@ impl LoadDataManager {
         if let Some(scheduler) = self.running_tasks.get(task_id) {
             scheduler.cancel("deleted".to_string());
         }
+    }
+
+    pub(crate) fn delete_by_import_id(&self, keyspace_id: &str, import_id: &str) {
+        let task_id_prefix = format!("{}-{}-", keyspace_id, import_id);
+        info!("Deleting tasks with prefix: {}", task_id_prefix);
+        self.running_tasks.iter().for_each(|entry| {
+            if entry.key().starts_with(task_id_prefix.as_str()) {
+                entry.value().cancel("deleted".to_string())
+            }
+        });
     }
 }
