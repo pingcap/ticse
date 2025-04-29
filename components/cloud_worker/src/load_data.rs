@@ -548,7 +548,9 @@ impl LoadDataManager {
         let task_id_prefix = format!("{}-{}-", keyspace_id, import_task_id);
         info!("Deleting tasks with prefix: {}", task_id_prefix);
         self.running_tasks.iter().for_each(|entry| {
+            info!("Iterating task {} with prefix: {}", task_id_prefix, entry.key());
             if entry.key().starts_with(task_id_prefix.as_str()) {
+                info!("Deleting task {} with prefix: {}", task_id_prefix, entry.key());
                 entry.value().cancel("deleted".to_string())
             }
         });

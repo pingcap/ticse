@@ -169,6 +169,7 @@ impl LoadTaskScheduler {
     pub fn cancel(&self, err: String) {
         let mut states = self.states.write().unwrap();
         if states.canceled {
+            warn!("Canceled loading task: {:?}", states);
             return;
         }
         warn!("{} canceled {}", states.task_id, err);
