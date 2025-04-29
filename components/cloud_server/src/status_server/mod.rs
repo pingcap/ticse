@@ -153,6 +153,9 @@ pub struct SstMeta {
     pub biggest: Vec<u8>,
     pub meta_offset: u32,
     pub commit_ts: u64,
+    pub size: usize,
+    pub uncompressed_size: usize,
+    pub keys: usize,
 }
 
 impl StatusServer {
@@ -940,6 +943,31 @@ impl StatusServer {
                     .unwrap());
             }
         };
+        // Check s3 file exist
+        let file_exists = match engine
+            .core
+            .fs
+            .exists(sst_meta.id, kvengine::dfs::Options::default())
+            .await
+        {
+            Ok(exists) => exists,
+            Err(e) => {
+                let mut err = kvproto::errorpb::Error::default();
+                err.set_message(format!("failed to check s3 file existence: {}", e));
+                return Ok(Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Body::from(err.write_to_bytes().unwrap()))
+                    .unwrap());
+            }
+        };
+        if !file_exists {
+            let mut err = kvproto::errorpb::Error::default();
+            err.set_message(format!("file id {} not found in s3", sst_meta.id));
+            return Ok(Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Body::from(err.write_to_bytes().unwrap()))
+                .unwrap());
+        }
 
         // Construct ChangeSet
         let mut cs = kvenginepb::ChangeSet::default();
@@ -947,6 +975,7 @@ impl StatusServer {
         cs.set_shard_ver(epoch_version.unwrap());
         let ingest_files = cs.mut_ingest_files();
         ingest_files.set_max_ts(sst_meta.commit_ts);
+
         // Don't set INGEST_ID_KEY property to indicate that it's from load data.
         let table_create = new_table_create_pb(
             sst_meta.id,

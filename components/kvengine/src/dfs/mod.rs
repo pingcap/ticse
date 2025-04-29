@@ -45,6 +45,11 @@ use crate::{
 // DFS represents a distributed file system.
 #[async_trait]
 pub trait Dfs: Any + Sync + Send {
+    /// exists checks if the file exists in the DFS.
+    async fn exists(&self, file_id: u64, opts: Options) -> Result<bool> {
+        Ok(true)
+    }
+
     /// read_file reads the whole file to memory.
     /// It can be used by remote compaction server that doesn't have local disk.
     async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes>;

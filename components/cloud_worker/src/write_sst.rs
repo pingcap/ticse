@@ -63,7 +63,7 @@ pub async fn handle_write_sst(
     let encryption_key: Option<cloud_encryption::EncryptionKey> = None;
 
     if method == http::Method::PUT {
-        let file_id = match ctx.sst_write_manager.alloc_file_id().await {
+        let file_id = match ctx.write_sst_manager.alloc_file_id().await {
             Ok(file_id) => file_id,
             Err(e) => {
                 return Ok(Response::builder()
@@ -119,6 +119,9 @@ pub async fn handle_write_sst(
             biggest: builder.get_biggest().to_vec(),
             meta_offset: res.meta_offset,
             commit_ts,
+            size,
+            uncompressed_size,
+            keys,
         };
         info!("finish building sst file {:?}", sst_meta);
         let opts = Options::default();

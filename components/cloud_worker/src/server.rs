@@ -50,11 +50,11 @@ use crate::{
     load_data::{self, LoadDataManager},
     metrics::*,
     native_br::{self, NativeBrManager},
-    sst_write,
-    sst_write::SstWriteManager,
     txn_chunk,
     txn_chunk::TxnChunkHandler,
     worker_limiter::WorkerLimiter,
+    write_sst,
+    write_sst::SstWriteManager,
 };
 
 pub(crate) struct Context {
@@ -76,7 +76,7 @@ pub(crate) struct Context {
     pub txn_chunk_manager: TxnChunkManager,
     pub ia_ctx: IaCtx,
     pub read_columnar: bool,
-    pub sst_write_manager: SstWriteManager,
+    pub write_sst_manager: SstWriteManager,
 }
 
 impl Context {
@@ -268,7 +268,7 @@ async fn handle_write_sst(
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     spawn_and_await(
         ctx.thread_pool.clone(),
-        sst_write::handle_write_sst(ctx, req),
+        write_sst::handle_write_sst(ctx, req),
     )
     .await
 }

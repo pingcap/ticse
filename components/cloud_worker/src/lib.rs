@@ -9,10 +9,10 @@ mod native_br;
 mod remote_cop;
 mod schema_manager;
 mod server;
-mod sst_write;
 mod txn_chunk;
 mod worker_limiter;
 mod worker_scaler;
+mod write_sst;
 
 use std::{
     fs,
@@ -72,12 +72,12 @@ use crate::{
     local_gc::{LocalGcConfig, LocalGcRunner},
     native_br::{NativeBrConfig, NativeBrManager},
     remote_cop::RemoteCopServer,
-    sst_write::SstWriteManager,
     txn_chunk::TxnChunkHandler,
     worker_limiter::{WorkerLimiter, WorkerLimiterConfig},
     worker_scaler::{
         WorkerScaler, WorkerScalerConfig, LOAD_DATA_WORKER_ENV, LOAD_DATA_WORKER_WORKER_NUM_ENV,
     },
+    write_sst::SstWriteManager,
 };
 
 const BACKGROUND_WORKER_INTERVAL: Duration = Duration::from_secs(60); //1min
@@ -301,7 +301,7 @@ fn start_server(
         txn_chunk_manager,
         ia_ctx,
         read_columnar: config.read_columnar,
-        sst_write_manager: SstWriteManager::new(pd.clone()),
+        write_sst_manager: SstWriteManager::new(pd.clone()),
     });
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
