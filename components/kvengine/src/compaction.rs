@@ -2296,7 +2296,7 @@ fn load_table_files_from_local(
             FileType::EncryptionDict => new_encryption_dict_filename(id),
         };
         let file_path = local_dir.join(file_name);
-        match LocalFile::open(id, file_path.as_path(), false) {
+        match LocalFile::open(id, file_path, None, false) {
             Ok(f) => files_loaded.push(Arc::new(f)),
             Err(e) => {
                 files_failed.push(id);

@@ -472,6 +472,7 @@ impl GcRunner {
         if !self.is_old_file(meta) {
             return Ok(false);
         }
+        self.kv.remove_fd_cache(id);
         Self::remove_file(store_id, path, file_type)
             .with_ctx(|| format!("{remove_ctx}:{id}: {path_str}"))?;
         Ok(true)

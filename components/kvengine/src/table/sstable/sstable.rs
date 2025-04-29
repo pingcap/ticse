@@ -438,15 +438,10 @@ impl SsTableCore {
             .expect("load old index")
     }
 
-    pub fn expire_cache(&self, level: usize, file_ttl: u64) {
-        self.file.expire_open_file(file_ttl);
+    pub fn expire_cache(&self, level: usize) {
         self.filter.expire(FILTER_TTL_LEVELS[level]);
         self.idx.expire(IDX_TTL_LEVELS[level]);
         self.old_idx.expire(IDX_TTL_LEVELS[level]);
-    }
-
-    pub fn has_open_file(&self) -> bool {
-        self.file.is_open()
     }
 
     #[maybe_async::both]

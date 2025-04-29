@@ -30,6 +30,7 @@ pub const DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB: u64 = 256;
 pub const DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB: u64 = 512;
 pub const DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 50;
 pub const DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 1;
+pub const DEFAULT_FD_CACHE_CAPCITY: usize = 200000;
 pub const LOAD_AWARE_RATIO_LOWER_BOUND: f64 = 0.0;
 pub const LOAD_AWARE_RATIO_UPPER_BOUND: f64 = 1.0;
 
@@ -39,6 +40,8 @@ pub const DEFAULT_TABLE_AUTO_BLACKLIST_THRESHOLD: u64 = 3;
 // If the number of blacklisted tables of a keyspace exceeds this threshold,
 // the keyspace will be auto blacklisted.
 pub const DEFAULT_KEYSPACE_AUTO_BLACKLIST_THRESHOLD: u64 = 4;
+
+pub const DEFAULT_FD_CACHE_CAPCITY: usize = 200000;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -147,6 +150,9 @@ pub struct Config {
     /// memory limit for file loading based on system memory.
     pub dfs_load_memory_ratio: f64,
 
+    /// the capacity of open fd cache.
+    pub fd_cache_capacity: usize,
+
     /// Open-file cache TTL (seconds).
     /// Controls how long an idle opened file (FD) is kept in the
     /// kvengine file cache to avoid reopen overhead; once a file is idle
@@ -209,6 +215,7 @@ impl Default for Config {
             dfs_load_concurrency_per_core: 64,
             // Default memory ratio: 25% of system memory
             dfs_load_memory_ratio: 0.25,
+            fd_cache_capacity: DEFAULT_FD_CACHE_CAPCITY,
             checksum_type: ChecksumType::Crc32,
             block_cache_type: BlockCacheType::Moka,
             blob_table_build_options: Default::default(),
