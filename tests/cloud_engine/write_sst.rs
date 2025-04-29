@@ -1,34 +1,25 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{iter::FromIterator, sync::Arc, time::Duration};
+use std::{iter::FromIterator, time::Duration};
 
 use api_version::api_v2::DEFAULT_KEYSPACE_ID;
-use bytes::{BufMut, BytesMut}; 
+use bytes::{BufMut, BytesMut};
 use cloud_server::status_server::SstMeta;
-use cloud_worker::{CloudWorker, Config as WorkerConfig};
-use futures::executor::block_on;
 use http::{Method, Request, StatusCode};
-use hyper::{client::HttpConnector, Body, Client};
-use kvengine::dfs::{DFSConfig, Options, S3Fs}; 
+use hyper::{Body, Client};
+use kvengine::dfs::DFSConfig;
 use pd_client::PdClient;
 use serde_json::{json, Value as JsonValue};
 use test_cloud_server::{
-    alloc_node_id_vec,
-    client::ClusterClient, 
-    oss::ObjectStorageService,
-    ServerClusterBuilder,
-    TikvWorkerOptions,
+    alloc_node_id_vec, oss::ObjectStorageService, ServerClusterBuilder, TikvWorkerOptions,
 };
-use test_pd_client::{PdWrapper, TestPdClient}; 
-use tikv::config::TikvConfig; 
-use tikv_client::RawClient; 
-use tikv_util::info;
+use tikv::config::TikvConfig;
 
-use crate::{alloc_node_id, i_to_key_with_keyspace, i_to_val}; 
+use crate::{alloc_node_id, i_to_key_with_keyspace, i_to_val};
 
-const CLUSTER_ID: u64 = 10003; 
+const CLUSTER_ID: u64 = 10003;
 const DATA_SIZE: usize = 50;
-const NODES_SIZE: usize = 1; 
+const NODES_SIZE: usize = 1;
 const WAL_TARGET_SIZE: tikv_util::config::ReadableSize = tikv_util::config::ReadableSize::mb(1);
 
 #[test]
