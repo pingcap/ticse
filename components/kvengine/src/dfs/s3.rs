@@ -5,7 +5,6 @@ use std::{
     fmt::{Debug, Formatter},
     ops::{Deref, DerefMut},
     sync::Arc,
-    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -77,7 +76,7 @@ impl S3Fs {
             conf.s3_secret_key,
             conf.s3_region,
             conf.s3_bucket,
-            conf.options,
+            conf.conn_options,
         )
     }
 
@@ -365,7 +364,7 @@ impl S3FsCore {
                 .await;
             if result.is_ok() {
                 let mut response = result.unwrap();
-                let body_res = self.read_body(&mut response).await;
+                let body_res = self.read_body(&mut response, retry_cnt).await;
                 if body_res.is_ok() {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
@@ -416,7 +415,7 @@ impl S3FsCore {
                 .await;
             if result.is_ok() {
                 let mut response = result.unwrap();
-                let body_res = self.read_body(&mut response).await;
+                let body_res = self.read_body(&mut response, retry_cnt).await;
                 if body_res.is_ok() {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
@@ -457,7 +456,7 @@ impl S3FsCore {
                 .await;
             if result.is_ok() {
                 let mut resp = result.unwrap();
-                let body_res = self.read_body(&mut resp).await;
+                let body_res = self.read_body(&mut resp, retry_cnt).await;
                 if body_res.is_ok() {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
@@ -557,14 +556,19 @@ impl S3FsCore {
         Ok(Response { resp })
     }
 
-    async fn read_body(&self, resp: &mut Response) -> Result<Bytes, HttpDispatchError> {
+    async fn read_body(
+        &self,
+        resp: &mut Response,
+        retry_cnt: u32,
+    ) -> Result<Bytes, HttpDispatchError> {
+        let timeout = self.opts.read_body_timeout.0 * retry_cnt.max(1);
         let cap = resp
             .headers
             .remove("Content-Length")
             .map(|value| value.parse::<usize>().unwrap())
             .unwrap_or_default();
         let mut buf = Vec::with_capacity(cap);
-        while let Some(res) = tokio::time::timeout(self.opts.read_body_timeout.0, resp.body.next())
+        while let Some(res) = tokio::time::timeout(timeout, resp.body.next())
             .await
             .map_err(|e| HttpDispatchError::new(format!("read body timeout {:?}", e)))?
         {
@@ -604,7 +608,7 @@ impl S3FsCore {
 
             if result.is_ok() {
                 let mut resp = result.unwrap();
-                let body = self.read_body(&mut resp).await;
+                let body = self.read_body(&mut resp, retry_cnt).await;
                 match body {
                     Ok(data) => {
                         info!(

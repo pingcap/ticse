@@ -26,7 +26,7 @@ pub struct Config {
 
     pub allow_fallback_local: bool,
 
-    pub options: ConnOptions,
+    pub conn_options: ConnOptions,
 }
 
 impl Default for Config {
@@ -41,7 +41,7 @@ impl Default for Config {
             remote_compactor_addr: "".to_string(),
             zstd_compression_level: "".to_string(),
             allow_fallback_local: true,
-            options: ConnOptions::default(),
+            conn_options: ConnOptions::default(),
         }
     }
 }
