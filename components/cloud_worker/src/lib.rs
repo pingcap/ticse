@@ -53,6 +53,7 @@ pub use schema_manager::{
 use security::{SecurityConfig, SecurityManager};
 pub use server::get_cop_req_tag;
 use slog_global::{error, info, warn};
+use tikv::config::MemoryConfig;
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     memory::MemoryLimiter,
@@ -61,7 +62,6 @@ use tikv_util::{
     time::Instant,
 };
 use tokio::runtime::Runtime;
-use tikv::config::MemoryConfig;
 pub use txn_chunk::CreateTxnChunkResp;
 
 use crate::{
