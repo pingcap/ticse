@@ -27,6 +27,7 @@ use load_data::{
     },
 };
 use pd_client::PdClient;
+use protobuf::reflect::ProtobufValue;
 use tikv_util::{debug, error, info};
 
 use crate::{
@@ -259,11 +260,11 @@ pub(crate) async fn handle_load_data(
                 .unwrap())
         }
         Method::DELETE => {
-            let import_id = get_param::<String>(&query_pairs, "import_id").unwrap_or_default();
-            let keyspace_id = get_param::<String>(&query_pairs, "keyspace_id").unwrap_or_default();
-            // Handle bulk delete by import_id and keyspace_id if provided
-            if !import_id.is_empty() && !keyspace_id.is_empty() {
-                manager.delete_by_import_id(&keyspace_id, &import_id);
+            let import_task_id = get_param::<i64>(&query_pairs, "import_task_id").unwrap_or_default();
+            let keyspace_id = get_param::<u32>(&query_pairs, "keyspace_id").unwrap_or_default();
+            // Handle bulk delete by import_task_id and keyspace_id if provided
+            if !import_task_id.is_non_zero() && !keyspace_id.is_non_zero() {
+                manager.delete_by_import_task_id(&keyspace_id, &import_task_id);
                 return Ok(make_response(StatusCode::OK, ""));
             }
 
@@ -541,8 +542,9 @@ impl LoadDataManager {
         }
     }
 
-    pub(crate) fn delete_by_import_id(&self, keyspace_id: &str, import_id: &str) {
-        let task_id_prefix = format!("{}-{}-", keyspace_id, import_id);
+    pub(crate) fn delete_by_import_task_id(&self, keyspace_id: &u32, import_task_id: &i64) {
+        // The task ID format is: {keyspace_id}-{import_task_id}-{table_id}-{engine_id}
+        let task_id_prefix = format!("{}-{}-", keyspace_id, import_task_id);
         info!("Deleting tasks with prefix: {}", task_id_prefix);
         self.running_tasks.iter().for_each(|entry| {
             if entry.key().starts_with(task_id_prefix.as_str()) {
