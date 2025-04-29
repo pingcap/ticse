@@ -384,6 +384,10 @@ impl FdCache {
         self.cache.insert(file_id, file);
     }
 
+    pub fn remove(&self, file_id: u64) {
+        self.cache.remove(&file_id);
+    }
+
     pub fn size(&self) -> usize {
         self.cache.len()
     }

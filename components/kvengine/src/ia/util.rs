@@ -16,9 +16,7 @@ use std::{
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use dashmap::DashMap;
-use quick_cache::{
-    sync::{Cache, GuardResult},
-};
+use quick_cache::sync::{Cache, GuardResult};
 use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration};
 
 use crate::{
