@@ -509,6 +509,7 @@ impl ServerCluster {
             system,
             &server_cfg.value().clone(),
             Arc::new(VersionTrack::new(raft_store)),
+            &cfg.pd,
             cfg.storage.api_version(),
             Arc::clone(&self.pd_client),
             state,

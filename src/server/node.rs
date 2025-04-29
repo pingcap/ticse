@@ -14,7 +14,9 @@ use grpcio_health::HealthService;
 use kvproto::{
     kvrpcpb::ApiVersion, metapb, raft_serverpb::StoreIdent, replication_modepb::ReplicationStatus,
 };
-use pd_client::{Error as PdError, FeatureGate, PdClient, INVALID_ID};
+use pd_client::{
+    pd_control::PdControl, Config as PdConfig, Error as PdError, FeatureGate, PdClient, INVALID_ID,
+};
 use raftstore::{
     coprocessor::dispatcher::CoprocessorHost,
     router::{LocalReadRouter, RaftStoreRouter},
@@ -25,10 +27,12 @@ use raftstore::{
         RefreshConfigTask, SnapManager, SplitCheckTask, Transport,
     },
 };
+use regex::Regex;
 use resource_metering::{CollectorRegHandle, ResourceTagFactory};
 use tikv_util::{
     config::VersionTrack,
     quota_limiter::QuotaLimiter,
+    time::Instant,
     worker::{LazyWorker, Scheduler, Worker},
 };
 
@@ -156,6 +160,7 @@ pub struct Node<C: PdClient + 'static, EK: KvEngine, ER: RaftEngine> {
     state: Arc<Mutex<GlobalReplicationState>>,
     bg_worker: Worker,
     health_service: Option<HealthService>,
+    pd_cfg: PdConfig,
 }
 
 impl<C, EK, ER> Node<C, EK, ER>
@@ -169,6 +174,7 @@ where
         system: RaftBatchSystem<EK, ER>,
         cfg: &ServerConfig,
         store_cfg: Arc<VersionTrack<StoreConfig>>,
+        pd_cfg: &PdConfig,
         api_version: ApiVersion,
         pd_client: Arc<C>,
         state: Arc<Mutex<GlobalReplicationState>>,
@@ -240,6 +246,7 @@ where
             state,
             bg_worker,
             health_service,
+            pd_cfg: pd_cfg.clone(),
         }
     }
 
@@ -296,7 +303,18 @@ where
 
         // Put store only if the cluster is bootstrapped.
         info!("put store to PD"; "store" => ?&self.store);
-        let status = self.pd_client.put_store(self.store.clone())?;
+        let status = match self.pd_client.put_store(self.store.clone()) {
+            Ok(status) => status,
+            Err(e) => {
+                error!("put store to PD failed"; "err" => ?e);
+                if self.try_remove_store(&e.to_string())? {
+                    info!("try to put store to PD again"; "store" => ?&self.store);
+                    self.pd_client.put_store(self.store.clone())?
+                } else {
+                    return Err(crate::server::Error::Other(Box::new(e)));
+                }
+            }
+        };
         self.load_all_stores(status);
 
         self.start_store(
@@ -316,6 +334,45 @@ where
         )?;
 
         Ok(())
+    }
+
+    fn is_tiflash_compute(&self) -> bool {
+        self.store
+            .get_labels()
+            .iter()
+            .any(|label| label.get_key() == "engine" && label.get_value() == "tiflash_compute")
+    }
+
+    fn try_remove_store(&self, err_msg: &str) -> Result<bool /* removed */> {
+        let re = Regex::new(r"already registered by id:(\d+)").unwrap();
+        let matches = re.captures(&err_msg);
+        if self.is_tiflash_compute() && matches.is_some() {
+            let conflict_store_id = matches
+                .unwrap()
+                .get(1)
+                .unwrap()
+                .as_str()
+                .parse::<u64>()
+                .unwrap();
+            info!("try to remove store from PD"; "store_id" => conflict_store_id);
+            let pd_control =
+                PdControl::new(self.pd_cfg.clone(), self.pd_client.get_security_mgr()).unwrap();
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(pd_control.delete_store(conflict_store_id))?;
+            // Wait for the store to be tombstoned
+            let start = Instant::now_coarse();
+            let timeout = Duration::from_secs(30);
+            while start.saturating_elapsed() < timeout {
+                if let Err(PdError::StoreTombstone(_)) = self.pd_client.get_store(conflict_store_id)
+                {
+                    return Ok(true);
+                }
+                thread::sleep(Duration::from_millis(1000));
+            }
+            return Err(box_err!("remove store from PD timeout"));
+        }
+        Ok(false)
     }
 
     /// Gets the store id.
