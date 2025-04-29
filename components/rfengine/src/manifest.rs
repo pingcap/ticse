@@ -25,7 +25,6 @@ use crate::{
 };
 
 const REWRITE_DIFF: u32 = 10;
-pub const IN_MEM_COMPACTED_EPOCH_COUNT: u32 = 2;
 
 #[derive(Debug)]
 pub(crate) struct Manifest {
@@ -281,6 +280,7 @@ impl Manifest {
                 let mut raft_log_file = rfenginepb::RaftLogFile::default();
                 raft_log_file.set_first_index(file.first_index);
                 raft_log_file.set_last_index(file.last_index);
+                raft_log_file.set_last_term(file.last_term);
                 raft_log_file.set_epoch_id(file.epoch_id);
                 meta_pb.mut_files().push(raft_log_file);
             }

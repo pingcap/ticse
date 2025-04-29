@@ -6,17 +6,12 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
 use tikv_util::{info, warn};
 
-use crate::{
-    log_batch::RaftLogOp,
-    manifest::{Manifest, IN_MEM_COMPACTED_EPOCH_COUNT},
-    service_worker::ServiceTask,
-    *,
-};
+use crate::{log_batch::RaftLogOp, manifest::Manifest, service_worker::ServiceTask, *};
 
 impl RfEngineCore {
     pub(crate) fn load(&mut self, manifest: &Manifest) -> Result<u64> {
         let mut epoch_id = manifest.epoch_id + 1;
-        let offload_epoch = epoch_id.saturating_sub(IN_MEM_COMPACTED_EPOCH_COUNT);
+        let offload_epoch = epoch_id.saturating_sub(self.in_mem_rlog_epoch_count);
         assert!(offload_epoch <= manifest.epoch_id);
         for (&peer_id, peer_meta) in &manifest.peers {
             info!("load peer {}: {:?}", peer_id, peer_meta.files);
@@ -33,7 +28,7 @@ impl RfEngineCore {
                 .files
                 .iter()
                 // Find the last file that should be offloaded.
-                .rposition(|f| !(f.epoch_id > 0 && f.epoch_id <= offload_epoch))
+                .rposition(|f| f.epoch_id > 0 && f.epoch_id <= offload_epoch)
                 // rposition gives the index of the last “live” file we’ve kept;
                 // start loading from the one *after* that.
                 .map(|idx| idx + 1)
@@ -41,10 +36,13 @@ impl RfEngineCore {
             for (idx, file) in peer_meta.files.iter().enumerate() {
                 if idx < first_load_idx {
                     info!(
-                        "peer {}: ignoring raft log file range [{},{}], file_epoch {}, offload_epoch {}",
-                        peer_id, file.first_index, file.last_index, file.epoch_id, offload_epoch
+                        "peer {}: ignoring raft log file range [{},{}], file_epoch {}, offload_epoch {}, first_load_idx {}",
+                        peer_id, file.first_index, file.last_index, file.epoch_id, offload_epoch, first_load_idx
                     );
+                    assert!(file.epoch_id <= offload_epoch);
                     continue;
+                } else {
+                    info!("peer {}: loading raft log file range [{},{}], file_epoch {}", peer_id, file.first_index, file.last_index, file.epoch_id);
                 }
                 self.load_raft_log_file(
                     peer_id,

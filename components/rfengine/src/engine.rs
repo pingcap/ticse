@@ -34,10 +34,7 @@ use tikv_util::{
 use crate::{
     config::Config,
     log_batch::{RaftLogBlock, RaftLogOp, RaftLogs},
-    manifest::{
-        manifest_path, persist_change_set, EntryRange, Manifest, PeerFile, PeerMetaFiles,
-        IN_MEM_COMPACTED_EPOCH_COUNT,
-    },
+    manifest::{manifest_path, persist_change_set, EntryRange, Manifest, PeerFile, PeerMetaFiles},
     metrics::*,
     service_worker::{ServiceTask, ServiceWorker},
     write_batch::{PeerBatch, WriteBatch},
@@ -164,6 +161,7 @@ pub struct RfEngineCore {
     pub(crate) compacted_epoch: Arc<AtomicU32>,
 
     peer_meta_files: Arc<ArcSwap<HashMap<u64, PeerMetaFiles>>>,
+    pub(crate) in_mem_rlog_epoch_count: u32,
 
     _lock: fslock::LockFile, // hold lock to avoid release
 }
@@ -175,8 +173,13 @@ impl RfEngineCore {
         data_dir: Option<&Path>,
         dfs_conf: Option<DFSConfig>,
     ) -> Result<Self> {
-        let wal_size = cfg.target_file_size.0 as usize;
+        let wal_size = cfg.target_file_size.0;
         let compression_threshold = cfg.batch_compression_threshold.0 as usize;
+        let in_mem_rlog_epoch_count = (cfg.rlog_soft_memory_limit.0 + wal_size - 1) / wal_size;
+        info!(
+            "rfengine in_mem_rlog_epoch_count: {}",
+            in_mem_rlog_epoch_count
+        );
         let wal_sync_dir = (!cfg.wal_sync_dir.is_empty()).then(|| PathBuf::from(&cfg.wal_sync_dir));
         init_wal_files(dir, wal_sync_dir.as_ref())?;
 
@@ -199,7 +202,7 @@ impl RfEngineCore {
         };
         let writer = WalWriter::new(
             wal_dir,
-            wal_size,
+            wal_size as usize,
             compression_threshold,
             compacted_epoch.clone(),
             writer_type,
@@ -220,6 +223,7 @@ impl RfEngineCore {
             current_epoch_id: Arc::new(AtomicU32::new(0)),
             compacted_epoch: compacted_epoch.clone(),
             peer_meta_files: peer_meta_files.clone(),
+            in_mem_rlog_epoch_count: in_mem_rlog_epoch_count as u32,
             _lock: lock,
         };
         let async_offset = en.load(&manifest)?;
@@ -227,7 +231,7 @@ impl RfEngineCore {
             let async_wal_writer = if en.is_async_wal_enabled() {
                 let mut async_wal_writer = WalWriter::new(
                     dir,
-                    wal_size,
+                    wal_size as usize,
                     compression_threshold,
                     compacted_epoch.clone(),
                     WriterType::Async,
@@ -317,15 +321,16 @@ impl RfEngineCore {
             tikv_util::set_current_region_thread_local(region_id);
             let peer_data = self.get_or_init_peer_data(peer_id, region_id);
             let mut peer_data = peer_data.write().unwrap();
+            let mut truncated = peer_data.apply(batch_data);
+
             if let Some(offload_idx) = self.find_offload_index(
                 peer_meta_files.get(&peer_id),
                 &peer_data.raft_logs,
                 offload_epoch,
             ) {
-                peer_data.offload_idx = offload_idx.max(peer_data.offload_idx);
+                truncated.extend(peer_data.raft_logs.truncate(offload_idx));
             }
 
-            let truncated = peer_data.apply(batch_data);
             drop(peer_data);
             if !truncated.is_empty() {
                 truncated_logs.push(truncated);
@@ -370,7 +375,7 @@ impl RfEngineCore {
         let current_epoch = self.current_epoch_id.load(Ordering::SeqCst);
         let compacted_epoch = self.compacted_epoch.load(Ordering::SeqCst);
         current_epoch
-            .saturating_sub(IN_MEM_COMPACTED_EPOCH_COUNT)
+            .saturating_sub(self.in_mem_rlog_epoch_count)
             .min(compacted_epoch)
     }
 
@@ -393,7 +398,7 @@ impl RfEngineCore {
             match raft_logs.get(f.last_index) {
                 Some(entry) if entry.term == f.last_term as u64 => return Some(f.last_index),
                 Some(_) => continue, // term mismatch - skip
-                None => return None, // rlog range too small - abort
+                None => return None, // offloaded already - abort
             }
         }
         None
@@ -679,8 +684,10 @@ impl RfEngineCore {
 
     /// Dumps the state of the engine.
     pub fn get_engine_stats(&self) -> EngineStats {
+        const RAFT_INIT_LOG_INDEX: u64 = 5;
         let mut total_mem_size = 0;
         let mut total_mem_entries = 0;
+        let mut total_disk_entries = 0;
         let mut peers_stats = self
             .peers
             .iter()
@@ -688,6 +695,11 @@ impl RfEngineCore {
                 let peer_stats = data.read().unwrap().get_stats();
                 total_mem_size += peer_stats.size;
                 total_mem_entries += peer_stats.num_logs;
+
+                let on_disk_entries = peer_stats
+                    .first_idx
+                    .saturating_sub(1 + peer_stats.truncated_idx.max(RAFT_INIT_LOG_INDEX));
+                total_disk_entries += on_disk_entries;
                 peer_stats
             })
             .collect::<Vec<PeerStats>>();
@@ -709,7 +721,10 @@ impl RfEngineCore {
         // Flush metrics.
         ENGINE_RESOUCE_USAGE.memory.set(total_mem_size as i64);
         ENGINE_RESOUCE_USAGE.disk.set(disk_size as i64); // TODO: move it to CSE.store_size
-        ENGINE_ENTRIES_COUNT.set(total_mem_entries as i64);
+        ENGINE_ENTRIES_COUNT.memory.set(total_mem_entries as i64);
+        ENGINE_ENTRIES_COUNT
+            .offloaded
+            .set(total_disk_entries as i64);
         ENGINE_TOTAL_WALS_GAUGE.set(num_files as i64);
 
         EngineStats {
@@ -892,19 +907,14 @@ impl RfEngineCore {
         };
 
         let first_idx_in_mem = peer_data.raft_logs.first_index();
-        info!(
-            "peer {}: fetch_raft_entries_to entries [{},{}), first_idx_in_mem: {}",
-            peer_id, low, high, first_idx_in_mem
-        );
         let mut total_size = 0;
         // 1. Fetch offloaded entries if needed.
         if first_idx_in_mem == 0 || low < first_idx_in_mem {
-            let mut expected_idx = low;
             info!(
-                "peer {}: loading offloaded entries [{},{})",
-                peer_id, low, first_idx_in_mem
+                "peer {}: fetch_raft_entries_to entries [{},{}), first_idx_in_mem: {}",
+                peer_id, low, high, first_idx_in_mem
             );
-
+            let mut expected_idx = low;
             let on_disk_high = if first_idx_in_mem == 0 {
                 high
             } else {
@@ -920,7 +930,7 @@ impl RfEngineCore {
                     .fetch_entries_from_rlog(peer_id, entry_range.start, entry_range.end, peer_file)
                     .map_err(|_| engine_traits::Error::EntriesUnavailable)?;
                 for entry in entries {
-                    assert!(
+                    debug_assert!(
                         entry.index == expected_idx,
                         "peer {}, entry.index:{}, expected_idx:{}",
                         peer_id,
@@ -943,10 +953,10 @@ impl RfEngineCore {
             }
             // Assert that the last entry index == on_disk_high - 1
             if let Some(last_entry) = buf.last() {
-                assert_eq!(
+                debug_assert_eq!(
                     last_entry.index,
                     on_disk_high - 1,
-                    "peer {}: last entry index does not match expected value: last_entry.index = {}, expected {}",
+                    "peer {}: last_entry.index = {}, expected {}",
                     peer_id,
                     last_entry.index,
                     on_disk_high - 1
@@ -957,10 +967,6 @@ impl RfEngineCore {
         // 2. Fetch in-memory entries if needed.
         if first_idx_in_mem != 0 && first_idx_in_mem < high {
             let start = low.max(first_idx_in_mem);
-            info!(
-                "peer {}: loading in-mem entries [{},{})",
-                peer_id, start, high
-            );
             for i in start..high {
                 let entry = peer_data
                     .get(i)
@@ -973,12 +979,6 @@ impl RfEngineCore {
                 }
             }
         }
-
-        info!(
-            "peer {}: fetch_raft_entries_to returned {} entries in the end",
-            peer_id,
-            buf.len() - old_len
-        );
         Ok(buf.len() - old_len)
     }
 
@@ -1378,7 +1378,6 @@ pub(crate) struct PeerData {
     pub(crate) peer_id: u64,
     pub(crate) meta: PeerMeta,
     pub(crate) raft_logs: RaftLogs,
-    pub(crate) offload_idx: u64,
 }
 
 impl Deref for PeerData {
@@ -1441,21 +1440,6 @@ impl PeerData {
             self.truncated_idx = truncated_index;
         }
 
-        // Offload entries.
-        if self.offload_idx >= self.raft_logs.first_index() {
-            assert!(self.offload_idx <= self.raft_logs.last_index());
-            let offload_blocks = self.raft_logs.truncate(self.offload_idx);
-            if !offload_blocks.is_empty() {
-                let first_index = offload_blocks.first().unwrap().first_index();
-                let last_index = offload_blocks.last().unwrap().last_index();
-                info!(
-                    "Offloading blocks for peer {}, offload_idx {}: range [{}, {}]",
-                    self.peer_id, self.offload_idx, first_index, last_index
-                );
-            }
-            truncated_blocks.extend(offload_blocks);
-        }
-
         for (key, val) in &batch.states {
             if val.is_empty() {
                 self.states.remove(key.chunk());
@@ -1484,7 +1468,6 @@ impl PeerData {
             first_idx,
             last_idx,
             truncated_idx: self.meta.truncated_idx,
-            offload_idx: self.offload_idx,
         }
     }
 }
@@ -1513,7 +1496,6 @@ pub struct PeerStats {
     pub first_idx: u64,
     pub last_idx: u64,
     pub truncated_idx: u64,
-    pub offload_idx: u64,
 }
 
 pub struct PeerTag {
