@@ -78,6 +78,8 @@ const MAX_SKIP_L1_TABLES: usize = 16;
 
 static RETRY_INTERVAL: Duration = Duration::from_secs(600);
 
+const INITIAL_SNAP_VERSION: u64 = 1;
+
 #[derive(Default, Eq, PartialEq, Hash, Clone)]
 pub struct RemoteCompactor {
     remote_url: String,
@@ -1779,6 +1781,13 @@ impl Engine {
             }
             2
         } else {
+            // For target level 1, if snap_version is 0 we use INITIAL_SNAP_VERSION to
+            // create new columnar files.
+            // NOTE: It's safe to use INITIAL_SNAP_VERSION because there is no overlap keys
+            // in columnar files.
+            if snap_version == 0 {
+                snap_version = INITIAL_SNAP_VERSION;
+            }
             1
         };
 
