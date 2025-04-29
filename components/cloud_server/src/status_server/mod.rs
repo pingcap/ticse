@@ -12,7 +12,7 @@ use std::{
     str::{self, FromStr},
     sync::Arc,
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use api_version::{api_v2::TXN_KEY_PREFIX, ApiV2};
@@ -38,7 +38,7 @@ use hyper::{
 };
 use kvengine::{
     dfs::{DFSConfig, FileType},
-    Shard, ShardStats, GLOBAL_SHARD_END_KEY,
+    IdVer, Shard, ShardStats, ShardTag, GLOBAL_SHARD_END_KEY,
 };
 use kvproto::{coprocessor::DelegateResponse, raft_serverpb::StoreIdent};
 use online_config::OnlineConfig;
@@ -74,10 +74,11 @@ use tikv_util::{
     codec::bytes::decode_bytes,
     config::ReadableSize,
     future::paired_future_callback,
+    http::{HeaderExt, CONTENT_TYPE_PROTOBUF},
     logger::set_log_level,
     metrics::{dump, dump_to},
     sys::thread::ThreadBuildWrapper,
-    time::InstantExt,
+    time::Instant,
     timer::GLOBAL_TIMER_HANDLE,
 };
 use tokio::{
@@ -104,6 +105,9 @@ static MISSING_ACTIONS: &[u8] = b"Missing param actions";
 #[cfg(feature = "failpoints")]
 static FAIL_POINTS_REQUEST_PATH: &str = "/fail";
 
+const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(600);
+const SERVER_TCP_KEEPALIVE: Duration = Duration::from_secs(120);
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct LogLevelRequest {
@@ -129,10 +133,10 @@ struct SyncRegionByIdRequest {
 }
 
 pub struct StatusServer {
-    thread_pool: Runtime,
-    hyper_pool: Arc<Runtime>,
-    tx: Sender<()>,
-    rx: Option<Receiver<()>>,
+    thread_pool: Arc<Runtime>,
+    close_tx: Sender<()>,
+    close_rx: Option<Receiver<()>>,
+    close_handle: Option<std::thread::JoinHandle<()>>,
     addr: Option<SocketAddr>,
     cfg_controller: ConfigController,
     router: RaftRouter,
@@ -157,20 +161,13 @@ impl StatusServer {
             .after_start_wrapper(|| debug!("Status server started"))
             .before_stop_wrapper(|| debug!("stopping status server"))
             .build()?;
-        let hyper_pool = Builder::new_multi_thread()
-            .enable_all()
-            .worker_threads(status_thread_pool_size)
-            .thread_name("status-hyper")
-            .after_start_wrapper(|| debug!("Hyper server started"))
-            .before_stop_wrapper(|| debug!("stopping hyper server"))
-            .build()?;
 
-        let (tx, rx) = oneshot::channel::<()>();
+        let (close_tx, close_rx) = oneshot::channel::<()>();
         Ok(StatusServer {
-            thread_pool,
-            hyper_pool: Arc::new(hyper_pool),
-            tx,
-            rx: Some(rx),
+            thread_pool: Arc::new(thread_pool),
+            close_tx,
+            close_rx: Some(close_rx),
+            close_handle: None,
             addr: None,
             cfg_controller,
             router,
@@ -486,7 +483,8 @@ impl StatusServer {
             hyper::http::HeaderValue::from_str("application/protobuf").unwrap();
         let output_protobuf = req.headers().get("Content-Type") == Some(&prototype_content_type);
 
-        let timer = GLOBAL_TIMER_HANDLE.delay(Instant::now() + Duration::from_secs(seconds));
+        let timer =
+            GLOBAL_TIMER_HANDLE.delay(std::time::Instant::now() + Duration::from_secs(seconds));
         let end = async move {
             Compat01As03::new(timer)
                 .await
@@ -798,11 +796,11 @@ impl StatusServer {
         engine: kvengine::Engine,
     ) -> hyper::Result<Response<Body>> {
         let cs = Self::get_change_set_request(req).await?;
-        let shard_id = cs.get_shard_id();
-        info!("[{}] receive ingest_files request: {:?}", shard_id, cs);
+        let tag = tag_from_cs(&engine, &cs);
+        info!("[{}] receive ingest_files request: {:?}", tag, cs);
 
         if let Err(errpb) = check_available_space(&engine) {
-            warn!("[{}] reject ingest files, low space", shard_id);
+            warn!("[{}] reject ingest files, low space", tag);
             return Ok(make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 errpb.write_to_bytes().unwrap(),
@@ -821,7 +819,7 @@ impl StatusServer {
         let res = match fut.await {
             Ok(res) => res,
             Err(e) => {
-                let err_msg = format!("{} ingest_files channel error: {:?}", shard_id, e);
+                let err_msg = format!("{} ingest_files channel error: {:?}", tag, e);
                 error!("{}", err_msg);
                 // Return "not leader" to let callers retry.
                 let mut errpb = kvproto::errorpb::Error::default();
@@ -836,7 +834,7 @@ impl StatusServer {
         if res.response.get_header().has_error() {
             error!(
                 "{} ingest_files error: {:?}",
-                shard_id,
+                tag,
                 res.response.get_header().get_error()
             );
             let err_data = res
@@ -1041,7 +1039,9 @@ impl StatusServer {
             };
             let raft_state_last_index = old_raft_state.get_last_index();
             let raft_log_last_index = rf.get_last_index(peer_id).unwrap_or(RAFT_INIT_LOG_INDEX);
-            let last_index = std::cmp::max(raft_state_last_index, raft_log_last_index);
+            let origin_last_index = std::cmp::max(raft_state_last_index, raft_log_last_index);
+            // Add a delta to last_index 3 to replicate empty snapshot to followers.
+            let last_index = origin_last_index + 3;
             info!(
                 "unsafe_recover region: {} peer: {} truncate raft log to {}",
                 region_id, peer_id, last_index
@@ -1049,7 +1049,7 @@ impl StatusServer {
             wb.truncate_raft_log(peer_id, region_id, last_index);
 
             let raft_log_term = rf
-                .get_term(peer_id, last_index)
+                .get_term(peer_id, origin_last_index)
                 .unwrap_or(RAFT_INIT_LOG_TERM);
             let old_kv_engine_meta = match rf.get_state(peer_id, KV_ENGINE_META_KEY) {
                 Some(meta) => meta,
@@ -1422,35 +1422,6 @@ impl StatusServer {
         })
     }
 
-    fn check_truncate_ts_req(
-        rfengine: &rfengine::RfEngine,
-        config: &TruncateTsConfig,
-    ) -> Result<()> {
-        let mut store_ident = StoreIdent::default();
-        let data = rfengine
-            .get_state(0, rfengine::STORE_IDENT_KEY)
-            .unwrap_or_default();
-        store_ident.merge_from_bytes(data.chunk()).unwrap();
-        if store_ident.cluster_id != config.cluster_id {
-            return Err(box_err!(
-                "Cluster id mismatch, got {:?}, expect {:?}",
-                config.cluster_id,
-                store_ident.cluster_id
-            ));
-        }
-        if config.ts == 0 {
-            return Err(box_err!("Invalid truncate ts {:?}", config.ts));
-        }
-        if config.range.is_some() {
-            let range = config.range.as_ref().unwrap();
-            // For default keyspace, the range is [b"", b"0000"]
-            if range.1.is_empty() {
-                return Err(box_err!("Unsupported range {:?}", range));
-            }
-        }
-        Ok(())
-    }
-
     fn get_covered_shards_by_range(
         range: Option<(Vec<u8>, Vec<u8>)>,
         engine: &kvengine::Engine,
@@ -1484,76 +1455,6 @@ impl StatusServer {
         Ok(ret)
     }
 
-    async fn truncate_ts(
-        req: Request<Body>,
-        rfengine: rfengine::RfEngine,
-        engine: kvengine::Engine,
-        router: RaftRouter,
-    ) -> hyper::Result<Response<Body>> {
-        let body = hyper::body::to_bytes(req.into_body()).await?;
-        let config: serde_json::Result<TruncateTsConfig> = serde_json::from_slice(&body);
-        if config.is_err() {
-            return Ok(make_response(StatusCode::BAD_REQUEST, "Bad request body"));
-        }
-        let config = config.unwrap();
-        let cluster_id = config.cluster_id;
-        let truncate_ts = config.ts;
-        if let Err(e) = Self::check_truncate_ts_req(&rfengine, &config) {
-            error!("Invalid cluster id or truncate ts, {:?}", e);
-            return Ok(make_response(StatusCode::BAD_REQUEST, e.to_string()));
-        }
-        let all_shards = Self::get_covered_shards_by_range(config.range, &engine);
-        if all_shards.is_err() {
-            let msg = all_shards.err().unwrap().to_string();
-            error!("Some shards are partial covered {}", msg);
-            return Ok(make_response(StatusCode::BAD_REQUEST, msg));
-        }
-        let all_shards = all_shards.unwrap();
-        let mut region_futures = vec![];
-        let mut shards_stat = vec![];
-        info!(
-            "Begin truncate to ts {:?} for cluster {:?}, shard cnt {}",
-            truncate_ts,
-            cluster_id,
-            all_shards.len()
-        );
-        for shard in all_shards {
-            let max_ts = shard.get_max_ts();
-            // if shard max_ts is smaller than truncate_ts, no need to send request.
-            if max_ts <= truncate_ts {
-                continue;
-            }
-            let (cb, fu) = paired_future_callback();
-            let callback = Callback::write(Box::new(move |_| {
-                cb(());
-            }));
-            region_futures.push(fu);
-            router.send_casual_msg(
-                shard.id,
-                CasualMessage::TruncateTs {
-                    ts: truncate_ts,
-                    shard_ver: shard.ver,
-                    callback,
-                },
-            );
-            shards_stat.push(kvengine::ShardTruncateTsStats {
-                id: shard.id,
-                ver: shard.ver,
-                cur_max_ts: max_ts,
-                truncate_ts,
-            });
-        }
-        let _ = futures::future::join_all(region_futures).await;
-        let encode_res = serde_json::to_string_pretty(&shards_stat);
-        Ok(match encode_res {
-            Ok(json) => Response::builder()
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json))
-                .unwrap(),
-            Err(_) => make_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
-        })
-    }
-
     async fn get_restore_shard_request(
         raw_req: Request<Body>,
     ) -> hyper::Result<RestoreShardRequest> {
@@ -1575,9 +1476,20 @@ impl StatusServer {
         router: RaftRouter,
         engine: kvengine::Engine,
     ) -> hyper::Result<Response<Body>> {
+        let accept_pb = req.headers().is_accept_protobuf();
         let req = Self::get_restore_shard_request(req).await?;
+        let tag = tag_from_cs(&engine, &req.cs);
         let shard_id = req.cs.get_shard_id();
-        debug!("[{}] receive restore_shard request: {:?}", shard_id, req);
+        debug!("[{}] receive restore_shard request: {:?}", tag, req);
+
+        if let Err(errpb) = check_available_space(&engine) {
+            warn!("[{}] reject restore shard, low space", tag; "err" => ?errpb);
+            return Ok(make_errpb_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &errpb,
+                accept_pb,
+            ));
+        }
 
         let (cb, fut) = paired_future_callback();
         let callback = Callback::write(Box::new(move |res| {
@@ -1602,16 +1514,13 @@ impl StatusServer {
         if res.response.get_header().has_error() {
             error!(
                 "{} restore_shard error: {:?}",
-                shard_id,
+                tag,
                 res.response.get_header().get_error()
             );
-            Ok(make_response(
+            Ok(make_errpb_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                res.response
-                    .get_header()
-                    .get_error()
-                    .get_message()
-                    .to_string(),
+                res.response.get_header().get_error(),
+                accept_pb,
             ))
         } else {
             let stat = engine.get_shard_stat(shard_id);
@@ -1781,8 +1690,8 @@ impl StatusServer {
     }
 
     pub fn stop(self) {
-        let _ = self.tx.send(());
-        self.thread_pool.shutdown_timeout(Duration::from_secs(3));
+        let _ = self.close_tx.send(());
+        let _ = self.close_handle.unwrap().join();
     }
 
     // Return listening address, this may only be used for outer test
@@ -1791,6 +1700,16 @@ impl StatusServer {
     #[allow(unused)]
     pub fn listening_addr(&self) -> SocketAddr {
         self.addr.unwrap()
+    }
+}
+
+#[cfg(debug_assertions)]
+impl StatusServer {
+    async fn handle_debug_sleep() -> hyper::Result<Response<Body>> {
+        info!("sleep for 5 seconds");
+        std::thread::sleep(Duration::from_secs(5));
+        info!("sleep done");
+        Ok(Response::default())
     }
 }
 
@@ -1977,7 +1896,7 @@ impl StatusServer {
             async move {
                 // Create a status service.
                 Ok::<_, hyper::Error>(service_fn(move |req: Request<Body>| {
-                    let start = Instant::now();
+                    let start = Instant::now_coarse();
                     let x509 = x509.clone();
                     let security_config = security_config.clone();
                     let cfg_controller = cfg_controller.clone();
@@ -2061,12 +1980,7 @@ impl StatusServer {
                                 Ok(Response::default())
                             }
                             #[cfg(debug_assertions)]
-                            (Method::GET, "/debug/sleep") => {
-                                info!("sleep for 5 seconds");
-                                std::thread::sleep(Duration::from_secs(5));
-                                info!("sleep done");
-                                Ok(Response::default())
-                            }
+                            (Method::GET, "/debug/sleep") => Self::handle_debug_sleep().await,
                             (Method::GET, path) if path.starts_with("/region") => {
                                 Self::dump_region_meta(req, router).await
                             }
@@ -2088,7 +2002,7 @@ impl StatusServer {
                                 Self::change_log_level(req).await
                             }
                             (Method::GET, path) if path.starts_with("/kvengine") => {
-                                if path.starts_with("/kvengine/snapshot/") {
+                                let res = if path.starts_with("/kvengine/snapshot/") {
                                     Self::dump_kvengine_snapshot(req, engine, router).await
                                 } else if path.starts_with("/kvengine/columnar_status") {
                                     Self::collect_columnar_status(req, engine).await
@@ -2096,35 +2010,47 @@ impl StatusServer {
                                     Self::dump_kvengine_meta(req, engine).await
                                 } else {
                                     Self::dump_kvengine_stats(req, engine).await
-                                }
+                                };
+                                STATUS_REQ_HISTOGRAM_STATIC
+                                    .kvengine
+                                    .observe(start.saturating_elapsed().as_secs_f64());
+                                res
                             }
                             (Method::GET, path) if path.starts_with("/rfengine") => {
                                 if path.starts_with("/rfengine/wal_chunk") {
-                                    Self::rfengine_wal_chunk(req, rfengine).await
+                                    let res = Self::rfengine_wal_chunk(req, rfengine).await;
+                                    STATUS_REQ_HISTOGRAM_STATIC
+                                        .rf_wal_chunk
+                                        .observe(start.saturating_elapsed().as_secs_f64());
+                                    res
                                 } else {
                                     Self::dump_rfengine_stats(req, rfengine).await
                                 }
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/backup") => {
-                                Self::backup_rfengine(
-                                    req,
-                                    rfengine,
-                                    cfg_controller.get_current().dfs.clone(),
-                                )
-                                .await
+                                let dfs_conf = cfg_controller.get_current().dfs.clone();
+                                let res = Self::backup_rfengine(req, rfengine, dfs_conf).await;
+                                STATUS_REQ_HISTOGRAM_STATIC
+                                    .rf_backup
+                                    .observe(start.saturating_elapsed().as_secs_f64());
+                                res
                             }
-                            (Method::POST, path) if path.starts_with("/truncate-ts") => {
-                                Self::truncate_ts(req, rfengine, engine, router).await
-                            }
-
                             (Method::POST, path) if path.starts_with("/restore-shard") => {
-                                Self::restore_shard(req, router, engine).await
+                                let res = Self::restore_shard(req, router, engine).await;
+                                STATUS_REQ_HISTOGRAM_STATIC
+                                    .restore_shard
+                                    .observe(start.saturating_elapsed().as_secs_f64());
+                                res
                             }
                             (Method::POST, path) if path.starts_with("/kvengine/compactor") => {
                                 Self::add_remote_compactor(req, engine.comp_client.clone()).await
                             }
                             (Method::POST, path) if path.starts_with("/ingest_files") => {
-                                Self::ingest_files(req, router, engine).await
+                                let res = Self::ingest_files(req, router, engine).await;
+                                STATUS_REQ_HISTOGRAM_STATIC
+                                    .ingest_files
+                                    .observe(start.saturating_elapsed().as_secs_f64());
+                                res
                             }
                             (Method::POST, path) if path.starts_with("/unsafe_recover") => {
                                 Self::unsafe_recover(req, rfengine, engine).await
@@ -2133,7 +2059,11 @@ impl StatusServer {
                                 Self::major_compact(req, rfengine, router).await
                             }
                             (Method::POST, path) if path.starts_with("/schema_file") => {
-                                Self::handle_schema_file(req, router, engine).await
+                                let res = Self::handle_schema_file(req, router, engine).await;
+                                STATUS_REQ_HISTOGRAM_STATIC
+                                    .schema_file
+                                    .observe(start.saturating_elapsed().as_secs_f64());
+                                res
                             }
                             (Method::POST, path) if path.starts_with("/clear_columnar") => {
                                 Self::handle_clear_columnar(req, router).await
@@ -2158,25 +2088,32 @@ impl StatusServer {
             }
         }));
 
-        let rx = self.rx.take().unwrap();
-        let graceful = server
-            .with_graceful_shutdown(async move {
-                let _ = rx.await;
+        let close_rx = self.close_rx.take().unwrap();
+        let thread_pool = self.thread_pool.clone();
+        let close_handle = std::thread::spawn(move || {
+            thread_pool.block_on(async move {
+                tokio::select! {
+                    res = server => {
+                        res.expect("status server exit with error");
+                    }
+                    _ = close_rx => {}
+                }
             })
-            .map_err(|e| error!("Status server error: {:?}", e));
-        let hyper_pool = self.hyper_pool.clone();
-        std::thread::spawn(move || {
-            let _ = hyper_pool.block_on(graceful);
         });
+        self.close_handle = Some(close_handle);
     }
 
     pub fn start(&mut self, status_addr: String) -> Result<()> {
         let addr = SocketAddr::from_str(&status_addr)?;
 
-        let incoming = {
-            let _enter = self.hyper_pool.enter();
+        let mut incoming = {
+            let _enter = self.thread_pool.enter();
             AddrIncoming::bind(&addr)
         }?;
+
+        incoming.set_keepalive(Some(SERVER_TCP_KEEPALIVE));
+        incoming.set_nodelay(true);
+
         self.addr = Some(incoming.local_addr());
         if !self.security_config.cert_path.is_empty()
             && !self.security_config.key_path.is_empty()
@@ -2191,10 +2128,11 @@ impl StatusServer {
             }
             let acceptor = acceptor.build();
             let tls_incoming = tls_incoming(acceptor, incoming);
-            let server = Server::builder(tls_incoming);
+            let server =
+                Server::builder(tls_incoming).http1_header_read_timeout(SERVER_READ_TIMEOUT);
             self.start_serve(server);
         } else {
-            let server = Server::builder(incoming);
+            let server = Server::builder(incoming).http1_header_read_timeout(SERVER_READ_TIMEOUT);
             self.start_serve(server);
         }
         Ok(())
@@ -2438,6 +2376,22 @@ where
         .unwrap()
 }
 
+fn make_errpb_response(
+    status_code: StatusCode,
+    errpb: &kvproto::errorpb::Error,
+    accept_pb: bool,
+) -> Response<Body> {
+    if !accept_pb {
+        make_response(status_code, errpb.get_message().to_string())
+    } else {
+        Response::builder()
+            .status(status_code)
+            .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+            .body(errpb.write_to_bytes().unwrap().into())
+            .unwrap()
+    }
+}
+
 fn check_available_space(
     engine: &kvengine::Engine,
 ) -> std::result::Result<(), kvproto::errorpb::Error> {
@@ -2478,4 +2432,11 @@ pub struct TruncateTsConfig {
     pub cluster_id: u64,
     pub ts: u64,
     pub range: Option<(Vec<u8>, Vec<u8>)>, // None means apply to all keyspaces.
+}
+
+fn tag_from_cs(engine: &kvengine::Engine, cs: &kvenginepb::ChangeSet) -> ShardTag {
+    ShardTag::new(
+        engine.get_engine_id(),
+        IdVer::new(cs.shard_id, cs.shard_ver),
+    )
 }

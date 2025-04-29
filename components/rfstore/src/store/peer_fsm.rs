@@ -17,8 +17,8 @@ use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
     table::columnar::SchemaFile, table_id::is_table_boundary_key, CheckMergeResult, IdVer, Shard,
-    TruncateTs, DEL_PREFIXES_KEY, MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE,
-    MANUAL_MAJOR_COMPACTION_ENABLE, TERM_KEY, TRUNCATE_TS_KEY,
+    DEL_PREFIXES_KEY, MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE,
+    MANUAL_MAJOR_COMPACTION_ENABLE, TERM_KEY,
 };
 use kvproto::{
     import_sstpb::SwitchMode,
@@ -57,11 +57,10 @@ use crate::{
         peer::{Peer, StaleState},
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util as _util, ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines,
-        MsgApplyResult, MsgRegistration, PdTask, PeerMsg, PersistReady, RaftApplyState,
-        RaftCommand, RaftContext, SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker,
-        TrimOverBoundParameter, PEER_TICK_CHECK_STALE_STATE, PEER_TICK_PD_HEARTBEAT,
-        PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_SPLIT_CHECK,
-        PEER_TICK_SWITCH_MEM_TABLE_CHECK,
+        MsgApplyResult, PdTask, PeerMsg, PersistReady, RaftApplyState, RaftCommand, RaftContext,
+        SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker, TrimOverBoundParameter,
+        PEER_TICK_CHECK_STALE_STATE, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC,
+        PEER_TICK_SPLIT_CHECK, PEER_TICK_SWITCH_MEM_TABLE_CHECK,
     },
     DiscardReason, Error, RaftStoreRouter, Result, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG,
     MERGE_REGION_WITH_UNCONVERTED_L0S_ERR_MSG,
@@ -321,11 +320,6 @@ impl<'a> PeerMsgHandler<'a> {
                 prefix,
                 callback,
             } => self.on_delete_prefix(region_version, prefix, callback),
-            CasualMessage::TruncateTs {
-                ts,
-                shard_ver,
-                callback,
-            } => self.on_truncate_ts(ts, shard_ver, callback),
             CasualMessage::IngestFiles { cs, callback } => self.on_ingest_files(cs, callback),
             CasualMessage::RestoreShard { cs, callback } => self.on_restore_shard(cs, callback),
             CasualMessage::TriggerTrimOverBound(parameter) => {
@@ -1223,11 +1217,14 @@ impl<'a> PeerMsgHandler<'a> {
             self.peer.peer_stat.approximate_size = cmp::max(estimated_size, 1);
             self.peer.peer_stat.approximate_keys = estimated_entries;
             self.peer.peer_stat.approximate_kv_size = estimated_kv_size;
+
             let region_split_size = self.ctx.cfg.region_split_size.0;
+            let ia_kv_size_discount = self.ctx.cfg.ia_kv_size_discount;
             Self::adjust_peer_stat_for_storage_class(
                 &mut self.peer.peer_stat,
                 shard.as_ref(),
                 region_split_size,
+                ia_kv_size_discount,
             );
 
             if !self.fsm.peer.is_leader() {
@@ -1293,6 +1290,7 @@ impl<'a> PeerMsgHandler<'a> {
         peer_stat: &mut PeerStat,
         shard: &Shard,
         region_split_size: u64,
+        ia_kv_size_discount: f64,
     ) {
         if shard.get_storage_class() == StorageClass::Ia {
             // Adjust region size to prevent merge when the region is on the boundary of
@@ -1303,6 +1301,9 @@ impl<'a> PeerMsgHandler<'a> {
                 peer_stat.approximate_size =
                     cmp::max(peer_stat.approximate_size, region_split_size);
             }
+
+            peer_stat.approximate_kv_size =
+                (peer_stat.approximate_kv_size as f64 * ia_kv_size_discount) as u64;
         }
     }
 
@@ -1518,29 +1519,6 @@ impl<'a> PeerMsgHandler<'a> {
         cs.set_property_key(DEL_PREFIXES_KEY.to_string());
         cs.set_property_value(prefix);
         cs.set_property_merge(true);
-        let mut custom_builder = CustomBuilder::new();
-        custom_builder.set_change_set(&cs);
-        cmd.set_custom_request(custom_builder.build());
-        self.propose_raft_command(cmd, callback, None);
-    }
-
-    fn on_truncate_ts(&mut self, truncate_ts: u64, shard_ver: u64, callback: Callback) {
-        if !self.peer.is_leader() {
-            callback.invoke_with_response(RaftCmdResponse::default());
-            return;
-        }
-        let tag = self.peer.tag();
-        let id_ver = tag.id_ver;
-        if shard_ver != id_ver.ver() {
-            warn!("{} truncate ts version not match", tag);
-            callback.invoke_with_response(RaftCmdResponse::default());
-            return;
-        }
-        let mut cmd = self.new_raft_cmd_request();
-        let mut cs = kvengine::new_change_set(id_ver.id(), id_ver.ver());
-        cs.set_property_key(TRUNCATE_TS_KEY.to_string());
-        let property_value = TruncateTs::from(truncate_ts).marshal().to_vec();
-        cs.set_property_value(property_value);
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
@@ -1881,29 +1859,7 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
-
-        // If peer is set `pending_remove`, no need to update persist index.
-        if !self.peer.pending_remove {
-            self.peer.raft_group.on_persist_ready(ready.ready_number);
-        }
-
-        let store = self.peer.mut_store();
-        let is_snapshot_ready = store
-            .restored_snapshot
-            .as_ref()
-            .map(|(_, number)| *number == ready.ready_number)
-            .unwrap_or_default();
-        if is_snapshot_ready {
-            let change_set = store.restored_snapshot.take().unwrap().0;
-            let reg = MsgRegistration::new(&self.peer);
-            self.ctx.apply_msgs.msgs.push(ApplyMsg::Registration(reg));
-            self.ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
-                cs: change_set,
-                encryption_key: self.peer.encryption_key.clone(),
-                reload_snap: None,
-                shard_use_ia: false, // reset by snapshot
-            });
-        }
+        self.fsm.peer.on_persist_ready(self.ctx, ready.ready_number);
     }
 
     pub(crate) fn on_prepared_change_set(

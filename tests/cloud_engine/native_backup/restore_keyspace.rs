@@ -12,6 +12,7 @@ use api_version::ApiV2;
 use bytes::Bytes;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use cloud_worker::broadcast_schema_update_to_all_stores;
+use collections::HashSet;
 use engine_traits::ObjectStorage;
 use kvengine::{
     dfs::{DFSConfig, Dfs, FileType, Options, S3Fs},
@@ -22,13 +23,8 @@ use kvengine::{
 };
 use kvproto::metapb;
 use native_br::{
-    archive, backup,
-    common::now,
-    metrics::NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR,
-    restore::RestoreConfig,
-    restore_keyspace,
-    restore_keyspace::{ReportRestoreStepTrait, RestoreStep},
-    step,
+    archive, backup, common::now, metrics::NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR,
+    restore::RestoreConfig, restore_keyspace, step,
 };
 use pd_client::PdClient;
 use rand::prelude::*;
@@ -56,7 +52,8 @@ use tokio::runtime::Runtime;
 use txn_types::TimeStamp;
 
 use crate::{
-    alloc_node_id_vec, new_security_config, request_major_compaction, wait_for_keyspace_stats,
+    alloc_node_id_vec, native_backup::DummyStepReporter, new_security_config,
+    request_major_compaction, wait_for_keyspace_stats,
 };
 
 const BASIC_DATA_COUNT: usize = 10;
@@ -340,7 +337,7 @@ fn test_restore_keyspace_impl(
     // Shuffle regions.
     if let (Some(shuffle_regions), 0) = (shuffle_regions, loop_idx) {
         let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
-        let region_count = client.pd_client.get_regions_number();
+        let region_count = client.pd_client().get_regions_number();
         let mut i = 0;
         while i < shuffle_regions {
             let split_key = rng.gen::<usize>() % data_count;
@@ -352,7 +349,7 @@ fn test_restore_keyspace_impl(
         }
 
         cluster.wait_pd_region_min_count(region_count + shuffle_regions);
-        let split_region_count = client.pd_client.get_regions_number();
+        let split_region_count = client.pd_client().get_regions_number();
 
         for _ in 0..(shuffle_regions / 2) {
             let source_key = rng.gen::<usize>() % data_count;
@@ -365,7 +362,7 @@ fn test_restore_keyspace_impl(
             }
         }
 
-        let merge_region_count = client.pd_client.get_regions_number();
+        let merge_region_count = client.pd_client().get_regions_number();
         step!(
             "shuffle regions done, regions {} -> {} -> {}",
             region_count,
@@ -708,7 +705,7 @@ fn test_restore_archived_keyspace_impl(
         }
 
         // Archive backup.
-        archive::archive_cluster_backup(
+        let shards_count = archive::archive_cluster_backup(
             archive_config.clone(),
             cluster.get_pd_client(),
             s3fs.clone(),
@@ -716,7 +713,19 @@ fn test_restore_archived_keyspace_impl(
             date_time.date(),
         )
         .unwrap();
-        step!("archive done on {}", date_time.date());
+        let mut shard_ids = HashSet::default();
+        for node_id in cluster.get_nodes() {
+            let kv_engine = cluster.get_kvengine(node_id);
+            for id_ver in &kv_engine.get_all_shard_id_vers() {
+                shard_ids.insert(id_ver.id);
+            }
+        }
+        assert_eq!(shards_count, shard_ids.len());
+        step!(
+            "archive shards {} done on {}",
+            shards_count,
+            date_time.date()
+        );
 
         date_time = date_time.checked_add_days(chrono::Days::new(1)).unwrap();
         pd_client.set_tso(TimeStamp::compose(date_time.timestamp_millis() as u64, 0));
@@ -1339,7 +1348,7 @@ fn test_restore_keyspace_with_schema() {
     let schema_version = 100;
     let schema_file_data = build_schema_file(KEYSPACE_ID, schema_version, schemas.clone(), 0);
     let broadcast_schema_update = |schema_file_data: Vec<u8>| {
-        let file_id = client.pd_client.alloc_id().unwrap();
+        let file_id = client.pd_client().alloc_id().unwrap();
         runtime
             .block_on(s3fs.create(
                 file_id,
@@ -1347,7 +1356,7 @@ fn test_restore_keyspace_with_schema() {
                 Options::default().with_type(FileType::Schema),
             ))
             .unwrap();
-        let stores = client.pd_client.get_all_stores(true).unwrap();
+        let stores = client.pd_client().get_all_stores(true).unwrap();
         let security_mgr = Arc::new(SecurityManager::new(&Default::default()).unwrap());
         runtime
             .block_on(broadcast_schema_update_to_all_stores(
@@ -1537,7 +1546,7 @@ fn test_restore_keyspace_with_failed_store(
         };
 
         let failed_node_id = if fail_on_backup {
-            Some(stop_node(&mut cluster, true, None))
+            Some(stop_node(&mut cluster, true, false, None))
         } else {
             None
         };
@@ -1578,7 +1587,8 @@ fn test_restore_keyspace_with_failed_store(
             }
             _ => None,
         };
-        stop_node(&mut cluster, true, restore_failed_node);
+        let store_tombstone = thread_rng().gen_bool(0.5);
+        stop_node(&mut cluster, true, store_tombstone, restore_failed_node);
     }
 
     // Set small timeouts to make the test faster.
@@ -1586,6 +1596,7 @@ fn test_restore_keyspace_with_failed_store(
         tolerate_err: 0,
         timeout_fetch_wal: ReadableDuration::secs(1),
         timeout_restore_snapshot: ReadableDuration::secs(3),
+        strict_tolerate: true,
         ..Default::default()
     };
 
@@ -1646,7 +1657,12 @@ fn test_restore_keyspace_with_failed_store(
 }
 
 // Stop random node when `node_id` is `None`.
-fn stop_node(cluster: &mut ServerCluster, force: bool, node_id: Option<u16>) -> u16 {
+fn stop_node(
+    cluster: &mut ServerCluster,
+    force: bool,
+    store_tombstone: bool,
+    node_id: Option<u16>,
+) -> u16 {
     let failed_node_id = node_id.unwrap_or_else(|| {
         let node_ids = cluster.get_nodes();
         let mut rng = rand::thread_rng();
@@ -1655,7 +1671,12 @@ fn stop_node(cluster: &mut ServerCluster, force: bool, node_id: Option<u16>) -> 
     let store_id = cluster.get_store_id(failed_node_id);
 
     cluster.stop_node_force(failed_node_id, force);
-    info!("node stopped"; "node_id" => failed_node_id, "store_id" => store_id);
+    if store_tombstone {
+        let mut store = cluster.get_pd_client().get_store(store_id).unwrap();
+        store.state = metapb::StoreState::Tombstone;
+        cluster.get_pd_client().put_store(store).unwrap();
+    }
+    info!("node stopped"; "node_id" => failed_node_id, "store_id" => store_id, "tombstone" => store_tombstone);
 
     failed_node_id
 }
@@ -1773,11 +1794,4 @@ fn check_learners(
 fn generate_backup_name() -> String {
     static BACKUP_ID: AtomicUsize = AtomicUsize::new(0);
     format!("{:04}", BACKUP_ID.fetch_add(1, Ordering::Relaxed))
-}
-
-#[derive(Default)]
-struct DummyStepReporter {}
-
-impl ReportRestoreStepTrait for DummyStepReporter {
-    fn report_step(&self, _step: RestoreStep) {}
 }

@@ -34,6 +34,11 @@
 SHELL := bash
 ENABLE_FEATURES ?=
 
+# For CSE, disable unused features
+ROCKSDB_SYS_PORTABLE=0
+NO_DEFAULT_TEST_ENGINES=1
+NO_CLOUD=1
+
 # Frame pointer is enabled by default. The purpose is to provide stable and
 # reliable stack backtraces (for CPU Profiling).
 #
@@ -54,13 +59,6 @@ export RUSTFLAGS := $(RUSTFLAGS) -Cforce-frame-pointers=yes
 export CFLAGS := $(CFLAGS) -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer
 export CXXFLAGS := $(CXXFLAGS) -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer
 ENABLE_FEATURES += pprof-fp
-endif
-
-# This is a workaround for newer versions of Clang (used by Xcode/macOS) that treat variable-length arrays (VLAs) as error.
-# VLAs are used by RocksDB's encryption code.
-ifeq ($(shell uname -s),Darwin)
-export CFLAGS := $(CFLAGS) -Wno-error=vla -Wno-vla-extension
-export CXXFLAGS := $(CXXFLAGS) -Wno-error=vla -Wno-vla-extension
 endif
 
 # Pick an allocator

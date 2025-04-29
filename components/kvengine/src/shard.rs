@@ -20,7 +20,7 @@ use kvenginepb::{self as pb, TxnFileRef};
 use rand::Rng;
 use schema::schema::StorageClass;
 use slog_global::*;
-use tikv_util::{box_err, box_try, codec::number::U64_SIZE};
+use tikv_util::{box_err, box_try};
 
 use crate::{
     context::{IaCtx, PrepareType, SnapCtx},
@@ -38,7 +38,6 @@ use crate::{
         vector_index::VectorIndexes,
         BoundedDataSet, DataBound, InnerKey, OwnedInnerKey, TxnFile,
     },
-    table_id::get_table_id_from_data_bound,
     util::{evenly_distribute, TxnFileRefPropertyHelper},
     *,
 };
@@ -46,7 +45,7 @@ use crate::{
 #[derive(Clone)]
 pub(crate) struct ShardPendingOperations {
     pub(crate) del_prefixes: Arc<DeletePrefixes>,
-    pub(crate) truncate_ts: Option<TruncateTs>,
+    pub(crate) truncate_ts: Option<u64>,
     pub(crate) trim_over_bound: bool,
     pub(crate) manual_major_compaction: bool,
     pub(crate) storage_class: StorageClass,
@@ -136,7 +135,6 @@ pub const TXN_FILE_REF: &str = "_txn_file_ref";
 // Following properties are maintained by ShardMeta, and should be skipped
 // during flush.
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
-pub const TRUNCATE_TS_KEY: &str = "_truncate_ts";
 pub const ENCRYPTION_KEY: &str = "_encryption";
 pub const STORAGE_CLASS_KEY: &str = "_storage_class";
 pub const INNER_KEY_OFFSET_UPDATE_SEQ_KEY: &str = "_iko_upd_seq";
@@ -242,12 +240,6 @@ impl Shard {
                 let mut del_prefixes = DeletePrefixes::unmarshal(&val, shard.keyspace_id);
                 del_prefixes.schedule_at = shard.gen_rand_schedule_del_range_time();
                 pending_ops.del_prefixes = Arc::new(del_prefixes);
-            }
-            if let Some(val) = get_shard_property(TRUNCATE_TS_KEY, props) {
-                // when load shard from Meta, the value maybe empty.
-                if !val.is_empty() {
-                    pending_ops.truncate_ts = Some(TruncateTs::unmarshal(&val));
-                }
             }
             if let Some(val) = get_shard_property(TRIM_OVER_BOUND, props) {
                 if !val.is_empty() {
@@ -616,23 +608,6 @@ impl Shard {
         pending_ops.del_prefixes = Arc::new(del_prefixes);
     }
 
-    pub(crate) fn set_truncate_ts(&self, val: &[u8]) -> bool {
-        let mut pending_ops = self.pending_ops.write().unwrap();
-        let truncate_ts = TruncateTs::unmarshal(val);
-        if let Some(curr_truncate_ts) = pending_ops.truncate_ts {
-            if curr_truncate_ts <= truncate_ts {
-                warn!("ignore another PiTR before the current one has completed"; "current truncated_ts" => ?curr_truncate_ts, "incoming truncated_ts" => ?truncate_ts, "shard" => ?self.tag());
-                return false;
-            } else {
-                warn!("overwrite truncate_ts";"current truncated_ts" => ?curr_truncate_ts, "incoming truncated_ts" => ?truncate_ts, "shard" => ?self.tag());
-                pending_ops.truncate_ts = Some(truncate_ts);
-            }
-        } else {
-            pending_ops.truncate_ts = Some(truncate_ts);
-        }
-        true
-    }
-
     pub(crate) fn set_trim_over_bound(&self, val: &[u8]) -> bool {
         let mut pending_ops = self.pending_ops.write().unwrap();
         if !val.is_empty() {
@@ -747,14 +722,6 @@ impl Shard {
         match key {
             DEL_PREFIXES_KEY => {
                 self.set_del_prefixes(val);
-            }
-            TRUNCATE_TS_KEY => {
-                let mut pending_ops = self.pending_ops.write().unwrap();
-                if !val.is_empty() {
-                    pending_ops.truncate_ts = Some(TruncateTs::unmarshal(val));
-                } else {
-                    pending_ops.truncate_ts = None;
-                }
             }
             TRIM_OVER_BOUND => {
                 let mut pending_ops = self.pending_ops.write().unwrap();
@@ -910,11 +877,11 @@ impl Shard {
         })
     }
 
-    fn ready_to_truncate_ts(truncate_ts: &Option<TruncateTs>, shard_data: &ShardData) -> bool {
+    fn ready_to_truncate_ts(truncate_ts: &Option<u64>, shard_data: &ShardData) -> bool {
         truncate_ts.is_some()
         // No memtable contains data with version > truncate_ts.
         && !shard_data.mem_tbls.iter().any(|mem_tbl| {
-            mem_tbl.data_max_ts() > truncate_ts.unwrap().inner()
+            mem_tbl.data_max_ts() > truncate_ts.unwrap()
         })
     }
 
@@ -938,8 +905,10 @@ impl Shard {
         } else if pending_ops.manual_major_compaction && !data.has_unconverted_l0s() {
             // Set major compaction priority to 2.0 to make it less likely to be picked up
             // when there are other shards waiting to be compacted.
-            *self.compaction_priority.write().unwrap() =
-                Some(CompactionPriority::Major { score: 2.0 });
+            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::Major {
+                score: 2.0,
+                is_manual: true,
+            });
             return;
         }
         if !data.blob_tbl_map.is_empty() {
@@ -969,7 +938,10 @@ impl Shard {
             if blob_table_utilization < self.opt.blob_table_gc_ratio && !data.has_unconverted_l0s()
             {
                 let mut lock = self.compaction_priority.write().unwrap();
-                *lock = Some(CompactionPriority::Major { score: f64::MAX });
+                *lock = Some(CompactionPriority::Major {
+                    score: f64::MAX,
+                    is_manual: false,
+                });
                 return;
             }
         }
@@ -1089,7 +1061,7 @@ impl Shard {
         Vec<i64>, // table ids that need to add columnar
         Vec<i64>, // table ids that need to clear columnar
     ) {
-        if self.get_schema_file().is_none() {
+        if data.schema_file.is_none() {
             // Return empty table ids means no table need to add or clear columnar.
             return (vec![], vec![]);
         }
@@ -1101,8 +1073,8 @@ impl Shard {
             .iter()
             .cloned()
             .collect::<HashSet<_>>();
-        let tables_in_schema = self
-            .get_schema_file()
+        let tables_in_schema = data
+            .schema_file
             .as_ref()
             .map(|schema| {
                 schema
@@ -1131,7 +1103,6 @@ impl Shard {
         let (table_ids_to_add, table_ids_to_clear) =
             self.get_table_ids_need_columnar_major_compaction(data);
         if self.opt.build_columnar()
-            && data.has_files_need_major_compact()
             && (!table_ids_to_add.is_empty() || !table_ids_to_clear.is_empty())
         {
             return Some(CompactionPriority::ColumnarMajor {
@@ -1305,7 +1276,10 @@ impl Shard {
             info!("{} trigger major compaction for tombstones", self.tag();
                 "tombs" => tombs, "write_entries" => write_entries, "ratio" => tombs_ratio,
                 "max_ts" => lv2plus_max_ts, "safe_ts" => safe_ts);
-            *priority = Some(CompactionPriority::Major { score: tombs_ratio });
+            *priority = Some(CompactionPriority::Major {
+                score: tombs_ratio,
+                is_manual: false,
+            });
             return true;
         }
 
@@ -1369,7 +1343,7 @@ impl Shard {
         self.pending_ops.read().unwrap().del_prefixes.clone()
     }
 
-    pub fn get_truncate_ts(&self) -> Option<TruncateTs> {
+    pub fn get_truncate_ts(&self) -> Option<u64> {
         self.pending_ops.read().unwrap().truncate_ts
     }
 
@@ -2073,38 +2047,6 @@ impl ShardDataCore {
     pub fn refresh_for_limiter(&self, tag: &ShardTag) {
         let mem_table_size = self.get_mem_table_size();
         self.limiter.update_usage(tag, mem_table_size);
-    }
-
-    pub fn has_files_need_major_compact(&self) -> bool {
-        if self.schema_file.is_none() {
-            return false;
-        }
-
-        let (min_table_id, max_table_id) = get_table_id_from_data_bound(self.data_bound());
-        if !self
-            .schema_file
-            .as_ref()
-            .unwrap()
-            .overlap_columnar_table_ids(min_table_id, max_table_id)
-        {
-            return false;
-        }
-
-        let unconverted_l0s: HashSet<u64> = self
-            .col_levels
-            .unconverted_l0s
-            .iter()
-            .map(|l0| l0.id())
-            .collect();
-        self.l0_tbls
-            .iter()
-            .filter(|tbl| tbl.get_cf(WRITE_CF).is_some())
-            .any(|tbl| !unconverted_l0s.contains(&tbl.id()))
-            || self
-                .get_cf(WRITE_CF)
-                .levels
-                .iter()
-                .any(|l| !l.tables.is_empty())
     }
 
     pub fn get_unconverted_l0s(&self) -> Vec<u64> {
@@ -2907,39 +2849,6 @@ pub fn merge_del_prefixes_if_needed(
     Some(first_prefixes.marshal())
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
-#[repr(transparent)]
-pub struct TruncateTs(u64);
-
-impl TruncateTs {
-    pub fn marshal(&self) -> [u8; 8] {
-        self.0.to_le_bytes()
-    }
-
-    pub fn unmarshal(mut data: &[u8]) -> Self {
-        assert_eq!(data.len(), U64_SIZE);
-        Self(data.get_u64_le())
-    }
-
-    #[inline]
-    pub fn inner(&self) -> u64 {
-        self.0
-    }
-}
-
-impl From<u64> for TruncateTs {
-    fn from(ts: u64) -> Self {
-        Self(ts)
-    }
-}
-
-pub(crate) fn need_update_truncate_ts(cur: Option<TruncateTs>, new: TruncateTs) -> bool {
-    if cur.is_none() {
-        return true;
-    }
-    new <= cur.unwrap()
-}
-
 #[derive(Clone, Default, PartialEq)]
 pub struct ShardRange {
     pub outer_start: Bytes,
@@ -3281,17 +3190,6 @@ mod tests {
     }
 
     #[test]
-    fn test_truncate_ts() {
-        let ts = 437598164238729283;
-        let truncate_ts = TruncateTs(ts);
-        assert_eq!(
-            TruncateTs::unmarshal(truncate_ts.marshal().as_slice()),
-            truncate_ts
-        );
-        assert_eq!(truncate_ts.inner(), ts);
-    }
-
-    #[test]
     fn test_range_keyspace_id() {
         let mut range = ShardRange::new(&[b'x', 0, 0, 1], &[b'x', 0, 0, 2]);
         assert_eq!(range.keyspace_id, 1);
@@ -3323,11 +3221,7 @@ mod tests {
             &'static str, // property_key
             bool,         // need_initial_flush
             bool,         // need_flush
-        )> = vec![
-            (TERM_KEY, false, true),
-            (TXN_FILE_REF, true, true),
-            (TRUNCATE_TS_KEY, false, false),
-        ];
+        )> = vec![(TERM_KEY, false, true), (TXN_FILE_REF, true, true)];
 
         for (property_key, need_initial_flush, need_flush) in cases {
             assert_eq!(

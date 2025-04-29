@@ -78,6 +78,9 @@ pub const IA_FREQ_UPDATE_INTERVAL_DEF: Duration = Duration::from_secs(3);
 pub const IA_MEM_CAP_DEF: u64 = 1 << 20; // 1 MiB
 pub const IA_DISK_CAP_DEF: u64 = 10 << 20; // 10 MiB
 
+pub const TIKV_WORKER_MEMORY_UPPER_THRESHOLD_DEF: AbsoluteOrPercentSize =
+    AbsoluteOrPercentSize::Percent(20.0);
+
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 pub struct ServerCluster {
@@ -225,7 +228,12 @@ impl ServerCluster {
         let store_id = server.get_store_id();
         if let std::collections::hash_map::Entry::Vacant(e) = self.channels.entry(store_id) {
             let addr = node_addr(node_id);
-            let channel = ChannelBuilder::new(self.env.clone()).connect(&addr);
+            let channel = ChannelBuilder::new(self.env.clone())
+                .keepalive_time(Duration::from_secs(1))
+                .keepalive_timeout(Duration::from_secs(1))
+                .max_reconnect_backoff(Duration::from_secs(1))
+                .initial_reconnect_backoff(Duration::from_secs(1))
+                .connect(&addr);
             e.insert(channel);
         }
         self.servers.insert(node_id, server);
@@ -544,6 +552,7 @@ impl ServerCluster {
             .txn_file_max_chunk_size
             .and_then(|size| self.new_txn_client_helper(size));
         ClusterClient {
+            opts: options,
             pd_client: self.pd_client.clone(),
             channels: self.channels.clone(),
             region_ranges: Default::default(),
@@ -804,6 +813,13 @@ impl ServerCluster {
             std::fs::create_dir_all(&data_dir)
                 .unwrap_or_else(|e| panic!("create dir {:?} failed: {:?}", data_dir, e));
 
+            let memory_upper_threshold = if idx & 1 == 0 {
+                AbsoluteOrPercentSize::Percent(20.0)
+            } else {
+                // Small threshold to cover the process of handling memory limit exceeded.
+                (opts.kv_target_file_size.0 * 32).into()
+            };
+
             let tikv_worker_conf = cloud_worker::Config {
                 addr: tikv_worker_addr(idx),
                 cop_addr: "".to_string(),
@@ -833,6 +849,7 @@ impl ServerCluster {
                     interval: ReadableDuration::secs(10),
                     ia: IaGcConfig::new_for_test(),
                 },
+                memory_upper_threshold,
                 ..Default::default()
             };
 
@@ -1207,6 +1224,7 @@ pub fn new_test_config(
     config.server.status_addr = node_status_addr(node_id);
     config.server.grpc_keepalive_time = ReadableDuration::secs(1);
     config.server.grpc_keepalive_timeout = ReadableDuration::secs(1);
+    config.readpool.unified.max_tasks_per_worker = 4000;
     config.dfs.zstd_compression_level = "3".to_string();
     config.raft_store.raft_base_tick_interval = ReadableDuration::millis(50); // Note: affect rfstore::Config::from_old.
     config.raft_store.raft_election_timeout_ticks = 10;
@@ -1285,6 +1303,7 @@ pub fn tikv_worker_cop_url(idx: u16) -> String {
 
 pub struct TikvWorkerOptions {
     pub threads_cnt: usize,
+    pub kv_target_file_size: ReadableSize,
     pub cop_block_cache_size: ReadableSize,
     pub cop_block_cache_type: BlockCacheType,
     pub register: bool,
@@ -1298,6 +1317,7 @@ impl Default for TikvWorkerOptions {
     fn default() -> Self {
         Self {
             threads_cnt: 2,
+            kv_target_file_size: ReadableSize::kb(16),
             cop_block_cache_size: ReadableSize::mb(8),
             cop_block_cache_type: BlockCacheType::Quick,
             register: true,
@@ -1454,16 +1474,16 @@ where
     false
 }
 
-pub async fn try_wait_result_async<F, E>(mut f: F, seconds: usize) -> std::result::Result<(), E>
+pub async fn try_wait_result_async<T, F, E>(mut f: F, seconds: usize) -> std::result::Result<T, E>
 where
-    F: FnMut() -> futures::future::BoxFuture<'static, std::result::Result<(), E>>,
+    F: FnMut() -> futures::future::BoxFuture<'static, std::result::Result<T, E>>,
 {
     let begin = Instant::now_coarse();
     let timeout = Duration::from_secs(seconds as u64);
     let mut last_err: Option<E> = None;
     while begin.saturating_elapsed() < timeout {
         match f().await {
-            Ok(()) => return Ok(()),
+            Ok(t) => return Ok(t),
             Err(err) => {
                 last_err = Some(err);
                 tokio::time::sleep(Duration::from_millis(100)).await;
