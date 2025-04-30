@@ -767,7 +767,7 @@ fn restore_all_raft_logs_with_snap_rlog_file(
 ) {
     let mut raft_meta = StoreRaftLogBackupMeta::default();
     let header = ChunkHeader::decode(&rlog_data_with_header.slice(0..ChunkHeader::len())).unwrap();
-    let rlog_data= &rlog_data_with_header.slice(ChunkHeader::len()..);
+    let rlog_data = &rlog_data_with_header.slice(ChunkHeader::len()..);
 
     let size = rlog_data.len();
     debug_assert!(size as u64 > store_meta.raft_meta_start_off);
