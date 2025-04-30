@@ -1,7 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fmt::{Display, Formatter},
     fs,
     fs::{create_dir_all, File, OpenOptions},
@@ -34,7 +34,10 @@ use tikv_util::{
 use crate::{
     config::Config,
     log_batch::{RaftLogBlock, RaftLogOp, RaftLogs},
-    manifest::{manifest_path, persist_change_set, EntryRange, Manifest, PeerFile, PeerMetaFiles},
+    manifest::{
+        get_rlog_by_entry_index, get_rlog_entries_mapping, manifest_path, persist_change_set,
+        EntryRange, Manifest, PeerFile,
+    },
     metrics::*,
     service_worker::{ServiceTask, ServiceWorker},
     write_batch::{PeerBatch, WriteBatch},
@@ -160,7 +163,14 @@ pub struct RfEngineCore {
     /// Tracks the epoch ID that has been compacted.
     pub(crate) compacted_epoch: Arc<AtomicU32>,
 
-    peer_meta_files: Arc<ArcSwap<HashMap<u64, PeerMetaFiles>>>,
+    // Per-peer Rlog files, shared between RfEngineCore and CompactWorker.
+    // Updated by the CompactWorker after compaction; read by RfEngineCore to
+    // decide which raft entries to offload to disk. Uses `ArcSwap` for
+    // lock-free reads to avoid impacting RfEngineCore's write path.
+    pub(crate) peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
+
+    // The number of WAL files whose raft entries can be kept in memory.
+    // Calculated from the rlog memory limit and the WAL file size.
     pub(crate) in_mem_rlog_epoch_count: u32,
 
     _lock: fslock::LockFile, // hold lock to avoid release
@@ -209,7 +219,7 @@ impl RfEngineCore {
             cfg.write_throttle_duration.0,
         );
         let dfs_worker_healthy = dfs_worker::Healthy::default();
-        let peer_meta_files = Arc::new(ArcSwap::from_pointee(manifest.peers.clone()));
+        let peer_rlog_files = Arc::new(ArcSwap::from_pointee(manifest.peer_rlog_files()));
         let mut en = Self {
             dir: dir.to_owned(),
             wal_sync_dir,
@@ -222,7 +232,7 @@ impl RfEngineCore {
             lightweight: cfg.lightweight_backup,
             current_epoch_id: Arc::new(AtomicU32::new(0)),
             compacted_epoch: compacted_epoch.clone(),
-            peer_meta_files: peer_meta_files.clone(),
+            peer_rlog_files: peer_rlog_files.clone(),
             in_mem_rlog_epoch_count: in_mem_rlog_epoch_count as u32,
             _lock: lock,
         };
@@ -279,7 +289,7 @@ impl RfEngineCore {
                 lightweight_backup_config,
                 dfs_worker_healthy,
                 cfg.compact_wal_sync_concurrency,
-                peer_meta_files,
+                peer_rlog_files,
             );
             let join_handle = spawn_anonymous_thread_with!(move || service_worker.run());
             let mut guard = en.service_worker_handle.lock().unwrap();
@@ -314,8 +324,8 @@ impl RfEngineCore {
     pub fn apply(&self, wb: &mut WriteBatch) {
         let timer = Instant::now_coarse();
         let mut truncated_logs = vec![];
-        let peer_meta_files = self.peer_meta_files.load();
-        let offload_epoch = self.get_offload_epoch();
+        let peer_rlog_files = self.peer_rlog_files.load();
+        let offload_epoch = self.calc_offload_epoch();
         for (&peer_id, batch_data) in &wb.peers {
             let region_id = batch_data.meta.region_id;
             tikv_util::set_current_region_thread_local(region_id);
@@ -324,7 +334,7 @@ impl RfEngineCore {
             let mut truncated = peer_data.apply(batch_data);
 
             if let Some(offload_idx) = self.find_offload_index(
-                peer_meta_files.get(&peer_id),
+                peer_rlog_files.get(&peer_id),
                 &peer_data.raft_logs,
                 offload_epoch,
             ) {
@@ -371,7 +381,7 @@ impl RfEngineCore {
         self.peers.is_empty()
     }
 
-    fn get_offload_epoch(&self) -> u32 {
+    pub(crate) fn calc_offload_epoch(&self) -> u32 {
         let current_epoch = self.current_epoch_id.load(Ordering::SeqCst);
         let compacted_epoch = self.compacted_epoch.load(Ordering::SeqCst);
         current_epoch
@@ -379,18 +389,18 @@ impl RfEngineCore {
             .min(compacted_epoch)
     }
 
-    fn find_offload_index(
+    pub(crate) fn find_offload_index(
         &self,
-        peer_meta: Option<&PeerMetaFiles>,
+        rlog_files: Option<&VecDeque<PeerFile>>,
         raft_logs: &RaftLogs,
         offload_epoch: u32,
     ) -> Option<u64> {
-        if peer_meta.is_none() || offload_epoch == 0 || raft_logs.first_index() == 0 {
+        if rlog_files.is_none() || offload_epoch == 0 || raft_logs.first_index() == 0 {
             return None;
         }
 
-        let peer_meta = peer_meta.unwrap();
-        for f in peer_meta.files.iter().rev() {
+        let rlog_files = rlog_files.unwrap();
+        for f in rlog_files.iter().rev() {
             if f.epoch_id == 0 || f.epoch_id > offload_epoch {
                 continue;
             }
@@ -481,26 +491,31 @@ impl RfEngineCore {
             ))
         })
     }
-
     pub fn get_term(&self, peer_id: u64, index: u64) -> Option<u64> {
-        if let Some(term_in_mem) = self
-            .peers
-            .get(&peer_id)
-            .and_then(|data| data.read().unwrap().term(index))
-        {
+        let peer_data_ref = self.peers.get(&peer_id)?;
+        let data = peer_data_ref.read().unwrap();
+        if let Some(term_in_mem) = data.term(index) {
             return Some(term_in_mem);
         }
-
-        // Check the offloaded entries.
-        self.peer_meta_files
+        // Check that the index is in the expected range.
+        if index <= data.truncated_idx
+            || (data.raft_logs.last_index() != 0 && index > data.raft_logs.last_index())
+        {
+            return None;
+        }
+        // Get the term from the rlog files.
+        let file = self
+            .peer_rlog_files
             .load()
             .get(&peer_id)
-            .and_then(|peer_meta| {
-                peer_meta
-                    .get_rlog_by_entry_index(index)
-                    .and_then(|file| self.get_entry_from_rlog(peer_id, index, file).ok())
-                    .map(|entry| entry.term as u64)
-            })
+            .and_then(|files| get_rlog_by_entry_index(files, index))?;
+        info!(
+            "Fetching term for peer_id {} index: {} from offloaded rlog file {:?}",
+            peer_id, index, file
+        );
+        self.get_entry_from_rlog(peer_id, index, file)
+            .ok()
+            .map(|entry| entry.term as u64)
     }
 
     pub fn get_truncated_index(&self, peer_id: u64) -> Option<u64> {
@@ -510,20 +525,20 @@ impl RfEngineCore {
     }
 
     pub fn get_last_index(&self, peer_id: u64) -> Option<u64> {
-        self.peers
+        let peer_data_ref = self.peers.get(&peer_id)?;
+        let data = peer_data_ref.read().unwrap();
+
+        let last_index_in_mem = data.raft_logs.last_index();
+        if last_index_in_mem != 0 {
+            return Some(last_index_in_mem);
+        }
+        // Get the last index from offloaded entries.
+        self.peer_rlog_files
+            .load()
             .get(&peer_id)
-            .map(|data| data.read().unwrap().raft_logs.last_index())
-            .and_then(|index| {
-                if index != 0 {
-                    Some(index)
-                } else {
-                    // Fallback to offloaded logs
-                    self.peer_meta_files
-                        .load()
-                        .get(&peer_id)
-                        .and_then(|peer_meta| peer_meta.files.back().map(|file| file.last_index))
-                }
-            })
+            .and_then(|rlog_files| rlog_files.back())
+            .map(|file| file.last_index)
+            .filter(|&last_index| last_index > data.truncated_idx)
     }
 
     pub fn get_state(&self, peer_id: u64, key: &[u8]) -> Option<Bytes> {
@@ -827,23 +842,24 @@ impl RfEngineCore {
 
     // This is used in test only.
     pub fn get_raft_entry(&self, peer_id: u64, index: u64) -> Option<Entry> {
-        if let Some(entry) = self
-            .peers
-            .get(&peer_id)
-            .and_then(|data| data.read().unwrap().get(index))
-        {
+        let peer_data_ref = self.peers.get(&peer_id)?;
+        let data = peer_data_ref.read().unwrap();
+        if let Some(entry) = data.get(index) {
             return Some(entry);
         }
-
-        // Check the offloaded entries.
-        self.peer_meta_files
+        // Check that the index is in the expected range.
+        if index <= data.truncated_idx
+            || (data.raft_logs.last_index() != 0 && index > data.raft_logs.last_index())
+        {
+            return None;
+        }
+        // Get the entry from the rlog files.
+        let file = self
+            .peer_rlog_files
             .load()
             .get(&peer_id)
-            .and_then(|peer_meta| {
-                peer_meta
-                    .get_rlog_by_entry_index(index)
-                    .and_then(|file| self.get_entry_from_rlog(peer_id, index, file).ok())
-            })
+            .and_then(|files| get_rlog_by_entry_index(files, index))?;
+        self.get_entry_from_rlog(peer_id, index, file).ok()
     }
 
     fn generate_rlog_read_plan(
@@ -853,10 +869,10 @@ impl RfEngineCore {
         high: u64,
     ) -> engine_traits::Result<Vec<(EntryRange, PeerFile)>> {
         let ranges = self
-            .peer_meta_files
+            .peer_rlog_files
             .load()
             .get(&peer_id)
-            .and_then(|peer_meta| Some(peer_meta.get_rlog_entries_mapping()))
+            .and_then(|rlog_files| Some(get_rlog_entries_mapping(rlog_files)))
             .unwrap_or_default();
 
         let mut plan = vec![];
@@ -1439,7 +1455,6 @@ impl PeerData {
             );
             self.truncated_idx = truncated_index;
         }
-
         for (key, val) in &batch.states {
             if val.is_empty() {
                 self.states.remove(key.chunk());

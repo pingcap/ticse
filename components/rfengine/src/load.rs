@@ -1,49 +1,36 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{fs, os::unix::fs::FileExt, path::Path, sync::atomic::Ordering};
+use std::{collections::VecDeque, fs, os::unix::fs::FileExt, path::Path, sync::atomic::Ordering};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
 use tikv_util::{info, warn};
 
-use crate::{log_batch::RaftLogOp, manifest::Manifest, service_worker::ServiceTask, *};
+use crate::{
+    log_batch::RaftLogOp,
+    manifest::{Manifest, PeerFile},
+    service_worker::ServiceTask,
+    *,
+};
 
 impl RfEngineCore {
     pub(crate) fn load(&mut self, manifest: &Manifest) -> Result<u64> {
-        let mut epoch_id = manifest.epoch_id + 1;
-        let offload_epoch = epoch_id.saturating_sub(self.in_mem_rlog_epoch_count);
-        assert!(offload_epoch <= manifest.epoch_id);
+        // Optimization: determine the correct offload index before loading WAL
+        // files. This avoids loading unnecessary files.
+        let mut current_epoch = manifest.epoch_id + 1;
+        while wal_exists(self.wal_dir(), current_epoch + 1) {
+            current_epoch += 1;
+        }
+        self.current_epoch_id.store(current_epoch, Ordering::SeqCst);
+        let offload_epoch = self.calc_offload_epoch();
         for (&peer_id, peer_meta) in &manifest.peers {
             info!("load peer {}: {:?}", peer_id, peer_meta.files);
-
             let peer_ref = self.get_or_init_peer_data(peer_id, peer_meta.region_id);
             let mut peer_data = peer_ref.write().unwrap();
             peer_data.meta.merge(peer_meta, false);
             drop(peer_data);
             drop(peer_ref);
-
-            // Scan from the end. Find the index that we should start loading
-            // rlog files.
-            let first_load_idx = peer_meta
-                .files
-                .iter()
-                // Find the last file that should be offloaded.
-                .rposition(|f| f.epoch_id > 0 && f.epoch_id <= offload_epoch)
-                // rposition gives the index of the last “live” file we’ve kept;
-                // start loading from the one *after* that.
-                .map(|idx| idx + 1)
-                .unwrap_or(0);
-            for (idx, file) in peer_meta.files.iter().enumerate() {
-                if idx < first_load_idx {
-                    info!(
-                        "peer {}: ignoring raft log file range [{},{}], file_epoch {}, offload_epoch {}, first_load_idx {}",
-                        peer_id, file.first_index, file.last_index, file.epoch_id, offload_epoch, first_load_idx
-                    );
-                    assert!(file.epoch_id <= offload_epoch);
-                    continue;
-                } else {
-                    info!("peer {}: loading raft log file range [{},{}], file_epoch {}", peer_id, file.first_index, file.last_index, file.epoch_id);
-                }
+            for file in rlog_files_to_load(&peer_meta.files, offload_epoch) {
                 self.load_raft_log_file(
                     peer_id,
                     peer_meta.region_id,
@@ -52,13 +39,13 @@ impl RfEngineCore {
                 )?;
             }
         }
-
+        let mut epoch_id = manifest.epoch_id + 1;
         let mut wal_offset = 0;
         let mut async_offset = 0;
         if wal_exists(self.wal_dir(), epoch_id) {
             (wal_offset, async_offset) = self.load_wal_file(epoch_id, true)?;
         }
-        while wal_exists(self.wal_dir(), epoch_id + 1) {
+        while epoch_id < current_epoch {
             // `compact_wb` only gets set and starts collecting write batches after a WAL
             // rotation is triggered by new foreground writes; it remains uninitialized when
             // loading existing WALs on startup.
@@ -74,7 +61,6 @@ impl RfEngineCore {
         }
         let mut writer = self.writer.lock().unwrap();
         writer.open_file(epoch_id, wal_offset)?;
-        self.current_epoch_id.store(epoch_id, Ordering::SeqCst);
         Ok(async_offset)
     }
 
@@ -244,6 +230,47 @@ pub(crate) fn wal_exists(dir: &Path, epoch_id: u32) -> bool {
 
 pub(crate) fn is_last_wal(dir: &Path, epoch_id: u32) -> bool {
     wal_exists(dir, epoch_id) && !wal_exists(dir, epoch_id + 1)
+}
+
+/// Returns an iterator over rlog files that need to be loaded into memory.
+///
+/// The rlog files are sorted by epoch. Normally, only files with an epoch
+/// greater than `offload_epoch` should be loaded. For backward compatibility,
+/// files without an epoch should also be loaded, unless they appear before a
+/// file that is definitively offloadable (i.e., with `epoch_id > 0 && epoch_id
+/// <= offload_epoch`).
+pub(crate) fn rlog_files_to_load<'a>(
+    rlog_files: &'a VecDeque<PeerFile>,
+    offload_epoch: u32,
+) -> impl Iterator<Item = &'a PeerFile> {
+    let first_load_idx = rlog_files
+        .iter()
+        .rposition(|f| f.epoch_id > 0 && f.epoch_id <= offload_epoch)
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    rlog_files.iter().enumerate().filter_map(move |(idx, f)| {
+        if idx < first_load_idx {
+            assert!(
+                f.epoch_id <= offload_epoch,
+                "rlog file to offload has epoch {} > offload_epoch {}, idx: {}, rlog_files: {:?}",
+                f.epoch_id,
+                offload_epoch,
+                idx,
+                rlog_files,
+            );
+            None // skip, offloaded
+        } else {
+            assert!(
+                f.epoch_id == 0 || f.epoch_id > offload_epoch,
+                "rlog file to load has epoch {} <= offload_epoch {}, idx: {}, rlog_files: {:?}",
+                f.epoch_id,
+                offload_epoch,
+                idx,
+                rlog_files,
+            );
+            Some(f) // yield for loading
+        }
+    })
 }
 
 #[cfg(test)]

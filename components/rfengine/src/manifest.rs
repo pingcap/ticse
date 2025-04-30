@@ -82,49 +82,48 @@ impl PeerMetaFiles {
             .map(|f| f.last_index <= self.truncated_idx)
             .unwrap_or_default()
     }
-
-    pub(crate) fn get_rlog_by_entry_index(&self, idx: u64) -> Option<PeerFile> {
-        // We must process the rlog files in reverse order, because the newer
-        // rlog files content overwrite older ones.
-        for file in self.files.iter().rev() {
-            if file.last_index < idx {
-                return None;
-            }
-            if file.first_index <= idx {
-                return Some(*file);
-            }
+}
+pub(crate) fn get_rlog_by_entry_index(files: &VecDeque<PeerFile>, idx: u64) -> Option<PeerFile> {
+    // We must process the rlog files in reverse order, because the newer
+    // rlog files content overwrite older ones.
+    for file in files.iter().rev() {
+        if file.last_index < idx {
+            return None;
         }
-        None
+        if file.first_index <= idx {
+            return Some(*file);
+        }
     }
+    None
+}
 
-    pub(crate) fn get_rlog_entries_mapping(&self) -> Vec<(EntryRange, PeerFile)> {
-        let mut stack: Vec<(EntryRange, PeerFile)> = Vec::new();
-        for file in self.files.iter() {
-            // Process the rlog files in order. Maintain continous ranges in the stack.
-            // The logic here is similar to RaftLogs::append
-            if let Some((r, _)) = stack.last() {
-                let next_index = r.end + 1;
-                let incoming_index = file.first_index;
-                match incoming_index.cmp(&next_index) {
-                    CmpOrdering::Greater => {
-                        // There is gap between existing logs and next log, clear all.
-                        stack.clear();
-                    }
-                    CmpOrdering::Less => {
-                        while let Some((EntryRange { start, .. }, file)) = stack.pop() {
-                            if start < incoming_index {
-                                stack.push((EntryRange::new(start, incoming_index - 1), file));
-                                break;
-                            }
+pub(crate) fn get_rlog_entries_mapping(files: &VecDeque<PeerFile>) -> Vec<(EntryRange, PeerFile)> {
+    let mut stack: Vec<(EntryRange, PeerFile)> = Vec::new();
+    for file in files.iter() {
+        // Process the rlog files in order. Maintain continous ranges in the stack.
+        // The logic here is similar to RaftLogs::append
+        if let Some((r, _)) = stack.last() {
+            let next_index = r.end + 1;
+            let incoming_index = file.first_index;
+            match incoming_index.cmp(&next_index) {
+                CmpOrdering::Greater => {
+                    // There is gap between existing logs and next log, clear all.
+                    stack.clear();
+                }
+                CmpOrdering::Less => {
+                    while let Some((EntryRange { start, .. }, file)) = stack.pop() {
+                        if start < incoming_index {
+                            stack.push((EntryRange::new(start, incoming_index - 1), file));
+                            break;
                         }
                     }
-                    CmpOrdering::Equal => {}
                 }
+                CmpOrdering::Equal => {}
             }
-            stack.push((EntryRange::new(file.first_index, file.last_index), *file));
         }
-        stack
+        stack.push((EntryRange::new(file.first_index, file.last_index), *file));
     }
+    stack
 }
 
 #[derive(Debug, Default, Copy, Clone)]
@@ -325,6 +324,13 @@ impl Manifest {
                 );
             }
         }
+    }
+
+    pub(crate) fn peer_rlog_files(&self) -> HashMap<u64, VecDeque<PeerFile>> {
+        self.peers
+            .iter()
+            .map(|(&peer_id, meta_files)| (peer_id, VecDeque::from(meta_files.files.clone())))
+            .collect()
     }
 
     pub(crate) fn get_engine_id(&self) -> u64 {

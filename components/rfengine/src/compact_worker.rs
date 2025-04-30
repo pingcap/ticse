@@ -3,7 +3,7 @@
 use std::{
     borrow::Cow,
     cmp::min,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt::{Display, Formatter},
     fs,
     fs::File,
@@ -41,7 +41,7 @@ use tikv_util::{
 };
 
 use crate::{
-    manifest::{Manifest, PeerMetaFiles},
+    manifest::{Manifest, PeerFile},
     metrics::{RFENGINE_BACKUP_COUNTER, RFENGINE_BACKUP_DURATION_HISTOGRAM},
     write_batch::PeerBatch,
     *,
@@ -87,8 +87,8 @@ pub(crate) struct CompactWorker {
     // to control the memory usage of cached WriteBatch.
     pending_compact_wb_count: Arc<AtomicUsize>,
 
-    // Written by the worker. Consumed by RfEngineCore.
-    peer_meta_files: Arc<ArcSwap<HashMap<u64, PeerMetaFiles>>>,
+    // Shared per-peer Rlog files; see `RfEngineCore::peer_rlog_files`.
+    peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
 }
 
 impl CompactWorker {
@@ -102,7 +102,7 @@ impl CompactWorker {
         healthy: Healthy,
         sync_concurrency: usize,
         pending_compact_wb_count: Arc<AtomicUsize>,
-        peer_meta_files: Arc<ArcSwap<HashMap<u64, PeerMetaFiles>>>,
+        peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
     ) -> Self {
         // Create new thread for object storage worker if lightweight backup enabled.
         let rlog_cache = if let Some(config) = lightweight_backup_cfg {
@@ -125,7 +125,7 @@ impl CompactWorker {
             sync_concurrency,
             files_to_sync: vec![],
             pending_compact_wb_count,
-            peer_meta_files,
+            peer_rlog_files,
         }
     }
 
@@ -311,9 +311,9 @@ impl CompactWorker {
 
         self.manifest.handle_compaction(change_set)?;
 
-        // Update the peer_meta_files that is shared with rfengine core.
-        self.peer_meta_files
-            .store(Arc::new(self.manifest.peers.clone()));
+        // Update the peer_rlog_files that is shared with rfengine core.
+        self.peer_rlog_files
+            .store(Arc::new(self.manifest.peer_rlog_files()));
 
         let engine_id = self.manifest.get_engine_id();
         let duration = timer.saturating_elapsed();
