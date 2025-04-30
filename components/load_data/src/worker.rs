@@ -697,7 +697,7 @@ impl KvPairsWorker {
         let mut recv_count = 0;
 
         let file_metas = mem::take(&mut self.l0_file_metas);
-        let pool_size = MAX_THREAD_POO_SIZE.min(file_metas.len()/10 + 1);
+        let pool_size = MAX_THREAD_POO_SIZE.min(file_metas.len() / 10 + 1);
         let io_thread_pool = executor::ThreadPoolBuilder::new()
             .pool_size(pool_size)
             .stack_size(4096)
