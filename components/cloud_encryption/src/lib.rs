@@ -225,7 +225,7 @@ pub struct MasterKeyCore {
 
 impl MasterKeyCore {
     pub fn is_valid(&self) -> bool {
-        self.master_key.len() > 0
+        !self.master_key.is_empty()
     }
 
     pub fn generate_encryption_key(&self) -> EncryptionKey {
