@@ -728,36 +728,24 @@ impl BackupCluster {
             }
         };
         let mut raft_engines: HashMap<u64, RfEngine> = Default::default();
+        let mut errors = vec![];
         let mut cluster_tolerated_err = 0;
         let mut recv_restore_rfengine =
-            |result_rx: &mpsc::Receiver<Result<(u64, TikvConfig, RfEngine)>>| -> Result<()> {
+            |result_rx: &mpsc::Receiver<Result<(u64, TikvConfig, RfEngine)>>| {
                 // We can tolerate one store failure for lightweight restoration during fetch
                 // latest wal chunk from store.
                 match result_rx.recv().unwrap() {
-                    Err(err) if is_error_can_tolerate(&err) => {
-                        if tolerate_err == 0 {
-                            return Err(err);
-                        }
-                        warn!(
-                            "Keyspace {} setup raft engine failed, tolerate it: {:?}",
-                            cluster.tag(),
-                            err
-                        );
-                        tolerate_err -= 1;
-                        cluster_tolerated_err += 1;
-                    }
-                    Err(err) => return Err(err),
+                    Err(err) => errors.push(err),
                     Ok((store_id, store_config, rf_engine)) => {
                         store_configs.insert(store_id, store_config);
                         raft_engines.insert(store_id, rf_engine);
-                        tikv_util::info!(
+                        info!(
                             "Keyspace {} setup raft engine for store {} done",
                             cluster.tag(),
                             store_id
                         );
                     }
                 }
-                Ok(())
             };
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(cluster_meta.stores.len());
         let mut msg_count = 0;
@@ -802,12 +790,30 @@ impl BackupCluster {
             if msg_count < restore_conf.store_concurrency {
                 msg_count += 1;
             } else {
-                recv_restore_rfengine(&result_rx)?;
+                recv_restore_rfengine(&result_rx);
             }
         }
         for _ in 0..msg_count {
-            recv_restore_rfengine(&result_rx)?;
+            recv_restore_rfengine(&result_rx);
         }
+
+        for err in errors {
+            if is_error_can_tolerate(&err) {
+                if tolerate_err == 0 {
+                    return Err(err);
+                }
+                warn!(
+                    "Keyspace {} setup raft engine failed, tolerate it: {:?}",
+                    cluster.tag(),
+                    err
+                );
+                tolerate_err -= 1;
+                cluster_tolerated_err += 1;
+            } else {
+                return Err(err);
+            }
+        }
+
         cluster.raft_engines = raft_engines;
         cluster.store_configs = store_configs;
         cluster.tolerated_err = cluster_tolerated_err;
