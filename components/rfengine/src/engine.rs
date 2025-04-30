@@ -763,13 +763,15 @@ fn decompress_snap_rlog_file(
 fn restore_all_raft_logs_with_snap_rlog_file(
     store_meta: &StoreBackupMeta,
     dir: &Path,
-    rlog_data: &Bytes,
+    rlog_data_with_header: &Bytes,
 ) {
     let mut raft_meta = StoreRaftLogBackupMeta::default();
-    let size = rlog_data.len();
-    debug_assert!(size as u64 > store_meta.raft_meta_start_off + ChunkHeader::len() as u64);
+    let header = ChunkHeader::decode(&rlog_data_with_header.slice(0..ChunkHeader::len())).unwrap();
+    let rlog_data= &rlog_data_with_header.slice(ChunkHeader::len()..);
 
-    let header = ChunkHeader::decode(rlog_data.slice(0..ChunkHeader::len()).chunk()).unwrap();
+    let size = rlog_data.len();
+    debug_assert!(size as u64 > store_meta.raft_meta_start_off);
+
     raft_meta
         .merge_from_bytes(&rlog_data.chunk()[store_meta.raft_meta_start_off as usize..size])
         .unwrap();

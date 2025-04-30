@@ -1160,13 +1160,17 @@ mod tests {
         assert!(!with_cache || cached_file_cnt > 0);
 
         let mut store_meta = StoreBackupMeta::default();
-        let (key, object) = worker
+        let (key, mut object_with_header) = worker
             .backup_raft_log_files(&cs, &mut store_meta, false)
             .unwrap();
         let raft_file_key = store_raft_log_file_key(engine_id, epoch);
         assert_eq!(raft_file_key, key);
         let mut raft_meta = StoreRaftLogBackupMeta::default();
+        let header_len = ChunkHeader::len();
+        let object = object_with_header.split_off(header_len);
         let size = object.len();
+        let header = ChunkHeader::decode(&object_with_header).unwrap();
+        assert_eq!(header.compression_type, CompressionType::NoCompression);
         let meta_bytes = &object.chunk()[store_meta.raft_meta_start_off as usize..size];
         raft_meta.merge_from_bytes(meta_bytes).unwrap();
         assert_eq!(raft_meta.get_header().version, 1);
@@ -1288,14 +1292,18 @@ mod tests {
 
         // 1. backup
         let mut store_meta = StoreBackupMeta::default();
-        let (key, object) = worker
+        let (key, mut object_with_header) = worker
             .backup_raft_log_files(&cs, &mut store_meta, false)
             .unwrap();
         let raft_file_key = store_raft_log_file_key(engine_id, cs.epoch_id);
         assert_eq!(raft_file_key, key);
 
         let mut raft_meta = StoreRaftLogBackupMeta::default();
+        let header_len = ChunkHeader::len();
+        let object = object_with_header.split_off(header_len);
         let size = object.len();
+        let header = ChunkHeader::decode(&object_with_header).unwrap();
+        assert_eq!(header.compression_type, CompressionType::NoCompression);
         let meta_bytes = &object.chunk()[store_meta.raft_meta_start_off as usize..size];
         raft_meta.merge_from_bytes(meta_bytes).unwrap();
         assert_eq!(raft_meta.get_header().version, 1);
