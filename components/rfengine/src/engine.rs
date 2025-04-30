@@ -747,10 +747,10 @@ fn restore_all_raft_logs(
     restore_all_raft_logs_with_snap_rlog_file(store_meta, dir, rlog_data);
 }
 
-fn decompress_snap_rlog_file<'a>(
+fn decompress_snap_rlog_file(
     compression_type: CompressionType,
-    content: &'a [u8],
-) -> Result<Cow<'a, [u8]>> {
+    content: &[u8],
+) -> Result<Cow<'_, [u8]>> {
     match compression_type {
         CompressionType::Lz4Compression => {
             let decompressed = decompress_lz4(content).map_err(Error::from)?;
