@@ -157,7 +157,8 @@ impl SecurityConfig {
             master_key.resize(32, 11);
             return MasterKey::new(&master_key);
         }
-        // use a empty master key to skip creating invalid encryption key.
+        // The master key is not properly configured, use empty key to prevent
+        // creating invalid encryption key.
         MasterKey::new(&[])
     }
 
