@@ -63,7 +63,7 @@ pub const ALLOCATE_ID_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub const RETRY_SLEEP_DURATION: Duration = Duration::from_secs(1);
 pub const MAX_RETRY_TIMES: usize = 1000;
 pub const MAX_SLEEP_DURATION: Duration = Duration::from_secs(30);
-pub const MAX_THREAD_POO_SIZE: usize = 1000;
+pub const MAX_THREAD_POO_SIZE: usize = 100;
 
 // the following constants are used to calculate RU consumption
 pub const DEFAULT_AVG_BATCH_PROPORTION: f64 = 0.5;
@@ -697,7 +697,7 @@ impl KvPairsWorker {
         let mut recv_count = 0;
 
         let file_metas = mem::take(&mut self.l0_file_metas);
-        let pool_size = MAX_THREAD_POO_SIZE.min(file_metas.len());
+        let pool_size = MAX_THREAD_POO_SIZE.min(file_metas.len()/10 + 1);
         let io_thread_pool = executor::ThreadPoolBuilder::new()
             .pool_size(pool_size)
             .stack_size(4096)
