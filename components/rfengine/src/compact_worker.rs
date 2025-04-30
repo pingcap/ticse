@@ -1093,9 +1093,10 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case(false)]
-    #[case::with_cache(true)]
-    fn test_backup_raft_log_files(#[case] with_cache: bool) {
+    #[case(false, false)]
+    #[case::with_cache(true, false)]
+    #[case::with_cache_and_compress(true, true)]
+    fn test_backup_raft_log_files(#[case] with_cache: bool, #[case] with_compress: bool) {
         init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
@@ -1118,6 +1119,11 @@ mod tests {
             RlogCache::new(RANDOM_STR_MAX_LEN * 80, RANDOM_STR_MAX_LEN / 2)
         } else {
             RlogCache::none()
+        };
+        worker.rlog_compression_type = if with_compress {
+            CompressionType::Lz4Compression
+        } else {
+            CompressionType::NoCompression
         };
 
         let epoch = 990;
@@ -1170,7 +1176,11 @@ mod tests {
         let object = object_with_header.split_off(header_len);
         let size = object.len();
         let header = ChunkHeader::decode(&object_with_header).unwrap();
-        assert_eq!(header.compression_type, CompressionType::NoCompression);
+        if with_compress {
+            assert_eq!(header.compression_type, CompressionType::Lz4Compression);
+        } else {
+            assert_eq!(header.compression_type, CompressionType::NoCompression);
+        };
         let meta_bytes = &object.chunk()[store_meta.raft_meta_start_off as usize..size];
         raft_meta.merge_from_bytes(meta_bytes).unwrap();
         assert_eq!(raft_meta.get_header().version, 1);
@@ -1180,7 +1190,12 @@ mod tests {
             for file in keyspace_data.get_files() {
                 let peer_id = file.peer_id;
                 assert_eq!(keyspace_id as u64, peer_id / 5);
-                let data = &object.chunk()[file.start_off as usize..file.end_off as usize];
+                let data = if with_compress {
+                    decompress_lz4(&object.chunk()[file.start_off as usize..file.end_off as usize])
+                        .unwrap()
+                } else {
+                    object.chunk()[file.start_off as usize..file.end_off as usize].to_vec()
+                };
                 let rlog_files = peer_rlog_files[&peer_id].clone();
                 let idx = ((file.first_index - 1) / 100) as usize;
                 let file_data = rlog_files[idx].clone();
@@ -1193,7 +1208,7 @@ mod tests {
                     file.last_index
                 );
                 assert_eq!(
-                    &file_data, data,
+                    &file_data, &data,
                     "peer id {}, index {}-{}",
                     peer_id, file.first_index, file.last_index
                 );
@@ -1227,9 +1242,10 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case(false)]
-    #[case::with_cache(true)]
-    fn test_backup_and_load_raft_log_files(#[case] with_cache: bool) {
+    #[case(false, false)]
+    #[case::with_cache(true, false)]
+    #[case::with_cache_and_compress(true, true)]
+    fn test_backup_and_load_raft_log_files(#[case] with_cache: bool, #[case] with_compress: bool) {
         init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
@@ -1252,6 +1268,11 @@ mod tests {
             RlogCache::new(RANDOM_STR_MAX_LEN * 100 * 5, RANDOM_STR_MAX_LEN * 100 / 2)
         } else {
             RlogCache::none()
+        };
+        worker.rlog_compression_type = if with_compress {
+            CompressionType::Lz4Compression
+        } else {
+            CompressionType::NoCompression
         };
 
         let mut cs = ChangeSet::new();
@@ -1303,7 +1324,11 @@ mod tests {
         let object = object_with_header.split_off(header_len);
         let size = object.len();
         let header = ChunkHeader::decode(&object_with_header).unwrap();
-        assert_eq!(header.compression_type, CompressionType::NoCompression);
+        if with_compress {
+            assert_eq!(header.compression_type, CompressionType::Lz4Compression);
+        } else {
+            assert_eq!(header.compression_type, CompressionType::NoCompression);
+        };
         let meta_bytes = &object.chunk()[store_meta.raft_meta_start_off as usize..size];
         raft_meta.merge_from_bytes(meta_bytes).unwrap();
         assert_eq!(raft_meta.get_header().version, 1);
@@ -1319,7 +1344,12 @@ mod tests {
             for file in keyspace_data.get_files() {
                 let peer_id = file.peer_id;
                 assert_eq!(peer_id / 10, keyspace_id as u64);
-                let data = &object.chunk()[file.start_off as usize..file.end_off as usize];
+                let data = if with_compress {
+                    decompress_lz4(&object.chunk()[file.start_off as usize..file.end_off as usize])
+                        .unwrap()
+                } else {
+                    object.chunk()[file.start_off as usize..file.end_off as usize].to_vec()
+                };
                 let file_name =
                     raft_log_file_name(tmp_path2, peer_id, file.first_index, file.last_index);
                 fs::write(file_name, data).unwrap();
