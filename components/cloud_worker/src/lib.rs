@@ -162,14 +162,7 @@ fn start_server(
     running_ctl: &RunningController,
 ) -> ServerFuture {
     let dfs_config = config.dfs.clone();
-    let s3fs = Arc::new(kvengine::dfs::S3Fs::new(
-        dfs_config.prefix,
-        dfs_config.s3_endpoint,
-        dfs_config.s3_key_id,
-        dfs_config.s3_secret_key,
-        dfs_config.s3_region,
-        dfs_config.s3_bucket,
-    ));
+    let s3fs = Arc::new(kvengine::dfs::S3Fs::new_from_config(dfs_config));
 
     // CacheFs is only used for remote coprocessor.
     let cache_fs = {
@@ -282,6 +275,7 @@ fn start_server(
         None,
         s3fs.clone(),
         block_cache.clone(),
+        None,
         thread_pool.handle().clone().into(),
         config.txn_chunk_manager,
     );
@@ -431,7 +425,7 @@ fn create_ia_ctx(
             .map_err(|err| format!("build IA options failed: {err:?}"))?;
         opts.dynamic_capacity = false; // Always disable dynamic capacity.
 
-        let ia_mgr = IaManager::new(opts, Arc::new(s3fs.clone()), runtime.clone().into())
+        let ia_mgr = IaManager::new(opts, Arc::new(s3fs.clone()), None, runtime.clone().into())
             .map_err(|err| format!("create IA manager failed: {err:?}"))?;
 
         let meta_path = ia_path.join("meta");
