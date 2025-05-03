@@ -379,6 +379,7 @@ impl ObjectStorageWorker {
     #[allow(dead_code)]
     pub(crate) fn set_buf(&mut self, buf: Vec<u8>) {
         self.buf = buf;
+        self.sync_off = self.start_off + self.buf.len() as u64;
     }
 
     pub(crate) fn take_chunk_data(&mut self) -> Result<Vec<u8>> {
