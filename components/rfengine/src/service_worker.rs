@@ -127,6 +127,7 @@ impl ServiceWorker {
                 healthy.clone(),
                 dfs_worker_rx,
                 compact_worker_tx,
+                compacted_epoch.clone(),
             );
             let handle = std::thread::Builder::new()
                 .name(DFS_WORKER_THREAD_NAME.to_string())
