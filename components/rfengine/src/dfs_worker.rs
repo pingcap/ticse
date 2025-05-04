@@ -267,7 +267,9 @@ impl ObjectStorageWorker {
         if self.epoch_id <= compacted_epoch {
             error!("{}: rebuild_wal_chunk: epoch is compacted", store_id;
                 "dfs_worker.epoch" => self.epoch_id, "compacted_epoch" => compacted_epoch);
-            return Err(Error::Other("epoch is compacted".to_string()));
+            return Err(Error::Other(
+                "rebuild_wal_chunk: epoch is compacted".to_string(),
+            ));
         }
 
         self.sync_off = self.start_off + sync_len as u64;
@@ -299,10 +301,10 @@ impl ObjectStorageWorker {
         if epoch_id != self.epoch_id {
             let compacted_epoch = self.compacted_epoch.load(Ordering::SeqCst);
             if self.epoch_id <= compacted_epoch {
-                // Note: this check is incomplete. Will check again in "rebuild_wal_chunk".
-                warn!("{}: handle_sync: epoch is compacted", store_id;
+                // The WAL chunks in DFS must be incomplete. Return error to make unhealthy.
+                error!("{}: handle_sync: epoch is compacted", store_id;
                     "dfs_worker.epoch" => self.epoch_id, "compacted_epoch" => compacted_epoch);
-                self.reset(epoch_id);
+                return Err(Error::Other("handle_sync: epoch is compacted".to_string()));
             } else {
                 // Need to rebuild all previous epoch.
                 for rebuild_epoch in self.epoch_id..epoch_id {
