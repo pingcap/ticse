@@ -273,6 +273,8 @@ impl ObjectStorageWorker {
         }
 
         self.sync_off = self.start_off + sync_len as u64;
+        info!("{}: rebuild_wal_chunk", store_id; "epoch" => self.epoch_id,
+            "start_off" => self.start_off, "sync_off" => self.sync_off);
         let file_key =
             last_wal_chunk_file_key(store_id, self.epoch_id, self.start_off, self.sync_off);
         let chunk = self.take_chunk_data()?;
