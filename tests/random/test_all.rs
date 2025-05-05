@@ -19,6 +19,7 @@ use load_data::task::LoadDataConfig;
 use native_br::{backup, backup_worker, restore::RestoreConfig};
 use pd_client::PdClient;
 use rand::prelude::*;
+use rfengine::RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER;
 use schema::schema::StorageClass;
 use security::SecurityConfig;
 use test_cloud_server::{
@@ -84,8 +85,8 @@ fn test_random_all() {
     // Prepare.
     let (_temp_dir, oss, dfs_config) = prepare_dfs("oss_");
     let security_conf = new_security_config();
-    let (mut cluster, dfs_config) = prepare_cluster(
-        dfs_config,
+    let mut cluster = prepare_cluster(
+        dfs_config.clone(),
         &security_conf,
         NODES_COUNT,
         INITIAL_KEYSPACE_COUNT,
@@ -300,7 +301,7 @@ fn prepare_cluster(
     initial_keyspace_count: usize,
     switches: &Switches,
     oss: &ObjectStorageService,
-) -> (ServerCluster, DFSConfig) {
+) -> ServerCluster {
     let mut rng = rand::thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
     let cpu_cores = SysQuota::cpu_cores_quota() as usize;
@@ -320,6 +321,7 @@ fn prepare_cluster(
         .collect::<Vec<_>>();
     info!("prepare_cluster"; "per_keyspace_configs" => ?per_keyspace_configs);
 
+    // TODO: use same `conn_options` for other workloads to cover scene of slow DFS.
     dfs_config.conn_options = DFSConnOptions {
         max_retry_count: 2,
         retry_sleep_interval: ReadableDuration::millis(100),
@@ -500,7 +502,7 @@ fn prepare_cluster(
         move_scheduler.move_random_region();
     }
 
-    (cluster, dfs_config)
+    cluster
 }
 
 async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count in ref store */ {
@@ -577,6 +579,7 @@ struct WorkloadStats {
     manual_major_compact: usize,
     gc_resolved_locks: usize,
     remote_compact_exceed_memory_limit: u64,
+    rfengine_dfs_worker_unhealthy: u64,
 }
 
 impl WorkloadStats {
@@ -599,6 +602,7 @@ impl WorkloadStats {
         let gc_resolved_locks = GC_ADVANCE_SAFE_POINT_COUNTER.load(Ordering::SeqCst);
         let remote_compact_exceed_memory_limit =
             ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER.get();
+        let rfengine_dfs_worker_unhealthy = RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER.get();
 
         Self {
             write_count,
@@ -618,6 +622,7 @@ impl WorkloadStats {
             manual_major_compact,
             gc_resolved_locks,
             remote_compact_exceed_memory_limit,
+            rfengine_dfs_worker_unhealthy,
         }
     }
 }

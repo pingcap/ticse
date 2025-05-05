@@ -17,8 +17,10 @@ use slog_global::*;
 use tikv_util::mpsc::{Receiver, Sender};
 
 use crate::{
-    compact_worker::CompactTask, compress_lz4, decompress_lz4, get_integral_wal_chunks,
-    last_wal_chunk_file_key, manifest::Manifest, metrics::RFENGINE_DFS_WORKER_HEALTHY_GAUGE,
+    compact_worker::CompactTask,
+    compress_lz4, decompress_lz4, get_integral_wal_chunks, last_wal_chunk_file_key,
+    manifest::Manifest,
+    metrics::{RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER, RFENGINE_DFS_WORKER_HEALTHY_GAUGE},
     parse_wal_chunk_key, wal_chunk_file_key, wal_chunk_file_prefix, wal_file_name, Error, Result,
 };
 
@@ -584,6 +586,11 @@ impl Healthy {
         self.0.fetch_max(next_snapshot_epoch, Ordering::Release);
         warn!("dfs worker unhealthy"; "ctx" => ctx,
             "current_epoch" => current_epoch, "next_snapshot" => next_snapshot_epoch);
+
+        #[cfg(feature = "testexport")]
+        {
+            RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER.inc();
+        }
     }
 
     pub(crate) fn is_healthy(&self, current_epoch: u32) -> bool {
