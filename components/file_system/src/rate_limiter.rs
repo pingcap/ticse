@@ -308,7 +308,11 @@ impl PriorityBasedIoRateLimiter {
 
     /// Dynamically changes the total IO flow threshold.
     fn set_bytes_per_sec(&self, bytes_per_sec: usize) {
-        let now = (bytes_per_sec as f64 * DEFAULT_REFILL_PERIOD.as_secs_f64()) as usize;
+        let now = if bytes_per_sec > 0 {
+            (bytes_per_sec as f64 * DEFAULT_REFILL_PERIOD.as_secs_f64()).max(1.0) as usize
+        } else {
+            0
+        };
         let before = self.bytes_per_epoch[IoPriority::High as usize].swap(now, Ordering::Relaxed);
         RATE_LIMITER_MAX_BYTES_PER_SEC
             .high
@@ -670,6 +674,16 @@ mod tests {
         approximate_eq!(
             stats.fetch(IoType::ForegroundWrite, IoOp::Write) as f64,
             bytes_per_sec as f64 * (t3 - t2).as_secs_f64()
+        );
+
+        // Rate of `1` will be rounded up to `100`.
+        limiter.set_io_rate_limit(1);
+        stats.reset();
+        std::thread::sleep(Duration::from_secs(1));
+        let t4 = Instant::now();
+        approximate_eq!(
+            stats.fetch(IoType::ForegroundWrite, IoOp::Write) as f64,
+            100.0 * (t4 - t3).as_secs_f64()
         );
     }
 

@@ -19,6 +19,7 @@ use load_data::task::LoadDataConfig;
 use native_br::{backup, backup_worker, restore::RestoreConfig};
 use pd_client::PdClient;
 use rand::prelude::*;
+use kvengine::dfs::DFSConnOptions;
 use schema::schema::StorageClass;
 use security::SecurityConfig;
 use test_cloud_server::{
@@ -26,6 +27,7 @@ use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions, IA_DISK_CAP_DEF,
     IA_FREQ_UPDATE_INTERVAL_DEF, IA_MEM_CAP_DEF,
 };
+use test_cloud_server::oss::ObjectStorageService;
 use test_pd_client::{PdClientExt, PdWrapper};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
@@ -77,14 +79,15 @@ fn test_random_all() {
     info!("switches: {:?}", switches);
 
     // Prepare.
-    let (_temp_dir, _oss, dfs_config) = prepare_dfs("oss_");
+    let (_temp_dir, oss, dfs_config) = prepare_dfs("oss_");
     let security_conf = new_security_config();
-    let mut cluster = prepare_cluster(
-        &dfs_config,
+    let (mut cluster, dfs_config) = prepare_cluster(
+        dfs_config,
         &security_conf,
         NODES_COUNT,
         INITIAL_KEYSPACE_COUNT,
         &switches,
+        &oss,
     );
     let pd_client = cluster.get_pd_client();
     let keyspace_manager = cluster.keyspace_manager().clone();
@@ -284,15 +287,15 @@ fn test_random_all() {
 }
 
 fn prepare_cluster(
-    dfs_config: &DFSConfig,
+    mut dfs_config: DFSConfig,
     security_conf: &SecurityConfig,
     nodes_count: usize,
     initial_keyspace_count: usize,
     switches: &Switches,
-) -> ServerCluster {
+    oss: &ObjectStorageService,
+) -> (ServerCluster, DFSConfig) {
     let mut rng = rand::thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
-    let dfs_config = Arc::new(dfs_config.clone());
     let cpu_cores = SysQuota::cpu_cores_quota() as usize;
 
     let big_region_size_keyspaces = (0..initial_keyspace_count as u32)
@@ -309,11 +312,22 @@ fn prepare_cluster(
         })
         .collect::<Vec<_>>();
     info!("prepare_cluster"; "per_keyspace_configs" => ?per_keyspace_configs);
+    
+    dfs_config.conn_options = DFSConnOptions {
+        max_retry_count: 3,
+        dispatch_timeout: ReadableDuration::secs(6),
+        read_body_timeout: ReadableDuration::secs(3),
+        ..Default::default()
+    };
+    // 10MB/s (Prod env: 10GB/s, 16MB/sst -> 640 sst/s)
+    oss.set_max_read_bytes_per_sec(KV_TARGET_FILE_SIZE.0 as usize * 640);
+    // 1MB/s (Prod env: 1GB/s)
+    oss.set_max_write_bytes_per_sec(KV_TARGET_FILE_SIZE.0 as usize * 64);
 
+    let dfs = dfs_config.clone();
     let enable_ia = switches.ia_table_ratio > 0.0;
-
     let update_conf_fn = move |_, conf: &mut TikvConfig| {
-        conf.dfs = (*dfs_config).clone();
+        conf.dfs = dfs.clone();
         conf.dfs.allow_fallback_local = false;
         conf.enable_inner_key_offset = true;
         conf.security = security_conf.clone();
@@ -478,7 +492,7 @@ fn prepare_cluster(
         move_scheduler.move_random_region();
     }
 
-    cluster
+    (cluster, dfs_config)
 }
 
 async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count in ref store */ {
