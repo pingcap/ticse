@@ -9,7 +9,7 @@ use api_version::ApiV2;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use futures::executor::block_on;
 use kvengine::{
-    dfs::{self, DFSConfig, FileType, S3Fs},
+    dfs::{self, DFSConfig, DFSConnOptions, FileType, S3Fs},
     ia::util::IaConfig,
     metrics::ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
     table::{columnar::build_schema_file, ChecksumType},
@@ -19,15 +19,16 @@ use load_data::task::LoadDataConfig;
 use native_br::{backup, backup_worker, restore::RestoreConfig};
 use pd_client::PdClient;
 use rand::prelude::*;
-use kvengine::dfs::DFSConnOptions;
 use schema::schema::StorageClass;
 use security::SecurityConfig;
 use test_cloud_server::{
-    client::ClusterClientOptions, keyspace::make_row_key, oss::prepare_dfs, tidb::TidbCluster,
+    client::ClusterClientOptions,
+    keyspace::make_row_key,
+    oss::{prepare_dfs, ObjectStorageService},
+    tidb::TidbCluster,
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions, IA_DISK_CAP_DEF,
     IA_FREQ_UPDATE_INTERVAL_DEF, IA_MEM_CAP_DEF,
 };
-use test_cloud_server::oss::ObjectStorageService;
 use test_pd_client::{PdClientExt, PdWrapper};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
@@ -62,6 +63,8 @@ const KV_TARGET_FILE_SIZE: ReadableSize = ReadableSize::kb(16);
 const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
 
 const COP_BLOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(4); // Small size to make eviction more frequent.
+
+const OSS_CHAOS_INTERVAL: Duration = Duration::from_secs(10);
 
 #[test]
 fn test_random_all() {
@@ -229,6 +232,10 @@ fn test_random_all() {
         ));
     }
 
+    if thread_rng().gen_bool(switches.oss_chaos_ratio) {
+        handles.push(spawn_oss_chaos(&oss, OSS_CHAOS_INTERVAL, TIMEOUT))
+    }
+
     // Main loop.
     let start_time = Instant::now();
     while start_time.saturating_elapsed() < TIMEOUT {
@@ -312,10 +319,11 @@ fn prepare_cluster(
         })
         .collect::<Vec<_>>();
     info!("prepare_cluster"; "per_keyspace_configs" => ?per_keyspace_configs);
-    
+
     dfs_config.conn_options = DFSConnOptions {
-        max_retry_count: 3,
-        dispatch_timeout: ReadableDuration::secs(6),
+        max_retry_count: 2,
+        retry_sleep_interval: ReadableDuration::millis(100),
+        dispatch_timeout: ReadableDuration::secs(3),
         read_body_timeout: ReadableDuration::secs(3),
         ..Default::default()
     };
@@ -348,7 +356,7 @@ fn prepare_cluster(
             ReadableSize::kb(rand::thread_rng().gen_range(0..2));
         conf.rfengine.lightweight_backup = true;
         conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(512);
-        conf.rfengine.dfs_worker_memory_limit = (conf.rfengine.target_file_size * 8).into();
+        conf.rfengine.dfs_worker_memory_limit = (conf.rfengine.target_file_size * 2).into();
 
         conf.kvengine.compaction_tombs_count = 100;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
@@ -534,13 +542,18 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count i
 #[derive(Debug)]
 pub(crate) struct Switches {
     pub ia_table_ratio: f64,
+    pub oss_chaos_ratio: f64,
 }
 
 impl Switches {
     pub fn from_env() -> Self {
         let ia_table_ratio: f64 = env_param("IA_TABLE_RATIO", 0.2);
+        let oss_chaos_ratio: f64 = env_param("OSS_CHAOS_RATIO", 0.2);
 
-        Self { ia_table_ratio }
+        Self {
+            ia_table_ratio,
+            oss_chaos_ratio,
+        }
     }
 }
 

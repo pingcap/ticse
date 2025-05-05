@@ -165,6 +165,14 @@ impl ObjectStorageService {
         self.write_limiter.set_io_rate_limit(rate);
     }
 
+    pub fn read_limiter(&self) -> Arc<IoRateLimiter> {
+        self.read_limiter.clone()
+    }
+
+    pub fn write_limiter(&self) -> Arc<IoRateLimiter> {
+        self.write_limiter.clone()
+    }
+
     pub fn read_bytes_stats(&self) -> usize {
         self.read_limiter
             .statistics()

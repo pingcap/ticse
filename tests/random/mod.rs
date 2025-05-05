@@ -22,6 +22,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, RwLock,
     },
+    thread,
     thread::{sleep, JoinHandle},
     time::Duration,
 };
@@ -45,6 +46,7 @@ pub use test_cloud_server::{alloc_node_id, alloc_node_id_vec};
 use test_cloud_server::{
     client::ClusterTxnClient,
     keyspace::{ClusterKeyspaceClient, CreateKeyspaceOptions, KeyspaceManager},
+    oss::ObjectStorageService,
     scheduler::Scheduler,
     tidb::TidbCluster,
     try_wait_result,
@@ -407,6 +409,34 @@ pub(crate) fn spawn_keyspace_write(
             WRITE_COUNTER.fetch_add(10, Ordering::SeqCst);
         }
         info!("keyspace write thread {} exit", idx);
+    })
+}
+
+pub(crate) fn spawn_oss_chaos(
+    oss: &ObjectStorageService,
+    interval: Duration,
+    timeout: Duration,
+) -> JoinHandle<()> {
+    let write_limiter = oss.write_limiter();
+    let origin_rate = write_limiter.get_io_rate_limit();
+    let rates = [
+        origin_rate / 10,
+        origin_rate / 4,
+        origin_rate / 2,
+        origin_rate,
+        origin_rate * 2,
+    ];
+    std::thread::spawn(move || {
+        let mut rng = thread_rng();
+        let start_time = Instant::now_coarse();
+        while start_time.saturating_elapsed() < timeout {
+            let interval_secs = (1..=interval.as_secs()).choose(&mut rng).unwrap();
+            thread::sleep(Duration::from_secs(interval_secs));
+
+            let rate = *rates.choose(&mut rng).unwrap();
+            write_limiter.set_io_rate_limit(rate);
+            info!("spawn_oss_chao: set write rate {} bytes/sec", rate);
+        }
     })
 }
 

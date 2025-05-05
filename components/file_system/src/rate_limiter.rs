@@ -329,6 +329,11 @@ impl PriorityBasedIoRateLimiter {
         }
     }
 
+    fn get_bytes_per_sec(&self) -> usize {
+        self.bytes_per_epoch[IoPriority::High as usize].load(Ordering::Relaxed)
+            * DEFAULT_REFILLS_PER_SEC
+    }
+
     fn set_low_priority_io_adjustor(&self, adjustor: Option<Arc<dyn IoBudgetAdjustor>>) {
         let mut locked = self.protected.lock();
         locked.adjustor = adjustor;
@@ -479,6 +484,10 @@ impl IoRateLimiter {
 
     pub fn set_io_rate_limit(&self, rate: usize) {
         self.throughput_limiter.set_bytes_per_sec(rate);
+    }
+
+    pub fn get_io_rate_limit(&self) -> usize {
+        self.throughput_limiter.get_bytes_per_sec()
     }
 
     pub fn set_io_priority(&self, io_type: IoType, io_priority: IoPriority) {
