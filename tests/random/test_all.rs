@@ -168,6 +168,7 @@ fn test_random_all() {
             restore_config.clone(),
             keyspace_manager.clone(),
             &s3fs,
+            switches.enable_oss_chaos,
             TIMEOUT,
         ));
     }
@@ -600,6 +601,7 @@ struct WorkloadStats {
     backup_tolerated_err_count: usize,
     restore_count: usize,
     restore_tolerated_err_count: usize,
+    broken_backup_count: usize,
     load_data_count: usize,
     manual_major_compact: usize,
     gc_resolved_locks: usize,
@@ -622,6 +624,7 @@ impl WorkloadStats {
         let backup_tolerated_err_count = BACKUP_TOLERATED_ERR_COUNTER.load(Ordering::SeqCst);
         let restore_count = RESTORE_COUNTER.load(Ordering::SeqCst);
         let restore_tolerated_err_count = RESTORE_TOLERATED_ERR_COUNTER.load(Ordering::SeqCst);
+        let broken_backup_count = BROKEN_BACKUP_COUNTER.load(Ordering::SeqCst);
         let load_data_count = LOAD_DATA_COUNTER.load(Ordering::SeqCst);
         let manual_major_compact = MANUAL_MAJOR_COMPACT_COUNTER.load(Ordering::SeqCst);
         let gc_resolved_locks = GC_ADVANCE_SAFE_POINT_COUNTER.load(Ordering::SeqCst);
@@ -643,6 +646,7 @@ impl WorkloadStats {
             backup_tolerated_err_count,
             restore_count,
             restore_tolerated_err_count,
+            broken_backup_count,
             load_data_count,
             manual_major_compact,
             gc_resolved_locks,
