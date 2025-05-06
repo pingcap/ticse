@@ -3,6 +3,7 @@
 use std::{
     fs::File,
     io::{ErrorKind, Read},
+    sync::Arc,
 };
 
 use async_channel::{bounded, Receiver};
@@ -12,6 +13,7 @@ use futures::executor;
 use rfengine::decompress_lz4;
 use serde_derive::{Deserialize, Serialize};
 use tidb_query_datatype::codec::table::{TABLE_PREFIX_KEY_LEN, TABLE_PREFIX_LEN};
+use tokio::runtime;
 
 use crate::error::{Error, Result};
 
@@ -54,11 +56,11 @@ impl KvPairsReader {
         lower_bound_suffix: Vec<u8>,
         upper_bound_suffix: Vec<u8>,
         table_prefix_offset: usize,
-        io_thread_pool: executor::ThreadPool,
+        io_runtime: Arc<runtime::Runtime>,
     ) -> Self {
         let (buf_tx, buf_rx) = bounded(1);
 
-        io_thread_pool.spawn_ok(async move {
+        io_runtime.spawn(async move {
             let mut compressed_size_buf = [0u8; 4];
             let mut compressed_buf: Vec<u8> = vec![];
             loop {
@@ -378,7 +380,6 @@ mod tests {
     use api_version::api_v2::KEYSPACE_PREFIX_LEN;
     use bytes::Bytes;
     use chrono::Utc;
-    use futures::executor;
     use rand::{seq::SliceRandom, thread_rng};
     use tempfile::TempDir;
     use tidb_query_datatype::codec::table;
@@ -411,7 +412,7 @@ mod tests {
             Utc::now().timestamp_millis()
         ));
 
-        let io_thread_pool = executor::ThreadPool::new().unwrap();
+        let io_runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
         let mock_task_ctx = generate_mock_task_ctx();
         let (file_meta, key_comm_prefix) =
             generate_file_meta(&mock_task_ctx, kv_pairs, path.clone(), kv_pair_size);
@@ -421,7 +422,7 @@ mod tests {
             key_comm_prefix.len(),
             vec![],
             vec![],
-            io_thread_pool,
+            io_runtime,
         )
         .pop()
         .unwrap();
@@ -482,14 +483,14 @@ mod tests {
 
             sleep(Duration::from_millis(3));
         }
-        let io_thread_pool = executor::ThreadPool::new().unwrap();
+        let io_runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
         let readers = build_readers(
             &mock_task_ctx,
             file_metas,
             last_key_comm_prefix.len(),
             vec![],
             vec![],
-            io_thread_pool,
+            io_runtime,
         );
         let mut merge_iter = MergeIterator::new(readers, "".as_bytes()).unwrap();
 

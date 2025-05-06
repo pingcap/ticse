@@ -42,6 +42,7 @@ use tikv_util::{
     time::Instant,
     warn,
 };
+use tokio::runtime;
 
 use crate::{
     checkpoint::{FileMeta, LocalFileCheckpointStorage},
@@ -63,7 +64,6 @@ pub const ALLOCATE_ID_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub const RETRY_SLEEP_DURATION: Duration = Duration::from_secs(1);
 pub const MAX_RETRY_TIMES: usize = 1000;
 pub const MAX_SLEEP_DURATION: Duration = Duration::from_secs(30);
-pub const MAX_THREAD_POO_SIZE: usize = 100;
 
 // the following constants are used to calculate RU consumption
 pub const DEFAULT_AVG_BATCH_PROPORTION: f64 = 0.5;
@@ -697,19 +697,13 @@ impl KvPairsWorker {
         let mut recv_count = 0;
 
         let file_metas = mem::take(&mut self.l0_file_metas);
-        let pool_size = MAX_THREAD_POO_SIZE.min(file_metas.len() / 10 + 1);
-        let io_thread_pool = executor::ThreadPoolBuilder::new()
-            .pool_size(pool_size)
-            .stack_size(4096)
-            .create()
-            .unwrap();
         let readers = build_readers(
             &self.task_ctx,
             file_metas,
             self.key_comm_prefix.len(),
             vec![],
             vec![],
-            io_thread_pool,
+            self.scheduler.io_runtime.clone(),
         );
         let mut merge_iter = MergeIterator::new(readers, &self.task_ctx.outer_key_prefix)?;
 
@@ -1275,13 +1269,6 @@ impl BuildingWorker {
             "{} worker-{} start to build sst with key common prefix {:?}",
             self.task_ctx.task_id, self.worker_id, self.key_comm_prefix
         );
-        let pool_size = 100.min(file_metas.len() / 10);
-        let io_thread_pool = executor::ThreadPoolBuilder::new()
-            .pool_size(pool_size)
-            .stack_size(4096)
-            .create()
-            .unwrap();
-
         let start = Instant::now();
         let readers = build_readers(
             &self.task_ctx,
@@ -1289,7 +1276,7 @@ impl BuildingWorker {
             self.key_comm_prefix.len(),
             start_key,
             end_key,
-            io_thread_pool,
+            self.scheduler.io_runtime.clone(),
         );
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
@@ -1800,7 +1787,7 @@ pub fn build_readers(
     key_comm_prefix_len: usize,
     lower_bound: Vec<u8>,
     upper_bound: Vec<u8>,
-    io_thread_pool: executor::ThreadPool,
+    io_runtime: Arc<runtime::Runtime>,
 ) -> Vec<KvPairsReader> {
     let table_prefix_offset = KEYSPACE_PREFIX_LEN - task_ctx.inner_key_off.unwrap();
     let mut readers = Vec::with_capacity(file_metas.len());
@@ -1839,7 +1826,7 @@ pub fn build_readers(
             lower_bound_suffix,
             upper_bound_suffix,
             table_prefix_offset,
-            io_thread_pool.clone(),
+            io_runtime.clone(),
         );
         readers.push(reader);
     }
