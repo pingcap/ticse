@@ -116,8 +116,8 @@ pub async fn send_request_to_store(
         let body = body.unwrap_or_default();
         if !is_pb_resp {
             let err_msg = body.to_str_lossy().to_string();
-            error!("send request to store failed"; "store" => store.id, "status" => ?status,
-                "err" => &err_msg, "uri" => ?uri_str);
+            error!("send request to store failed"; "store" => store.id, "uri" => ?uri_str,
+                "err" => &err_msg, "status" => ?status);
             return Err(Error::HttpError(status, err_msg));
         } else {
             let mut err = kvproto::errorpb::Error::default();
@@ -125,8 +125,8 @@ pub async fn send_request_to_store(
                 debug_assert!(false, "body: {:?}: {:?}", body, e);
                 box_err!("invalid errorpb::Error: {:?}", e)
             })?;
-            error!("send request to store failed"; "store" => store.id, "status" => ?status,
-                "err" => ?err, "uri" => ?uri_str);
+            error!("send request to store failed"; "store" => store.id, "uri" => ?uri_str,
+                "err" => ?err, "status" => ?status);
             return Err(Error::HttpPbError(status, err));
         }
     }

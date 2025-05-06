@@ -319,11 +319,35 @@ fn prepare_cluster(
             ..Default::default()
         })
         .collect::<Vec<_>>();
-    info!("prepare_cluster"; "per_keyspace_configs" => ?per_keyspace_configs);
+
+    let mut dfs_max_retry_count = 9;
+    let mut rfengine_target_file_size = ReadableSize::mb(8);
+    let mut dfs_worker_memory_limit = ReadableSize::mb(32);
+    if switches.enable_oss_chaos {
+        match rng.gen_range(0..=3) {
+            0 => {
+                // To cover the scene of DFS worker exceed memory limit & get compacted WAL.
+                rfengine_target_file_size = ReadableSize::kb(512);
+                dfs_worker_memory_limit = ReadableSize::kb(512);
+            }
+            1 => {
+                // To cover the scene of DFS put object failure.
+                dfs_max_retry_count = 2;
+            }
+            _ => {}
+        }
+    }
+
+    info!("prepare_cluster";
+        "per_keyspace_configs" => ?per_keyspace_configs,
+        "dfs_max_retry_count" => dfs_max_retry_count,
+        "rfengine_target_file_size" => ?rfengine_target_file_size,
+        "dfs_worker_memory_limit" => ?dfs_worker_memory_limit,
+    );
 
     // TODO: use same `conn_options` for other workloads to cover scene of slow DFS.
     dfs_config.conn_options = DFSConnOptions {
-        max_retry_count: 9,
+        max_retry_count: dfs_max_retry_count,
         retry_sleep_interval: ReadableDuration::millis(100),
         dispatch_timeout: ReadableDuration::secs(3),
         read_body_timeout: ReadableDuration::secs(3),
@@ -353,12 +377,12 @@ fn prepare_cluster(
         conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(96);
         conf.rocksdb.writecf.target_file_size_base = KV_TARGET_FILE_SIZE;
 
-        conf.rfengine.target_file_size = ReadableSize::kb(512);
+        conf.rfengine.target_file_size = rfengine_target_file_size;
         conf.rfengine.batch_compression_threshold =
             ReadableSize::kb(rand::thread_rng().gen_range(0..2));
         conf.rfengine.lightweight_backup = true;
-        conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(64);
-        conf.rfengine.dfs_worker_memory_limit = (conf.rfengine.target_file_size).into();
+        conf.rfengine.wal_chunk_target_file_size = rfengine_target_file_size / 8;
+        conf.rfengine.dfs_worker_memory_limit = dfs_worker_memory_limit.into();
 
         conf.kvengine.compaction_tombs_count = 100;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));

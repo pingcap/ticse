@@ -25,7 +25,7 @@ pub mod load;
 mod log_batch;
 pub mod manifest;
 mod metrics;
-#[cfg(feature = "testexport")] // For test purpose.
+#[cfg(feature = "testexport")]
 pub use metrics::{
     RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER, RFENGINE_DFS_WORKER_HEALTHY_GAUGE,
 };
@@ -76,8 +76,8 @@ pub enum Error {
     SnapshotOversize(u64),
     #[error("Memory limit exceed, request {request}, available {available}")]
     MemoryLimitExceed { request: usize, available: i64 },
-    #[error("DFS worker unhealthy, store_id {store_id}, epoch_id {epoch_id}")]
     // Should contain `RFENGINE_DFS_WORKER_UNHEALTHY_ERR_MSG`.
+    #[error("DFS worker unhealthy, store_id {store_id}, epoch_id {epoch_id}")]
     DfsWorkerUnhealthy { store_id: u64, epoch_id: u32 },
     #[error("Backup error: {0}")]
     Backup(String),
