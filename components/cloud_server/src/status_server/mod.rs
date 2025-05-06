@@ -98,7 +98,7 @@ use tokio::{
 use txn_types::TsSet;
 
 use crate::{
-    server::Result, status_server::metrics::STATUS_REQ_HISTOGRAM_STATIC,
+    server::Result, status_server::metrics::STATUS_REQUEST_DURATION,
     tikv_util::codec::number::NumberEncoder,
 };
 
@@ -2679,7 +2679,6 @@ impl StatusServer {
             async move {
                 // Create a status service.
                 Ok::<_, hyper::Error>(service_fn(move |req: Request<Body>| {
-                    let start = Instant::now_coarse();
                     let x509 = x509.clone();
                     let ctx = ctx.clone();
                     tikv_util::init_task_local(async move {
@@ -2712,6 +2711,8 @@ impl StatusServer {
                             ));
                         }
 
+                        let mut is_unknown_path = false;
+                        let start = Instant::now();
                         let resp = match (method.clone(), path.as_ref()) {
                             (Method::GET, "/metrics") => {
                                 Self::handle_get_metrics(req, &ctx.cfg_controller)
@@ -2764,18 +2765,10 @@ impl StatusServer {
                                 Self::dump_region_meta(req, &ctx.router).await
                             }
                             (Method::GET, path) if path.starts_with("/sync_region_by_id") => {
-                                let resp = Self::handle_sync_region_by_id(req, ctx.as_ref()).await?;
-                                STATUS_REQ_HISTOGRAM_STATIC
-                                    .sync_region_by_id
-                                    .observe(start.saturating_elapsed().as_secs_f64());
-                                Ok(resp)
+                                Self::handle_sync_region_by_id(req, ctx.as_ref()).await
                             }
                             (Method::GET, path) if path.starts_with("/sync_region") => {
-                                let resp = Self::handle_sync_region(req, ctx.as_ref()).await?;
-                                STATUS_REQ_HISTOGRAM_STATIC
-                                    .sync_region
-                                    .observe(start.saturating_elapsed().as_secs_f64());
-                                Ok(resp)
+                                Self::handle_sync_region(req, ctx.as_ref()).await
                             }
                             (Method::PUT, path) if path.starts_with("/log-level") => {
                                 Self::change_log_level(req).await
@@ -2792,17 +2785,11 @@ impl StatusServer {
                                 } else {
                                     Self::dump_kvengine_stats(req, &ctx.kvengine).await
                                 };
-                                STATUS_REQ_HISTOGRAM_STATIC
-                                    .kvengine
-                                    .observe(start.saturating_elapsed().as_secs_f64());
                                 res
                             }
                             (Method::GET, path) if path.starts_with("/rfengine") => {
                                 if path.starts_with("/rfengine/wal_chunk") {
                                     let res = Self::rfengine_wal_chunk(req, &ctx.rfengine).await;
-                                    STATUS_REQ_HISTOGRAM_STATIC
-                                        .rf_wal_chunk
-                                        .observe(start.saturating_elapsed().as_secs_f64());
                                     res
                                 } else {
                                     Self::dump_rfengine_stats(req, &ctx.rfengine).await
@@ -2810,23 +2797,14 @@ impl StatusServer {
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/backup") => {
                                 let res = Self::backup_rfengine(req, &ctx).await;
-                                STATUS_REQ_HISTOGRAM_STATIC
-                                    .rf_backup
-                                    .observe(start.saturating_elapsed().as_secs_f64());
                                 res
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/track_wal_progress") => {
                                 let res = Self::rfengine_track_wal_progress(req, &ctx.rfengine).await;
-                                STATUS_REQ_HISTOGRAM_STATIC
-                                    .rf_track_wal_progress
-                                    .observe(start.saturating_elapsed().as_secs_f64());
                                 res
                             }
                             (Method::POST, path) if path.starts_with("/restore-shard") => {
                                 let res = Self::restore_shard(req, &ctx).await;
-                                STATUS_REQ_HISTOGRAM_STATIC
-                                    .restore_shard
-                                    .observe(start.saturating_elapsed().as_secs_f64());
                                 res
                             }
                             (Method::POST, path) if path.starts_with("/kvengine/compactor") => {
@@ -2834,9 +2812,6 @@ impl StatusServer {
                             }
                             (Method::POST, path) if path.starts_with("/ingest_files") => {
                                 let res = Self::ingest_files(req, &ctx).await;
-                                STATUS_REQ_HISTOGRAM_STATIC
-                                    .ingest_files
-                                    .observe(start.saturating_elapsed().as_secs_f64());
                                 res
                             }
                             (Method::POST, path) if path.starts_with("/unsafe_recover") => {
@@ -2850,9 +2825,6 @@ impl StatusServer {
                             }
                             (Method::POST, path) if path.starts_with("/schema_file") => {
                                 let res = Self::handle_schema_file(req, &ctx.router, &ctx.kvengine).await;
-                                STATUS_REQ_HISTOGRAM_STATIC
-                                    .schema_file
-                                    .observe(start.saturating_elapsed().as_secs_f64());
                                 res
                             }
                             (Method::POST, path) if path.starts_with("/clear_columnar") => {
@@ -2877,9 +2849,17 @@ impl StatusServer {
                                 let data_dir = &ctx.cfg_controller.get_current().storage.data_dir;
                                 Self::handle_recovery(req, &ctx.kvengine, data_dir).await
                             }
-                            _ => Ok(make_response(StatusCode::NOT_FOUND, "path not found")),
+                            _ => {
+                                is_unknown_path = true;
+                                Ok(make_response(StatusCode::NOT_FOUND, "path not found"))
+                            }
                         };
                         let dur = start.saturating_elapsed();
+                        // Using "unknown" for unknown paths to void creating high cardinality.
+                        let path_label = if is_unknown_path { "unknown" } else { path.as_str() };
+                        STATUS_REQUEST_DURATION
+                            .with_label_values(&[method.as_str(), path_label])
+                            .observe(dur.as_secs_f64());
                         if dur > Duration::from_millis(100) {
                             info!(
                                 "slow status request";
