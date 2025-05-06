@@ -2,12 +2,10 @@
 
 use std::{collections::VecDeque, fs, os::unix::fs::FileExt, path::Path, sync::atomic::Ordering};
 
-use byteorder::{ByteOrder, LittleEndian};
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use tikv_util::{info, warn};
 
 use crate::{
-    log_batch::RaftLogOp,
     manifest::{Manifest, PeerFile},
     service_worker::ServiceTask,
     *,
@@ -22,7 +20,11 @@ impl RfEngineCore {
             current_epoch += 1;
         }
         self.current_epoch_id.store(current_epoch, Ordering::SeqCst);
-        let offload_epoch = self.calc_offload_epoch();
+        let offload_epoch = calc_offload_epoch(
+            self.in_mem_rlog_epoch_count,
+            &self.current_epoch_id,
+            &self.compacted_epoch,
+        );
         for (&peer_id, peer_meta) in &manifest.peers {
             info!("load peer {}: {:?}", peer_id, peer_meta.files);
             let peer_ref = self.get_or_init_peer_data(peer_id, peer_meta.region_id);
@@ -182,43 +184,18 @@ impl RfEngineCore {
         first: u64,
         last: u64,
     ) -> Result<()> {
-        let rlog_filename = raft_log_file_name(&self.dir, peer_id, first, last);
-        let bin = fs::read(rlog_filename)?;
-        // See format in Worker::write_raft_log_file
-        let header = RlogHeader::decode(bin.as_slice())?;
-        let mut data = &bin[RlogHeader::len()..];
-        let mut end_offs = vec![];
-        for _ in 0..header.count {
-            end_offs.push(data.get_u32_le());
-        }
         let peer_data_ref = self.get_or_init_peer_data(peer_id, region_id);
         let mut peer_data = peer_data_ref.write().unwrap();
-        for i in 0..header.count as usize {
-            if first + i as u64 <= peer_data.truncated_idx {
-                continue;
-            }
-            let start_off = if i == 0 {
-                0usize
-            } else {
-                end_offs[i - 1] as usize
-            };
-            let end_off = end_offs[i] as usize;
-            let log_data = &data[start_off..end_off - 4];
-            let checksum = LittleEndian::read_u32(&data[end_off - 4..]);
-            let actual_checksum = crc32c::crc32c(log_data);
-            if checksum != actual_checksum {
-                return Err(Error::Corruption {
-                    msg: format!(
-                        "checksum mismatch: header.checksum {:x}, log_data.checksum {:x}",
-                        checksum, actual_checksum
-                    ),
-                    epoch_id: 0,
-                    offset: start_off as u64,
-                    data: log_data.to_vec(),
-                });
-            }
-            let raft_log = RaftLogOp::decode(log_data);
-            peer_data.raft_logs.append(raft_log);
+        let logs = fetch_entries_from_rlog(
+            &self.dir,
+            peer_id,
+            first,
+            last,
+            first.max(peer_data.truncated_idx + 1),
+            last,
+        )?;
+        for log in logs {
+            peer_data.raft_logs.append(log);
         }
         Ok(())
     }
@@ -232,13 +209,14 @@ pub(crate) fn is_last_wal(dir: &Path, epoch_id: u32) -> bool {
     wal_exists(dir, epoch_id) && !wal_exists(dir, epoch_id + 1)
 }
 
-/// Returns an iterator over rlog files that need to be loaded into memory.
+/// Given a list of rlog files and an offload epoch, return an iterator over
+/// rlog files that should be loaded into memory,.
 ///
-/// The rlog files are sorted by epoch. Normally, only files with an epoch
-/// greater than `offload_epoch` should be loaded. For backward compatibility,
-/// files without an epoch should also be loaded, unless they appear before a
-/// file that is definitively offloadable (i.e., with `epoch_id > 0 && epoch_id
-/// <= offload_epoch`).
+/// The input rlog files are assumed to be sorted by epoch. Normally, only files
+/// with an epoch greater than `offload_epoch` should be loaded. For backward
+/// compatibility, files without an epoch should also be loaded, unless they
+/// appear before a file that is definitively offloadable (i.e., with `epoch_id
+/// > 0 && epoch_id <= offload_epoch`).
 pub(crate) fn rlog_files_to_load<'a>(
     rlog_files: &'a VecDeque<PeerFile>,
     offload_epoch: u32,
@@ -275,11 +253,12 @@ pub(crate) fn rlog_files_to_load<'a>(
 
 #[cfg(test)]
 mod tests {
-
     use std::{fs::OpenOptions, sync::atomic::Ordering, time::Duration};
 
+    use bytes::Buf;
+
     use super::{config::Config, *};
-    use crate::test_util::{init_logger, make_log_data, make_state_kv, try_wait};
+    use crate::test_util::{init_logger, make_log_data, make_state_kv, peer_file, try_wait};
 
     fn prepare_rfengine(engine: &RfEngine) {
         let mut wb = WriteBatch::new();
@@ -502,5 +481,36 @@ mod tests {
             timeout.as_secs() as usize,
         );
         assert!(ok, "check async WAL failed");
+    }
+
+    #[test]
+    fn test_rlog_files_to_load() {
+        let files = VecDeque::from(vec![
+            peer_file(0, 1, 9, 0),
+            peer_file(2, 10, 19, 0),
+            peer_file(0, 20, 29, 0),
+            peer_file(4, 30, 39, 0),
+            peer_file(5, 40, 50, 0),
+        ]);
+
+        let test_cases: &[(u32, &[u64])] = &[
+            (0, &[1, 10, 20, 30, 40]),
+            (1, &[1, 10, 20, 30, 40]),
+            (2, &[20, 30, 40]),
+            (3, &[20, 30, 40]),
+            (4, &[40]),
+            (5, &[]),
+        ];
+
+        for &(offload_epoch, expected_first_indexes) in test_cases {
+            let actual_first_indexes: Vec<u64> = rlog_files_to_load(&files, offload_epoch)
+                .map(|f| f.first_index)
+                .collect();
+            assert_eq!(
+                actual_first_indexes, expected_first_indexes,
+                "offload_epoch {}: unexpected start indices",
+                offload_epoch
+            );
+        }
     }
 }

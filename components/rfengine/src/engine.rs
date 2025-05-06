@@ -16,7 +16,6 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
 use dashmap::mapref::one::Ref;
 use engine_traits::{GetObjectOptions, ObjectStorage};
@@ -33,10 +32,10 @@ use tikv_util::{
 
 use crate::{
     config::Config,
-    log_batch::{RaftLogBlock, RaftLogOp, RaftLogs},
+    log_batch::{RaftLogBlock, RaftLogs},
     manifest::{
-        get_rlog_by_entry_index, get_rlog_entries_mapping, manifest_path, persist_change_set,
-        EntryRange, Manifest, PeerFile,
+        generate_rlog_read_plan, manifest_path, persist_change_set, rlog_by_entry_index, Manifest,
+        PeerFile,
     },
     metrics::*,
     service_worker::{ServiceTask, ServiceWorker},
@@ -325,7 +324,11 @@ impl RfEngineCore {
         let timer = Instant::now_coarse();
         let mut truncated_logs = vec![];
         let peer_rlog_files = self.peer_rlog_files.load();
-        let offload_epoch = self.calc_offload_epoch();
+        let offload_epoch = calc_offload_epoch(
+            self.in_mem_rlog_epoch_count,
+            &self.current_epoch_id,
+            &self.compacted_epoch,
+        );
         for (&peer_id, batch_data) in &wb.peers {
             let region_id = batch_data.meta.region_id;
             tikv_util::set_current_region_thread_local(region_id);
@@ -333,14 +336,13 @@ impl RfEngineCore {
             let mut peer_data = peer_data.write().unwrap();
             let mut truncated = peer_data.apply(batch_data);
 
-            if let Some(offload_idx) = self.find_offload_index(
+            if let Some(offload_idx) = find_offload_index(
                 peer_rlog_files.get(&peer_id),
                 &peer_data.raft_logs,
                 offload_epoch,
             ) {
                 truncated.extend(peer_data.raft_logs.truncate(offload_idx));
             }
-
             drop(peer_data);
             if !truncated.is_empty() {
                 truncated_logs.push(truncated);
@@ -381,110 +383,24 @@ impl RfEngineCore {
         self.peers.is_empty()
     }
 
-    pub(crate) fn calc_offload_epoch(&self) -> u32 {
-        let current_epoch = self.current_epoch_id.load(Ordering::SeqCst);
-        let compacted_epoch = self.compacted_epoch.load(Ordering::SeqCst);
-        current_epoch
-            .saturating_sub(self.in_mem_rlog_epoch_count)
-            .min(compacted_epoch)
-    }
-
-    pub(crate) fn find_offload_index(
-        &self,
-        rlog_files: Option<&VecDeque<PeerFile>>,
-        raft_logs: &RaftLogs,
-        offload_epoch: u32,
-    ) -> Option<u64> {
-        if rlog_files.is_none() || offload_epoch == 0 || raft_logs.first_index() == 0 {
-            return None;
-        }
-
-        let rlog_files = rlog_files.unwrap();
-        for f in rlog_files.iter().rev() {
-            if f.epoch_id == 0 || f.epoch_id > offload_epoch {
-                continue;
-            }
-
-            match raft_logs.get(f.last_index) {
-                Some(entry) if entry.term == f.last_term as u64 => return Some(f.last_index),
-                Some(_) => continue, // term mismatch - skip
-                None => return None, // offloaded already - abort
-            }
-        }
-        None
-    }
-
-    fn fetch_entries_from_rlog(
-        &self,
-        peer_id: u64,
-        start_index: u64,
-        end_index: u64,
-        peer_file: PeerFile,
-    ) -> Result<Vec<Entry>> {
-        if start_index > end_index {
-            return Ok(Vec::new());
-        }
-
-        if start_index < peer_file.first_index || end_index > peer_file.last_index {
-            return Err(Error::Other(format!(
-                "start_index {start_index} or end_index {end_index} out of range peer_file {:?}",
-                peer_file
-            )));
-        }
-
-        let rlog_filename = raft_log_file_name(
-            &self.dir,
-            peer_id,
-            peer_file.first_index,
-            peer_file.last_index,
-        );
-        let bin = fs::read(rlog_filename)?;
-        // See format in Worker::write_raft_log_file
-        let header = RlogHeader::decode(bin.as_slice())?;
-        let mut data = &bin[RlogHeader::len()..];
-        let mut end_offs = vec![];
-        for _ in 0..header.count {
-            end_offs.push(data.get_u32_le());
-        }
-
-        if end_offs.len() as u64 != peer_file.last_index - peer_file.first_index + 1 {
-            // Corrupted file.
-            return Err(Error::Other(format!(
-                "end_offs len {} != last_index {} - first_index {} + 1",
-                end_offs.len(),
-                peer_file.last_index,
-                peer_file.first_index
-            )));
-        }
-
-        let mut result = Vec::with_capacity((end_index - start_index + 1) as usize);
-        for target_idx in start_index..=end_index {
-            let i = (target_idx - peer_file.first_index) as usize;
-            let start_off = if i == 0 { 0 } else { end_offs[i - 1] as usize };
-            let end_off = end_offs[i] as usize;
-            let log_data = &data[start_off..end_off - 4];
-            let checksum = LittleEndian::read_u32(&data[end_off - 4..]);
-            let actual_checksum = crc32c::crc32c(log_data);
-            if checksum != actual_checksum {
-                return Err(Error::Other(format!(
-                    "checksum mismatch for target index {target_idx}"
-                )));
-            }
-            let entry = RaftLogOp::decode(log_data).to_entry();
-            result.push(entry);
-        }
-        Ok(result)
-    }
-
     fn get_entry_from_rlog(
         &self,
         peer_id: u64,
         target_index: u64,
         peer_file: PeerFile,
     ) -> Result<Entry> {
-        let entries =
-            self.fetch_entries_from_rlog(peer_id, target_index, target_index, peer_file)?;
-        entries.first().cloned().ok_or_else(|| {
+        fetch_entries_from_rlog(
+            &self.dir,
+            peer_id,
+            peer_file.first_index,
+            peer_file.last_index,
+            target_index,
+            target_index,
+        )?
+        .into_iter()
+        .next()
+        .map(|op| op.to_entry())
+        .ok_or_else(|| {
             Error::Other(format!(
                 "peer {peer_id} entry {target_index} not found in {:?}",
                 peer_file
@@ -508,7 +424,7 @@ impl RfEngineCore {
             .peer_rlog_files
             .load()
             .get(&peer_id)
-            .and_then(|files| get_rlog_by_entry_index(files, index))?;
+            .and_then(|files| rlog_by_entry_index(files, index))?;
         info!(
             "Fetching term for peer_id {} index: {} from offloaded rlog file {:?}",
             peer_id, index, file
@@ -858,49 +774,15 @@ impl RfEngineCore {
             .peer_rlog_files
             .load()
             .get(&peer_id)
-            .and_then(|files| get_rlog_by_entry_index(files, index))?;
+            .and_then(|files| rlog_by_entry_index(files, index))?;
         self.get_entry_from_rlog(peer_id, index, file).ok()
-    }
-
-    fn generate_rlog_read_plan(
-        &self,
-        peer_id: u64,
-        low: u64,
-        high: u64,
-    ) -> engine_traits::Result<Vec<(EntryRange, PeerFile)>> {
-        let ranges = self
-            .peer_rlog_files
-            .load()
-            .get(&peer_id)
-            .and_then(|rlog_files| Some(get_rlog_entries_mapping(rlog_files)))
-            .unwrap_or_default();
-
-        let mut plan = vec![];
-        let mut current = low;
-        for (range, file) in ranges {
-            if range.end < current {
-                continue; // the range is smaller than the target
-            }
-
-            if range.start > current {
-                return Err(engine_traits::Error::EntriesUnavailable); // unexpected gap
-            }
-
-            let end = range.end.min(high - 1);
-            plan.push((EntryRange::new(current, end), file));
-            current = end + 1;
-            if current >= high {
-                return Ok(plan);
-            }
-        }
-        Err(engine_traits::Error::EntriesUnavailable)
     }
 
     pub fn fetch_raft_entries_to(
         &self,
         peer_id: u64,
-        low: u64,
-        high: u64,
+        low: u64,                // inclusive
+        high: u64,               // exclusive
         max_size: Option<usize>, // size limit of fetched entries
         buf: &mut Vec<Entry>,
     ) -> engine_traits::Result<usize> /* entry count */ {
@@ -921,31 +803,47 @@ impl RfEngineCore {
         defer! {
             ENGINE_FETCH_ENTRIES_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs())
         };
-
-        let first_idx_in_mem = peer_data.raft_logs.first_index();
         let mut total_size = 0;
-        // 1. Fetch offloaded entries if needed.
+        // Some Raft logs may have been offloaded to disk. To fetch all entries
+        // in the given range, we first check whether any part of the range
+        // falls below the first in-memory index. If so, we need to read from
+        // the offloaded log files (rlogs).
+        //
+        // Step 1: Load offloaded entries if necessary. `first_idx_in_mem == 0`
+        // is a special case where all raft entries have been offloaded.
+        let first_idx_in_mem = peer_data.raft_logs.first_index();
         if first_idx_in_mem == 0 || low < first_idx_in_mem {
             info!(
                 "peer {}: fetch_raft_entries_to entries [{},{}), first_idx_in_mem: {}",
                 peer_id, low, high, first_idx_in_mem
             );
-            let mut expected_idx = low;
             let on_disk_high = if first_idx_in_mem == 0 {
                 high
             } else {
                 first_idx_in_mem.min(high)
             };
-            let read_plan = self.generate_rlog_read_plan(peer_id, low, on_disk_high)?;
+            let read_plan = generate_rlog_read_plan(
+                self.peer_rlog_files.load().get(&peer_id),
+                low,
+                on_disk_high,
+            )?;
+            let mut expected_idx = low;
             for (entry_range, peer_file) in read_plan {
                 info!(
                     "peer {}: loading offloaded entries [{},{}] from file={:?}",
                     peer_id, entry_range.start, entry_range.end, peer_file
                 );
-                let entries = self
-                    .fetch_entries_from_rlog(peer_id, entry_range.start, entry_range.end, peer_file)
-                    .map_err(|_| engine_traits::Error::EntriesUnavailable)?;
+                let entries = fetch_entries_from_rlog(
+                    &self.dir,
+                    peer_id,
+                    peer_file.first_index,
+                    peer_file.last_index,
+                    entry_range.start,
+                    entry_range.end,
+                )
+                .map_err(|_| engine_traits::Error::EntriesUnavailable)?;
                 for entry in entries {
+                    let entry = entry.to_entry();
                     debug_assert!(
                         entry.index == expected_idx,
                         "peer {}, entry.index:{}, expected_idx:{}",
@@ -980,7 +878,7 @@ impl RfEngineCore {
             }
         }
 
-        // 2. Fetch in-memory entries if needed.
+        // Step 2: Fetch in-memory entries to results.
         if first_idx_in_mem != 0 && first_idx_in_mem < high {
             let start = low.max(first_idx_in_mem);
             for i in start..high {
@@ -1054,6 +952,52 @@ impl RfEngineCore {
         region_state.merge_from_bytes(&region_state_val).unwrap();
         Some(region_state)
     }
+}
+
+pub(crate) fn calc_offload_epoch(
+    in_mem_rlog_epoch_count: u32,
+    current_epoch: &AtomicU32,
+    compacted_epoch: &AtomicU32,
+) -> u32 {
+    if in_mem_rlog_epoch_count == 0 {
+        return 0; // No rlog will be offloaded.
+    }
+
+    let current_epoch = current_epoch.load(Ordering::SeqCst);
+    let compacted_epoch = compacted_epoch.load(Ordering::SeqCst);
+    current_epoch
+        .saturating_sub(in_mem_rlog_epoch_count)
+        .min(compacted_epoch)
+}
+
+pub(crate) fn find_offload_index(
+    rlog_files: Option<&VecDeque<PeerFile>>,
+    raft_logs: &RaftLogs,
+    offload_epoch: u32,
+) -> Option<u64> {
+    if rlog_files.is_none() || offload_epoch == 0 || raft_logs.first_index() == 0 {
+        return None;
+    }
+
+    let rlog_files = rlog_files.unwrap();
+    for f in rlog_files.iter().rev() {
+        if f.epoch_id == 0 || f.epoch_id > offload_epoch {
+            continue;
+        }
+
+        match raft_logs.get(f.last_index) {
+            Some(entry) if entry.term == f.last_term as u64 => return Some(f.last_index),
+            Some(_) => continue, // term mismatch - skip
+            None => {
+                if f.last_index > raft_logs.last_index() {
+                    continue; // index is too new — skip
+                } else {
+                    return None; // offloaded already - no need to check further
+                }
+            }
+        }
+    }
+    None
 }
 
 fn restore_all_raft_logs(
@@ -1540,14 +1484,18 @@ mod tests {
         time::Duration,
     };
 
+    use ::test_util::eventually;
     use engine_traits::Error as TraitError;
     use eraftpb::EntryType;
     use protobuf::Message;
+    use tikv_util::config::ReadableSize;
 
     use super::*;
     use crate::{
         log_batch::RaftLogOp,
-        test_util::{init_logger, make_log_data, make_region_state, make_state_kv, new_raft_entry},
+        test_util::{
+            init_logger, make_log_data, make_region_state, make_state_kv, new_raft_entry, peer_file,
+        },
     };
 
     #[test]
@@ -2238,5 +2186,219 @@ mod tests {
 
         let state = engine.load_region_state(peer_id, region_epoch);
         assert!(state.is_some(), "the region state should not be None");
+    }
+
+    #[test]
+    fn test_calc_offload_epoch() {
+        let current_epoch = Arc::new(AtomicU32::new(10)); // unchanged
+        let compacted_epoch = Arc::new(AtomicU32::new(0));
+        for (count, compacted, expected) in vec![
+            (0, 10, 0),
+            (0, 9, 0),
+            (5, 4, 4),
+            (5, 5, 5),
+            (5, 6, 5),
+            (10, 5, 0),
+            (10, 10, 0),
+            (20, 10, 0),
+        ] {
+            compacted_epoch.store(compacted, Ordering::SeqCst);
+            let offload_epoch = calc_offload_epoch(count, &current_epoch, &compacted_epoch);
+            assert_eq!(
+                offload_epoch, expected,
+                "current_epoch=10, compacted={}, in_mem_rlog_epoch_count={}, expected offload_epoch={}, got {}",
+                compacted, count, expected, offload_epoch,
+            );
+        }
+    }
+
+    #[test]
+    fn test_find_offload_index() {
+        let mut logs = RaftLogs::default();
+        let index_and_terms = vec![
+            (20, 5),
+            (21, 5),
+            (22, 5),
+            (23, 7),
+            (24, 7),
+            (25, 7),
+            (26, 9),
+            (27, 9),
+            (28, 9),
+        ];
+        for (index, term) in index_and_terms {
+            let mut e = Entry::default();
+            e.index = index;
+            e.term = term;
+            logs.append(RaftLogOp::new(&e));
+        }
+
+        let files = VecDeque::from(vec![
+            peer_file(1, 15, 19, 4), // offloaded
+            peer_file(2, 20, 21, 5), // term matched
+            peer_file(0, 22, 22, 5), // rlog epoch == 0 (skipped)
+            peer_file(4, 23, 25, 6), // term mismatch
+            peer_file(5, 23, 24, 7), // term matched
+            peer_file(0, 25, 25, 7), // rlog epoch == 0 (skipped)
+            peer_file(7, 26, 30, 8), // term mismatch
+            peer_file(8, 26, 27, 9), // term matched
+        ]);
+
+        assert_eq!(find_offload_index(Some(&files), &logs, 0), None);
+        assert_eq!(find_offload_index(Some(&files), &logs, 1), None);
+        assert_eq!(find_offload_index(Some(&files), &logs, 2), Some(21));
+        assert_eq!(find_offload_index(Some(&files), &logs, 3), Some(21));
+        assert_eq!(find_offload_index(Some(&files), &logs, 4), Some(21));
+        assert_eq!(find_offload_index(Some(&files), &logs, 5), Some(24));
+        assert_eq!(find_offload_index(Some(&files), &logs, 6), Some(24));
+        assert_eq!(find_offload_index(Some(&files), &logs, 7), Some(24));
+        assert_eq!(find_offload_index(Some(&files), &logs, 8), Some(27));
+
+        // Edge cases: empty raft log or empty rlog files
+        for offload_epoch in 0..=10 {
+            assert_eq!(find_offload_index(None, &logs, offload_epoch), None);
+            assert_eq!(
+                find_offload_index(Some(&files), &RaftLogs::default(), offload_epoch),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn test_rfengine_fetch_offloaded() {
+        init_logger();
+        const STATE_PREFIX: u8 = b'p';
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(8 * 1024); // 8KB
+        cfg.rlog_soft_memory_limit = ReadableSize(8 * 1024);
+        let engine = RfEngine::open(dir.path(), &cfg, None, None).unwrap();
+
+        // Write 10 logs and states to 2 region.
+        let mut data_map = HashMap::new();
+
+        let mut peer_next_index = [1, 1, 1];
+        for peer_id in [1, 2, 1, 2] {
+            let mut wb = WriteBatch::new();
+            for i in 1..=1000 {
+                let next_index = peer_next_index[peer_id];
+                peer_next_index[peer_id] += 1;
+
+                let peer_id = peer_id as u64;
+                let region_id = peer_id + 1;
+                let entry = new_raft_entry(
+                    EntryType::EntryNormal,
+                    peer_id as u64,
+                    next_index,
+                    b"data",
+                    0,
+                );
+                let (state_key, state_val) = (&[STATE_PREFIX, i as u8], &[i as u8]);
+                wb.append_raft_log(peer_id, region_id, &entry);
+                wb.set_state(peer_id, region_id, state_key, state_val);
+
+                let (entries, states) = data_map
+                    .entry(peer_id)
+                    .or_insert_with(|| (vec![], BTreeMap::new()));
+                entries.push(entry);
+                states.insert(state_key.to_vec(), state_val.to_vec());
+            }
+            engine.write(wb).unwrap();
+            eventually(Duration::from_millis(100), Duration::from_secs(1), || {
+                engine.current_epoch_id.load(Ordering::SeqCst)
+                    == engine.compacted_epoch.load(Ordering::SeqCst) + 1
+            });
+        }
+
+        info!("{:?}", engine.peer_rlog_files);
+        info!(
+            "in_mem_rlog_epoch_count: {}",
+            engine.in_mem_rlog_epoch_count
+        );
+        info!("current_epoch_id: {:?}", engine.current_epoch_id);
+        info!("compacted_epoch: {:?}", engine.compacted_epoch);
+
+        let peer_ref = engine.peers.get(&1).unwrap();
+        let logs = &peer_ref.read().unwrap().raft_logs;
+        // offloaded
+        assert!(logs.first_index() > 1000);
+        assert!(logs.get(1000).is_none());
+
+        info!("data peer 1: {}-{}", logs.first_index(), logs.last_index());
+        let peer_ref = engine.peers.get(&2).unwrap();
+        let logs = &peer_ref.read().unwrap().raft_logs;
+        info!("data peer 2: {}-{}", logs.first_index(), logs.last_index());
+
+        assert_eq!(engine.get_term(1, 1000), Some(1)); // offloaded entry
+        assert!(engine.get_raft_entry(1, 1000).is_some()); // offloaded entry
+        assert!(engine.get_raft_entry(1, 2000).is_some());
+
+        assert_eq!(engine.get_term(1, 1001), Some(1));
+        assert_eq!(engine.get_last_index(1).unwrap(), 2000);
+
+        // Test `fetch_entries_to`.
+        let mut buf = vec![];
+        for peer_id in 1..=2 {
+            for (low, high) in [(100, 200), (900, 1100), (1200, 1300), (1, 2000)] {
+                assert_eq!(
+                    engine
+                        .fetch_raft_entries_to(peer_id, low, high, None, &mut buf)
+                        .unwrap(),
+                    (high - low) as usize
+                );
+                assert_eq!(
+                    data_map.get(&peer_id).unwrap().0[(low - 1) as usize..(high - 1) as usize],
+                    buf
+                );
+                buf.clear();
+            }
+        }
+
+        // assert!(matches!(
+        //     engine.fetch_raft_entries_to(1, 11, 12, None, &mut buf),
+        //     Err(TraitError::EntriesUnavailable),
+        // ));
+
+        // Test `fetch_entries_to` should push logs to the buf.
+        let peer1_entries = &data_map.get(&1).unwrap().0;
+        for i in 1..=10 {
+            assert_eq!(
+                engine
+                    .fetch_raft_entries_to(1, i, i + 1, None, &mut buf)
+                    .unwrap(),
+                1
+            );
+            assert_eq!(buf, peer1_entries[..i as usize]);
+        }
+
+        warn!("peer1_entries.len(): {}", peer1_entries.len());
+        // Test `fetch_entries_to` should respect size limit.
+        let mut max_size = 0;
+        for (i, entry) in peer1_entries.iter().enumerate() {
+            if i == 10 {
+                break;
+            }
+            buf.clear();
+            max_size += entry.compute_size();
+            assert_eq!(
+                engine
+                    .fetch_raft_entries_to(1, 1, 11, Some(max_size as usize), &mut buf)
+                    .unwrap(),
+                i + 1
+            );
+            assert_eq!(buf, peer1_entries[..=i]);
+        }
+
+        // Test fetch empty logs.
+        buf.clear();
+        assert_eq!(
+            engine
+                .fetch_raft_entries_to(1, 1, 1, None, &mut buf)
+                .unwrap(),
+            0
+        );
+        assert!(buf.is_empty());
+        // TODO: Test reload rfengine. Make sure that even if all entries have
+        // been offloaded, the states are always the most freshed.
     }
 }

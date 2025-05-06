@@ -37,8 +37,9 @@ pub(crate) struct Manifest {
     first_epoch: u32,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct EntryRange {
-    pub(crate) start: u64,
+    pub(crate) start: u64, // inclusive
     pub(crate) end: u64,
 }
 
@@ -83,25 +84,53 @@ impl PeerMetaFiles {
             .unwrap_or_default()
     }
 }
-pub(crate) fn get_rlog_by_entry_index(files: &VecDeque<PeerFile>, idx: u64) -> Option<PeerFile> {
-    // We must process the rlog files in reverse order, because the newer
-    // rlog files content overwrite older ones.
-    for file in files.iter().rev() {
-        if file.last_index < idx {
-            return None;
+
+/// Generates a read plan for fetching Raft log entries within the range `[low,
+/// high)`.
+///
+/// Given a list of rlog files and a desired entry range, this function returns
+/// a sequence of `(EntryRange, PeerFile)` pairs that describe which portion of
+/// the range should be read from which file.
+pub(crate) fn generate_rlog_read_plan(
+    rlog_files: Option<&VecDeque<PeerFile>>,
+    low: u64,  // inclusive
+    high: u64, // exclusive
+) -> engine_traits::Result<Vec<(EntryRange, PeerFile)>> {
+    if rlog_files.is_none() {
+        return Err(engine_traits::Error::EntriesUnavailable);
+    }
+    let ranges = range_to_rlog_mapping(rlog_files.unwrap());
+    let mut plan = vec![];
+    let mut current = low;
+    for (range, file) in ranges {
+        if range.end < current {
+            continue; // the range is too small, move on
         }
-        if file.first_index <= idx {
-            return Some(*file);
+
+        if range.start > current {
+            return Err(engine_traits::Error::EntriesUnavailable); // unexpected gap
+        }
+
+        // At this point, we know: range.start <= current <= range.end
+        let end = range.end.min(high - 1);
+        plan.push((EntryRange::new(current, end), file));
+        current = end + 1;
+        if current >= high {
+            return Ok(plan);
         }
     }
-    None
+    Err(engine_traits::Error::EntriesUnavailable)
 }
 
-pub(crate) fn get_rlog_entries_mapping(files: &VecDeque<PeerFile>) -> Vec<(EntryRange, PeerFile)> {
+/// Builds a mapping of non-overlapping, continuous entry ranges to their
+/// corresponding `PeerFile`.
+///
+/// The semantics of the function are identical with `RaftLogs::append`
+/// - If a log gap is detected, all previous entries are dropped.
+/// - If an overlap occurs, newer entries overwrite the older ones.
+pub(crate) fn range_to_rlog_mapping(files: &VecDeque<PeerFile>) -> Vec<(EntryRange, PeerFile)> {
     let mut stack: Vec<(EntryRange, PeerFile)> = Vec::new();
     for file in files.iter() {
-        // Process the rlog files in order. Maintain continous ranges in the stack.
-        // The logic here is similar to RaftLogs::append
         if let Some((r, _)) = stack.last() {
             let next_index = r.end + 1;
             let incoming_index = file.first_index;
@@ -126,7 +155,36 @@ pub(crate) fn get_rlog_entries_mapping(files: &VecDeque<PeerFile>) -> Vec<(Entry
     stack
 }
 
-#[derive(Debug, Default, Copy, Clone)]
+/// Returns the `PeerFile` that contains the Raft entry at index `idx`.
+///
+/// Traverses from newest to oldest, respecting semantics that newer rlog files
+/// overwrite older ones.
+pub(crate) fn rlog_by_entry_index(files: &VecDeque<PeerFile>, idx: u64) -> Option<PeerFile> {
+    info!("rlog_by_entry_index files:{:?} idx:{}", files, idx);
+    let mut next_start_index = None;
+    for file in files.iter().rev() {
+        info!("file {:?}", file);
+
+        if next_start_index.map_or(false, |n| file.last_index + 1 < n) {
+            // If a gap exists between this file and the previously seen (newer)
+            // file, entries from this and all older files are considered
+            // invalid. This matches the semantics of `range_to_rlog_mapping`.
+            return None;
+        }
+
+        if file.last_index < idx {
+            return None;
+        }
+        if file.first_index <= idx {
+            return Some(*file);
+        }
+
+        next_start_index = Some(file.first_index);
+    }
+    None
+}
+
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 pub struct PeerFile {
     pub first_index: u64,
     pub last_index: u64,
@@ -377,6 +435,7 @@ pub(crate) fn persist_change_set(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::peer_file;
 
     #[test]
     fn test_next_snapshot_epoch() {
@@ -384,5 +443,79 @@ mod tests {
         assert_eq!(Manifest::next_snapshot_epoch(1), 4);
         assert_eq!(Manifest::next_snapshot_epoch(3), 4);
         assert_eq!(Manifest::next_snapshot_epoch(4), 8);
+    }
+
+    #[test]
+    fn test_get_rlog_by_entry_index() {
+        let files = VecDeque::from(vec![
+            peer_file(1, 1, 5, 0),    // discarded due to gap
+            peer_file(2, 8, 9, 0),    // actual mapped range: 8–9
+            peer_file(3, 10, 100, 0), // actual mapped range: 10–29
+            peer_file(4, 30, 90, 0),  // actual mapped range: 30–49
+            peer_file(5, 50, 70, 0),  // actual mapped range: 50–70
+        ]);
+
+        let mapping = range_to_rlog_mapping(&files);
+        assert_eq!(mapping.len(), 4);
+        assert_eq!(mapping[0].0, EntryRange::new(8, 9));
+        assert_eq!(mapping[0].1.epoch_id, 2);
+        assert_eq!(mapping[1].0, EntryRange::new(10, 29));
+        assert_eq!(mapping[1].1.epoch_id, 3);
+        assert_eq!(mapping[2].0, EntryRange::new(30, 49));
+        assert_eq!(mapping[2].1.epoch_id, 4);
+        assert_eq!(mapping[3].0, EntryRange::new(50, 70));
+        assert_eq!(mapping[3].1.epoch_id, 5);
+
+        for (range, file) in mapping.iter() {
+            for i in range.start..=range.end {
+                let entry = rlog_by_entry_index(&files, i);
+                assert!(entry.is_some(), "index {}", i);
+                assert_eq!(entry.unwrap(), *file, "index {}", i);
+            }
+        }
+        assert!(rlog_by_entry_index(&files, 1).is_none());
+        assert!(rlog_by_entry_index(&files, 7).is_none());
+        assert!(rlog_by_entry_index(&files, 71).is_none());
+        assert!(rlog_by_entry_index(&files, 100).is_none());
+    }
+
+    #[test]
+    fn test_generate_rlog_read_plan() {
+        let files = VecDeque::from(vec![
+            peer_file(1, 1, 5, 0),    // discarded due to gap
+            peer_file(2, 10, 100, 0), // 10–29
+            peer_file(3, 30, 90, 0),  // 30–49
+            peer_file(4, 50, 70, 0),  // 50–70
+        ]);
+
+        for (desc, low, high, expected) in [
+            ("first range", 12, 15, Some(vec![(12, 14, 2)])),
+            ("last range", 69, 71, Some(vec![(69, 70, 4)])),
+            ("two files", 28, 32, Some(vec![(28, 29, 2), (30, 31, 3)])),
+            ("gap before start", 2, 5, None),
+            ("gap at beginning", 1, 11, None),
+            ("end out of range", 69, 75, None),
+            (
+                "full span",
+                10,
+                71,
+                Some(vec![(10, 29, 2), (30, 49, 3), (50, 70, 4)]),
+            ),
+        ] {
+            let result = generate_rlog_read_plan(Some(&files), low, high);
+            match expected {
+                Some(ranges) => {
+                    let actual: Vec<_> = result
+                        .unwrap()
+                        .iter()
+                        .map(|(r, pf)| (r.start, r.end, pf.epoch_id))
+                        .collect();
+                    assert_eq!(actual, ranges, "{}", desc);
+                }
+                None => {
+                    assert!(result.is_err(), "{}", desc);
+                }
+            }
+        }
     }
 }

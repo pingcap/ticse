@@ -21,6 +21,7 @@ use std::{
 
 use api_version::ApiV2;
 use arc_swap::ArcSwap;
+use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
 use kvengine::dfs::S3Fs;
@@ -845,6 +846,64 @@ impl RlogHeader {
     }
 }
 
+pub(crate) fn fetch_entries_from_rlog(
+    dir: &PathBuf,
+    peer_id: u64,
+    file_first_idx: u64,
+    file_last_idx: u64,
+    start_index: u64, // inclusive
+    end_index: u64,   // inclusive
+) -> Result<Vec<RaftLogOp>> {
+    if start_index > end_index {
+        return Ok(Vec::new());
+    }
+
+    if start_index < file_first_idx || end_index > file_last_idx {
+        return Err(Error::Other(format!(
+            "start_index {start_index} or end_index {end_index} out of range peer_file [{file_first_idx},{file_last_idx}]",
+        )));
+    }
+
+    let rlog_filename = raft_log_file_name(dir, peer_id, file_first_idx, file_last_idx);
+    let bin = fs::read(rlog_filename)?;
+    // See format in Worker::write_raft_log_file
+    let header = RlogHeader::decode(bin.as_slice())?;
+    let mut data = &bin[RlogHeader::len()..];
+    let mut end_offs = vec![];
+    for _ in 0..header.count {
+        end_offs.push(data.get_u32_le());
+    }
+
+    if end_offs.len() as u64 != file_last_idx - file_first_idx + 1 {
+        // Corrupted file.
+        return Err(Error::Other(format!(
+            "end_offs len {} != last_index {} - first_index {} + 1",
+            end_offs.len(),
+            file_last_idx,
+            file_first_idx
+        )));
+    }
+
+    let mut result = Vec::with_capacity((end_index - start_index + 1) as usize);
+    for curr_idx in start_index..=end_index {
+        let i = (curr_idx - file_first_idx) as usize;
+        let start_off = if i == 0 { 0 } else { end_offs[i - 1] as usize };
+        let end_off = end_offs[i] as usize;
+        let log_data = &data[start_off..end_off - 4];
+        let checksum = LittleEndian::read_u32(&data[end_off - 4..]);
+        let actual_checksum = crc32c::crc32c(log_data);
+        if checksum != actual_checksum {
+            return Err(Error::Other(format!(
+                "checksum mismatch for index {curr_idx}, expected: {:x}, actual: {:x}",
+                checksum, actual_checksum
+            )));
+        }
+        let entry = RaftLogOp::decode(log_data);
+        result.push(entry);
+    }
+    Ok(result)
+}
+
 pub(crate) fn wal_file_name(dir: &Path, epoch_id: u32) -> PathBuf {
     let idx = epoch_to_idx(epoch_id);
     dir.join(format!("{}.wal", idx))
@@ -1210,7 +1269,11 @@ mod tests {
             peer_batch.append_raft_log(op.clone());
             raft_logs.append(op);
         }
-        worker.write_raft_log_file(peer_batch, 1).unwrap()
+        let rlog_epoch = 3;
+        let (file, is_cached) = worker.write_raft_log_file(peer_batch, rlog_epoch).unwrap();
+        assert!(file.last_term == last_index as u32);
+        assert!(file.epoch_id == rlog_epoch);
+        (file, is_cached)
     }
 
     #[rstest::rstest]
@@ -1349,5 +1412,78 @@ mod tests {
         write_keyspace_state(&mut peer_meta, 100);
         write_keyspace_state(&mut peer_meta, 200);
         assert_eq!(CompactWorker::get_keyspace_id_from_peer(1, &peer_meta), 200);
+    }
+
+    #[test]
+    fn test_fetch_entries_from_rlog() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_path = tmp_dir.path();
+        defer!(fs::remove_dir_all(tmp_path).unwrap());
+        let (_, rx) = tikv_util::mpsc::unbounded();
+
+        let manifest = Manifest::open(tmp_path, AtomicU64::new(1).into()).unwrap();
+        let mut worker = CompactWorker::new(
+            tmp_path.to_path_buf(),
+            rx,
+            manifest,
+            AtomicU32::new(0).into(),
+            None,
+            None,
+            dfs_worker::Healthy::default(),
+            1,
+            Arc::new(AtomicUsize::default()),
+            Arc::new(ArcSwap::default()),
+        );
+
+        let peer_id = 1001;
+        let (raft_log_file, _) = generate_rlog_files(
+            &mut worker,
+            &mut RaftLogs::default(),
+            peer_id,
+            1000, // region id
+            10,   // first_index
+            20,   // last_index
+        );
+
+        for (start_idx, end_idx, expected_len) in vec![
+            // Success cases
+            (11, 10, Ok(0)),
+            (10, 10, Ok(1)),
+            (15, 15, Ok(1)),
+            (20, 20, Ok(1)),
+            (15, 19, Ok(5)),
+            (10, 15, Ok(6)),
+            (10, 20, Ok(11)),
+            // Failure cases
+            (9, 9, Err(())),
+            (21, 21, Err(())),
+            (9, 10, Err(())),
+            (10, 21, Err(())),
+            (9, 21, Err(())),
+        ] {
+            let result = fetch_entries_from_rlog(
+                &tmp_path.to_path_buf(),
+                peer_id,
+                raft_log_file.first_index,
+                raft_log_file.last_index,
+                start_idx,
+                end_idx,
+            );
+            match expected_len {
+                Ok(expected_len) => {
+                    let logs = result.expect("expected success");
+                    assert_eq!(logs.len(), expected_len);
+                    for (i, entry) in logs.iter().enumerate() {
+                        let expected_idx = start_idx + i as u64;
+                        assert_eq!(entry.index, expected_idx);
+                        assert_eq!(entry.term, expected_idx as u32);
+                    }
+                }
+                Err(_) => {
+                    assert!(result.is_err());
+                }
+            }
+        }
     }
 }
