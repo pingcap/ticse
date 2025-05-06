@@ -20,8 +20,8 @@ use tikv_util::mpsc::{Receiver, Sender};
 use crate::{
     compact_worker::CompactTask, compress_lz4, decompress_lz4, get_integral_wal_chunks,
     last_wal_chunk_file_key, manifest::Manifest, metrics::RFENGINE_DFS_WORKER_HEALTHY_GAUGE,
-    parse_wal_chunk_key, wal_chunk_file_key, wal_chunk_file_prefix, wal_file_name, Error,
-    IoContext, Result,
+    parse_wal_chunk_key, wal_chunk_file_key, wal_chunk_file_prefix, wal_file_name,
+    writer::EPOCH_ROTATE_LEN, Error, IoContext, Result,
 };
 
 #[derive(Debug)]
@@ -63,7 +63,7 @@ pub(crate) struct ObjectStorageWorker {
     engine_id: Arc<AtomicU64>,
     task_rx: Receiver<ObjectStorageTask>,
     compact_worker_tx: Sender<CompactTask>,
-    compacted_epoch: Arc<AtomicU32>,
+    service_worker_epoch: Arc<AtomicU32>,
     buf: Vec<u8>,
     async_wal_file: Option<fs::File>,
     epoch_id: u32,
@@ -90,7 +90,7 @@ impl ObjectStorageWorker {
         dfs_worker_healthy: Healthy,
         task_rx: Receiver<ObjectStorageTask>,
         compact_worker_tx: Sender<CompactTask>,
-        compacted_epoch: Arc<AtomicU32>,
+        service_worker_epoch: Arc<AtomicU32>,
     ) -> Self {
         info!("dfs worker config: {:?}", config);
         let dfs_config = config.dfs_config.clone();
@@ -103,7 +103,7 @@ impl ObjectStorageWorker {
             engine_id,
             task_rx,
             compact_worker_tx,
-            compacted_epoch,
+            service_worker_epoch,
             buf: Vec::with_capacity(wal_chunk_target_file_size),
             async_wal_file: None,
             start_off: 0,
@@ -150,9 +150,9 @@ impl ObjectStorageWorker {
                 }
             }
 
-            // Use `compacted_epoch + 2` as `compacted_epoch + 1` is the cut-off value and
-            // would be compacted soon.
-            if rebuild_epoch <= 1 || rebuild_epoch <= self.compacted_epoch() + 2 {
+            // Use `overwritten_epoch + 2` as `overwritten_epoch + 1` is the cut-off value
+            // and would be overwritten soon.
+            if rebuild_epoch <= 1 || rebuild_epoch <= self.overwritten_epoch() + 2 {
                 need_snapshot = true;
                 break;
             }
@@ -275,7 +275,7 @@ impl ObjectStorageWorker {
         let sync_len = fd
             .read_to_end(&mut self.buf)
             .ctx("rebuild_wal_chunk_read_wal")?;
-        self.check_compacted_epoch("rebuild_wal_chunk")?;
+        self.check_overwritten_epoch("rebuild_wal_chunk")?;
 
         self.sync_off = self.start_off + sync_len as u64;
         info!("{}: rebuild_wal_chunk", store_id; "epoch" => self.epoch_id,
@@ -307,7 +307,7 @@ impl ObjectStorageWorker {
         let store_id = self.get_engine_id();
         if epoch_id != self.epoch_id {
             // The WAL chunks in DFS must be incomplete. Return error to make unhealthy.
-            self.check_compacted_epoch("handle_sync")?;
+            self.check_overwritten_epoch("handle_sync")?;
 
             // Need to rebuild all previous epoch.
             for rebuild_epoch in self.epoch_id..epoch_id {
@@ -353,7 +353,7 @@ impl ObjectStorageWorker {
         async_wal_file
             .read_exact_at(&mut self.buf[buf_start..buf_end], self.sync_off)
             .ctx("handle_sync_read_async_wal")?;
-        self.check_compacted_epoch("handle_sync")?;
+        self.check_overwritten_epoch("handle_sync")?;
 
         // Update the sync offset.
         self.sync_off = file_off;
@@ -361,16 +361,18 @@ impl ObjectStorageWorker {
     }
 
     #[inline]
-    fn compacted_epoch(&self) -> u32 {
-        self.compacted_epoch.load(Ordering::SeqCst)
+    fn overwritten_epoch(&self) -> u32 {
+        self.service_worker_epoch
+            .load(Ordering::Acquire)
+            .saturating_sub(EPOCH_ROTATE_LEN)
     }
 
-    fn check_compacted_epoch(&self, ctx: &str) -> Result<()> {
-        let compacted_epoch = self.compacted_epoch();
-        if self.epoch_id <= compacted_epoch {
-            error!("{}: {}: epoch is compacted", self.get_engine_id(), ctx;
-                    "dfs_worker.epoch" => self.epoch_id, "compacted_epoch" => compacted_epoch);
-            Err(Error::Other(format!("{ctx}: epoch is compacted")))
+    fn check_overwritten_epoch(&self, ctx: &str) -> Result<()> {
+        let overwritten_epoch = self.overwritten_epoch();
+        if self.epoch_id <= overwritten_epoch {
+            error!("{}: {}: epoch is overwritten", self.get_engine_id(), ctx;
+                    "dfs_worker.epoch" => self.epoch_id, "overwritten_epoch" => overwritten_epoch);
+            Err(Error::Other(format!("{ctx}: epoch is overwritten")))
         } else {
             Ok(())
         }
@@ -696,7 +698,7 @@ mod tests {
         let (_, rx) = tikv_util::mpsc::unbounded();
         let (tx, _) = tikv_util::mpsc::unbounded();
         let dfs_config = kvengine::dfs::DFSConfig::default();
-        let compacted_epoch = Arc::new(AtomicU32::new(0));
+        let overwritten_epoch = Arc::new(AtomicU32::new(0));
         let mut worker = ObjectStorageWorker::new(
             LightweightBackupConfig::new(
                 std::env::temp_dir(),
@@ -712,7 +714,7 @@ mod tests {
             Healthy::default(),
             rx,
             tx,
-            compacted_epoch,
+            overwritten_epoch,
         );
 
         let mut origin_data = vec![];
