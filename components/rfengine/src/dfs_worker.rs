@@ -150,7 +150,9 @@ impl ObjectStorageWorker {
                 }
             }
 
-            if rebuild_epoch <= 1 || self.epoch_id >= rebuild_epoch + 3 {
+            // Use `compacted_epoch + 2` as `compacted_epoch + 1` is the cut-off value and
+            // would be compacted soon.
+            if rebuild_epoch <= 1 || rebuild_epoch <= self.compacted_epoch() + 2 {
                 need_snapshot = true;
                 break;
             }
@@ -358,8 +360,13 @@ impl ObjectStorageWorker {
         Ok(())
     }
 
+    #[inline]
+    fn compacted_epoch(&self) -> u32 {
+        self.compacted_epoch.load(Ordering::SeqCst)
+    }
+
     fn check_compacted_epoch(&self, ctx: &str) -> Result<()> {
-        let compacted_epoch = self.compacted_epoch.load(Ordering::SeqCst);
+        let compacted_epoch = self.compacted_epoch();
         if self.epoch_id <= compacted_epoch {
             error!("{}: {}: epoch is compacted", self.get_engine_id(), ctx;
                     "dfs_worker.epoch" => self.epoch_id, "compacted_epoch" => compacted_epoch);
