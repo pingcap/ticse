@@ -24,7 +24,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
 use kvengine::dfs::S3Fs;
 use kvproto::raft_serverpb::RegionLocalState;
-use protobuf::Message;
+use protobuf::{Message, ProtobufEnum};
 use quick_cache::unsync::Cache as QuickCache;
 use rfenginepb::{
     KeySpaceBackupMeta, RaftLogBackupFile, RaftLogFile, StoreBackupMeta, StoreRaftLogBackupMeta,
@@ -589,7 +589,11 @@ impl CompactWorker {
         // Reserve 10MB for `rlog_meta`, which should be enough in most scenarios.
         let mut object = BytesMut::with_capacity(raft_log_size + 10 * 1024 * 1024);
         let mut rlog_meta = StoreRaftLogBackupMeta::default();
-        rlog_meta.mut_header().version = 1;
+        rlog_meta.mut_header().version = 2;
+        rlog_meta.mut_header().set_compression_type(
+            rfenginepb::CompressionType::from_i32(self.rlog_compression_type.to() as i32)
+                .unwrap_or(rfenginepb::CompressionType::No),
+        );
 
         // Aggregate the raft log data with keyspace id.
         let (mut total_file_cnt, mut cached_file_cnt, mut cached_file_size) = (0, 0, 0);
@@ -638,16 +642,7 @@ impl CompactWorker {
         let meta = rlog_meta.write_to_bytes().unwrap();
         object.put_slice(&meta);
 
-        let uncompress_object_bytes = object.freeze();
-        // encode compress type to header anyway
-        let object_bytes = {
-            let chunk_header = ChunkHeader::new(self.rlog_compression_type);
-            let mut chunk = Vec::with_capacity(ChunkHeader::len() + uncompress_object_bytes.len());
-            chunk_header.encode_to(&mut chunk);
-            chunk.extend_from_slice(&uncompress_object_bytes);
-            Bytes::from(chunk)
-        };
-
+        let object_bytes = object.freeze();
         Ok((object_key, object_bytes))
     }
 

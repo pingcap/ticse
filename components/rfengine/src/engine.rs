@@ -747,39 +747,37 @@ fn restore_all_raft_logs(
     restore_all_raft_logs_with_snap_rlog_file(store_meta, dir, rlog_data);
 }
 
-fn decompress_snap_rlog_file(
-    compression_type: CompressionType,
-    content: &[u8],
-) -> Result<Cow<'_, [u8]>> {
+fn decompress_snap_rlog_file<'a>(
+    compression_type: &'a rfenginepb::CompressionType,
+    content: &'a [u8],
+) -> Result<Cow<'a, [u8]>> {
     match compression_type {
-        CompressionType::Lz4Compression => {
+        rfenginepb::CompressionType::Lz4 => {
             let decompressed = decompress_lz4(content).map_err(Error::from)?;
             Ok(Cow::Owned(decompressed))
         }
-        CompressionType::NoCompression => Ok(Cow::Borrowed(content)),
+        _ => Ok(Cow::Borrowed(content)),
     }
 }
 
 fn restore_all_raft_logs_with_snap_rlog_file(
     store_meta: &StoreBackupMeta,
     dir: &Path,
-    rlog_data_with_header: &Bytes,
+    rlog_data: &Bytes,
 ) {
     let mut raft_meta = StoreRaftLogBackupMeta::default();
-    let header = ChunkHeader::decode(&rlog_data_with_header.slice(0..ChunkHeader::len())).unwrap();
-    let rlog_data = &rlog_data_with_header.slice(ChunkHeader::len()..);
-
     let size = rlog_data.len();
     debug_assert!(size as u64 > store_meta.raft_meta_start_off);
 
     raft_meta
         .merge_from_bytes(&rlog_data.chunk()[store_meta.raft_meta_start_off as usize..size])
         .unwrap();
+    let header = raft_meta.get_header().get_compression_type();
     for (_, keyspace_meta) in raft_meta.raft_logs {
         for file in keyspace_meta.get_files() {
             let path = raft_log_file_name(dir, file.peer_id, file.first_index, file.last_index);
             let content = decompress_snap_rlog_file(
-                header.compression_type,
+                &header,
                 &rlog_data.chunk()[file.start_off as usize..file.end_off as usize],
             )
             .unwrap();
@@ -798,7 +796,7 @@ fn restore_keyspace_raft_logs(
     let store_id = store_meta.store_id;
     let raft_file_key = snapshot_rlog
         .unwrap_or_else(|| store_raft_log_file_key(store_id, store_meta.get_manifest().epoch_id));
-    let option = GetObjectOptions {
+    let option: GetObjectOptions = GetObjectOptions {
         start_off: Some(store_meta.raft_meta_start_off),
         end_off: None,
     };
