@@ -482,6 +482,8 @@ impl MergedEngine {
             store_id,
         )?;
         rfengine::lightweight_restore(
+            store_id,
+            None,
             Path::new(&store_config.raft_store.raftdb_path),
             rlog_files.snap_epoch,
             rlog_files.snap_meta,
@@ -575,34 +577,28 @@ impl MergedEngine {
     pub fn update_wal(
         &mut self,
         store_id: u64,
-        mut epoch_id: u32,
+        epoch_id: u32,
         offset: u64,
         data: Bytes,
-        rotate: bool,
     ) -> Result<()> {
         let cur_offset = if let Some(store_progress) = self.manifest.store_progresses.get(&store_id)
         {
             if store_progress.epoch != epoch_id || store_progress.offset != offset {
-                return Err(rfengine::Error::Other(format!(
-                    "{} epoch or offset mismatch, expect ({}, {}), got ({}, {}), wal_len: {}",
+                return Err(Error::StoreProgressMismatch(format!(
+                    "store {} expect ({}, {}), got ({}, {}), wal_len: {}",
                     store_id,
                     epoch_id,
                     offset,
                     store_progress.epoch,
                     store_progress.offset,
                     data.len(),
-                ))
-                .into());
+                )));
             }
             store_progress.offset
         } else {
-            return Err(rfengine::Error::Other(format!(
-                "store {} not found in store progresses",
-                store_id
-            ))
-            .into());
+            return Err(Error::StoreProgressNotFound(store_id));
         };
-        let mut new_offset = cur_offset + data.len() as u64;
+        let new_offset = cur_offset + data.len() as u64;
         let mut wal_iterator = WalIterator::new_from_chunks(data, epoch_id, offset);
         let mut origin_batches = Vec::new();
         wal_iterator.iterate_write_batch(|origin_wb| {
@@ -662,12 +658,28 @@ impl MergedEngine {
                 self.updated_regions.insert(region_id);
             }
         }
-        if rotate {
-            epoch_id += 1;
-            new_offset = 0;
-        }
         self.manifest
             .update_store_progress(store_id, epoch_id, new_offset);
+        Ok(())
+    }
+
+    pub fn rotate_wal(&mut self, store_id: u64, epoch_id: u32, offset: u64) -> Result<()> {
+        if let Some(store_progress) = self.manifest.store_progresses.get_mut(&store_id) {
+            if store_progress.epoch != epoch_id || store_progress.offset != offset {
+                return Err(Error::StoreProgressMismatch(format!(
+                    "store {} expect epoch {}, offset {}, got epoch {}, offset {}",
+                    store_id, epoch_id, offset, store_progress.epoch, store_progress.offset
+                )));
+            }
+            info!(
+                "rotate store {} at epoch {}, offset {}",
+                store_id, epoch_id, offset
+            );
+            store_progress.epoch += 1;
+            store_progress.offset = 0;
+        } else {
+            return Err(Error::StoreProgressNotFound(store_id));
+        }
         Ok(())
     }
 

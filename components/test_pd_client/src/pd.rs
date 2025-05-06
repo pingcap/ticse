@@ -56,8 +56,6 @@ use super::*;
 pub const INIT_EPOCH_CONF_VER: u64 = 1;
 pub const INIT_EPOCH_VER: u64 = 1;
 
-const LEADER_CHANGE_RETRY: usize = 10; // Ref: pd_client::LEADER_CHANGE_RETRY.
-
 struct Store {
     store: metapb::Store,
     region_ids: HashSet<u64>,
@@ -1801,18 +1799,26 @@ impl PdClient for TestPdClient {
         Box::pin(ok(resp))
     }
 
-    // The number of returned region_ids would be less then number of keys.
+    // The number of returned region_ids would be less than number of keys.
     // Since split_regions is not an atomic operation, a latter splitted region
-    // would has the same region id with a former one.
-    fn split_regions(&self, keys: Vec<Vec<u8>>) -> BoxFuture<'_, Result<Vec<u64>>> {
+    // would have the same region id with a former one.
+    // Ref: https://github.com/tidbcloud/pd-cse/blob/release-8.1-keyspace/pkg/schedule/splitter/region_splitter.go
+    fn split_regions_opt(
+        &self,
+        keys: Vec<Vec<u8>>,
+        _request_timeout: Duration,
+        retry_limit: usize,
+    ) -> BoxFuture<'_, Result<(Vec<u64>, u64)>> {
+        let total_keys = keys.len();
         let mut keys_set: HashSet<Vec<u8>> = HashSet::from_iter(keys);
         let mut region_ids: HashSet<u64> = HashSet::default();
 
         let timer = self.timer.clone();
         let start = Instant::now_coarse();
         let mut retry = 0;
+        let mut retry_dur = Duration::from_millis(100);
         Box::pin(async move {
-            while !keys_set.is_empty() && retry < LEADER_CHANGE_RETRY {
+            while !keys_set.is_empty() && retry < retry_limit {
                 retry += 1;
                 let mut region_map: HashMap<
                     u64, // region_id
@@ -1824,7 +1830,11 @@ impl PdClient for TestPdClient {
                     };
                     if key.as_slice() == region.get_start_key() {
                         keys_set.remove(&key);
-                        region_ids.insert(region.get_id());
+                        if retry > 1 {
+                            // The region is already split will not be returned.
+                            // Ref: RegionSplitter.groupKeysByRegion (https://github.com/tidbcloud/pd-cse/blob/release-8.1-keyspace/pkg/schedule/splitter/region_splitter.go)
+                            region_ids.insert(region.get_id());
+                        }
                         continue;
                     }
 
@@ -1836,25 +1846,31 @@ impl PdClient for TestPdClient {
                         .push(key);
                 }
 
+                if region_map.is_empty() {
+                    debug_assert!(keys_set.is_empty());
+                    break;
+                }
                 for (region, keys) in region_map.into_values() {
                     self.split_region(region, CheckPolicy::Usekey, keys);
                 }
                 timer
-                    .delay(std::time::Instant::now() + Duration::from_millis(100))
+                    .delay(std::time::Instant::now() + retry_dur)
                     .compat()
                     .await
                     .unwrap();
+                retry_dur = (retry_dur * 2).min(Duration::from_secs(30));
             }
 
             if !keys_set.is_empty() {
-                return Err(box_err!(
-                    "split_regions timeout, rest of keys: {:?}, elapsed: {:?}",
+                warn!(
+                    "split_regions not finished, rest of keys: {:?}, elapsed: {:?}",
                     keys_set,
                     start.saturating_elapsed()
-                ));
+                );
             }
 
-            Ok(region_ids.into_iter().collect())
+            let finished_percent = 100 - keys_set.len() * 100 / total_keys;
+            Ok((region_ids.into_iter().collect(), finished_percent as u64))
         })
     }
 

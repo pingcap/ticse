@@ -16,9 +16,7 @@ use pd_client::PdClient;
 use resolved_ts::Resolver;
 use tikv_util::{info, warn};
 
-use crate::{
-    worker::new_task_pd_client, Error, Result, TaskService, TaskStates,
-};
+use crate::{worker::new_task_pd_client, Error, Result, TaskService, TaskStates};
 
 pub(crate) const K8S_LABEL_NAME: &str = "app.kubernetes.io/name";
 pub(crate) const K8S_SERVICE_HOST: &str = "KUBERNETES_SERVICE_HOST";
@@ -233,7 +231,7 @@ impl KubeApi {
     }
 
     pub(crate) async fn delete_sts(&self, sts_name: &str) -> kube::Result<()> {
-        self.sts_api.delete(&sts_name, &Default::default()).await?;
+        self.sts_api.delete(sts_name, &Default::default()).await?;
         info!("delete sts {:?}", sts_name);
         Ok(())
     }

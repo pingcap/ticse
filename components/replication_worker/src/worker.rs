@@ -624,10 +624,12 @@ impl ReplicationWorker {
                 &security_mgr,
                 FETCH_WAL_TIMEOUT,
             ))?;
-            let rotate = status == StatusCode::PARTIAL_CONTENT;
+            let data_len = data.len();
             self.merged_engine
-                .update_wal(store_id, epoch, start_off, data, rotate)?;
-            if rotate {
+                .update_wal(store_id, epoch, start_off, data)?;
+            if status == StatusCode::PARTIAL_CONTENT {
+                self.merged_engine
+                    .rotate_wal(store_id, epoch, start_off + data_len as u64)?;
                 epoch += 1;
                 start_off = 0;
                 continue;

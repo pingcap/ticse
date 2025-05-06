@@ -165,7 +165,7 @@ where
     while start_time.saturating_elapsed() < timeout {
         let req = build_req();
         match send_request_to_store(req, store, security_mgr, timeout / 2).await {
-            Ok(resp) => return Ok(resp),
+            Ok((status, resp)) => return Ok((status, resp)),
             Err(err) if is_error_retryable(&err) => {
                 last_err = Some(err);
                 tokio::time::sleep(Duration::from_millis(500)).await;

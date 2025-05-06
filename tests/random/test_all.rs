@@ -54,9 +54,7 @@ const TIKV_WORKERS_COUNT: usize = 2;
 
 const RESTORE_CONCURRENCY: usize = 2;
 const LOAD_DATA_CONCURRENCY: usize = 2;
-// `INSTANT_BACKUP_INTERVAL` is more than 1 second as the incremental backup
-// file name has a precision of 1 second.
-const INSTANT_BACKUP_INTERVAL: Duration = Duration::from_millis(1050);
+const PERIODIC_BACKUP_INTERVAL: Duration = Duration::from_secs(3);
 
 const KV_TARGET_FILE_SIZE: ReadableSize = ReadableSize::kb(16);
 const REGION_BUCKET_SIZE: ReadableSize = ReadableSize::kb(64);
@@ -101,8 +99,7 @@ fn test_random_all() {
         Arc::new(backup_worker::BackupWorker::new(
             backup_config.clone(),
             pd_client.clone(),
-            INSTANT_BACKUP_INTERVAL,
-            100,
+            PERIODIC_BACKUP_INTERVAL,
         ))
     };
     let load_data_config = {
@@ -128,14 +125,7 @@ fn test_random_all() {
     backup::update_service_safe_point(pd_client.as_ref(), ts.into_inner()).unwrap();
 
     let dfs_conf = dfs_config.clone();
-    let s3fs = S3Fs::new(
-        dfs_conf.prefix,
-        dfs_conf.s3_endpoint,
-        dfs_conf.s3_key_id,
-        dfs_conf.s3_secret_key,
-        dfs_conf.s3_region,
-        dfs_conf.s3_bucket,
-    );
+    let s3fs = S3Fs::new_from_config(dfs_conf);
 
     // Start workloads & schedulers.
     let mut handles = vec![
