@@ -612,7 +612,7 @@ impl CompactWorker {
                     self.rlog_cache.add_rlog(peer_id, file, &data);
                     Cow::from(data)
                 };
-                let compress_data = match self.rlog_compression_type {
+                let compressed_data = match self.rlog_compression_type {
                     CompressionType::Lz4Compression => {
                         let mut chunk = Vec::with_capacity(data.len());
                         compress_lz4(&data, &mut chunk)?;
@@ -623,7 +623,7 @@ impl CompactWorker {
                 let mut backup_file = RaftLogBackupFile::default();
                 backup_file.peer_id = peer_id;
                 backup_file.start_off = object.len() as u64;
-                object.put_slice(compress_data.as_ref());
+                object.put_slice(compressed_data.as_ref());
                 backup_file.end_off = object.len() as u64;
                 backup_file.first_index = file.first_index;
                 backup_file.last_index = file.last_index;
@@ -642,8 +642,7 @@ impl CompactWorker {
         let meta = rlog_meta.write_to_bytes().unwrap();
         object.put_slice(&meta);
 
-        let object_bytes = object.freeze();
-        Ok((object_key, object_bytes))
+        Ok((object_key, object.freeze()))
     }
 
     fn backup_wal(

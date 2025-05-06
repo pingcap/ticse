@@ -772,12 +772,12 @@ fn restore_all_raft_logs_with_snap_rlog_file(
     raft_meta
         .merge_from_bytes(&rlog_data.chunk()[store_meta.raft_meta_start_off as usize..size])
         .unwrap();
-    let header = raft_meta.get_header().get_compression_type();
+    let compression_type = raft_meta.get_header().get_compression_type();
     for (_, keyspace_meta) in raft_meta.raft_logs {
         for file in keyspace_meta.get_files() {
             let path = raft_log_file_name(dir, file.peer_id, file.first_index, file.last_index);
             let content = decompress_snap_rlog_file(
-                &header,
+                &compression_type,
                 &rlog_data.chunk()[file.start_off as usize..file.end_off as usize],
             )
             .unwrap();
