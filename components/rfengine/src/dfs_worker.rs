@@ -122,16 +122,17 @@ impl ObjectStorageWorker {
         let mut need_snapshot = false;
         // Wait for node bootstrapped.
         info!("dfs worker wait for store bootstrapped.");
-        self.wait_for_bootstrapped();
-        info!("dfs worker start init.");
+        let store_id = self.wait_for_bootstrapped();
+        debug_assert!(store_id > 0);
+        info!("{}: dfs worker start init.", store_id);
         let mut rebuild_epoch = self.epoch_id;
         let store_id = self.get_engine_id();
         let mut last_chunk_key = None;
         loop {
             let scan_prefix = wal_chunk_file_prefix(store_id, rebuild_epoch);
             info!(
-                "rebuild last wal chunk list chunks with prefix {}",
-                scan_prefix
+                "{}: rebuild last wal chunk list chunks with prefix {}",
+                store_id, scan_prefix
             );
 
             // Chunks in an epoch should be listed in one iterate.
@@ -142,7 +143,7 @@ impl ObjectStorageWorker {
                 if let Ok((mut integral_chunks, ..)) = get_integral_wal_chunks(&chunk_keys) {
                     last_chunk_key = integral_chunks.pop();
                     if last_chunk_key.is_some() {
-                        info!("found integral wal chunks";
+                        info!("{}: found integral wal chunks", store_id;
                             "integral_chunks" => ?integral_chunks, "last_chunk" => ?last_chunk_key);
                         break;
                     }
@@ -161,7 +162,10 @@ impl ObjectStorageWorker {
                 self.epoch_id = rebuild_epoch;
                 self.sync_off = 0;
                 self.start_off = 0;
-                info!("no wal chunk found, rebuild from epoch {}", rebuild_epoch);
+                info!(
+                    "{}: no wal chunk found, rebuild from epoch {}",
+                    store_id, rebuild_epoch
+                );
             }
             Some(key) => match parse_wal_chunk_key(Some(&key)) {
                 Some((epoch_id, _, file_off, _)) => {
@@ -169,8 +173,8 @@ impl ObjectStorageWorker {
                     self.start_off = file_off;
                     self.sync_off = file_off;
                     info!(
-                        "found the last wal chunk {} rebuild from epoch {} offset {}",
-                        key, epoch_id, file_off
+                        "{}: found the last wal chunk {} rebuild from epoch {} offset {}",
+                        store_id, key, epoch_id, file_off
                     );
                 }
                 None => return Err(Error::Other(format!("parse wal chunk key {} failed", key))),
@@ -180,10 +184,13 @@ impl ObjectStorageWorker {
         Ok(need_snapshot)
     }
 
-    fn wait_for_bootstrapped(&self) {
-        while self.get_engine_id() == 0 {
+    fn wait_for_bootstrapped(&self) -> u64 {
+        let mut engine_id = self.get_engine_id();
+        while engine_id == 0 {
             std::thread::sleep(std::time::Duration::from_millis(100));
+            engine_id = self.get_engine_id();
         }
+        engine_id
     }
 
     pub(crate) fn run(&mut self) {
