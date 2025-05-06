@@ -233,7 +233,7 @@ fn test_random_all() {
         ));
     }
 
-    if thread_rng().gen_bool(switches.oss_chaos_ratio) {
+    if switches.enable_oss_chaos {
         handles.push(spawn_oss_chaos(&oss, OSS_CHAOS_INTERVAL, TIMEOUT))
     }
 
@@ -323,7 +323,7 @@ fn prepare_cluster(
 
     // TODO: use same `conn_options` for other workloads to cover scene of slow DFS.
     dfs_config.conn_options = DFSConnOptions {
-        max_retry_count: 2,
+        max_retry_count: 9,
         retry_sleep_interval: ReadableDuration::millis(100),
         dispatch_timeout: ReadableDuration::secs(3),
         read_body_timeout: ReadableDuration::secs(3),
@@ -353,12 +353,12 @@ fn prepare_cluster(
         conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(96);
         conf.rocksdb.writecf.target_file_size_base = KV_TARGET_FILE_SIZE;
 
-        conf.rfengine.target_file_size = ReadableSize::mb(8);
+        conf.rfengine.target_file_size = ReadableSize::kb(512);
         conf.rfengine.batch_compression_threshold =
             ReadableSize::kb(rand::thread_rng().gen_range(0..2));
         conf.rfengine.lightweight_backup = true;
-        conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(512);
-        conf.rfengine.dfs_worker_memory_limit = (conf.rfengine.target_file_size * 2).into();
+        conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(64);
+        conf.rfengine.dfs_worker_memory_limit = (conf.rfengine.target_file_size).into();
 
         conf.kvengine.compaction_tombs_count = 100;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
@@ -544,17 +544,18 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count i
 #[derive(Debug)]
 pub(crate) struct Switches {
     pub ia_table_ratio: f64,
-    pub oss_chaos_ratio: f64,
+    pub enable_oss_chaos: bool,
 }
 
 impl Switches {
     pub fn from_env() -> Self {
+        let mut rng = thread_rng();
         let ia_table_ratio: f64 = env_param("IA_TABLE_RATIO", 0.2);
-        let oss_chaos_ratio: f64 = env_param("OSS_CHAOS_RATIO", 0.2);
+        let enable_oss_chaos = rng.gen_bool(env_param("OSS_CHAOS_RATIO", 0.2));
 
         Self {
             ia_table_ratio,
-            oss_chaos_ratio,
+            enable_oss_chaos,
         }
     }
 }
