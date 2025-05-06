@@ -3,6 +3,7 @@
 use std::{
     fs,
     io::{Read, Seek, SeekFrom},
+    os::unix::fs::FileExt,
     path::PathBuf,
     sync::{
         atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering},
@@ -19,7 +20,8 @@ use tikv_util::mpsc::{Receiver, Sender};
 use crate::{
     compact_worker::CompactTask, compress_lz4, decompress_lz4, get_integral_wal_chunks,
     last_wal_chunk_file_key, manifest::Manifest, metrics::RFENGINE_DFS_WORKER_HEALTHY_GAUGE,
-    parse_wal_chunk_key, wal_chunk_file_key, wal_chunk_file_prefix, wal_file_name, Error, Result,
+    parse_wal_chunk_key, wal_chunk_file_key, wal_chunk_file_prefix, wal_file_name, Error,
+    IoContext, Result,
 };
 
 #[derive(Debug)]
@@ -261,16 +263,10 @@ impl ObjectStorageWorker {
         if self.start_off > 0 {
             fd.seek(SeekFrom::Start(self.start_off))?;
         }
-        let sync_len = fd.read_to_end(&mut self.buf)?;
-
-        let compacted_epoch = self.compacted_epoch.load(Ordering::SeqCst);
-        if self.epoch_id <= compacted_epoch {
-            error!("{}: rebuild_wal_chunk: epoch is compacted", store_id;
-                "dfs_worker.epoch" => self.epoch_id, "compacted_epoch" => compacted_epoch);
-            return Err(Error::Other(
-                "rebuild_wal_chunk: epoch is compacted".to_string(),
-            ));
-        }
+        let sync_len = fd
+            .read_to_end(&mut self.buf)
+            .ctx("rebuild_wal_chunk_read_wal")?;
+        self.check_compacted_epoch("rebuild_wal_chunk")?;
 
         self.sync_off = self.start_off + sync_len as u64;
         info!("{}: rebuild_wal_chunk", store_id; "epoch" => self.epoch_id,
@@ -301,18 +297,13 @@ impl ObjectStorageWorker {
     fn handle_sync(&mut self, epoch_id: u32, file_off: u64) -> Result<()> {
         let store_id = self.get_engine_id();
         if epoch_id != self.epoch_id {
-            let compacted_epoch = self.compacted_epoch.load(Ordering::SeqCst);
-            if self.epoch_id <= compacted_epoch {
-                // The WAL chunks in DFS must be incomplete. Return error to make unhealthy.
-                error!("{}: handle_sync: epoch is compacted", store_id;
-                    "dfs_worker.epoch" => self.epoch_id, "compacted_epoch" => compacted_epoch);
-                return Err(Error::Other("handle_sync: epoch is compacted".to_string()));
-            } else {
-                // Need to rebuild all previous epoch.
-                for rebuild_epoch in self.epoch_id..epoch_id {
-                    self.rebuild_wal_chunk()?;
-                    self.reset(rebuild_epoch + 1);
-                }
+            // The WAL chunks in DFS must be incomplete. Return error to make unhealthy.
+            self.check_compacted_epoch("handle_sync")?;
+
+            // Need to rebuild all previous epoch.
+            for rebuild_epoch in self.epoch_id..epoch_id {
+                self.rebuild_wal_chunk()?;
+                self.reset(rebuild_epoch + 1);
             }
         }
         debug_assert_eq!(epoch_id, self.epoch_id);
@@ -343,8 +334,6 @@ impl ObjectStorageWorker {
             }
         };
 
-        async_wal_file.seek(SeekFrom::Start(self.sync_off))?;
-
         let buf_start = self.buf.len();
         let buf_end = buf_start + sync_len as usize;
         debug!(
@@ -352,12 +341,25 @@ impl ObjectStorageWorker {
             store_id, epoch_id, self.sync_off, file_off, buf_start, buf_end
         );
         self.buf.resize(buf_end, 0);
-        let bytes_read = async_wal_file.read(&mut self.buf[buf_start..buf_end])?;
-        debug_assert_eq!(bytes_read, sync_len as usize);
+        async_wal_file
+            .read_exact_at(&mut self.buf[buf_start..buf_end], self.sync_off)
+            .ctx("handle_sync_read_async_wal")?;
+        self.check_compacted_epoch("handle_sync")?;
 
         // Update the sync offset.
         self.sync_off = file_off;
         Ok(())
+    }
+
+    fn check_compacted_epoch(&self, ctx: &str) -> Result<()> {
+        let compacted_epoch = self.compacted_epoch.load(Ordering::SeqCst);
+        if self.epoch_id <= compacted_epoch {
+            error!("{}: {}: epoch is compacted", self.get_engine_id(), ctx;
+                    "dfs_worker.epoch" => self.epoch_id, "compacted_epoch" => compacted_epoch);
+            Err(Error::Other(format!("{ctx}: epoch is compacted")))
+        } else {
+            Ok(())
+        }
     }
 
     fn handle_rotate(&mut self, epoch_id: u32) -> Result<()> {
@@ -379,8 +381,7 @@ impl ObjectStorageWorker {
         false
     }
 
-    // For test only.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn set_buf(&mut self, buf: Vec<u8>) {
         self.buf = buf;
         self.sync_off = self.start_off + self.buf.len() as u64;
