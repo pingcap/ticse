@@ -17,10 +17,8 @@ use slog_global::*;
 use tikv_util::mpsc::{Receiver, Sender};
 
 use crate::{
-    compact_worker::CompactTask,
-    compress_lz4, decompress_lz4, get_integral_wal_chunks, last_wal_chunk_file_key,
-    manifest::Manifest,
-    metrics::{RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER, RFENGINE_DFS_WORKER_HEALTHY_GAUGE},
+    compact_worker::CompactTask, compress_lz4, decompress_lz4, get_integral_wal_chunks,
+    last_wal_chunk_file_key, manifest::Manifest, metrics::RFENGINE_DFS_WORKER_HEALTHY_GAUGE,
     parse_wal_chunk_key, wal_chunk_file_key, wal_chunk_file_prefix, wal_file_name, Error, Result,
 };
 
@@ -589,7 +587,7 @@ impl Healthy {
 
         #[cfg(feature = "testexport")]
         {
-            RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER.inc();
+            crate::metrics::RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER.inc();
         }
     }
 
