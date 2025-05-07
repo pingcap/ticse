@@ -24,7 +24,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
 use kvengine::dfs::S3Fs;
 use kvproto::raft_serverpb::RegionLocalState;
-use protobuf::{Message, ProtobufEnum};
+use protobuf::Message;
 use quick_cache::unsync::Cache as QuickCache;
 use rfenginepb::{
     KeySpaceBackupMeta, RaftLogBackupFile, RaftLogFile, StoreBackupMeta, StoreRaftLogBackupMeta,
@@ -104,7 +104,7 @@ impl CompactWorker {
         let (rlog_cache, compress_type) = if let Some(config) = lightweight_backup_cfg {
             (
                 RlogCache::new(config.rlog_cache_capacity, config.rlog_cache_size_threshold),
-                config.compression_type,
+                config.rlog_compression_type,
             )
         } else {
             (RlogCache::none(), CompressionType::NoCompression)
@@ -590,10 +590,9 @@ impl CompactWorker {
         let mut object = BytesMut::with_capacity(raft_log_size + 10 * 1024 * 1024);
         let mut rlog_meta = StoreRaftLogBackupMeta::default();
         rlog_meta.mut_header().version = 2;
-        rlog_meta.mut_header().set_compression_type(
-            rfenginepb::CompressionType::from_i32(self.rlog_compression_type.to() as i32)
-                .unwrap_or(rfenginepb::CompressionType::No),
-        );
+        rlog_meta
+            .mut_header()
+            .set_compression_type(self.rlog_compression_type.to());
 
         // Aggregate the raft log data with keyspace id.
         let (mut total_file_cnt, mut cached_file_cnt, mut cached_file_size) = (0, 0, 0);
@@ -1171,9 +1170,9 @@ mod tests {
         assert_eq!(raft_meta.get_header().version, 2);
         let header = raft_meta.get_header();
         if with_compress {
-            assert_eq!(header.compression_type, rfenginepb::CompressionType::Lz4);
+            assert_eq!(header.compression_type, 1);
         } else {
-            assert_eq!(header.compression_type, rfenginepb::CompressionType::No);
+            assert_eq!(header.compression_type, 0);
         };
 
         let mut ret_file_cnt = 0;
@@ -1318,9 +1317,9 @@ mod tests {
         assert_eq!(raft_meta.get_header().version, 2);
         let header = raft_meta.get_header();
         if with_compress {
-            assert_eq!(header.compression_type, rfenginepb::CompressionType::Lz4);
+            assert_eq!(header.compression_type, 1);
         } else {
-            assert_eq!(header.compression_type, rfenginepb::CompressionType::No);
+            assert_eq!(header.compression_type, 0);
         };
         // 2. restore to new dir
         let tmp_dir2 = tempfile::tempdir().unwrap();

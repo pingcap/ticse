@@ -81,14 +81,11 @@ message KeySpaceBackupMeta {
     repeated RaftLogBackupFile files = 2;
 }
 
-enum CompressionType {
-    NO = 0;
-    LZ4 = 1;
-}
-
 message RaftLogMetaHeader {
     uint64 version = 1;
-    CompressionType compression_type = 2;
+    // 0 -> No compression
+    // 1 -> LZ4 compression
+    uint32 compression_type = 2;
 }
 
 message StoreRaftLogBackupMeta {

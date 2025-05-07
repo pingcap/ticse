@@ -2744,7 +2744,7 @@ impl ::protobuf::reflect::ProtobufValue for KeySpaceBackupMeta {
 pub struct RaftLogMetaHeader {
     // message fields
     pub version: u64,
-    pub compression_type: CompressionType,
+    pub compression_type: u32,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -2776,18 +2776,18 @@ impl RaftLogMetaHeader {
         self.version = v;
     }
 
-    // .rfpb.CompressionType compression_type = 2;
+    // uint32 compression_type = 2;
 
 
-    pub fn get_compression_type(&self) -> CompressionType {
+    pub fn get_compression_type(&self) -> u32 {
         self.compression_type
     }
     pub fn clear_compression_type(&mut self) {
-        self.compression_type = CompressionType::No;
+        self.compression_type = 0;
     }
 
     // Param is passed by value, moved
-    pub fn set_compression_type(&mut self, v: CompressionType) {
+    pub fn set_compression_type(&mut self, v: u32) {
         self.compression_type = v;
     }
 }
@@ -2809,7 +2809,11 @@ impl ::protobuf::Message for RaftLogMetaHeader {
                     self.version = tmp;
                 },
                 2 => {
-                    ::protobuf::rt::read_proto3_enum_with_unknown_fields_into(wire_type, is, &mut self.compression_type, 2, &mut self.unknown_fields)?
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.compression_type = tmp;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -2826,8 +2830,8 @@ impl ::protobuf::Message for RaftLogMetaHeader {
         if self.version != 0 {
             my_size += ::protobuf::rt::value_size(1, self.version, ::protobuf::wire_format::WireTypeVarint);
         }
-        if self.compression_type != CompressionType::No {
-            my_size += ::protobuf::rt::enum_size(2, self.compression_type);
+        if self.compression_type != 0 {
+            my_size += ::protobuf::rt::value_size(2, self.compression_type, ::protobuf::wire_format::WireTypeVarint);
         }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
@@ -2838,8 +2842,8 @@ impl ::protobuf::Message for RaftLogMetaHeader {
         if self.version != 0 {
             os.write_uint64(1, self.version)?;
         }
-        if self.compression_type != CompressionType::No {
-            os.write_enum(2, self.compression_type.value())?;
+        if self.compression_type != 0 {
+            os.write_uint32(2, self.compression_type)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -2888,7 +2892,7 @@ impl ::protobuf::Message for RaftLogMetaHeader {
                     |m: &RaftLogMetaHeader| { &m.version },
                     |m: &mut RaftLogMetaHeader| { &mut m.version },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeEnum<CompressionType>>(
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
                     "compression_type",
                     |m: &RaftLogMetaHeader| { &m.compression_type },
                     |m: &mut RaftLogMetaHeader| { &mut m.compression_type },
@@ -2916,7 +2920,7 @@ impl ::protobuf::Message for RaftLogMetaHeader {
 impl ::protobuf::Clear for RaftLogMetaHeader {
     fn clear(&mut self) {
         self.version = 0;
-        self.compression_type = CompressionType::No;
+        self.compression_type = 0;
         self.unknown_fields.clear();
     }
 }
@@ -3188,72 +3192,6 @@ impl ::protobuf::reflect::ProtobufValue for StoreRaftLogBackupMeta {
     }
 }
 
-#[derive(Clone,PartialEq,Eq,Debug,Hash)]
-pub enum CompressionType {
-    No = 0,
-    Lz4 = 1,
-}
-
-impl ::protobuf::ProtobufEnum for CompressionType {
-    fn value(&self) -> i32 {
-        *self as i32
-    }
-
-    fn from_i32(value: i32) -> ::std::option::Option<CompressionType> {
-        match value {
-            0 => ::std::option::Option::Some(CompressionType::No),
-            1 => ::std::option::Option::Some(CompressionType::Lz4),
-            _ => ::std::option::Option::None
-        }
-    }
-
-    fn values() -> &'static [Self] {
-        static values: &'static [CompressionType] = &[
-            CompressionType::No,
-            CompressionType::Lz4,
-        ];
-        values
-    }
-
-    fn enum_descriptor_static() -> &'static ::protobuf::reflect::EnumDescriptor {
-        static mut descriptor: ::protobuf::lazy::Lazy<::protobuf::reflect::EnumDescriptor> = ::protobuf::lazy::Lazy {
-            lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const ::protobuf::reflect::EnumDescriptor,
-        };
-        unsafe {
-            descriptor.get(|| {
-                ::protobuf::reflect::EnumDescriptor::new("CompressionType", file_descriptor_proto())
-            })
-        }
-    }
-}
-
-impl ::std::marker::Copy for CompressionType {
-}
-
-impl ::protobuf::PbPrint for CompressionType {
-    fn fmt(&self, name: &str, buf: &mut String) {
-        use std::fmt::Write;
-        if *self == CompressionType::default() {
-            return;
-        }
-        ::protobuf::push_field_start(name, buf);
-        write!(buf, "{:?}", self).unwrap();
-    }
-}
-
-impl ::std::default::Default for CompressionType {
-    fn default() -> Self {
-        CompressionType::No
-    }
-}
-
-impl ::protobuf::reflect::ProtobufValue for CompressionType {
-    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
-        ::protobuf::reflect::ProtobufValueRef::Enum(self.descriptor())
-    }
-}
-
 static file_descriptor_proto_data: &'static [u8] = b"\
     \n\x0fchangeset.proto\x12\x04rfpb\"B\n\tChangeSet\x12\x12\n\x08epoch_id\
     \x18\x01\x20\x01(\rB\0\x12\x1f\n\x05peers\x18\x02\x20\x03(\x0b2\x0e.rfpb\
@@ -3286,14 +3224,13 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x20\x01(\x04B\0\x12\x11\n\x07end_off\x18\x05\x20\x01(\x04B\0:\0\"W\n\
     \x12KeySpaceBackupMeta\x12\x15\n\x0bkeyspace_id\x18\x01\x20\x01(\rB\0\
     \x12(\n\x05files\x18\x02\x20\x03(\x0b2\x17.rfpb.RaftLogBackupFileB\0:\0\
-    \"[\n\x11RaftLogMetaHeader\x12\x11\n\x07version\x18\x01\x20\x01(\x04B\0\
-    \x121\n\x10compression_type\x18\x02\x20\x01(\x0e2\x15.rfpb.CompressionTy\
-    peB\0:\0\"\xd7\x01\n\x16StoreRaftLogBackupMeta\x12)\n\x06header\x18\x01\
-    \x20\x01(\x0b2\x17.rfpb.RaftLogMetaHeaderB\0\x12D\n\traft_logs\x18\x02\
-    \x20\x03(\x0b2/.rfpb.StoreRaftLogBackupMeta.raft_logs_MapEntryB\0\x1aJ\n\
-    \x12raft_logs_MapEntry\x12\t\n\x03key\x18\x01(\r\x12%\n\x05value\x18\x02\
-    (\x0b2\x18.rfpb.KeySpaceBackupMeta:\x028\x01:\0*$\n\x0fCompressionType\
-    \x12\x06\n\x02NO\x10\0\x12\x07\n\x03LZ4\x10\x01\x1a\0B\0b\x06proto3\
+    \"D\n\x11RaftLogMetaHeader\x12\x11\n\x07version\x18\x01\x20\x01(\x04B\0\
+    \x12\x1a\n\x10compression_type\x18\x02\x20\x01(\rB\0:\0\"\xd7\x01\n\x16S\
+    toreRaftLogBackupMeta\x12)\n\x06header\x18\x01\x20\x01(\x0b2\x17.rfpb.Ra\
+    ftLogMetaHeaderB\0\x12D\n\traft_logs\x18\x02\x20\x03(\x0b2/.rfpb.StoreRa\
+    ftLogBackupMeta.raft_logs_MapEntryB\0\x1aJ\n\x12raft_logs_MapEntry\x12\t\
+    \n\x03key\x18\x01(\r\x12%\n\x05value\x18\x02(\x0b2\x18.rfpb.KeySpaceBack\
+    upMeta:\x028\x01:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

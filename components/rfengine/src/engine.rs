@@ -247,6 +247,7 @@ impl RfEngineCore {
                         dir.to_owned(),
                         cfg.wal_chunk_target_file_size.0 as usize,
                         CompressionType::Lz4Compression,
+                        CompressionType::NoCompression,
                         dfs_conf.unwrap(),
                         cfg.rlog_cache_capacity.0 as usize,
                         cfg.rlog_cache_size_threshold.0 as usize,
@@ -747,16 +748,13 @@ fn restore_all_raft_logs(
     restore_all_raft_logs_with_snap_rlog_file(store_meta, dir, rlog_data);
 }
 
-fn decompress_snap_rlog_file<'a>(
-    compression_type: &'a rfenginepb::CompressionType,
-    content: &'a [u8],
-) -> Result<Cow<'a, [u8]>> {
-    match compression_type {
-        rfenginepb::CompressionType::Lz4 => {
+fn decompress_snap_rlog_file(compression_type: u32, content: &[u8]) -> Result<Cow<'_, [u8]>> {
+    match CompressionType::from(compression_type) {
+        CompressionType::Lz4Compression => {
             let decompressed = decompress_lz4(content).map_err(Error::from)?;
             Ok(Cow::Owned(decompressed))
         }
-        _ => Ok(Cow::Borrowed(content)),
+        CompressionType::NoCompression => Ok(Cow::Borrowed(content)),
     }
 }
 
@@ -777,7 +775,7 @@ fn restore_all_raft_logs_with_snap_rlog_file(
         for file in keyspace_meta.get_files() {
             let path = raft_log_file_name(dir, file.peer_id, file.first_index, file.last_index);
             let content = decompress_snap_rlog_file(
-                &compression_type,
+                compression_type,
                 &rlog_data.chunk()[file.start_off as usize..file.end_off as usize],
             )
             .unwrap();
