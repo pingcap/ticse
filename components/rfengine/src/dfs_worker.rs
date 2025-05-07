@@ -306,7 +306,8 @@ impl ObjectStorageWorker {
     fn handle_sync(&mut self, epoch_id: u32, file_off: u64) -> Result<()> {
         let store_id = self.get_engine_id();
         if epoch_id != self.epoch_id {
-            // The WAL chunks in DFS must be incomplete. Return error to make unhealthy.
+            // If epoch is overwritten, the WAL chunks in DFS must be incomplete.
+            // Return error to make unhealthy.
             self.check_overwritten_epoch("handle_sync")?;
 
             // Need to rebuild all previous epoch.
@@ -360,6 +361,7 @@ impl ObjectStorageWorker {
         Ok(())
     }
 
+    // The epoch <= `overwritten_epoch` is overwritten and should not read.
     #[inline]
     fn overwritten_epoch(&self) -> u32 {
         self.service_worker_epoch
