@@ -537,6 +537,7 @@ impl ChunkHeader {
             });
         }
         let compression_type = CompressionType::from(buf.get_u32_le());
+
         Ok(Self {
             version,
             compression_type,
