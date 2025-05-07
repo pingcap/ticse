@@ -8,6 +8,7 @@ use std::{
 
 use bytes::Bytes;
 use encryption::DecrypterReader;
+use futures::executor;
 use rfengine::decompress_lz4;
 use serde_derive::{Deserialize, Serialize};
 use tidb_query_datatype::codec::table::{TABLE_PREFIX_KEY_LEN, TABLE_PREFIX_LEN};
@@ -44,7 +45,6 @@ pub struct KvPairsReader {
     lower_bound_suffix: Vec<u8>,
     upper_bound_suffix: Vec<u8>,
     table_prefix_offset: usize,
-    io_runtime: Arc<runtime::Runtime>,
 }
 
 impl KvPairsReader {
@@ -99,7 +99,6 @@ impl KvPairsReader {
             lower_bound_suffix,
             upper_bound_suffix,
             table_prefix_offset,
-            io_runtime,
         }
     }
 
@@ -151,7 +150,7 @@ impl KvPairsReader {
 
         self.offset = self.next_offset;
         if self.offset == self.buf.len() {
-            let buf = self.io_runtime.block_on(self.buf_rx.recv()).unwrap();
+            let buf = executor::block_on(self.buf_rx.recv()).unwrap();
             match buf {
                 Ok(buf) => {
                     self.buf = buf;
