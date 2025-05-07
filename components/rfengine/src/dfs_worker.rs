@@ -365,7 +365,7 @@ impl ObjectStorageWorker {
     #[inline]
     fn overwritten_epoch(&self) -> u32 {
         self.service_worker_epoch
-            .load(Ordering::Acquire)
+            .load(Ordering::SeqCst)
             .saturating_sub(EPOCH_ROTATE_LEN)
     }
 

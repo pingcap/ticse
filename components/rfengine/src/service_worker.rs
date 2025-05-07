@@ -290,7 +290,7 @@ impl ServiceWorker {
         if let Some(writer) = self.async_wal_writer.as_mut() {
             debug_assert_eq!(writer.epoch_id, epoch_id);
             let file_off = writer.file_off;
-            self.epoch_id.store(epoch_id + 1, Ordering::Release);
+            self.epoch_id.store(epoch_id + 1, Ordering::SeqCst);
             writer.rotate().unwrap();
             if let Some(dfs_worker_handle) = &self.dfs_worker_handle {
                 // Send rotate task to object storage worker.
