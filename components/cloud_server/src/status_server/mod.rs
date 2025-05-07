@@ -140,7 +140,6 @@ pub struct StatusServer {
     security_config: Arc<SecurityConfig>,
     kvengine: kvengine::Engine,
     rfengine: rfengine::RfEngine,
-    store_ident: StoreIdent,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -182,7 +181,6 @@ impl StatusServer {
             .build()?;
 
         let (tx, rx) = oneshot::channel::<()>();
-        let store_ident = load_store_ident(&rfengine).unwrap_or_default();
         Ok(StatusServer {
             thread_pool,
             hyper_pool: Arc::new(hyper_pool),
@@ -194,7 +192,6 @@ impl StatusServer {
             security_config,
             kvengine,
             rfengine,
-            store_ident,
         })
     }
 

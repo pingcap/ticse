@@ -5,7 +5,6 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
-use cloud_encryption::EncryptionKey;
 use cloud_server::status_server::SstMeta;
 use futures::StreamExt;
 use http::StatusCode;
@@ -56,7 +55,7 @@ pub async fn handle_write_sst(
             .body(Body::from(body))
             .unwrap());
     }
-    let cluster_id = cluster_id.unwrap();
+    let _cluster_id = cluster_id.unwrap();
     let commit_ts = commit_ts.unwrap();
 
     let block_size = 64 * 1024; // 64KB default

@@ -2,13 +2,11 @@
 
 use std::{iter::FromIterator, time::Duration};
 
-use api_version::api_v2::DEFAULT_KEYSPACE_ID;
 use bytes::{BufMut, BytesMut};
 use cloud_server::status_server::SstMeta;
 use http::{Method, Request, StatusCode};
 use hyper::{Body, Client};
 use kvengine::dfs::DFSConfig;
-use pd_client::PdClient;
 use serde_json::{json, Value as JsonValue};
 use test_cloud_server::{
     alloc_node_id_vec, oss::ObjectStorageService, ServerClusterBuilder, TikvWorkerOptions,
@@ -232,14 +230,14 @@ fn test_write_sst() {
     // Parse SstMeta from new response
     let new_bytes = runtime
         .block_on(hyper::body::to_bytes(new_resp.into_body()))
-        .unwarp();
+        .unwrap();
     let new_resp_body: JsonValue =
         serde_json::from_slice(&new_bytes).unwrap();
     let new_sst_meta_json = new_resp_body
         .get("sst_meta")
         .unwrap();
     new_sst_meta = serde_json::from_value(new_sst_meta_json.clone())
-        .unwrap()w;
+        .unwrap();
 
     // Try to Ingest New SST to Left Region (Failure Case)
     let node_id = nodes[0];
