@@ -687,6 +687,7 @@ mod tests {
 
         // Rate of `1` will be rounded up to `100`.
         limiter.set_io_rate_limit(1);
+        assert_eq!(limiter.get_io_rate_limit(), 100);
         stats.reset();
         std::thread::sleep(Duration::from_secs(1));
         let t4 = Instant::now();
