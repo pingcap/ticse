@@ -53,6 +53,7 @@ pub use schema_manager::{
 use security::{SecurityConfig, SecurityManager};
 pub use server::get_cop_req_tag;
 use slog_global::{error, info, warn};
+use tikv::config::MemoryConfig;
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     memory::MemoryLimiter,
@@ -162,14 +163,7 @@ fn start_server(
     running_ctl: &RunningController,
 ) -> ServerFuture {
     let dfs_config = config.dfs.clone();
-    let s3fs = Arc::new(kvengine::dfs::S3Fs::new(
-        dfs_config.prefix,
-        dfs_config.s3_endpoint,
-        dfs_config.s3_key_id,
-        dfs_config.s3_secret_key,
-        dfs_config.s3_region,
-        dfs_config.s3_bucket,
-    ));
+    let s3fs = Arc::new(kvengine::dfs::S3Fs::new_from_config(dfs_config));
 
     // CacheFs is only used for remote coprocessor.
     let cache_fs = {
@@ -282,6 +276,7 @@ fn start_server(
         None,
         s3fs.clone(),
         block_cache.clone(),
+        None,
         thread_pool.handle().clone().into(),
         config.txn_chunk_manager,
     );
@@ -431,7 +426,7 @@ fn create_ia_ctx(
             .map_err(|err| format!("build IA options failed: {err:?}"))?;
         opts.dynamic_capacity = false; // Always disable dynamic capacity.
 
-        let ia_mgr = IaManager::new(opts, Arc::new(s3fs.clone()), runtime.clone().into())
+        let ia_mgr = IaManager::new(opts, Arc::new(s3fs.clone()), None, runtime.clone().into())
             .map_err(|err| format!("create IA manager failed: {err:?}"))?;
 
         let meta_path = ia_path.join("meta");
@@ -755,6 +750,7 @@ pub struct Config {
 
     pub local_gc: LocalGcConfig,
     pub replication_worker: ReplicationWorkerConfig,
+    pub memory: MemoryConfig,
     // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
     // config will meet the "ValueAfterTable" error.
     // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
@@ -795,6 +791,7 @@ impl Default for Config {
             memory_upper_threshold: AbsoluteOrPercentSize::Percent(80.0),
             local_gc: LocalGcConfig::default(),
             replication_worker: ReplicationWorkerConfig::default(),
+            memory: Default::default(),
         }
     }
 }
