@@ -1,31 +1,35 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
+use std::{error::Error as StdError, io};
 
-use std::{
-    io::{self, Error, ErrorKind},
-    sync::Arc,
+use ::aws_smithy_runtime_api::client::orchestrator::HttpResponse;
+use aws_config::{
+    default_provider::credentials::DefaultCredentialsChain,
+    environment::EnvironmentVariableRegionProvider,
+    meta::region::{self, ProvideRegion, RegionProviderChain},
+    profile::ProfileFileRegionProvider,
+    provider_config::ProviderConfig,
+    ConfigLoader, Region,
 };
-
-use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use aws_credential_types::provider::{error::CredentialsError, ProvideCredentials};
+use aws_sdk_kms::config::SharedHttpClient;
+use aws_sdk_s3::config::HttpClient;
+use aws_smithy_runtime::client::http::hyper_014::HyperClientBuilder;
 use cloud::metrics;
-use futures::{future::TryFutureExt, Future};
-use rusoto_core::{
-    region::Region,
-    request::{HttpClient, HttpConfig},
-};
-use rusoto_credential::{
-    AutoRefreshingProvider, AwsCredentials, ChainProvider, CredentialsError, ProvideAwsCredentials,
-};
-use rusoto_sts::WebIdentityProvider;
+use futures::{Future, TryFutureExt};
+use hyper::Client;
+use hyper_tls::HttpsConnector;
 use tikv_util::{
-    stream::{retry_ext, RetryError, RetryExt},
+    stream::{block_on_external_io, retry_ext, RetryError, RetryExt},
     warn,
 };
 
-#[allow(dead_code)] // This will be used soon, please remove the allow.
 const READ_BUF_SIZE: usize = 1024 * 1024 * 2;
 
-const AWS_WEB_IDENTITY_TOKEN_FILE: &str = "AWS_WEB_IDENTITY_TOKEN_FILE";
+const DEFAULT_REGION: &str = "us-east-1";
+
+pub(crate) type SdkError<E, R = HttpResponse> =
+    ::aws_smithy_runtime_api::client::result::SdkError<E, R>;
+
 struct CredentialsErrorWrapper(CredentialsError);
 
 impl From<CredentialsErrorWrapper> for CredentialsError {
@@ -36,7 +40,7 @@ impl From<CredentialsErrorWrapper> for CredentialsError {
 
 impl std::fmt::Display for CredentialsErrorWrapper {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0.message)?;
+        write!(f, "{:?}", self.0)?;
         Ok(())
     }
 }
@@ -47,37 +51,78 @@ impl RetryError for CredentialsErrorWrapper {
     }
 }
 
-pub fn new_http_client() -> io::Result<HttpClient> {
-    let mut http_config = HttpConfig::new();
-    // This can greatly improve performance dealing with payloads greater
-    // than 100MB. See https://github.com/rusoto/rusoto/pull/1227
-    // for more information.
-    http_config.read_buf_size(READ_BUF_SIZE);
-    // It is important to explicitly create the client and not use a global
-    // See https://github.com/tikv/tikv/issues/7236.
-    HttpClient::new_with_config(http_config).map_err(|e| {
-        Error::new(
-            ErrorKind::Other,
-            format!("create aws http client error: {}", e),
-        )
-    })
+pub fn new_http_client() -> SharedHttpClient {
+    let mut hyper_builder = Client::builder();
+    hyper_builder.http1_read_buf_exact_size(READ_BUF_SIZE);
+
+    HyperClientBuilder::new()
+        .hyper_builder(hyper_builder)
+        .build(HttpsConnector::new())
 }
 
-pub fn get_region(region: &str, endpoint: &str) -> io::Result<Region> {
-    if !endpoint.is_empty() {
-        Ok(Region::Custom {
-            name: region.to_owned(),
-            endpoint: endpoint.to_owned(),
-        })
-    } else if !region.is_empty() {
-        region.parse::<Region>().map_err(|e| {
-            Error::new(
-                ErrorKind::InvalidInput,
-                format!("invalid aws region format {}: {}", region, e),
-            )
-        })
+pub fn new_credentials_provider(http: impl HttpClient + 'static) -> DefaultCredentialsProvider {
+    let fut = DefaultCredentialsProvider::new(http);
+    if let Ok(hnd) = tokio::runtime::Handle::try_current() {
+        tokio::task::block_in_place(move || hnd.block_on(fut))
     } else {
-        Ok(Region::default())
+        block_on_external_io(fut)
+    }
+}
+
+pub fn is_retryable<T>(error: &SdkError<T>) -> bool {
+    match error {
+        SdkError::TimeoutError(_) => true,
+        SdkError::DispatchFailure(_) => true,
+        SdkError::ResponseError(resp_err) => {
+            let code = resp_err.raw().status();
+            code.is_server_error() || code.as_u16() == http::StatusCode::REQUEST_TIMEOUT.as_u16()
+        }
+        _ => false,
+    }
+}
+
+pub fn configure_endpoint(loader: ConfigLoader, endpoint: &str) -> ConfigLoader {
+    if !endpoint.is_empty() {
+        loader.endpoint_url(endpoint)
+    } else {
+        loader
+    }
+}
+
+pub fn configure_region(
+    loader: ConfigLoader,
+    region: &str,
+    custom: bool,
+) -> io::Result<ConfigLoader> {
+    if !region.is_empty() {
+        validate_region(region, custom)?;
+        Ok(loader.region(Region::new(region.to_owned())))
+    } else {
+        Ok(loader.region(DefaultRegionProvider::new()))
+    }
+}
+
+fn validate_region(region: &str, custom: bool) -> io::Result<()> {
+    if custom {
+        return Ok(());
+    }
+    let v: &str = &region.to_lowercase();
+
+    match v {
+        "ap-east-1" | "apeast1" | "ap-northeast-1" | "apnortheast1" | "ap-northeast-2"
+        | "apnortheast2" | "ap-northeast-3" | "apnortheast3" | "ap-south-1" | "apsouth1"
+        | "ap-southeast-1" | "apsoutheast1" | "ap-southeast-2" | "apsoutheast2"
+        | "ca-central-1" | "cacentral1" | "eu-central-1" | "eucentral1" | "eu-west-1"
+        | "euwest1" | "eu-west-2" | "euwest2" | "eu-west-3" | "euwest3" | "eu-north-1"
+        | "eunorth1" | "eu-south-1" | "eusouth1" | "me-south-1" | "mesouth1" | "us-east-1"
+        | "useast1" | "sa-east-1" | "saeast1" | "us-east-2" | "useast2" | "us-west-1"
+        | "uswest1" | "us-west-2" | "uswest2" | "us-gov-east-1" | "usgoveast1"
+        | "us-gov-west-1" | "usgovwest1" | "cn-north-1" | "cnnorth1" | "cn-northwest-1"
+        | "cnnorthwest1" | "af-south-1" | "afsouth1" => Ok(()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid aws region format {}", region),
+        )),
     }
 }
 
@@ -91,299 +136,131 @@ where
     retry_ext(
         action,
         RetryExt::default().with_fail_hook(move |err: &E| {
-            warn!("aws request meet error."; "err" => %err, "retry?" => %err.is_retryable(), "context" => %name, "uuid" => %id);
+            warn!("aws request fails"; "err" => %err, "retry?" => %err.is_retryable(), "context" => %name, "uuid" => %id);
             metrics::CLOUD_ERROR_VEC.with_label_values(&["aws", name]).inc();
         }),
     ).await
 }
 
-pub struct CredentialsProvider(AutoRefreshingProvider<DefaultCredentialsProvider>);
+#[derive(Debug)]
+struct DefaultRegionProvider(RegionProviderChain);
 
-impl CredentialsProvider {
-    pub fn new() -> io::Result<CredentialsProvider> {
-        Ok(CredentialsProvider(
-            AutoRefreshingProvider::new(DefaultCredentialsProvider::default()).map_err(|e| {
-                Error::new(
-                    ErrorKind::Other,
-                    format!("create aws credentials provider error: {}", e),
-                )
-            })?,
-        ))
+impl DefaultRegionProvider {
+    fn new() -> Self {
+        let env_provider = EnvironmentVariableRegionProvider::new();
+        let profile_provider = ProfileFileRegionProvider::builder().build();
+
+        // same as default region resolving in rusoto
+        let chain = RegionProviderChain::first_try(env_provider)
+            .or_else(profile_provider)
+            .or_else(Region::new(DEFAULT_REGION));
+
+        Self(chain)
     }
 }
 
-#[async_trait]
-impl ProvideAwsCredentials for CredentialsProvider {
-    async fn credentials(&self) -> Result<AwsCredentials, CredentialsError> {
-        self.0.credentials().await
+impl ProvideRegion for DefaultRegionProvider {
+    fn region(&self) -> region::future::ProvideRegion<'_> {
+        ProvideRegion::region(&self.0)
     }
 }
 
-// Same as rusoto_credentials::DefaultCredentialsProvider with extra
-// rusoto_sts::WebIdentityProvider support.
+#[derive(Debug)]
 pub struct DefaultCredentialsProvider {
-    // Underlying implementation of rusoto_credentials::DefaultCredentialsProvider.
-    default_provider: ChainProvider,
-    // Provider IAM support in Kubernetes.
-    web_identity_provider: WebIdentityProvider,
+    default_provider: DefaultCredentialsChain,
 }
 
-impl Default for DefaultCredentialsProvider {
-    fn default() -> DefaultCredentialsProvider {
-        DefaultCredentialsProvider {
-            default_provider: ChainProvider::new(),
-            web_identity_provider: WebIdentityProvider::from_k8s_env(),
-        }
+impl DefaultCredentialsProvider {
+    async fn new(cli: impl HttpClient + 'static) -> Self {
+        let cfg = ProviderConfig::default().with_http_client(cli);
+        let default_provider = DefaultCredentialsChain::builder()
+            .configure(cfg)
+            .build()
+            .await;
+        Self { default_provider }
     }
 }
 
-#[async_trait]
-impl ProvideAwsCredentials for DefaultCredentialsProvider {
-    async fn credentials(&self) -> Result<AwsCredentials, CredentialsError> {
-        // use web identity provider first for the kubernetes environment.
-        let cred = if std::env::var(AWS_WEB_IDENTITY_TOKEN_FILE).is_ok() {
-            // we need invoke assume_role in web identity provider
-            // this API may failed sometimes.
-            // according to AWS experience, it's better to retry it with 10 times
-            // exponential backoff for every error, because we cannot
+impl ProvideCredentials for DefaultCredentialsProvider {
+    fn provide_credentials<'a>(
+        &'a self,
+    ) -> aws_credential_types::provider::future::ProvideCredentials<'a>
+    where
+        Self: 'a,
+    {
+        aws_credential_types::provider::future::ProvideCredentials::new(async move {
+            // Add exponential backoff for every error, because we cannot
             // distinguish the error type.
-            retry_and_count(
+            let cred = retry_and_count(
                 || {
                     #[cfg(test)]
                     fail::fail_point!("cred_err", |_| {
+                        let cause: Box<dyn StdError + Send + Sync + 'static> =
+                            String::from("injected error").into();
                         Box::pin(futures::future::err(CredentialsErrorWrapper(
-                            CredentialsError::new("injected error"),
+                            CredentialsError::provider_error(cause),
                         )))
                             as std::pin::Pin<Box<dyn futures::Future<Output = _> + Send>>
                     });
-                    let res = self
-                        .web_identity_provider
-                        .credentials()
-                        .map_err(|e| CredentialsErrorWrapper(e));
-                    #[cfg(test)]
-                    return Box::pin(res);
-                    #[cfg(not(test))]
-                    res
-                },
-                "get_cred_over_the_cloud",
-            )
-            .await
-            .map_err(|e| e.0)
-        } else {
-            // Add exponential backoff for every error, because we cannot
-            // distinguish the error type.
-            retry_and_count(
-                || {
-                    self.default_provider
-                        .credentials()
-                        .map_err(|e| CredentialsErrorWrapper(e))
+
+                    Box::pin(
+                        self.default_provider
+                            .provide_credentials()
+                            .map_err(|e| CredentialsErrorWrapper(e)),
+                    )
                 },
                 "get_cred_on_premise",
             )
             .await
-            .map_err(|e| e.0)
-        };
+            .map_err(|e| e.0);
 
-        cred.map_err(|e| {
-            CredentialsError::new(format_args!(
-                "Couldn't find AWS credentials in sources ({}).",
-                e.message
-            ))
+            cred.map_err(|e| {
+                let msg = e
+                    .source()
+                    .map(|src_err| src_err.to_string())
+                    .unwrap_or_else(|| e.to_string());
+                let cause: Box<dyn StdError + Send + Sync + 'static> =
+                    format_args!("Couldn't find AWS credentials in sources ({}).", msg)
+                        .to_string()
+                        .into();
+                CredentialsError::provider_error(cause)
+            })
         })
-    }
-}
-
-/// ActiveRefreshingProvider try to refresh the credentials much early than the
-/// expiration time. So we can tolerate credential service down for half of the
-/// expire duration.
-#[derive(Clone)]
-pub struct ActiveRefreshingProvider {
-    inner: Arc<dyn ProvideAwsCredentials + Send + Sync>,
-    state: Arc<tokio::sync::Mutex<CredentialsState>>,
-}
-
-struct CredentialsState {
-    current: Option<AwsCredentials>,
-    refresh_at: Option<DateTime<Utc>>,
-}
-
-impl CredentialsState {
-    fn set_credentials(&mut self, creds: AwsCredentials) {
-        self.refresh_at = creds.expires_at().map(|expire_at| {
-            let now = Utc::now();
-            let expire_secs = expire_at - now;
-            now + expire_secs / 2
-        });
-        self.current = Some(creds);
-    }
-
-    fn need_refresh(&self) -> bool {
-        self.refresh_at.map(|t| t < Utc::now()).unwrap_or_default()
-    }
-
-    fn is_expired(&self) -> bool {
-        match self.current.as_ref() {
-            None => true,
-            Some(creds) => {
-                if let Some(expired_at) = creds.expires_at() {
-                    *expired_at < Utc::now()
-                } else {
-                    false
-                }
-            }
-        }
-    }
-}
-
-impl ActiveRefreshingProvider {
-    pub fn new(inner: Arc<dyn ProvideAwsCredentials + Send + Sync>) -> ActiveRefreshingProvider {
-        ActiveRefreshingProvider {
-            inner,
-            state: Arc::new(tokio::sync::Mutex::new(CredentialsState {
-                current: None,
-                refresh_at: None,
-            })),
-        }
-    }
-}
-
-#[async_trait]
-impl ProvideAwsCredentials for ActiveRefreshingProvider {
-    async fn credentials(&self) -> Result<AwsCredentials, CredentialsError> {
-        let mut state = self.state.lock().await;
-        if state.is_expired() {
-            let creds = self.inner.credentials().await?;
-            state.set_credentials(creds.clone());
-        } else if state.need_refresh() {
-            let creds_res = self.inner.credentials().await;
-            match creds_res {
-                Ok(creds) => {
-                    state.set_credentials(creds.clone());
-                }
-                Err(err) => {
-                    warn!("failed to refresh credentials {:?}", err);
-                    state.refresh_at = Some(Utc::now() + chrono::Duration::seconds(3));
-                }
-            }
-        }
-        Ok(state.current.as_ref().unwrap().clone())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Mutex, time::Duration};
-
     #[allow(unused_imports)]
     use super::*;
 
     #[cfg(feature = "failpoints")]
     #[tokio::test]
     async fn test_default_provider() {
-        let default_provider = DefaultCredentialsProvider::default();
+        const AWS_WEB_IDENTITY_TOKEN_FILE: &str = "AWS_WEB_IDENTITY_TOKEN_FILE";
+
+        let default_provider = DefaultCredentialsProvider::new(new_http_client()).await;
         std::env::set_var(AWS_WEB_IDENTITY_TOKEN_FILE, "tmp");
         // mock k8s env with web_identitiy_provider
         fail::cfg("cred_err", "return").unwrap();
         fail::cfg("retry_count", "return(1)").unwrap();
-        let res = default_provider.credentials().await;
+        let res = default_provider.provide_credentials().await;
         assert_eq!(res.is_err(), true);
-        assert_eq!(
-            res.err().unwrap().message,
-            "Couldn't find AWS credentials in sources (injected error)."
-        );
+
+        let err = res.unwrap_err();
+
+        match err {
+            CredentialsError::ProviderError(_) => {
+                assert_eq!(
+                    err.source().unwrap().to_string(),
+                    "Couldn't find AWS credentials in sources (injected error)."
+                )
+            }
+            err => panic!("unexpected error type: {}", err),
+        }
+
         fail::remove("cred_err");
         fail::remove("retry_count");
-
         std::env::remove_var(AWS_WEB_IDENTITY_TOKEN_FILE);
-    }
-
-    #[derive(Clone)]
-    struct MockProvider {
-        creds: Arc<Mutex<Option<AwsCredentials>>>,
-    }
-
-    impl MockProvider {
-        fn new() -> Self {
-            MockProvider {
-                creds: Arc::new(Mutex::new(None)),
-            }
-        }
-
-        fn set_credentials(&self, creds: Option<AwsCredentials>) {
-            let mut guard = self.creds.lock().unwrap();
-            *guard = creds;
-        }
-    }
-
-    #[async_trait]
-    impl ProvideAwsCredentials for MockProvider {
-        async fn credentials(&self) -> Result<AwsCredentials, CredentialsError> {
-            let creds = self.creds.lock().unwrap();
-            if creds.is_none() {
-                return Err(CredentialsError::new("no credentials"));
-            }
-            Ok(creds.as_ref().unwrap().clone())
-        }
-    }
-
-    fn new_mock_credential(expire_at: DateTime<Utc>) -> AwsCredentials {
-        AwsCredentials::new(
-            "access_key".to_string(),
-            "access_secret".to_string(),
-            None,
-            Some(expire_at),
-        )
-    }
-
-    #[tokio::test]
-    async fn test_active_refreshing_provider() {
-        let mock_provider = MockProvider::new();
-        let provider = ActiveRefreshingProvider::new(Arc::new(mock_provider.clone()));
-        let res = provider.credentials().await;
-        res.unwrap_err();
-        let expire_at_1 = Utc::now() + chrono::Duration::seconds(2);
-        mock_provider.set_credentials(Some(new_mock_credential(expire_at_1)));
-        let res = provider.credentials().await;
-        res.unwrap();
-        let state = provider.state.lock().await;
-        assert!(state.refresh_at.is_some());
-        let refresh_at = state.refresh_at.unwrap();
-        drop(state);
-        assert!(refresh_at < expire_at_1);
-
-        let expire_at_2 = Utc::now() + chrono::Duration::seconds(3);
-        mock_provider.set_credentials(Some(new_mock_credential(expire_at_2)));
-        // Before refresh_at, we still get the original credential.
-        let res = provider.credentials().await;
-        let creds = res.unwrap();
-        assert_eq!(creds.expires_at().as_ref().unwrap().clone(), expire_at_1);
-
-        tokio::time::sleep(Duration::from_millis(1200)).await;
-
-        // When after refresh at, we get the latest credential.
-        let expire_at_3 = Utc::now() + chrono::Duration::seconds(2);
-        mock_provider.set_credentials(Some(new_mock_credential(expire_at_3)));
-        let res = provider.credentials().await;
-        let creds = res.unwrap();
-        assert_eq!(creds.expires_at().as_ref().unwrap().clone(), expire_at_3);
-
-        tokio::time::sleep(Duration::from_millis(1200)).await;
-        mock_provider.set_credentials(None);
-
-        // After refresh at, we failed to refresh the credential, still use the old one.
-        let creds = provider.credentials().await.unwrap();
-        assert_eq!(creds.expires_at().as_ref().unwrap().clone(), expire_at_3);
-
-        tokio::time::sleep(Duration::from_millis(1000)).await;
-
-        // After expire, and the provider is still unavailable, we get the error.
-        let res = provider.credentials().await;
-        res.unwrap_err();
-
-        // When inner provider is available, we get the latest credential.
-        let expire_at_4 = Utc::now() + chrono::Duration::seconds(2);
-        mock_provider.set_credentials(Some(new_mock_credential(expire_at_4)));
-        let creds = provider.credentials().await.unwrap();
-        assert_eq!(*creds.expires_at().as_ref().unwrap(), expire_at_4);
     }
 }

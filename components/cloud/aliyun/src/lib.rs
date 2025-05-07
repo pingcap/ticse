@@ -3,7 +3,7 @@
 use std::{fs, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use aws::ActiveRefreshingProvider;
+use aws::DefaultCredentialsProvider;
 use chrono::Utc;
 use crypto::{hmac::Hmac, mac::Mac, sha1::Sha1};
 use hyper::client::HttpConnector;
