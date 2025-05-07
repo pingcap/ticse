@@ -89,6 +89,8 @@ pub enum Error {
     KeyError(kvrpcpb::KeyError),
     #[error("Key errors {0:?}")]
     KeyErrors(Vec<kvrpcpb::KeyError>),
+    #[error("Build RPC context failure region:{0:?}")]
+    RpcContext(u64),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -320,7 +322,7 @@ impl ClusterClient {
             self.txn_file_helper.clone(),
         ))?;
         let secondaries = self.async_commit.then(|| txn_muts.secondaries());
-        self.kv_prewrite(
+        self.kv_prewrite_with_retry(
             txn_muts.primary(),
             secondaries.as_ref(),
             txn_muts.clone(),
@@ -422,7 +424,7 @@ impl ClusterClient {
         let secondaries = self.async_commit.then(|| txn_muts.secondaries());
 
         let put_time = Instant::now();
-        self.kv_prewrite(
+        self.kv_prewrite_with_retry(
             txn_muts.primary(),
             secondaries.as_ref(),
             txn_muts.clone(),
@@ -472,7 +474,7 @@ impl ClusterClient {
         let txn_muts = TxnMutations::from_normal(muts);
         let secondaries = self.async_commit.then(|| txn_muts.secondaries());
         let start_ts = self.get_ts();
-        self.kv_prewrite(
+        self.kv_prewrite_with_retry(
             txn_muts.primary(),
             secondaries.as_ref(),
             txn_muts.clone(),
@@ -485,7 +487,7 @@ impl ClusterClient {
         Ok(())
     }
 
-    pub fn kv_prewrite(
+    pub fn kv_prewrite_with_retry(
         &mut self,
         pk: Bytes,
         secondaries: Option<&Vec<Bytes>>,
@@ -496,12 +498,18 @@ impl ClusterClient {
         // `kv_prewrite` will recursively be invoked in `kv_prewrite_single_region`.
         let groups = muts.group_by_regions(self, PrimaryFilter::All).unwrap();
         for (id_ver, group_muts) in groups {
-            self.kv_prewrite_single_region(id_ver, pk.clone(), secondaries, group_muts, ts)?;
+            self.kv_prewrite_single_region_with_retry(
+                id_ver,
+                pk.clone(),
+                secondaries,
+                group_muts,
+                ts,
+            )?;
         }
         Ok(())
     }
 
-    pub fn kv_prewrite_single_region(
+    fn kv_prewrite_single_region_with_retry(
         &mut self,
         id_ver: RegionIdVer,
         pk: Bytes,
@@ -518,7 +526,7 @@ impl ClusterClient {
                 .new_rpc_ctx(region_id, &pk)
                 .filter(|x| x.get_region_epoch().get_version() == id_ver.ver());
             if ctx.is_none() {
-                return self.kv_prewrite(pk, secondary_keys, muts, ts);
+                return self.kv_prewrite_with_retry(pk, secondary_keys, muts, ts);
             }
             let ctx = ctx.unwrap();
             let tag = Self::tag_from_ctx(&ctx);
@@ -559,7 +567,7 @@ impl ClusterClient {
                     continue;
                 }
                 if self.handle_region_epoch_not_match_or_not_found(&region_err) {
-                    return self.kv_prewrite(pk, secondary_keys, muts, ts);
+                    return self.kv_prewrite_with_retry(pk, secondary_keys, muts, ts);
                 }
                 error!("{} unexpected error {:?}", tag, region_err);
                 return Err(Error::RegionError(region_err));
@@ -576,6 +584,50 @@ impl ClusterClient {
         }
         error!("{} prewrite failed {:?}", region_id, errors);
         Err(errors.pop().unwrap().1)
+    }
+
+    pub fn kv_prewrite_single_region(
+        &mut self,
+        pk: Bytes,
+        secondary_keys: Option<&Vec<Bytes>>,
+        muts: TxnMutations,
+        ts: TimeStamp,
+    ) -> Result<kvrpcpb::PrewriteResponse> {
+        let groups = muts.group_by_regions(self, PrimaryFilter::All)?;
+        if groups.is_empty() {
+            return Err(Error::Other(box_err!("No region found for prewrite")));
+        }
+        let region_id = groups[0].0;
+        let ctx = self
+            .new_rpc_ctx(region_id.id(), &pk)
+            .filter(|x| x.get_region_epoch().get_version() == region_id.ver());
+        if ctx.is_none() {
+            return Err(Error::RpcContext(region_id.id()));
+        }
+        let ctx = ctx.unwrap();
+        let store_id = ctx.get_peer().get_store_id();
+        let kv_client = self.get_kv_client(store_id);
+        let mut prewrite_req = PrewriteRequest::default();
+        prewrite_req.set_context(ctx);
+        muts.set_prewrite_req(&mut prewrite_req);
+        prewrite_req.primary_lock = pk.to_vec();
+        prewrite_req.start_version = ts.into_inner();
+        prewrite_req.lock_ttl = 3000;
+        prewrite_req.min_commit_ts = prewrite_req.start_version + 1;
+        prewrite_req.use_async_commit = self.async_commit;
+        if let Some(secondary_keys) = secondary_keys {
+            if muts.primary() == pk {
+                prewrite_req.set_secondaries(
+                    secondary_keys
+                        .iter()
+                        .map(|k| k.to_vec())
+                        .collect::<Vec<_>>()
+                        .into(),
+                );
+            }
+        }
+        let prewrite_resp = kv_client.kv_prewrite(&prewrite_req)?;
+        Ok(prewrite_resp)
     }
 
     // Return the actual commit_ts, which would be larger than commit_ts in request.
@@ -1835,6 +1887,71 @@ impl ClusterClient {
 
     pub fn txn_file_helper(&self) -> Option<Arc<TxnFileHelper>> {
         self.txn_file_helper.clone()
+    }
+
+    pub fn kv_get_mvcc_by_key(&mut self, key: &[u8]) -> Result<Option<kvrpcpb::MvccInfo>> {
+        let start_time = Instant::now();
+        let timeout = Duration::from_secs(15);
+        let mut tag = ShardTag::default();
+        let mut store_id_errors = vec![];
+
+        while start_time.saturating_elapsed() < timeout {
+            let region_id = self.get_region_id(key);
+            let ctx = self.new_rpc_ctx_opt(region_id, key, &RequestOptions::default());
+            if ctx.is_none() {
+                continue;
+            }
+
+            let ctx = ctx.unwrap();
+            tag = Self::tag_from_ctx(&ctx);
+            let store_id = ctx.get_peer().get_store_id();
+            let client = self.get_kv_client(store_id);
+
+            let mut req = kvrpcpb::MvccGetByKeyRequest::default();
+            req.set_context(ctx.clone());
+            req.set_key(key.to_vec());
+
+            let result = client.mvcc_get_by_key(&req);
+            if result.is_err() {
+                store_id_errors.push((store_id, format!("{:?}", result.unwrap_err())));
+                sleep(Duration::from_millis(100));
+                self.update_cache_by_id(region_id, None);
+                continue;
+            }
+
+            let mut resp = result.unwrap();
+            if resp.has_region_error() {
+                let region_err = resp.get_region_error();
+                store_id_errors.push((store_id, format!("{:?}", region_err)));
+                if self.handle_retryable_error(&tag, region_err) {
+                    continue;
+                }
+                if self.handle_region_epoch_not_match_or_not_found(region_err) {
+                    continue;
+                }
+
+                if region_err
+                    .get_message()
+                    .contains("peer is applying snapshot")
+                {
+                    continue;
+                }
+                return Err(box_err!("{} unexpected error {:?}", tag, region_err));
+            }
+
+            if !resp.has_info() {
+                return Ok(None);
+            }
+
+            return Ok(Some(resp.take_info()));
+        }
+
+        Err(box_err!(
+            "{} failed to get mvcc info for key {}, errors {:?}",
+            tag,
+            log_wrappers::hex_encode_upper(key),
+            store_id_errors
+        ))
     }
 }
 
