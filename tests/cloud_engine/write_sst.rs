@@ -14,8 +14,9 @@ use test_cloud_server::{
     alloc_node_id_vec, oss::ObjectStorageService, ServerClusterBuilder, TikvWorkerOptions,
 };
 use tikv::config::TikvConfig;
+use tikv_util::codec::bytes::encode_bytes;
 
-use crate::{alloc_node_id, i_to_key_with_keyspace, i_to_val};
+use crate::{alloc_node_id, i_to_tidb_key, i_to_val};
 
 const CLUSTER_ID: u64 = 10003;
 const DATA_SIZE: usize = 50;
@@ -64,9 +65,9 @@ fn test_write_sst() {
     let mut tikv_client = cluster.new_client(); // Get client for later use if needed
     let pd_client = tikv_client.pd_client.clone();
 
-    // Generate data
+    // Generate data [0..DATA_SIZE)
     let kvs: Vec<_> = (0..DATA_SIZE)
-        .map(|i| (i_to_key_with_keyspace(DEFAULT_KEYSPACE_ID)(i), i_to_val(i)))
+        .map(|i| (i_to_tidb_key(i), i_to_val(i)))
         .collect();
 
     // Encode data
@@ -95,11 +96,11 @@ fn test_write_sst() {
         .uri(&write_url)
         .header("Content-Type", "application/octet-stream")
         .body(Body::from(body_bytes.clone()))
-        .expect("Failed to build request");
+        .unwrap();
 
     let resp = runtime
         .block_on(http_client.request(req))
-        .expect("Failed to send write_sst request");
+        .unwrap();
     assert!(
         resp.status() == StatusCode::OK,
         "write_sst request failed: {:?}",
@@ -109,22 +110,21 @@ fn test_write_sst() {
     // Read response body into bytes for JSON parsing
     let bytes = runtime
         .block_on(hyper::body::to_bytes(resp.into_body()))
-        .expect("Failed to read response body");
+        .unwrap();
 
     // Parse SstMeta from response
     let resp_body: JsonValue =
-        serde_json::from_slice(&bytes).expect("Failed to parse JSON response");
+        serde_json::from_slice(&bytes).unwrap();
     let sst_meta_json = resp_body
         .get("sst_meta")
-        .expect("Response should contain 'sst_meta'");
+        .unwrap();
     let sst_meta: SstMeta =
-        serde_json::from_value(sst_meta_json.clone()).expect("Failed to parse SstMeta from JSON");
+        serde_json::from_value(sst_meta_json.clone()).unwrap();
 
     // Get region info for ingestion
     let target_key = kvs[0].0.clone();
     // Use the PD client obtained earlier
-    let region_result = pd_client.get_region(&target_key);
-    let region = region_result.expect("Failed to get region for ingestion");
+    let region = pd_client.get_region(&target_key).unwrap();
     let region_id = region.get_id();
     let epoch = region.get_region_epoch().clone();
 
@@ -145,11 +145,10 @@ fn test_write_sst() {
         .uri(&ingest_url)
         .header("Content-Type", "application/json")
         .body(Body::from(req_body))
-        .expect("Failed to build ingest_s3 request");
+        .unwrap();
 
     let ingest_resp = runtime
-        .block_on(http_client.request(ingest_req))
-        .expect("Failed to send ingest_s3 request");
+        .block_on(http_client.request(ingest_req)).unwrap();
     assert!(
         ingest_resp.status().is_success(),
         "ingest_s3 request failed: {:?}",
@@ -157,8 +156,7 @@ fn test_write_sst() {
     );
 
     // Verify data in TiKV
-    std::thread::sleep(Duration::from_secs(3)); // Wait a bit
-
+    std::thread::sleep(Duration::from_secs(1));
     for (key, expected_val) in &kvs {
         let (val, _) = tikv_client.must_get_key(&key, tikv_util::time::Instant::now());
         assert_eq!(
@@ -169,7 +167,110 @@ fn test_write_sst() {
         );
     }
 
+    // --- Extra case: Ingest SST with non-overlapping range should fail
+    // Generate New Data [DATA_SIZE, DATA_SIZE * 2)
+    let new_kvs: Vec<_> = (DATA_SIZE..DATA_SIZE * 2)
+        .map(|i| (i_to_tidb_key(i), i_to_val(i)))
+        .collect();
+
+    // Split Region at key(DATA_SIZE)
+    let split_key = encode_bytes(&i_to_tidb_key(DATA_SIZE));
+    runtime
+        .block_on(tikv_client.pd_client.split_regions(vec![split_key]))
+        .unwrap();
+    cluster.wait_pd_region_count(2);
+
+    // Get the regions after split
+    let key_in_left = encode_bytes(&i_to_tidb_key(0));
+    let key_in_right = encode_bytes(&i_to_tidb_key(DATA_SIZE));
+
+    let left_region = pd_client.get_region(&key_in_left).unwrap();
+    let right_region = pd_client.get_region(&key_in_right).unwrap();
+    assert_ne!(
+        left_region.get_id(),
+        right_region.get_id(),
+        "Split should result in two different regions"
+    );
+
+    let left_region_id = left_region.get_id();
+    let left_epoch = left_region.get_region_epoch().clone();
+
+    // Create SST for new data
+    let new_sst_meta: SstMeta;
+    let mut body_buf = BytesMut::new();
+    for (key, val) in &new_kvs {
+        body_buf.put_u16_le(key.len() as u16);
+        body_buf.put_slice(key);
+        body_buf.put_u32_le(val.len() as u32);
+        body_buf.put_slice(val);
+    }
+    let new_body_bytes = body_buf.freeze();
+
+    // Send PUT /write_sst for new data
+    let new_commit_ts = runtime.block_on(pd_client.get_tso()).unwrap().into_inner();
+    let new_write_url = format!(
+        "http://{}/write_sst?cluster_id={}&commit_ts={}",
+        cluster.tikv_worker_endpoints()[0],
+        CLUSTER_ID,
+        new_commit_ts
+    );
+
+    let new_req = Request::builder()
+        .method(Method::PUT)
+        .uri(&new_write_url)
+        .header("Content-Type", "application/octet-stream")
+        .body(Body::from(new_body_bytes.clone()))
+        .unwrap();
+
+    let new_resp = runtime.block_on(http_client.request(new_req)).unwrap();
+    assert!(
+        new_resp.status() == StatusCode::OK,
+        "New write_sst request failed: {:?}",
+        new_resp.status()
+    );
+
+    // Parse SstMeta from new response
+    let new_bytes = runtime
+        .block_on(hyper::body::to_bytes(new_resp.into_body()))
+        .unwarp();
+    let new_resp_body: JsonValue =
+        serde_json::from_slice(&new_bytes).unwrap();
+    let new_sst_meta_json = new_resp_body
+        .get("sst_meta")
+        .unwrap();
+    new_sst_meta = serde_json::from_value(new_sst_meta_json.clone())
+        .unwrap()w;
+
+    // Try to Ingest New SST to Left Region (Failure Case)
+    let node_id = nodes[0];
+    let status_addr = cluster.status_addr(node_id);
+    let ingest_url = format!(
+        "http://{}/ingest_s3?cluster_id={}&region_id={}&epoch_version={}",
+        status_addr,
+        CLUSTER_ID,
+        left_region_id,
+        left_epoch.get_version()
+    );
+    let req_body = json!(new_sst_meta).to_string();
+
+    let ingest_req = Request::builder()
+        .method(Method::POST)
+        .uri(&ingest_url)
+        .header("Content-Type", "application/json")
+        .body(Body::from(req_body))
+        .unwrap();
+
+    let ingest_resp = runtime.block_on(http_client.request(ingest_req)).unwrap();
+    let status = ingest_resp.status();
+    // Expect failure because the SST range [key(DATA_SIZE), key(DATA_SIZE*2-1)]
+    // does not overlap with the left region range [start_key, key(DATA_SIZE))
+    assert!(
+        !status.is_success(),
+        "Ingest_s3 request to left region succeeded unexpectedly: {:?}",
+        status
+    );
+
     // Cleanup
-    cluster.stop(); // Stop the TiKV cluster
+    cluster.stop();
     oss.shutdown();
 }
