@@ -111,7 +111,6 @@ fn test_replication_worker() {
     let mut rep_config = ReplicationWorkerConfig::default();
     rep_config.override_from_env();
     rep_config.grpc_addr = "127.0.0.1:5999".to_string();
-    rep_config.base_port = 6000;
     rep_config.merged_engine.mem_table_size = ReadableSize::kb(16);
     let mut rep_worker = ReplicationWorker::new(
         cluster.get_pure_pd_client(),
@@ -126,8 +125,7 @@ fn test_replication_worker() {
         rep_worker.run();
     });
 
-    let mut local_provider =
-        LocalProvider::new(1, PathBuf::from(rep_dir.clone()), rep_config.clone());
+    let mut local_provider = LocalProvider::new(1, PathBuf::from(rep_dir.clone()), 6000);
     local_provider.start();
     let pd_url = local_provider.pd_client_url();
     let cdc_addr = local_provider.cdc_server_addr();

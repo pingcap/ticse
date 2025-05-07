@@ -45,13 +45,6 @@ pub struct ReplicationWorkerConfig {
     pub enabled: bool,
 
     pub grpc_addr: String,
-    // used for local mode.
-    pub pd_bin_path: String,
-    pub cdc_bin_path: String,
-    pub base_port: u16,
-
-    // used for test.
-    pub tidb_bin_path: String,
 
     // used for k8s mode.
     pub pd_sts_name: String,
@@ -63,9 +56,6 @@ pub struct ReplicationWorkerConfig {
 
 impl ReplicationWorkerConfig {
     pub fn override_from_env(&mut self) {
-        Self::env_or_default("PD_BIN", &mut self.pd_bin_path);
-        Self::env_or_default("CDC_BIN", &mut self.cdc_bin_path);
-        Self::env_or_default("TIDB_BIN", &mut self.tidb_bin_path);
         Self::env_or_default("PD_STS_NAME", &mut self.pd_sts_name);
         Self::env_or_default("CDC_STS_NAME", &mut self.cdc_sts_name);
     }

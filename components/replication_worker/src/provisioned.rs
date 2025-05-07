@@ -105,18 +105,24 @@ impl KeyspaceService for KeyspaceProvisionedService {
 pub struct LocalProvider {
     pub keyspace_id: u32,
     pub data_dir: PathBuf,
-    pub conf: ReplicationWorkerConfig,
+    pd_bin_path: String,
+    cdc_bin_path: String,
+    tidb_bin_path: String,
+    base_port: u16,
     pub pd_child: Option<Child>,
     pub cdc_child: Option<Child>,
     pub tidb_child: Option<Child>,
 }
 
 impl LocalProvider {
-    pub fn new(keyspace_id: u32, data_dir: PathBuf, conf: ReplicationWorkerConfig) -> Self {
+    pub fn new(keyspace_id: u32, data_dir: PathBuf, base_port: u16) -> Self {
         Self {
             keyspace_id,
             data_dir,
-            conf,
+            pd_bin_path: std::env::var("PD_BIN").unwrap(),
+            cdc_bin_path: std::env::var("CDC_BIN").unwrap(),
+            tidb_bin_path: std::env::var("TIDB_BIN").unwrap_or_default(),
+            base_port,
             pd_child: None,
             cdc_child: None,
             tidb_child: None,
@@ -137,7 +143,7 @@ impl LocalProvider {
         let initial_cluster = format!("pd={}", self.local_pd_peer_url());
         let config_file = self.data_dir.join(format!("{}.toml", name));
         fs::write(&config_file, crate::worker::PD_CONFIG).unwrap();
-        let mut cmd = Command::new(&self.conf.pd_bin_path);
+        let mut cmd = Command::new(&self.pd_bin_path);
         cmd.arg("--name=pd")
             .arg(format!("--data-dir={}", data_dir.display()))
             .arg(format!("--log-file={}", log_file.display()))
@@ -153,7 +159,7 @@ impl LocalProvider {
         let keyspace_id = self.keyspace_id;
         let data_dir = self.data_dir.join(format!("cdc-{keyspace_id}"));
         let log_file = self.data_dir.join(format!("cdc-{keyspace_id}.log"));
-        let mut cmd = Command::new(&self.conf.cdc_bin_path);
+        let mut cmd = Command::new(&self.cdc_bin_path);
         cmd.arg("server")
             .arg(format!("--addr={}", cdc_addr))
             .arg(format!("--log-file={}", log_file.display()))
@@ -164,7 +170,7 @@ impl LocalProvider {
     }
 
     fn start_local_tidb(&self) -> Child {
-        let mut cmd = Command::new(&self.conf.tidb_bin_path);
+        let mut cmd = Command::new(&self.tidb_bin_path);
         let keyspace_id = self.keyspace_id;
         let log_file = self.data_dir.join(format!("tidb-{keyspace_id}.log"));
         cmd.arg(format!("--P={}", self.local_tidb_port()))
@@ -188,15 +194,15 @@ impl LocalProvider {
     }
 
     fn local_cdc_server_port(&self) -> u16 {
-        self.conf.base_port + 2000 + self.keyspace_id as u16
+        self.base_port + 2000 + self.keyspace_id as u16
     }
 
     fn local_pd_peer_port(&self) -> u16 {
-        self.conf.base_port + 1000 + self.keyspace_id as u16
+        self.base_port + 1000 + self.keyspace_id as u16
     }
 
     fn local_pd_client_port(&self) -> u16 {
-        self.conf.base_port + self.keyspace_id as u16
+        self.base_port + self.keyspace_id as u16
     }
 
     fn local_proc_addr(port: u16) -> String {
@@ -208,11 +214,11 @@ impl LocalProvider {
     }
 
     fn local_tidb_port(&self) -> u16 {
-        self.conf.base_port + 3000 + self.keyspace_id as u16
+        self.base_port + 3000 + self.keyspace_id as u16
     }
 
     fn local_tidb_status_port(&self) -> u16 {
-        self.conf.base_port + 4000 + self.keyspace_id as u16
+        self.base_port + 4000 + self.keyspace_id as u16
     }
 
     fn kill_process(&self, pid: i32) -> Result<()> {
