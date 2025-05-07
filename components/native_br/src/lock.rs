@@ -556,11 +556,11 @@ impl TxnStatus {
                 .await?;
             let key = Key::from_raw(key);
             match cloud_reader.load_lock(&key).unwrap() {
-                Some(lock) if lock.ts == pk_lock.ts => {
-                    // Here check the lock type is necessrary.
-                    // Pessimistic locks may have the same `start_ts` with Put locks.
-                    // Also See https://github.com/tidbcloud/cloud-storage-engine/issues/2596
-                    if commit_ts < lock.min_commit_ts && lock.lock_type == pk_lock.lock_type {
+                // Here check the lock type is necessrary.
+                // Pessimistic locks may have the same `start_ts` with Put locks.
+                // Also See https://github.com/tidbcloud/cloud-storage-engine/issues/2596
+                Some(lock) if lock.ts == pk_lock.ts && lock.lock_type == pk_lock.lock_type => {
+                    if commit_ts < lock.min_commit_ts {
                         commit_ts = lock.min_commit_ts;
                     }
                 }
