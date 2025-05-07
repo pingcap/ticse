@@ -243,7 +243,9 @@ fn test_random_all() {
     let start_time = Instant::now();
     while start_time.saturating_elapsed() < TIMEOUT {
         // Restart nodes.
-        random_node_restart(&mut cluster, |_, _| {});
+        // Always force stop when OSS chaos is enabled. Otherwise, it would take too
+        // long to stop compact worker.
+        random_node_restart(&mut cluster, |_, _| {}, switches.enable_oss_chaos);
     }
 
     // Finish.

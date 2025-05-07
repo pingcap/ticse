@@ -579,8 +579,11 @@ async fn must_split_region_for_keyspace(
     );
 }
 
-pub(crate) fn random_node_restart<F>(cluster: &mut ServerCluster, update_conf: F)
-where
+pub(crate) fn random_node_restart<F>(
+    cluster: &mut ServerCluster,
+    update_conf: F,
+    always_force_stop: bool,
+) where
     F: Fn(u16, &mut TikvConfig),
 {
     let mut rng = rand::thread_rng();
@@ -592,7 +595,7 @@ where
     let nodes = cluster.get_nodes();
     let node_id = *nodes.choose(&mut rng).unwrap();
     let sleep_sec = rng.gen_range(0..3);
-    let force_stop = rng.gen();
+    let force_stop = always_force_stop || rng.gen();
     cluster.restart_node(
         node_id,
         Duration::from_secs(sleep_sec),

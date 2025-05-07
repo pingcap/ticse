@@ -128,18 +128,20 @@ impl CompactWorker {
                 CompactTask::Snapshot => {
                     self.handle_snapshot();
                 }
-                CompactTask::Close => {
-                    self.handle_close();
+                CompactTask::Close { force } => {
+                    self.handle_close(force);
                     return;
                 }
             }
         }
     }
 
-    fn handle_close(&mut self) {
+    fn handle_close(&mut self, force: bool) {
         // Close and join snapshot task thread.
         if let Some(snap_handle) = self.snap_task_handle.take() {
-            let _ = snap_handle.join().unwrap();
+            if !force {
+                let _ = snap_handle.join().unwrap();
+            }
         }
     }
 
@@ -766,7 +768,7 @@ pub(crate) fn wal_file_name(dir: &Path, epoch_id: u32) -> PathBuf {
 pub(crate) enum CompactTask {
     Compact { epoch_id: u32 },
     HeavyBackup(BackupTask),
-    Close,
+    Close { force: bool },
     Snapshot,
 }
 

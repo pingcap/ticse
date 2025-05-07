@@ -322,7 +322,7 @@ impl ServiceWorker {
         }
         self.compact_worker_handle
             .task_sender
-            .send(CompactTask::Close)
+            .send(CompactTask::Close { force })
             .unwrap();
         let join_handle = self.compact_worker_handle.handle.take().unwrap();
         join_handle.join().unwrap();
