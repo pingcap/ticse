@@ -4204,14 +4204,12 @@ name = "load_data"
 version = "0.0.1"
 dependencies = [
  "api_version",
- "async-channel",
  "bytes",
  "chrono",
  "cloud_encryption",
  "dashmap 4.0.2",
  "encryption",
  "futures 0.3.28",
- "futures-util",
  "hex 0.4.3",
  "http",
  "hyper",

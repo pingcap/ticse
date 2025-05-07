@@ -122,7 +122,6 @@ impl Dispatcher {
         let checkpoint_store = Arc::new(Mutex::new(checkpoint_store));
         let raw_io_runtime = tokio::runtime::Builder::new_multi_thread()
             .thread_name("file reader")
-            .worker_threads((SysQuota::cpu_cores_quota() as usize) * 4)
             .enable_all()
             .build()
             .unwrap();
