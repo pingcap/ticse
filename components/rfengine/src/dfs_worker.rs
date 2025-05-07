@@ -406,27 +406,28 @@ impl ObjectStorageWorker {
     }
 
     pub(crate) fn take_chunk_data(&mut self) -> Result<Vec<u8>> {
+        debug_assert_eq!(self.buf.len() as u64, self.sync_off - self.start_off);
+
         let chunk_header = ChunkHeader::new(self.compression_type());
         let buf_len = self.buf.len();
         let mut chunk = Vec::with_capacity(ChunkHeader::len() + buf_len);
         chunk_header.encode_to(&mut chunk);
-
-        // Always take out the chunk data. Otherwise, when error occurs, chunks of
-        // different epoch will be combined.
-        debug_assert_eq!(self.buf.len() as u64, self.sync_off - self.start_off);
-        let buf = std::mem::take(&mut self.buf);
-        self.start_off = self.sync_off;
-
         // Get slice of the buffer but keep the memory.
-        if self.need_compression() {
-            let _ = compress_lz4(&buf, &mut chunk).map_err(|err| {
+        let res = if self.need_compression() {
+            compress_lz4(&self.buf, &mut chunk).map(|_| chunk).map_err(|err| {
                 error!("{} take chunk data: compress_lz4 failed", self.get_engine_id(); "err" => ?err);
-                err
-            })?;
+                Error::Io(err, "compress_chunk".to_string())
+            })
         } else {
-            chunk.extend(buf);
+            chunk.extend_from_slice(&self.buf);
+            Ok(chunk)
         };
-        Ok(chunk)
+
+        // Always clear the buf. Otherwise, when error occurs, chunks of different epoch
+        // will be combined.
+        self.buf.clear();
+        self.start_off = self.sync_off;
+        res
     }
 
     fn next_chunk(&mut self, rotate: bool) -> Result<()> {
