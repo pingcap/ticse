@@ -794,7 +794,7 @@ fn restore_keyspace_raft_logs(
     let store_id = store_meta.store_id;
     let raft_file_key = snapshot_rlog
         .unwrap_or_else(|| store_raft_log_file_key(store_id, store_meta.get_manifest().epoch_id));
-    let option: GetObjectOptions = GetObjectOptions {
+    let option = GetObjectOptions {
         start_off: Some(store_meta.raft_meta_start_off),
         end_off: None,
     };
@@ -818,7 +818,7 @@ fn restore_keyspace_raft_logs(
     if raft_files.is_empty() {
         return;
     }
-    let option: GetObjectOptions = GetObjectOptions {
+    let option = GetObjectOptions {
         start_off: Some(raft_files.first().unwrap().start_off),
         end_off: Some(raft_files.last().unwrap().end_off),
     };
