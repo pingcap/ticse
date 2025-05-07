@@ -50,7 +50,7 @@ const K8S_LABEL_COMPONENT: &str = "app.kubernetes.io/component";
 const K8S_NAMESPACE_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/namespace";
 const K8S_NODE_SELECTOR_NODE_NAME_KEY: &str = "serverless.tidbcloud.com/node";
 
-const LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_NAME: &str = "load-data-worker-x12xl";
+const LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_NAME: &str = "load-data-worker";
 const LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_NUM: f64 = 48.0;
 
 const NETWORK_PROTOCOL: &str = "TCP";
@@ -880,74 +880,45 @@ fn gen_default_sts_configs() -> HashMap<usize, StsConfig> {
         StsConfig {
             min_data_size_gb: 500,
             request_cpu: large_data_request_cpu,
-            request_memory: 0.0,
             limit_cpu: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_CPU_NUM,
-            limit_memory: 0.0,
             node_group: LARGE_DATA_LOAD_DATA_WORKER_NODE_GROUP_NAME.to_string(),
-            node_selector_key: "".to_string(),
-            node_selector_value: "".to_string(),
             worker_num: 16,
-            storage_size_gb: 0,
+            ..Default::default()
         },
         StsConfig {
             min_data_size_gb: 100,
             request_cpu: 14.0,
-            request_memory: 0.0,
             limit_cpu: 14.0,
-            limit_memory: 0.0,
-            node_group: "".to_string(),
-            node_selector_key: "".to_string(),
-            node_selector_value: "".to_string(),
             worker_num: 4,
-            storage_size_gb: 0,
+            ..Default::default()
         },
         StsConfig {
             min_data_size_gb: 50,
             request_cpu: 7.0,
-            request_memory: 0.0,
             limit_cpu: 7.0,
-            limit_memory: 0.0,
-            node_group: "".to_string(),
-            node_selector_key: "".to_string(),
-            node_selector_value: "".to_string(),
             worker_num: 1,
-            storage_size_gb: 0,
+            ..Default::default()
         },
         StsConfig {
             min_data_size_gb: 10,
             request_cpu: 3.5,
-            request_memory: 0.0,
             limit_cpu: 3.5,
-            limit_memory: 0.0,
-            node_group: "".to_string(),
-            node_selector_key: "".to_string(),
-            node_selector_value: "".to_string(),
             worker_num: 1,
-            storage_size_gb: 0,
+            ..Default::default()
         },
         StsConfig {
             min_data_size_gb: 1,
             request_cpu: 2.0,
-            request_memory: 0.0,
             limit_cpu: 2.0,
-            limit_memory: 0.0,
-            node_group: "".to_string(),
-            node_selector_key: "".to_string(),
-            node_selector_value: "".to_string(),
             worker_num: 1,
-            storage_size_gb: 0,
+            ..Default::default()
         },
         StsConfig {
             min_data_size_gb: 0,
             request_cpu: 1.0,
-            request_memory: 0.0,
             limit_cpu: 1.0,
-            limit_memory: 0.0,
-            node_group: "".to_string(),
-            node_selector_key: "".to_string(),
-            node_selector_value: "".to_string(),
             worker_num: 1,
-            storage_size_gb: 0,
+            ..Default::default()
         },
     ];
     let sts_configs_map: HashMap<_, _> = sts_configs_list
@@ -1091,40 +1062,24 @@ mod tests {
         config.sts_configs.push(StsConfig {
             min_data_size_gb: 10,
             request_cpu: 100.0,
-            request_memory: 0.0,
             limit_cpu: 100.0,
-            limit_memory: 0.0,
-            node_group: "".to_string(),
-            node_selector_key: "".to_string(),
-            node_selector_value: "".to_string(),
             worker_num: 1,
-            storage_size_gb: 0,
+            ..Default::default()
         });
-        // test invalid config
+        // test invalid config that doesn't set `request_cpu`
         config.sts_configs.push(StsConfig {
             min_data_size_gb: 50,
-            request_cpu: 0.0,
-            request_memory: 0.0,
             limit_cpu: 200.0,
-            limit_memory: 0.0,
-            node_group: "".to_string(),
-            node_selector_key: "".to_string(),
-            node_selector_value: "".to_string(),
-            worker_num: 0,
-            storage_size_gb: 0,
+            ..Default::default()
         });
         // test new config
         config.sts_configs.push(StsConfig {
             min_data_size_gb: 200,
             request_cpu: 200.0,
-            request_memory: 0.0,
             limit_cpu: 200.0,
-            limit_memory: 0.0,
             node_group: "load-data-worker".to_string(),
-            node_selector_key: "".to_string(),
-            node_selector_value: "".to_string(),
             worker_num: 1,
-            storage_size_gb: 0,
+            ..Default::default()
         });
 
         let mut sts_configs_map = gen_default_sts_configs();
@@ -1143,14 +1098,10 @@ mod tests {
             StsConfig {
                 min_data_size_gb: 200,
                 request_cpu: 200.0,
-                request_memory: 0.0,
                 limit_cpu: 200.0,
-                limit_memory: 0.0,
                 node_group: "load-data-worker".to_string(),
-                node_selector_key: "".to_string(),
-                node_selector_value: "".to_string(),
                 worker_num: 1,
-                storage_size_gb: 0,
+                ..Default::default()
             },
         );
 
