@@ -153,7 +153,7 @@ fn test_random_all() {
     let restore_config = RestoreConfig {
         dfs: dfs_config.clone(),
         security: security_conf.clone(),
-        timeout_wait_flush: ReadableDuration::secs(30),
+        timeout_wait_flush: ReadableDuration::minutes(3), // Flush is slow when OSS has low rate limit.
         timeout_restore_snapshot: ReadableDuration::secs(30),
         timeout_fetch_wal: ReadableDuration::secs(10),
         tolerate_err: 1,
