@@ -75,8 +75,8 @@ impl KvPairsReader {
                     let _ = buf_tx.send(Err(Error::IoError(err))).await;
                     return;
                 }
-
                 let buf = decompress_lz4(&compressed_buf[0..compressed_size]).unwrap();
+
                 if buf_tx.send(Ok(buf)).await.is_err() {
                     return;
                 }
@@ -149,7 +149,7 @@ impl KvPairsReader {
 
         self.offset = self.next_offset;
         if self.offset == self.buf.len() {
-            let buf = executor::block_on(self.buf_rx.recv()).unwrap();
+            let buf = self.buf_rx.blocking_recv().unwrap();
             match buf {
                 Ok(buf) => {
                     self.buf = buf;
