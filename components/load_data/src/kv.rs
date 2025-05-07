@@ -8,7 +8,6 @@ use std::{
 
 use bytes::Bytes;
 use encryption::DecrypterReader;
-use futures::executor;
 use rfengine::decompress_lz4;
 use serde_derive::{Deserialize, Serialize};
 use tidb_query_datatype::codec::table::{TABLE_PREFIX_KEY_LEN, TABLE_PREFIX_LEN};
@@ -421,7 +420,7 @@ mod tests {
             key_comm_prefix.len(),
             vec![],
             vec![],
-            io_runtime,
+            io_runtime.clone(),
         )
         .pop()
         .unwrap();
@@ -489,7 +488,7 @@ mod tests {
             last_key_comm_prefix.len(),
             vec![],
             vec![],
-            io_runtime,
+            io_runtime.clone(),
         );
         let mut merge_iter = MergeIterator::new(readers, "".as_bytes()).unwrap();
 
