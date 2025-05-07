@@ -16,7 +16,7 @@ use std::{
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use dashmap::DashMap;
-use quick_cache::sync::Cache;
+use quick_cache::sync::{Cache, GuardResult};
 use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration};
 
 use crate::{
@@ -100,16 +100,17 @@ impl LocalFileStore {
     }
 
     fn open_file(&self, file_id: u64, key: &str) -> Result<Option<Arc<std::fs::File>>> {
-        let f = if let Some(f) = self.fd_cache.get(key) {
-            debug!("FileDataStore.open_file cache hit"; "file_id" => file_id, "key" => key);
-            f.clone()
-        } else {
-            let path = self.dir.join(key);
-            debug!("FileDataStore.open_file cache miss"; "file_id" => file_id, "key" => key, "path" => ?path);
-            let f = try_open!(path).table_ctx(file_id, format!("open.{key}"))?;
-            let arc_f = Arc::new(f);
-            self.fd_cache.insert(key.to_owned(), arc_f.clone());
-            arc_f
+        let f = match self.fd_cache.get_value_or_guard(key, None) {
+            GuardResult::Value(file) => file,
+            GuardResult::Guard(placeholder) => {
+                let path = self.dir.join(key);
+                debug!("FileDataStore.open_file cache miss"; "file_id" => file_id, "key" => key, "path" => ?path);
+                let f = try_open!(path).table_ctx(file_id, format!("open.{key}"))?;
+                let arc_f = Arc::new(f);
+                let _ = placeholder.insert(arc_f.clone());
+                arc_f
+            }
+            GuardResult::Timeout => unreachable!(),
         };
         Ok(Some(f))
     }
@@ -273,8 +274,8 @@ impl LocalStore for LocalMemoryStore {
 
 const IA_SEGMENT_SIZE_DEF: i64 = 1 << 20; // 1MiB
 const IA_FREQ_UPDATE_INTERVAL_DEF: Duration = Duration::from_secs(60);
-const IA_DFS_CONCURRENCY_DEF: usize = 64;
-const IA_DFS_KEYSPACE_CONCURRENCY_DEF: usize = 20;
+const IA_DFS_CONCURRENCY_DEF: usize = 512;
+const IA_DFS_KEYSPACE_CONCURRENCY_DEF: usize = 192;
 const IA_FD_CACHE_CAPACITY_DEF: usize = 102400; // 100k
 const IA_TABLE_META_MTIME_INTERVAL_DEF: Duration = Duration::from_secs(3600); // 1 hour
 const IA_DYNAMIC_CACHE_CAPACITY_DEF: bool = false;
@@ -494,6 +495,14 @@ impl IaConfig {
             .dynamic_capacity(self.dynamic_capacity)
             .cache_cap_to_total_data_size_ratio(self.cache_cap_to_total_data_size_ratio)
             .build()
+    }
+
+    pub fn disabled() -> Self {
+        Self {
+            mem_cap: 0.into(),
+            disk_cap: 0.into(),
+            ..Default::default()
+        }
     }
 }
 

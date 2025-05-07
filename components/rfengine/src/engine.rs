@@ -23,9 +23,13 @@ use kvengine::dfs::DFSConfig;
 use kvproto::raft_serverpb::{self, StoreIdent};
 use protobuf::Message;
 use raft_proto::{eraftpb, eraftpb::Entry};
-use rfenginepb::{ClusterBackupMeta, StoreBackupMeta, StoreRaftLogBackupMeta};
+use rfenginepb::{ClusterBackupMeta, KeySpaceBackupMeta, StoreBackupMeta, StoreRaftLogBackupMeta};
 use tikv_util::{
-    error, info, mpsc::Sender, panic_mark_dfs_worker_file_exists, time::Instant, warn,
+    error, info,
+    mpsc::{SendError, Sender},
+    panic_mark_dfs_worker_file_exists,
+    time::Instant,
+    warn,
 };
 
 use crate::{
@@ -295,9 +299,7 @@ impl RfEngineCore {
             }
         }
         if !truncated_logs.is_empty() {
-            self.task_sender
-                .send(ServiceTask::Truncates(truncated_logs))
-                .unwrap();
+            self.try_send_task(ServiceTask::Truncates(truncated_logs));
         }
         ENGINE_APPLY_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
     }
@@ -313,12 +315,10 @@ impl RfEngineCore {
         if rotated {
             self.current_epoch_id
                 .store(writer.epoch_id, Ordering::SeqCst);
-            self.task_sender
-                .send(ServiceTask::Rotate { epoch_id })
-                .unwrap();
+            self.try_send_task(ServiceTask::Rotate { epoch_id });
         }
         if self.is_async_wal_enabled() {
-            self.task_sender.send(ServiceTask::Write { wb }).unwrap();
+            self.try_send_task(ServiceTask::Write { wb });
         }
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         Ok(size)
@@ -433,7 +433,7 @@ impl RfEngineCore {
     pub fn stop_worker(&self, force: bool) {
         let mut handle = self.service_worker_handle.lock().unwrap();
         if let Some(h) = handle.take() {
-            self.task_sender.send(ServiceTask::Close { force }).unwrap();
+            self.try_send_task(ServiceTask::Close { force });
             h.join().unwrap();
         }
     }
@@ -636,7 +636,7 @@ impl RfEngineCore {
 
     // Upload latest wal chunk to object storage
     pub fn upload_wal_chunk(&self) {
-        self.task_sender.send(ServiceTask::Upload).unwrap();
+        self.try_send_task(ServiceTask::Upload);
     }
 
     pub fn dump_wal_chunk(
@@ -646,14 +646,12 @@ impl RfEngineCore {
         end_off: u64,
         callback: Box<dyn FnOnce(Result<(Bytes, bool /* partial content */)>) + Send>,
     ) {
-        self.task_sender
-            .send(ServiceTask::Dump {
-                epoch_id,
-                start_off,
-                end_off,
-                callback,
-            })
-            .unwrap();
+        self.try_send_task(ServiceTask::Dump {
+            epoch_id,
+            start_off,
+            end_off,
+            callback,
+        });
     }
 
     pub fn backup(&self, mut task: BackupTask) {
@@ -663,7 +661,7 @@ impl RfEngineCore {
             let writer = self.writer.lock().unwrap();
             task.file_off = writer.file_off;
         }
-        self.task_sender.send(ServiceTask::Backup(task)).unwrap();
+        self.try_send_task(ServiceTask::Backup(task));
     }
 
     pub fn get_epoch_offset(&self) -> (u32, u64) {
@@ -690,6 +688,18 @@ impl RfEngineCore {
         region_state.merge_from_bytes(&region_state_val).unwrap();
         Some(region_state)
     }
+
+    pub(crate) fn try_send_task(&self, task: ServiceTask) {
+        if let Err(SendError(task)) = self.task_sender.send(task) {
+            warn!("send service task failed: {:?}", task);
+            let err_msg = "service worker is closed".to_string();
+            match task {
+                ServiceTask::Dump { callback, .. } => callback(Err(Error::Other(err_msg))),
+                ServiceTask::Backup(task) => (task.callback)(Err(err_msg)),
+                _ => {}
+            }
+        }
+    }
 }
 
 fn restore_all_raft_logs(
@@ -697,7 +707,7 @@ fn restore_all_raft_logs(
     store_meta: &StoreBackupMeta,
     dir: &Path,
     snapshot_rlog: Option<String>,
-) {
+) -> Result<()> {
     let store_id = store_meta.store_id;
     let raft_file_key = snapshot_rlog
         .unwrap_or_else(|| store_raft_log_file_key(store_id, store_meta.get_manifest().epoch_id));
@@ -705,30 +715,44 @@ fn restore_all_raft_logs(
         .get_objects(vec![(raft_file_key, GetObjectOptions::default())])
         .unwrap();
     let (_, rlog_data) = raft_file.first().unwrap();
-    restore_all_raft_logs_with_snap_rlog_file(store_meta, dir, rlog_data);
+    restore_all_raft_logs_with_snap_rlog_file(None, store_meta, dir, rlog_data)
 }
 
 fn restore_all_raft_logs_with_snap_rlog_file(
+    keyspace_id: Option<u32>,
     store_meta: &StoreBackupMeta,
     dir: &Path,
     rlog_data: &Bytes,
-) {
+) -> Result<()> {
     let mut raft_meta = StoreRaftLogBackupMeta::default();
     let size = rlog_data.len();
     debug_assert!(size as u64 > store_meta.raft_meta_start_off);
     raft_meta
         .merge_from_bytes(&rlog_data.chunk()[store_meta.raft_meta_start_off as usize..size])
         .unwrap();
-    for (_, keyspace_meta) in raft_meta.raft_logs {
+
+    let handle_keyspace = |keyspace_meta: &KeySpaceBackupMeta| -> Result<()> {
         for file in keyspace_meta.get_files() {
             let path = raft_log_file_name(dir, file.peer_id, file.first_index, file.last_index);
             fs::write(
-                path,
+                &path,
                 &rlog_data.chunk()[file.start_off as usize..file.end_off as usize],
             )
-            .unwrap();
+            .with_ctx(|| format!("write rlog {}", path.display()))?;
+        }
+        Ok(())
+    };
+
+    if let Some(keyspace_id) = keyspace_id {
+        if let Some(keyspace_meta) = raft_meta.raft_logs.get(&keyspace_id) {
+            handle_keyspace(keyspace_meta)?;
+        }
+    } else {
+        for (_, keyspace_meta) in raft_meta.raft_logs {
+            handle_keyspace(&keyspace_meta)?;
         }
     }
+    Ok(())
 }
 
 fn restore_keyspace_raft_logs(
@@ -832,31 +856,57 @@ pub fn find_latest_snapshot(
 // `cluster_backup.backup_ts` and replay all WAL chunk files from snapshot epoch
 // to epoch of the backup.
 pub fn lightweight_restore(
+    store_id: u64,
+    keyspace_id: Option<u32>,
     dir: &Path,
     snap_epoch: u32,
     snap_meta: Bytes,
     snap_rlog: Bytes,
 ) -> Result<u32> {
-    init_wal_files(dir, None).unwrap();
+    let start_time = Instant::now_coarse();
+
+    init_wal_files(dir, None)?;
 
     let mut snap_store_meta = StoreBackupMeta::default();
     if snap_epoch > 0 {
         snap_store_meta.merge_from_bytes(snap_meta.chunk()).unwrap();
         assert_eq!(snap_epoch, snap_store_meta.get_manifest().epoch_id);
-        restore_all_raft_logs_with_snap_rlog_file(&snap_store_meta, dir, &snap_rlog);
+        restore_all_raft_logs_with_snap_rlog_file(keyspace_id, &snap_store_meta, dir, &snap_rlog)?;
     }
+    let dur_restore_rlogs = start_time.saturating_elapsed();
 
-    info!("manifest file path: {:?}", manifest_path(dir));
+    info!("{} manifest file path: {:?}", store_id, manifest_path(dir); "keyspace" => ?keyspace_id);
     let manifest_file = OpenOptions::new()
         .create(true)
         .truncate(true)
         .write(true)
         .open(manifest_path(dir))
-        .unwrap();
+        .ctx("open manifest")?;
+    if let Some(keyspace_id) = keyspace_id {
+        let before = snap_store_meta.get_manifest().peers.len();
+        filter_manifest_peers_for_keyspace(snap_store_meta.mut_manifest(), keyspace_id);
+        let after = snap_store_meta.get_manifest().peers.len();
+        info!("{} filter manifest peers: {} -> {}", store_id, before, after; "keyspace" => keyspace_id);
+    }
+    persist_change_set(&manifest_file, 0, snap_store_meta.get_manifest())
+        .ctx("persist change set")?;
+    let dur_persist_manifest = start_time.saturating_elapsed() - dur_restore_rlogs;
 
-    persist_change_set(&manifest_file, 0, snap_store_meta.get_manifest()).unwrap();
-
+    info!("{} restore rfengine", store_id;
+        "restore_rlogs" => ?dur_restore_rlogs, "persist_manifest" => ?dur_persist_manifest);
     Ok(snap_store_meta.get_manifest().epoch_id)
+}
+
+fn filter_manifest_peers_for_keyspace(cs: &mut rfenginepb::ChangeSet, keyspace_id: u32) {
+    let peers = cs.take_peers();
+    peers
+        .into_iter()
+        .filter(|peer| {
+            peer.region_id == 0
+                || peer.peer_id == 0
+                || get_keyspace_id_from_peer(peer).is_some_and(|x| x == keyspace_id)
+        })
+        .for_each(|peer| cs.mut_peers().push(peer));
 }
 
 // If keyspace is none, restore all keyspaces, else, only restore given one.
@@ -901,7 +951,7 @@ pub fn restore(
         Some(keyspace_id) => {
             restore_keyspace_raft_logs(&object_storage, store_meta, dir, keyspace_id, None)
         }
-        None => restore_all_raft_logs(&object_storage, store_meta, dir, None),
+        None => restore_all_raft_logs(&object_storage, store_meta, dir, None).unwrap(),
     }
     let manifest_file = OpenOptions::new()
         .create(true)

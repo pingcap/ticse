@@ -113,6 +113,10 @@ impl VectorIndexes {
             index.sort();
         }
     }
+
+    pub fn retain(&mut self, f: impl Fn(&VectorIndex) -> bool) {
+        self.indexes.retain(f);
+    }
 }
 
 #[derive(Clone)]
@@ -1026,7 +1030,7 @@ mod tests {
         let data = builder.build().unwrap();
         let temp_path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
         fs::write(&temp_path, data).unwrap();
-        let local_file = LocalFile::open(1, &temp_path, false).unwrap();
+        let local_file = LocalFile::open(1, temp_path.to_path_buf(), None, false).unwrap();
         VectorIndexFile::new(Arc::new(local_file)).unwrap()
     }
 

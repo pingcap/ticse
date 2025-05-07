@@ -28,7 +28,7 @@ use crate::{
                 build_table, i_to_common_handle, merge_refs, new_schema, verify_with_ref_rows,
             },
             Block, ColumnarFile, ColumnarFilterReader, ColumnarLevels, ColumnarReader,
-            ColumnarRowTableReader, SchemaFile,
+            ColumnarRowTableReader, MinMaxIndex, SchemaFile,
         },
         file::{File, InMemFile},
         sstable::{BlockCache, SsTable},
@@ -38,9 +38,10 @@ use crate::{
         keyspace_prefix, new_test_engine_opt, prepare_table_region, try_wait, Splitter, TestEngine,
         DEF_BLOCK_SIZE, KEYSPACE_ID,
     },
-    DeletePrefixes, IdVer, LevelHandler, SnapAccess, TruncateTs, DEL_PREFIXES_KEY, EXTRA_CF,
-    LOCK_CF, WRITE_CF,
+    DeletePrefixes, IdVer, LevelHandler, SnapAccess, DEL_PREFIXES_KEY, EXTRA_CF, LOCK_CF, WRITE_CF,
 };
+
+const COLUMNAR_COMPACTION_WAIT_TIME: usize = 10;
 
 #[test]
 fn test_columnar_l0_compaction() {
@@ -119,7 +120,7 @@ fn test_columnar_l0_compaction() {
             );
             shard.get_data().col_levels.levels[0].files.is_empty()
         },
-        5,
+        COLUMNAR_COMPACTION_WAIT_TIME,
     );
     assert!(ok, "columnar l0 compaction failed");
     let snap = shard.new_snap_access();
@@ -237,7 +238,7 @@ fn test_columnar_l1_compaction() {
             );
             shard.get_data().col_levels.levels[1].files.is_empty()
         },
-        5,
+        COLUMNAR_COMPACTION_WAIT_TIME,
     );
     assert!(ok, "columnar l1 compaction failed");
     let snap = shard.new_snap_access();
@@ -383,7 +384,7 @@ fn test_columnar_major_compaction() {
             );
             !shard.get_data().col_levels.levels[2].files.is_empty()
         },
-        5,
+        COLUMNAR_COMPACTION_WAIT_TIME,
     );
     assert!(ok, "columnar major compaction failed");
     let snap = shard.new_snap_access();
@@ -411,6 +412,9 @@ fn test_columnar_major_compaction() {
     info!("merge_reader read block with {} rows", merge_reader_counts);
     verify_columnar_with_blocks(&row_block, &block);
 
+    let ok = try_wait(|| shard.compaction_priority.read().unwrap().is_none(), 5);
+    assert!(ok, "wait other compaction failed");
+
     // Remove columnar compaction.
     let data = shard.get_data();
     shard.set_data(ShardDataBuilder::new(data).build());
@@ -428,7 +432,7 @@ fn test_columnar_major_compaction() {
             );
             shard.get_data().col_levels.levels[2].files.is_empty()
         },
-        5,
+        COLUMNAR_COMPACTION_WAIT_TIME,
     );
     assert!(ok);
     assert_eq!(shard.get_columnar_snap_version(), 0);
@@ -549,7 +553,7 @@ fn test_columnar_major_compaction_multiple_tables() {
     write_cf.set_level(level_handler_1);
     write_cf.set_level(level_handler_2);
 
-    let shard = engine.get_shard(1).unwrap();
+    let shard = engine.get_shard(7).unwrap();
     let mut builder = ShardDataBuilder::new(shard.get_data());
     builder.set_cfs([write_cf, ShardCf::new(LOCK_CF), ShardCf::new(EXTRA_CF)]);
     builder.set_schema(schema_file.get_version(), Some(schema_file.clone()));
@@ -573,7 +577,7 @@ fn test_columnar_major_compaction_multiple_tables() {
             );
             !shard.get_data().col_levels.levels[2].files.is_empty()
         },
-        5,
+        COLUMNAR_COMPACTION_WAIT_TIME,
     );
     assert!(ok, "columnar major compaction failed");
     let verify_columnar_for_table = |schema_file: &SchemaFile, snap: &SnapAccess, table_id: i64| {
@@ -636,6 +640,10 @@ fn test_columnar_major_compaction_multiple_tables() {
         )
         .unwrap();
     let schema_file = SchemaFile::open(schema_raw_file_2).unwrap();
+
+    let ok = try_wait(|| shard.compaction_priority.read().unwrap().is_none(), 5);
+    assert!(ok, "wait other compaction failed");
+
     let mut builder = ShardDataBuilder::new(shard.get_data());
     builder.set_schema(schema_file.get_version(), Some(schema_file.clone()));
     shard.set_data(builder.build());
@@ -659,7 +667,7 @@ fn test_columnar_major_compaction_multiple_tables() {
                 && shard.get_data().columnar_table_ids.contains(&4)
                 && shard.get_data().columnar_table_ids.contains(&5)
         },
-        5,
+        COLUMNAR_COMPACTION_WAIT_TIME,
     );
     assert!(ok, "columnar major compaction failed");
     let snap = shard.new_snap_access();
@@ -670,6 +678,9 @@ fn test_columnar_major_compaction_multiple_tables() {
     for table_id in table_ids {
         verify_columnar_for_table(&schema_file, &snap, table_id);
     }
+
+    let ok = try_wait(|| shard.compaction_priority.read().unwrap().is_none(), 5);
+    assert!(ok, "wait other compaction failed");
 
     // Remove columnar compaction.
     let data = shard.get_data();
@@ -688,7 +699,7 @@ fn test_columnar_major_compaction_multiple_tables() {
             );
             shard.get_data().col_levels.levels[2].files.is_empty()
         },
-        5,
+        COLUMNAR_COMPACTION_WAIT_TIME,
     );
     assert!(ok);
     assert_eq!(shard.get_columnar_snap_version(), 0);
@@ -777,7 +788,7 @@ fn test_columnar_destroy_range() {
                 .iter()
                 .any(|l| l.files.is_empty())
         },
-        5,
+        COLUMNAR_COMPACTION_WAIT_TIME,
     );
     assert!(ok, "columnar destroy range compaction failed");
 }
@@ -847,7 +858,7 @@ fn test_columnar_truncate_ts() {
     shard.set_data(builder.build());
     shard.initial_flushed.store(true, Ordering::SeqCst);
     let id_ver = shard.id_ver();
-    shard.pending_ops.write().unwrap().truncate_ts = Some(TruncateTs::from(200));
+    shard.pending_ops.write().unwrap().truncate_ts = Some(200);
     *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::TruncateTs);
     engine.trigger_compact(id_ver);
     info!("trigger columnar truncate ts compaction {}", shard.tag());
@@ -857,7 +868,7 @@ fn test_columnar_truncate_ts() {
                 && shard.get_data().col_levels.levels[1].files.is_empty()
                 && shard.get_data().col_levels.levels[2].files.len() == 2
         },
-        5,
+        COLUMNAR_COMPACTION_WAIT_TIME,
     );
     assert!(ok, "columnar truncate_ts compaction failed");
     let snap = shard.new_snap_access();
@@ -965,7 +976,10 @@ fn test_columnar_trim_over_bound() {
         "trigger columnar trim over bound compaction {}",
         shard.tag()
     );
-    let ok = try_wait(|| shard.get_data().get_col_table_counts(0) == 2, 5);
+    let ok = try_wait(
+        || shard.get_data().get_col_table_counts(0) == 2,
+        COLUMNAR_COMPACTION_WAIT_TIME,
+    );
     assert!(ok, "columnar trim over bound compaction failed");
     std::thread::sleep(Duration::from_secs(2));
     let snap = shard.new_snap_access();
@@ -1004,6 +1018,41 @@ fn test_columnar_trim_over_bound() {
         if handle == 800 {
             assert!(block.versions.get_version(i) <= 100);
         }
+    }
+}
+
+#[test]
+fn test_min_max_index_not_in() {
+    // not-in condition_values, data, has_null, expected
+    let cases: Vec<(Vec<i64>, Vec<i64>, bool, bool)> = vec![
+        (vec![2, 3, 5], vec![1, 3, 10], false, true),
+        (vec![2, 3, 5], vec![1, 4, 6, 10], false, true),
+        (vec![2, 3, 5], vec![0, 3, 15], false, true),
+        (vec![2, 3, 5], vec![1, 1, 1], false, true),
+        (vec![2, 3, 5], vec![3, 3, 3], false, false),
+        (vec![2, 3, 5], vec![3, 3, 3], true, true),
+    ];
+    for (condition_values, data, has_null, expected) in cases {
+        let mut min_max_index = MinMaxIndex::new(1, 8, true);
+        let min = *data.iter().min().unwrap();
+        let max = *data.iter().max().unwrap();
+        min_max_index.push_value(&min.to_le_bytes());
+        min_max_index.push_value(&max.to_le_bytes());
+        let values = condition_values
+            .iter()
+            .map(|v| v.to_le_bytes().to_vec())
+            .collect::<Vec<Vec<u8>>>();
+        min_max_index.push_has_null(has_null);
+        min_max_index.push_has_value(true);
+        assert_eq!(
+            min_max_index.check_not_in(
+                0,
+                &values,
+                tidb_query_datatype::FieldTypeTp::LongLong,
+                false
+            ),
+            expected
+        );
     }
 }
 

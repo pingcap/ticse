@@ -109,6 +109,10 @@ pub struct Config {
     pub aux_worker_max_util: usize,
 
     pub schema_worker_count: usize,
+
+    pub peer_idle_duration: ReadableDuration,
+
+    pub ia_kv_size_discount: f64,
 }
 
 impl Default for Config {
@@ -161,6 +165,8 @@ impl Default for Config {
             // worker.
             aux_worker_max_util: 60,
             schema_worker_count: 1,
+            peer_idle_duration: ReadableDuration::secs(180),
+            ia_kv_size_discount: 0.5,
         }
     }
 }
@@ -228,6 +234,8 @@ impl Config {
 
         cfg.schema_worker_count = (num_cpus / 16).max(1);
 
+        cfg.ia_kv_size_discount = old.ia_kv_size_discount;
+
         if cfg!(debug_assertions) && cfg.raft_base_tick_interval.as_millis() < 100 {
             // It is a test config, adjust the fields not included in the old.
             cfg.update_safe_ts_interval.0 = cfg.raft_base_tick_interval.0 * 60;
@@ -244,6 +252,7 @@ impl Config {
             cfg.aux_worker_max_util = 12;
 
             cfg.schema_worker_count = cfg.schema_worker_count.max(2);
+            cfg.peer_idle_duration = ReadableDuration::secs(5);
         }
 
         cfg.capacity = old.capacity;

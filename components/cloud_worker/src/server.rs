@@ -38,7 +38,10 @@ use tikv::{
 };
 use tikv_util::{
     deadline::Deadline,
-    error, info,
+    error,
+    http::{HeaderExt, CONTENT_TYPE_PROTOBUF},
+    info,
+    memory::MemoryLimiter,
     metrics::{dump, dump_to},
     quota_limiter::QuotaLimiter,
     time::Instant,
@@ -46,7 +49,6 @@ use tikv_util::{
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
-    common::{is_accept_protobuf, CONTENT_TYPE_PROTOBUF},
     load_data::{self, LoadDataManager},
     metrics::*,
     native_br::{self, NativeBrManager},
@@ -71,6 +73,7 @@ pub(crate) struct Context {
     pub block_cache: BlockCache,
     pub schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
     pub worker_limiter: WorkerLimiter,
+    pub memory_limiter: MemoryLimiter,
     pub txn_chunk_manager: TxnChunkManager,
     pub ia_ctx: IaCtx,
     pub read_columnar: bool,
@@ -101,12 +104,16 @@ impl Context {
 macro_rules! start_serve {
     ($ctx:expr, $acceptor:expr) => {{
         match $acceptor {
-            tikv_util::Either::Left(acceptor) => {
-                $crate::server::start($ctx, hyper::server::Server::builder(acceptor))
-            }
-            tikv_util::Either::Right(acceptor) => {
-                $crate::server::start($ctx, hyper::server::Server::builder(acceptor))
-            }
+            tikv_util::Either::Left(acceptor) => $crate::server::start(
+                $ctx,
+                hyper::server::Server::builder(acceptor)
+                    .http1_header_read_timeout(SERVER_READ_TIMEOUT),
+            ),
+            tikv_util::Either::Right(acceptor) => $crate::server::start(
+                $ctx,
+                hyper::server::Server::builder(acceptor)
+                    .http1_header_read_timeout(SERVER_READ_TIMEOUT),
+            ),
         }
     }};
 }
@@ -144,6 +151,7 @@ where
                                 ctx.checksum_type,
                                 allocator,
                                 ctx.master_key.clone(),
+                                ctx.memory_limiter.clone(),
                             )
                             .await;
 
@@ -180,6 +188,7 @@ where
                                     .unwrap())
                             }
                         }
+                        #[cfg(debug_assertions)]
                         "/debug/sleep" => handle_sleep(ctx).await,
                         native_br::BACKUPS_API_PATH => {
                             native_br::handle_backup(ctx.br_manager.clone(), req).await
@@ -258,17 +267,15 @@ async fn handle_txn_chunk(
 }
 
 // Debug API to sleep for 60 seconds
-async fn handle_sleep(ctx: Arc<Context>) -> hyper::Result<hyper::Response<hyper::Body>> {
-    spawn_and_await(ctx.thread_pool.clone(), async move {
-        info!("sleep for 60 seconds");
-        std::thread::sleep(Duration::from_secs(60));
-        info!("sleep done");
-        Ok(hyper::Response::builder()
-            .status(200)
-            .body(hyper::Body::from("ok"))
-            .unwrap())
-    })
-    .await
+#[cfg(debug_assertions)]
+async fn handle_sleep(_ctx: Arc<Context>) -> hyper::Result<hyper::Response<hyper::Body>> {
+    info!("sleep for 5 seconds");
+    std::thread::sleep(Duration::from_secs(5));
+    info!("sleep done");
+    Ok(hyper::Response::builder()
+        .status(200)
+        .body(hyper::Body::from("ok"))
+        .unwrap())
 }
 
 const DEFAULT_COP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -277,7 +284,7 @@ async fn handle_remote_coprocessor(
     ctx: Arc<Context>,
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
-    let accept_pb = is_accept_protobuf(req.headers());
+    let accept_pb = req.headers().is_accept_protobuf();
     let req_body = hyper::body::to_bytes(req.into_body()).await?;
     let decode_res = decode_remote_cop_request(req_body.chunk());
     if let Err(err) = decode_res {

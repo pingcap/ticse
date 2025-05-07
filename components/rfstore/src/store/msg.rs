@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Debug, sync::Arc};
+use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Formatter, sync::Arc};
 
 use cloud_encryption::EncryptionKey;
 use kvengine::table::columnar::SchemaFile;
@@ -18,7 +18,7 @@ use raft_proto::eraftpb;
 use raftstore::store::util::KeysInfoFormatter;
 use tikv_util::time::Instant;
 
-use super::{Peer, RaftApplyState};
+use super::{Peer, PeerInbox, RaftApplyState};
 use crate::store::{
     ApplyMetrics, ExecResult, Proposal, RegionIdVer, RegionSnapshot, TrimOverBoundParameter,
 };
@@ -50,6 +50,9 @@ pub enum PeerMsg {
         peer_id: u64,
     },
     Persisted(PersistReady),
+    Idle(PeerInbox),
+    WakeUp(PeerInbox),
+    StoreMsgForWakeUp(StoreMsg),
 }
 
 impl PeerMsg {
@@ -70,6 +73,27 @@ impl PeerMsg {
                 0
             }
             _ => 0,
+        }
+    }
+
+    pub(crate) fn type_str(&self) -> &str {
+        match self {
+            PeerMsg::RaftMessage(_) => "RaftMessage",
+            PeerMsg::RaftCommand(_) => "RaftCommand",
+            PeerMsg::Tick => "Tick",
+            PeerMsg::Start => "Start",
+            PeerMsg::ApplyResult(_) => "ApplyResult",
+            PeerMsg::CasualMessage(_) => "CasualMessage",
+            PeerMsg::SignificantMsg(_) => "SignificantMsg",
+            PeerMsg::GenerateEngineChangeSet(_) => "GenerateEngineChangeSet",
+            PeerMsg::ApplySnapshotResult(_) => "ApplySnapshotResult",
+            PeerMsg::PrepareChangeSetResult(..) => "PrepareChangeSetResult",
+            PeerMsg::PrepareCommitMergeResult(..) => "PrepareCommitMergeResult",
+            PeerMsg::PrepareTxnFileResult { .. } => "PrepareTxnFileResult",
+            PeerMsg::Persisted(_) => "Persisted",
+            PeerMsg::Idle(_) => "Idle",
+            PeerMsg::WakeUp(_) => "WakeUp",
+            PeerMsg::StoreMsgForWakeUp(_) => "StoreMsgForWakeUp",
         }
     }
 }
@@ -149,6 +173,13 @@ pub enum StoreMsg {
     },
     CheckMerge(u64),
     Stop,
+}
+
+impl fmt::Debug for StoreMsg {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        // dummy implementation for debug peer message.
+        write!(f, "StoreMsg")
+    }
 }
 
 #[derive(Debug)]
@@ -447,12 +478,6 @@ pub enum CasualMessage {
         prefix: Vec<u8>,
         callback: Callback,
     },
-    /// Truncate all data larger than ts.
-    TruncateTs {
-        ts: u64,
-        shard_ver: u64,
-        callback: Callback,
-    },
     /// IngestFiles from load_data worker.
     IngestFiles {
         cs: kvenginepb::ChangeSet,
@@ -494,9 +519,6 @@ impl fmt::Debug for CasualMessage {
             }
             CasualMessage::DeletePrefix { prefix, .. } => {
                 write!(fmt, "delete prefix {:?}", prefix)
-            }
-            CasualMessage::TruncateTs { ts, shard_ver, .. } => {
-                write!(fmt, "truncate ts {:?}, shard ver {:?}", ts, shard_ver)
             }
             CasualMessage::IngestFiles { cs, .. } => {
                 write!(fmt, "ingest files {:?}", cs)

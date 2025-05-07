@@ -43,6 +43,7 @@ use kvengine::{
 use kvproto::metapb::Store;
 #[cfg(feature = "testexport")]
 pub use metrics::REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM;
+use metrics::WORKER_MEMORY_LIMITER_CURRENT_USED;
 use pd_client::PdClient;
 use prometheus::labels;
 use replication_worker::{ReplicationWorker, ReplicationWorkerConfig};
@@ -52,13 +53,15 @@ pub use schema_manager::{
 use security::{SecurityConfig, SecurityManager};
 pub use server::get_cop_req_tag;
 use slog_global::{error, info, warn};
+use tikv::config::MemoryConfig;
 use tikv_util::{
-    config::{ReadableDuration, ReadableSize},
+    config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
+    memory::MemoryLimiter,
     quota_limiter::QuotaLimiter,
     sys::{record_global_memory_usage, SysQuota},
     time::Instant,
 };
-use tokio::{runtime::Runtime, task::JoinHandle};
+use tokio::runtime::Runtime;
 pub use txn_chunk::CreateTxnChunkResp;
 
 use crate::{
@@ -76,6 +79,9 @@ use crate::{
 
 const BACKGROUND_WORKER_INTERVAL: Duration = Duration::from_secs(60); //1min
 const RG_CONFIG_PATH: &str = "resource_group/controller";
+
+const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(600);
+const SERVER_TCP_KEEPALIVE: Duration = Duration::from_secs(120);
 
 struct ServerFuture {
     http_server: Box<dyn Future<Output = hyper::Result<()>> + Send + Unpin>,
@@ -129,16 +135,21 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
         pd,
         &running_ctl,
     );
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    hyper_runtime.spawn(async move {
-        let res = server.await;
-        tx.send(res).unwrap();
-    });
+    let (close_tx, close_rx) = tokio::sync::oneshot::channel();
     if cfg!(unix) {
-        cloud_server::signal_handler::wait_for_signal();
-    } else {
-        rx.recv().unwrap().unwrap();
+        thread::spawn(move || {
+            cloud_server::signal_handler::wait_for_signal();
+            close_tx.send(()).unwrap();
+        });
     }
+    hyper_runtime.block_on(async move {
+        tokio::select! {
+            res = server => {
+                res.expect("cloud worker exit with error");
+            }
+            _ = close_rx => {}
+        }
+    });
 }
 
 // `config_file_path`: optional path to the config file which cloud_worker will
@@ -152,14 +163,7 @@ fn start_server(
     running_ctl: &RunningController,
 ) -> ServerFuture {
     let dfs_config = config.dfs.clone();
-    let s3fs = Arc::new(kvengine::dfs::S3Fs::new(
-        dfs_config.prefix,
-        dfs_config.s3_endpoint,
-        dfs_config.s3_key_id,
-        dfs_config.s3_secret_key,
-        dfs_config.s3_region,
-        dfs_config.s3_bucket,
-    ));
+    let s3fs = Arc::new(kvengine::dfs::S3Fs::new_from_config(dfs_config));
 
     // CacheFs is only used for remote coprocessor.
     let cache_fs = {
@@ -184,11 +188,15 @@ fn start_server(
         .expect("Unable to parse zstd compression level");
     let checksum_type = config.checksum_type;
 
-    let incoming = {
+    let mut incoming = {
         let _enter = hyper_runtime.enter();
         hyper::server::conn::AddrIncoming::bind(&addr)
     }
     .unwrap();
+
+    incoming.set_keepalive(Some(SERVER_TCP_KEEPALIVE));
+    incoming.set_nodelay(true);
+
     let security_mgr = pd.get_security_mgr();
     let master_key = s3fs
         .get_runtime()
@@ -213,6 +221,16 @@ fn start_server(
 
     if !config.data_dir.is_empty() {
         fs::create_dir_all(&config.data_dir).unwrap();
+
+        match fs2::statvfs(PathBuf::from(&config.data_dir)) {
+            Ok(stats) => {
+                info!("capacity for data dir: {}, available: {}", stats.total_space(), stats.available_space();
+                    "path" => &config.data_dir);
+            }
+            Err(err) => {
+                warn!("get disk capacity failed: {:?}", err; "path" => &config.data_dir);
+            }
+        }
     }
 
     let load_data_config = init_load_data_config(&config, &pd, &thread_pool);
@@ -226,6 +244,7 @@ fn start_server(
         config.worker_scaler.clone(),
         load_data_config,
     ));
+
     let br_manager = Arc::new(NativeBrManager::new(
         thread_pool.clone(),
         pd.clone(),
@@ -234,9 +253,16 @@ fn start_server(
         config.clone(),
     ));
     spawn_br_background_worker(br_manager.clone(), config_file_path);
+
     let txn_chunk_handler = Arc::new(TxnChunkHandler::new(config.txn_chunk_target_block_entries));
 
     let worker_limiter = WorkerLimiter::new(config.worker_limiter.clone());
+
+    let memory_upper_threshold = config.memory_upper_threshold.as_memory_size();
+    let memory_limiter = MemoryLimiter::new(
+        memory_upper_threshold,
+        Some(WORKER_MEMORY_LIMITER_CURRENT_USED.clone()),
+    );
 
     let ia_ctx =
         create_ia_ctx(&config, &s3fs, thread_pool.handle()).expect("create IA context failed");
@@ -250,6 +276,7 @@ fn start_server(
         None,
         s3fs.clone(),
         block_cache.clone(),
+        None,
         thread_pool.handle().clone().into(),
         config.txn_chunk_manager,
     );
@@ -283,6 +310,7 @@ fn start_server(
         txn_chunk_handler,
         master_key,
         quota_limiter: Arc::new(QuotaLimiter::default()),
+        memory_limiter,
         block_cache,
         schema_files: Some(Arc::new(DashMap::new())),
         worker_limiter,
@@ -398,7 +426,7 @@ fn create_ia_ctx(
             .map_err(|err| format!("build IA options failed: {err:?}"))?;
         opts.dynamic_capacity = false; // Always disable dynamic capacity.
 
-        let ia_mgr = IaManager::new(opts, Arc::new(s3fs.clone()), runtime.clone().into())
+        let ia_mgr = IaManager::new(opts, Arc::new(s3fs.clone()), None, runtime.clone().into())
             .map_err(|err| format!("create IA manager failed: {err:?}"))?;
 
         let meta_path = ia_path.join("meta");
@@ -428,7 +456,7 @@ pub struct CloudWorker {
     hyper_runtime: Arc<Runtime>,
     pd: Arc<dyn PdClient>,
 
-    svc_handle: Option<JoinHandle<()>>,
+    svc_handle: Option<thread::JoinHandle<()>>,
     notify: Arc<tokio::sync::Notify>,
     running_ctl: RunningController,
 }
@@ -484,19 +512,22 @@ impl CloudWorker {
         info!("{} cloud_worker server start", addr; "config" => ?self.config);
 
         let notify = self.notify.clone();
-        let svc_handle = self.hyper_runtime.spawn(async move {
-            tokio::select! {
-                _ = notify.notified() => {
-                    info!("{} cloud_worker server shutdown", addr);
-                }
-                res = server => {
-                    if let Err(e) = res {
-                        error!("{} cloud_worker server error: {:?}", addr, e);
-                    } else {
-                        info!("{} cloud_worker server graceful shutdown", addr);
+        let handle = self.hyper_runtime.handle().clone();
+        let svc_handle = thread::spawn(move || {
+            handle.block_on(async move {
+                tokio::select! {
+                    _ = notify.notified() => {
+                        info!("{} cloud_worker server shutdown", addr);
+                    }
+                    res = server => {
+                        if let Err(e) = res {
+                            error!("{} cloud_worker server error: {:?}", addr, e);
+                        } else {
+                            info!("{} cloud_worker server graceful shutdown", addr);
+                        }
                     }
                 }
-            }
+            })
         });
         self.svc_handle = Some(svc_handle);
     }
@@ -504,7 +535,7 @@ impl CloudWorker {
     pub fn shutdown(mut self) {
         if let Some(handle) = self.svc_handle.take() {
             self.notify.notify_waiters();
-            self.hyper_runtime.block_on(async { handle.await.unwrap() })
+            handle.join().unwrap();
         }
     }
 }
@@ -700,6 +731,8 @@ pub struct Config {
     /// Enable columnar reader. Default is false.
     pub read_columnar: bool,
 
+    pub memory_upper_threshold: AbsoluteOrPercentSize,
+
     // Embedded configurations must be placed at the end of the struct.
     // Otherwise, it will fail to serialize to toml.
     pub pd: pd_client::Config,
@@ -717,6 +750,7 @@ pub struct Config {
 
     pub local_gc: LocalGcConfig,
     pub replication_worker: ReplicationWorkerConfig,
+    pub memory: MemoryConfig,
     // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
     // config will meet the "ValueAfterTable" error.
     // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
@@ -754,8 +788,10 @@ impl Default for Config {
             push_metrics_addr: String::default(),
             push_metrics_interval: ReadableDuration::secs(30),
             read_columnar: false,
+            memory_upper_threshold: AbsoluteOrPercentSize::Percent(80.0),
             local_gc: LocalGcConfig::default(),
             replication_worker: ReplicationWorkerConfig::default(),
+            memory: Default::default(),
         }
     }
 }
@@ -769,21 +805,21 @@ impl Config {
             dfs: self.dfs.clone(),
             tolerate_err,
             skip_keyspace_meta: false,
+            timeout: self.native_br.instant_backup_timeout / 2,
         }
     }
     pub fn to_restore_config(&self) -> RestoreConfig {
+        let tolerate_err = usize::from(self.native_br.restore_tolerate_err);
         RestoreConfig {
             pd: self.pd.clone(),
             security: self.security.clone(),
             dfs: self.dfs.clone(),
-            // resolve_lock is to solve the Async Commit locks. Async Commit is not supported
-            // for now. TODO: Change it to false when Async Commit is enabled, and impl resolve
-            // locks in restore_keyspace.
-            skip_resolve_lock: true,
             timeout_wait_flush: self.native_br.restore_timeout_wait_flush,
             timeout_restore_snapshot: self.native_br.restore_timeout_restore_snapshot,
             timeout_fetch_wal: self.native_br.restore_timeout_fetch_wal,
             max_retry: self.native_br.restore_max_retry,
+            tolerate_err,
+            coarse_split_regions_factor: self.native_br.restore_coarse_split_regions_factor,
             ..Default::default()
         }
     }

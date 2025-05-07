@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::{ApiV2, KeyMode, KvFormat};
+use api_version::{api_v2::DEFAULT_KEYSPACE_ID, ApiV2, KeyMode, KvFormat};
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};
 use dashmap::DashMap;
@@ -41,12 +41,13 @@ use tikv_client::{BoundRange, Key, KvPair, TransactionOptions, Value};
 use tikv_util::{box_err, config::ReadableDuration, debug, error, info, warn};
 
 use crate::{
-    error::{Error, Result},
+    error::{Error, Error::SchemaError, Result},
     get_all_stores_except_tiflash,
     server::Context,
 };
 
 const DEFAULT_TIMEOUT: ReadableDuration = ReadableDuration::secs(5);
+const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 32 * 1024 * 1024; // 32MB
 const KEYSPACE_REFRESH_INTERVAL: ReadableDuration = ReadableDuration::secs(30);
 const SCHEMA_REFRESH_THRESHOLD: u64 = 256 * 1024 * 1024;
 
@@ -318,7 +319,8 @@ impl SchemaManager {
         endpoints: &[String],
     ) -> Self {
         let runtime = ctx.s3fs.get_runtime();
-        let mut client_config = tikv_client::Config::default();
+        let mut client_config = tikv_client::Config::default()
+            .with_grpc_max_decoding_message_size(DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE);
         if !security_config.ca_path.is_empty()
             || !security_config.cert_path.is_empty()
             || !security_config.key_path.is_empty()
@@ -427,7 +429,9 @@ impl SchemaManager {
         for (&keyspace_id, keyspace_shard_stats) in keyspace_stats.iter().filter(|(_, v)| {
             v.iter().map(|s| s.total_size).sum::<u64>() > self.config.schema_refresh_threshold
         }) {
-            if !self.in_whitelist(keyspace_id) {
+            // Skip the default keyspace. The tikv-client not support the default keyspace
+            // with ApiV2NoPrefixCodec.
+            if !self.in_whitelist(keyspace_id) || keyspace_id == DEFAULT_KEYSPACE_ID {
                 continue;
             }
             // 1. Try to read schema file from local.
@@ -533,13 +537,24 @@ impl SchemaManager {
                 .map(|schema_file| schema_file.tables_with_storage_class());
             // If the old specified storage class becomes unspecified, the storage class is
             // removed from the schema file.
-            let need_update_schema = table_infos.iter().any(|ti| {
-                ti.with_required_changes()
+            let sc_need_update_schema = table_infos.iter().any(|ti| {
+                ti.with_storage_class()
                     || old_storage_class_tables
                         .as_ref()
                         .is_some_and(|tables| tables.contains(&ti.id))
             });
-            if local_schema_file.is_some() && !need_update_schema {
+            let columnar_need_update_schema = table_infos.iter().any(|ti| {
+                // local schema file not exist, need to update.
+                if local_schema_file.is_none() {
+                    return true;
+                }
+                // If ti has columnar or schema has columnar, need to update.
+                let local_schema = local_schema_file.as_ref().unwrap().get_table(ti.id);
+                ti.with_columnar() || local_schema.map(|s| s.with_columnar()).unwrap_or_default()
+            });
+
+            if local_schema_file.is_some() && !sc_need_update_schema && !columnar_need_update_schema
+            {
                 debug!("{}: schema has no required changes, skip", keyspace_id;
                     "schema_version" => schema_version, "tables" => ?table_infos, "old_sc_tables" => ?old_storage_class_tables);
                 self.meta_file
@@ -558,7 +573,14 @@ impl SchemaManager {
                 "schema_restore_ver" => schema_restore_version,
                 "table_infos" => table_infos.len());
             // 3. Build the schema file and upload to S3.
-            let schemas = self.build_new_schema(local_schema_file.as_ref(), table_infos);
+            let schemas = match self.build_new_schema(local_schema_file.as_ref(), table_infos) {
+                Ok(schema) => schema,
+                Err(err) => {
+                    // TODO: report metrics and alarm.
+                    error!("{}: build new schema failed", keyspace_id; "err" => ?err);
+                    continue;
+                }
+            };
             debug!("{}: build new schema", keyspace_id; "schemas" => ?schemas, "cur_schema_ver" => ?cur_schema_version, "schema_ver" => schema_version);
             if schemas.is_none() {
                 self.meta_file
@@ -748,7 +770,7 @@ impl SchemaManager {
         &self,
         local_schema_file: Option<&SchemaFile>,
         table_infos: Vec<TableInfo>,
-    ) -> Option<Vec<Schema>> {
+    ) -> Result<Option<Vec<Schema>>> {
         // 3. Build the schema file and upload to S3.
         let mut schemas = if let Some(schema_file) = local_schema_file {
             Vec::with_capacity(table_infos.len() + schema_file.schema_count())
@@ -761,21 +783,24 @@ impl SchemaManager {
                 to_be_removed.push(ti.id);
                 continue;
             }
-            schemas.push(table_info_to_schema(&ti));
+            schemas.push(table_info_to_schema(&ti).map_err(|err| {
+                error!("convert table info to schema failed"; "err" => ?err, "table" => ?ti);
+                SchemaError(format!("{err:?}"))
+            })?);
         }
 
         if let Some(schema_file) = &local_schema_file {
             // Check if the schemas contains in schema file to avoid useless update.
             if schema_file.contains(&schemas) && !schema_file.has_overlap_ids(&to_be_removed) {
                 // The schema has no change or not relevant, skip.
-                return None;
+                return Ok(None);
             }
 
             // Merge schemas in file to build the new one.
             let base = schema_file.export_schemas();
             schemas = merge_schema_diffs(base, schemas, &to_be_removed);
         }
-        Some(schemas)
+        Ok(Some(schemas))
     }
 }
 
@@ -788,7 +813,7 @@ fn table_info_to_partition_sc(ti: &TableInfo) -> Option<Vec<(i64, StorageClass)>
     })
 }
 
-fn table_info_to_schema(ti: &TableInfo) -> Schema {
+fn table_info_to_schema(ti: &TableInfo) -> Result<Schema> {
     let mut builder = SchemaBufBuilder::new(ti.id);
     builder
         .storage_class(ti.storage_class())
@@ -806,8 +831,8 @@ fn table_info_to_schema(ti: &TableInfo) -> Schema {
             }
         }
         let pk_col_ids: Vec<i64> = ti_pk_cols.iter().map(|c| c.id).collect();
-        let pk_cols = convert_column_infos_to_tipb(&ti_pk_cols, ti.pk_is_handle);
-        let mut columns = convert_column_infos_to_tipb(ti.cols.as_ref().unwrap(), ti.pk_is_handle);
+        let pk_cols = convert_column_infos_to_tipb(&ti_pk_cols, ti.pk_is_handle)?;
+        let mut columns = convert_column_infos_to_tipb(ti.cols.as_ref().unwrap(), ti.pk_is_handle)?;
         columns.retain(|c| !pk_col_ids.contains(&c.get_column_id()));
         if !ti.pk_is_handle {
             // make sure the common handle columns are ordered by offset.
@@ -833,7 +858,7 @@ fn table_info_to_schema(ti: &TableInfo) -> Schema {
         );
     }
 
-    builder.build().into()
+    Ok(builder.build().into())
 }
 
 #[derive(Default, Deserialize)]
@@ -874,7 +899,7 @@ impl SchemaManagerCore {
             });
         let meta_file_path = config.dir.join(META_FILE_NAME);
         let meta_file = if meta_file_path.exists() {
-            MetaFile::open(LocalFile::open(0, meta_file_path.as_path(), false).unwrap()).unwrap()
+            MetaFile::open(LocalFile::open(0, meta_file_path, None, false).unwrap()).unwrap()
         } else {
             MetaFile::new()
         };
@@ -932,6 +957,8 @@ impl SchemaManagerCore {
     }
 }
 
+const SCAN_BATCH_SIZE: u32 = 4096;
+
 #[async_trait]
 impl schema::KvScanner for SchemaManager {
     async fn scan(
@@ -948,14 +975,13 @@ impl schema::KvScanner for SchemaManager {
             .txn_client
             .snapshot(start_ts, TransactionOptions::new_pessimistic());
 
-        const BATCH_SIZE: u32 = 10240;
         let mut pairs = Vec::new();
         let mut current_key = start.to_vec();
 
         loop {
             let scan_range: BoundRange = (current_key.clone()..end.to_vec()).into();
             let batch: Vec<KvPair> = snapshot
-                .scan(scan_range, BATCH_SIZE)
+                .scan(scan_range, SCAN_BATCH_SIZE)
                 .await
                 .map_err(|e| e.to_string())?
                 .collect();
@@ -970,7 +996,7 @@ impl schema::KvScanner for SchemaManager {
             for KvPair(key, val) in batch {
                 pairs.push((key.into(), val));
             }
-            if batch_len < BATCH_SIZE as usize {
+            if batch_len < SCAN_BATCH_SIZE as usize {
                 // end of scan, no need to continue
                 break;
             }
@@ -1120,7 +1146,8 @@ fn read_schema_file_from_local<P: AsRef<Path>>(
     };
 
     let file_path = dir.join(format!("{:016x}.schema", file_id));
-    let local_file = Arc::new(LocalFile::open(file_id, file_path.as_path(), false)?);
+    let fd = Arc::new(fs::File::open(file_path.as_path())?);
+    let local_file = Arc::new(LocalFile::from_file(file_id, file_path, fd)?);
     let file = SchemaFile::open(local_file)?;
     Ok(Some(file))
 }
@@ -1321,7 +1348,7 @@ mod tests {
         let data = meta.write();
         write_meta_file_to_local(&dir, Bytes::from(data)).unwrap();
         let meta_file_path = dir.as_ref().join(META_FILE_NAME);
-        let meta_file = LocalFile::open(0, &meta_file_path, false).unwrap();
+        let meta_file = LocalFile::open(0, meta_file_path, None, false).unwrap();
         let read_meta = MetaFile::open(meta_file).unwrap();
         for i in 1..100 {
             let (file_id, schema_version) = read_meta.get_latest_file(i).unwrap();

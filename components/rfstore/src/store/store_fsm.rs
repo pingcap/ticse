@@ -45,7 +45,7 @@ use tikv_util::{
     codec::bytes::encode_bytes,
     config::VersionTrack,
     debug, error, info,
-    mpsc::Receiver,
+    mpsc::{Receiver, Sender},
     store::{find_peer, is_learner},
     sys::thread::StdThreadBuildWrapper,
     warn,
@@ -105,6 +105,7 @@ impl RaftBatchSystem {
         cfg: Arc<VersionTrack<Config>>,
         engines: Engines,
         trans: Box<dyn Transport>,
+        trans_idle: Box<dyn Transport>,
         pd_client: Arc<dyn PdClient>,
         pd_worker: LazyWorker<PdTask>,
         mut store_meta: StoreMeta,
@@ -154,6 +155,7 @@ impl RaftBatchSystem {
             readers: store_meta.readers.clone(),
             router: self.router.clone(),
             trans,
+            trans_idle,
             pd_scheduler,
             gc_scheduler,
             schema_scheduler,
@@ -171,7 +173,8 @@ impl RaftBatchSystem {
                 .insert(peer_fsm.region_id(), ReadDelegate::from_peer(peer));
         }
         let mut region_ids = Vec::with_capacity(region_peers.len());
-        let mut store_ctx = StoreContext::new(RaftContext::new(ctx.clone()), store_meta);
+        let mut store_ctx =
+            StoreContext::new(RaftContext::new(ctx.clone(), WorkerType::Main), store_meta);
         let mut store_fsm = self.store_fsm.take().unwrap();
         for peer in region_peers.drain(..) {
             region_ids.push(peer.peer.region_id);
@@ -435,7 +438,6 @@ impl RegionMap {
     fn get_overlap_regions(&mut self, new_region: &Region) -> Option<Vec<(u64, Vec<u8>)>> {
         let start_key = raw_start_key(new_region);
         let end_key = raw_end_key(new_region);
-        let new_version = new_region.get_region_epoch().get_version();
         let mut regions = vec![];
         let mut outdated_keys = vec![];
         for (range_end_key, region_id) in self.region_ranges.range((Excluded(start_key), Unbounded))
@@ -445,16 +447,12 @@ impl RegionMap {
                 outdated_keys.push(range_end_key.clone());
                 continue;
             }
-            let region = self.regions.get(region_id).unwrap();
+            let region = region.unwrap();
             let region_start_key = raw_start_key(region);
             if region_start_key >= end_key {
                 break;
             }
-            if region.get_region_epoch().get_version() >= new_version {
-                warn!(
-                    "region {:?} overlap {:?} has newer epoch version",
-                    new_region, region
-                );
+            if Self::current_region_is_newer(region, new_region) {
                 return None;
             }
             let raw_end_key = raw_end_key(region);
@@ -464,6 +462,32 @@ impl RegionMap {
             self.region_ranges.remove(&outdated_key);
         }
         Some(regions)
+    }
+
+    fn current_region_is_newer(current_region: &Region, new_region: &Region) -> bool {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let current_epoch = current_region.get_region_epoch();
+        let new_epoch = new_region.get_region_epoch();
+        match current_epoch.version.cmp(&new_epoch.version) {
+            Greater => {
+                warn!(
+                    "region {:?} overlap {:?} has newer epoch version",
+                    new_region, current_region
+                );
+                true
+            }
+            Equal => {
+                if current_epoch.conf_ver >= new_epoch.conf_ver {
+                    warn!(
+                        "region {:?} overlap {:?} has newer or equal conf_ver",
+                        new_region, current_region
+                    );
+                }
+                // Return true to indicate that the current region do not need to be removed.
+                true
+            }
+            Less => false,
+        }
     }
 
     pub fn remove(&mut self, region_id: u64) {
@@ -542,6 +566,7 @@ pub(crate) struct GlobalContext {
     pub(crate) readers: Arc<dashmap::DashMap<u64, ReadDelegate>>,
     pub(crate) router: RaftRouter,
     pub(crate) trans: Box<dyn Transport>,
+    pub(crate) trans_idle: Box<dyn Transport>,
     pub(crate) pd_scheduler: Scheduler<PdTask>,
     pub(crate) gc_scheduler: Scheduler<GcTask>,
     pub(crate) schema_scheduler: Scheduler<SchemaTask>,
@@ -564,6 +589,15 @@ pub(crate) struct RaftContext {
     pub(crate) current_time: Option<Timespec>,
     pub(crate) raft_metrics: RaftMetrics,
     pub(crate) cfg: Config,
+    pub(crate) worker_type: WorkerType,
+    pub(crate) pending_idles: Vec<u64>,
+}
+
+#[derive(PartialEq)]
+pub(crate) enum WorkerType {
+    Main,
+    Idle,
+    Aux,
 }
 
 // There is only one StoreContext owned by the main raft worker.
@@ -571,6 +605,8 @@ pub(crate) struct StoreContext {
     pub(crate) raft_ctx: RaftContext,
     pub(crate) peers: Vec<HashMap<u64, PeerStates>>,
     pub(crate) store_meta: StoreMeta,
+    pub(crate) idle_regions: HashSet<u64>,
+    pub(crate) idle_sender: Option<Sender<(u64, Box<PeerMsg>)>>,
 }
 
 pub(crate) const PEER_SEGMENTS: usize = 128;
@@ -581,6 +617,8 @@ impl StoreContext {
             raft_ctx,
             peers: vec![HashMap::new(); PEER_SEGMENTS],
             store_meta,
+            idle_regions: HashSet::new(),
+            idle_sender: None,
         }
     }
 
@@ -625,7 +663,7 @@ impl DerefMut for StoreContext {
 }
 
 impl RaftContext {
-    pub(crate) fn new(global: GlobalContext) -> Self {
+    pub(crate) fn new(global: GlobalContext, worker_type: WorkerType) -> Self {
         let cfg = global.cfg.value().clone();
         Self {
             global,
@@ -636,6 +674,8 @@ impl RaftContext {
             current_time: None,
             raft_metrics: RaftMetrics::new(false),
             cfg,
+            pending_idles: vec![],
+            worker_type,
         }
     }
 
@@ -746,6 +786,18 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     pub(crate) fn handle_msg(&mut self, msg: StoreMsg) -> Option<u64> {
+        if let Some(region_id) = self.need_wake_up_idle(&msg) {
+            // For idle regions, we can not handle the message directly.
+            // By sending PeerMsg::StoreMsgForWakeup to the idle worker, the region
+            // will be woke up. Then in the main worker the store message will be sent
+            // again.
+            let wake_up_msg = PeerMsg::StoreMsgForWakeUp(msg);
+            let idle_sender = self.ctx.idle_sender.as_ref().unwrap();
+            idle_sender
+                .send((region_id, Box::new(wake_up_msg)))
+                .unwrap();
+            return None;
+        }
         let mut apply_region = None;
         match msg {
             StoreMsg::Tick => self.on_tick(),
@@ -803,6 +855,18 @@ impl<'a> StoreMsgHandler<'a> {
             }
         }
         apply_region
+    }
+
+    fn need_wake_up_idle(&mut self, msg: &StoreMsg) -> Option<u64> {
+        match msg {
+            StoreMsg::SnapshotReady(region_id) => Some(*region_id),
+            StoreMsg::ApplyResult { region_id, .. } => Some(*region_id),
+            StoreMsg::DependentsEmpty(region_id) => Some(*region_id),
+            StoreMsg::PrepareMerge { region_id, .. } => Some(*region_id),
+            StoreMsg::CheckMerge(region_id) => Some(*region_id),
+            _ => None,
+        }
+        .filter(|id| self.ctx.idle_regions.contains(id))
     }
 
     fn on_tick(&mut self) {
@@ -914,7 +978,11 @@ impl<'a> StoreMsgHandler<'a> {
         );
         self.store.last_unreachable_report.insert(store_id, now);
         for (id, region) in &self.ctx.store_meta.region_map.regions {
-            if region.get_peers().iter().any(|p| p.store_id == store_id) {
+            // Skip sending unreachable to idle peers because it is expensive to wake up
+            // all the idle peers and not sending explicit unreachable doesn't break raft.
+            if !self.ctx.idle_regions.contains(id)
+                && region.get_peers().iter().any(|p| p.store_id == store_id)
+            {
                 self.ctx.global.router.report_unreachable(*id, store_id);
             }
         }
@@ -1950,11 +2018,54 @@ impl<'a> StoreMsgHandler<'a> {
         );
 
         if is_leader {
+            let tag = peer_fsm.peer.tag();
             peer_fsm.peer.heartbeat_pd(self.ctx);
             info!(
                 "{} store_fsm::on_restore_shard_result: notify pd, peer_id: {}",
                 tag,
                 peer_fsm.peer_id(),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_current_region_is_newer() {
+        // (current: (ver, conf_ver), new: (ver, conf_ver), expect)
+        let cases = vec![
+            ((2080, 74240), (2081, 74240), (false, true)),
+            ((100, 1001), (100, 1000), (true, true)), // Consider newer when version is equal.
+            ((100, 1000), (100, 1000), (true, true)),
+        ];
+
+        for (current, new, expect) in cases {
+            let current_epoch = metapb::RegionEpoch {
+                version: current.0,
+                conf_ver: current.1,
+                ..Default::default()
+            };
+            let mut current_region = metapb::Region::new();
+            current_region.set_region_epoch(current_epoch);
+
+            let new_epoch = metapb::RegionEpoch {
+                version: new.0,
+                conf_ver: new.1,
+                ..Default::default()
+            };
+            let mut new_region = metapb::Region::new();
+            new_region.set_region_epoch(new_epoch);
+
+            assert_eq!(
+                RegionMap::current_region_is_newer(&current_region, &new_region),
+                expect.0,
+            );
+            assert_eq!(
+                RegionMap::current_region_is_newer(&new_region, &current_region),
+                expect.1,
             );
         }
     }

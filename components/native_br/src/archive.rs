@@ -1,15 +1,11 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::{HashMap, HashSet},
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
-};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use bstr::ByteSlice;
 use bytes::{Buf, BufMut, Bytes};
 use chrono::NaiveDate;
+use collections::{HashMap, HashSet};
 use engine_traits::GetObjectOptions;
 use kvengine::dfs::{self, DFSConfig, Dfs, FileType, Options, S3Fs, STORAGE_CLASS_GLACIER_IR};
 use pd_client::PdClient;
@@ -188,14 +184,7 @@ pub const ARCHIVE_INDEX_FORMAT_V2: u32 = 2;
 pub fn archive_with_cfg(config: ArchiveConfig) -> Result<()> {
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
     let dfs_conf = config.dfs.clone();
-    let s3fs = Arc::new(S3Fs::new(
-        dfs_conf.prefix,
-        dfs_conf.s3_endpoint,
-        dfs_conf.s3_key_id,
-        dfs_conf.s3_secret_key,
-        dfs_conf.s3_region,
-        dfs_conf.s3_bucket,
-    ));
+    let s3fs = Arc::new(S3Fs::new_from_config(dfs_conf));
     let expiration_date = NaiveDate::parse_from_str(
         config.expiration_date.as_str(),
         INCREMENTAL_BACKUP_FOLDER_FORMAT,
@@ -219,6 +208,7 @@ pub fn archive_with_cfg(config: ArchiveConfig) -> Result<()> {
         begin_archive_date,
         end_archive_date,
     )
+    .map(|_| ())
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
@@ -236,6 +226,7 @@ pub struct ArchiveConfig {
     pub store_concurrency: usize,
     pub skip_no_meta_days: usize,
     pub skip_shards: Option<HashSet<u64>>,
+    pub skip_keyspace_names: Option<HashSet<String>>,
     pub dry_run: bool,
     pub fetch_wal_timeout: Duration,
 }
@@ -256,6 +247,7 @@ impl ArchiveConfig {
             store_concurrency: RESTORE_RFENGINE_CONCURRENCY,
             skip_no_meta_days: 0,
             skip_shards: None,
+            skip_keyspace_names: None,
             dry_run: true,
             fetch_wal_timeout: Duration::from_secs(600), // 10 minutes
         }
@@ -275,14 +267,21 @@ pub struct ArchiveBackup {
     pub date: NaiveDate,
     pub meta_data: Bytes,
     pub files: HashMap<u64, FileType>,
+    pub shards_count: usize,
 }
 
 impl ArchiveBackup {
-    pub fn new(date: NaiveDate, meta_data: Bytes, files: HashMap<u64, FileType>) -> Self {
+    pub fn new(
+        date: NaiveDate,
+        meta_data: Bytes,
+        files: HashMap<u64, FileType>,
+        shards_count: usize,
+    ) -> Self {
         Self {
             date,
             meta_data,
             files,
+            shards_count,
         }
     }
 }
@@ -293,8 +292,49 @@ pub fn archive_cluster_backup(
     s3fs: Arc<S3Fs>,
     begin_archive_date: NaiveDate,
     end_archive_date: NaiveDate,
-) -> Result<()> {
+) -> Result<usize> /* latest archived shards count */ {
     let cluster_id = pd_client.get_cluster_id()?;
+
+    let skip_keyspace_ids = if let Some(skip_keyspace_names) = &config.skip_keyspace_names {
+        let mut skip_keyspace_ids: HashSet<u32> = HashSet::default();
+        for keyspace_name in skip_keyspace_names.iter() {
+            match pd_client.load_keyspace(keyspace_name.clone()) {
+                Err(e) if pd_client::grpc_error_is_unimplemented(&e) => {
+                    warn!(
+                        "load_keyspace is unimplemented";
+                        "err" => ?e,
+                    );
+                    break;
+                }
+                Err(e) => {
+                    warn!(
+                        "get keyspace meta failed";
+                        "keyspace_name" => keyspace_name,
+                        "err" => ?e,
+                    );
+                    return Err(Error::PdError(e));
+                }
+                Ok(keyspace_meta) => {
+                    if keyspace_meta.id > 0 {
+                        info!(
+                            "get keyspace id by name";
+                            "keyspace_name" => keyspace_name,
+                            "keyspace_id" => keyspace_meta.id,
+                        );
+                        skip_keyspace_ids.insert(keyspace_meta.id);
+                    }
+                }
+            }
+        }
+        if !skip_keyspace_ids.is_empty() {
+            Some(skip_keyspace_ids)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let mut backup_date = match get_latest_archive_date(&s3fs, &begin_archive_date) {
         Ok(latest_archive_date) => latest_archive_date
             .checked_add_days(chrono::Days::new(1))
@@ -332,6 +372,7 @@ pub fn archive_cluster_backup(
             cluster_id,
             path.clone(),
             backup_date,
+            skip_keyspace_ids.clone(),
             old,
         )?;
         old = Some(new);
@@ -346,7 +387,8 @@ pub fn archive_cluster_backup(
         }
         backup_date += chrono::Duration::days(1);
     }
-    Ok(())
+    let shards_count = old.map(|a| a.shards_count).unwrap_or_default();
+    Ok(shards_count)
 }
 
 fn archive_backup_files(
@@ -356,6 +398,7 @@ fn archive_backup_files(
     cluster_id: u64,
     path: PathBuf,
     backup_date: NaiveDate,
+    skip_keyspace_ids: Option<HashSet<u32>>,
     old: Option<ArchiveBackup>,
 ) -> Result<ArchiveBackup> {
     let runtime = s3fs.get_runtime();
@@ -371,13 +414,14 @@ fn archive_backup_files(
     let (meta_file_data, cluster_backup) =
         get_cluster_backup_file_and_meta(&s3fs, file_name.clone())
             .map_err(|e| Error::DfsError(e))?;
-    let files = get_cluster_backup_files(
+    let (files, shards_count) = get_cluster_backup_files_and_shards_count(
         pd_client.clone(),
         s3fs.clone(),
         cluster_id,
         file_name,
         cluster_backup,
         config.skip_shards.clone(),
+        skip_keyspace_ids,
         path,
         config.security.clone(),
     )?;
@@ -401,7 +445,12 @@ fn archive_backup_files(
             )));
         }
     }
-    Ok(ArchiveBackup::new(backup_date, meta_file_data, files))
+    Ok(ArchiveBackup::new(
+        backup_date,
+        meta_file_data,
+        files,
+        shards_count,
+    ))
 }
 
 fn write_archive_packages_and_index(
@@ -493,16 +542,20 @@ fn get_sorted_deleted_files(
     deleted
 }
 
-fn get_cluster_backup_files(
+fn get_cluster_backup_files_and_shards_count(
     pd_client: Arc<dyn PdClient>,
     s3fs: Arc<S3Fs>,
     cluster_id: u64,
     backup_name: String,
     cluster_backup: ClusterBackupMeta,
     skip_shards: Option<HashSet<u64>>,
+    skip_keyspace_ids: Option<HashSet<u32>>,
     path: PathBuf,
     security_conf: SecurityConfig,
-) -> Result<HashMap<u64, FileType>> {
+) -> Result<(
+    HashMap<u64, FileType>, // all files
+    usize,                  // shards count
+)> {
     if cluster_backup.cluster_id != cluster_id {
         return Err(Error::ArchiveError(format!(
             "cluster id not match, pd cluster id {}, meta cluster id {}",
@@ -535,7 +588,7 @@ fn get_cluster_backup_files(
     )?;
     let all_files = HashMap::from_iter(
         cluster
-            .get_all_shard_files(skip_shards)
+            .get_all_shard_files(skip_shards, skip_keyspace_ids)
             .into_iter()
             .map(|f| (f.id, f.ftype)),
     );
@@ -548,7 +601,7 @@ fn get_cluster_backup_files(
         all_files.len(),
         start_time.saturating_elapsed()
     );
-    Ok(all_files)
+    Ok((all_files, shards_count))
 }
 
 /// Return full path of daily incremental backups in S3.
@@ -1363,7 +1416,7 @@ impl ArchiveReader {
         }
         let mut meta_archive_address: Option<ArchiveAddress> = None;
         let mut store_metas: Vec<StoreMeta> = Vec::new();
-        let mut archive_addresses: HashMap<u64, ArchiveAddress> = HashMap::new();
+        let mut archive_addresses: HashMap<u64, ArchiveAddress> = HashMap::default();
         for index_key in index_keys {
             let date = parse_index_date(&index_key.clone());
             let (archive_index, _) = get_archive_index(&s3fs, date.clone())?;
@@ -1595,6 +1648,7 @@ mod tests {
     use std::sync::Arc;
 
     use bytes::Bytes;
+    use kvengine::dfs::DFSConnOptions;
     use protobuf::Message;
     use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
     use test_cloud_server::oss::ObjectStorageService;
@@ -1624,6 +1678,7 @@ mod tests {
             "admin".to_string(),
             "local".to_string(),
             "bkt".to_string(),
+            DFSConnOptions::default(),
         ));
         let get_file_id = |i: u64| i;
         let get_file_data =
@@ -1760,6 +1815,7 @@ mod tests {
             "admin".to_string(),
             "local".to_string(),
             "bkt".to_string(),
+            DFSConnOptions::default(),
         ));
         let first_date = chrono::Utc::now().date_naive() - chrono::Duration::days(NUM_DATES as i64);
         let get_date = |j: u64| first_date + chrono::Duration::days(j as i64);
@@ -1893,6 +1949,7 @@ mod tests {
             "admin".to_string(),
             "local".to_string(),
             "bkt".to_string(),
+            DFSConnOptions::default(),
         ));
         let first_date = chrono::Utc::now().date_naive() - chrono::Duration::days(NUM_INDEXES);
         let get_date = |i: i64| first_date + chrono::Duration::days(i);

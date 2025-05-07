@@ -16,9 +16,11 @@ use bytes::{Buf, BufMut, Bytes};
 use encryption::{DecrypterReader, EncrypterWriter, Iv};
 use http::Request;
 use hyper::Body;
+use keys::next_key;
 use kvengine::{
     dfs::Options,
     table::{sstable::Builder, InnerKey, Value},
+    table_id::encode_table_prefix_key,
     util::new_table_create_pb,
     IdVer, ShardTag, UserMeta, WRITE_CF, WRITE_CF_BOTTOM_LEVEL,
 };
@@ -27,6 +29,9 @@ use pd_client::PdClient;
 use protobuf::Message;
 use rfengine::compress_lz4;
 use rfstore::store::{raw_end_key, raw_start_key};
+use tidb_query_datatype::codec::table::{
+    decode_table_id, ID_LEN, INDEX_PREFIX_SEP, RECORD_PREFIX_SEP, TABLE_PREFIX_KEY_LEN,
+};
 use tikv_util::{
     box_err,
     codec::bytes::{decode_bytes, encode_bytes},
@@ -214,16 +219,12 @@ impl KvPairsWorker {
                             "{} worker-{} error: {:?}",
                             self.task_ctx.task_id, self.worker_id, err
                         ));
-                        if self.l0_file_idx
-                            > self.flush_file_errs.len()
-                                + self.l0_file_metas.len()
-                                + self.unhandled_flush_files.len()
-                        {
-                            let recv_count = self.l0_file_idx
-                                - self.l0_file_metas.len()
-                                - self.flush_file_errs.len()
-                                - self.unhandled_flush_files.len();
-                            let _ = self.recv_flush_file(recv_count);
+                        let recv_count = self.l0_file_idx
+                            - self.flush_file_errs.len()
+                            - self.l0_file_metas.len()
+                            - self.unhandled_flush_files.len();
+                        if recv_count > 0 {
+                            let _ = self.recv_flush_files(recv_count);
                         }
                     }
                 }
@@ -420,10 +421,12 @@ impl KvPairsWorker {
                     + self.unhandled_flush_files.len()
                     + self.flush_file_concurrency
             {
-                self.recv_flush_file(1)?;
+                self.recv_flush_files(1)?;
+                // handle received flush files
+                self.handle_flush_files()?;
             }
         }
-        self.try_recv_flush_file()
+        self.try_recv_flush_files()
     }
 
     fn l0_file_path(&self, file_idx: usize) -> PathBuf {
@@ -434,7 +437,7 @@ impl KvPairsWorker {
         self.l1_data_dir.join(format!("l1_kv_pairs_{}", file_idx))
     }
 
-    fn try_recv_flush_file(&mut self) -> Result<()> {
+    fn try_recv_flush_files(&mut self) -> Result<()> {
         while let Ok(flush_file_result) = self.file_rx.try_recv() {
             match flush_file_result {
                 Ok(flush_file) => {
@@ -536,7 +539,7 @@ impl KvPairsWorker {
                 let result = if self.l0_file_idx < flush_file_count {
                     self.flush()
                 } else {
-                    self.try_recv_flush_file()
+                    self.try_recv_flush_files()
                 };
                 if let Err(err) = result {
                     error!(
@@ -554,16 +557,12 @@ impl KvPairsWorker {
                         error: self.scheduler.error_msg(),
                     };
                     cb(FlushStates::FlushResult { flush_result });
-                    if self.l0_file_idx
-                        > self.flush_file_errs.len()
-                            + self.l0_file_metas.len()
-                            + self.unhandled_flush_files.len()
-                    {
-                        let recv_count = self.l0_file_idx
-                            - self.flush_file_errs.len()
-                            - self.l0_file_metas.len()
-                            - self.unhandled_flush_files.len();
-                        let _ = self.recv_flush_file(recv_count);
+                    let recv_count = self.l0_file_idx
+                        - self.flush_file_errs.len()
+                        - self.l0_file_metas.len()
+                        - self.unhandled_flush_files.len();
+                    if recv_count > 0 {
+                        let _ = self.recv_flush_files(recv_count);
                     }
                     return;
                 }
@@ -606,10 +605,10 @@ impl KvPairsWorker {
             self.flush_mem_buf();
         }
 
-        self.try_recv_flush_file()
+        self.try_recv_flush_files()
     }
 
-    fn recv_flush_file(&mut self, mut recv_count: usize) -> Result<()> {
+    fn recv_flush_files(&mut self, mut recv_count: usize) -> Result<()> {
         while recv_count != 0 {
             match self.file_rx.recv().unwrap() {
                 Ok(flush_file) => {
@@ -624,7 +623,7 @@ impl KvPairsWorker {
         if !self.flush_file_errs.is_empty() {
             return Err(self.flush_file_errs.pop().unwrap());
         }
-        self.handle_flush_files()
+        Ok(())
     }
 
     fn collect_file_metas(
@@ -643,19 +642,28 @@ impl KvPairsWorker {
             return Err(Error::Canceled);
         }
 
-        if !self.kv_pairs.is_empty() || self.l0_file_metas.len() < self.l0_file_idx {
-            error!(
-                "{} worker-{} has {} not yet flushed kv pairs, {} unhandled files",
+        if !self.kv_pairs.is_empty() {
+            warn!(
+                "{} worker-{} has unflushed kv pairs: {} in memory, skip them",
                 self.task_ctx.task_id,
                 self.worker_id,
-                self.kv_pairs.len(),
-                self.l0_file_idx - self.l0_file_metas.len()
+                self.kv_pairs.len()
             );
-            return Err(Error::CheckError(format!(
-                "has {} not yet flushed kv pairs, {} unhandled files",
-                self.kv_pairs.len(),
-                self.l0_file_idx - self.l0_file_metas.len()
-            )));
+            self.kv_pairs.clear();
+        }
+
+        if self.l0_file_metas.len() + self.flush_file_errs.len() < self.l0_file_idx {
+            warn!(
+                "{} worker-{} has unhandled l0 files: {}, skip them",
+                self.task_ctx.task_id,
+                self.worker_id,
+                self.l0_file_idx - self.l0_file_metas.len() - self.flush_file_errs.len()
+            );
+            let recv_count = self.l0_file_idx
+                - self.l0_file_metas.len()
+                - self.flush_file_errs.len()
+                - self.unhandled_flush_files.len();
+            let _ = self.recv_flush_files(recv_count);
         }
 
         if skip_sort {
@@ -1492,12 +1500,17 @@ impl BuildingWorker {
         sst_metas.sort_by(|a, b| a.id.cmp(&b.id));
         let start = Instant::now();
         let outer_key_prefix = self.task_ctx.outer_key_prefix.to_vec();
-        let coarse_split_keys = gen_split_keys(
-            &outer_key_prefix,
-            &sst_metas,
-            self.config.coarse_split_size,
-            true,
-        );
+        let sst_groups = group_ssts_by_table_id(&sst_metas);
+        let mut coarse_split_keys = vec![];
+        for sst_group in sst_groups {
+            coarse_split_keys.extend(gen_split_keys(
+                &outer_key_prefix,
+                sst_group,
+                self.config.coarse_split_size,
+                true,
+            ));
+        }
+        coarse_split_keys.dedup();
         let new_regions_id = self.split_regions(&coarse_split_keys)?;
         let result = self.ctx.pd.scatter_regions_by_id(new_regions_id);
         if let Err(err) = result {
@@ -1514,15 +1527,10 @@ impl BuildingWorker {
             let inner_start_key = InnerKey::from_outer_key(&raw_start_key);
             let inner_end_key = InnerKey::from_outer_end_key(&raw_end_key);
             let group_ssts = get_ssts_in_range(&sst_metas, inner_start_key, inner_end_key);
-            assert!(
-                !group_ssts.is_empty(),
-                "raw start {:?}, raw end {:?}, inner start {:?}, inner end {:?}, ssts {:?}",
-                raw_start_key,
-                raw_end_key,
-                inner_start_key,
-                inner_end_key,
-                sst_metas
-            );
+            if group_ssts.is_empty() {
+                // It's possible that the range between two bound keys has no sst files.
+                continue;
+            }
             self.ingest_group(group_ssts)?;
         }
         info!(
@@ -1581,6 +1589,9 @@ impl BuildingWorker {
                 }
                 Ok(regions_id) => {
                     new_regions_id.extend_from_slice(&regions_id);
+                    LOAD_DATA_SPLIT_REGION_FAILURES_COUNTER
+                        .with_label_values(&[&self.task_ctx.task_id])
+                        .reset();
                     break;
                 }
             }
@@ -1658,6 +1669,7 @@ impl BuildingWorker {
         match err {
             Error::RegionNotFound(_)
             | Error::LeaderNotFound(_)
+            | Error::StoreDiskFull(_)
             | Error::RegionError(..)
             | Error::PdError(_)
             | Error::HyperError(_)
@@ -1692,15 +1704,21 @@ impl BuildingWorker {
             self.task_ctx.task_id, self.worker_id, regions
         );
 
+        let mut disk_full_regions = vec![];
         let mut errors = vec![];
-        let mut handle_ingest_res = |res: Result<metapb::Region>| match res {
-            Ok(region) => {
+        let mut handle_ingest_res = |(region, res): (metapb::Region, Result<()>)| match res {
+            Ok(()) => {
                 let success_start = max(region.get_start_key(), outer_first_key.as_slice());
                 let success_end = min(region.get_end_key(), outer_last_key.as_slice());
                 success_ranges.insert(success_start.to_vec(), success_end.to_vec());
                 self.scheduler.add_ingested_regions();
             }
-            Err(err) => errors.push(err),
+            Err(err) => {
+                if matches!(err, Error::StoreDiskFull(_)) {
+                    disk_full_regions.push(region.id);
+                }
+                errors.push(err);
+            }
         };
 
         let (tx, rx) = tikv_util::mpsc::unbounded();
@@ -1731,7 +1749,7 @@ impl BuildingWorker {
                     task_id, worker_id, region, leader, cs
                 );
                 let res = ingest_files_to_leader(pd_cli, cs, &region, leader).await;
-                let _ = tx.send(res.map(|_| region));
+                let _ = tx.send((region, res));
             });
             if msg_cnt < self.ingest_concurrency {
                 msg_cnt += 1;
@@ -1741,6 +1759,15 @@ impl BuildingWorker {
         }
         for _ in 0..msg_cnt {
             handle_ingest_res(rx.recv().unwrap());
+        }
+
+        if !disk_full_regions.is_empty() {
+            info!("{} worker-{} scatter regions due to disk full", self.task_ctx.task_id, self.worker_id;
+                "regions" => ?disk_full_regions);
+            if let Err(err) = self.ctx.pd.scatter_regions_by_id(disk_full_regions.clone()) {
+                warn!("{} worker-{} scatter regions failed", self.task_ctx.task_id, self.worker_id;
+                    "regions" => ?disk_full_regions, "err" => ?err);
+            }
         }
 
         if !errors.is_empty() {
@@ -1847,6 +1874,8 @@ pub async fn ingest_files_to_leader(
                 .starts_with(rfstore::errors::INGEST_OVERLAP_ERROR_TAG)
             {
                 return Err(Error::IngestOverlap(errpb.take_message()));
+            } else if errpb.has_disk_full() {
+                return Err(Error::StoreDiskFull(errpb.take_disk_full().store_id));
             } else {
                 return Err(Error::RegionError(region.get_id(), errpb));
             }
@@ -1914,6 +1943,23 @@ pub fn build_ingest_files(
     cs
 }
 
+pub fn group_ssts_by_table_id(sst_metas: &[SstMeta]) -> Vec<&[SstMeta]> {
+    let mut groups = vec![];
+    let mut start = 0;
+    let mut cur_table_id = decode_table_id(&sst_metas[0].smallest).unwrap();
+    for (i, sst_meta) in sst_metas.iter().enumerate() {
+        let table_id = decode_table_id(&sst_meta.smallest).unwrap();
+        if table_id != cur_table_id {
+            groups.push(&sst_metas[start..i]);
+            start = i;
+            cur_table_id = table_id;
+            continue;
+        }
+    }
+    groups.push(&sst_metas[start..]);
+    groups
+}
+
 pub fn gen_split_keys(
     outer_key_prefix: &[u8],
     ssts: &[SstMeta],
@@ -1921,11 +1967,18 @@ pub fn gen_split_keys(
     include_bound: bool,
 ) -> Vec<Vec<u8>> {
     let mut keys = vec![];
+    let smallest = ssts.first().unwrap().smallest.as_slice();
+    let biggest = ssts.last().unwrap().biggest.as_slice();
+    let (start_key, end_key) = calculate_bound_key(smallest, biggest).unwrap_or_else(|| {
+        warn!("failed to calculate bound key, fallback to use first and last key");
+        // split at last key so the last region will not be split by other concurrent
+        // load_data and get epoch not match error.
+        let mut last_key = ssts.last().unwrap().biggest.to_vec();
+        last_key.push(0);
+        (smallest.to_vec(), last_key)
+    });
     if include_bound {
-        keys.push(new_region_key(
-            outer_key_prefix,
-            ssts.first().unwrap().smallest.as_slice(),
-        ));
+        keys.push(new_region_key(outer_key_prefix, &start_key));
     }
     let mut size = 0;
     for sst in ssts {
@@ -1936,13 +1989,44 @@ pub fn gen_split_keys(
         size += sst.size;
     }
     if include_bound {
-        // split at last key so the last region will not be split by other concurrent
-        // load_data and get epoch not match error.
-        let mut last_key = ssts.last().unwrap().biggest.to_vec();
-        last_key.push(0);
-        keys.push(new_region_key(outer_key_prefix, last_key.as_slice()));
+        keys.push(new_region_key(outer_key_prefix, &end_key));
     }
     keys
+}
+
+fn calculate_bound_key(smallest: &[u8], biggest: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let first_table_id = decode_table_id(smallest).ok()?;
+    let last_table_id = decode_table_id(biggest).ok()?;
+    if first_table_id != last_table_id {
+        // ingest task should only contains one table.
+        return None;
+    }
+    let smallest_is_row_key = smallest[TABLE_PREFIX_KEY_LEN..].starts_with(RECORD_PREFIX_SEP);
+    let biggest_is_row_key = biggest[TABLE_PREFIX_KEY_LEN..].starts_with(RECORD_PREFIX_SEP);
+    let table_bound = (
+        encode_table_prefix_key(first_table_id).to_vec(),
+        encode_table_prefix_key(first_table_id + 1).to_vec(),
+    );
+    if smallest_is_row_key != biggest_is_row_key {
+        // ingest task should only contains row key or only contains index key.
+        return None;
+    }
+    if smallest_is_row_key {
+        return Some(table_bound);
+    }
+    // index key
+    let index_prefix_len = TABLE_PREFIX_KEY_LEN + INDEX_PREFIX_SEP.len() + ID_LEN;
+    if smallest.len() <= index_prefix_len || biggest.len() <= index_prefix_len {
+        // invalid index key.
+        return None;
+    }
+    let smallest_prefix = &smallest[..index_prefix_len];
+    let biggest_prefix = &biggest[..index_prefix_len];
+    if smallest_prefix != biggest_prefix {
+        // ingest task should only contain one index.
+        return None;
+    }
+    Some((smallest_prefix.to_vec(), next_key(smallest_prefix)))
 }
 
 pub fn new_region_key(outer_key_prefix: &[u8], raw_key: &[u8]) -> Vec<u8> {
@@ -1954,7 +2038,7 @@ pub fn new_region_key(outer_key_prefix: &[u8], raw_key: &[u8]) -> Vec<u8> {
 pub fn get_ssts_in_range(ssts: &[SstMeta], start: InnerKey<'_>, end: InnerKey<'_>) -> Vec<SstMeta> {
     let position = ssts
         .binary_search_by(|sst| InnerKey::from_inner_buf(&sst.smallest).cmp(&start))
-        .unwrap();
+        .unwrap_or_else(|not_found_pos| not_found_pos);
     let mut matched = vec![];
     for i in position..ssts.len() {
         let sst = &ssts[i];
@@ -2015,6 +2099,8 @@ pub fn verify_regions_boundary(
 
 #[cfg(test)]
 mod tests {
+    use tidb_query_datatype::codec::table::encode_row_key;
+
     use super::*;
 
     #[test]
@@ -2067,5 +2153,65 @@ mod tests {
 
         let target_key_comm_prefix = vec![b't', 128, 0, 0, 0, 0, 0, 0, 1, b'_'];
         assert_eq!(key_comm_prefix, target_key_comm_prefix);
+    }
+
+    #[test]
+    fn test_calculate_bound_key() {
+        let cases: Vec<(&[u8], &[u8], Option<(Vec<u8>, Vec<u8>)>)> = vec![
+            (b"t00000001_r00000001", b"t00000002_r00000002", None),
+            (b"t00000001_i00000004", b"t00000001_r00000001", None),
+            (b"t00000001_i00000", b"t00000001_i00000004aaa", None),
+            (b"t00000001_i00000003aaa", b"t00000001_i00000004aaa", None),
+            (
+                b"t00000001_r",
+                b"t00000001_r",
+                Some((b"t00000001".to_vec(), b"t00000002".to_vec())),
+            ),
+            (
+                b"t00000001_i00000003aba",
+                b"t00000001_i00000003abc",
+                Some((
+                    b"t00000001_i00000003".to_vec(),
+                    b"t00000001_i00000004".to_vec(),
+                )),
+            ),
+        ];
+        for (start, end, expected) in cases {
+            let start = start.to_vec();
+            let end = end.to_vec();
+            assert_eq!(calculate_bound_key(&start, &end), expected);
+        }
+    }
+
+    fn make_sst(table_id: i64, smallest: i64, biggest: i64) -> SstMeta {
+        SstMeta {
+            id: (table_id * 1000 + smallest) as u64,
+            smallest: encode_row_key(table_id, smallest),
+            biggest: encode_row_key(table_id, biggest),
+            size: 100,
+            meta_offset: 10,
+            uncompressed_size: 0,
+            keys: 10,
+        }
+    }
+
+    #[test]
+    fn test_group_ssts_by_table_id() {
+        let ssts = [
+            make_sst(1, 1, 2),
+            make_sst(1, 3, 4),
+            make_sst(2, 1, 2),
+            make_sst(2, 3, 4),
+            make_sst(2, 5, 6),
+            make_sst(5, 3, 4),
+            make_sst(6, 5, 6),
+            make_sst(6, 7, 8),
+        ];
+        let groups = group_ssts_by_table_id(&ssts);
+        assert_eq!(groups.len(), 4);
+        assert_eq!(groups[0].len(), 2);
+        assert_eq!(groups[1].len(), 3);
+        assert_eq!(groups[2].len(), 1);
+        assert_eq!(groups[3].len(), 2);
     }
 }

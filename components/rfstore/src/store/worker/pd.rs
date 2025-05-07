@@ -1,7 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    cmp,
     cmp::Ordering as CmpOrdering,
     collections::HashMap,
     fmt::{self, Display, Formatter},
@@ -508,6 +507,14 @@ impl PdRunner {
                     }
                     Ok(cfg) => {
                         if cfg.enabled {
+                            if !master_key.is_valid() {
+                                error!(
+                                    "keyspace encryption is enabled, but master key is invalid";
+                                    "region" => tag,
+                                    "keyspace_id" => keyspace_id,
+                                );
+                                return;
+                            }
                             let encryption_key = master_key.generate_encryption_key().export();
                             info!(
                                 "keyspace generate encryption key";
@@ -759,10 +766,10 @@ impl PdRunner {
             + store_info.rf_engine.get_engine_stats().disk_size;
         stats.set_used_size(used_size);
 
-        let mut available = capacity.checked_sub(used_size).unwrap_or_default();
-        // We only care about rocksdb SST file size, so we should check disk available
-        // here.
-        available = cmp::min(available, disk_stats.available_space());
+        // Note: `available + used_size` may be larger than `capacity`, when some
+        // regions are sharing the same table files.
+        let available = disk_stats.available_space();
+        store_info.kv_engine.set_available_space(available);
 
         if available == 0 {
             warn!("no available space");
@@ -818,7 +825,7 @@ impl PdRunner {
             &kv_all_shard_stats,
             store_info.kv_engine.opts.max_mem_table_size,
         );
-        let kv_engine_stats = kvengine::Engine::get_engine_stats(kv_all_shard_stats);
+        let kv_engine_stats = store_info.kv_engine.get_engine_stats(kv_all_shard_stats);
 
         store_info
             .kv_engine

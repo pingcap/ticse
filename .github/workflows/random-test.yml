@@ -13,7 +13,7 @@ concurrency:
 jobs:
   dev:
     name: Run random tests
-    runs-on: amd64
+    runs-on: [amd64, ci]
     env:
       RUSTFLAGS: -Dwarnings
       FAIL_POINT: "1"
@@ -58,4 +58,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: run.log
-          path: ${{ runner.temp }}/run.log
+          path: ${{ runner.temp }}/run*.log

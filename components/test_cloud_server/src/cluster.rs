@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     ops,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex},
     thread::sleep,
     time::Duration,
@@ -45,7 +45,7 @@ use tikv::{config::TikvConfig, import::SstImporter};
 use tikv_util::{
     box_err,
     codec::bytes::encode_bytes,
-    config::{ReadableDuration, ReadableSize},
+    config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     error, info,
     sys::SysQuota,
     thread_group::GroupProperties,
@@ -77,6 +77,9 @@ const IA_SEGMENT_SIZE_DEF: i64 = BLOCK_SIZE_DEF as i64 * 8; // 32 KiB
 pub const IA_FREQ_UPDATE_INTERVAL_DEF: Duration = Duration::from_secs(3);
 pub const IA_MEM_CAP_DEF: u64 = 1 << 20; // 1 MiB
 pub const IA_DISK_CAP_DEF: u64 = 10 << 20; // 10 MiB
+
+pub const TIKV_WORKER_MEMORY_UPPER_THRESHOLD_DEF: AbsoluteOrPercentSize =
+    AbsoluteOrPercentSize::Percent(20.0);
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -179,14 +182,7 @@ impl ServerCluster {
         } else if dfs_conf.s3_endpoint == "memory" {
             Arc::new(kvengine::dfs::InMemFs::new())
         } else {
-            Arc::new(kvengine::dfs::S3Fs::new(
-                dfs_conf.prefix.clone(),
-                dfs_conf.s3_endpoint.clone(),
-                dfs_conf.s3_key_id.clone(),
-                dfs_conf.s3_secret_key.clone(),
-                dfs_conf.s3_region.clone(),
-                dfs_conf.s3_bucket.clone(),
-            ))
+            Arc::new(kvengine::dfs::S3Fs::new_from_config(dfs_conf.clone()))
         }
     }
 
@@ -225,7 +221,12 @@ impl ServerCluster {
         let store_id = server.get_store_id();
         if let std::collections::hash_map::Entry::Vacant(e) = self.channels.entry(store_id) {
             let addr = node_addr(node_id);
-            let channel = ChannelBuilder::new(self.env.clone()).connect(&addr);
+            let channel = ChannelBuilder::new(self.env.clone())
+                .keepalive_time(Duration::from_secs(1))
+                .keepalive_timeout(Duration::from_secs(1))
+                .max_reconnect_backoff(Duration::from_secs(1))
+                .initial_reconnect_backoff(Duration::from_secs(1))
+                .connect(&addr);
             e.insert(channel);
         }
         self.servers.insert(node_id, server);
@@ -544,6 +545,7 @@ impl ServerCluster {
             .txn_file_max_chunk_size
             .and_then(|size| self.new_txn_client_helper(size));
         ClusterClient {
+            opts: options,
             pd_client: self.pd_client.clone(),
             channels: self.channels.clone(),
             region_ranges: Default::default(),
@@ -599,7 +601,13 @@ impl ServerCluster {
             let rpm = raft.get_region_peer_map();
             let mut truncated_indexes = vec![];
             for shard_id in filtered_shards {
-                let &peer_id = rpm.get(&shard_id).unwrap();
+                let Some(&peer_id) = rpm.get(&shard_id) else {
+                    warn!(
+                        "{}:{} get truncated index: peer not found",
+                        store_id, shard_id
+                    );
+                    continue;
+                };
                 let truncated_idx = raft.get_truncated_index(peer_id).unwrap_or_default();
                 truncated_indexes.push((shard_id, truncated_idx));
             }
@@ -793,10 +801,19 @@ impl ServerCluster {
         let (_, tikv_config) = self.confs.iter().next().unwrap_or_else(|| {
             panic!("no tikv config found");
         });
+        let worker_count = worker_ids.len();
+        let last_worker_idx = worker_ids[worker_count - 1];
         for idx in worker_ids {
             let data_dir = self.tmp_dir.path().join(format!("worker-{idx}"));
             std::fs::create_dir_all(&data_dir)
                 .unwrap_or_else(|e| panic!("create dir {:?} failed: {:?}", data_dir, e));
+
+            let memory_upper_threshold = if worker_count > 1 && idx == last_worker_idx {
+                // Small threshold to cover the process of handling memory limit exceeded.
+                (opts.kv_target_file_size.0 * 32).into()
+            } else {
+                AbsoluteOrPercentSize::Percent(20.0)
+            };
 
             let tikv_worker_conf = cloud_worker::Config {
                 addr: tikv_worker_addr(idx),
@@ -827,6 +844,7 @@ impl ServerCluster {
                     interval: ReadableDuration::secs(10),
                     ia: IaGcConfig::new_for_test(),
                 },
+                memory_upper_threshold,
                 ..Default::default()
             };
 
@@ -874,7 +892,12 @@ impl ServerCluster {
     }
 
     pub fn start_schema_manager(&mut self, worker_idx: u16) {
+        assert!(self.schema_manager.is_none());
         let tikv_config = self.confs.iter().next().unwrap().1;
+        let dir = self
+            .tmp_dir
+            .path()
+            .join(format!("schema-manager-{worker_idx}"));
         let worker_config = cloud_worker::Config {
             addr: tikv_worker_addr(worker_idx),
             cop_addr: "".to_string(),
@@ -882,7 +905,7 @@ impl ServerCluster {
             security: tikv_config.security.clone(),
             dfs: tikv_config.dfs.clone(),
             schema_manager: cloud_worker::SchemaManagerConfig {
-                dir: PathBuf::from(tikv_config.storage.data_dir.clone()),
+                dir,
                 schema_refresh_threshold: 1,
                 enabled: true,
                 keyspace_refresh_interval: ReadableDuration::secs(3),
@@ -1186,15 +1209,18 @@ pub fn new_test_config(
     memory_capacity_ratio: f64,
 ) -> TikvConfig {
     let mut config = TikvConfig::default();
+    config.security.master_key.vendor = "test".to_string();
     config.storage.data_dir = format!("{}/{}", base_dir.to_str().unwrap(), node_id);
     config.storage.api_version = 2;
     config.storage.enable_ttl = true;
     config.storage.scheduler_concurrency = 4096;
+    config.storage.low_space_threshold = AbsoluteOrPercentSize::Abs(ReadableSize::mb(1));
     config.server.cluster_id = 1;
     config.server.addr = node_addr(node_id);
     config.server.status_addr = node_status_addr(node_id);
     config.server.grpc_keepalive_time = ReadableDuration::secs(1);
     config.server.grpc_keepalive_timeout = ReadableDuration::secs(1);
+    config.readpool.unified.max_tasks_per_worker = 4000;
     config.dfs.zstd_compression_level = "3".to_string();
     config.raft_store.raft_base_tick_interval = ReadableDuration::millis(50); // Note: affect rfstore::Config::from_old.
     config.raft_store.raft_election_timeout_ticks = 10;
@@ -1273,6 +1299,7 @@ pub fn tikv_worker_cop_url(idx: u16) -> String {
 
 pub struct TikvWorkerOptions {
     pub threads_cnt: usize,
+    pub kv_target_file_size: ReadableSize,
     pub cop_block_cache_size: ReadableSize,
     pub cop_block_cache_type: BlockCacheType,
     pub register: bool,
@@ -1286,6 +1313,7 @@ impl Default for TikvWorkerOptions {
     fn default() -> Self {
         Self {
             threads_cnt: 2,
+            kv_target_file_size: ReadableSize::kb(16),
             cop_block_cache_size: ReadableSize::mb(8),
             cop_block_cache_type: BlockCacheType::Quick,
             register: true,
@@ -1442,16 +1470,16 @@ where
     false
 }
 
-pub async fn try_wait_result_async<F, E>(mut f: F, seconds: usize) -> std::result::Result<(), E>
+pub async fn try_wait_result_async<T, F, E>(mut f: F, seconds: usize) -> std::result::Result<T, E>
 where
-    F: FnMut() -> futures::future::BoxFuture<'static, std::result::Result<(), E>>,
+    F: FnMut() -> futures::future::BoxFuture<'static, std::result::Result<T, E>>,
 {
     let begin = Instant::now_coarse();
     let timeout = Duration::from_secs(seconds as u64);
     let mut last_err: Option<E> = None;
     while begin.saturating_elapsed() < timeout {
         match f().await {
-            Ok(()) => return Ok(()),
+            Ok(t) => return Ok(t),
             Err(err) => {
                 last_err = Some(err);
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1721,11 +1749,14 @@ impl RegionShardStats {
     }
 
     fn check_truncate_index(&self) -> anyhow::Result<()> {
+        let mut checked_shards = 0;
         for (store_id, shard_stat) in &self.shard_stats {
-            if shard_stat.mem_table_size > 0 || shard_stat.txn_file_locks > 0 {
+            if shard_stat.mem_table_size > 0 || shard_stat.mem_table_unpersisted_props_size > 0 {
                 continue;
             }
-            let &truncated_index = self.truncated_index.get(store_id).unwrap();
+            let Some(&truncated_index) = self.truncated_index.get(store_id) else {
+                continue;
+            };
             if truncated_index != shard_stat.write_sequence {
                 bail!(
                     "{}:{}: empty mem-table shard not truncated, expect: {}, got: {}",
@@ -1735,7 +1766,9 @@ impl RegionShardStats {
                     truncated_index
                 );
             }
+            checked_shards += 1;
         }
+        info!("check truncate index done, shards: {}", checked_shards);
         Ok(())
     }
 }

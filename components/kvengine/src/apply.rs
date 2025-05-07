@@ -767,14 +767,7 @@ impl EngineCore {
         let mut del_files = HashMap::new();
         let mut builder = ShardDataBuilder::new(data.clone());
         self.get_tables_from_table_change(&mut builder, &data, cs, tc, &mut del_files);
-        assert_eq!(cs.get_property_key(), TRUNCATE_TS_KEY);
         shard.set_data(builder.build());
-        let truncated_ts = TruncateTs::unmarshal(cs.get_property_value());
-        // if applied truncate_ts is smaller than truncate ts in shard, remove it.
-        let old_truncated_ts = shard.get_truncate_ts();
-        if need_update_truncate_ts(old_truncated_ts, truncated_ts) {
-            shard.set_property(TRUNCATE_TS_KEY, b"");
-        }
         self.remove_dfs_files(shard, del_files);
     }
 
@@ -1107,8 +1100,10 @@ impl EngineCore {
 
             // Clear the schema to re-sync.
             clear_schema = old_data.has_too_many_unconverted_l0s();
-            warn!("{} apply columnar compaction: too many unconverted l0s, clear schema", shard.tag();
-                "schema" => ?old_data.schema_file, "schema_version" => old_data.schema_version);
+            if clear_schema {
+                warn!("{} apply columnar compaction: too many unconverted l0s, clear schema", shard.tag();
+                    "schema" => ?old_data.schema_file, "schema_version" => old_data.schema_version);
+            }
         } else {
             columnar_table_ids.extend_from_slice(col_comp.get_columnar_table_ids());
             columnar_table_ids.sort_unstable();
