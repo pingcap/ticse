@@ -8,11 +8,11 @@ use std::{
     path::PathBuf,
     str::FromStr,
     sync::Arc,
-    thread::sleep,
     time::Duration,
 };
 
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
+use bytes::Bytes;
 use cdc::{CdcEvent, Conn, ConnId};
 use futures::executor::block_on;
 use grpcio::{ChannelBuilder, EnvBuilder, ServerBuilder};
@@ -40,19 +40,17 @@ use native_br::common::{get_latest_backup_meta, send_request_to_store};
 use pd_client::{PdClient, RegionStat, RpcClient};
 use rfengine::{RfEngine, TRUNCATE_ALL_INDEX};
 use rfstore::store::ApplyContext;
-use security::{SecurityConfig, SecurityManager};
-use tikv_util::{
-    codec, codec::bytes::decode_bytes, error, info, init_task_local_sync, thd_name, warn,
-};
+use security::{HttpClient, SecurityConfig, SecurityManager};
+use tikv_util::{codec, codec::bytes::decode_bytes, error, info, thd_name, warn};
 use txn_types::{LockType, TimeStamp};
 
 use crate::{
     apply_observer::{CdcApplyObserver, RegionEvents},
-    kube::{is_in_k8s, KubeApi, TaskKubeService},
-    local::TaskLocalService,
+    kube::{is_in_k8s, KeyspaceKubeService, KubeApi},
+    provisioned::KeyspaceProvisionedService,
     scheduler::ChangefeedRequest,
-    CdcMsg, ReplicationScheduler, ReplicationService, ReplicationWorkerConfig, Result, TaskService,
-    TaskStates,
+    CdcMsg, Error, KeyspaceService, KeyspaceStates, ReplicationScheduler, ReplicationService,
+    ReplicationWorkerConfig, Result,
 };
 
 const MAX_INITIALIZE_SCAN_BATCH_BYTES: usize = 1024 * 1024;
@@ -96,14 +94,13 @@ impl RegionRequests {
 }
 
 pub struct ReplicationWorker {
-    data_dir: PathBuf,
     ctx: MergedEngineContext,
     config: ReplicationWorkerConfig,
     merged_engine: MergedEngine,
     grpc_server: Option<grpcio::Server>,
     kube_api: Option<Arc<KubeApi>>,
 
-    tasks: HashMap<u32, Box<dyn TaskService>>,
+    keyspaces: HashMap<u32, Box<dyn KeyspaceService>>,
     cdc_addrs: Arc<dashmap::DashMap<u32, String>>,
 
     conns: HashMap<ConnId, Conn>,
@@ -148,7 +145,7 @@ impl ReplicationWorker {
         let backup_ts = TimeStamp::new(cluster_backup.backup_ts);
         let merged_engine = MergedEngine::new(ctx.clone(), cluster_backup)?;
         let keyspace_ids = merged_engine.get_keyspaces();
-        let mut tasks = HashMap::new();
+        let mut keyspace_services = HashMap::new();
         let cdc_addrs = Arc::new(dashmap::DashMap::new());
         let kube_api = if is_in_k8s() {
             info!("init k8s api");
@@ -163,19 +160,26 @@ impl ReplicationWorker {
         };
         for keyspace_id in keyspace_ids {
             let states_bin = merged_engine.get_keyspace_states(keyspace_id).unwrap();
-            let states: TaskStates = serde_json::from_slice(&states_bin).unwrap();
-            cdc_addrs.insert(keyspace_id, states.cdc_addr.clone());
-            let task_service: Box<dyn TaskService> = if states.is_local() {
-                Box::new(TaskLocalService::new(
+            let states: KeyspaceStates = serde_json::from_slice(&states_bin).unwrap();
+            let cdc_addr = states.cdc_addr.clone();
+            let mut task_service: Box<dyn KeyspaceService> = if states.is_provisioned() {
+                Box::new(KeyspaceProvisionedService::new(
                     keyspace_id,
-                    data_dir.clone(),
                     &config,
                     states,
                 ))
             } else {
-                Box::new(TaskKubeService::new(keyspace_id, kube_api.clone().unwrap()))
+                Box::new(KeyspaceKubeService::new(
+                    keyspace_id,
+                    kube_api.clone().unwrap(),
+                ))
             };
-            tasks.insert(keyspace_id, task_service);
+            if let Err(err) = runtime.block_on(task_service.start()) {
+                error!("keyspace {} start service error {:?}", keyspace_id, err);
+                continue;
+            }
+            cdc_addrs.insert(keyspace_id, cdc_addr);
+            keyspace_services.insert(keyspace_id, task_service);
         }
 
         let mut apply_ctx =
@@ -184,13 +188,12 @@ impl ReplicationWorker {
         let apply_observer = CdcApplyObserver::new(merged_engine.get_kv(), tx.clone());
         apply_ctx.set_apply_observer(Box::new(apply_observer));
         let mut worker = Self {
-            data_dir,
             config,
             ctx,
             merged_engine,
             grpc_server: None,
             kube_api,
-            tasks,
+            keyspaces: keyspace_services,
             cdc_addrs,
             conns: Default::default(),
             tx: tx.clone(),
@@ -245,13 +248,9 @@ impl ReplicationWorker {
             let res = self.rx.recv_timeout(Duration::from_millis(100));
             match res {
                 Ok(msg) => {
-                    if let Err(err) = self.handle_msg(msg) {
-                        error!("handle msg error"; "err" => ?err);
-                    }
+                    self.handle_msg(msg);
                     while let Ok(msg) = self.rx.try_recv() {
-                        if let Err(err) = self.handle_msg(msg) {
-                            error!("handle msg error"; "err" => ?err);
-                        }
+                        self.handle_msg(msg);
                     }
                 }
                 Err(err) => {
@@ -261,6 +260,7 @@ impl ReplicationWorker {
                 }
             }
             if self.stop {
+                info!("replication_worker stopped");
                 return;
             }
             if let Err(err) = self.send_resolved_ts() {
@@ -272,16 +272,38 @@ impl ReplicationWorker {
         }
     }
 
-    fn handle_msg(&mut self, msg: CdcMsg) -> Result<()> {
-        info!("handle msg");
+    fn handle_msg(&mut self, msg: CdcMsg) {
         match msg {
+            CdcMsg::AddKeyspace {
+                keyspace_id,
+                pd_url,
+                cdc_addr,
+                cb,
+            } => {
+                self.handle_add_keyspace(keyspace_id, pd_url, cdc_addr, cb);
+            }
+            CdcMsg::AddKeyspaceResult {
+                keyspace_id,
+                result,
+                cb,
+            } => {
+                let res = self.handle_add_keyspace_result(keyspace_id, result);
+                cb(res);
+            }
+            CdcMsg::RemoveKeyspace { keyspace_id, cb } => {
+                self.handle_remove_keyspace_service(keyspace_id, cb);
+            }
             CdcMsg::NewTask {
                 keyspace_id,
                 request,
-            } => self.handle_new_task(keyspace_id, request)?,
+                cb,
+            } => {
+                self.handle_new_task(keyspace_id, request, cb);
+            }
             CdcMsg::OpenConn(conn) => self.handle_open_conn(conn),
             CdcMsg::Register { request, conn_id } => {
-                self.handle_register(request, conn_id)?;
+                let res = self.handle_register(request, conn_id);
+                self.handle_result(res, "register");
             }
             CdcMsg::Deregister(conn_id) => {
                 self.handle_deregister(conn_id);
@@ -290,51 +312,45 @@ impl ReplicationWorker {
                 region_id,
                 region_events,
             } => {
-                self.handle_applied(region_id, region_events)?;
+                let res = self.handle_applied(region_id, region_events);
+                self.handle_result(res, "applied");
             }
             CdcMsg::AppliedAdmin {
                 region_id,
                 region_version,
                 admin,
             } => {
-                self.handle_applied_admin(region_id, region_version, admin)?;
+                let res = self.handle_applied_admin(region_id, region_version, admin);
+                self.handle_result(res, "applied_admin");
             }
             CdcMsg::RemoveTask {
                 keyspace_id,
                 change_feed_id,
+                cb,
             } => {
-                let task_ctx = self.tasks.get_mut(&keyspace_id).unwrap();
-                task_ctx.get_states_mut().feeds.remove(&change_feed_id);
-                if task_ctx.get_states().feeds.is_empty() {
-                    self.cdc_addrs.remove(&keyspace_id);
-                    let runtime = self.ctx.fs.get_runtime();
-                    runtime.block_on(task_ctx.destroy())?;
-                    self.tasks.remove(&keyspace_id);
-                    let keyspace_regions = self.merged_engine.get_keyspace_regions(keyspace_id);
-                    let kv = self.merged_engine.get_kv();
-                    keyspace_regions.iter().for_each(|region_id| {
-                        self.region_to_keyspace.remove(region_id);
-                        self.region_requests.remove(region_id);
-                        kv.remove_shard(*region_id);
-                    });
-                    self.merged_engine.remove_keyspace(keyspace_id);
-                }
+                let res = self.handle_remove_task(keyspace_id, change_feed_id);
+                cb(res);
             }
+
             CdcMsg::Stop => {
                 self.stop = true;
             }
         }
-        Ok(())
     }
 
-    fn handle_new_task(&mut self, keyspace_id: u32, request: ChangefeedRequest) -> Result<()> {
+    fn handle_new_task(
+        &mut self,
+        keyspace_id: u32,
+        request: ChangefeedRequest,
+        cb: Box<dyn FnOnce(Result<()>) + Send>,
+    ) {
         info!("{} handle new task {:?}", keyspace_id, request);
         #[allow(clippy::map_entry)]
-        if !self.tasks.contains_key(&keyspace_id) {
-            let task_svc = self.new_task_service(keyspace_id)?;
-            self.tasks.insert(keyspace_id, task_svc);
+        if !self.keyspaces.contains_key(&keyspace_id) {
+            cb(Err(Error::OtherError("keyspace not found".into())));
+            return;
         }
-        let task_svc = self.tasks.get_mut(&keyspace_id).unwrap();
+        let task_svc = self.keyspaces.get_mut(&keyspace_id).unwrap();
         let pd_client = task_svc.get_pd_client();
         Self::report_store_to_pd(&pd_client, self.ctx.config.merged_store_id);
         let keyspace_region_ids = self.merged_engine.get_keyspace_regions(keyspace_id);
@@ -346,11 +362,9 @@ impl ReplicationWorker {
         states
             .feeds
             .insert(request.changefeed_id.clone().unwrap(), request.clone());
-        init_task_local_sync(|| {
-            self.merged_engine
-                .set_keyspace_states(keyspace_id, states.marshal())
-                .unwrap();
-        });
+        self.merged_engine
+            .set_keyspace_states(keyspace_id, states.marshal())
+            .unwrap();
         let client = self
             .ctx
             .pd
@@ -358,28 +372,18 @@ impl ReplicationWorker {
             .http_client(hyper::Client::builder())
             .unwrap();
         let cdc_addr = states.cdc_addr.clone();
-        let new_cdc_task_uri = format!("http://{}/api/v2/changefeeds", &cdc_addr);
-        let new_cdc_task_body = serde_json::to_string(&request).unwrap();
-        info!(
-            "create new cdc task {} {}",
-            new_cdc_task_uri, new_cdc_task_body
-        );
-        let req = http::Request::builder()
-            .uri(new_cdc_task_uri)
-            .method("POST")
-            .body(new_cdc_task_body.into())
-            .unwrap();
-        sleep(Duration::from_secs(5));
-        let resp = block_on(client.request(req)).unwrap();
-        if resp.status() != 200 {
-            let body = block_on(hyper::body::to_bytes(resp.into_body())).unwrap();
-            warn!(
-                "create new cdc task failed {}",
-                String::from_utf8_lossy(&body)
+        self.cdc_addrs.insert(keyspace_id, cdc_addr.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let new_cdc_task_uri = format!("http://{}/api/v2/changefeeds", &cdc_addr);
+            let new_cdc_task_body = serde_json::to_string(&request).unwrap();
+            info!(
+                "create new cdc task {} {}",
+                new_cdc_task_uri, new_cdc_task_body
             );
-        }
-        self.cdc_addrs.insert(keyspace_id, cdc_addr);
-        Ok(())
+            let res = dispatch_http_post(client, new_cdc_task_uri, new_cdc_task_body).await;
+            cb(res);
+        });
     }
 
     fn handle_open_conn(&mut self, conn: Conn) {
@@ -387,7 +391,7 @@ impl ReplicationWorker {
         self.conns.insert(conn_id, conn);
     }
 
-    fn handle_register(&mut self, request: ChangeDataRequest, conn_id: ConnId) -> cdc::Result<()> {
+    fn handle_register(&mut self, request: ChangeDataRequest, conn_id: ConnId) -> Result<()> {
         let region_id = request.region_id;
         let request_id = request.get_request_id();
         let keyspace_id = self.get_keyspace_id(region_id);
@@ -418,7 +422,7 @@ impl ReplicationWorker {
         let mut event_rows = vec![];
         let snap_access = shard.new_snap_access();
         let keyspace_prefix_len = keyspace_prefix_len(keyspace_id);
-        let task_ctx = self.tasks.get_mut(&keyspace_id).unwrap();
+        let task_ctx = self.keyspaces.get_mut(&keyspace_id).unwrap();
         let resolver = task_ctx.get_resolver();
         let mut entries_bytes = 0;
         let do_send_rows = |event_rows: &mut Vec<EventRow>| -> cdc::Result<()> {
@@ -547,6 +551,12 @@ impl ReplicationWorker {
         }
     }
 
+    fn handle_result(&mut self, res: Result<()>, tag: &str) {
+        if let Err(err) = res {
+            error!("handle {} error {:?}", tag, err);
+        }
+    }
+
     fn get_keyspace_id(&mut self, region_id: u64) -> u32 {
         *self.region_to_keyspace.entry(region_id).or_insert_with(|| {
             self.merged_engine
@@ -557,11 +567,11 @@ impl ReplicationWorker {
     }
 
     fn send_resolved_ts(&mut self) -> Result<()> {
-        for task in self.tasks.values_mut() {
+        for task in self.keyspaces.values_mut() {
             task.get_resolver().resolve(self.last_update_time);
         }
         for (&region_id, region_request) in &mut self.region_requests {
-            if let Some(task_ctx) = self.tasks.get_mut(&region_request.keyspace_id) {
+            if let Some(task_ctx) = self.keyspaces.get_mut(&region_request.keyspace_id) {
                 let ts = task_ctx.get_resolver().resolved_ts();
                 for (&request_id, req_info) in &mut region_request.requests {
                     if req_info.resolved_ts != ts {
@@ -685,24 +695,109 @@ impl ReplicationWorker {
         }
     }
 
-    fn new_task_service(&self, keyspace_id: u32) -> Result<Box<dyn TaskService>> {
-        let mut task_service: Box<dyn TaskService> = if is_in_k8s() {
+    fn handle_add_keyspace(
+        &self,
+        keyspace_id: u32,
+        pd_url: String,
+        cdc_addr: String,
+        cb: Box<dyn FnOnce(Result<()>) + Send>,
+    ) {
+        if self.keyspaces.contains_key(&keyspace_id) {
+            cb(Err(Error::OtherError("keyspace already exists".into())));
+            return;
+        }
+        let mut task_service: Box<dyn KeyspaceService> = if is_in_k8s() {
             let kube_api = self.kube_api.clone().unwrap();
-            Box::new(TaskKubeService::new(keyspace_id, kube_api))
+            Box::new(KeyspaceKubeService::new(keyspace_id, kube_api))
         } else {
-            Box::new(TaskLocalService::new(
+            let mut states = KeyspaceStates::default();
+            states.pd_url = pd_url;
+            states.cdc_addr = cdc_addr;
+            Box::new(KeyspaceProvisionedService::new(
                 keyspace_id,
-                self.data_dir.clone(),
                 &self.config,
-                TaskStates::default(),
+                states,
             ))
         };
-        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        let scheduler = self.scheduler();
+        let merged_engine_ctx = self.merged_engine.ctx.clone();
+        let kv = self.merged_engine.kv.clone();
+        let recover_handler = self.merged_engine.recover_handler.clone();
         tokio::spawn(async move {
             let res = task_service.start().await;
-            tx.send(res.map(|_| task_service)).unwrap();
+            if res.is_err() {
+                cb(res);
+                return;
+            }
+            // When new keyspace added, loading shards takes long time, we need a dedicated
+            // thread to do it.
+            std::thread::spawn(move || {
+                let mut states = HashMap::new();
+                states.insert(keyspace_id, Bytes::new());
+                let res =
+                    MergedEngine::load_shards(&merged_engine_ctx, &kv, recover_handler, &states)
+                        .map_err(|e| Error::from(e));
+                scheduler.schedule(CdcMsg::AddKeyspaceResult {
+                    keyspace_id,
+                    result: res.map(|_| task_service),
+                    cb,
+                });
+            });
         });
-        rx.recv().unwrap()
+    }
+
+    fn handle_add_keyspace_result(
+        &mut self,
+        keyspace_id: u32,
+        result: Result<Box<dyn KeyspaceService>>,
+    ) -> Result<()> {
+        let svc = result?;
+        let states = svc.get_states().marshal();
+        self.keyspaces.insert(keyspace_id, svc);
+        self.merged_engine
+            .set_keyspace_states(keyspace_id, states)?;
+        Ok(())
+    }
+
+    fn handle_remove_keyspace_service(
+        &mut self,
+        keyspace_id: u32,
+        cb: Box<dyn FnOnce(Result<()>) + Send>,
+    ) {
+        self.cdc_addrs.remove(&keyspace_id);
+        let runtime = self.ctx.fs.get_runtime();
+        let Some(mut svc) = self.keyspaces.remove(&keyspace_id) else {
+            cb(Err(Error::OtherError("keyspace not found".into())));
+            return;
+        };
+        let keyspace_regions = self.merged_engine.get_keyspace_regions(keyspace_id);
+        let kv = self.merged_engine.get_kv();
+        keyspace_regions.iter().for_each(|region_id| {
+            self.region_to_keyspace.remove(region_id);
+            self.region_requests.remove(region_id);
+            kv.remove_shard(*region_id);
+        });
+        self.merged_engine.remove_keyspace(keyspace_id);
+        runtime.spawn(async move {
+            let res = svc.destroy().await;
+            cb(res);
+        });
+    }
+
+    fn handle_remove_task(&mut self, keyspace_id: u32, change_feed_id: String) -> Result<()> {
+        let Some(task_ctx) = self.keyspaces.get_mut(&keyspace_id) else {
+            return Err(Error::OtherError("keyspace service not found".into()));
+        };
+        if task_ctx
+            .get_states_mut()
+            .feeds
+            .remove(&change_feed_id)
+            .is_some()
+        {
+            self.merged_engine
+                .set_keyspace_states(keyspace_id, task_ctx.get_states().marshal())?
+        };
+        Ok(())
     }
 
     fn handle_applied(&mut self, region_id: u64, region_events: RegionEvents) -> Result<()> {
@@ -727,7 +822,10 @@ impl ReplicationWorker {
                         .map_err(|e| cdc::Error::from(e))?;
                 }
             }
-            let task_ctx = self.tasks.get_mut(&region_requests.keyspace_id).unwrap();
+            let task_ctx = self
+                .keyspaces
+                .get_mut(&region_requests.keyspace_id)
+                .unwrap();
             let resolver = task_ctx.get_resolver();
             for (track_key, start_ts) in region_events.tracked_locks {
                 if start_ts == 0 {
@@ -748,7 +846,7 @@ impl ReplicationWorker {
     ) -> Result<()> {
         let raft = self.merged_engine.get_raft();
         let keyspace_id = self.get_keyspace_id(region_id);
-        let task_ctx = self.tasks.get(&keyspace_id).unwrap();
+        let task_ctx = self.keyspaces.get(&keyspace_id).unwrap();
         let pd_client = task_ctx.get_pd_client();
         Self::report_region_to_pd(&raft, &pd_client, region_id);
         if admin.has_splits() {
@@ -786,6 +884,21 @@ impl ReplicationWorker {
     }
 }
 
+async fn dispatch_http_post(client: HttpClient, url: String, body: String) -> Result<()> {
+    let req = http::Request::builder()
+        .uri(url)
+        .method("POST")
+        .body(body.into())
+        .unwrap();
+    let resp = client.request(req).await?;
+    if !resp.status().is_success() {
+        let body = hyper::body::to_bytes(resp.into_body()).await?;
+        let error = String::from_utf8_lossy(&body).to_string();
+        return Err(Error::OtherError(error));
+    }
+    Ok(())
+}
+
 fn build_request_range(request: &ChangeDataRequest) -> (Vec<u8>, Vec<u8>) {
     let mut encoded_start_key = request.get_start_key();
     let start_key = decode_bytes(&mut encoded_start_key, false).unwrap_or_default();
@@ -810,7 +923,7 @@ fn build_request_range_for_keyspace(
     (prepended_start_key, prepended_end_key)
 }
 
-pub(crate) async fn new_task_pd_client(pd_url: String) -> Arc<RpcClient> {
+pub(crate) async fn new_keyspace_pd_client(pd_url: String) -> Arc<RpcClient> {
     let sec_mgr = Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap());
     Arc::new(
         RpcClient::new_async(&pd_client::Config::new(vec![pd_url]), None, sec_mgr)

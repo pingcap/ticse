@@ -16,7 +16,7 @@ use pd_client::PdClient;
 use resolved_ts::Resolver;
 use tikv_util::{info, warn};
 
-use crate::{worker::new_task_pd_client, Error, Result, TaskService, TaskStates};
+use crate::{worker::new_keyspace_pd_client, Error, KeyspaceService, KeyspaceStates, Result};
 
 pub(crate) const K8S_LABEL_NAME: &str = "app.kubernetes.io/name";
 pub(crate) const K8S_SERVICE_HOST: &str = "KUBERNETES_SERVICE_HOST";
@@ -24,17 +24,17 @@ pub(crate) const K8S_SERVICE_HOST: &str = "KUBERNETES_SERVICE_HOST";
 pub(crate) const PD_PORT: i32 = 2379;
 pub(crate) const CDC_PORT: i32 = 8300;
 
-pub(crate) struct TaskKubeService {
+pub(crate) struct KeyspaceKubeService {
     keyspace_id: u32,
     kube_api: Arc<KubeApi>,
-    task_states: TaskStates,
+    task_states: KeyspaceStates,
     resolver: Resolver,
     pd_client: Option<Arc<dyn PdClient>>,
 }
 
-impl TaskKubeService {
+impl KeyspaceKubeService {
     pub(crate) fn new(keyspace_id: u32, kube_api: Arc<KubeApi>) -> Self {
-        let mut task_states = TaskStates::default();
+        let mut task_states = KeyspaceStates::default();
         task_states.pd_sts_name = kube_api.pd_sts_name(keyspace_id);
         task_states.cdc_sts_name = kube_api.cdc_sts_name(keyspace_id);
         task_states.pd_url = kube_api.compose_url(&task_states.pd_sts_name, PD_PORT);
@@ -50,13 +50,16 @@ impl TaskKubeService {
 }
 
 #[async_trait]
-impl TaskService for TaskKubeService {
+impl KeyspaceService for KeyspaceKubeService {
+    fn keyspace_id(&self) -> u32 {
+        self.keyspace_id
+    }
     async fn start(&mut self) -> Result<()> {
         let api = &self.kube_api;
         api.create_pd(self.keyspace_id).await?;
         api.create_cdc(self.keyspace_id).await?;
         let pd_url = self.task_states.pd_url.clone();
-        let pd_client = new_task_pd_client(pd_url).await;
+        let pd_client = new_keyspace_pd_client(pd_url).await;
         self.pd_client = Some(pd_client);
         Ok(())
     }
@@ -67,11 +70,11 @@ impl TaskService for TaskKubeService {
         Ok(())
     }
 
-    fn get_states(&self) -> &TaskStates {
+    fn get_states(&self) -> &KeyspaceStates {
         &self.task_states
     }
 
-    fn get_states_mut(&mut self) -> &mut TaskStates {
+    fn get_states_mut(&mut self) -> &mut KeyspaceStates {
         &mut self.task_states
     }
 
@@ -116,6 +119,10 @@ impl KubeApi {
     pub(crate) async fn create_pd(&self, keyspace_id: u32) -> Result<()> {
         let pd_sts_name = self.pd_sts_name(keyspace_id);
         self.create_svc(pd_sts_name.clone(), 2379).await?;
+        if self.sts_api.get_opt(&pd_sts_name).await?.is_some() {
+            info!("sts {} exists", pd_sts_name);
+            return Ok(());
+        }
         let mut pd_sts = self.sts_api.get(&self.pd_sts_template_name).await?;
         pd_sts.metadata.name = Some(pd_sts_name.clone());
         pd_sts.metadata.resource_version = None;
@@ -143,6 +150,10 @@ impl KubeApi {
     pub(crate) async fn create_cdc(&self, keyspace_id: u32) -> Result<()> {
         let cdc_sts_name = self.cdc_sts_name(keyspace_id);
         self.create_svc(cdc_sts_name.clone(), CDC_PORT).await?;
+        if self.sts_api.get_opt(&cdc_sts_name).await?.is_some() {
+            info!("sts {} already exists", cdc_sts_name);
+            return Ok(());
+        }
         let mut cdc_sts = self.sts_api.get(&self.cdc_sts_template_name).await?;
         cdc_sts.metadata.name = Some(cdc_sts_name.clone());
         cdc_sts.metadata.resource_version = None;
@@ -197,6 +208,10 @@ impl KubeApi {
     }
 
     pub(crate) async fn create_svc(&self, sts_name: String, port: i32) -> kube::Result<()> {
+        if self.svc_api.get_opt(&sts_name).await?.is_some() {
+            info!("service {} exists", sts_name);
+            return Ok(());
+        }
         let mut svc = Service::default();
         let metadata = svc.metadata_mut();
         metadata.name = Some(sts_name.clone());

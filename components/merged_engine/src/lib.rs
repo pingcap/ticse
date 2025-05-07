@@ -159,13 +159,13 @@ impl MetaIterator for EmptyMetaIterator {
 }
 
 pub struct MergedEngine {
-    ctx: MergedEngineContext,
+    pub ctx: MergedEngineContext,
     manifest: Manifest,
     region_progresses: HashMap<u64, RegionProgress>,
     updated_regions: HashSet<u64>,
     raft: RfEngine,
-    kv: kvengine::Engine,
-    recover_handler: RecoverHandler,
+    pub kv: kvengine::Engine,
+    pub recover_handler: RecoverHandler,
     preprocessors: HashMap<u64, Preprocessor>,
     appliers: HashMap<u64, Applier>,
     peer_receiver: mpsc::Receiver<(u64, Box<PeerMsg>)>,
@@ -260,17 +260,6 @@ impl MergedEngine {
         if old == Some(states.clone()) {
             return Ok(()); // no change
         }
-        if old.is_none() {
-            info!("load keyspace {:?}", keyspace_id);
-            let mut states_map = HashMap::new();
-            states_map.insert(keyspace_id, states);
-            Self::load_shards(
-                &self.ctx,
-                &self.kv,
-                self.recover_handler.clone(),
-                &states_map,
-            )?;
-        }
         self.manifest.persist()
     }
 
@@ -290,7 +279,7 @@ impl MergedEngine {
         self.router.clone()
     }
 
-    fn load_shards(
+    pub fn load_shards(
         ctx: &MergedEngineContext,
         kv: &kvengine::Engine,
         mut recoverer: RecoverHandler,

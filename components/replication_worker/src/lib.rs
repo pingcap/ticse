@@ -4,7 +4,7 @@ mod apply_observer;
 mod config;
 mod error;
 mod kube;
-mod local;
+mod provisioned;
 mod scheduler;
 mod worker;
 
@@ -31,6 +31,7 @@ use kvproto::{
 };
 use merged_engine::MergedEngineConfig;
 use pd_client::PdClient;
+pub use provisioned::LocalProvider;
 use resolved_ts::Resolver;
 pub use scheduler::{handle_cdc_request, ChangefeedRequest, ReplicationScheduler};
 use serde_derive::{Deserialize, Serialize};
@@ -77,43 +78,37 @@ impl ReplicationWorkerConfig {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
-pub(crate) struct TaskStates {
+pub struct KeyspaceStates {
     pub(crate) feeds: HashMap<String, ChangefeedRequest>,
     pub(crate) pd_url: String,
     pub(crate) cdc_addr: String,
 
-    // used in local mode.
-    pub(crate) pd_pid: i32,
-    pub(crate) cdc_pid: i32,
-
     // used in k8s.
     pub(crate) pd_sts_name: String,
     pub(crate) cdc_sts_name: String,
-
-    // used for test
-    pub(crate) tidb_port: Option<u16>,
-    pub(crate) tidb_pid: i32,
 }
 
-impl TaskStates {
+impl KeyspaceStates {
     pub(crate) fn marshal(&self) -> Bytes {
         serde_json::to_vec(self).unwrap().into()
     }
 
-    pub(crate) fn is_local(&self) -> bool {
-        self.pd_pid > 0
+    pub(crate) fn is_provisioned(&self) -> bool {
+        self.pd_sts_name.is_empty()
     }
 }
 
 #[async_trait]
-pub(crate) trait TaskService: Send {
+pub trait KeyspaceService: Send {
+    fn keyspace_id(&self) -> u32;
+
     async fn start(&mut self) -> Result<()>;
 
     async fn destroy(&mut self) -> Result<()>;
 
-    fn get_states(&self) -> &TaskStates;
+    fn get_states(&self) -> &KeyspaceStates;
 
-    fn get_states_mut(&mut self) -> &mut TaskStates;
+    fn get_states_mut(&mut self) -> &mut KeyspaceStates;
 
     fn get_pd_client(&self) -> Arc<dyn PdClient>;
 
@@ -121,9 +116,21 @@ pub(crate) trait TaskService: Send {
 }
 
 pub enum CdcMsg {
+    AddKeyspace {
+        keyspace_id: u32,
+        pd_url: String,
+        cdc_addr: String,
+        cb: Box<dyn FnOnce(Result<()>) + Send>,
+    },
+    AddKeyspaceResult {
+        keyspace_id: u32,
+        result: Result<Box<dyn KeyspaceService>>,
+        cb: Box<dyn FnOnce(Result<()>) + Send>,
+    },
     NewTask {
         keyspace_id: u32,
         request: ChangefeedRequest,
+        cb: Box<dyn FnOnce(Result<()>) + Send>,
     },
     OpenConn(cdc::Conn),
     Register {
@@ -143,6 +150,11 @@ pub enum CdcMsg {
     RemoveTask {
         keyspace_id: u32,
         change_feed_id: String,
+        cb: Box<dyn FnOnce(Result<()>) + Send>,
+    },
+    RemoveKeyspace {
+        keyspace_id: u32,
+        cb: Box<dyn FnOnce(Result<()>) + Send>,
     },
     Stop,
 }

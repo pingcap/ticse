@@ -12,6 +12,12 @@ pub enum Error {
     MergedEngineError(#[from] merged_engine::Error),
     #[error("kube error {0}")]
     KubeError(#[from] kube::Error),
+    #[error("pd client error {0}")]
+    PdClientError(#[from] pd_client::Error),
+    #[error("hyper error {0}")]
+    HyperError(#[from] hyper::Error),
+    #[error("other error {0}")]
+    OtherError(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

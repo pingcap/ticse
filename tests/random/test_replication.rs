@@ -5,7 +5,9 @@ use futures::executor::block_on;
 use kvengine::dfs::S3Fs;
 use native_br::backup;
 use pd_client::pd_control::PdScheduleConfig;
-use replication_worker::{CdcMsg, ChangefeedRequest, ReplicationWorker, ReplicationWorkerConfig};
+use replication_worker::{
+    CdcMsg, ChangefeedRequest, LocalProvider, ReplicationWorker, ReplicationWorkerConfig,
+};
 use security::SecurityConfig;
 use sqlx::Row;
 use test_cloud_server::{
@@ -16,7 +18,9 @@ use test_cloud_server::{
 };
 use test_pd_client::PdWrapper;
 use tidb_query_datatype::codec::table::encode_row_key;
-use tikv_util::{codec::bytes::encode_bytes, config::ReadableSize, info};
+use tikv_util::{
+    codec::bytes::encode_bytes, config::ReadableSize, future::paired_future_callback, info,
+};
 
 use crate::alloc_node_id_vec;
 
@@ -53,7 +57,7 @@ fn test_replication_worker() {
     let security_conf = SecurityConfig::default();
     let pd = PdWrapper::new_real(tc.pd.endpoints(), &security_conf, PD_CLIENT_UPDATE_INTERVAL);
     let node_ids = alloc_node_id_vec(4);
-    let cluster = ServerClusterBuilder::new(node_ids.clone(), |_, conf| {
+    let mut cluster = ServerClusterBuilder::new(node_ids.clone(), |_, conf| {
         conf.dfs = dfs_conf.clone();
         conf.rfengine.lightweight_backup = true;
         conf.rfengine.target_file_size = ReadableSize::mb(8);
@@ -121,15 +125,33 @@ fn test_replication_worker() {
     thread::spawn(move || {
         rep_worker.run();
     });
+
+    let mut local_provider =
+        LocalProvider::new(1, PathBuf::from(rep_dir.clone()), rep_config.clone());
+    local_provider.start();
+    let pd_url = local_provider.pd_client_url();
+    let cdc_addr = local_provider.cdc_server_addr();
+    let (cb, fut) = paired_future_callback();
+    scheduler.schedule(CdcMsg::AddKeyspace {
+        keyspace_id: 1,
+        pd_url,
+        cdc_addr,
+        cb,
+    });
+    block_on(fut).unwrap().unwrap();
+
     let table_name = "rep_table";
     let mut rep_task = ChangefeedRequest::default();
     rep_task.changefeed_id = Some("rep-task".to_string());
     rep_task.sink_uri = "mysql://root@127.0.0.1:9001".to_string();
     rep_task.start_ts = Some(backup_ts);
+    let (cb, fut) = paired_future_callback();
     scheduler.schedule(CdcMsg::NewTask {
         keyspace_id: 1,
         request: rep_task,
+        cb,
     });
+    block_on(fut).unwrap().unwrap();
     let create_table =
         format!("create table {table_name} (id int primary key, col_i int, col_s varchar(255))");
     block_on(sqlx::query(&create_table).execute(&pool)).unwrap();
@@ -219,14 +241,21 @@ fn test_replication_worker() {
         assert_eq!(id + 1, col_i);
     }
     assert_eq!(result.len(), 5);
+    let (cb, fut) = paired_future_callback();
     scheduler.schedule(CdcMsg::RemoveTask {
         change_feed_id: table_name.to_string(),
         keyspace_id: 1,
+        cb,
     });
+    block_on(fut).unwrap().unwrap();
+    let (cb, fut) = paired_future_callback();
+    scheduler.schedule(CdcMsg::RemoveKeyspace { keyspace_id: 1, cb });
+    block_on(fut).unwrap().unwrap();
     scheduler.schedule(CdcMsg::Stop);
+    local_provider.destroy().unwrap();
     tc.tidb.stop_all();
+    cluster.stop();
     tc.pd.stop_all();
-    thread::sleep(Duration::from_secs(5));
 }
 
 fn encode_pd_table_key(table_id: i64, handle: i64) -> Vec<u8> {

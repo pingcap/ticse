@@ -7,7 +7,7 @@ use hyper::{
     client::HttpConnector, http, Body, Method, Request, Response, Result, StatusCode, Uri,
 };
 use serde::{Deserialize, Serialize};
-use tikv_util::info;
+use tikv_util::{future::paired_future_callback, info};
 
 use crate::{config::ReplicaConfig, CdcMsg};
 
@@ -157,8 +157,13 @@ impl ReplicationScheduler {
             (&Method::POST, "/cdc/api/v2/changefeeds") => {
                 let body_bytes = hyper::body::to_bytes(req.into_body()).await?;
                 self.handle_create_changefeed(keyspace_id, &body_bytes)
+                    .await
             }
-
+            (&Method::POST, "/cdc/keyspace") => {
+                let body_bytes = hyper::body::to_bytes(req.into_body()).await?;
+                self.handle_add_keyspace(keyspace_id, &body_bytes).await
+            }
+            (&Method::DELETE, "/cdc/keyspace") => self.handle_remove_keyspace(keyspace_id).await,
             (&Method::DELETE, path) if path.starts_with("/cdc/api/v2/changefeeds/") => {
                 self.handle_delete_changefeed(keyspace_id, path).await?
             }
@@ -194,11 +199,20 @@ impl ReplicationScheduler {
                 .body(hyper::Body::empty())
                 .unwrap();
             self.http_client.request(req).await?;
-
+            let (cb, fut) = paired_future_callback();
             self.schedule(CdcMsg::RemoveTask {
                 keyspace_id,
                 change_feed_id: change_id.to_string(),
+                cb,
             });
+            let res = fut.await.unwrap();
+            if let Err(err) = res {
+                return Ok(Self::error_response(
+                    StatusCode::BAD_REQUEST,
+                    &err.to_string(),
+                    "CDC:ErrRemoveChangefeed",
+                ));
+            }
             Ok(Response::builder()
                 .status(StatusCode::OK)
                 .body(Body::empty())
@@ -235,7 +249,11 @@ impl ReplicationScheduler {
         self.http_client.get(new_uri).await
     }
 
-    fn handle_create_changefeed(&self, keyspace_id: u32, body_bytes: &[u8]) -> Response<Body> {
+    async fn handle_create_changefeed(
+        &self,
+        keyspace_id: u32,
+        body_bytes: &[u8],
+    ) -> Response<Body> {
         info!("handle create change feed");
         match serde_json::from_slice::<ChangefeedRequest>(body_bytes) {
             Ok(request) => {
@@ -256,11 +274,21 @@ impl ReplicationScheduler {
                     }
                     None
                 });
+                let (cb, fut) = paired_future_callback();
                 let res = self.sender.send(CdcMsg::NewTask {
                     keyspace_id,
                     request: request.clone(),
+                    cb,
                 });
                 info!("send change feed {:?}", res);
+                let res = fut.await.unwrap();
+                if let Err(err) = res {
+                    return Self::error_response(
+                        StatusCode::BAD_REQUEST,
+                        &err.to_string(),
+                        "CDC:ErrCreateChangefeed",
+                    );
+                }
                 let response = ChangefeedResponse {
                     admin_job_type: 0,
                     checkpoint_time: "0".to_string(),
@@ -289,6 +317,64 @@ impl ReplicationScheduler {
             ),
         }
     }
+
+    async fn handle_add_keyspace(&self, keyspace_id: u32, body_bytes: &[u8]) -> Response<Body> {
+        info!("handle add keyspace");
+        match serde_json::from_slice::<ProvisionedKeyspace>(body_bytes) {
+            Ok(prepare) => {
+                let (cb, fut) = paired_future_callback();
+                self.schedule(CdcMsg::AddKeyspace {
+                    keyspace_id,
+                    pd_url: prepare.pd_url,
+                    cdc_addr: prepare.cdc_addr,
+                    cb,
+                });
+                let res = fut.await.unwrap();
+                if let Err(err) = res {
+                    return Self::error_response(
+                        StatusCode::BAD_REQUEST,
+                        &err.to_string(),
+                        "CDC:ErrAddKeyspace",
+                    );
+                }
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Body::empty())
+                    .unwrap()
+            }
+            Err(e) => Self::error_response(
+                StatusCode::BAD_REQUEST,
+                &e.to_string(),
+                "CDC:ErrInvalidRequestBody",
+            ),
+        }
+    }
+
+    async fn handle_remove_keyspace(&self, keyspace_id: u32) -> Response<Body> {
+        info!("handle remove keyspace");
+        let (cb, fut) = paired_future_callback();
+        self.schedule(CdcMsg::RemoveKeyspace { keyspace_id, cb });
+        let res = fut.await.unwrap();
+        if let Err(err) = res {
+            return Self::error_response(
+                StatusCode::BAD_REQUEST,
+                &err.to_string(),
+                "CDC:ErrRemoveKeyspace",
+            );
+        }
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(Body::empty())
+            .unwrap()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct ProvisionedKeyspace {
+    pub pd_url: String,
+    pub cdc_addr: String,
 }
 
 fn extract_param<'a>(uri: &'a hyper::Uri, key: &str) -> Option<&'a str> {
