@@ -245,11 +245,13 @@ fn start_server(
         load_data_config,
     ));
 
+    let native_br_data_dir = PathBuf::from(&config.data_dir).join("native_br");
+    fs::create_dir_all(&native_br_data_dir).unwrap();
     let br_manager = Arc::new(NativeBrManager::new(
         thread_pool.clone(),
         pd.clone(),
         s3fs.clone(),
-        Some(config.data_dir.clone()),
+        native_br_data_dir,
         config.clone(),
     ));
     spawn_br_background_worker(br_manager.clone(), config_file_path);

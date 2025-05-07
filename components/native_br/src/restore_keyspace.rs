@@ -139,7 +139,7 @@ pub fn restore_keyspace_with_cfg(
     keyspace_name: &str,
     target_keyspace_name: &str,
     backup_name: &str,
-    working_path: Option<&str>,
+    working_path: Option<PathBuf>,
     s3fs: Arc<S3Fs>,
     pd_client: Arc<dyn PdClient>,
     runtime: &Runtime,
@@ -196,7 +196,7 @@ pub fn restore_keyspace(
     keyspace_id: u32,
     target_keyspace_id: u32,
     backup_name: &str,
-    working_path: Option<&str>,
+    working_path: Option<PathBuf>,
     s3fs: Arc<S3Fs>,
     config: RestoreConfig,
     pd_client: Arc<dyn PdClient>,
@@ -218,12 +218,15 @@ pub fn restore_keyspace(
         return Err(Error::RestoreWithDefaultKeyspace);
     }
 
-    let working_dir = match working_path {
-        Some(p) => TempDir::new_in(p, WORKING_PATH_PREFIX),
-        None => TempDir::new(WORKING_PATH_PREFIX),
-    }
-    .unwrap();
-    let working_path = working_dir.path().to_path_buf();
+    let (working_path, _guard) = match working_path {
+        Some(p) => (p, None),
+        None => {
+            let temp_dir = TempDir::new(WORKING_PATH_PREFIX)
+                .map_err(|e| -> Error { box_err!("create temp dir failed: {:?}", e) })?;
+            let path = temp_dir.path().to_path_buf();
+            (path, Some(temp_dir))
+        }
+    };
 
     let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
     let (target_keyspace_start, target_keyspace_end) =
