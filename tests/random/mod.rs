@@ -438,6 +438,8 @@ pub(crate) fn spawn_oss_chaos(
             write_limiter.set_io_rate_limit(rate);
             info!("spawn_oss_chao: set write rate {} bytes/sec", rate);
         }
+
+        write_limiter.set_io_rate_limit(origin_rate);
     })
 }
 
