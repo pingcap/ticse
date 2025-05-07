@@ -323,6 +323,7 @@ fn prepare_cluster(
         .collect::<Vec<_>>();
 
     let mut dfs_max_retry_count = 9;
+    let mut dfs_dispatch_timeout = ReadableDuration::secs(15);
     let mut rfengine_target_file_size = ReadableSize::mb(8);
     let mut dfs_worker_memory_limit = ReadableSize::mb(32);
     if switches.enable_oss_chaos {
@@ -335,30 +336,31 @@ fn prepare_cluster(
             1 => {
                 // To cover the scene of DFS put object failure.
                 dfs_max_retry_count = 2;
+                dfs_dispatch_timeout = ReadableDuration::secs(3);
             }
             _ => {}
         }
     }
 
-    info!("prepare_cluster";
-        "per_keyspace_configs" => ?per_keyspace_configs,
-        "dfs_max_retry_count" => dfs_max_retry_count,
-        "rfengine_target_file_size" => ?rfengine_target_file_size,
-        "dfs_worker_memory_limit" => ?dfs_worker_memory_limit,
-    );
-
     // TODO: use same `conn_options` for other workloads to cover scene of slow DFS.
     dfs_config.conn_options = DFSConnOptions {
         max_retry_count: dfs_max_retry_count,
         retry_sleep_interval: ReadableDuration::millis(100),
-        dispatch_timeout: ReadableDuration::secs(3),
-        read_body_timeout: ReadableDuration::secs(3),
+        dispatch_timeout: dfs_dispatch_timeout,
+        read_body_timeout: ReadableDuration::secs(15),
         ..Default::default()
     };
     // 10MB/s (Prod env: 10GB/s, 16MB/sst -> 640 sst/s)
     oss.set_max_read_bytes_per_sec(KV_TARGET_FILE_SIZE.0 as usize * 640);
     // 1MB/s (Prod env: 1GB/s)
     oss.set_max_write_bytes_per_sec(KV_TARGET_FILE_SIZE.0 as usize * 64);
+
+    info!("prepare_cluster";
+        "per_keyspace_configs" => ?per_keyspace_configs,
+        "dfs_conn_opts" => ?dfs_config.conn_options,
+        "rfengine_target_file_size" => ?rfengine_target_file_size,
+        "dfs_worker_memory_limit" => ?dfs_worker_memory_limit,
+    );
 
     let dfs = dfs_config.clone();
     let enable_ia = switches.ia_table_ratio > 0.0;
