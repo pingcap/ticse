@@ -76,8 +76,8 @@ use tikv_util::{
     future::paired_future_callback,
     logger::set_log_level,
     metrics::{dump, dump_to},
-    sys::thread::ThreadBuildWrapper,
-    time::InstantExt,
+    spawn_anonymous_thread_with,
+    sys::thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
     timer::GLOBAL_TIMER_HANDLE,
 };
 use tokio::{
@@ -89,7 +89,7 @@ use tokio_openssl::SslStream;
 use txn_types::TsSet;
 
 use crate::{
-    server::Result, status_server::metrics::STATUS_REQ_HISTOGRAM_STATIC,
+    server::Result, status_server::metrics::STATUS_REQUEST_DURATION,
     tikv_util::codec::number::NumberEncoder,
 };
 
@@ -1276,7 +1276,7 @@ impl StatusServer {
         let id = id_opt.unwrap();
         let (file_type, start_off, end_off) = Self::get_dfs_read_args(&req);
         let (callback, future) = paired_future_callback();
-        std::thread::spawn(move || {
+        spawn_anonymous_thread_with!(move || {
             let res = match file_type {
                 FileType::TxnChunk => {
                     debug_assert_eq!(start_off, 0);
@@ -1284,7 +1284,7 @@ impl StatusServer {
                 }
                 _ => engine.read_local_file(id, file_type, start_off, end_off),
             };
-            callback(res);
+            callback(res)
         });
         let res = future.await.unwrap();
         Ok(match res {
@@ -1311,7 +1311,7 @@ impl StatusServer {
         let (file_type, ..) = Self::get_dfs_read_args(&req);
         let data = hyper::body::to_bytes(req.into_body()).await?;
         let (callback, future) = paired_future_callback();
-        std::thread::spawn(move || {
+        spawn_anonymous_thread_with!(move || {
             let res = match file_type {
                 FileType::TxnChunk => engine.get_txn_chunk_manager().write_local_chunk(id, data),
                 _ => engine.write_local_file_if_not_exists(id, data, file_type),
@@ -1878,7 +1878,6 @@ impl StatusServer {
             async move {
                 // Create a status service.
                 Ok::<_, hyper::Error>(service_fn(move |req: Request<Body>| {
-                    let start = Instant::now();
                     let x509 = x509.clone();
                     let security_config = security_config.clone();
                     let cfg_controller = cfg_controller.clone();
@@ -1915,7 +1914,9 @@ impl StatusServer {
                             ));
                         }
 
-                        match (method, path.as_ref()) {
+                        let mut is_unknown_path = false;
+                        let start = Instant::now();
+                        let resp = match (method.clone(), path.as_ref()) {
                             (Method::GET, "/metrics") => {
                                 Self::handle_get_metrics(req, &cfg_controller)
                             }
@@ -1972,18 +1973,10 @@ impl StatusServer {
                                 Self::dump_region_meta(req, router).await
                             }
                             (Method::GET, path) if path.starts_with("/sync_region_by_id") => {
-                                let resp = Self::handle_sync_region_by_id(req, router).await?;
-                                STATUS_REQ_HISTOGRAM_STATIC
-                                    .sync_region_by_id
-                                    .observe(start.saturating_elapsed().as_secs_f64());
-                                Ok(resp)
+                                Self::handle_sync_region_by_id(req, router).await
                             }
                             (Method::GET, path) if path.starts_with("/sync_region") => {
-                                let resp = Self::handle_sync_region(req, router).await?;
-                                STATUS_REQ_HISTOGRAM_STATIC
-                                    .sync_region
-                                    .observe(start.saturating_elapsed().as_secs_f64());
-                                Ok(resp)
+                                Self::handle_sync_region(req, router).await
                             }
                             (Method::PUT, path) if path.starts_with("/log-level") => {
                                 Self::change_log_level(req).await
@@ -2048,8 +2041,21 @@ impl StatusServer {
                                 let data_dir = &cfg_controller.get_current().storage.data_dir;
                                 Self::handle_recovery(req, engine, data_dir).await
                             },
-                            _ => Ok(make_response(StatusCode::NOT_FOUND, "path not found")),
-                        }
+                            _ => {
+                                is_unknown_path = true;
+                                Ok(make_response(StatusCode::NOT_FOUND, "path not found"))
+                            }
+                        };
+                        // Using "unknown" for unknown paths to void creating high cardinality.
+                        let path_label = if is_unknown_path {
+                            "unknown".to_owned()
+                        } else {
+                            path
+                        };
+                        STATUS_REQUEST_DURATION
+                            .with_label_values(&[method.as_str(), &path_label])
+                            .observe(start.elapsed().as_secs_f64());
+                        resp
                     })
                 }))
             }
@@ -2062,7 +2068,7 @@ impl StatusServer {
             })
             .map_err(|e| error!("Status server error: {:?}", e));
         let hyper_pool = self.hyper_pool.clone();
-        std::thread::spawn(move || {
+        spawn_anonymous_thread_with!(move || {
             let _ = hyper_pool.block_on(graceful);
         });
     }

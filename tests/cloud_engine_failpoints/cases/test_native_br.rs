@@ -151,7 +151,7 @@ fn test_backup_pessimistic_lock() {
         let txn = TxnMutations::from_normal(muts.clone());
         let _ = rx_finish.blocking_recv();
         client
-            .kv_prewrite_ext(
+            .kv_prewrite_ext_with_retry(
                 Bytes::copy_from_slice(&pk),
                 Some(&vec![Bytes::copy_from_slice(&sk)]),
                 txn.clone(),

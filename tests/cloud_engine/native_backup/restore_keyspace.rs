@@ -1686,7 +1686,7 @@ fn test_restore_with_unfinished_txn() {
     let muts = vec![put(pk.clone(), random_value(VALUE_SIZE))];
     let txn = TxnMutations::from_normal(muts.clone());
     client
-        .kv_prewrite(Bytes::copy_from_slice(&pk), None, txn.clone(), start_ts)
+        .kv_prewrite_with_retry(Bytes::copy_from_slice(&pk), None, txn.clone(), start_ts)
         .unwrap();
     let commit_ts = client.get_ts();
 
