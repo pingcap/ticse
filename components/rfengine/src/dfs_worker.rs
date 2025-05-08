@@ -29,8 +29,8 @@ pub(crate) struct LightweightBackupConfig {
     pub(crate) dir: PathBuf,
     pub(crate) wal_chunk_target_file_size: usize,
     pub(crate) compression_type: CompressionType,
-    // for upgrade compatiblity, set rlog_compression_type to false first
-    // so we need another compress configration.
+    // for upgrade compatibility, set rlog_compression_type to false first
+    // so we need another compress configuration.
     pub(crate) rlog_compression_type: CompressionType,
     pub(crate) dfs_config: DFSConfig,
 

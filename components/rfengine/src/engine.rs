@@ -751,13 +751,8 @@ fn restore_all_raft_logs_with_snap_rlog_file(
             let content = decompress_snap_rlog_file(
                 compression_type,
                 &rlog_data.chunk()[file.start_off as usize..file.end_off as usize],
-            )
-            .unwrap();
-            fs::write(
-                &path,
-                content,
-            )
-            .with_ctx(|| format!("write rlog {}", path.display()))?;
+            )?;
+            fs::write(&path, content).with_ctx(|| format!("write rlog {}", path.display()))?;
         }
         Ok(())
     };

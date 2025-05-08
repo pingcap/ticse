@@ -544,7 +544,7 @@ impl CompactWorker {
                         compress_lz4(&data, &mut chunk)?;
                         Cow::Owned(chunk)
                     }
-                    _ => Cow::Borrowed(data.as_ref()),
+                    CompressionType::NoCompression => Cow::Borrowed(data.as_ref()),
                 };
                 let mut backup_file = RaftLogBackupFile::default();
                 backup_file.peer_id = peer_id;
