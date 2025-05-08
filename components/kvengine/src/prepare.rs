@@ -286,6 +286,7 @@ impl EngineCore {
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(ids.len());
         let runtime = self.fs.get_runtime().handle();
         let opts = dfs::Options::default().with_shard(shard_id, shard_ver);
+        let available_permits = self.dfs_load_limiter.available_permits();
         let mut join_set = tokio::task::JoinSet::new();
         let mut msg_count = 0;
         for (&id, fm) in ids {
@@ -362,7 +363,8 @@ impl EngineCore {
         for _ in 0..msg_count {
             self.recv_file_data(cs, use_direct_io, &result_rx, encryption_key.clone())?;
         }
-        info!("{} load tables by ids", tag; "ids" => ids.len(), "takes" => ?start_time.saturating_elapsed());
+        info!("{} load tables by ids", tag; "ids" => ids.len(),
+            "takes" => ?start_time.saturating_elapsed(), "available_permits" => available_permits);
         Ok(())
     }
 
@@ -381,11 +383,12 @@ impl EngineCore {
         >,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<()> {
-        let (id, meta, data, ia_ctx, _permit) = result_tx.recv().unwrap()?;
+        let (id, meta, data, ia_ctx, permit) = result_tx.recv().unwrap()?;
         let data_len = data.len();
         let file = if let Some((ia_mgr, data_dir)) = ia_ctx {
             let meta_file_path = table_meta_file_local_path(id, meta.file_type, data_dir.deref());
             self.write_local_file_with_file_path(id, data, use_direct_io, meta_file_path.clone())?;
+            drop(permit);
             let meta_file = self.open_local_file_with_file_path(
                 id,
                 ia_mgr.get_meta_fd_cache(),
@@ -395,6 +398,7 @@ impl EngineCore {
             Arc::new(IaFile::open(id, meta.file_type, table_meta_file, ia_mgr)?) as _
         } else {
             self.write_local_file(id, data, use_direct_io, meta.file_type)?;
+            drop(permit);
             let file = self.open_local_file(id, meta.file_type)?;
             Arc::new(file) as _
         };

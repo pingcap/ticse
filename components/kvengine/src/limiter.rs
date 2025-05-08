@@ -255,6 +255,10 @@ impl DfsLoadLimiter {
         // We never close the semaphore, so it is safe to unwrap.
         global_semaphore.acquire_owned().await.unwrap()
     }
+
+    pub(crate) fn available_permits(&self) -> usize {
+        self.semaphore.available_permits()
+    }
 }
 
 #[cfg(test)]
