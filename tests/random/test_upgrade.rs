@@ -247,8 +247,13 @@ fn prepare_cluster(
     let mut rng = thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
     let tikv_worker_nodes = alloc_node_id_vec(TIKV_WORKERS_COUNT);
-    let update_conf_fn =
-        generate_update_conf_fn(dfs_config, security_conf, &tikv_worker_nodes, switches);
+    let update_conf_fn = generate_update_conf_fn(
+        dfs_config,
+        security_conf,
+        nodes_count,
+        &tikv_worker_nodes,
+        switches,
+    );
     let pd_wrapper =
         PdWrapper::new_real(tc.pd.endpoints(), security_conf, PD_CLIENT_UPDATE_INTERVAL);
     let mut cluster = ServerClusterBuilder::new(vec![], |_, _| {})

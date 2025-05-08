@@ -223,6 +223,7 @@ impl EngineCore {
             "shard_use_ia" => shard_use_ia,
         );
         self.load_tables_by_ids(
+            &tag,
             cs.shard_id,
             cs.shard_ver,
             &ids,
@@ -274,6 +275,7 @@ impl EngineCore {
 
     fn load_tables_by_ids(
         &self,
+        tag: &ShardTag,
         shard_id: u64,
         shard_ver: u64,
         ids: &HashMap<u64, FileMeta>,
@@ -282,6 +284,7 @@ impl EngineCore {
         shard_use_ia: bool,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<()> {
+        let start_time = Instant::now_coarse();
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(ids.len());
         let runtime = self.fs.get_runtime();
         let opts = dfs::Options::default().with_shard(shard_id, shard_ver);
@@ -361,6 +364,7 @@ impl EngineCore {
         for _ in 0..msg_count {
             self.recv_file_data(cs, use_direct_io, &result_rx, encryption_key.clone())?;
         }
+        info!("{} load tables by ids", tag; "ids" => ids.len(), "takes" => ?start_time.saturating_elapsed());
         Ok(())
     }
 
@@ -410,6 +414,7 @@ impl EngineCore {
         use_direct_io: bool,
     ) -> Result<()> {
         let shard = self.shards.get(&shard_id).unwrap();
+        let tag = shard.tag();
         let mut cs = ChangeSet::new(kvenginepb::ChangeSet::default());
         let data = shard.get_data();
         let mut builder = ShardDataBuilder::new(data.clone());
@@ -420,9 +425,10 @@ impl EngineCore {
             .filter(|&(_, tbl)| shard.overlap_bound(tbl.data_bound()))
             .map(|(id, tbl)| (*id, tbl.clone()))
             .collect();
-        info!("{} load_unloaded_tables: {:?}", shard.tag(), load_tables);
+        info!("{} load_unloaded_tables: {:?}", tag, load_tables);
 
         self.load_tables_by_ids(
+            &tag,
             shard_id,
             shard_ver,
             &load_tables,
@@ -544,7 +550,8 @@ impl EngineCore {
         }
         std::fs::rename(tmp_file_name, file_path).table_ctx(id, "write_local_file.rename")?;
         info!(
-            "write local file {} size: {} takes {:?}",
+            "{}: write local file {} size: {} takes {:?}",
+            self.get_engine_id(),
             id,
             data.len(),
             start.saturating_elapsed()
