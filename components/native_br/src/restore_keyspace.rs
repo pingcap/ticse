@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    cmp::{self, Reverse},
+    cmp,
     collections::{HashMap, HashSet},
     default::Default,
     fmt, mem,
