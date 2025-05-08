@@ -17,7 +17,7 @@ use tikv::storage::{
 };
 use tikv_util::{box_err, debug, info, warn};
 use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
-use txn_types::{Lock, ReqType, TimeStamp};
+use txn_types::{Lock, LockType, ReqType, TimeStamp};
 
 use crate::{
     common::{RawRegion, RegionMetaGetter},
@@ -549,6 +549,10 @@ impl TxnStatus {
         pk_lock: &Lock,
         reader_cache: &mut HashMap<u64, CloudReader>,
     ) -> Result<u64 /* commit_id */> {
+        if matches!(pk_lock.lock_type, LockType::Pessimistic) {
+            return Ok(0);
+        }
+
         let mut commit_ts = pk_lock.min_commit_ts;
         for key in &pk_lock.secondaries {
             let cloud_reader = self

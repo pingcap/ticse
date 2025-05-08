@@ -197,7 +197,7 @@ fn test_backup_pessimistic_lock() {
         .unwrap();
     assert_eq!(existed, DATA_LEN - 1);
     assert_eq!(deleted, 0);
-    assert_eq!(res.actually_restored_ts, start_ts);
+    assert_eq!(res.resolved_ts, start_ts);
 
     cluster.stop();
     oss.shutdown();

@@ -1750,7 +1750,7 @@ fn test_restore_with_unfinished_txn() {
         .unwrap();
     assert_eq!(existed, DATA_LEN);
     assert_eq!(deleted, 0);
-    assert_eq!(res.actually_restored_ts, start_ts);
+    assert_eq!(res.resolved_ts, start_ts);
 
     cluster.stop();
     oss.shutdown();
