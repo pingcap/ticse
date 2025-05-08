@@ -454,17 +454,17 @@ impl VectorIndexFile {
         &self.file_data[self.handles_start..self.handles_end]
     }
 
-    fn get_nulls(&self) -> &[u8] {
-        &self.file_data[self.nulls_start..self.nulls_end]
+    pub(crate) fn has_nulls(&self) -> bool {
+        self.nulls_start != 0 && self.nulls_end != 0
     }
 
     fn is_null(&self, key: usize) -> bool {
         // For index file v1 format, there is no nulls, ignore this check.
         // TODO: Remove this check after all the index files are migrated to v2 format.
-        if self.nulls_start == 0 && self.nulls_end == 0 {
+        if !self.has_nulls() {
             return false;
         }
-        self.get_nulls()[key] == 1
+        self.file_data[self.nulls_start + key] == 1
     }
 
     fn get_handle(&self, key: u64) -> &[u8] {
