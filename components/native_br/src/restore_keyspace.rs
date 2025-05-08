@@ -334,7 +334,7 @@ pub fn restore_keyspace(
     if let Some(rts) = resolved_ts {
         if rts < cluster.truncate_ts {
             step!(
-                "The minimal safe resolved ts was less than truncate ts, transactions between them can be incomplete: resolved ts {}, truncate_ts {}",
+                "The minimal safe resolved ts was less than truncate ts, some transactions between them may be lost: resolved ts {}, truncate_ts {}",
                 rts,
                 cluster.truncate_ts
             );
