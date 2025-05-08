@@ -66,7 +66,7 @@ fn test_replication_worker() {
     must_wait(
         || {
             let region_count = block_on(pd_ctl.get_regions_number()).unwrap();
-            region_count == 7
+            region_count == 4
         },
         10,
         || "wait for region merge".into(),
@@ -184,7 +184,7 @@ fn test_replication_worker() {
     must_wait(
         || {
             let region_count = block_on(pd_ctl.get_regions_number()).unwrap();
-            region_count == 8
+            region_count == 5
         },
         10,
         || "wait for region split".into(),
@@ -205,7 +205,7 @@ fn test_replication_worker() {
         || {
             let region_count = block_on(pd_ctl.get_regions_number()).unwrap();
             info!("region count {} after merge", region_count);
-            region_count == 7
+            region_count == 4
         },
         10,
         || "wait for region merge".into(),
