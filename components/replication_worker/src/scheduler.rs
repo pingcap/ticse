@@ -132,6 +132,9 @@ impl ReplicationScheduler {
     }
 
     pub async fn handle_http_request(&self, req: Request<Body>) -> Result<Response<Body>> {
+        if *req.method() == Method::GET && req.uri().path() == "/cdc/keyspace" {
+            return Ok(self.handle_get_keyspaces().await);
+        }
         let keyspace_id = {
             if let Some(keyspace_str) = extract_param(req.uri(), "keyspace_id") {
                 match keyspace_str.parse::<u32>() {
@@ -167,11 +170,14 @@ impl ReplicationScheduler {
             (&Method::DELETE, path) if path.starts_with("/cdc/api/v2/changefeeds/") => {
                 self.handle_delete_changefeed(keyspace_id, path).await?
             }
-            _ => Self::error_response(
-                StatusCode::NOT_FOUND,
-                "Route not found",
-                "CDC:ErrAPIRouteNotFound",
-            ),
+            _ => {
+                info!("Invalid request {} {}", req.method(), req.uri());
+                Self::error_response(
+                    StatusCode::NOT_FOUND,
+                    "Route not found",
+                    "CDC:ErrAPIRouteNotFound",
+                )
+            }
         };
 
         Ok(response)
@@ -239,11 +245,16 @@ impl ReplicationScheduler {
                 "CDC:ErrNoCDCServer",
             ));
         }
+        let new_path_query = uri
+            .path_and_query()
+            .unwrap()
+            .to_string()
+            .replace("/cdc/", "/");
         let cdc_addr = cdc_addr.unwrap();
         let new_uri = Uri::builder()
             .scheme("http")
             .authority(cdc_addr.as_str())
-            .path_and_query(uri.path_and_query().cloned().unwrap())
+            .path_and_query(new_path_query)
             .build()
             .unwrap();
         self.http_client.get(new_uri).await
@@ -321,12 +332,13 @@ impl ReplicationScheduler {
     async fn handle_add_keyspace(&self, keyspace_id: u32, body_bytes: &[u8]) -> Response<Body> {
         info!("handle add keyspace");
         match serde_json::from_slice::<ProvisionedKeyspace>(body_bytes) {
-            Ok(prepare) => {
+            Ok(provisioned) => {
+                info!("provisioned keyspace {:?}", provisioned);
                 let (cb, fut) = paired_future_callback();
                 self.schedule(CdcMsg::AddKeyspace {
                     keyspace_id,
-                    pd_url: prepare.pd_url,
-                    cdc_addr: prepare.cdc_addr,
+                    pd_url: provisioned.pd_url,
+                    cdc_addr: provisioned.cdc_addr,
                     cb,
                 });
                 let res = fut.await.unwrap();
@@ -367,14 +379,32 @@ impl ReplicationScheduler {
             .body(Body::empty())
             .unwrap()
     }
+
+    async fn handle_get_keyspaces(&self) -> Response<Body> {
+        info!("handle get keyspaces");
+        let (cb, fut) = paired_future_callback();
+        self.schedule(CdcMsg::GetKeyspaces { cb });
+        let res = fut.await.unwrap();
+        let keyspaces_resp = KeyspacesResp { keyspace_ids: res };
+        let res_str = serde_json::to_string(&keyspaces_resp).unwrap();
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(res_str.into())
+            .unwrap()
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
 #[serde(default)]
-#[serde(rename_all = "kebab-case")]
 pub struct ProvisionedKeyspace {
     pub pd_url: String,
     pub cdc_addr: String,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct KeyspacesResp {
+    pub keyspace_ids: Vec<u32>,
 }
 
 fn extract_param<'a>(uri: &'a hyper::Uri, key: &str) -> Option<&'a str> {

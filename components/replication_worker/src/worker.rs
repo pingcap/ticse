@@ -282,6 +282,9 @@ impl ReplicationWorker {
             } => {
                 self.handle_add_keyspace(keyspace_id, pd_url, cdc_addr, cb);
             }
+            CdcMsg::GetKeyspaces { cb } => {
+                cb(self.keyspaces.keys().cloned().collect());
+            }
             CdcMsg::AddKeyspaceResult {
                 keyspace_id,
                 result,

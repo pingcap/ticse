@@ -33,7 +33,7 @@ use merged_engine::MergedEngineConfig;
 use pd_client::PdClient;
 pub use provisioned::LocalProvider;
 use resolved_ts::Resolver;
-pub use scheduler::{handle_cdc_request, ChangefeedRequest, ReplicationScheduler};
+pub use scheduler::*;
 use serde_derive::{Deserialize, Serialize};
 use tikv_util::{error, info, warn};
 pub use worker::ReplicationWorker;
@@ -145,6 +145,9 @@ pub enum CdcMsg {
     RemoveKeyspace {
         keyspace_id: u32,
         cb: Box<dyn FnOnce(Result<()>) + Send>,
+    },
+    GetKeyspaces {
+        cb: Box<dyn FnOnce(Vec<u32>) + Send>,
     },
     Stop,
 }
