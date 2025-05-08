@@ -135,6 +135,12 @@ pub async fn handle_write_sst(
                 chunk.advance(total_len);
             }
         }
+        if builder.is_empty() {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "no data in chunk".to_string(),
+            ));
+        }
         let mut buf = vec![];
         let res = builder.finish(0, &mut buf);
         let data: Bytes = buf.into();
