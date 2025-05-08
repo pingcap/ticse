@@ -12,7 +12,6 @@ use anyhow::Context;
 use dashmap::{mapref::entry::Entry as DashMapEntry, DashMap};
 use kvengine::{
     dfs::DFSConfig, ia::util::IaConfig, metrics::ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
-    table::sstable::BlockCacheType,
 };
 use pd_client::{
     pd_control,
@@ -279,7 +278,6 @@ fn prepare_cluster(
         TikvWorkerOptions {
             kv_target_file_size: KV_TARGET_FILE_SIZE,
             cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
-            cop_block_cache_type: switches.block_cache_type,
             ..Default::default()
         },
     );
@@ -346,7 +344,6 @@ pub(crate) fn generate_update_conf_fn<'a>(
 
         conf.kvengine.compaction_tombs_count = 100;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
-        conf.kvengine.block_cache_type = switches.block_cache_type;
         conf.kvengine.update_inner_key_offset = true;
 
         conf.kvengine.build_columnar = switches.columnar_switch_on;
@@ -897,7 +894,6 @@ async fn query_table_meta(
 #[derive(Debug)]
 pub(crate) struct Switches {
     pub remote_cop_min_block_size: usize,
-    pub block_cache_type: BlockCacheType,
     pub columnar_switch_on: bool,
     pub tiflash_switch_on: bool,
     pub tpc_switch_on: bool,
@@ -917,11 +913,6 @@ impl Switches {
         // Random min block size to generate more or less workloads for cop workers.
         let remote_cop_min_block_size = env_switch(USE_REMOTE_COP_ENV_KEY) as usize
             * (*REMOTE_COP_MIN_BLOCK_SIZE_OPTIONS.choose(&mut rng).unwrap());
-        let block_cache_type = if rng.gen_ratio(1, 5) {
-            BlockCacheType::Moka
-        } else {
-            BlockCacheType::Quick
-        };
         let columnar_switch_on = env_switch_opt(COLUMNAR_WORKLOAD_SWITCH_ENV_KEY, 0);
         let tiflash_switch_on = env_switch(TIFLASH_SWITCH_ENV_KEY);
         let tpc_switch_on = env_switch(TPC_WORKLOAD_SWITCH_ENV_KEY);
@@ -938,7 +929,6 @@ impl Switches {
 
         Self {
             remote_cop_min_block_size,
-            block_cache_type,
             columnar_switch_on,
             tiflash_switch_on,
             tpc_switch_on,

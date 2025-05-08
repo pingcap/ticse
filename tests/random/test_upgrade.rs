@@ -280,7 +280,6 @@ fn prepare_cluster(
         tikv_worker_nodes.clone(),
         TikvWorkerOptions {
             cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
-            cop_block_cache_type: switches.block_cache_type,
             ..Default::default()
         },
     );
