@@ -42,8 +42,6 @@ use crate::{
     EngineCore, *,
 };
 
-pub const LOAD_FILE_CONCURRENCY: usize = 8;
-
 impl EngineCore {
     pub fn prepare_change_set(
         &self,
@@ -286,8 +284,9 @@ impl EngineCore {
     ) -> Result<()> {
         let start_time = Instant::now_coarse();
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(ids.len());
-        let runtime = self.fs.get_runtime();
+        let runtime = self.fs.get_runtime().handle();
         let opts = dfs::Options::default().with_shard(shard_id, shard_ver);
+        let mut join_set = tokio::task::JoinSet::new();
         let mut msg_count = 0;
         for (&id, fm) in ids {
             let fs = self.fs.clone();
@@ -337,29 +336,28 @@ impl EngineCore {
             let tx = result_tx.clone();
             let fm = fm.clone();
             let dfs_load_limiter = self.dfs_load_limiter.clone();
-            runtime.spawn(async move {
-                let permit = dfs_load_limiter.acquire_permit().await;
-                let res = match ia_ctx {
-                    IaCtx::Disabled => fs
-                        .read_file(id, opts.with_type(fm.file_type))
-                        .await
-                        .map(|data| (data, None)),
-                    IaCtx::Enabled(ia_mgr, data_dir) => {
-                        let opts = opts
-                            .with_type(fm.file_type)
-                            .with_start_off(fm.table_meta_off as u64);
-                        fs.read_file(id, opts)
+            join_set.spawn_on(
+                async move {
+                    let permit = dfs_load_limiter.acquire_permit().await;
+                    let res = match ia_ctx {
+                        IaCtx::Disabled => fs
+                            .read_file(id, opts.with_type(fm.file_type))
                             .await
-                            .map(|data| (data, Some((ia_mgr, data_dir))))
-                    }
-                };
-                let _ = tx.send(res.map(|(data, ia_mgr)| (id, fm, data, ia_mgr, permit)));
-            });
-            if msg_count < LOAD_FILE_CONCURRENCY {
-                msg_count += 1;
-            } else {
-                self.recv_file_data(cs, use_direct_io, &result_rx, encryption_key.clone())?;
-            }
+                            .map(|data| (data, None)),
+                        IaCtx::Enabled(ia_mgr, data_dir) => {
+                            let opts = opts
+                                .with_type(fm.file_type)
+                                .with_start_off(fm.table_meta_off as u64);
+                            fs.read_file(id, opts)
+                                .await
+                                .map(|data| (data, Some((ia_mgr, data_dir))))
+                        }
+                    };
+                    let _ = tx.send(res.map(|(data, ia_mgr)| (id, fm, data, ia_mgr, permit)));
+                },
+                runtime,
+            );
+            msg_count += 1;
         }
         for _ in 0..msg_count {
             self.recv_file_data(cs, use_direct_io, &result_rx, encryption_key.clone())?;
