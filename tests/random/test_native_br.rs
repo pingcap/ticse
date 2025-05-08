@@ -177,7 +177,7 @@ pub(crate) fn spawn_restore_keyspace(
     restore_config: RestoreConfig,
     keyspace_manager: KeyspaceManager,
     s3fs: &S3Fs,
-    enable_oss_chaos: bool,
+    _enable_oss_chaos: bool,
     timeout: Duration,
 ) -> JoinHandle<()> {
     let s3fs = s3fs.clone();
