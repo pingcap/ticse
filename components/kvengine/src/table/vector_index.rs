@@ -1276,7 +1276,7 @@ mod tests {
             for item in items {
                 let handle = item.handle;
                 let int_handle = i64::from_le_bytes(handle.try_into().unwrap());
-                assert!(int_handle < 150 || int_handle >= 160);
+                assert!(!(150..160).contains(&int_handle));
             }
         }
 
@@ -1306,7 +1306,7 @@ mod tests {
             for item in items {
                 let handle = item.handle;
                 let int_handle = i64::from_le_bytes(handle.try_into().unwrap());
-                assert!(int_handle < 150 || int_handle >= 160);
+                assert!(!(150..160).contains(&int_handle));
             }
         }
     }
