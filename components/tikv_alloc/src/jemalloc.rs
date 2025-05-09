@@ -410,21 +410,17 @@ mod profiling {
             .unwrap_or("unknown")
             .to_string();
         let mut shared_thread_arena_map = super::SHARED_THREAD_ARENA_MAP.lock().unwrap();
-        let index = match shared_thread_arena_map.get(&shared_prefix) {
-            Some(&idx) => idx,
-            None => {
-                // Create new arena if the shared prefix is new
-                let index = allocate_exclusive_arena()?;
-                shared_thread_arena_map.insert(shared_prefix.clone(), index);
-                // This thread is the first thread belonging to this thread prefix, regarding
-                // this thread as the leader of this prefix. And adds it to the arena map with
-                // its thread id.
-                super::THREAD_ARENA_MAP
-                    .lock()
-                    .unwrap()
-                    .insert(std::thread::current().id(), (shared_prefix, index));
-                index
-            }
+        if shared_thread_arena_map.get(&shared_prefix).is_none() {
+            // Create new arena if the shared prefix is new
+            let index = allocate_exclusive_arena()?;
+            shared_thread_arena_map.insert(shared_prefix.clone(), index);
+            // This thread is the first thread belonging to this thread prefix, regarding
+            // this thread as the leader of this prefix. And adds it to the arena map with
+            // its thread id.
+            super::THREAD_ARENA_MAP
+                .lock()
+                .unwrap()
+                .insert(std::thread::current().id(), (shared_prefix, index));
         };
         Ok(())
     }
