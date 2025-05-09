@@ -1098,57 +1098,7 @@ mod tests {
         end: i64,
         snap_version: u64,
     ) -> VectorIndexFile {
-        let mut builder =
-            VectorIndexBuilder::new(3, "cosine", snap_version, 1, 1, 1, common_handle).unwrap();
-        let handle_column = if common_handle {
-            new_common_handle_column_info()
-        } else {
-            new_int_handle_column_info()
-        };
-        let version_column = new_version_column_info();
-        let mut vec_col_info = ColumnInfo::new();
-        vec_col_info.set_column_id(1);
-        vec_col_info.set_tp(FieldTypeTp::TiDbVectorFloat32 as i32);
-        vec_col_info.set_flen(TEST_DIMENSION as isize);
-        let columns = vec![vec_col_info];
-        let schema_buf = SchemaBuf::new(
-            1,
-            handle_column,
-            version_column,
-            columns,
-            vec![],
-            vec![],
-            StorageClass::default(),
-            None,
-        );
-        let schema = Schema::new(schema_buf);
-        let mut block = Block::new(&schema);
-        for i in start..end {
-            if common_handle {
-                block.handles.push_value(&i_to_common_handle(i));
-            } else {
-                block.handles.push_value(&i.to_le_bytes());
-            }
-            block.versions.push_value(&snap_version.to_le_bytes());
-        }
-        let vec_col_buf = &mut block.columns[0];
-        for i in start..end {
-            let mut vec_f32_val = vec![];
-            for _ in 0..TEST_DIMENSION {
-                vec_f32_val.push(i as f32);
-            }
-            let vec_f32 =
-                VectorFloat32::copy_from_f32(&[(i - 100) as f32, i as f32, (i + 100) as f32]);
-            let mut buf = vec![];
-            buf.write_vector_float32(vec_f32.as_ref()).unwrap();
-            vec_col_buf.push_value(&buf);
-        }
-        builder.add_block(&block, 0).unwrap();
-        let data = builder.build().unwrap();
-        let temp_path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-        fs::write(&temp_path, data).unwrap();
-        let local_file = LocalFile::open(1, temp_path.to_path_buf(), None, false).unwrap();
-        VectorIndexFile::new(Arc::new(local_file)).unwrap()
+        build_vector_index_file_with_deleted(common_handle, start, end, 0, 0, snap_version)
     }
 
     #[test]
