@@ -14,6 +14,7 @@ use kvengine::{
     table::{sstable::Builder, InnerKey, Value},
     UserMeta,
 };
+use rfstore::store::util::PdIdAllocator;
 use pd_client::PdClient;
 use serde_json::json;
 use tikv_util::{error, info};
@@ -133,7 +134,12 @@ pub async fn handle_write_sst(
                 val_buf.extend_from_slice(val);
 
                 let inner_key = InnerKey::from_outer_key(key);
-                builder.add(inner_key, &Value::decode(&val_buf), None);
+                if let Err(e) = builder.add(inner_key, &Value::decode(&val_buf), None) {
+                    return Ok(make_response(
+                        StatusCode::BAD_REQUEST,
+                        format!("failed to add entry: {}", e),
+                    ));
+                }
                 entries += 1;
 
                 chunk.advance(total_len);
@@ -187,7 +193,7 @@ const ALLOCATE_ID_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Manages SST file writing sessions, including file ID allocation.
 pub struct SstWriteManager {
-    pd_client: Arc<dyn PdClient>,
+    id_allocator: Arc<dyn kvengine::IdAllocator>,
     // Cache for pre-allocated file IDs obtained from PD TSO.
     cached_file_ids: Mutex<Vec<u64>>,
 }
@@ -196,7 +202,7 @@ impl SstWriteManager {
     /// Creates a new instance of SstWriteManager.
     pub fn new(pd_client: Arc<dyn PdClient>) -> Self {
         SstWriteManager {
-            pd_client,
+            id_allocator: Arc::new(PdIdAllocator::new(pd_client)),
             cached_file_ids: Mutex::new(Vec::new()),
         }
     }
@@ -206,37 +212,17 @@ impl SstWriteManager {
     /// It first attempts to use a cached ID. If the cache is empty,
     /// it requests a batch of timestamps (TSO) from PD to use as file IDs,
     /// caches them, and returns one. Retries on failure until a timeout.
-    async fn alloc_file_id(&self) -> std::result::Result<u64, String> {
+    async fn alloc_file_id(&self) -> kvengine::Result<u64> {
         let mut cached_file_ids = self.cached_file_ids.lock().await;
         // Return a cached ID if available
         if let Some(id) = cached_file_ids.pop() {
             return Ok(id);
         }
 
-        let start = Instant::now();
         let count = 64; // Number of IDs to fetch per batch
 
-        loop {
-            match self.pd_client.batch_get_tso(count as u32).await {
-                Ok(ts) => {
-                    let last = ts.into_inner();
-                    let first = last - count as u64 + 1;
-                    *cached_file_ids = (first..=last).rev().collect();
-                    return Ok(cached_file_ids.pop().unwrap());
-                }
-                Err(err) => {
-                    error!("failed to allocate file ID batch from PD: {:?}", err);
-
-                    // Check for timeout before sleeping/retrying
-                    if start.elapsed() >= ALLOCATE_ID_TIMEOUT {
-                        // Convert the formatted string into a suitable error type (e.g., Box<dyn
-                        // Error>)
-                        return Err(format!("PD TSO allocation failed after timeout: {:?}", err));
-                    }
-                    // Wait briefly before retrying
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-            }
-        }
+        let ids = self.id_allocator.alloc_id_async(count).await?;
+        cached_file_ids.extend(ids);
+        Ok(cached_file_ids.pop().unwrap())
     }
 }
