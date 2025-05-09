@@ -400,7 +400,7 @@ impl ClusterClient {
         gen_key: F,
         gen_val: G,
         options: MutateOptions,
-    ) -> Result<u64 /* commit_ts */>
+    ) -> Result<u64 /* commit_ts or start_ts when NoCommit */>
     where
         R: IntoIterator<Item = usize>,
         F: Fn(usize) -> Vec<u8>,
@@ -447,7 +447,7 @@ impl ClusterClient {
 
         match options.commit_action {
             CommitAction::NoCommit => {
-                return Ok(0);
+                return Ok(start_ts.into_inner());
             }
             commit_action => {
                 self.kv_commit_ext(txn_muts, start_ts, commit_ts, commit_action)?;
