@@ -37,6 +37,7 @@ use crate::{
     table::{
         columnar::SchemaFile,
         file::{FdCache, File, InMemFile, LocalFile},
+        sstable::SsTable,
         BoundedDataSet,
     },
     EngineCore, *,
@@ -364,13 +365,16 @@ impl EngineCore {
                     IaCtx::Disabled => fs
                         .read_file(id, opts.with_type(fm.file_type))
                         .await
+                        .map_err(Into::into)
                         .map(|data| (data, None)),
                     IaCtx::Enabled(ia_mgr, data_dir) => {
-                        let table_meta_off = fm.table_meta_off as u64;
-                        assert!(table_meta_off > 0);
-                        let opts = opts.with_type(fm.file_type).with_start_off(table_meta_off);
+                        let opts = opts
+                            .with_type(fm.file_type)
+                            .with_start_off(fm.table_meta_off as u64);
                         fs.read_file(id, opts)
                             .await
+                            .map_err(Into::into)
+                            .and_then(|data| validate_table_meta_off(&fm, data))
                             .map(|data| (data, Some((ia_mgr, data_dir))))
                     }
                 };
@@ -393,7 +397,7 @@ impl EngineCore {
         cs: &mut ChangeSet,
         use_direct_io: bool,
         result_tx: &Receiver<
-            dfs::Result<(
+            Result<(
                 u64,
                 FileMeta,
                 Bytes,
@@ -730,4 +734,26 @@ pub fn collect_snap_lock_txn_file_refs(snap: &kvenginepb::Snapshot) -> Vec<TxnFi
         }
     }
     vec![]
+}
+
+// For safety. Table meta offset should have been fixed. See
+// `ShardMeta::fix_table_meta_offset`.
+fn validate_table_meta_off(fm: &FileMeta, data: Bytes) -> Result<Bytes> {
+    debug_assert!(fm.can_use_ia(), "fm: {:?}", fm);
+    if fm.table_meta_off > 0 {
+        return Ok(data);
+    }
+
+    match fm.file_type {
+        FileType::Sst => SsTable::get_meta_data(&data).map_err(|err| {
+            error!("validate_table_meta_off: get meta data failed"; "err" => ?err, "fm" => ?fm);
+            Error::TableError(err)
+        }),
+        FileType::Columnar => {
+            warn!("validate_table_meta_off: columnar has meta offset 0"; "fm" => ?fm);
+            debug_assert!(false);
+            Ok(data)
+        }
+        _ => Ok(data),
+    }
 }
