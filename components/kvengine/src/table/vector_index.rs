@@ -150,7 +150,7 @@ impl VectorIndex {
     pub fn search(
         &self,
         target: &[f32],
-        count: usize,
+        mut count: usize,
         start_ts: u64,
         start_handle: Option<&[u8]>,
         end_handle: Option<&[u8]>,
@@ -167,20 +167,20 @@ impl VectorIndex {
                 end_handle,
                 is_common_handle,
             )?;
+            count -= items.len();
             // Add the deleted handles to the dedup set to avoid read the same handle in
             // next VectorIndexFile.
-            for handle in deleted_handles {
-                if handles_dedup.contains(&handle) {
-                    continue;
-                }
-                handles_dedup.insert(handle);
-            }
+            handles_dedup.extend(deleted_handles);
+
             for item in items {
                 if handles_dedup.contains(&item.handle) {
                     continue;
                 }
                 handles_dedup.insert(item.handle.clone());
                 results.push(item);
+            }
+            if count == 0 {
+                break;
             }
         }
         if is_common_handle {
@@ -526,8 +526,8 @@ impl VectorIndexFile {
                 // Filter the handle if the start_handle and end_handle are provided.
                 if is_common_handle {
                     if let Some(start_handle) = start_handle {
-                        let end_handle = end_handle.unwrap();
-                        if handle < start_handle || handle >= end_handle {
+                        let over_right_bound = end_handle.map_or(false, |end| handle >= end);
+                        if handle < start_handle || over_right_bound {
                             return false;
                         }
                     }
@@ -536,7 +536,7 @@ impl VectorIndexFile {
                     let end_int_handle = end_handle.map(|mut h| h.get_i64_le());
                     let int_handle = handle.get_i64_le();
                     if int_handle < start_int_handle
-                        || int_handle >= end_int_handle.unwrap_or(i64::MAX)
+                        || int_handle > end_int_handle.unwrap_or(i64::MAX)
                     {
                         return false;
                     }
@@ -645,8 +645,6 @@ impl VectorItemsReader {
         start_handle: Option<&[u8]>,
         end_handle: Option<&[u8]>,
     ) -> Result<Vec<VectorItem>> {
-        // NOTE: the items count maybe more than top_k if there has multiple index
-        // files.
         let items = vector_index.search(
             target,
             top_k,
