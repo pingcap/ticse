@@ -56,7 +56,7 @@ use raftstore::{
 use rfengine::KV_ENGINE_META_KEY;
 use tikv_util::{
     box_err,
-    codec::bytes::{decode_bytes},
+    codec::bytes::decode_bytes,
     debug, error, info,
     time::{duration_to_sec, monotonic_raw_now, InstantExt},
     warn,

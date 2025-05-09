@@ -1280,11 +1280,7 @@ mod tests {
         let file_data_clone_create = file_data.clone();
         let f_create = async move {
             match fs
-                .create(
-                    file_id,
-                    bytes::Bytes::from(file_data_clone_create),
-                    opts,
-                )
+                .create(file_id, bytes::Bytes::from(file_data_clone_create), opts)
                 .await
             {
                 Ok(_) => {

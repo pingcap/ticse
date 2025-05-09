@@ -96,9 +96,7 @@ fn test_write_sst() {
         .body(Body::from(body_bytes.clone()))
         .unwrap();
 
-    let resp = runtime
-        .block_on(http_client.request(req))
-        .unwrap();
+    let resp = runtime.block_on(http_client.request(req)).unwrap();
     assert!(
         resp.status() == StatusCode::OK,
         "write_sst request failed: {:?}",
@@ -111,13 +109,9 @@ fn test_write_sst() {
         .unwrap();
 
     // Parse SstMeta from response
-    let resp_body: JsonValue =
-        serde_json::from_slice(&bytes).unwrap();
-    let sst_meta_json = resp_body
-        .get("sst_meta")
-        .unwrap();
-    let sst_meta: SstMeta =
-        serde_json::from_value(sst_meta_json.clone()).unwrap();
+    let resp_body: JsonValue = serde_json::from_slice(&bytes).unwrap();
+    let sst_meta_json = resp_body.get("sst_meta").unwrap();
+    let sst_meta: SstMeta = serde_json::from_value(sst_meta_json.clone()).unwrap();
 
     // Get region info for ingestion
     let target_key = kvs[0].0.clone();
@@ -145,8 +139,7 @@ fn test_write_sst() {
         .body(Body::from(req_body))
         .unwrap();
 
-    let ingest_resp = runtime
-        .block_on(http_client.request(ingest_req)).unwrap();
+    let ingest_resp = runtime.block_on(http_client.request(ingest_req)).unwrap();
     assert!(
         ingest_resp.status().is_success(),
         "ingest_s3 request failed: {:?}",
@@ -231,13 +224,9 @@ fn test_write_sst() {
     let new_bytes = runtime
         .block_on(hyper::body::to_bytes(new_resp.into_body()))
         .unwrap();
-    let new_resp_body: JsonValue =
-        serde_json::from_slice(&new_bytes).unwrap();
-    let new_sst_meta_json = new_resp_body
-        .get("sst_meta")
-        .unwrap();
-    new_sst_meta = serde_json::from_value(new_sst_meta_json.clone())
-        .unwrap();
+    let new_resp_body: JsonValue = serde_json::from_slice(&new_bytes).unwrap();
+    let new_sst_meta_json = new_resp_body.get("sst_meta").unwrap();
+    new_sst_meta = serde_json::from_value(new_sst_meta_json.clone()).unwrap();
 
     // Try to Ingest New SST to Left Region (Failure Case)
     let node_id = nodes[0];
