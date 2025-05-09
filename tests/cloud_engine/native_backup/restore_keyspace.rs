@@ -20,7 +20,7 @@ use kvengine::{
     },
     WRITE_CF,
 };
-use kvproto::{kvrpcpb::Op, metapb};
+use kvproto::metapb;
 use native_br::{
     archive, backup,
     common::now,
@@ -38,13 +38,11 @@ use security::{SecurityConfig, SecurityManager};
 use test_cloud_server::{
     client::{
         ClusterClientOptions, CommitAction, MutateOptions, RequestOptions, RequestPeerRole,
-        TxnMutations, TxnWriteMethod,
+        TxnWriteMethod,
     },
     must_wait,
     oss::prepare_dfs,
-    try_wait,
-    util::Mutation,
-    ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
+    try_wait, ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
 };
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
@@ -58,8 +56,7 @@ use tokio::runtime::Runtime;
 use txn_types::TimeStamp;
 
 use crate::{
-    alloc_node_id_vec, new_security_config, random_value, request_major_compaction,
-    wait_for_keyspace_stats,
+    alloc_node_id_vec, new_security_config, request_major_compaction, wait_for_keyspace_stats,
 };
 
 const BASIC_DATA_COUNT: usize = 10;
@@ -1791,12 +1788,4 @@ struct DummyStepReporter {}
 
 impl ReportRestoreStepTrait for DummyStepReporter {
     fn report_step(&self, _step: RestoreStep) {}
-}
-
-fn put(k: Vec<u8>, v: Vec<u8>) -> Mutation {
-    let mut m = Mutation::default();
-    m.set_op(Op::Put);
-    m.set_key(k);
-    m.set_value(v);
-    m
 }

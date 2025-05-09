@@ -223,7 +223,7 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
             resolved_locks.total_normal_locks_cnt,
             resolved_locks.total_lock_txn_files_cnt,
             resolved_locks.resolved_shards,
-            resolved_locks.max_resolved_ts
+            resolved_locks.resolved_ts
         );
 
         let kv = cluster.get_kvengine();
