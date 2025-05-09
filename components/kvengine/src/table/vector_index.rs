@@ -150,7 +150,7 @@ impl VectorIndex {
     pub fn search(
         &self,
         target: &[f32],
-        mut count: usize,
+        count: usize,
         start_ts: u64,
         start_handle: Option<&[u8]>,
         end_handle: Option<&[u8]>,
@@ -167,7 +167,6 @@ impl VectorIndex {
                 end_handle,
                 is_common_handle,
             )?;
-            count -= items.len();
             // Add the deleted handles to the dedup set to avoid read the same handle in
             // next VectorIndexFile.
             handles_dedup.extend(deleted_handles);
@@ -178,9 +177,6 @@ impl VectorIndex {
                 }
                 handles_dedup.insert(item.handle.clone());
                 results.push(item);
-            }
-            if count == 0 {
-                break;
             }
         }
         if is_common_handle {
@@ -526,8 +522,7 @@ impl VectorIndexFile {
                 // Filter the handle if the start_handle and end_handle are provided.
                 if is_common_handle {
                     if let Some(start_handle) = start_handle {
-                        let over_right_bound = end_handle.map_or(false, |end| handle >= end);
-                        if handle < start_handle || over_right_bound {
+                        if handle < start_handle || end_handle.map_or(false, |e| handle >= e) {
                             return false;
                         }
                     }
@@ -536,7 +531,7 @@ impl VectorIndexFile {
                     let end_int_handle = end_handle.map(|mut h| h.get_i64_le());
                     let int_handle = handle.get_i64_le();
                     if int_handle < start_int_handle
-                        || int_handle > end_int_handle.unwrap_or(i64::MAX)
+                        || end_int_handle.map_or(false, |e| int_handle >= e)
                     {
                         return false;
                     }
