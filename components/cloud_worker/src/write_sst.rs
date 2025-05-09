@@ -48,14 +48,18 @@ pub async fn handle_write_sst(
     };
 
     if cluster_id.is_none() || commit_ts.is_none() {
-        let body = json!({"error": "missing cluster_id or commit_ts"}).to_string();
-        return Ok(Response::builder()
-            .status(StatusCode::BAD_REQUEST)
-            .header("Content-Type", "application/json")
-            .body(Body::from(body))
-            .unwrap());
+        return Ok(make_response(
+            StatusCode::BAD_REQUEST,
+            "missing cluster_id or commit_ts".to_string(),
+        ));
     }
-    let _cluster_id = cluster_id.unwrap();
+    let cluster_id = cluster_id.unwrap();
+    if cluster_id != ctx.cluster_id {
+        return Ok(make_response(
+            StatusCode::BAD_REQUEST,
+            format!("mismatched cluster_id: expected {}, got {}", ctx.cluster_id, cluster_id),
+        ));
+    }
     let commit_ts = commit_ts.unwrap();
 
     let block_size = 64 * 1024; // 64KB default
@@ -138,7 +142,7 @@ pub async fn handle_write_sst(
         if builder.is_empty() {
             return Ok(make_response(
                 StatusCode::BAD_REQUEST,
-                "no data in chunk".to_string(),
+                "empty chunk".to_string(),
             ));
         }
         let mut buf = vec![];
@@ -172,8 +176,8 @@ pub async fn handle_write_sst(
             )),
         }
     } else {
-        let body = json!({"error": "method not allowed"}).to_string();
-        Ok(make_response(StatusCode::METHOD_NOT_ALLOWED, body))
+        Ok(make_response(StatusCode::METHOD_NOT_ALLOWED, 
+            "method not allowed".to_string()))
     }
 }
 // Assuming these types/modules exist based on the function's usage

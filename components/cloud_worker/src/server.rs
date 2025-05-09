@@ -59,6 +59,7 @@ use crate::{
 };
 
 pub(crate) struct Context {
+    pub cluster_id: u64,
     pub compression_lvl: i32,
     pub checksum_type: ChecksumType,
     pub thread_pool: tokio::runtime::Handle,

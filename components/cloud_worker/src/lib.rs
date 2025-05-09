@@ -209,9 +209,9 @@ fn start_server(
         .block_on(config.security.new_master_key());
     let is_load_data_worker = std::env::var(LOAD_DATA_WORKER_ENV).is_ok();
     let mut worker_scaler_opt: Option<WorkerScaler> = None;
+    let cluster_id = pd.get_cluster_id().unwrap();
     if !is_load_data_worker && config.worker_scaler.run {
         let scaler_cfg = config.worker_scaler.clone();
-        let cluster_id = pd.get_cluster_id().unwrap();
         let worker_scaler = thread_pool
             .block_on(WorkerScaler::new(
                 &scaler_cfg,
@@ -291,6 +291,7 @@ fn start_server(
         None
     };
     let ctx = Arc::new(server::Context {
+        cluster_id,
         compression_lvl,
         checksum_type,
         thread_pool: thread_pool.handle().clone(),
