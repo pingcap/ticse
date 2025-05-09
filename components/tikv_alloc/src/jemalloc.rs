@@ -411,7 +411,7 @@ mod profiling {
             .to_string();
         let mut shared_thread_arena_map = super::SHARED_THREAD_ARENA_MAP.lock().unwrap();
         let index = match shared_thread_arena_map.get(&shared_prefix) {
-            Some(&idx) => *idx,
+            Some(&idx) => idx,
             None => {
                 // Create new arena if the shared prefix is new
                 let index = allocate_exclusive_arena()?;
