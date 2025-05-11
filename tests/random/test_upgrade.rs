@@ -17,7 +17,7 @@ use test_cloud_server::{
     oss::prepare_dfs,
     tidb::*,
     tikv_bin::{TikvServers, TikvWorkers},
-    ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
+    ServerCluster, ServerClusterBuilder, TikvConfigExt, TikvWorkerOptions,
 };
 use test_pd_client::PdWrapper;
 use tikv_util::{config::ReadableDuration, info, time::Instant};
@@ -67,6 +67,7 @@ fn test_random_upgrade() {
         NODES_COUNT,
         INITIAL_KEYSPACE_COUNT,
         &switches,
+        &upgrade_switches,
         &tc,
     );
     let pd_client = cluster.get_pd_client_ext();
@@ -108,7 +109,11 @@ fn test_random_upgrade() {
     switch_servers_version(
         Servers::TikvServers(&tikv_servers),
         Servers::ServerCluster(&cluster),
-        |_, _| {},
+        |_, conf| {
+            if upgrade_switches.disable_ia_for_old_version {
+                conf.enable_ia();
+            }
+        },
         &server_configs,
         pd_ctl.as_ref(),
         &upgrade_switches,
@@ -130,7 +135,11 @@ fn test_random_upgrade() {
     switch_servers_version(
         Servers::ServerCluster(&cluster),
         Servers::TikvServers(&tikv_servers),
-        |_, _| {},
+        |_, conf| {
+            if upgrade_switches.disable_ia_for_old_version {
+                conf.disable_ia();
+            }
+        },
         &server_configs,
         pd_ctl.as_ref(),
         &upgrade_switches,
@@ -152,7 +161,11 @@ fn test_random_upgrade() {
     switch_servers_version(
         Servers::TikvServers(&tikv_servers),
         Servers::ServerCluster(&cluster),
-        |_, _| {},
+        |_, conf| {
+            if upgrade_switches.disable_ia_for_old_version {
+                conf.enable_ia();
+            }
+        },
         &server_configs,
         pd_ctl.as_ref(),
         &upgrade_switches,
@@ -242,13 +255,19 @@ fn prepare_cluster(
     nodes_count: usize,
     initial_keyspace_count: usize,
     switches: &Switches,
+    upgrade_switches: &UpgradeTestSwitches,
     tc: &TidbCluster,
 ) -> (ServerCluster, TikvServers, TikvWorkers) {
     let mut rng = thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
     let tikv_worker_nodes = alloc_node_id_vec(TIKV_WORKERS_COUNT);
-    let update_conf_fn =
-        generate_update_conf_fn(dfs_config, security_conf, &tikv_worker_nodes, switches);
+    let update_conf_fn = generate_update_conf_fn(
+        dfs_config,
+        security_conf,
+        &tikv_worker_nodes,
+        switches,
+        upgrade_switches.disable_ia_for_old_version,
+    );
     let pd_wrapper =
         PdWrapper::new_real(tc.pd.endpoints(), security_conf, PD_CLIENT_UPDATE_INTERVAL);
     let mut cluster = ServerClusterBuilder::new(vec![], |_, _| {})
@@ -555,6 +574,7 @@ struct UpgradeTestSwitches {
     test_dur_after_upgrade: ReadableDuration,
     test_dur_after_downgrade: ReadableDuration,
     graceful_restart: bool,
+    disable_ia_for_old_version: bool,
 }
 
 impl UpgradeTestSwitches {
@@ -575,12 +595,14 @@ impl UpgradeTestSwitches {
         );
 
         let graceful_restart = rng.gen_ratio(1, 5);
+        let disable_ia_for_old_version = env_switch_opt("DISABLE_IA_FOR_OLD_VERSION", 0);
 
         Self {
             test_dur_before_upgrade,
             test_dur_after_upgrade,
             test_dur_after_downgrade,
             graceful_restart,
+            disable_ia_for_old_version,
         }
     }
 }

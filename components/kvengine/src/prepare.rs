@@ -302,11 +302,11 @@ impl EngineCore {
                             ia_mgr.get_meta_fd_cache(),
                             meta_file_path.clone(),
                         );
+                        let table_meta_off = fm.table_meta_off as u64;
                         if table_meta_file.is_err()
+                            && table_meta_off > 0
                             && let Ok(local_file) = self.open_local_file(id, fm.file_type)
                         {
-                            let table_meta_off = fm.table_meta_off as u64;
-                            assert!(table_meta_off > 0);
                             // Read table meta from local sst file.
                             if let Ok(data) = local_file.read(
                                 table_meta_off,
@@ -367,7 +367,7 @@ impl EngineCore {
                         .map(|data| (data, None)),
                     IaCtx::Enabled(ia_mgr, data_dir) => {
                         let table_meta_off = fm.table_meta_off as u64;
-                        assert!(table_meta_off > 0);
+                        // assert!(table_meta_off > 0);
                         let opts = opts.with_type(fm.file_type).with_start_off(table_meta_off);
                         fs.read_file(id, opts)
                             .await
