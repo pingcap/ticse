@@ -375,7 +375,7 @@ impl EngineCore {
                         fs.read_file(id, opts)
                             .await
                             .map_err(Into::into)
-                            .and_then(|data| validate_table_meta_off(&fm, data))
+                            .and_then(|data| validate_table_meta_off(id, &fm, data))
                             .map(|data| (data, Some((ia_mgr, data_dir))))
                     }
                 };
@@ -739,19 +739,19 @@ pub fn collect_snap_lock_txn_file_refs(snap: &kvenginepb::Snapshot) -> Vec<TxnFi
 
 // For safety. Table meta offset should have been fixed. See
 // `ShardMeta::fix_table_meta_offset`.
-fn validate_table_meta_off(fm: &FileMeta, data: Bytes) -> Result<Bytes> {
-    debug_assert!(fm.can_use_ia(), "fm: {:?}", fm);
+fn validate_table_meta_off(id: u64, fm: &FileMeta, data: Bytes) -> Result<Bytes> {
+    debug_assert!(fm.can_use_ia() && fm.table_meta_off > 0, "{}: {:?}", id, fm);
     if fm.table_meta_off > 0 {
         return Ok(data);
     }
 
     match fm.file_type {
         FileType::Sst => SsTable::get_meta_data(&data).map_err(|err| {
-            error!("validate_table_meta_off: get meta data failed"; "err" => ?err, "fm" => ?fm);
+            error!("validate_table_meta_off: get meta data failed"; "err" => ?err, "id" => id, "fm" => ?fm);
             Error::TableError(err)
         }),
         FileType::Columnar => {
-            warn!("validate_table_meta_off: columnar has meta offset 0"; "fm" => ?fm);
+            warn!("validate_table_meta_off: columnar has meta offset 0"; "id" => id, "fm" => ?fm);
             debug_assert!(false);
             Ok(data)
         }
