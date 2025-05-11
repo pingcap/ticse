@@ -287,7 +287,7 @@ impl L0TableCore {
         l0_create.set_id(self.id());
         l0_create.set_smallest(self.smallest().to_vec());
         l0_create.set_biggest(self.biggest().to_vec());
-        l0_create.set_size(self.size() as u32);
+        // l0_create.set_size(self.size() as u32);
         l0_create
     }
 }

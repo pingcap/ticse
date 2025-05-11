@@ -1087,7 +1087,7 @@ impl Engine {
                 total_size += if f.is_l0_sst_with_size() {
                     f.l0_size
                 } else {
-                    debug_assert!(f.table_meta_off > 0, "f: {:?}", f);
+                    // debug_assert!(f.table_meta_off > 0, "f: {:?}", f);
                     f.table_meta_off
                 } as u64;
             }

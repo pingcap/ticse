@@ -682,7 +682,7 @@ impl ShardMeta {
     fn apply_compaction(&mut self, comp: &pb::Compaction) {
         if is_move_down(comp) {
             for tbl in comp.get_table_creates() {
-                self.move_down_file(tbl.id, tbl.cf, tbl.level, tbl.meta_offset);
+                self.move_down_file(tbl.id, tbl.cf, tbl.level, 0 /* tbl.meta_offset */);
             }
             return;
         }
@@ -1441,7 +1441,7 @@ impl FileMeta {
             FileType::Sst,
             table.get_smallest(),
             table.get_biggest(),
-            table.size,
+            0, // table.size,
             0,
         )
     }
@@ -1454,7 +1454,7 @@ impl FileMeta {
             table.get_smallest(),
             table.get_biggest(),
             0,
-            table.meta_offset,
+            0, // table.meta_offset,
         )
     }
 
@@ -1503,7 +1503,7 @@ impl FileMeta {
         l0_create.set_id(id);
         l0_create.set_smallest(self.smallest.to_vec());
         l0_create.set_biggest(self.biggest.to_vec());
-        l0_create.set_size(self.l0_size);
+        // l0_create.set_size(self.l0_size);
         l0_create
     }
 
@@ -1514,7 +1514,7 @@ impl FileMeta {
         table_create.set_level(self.get_level());
         table_create.set_smallest(self.smallest.to_vec());
         table_create.set_biggest(self.biggest.to_vec());
-        table_create.set_meta_offset(self.table_meta_off);
+        // table_create.set_meta_offset(self.table_meta_off);
         table_create
     }
 

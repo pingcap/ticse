@@ -670,7 +670,7 @@ impl SsTableCore {
         table_create.set_biggest(self.biggest().to_vec());
         table_create.set_cf(cf as i32);
         table_create.set_level(lvl as u32);
-        table_create.set_meta_offset(self.meta_offset());
+        // table_create.set_meta_offset(self.meta_offset());
         table_create
     }
 }

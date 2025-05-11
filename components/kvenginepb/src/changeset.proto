@@ -117,10 +117,11 @@ message Snapshot {
 }
 
 message L0Create {
+  reserved 4; // Test compatibility test.
   uint64 ID = 1;
   bytes smallest = 2;
   bytes biggest = 3;
-  uint32 size = 4;
+  // uint32 size = 4;
 }
 
 message BlobCreate {
@@ -131,12 +132,13 @@ message BlobCreate {
 
 message TableCreate {
   reserved 6; // deprecated field.
+  reserved 7; // Test compatibility test.
   uint64 ID = 1;
   uint32 level = 2;
   int32 CF = 3;
   bytes smallest = 4;
   bytes biggest = 5;
-  uint32 meta_offset = 7;
+  // uint32 meta_offset = 7;
 }
 
 message TableDelete {
