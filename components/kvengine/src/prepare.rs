@@ -301,13 +301,7 @@ impl EngineCore {
                 self.try_open_local_meta_file(id, &fm, use_direct_io)?
             };
             if let Some(file) = file {
-                cs.add_file(
-                    id,
-                    file,
-                    &fm,
-                    self.cache.clone(),
-                    encryption_key.clone(),
-                )?;
+                cs.add_file(id, file, &fm, self.cache.clone(), encryption_key.clone())?;
                 continue;
             }
 
