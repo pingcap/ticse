@@ -739,7 +739,7 @@ pub fn collect_snap_lock_txn_file_refs(snap: &kvenginepb::Snapshot) -> Vec<TxnFi
 // For safety. Table meta offset should have been fixed. See
 // `ShardMeta::fix_table_meta_offset`.
 fn validate_table_meta_off(id: u64, fm: &FileMeta, data: Bytes) -> Result<Bytes> {
-    debug_assert!(fm.can_use_ia() && fm.table_meta_off > 0, "{}: {:?}", id, fm);
+    debug_assert!(fm.can_use_ia(), "{}: {:?}", id, fm);
     if fm.table_meta_off > 0 {
         return Ok(data);
     }
