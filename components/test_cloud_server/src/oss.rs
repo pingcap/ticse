@@ -28,7 +28,6 @@ use hyper::{
     Body, HeaderMap, Method, Request, Response, Server, StatusCode,
 };
 use kvengine::dfs::{CommonPrefix, DFSConfig, ListObjects, Tagging, STORAGE_CLASS_DEFAULT};
-use rand::Rng;
 use regex::Regex;
 use tempfile::TempDir;
 use tikv_util::{debug, error, info, time::Instant};
