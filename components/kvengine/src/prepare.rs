@@ -22,17 +22,14 @@ use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use schema::schema::StorageClass;
 use tikv_util::{mpsc::Receiver, time::Instant};
-use tokio::sync::OwnedSemaphorePermit;
 
 use crate::{
     apply::ChangeSet,
     context::IaCtx,
     dfs::FileType,
     error::IoContext,
-    ia::{
-        ia_file::{table_meta_file_local_path, IaFile},
-        manager::IaManager,
-    },
+    ia::ia_file::{table_meta_file_local_path, IaFile},
+    limiter::DfsLoadLimiterPermit,
     metrics::ENGINE_LEVEL_WRITE_VEC,
     table::{
         columnar::SchemaFile,
@@ -42,7 +39,7 @@ use crate::{
     EngineCore, *,
 };
 
-impl EngineCore {
+impl Engine {
     pub fn prepare_change_set(
         &self,
         cs: kvenginepb::ChangeSet,
@@ -220,7 +217,7 @@ impl EngineCore {
             "encryption_key" => ?encryption_key,
             "shard_use_ia" => shard_use_ia,
         );
-        self.load_tables_by_ids(
+        self.core.load_tables_by_ids(
             &tag,
             cs.shard_id,
             cs.shard_ver,
@@ -247,7 +244,9 @@ impl EngineCore {
         cs.schema_file = schema_file;
         Ok(cs)
     }
+}
 
+impl EngineCore {
     fn collect_snap_ids(&self, snap: &kvenginepb::Snapshot, ids: &mut HashMap<u64, FileMeta>) {
         for blob in snap.get_blob_creates() {
             ids.insert(blob.id, FileMeta::from_blob_table(blob));
@@ -272,7 +271,7 @@ impl EngineCore {
     }
 
     fn load_tables_by_ids(
-        &self,
+        self: &Arc<Self>,
         tag: &ShardTag,
         shard_id: u64,
         shard_ver: u64,
@@ -292,100 +291,65 @@ impl EngineCore {
         for (&id, fm) in ids {
             let fs = self.fs.clone();
             let use_ia_file = self.ia_ctx.is_enabled() && fm.use_ia(shard_use_ia);
-            let ia_ctx = if use_ia_file {
-                match self.ia_ctx.clone() {
-                    IaCtx::Disabled => {
-                        unreachable!() // Checked before. It won't happen.
-                    }
-                    IaCtx::Enabled(ia_mgr, data_dir) => {
-                        let meta_file_path =
-                            table_meta_file_local_path(id, fm.file_type, data_dir.deref());
-                        let mut table_meta_file = self.open_local_file_with_file_path(
-                            id,
-                            ia_mgr.get_meta_fd_cache(),
-                            meta_file_path.clone(),
-                        );
-                        if table_meta_file.is_err()
-                            && let Ok(local_file) = self.open_local_file(id, fm.file_type)
-                        {
-                            let table_meta_off = fm.table_meta_off as u64;
-                            assert!(table_meta_off > 0);
-                            // Read table meta from local sst file.
-                            if let Ok(data) = local_file.read(
-                                table_meta_off,
-                                local_file.size() as usize - table_meta_off as usize,
-                            ) {
-                                self.write_local_file_with_file_path(
-                                    id,
-                                    data,
-                                    use_direct_io,
-                                    meta_file_path.clone(),
-                                )?;
-                                table_meta_file = self.open_local_file_with_file_path(
-                                    id,
-                                    ia_mgr.get_meta_fd_cache(),
-                                    meta_file_path,
-                                );
-                            };
-                        }
-                        if let Ok(table_meta_file) = table_meta_file {
-                            if let Ok(ia_file) =
-                                IaFile::open(id, fm.file_type, Arc::new(table_meta_file), ia_mgr)
-                            {
-                                cs.add_file(
-                                    id,
-                                    Arc::new(ia_file),
-                                    fm,
-                                    self.cache.clone(),
-                                    encryption_key.clone(),
-                                )?;
-                                continue;
-                            }
-                        };
-                    }
-                };
-                self.ia_ctx.clone()
+
+            // Try open local file first.
+            let file = if !use_ia_file {
+                self.open_local_file(id, fm.file_type)
+                    .ok()
+                    .map(|f| Arc::new(f) as _)
             } else {
-                if let Ok(local_file) = self.open_local_file(id, fm.file_type) {
-                    cs.add_file(
-                        id,
-                        Arc::new(local_file),
-                        fm,
-                        self.cache.clone(),
-                        encryption_key.clone(),
-                    )?;
-                    continue;
-                }
-                IaCtx::Disabled
+                self.try_open_local_meta_file(id, &fm, use_direct_io)?
             };
+            if let Some(file) = file {
+                cs.add_file(
+                    id,
+                    file,
+                    &fm,
+                    self.cache.clone(),
+                    encryption_key.clone(),
+                )?;
+                continue;
+            }
+
+            // Load from remote.
+            let en = self.clone();
             let tx = result_tx.clone();
             let fm = fm.clone();
+            let ia_ctx = self.ia_ctx.clone();
             let dfs_load_limiter = self.dfs_load_limiter.clone();
             join_set.spawn_on(
                 async move {
                     let permit = dfs_load_limiter.acquire_permit().await;
-                    let res = match ia_ctx {
-                        IaCtx::Disabled => fs
-                            .read_file(id, opts.with_type(fm.file_type))
-                            .await
-                            .map(|data| (data, None)),
-                        IaCtx::Enabled(ia_mgr, data_dir) => {
-                            let table_meta_off = fm.table_meta_off as u64;
-                            assert!(table_meta_off > 0);
-                            let opts = opts.with_type(fm.file_type).with_start_off(table_meta_off);
-                            fs.read_file(id, opts)
-                                .await
-                                .map(|data| (data, Some((ia_mgr, data_dir))))
-                        }
+                    let res = if !use_ia_file {
+                        en.open_remote_file(
+                            id,
+                            &fm,
+                            opts.clone(),
+                            fs.as_ref(),
+                            permit,
+                            use_direct_io,
+                        )
+                        .await
+                    } else {
+                        en.open_remote_ia_file(
+                            id,
+                            &fm,
+                            opts.clone(),
+                            ia_ctx,
+                            fs.as_ref(),
+                            permit,
+                            use_direct_io,
+                        )
+                        .await
                     };
-                    let _ = tx.send(res.map(|(data, ia_mgr)| (id, fm, data, ia_mgr, permit)));
+                    let _ = tx.send((fm, res));
                 },
                 runtime,
             );
             msg_count += 1;
         }
         for _ in 0..msg_count {
-            self.recv_file_data(cs, use_direct_io, &result_rx, encryption_key.clone())?;
+            self.recv_file_data(cs, &result_rx, encryption_key.clone())?;
         }
         info!("{} load tables by ids", tag; "ids" => ids.len(),
             "takes" => ?start_time.saturating_elapsed(), "available_permits" => available_permits);
@@ -395,44 +359,18 @@ impl EngineCore {
     fn recv_file_data(
         &self,
         cs: &mut ChangeSet,
-        use_direct_io: bool,
-        result_tx: &Receiver<
-            dfs::Result<(
-                u64,
-                FileMeta,
-                Bytes,
-                Option<(IaManager, Arc<PathBuf>)>,
-                OwnedSemaphorePermit,
-            )>,
-        >,
+        result_tx: &Receiver<(FileMeta, Result<Arc<dyn File>>)>,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<()> {
-        let (id, meta, data, ia_ctx, permit) = result_tx.recv().unwrap()?;
-        let data_len = data.len();
-        let file = if let Some((ia_mgr, data_dir)) = ia_ctx {
-            let meta_file_path = table_meta_file_local_path(id, meta.file_type, data_dir.deref());
-            self.write_local_file_with_file_path(id, data, use_direct_io, meta_file_path.clone())?;
-            drop(permit);
-            let meta_file = self.open_local_file_with_file_path(
-                id,
-                ia_mgr.get_meta_fd_cache(),
-                meta_file_path,
-            )?;
-            let table_meta_file = Arc::new(meta_file);
-            Arc::new(IaFile::open(id, meta.file_type, table_meta_file, ia_mgr)?) as _
-        } else {
-            self.write_local_file(id, data, use_direct_io, meta.file_type)?;
-            drop(permit);
-            let file = self.open_local_file(id, meta.file_type)?;
-            Arc::new(file) as _
-        };
-        cs.add_file(id, file, &meta, self.cache.clone(), encryption_key)?;
-        ENGINE_LEVEL_WRITE_VEC
-            .with_label_values(&[&meta.get_level().to_string()])
-            .inc_by(data_len as u64);
+        let (fm, file) = result_tx.recv().unwrap();
+        let file = file?;
+        cs.add_file(file.id(), file, &fm, self.cache.clone(), encryption_key)?;
         Ok(())
     }
+}
 
+impl Engine {
+    // TODO: move into the `impl Engine` above.
     pub fn load_unloaded_tables(
         &self,
         shard_id: u64,
@@ -453,7 +391,7 @@ impl EngineCore {
             .collect();
         info!("{} load_unloaded_tables: {:?}", tag, load_tables);
 
-        self.load_tables_by_ids(
+        self.core.load_tables_by_ids(
             &tag,
             shard_id,
             shard_ver,
@@ -531,7 +469,9 @@ impl EngineCore {
         shard.set_data(builder.build());
         Ok(())
     }
+}
 
+impl EngineCore {
     fn write_local_file(
         &self,
         id: u64,
@@ -647,6 +587,108 @@ impl EngineCore {
             fd_cache,
             self.loaded.load(Relaxed),
         )?)
+    }
+
+    fn try_open_local_meta_file(
+        &self,
+        id: u64,
+        fm: &FileMeta,
+        use_direct_io: bool,
+    ) -> Result<Option<Arc<dyn File>>> {
+        let IaCtx::Enabled(ia_mgr, data_dir) = self.ia_ctx.clone() else {
+            return Ok(None);
+        };
+
+        let meta_file_path = table_meta_file_local_path(id, fm.file_type, data_dir.deref());
+        let mut table_meta_file = self.open_local_file_with_file_path(
+            id,
+            ia_mgr.get_meta_fd_cache(),
+            meta_file_path.clone(),
+        );
+        if table_meta_file.is_err()
+            && let Ok(local_file) = self.open_local_file(id, fm.file_type)
+        {
+            let table_meta_off = fm.table_meta_off as u64;
+            assert!(table_meta_off > 0);
+            // Read table meta from local sst file.
+            if let Ok(data) = local_file.read(
+                table_meta_off,
+                local_file.size() as usize - table_meta_off as usize,
+            ) {
+                self.write_local_file_with_file_path(
+                    id,
+                    data,
+                    use_direct_io,
+                    meta_file_path.clone(),
+                )?;
+                table_meta_file = self.open_local_file_with_file_path(
+                    id,
+                    ia_mgr.get_meta_fd_cache(),
+                    meta_file_path,
+                );
+            };
+        }
+        if let Ok(table_meta_file) = table_meta_file {
+            if let Ok(ia_file) = IaFile::open(id, fm.file_type, Arc::new(table_meta_file), ia_mgr) {
+                return Ok(Some(Arc::new(ia_file) as _));
+            }
+        };
+        Ok(None)
+    }
+
+    async fn open_remote_file(
+        &self,
+        id: u64,
+        fm: &FileMeta,
+        opts: dfs::Options,
+        fs: &dyn dfs::Dfs,
+        permit: DfsLoadLimiterPermit,
+        use_direct_io: bool,
+    ) -> Result<Arc<dyn File>> {
+        let data = fs.read_file(id, opts.with_type(fm.file_type)).await?;
+        let data_len = data.len();
+        self.write_local_file(id, data, use_direct_io, fm.file_type)?;
+
+        drop(permit);
+        ENGINE_LEVEL_WRITE_VEC
+            .with_label_values(&[&fm.get_level().to_string()])
+            .inc_by(data_len as u64);
+
+        let file = self.open_local_file(id, fm.file_type)?;
+        Ok(Arc::new(file) as _)
+    }
+
+    async fn open_remote_ia_file(
+        &self,
+        id: u64,
+        fm: &FileMeta,
+        opts: dfs::Options,
+        ia_ctx: IaCtx,
+        fs: &dyn dfs::Dfs,
+        permit: DfsLoadLimiterPermit,
+        use_direct_io: bool,
+    ) -> Result<Arc<dyn File>> {
+        let IaCtx::Enabled(ia_mgr, data_dir) = ia_ctx else {
+            unreachable!("ia_ctx should be enabled");
+        };
+        let table_meta_off = fm.table_meta_off as u64;
+        assert!(table_meta_off > 0);
+        let opts = opts.with_type(fm.file_type).with_start_off(table_meta_off);
+        let data = fs.read_file(id, opts).await?;
+        let data_len = data.len();
+        let meta_file_path = table_meta_file_local_path(id, fm.file_type, data_dir.deref());
+        self.write_local_file_with_file_path(id, data, use_direct_io, meta_file_path.clone())?;
+
+        drop(permit);
+        ENGINE_LEVEL_WRITE_VEC
+            .with_label_values(&[&fm.get_level().to_string()])
+            .inc_by(data_len as u64);
+
+        let meta_file =
+            self.open_local_file_with_file_path(id, ia_mgr.get_meta_fd_cache(), meta_file_path)?;
+        let table_meta_file = Arc::new(meta_file);
+        let ia_file = IaFile::open(id, fm.file_type, table_meta_file, ia_mgr)?;
+        Ok(Arc::new(ia_file) as _)
     }
 
     pub async fn load_schema_file(&self, id: u64) -> Result<SchemaFile> {

@@ -8,7 +8,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU16, AtomicU32, Ordering},
+        atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -195,6 +195,10 @@ impl ObjectStorageService {
         ctx: Arc<ServiceContext>,
         req: Request<Body>,
     ) -> Result<Response<Body>> {
+        lazy_static::lazy_static! {
+            static ref TMP_ID: AtomicU64 = AtomicU64::new(0);
+        }
+
         let (parts, mut body) = req.into_parts();
         let file_path = Self::make_file_path(&ctx.store_path, parts.uri.path());
         let parent = file_path
@@ -209,7 +213,7 @@ impl ObjectStorageService {
             parent.to_path_buf().join(format!(
                 "{}.{}.tmp",
                 file_name,
-                rand::thread_rng().gen::<u16>()
+                TMP_ID.fetch_add(1, Ordering::Relaxed)
             ))
         };
 
@@ -225,9 +229,11 @@ impl ObjectStorageService {
             tmp_file_path.to_str().unwrap()
         );
 
+        let mut total_len = 0;
         while let Some(chunk) = body.next().await {
             let chunk = chunk?;
             let mut remains = chunk.len();
+            total_len += remains;
             let mut pos = 0;
             while remains > 0 {
                 let allowed = ctx
@@ -239,19 +245,15 @@ impl ObjectStorageService {
                 remains -= allowed;
             }
         }
-        file.sync_all().await?;
-        let len = file.metadata().await?.len();
         drop(file);
         fs::rename(&tmp_file_path, &file_path).await?;
-        // sync_dir, see `file_system::sync_dir`
-        File::open(parent).await?.sync_all().await?;
 
         info!(
             "handle_put_object: object save succeed, local file: {}, len: {}",
             file_path.to_str().unwrap(),
-            len
+            total_len
         );
-        let resp = Response::new(Body::from(format!("file length {}", len)));
+        let resp = Response::new(Body::from(format!("file length {}", total_len)));
         Ok(resp)
     }
 
