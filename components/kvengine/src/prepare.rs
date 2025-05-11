@@ -303,6 +303,7 @@ impl EngineCore {
                             meta_file_path.clone(),
                         );
                         let table_meta_off = fm.table_meta_off as u64;
+                        // debug_assert!(table_meta_off > 0);
                         if table_meta_file.is_err()
                             && table_meta_off > 0
                             && let Ok(local_file) = self.open_local_file(id, fm.file_type)
