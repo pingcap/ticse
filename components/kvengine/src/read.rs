@@ -1909,7 +1909,7 @@ mod tests {
                         tbl_create.level = level;
                         tbl_create.smallest = tbl.smallest().to_vec();
                         tbl_create.biggest = tbl.biggest().to_vec();
-                        tbl_create.meta_offset = tbl.meta_offset();
+                        // tbl_create.meta_offset = tbl.meta_offset();
                         kvs.truncate(0);
                         cs.ln_tables.insert(tbl.id(), tbl.clone());
                         snap.mut_table_creates().push(tbl_create);
