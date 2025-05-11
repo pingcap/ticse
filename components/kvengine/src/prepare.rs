@@ -304,7 +304,6 @@ impl EngineCore {
                             meta_file_path.clone(),
                         );
                         let table_meta_off = fm.table_meta_off as u64;
-                        debug_assert!(table_meta_off > 0);
                         if table_meta_file.is_err()
                             && table_meta_off > 0
                             && let Ok(local_file) = self.open_local_file(id, fm.file_type)
@@ -745,13 +744,14 @@ fn validate_table_meta_off(id: u64, fm: &FileMeta, data: Bytes) -> Result<Bytes>
         return Ok(data);
     }
 
+    warn!("validate_table_meta_off: table meta offset is 0"; "id" => id, "fm" => ?fm);
     match fm.file_type {
         FileType::Sst => SsTable::get_meta_data(&data).map_err(|err| {
             error!("validate_table_meta_off: get meta data failed"; "err" => ?err, "id" => id, "fm" => ?fm);
             Error::TableError(err)
         }),
         FileType::Columnar => {
-            warn!("validate_table_meta_off: columnar has meta offset 0"; "id" => id, "fm" => ?fm);
+            // Columnar must have meta offset.
             debug_assert!(false);
             Ok(data)
         }
