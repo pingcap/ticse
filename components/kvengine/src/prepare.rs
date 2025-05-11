@@ -303,11 +303,12 @@ impl EngineCore {
                             ia_mgr.get_meta_fd_cache(),
                             meta_file_path.clone(),
                         );
+                        let table_meta_off = fm.table_meta_off as u64;
+                        debug_assert!(table_meta_off > 0);
                         if table_meta_file.is_err()
+                            && table_meta_off > 0
                             && let Ok(local_file) = self.open_local_file(id, fm.file_type)
                         {
-                            let table_meta_off = fm.table_meta_off as u64;
-                            assert!(table_meta_off > 0);
                             // Read table meta from local sst file.
                             if let Ok(data) = local_file.read(
                                 table_meta_off,
