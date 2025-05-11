@@ -117,7 +117,7 @@ message Snapshot {
 }
 
 message L0Create {
-  reserved 4; // Test compatibility test.
+  reserved 4; // For compatibility test.
   uint64 ID = 1;
   bytes smallest = 2;
   bytes biggest = 3;
@@ -132,7 +132,7 @@ message BlobCreate {
 
 message TableCreate {
   reserved 6; // deprecated field.
-  reserved 7; // Test compatibility test.
+  reserved 7; // For compatibility test.
   uint64 ID = 1;
   uint32 level = 2;
   int32 CF = 3;
