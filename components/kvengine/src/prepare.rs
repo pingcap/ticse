@@ -299,10 +299,10 @@ impl EngineCore {
                     .ok()
                     .map(|f| Arc::new(f) as _)
             } else {
-                self.try_open_local_meta_file(tag, id, &fm, use_direct_io)?
+                self.try_open_local_meta_file(tag, id, fm, use_direct_io)?
             };
             if let Some(file) = file {
-                cs.add_file(id, file, &fm, self.cache.clone(), encryption_key.clone())?;
+                cs.add_file(id, file, fm, self.cache.clone(), encryption_key.clone())?;
                 continue;
             }
 
@@ -316,21 +316,14 @@ impl EngineCore {
                 async move {
                     let permit = dfs_load_limiter.acquire_permit().await;
                     let res = if !use_ia_file {
-                        en.open_remote_file(
-                            id,
-                            &fm,
-                            opts.clone(),
-                            fs.as_ref(),
-                            permit,
-                            use_direct_io,
-                        )
-                        .await
+                        en.open_remote_file(id, &fm, opts, fs.as_ref(), permit, use_direct_io)
+                            .await
                     } else {
                         en.open_remote_ia_file(
                             tag,
                             id,
                             &fm,
-                            opts.clone(),
+                            opts,
                             ia_ctx,
                             fs.as_ref(),
                             permit,
@@ -680,7 +673,7 @@ impl EngineCore {
             .read_file(id, opts)
             .await
             .map_err(Into::into)
-            .and_then(|data| validate_table_meta_off(tag, id, &fm, data))?;
+            .and_then(|data| validate_table_meta_off(tag, id, fm, data))?;
         let data_len = data.len();
         let meta_file_path = table_meta_file_local_path(id, fm.file_type, data_dir.deref());
         self.write_local_file_with_file_path(id, data, use_direct_io, meta_file_path.clone())?;
