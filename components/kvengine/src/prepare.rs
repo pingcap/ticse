@@ -316,7 +316,7 @@ impl EngineCore {
                                     local_file.size() as usize - table_meta_off as usize,
                                 )
                                 .map_err(Into::into)
-                                .and_then(|data| validate_table_meta_off(tag, id, &fm, data))
+                                .and_then(|data| validate_table_meta_off(tag, id, fm, data))
                             {
                                 self.write_local_file_with_file_path(
                                     id,
