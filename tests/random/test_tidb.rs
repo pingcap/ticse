@@ -24,8 +24,8 @@ use security::SecurityConfig;
 use sqlx::{ConnectOptions, Executor, Row as _};
 use test_cloud_server::{
     oss::prepare_dfs, table::TableMeta, tidb::*, tikv_worker_cop_url, try_wait_async,
-    ServerCluster, ServerClusterBuilder, TikvWorkerOptions, IA_DISK_CAP_DEF,
-    IA_FREQ_UPDATE_INTERVAL_DEF, IA_MEM_CAP_DEF,
+    ServerCluster, ServerClusterBuilder, TikvConfigExt, TikvWorkerOptions,
+    IA_FREQ_UPDATE_INTERVAL_DEF,
 };
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
@@ -161,6 +161,7 @@ fn test_random_with_tidb() {
         &tc,
         &keyspace_manager,
         &switches,
+        false,
         &runtime,
         &tables,
         running.clone(),
@@ -275,6 +276,7 @@ fn prepare_cluster(
         nodes_count,
         &tikv_worker_nodes,
         switches,
+        false,
     );
     let pd = PdWrapper::new_real(tc.pd.endpoints(), security_conf, PD_CLIENT_UPDATE_INTERVAL);
     let mut cluster = ServerClusterBuilder::new(nodes, update_conf_fn)
@@ -322,6 +324,7 @@ pub(crate) fn generate_update_conf_fn<'a>(
     tikv_server_nodes_count: usize,
     tikv_worker_nodes: &'a [u16],
     switches: &'a Switches,
+    disable_ia: bool,
 ) -> impl Fn(u16, &mut TikvConfig) + 'a {
     let cpu_cores = SysQuota::cpu_cores_quota() as u64;
     // It's 512 for 4 cores & 4 nodes.
@@ -370,12 +373,15 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.kvengine.dfs_load_concurrency_per_core = dfs_load_concurrency_per_core as usize;
 
         conf.kvengine.ia = IaConfig {
-            mem_cap: IA_MEM_CAP_DEF.into(),
-            disk_cap: IA_DISK_CAP_DEF.into(),
             segment_size: conf.rocksdb.writecf.block_size.0 as i64 * 4,
             freq_update_interval: ReadableDuration(IA_FREQ_UPDATE_INTERVAL_DEF),
             ..Default::default()
         };
+        if disable_ia {
+            conf.disable_ia();
+        } else {
+            conf.enable_ia();
+        }
 
         conf.storage.flow_control.enable = true;
         conf.storage.scheduler_worker_pool_size = cpu_cores as usize;
@@ -614,6 +620,7 @@ pub(crate) fn start_workloads(
     tc: &TidbCluster,
     keyspace_manager: &KeyspaceManager,
     switches: &Switches,
+    disable_ia: bool,
     runtime: &Runtime,
     tables: &[Arc<TableMeta>],
     running: Running,
@@ -659,7 +666,7 @@ pub(crate) fn start_workloads(
             running.clone(),
         )));
     }
-    if switches.ia_table_ratio > 0.0 && !tables.is_empty() {
+    if !disable_ia && switches.ia_table_ratio > 0.0 && !tables.is_empty() {
         async_handles.push(runtime.spawn(spawn_alter_storage_class(
             tc.clone(),
             keyspace_manager.clone(),
