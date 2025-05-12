@@ -342,16 +342,13 @@ impl ApiV2 {
     }
 
     pub fn get_keyspace_table_id(key: &[u8]) -> Option<(u32, i64)> {
-        if Self::parse_key_mode(key) != KeyMode::Txn {
-            return None;
-        }
+        let keyspace_id = Self::get_u32_keyspace_id_by_key(key)?;
         let mut buf = &key[KEYSPACE_PREFIX_LEN..];
         if buf.is_empty() || buf[0] != b't' {
             return None;
         }
         buf = &buf[1..];
         let table_id = buf.read_i64().ok()?;
-        let keyspace_id = Self::get_u32_keyspace_id_by_key(key).unwrap();
         Some((keyspace_id, table_id))
     }
 
