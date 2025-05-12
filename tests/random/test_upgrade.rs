@@ -22,7 +22,7 @@ use test_cloud_server::{
 use test_pd_client::PdWrapper;
 use tikv_util::{config::ReadableDuration, info, time::Instant};
 
-use crate::{test_tidb::*, *};
+use crate::{test_storage_class::*, test_tidb::*, *};
 
 const TIKV_STORE_RESTART_INTERVAL: Duration = Duration::from_secs(10); // Interval between restarting TiKV stores.
 const TEST_DURATION_BEFORE_UPGRADE: Duration = Duration::from_secs(60);
@@ -79,7 +79,7 @@ fn test_random_upgrade() {
     prepare_workloads(&tc, &keyspace_manager, &switches, &runtime);
     let tables = block_on(collect_tables(&tc, &keyspace_manager, &switches));
     let running = Running::new_start();
-    let async_handles = start_workloads(
+    let mut async_handles = start_workloads(
         &tc,
         &keyspace_manager,
         &switches,
