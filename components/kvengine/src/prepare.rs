@@ -606,7 +606,6 @@ impl EngineCore {
             && let Ok(local_file) = self.open_local_file(id, fm.file_type)
         {
             let table_meta_off = fm.table_meta_off as u64;
-            assert!(table_meta_off > 0);
             // Read table meta from local sst file.
             if let Ok(data) = local_file
                 .read(
@@ -631,9 +630,9 @@ impl EngineCore {
         }
         if let Ok(table_meta_file) = table_meta_file {
             if let Ok(ia_file) = IaFile::open(id, fm.file_type, Arc::new(table_meta_file), ia_mgr) {
-                return Ok(Some(Arc::new(ia_file) as _));
+                return Ok(Some(Arc::new(ia_file)));
             }
-        };
+        }
         Ok(None)
     }
 
@@ -673,9 +672,10 @@ impl EngineCore {
         let IaCtx::Enabled(ia_mgr, data_dir) = ia_ctx else {
             unreachable!("ia_ctx should be enabled");
         };
-        let table_meta_off = fm.table_meta_off as u64;
-        assert!(table_meta_off > 0);
-        let opts = opts.with_type(fm.file_type).with_start_off(table_meta_off);
+
+        let opts = opts
+            .with_type(fm.file_type)
+            .with_start_off(fm.table_meta_off as u64);
         let data = fs
             .read_file(id, opts)
             .await
@@ -694,7 +694,7 @@ impl EngineCore {
             self.open_local_file_with_file_path(id, ia_mgr.get_meta_fd_cache(), meta_file_path)?;
         let table_meta_file = Arc::new(meta_file);
         let ia_file = IaFile::open(id, fm.file_type, table_meta_file, ia_mgr)?;
-        Ok(Arc::new(ia_file) as _)
+        Ok(Arc::new(ia_file))
     }
 
     pub async fn load_schema_file(&self, id: u64) -> Result<SchemaFile> {
