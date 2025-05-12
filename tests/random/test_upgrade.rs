@@ -295,14 +295,17 @@ fn prepare_cluster(
     }
 
     // Start tikv-workers.
-    cluster.generate_tikv_worker_configs(
-        tikv_worker_nodes.clone(),
-        TikvWorkerOptions {
-            cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
-            cop_block_cache_type: switches.block_cache_type,
-            ..Default::default()
-        },
-    );
+    let mut tikv_worker_opts = TikvWorkerOptions {
+        cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
+        cop_block_cache_type: switches.block_cache_type,
+        ..Default::default()
+    };
+    if upgrade_switches.disable_ia_for_old_version {
+        // `tikv-version` of old version will generate remote cop requests with
+        // `meta_offset == 0`. So need to disable IA for remote cop as well.
+        tikv_worker_opts.disable_ia();
+    }
+    cluster.generate_tikv_worker_configs(tikv_worker_nodes.clone(), tikv_worker_opts);
     let tikv_workers = prepare_tikv_workers(
         "tikv_workers".to_string(),
         TIKV_WORKER_BIN_ENV_KEY,

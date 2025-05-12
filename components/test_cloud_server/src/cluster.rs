@@ -1348,6 +1348,13 @@ impl Default for TikvWorkerOptions {
     }
 }
 
+impl TikvWorkerOptions {
+    pub fn disable_ia(&mut self) {
+        self.ia_mem_cap = 0;
+        self.ia_disk_cap = 0;
+    }
+}
+
 pub fn put_mut(key: &str, val: &str) -> Mutation {
     let mut mutation = Mutation::new();
     mutation.op = Op::Put;
