@@ -159,6 +159,7 @@ fn test_random_with_tidb() {
         &tc,
         &keyspace_manager,
         &switches,
+        false,
         &runtime,
         &tables,
         running.clone(),
@@ -611,6 +612,7 @@ pub(crate) fn start_workloads(
     tc: &TidbCluster,
     keyspace_manager: &KeyspaceManager,
     switches: &Switches,
+    disable_ia: bool,
     runtime: &Runtime,
     tables: &[Arc<TableMeta>],
     running: Running,
@@ -656,7 +658,7 @@ pub(crate) fn start_workloads(
             running.clone(),
         )));
     }
-    if switches.ia_table_ratio > 0.0 && !tables.is_empty() {
+    if !disable_ia && switches.ia_table_ratio > 0.0 && !tables.is_empty() {
         async_handles.push(runtime.spawn(spawn_alter_storage_class(
             tc.clone(),
             keyspace_manager.clone(),

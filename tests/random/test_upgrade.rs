@@ -83,6 +83,7 @@ fn test_random_upgrade() {
         &tc,
         &keyspace_manager,
         &switches,
+        upgrade_switches.disable_ia_for_old_version,
         &runtime,
         &tables,
         running.clone(),
@@ -118,6 +119,20 @@ fn test_random_upgrade() {
         pd_ctl.as_ref(),
         &upgrade_switches,
     );
+
+    if upgrade_switches.disable_ia_for_old_version
+        && switches.ia_table_ratio > 0.0
+        && !tables.is_empty()
+    {
+        async_handles.push(runtime.spawn(spawn_alter_storage_class(
+            tc.clone(),
+            keyspace_manager.clone(),
+            tables.to_vec(),
+            switches.ia_table_ratio,
+            Duration::from_secs(10),
+            running.clone(),
+        )));
+    }
 
     // After upgrade.
     let start_time = Instant::now_coarse();
