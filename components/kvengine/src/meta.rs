@@ -160,7 +160,7 @@ impl ShardMeta {
             return;
         }
 
-        debug!("{} fix_table_meta_offset", tag; "files" => ?to_fix_files);
+        info!("{} fix_table_meta_offset", tag; "files" => ?to_fix_files);
         match kv.get_shard_with_ver(self.id, self.ver) {
             Ok(shard) => {
                 let data = shard.get_data();

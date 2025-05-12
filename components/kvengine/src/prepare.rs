@@ -224,6 +224,7 @@ impl EngineCore {
             "shard_use_ia" => shard_use_ia,
         );
         self.load_tables_by_ids(
+            tag,
             cs.shard_id,
             cs.shard_ver,
             &ids,
@@ -275,6 +276,7 @@ impl EngineCore {
 
     fn load_tables_by_ids(
         &self,
+        tag: ShardTag,
         shard_id: u64,
         shard_ver: u64,
         ids: &HashMap<u64, FileMeta>,
@@ -303,16 +305,19 @@ impl EngineCore {
                             ia_mgr.get_meta_fd_cache(),
                             meta_file_path.clone(),
                         );
-                        let table_meta_off = fm.table_meta_off as u64;
                         if table_meta_file.is_err()
-                            && table_meta_off > 0
                             && let Ok(local_file) = self.open_local_file(id, fm.file_type)
                         {
+                            let table_meta_off = fm.table_meta_off as u64;
                             // Read table meta from local sst file.
-                            if let Ok(data) = local_file.read(
-                                table_meta_off,
-                                local_file.size() as usize - table_meta_off as usize,
-                            ) {
+                            if let Ok(data) = local_file
+                                .read(
+                                    table_meta_off,
+                                    local_file.size() as usize - table_meta_off as usize,
+                                )
+                                .map_err(Into::into)
+                                .and_then(|data| validate_table_meta_off(tag, id, &fm, data))
+                            {
                                 self.write_local_file_with_file_path(
                                     id,
                                     data,
@@ -374,7 +379,7 @@ impl EngineCore {
                         fs.read_file(id, opts)
                             .await
                             .map_err(Into::into)
-                            .and_then(|data| validate_table_meta_off(id, &fm, data))
+                            .and_then(|data| validate_table_meta_off(tag, id, &fm, data))
                             .map(|data| (data, Some((ia_mgr, data_dir))))
                     }
                 };
@@ -438,6 +443,7 @@ impl EngineCore {
         use_direct_io: bool,
     ) -> Result<()> {
         let shard = self.shards.get(&shard_id).unwrap();
+        let tag = shard.tag();
         let mut cs = ChangeSet::new(kvenginepb::ChangeSet::default());
         let data = shard.get_data();
         let mut builder = ShardDataBuilder::new(data.clone());
@@ -448,9 +454,10 @@ impl EngineCore {
             .filter(|&(_, tbl)| shard.overlap_bound(tbl.data_bound()))
             .map(|(id, tbl)| (*id, tbl.clone()))
             .collect();
-        info!("{} load_unloaded_tables: {:?}", shard.tag(), load_tables);
+        info!("{} load_unloaded_tables: {:?}", tag, load_tables);
 
         self.load_tables_by_ids(
+            tag,
             shard_id,
             shard_ver,
             &load_tables,
@@ -738,16 +745,17 @@ pub fn collect_snap_lock_txn_file_refs(snap: &kvenginepb::Snapshot) -> Vec<TxnFi
 
 // For safety. Table meta offset should have been fixed. See
 // `ShardMeta::fix_table_meta_offset`.
-fn validate_table_meta_off(id: u64, fm: &FileMeta, data: Bytes) -> Result<Bytes> {
-    debug_assert!(fm.can_use_ia(), "{}: {:?}", id, fm);
+fn validate_table_meta_off(tag: ShardTag, id: u64, fm: &FileMeta, data: Bytes) -> Result<Bytes> {
+    debug_assert!(fm.can_use_ia(), "{}: {}: {:?}", tag, id, fm);
     if fm.table_meta_off > 0 {
         return Ok(data);
     }
 
-    warn!("validate_table_meta_off: table meta offset is 0"; "id" => id, "fm" => ?fm);
+    warn!("{} validate_table_meta_off: table meta offset is 0", tag; "id" => id, "fm" => ?fm);
     match fm.file_type {
         FileType::Sst => SsTable::get_meta_data(&data).map_err(|err| {
-            error!("validate_table_meta_off: get meta data failed"; "err" => ?err, "id" => id, "fm" => ?fm);
+            error!("{} validate_table_meta_off: get meta data failed", tag;
+                "err" => ?err, "id" => id, "fm" => ?fm);
             Error::TableError(err)
         }),
         FileType::Columnar => {
