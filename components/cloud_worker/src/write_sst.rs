@@ -14,8 +14,8 @@ use kvengine::{
     table::{sstable::Builder, InnerKey, Value},
     UserMeta,
 };
-use rfstore::store::util::PdIdAllocator;
 use pd_client::PdClient;
+use rfstore::store::util::PdIdAllocator;
 use serde_json::json;
 use tikv_util::{error, info};
 use tokio::sync::Mutex;
@@ -58,12 +58,14 @@ pub async fn handle_write_sst(
     if cluster_id != ctx.cluster_id {
         return Ok(make_response(
             StatusCode::BAD_REQUEST,
-            format!("mismatched cluster_id: expected {}, got {}", ctx.cluster_id, cluster_id),
+            format!(
+                "mismatched cluster_id: expected {}, got {}",
+                ctx.cluster_id, cluster_id
+            ),
         ));
     }
     let commit_ts = commit_ts.unwrap();
 
-    let block_size = 64 * 1024; // 64KB default
     // TODO: support encryption
     let encryption_key: Option<cloud_encryption::EncryptionKey> = None;
 
@@ -79,7 +81,7 @@ pub async fn handle_write_sst(
         };
         let mut builder = Builder::new(
             file_id,
-            block_size,
+            ctx.block_size, // it's from `config.cop_block_size` which is the same as TiKV's
             compression,
             ctx.compression_lvl,
             ctx.checksum_type,
@@ -182,8 +184,10 @@ pub async fn handle_write_sst(
             )),
         }
     } else {
-        Ok(make_response(StatusCode::METHOD_NOT_ALLOWED, 
-            "method not allowed".to_string()))
+        Ok(make_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method not allowed".to_string(),
+        ))
     }
 }
 // Assuming these types/modules exist based on the function's usage

@@ -197,6 +197,7 @@ fn start_server(
         .parse()
         .expect("Unable to parse zstd compression level");
     let checksum_type = config.checksum_type;
+    let block_size = config.cop_block_size.0 as usize;
 
     let incoming = {
         let _enter = hyper_runtime.enter();
@@ -292,6 +293,7 @@ fn start_server(
     };
     let ctx = Arc::new(server::Context {
         cluster_id,
+        block_size,
         compression_lvl,
         checksum_type,
         thread_pool: thread_pool.handle().clone(),
