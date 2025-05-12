@@ -138,6 +138,7 @@ resource_metering = { workspace = true }
 rev_lines = "0.2.1"
 rfengine = { path = "components/rfengine" }
 rfstore = { path = "components/rfstore", default-features = false }
+
 seahash = "4.1.0"
 security = { workspace = true }
 semver = "0.11"
@@ -368,6 +369,10 @@ resource_metering = { path = "components/resource_metering" }
 rfengine = { path = "components/rfengine" }
 rfenginepb = { path = "components/rfenginepb" }
 rfstore = { path = "components/rfstore" }
+rusoto_core = { git = "https://github.com/tikv/rusoto", branch = "cse" }
+rusoto_credential = { git = "https://github.com/tikv/rusoto", branch = "cse" }
+rusoto_mock = { git = "https://github.com/tikv/rusoto", branch = "cse" }
+rusoto_s3 = { git = "https://github.com/tikv/rusoto", branch = "cse" }
 schema = { path = "components/schema" }
 security = { path = "components/security" }
 server = { path = "components/server" }

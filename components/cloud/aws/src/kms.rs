@@ -206,9 +206,6 @@ mod tests {
                 region: "cn-north-1".to_string(),
                 endpoint: String::new(),
             },
-            azure: None,
-            gcp: None,
-            aws: None,
         };
 
         let resp = format!(
@@ -284,9 +281,6 @@ mod tests {
                 region: "cn-north-1".to_string(),
                 endpoint: String::new(),
             },
-            azure: None,
-            gcp: None,
-            aws: None,
         };
 
         let enc_key = EncryptedKey::new(b"invalid".to_vec()).unwrap();

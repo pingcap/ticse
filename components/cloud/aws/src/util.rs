@@ -1,7 +1,8 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
-use std::{error::Error as StdError, io};
+use std::{error::Error as StdError, io, sync::Arc};
 
 use ::aws_smithy_runtime_api::client::orchestrator::HttpResponse;
+use async_trait::async_trait;
 use aws_config::{
     default_provider::credentials::DefaultCredentialsChain,
     environment::EnvironmentVariableRegionProvider,
@@ -14,10 +15,12 @@ use aws_credential_types::provider::{error::CredentialsError, ProvideCredentials
 use aws_sdk_kms::config::SharedHttpClient;
 use aws_sdk_s3::config::HttpClient;
 use aws_smithy_runtime::client::http::hyper_014::HyperClientBuilder;
+use chrono::{DateTime, Utc};
 use cloud::metrics;
 use futures::{Future, TryFutureExt};
 use hyper::Client;
 use hyper_tls::HttpsConnector;
+use rusoto_credential::{AutoRefreshingProvider, AwsCredentials, ProvideAwsCredentials};
 use tikv_util::{
     stream::{block_on_external_io, retry_ext, RetryError, RetryExt},
     warn,
@@ -58,6 +61,12 @@ pub fn new_http_client() -> SharedHttpClient {
     HyperClientBuilder::new()
         .hyper_builder(hyper_builder)
         .build(HttpsConnector::new())
+}
+
+pub fn new_credentials_provider_rusoto_wrapper() -> RusotoCredentialsWrapper {
+    let client = new_http_client();
+    let default_provider = new_credentials_provider(client);
+    RusotoCredentialsWrapper(default_provider)
 }
 
 pub fn new_credentials_provider(http: impl HttpClient + 'static) -> DefaultCredentialsProvider {
@@ -165,10 +174,40 @@ impl ProvideRegion for DefaultRegionProvider {
     }
 }
 
+// RusotoCredentialsWrapper is used for kvengine s3 core.
+// s3fscore heavily use rusoto currently, we cannot simple replace it right now.
+pub struct RusotoCredentialsWrapper(DefaultCredentialsProvider);
+
+#[async_trait]
+impl rusoto_credential::ProvideAwsCredentials for RusotoCredentialsWrapper {
+    async fn credentials(&self) -> Result<AwsCredentials, rusoto_credential::CredentialsError> {
+        self.0
+            .provide_credentials()
+            .await
+            .map(|a| {
+                rusoto_credential::AwsCredentials::new(
+                    a.access_key_id().to_string(),
+                    a.secret_access_key().to_string(),
+                    a.session_token().map(|s| s.to_string()),
+                    a.expiry().map(|t| DateTime::<Utc>::from(t)),
+                )
+            })
+            .map_err(|e| {
+                rusoto_credential::CredentialsError::new(format!(
+                    "cannot translate credentials {}",
+                    e
+                ))
+            })
+    }
+}
+
 #[derive(Debug)]
 pub struct DefaultCredentialsProvider {
     default_provider: DefaultCredentialsChain,
 }
+
+unsafe impl Send for DefaultCredentialsProvider {}
+unsafe impl Sync for DefaultCredentialsProvider {}
 
 impl DefaultCredentialsProvider {
     async fn new(cli: impl HttpClient + 'static) -> Self {
@@ -226,6 +265,83 @@ impl ProvideCredentials for DefaultCredentialsProvider {
                 CredentialsError::provider_error(cause)
             })
         })
+    }
+}
+
+/// ActiveRefreshingProvider try to refresh the credentials much early than the
+/// expiration time. So we can tolerate credential service down for half of the
+/// expire duration.
+#[derive(Clone)]
+pub struct ActiveRefreshingProvider {
+    inner: Arc<dyn ProvideAwsCredentials + Send + Sync>,
+    state: Arc<tokio::sync::Mutex<CredentialsState>>,
+}
+
+struct CredentialsState {
+    current: Option<AwsCredentials>,
+    refresh_at: Option<DateTime<Utc>>,
+}
+
+impl CredentialsState {
+    fn set_credentials(&mut self, creds: AwsCredentials) {
+        self.refresh_at = creds.expires_at().map(|expire_at| {
+            let now = Utc::now();
+            let expire_secs = expire_at - now;
+            now + expire_secs / 2
+        });
+        self.current = Some(creds);
+    }
+
+    fn need_refresh(&self) -> bool {
+        self.refresh_at.map(|t| t < Utc::now()).unwrap_or_default()
+    }
+
+    fn is_expired(&self) -> bool {
+        match self.current.as_ref() {
+            None => true,
+            Some(creds) => {
+                if let Some(expired_at) = creds.expires_at() {
+                    *expired_at < Utc::now()
+                } else {
+                    false
+                }
+            }
+        }
+    }
+}
+
+impl ActiveRefreshingProvider {
+    pub fn new(inner: Arc<dyn ProvideAwsCredentials + Send + Sync>) -> ActiveRefreshingProvider {
+        ActiveRefreshingProvider {
+            inner,
+            state: Arc::new(tokio::sync::Mutex::new(CredentialsState {
+                current: None,
+                refresh_at: None,
+            })),
+        }
+    }
+}
+
+#[async_trait]
+impl ProvideAwsCredentials for ActiveRefreshingProvider {
+    async fn credentials(&self) -> Result<AwsCredentials, rusoto_credential::CredentialsError> {
+        let mut state = self.state.lock().await;
+        if state.is_expired() {
+            let creds = self.inner.credentials().await?;
+            state.set_credentials(creds.clone());
+        } else if state.need_refresh() {
+            let creds_res = self.inner.credentials().await;
+            match creds_res {
+                Ok(creds) => {
+                    state.set_credentials(creds.clone());
+                }
+                Err(err) => {
+                    warn!("failed to refresh credentials {:?}", err);
+                    state.refresh_at = Some(Utc::now() + chrono::Duration::seconds(3));
+                }
+            }
+        }
+        Ok(state.current.as_ref().unwrap().clone())
     }
 }
 
