@@ -33,10 +33,10 @@ pub const DEFAULT_FD_CACHE_CAPCITY: usize = 200000;
 
 // If the number of panic regions of a table exceeds this threshold, the table
 // will be auto blacklisted.
-pub const DEFAULT_TABLE_AUTO_BLACKLIST_THRESHOLD: u64 = 2;
+pub const DEFAULT_TABLE_AUTO_BLACKLIST_THRESHOLD: u64 = 3;
 // If the number of blacklisted tables of a keyspace exceeds this threshold,
 // the keyspace will be auto blacklisted.
-pub const DEFAULT_KEYSPACE_AUTO_BLACKLIST_THRESHOLD: u64 = 3;
+pub const DEFAULT_KEYSPACE_AUTO_BLACKLIST_THRESHOLD: u64 = 4;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]

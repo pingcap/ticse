@@ -1145,6 +1145,7 @@ impl TikvServer {
     ) -> Engines {
         Self::check_disk_capacity_on_k8s(&conf.storage.data_dir);
         let panic_regions = Self::load_panic_regions(&conf.storage.data_dir);
+        let panic_region_ids = panic_regions.iter().map(|(id, _)| *id).collect::<Vec<_>>();
         let black_list_regions = panic_regions
             .into_iter()
             .filter(|(_, count)| *count > 1)
@@ -1153,7 +1154,7 @@ impl TikvServer {
         let rf_engine = Self::init_raft_engine(conf).unwrap();
         let (black_list_tables, black_list_keyspaces) = Self::escalate_blacklist_level(
             &rf_engine,
-            &black_list_regions,
+            &panic_region_ids,
             conf.kvengine.table_auto_blacklist_threshold,
             conf.kvengine.keyspace_auto_blacklist_threshold,
         );
@@ -1247,7 +1248,7 @@ impl TikvServer {
 
     fn escalate_blacklist_level(
         rf_engine: &RfEngine,
-        black_list_regions: &[u64],
+        panic_regions: &[u64],
         table_auto_blacklist_threshold: u64,
         keyspace_auto_blacklist_threshold: u64,
     ) -> (
@@ -1257,7 +1258,7 @@ impl TikvServer {
         let region_to_peers = rf_engine.get_region_peer_map();
         // table_ids blacklisted count by region.
         let mut table_ids = HashMap::new();
-        for region_id in black_list_regions {
+        for region_id in panic_regions {
             if let Some(peer_id) = region_to_peers.get(region_id) {
                 if let Some(val) = rf_engine.get_state(*peer_id, KV_ENGINE_META_KEY) {
                     let mut cs = kvenginepb::ChangeSet::new();
