@@ -20,7 +20,7 @@ use cloud::metrics;
 use futures::{Future, TryFutureExt};
 use hyper::Client;
 use hyper_tls::HttpsConnector;
-use rusoto_credential::{AutoRefreshingProvider, AwsCredentials, ProvideAwsCredentials};
+use rusoto_credential::{AwsCredentials, ProvideAwsCredentials};
 use tikv_util::{
     stream::{block_on_external_io, retry_ext, RetryError, RetryExt},
     warn,
