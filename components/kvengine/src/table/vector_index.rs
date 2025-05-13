@@ -225,7 +225,8 @@ impl Default for VectorIndexFileFooter {
         VectorIndexFileFooter {
             index_size: 0,
             props_size: 0,
-            format_ver: FORMAT_VERSION_V2,
+            // TODO: change to FORMAT_VERSION_V2 after all tikv-servers updated.
+            format_ver: FORMAT_VERSION,
             magic_number: MAGIC_NUMBER,
         }
     }
