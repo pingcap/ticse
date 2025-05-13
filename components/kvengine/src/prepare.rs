@@ -684,7 +684,7 @@ impl EngineCore {
         let meta_file_path = table_meta_file_local_path(id, fm.file_type, data_dir.deref());
         self.write_local_file_with_file_path(id, table_meta_data, use_direct_io, &meta_file_path)?;
         drop(permit);
-        
+
         ENGINE_LEVEL_WRITE_VEC
             .with_label_values(&[&fm.get_level().to_string()])
             .inc_by(data_len as u64);
