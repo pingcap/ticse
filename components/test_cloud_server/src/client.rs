@@ -404,7 +404,7 @@ impl ClusterClient {
             mutations.push(m)
         }
         if let Some(gen_index) = options.gen_index {
-            let index_kv = gen_index(start_ts.into_inner(), &mut mutations);
+            let index_kv = gen_index(start_ts.into_inner(), &mutations);
             for (key, value) in index_kv {
                 mutations.push(Mutation {
                     op: Op::Put,
@@ -2133,7 +2133,7 @@ impl ClusterClient {
                         )));
                     }
 
-                    let kvrpc_mutations = util_muts
+                    let kv_mutations = util_muts
                         .iter()
                         .map(|m| {
                             let mut mutation = kvrpcpb::Mutation::default();
@@ -2145,14 +2145,14 @@ impl ClusterClient {
                         .collect::<Vec<_>>();
 
                     // Double check that converted mutations are not empty
-                    if kvrpc_mutations.is_empty() {
+                    if kv_mutations.is_empty() {
                         return Err(Error::Other(box_err!(
                             "Cannot perform pessimistic prewrite with empty kvrpc_mutations for region {}",
                             region_id
                         )));
                     }
 
-                    prewrite_req.set_mutations(kvrpc_mutations.into());
+                    prewrite_req.set_mutations(kv_mutations.into());
                     prewrite_req.set_pessimistic_actions(vec![
                             kvrpcpb::PrewriteRequestPessimisticAction::DoPessimisticCheck;
                             util_muts.len()
