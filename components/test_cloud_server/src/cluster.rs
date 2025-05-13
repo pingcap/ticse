@@ -492,32 +492,33 @@ impl ServerCluster {
     }
 
     pub fn evict_peer(&mut self, peer_id: u64) {
-        let server = self
+        let (peer_state, old_store_id) = self
             .servers
             .values()
-            .find(|server| server.get_raft_engine().get_peer_stats(peer_id).peer_id != 0)
+            .find_map(|server| {
+                let ps = server.get_raft_engine().get_peer_stats(peer_id);
+                (ps.peer_id != 0).then_some((ps, server.get_store_id()))
+            })
             .unwrap();
 
-        let peer_state = server.get_raft_engine().get_peer_stats(peer_id);
         let region_id = peer_state.region_id;
         let region = block_on(self.pd_client.get_region_by_id(region_id))
             .unwrap()
             .unwrap();
 
-        let all_store_ids = self
-            .servers
-            .values()
-            .map(|s| s.get_store_id())
-            .filter(|id| region.peers.iter().all(|p| p.get_store_id() != *id))
-            .collect::<Vec<_>>();
+        let target_store_id = self
+            .get_stores()
+            .iter()
+            .copied()
+            .find(|id| region.peers.iter().all(|p| p.get_store_id() != *id))
+            .unwrap();
 
-        let target_store_id = all_store_ids[0];
         let mut new_peer = Peer::new();
         new_peer.set_store_id(target_store_id);
         new_peer.set_id(self.pd_client.alloc_id().unwrap());
         self.pd_client.must_add_peer(region_id, new_peer);
         let mut old_peer = Peer::new();
-        old_peer.set_store_id(server.get_store_id());
+        old_peer.set_store_id(old_store_id);
         old_peer.set_id(peer_state.peer_id);
         self.pd_client.must_remove_peer(region_id, old_peer);
     }

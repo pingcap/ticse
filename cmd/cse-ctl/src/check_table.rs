@@ -218,7 +218,7 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
                 );
             });
         info!(
-            "{} resolve {} locks / {} lock_txn_files of shards {:?}, max resolved ts is {:?}",
+            "{} resolve {} locks / {} lock_txn_files of shards {:?}, resolved ts {:?}",
             cluster.tag(),
             resolved_locks.total_normal_locks_cnt,
             resolved_locks.total_lock_txn_files_cnt,

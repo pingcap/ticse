@@ -57,12 +57,12 @@ pub struct ResolvedLocks {
 #[derive(Default)]
 pub struct ShardResolvedLocks {
     pub total_resolved_locks: usize,
-    pub max_resolved_ts: ResolvedTs,
+    pub resolved_ts: ResolvedTs,
 }
 
 impl ShardResolvedLocks {
     fn update_resolved_ts(&mut self, lock_ts: u64) {
-        self.max_resolved_ts = self.max_resolved_ts.max(Some(Reverse(lock_ts)))
+        self.resolved_ts = self.resolved_ts.max(Some(Reverse(lock_ts)))
     }
 }
 
@@ -180,8 +180,8 @@ impl LockResolver {
         );
 
         let resolved_ts = txn_file_locks_resolved
-            .max_resolved_ts
-            .max(normal_locks_resolved.max_resolved_ts);
+            .resolved_ts
+            .max(normal_locks_resolved.resolved_ts);
         Ok((
             normal_locks_resolved.total_resolved_locks,
             txn_file_locks_resolved.total_resolved_locks,
