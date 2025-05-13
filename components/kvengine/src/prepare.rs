@@ -665,7 +665,7 @@ impl EngineCore {
         fs.read_file(id, opts)
             .await
             .map_err(Into::into)
-            .and_then(|data| validate_table_meta_off(tag, id, &fm, data))
+            .and_then(|data| validate_table_meta_off(tag, id, fm, data))
     }
 
     fn save_and_open_ia_file(
