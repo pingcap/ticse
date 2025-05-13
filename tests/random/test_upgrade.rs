@@ -218,7 +218,7 @@ fn test_random_upgrade() {
 
     // Statistics.
     let stats = WorkloadStats::collect();
-    let mut stdout = std::io::stdout();
+    let stdout = std::io::stdout();
     writeln!(
         stdout.lock(),
         "TEST SUCCEED: elapsed {:?},{:?}, region_number {}, {:?}",
