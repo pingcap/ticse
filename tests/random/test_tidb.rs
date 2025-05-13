@@ -2,6 +2,7 @@
 
 use std::{
     convert::TryInto,
+    io::Write as _,
     ops::Div,
     path::PathBuf,
     sync::{atomic::Ordering, Arc},
@@ -200,14 +201,17 @@ fn test_random_with_tidb() {
 
     // Statistics.
     let stats = WorkloadStats::collect();
-
-    println!(
+    let stdout = std::io::stdout();
+    writeln!(
+        stdout.lock(),
         "TEST SUCCEED: elapsed {:?},{:?}, region_number {}, {:?}",
         prepare_time.saturating_elapsed(),
         start_time.saturating_elapsed(),
         region_number,
         stats
-    );
+    )
+    .unwrap();
+    stdout.lock().flush().unwrap();
 }
 
 pub(crate) fn prepare_tidb_cluster(security_config: &SecurityConfig) -> TidbCluster {
@@ -348,6 +352,8 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(500);
         conf.raft_store.pd_heartbeat_tick_interval = ReadableDuration::secs(5);
         conf.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(500);
+        conf.raft_store.local_file_gc_timeout = ReadableDuration::secs(60);
+        conf.raft_store.local_file_gc_tick_interval = ReadableDuration::secs(10);
 
         conf.rocksdb.writecf.block_size = ReadableSize::kb(2);
         conf.rocksdb.writecf.target_file_size_base = KV_TARGET_FILE_SIZE;

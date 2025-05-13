@@ -39,7 +39,7 @@ pub struct SecurityConfig {
     pub cert_allowed_cn: HashSet<String>,
     pub redact_info_log: Option<bool>,
     pub encryption: EncryptionConfig,
-    pub master_key: cloud_encryption::MasterKeyConfig,
+    pub aliyun::decrypt_master_key: cloud_encryption::MasterKeyConfig,
 }
 
 /// Checks and opens key file. Returns `Ok(None)` if the path is empty.
