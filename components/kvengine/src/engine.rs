@@ -307,54 +307,6 @@ impl Engine {
         let tag = ShardTag::new(self.get_engine_id(), IdVer::default());
         self.store_limiter.update_usage(&tag, size);
     }
-
-    /// Load shard from meta and ingest to the engine.
-    fn load_and_ingest_shard(
-        &self,
-        meta: &ShardMeta,
-        table_filter: Option<LoadTableFilterFn>,
-    ) -> Result<Arc<Shard>> {
-        if let Some(shard) = self.get_shard(meta.id) {
-            if shard.ver == meta.ver {
-                return Ok(shard);
-            }
-        }
-        info!("load and ingest shard {}", meta.tag());
-        // Encryption key is not necessary for change set of snapshot.
-        let change_set = self.prepare_change_set(
-            meta.to_change_set(),
-            false,
-            meta.use_ia(),
-            None,
-            table_filter,
-            None,
-        )?;
-        self.ingest(change_set, false)?;
-        let shard = self.get_shard(meta.id);
-        Ok(shard.unwrap())
-    }
-
-    /// Load parent shard for recovery.
-    /// The shard is not ingested to the engine.
-    fn load_parent_shard(
-        &self,
-        meta: &ShardMeta,
-        table_filter: Option<LoadTableFilterFn>,
-    ) -> Result<Shard> {
-        info!("load parent shard {}", meta.tag());
-        // Encryption key is not necessary for change set of snapshot.
-        let change_set = self.prepare_change_set(
-            meta.to_change_set(),
-            false,
-            meta.use_ia(),
-            None,
-            table_filter,
-            None,
-        )?;
-        let shard = self.new_shard_from_change_set(change_set);
-        shard.refresh_states();
-        Ok(shard)
-    }
 }
 
 pub struct EngineCore {
@@ -421,6 +373,54 @@ impl EngineCore {
                 files_in_blacklist.insert(id);
             });
         Ok((metas, files_in_blacklist))
+    }
+
+    /// Load shard from meta and ingest to the engine.
+    fn load_and_ingest_shard(
+        &self,
+        meta: &ShardMeta,
+        table_filter: Option<LoadTableFilterFn>,
+    ) -> Result<Arc<Shard>> {
+        if let Some(shard) = self.get_shard(meta.id) {
+            if shard.ver == meta.ver {
+                return Ok(shard);
+            }
+        }
+        info!("load and ingest shard {}", meta.tag());
+        // Encryption key is not necessary for change set of snapshot.
+        let change_set = self.prepare_change_set(
+            meta.to_change_set(),
+            false,
+            meta.use_ia(),
+            None,
+            table_filter,
+            None,
+        )?;
+        self.ingest(change_set, false)?;
+        let shard = self.get_shard(meta.id);
+        Ok(shard.unwrap())
+    }
+
+    /// Load parent shard for recovery.
+    /// The shard is not ingested to the engine.
+    fn load_parent_shard(
+        &self,
+        meta: &ShardMeta,
+        table_filter: Option<LoadTableFilterFn>,
+    ) -> Result<Shard> {
+        info!("load parent shard {}", meta.tag());
+        // Encryption key is not necessary for change set of snapshot.
+        let change_set = self.prepare_change_set(
+            meta.to_change_set(),
+            false,
+            meta.use_ia(),
+            None,
+            table_filter,
+            None,
+        )?;
+        let shard = self.new_shard_from_change_set(change_set);
+        shard.refresh_states();
+        Ok(shard)
     }
 
     fn new_shard_from_change_set(&self, cs: ChangeSet) -> Shard {

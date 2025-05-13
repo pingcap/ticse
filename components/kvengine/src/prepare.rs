@@ -7,7 +7,7 @@ use std::{
     iter::Iterator,
     ops::Deref,
     os::unix::fs::{FileExt, MetadataExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
         Arc,
@@ -40,7 +40,7 @@ use crate::{
     EngineCore, *,
 };
 
-impl Engine {
+impl EngineCore {
     pub fn prepare_change_set(
         &self,
         cs: kvenginepb::ChangeSet,
@@ -218,7 +218,7 @@ impl Engine {
             "encryption_key" => ?encryption_key,
             "shard_use_ia" => shard_use_ia,
         );
-        self.core.load_tables_by_ids(
+        self.load_tables_by_ids(
             tag,
             cs.shard_id,
             cs.shard_ver,
@@ -245,9 +245,7 @@ impl Engine {
         cs.schema_file = schema_file;
         Ok(cs)
     }
-}
 
-impl EngineCore {
     fn collect_snap_ids(&self, snap: &kvenginepb::Snapshot, ids: &mut HashMap<u64, FileMeta>) {
         for blob in snap.get_blob_creates() {
             ids.insert(blob.id, FileMeta::from_blob_table(blob));
@@ -272,7 +270,7 @@ impl EngineCore {
     }
 
     fn load_tables_by_ids(
-        self: &Arc<Self>,
+        &self,
         tag: ShardTag,
         shard_id: u64,
         shard_ver: u64,
@@ -307,38 +305,31 @@ impl EngineCore {
             }
 
             // Load from remote.
-            let en = self.clone();
             let tx = result_tx.clone();
             let fm = fm.clone();
-            let ia_ctx = self.ia_ctx.clone();
             let dfs_load_limiter = self.dfs_load_limiter.clone();
             join_set.spawn_on(
                 async move {
                     let permit = dfs_load_limiter.acquire_permit().await;
                     let res = if !use_ia_file {
-                        en.open_remote_file(id, &fm, opts, fs.as_ref(), permit, use_direct_io)
-                            .await
+                        Self::load_remote_table(id, &fm, opts, fs.as_ref()).await
                     } else {
-                        en.open_remote_ia_file(
-                            tag,
-                            id,
-                            &fm,
-                            opts,
-                            ia_ctx,
-                            fs.as_ref(),
-                            permit,
-                            use_direct_io,
-                        )
-                        .await
+                        Self::load_remote_table_meta(tag, id, &fm, opts, fs.as_ref()).await
                     };
-                    let _ = tx.send((fm, res));
+                    let _ = tx.send(res.map(|data| LoadRemoteResult {
+                        id,
+                        fm,
+                        data,
+                        use_ia_file,
+                        permit,
+                    }));
                 },
                 runtime,
             );
             msg_count += 1;
         }
         for _ in 0..msg_count {
-            self.recv_file_data(cs, &result_rx, encryption_key.clone())?;
+            self.recv_file_data(cs, use_direct_io, &result_rx, encryption_key.clone())?;
         }
         info!("{} load tables by ids", tag; "ids" => ids.len(),
             "takes" => ?start_time.saturating_elapsed(), "available_permits" => available_permits);
@@ -348,18 +339,26 @@ impl EngineCore {
     fn recv_file_data(
         &self,
         cs: &mut ChangeSet,
-        result_tx: &Receiver<(FileMeta, Result<Arc<dyn File>>)>,
+        use_direct_io: bool,
+        result_tx: &Receiver<Result<LoadRemoteResult>>,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<()> {
-        let (fm, file) = result_tx.recv().unwrap();
-        let file = file?;
+        let LoadRemoteResult {
+            id,
+            fm,
+            data,
+            use_ia_file,
+            permit,
+        } = result_tx.recv().unwrap()?;
+        let file = if !use_ia_file {
+            self.save_and_open_table(id, &fm, data, permit, use_direct_io)?
+        } else {
+            self.save_and_open_ia_file(id, &fm, data, permit, use_direct_io)?
+        };
         cs.add_file(file.id(), file, &fm, self.cache.clone(), encryption_key)?;
         Ok(())
     }
-}
 
-impl Engine {
-    // TODO: move into the `impl Engine` above.
     pub fn load_unloaded_tables(
         &self,
         shard_id: u64,
@@ -380,7 +379,7 @@ impl Engine {
             .collect();
         info!("{} load_unloaded_tables: {:?}", tag, load_tables);
 
-        self.core.load_tables_by_ids(
+        self.load_tables_by_ids(
             tag,
             shard_id,
             shard_ver,
@@ -458,9 +457,7 @@ impl Engine {
         shard.set_data(builder.build());
         Ok(())
     }
-}
 
-impl EngineCore {
     fn write_local_file(
         &self,
         id: u64,
@@ -469,7 +466,7 @@ impl EngineCore {
         file_type: FileType,
     ) -> Result<()> {
         let local_file_name = self.local_file_path(id, file_type);
-        self.write_local_file_with_file_path(id, data, use_direct_io, local_file_name)
+        self.write_local_file_with_file_path(id, data, use_direct_io, &local_file_name)
     }
 
     fn write_local_file_with_file_path(
@@ -477,7 +474,7 @@ impl EngineCore {
         id: u64,
         data: Bytes,
         use_direct_io: bool,
-        file_path: PathBuf,
+        file_path: &Path,
     ) -> Result<()> {
         let start = Instant::now();
         let tmp_file_name = self.tmp_file_path(id);
@@ -608,12 +605,7 @@ impl EngineCore {
                 .map_err(Into::into)
                 .and_then(|data| validate_table_meta_off(tag, id, fm, data))
             {
-                self.write_local_file_with_file_path(
-                    id,
-                    data,
-                    use_direct_io,
-                    meta_file_path.clone(),
-                )?;
+                self.write_local_file_with_file_path(id, data, use_direct_io, &meta_file_path)?;
                 table_meta_file = self.open_local_file_with_file_path(
                     id,
                     ia_mgr.get_meta_fd_cache(),
@@ -629,56 +621,70 @@ impl EngineCore {
         Ok(None)
     }
 
-    async fn open_remote_file(
-        &self,
+    async fn load_remote_table(
         id: u64,
         fm: &FileMeta,
         opts: dfs::Options,
         fs: &dyn dfs::Dfs,
+    ) -> Result<Bytes> {
+        fs.read_file(id, opts.with_type(fm.file_type))
+            .await
+            .map_err(Into::into)
+    }
+
+    fn save_and_open_table(
+        &self,
+        id: u64,
+        fm: &FileMeta,
+        data: Bytes,
         permit: DfsLoadLimiterPermit,
         use_direct_io: bool,
     ) -> Result<Arc<dyn File>> {
-        let data = fs.read_file(id, opts.with_type(fm.file_type)).await?;
         let data_len = data.len();
         self.write_local_file(id, data, use_direct_io, fm.file_type)?;
-
         drop(permit);
+
         ENGINE_LEVEL_WRITE_VEC
             .with_label_values(&[&fm.get_level().to_string()])
             .inc_by(data_len as u64);
 
         let file = self.open_local_file(id, fm.file_type)?;
-        Ok(Arc::new(file) as _)
+        Ok(Arc::new(file))
     }
 
-    async fn open_remote_ia_file(
-        &self,
+    async fn load_remote_table_meta(
         tag: ShardTag,
         id: u64,
         fm: &FileMeta,
         opts: dfs::Options,
-        ia_ctx: IaCtx,
         fs: &dyn dfs::Dfs,
-        permit: DfsLoadLimiterPermit,
-        use_direct_io: bool,
-    ) -> Result<Arc<dyn File>> {
-        let IaCtx::Enabled(ia_mgr, data_dir) = ia_ctx else {
-            unreachable!("ia_ctx should be enabled");
-        };
-
+    ) -> Result<Bytes> {
         let opts = opts
             .with_type(fm.file_type)
             .with_start_off(fm.table_meta_off as u64);
-        let data = fs
-            .read_file(id, opts)
+        fs.read_file(id, opts)
             .await
             .map_err(Into::into)
-            .and_then(|data| validate_table_meta_off(tag, id, fm, data))?;
-        let data_len = data.len();
-        let meta_file_path = table_meta_file_local_path(id, fm.file_type, data_dir.deref());
-        self.write_local_file_with_file_path(id, data, use_direct_io, meta_file_path.clone())?;
+            .and_then(|data| validate_table_meta_off(tag, id, &fm, data))
+    }
 
+    fn save_and_open_ia_file(
+        &self,
+        id: u64,
+        fm: &FileMeta,
+        table_meta_data: Bytes,
+        permit: DfsLoadLimiterPermit,
+        use_direct_io: bool,
+    ) -> Result<Arc<dyn File>> {
+        let IaCtx::Enabled(ia_mgr, data_dir) = &self.ia_ctx else {
+            unreachable!("ia_ctx should be enabled");
+        };
+
+        let data_len = table_meta_data.len();
+        let meta_file_path = table_meta_file_local_path(id, fm.file_type, data_dir.deref());
+        self.write_local_file_with_file_path(id, table_meta_data, use_direct_io, &meta_file_path)?;
         drop(permit);
+        
         ENGINE_LEVEL_WRITE_VEC
             .with_label_values(&[&fm.get_level().to_string()])
             .inc_by(data_len as u64);
@@ -686,8 +692,12 @@ impl EngineCore {
         let meta_file =
             self.open_local_file_with_file_path(id, ia_mgr.get_meta_fd_cache(), meta_file_path)?;
         let table_meta_file = Arc::new(meta_file);
-        let ia_file = IaFile::open(id, fm.file_type, table_meta_file, ia_mgr)?;
-        Ok(Arc::new(ia_file))
+        Ok(Arc::new(IaFile::open(
+            id,
+            fm.file_type,
+            table_meta_file,
+            ia_mgr.clone(),
+        )?))
     }
 
     pub async fn load_schema_file(&self, id: u64) -> Result<SchemaFile> {
@@ -804,4 +814,12 @@ fn validate_table_meta_off(tag: ShardTag, id: u64, fm: &FileMeta, data: Bytes) -
         }
         _ => Ok(data),
     }
+}
+
+struct LoadRemoteResult {
+    id: u64,
+    fm: FileMeta,
+    data: Bytes,
+    use_ia_file: bool,
+    permit: DfsLoadLimiterPermit,
 }
