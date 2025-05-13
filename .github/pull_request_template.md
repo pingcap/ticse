@@ -16,6 +16,7 @@ Problem Summary:
   - Upgrade test
   - Manual test (add detailed scripts or steps below)
   - No code
-- [ ] Do not break BACKWARD or FORWARD compatibility
-  - Upgrade Notes:
+- [ ] Do not break backward compatibility
+- [ ] Do not break compatibility during upgrade process
+  - Upgrade Notes *(write upgrade notes if not checked)*
 - [ ] Do not have performance regression
