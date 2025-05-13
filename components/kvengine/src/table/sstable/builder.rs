@@ -210,6 +210,8 @@ impl Builder {
         buf.put_slice(val);
     }
 
+    // Keys must be added in increasing order; otherwise, an out-of-order error will
+    // be returned.
     pub fn add(
         &mut self,
         inner_key: InnerKey<'_>,
@@ -629,7 +631,7 @@ impl BlockBuilder {
     fn last_key_order(&self, key: &[u8]) -> Option<Ordering> {
         if self.block.tmp_keys.length() > 0 {
             let last = self.block.tmp_keys.get_last();
-            return last.partial_cmp(key);
+            return Some(last.cmp(key));
         }
         None
     }
