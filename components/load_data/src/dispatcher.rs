@@ -9,14 +9,8 @@ use std::{
 
 use api_version::ApiV2;
 use bytes::{Buf, Bytes};
-use http::Request;
-use hyper::Body;
 use kvengine::{get_shard_meta, get_shard_property, ENCRYPTION_KEY};
-use pd_client::PdClient;
-use protobuf::Message;
 use tikv_util::{
-    box_err,
-    codec::bytes::encode_bytes,
     error, info,
     mpsc::{Receiver, Sender},
     sys::SysQuota,
@@ -27,16 +21,15 @@ use crate::{
     checkpoint::{
         FileMeta, LoadDataCheckpointCtx, LoadDataWorkerState, LocalFileCheckpointStorage,
     },
-    error::{Error, Result},
+    error::Result,
     kv::DuplicateEntry,
-    metrics::{remove_metrics, LOAD_DATA_GET_SHARD_META_FAILURES_COUNTER},
+    metrics::remove_metrics,
     task::{
         FlushResult, FlushStates, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler,
         LoadTaskStates, PutChunkResult, TaskContext,
     },
     worker::{
-        get_common_prefix, get_leader_store, BuildingWorker, BuildingWorkerMsg, KvPairsWorker,
-        KvPairsWorkerMsg,
+        get_common_prefix, BuildingWorker, BuildingWorkerMsg, KvPairsWorker, KvPairsWorkerMsg,
     },
 };
 

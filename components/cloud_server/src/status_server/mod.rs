@@ -1407,8 +1407,8 @@ impl StatusServer {
             }
         };
 
-        match req.method() {
-            &http::Method::GET => {
+        match *req.method() {
+            http::Method::GET => {
                 // TODO: remove this API after client-go is updated.
                 let resp = GetAvailabilityResp { available: true };
                 let json = serde_json::to_string(&resp).unwrap();
@@ -1417,7 +1417,7 @@ impl StatusServer {
                     .body(json.into())
                     .unwrap());
             }
-            &http::Method::POST => {}
+            http::Method::POST => {}
             _ => {
                 return Ok(make_response(StatusCode::BAD_REQUEST, "invalid method"));
             }
