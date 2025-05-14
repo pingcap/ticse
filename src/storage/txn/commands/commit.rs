@@ -66,7 +66,16 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
         // Pessimistic txn needs key_hashes to wake up waiters
         let mut released_locks = ReleasedLocks::new();
         for k in self.keys {
-            released_locks.push(commit(&mut txn, &mut reader, k, self.commit_ts).await?);
+            released_locks.push(
+                commit(
+                    &mut txn,
+                    &mut reader,
+                    k,
+                    self.commit_ts,
+                    context.check_backup_ts,
+                )
+                .await?,
+            );
         }
 
         let pr = ProcessResult::TxnStatus {

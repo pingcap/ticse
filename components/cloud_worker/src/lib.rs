@@ -818,6 +818,7 @@ impl Config {
             tolerate_err,
             skip_keyspace_meta: false,
             timeout: self.native_br.instant_backup_timeout / 2,
+            backup_delay: self.native_br.backup_delay,
         }
     }
     pub fn to_restore_config(&self) -> RestoreConfig {

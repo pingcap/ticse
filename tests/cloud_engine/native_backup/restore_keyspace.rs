@@ -164,6 +164,7 @@ fn test_restore_keyspace_opt(options: TestRestoreKeyspaceOptions) {
             conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(128);
             conf.enable_inner_key_offset = true;
             conf.memory.enable_heap_profiling = false;
+            conf.storage.check_backup_ts = true;
         },
     );
     cluster.wait_region_replicated(&[], 3);

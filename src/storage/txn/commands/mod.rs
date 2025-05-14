@@ -609,6 +609,7 @@ pub struct WriteContext<'a, L: LockManager> {
     pub extra_op: ExtraOp,
     pub statistics: &'a mut Statistics,
     pub async_apply_prewrite: bool,
+    pub check_backup_ts: bool,
     pub raw_ext: Option<RawExt>, // use for apiv2
 }
 

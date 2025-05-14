@@ -18,6 +18,7 @@ pub async fn commit<S: Snapshot>(
     reader: &mut SnapshotReader<S>,
     key: Key,
     commit_ts: TimeStamp,
+    check_backup_ts: bool,
 ) -> MvccResult<Option<ReleasedLock>> {
     fail_point!("commit", |err| Err(
         crate::storage::mvcc::txn::make_txn_error(err, &key, reader.start_ts,).into()
@@ -25,20 +26,24 @@ pub async fn commit<S: Snapshot>(
 
     let mut lock = match reader.load_lock(&key)? {
         Some(mut lock) if lock.ts == reader.start_ts => {
+            let mut min_commit_ts = lock.min_commit_ts;
+            if check_backup_ts && key.is_encoded_from(&lock.primary) {
+                min_commit_ts = std::cmp::max(min_commit_ts, txn.concurrency_manager.backup_ts());
+            }
             // A lock with larger min_commit_ts than current commit_ts can't be committed
-            if commit_ts < lock.min_commit_ts {
+            if commit_ts < min_commit_ts {
                 info!(
                     "trying to commit with smaller commit_ts than min_commit_ts";
                     "key" => %key,
                     "start_ts" => reader.start_ts,
                     "commit_ts" => commit_ts,
-                    "min_commit_ts" => lock.min_commit_ts,
+                    "min_commit_ts" => min_commit_ts,
                 );
                 return Err(ErrorInner::CommitTsExpired {
                     start_ts: reader.start_ts,
                     commit_ts,
                     key: key.into_raw()?,
-                    min_commit_ts: lock.min_commit_ts,
+                    min_commit_ts,
                 }
                 .into());
             }
@@ -180,7 +185,14 @@ pub mod tests {
         let cm = ConcurrencyManager::new(start_ts);
         let mut txn = MvccTxn::new(start_ts, cm);
         let mut reader = SnapshotReader::new(start_ts, snapshot, true);
-        commit(&mut txn, &mut reader, Key::from_raw(key), commit_ts.into()).unwrap();
+        commit(
+            &mut txn,
+            &mut reader,
+            Key::from_raw(key),
+            commit_ts.into(),
+            false,
+        )
+        .unwrap();
         write(engine, &ctx, txn.into_modifies());
     }
 
@@ -195,7 +207,14 @@ pub mod tests {
         let cm = ConcurrencyManager::new(start_ts);
         let mut txn = MvccTxn::new(start_ts, cm);
         let mut reader = SnapshotReader::new(start_ts, snapshot, true);
-        commit(&mut txn, &mut reader, Key::from_raw(key), commit_ts.into()).unwrap_err();
+        commit(
+            &mut txn,
+            &mut reader,
+            Key::from_raw(key),
+            commit_ts.into(),
+            false,
+        )
+        .unwrap_err();
     }
 
     #[cfg(test)]

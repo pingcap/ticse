@@ -515,14 +515,14 @@ impl TxnFileCommand {
         start_ts: TimeStamp,
         commit_ts: TimeStamp,
         snap_access: &SnapAccess,
-    ) -> crate::storage::mvcc::Result<()> {
-        let is_primary_txn_file = || {
+    ) -> crate::storage::mvcc::Result<bool /* is_primary_txn_file */> {
+        let is_primary_txn_file = {
             let primary_inner = InnerKey::from_outer_key(&lock.primary);
             lock_txn_file.lower_bound() <= primary_inner
                 && primary_inner < lock_txn_file.upper_bound()
         };
 
-        if snap_access.key_is_in_range(&lock.primary) && !is_primary_txn_file() {
+        if snap_access.key_is_in_range(&lock.primary) && !is_primary_txn_file {
             let txn_lock_not_found = || -> mvcc::Error {
                 ErrorInner::TxnLockNotFound {
                     start_ts,
@@ -545,19 +545,20 @@ impl TxnFileCommand {
                         "commit_ts mismatch: start_ts {}, commit_ts {}, committed_ts {}",
                         start_ts, commit_ts, committed_ts
                     );
-                    Ok(())
+                    Ok(is_primary_txn_file)
                 }
             };
         }
-        Ok(())
+        Ok(is_primary_txn_file)
     }
 
     #[maybe_async::both]
-    async fn process_commit(
+    async fn process_commit<L: LockManager>(
         &mut self,
         snap_access: &SnapAccess,
         commit_ts: TimeStamp,
         keys: Option<Vec<Key>>,
+        context: WriteContext<'_, L>,
     ) -> crate::storage::mvcc::Result<ProcessResult> {
         let start_ts = self.ts();
         if commit_ts <= start_ts {
@@ -567,29 +568,35 @@ impl TxnFileCommand {
         }
         if let Some(lock_txn_file) = snap_access.get_lock_txn_file(self.txn_file_ref.start_ts) {
             let lock = txn_types::Lock::parse(lock_txn_file.get_lock_val_prefix())?;
-            self.check_commit_primary_region(
-                &lock,
-                &lock_txn_file,
-                start_ts,
-                commit_ts,
-                snap_access,
-            )
-            .await?;
+            let is_primary_txn_file = self
+                .check_commit_primary_region(
+                    &lock,
+                    &lock_txn_file,
+                    start_ts,
+                    commit_ts,
+                    snap_access,
+                )
+                .await?;
 
             debug_assert_eq!(lock.ts, self.ts());
-            if commit_ts < lock.min_commit_ts {
+            let mut min_commit_ts = lock.min_commit_ts;
+            if context.check_backup_ts && is_primary_txn_file {
+                min_commit_ts =
+                    std::cmp::max(min_commit_ts, context.concurrency_manager.backup_ts());
+            }
+            if commit_ts < min_commit_ts {
                 info!(
                     "trying to commit with smaller commit_ts than min_commit_ts";
                     "lock" => ?lock,
                     "start_ts" => start_ts,
                     "commit_ts" => commit_ts,
-                    "min_commit_ts" => lock.min_commit_ts,
+                    "min_commit_ts" => min_commit_ts,
                 );
                 return Err(ErrorInner::CommitTsExpired {
                     start_ts,
                     commit_ts,
                     key: lock.primary.clone(),
-                    min_commit_ts: lock.min_commit_ts,
+                    min_commit_ts,
                 }
                 .into());
             }
@@ -822,16 +829,17 @@ impl TxnFileCommand {
     }
 
     #[maybe_async::both]
-    async fn process_resolve_txn_lock(
+    async fn process_resolve_txn_lock<L: LockManager>(
         &mut self,
         snap_access: &SnapAccess,
         commit_ts: TimeStamp,
         resolve_keys: Option<Vec<Key>>,
+        context: WriteContext<'_, L>,
     ) -> crate::storage::mvcc::Result<ProcessResult> {
         let res = if commit_ts.is_zero() {
             self.process_rollback(snap_access, resolve_keys).await
         } else {
-            self.process_commit(snap_access, commit_ts, resolve_keys)
+            self.process_commit(snap_access, commit_ts, resolve_keys, context)
                 .await
         };
         match res {
@@ -847,13 +855,14 @@ impl TxnFileCommand {
     }
 
     #[maybe_async::both]
-    async fn process_resolve_lock(
+    async fn process_resolve_lock<L: LockManager>(
         &mut self,
         snap_access: &SnapAccess,
         mut resolve_lock: ResolveLock,
+        context: WriteContext<'_, L>,
     ) -> crate::storage::mvcc::Result<ProcessResult> {
         let um = UserMeta::from_slice(self.txn_file_ref.get_user_meta());
-        self.process_resolve_txn_lock(snap_access, um.commit_ts.into(), None)
+        self.process_resolve_txn_lock(snap_access, um.commit_ts.into(), None, context)
             .await?;
         let resolved_txn = resolve_lock.txn_file_status.remove(&self.ts());
         debug_assert!(resolved_txn.is_some());
@@ -934,7 +943,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
     async fn process_write(
         mut self,
         snapshot: S,
-        _context: WriteContext<'_, L>,
+        context: WriteContext<'_, L>,
     ) -> crate::storage::txn::Result<WriteResult> {
         let snap = snapshot.get_kvengine_snap().unwrap();
         let cmd = mem::take(&mut self.inner_cmd).unwrap();
@@ -944,7 +953,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
         let pr = match *cmd {
             Command::Prewrite(_) => self.process_prewrite(snap).await?,
             Command::Commit(commit) => {
-                self.process_commit(snap, commit.commit_ts, Some(commit.keys))
+                self.process_commit(snap, commit.commit_ts, Some(commit.keys), context)
                     .await?
             }
             Command::Rollback(rollback) => self.process_rollback(snap, Some(rollback.keys)).await?,
@@ -961,10 +970,17 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
                 )
                 .await?
             }
-            Command::ResolveLock(resolve) => self.process_resolve_lock(snap, resolve).await?,
+            Command::ResolveLock(resolve) => {
+                self.process_resolve_lock(snap, resolve, context).await?
+            }
             Command::ResolveLockLite(resolve) => {
-                self.process_resolve_txn_lock(snap, resolve.commit_ts, Some(resolve.resolve_keys))
-                    .await?
+                self.process_resolve_txn_lock(
+                    snap,
+                    resolve.commit_ts,
+                    Some(resolve.resolve_keys),
+                    context,
+                )
+                .await?
             }
             _ => {
                 return Err(box_err!("unsupported txn file command"));

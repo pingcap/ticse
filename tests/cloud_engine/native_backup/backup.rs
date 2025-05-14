@@ -24,7 +24,10 @@ use test_cloud_server::{
 };
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
-use tikv_util::{config::ReadableSize, info};
+use tikv_util::{
+    config::{ReadableDuration, ReadableSize},
+    info,
+};
 use tokio::runtime::Runtime;
 
 use crate::{
@@ -245,6 +248,7 @@ fn test_periodic_backup() {
         conf.dfs = dfs_config.clone();
         conf.rfengine.lightweight_backup = true;
         conf.enable_inner_key_offset = true;
+        conf.storage.check_backup_ts = true;
     });
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
@@ -259,9 +263,10 @@ fn test_periodic_backup() {
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
         skip_keyspace_meta: true,
+        backup_delay: ReadableDuration::secs(1),
         ..Default::default()
     };
-    let backup_worker =
+    let mut backup_worker =
         backup_worker::BackupWorker::new(backup_config, pd_client.clone(), Duration::from_secs(2));
 
     let now = Utc::now().date_naive();

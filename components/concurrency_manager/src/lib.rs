@@ -35,6 +35,7 @@ pub use self::{
 #[derive(Clone)]
 pub struct ConcurrencyManager {
     max_ts: Arc<AtomicU64>,
+    backup_ts: Arc<AtomicU64>,
     lock_table: LockTable,
 }
 
@@ -42,6 +43,7 @@ impl ConcurrencyManager {
     pub fn new(latest_ts: TimeStamp) -> Self {
         ConcurrencyManager {
             max_ts: Arc::new(AtomicU64::new(latest_ts.into_inner())),
+            backup_ts: Arc::new(AtomicU64::new(latest_ts.into_inner())),
             lock_table: LockTable::default(),
         }
     }
@@ -56,6 +58,15 @@ impl ConcurrencyManager {
         if new_ts != TimeStamp::max() {
             self.max_ts.fetch_max(new_ts.into_inner(), Ordering::SeqCst);
         }
+    }
+
+    pub fn backup_ts(&self) -> TimeStamp {
+        TimeStamp::new(self.backup_ts.load(Ordering::SeqCst))
+    }
+
+    pub fn update_backup_ts(&self, new_ts: TimeStamp) {
+        self.backup_ts
+            .fetch_max(new_ts.into_inner(), Ordering::SeqCst);
     }
 
     /// Acquires a mutex of the key and returns an RAII guard. When the guard

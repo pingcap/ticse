@@ -214,7 +214,22 @@ pub fn update_service_safe_point(pd_client: &dyn PdClient, safepoint: u64) -> Re
         );
         return Err(Error::PdError(e));
     }
+    info!("update backup gc service safe point"; "safepoint" => safepoint);
     Ok(())
+}
+
+pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
+    match pd_client.get_min_tso() {
+        Ok(ts) => Ok(ts.into_inner()),
+        Err(e) => {
+            if pd_client::grpc_error_is_unimplemented(&e) {
+                info!("get_min_tso is unimplemented, fall back to get_tso");
+                Ok(block_on(pd_client.get_tso())?.into_inner())
+            } else {
+                Err(e.into())
+            }
+        }
+    }
 }
 
 // return backup file key(full path) and ClusterBackupMeta
@@ -225,19 +240,7 @@ pub fn backup_cluster(
     pd_client: &dyn PdClient,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
-    let res = pd_client.get_min_tso();
-    let backup_ts = match res {
-        Ok(ts) => Ok(ts.into_inner()),
-        Err(e) => {
-            if pd_client::grpc_error_is_unimplemented(&e) {
-                info!("get_min_tso is unimplemented, fall back to get_tso");
-                Ok(block_on(pd_client.get_tso())?.into_inner())
-            } else {
-                Err(e)
-            }
-        }
-    }?;
-
+    let backup_ts = get_backup_ts(pd_client)?;
     let ret = backup_cluster_with_ts(
         config,
         backup_type,
@@ -331,6 +334,7 @@ pub fn backup_cluster_with_ts(
         match runtime.block_on(backup_stores(
             &config,
             backup_type,
+            backup_ts,
             pd_client,
             stores.clone(),
             config.timeout.0 / 2,
@@ -385,6 +389,7 @@ pub fn backup_cluster_with_ts(
 async fn backup_stores(
     config: &BackupConfig,
     backup_type: BackupType,
+    backup_ts: u64,
     pd_client: &dyn PdClient,
     stores: Vec<Store>,
     timeout: Duration,
@@ -394,7 +399,13 @@ async fn backup_stores(
     let cluster_id = cluster_backup_meta.cluster_id;
     debug_assert!(cluster_id > 0);
     for store in stores {
-        let rf_config = get_backup_config(cluster_backup_meta, cluster_id, store.id, backup_type);
+        let rf_config = get_backup_config(
+            cluster_backup_meta,
+            cluster_id,
+            store.id,
+            backup_type,
+            backup_ts,
+        );
         if let Some(rf_config) = rf_config {
             let security_mgr = pd_client.get_security_mgr();
             let task = async move {
@@ -520,6 +531,7 @@ fn get_backup_config(
     cluster_id: u64,
     store_id: u64,
     backup_type: BackupType,
+    backup_ts: u64,
 ) -> Option<rfengine::BackupConfig> {
     let incremental = backup_type == BackupType::Incremental;
     let lightweight = backup_type == BackupType::Lightweight;
@@ -530,6 +542,7 @@ fn get_backup_config(
         wal_epoch: 0,
         start_offset: 0,
         lightweight,
+        backup_ts: Some(backup_ts),
     };
     if incremental {
         // store id existence is checked in check_backup_meta_consistency
@@ -699,6 +712,7 @@ pub struct BackupConfig {
     pub tolerate_err: usize,
     pub skip_keyspace_meta: bool,
     pub timeout: ReadableDuration,
+    pub backup_delay: ReadableDuration,
 }
 
 impl Default for BackupConfig {
@@ -710,6 +724,7 @@ impl Default for BackupConfig {
             tolerate_err: 0,
             skip_keyspace_meta: false,
             timeout: ReadableDuration::secs(30),
+            backup_delay: ReadableDuration::ZERO,
         }
     }
 }

@@ -849,6 +849,7 @@ pub struct NativeBrConfig {
     pub instant_backup_timeout: ReadableDuration,
     /// Interval for periodic backup. `0s` to disable periodic backup.
     pub backup_interval: ReadableDuration,
+    pub backup_delay: ReadableDuration,
 
     /// Whether to tolerate unavailability of no more than one store when
     /// backup.
@@ -869,6 +870,7 @@ impl Default for NativeBrConfig {
             restore_coarse_split_regions_factor: 64,
             instant_backup_timeout: backup_worker::DEFAULT_TIMEOUT_INSTANT_BACKUP,
             backup_interval: ReadableDuration::ZERO,
+            backup_delay: ReadableDuration::ZERO,
             backup_tolerate_err: false,
             restore_tolerate_err: false,
         }

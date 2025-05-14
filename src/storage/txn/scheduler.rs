@@ -280,6 +280,8 @@ struct SchedulerInner<L: LockManager> {
 
     enable_async_apply_prewrite: bool,
 
+    check_backup_ts: bool,
+
     pessimistic_lock_wake_up_delay_duration_ms: Arc<AtomicU64>,
 
     resource_tag_factory: ResourceTagFactory,
@@ -459,6 +461,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             pipelined_pessimistic_lock: dynamic_configs.pipelined_pessimistic_lock,
             in_memory_pessimistic_lock: dynamic_configs.in_memory_pessimistic_lock,
             enable_async_apply_prewrite: config.enable_async_apply_prewrite,
+            check_backup_ts: config.check_backup_ts,
             pessimistic_lock_wake_up_delay_duration_ms: dynamic_configs.wake_up_delay_duration_ms,
             flow_controller,
             causal_ts_provider,
@@ -1251,6 +1254,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 extra_op: task.extra_op,
                 statistics,
                 async_apply_prewrite: self.inner.enable_async_apply_prewrite,
+                check_backup_ts: self.inner.check_backup_ts,
                 raw_ext,
             };
             let begin_instant = Instant::now();

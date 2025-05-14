@@ -930,6 +930,7 @@ impl TikvServer {
                 self.router.clone(),
                 self.raw_engines.kv.clone(),
                 self.raw_engines.raft.clone(),
+                self.concurrency_manager.clone(),
             ) {
                 Ok(status_server) => Box::new(status_server),
                 Err(e) => {

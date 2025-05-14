@@ -800,20 +800,12 @@ pub struct BackupConfig {
     pub wal_epoch: u32,
     pub start_offset: u64,
     pub lightweight: bool,
+    pub backup_ts: Option<u64>,
 }
 
 impl Display for BackupConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "cluster_id {}, store_id {}, incremental {}, lightweight {} wal_epoch {}, start_offset {} ",
-            self.cluster_id,
-            self.store_id,
-            self.incremental,
-            self.lightweight,
-            self.wal_epoch,
-            self.start_offset,
-        )
+        fmt::Debug::fmt(self, f)
     }
 }
 

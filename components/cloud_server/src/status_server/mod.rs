@@ -19,6 +19,7 @@ use api_version::{api_v2::TXN_KEY_PREFIX, ApiV2};
 use async_stream::stream;
 use bytes::{Buf, BufMut, BytesMut};
 use collections::HashMap;
+use concurrency_manager::ConcurrencyManager;
 use flate2::{write::GzEncoder, Compression};
 use futures::{
     compat::Compat01As03,
@@ -143,6 +144,7 @@ pub struct StatusServer {
     security_config: Arc<SecurityConfig>,
     kvengine: kvengine::Engine,
     rfengine: rfengine::RfEngine,
+    concurrency_manager: ConcurrencyManager,
 }
 
 impl StatusServer {
@@ -153,6 +155,7 @@ impl StatusServer {
         router: RaftRouter,
         kvengine: kvengine::Engine,
         rfengine: rfengine::RfEngine,
+        concurrency_manager: ConcurrencyManager,
     ) -> Result<Self> {
         let thread_pool = Builder::new_multi_thread()
             .enable_all()
@@ -174,6 +177,7 @@ impl StatusServer {
             security_config,
             kvengine,
             rfengine,
+            concurrency_manager,
         })
     }
 
@@ -1353,6 +1357,7 @@ impl StatusServer {
     async fn backup_rfengine(
         req: Request<Body>,
         engine: rfengine::RfEngine,
+        concurrency_manager: ConcurrencyManager,
         dfs_conf: DFSConfig,
     ) -> hyper::Result<Response<Body>> {
         let body = hyper::body::to_bytes(req.into_body()).await?;
@@ -1386,6 +1391,11 @@ impl StatusServer {
                 StatusCode::BAD_REQUEST,
                 "cluster id mismatch",
             ));
+        }
+
+        if let Some(backup_ts) = backup_config.backup_ts {
+            concurrency_manager.update_max_ts(backup_ts.into());
+            concurrency_manager.update_backup_ts(backup_ts.into());
         }
 
         let s3fs = kvengine::dfs::S3Fs::new_from_config(dfs_conf);
@@ -1878,6 +1888,7 @@ impl StatusServer {
         let router = self.router.clone();
         let engine = self.kvengine.clone();
         let rfengine = self.rfengine.clone();
+        let concurrency_manager = self.concurrency_manager.clone();
         // Start to serve.
         let server = builder.serve(make_service_fn(move |conn: &C| {
             let x509 = conn.get_x509();
@@ -1886,6 +1897,7 @@ impl StatusServer {
             let router = router.clone();
             let engine = engine.clone();
             let rfengine = rfengine.clone();
+            let concurrency_manager = concurrency_manager.clone();
             async move {
                 // Create a status service.
                 Ok::<_, hyper::Error>(service_fn(move |req: Request<Body>| {
@@ -1896,6 +1908,7 @@ impl StatusServer {
                     let router = router.clone();
                     let engine = engine.clone();
                     let rfengine = rfengine.clone();
+                    let concurrency_manager = concurrency_manager.clone();
                     tikv_util::init_task_local(async move {
                         let path = req.uri().path().to_owned();
                         let method = req.method().to_owned();
@@ -2022,7 +2035,7 @@ impl StatusServer {
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/backup") => {
                                 let dfs_conf = cfg_controller.get_current().dfs.clone();
-                                let res = Self::backup_rfengine(req, rfengine, dfs_conf).await;
+                                let res = Self::backup_rfengine(req, rfengine, concurrency_manager, dfs_conf).await;
                                 STATUS_REQ_HISTOGRAM_STATIC
                                     .rf_backup
                                     .observe(start.saturating_elapsed().as_secs_f64());

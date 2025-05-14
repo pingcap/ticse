@@ -62,7 +62,14 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLockLi
         let mut released_locks = ReleasedLocks::new();
         for key in self.resolve_keys {
             released_locks.push(if !self.commit_ts.is_zero() {
-                commit(&mut txn, &mut reader, key, self.commit_ts).await?
+                commit(
+                    &mut txn,
+                    &mut reader,
+                    key,
+                    self.commit_ts,
+                    context.check_backup_ts,
+                )
+                .await?
             } else {
                 cleanup(&mut txn, &mut reader, key, TimeStamp::zero(), false).await?
             });
