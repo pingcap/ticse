@@ -2998,7 +2998,7 @@ async fn compact_truncate_ts(
                 // Keep data in LOCK_CF. Locks would be resolved by TiDB.
                 // TODO: handle async commit
                 if cf as usize == LOCK_CF || value.version <= truncate_ts {
-                    let _ = builder.add(key, &value, None);
+                    builder.add(key, &value, None)?;
                 }
                 iter.next_all_version();
             }
@@ -3250,7 +3250,7 @@ async fn compact_trim_over_bound(
                 if key >= req.inner_end() {
                     break;
                 }
-                let _ = builder.add(key, &iter.value(), None);
+                builder.add(key, &iter.value(), None)?;
                 iter.next_all_version();
             }
             if builder.is_empty() {

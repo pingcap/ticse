@@ -1345,7 +1345,7 @@ mod tests {
     }
 
     #[test]
-    fn test_builder_get_smallest() {
+    fn test_builder_smallest_and_biggest() {
         let mut builder = Builder::new(
             123,                  // sst_fid
             4096,                 // block_size
@@ -1356,7 +1356,6 @@ mod tests {
         );
 
         // Insert multiple keys
-        builder.smallest = b"smallest_key".to_vec();
         builder
             .add(
                 InnerKey::from_inner_buf(b"key1"),
@@ -1373,51 +1372,16 @@ mod tests {
             .unwrap();
         builder
             .add(
-                InnerKey::from_inner_buf(b"smallest_key"),
+                InnerKey::from_inner_buf(b"key3"),
                 &create_test_value(100, b"value3"),
                 None,
             )
             .unwrap();
+        let mut buf = Vec::new();
+        let result = builder.finish(0, &mut buf);
 
-        assert_eq!(builder.get_smallest(), b"smallest_key"); // Should return the smallest key
-    }
-
-    #[test]
-    fn test_builder_get_biggest() {
-        let mut builder = Builder::new(
-            123,                  // sst_fid
-            4096,                 // block_size
-            LZ4_COMPRESSION,      // compression_tp
-            3,                    // compression_lvl
-            ChecksumType::Crc32c, // checksum_type
-            None,                 // encryption_key
-        );
-
-        // Insert multiple keys
-        builder.biggest = b"biggest_key".to_vec();
-        builder
-            .add(
-                InnerKey::from_inner_buf(b"key1"),
-                &create_test_value(100, b"value1"),
-                None,
-            )
-            .unwrap();
-        builder
-            .add(
-                InnerKey::from_inner_buf(b"key2"),
-                &create_test_value(100, b"value2"),
-                None,
-            )
-            .unwrap();
-        builder
-            .add(
-                InnerKey::from_inner_buf(b"biggest_key"),
-                &create_test_value(100, b"value3"),
-                None,
-            )
-            .unwrap();
-
-        assert_eq!(builder.get_biggest(), b"biggest_key"); // Should return the biggest key
+        assert_eq!(result.smallest, b"key1");
+        assert_eq!(result.biggest, b"key3");
     }
 
     #[test]
