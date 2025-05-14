@@ -1580,6 +1580,7 @@ mod tests {
                     extra_op: ExtraOp::Noop,
                     statistics: &mut Statistics::default(),
                     async_apply_prewrite: false,
+                    check_backup_ts: false,
                     raw_ext: None,
                 }
             };
@@ -1751,6 +1752,7 @@ mod tests {
                 extra_op: ExtraOp::Noop,
                 statistics: &mut statistics,
                 async_apply_prewrite: case.async_apply_prewrite,
+                check_backup_ts: false,
                 raw_ext: None,
             };
             let mut engine = TestEngineBuilder::new().build().unwrap();
@@ -1862,6 +1864,7 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
+            check_backup_ts: false,
             raw_ext: None,
         };
         let snap = engine.snapshot(Default::default()).unwrap();
@@ -1890,6 +1893,7 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
+            check_backup_ts: false,
             raw_ext: None,
         };
         let snap = engine.snapshot(Default::default()).unwrap();
@@ -1972,6 +1976,7 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
+            check_backup_ts: false,
             raw_ext: None,
         };
         let snap = engine.snapshot(Default::default()).unwrap();
@@ -2004,6 +2009,7 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
+            check_backup_ts: false,
             raw_ext: None,
         };
         let snap = engine.snapshot(Default::default()).unwrap();
@@ -2274,6 +2280,7 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
+            check_backup_ts: false,
             raw_ext: None,
         };
         let snap = engine.snapshot(Default::default()).unwrap();
@@ -2298,6 +2305,7 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
+            check_backup_ts: false,
             raw_ext: None,
         };
         let snap = engine.snapshot(Default::default()).unwrap();
@@ -2505,6 +2513,7 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
+            check_backup_ts: false,
             raw_ext: None,
         };
         let snap = engine.snapshot(Default::default()).unwrap();

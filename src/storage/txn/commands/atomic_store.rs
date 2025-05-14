@@ -116,6 +116,7 @@ mod tests {
             extra_op: kvproto::kvrpcpb::ExtraOp::Noop,
             statistics: &mut statistic,
             async_apply_prewrite: false,
+            check_backup_ts: false,
             raw_ext,
         };
         let cmd: Command = cmd.into();

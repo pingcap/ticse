@@ -64,9 +64,9 @@ impl ConcurrencyManager {
         TimeStamp::new(self.backup_ts.load(Ordering::SeqCst))
     }
 
-    pub fn update_backup_ts(&self, new_ts: TimeStamp) {
+    pub fn update_backup_ts(&self, backup_ts: TimeStamp) {
         self.backup_ts
-            .fetch_max(new_ts.into_inner(), Ordering::SeqCst);
+            .fetch_max(backup_ts.into_inner(), Ordering::SeqCst);
     }
 
     /// Acquires a mutex of the key and returns an RAII guard. When the guard

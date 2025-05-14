@@ -892,6 +892,7 @@ pub mod test_util {
             extra_op: ExtraOp::Noop,
             statistics,
             async_apply_prewrite: false,
+            check_backup_ts: false,
             raw_ext: None,
         };
         let ret = cmd.cmd.process_write(snap, context)?;
@@ -1031,6 +1032,7 @@ pub mod test_util {
             extra_op: ExtraOp::Noop,
             statistics,
             async_apply_prewrite: false,
+            check_backup_ts: false,
             raw_ext: None,
         };
 
@@ -1056,6 +1058,7 @@ pub mod test_util {
             extra_op: ExtraOp::Noop,
             statistics,
             async_apply_prewrite: false,
+            check_backup_ts: false,
             raw_ext: None,
         };
 
