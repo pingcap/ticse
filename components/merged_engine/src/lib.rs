@@ -283,13 +283,13 @@ impl MergedEngine {
         ctx: &MergedEngineContext,
         kv: &kvengine::Engine,
         mut recoverer: RecoverHandler,
-        keyspace_ids: &HashMap<u32, Bytes>,
+        keyspace_states: &HashMap<u32, Bytes>,
     ) -> Result<()> {
         let engine_id = ctx.config.merged_store_id;
         let mut metas = HashMap::new();
         recoverer.iterate(|cs| {
             let meta = ShardMeta::new(engine_id, &cs);
-            if keyspace_ids.contains_key(&meta.range.keyspace_id) {
+            if keyspace_states.contains_key(&meta.range.keyspace_id) {
                 info!("load keyspace insert cs {:?}", cs);
                 metas.insert(meta.id, meta);
             }

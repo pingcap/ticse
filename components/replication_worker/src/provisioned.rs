@@ -18,6 +18,8 @@ use nix::{
 };
 use pd_client::PdClient;
 use resolved_ts::Resolver;
+use security::SecurityConfig;
+use tikv::tikv_build_version;
 use tikv_util::info;
 
 use crate::{
@@ -28,6 +30,7 @@ use crate::{
 pub(crate) struct KeyspaceProvisionedService {
     keyspace_id: u32,
     conf: ReplicationWorkerConfig,
+    sec_conf: SecurityConfig,
     pub(crate) states: KeyspaceStates,
     pd_client: Option<Arc<dyn PdClient>>,
     resolver: Resolver,
@@ -37,11 +40,13 @@ impl KeyspaceProvisionedService {
     pub(crate) fn new(
         keyspace_id: u32,
         conf: &ReplicationWorkerConfig,
+        sec_conf: &SecurityConfig,
         states: KeyspaceStates,
     ) -> Self {
         Self {
             keyspace_id,
             conf: conf.clone(),
+            sec_conf: sec_conf.clone(),
             states,
             pd_client: None,
             resolver: Resolver::new(0),
@@ -57,14 +62,14 @@ impl KeyspaceService for KeyspaceProvisionedService {
 
     async fn start(&mut self) -> Result<()> {
         let pd_url = self.states.pd_url.clone();
-        let pd_client = new_keyspace_pd_client(pd_url).await;
+        let pd_client = new_keyspace_pd_client(pd_url, &self.sec_conf).await;
         let bootstrapped = pd_client.is_cluster_bootstrapped()?;
         if !bootstrapped {
             let mut store = metapb::Store::new();
             store.set_id(self.conf.merged_engine.merged_store_id);
             store.set_node_state(NodeState::Serving);
             store.set_address(self.conf.grpc_addr.clone());
-            store.set_version("7.5.0".to_string());
+            store.set_version(tikv_build_version().to_string());
             let mut initial_region = metapb::Region::new();
             initial_region.set_id(1);
             let mut initial_peer = metapb::Peer::new();
@@ -187,7 +192,7 @@ impl LocalProvider {
     }
 
     pub fn cdc_server_addr(&self) -> String {
-        format!("127.0.0.1:{}", self.local_cdc_server_port())
+        Self::local_proc_addr(self.local_cdc_server_port())
     }
 
     fn local_pd_peer_url(&self) -> String {

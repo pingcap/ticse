@@ -88,7 +88,7 @@ impl ReplicationWorker {
             let states: KeyspaceStates = serde_json::from_slice(&states_bin).unwrap();
             let cdc_addr = states.cdc_addr.clone();
             let mut task_service: Box<dyn KeyspaceService> = Box::new(
-                KeyspaceProvisionedService::new(keyspace_id, &config, states),
+                KeyspaceProvisionedService::new(keyspace_id, &config, &ctx.security_config, states),
             );
             if let Err(err) = runtime.block_on(task_service.start()) {
                 error!("keyspace {} start service error {:?}", keyspace_id, err);
@@ -249,6 +249,7 @@ impl ReplicationWorker {
             Box::new(KeyspaceProvisionedService::new(
                 keyspace_id,
                 &self.config,
+                &self.ctx.security_config,
                 states,
             ))
         };
@@ -349,8 +350,11 @@ impl ReplicationWorker {
     }
 }
 
-pub(crate) async fn new_keyspace_pd_client(pd_url: String) -> Arc<RpcClient> {
-    let sec_mgr = Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap());
+pub(crate) async fn new_keyspace_pd_client(
+    pd_url: String,
+    sec_conf: &SecurityConfig,
+) -> Arc<RpcClient> {
+    let sec_mgr = Arc::new(SecurityManager::new(sec_conf).unwrap());
     Arc::new(
         RpcClient::new_async(&pd_client::Config::new(vec![pd_url]), None, sec_mgr)
             .await
