@@ -318,6 +318,8 @@ impl ProvideAwsCredentials for ActiveRefreshingProvider {
 
 #[cfg(test)]
 mod tests {
+    use std::{sync::Mutex, time::Duration};
+
     #[allow(unused_imports)]
     use super::*;
 
@@ -349,5 +351,95 @@ mod tests {
         fail::remove("cred_err");
         fail::remove("retry_count");
         std::env::remove_var(AWS_WEB_IDENTITY_TOKEN_FILE);
+    }
+
+    #[derive(Clone)]
+    struct MockProvider {
+        creds: Arc<Mutex<Option<AwsCredentials>>>,
+    }
+
+    impl MockProvider {
+        fn new() -> Self {
+            MockProvider {
+                creds: Arc::new(Mutex::new(None)),
+            }
+        }
+
+        fn set_credentials(&self, creds: Option<AwsCredentials>) {
+            let mut guard = self.creds.lock().unwrap();
+            *guard = creds;
+        }
+    }
+
+    #[async_trait]
+    impl rusoto_credential::ProvideAwsCredentials for MockProvider {
+        async fn credentials(&self) -> Result<AwsCredentials, rusoto_credential::CredentialsError> {
+            let creds = self.creds.lock().unwrap();
+            if creds.is_none() {
+                return Err(rusoto_credential::CredentialsError::new("no credentials"));
+            }
+            Ok(creds.as_ref().unwrap().clone())
+        }
+    }
+
+    fn new_mock_credential(expire_at: DateTime<Utc>) -> AwsCredentials {
+        AwsCredentials::new(
+            "access_key".to_string(),
+            "access_secret".to_string(),
+            None,
+            Some(expire_at),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_active_refreshing_provider() {
+        let mock_provider = MockProvider::new();
+        let provider = ActiveRefreshingProvider::new(Arc::new(mock_provider.clone()));
+        let res = provider.credentials().await;
+        res.unwrap_err();
+        let expire_at_1 = Utc::now() + chrono::Duration::seconds(2);
+        mock_provider.set_credentials(Some(new_mock_credential(expire_at_1)));
+        let res = provider.credentials().await;
+        res.unwrap();
+        let state = provider.state.lock().await;
+        assert!(state.refresh_at.is_some());
+        let refresh_at = state.refresh_at.unwrap();
+        drop(state);
+        assert!(refresh_at < expire_at_1);
+
+        let expire_at_2 = Utc::now() + chrono::Duration::seconds(3);
+        mock_provider.set_credentials(Some(new_mock_credential(expire_at_2)));
+        // Before refresh_at, we still get the original credential.
+        let res = provider.credentials().await;
+        let creds = res.unwrap();
+        assert_eq!(creds.expires_at().as_ref().unwrap().clone(), expire_at_1);
+
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+
+        // When after refresh at, we get the latest credential.
+        let expire_at_3 = Utc::now() + chrono::Duration::seconds(2);
+        mock_provider.set_credentials(Some(new_mock_credential(expire_at_3)));
+        let res = provider.credentials().await;
+        let creds = res.unwrap();
+        assert_eq!(creds.expires_at().as_ref().unwrap().clone(), expire_at_3);
+
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        mock_provider.set_credentials(None);
+
+        // After refresh at, we failed to refresh the credential, still use the old one.
+        let creds = provider.credentials().await.unwrap();
+        assert_eq!(creds.expires_at().as_ref().unwrap().clone(), expire_at_3);
+
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+
+        // After expire, and the provider is still unavailable, we get the error.
+        let res = provider.credentials().await;
+        res.unwrap_err();
+
+        // When inner provider is available, we get the latest credential.
+        let expire_at_4 = Utc::now() + chrono::Duration::seconds(2);
+        mock_provider.set_credentials(Some(new_mock_credential(expire_at_4)));
+        let creds = provider.credentials().await.unwrap();
+        assert_eq!(*creds.expires_at().as_ref().unwrap(), expire_at_4);
     }
 }
