@@ -827,7 +827,6 @@ impl BrContext {
         let progress_reporter = self.get_progress_reporter(restore_id).unwrap();
 
         let working_path = self.working_path(restore_id);
-        fs::create_dir_all(&working_path).ctx("create_working_path")?;
         let res = match self.restore_keyspace_core(
             config,
             working_path,
@@ -899,6 +898,7 @@ impl BrContext {
         static TMP_ID: AtomicU64 = AtomicU64::new(0);
 
         let working_path = self.working_path(restore_id);
+        fs::create_dir_all(&working_path).ctx("create_working_path")?;
         let tmp_path = working_path.join(format!(
             "meta.json.{}",
             TMP_ID.fetch_add(1, Ordering::Relaxed)
