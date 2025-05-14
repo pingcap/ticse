@@ -113,7 +113,7 @@ pub struct Config {
 
 // WARNING:
 // These default values will be replaced by raftstore::Config through the `from_old`
-// method at tikv-server startup. DO NOT trust these default values.
+// method at tikv-server startup. DO NOT rely on these default values.
 impl Default for Config {
     fn default() -> Config {
         Config {
