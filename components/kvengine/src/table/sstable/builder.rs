@@ -1463,7 +1463,7 @@ mod tests {
         let key = InnerKey::from_inner_buf(&raw_key);
         let value = create_test_value(100, b"test_value");
 
-        assert!(builder.add(key, &value, None).is_ok());
+        builder.add(key, &value, None).unwrap();
 
         let out_of_order_key = b"test_key_0".to_vec();
         let out_of_order_key = InnerKey::from_inner_buf(&out_of_order_key);
