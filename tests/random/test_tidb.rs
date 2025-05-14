@@ -2,6 +2,7 @@
 
 use std::{
     convert::TryInto,
+    io::Write as _,
     ops::Div,
     path::PathBuf,
     sync::{atomic::Ordering, Arc},
@@ -24,8 +25,8 @@ use security::SecurityConfig;
 use sqlx::{ConnectOptions, Executor, Row as _};
 use test_cloud_server::{
     oss::prepare_dfs, table::TableMeta, tidb::*, tikv_worker_cop_url, try_wait_async,
-    ServerCluster, ServerClusterBuilder, TikvWorkerOptions, IA_DISK_CAP_DEF,
-    IA_FREQ_UPDATE_INTERVAL_DEF, IA_MEM_CAP_DEF,
+    ServerCluster, ServerClusterBuilder, TikvConfigExt, TikvWorkerOptions,
+    IA_FREQ_UPDATE_INTERVAL_DEF,
 };
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
@@ -159,6 +160,7 @@ fn test_random_with_tidb() {
         &tc,
         &keyspace_manager,
         &switches,
+        false,
         &runtime,
         &tables,
         running.clone(),
@@ -168,7 +170,7 @@ fn test_random_with_tidb() {
     let start_time = Instant::now();
     while start_time.saturating_elapsed() < TEST_DURATION {
         // Restart nodes.
-        random_node_restart(&mut cluster, |_, _| {});
+        random_node_restart(&mut cluster, |_, _| {}, false);
     }
 
     // Finish.
@@ -197,14 +199,17 @@ fn test_random_with_tidb() {
 
     // Statistics.
     let stats = WorkloadStats::collect();
-
-    println!(
+    let stdout = std::io::stdout();
+    writeln!(
+        stdout.lock(),
         "TEST SUCCEED: elapsed {:?},{:?}, region_number {}, {:?}",
         prepare_time.saturating_elapsed(),
         start_time.saturating_elapsed(),
         region_number,
         stats
-    );
+    )
+    .unwrap();
+    stdout.lock().flush().unwrap();
 }
 
 pub(crate) fn prepare_tidb_cluster(security_config: &SecurityConfig) -> TidbCluster {
@@ -267,8 +272,13 @@ fn prepare_cluster(
     let mut rng = rand::thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
     let tikv_worker_nodes = alloc_node_id_vec(TIKV_WORKERS_COUNT);
-    let update_conf_fn =
-        generate_update_conf_fn(dfs_config, security_conf, &tikv_worker_nodes, switches);
+    let update_conf_fn = generate_update_conf_fn(
+        dfs_config,
+        security_conf,
+        &tikv_worker_nodes,
+        switches,
+        false,
+    );
     let pd = PdWrapper::new_real(tc.pd.endpoints(), security_conf, PD_CLIENT_UPDATE_INTERVAL);
     let mut cluster = ServerClusterBuilder::new(nodes, update_conf_fn)
         .pd(pd)
@@ -314,6 +324,7 @@ pub(crate) fn generate_update_conf_fn<'a>(
     security_conf: &'a SecurityConfig,
     tikv_worker_nodes: &'a [u16],
     switches: &'a Switches,
+    disable_ia: bool,
 ) -> impl Fn(u16, &mut TikvConfig) + 'a {
     let cpu_cores = SysQuota::cpu_cores_quota() as usize;
 
@@ -334,6 +345,8 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(500);
         conf.raft_store.pd_heartbeat_tick_interval = ReadableDuration::secs(5);
         conf.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(500);
+        conf.raft_store.local_file_gc_timeout = ReadableDuration::secs(60);
+        conf.raft_store.local_file_gc_tick_interval = ReadableDuration::secs(10);
 
         conf.rocksdb.writecf.block_size = ReadableSize::kb(2);
         conf.rocksdb.writecf.target_file_size_base = KV_TARGET_FILE_SIZE;
@@ -358,12 +371,15 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.kvengine.vector_index_build_options.rebuild_file_count = 2;
 
         conf.kvengine.ia = IaConfig {
-            mem_cap: IA_MEM_CAP_DEF.into(),
-            disk_cap: IA_DISK_CAP_DEF.into(),
             segment_size: conf.rocksdb.writecf.block_size.0 as i64 * 4,
             freq_update_interval: ReadableDuration(IA_FREQ_UPDATE_INTERVAL_DEF),
             ..Default::default()
         };
+        if disable_ia {
+            conf.disable_ia();
+        } else {
+            conf.enable_ia();
+        }
 
         conf.storage.flow_control.enable = true;
         conf.storage.scheduler_worker_pool_size = cpu_cores;
@@ -602,6 +618,7 @@ pub(crate) fn start_workloads(
     tc: &TidbCluster,
     keyspace_manager: &KeyspaceManager,
     switches: &Switches,
+    disable_ia: bool,
     runtime: &Runtime,
     tables: &[Arc<TableMeta>],
     running: Running,
@@ -647,7 +664,7 @@ pub(crate) fn start_workloads(
             running.clone(),
         )));
     }
-    if switches.ia_table_ratio > 0.0 && !tables.is_empty() {
+    if !disable_ia && switches.ia_table_ratio > 0.0 && !tables.is_empty() {
         async_handles.push(runtime.spawn(spawn_alter_storage_class(
             tc.clone(),
             keyspace_manager.clone(),

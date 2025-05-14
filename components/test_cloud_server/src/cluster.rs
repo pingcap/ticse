@@ -19,7 +19,7 @@ use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
 use hyper::{http, Body, Request};
 use kvengine::{
     dfs,
-    dfs::{Dfs, FileType},
+    dfs::{DFSConnOptions, Dfs, FileType},
     ia::{gc::IaGcConfig, util::IaConfig},
     table::{columnar::build_schema_file, sstable::BlockCacheType},
     txn_chunk_manager::TxnChunkManagerConfig,
@@ -815,13 +815,19 @@ impl ServerCluster {
                 AbsoluteOrPercentSize::Percent(20.0)
             };
 
+            // Timeouts of `tikv_config.dfs.conn_options` is small to cover DFS worker
+            // unhealthy. Reset to normal values for tikv workers.
+            // TODO: Use small timeouts for tikv workers to cover scene of slow DFS as well.
+            let mut dfs = tikv_config.dfs.clone();
+            dfs.conn_options = DFSConnOptions::default();
+
             let tikv_worker_conf = cloud_worker::Config {
                 addr: tikv_worker_addr(idx),
                 cop_addr: "".to_string(),
                 pd: pd_client::Config::new(self.pd_endpoints().to_vec()),
                 update_interval: TIKV_WORKER_UPDATE_INTERVAL,
                 security: tikv_config.security.clone(),
-                dfs: tikv_config.dfs.clone(),
+                dfs,
                 register: opts.register,
                 txn_chunk_manager: TxnChunkManagerConfig {
                     gc_interval: TXN_CHUNK_MGR_GC_INTERVAL,
@@ -1277,6 +1283,23 @@ fn update_config_by_total_mem(
         ReadableSize((hard_store_mem_limit * REGION_MEM_LIMIT_RATIO) as u64);
 }
 
+pub trait TikvConfigExt {
+    fn disable_ia(&mut self);
+    fn enable_ia(&mut self);
+}
+
+impl TikvConfigExt for TikvConfig {
+    fn disable_ia(&mut self) {
+        self.kvengine.ia.mem_cap = 0.into();
+        self.kvengine.ia.disk_cap = 0.into();
+    }
+
+    fn enable_ia(&mut self) {
+        self.kvengine.ia.mem_cap = IA_MEM_CAP_DEF.into();
+        self.kvengine.ia.disk_cap = IA_DISK_CAP_DEF.into();
+    }
+}
+
 // Keep away from 20xxx ports to work around https://github.com/tidbcloud/cloud-storage-engine/issues/658.
 // TODO: Remove this work around.
 fn node_addr(node_id: u16) -> String {
@@ -1322,6 +1345,13 @@ impl Default for TikvWorkerOptions {
             ia_mem_cap: IA_MEM_CAP_DEF,
             ia_disk_cap: IA_DISK_CAP_DEF,
         }
+    }
+}
+
+impl TikvWorkerOptions {
+    pub fn disable_ia(&mut self) {
+        self.ia_mem_cap = 0;
+        self.ia_disk_cap = 0;
     }
 }
 
