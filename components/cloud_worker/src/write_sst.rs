@@ -75,7 +75,7 @@ pub async fn handle_write_sst(
             Err(e) => {
                 return Ok(Response::builder()
                     .status(StatusCode::INTERNAL_SERVER_ERROR)
-                    .body(e.into())
+                    .body(Body::from(e.to_string()))
                     .unwrap());
             }
         };
@@ -94,42 +94,32 @@ pub async fn handle_write_sst(
         let mut val_buf = Value::encode_buf(0, &um.to_array(), commit_ts, &[]);
 
         let mut stream = req.into_body();
+        let mut buffer = Vec::new();
         let base_val_len = val_buf.len();
 
         while let Some(chunk) = stream.next().await {
             let mut chunk = chunk?;
+            buffer.extend_from_slice(&chunk);
 
             // parse chunk: key_len(2), key, val_len(4), value
             loop {
                 // At least 6 bytes are needed to parse key_len + val_len
-                if chunk.len() < 6 {
-                    if !chunk.is_empty() {
-                        return Ok(make_response(
-                            StatusCode::BAD_REQUEST,
-                            "chunk is incomplete".to_string(),
-                        ));
-                    }
+                if buffer.len() < 6 {
                     break;
                 }
-                let key_len = (&chunk[..2]).get_u16_le() as usize;
+                let key_len = (&buffer[..2]).get_u16_le() as usize;
                 // Check if we have enough data for key + next 4 bytes (val_len)
-                if chunk.len() < 2 + key_len + 4 {
-                    return Ok(make_response(
-                        StatusCode::BAD_REQUEST,
-                        "chunk is incomplete".to_string(),
-                    ));
+                if buffer.len() < 2 + key_len + 4 {
+                    break;
                 }
-                let key = &chunk[2..2 + key_len];
-                let val_len = (&chunk[2 + key_len..2 + key_len + 4]).get_u32_le() as usize;
+                let key = &buffer[2..2 + key_len];
+                let val_len = (&buffer[2 + key_len..2 + key_len + 4]).get_u32_le() as usize;
                 let total_len = 2 + key_len + 4 + val_len;
-                if chunk.len() < total_len {
-                    return Ok(make_response(
-                        StatusCode::BAD_REQUEST,
-                        "chunk is incomplete".to_string(),
-                    ));
+                if buffer.len() < total_len {
+                    break;
                 }
                 let val_start = 2 + key_len + 4;
-                let val = &chunk[val_start..val_start + val_len];
+                let val = &buffer[val_start..val_start + val_len];
 
                 uncompressed_size += key_len + base_val_len + val_len;
                 val_buf.resize(base_val_len, 0);
@@ -144,8 +134,14 @@ pub async fn handle_write_sst(
                 }
                 entries += 1;
 
-                chunk.advance(total_len);
+                buffer.drain(0..total_len);
             }
+        }
+        if !buffer.is_empty() {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "chunk is incomplete".to_string(),
+            ));
         }
         if builder.is_empty() {
             return Ok(make_response(

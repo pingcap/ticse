@@ -1458,7 +1458,9 @@ impl BuildingWorker {
 
                 // The key is already trimmed prefix, so we can use `from_inner_buf` here.
                 let inner_key = InnerKey::from_inner_buf(key);
-                builder.add(inner_key, &Value::decode(&val_buf), None)?;
+                builder
+                    .add(inner_key, &Value::decode(&val_buf), None)
+                    .unwrap();
                 entries += 1;
             }
             batch.clear();
