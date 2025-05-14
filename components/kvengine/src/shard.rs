@@ -2911,10 +2911,6 @@ impl ShardRange {
     pub fn to_outer_key(&self, inner_key: InnerKey<'_>) -> Vec<u8> {
         [self.keyspace_prefix(), inner_key.deref()].concat()
     }
-
-    pub fn is_whole_keyspace(&self) -> bool {
-        self.keyspace_id > 0 && self.outer_start == self.outer_end
-    }
 }
 
 impl fmt::Debug for ShardRange {
