@@ -113,7 +113,7 @@ impl Config {
     }
 
     pub fn region_split_keys(&self) -> u64 {
-        // Assume the average size of KVs is 100B.
+        // Assume the average size of KVs is 10B.
         self.region_split_keys
             .unwrap_or((self.region_split_size.as_mb_f64() * SPLIT_KEYS_PER_MB as f64) as u64)
     }
