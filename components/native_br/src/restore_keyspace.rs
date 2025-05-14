@@ -221,8 +221,7 @@ pub fn restore_keyspace(
     let (working_path, _guard) = match working_path {
         Some(p) => (p, None),
         None => {
-            let temp_dir = TempDir::new(WORKING_PATH_PREFIX)
-                .map_err(|e| -> Error { box_err!("create temp dir failed: {:?}", e) })?;
+            let temp_dir = box_try!(TempDir::new(WORKING_PATH_PREFIX));
             let path = temp_dir.path().to_path_buf();
             (path, Some(temp_dir))
         }

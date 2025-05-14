@@ -4,9 +4,13 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     fmt, fs,
+    io::Write,
     ops::Deref,
     path::PathBuf,
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
+    },
     thread,
     time::Duration,
 };
@@ -569,7 +573,7 @@ impl RestoreTask {
     fn from_meta(meta: RestoreTaskMeta) -> Self {
         let start = meta.start();
         Self {
-            state: RestoreState::Error, // The task must be interrupted by node restart.
+            state: RestoreState::Error, // Consider as being interrupted by node restart.
             keyspace_name: meta.keyspace_name,
             error: "interrupted".to_string(),
             start,
@@ -892,9 +896,21 @@ impl BrContext {
     }
 
     fn persist_task_meta(&self, restore_id: u64, meta: &RestoreTaskMeta) -> Result<()> {
+        static TMP_ID: AtomicU64 = AtomicU64::new(0);
+
         let working_path = self.working_path(restore_id);
+        let tmp_path = working_path.join(format!(
+            "meta.json.{}",
+            TMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut tmp = fs::File::create(&tmp_path).ctx("create_tmp")?;
+        tmp.write_all(&serde_json::to_vec(&meta)?)
+            .ctx("write_meta")?;
+        tmp.sync_data().ctx("sync")?;
+        drop(tmp);
+
         let meta_file = working_path.join("meta.json");
-        fs::write(&meta_file, serde_json::to_vec(&meta)?).ctx("write_meta")?;
+        fs::rename(tmp_path, meta_file).ctx("rename")?;
         Ok(())
     }
 
@@ -913,27 +929,25 @@ impl BrContext {
     }
 
     fn init(&mut self) -> Result<()> {
-        let entries = fs::read_dir(&self.data_dir)
-            .with_ctx(|| format!("read_dir.{}", self.data_dir.display()))?;
+        let entries = fs::read_dir(&self.data_dir).ctx("read_dir")?;
         for entry in entries {
             let entry = entry.ctx("entry")?;
             let path = entry.path();
             if path.is_dir() && path.file_name().is_some() {
                 let name = path.file_name().unwrap().to_string_lossy();
                 let name = name.as_ref();
-                if name.starts_with(RESTORE_TASK_WORKING_PATH_PREFIX) {
-                    if let Ok(restore_id) =
-                        name[RESTORE_TASK_WORKING_PATH_PREFIX.len()..].parse::<u64>()
-                    {
-                        match self.read_task_meta(restore_id) {
-                            Ok(meta) => {
-                                info!("native br init: restore task: {:?}", meta);
-                                let task = RestoreTask::from_meta(meta);
-                                self.restore_tasks.wl().insert(restore_id, task);
-                            }
-                            Err(err) => {
-                                warn!("fail to read task meta: {:?}", err; "restore_id" => restore_id);
-                            }
+                if let Some(restore_id) = name
+                    .strip_prefix(RESTORE_TASK_WORKING_PATH_PREFIX)
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    match self.read_task_meta(restore_id) {
+                        Ok(meta) => {
+                            info!("restore task: {:?}", meta);
+                            let task = RestoreTask::from_meta(meta);
+                            self.restore_tasks.wl().insert(restore_id, task);
+                        }
+                        Err(err) => {
+                            warn!("fail to read task meta: {:?}", err; "restore_id" => restore_id);
                         }
                     }
                 }
