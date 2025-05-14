@@ -42,6 +42,8 @@ pub enum Error {
     IngestOverlap(String),
     #[error("Multiply errors: {0:?}")]
     MultiErrors(Vec<Error>),
+    #[error("kvengine error {0}")]
+    KvEngineError(#[from] kvengine::Error),
     #[error("other {0}")]
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
 }

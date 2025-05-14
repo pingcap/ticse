@@ -10,17 +10,24 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering::*, *},
         Arc, RwLock,
     },
+    time::Duration,
 };
 
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use dashmap::DashMap;
+use http::Request;
+use hyper::Body;
 use kvenginepb::{self as pb, TxnFileRef};
+use kvproto::metapb;
+use pd_client::PdClient;
+use prometheus::IntCounter;
+use protobuf::Message;
 use rand::Rng;
 use schema::schema::StorageClass;
 use slog_global::*;
-use tikv_util::{box_err, box_try};
+use tikv_util::{box_err, box_try, codec::bytes::encode_bytes, time::Instant};
 
 use crate::{
     context::{IaCtx, PrepareType, SnapCtx},
@@ -2485,6 +2492,117 @@ pub fn set_shard_property(key: &str, props: &mut kvenginepb::Properties, val: Ve
     }
     props.keys.push(key.to_string());
     props.values.push(val);
+}
+
+pub async fn get_shard_meta(
+    pd: Arc<dyn PdClient>,
+    shard_raw_key: &[u8],
+    timeout: Duration,
+    failure_counter: Option<&IntCounter>,
+) -> Result<kvenginepb::ChangeSet> {
+    let security_mgr = pd.get_security_mgr();
+    let http_client = security_mgr.http_client(hyper::Client::builder())?;
+    let encoded_key = encode_bytes(shard_raw_key);
+    let start_time = Instant::now_coarse();
+    let mut retry = 0;
+    loop {
+        if start_time.saturating_elapsed() >= timeout {
+            if let Some(counter) = failure_counter {
+                counter.reset();
+            }
+            return Err(Error::Other(box_err!(
+                "get_shard_meta failed, key: {:?}",
+                shard_raw_key
+            )));
+        }
+        if retry > 0 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        retry += 1;
+        if let Some(counter) = failure_counter {
+            counter.inc();
+        }
+
+        let region_res = pd.get_region_async(&encoded_key).await;
+        if region_res.is_err() {
+            error!(
+                "get_shard_meta: get region error: {:?}, key: {:?}",
+                region_res.unwrap_err(),
+                encoded_key
+            );
+            continue;
+        }
+        let shard_id = region_res.unwrap().get_id();
+
+        let store_res = get_leader_store(pd.clone() as Arc<dyn PdClient>, shard_id, None).await;
+        if store_res.is_err() {
+            error!(
+                "get_shard_meta: get leader error: {:?}, key: {:?}, shard_id: {}",
+                store_res.unwrap_err(),
+                shard_raw_key,
+                shard_id
+            );
+            continue;
+        }
+        let store = store_res.unwrap();
+        let uri = security_mgr.build_uri(format!(
+            "{}/kvengine/meta/{}",
+            &store.status_address, shard_id
+        ))?;
+        let req = Request::get(uri).body(Body::from(""))?;
+        match http_client.request(req).await {
+            Ok(resp) => {
+                if resp.status().is_success() {
+                    let result = hyper::body::to_bytes(resp.into_body()).await;
+                    if result.is_err() {
+                        error!("get_shard_meta failed, error: {:?}", result.unwrap_err());
+                        continue;
+                    }
+                    let body = result.unwrap();
+                    let mut cs = kvenginepb::ChangeSet::default();
+                    cs.merge_from_bytes(&body)?;
+                    if cs.shard_id == 0 {
+                        continue;
+                    }
+                    if let Some(counter) = failure_counter {
+                        counter.reset();
+                    }
+                    return Ok(cs);
+                } else {
+                    continue;
+                }
+            }
+            Err(e) => {
+                error!(
+                    "get_shard_meta failed, shard_id: {}, error: {:?}",
+                    shard_id, e
+                );
+                continue;
+            }
+        }
+    }
+}
+
+#[allow(clippy::unnecessary_unwrap)]
+pub async fn get_leader_store(
+    pd: Arc<dyn PdClient>,
+    region_id: u64,
+    leader: Option<&metapb::Peer>,
+) -> Result<metapb::Store> {
+    let store_id = if leader.is_none() || leader.unwrap().store_id == 0 {
+        let res = pd.get_region_leader_by_id(region_id).await?;
+        if res.is_none() {
+            return Err(Error::RegionNotFound(region_id));
+        }
+        let (_, leader) = res.unwrap();
+        if leader.store_id == 0 {
+            return Err(Error::RegionNotFound(region_id));
+        }
+        leader.store_id
+    } else {
+        leader.unwrap().store_id
+    };
+    Ok(pd.get_store_async(store_id).await?)
 }
 
 /// Returns the ingest id if it is a legacy ingest request from the TiDB BR

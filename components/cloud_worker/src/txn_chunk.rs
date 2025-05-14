@@ -10,11 +10,11 @@ use http::{header, Request, Response, StatusCode};
 use hyper::Body;
 use kvengine::{
     dfs::{self, Dfs},
-    get_shard_property,
+    get_shard_meta, get_shard_property,
     table::{txn_file::TxnChunkBuilder, ChecksumType, InnerKey},
     ENCRYPTION_KEY,
 };
-use load_data::dispatcher::get_shard_meta;
+use load_data::metrics::LOAD_DATA_GET_SHARD_META_FAILURES_COUNTER;
 use tikv_util::{box_err, warn};
 
 use crate::{
@@ -191,15 +191,20 @@ impl TxnChunkHandler {
         }
 
         let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
-        let shard_meta = get_shard_meta(ctx.pd.clone(), &keyspace_start, GET_SHARD_META_TIMEOUT)
-            .await
-            .map_err(|err| {
-                Error::Other(box_err!(
-                    "get shard meta failed: {:?}, keyspace_id: {}",
-                    err,
-                    keyspace_id
-                ))
-            })?;
+        let shard_meta = get_shard_meta(
+            ctx.pd.clone(),
+            &keyspace_start,
+            GET_SHARD_META_TIMEOUT,
+            Some(&LOAD_DATA_GET_SHARD_META_FAILURES_COUNTER),
+        )
+        .await
+        .map_err(|err| {
+            Error::Other(box_err!(
+                "get shard meta failed: {:?}, keyspace_id: {}",
+                err,
+                keyspace_id
+            ))
+        })?;
         let snapshot = shard_meta.get_snapshot();
 
         if snapshot.outer_start < keyspace_start || keyspace_end < snapshot.outer_end {

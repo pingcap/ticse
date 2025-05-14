@@ -39,6 +39,7 @@ cloud_encryption = { workspace = true }
 collections = { path = "../collections" }
 concurrency_manager = { path = "../concurrency_manager", default-features = false }
 crossbeam = "0.8"
+dashmap = "4.0"
 encryption = { path = "../encryption", default-features = false }
 encryption_export = { path = "../encryption/export", default-features = false }
 engine_rocks = { path = "../engine_rocks", default-features = false }
@@ -53,6 +54,7 @@ futures-timer = "3.0"
 grpcio = { version = "0.10", default-features = false, features = ["openssl-vendored", "protobuf-codec"] }
 grpcio-health = { version = "0.10", default-features = false, features = ["protobuf-codec"] }
 hex = "0.4"
+http = "0.2"
 hyper = { version = "0.14", features = ["full"] }
 itertools = "0.10"
 keys = { path = "../keys", default-features = false }

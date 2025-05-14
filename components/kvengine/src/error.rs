@@ -30,9 +30,9 @@ pub enum Error {
     #[error("open error {0}")]
     ErrOpen(String),
     #[error("table error {0}")]
-    TableError(table::Error),
+    TableError(#[from] table::Error),
     #[error("dfs error {0}")]
-    DfsError(dfs::Error),
+    DfsError(#[from] dfs::Error),
     #[error("IO error {ctx}: {err}")]
     Io { err: io::Error, ctx: String },
     #[error("remote compaction {0}")]
@@ -55,20 +55,14 @@ pub enum Error {
     RemoteRead(String),
     #[error("memory limit exceeded for {0} bytes")]
     MemoryLimitExceeded(u64 /* exceeded size */),
+    #[error("region {0} not found")]
+    RegionNotFound(u64),
+    #[error("pd error {0}")]
+    PdError(#[from] pd_client::Error),
+    #[error("protobuf error {0}")]
+    ProtobufError(#[from] protobuf::ProtobufError),
     #[error("Other error {0}")]
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
-}
-
-impl From<table::Error> for Error {
-    fn from(e: table::Error) -> Self {
-        Error::TableError(e)
-    }
-}
-
-impl From<dfs::Error> for Error {
-    fn from(e: dfs::Error) -> Self {
-        Error::DfsError(e)
-    }
 }
 
 impl From<hyper::Error> for Error {

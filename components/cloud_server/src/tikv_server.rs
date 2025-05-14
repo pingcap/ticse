@@ -123,6 +123,8 @@ pub struct TikvServer {
     config: TikvConfig,
     cfg_controller: Option<ConfigController>,
     security_mgr: Arc<SecurityManager>,
+    // master_key is set in `setup` and cleared in `run_status_server`.
+    master_key: Option<MasterKey>,
     pd_client: Arc<dyn PdClient>,
     system: Option<RaftBatchSystem>,
     router: RaftRouter,
@@ -250,7 +252,7 @@ impl TikvServer {
             dfs,
             io_rate_limiter.clone(),
             store_limiter,
-            master_key,
+            master_key.clone(),
             security_mgr.clone(),
         );
 
@@ -317,6 +319,7 @@ impl TikvServer {
             config,
             cfg_controller: Some(cfg_controller),
             security_mgr,
+            master_key: Some(master_key),
             pd_client,
             router,
             system: Some(system),
@@ -927,9 +930,14 @@ impl TikvServer {
                 self.config.server.status_thread_pool_size,
                 self.cfg_controller.take().unwrap(),
                 Arc::new(self.config.security.clone()),
+                self.master_key
+                    .as_ref()
+                    .expect("master key should be set")
+                    .clone(),
                 self.router.clone(),
                 self.raw_engines.kv.clone(),
                 self.raw_engines.raft.clone(),
+                self.pd_client.clone(),
             ) {
                 Ok(status_server) => Box::new(status_server),
                 Err(e) => {
@@ -944,6 +952,7 @@ impl TikvServer {
                 self.to_stop.push(status_server);
             }
         }
+        self.master_key = None;
     }
 
     pub fn stop(self) {

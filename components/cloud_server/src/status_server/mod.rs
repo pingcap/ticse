@@ -9,6 +9,7 @@ use std::{
     error::Error as StdError,
     net::SocketAddr,
     pin::Pin,
+    result::Result as StdResult,
     str::{self, FromStr},
     sync::Arc,
     task::{Context, Poll},
@@ -17,8 +18,10 @@ use std::{
 
 use api_version::{api_v2::TXN_KEY_PREFIX, ApiV2};
 use async_stream::stream;
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use cloud_encryption::{EncryptionKey, MasterKey};
 use collections::HashMap;
+use dashmap::DashMap;
 use flate2::{write::GzEncoder, Compression};
 use futures::{
     compat::Compat01As03,
@@ -38,7 +41,9 @@ use hyper::{
 };
 use kvengine::{
     dfs::{DFSConfig, FileType},
-    IdVer, Shard, ShardStats, ShardTag, GLOBAL_SHARD_END_KEY,
+    get_shard_meta, get_shard_property,
+    table::{ChecksumType, InnerKey, TxnChunkBuilder},
+    IdVer, Shard, ShardStats, ShardTag, ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY,
 };
 use kvproto::{coprocessor::DelegateResponse, raft_serverpb::StoreIdent};
 use online_config::OnlineConfig;
@@ -46,6 +51,7 @@ use openssl::{
     ssl::{Ssl, SslAcceptor, SslFiletype, SslMethod, SslVerifyMode},
     x509::X509,
 };
+use pd_client::PdClient;
 use pin_project::pin_project;
 use profile::*;
 use prometheus::TEXT_FORMAT;
@@ -141,8 +147,10 @@ pub struct StatusServer {
     cfg_controller: ConfigController,
     router: RaftRouter,
     security_config: Arc<SecurityConfig>,
+    master_key: MasterKey,
     kvengine: kvengine::Engine,
     rfengine: rfengine::RfEngine,
+    pd_client: Arc<dyn PdClient>,
 }
 
 impl StatusServer {
@@ -150,9 +158,11 @@ impl StatusServer {
         status_thread_pool_size: usize,
         cfg_controller: ConfigController,
         security_config: Arc<SecurityConfig>,
+        master_key: MasterKey,
         router: RaftRouter,
         kvengine: kvengine::Engine,
         rfengine: rfengine::RfEngine,
+        pd_client: Arc<dyn PdClient>,
     ) -> Result<Self> {
         let thread_pool = Builder::new_multi_thread()
             .enable_all()
@@ -172,8 +182,10 @@ impl StatusServer {
             cfg_controller,
             router,
             security_config,
+            master_key,
             kvengine,
             rfengine,
+            pd_client,
         })
     }
 
@@ -1310,6 +1322,22 @@ impl StatusServer {
         let id = id_opt.unwrap();
         let (file_type, ..) = Self::get_dfs_read_args(&req);
         let data = hyper::body::to_bytes(req.into_body()).await?;
+        let res = Self::create_local_file(id, file_type, data, engine).await;
+        Ok(match res {
+            Ok(_) => make_response(StatusCode::OK, ""),
+            Err(err) => make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Internal Server Error {}", err),
+            ),
+        })
+    }
+
+    async fn create_local_file(
+        id: u64,
+        file_type: FileType,
+        data: Bytes,
+        engine: kvengine::Engine,
+    ) -> StdResult<(), kvengine::Error> {
         let (callback, future) = paired_future_callback();
         std::thread::spawn(move || {
             let res = match file_type {
@@ -1318,14 +1346,7 @@ impl StatusServer {
             };
             callback(res);
         });
-        let res = future.await.unwrap();
-        Ok(match res {
-            Ok(_) => make_response(StatusCode::OK, ""),
-            Err(err) => make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Internal Server Error {}", err),
-            ),
-        })
+        future.await.unwrap()
     }
 
     async fn handle_recovery(
@@ -1348,6 +1369,159 @@ impl StatusServer {
             "/recovery/black_list" => Ok(recovery::handle_black_list(req, data_dir)),
             _ => Ok(make_response(StatusCode::NOT_FOUND, "Not Found")),
         }
+    }
+
+    async fn handle_txn_chunk(
+        req: Request<Body>,
+        keyspace_encryption_keys: Arc<DashMap<u32, Option<EncryptionKey>>>,
+        pd_client: Arc<dyn PdClient>,
+        master_key: MasterKey,
+        engine: kvengine::Engine,
+    ) -> hyper::Result<Response<Body>> {
+        let query = req.uri().query().unwrap_or("");
+        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        let keyspace_id = match get_uint_param(&query_pairs, "keyspace_id") {
+            Some(keyspace_id) => keyspace_id,
+            None => {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    "missing keyspace id",
+                ));
+            }
+        };
+
+        let encryption_key = match Self::acquire_keyspace_encryption_key(
+            keyspace_id as u32,
+            keyspace_encryption_keys,
+            pd_client.clone(),
+            master_key,
+        )
+        .await
+        {
+            Ok(encryption_key) => encryption_key,
+            Err(err) => {
+                return Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to acquire keyspace encryption_key {:?}", err),
+                ));
+            }
+        };
+
+        match req.method() {
+            &http::Method::GET => {
+                // TODO: remove this API after client-go is updated.
+                let resp = GetAvailabilityResp { available: true };
+                let json = serde_json::to_string(&resp).unwrap();
+                return Ok(Response::builder()
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(json.into())
+                    .unwrap());
+            }
+            &http::Method::POST => {}
+            _ => {
+                return Ok(make_response(StatusCode::BAD_REQUEST, "invalid method"));
+            }
+        }
+
+        let chunk_id = match pd_client.get_tso().await {
+            Ok(tso) => tso.into_inner(),
+            Err(err) => {
+                return Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to create txn chunk file {:?}", err),
+                ));
+            }
+        };
+
+        let body = hyper::body::to_bytes(req.into_body()).await?;
+        if body.len() < 4 {
+            return Ok(make_response(StatusCode::BAD_REQUEST, "body is invalid"));
+        }
+        let data_len = body.len() - 4;
+        let checksum = (&body[data_len..]).get_u32_le();
+        let mut body_buf = &body[..data_len];
+        if ChecksumType::Crc32.checksum(body_buf) != checksum {
+            return Ok(make_response(StatusCode::BAD_REQUEST, "checksum mismatch"));
+        }
+
+        const TARGET_BLOCK_ENTRIES_DEF: usize = 4096;
+        let mut txn_chunk_builder =
+            TxnChunkBuilder::new(chunk_id, TARGET_BLOCK_ENTRIES_DEF, encryption_key.clone());
+        while !body_buf.is_empty() {
+            let key_len = body_buf.get_u16_le() as usize;
+            let key = &body_buf[..key_len];
+            body_buf.advance(key_len);
+            let op = body_buf.get_u8();
+            let val_len = body_buf.get_u32_le() as usize;
+            let val = &body_buf[..val_len];
+            body_buf.advance(val_len);
+            txn_chunk_builder.add_entry(InnerKey::from_outer_key(key), op, val);
+        }
+        drop(body);
+        let mut txn_chunk_buf = vec![];
+        txn_chunk_builder.finish(&mut txn_chunk_buf);
+
+        if let Err(err) =
+            Self::create_local_file(chunk_id, FileType::TxnChunk, txn_chunk_buf.into(), engine)
+                .await
+        {
+            return Ok(make_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to create txn chunk file {:?}", err),
+            ));
+        }
+        let resp = CreateTxnChunkResp { chunk_id };
+        let json = serde_json::to_string(&resp).unwrap();
+        Ok(Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(json.into())
+            .unwrap())
+    }
+
+    async fn acquire_keyspace_encryption_key(
+        keyspace_id: u32,
+        keyspace_encryption_keys: Arc<DashMap<u32, Option<EncryptionKey>>>,
+        pd_client: Arc<dyn PdClient>,
+        master_key: MasterKey,
+    ) -> Result<Option<EncryptionKey>> {
+        if let Some(key) = keyspace_encryption_keys.get(&keyspace_id) {
+            return Ok(key.value().clone());
+        }
+
+        let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+        const GET_SHARD_META_TIMEOUT: Duration = Duration::from_secs(60);
+        let shard_meta = get_shard_meta(
+            pd_client.clone(),
+            &keyspace_start,
+            GET_SHARD_META_TIMEOUT,
+            None,
+        )
+        .await
+        .map_err(|err| {
+            crate::server::Error::Other(box_err!(
+                "get shard meta failed: {:?}, keyspace_id: {}",
+                err,
+                keyspace_id
+            ))
+        })?;
+
+        let snapshot = shard_meta.get_snapshot();
+        if snapshot.outer_start < keyspace_start || keyspace_end < snapshot.outer_end {
+            // Would happen if the keyspace has not been created or has been merged.
+            warn!("acquire_keyspace_info: keyspace range mismatch"; "keyspace_id" => keyspace_id, "snapshot" => ?snapshot);
+            return Err(box_err!("keyspace range mismatch"));
+        }
+
+        let encryption_key =
+            get_shard_property(ENCRYPTION_KEY, snapshot.get_properties()).map(|exported_key| {
+                master_key
+                    .clone()
+                    .decrypt_encryption_key(&exported_key)
+                    .unwrap()
+            });
+
+        keyspace_encryption_keys.insert(keyspace_id, encryption_key.clone());
+        Ok(encryption_key)
     }
 
     async fn backup_rfengine(
@@ -1878,6 +2052,10 @@ impl StatusServer {
         let router = self.router.clone();
         let engine = self.kvengine.clone();
         let rfengine = self.rfengine.clone();
+        let keyspace_encryption_keys: Arc<DashMap<u32, std::option::Option<EncryptionKey>>> =
+            Arc::new(DashMap::new());
+        let pd_client = self.pd_client.clone();
+        let master_key = self.master_key.clone();
         // Start to serve.
         let server = builder.serve(make_service_fn(move |conn: &C| {
             let x509 = conn.get_x509();
@@ -1886,6 +2064,9 @@ impl StatusServer {
             let router = router.clone();
             let engine = engine.clone();
             let rfengine = rfengine.clone();
+            let keyspace_encryption_keys = keyspace_encryption_keys.clone();
+            let pd_client = pd_client.clone();
+            let master_key = master_key.clone();
             async move {
                 // Create a status service.
                 Ok::<_, hyper::Error>(service_fn(move |req: Request<Body>| {
@@ -1896,6 +2077,9 @@ impl StatusServer {
                     let router = router.clone();
                     let engine = engine.clone();
                     let rfengine = rfengine.clone();
+                    let keyspace_encryption_keys = keyspace_encryption_keys.clone();
+                    let pd_client = pd_client.clone();
+                    let master_key = master_key.clone();
                     tikv_util::init_task_local(async move {
                         let path = req.uri().path().to_owned();
                         let method = req.method().to_owned();
@@ -2074,6 +2258,9 @@ impl StatusServer {
                                 let data_dir = &cfg_controller.get_current().storage.data_dir;
                                 Self::handle_recovery(req, engine, data_dir).await
                             },
+                            (Method::GET | Method::POST, path) if path.starts_with("/txn_chunk/") => {
+                                Self::handle_txn_chunk(req, keyspace_encryption_keys, pd_client, master_key, engine).await
+                            }
                             _ => Ok(make_response(StatusCode::NOT_FOUND, "path not found")),
                         }
                     })
@@ -2130,6 +2317,18 @@ impl StatusServer {
         }
         Ok(())
     }
+}
+
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct GetAvailabilityResp {
+    pub available: bool,
+}
+
+#[derive(Default, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct CreateTxnChunkResp {
+    pub chunk_id: u64,
 }
 
 // To unify TLS/Plain connection usage in start_serve function
