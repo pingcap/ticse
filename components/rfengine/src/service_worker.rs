@@ -82,6 +82,7 @@ impl fmt::Debug for ServiceTask {
 /// API, compaction and backup tasks.
 pub(crate) struct ServiceWorker {
     engine_id: Arc<AtomicU64>,
+    epoch_id: Arc<AtomicU32>,
     async_wal_writer: Option<WalWriter>,
     rx: Receiver<ServiceTask>,
     compact_worker_handle: WorkerHandle,
@@ -126,6 +127,7 @@ impl ServiceWorker {
             handle: Some(handle),
         };
 
+        let service_worker_epoch = Arc::new(AtomicU32::new(epoch_id));
         let dfs_worker_handle = if let Some(cfg) = lightweight_backup_config {
             let (dfs_worker_tx, dfs_worker_rx) = tikv_util::mpsc::unbounded();
             let mut dfs_worker = ObjectStorageWorker::new(
@@ -135,6 +137,7 @@ impl ServiceWorker {
                 healthy.clone(),
                 dfs_worker_rx,
                 compact_worker_tx,
+                service_worker_epoch.clone(),
             );
             let handle = std::thread::Builder::new()
                 .name(DFS_WORKER_THREAD_NAME.to_string())
@@ -149,6 +152,7 @@ impl ServiceWorker {
         };
         ServiceWorker {
             engine_id,
+            epoch_id: service_worker_epoch,
             async_wal_writer,
             dfs_worker_handle,
             rx,
@@ -287,6 +291,7 @@ impl ServiceWorker {
         if let Some(writer) = self.async_wal_writer.as_mut() {
             debug_assert_eq!(writer.epoch_id, epoch_id);
             let file_off = writer.file_off;
+            self.epoch_id.store(epoch_id + 1, Ordering::SeqCst);
             writer.rotate().unwrap();
             if let Some(dfs_worker_handle) = &self.dfs_worker_handle {
                 // Send rotate task to object storage worker.
@@ -307,7 +312,8 @@ impl ServiceWorker {
             dfs_worker_handle.try_send(ObjectStorageTask::Close);
             dfs_worker_handle.handle.join().unwrap();
         }
-        self.compact_worker_handle.try_send(CompactTask::Close);
+        self.compact_worker_handle
+            .try_send(CompactTask::Close { force });
         let join_handle = self.compact_worker_handle.handle.take().unwrap();
         join_handle.join().unwrap();
     }
@@ -328,7 +334,7 @@ impl ServiceWorker {
         if self.async_wal_writer.is_none() {
             return backup_callback(
                 task,
-                Err("async wal writer is not set".to_string()),
+                Err(Error::Backup("async wal writer is not set".to_string())),
                 "light_fail",
                 Instant::now(),
             );
@@ -338,7 +344,10 @@ impl ServiceWorker {
         if !self.dfs_worker_healthy.is_healthy(async_writer.epoch_id) {
             return backup_callback(
                 task,
-                Err("dfs worker unhealthy".to_string()),
+                Err(Error::DfsWorkerUnhealthy {
+                    store_id: self.get_engine_id(),
+                    epoch_id: async_writer.epoch_id,
+                }),
                 "light_fail",
                 Instant::now(),
             );

@@ -146,6 +146,44 @@ impl ShardMeta {
         }
     }
 
+    pub fn fix_table_meta_offset(&mut self, kv: &Engine) {
+        let tag = self.tag();
+        let mut to_fix_files: HashMap<&u64, &mut FileMeta> = self
+            .files
+            .iter_mut()
+            .filter(|(_, fm)| {
+                // Columnar files must have `table_meta_off` > 0.
+                fm.is_sst_file() && fm.can_use_ia() && fm.table_meta_off == 0
+            })
+            .collect();
+        if to_fix_files.is_empty() {
+            return;
+        }
+
+        info!("{} fix_table_meta_offset", tag; "files" => ?to_fix_files);
+        match kv.get_shard_with_ver(self.id, self.ver) {
+            Ok(shard) => {
+                let data = shard.get_data();
+                data.for_each_level(|_cf, lh| {
+                    for t in lh.tables.iter() {
+                        if let Some(fm) = to_fix_files.remove(&t.id()) {
+                            fm.table_meta_off = t.meta_offset();
+                        }
+                    }
+                    to_fix_files.is_empty()
+                });
+                if !to_fix_files.is_empty() {
+                    warn!("{} fix_table_meta_offset: failed to fix table meta offset", tag;
+                        "files" => ?to_fix_files);
+                }
+            }
+            Err(err) => {
+                warn!("{} fix_table_meta_offset: failed to get shard", tag;
+                    "err" => ?err, "files" => ?to_fix_files);
+            }
+        }
+    }
+
     pub fn tag(&self) -> ShardTag {
         ShardTag::new(self.engine_id, IdVer::new(self.id, self.ver))
     }
@@ -1253,8 +1291,27 @@ impl ShardMeta {
             source.data_bound(),
             self.data_bound(),
         );
+        // Remove columnar and vector if related table is not in the merged
+        // columnar_table_ids.
+        self.retain_columnar_and_vector();
         self.parent = Some(Box::new(parent));
         self.seq = sequence;
+    }
+
+    fn retain_columnar_and_vector(&mut self) {
+        let columnar_table_ids = self.columnar_table_ids.clone();
+        self.files.retain(|_, file| {
+            if !file.is_columnar_file() && !file.is_vector_index_file() {
+                return true;
+            }
+            let data_bound = file.data_bound();
+            let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
+            columnar_table_ids
+                .iter()
+                .any(|&id| id >= min_table_id && id <= max_table_id)
+        });
+        self.vector_indexes
+            .retain(|vec| columnar_table_ids.contains(&vec.table_id));
     }
 
     fn merge_vector_index(&mut self, vec_idx: &VectorIndex) {
@@ -1412,6 +1469,10 @@ impl FileMeta {
 
     pub fn is_columnar_file(&self) -> bool {
         self.file_type == FileType::Columnar
+    }
+
+    pub fn is_vector_index_file(&self) -> bool {
+        self.file_type == FileType::VectorIndex
     }
 
     pub fn can_use_ia(&self) -> bool {
