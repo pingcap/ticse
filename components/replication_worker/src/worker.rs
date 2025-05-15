@@ -54,6 +54,7 @@ use crate::{
 
 const MAX_INITIALIZE_SCAN_BATCH_BYTES: usize = 1024 * 1024;
 const FETCH_WAL_TIMEOUT: Duration = Duration::from_secs(30);
+const DISPATCH_CDC_TIMEOUT: Duration = Duration::from_secs(30);
 const UPDATE_STORES_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// information about a ChangeDataRequest.
@@ -304,15 +305,6 @@ impl ReplicationWorker {
                 let res = self.handle_applied_admin(region_id, region_version, admin);
                 self.handle_result(res, "applied_admin");
             }
-            CdcMsg::RemoveTask {
-                keyspace_id,
-                change_feed_id,
-                cb,
-            } => {
-                let res = self.handle_remove_task(keyspace_id, change_feed_id);
-                cb(res);
-            }
-
             CdcMsg::Stop => {
                 self.stop = true;
             }
@@ -355,14 +347,19 @@ impl ReplicationWorker {
         let cdc_addr = states.cdc_addr.clone();
         self.cdc_addrs.insert(keyspace_id, cdc_addr.clone());
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(5)).await;
             let new_cdc_task_uri = format!("http://{}/api/v2/changefeeds", &cdc_addr);
             let new_cdc_task_body = serde_json::to_string(&request).unwrap();
             info!(
                 "create new cdc task {} {}",
                 new_cdc_task_uri, new_cdc_task_body
             );
-            let res = dispatch_http_post(client, new_cdc_task_uri, new_cdc_task_body).await;
+            let res = dispatch_http_post_with_retry(
+                &client,
+                &new_cdc_task_uri,
+                &new_cdc_task_body,
+                DISPATCH_CDC_TIMEOUT,
+            )
+            .await;
             cb(res);
         });
     }
@@ -790,22 +787,6 @@ impl ReplicationWorker {
         });
     }
 
-    fn handle_remove_task(&mut self, keyspace_id: u32, change_feed_id: String) -> Result<()> {
-        let Some(task_ctx) = self.keyspaces.get_mut(&keyspace_id) else {
-            return Err(Error::OtherError("keyspace service not found".into()));
-        };
-        if task_ctx
-            .get_states_mut()
-            .feeds
-            .remove(&change_feed_id)
-            .is_some()
-        {
-            self.merged_engine
-                .set_keyspace_states(keyspace_id, task_ctx.get_states().marshal())?
-        };
-        Ok(())
-    }
-
     fn handle_applied(&mut self, region_id: u64, region_events: RegionEvents) -> Result<()> {
         if let Some(region_requests) = self.region_requests.get_mut(&region_id) {
             for (&request_id, req_info) in &mut region_requests.requests {
@@ -890,11 +871,33 @@ impl ReplicationWorker {
     }
 }
 
-async fn dispatch_http_post(client: HttpClient, url: String, body: String) -> Result<()> {
+async fn dispatch_http_post_with_retry(
+    client: &HttpClient,
+    url: &str,
+    body: &str,
+    timeout: Duration,
+) -> Result<()> {
+    let mut last_err: Option<Error> = None;
+    let start_time = Instant::now_coarse();
+    while start_time.saturating_elapsed() < timeout {
+        match dispatch_http_post(client, url, body).await {
+            Ok(_) => {
+                return Ok(());
+            }
+            Err(err) => {
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+    Err(last_err.unwrap())
+}
+
+async fn dispatch_http_post(client: &HttpClient, url: &str, body: &str) -> Result<()> {
     let req = http::Request::builder()
         .uri(url)
         .method("POST")
-        .body(body.into())
+        .body(body.to_string().into())
         .unwrap();
     let resp = client.request(req).await?;
     if !resp.status().is_success() {

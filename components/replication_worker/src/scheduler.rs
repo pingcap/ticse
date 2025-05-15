@@ -3,9 +3,7 @@
 use std::sync::Arc;
 
 use chrono::Utc;
-use hyper::{
-    client::HttpConnector, http, Body, Method, Request, Response, Result, StatusCode, Uri,
-};
+use hyper::{client::HttpConnector, Body, Method, Request, Response, Result, StatusCode, Uri};
 use serde::{Deserialize, Serialize};
 use tikv_util::{future::paired_future_callback, info};
 
@@ -169,7 +167,7 @@ impl ReplicationScheduler {
             }
             (&Method::DELETE, "/cdc/keyspace") => self.handle_remove_keyspace(keyspace_id).await,
             (&Method::DELETE, path) if path.starts_with("/cdc/api/v2/changefeeds/") => {
-                self.handle_delete_changefeed(keyspace_id, path).await?
+                Self::handle_delete_changefeed(keyspace_id, path)
             }
             _ => {
                 info!("Invalid request {} {}", req.method(), req.uri());
@@ -184,52 +182,19 @@ impl ReplicationScheduler {
         Ok(response)
     }
 
-    async fn handle_delete_changefeed(
-        &self,
-        keyspace_id: u32,
-        path: &str,
-    ) -> Result<Response<Body>> {
-        if let Some(change_id) = path.strip_prefix("/cdc/api/v2/changefeeds/") {
-            let cdc_addr = self.get_cdc_addr(keyspace_id);
-            if cdc_addr.is_none() {
-                return Ok(Self::error_response(
-                    StatusCode::NOT_FOUND,
-                    "No CDC server found for the keyspace",
-                    "CDC:ErrNoCDCServer",
-                ));
-            }
-            let cdc_addr = cdc_addr.unwrap();
-            let remove_cdc_task_uri =
-                format!("http://{}/api/v2/changefeeds/{}", &cdc_addr, change_id);
-
-            let req = http::Request::delete(remove_cdc_task_uri)
-                .body(hyper::Body::empty())
-                .unwrap();
-            self.http_client.request(req).await?;
-            let (cb, fut) = paired_future_callback();
-            self.schedule(CdcMsg::RemoveTask {
-                keyspace_id,
-                change_feed_id: change_id.to_string(),
-                cb,
-            });
-            let res = fut.await.unwrap();
-            if let Err(err) = res {
-                return Ok(Self::error_response(
-                    StatusCode::BAD_REQUEST,
-                    &err.to_string(),
-                    "CDC:ErrRemoveChangefeed",
-                ));
-            }
-            Ok(Response::builder()
+    fn handle_delete_changefeed(_keyspace_id: u32, path: &str) -> Response<Body> {
+        if let Some(_change_id) = path.strip_prefix("/cdc/api/v2/changefeeds/") {
+            // TODO: Implement actual deletion logic
+            Response::builder()
                 .status(StatusCode::OK)
                 .body(Body::empty())
-                .unwrap())
+                .unwrap()
         } else {
-            Ok(Self::error_response(
+            Self::error_response(
                 StatusCode::BAD_REQUEST,
                 "Invalid changefeed ID",
                 "CDC:ErrInvalidChangefeedID",
-            ))
+            )
         }
     }
 
@@ -287,17 +252,11 @@ impl ReplicationScheduler {
                     None
                 });
                 let (cb, fut) = paired_future_callback();
-                if let Err(err) = self.sender.send(CdcMsg::NewTask {
+                self.schedule(CdcMsg::NewTask {
                     keyspace_id,
                     request: request.clone(),
                     cb,
-                }) {
-                    return Self::error_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        &err.to_string(),
-                        "CDC:ErrCreateChangefeed",
-                    );
-                }
+                });
                 let res = fut.await.unwrap();
                 if let Err(err) = res {
                     return Self::error_response(
@@ -306,6 +265,7 @@ impl ReplicationScheduler {
                         "CDC:ErrCreateChangefeed",
                     );
                 }
+                // TODO: use response from CDC server.
                 let response = ChangefeedResponse {
                     admin_job_type: 0,
                     checkpoint_time: "0".to_string(),
