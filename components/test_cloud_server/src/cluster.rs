@@ -1651,11 +1651,16 @@ impl ClusterDataStats {
                     Some(region.clone()),
                 )
             })?;
-            let shard_level_size: u64 =
-                region_shard_stats.total_size - region_shard_stats.mem_table_size;
-            if shard_level_size == 0 {
-                continue;
-            }
+            let total_entries = region_shard_stats.entries + region_shard_stats.old_entries;
+            let shard_level_size = if total_entries > 0 {
+                // Old entries are not considered when calculating buckets.
+                // See `Shard::get_candidate_inner_keys`.
+                (region_shard_stats.total_size - region_shard_stats.mem_table_size)
+                    * region_shard_stats.entries as u64
+                    / total_entries as u64
+            } else {
+                0
+            };
 
             let region_pd_version = region.get_region_epoch().get_version();
             let region_shard_version = region_shard_stats.ver;
@@ -1677,7 +1682,8 @@ impl ClusterDataStats {
                         assert!(prev_key < key, "region {} buckets {:?}", region_id, buckets);
                     }
                 }
-                let expected_bucket_count = (shard_level_size + bucket_size - 1) / bucket_size;
+                let expected_bucket_count =
+                    ((shard_level_size + bucket_size - 1) / bucket_size).max(1);
                 let actual_bucket_count = buckets.count() as u64;
                 let ratio = expected_bucket_count as f64 / actual_bucket_count as f64;
                 if !(0.3..=3.0).contains(&ratio) {
