@@ -2014,7 +2014,7 @@ impl<'a> PeerMsgHandler<'a> {
                 // All raft logs are applied and mem-table is empty, we can safely truncate to
                 // 'to_truncate_idx'. But we don't want to pay the cost of
                 // rewriting shard meta on each leader change. So we tolerate
-                // MAX_NO_KV_LOGS to reduce the frequency of shard meta
+                // config.raft_log_gc_no_kv_count to reduce the frequency of shard meta
                 // rewriting.
                 let truncate_no_kv_logs =
                     persisted_log_idx + self.ctx.cfg.raft_log_gc_no_kv_count < to_truncate_idx;
