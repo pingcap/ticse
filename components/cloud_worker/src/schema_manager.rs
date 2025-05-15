@@ -49,10 +49,10 @@ use crate::{
 const DEFAULT_TIMEOUT: ReadableDuration = ReadableDuration::secs(5);
 const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 32 * 1024 * 1024; // 32MB
 const KEYSPACE_REFRESH_INTERVAL: ReadableDuration = ReadableDuration::secs(30);
-const SCHEMA_REFRESH_THRESHOLD: u64 = 256 * 1024 * 1024;
 
 const META_FILE_MAGIC: u32 = 0x5E9EDFF4;
 const META_FILE_FORMAT_VER: u16 = 1;
+const META_FILE_FORMAT_VER_V2: u16 = 2;
 const META_FILE_NAME: &str = "schemas.meta";
 
 const TIKV_STORE_LABEL_TIER_KEY: &str = "serverless.tidbcloud.com/tier";
@@ -76,6 +76,7 @@ struct MetaFile {
 struct MetaFileCore {
     files: DashMap<u32 /* keyspace_id */, Vec<(u64 /* file_id */, i64 /* schema_version */)>>,
     checked_version: DashMap<u32 /* keyspace_id */, i64 /* schema_version */>,
+    write_sequence: DashMap<u32 /* keyspace_id */, u64 /* write_sequence */>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -93,7 +94,7 @@ impl MetaFileFooter {
             checksum: 0,
             checksum_type: ChecksumType::Crc32.value(),
             compression_type: NO_COMPRESSION,
-            format_version: META_FILE_FORMAT_VER,
+            format_version: META_FILE_FORMAT_VER_V2,
             magic: META_FILE_MAGIC,
         }
     }
@@ -106,6 +107,13 @@ impl MetaFileFooter {
             format_version: buf.get_u16_le(),
             magic: buf.get_u32_le(),
         }
+    }
+
+    fn is_valid_version(&self) -> bool {
+        matches!(
+            self.format_version,
+            META_FILE_FORMAT_VER_V2 | META_FILE_FORMAT_VER
+        )
     }
 
     fn write_to(&self, data: &mut Vec<u8>) {
@@ -122,6 +130,7 @@ impl MetaFile {
         let core = MetaFileCore {
             files: DashMap::default(),
             checked_version: DashMap::default(),
+            write_sequence: DashMap::default(),
         };
         Self {
             core: Arc::new(core),
@@ -139,6 +148,11 @@ impl MetaFile {
         let mut data = &file_data[..footer_offset];
         if footer.magic != META_FILE_MAGIC {
             return Err(crate::error::Error::FileCorrupted);
+        }
+        if !footer.is_valid_version() {
+            return Err(crate::error::Error::CheckError(
+                "invalid meta file version".to_string(),
+            ));
         }
         let checksum_type = ChecksumType::from(footer.checksum_type);
         let got_checksum = checksum_type.checksum(data);
@@ -165,9 +179,22 @@ impl MetaFile {
             let version = data.get_i64_le();
             checked_version.insert(keyspace_id, version);
         }
+        let write_sequence = if footer.format_version == META_FILE_FORMAT_VER_V2 {
+            let seq_count = data.get_u64_le();
+            let write_sequence = DashMap::with_capacity(seq_count as usize);
+            for _ in 0..seq_count {
+                let keyspace_id = data.get_u32_le();
+                let seq = data.get_u64_le();
+                write_sequence.insert(keyspace_id, seq);
+            }
+            write_sequence
+        } else {
+            DashMap::default()
+        };
         let core = MetaFileCore {
             files,
             checked_version,
+            write_sequence,
         };
         Ok(MetaFile {
             core: Arc::new(core),
@@ -195,6 +222,14 @@ impl MetaFile {
             let ver = kv.value();
             data.put_u32_le(*keyspace_id);
             data.put_i64_le(*ver);
+        }
+        let write_sequence_count = self.core.write_sequence.len();
+        data.put_u64_le(write_sequence_count as u64);
+        for kv in self.core.write_sequence.iter() {
+            let keyspace_id = kv.key();
+            let seq = kv.value();
+            data.put_u32_le(*keyspace_id);
+            data.put_u64_le(*seq);
         }
         let mut footer = MetaFileFooter::new();
         let checksum_type = ChecksumType::Crc32;
@@ -227,6 +262,18 @@ impl MetaFile {
             .cloned()
     }
 
+    fn add_write_sequence(&self, keyspace_id: u32, seq: u64) {
+        self.core.write_sequence.insert(keyspace_id, seq);
+    }
+
+    fn get_write_sequence(&self, keyspace_id: u32) -> Option<u64> {
+        self.core
+            .write_sequence
+            .get(&keyspace_id)
+            .as_deref()
+            .cloned()
+    }
+
     #[allow(dead_code)]
     fn get_files(&self, keyspace_id: u32) -> Option<Vec<(u64, i64)>> {
         self.core.files.get(&keyspace_id).as_deref().cloned()
@@ -242,6 +289,7 @@ impl MetaFile {
     fn remove_keyspace(&self, keyspace_id: u32) -> Option<(u32, Vec<(u64, i64)>)> {
         // The schema file will be removed by gc.
         self.core.checked_version.remove(&keyspace_id);
+        self.core.write_sequence.remove(&keyspace_id);
         self.core.files.remove(&keyspace_id)
     }
 }
@@ -252,7 +300,6 @@ impl MetaFile {
 pub struct SchemaManagerConfig {
     pub dir: PathBuf,
     pub keyspace_refresh_interval: ReadableDuration,
-    pub schema_refresh_threshold: u64,
     pub http_timeout: ReadableDuration,
     pub enabled: bool,
     // `whitelist_file` is a json file contains a list of keyspace_id.
@@ -266,7 +313,6 @@ impl Default for SchemaManagerConfig {
         Self {
             dir: tempfile::tempdir().unwrap().into_path(),
             keyspace_refresh_interval: KEYSPACE_REFRESH_INTERVAL,
-            schema_refresh_threshold: SCHEMA_REFRESH_THRESHOLD,
             http_timeout: DEFAULT_TIMEOUT,
             enabled: false,
             whitelist_file: PathBuf::new(), // Empty means no whitelist filtering.
@@ -279,7 +325,6 @@ impl SchemaManagerConfig {
     pub fn new(
         dir: PathBuf,
         keyspace_refresh_interval: ReadableDuration,
-        schema_refresh_threshold: u64,
         http_timeout: ReadableDuration,
         enabled: bool,
         whitelist_file: PathBuf,
@@ -288,7 +333,6 @@ impl SchemaManagerConfig {
         Self {
             dir,
             keyspace_refresh_interval,
-            schema_refresh_threshold,
             http_timeout,
             enabled,
             whitelist_file,
@@ -426,13 +470,24 @@ impl SchemaManager {
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let runtime = self.ctx.s3fs.get_runtime();
         let mut spawn_task_count = 0;
-        for (&keyspace_id, keyspace_shard_stats) in keyspace_stats.iter().filter(|(_, v)| {
-            v.iter().map(|s| s.total_size).sum::<u64>() > self.config.schema_refresh_threshold
-        }) {
+        for (&keyspace_id, keyspace_shard_stats) in keyspace_stats {
             // Skip the default keyspace. The tikv-client not support the default keyspace
             // with ApiV2NoPrefixCodec.
             if !self.in_whitelist(keyspace_id) || keyspace_id == DEFAULT_KEYSPACE_ID {
                 continue;
+            }
+            // If the keyspace has only one shard, we check the write sequence if changed.
+            // If the write sequence is not changed, we skip the refresh. This is useful to
+            // avoid large number of infrequent small keyspaces to check schema metadata
+            // from TiKV.
+            if keyspace_shard_stats.len() == 1 {
+                let seq = self.meta_file.get_write_sequence(keyspace_id);
+                let shard_stats = keyspace_shard_stats.first().unwrap();
+                if seq.is_some_and(|seq| seq == shard_stats.write_sequence) {
+                    continue;
+                }
+                self.meta_file
+                    .add_write_sequence(keyspace_id, shard_stats.write_sequence);
             }
             // 1. Try to read schema file from local.
             let local_schema_file =
