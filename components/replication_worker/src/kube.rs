@@ -14,6 +14,7 @@ use k8s_openapi::{
 use kube::{api::PostParams, Api};
 use pd_client::PdClient;
 use resolved_ts::Resolver;
+use security::SecurityConfig;
 use tikv_util::{info, warn};
 
 use crate::{worker::new_keyspace_pd_client, Error, KeyspaceService, KeyspaceStates, Result};
@@ -27,13 +28,14 @@ pub(crate) const CDC_PORT: i32 = 8300;
 pub(crate) struct KeyspaceKubeService {
     keyspace_id: u32,
     kube_api: Arc<KubeApi>,
+    sec_conf: SecurityConfig,
     task_states: KeyspaceStates,
     resolver: Resolver,
     pd_client: Option<Arc<dyn PdClient>>,
 }
 
 impl KeyspaceKubeService {
-    pub(crate) fn new(keyspace_id: u32, kube_api: Arc<KubeApi>) -> Self {
+    pub(crate) fn new(keyspace_id: u32, kube_api: Arc<KubeApi>, sec_conf: &SecurityConfig) -> Self {
         let mut task_states = KeyspaceStates::default();
         task_states.pd_sts_name = kube_api.pd_sts_name(keyspace_id);
         task_states.cdc_sts_name = kube_api.cdc_sts_name(keyspace_id);
@@ -42,6 +44,7 @@ impl KeyspaceKubeService {
         Self {
             keyspace_id,
             kube_api,
+            sec_conf: sec_conf.clone(),
             task_states,
             resolver: Resolver::new(0),
             pd_client: None,
@@ -59,7 +62,7 @@ impl KeyspaceService for KeyspaceKubeService {
         api.create_pd(self.keyspace_id).await?;
         api.create_cdc(self.keyspace_id).await?;
         let pd_url = self.task_states.pd_url.clone();
-        let pd_client = new_keyspace_pd_client(pd_url).await;
+        let pd_client = new_keyspace_pd_client(pd_url, &self.sec_conf).await;
         self.pd_client = Some(pd_client);
         Ok(())
     }

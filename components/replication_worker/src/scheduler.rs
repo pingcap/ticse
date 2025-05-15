@@ -135,6 +135,7 @@ impl ReplicationScheduler {
         if *req.method() == Method::GET && req.uri().path() == "/cdc/keyspace" {
             return Ok(self.handle_get_keyspaces().await);
         }
+
         let keyspace_id = {
             if let Some(keyspace_str) = extract_param(req.uri(), "keyspace_id") {
                 match keyspace_str.parse::<u32>() {

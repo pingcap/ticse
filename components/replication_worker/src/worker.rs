@@ -166,12 +166,14 @@ impl ReplicationWorker {
                 Box::new(KeyspaceProvisionedService::new(
                     keyspace_id,
                     &config,
+                    &ctx.security_config,
                     states,
                 ))
             } else {
                 Box::new(KeyspaceKubeService::new(
                     keyspace_id,
                     kube_api.clone().unwrap(),
+                    &ctx.security_config,
                 ))
             };
             if let Err(err) = runtime.block_on(task_service.start()) {
@@ -711,7 +713,11 @@ impl ReplicationWorker {
         }
         let mut task_service: Box<dyn KeyspaceService> = if is_in_k8s() {
             let kube_api = self.kube_api.clone().unwrap();
-            Box::new(KeyspaceKubeService::new(keyspace_id, kube_api))
+            Box::new(KeyspaceKubeService::new(
+                keyspace_id,
+                kube_api,
+                &self.ctx.security_config,
+            ))
         } else {
             let mut states = KeyspaceStates::default();
             states.pd_url = pd_url;
@@ -719,6 +725,7 @@ impl ReplicationWorker {
             Box::new(KeyspaceProvisionedService::new(
                 keyspace_id,
                 &self.config,
+                &self.ctx.security_config,
                 states,
             ))
         };
@@ -926,8 +933,11 @@ fn build_request_range_for_keyspace(
     (prepended_start_key, prepended_end_key)
 }
 
-pub(crate) async fn new_keyspace_pd_client(pd_url: String) -> Arc<RpcClient> {
-    let sec_mgr = Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap());
+pub(crate) async fn new_keyspace_pd_client(
+    pd_url: String,
+    sec_conf: &SecurityConfig,
+) -> Arc<RpcClient> {
+    let sec_mgr = Arc::new(SecurityManager::new(sec_conf).unwrap());
     Arc::new(
         RpcClient::new_async(&pd_client::Config::new(vec![pd_url]), None, sec_mgr)
             .await
@@ -942,8 +952,3 @@ fn keyspace_prefix_len(keyspace_id: u32) -> usize {
         0
     }
 }
-
-pub(crate) const PD_CONFIG: &str = r#"
-[replication]
-max-replicas = 1
-"#;

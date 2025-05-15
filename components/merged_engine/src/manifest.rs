@@ -10,7 +10,7 @@ use bytes::{Buf, BufMut, Bytes};
 use crate::{Result, StoreProgress};
 
 const CHANGESET_VERSION: u32 = 1;
-const CHANGESET_META_SIZE: usize = 16; // 4(version) + 4 (num_keyspace_ids) + 4 (num_stores) + 4 (checksum) 
+const CHANGESET_META_SIZE: usize = 16; // 4(version) + 4 (num_keyspace_ids) + 4 (num_stores) + 4 (checksum)
 
 fn manifest_path(dir: &Path) -> PathBuf {
     dir.join("MANIFEST")
