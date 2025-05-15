@@ -16,10 +16,8 @@ use tikv_util::codec::bytes::encode_bytes;
 
 use crate::{alloc_node_id, i_to_tidb_key, i_to_val};
 
-const CLUSTER_ID: u64 = 10003;
 const DATA_SIZE: usize = 50;
 const NODES_SIZE: usize = 1;
-const WAL_TARGET_SIZE: tikv_util::config::ReadableSize = tikv_util::config::ReadableSize::mb(1);
 
 #[test]
 fn test_write_sst() {
@@ -51,7 +49,6 @@ fn test_write_sst() {
     let nodes = Vec::from_iter((0..NODES_SIZE).map(|_| alloc_node_id()));
     let mut cluster = ServerClusterBuilder::new(nodes.clone(), |_, conf: &mut TikvConfig| {
         conf.dfs = dfs_config.clone(); // Use the same DFS config
-        conf.rfengine.target_file_size = WAL_TARGET_SIZE;
     })
     .pd_server_cnt(1)
     .tikv_worker_cnt(1)
@@ -62,6 +59,7 @@ fn test_write_sst() {
     cluster.wait_region_replicated(&[], NODES_SIZE);
     let mut tikv_client = cluster.new_client(); // Get client for later use if needed
     let pd_client = tikv_client.pd_client.clone();
+    let cluster_id = pd_client.get_cluster_id().unwrap();
 
     // Generate data [0..DATA_SIZE)
     let kvs: Vec<_> = (0..DATA_SIZE)
@@ -84,7 +82,7 @@ fn test_write_sst() {
     let write_url = format!(
         "http://{}/write_sst?cluster_id={}&commit_ts={}",
         cluster.tikv_worker_endpoints()[0],
-        CLUSTER_ID,
+        cluster_id,
         commit_ts
     );
     let http_client = Client::new();
@@ -126,7 +124,7 @@ fn test_write_sst() {
     let ingest_url = format!(
         "http://{}/ingest_s3?cluster_id={}&region_id={}&epoch_version={}",
         status_addr,
-        CLUSTER_ID,
+        cluster_id,
         region_id,
         epoch.get_version()
     );
@@ -202,7 +200,7 @@ fn test_write_sst() {
     let new_write_url = format!(
         "http://{}/write_sst?cluster_id={}&commit_ts={}",
         cluster.tikv_worker_endpoints()[0],
-        CLUSTER_ID,
+        cluster_id,
         new_commit_ts
     );
 
@@ -234,7 +232,7 @@ fn test_write_sst() {
     let ingest_url = format!(
         "http://{}/ingest_s3?cluster_id={}&region_id={}&epoch_version={}",
         status_addr,
-        CLUSTER_ID,
+        cluster_id,
         left_region_id,
         left_epoch.get_version()
     );

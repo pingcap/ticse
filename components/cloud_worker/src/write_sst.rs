@@ -1,10 +1,6 @@
-use std::{
-    collections::HashMap,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, sync::Arc};
 
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use cloud_server::status_server::SstMeta;
 use futures::StreamExt;
 use http::StatusCode;
@@ -17,7 +13,7 @@ use kvengine::{
 use pd_client::PdClient;
 use rfstore::store::util::PdIdAllocator;
 use serde_json::json;
-use tikv_util::{error, info};
+use tikv_util::info;
 use tokio::sync::Mutex;
 use url::form_urlencoded;
 
@@ -73,10 +69,10 @@ pub async fn handle_write_sst(
         let file_id = match ctx.write_sst_manager.alloc_file_id().await {
             Ok(file_id) => file_id,
             Err(e) => {
-                return Ok(Response::builder()
-                    .status(StatusCode::INTERNAL_SERVER_ERROR)
-                    .body(e.into())
-                    .unwrap());
+                return Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to allocate file id: {}", e),
+                ));
             }
         };
         let mut builder = Builder::new(
@@ -92,44 +88,35 @@ pub async fn handle_write_sst(
         let mut uncompressed_size = 0;
         let um = UserMeta::new(commit_ts, commit_ts);
         let mut val_buf = Value::encode_buf(0, &um.to_array(), commit_ts, &[]);
-
-        let mut stream = req.into_body();
         let base_val_len = val_buf.len();
 
+        let mut stream = req.into_body();
+        let mut buffer = BytesMut::new();
+
         while let Some(chunk) = stream.next().await {
-            let mut chunk = chunk?;
+            // On client side, The chunk maybe truncated by the network layer, so chunk
+            // could be incomplete. Stack the incomplete chunk to the buffer.
+            buffer.extend_from_slice(&chunk?);
 
             // parse chunk: key_len(2), key, val_len(4), value
             loop {
                 // At least 6 bytes are needed to parse key_len + val_len
-                if chunk.len() < 6 {
-                    if !chunk.is_empty() {
-                        return Ok(make_response(
-                            StatusCode::BAD_REQUEST,
-                            "chunk is incomplete".to_string(),
-                        ));
-                    }
+                if buffer.len() < 6 {
                     break;
                 }
-                let key_len = (&chunk[..2]).get_u16_le() as usize;
+                let key_len = (&buffer[..2]).get_u16_le() as usize;
                 // Check if we have enough data for key + next 4 bytes (val_len)
-                if chunk.len() < 2 + key_len + 4 {
-                    return Ok(make_response(
-                        StatusCode::BAD_REQUEST,
-                        "chunk is incomplete".to_string(),
-                    ));
+                if buffer.len() < 2 + key_len + 4 {
+                    break;
                 }
-                let key = &chunk[2..2 + key_len];
-                let val_len = (&chunk[2 + key_len..2 + key_len + 4]).get_u32_le() as usize;
+                let key = &buffer[2..2 + key_len];
+                let val_len = (&buffer[2 + key_len..2 + key_len + 4]).get_u32_le() as usize;
                 let total_len = 2 + key_len + 4 + val_len;
-                if chunk.len() < total_len {
-                    return Ok(make_response(
-                        StatusCode::BAD_REQUEST,
-                        "chunk is incomplete".to_string(),
-                    ));
+                if buffer.len() < total_len {
+                    break;
                 }
                 let val_start = 2 + key_len + 4;
-                let val = &chunk[val_start..val_start + val_len];
+                let val = &buffer[val_start..val_start + val_len];
 
                 uncompressed_size += key_len + base_val_len + val_len;
                 val_buf.resize(base_val_len, 0);
@@ -144,8 +131,16 @@ pub async fn handle_write_sst(
                 }
                 entries += 1;
 
-                chunk.advance(total_len);
+                buffer.advance(total_len);
             }
+        }
+        if buffer.len() > 0 {
+            // If there are remaining bytes in the buffer, we need to handle them.
+            // This could be a partial entry or an error.
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "incomplete chunk".to_string(),
+            ));
         }
         if builder.is_empty() {
             return Ok(make_response(
@@ -190,10 +185,6 @@ pub async fn handle_write_sst(
         ))
     }
 }
-// Assuming these types/modules exist based on the function's usage
-
-// Define the timeout constant if not already defined
-const ALLOCATE_ID_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Manages SST file writing sessions, including file ID allocation.
 pub struct SstWriteManager {
