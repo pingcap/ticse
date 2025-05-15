@@ -2021,13 +2021,7 @@ impl<'a> PeerMsgHandler<'a> {
                 // change set raft logs are less frequent, we can always truncate it.
                 let truncate_change_set_logs = shard.get_write_sequence() > persisted_log_idx;
                 if truncate_no_kv_logs || truncate_change_set_logs {
-                    // Advance the data sequence to the shard write sequence.
-                    //
-                    // The leader change empty entry doesn't update the shard write sequence.
-                    // So there can be many empty entries that can not be GCed.
-
-                    // Update data sequence to shard write sequence instead of last index because
-                    // we don't want to pay the cost to rewrite shard meta on each leader change.
+                    // Advance the data sequence to to_truncate_idx.
                     let store = self.peer.mut_store();
                     let term = store.term(to_truncate_idx).unwrap();
                     // workaround for borrow checker.
