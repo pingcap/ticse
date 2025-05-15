@@ -326,7 +326,11 @@ impl EngineCore {
                 },
                 runtime,
             );
-            msg_count += 1;
+            if msg_count < self.opts.dfs_load_concurrency_per_request {
+                msg_count += 1;
+            } else {
+                self.recv_file_data(cs, use_direct_io, &result_rx, encryption_key.clone())?;
+            }
         }
         for _ in 0..msg_count {
             self.recv_file_data(cs, use_direct_io, &result_rx, encryption_key.clone())?;

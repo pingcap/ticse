@@ -334,6 +334,7 @@ pub(crate) fn generate_update_conf_fn<'a>(
     // It's 512 for 4 cores & 4 nodes.
     let dfs_load_concurrency_per_core =
         DFS_LOAD_MEMORY_USAGE / cpu_cores / tikv_server_nodes_count as u64 / KV_TARGET_FILE_SIZE.0;
+    let dfs_load_concurrency_per_request = dfs_load_concurrency_per_core / 8; // 64
 
     move |_node_id: u16, conf: &mut TikvConfig| {
         let mut rng = thread_rng();
@@ -377,6 +378,7 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.kvengine.vector_index_build_options.delta_size = 128;
         conf.kvengine.vector_index_build_options.rebuild_file_count = 2;
         conf.kvengine.dfs_load_concurrency_per_core = dfs_load_concurrency_per_core as usize;
+        conf.kvengine.dfs_load_concurrency_per_request = dfs_load_concurrency_per_request as usize;
 
         conf.kvengine.ia = IaConfig {
             segment_size: conf.rocksdb.writecf.block_size.0 as i64 * 4,
