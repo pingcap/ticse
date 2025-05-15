@@ -443,10 +443,10 @@ enum RestoreSource {
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
-struct BackupItem {
-    id: u64,
-    name: String,
-    time: String,
+pub struct BackupItem {
+    pub id: u64,
+    pub name: String,
+    pub time: String,
 }
 
 impl From<IncrementalBackupFile> for BackupItem {
@@ -461,29 +461,29 @@ impl From<IncrementalBackupFile> for BackupItem {
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
-struct ListBackupResponse {
-    items: Vec<BackupItem>,
-    has_more: bool,
+pub struct ListBackupResponse {
+    pub items: Vec<BackupItem>,
+    pub has_more: bool,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
-struct RestoreProgress {
-    step: String,
-    progress: i32,
+pub struct RestoreProgress {
+    pub step: String,
+    pub progress: i32,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
-struct RestoreProgressResponse {
-    status: RestoreState,
-    error: String,
-    duration: i64, // in seconds
-    id: u64,
-    keyspace: String,
-    restore_type: RestoreType,
-    restore_bytes: u64,
-    progress: RestoreProgress,
+pub struct RestoreProgressResponse {
+    pub status: RestoreState,
+    pub error: String,
+    pub duration: i64, // in seconds
+    pub id: u64,
+    pub keyspace: String,
+    pub restore_type: RestoreType,
+    pub restore_bytes: u64,
+    pub progress: RestoreProgress,
 }
 
 impl RestoreProgressResponse {
@@ -514,7 +514,7 @@ struct RestoreConflictResponse {
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq, PartialOrd)]
-enum RestoreState {
+pub enum RestoreState {
     #[default]
     Pending,
     Init,
@@ -535,7 +535,7 @@ impl RestoreState {
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq)]
-enum RestoreType {
+pub enum RestoreType {
     #[default]
     Normal,
     Pitr,
@@ -968,7 +968,7 @@ impl Drop for BrContext {
 #[serde(rename_all = "kebab-case")]
 pub struct NativeBrConfig {
     /// The time-to-live when restore task has been in final state.
-    restore_task_ttl: ReadableDuration,
+    pub restore_task_ttl: ReadableDuration,
 
     /// The timeout for waiting the flush of mem-tables.
     pub restore_timeout_wait_flush: ReadableDuration,
@@ -976,6 +976,7 @@ pub struct NativeBrConfig {
     pub restore_timeout_restore_snapshot: ReadableDuration,
     /// The timeout for fetching the latest wal chunk from store.
     pub restore_timeout_fetch_wal: ReadableDuration,
+    pub restore_timeout_pd_control: ReadableDuration,
     /// The maximum number of retries for the process from split regions to
     /// restore snapshots.
     pub restore_max_retry: usize,
@@ -985,6 +986,8 @@ pub struct NativeBrConfig {
     pub instant_backup_timeout: ReadableDuration,
     /// Interval for periodic backup. `0s` to disable periodic backup.
     pub backup_interval: ReadableDuration,
+    #[cfg(feature = "testexport")]
+    pub backup_skip_keyspace_meta: bool,
 
     /// Whether to tolerate unavailability of no more than one store when
     /// backup.
@@ -1001,10 +1004,13 @@ impl Default for NativeBrConfig {
             restore_timeout_wait_flush: restore::DEFAULT_TIMEOUT_WAIT_FLUSH,
             restore_timeout_restore_snapshot: restore::DEFAULT_TIMEOUT_RESTORE_SNAPSHOT,
             restore_timeout_fetch_wal: restore::DEFAULT_TIMEOUT_FETCH_WAL,
+            restore_timeout_pd_control: restore::DEFAULT_TIMEOUT_PD_CONTROL,
             restore_max_retry: restore::DEFAULT_RESTORE_MAX_RETRY,
             restore_coarse_split_regions_factor: 64,
             instant_backup_timeout: backup_worker::DEFAULT_TIMEOUT_INSTANT_BACKUP,
             backup_interval: ReadableDuration::ZERO,
+            #[cfg(feature = "testexport")]
+            backup_skip_keyspace_meta: false,
             backup_tolerate_err: false,
             restore_tolerate_err: false,
         }
@@ -1205,6 +1211,101 @@ fn check_task(task: &RestoreTask, keyspace_name: &str) -> Result<()> {
         ))
     } else {
         Ok(())
+    }
+}
+
+#[cfg(any(test, feature = "testexport"))]
+pub mod test_utils {
+    use std::sync::Arc;
+
+    use chrono::{DateTime, Utc};
+    use security::{HttpResult, RestfulClient, SecurityManager};
+    use tikv_util::box_try;
+
+    use crate::native_br::{
+        BackupItem, ListBackupResponse, RestoreProgressResponse, JSON_TIME_FORMAT,
+    };
+
+    #[derive(Default, Serialize, Deserialize, Debug)]
+    #[serde(default)]
+    struct DummyRequest {}
+
+    pub struct NativeBrSvcClient {
+        cluster_id: u64,
+        inner: RestfulClient,
+    }
+
+    impl NativeBrSvcClient {
+        pub fn new(
+            cluster_id: u64,
+            endpoints: Vec<String>,
+            security_mgr: Arc<SecurityManager>,
+        ) -> HttpResult<Self> {
+            Ok(Self {
+                cluster_id,
+                inner: box_try!(RestfulClient::new("native_br_cli", endpoints, security_mgr)),
+            })
+        }
+
+        pub async fn list_backups(
+            &self,
+            last_backup_time: &DateTime<Utc>,
+        ) -> HttpResult<ListBackupResponse> {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs([
+                    ("cluster_id", self.cluster_id.to_string()),
+                    (
+                        "last_backup_time",
+                        last_backup_time.format(JSON_TIME_FORMAT).to_string(),
+                    ),
+                ])
+                .finish();
+            Ok(box_try!(
+                self.inner.get(format!("api/v1/backups?{query}")).await
+            ))
+        }
+
+        pub async fn restore_keyspace(
+            &self,
+            restore_id: u64,
+            keyspace: String,
+            backup: &BackupItem,
+        ) -> HttpResult<RestoreProgressResponse> {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs([
+                    ("cluster_id", self.cluster_id.to_string()),
+                    ("keyspace", keyspace),
+                    ("backup_id", backup.id.to_string()),
+                    ("backup_name", backup.name.clone()),
+                ])
+                .finish();
+            Ok(box_try!(
+                self.inner
+                    .put(
+                        format!("api/v1/restore_keyspace/{restore_id}?{query}"),
+                        &DummyRequest {}
+                    )
+                    .await
+            ))
+        }
+
+        pub async fn get_restore_progress(
+            &self,
+            restore_id: u64,
+            keyspace: String,
+        ) -> HttpResult<RestoreProgressResponse> {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs([
+                    ("cluster_id", self.cluster_id.to_string()),
+                    ("keyspace", keyspace),
+                ])
+                .finish();
+            Ok(box_try!(
+                self.inner
+                    .get(format!("api/v1/restore_keyspace/{restore_id}?{query}"))
+                    .await
+            ))
+        }
     }
 }
 

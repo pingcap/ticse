@@ -70,7 +70,7 @@ use crate::{
     lock::LockResolver,
     restore::RestoreConfig,
     step,
-    tiflash::remove_tiflash_replia_of_keyspace,
+    tiflash::remove_tiflash_replica_of_keyspace,
 };
 
 const WORKING_PATH_PREFIX: &str = "keyspace-restore";
@@ -166,7 +166,7 @@ pub fn restore_keyspace_with_cfg(
         target_id
     } else {
         reporter.report_step(RestoreStep::RemoveTiFlashReplicas);
-        if let Err(e) = runtime.block_on(remove_tiflash_replia_of_keyspace(
+        if let Err(e) = runtime.block_on(remove_tiflash_replica_of_keyspace(
             keyspace_id,
             &pd_control,
             pd_client.clone(),

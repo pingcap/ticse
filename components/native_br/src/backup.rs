@@ -697,8 +697,9 @@ pub struct BackupConfig {
     pub security: SecurityConfig,
     pub dfs: DFSConfig,
     pub tolerate_err: usize,
-    pub skip_keyspace_meta: bool,
     pub timeout: ReadableDuration,
+    #[cfg(feature = "testexport")]
+    pub skip_keyspace_meta: bool,
 }
 
 impl Default for BackupConfig {
@@ -708,8 +709,9 @@ impl Default for BackupConfig {
             security: SecurityConfig::default(),
             dfs: DFSConfig::default(),
             tolerate_err: 0,
-            skip_keyspace_meta: false,
             timeout: ReadableDuration::secs(30),
+            #[cfg(feature = "testexport")]
+            skip_keyspace_meta: false,
         }
     }
 }
