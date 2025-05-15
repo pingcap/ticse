@@ -288,6 +288,7 @@ fn test_raft_log_gc_no_kv_logs() {
     client.put_kv(0..100, gen_key, gen_val);
     let region = client.get_region_by_key(&[]);
     let pd_client = cluster.get_pd_client();
+    pd_client.disable_default_operator();
     let remove_peer = region.peers[2].clone();
     pd_client.remove_peer(region.id, remove_peer.clone());
     must_wait(
