@@ -219,7 +219,7 @@ pub fn restore_keyspace(
     }
 
     let (working_path, _guard) = match working_path {
-        Some(p) => (p, None),
+        Some(path) => (path, None),
         None => {
             let temp_dir = box_try!(TempDir::new(WORKING_PATH_PREFIX));
             let path = temp_dir.path().to_path_buf();
@@ -793,6 +793,7 @@ impl BackupCluster {
             if msg_count < restore_conf.store_concurrency {
                 msg_count += 1;
             } else {
+                // Do NOT return on error to avoid thread leaky.
                 recv_restore_rfengine(&result_rx);
             }
         }

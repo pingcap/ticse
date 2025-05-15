@@ -112,6 +112,8 @@ pub struct RestoreKeyspaceArgs {
     #[clap(long)]
     pub truncate_ts: Option<u64>,
     /// The local working path for temporary files during restore.
+    ///
+    /// Use current path if not specified.
     #[clap(long)]
     pub working_path: Option<String>,
     /// PD endpoints, use `,` to separate multiple PDs.

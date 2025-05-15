@@ -246,7 +246,10 @@ fn start_server(
     ));
 
     let native_br_data_dir = PathBuf::from(&config.data_dir).join("native_br");
-    fs::create_dir_all(&native_br_data_dir).unwrap();
+    if let Err(e) = fs::create_dir_all(&native_br_data_dir) {
+        // Avoid panic on disk full.
+        warn!("create data dir failed: {:?}", e; "path" => native_br_data_dir.display());
+    }
     let br_manager = Arc::new(NativeBrManager::new(
         thread_pool.clone(),
         pd.clone(),

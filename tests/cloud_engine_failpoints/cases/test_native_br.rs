@@ -317,10 +317,6 @@ fn test_native_br_service() {
 
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("t_");
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
-    // let s3fs = Arc::new(S3Fs::new_from_config(dfs_config.clone()));
-    // let reporter = Arc::new(DummyStepReporter::default());
-    // let runtime = Runtime::new().unwrap();
-
     let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(3), |_, conf| {
         conf.dfs = dfs_config.clone();
         conf.rfengine.lightweight_backup = true;
@@ -396,6 +392,8 @@ fn test_native_br_service() {
     // Restore tikv worker.
     cluster.stop_tikv_workers();
     cluster.start_tikv_workers(vec![tikv_worker_id], tikv_worker_opts.clone());
+
+    // Check task persistence.
     let progress = block_on(br_cli.get_restore_progress(1, keyspace_name.clone())).unwrap();
     info!("restore progress (after restart): {:?}", progress);
     assert_eq!(progress.status, RestoreState::Error);
@@ -421,6 +419,7 @@ fn test_native_br_service() {
         || "restore not succeed".to_string(),
     );
 
+    // Verify data.
     let (existed, deleted) = client
         .verify_data_with_given_ref_store(&ref_store0, None, &RequestOptions::default())
         .unwrap();
