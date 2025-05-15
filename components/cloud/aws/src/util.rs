@@ -64,9 +64,7 @@ pub fn new_http_client() -> SharedHttpClient {
 }
 
 pub fn new_credentials_provider_rusoto_wrapper() -> RusotoCredentialsWrapper {
-    let client = new_http_client();
-    let default_provider = new_credentials_provider(client);
-    RusotoCredentialsWrapper(default_provider)
+    RusotoCredentialsWrapper(tokio::sync::OnceCell::new())
 }
 
 pub fn new_credentials_provider(http: impl HttpClient + 'static) -> DefaultCredentialsProvider {
@@ -145,30 +143,58 @@ impl ProvideRegion for DefaultRegionProvider {
     }
 }
 
-// RusotoCredentialsWrapper is used for kvengine s3 core.
-// s3fscore heavily use rusoto currently, we cannot simple replace it right now.
-pub struct RusotoCredentialsWrapper(DefaultCredentialsProvider);
+/// `RusotoCredentialsWrapper` is a compatibility layer used by the KVEngine S3
+/// core, which still relies heavily on the Rusoto SDK for S3 interactions.
+///
+/// Instead of implementing credentials logic using Rusoto's native mechanisms,
+/// this wrapper delegates to an AWS SDK credentials provider internally. This
+/// allows us to unify credential sourcing logic while maintaining compatibility
+/// with existing Rusoto-based code.
+///
+/// Since credential initialization may occur in both sync and async contexts
+/// (e.g., via `block_on` in a sync path), the wrapper uses a `OnceCell` to
+/// ensure safe, lazy, and thread-safe one-time initialization without risking
+/// runtime panics.
+///
+/// In the future, once `s3fscore` is migrated off Rusoto, this layer can be
+/// removed entirely.
+pub struct RusotoCredentialsWrapper(tokio::sync::OnceCell<DefaultCredentialsProvider>);
 
 #[async_trait]
 impl rusoto_credential::ProvideAwsCredentials for RusotoCredentialsWrapper {
     async fn credentials(&self) -> Result<AwsCredentials, rusoto_credential::CredentialsError> {
-        self.0
-            .provide_credentials()
-            .await
-            .map(|a| {
-                rusoto_credential::AwsCredentials::new(
-                    a.access_key_id().to_string(),
-                    a.secret_access_key().to_string(),
-                    a.session_token().map(|s| s.to_string()),
-                    a.expiry().map(|t| DateTime::<Utc>::from(t)),
-                )
-            })
-            .map_err(|e| {
-                rusoto_credential::CredentialsError::new(format!(
-                    "cannot translate credentials {}",
+        if !self.0.initialized() {
+            let client = new_http_client();
+            let default_provider = DefaultCredentialsProvider::new(client).await;
+            if let Err(e) = self.0.set(default_provider) {
+                return Err(rusoto_credential::CredentialsError::new(format!(
+                    "cannot set oncecell {}",
                     e
-                ))
-            })
+                )));
+            }
+        }
+        match self.0.get() {
+            Some(c) => c
+                .provide_credentials()
+                .await
+                .map(|a| {
+                    rusoto_credential::AwsCredentials::new(
+                        a.access_key_id().to_string(),
+                        a.secret_access_key().to_string(),
+                        a.session_token().map(|s| s.to_string()),
+                        a.expiry().map(|t| DateTime::<Utc>::from(t)),
+                    )
+                })
+                .map_err(|e| {
+                    rusoto_credential::CredentialsError::new(format!(
+                        "cannot translate credentials {}",
+                        e
+                    ))
+                }),
+            None => Err(rusoto_credential::CredentialsError::new(
+                "cannot get oncecell",
+            )),
+        }
     }
 }
 
