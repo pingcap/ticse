@@ -4955,6 +4955,14 @@ def KvEngine() -> RowPanel:
                         ),
                         additional_groupby=True,
                     ),
+                    target(
+                        expr=expr_max(
+                            "kv_engine_ia_manager_segments_memory_size",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        legend_format="segment",
+                        additional_groupby=True,
+                    ),
                 ],
             ),
         ]
@@ -5290,21 +5298,32 @@ def KvEngine() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="IA Segment Cache Capacity",
-                description="The capacity of IA segment cache",
+                title="IA Segment Memory Cache",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 targets=[
                     target(
                         expr=expr_max(
+                            "kv_engine_ia_manager_segments_memory_size",
+                        ),
+                        legend_format="used-{{instance}}",
+                    ),
+                    target(
+                        expr=expr_max(
                             "kv_engine_ia_small_queue_capacity",
                         ),
-                        legend_format="small-{{instance}}",
+                        legend_format="cap-{{instance}}",
                     ),
+                ],
+            ),
+            graph_panel(
+                title="IA Segment Disk Cache",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                targets=[
                     target(
                         expr=expr_max(
                             "kv_engine_ia_main_queue_capacity",
                         ),
-                        legend_format="main-{{instance}}",
+                        legend_format="cap-{{instance}}",
                     ),
                 ],
             ),
