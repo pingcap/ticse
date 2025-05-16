@@ -26,7 +26,7 @@ use crate::{
         types::{FileSegmentData, FileSegmentIdent},
     },
     table::{Error, Result},
-    util::WorkerPoolHandle,
+    util::WorkerPoolHandle, metrics::ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE,
 };
 
 /// A simple wrapper for `S3Fifo`.
@@ -317,6 +317,7 @@ impl S3Fifo {
         } else {
             warn!("insert main: skip, segment data is not cached"; "ident" => %ident);
         }
+        ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE.set(self.main_queue.total_size);
     }
 
     fn evict_main(&mut self, ident: &FileSegmentIdent) {
