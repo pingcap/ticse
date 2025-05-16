@@ -25,8 +25,9 @@ use crate::{
         manager::SegmentDataContext,
         types::{FileSegmentData, FileSegmentIdent},
     },
+    metrics::ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE,
     table::{Error, Result},
-    util::WorkerPoolHandle, metrics::ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE,
+    util::WorkerPoolHandle,
 };
 
 /// A simple wrapper for `S3Fifo`.
