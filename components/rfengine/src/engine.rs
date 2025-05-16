@@ -26,8 +26,8 @@ use protobuf::Message;
 use raft_proto::{eraftpb, eraftpb::Entry};
 use rfenginepb::{ClusterBackupMeta, KeySpaceBackupMeta, StoreBackupMeta, StoreRaftLogBackupMeta};
 use tikv_util::{
-    error, info, mpsc::Sender, panic_mark_dfs_worker_file_exists, spawn_anonymous_thread_with,
-    sys::thread::StdThreadBuildWrapper, time::Instant, warn,
+    error, errors::Context as _, info, mpsc::Sender, panic_mark_dfs_worker_file_exists,
+    spawn_anonymous_thread_with, sys::thread::StdThreadBuildWrapper, time::Instant, warn,
 };
 
 use crate::{

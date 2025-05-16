@@ -9,6 +9,7 @@ publish = false
 [features]
 pprof-fp = ["tikv/pprof-fp"]
 failpoints = ["fail/failpoints", "tikv/failpoints"]
+testexport = []
 
 [dependencies]
 ahash = "0.8.11"
