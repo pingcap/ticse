@@ -480,15 +480,16 @@ impl SchemaManager {
             // If the write sequence is not changed, we skip the refresh. This is useful to
             // avoid large number of infrequent small keyspaces to check schema metadata
             // from TiKV.
-            if keyspace_shard_stats.len() == 1 {
+            let update_write_sequence = if keyspace_shard_stats.len() == 1 {
                 let seq = self.meta_file.get_write_sequence(keyspace_id);
                 let shard_stats = keyspace_shard_stats.first().unwrap();
                 if seq.is_some_and(|seq| seq == shard_stats.write_sequence) {
                     continue;
                 }
-                self.meta_file
-                    .add_write_sequence(keyspace_id, shard_stats.write_sequence);
-            }
+                Some(shard_stats.write_sequence)
+            } else {
+                None
+            };
             // 1. Try to read schema file from local.
             let local_schema_file =
                 match read_schema_file_from_local(&self.config.dir, &self.meta_file, keyspace_id) {
@@ -576,6 +577,10 @@ impl SchemaManager {
                     self.meta_file
                         .add_checked_version(keyspace_id, schema_version);
                 }
+                if let Some(write_sequence) = update_write_sequence {
+                    self.meta_file
+                        .add_write_sequence(keyspace_id, write_sequence);
+                }
                 continue;
             }
             info!(
@@ -614,6 +619,10 @@ impl SchemaManager {
                     "schema_version" => schema_version, "tables" => ?table_infos, "old_sc_tables" => ?old_storage_class_tables);
                 self.meta_file
                     .add_checked_version(keyspace_id, schema_version);
+                if let Some(write_sequence) = update_write_sequence {
+                    self.meta_file
+                        .add_write_sequence(keyspace_id, write_sequence);
+                }
                 continue;
             }
 
@@ -640,6 +649,10 @@ impl SchemaManager {
             if schemas.is_none() {
                 self.meta_file
                     .add_checked_version(keyspace_id, schema_version);
+                if let Some(write_sequence) = update_write_sequence {
+                    self.meta_file
+                        .add_write_sequence(keyspace_id, write_sequence);
+                }
                 continue;
             }
 
@@ -717,6 +730,10 @@ impl SchemaManager {
                 .add_file(keyspace_id, file_id, schema_version);
             self.meta_file
                 .add_checked_version(keyspace_id, schema_version);
+            // Note: we don't update the write sequence here in case of
+            // broadcast some stores failure. We can retry check the store
+            // status to broadcast again for small keyspaces. The write sequence
+            // will be updated if schema up to date.
         }
         // Save meta_file.
         let meta = self.meta_file.write();
