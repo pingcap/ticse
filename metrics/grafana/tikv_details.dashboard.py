@@ -5321,6 +5321,12 @@ def KvEngine() -> RowPanel:
                 targets=[
                     target(
                         expr=expr_max(
+                            "kv_engine_ia_manager_segments_disk_size",
+                        ),
+                        legend_format="used-{{instance}}",
+                    ),
+                    target(
+                        expr=expr_max(
                             "kv_engine_ia_main_queue_capacity",
                         ),
                         legend_format="cap-{{instance}}",
