@@ -638,7 +638,7 @@ impl TidbClusterCore {
     ) {
         let start_time = Instant::now_coarse();
         if tiflash_compute_mode {
-            self.tiflash.start_minio();
+            self.tiflash.start_minio().await;
         }
         let pd_endpoints = self.pd.endpoints();
         for idx in 0..count {
