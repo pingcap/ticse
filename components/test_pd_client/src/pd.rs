@@ -49,7 +49,7 @@ use tikv_util::{
     Either, HandyRwLock,
 };
 use tokio_timer::timer::Handle;
-use txn_types::{TimeStamp, TSO_PHYSICAL_SHIFT_BITS};
+use txn_types::{TimeStamp, TSO_PHYSICAL_SHIFT_BITS, GcState};
 
 use super::*;
 
@@ -406,6 +406,7 @@ struct PdCluster {
     gc_safe_point: u64,
     gc_service_safe_points: HashMap<String, GcServiceSafePoint>,
     min_resolved_ts: u64,
+    gc_state_manager: HashMap<u32, GcState>,
 
     replication_status: Option<ReplicationStatus>,
     region_replication_status: HashMap<u64, RegionReplicationStatus>,
@@ -447,6 +448,7 @@ impl PdCluster {
 
             gc_safe_point: 0,
             gc_service_safe_points: HashMap::default(),
+	    gc_state_manager: HashMap::default(),
             min_resolved_ts: 0,
             replication_status: None,
             region_replication_status: HashMap::default(),
@@ -860,6 +862,34 @@ impl PdCluster {
 
     fn get_gc_safe_point(&self) -> u64 {
         self.gc_safe_point
+    }
+
+    fn get_gc_state_manager(&self) -> HashMap<u32, GcState> {
+	self.gc_state_manager.clone()
+    }
+
+    fn advance_gc_safepoint(&mut self, keyspace_id: u32, target: u64) -> Result<(u64, u64)> {
+	let Some(state) = self.gc_state_manager.get_mut(&keyspace_id) else {
+	    self.gc_state_manager.insert(keyspace_id, GcState::new(
+		keyspace_id,
+		true,
+		target.into(),
+		0.into(),
+		Vec::new(),
+		Instant::now()
+	    ));
+	    return Ok((target, 0))
+	};
+
+	let (oldGCSafePoint, newGCSafePoint) = (state.gc_safe_point.into_inner(), target);
+	if target < oldGCSafePoint {
+	    return Err(Error::Other("decreasing gc safepoint".into()));
+	}
+	if target > state.txn_safe_point.into_inner() {
+	    return Err(Error::Other("gc safepoint exceeds txn safepoint".into()));
+	}
+	state.gc_safe_point = TimeStamp::from(target);
+	Ok((oldGCSafePoint, newGCSafePoint))
     }
 
     fn update_gc_service_safe_point(
@@ -1432,6 +1462,15 @@ impl TestPdClient {
         self.cluster.rl().get_gc_service_safe_points()
     }
 
+    pub fn advance_gc_safepoint(&self, keyspace_id: u32, target: u64) -> Result<(u64, u64)> {
+	self.cluster.
+	    wl().advance_gc_safepoint(keyspace_id, target)
+    }
+
+    pub fn get_all_keyspaces_gc_states(&self) -> HashMap<u32, GcState> {
+	self.cluster.rl().get_gc_state_manager()
+    }
+
     pub fn get_min_resolved_ts(&self) -> u64 {
         self.cluster.rl().get_min_resolved_ts()
     }
@@ -1917,6 +1956,10 @@ impl PdClient for TestPdClient {
         Box::pin(ok(safe_point))
     }
 
+    // fn get_gc_state_manager(&self) -> PdFuture<> {
+
+    // }
+
     fn get_store_stats_async(&self, store_id: u64) -> BoxFuture<'_, Result<pdpb::StoreStats>> {
         let cluster = self.cluster.rl();
         let stats = cluster.store_stats.get(&store_id);
@@ -2003,6 +2046,7 @@ impl PdClient for TestPdClient {
         block_on(self.get_tso())
     }
 
+    // Deprecated
     fn update_service_safe_point(
         &self,
         name: String,
@@ -2313,5 +2357,15 @@ mod tests {
             update_svc_safe_point("svc1", 41).unwrap();
             assert_eq!(get_gc_safe_point(), 32);
         }
+    }
+
+    #[test]
+    fn test_get_all_keyspaces_gc_states() {
+	let pd_client = TestPdClient::new(1, false);
+	pd_client.set_bootstrap(true);
+
+	pd_client.advance_gc_safepoint(0, 1000);
+	let h = pd_client.get_all_keyspaces_gc_states();
+	assert_eq!(h.get(&0).unwrap().gc_safe_point.into_inner(), 1000);
     }
 }
