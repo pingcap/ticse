@@ -41,7 +41,9 @@ use pd_client::{PdClient, RegionStat, RpcClient};
 use rfengine::{RfEngine, TRUNCATE_ALL_INDEX};
 use rfstore::store::ApplyContext;
 use security::{HttpClient, SecurityConfig, SecurityManager};
-use tikv_util::{codec, codec::bytes::decode_bytes, error, info, thd_name, time::Instant, warn};
+use tikv_util::{
+    codec, codec::bytes::decode_bytes, error, info, mpsc::Sender, thd_name, time::Instant, warn,
+};
 use txn_types::{LockType, TimeStamp};
 
 use crate::{
@@ -282,6 +284,9 @@ impl ReplicationWorker {
             } => {
                 self.handle_new_task(keyspace_id, request, cb);
             }
+            CdcMsg::RetryReportRegion { region_id } => {
+                self.handle_retry_report(region_id);
+            }
             CdcMsg::OpenConn(conn) => self.handle_open_conn(conn),
             CdcMsg::Register { request, conn_id } => {
                 let res = self.handle_register(request, conn_id);
@@ -329,7 +334,7 @@ impl ReplicationWorker {
         let keyspace_region_ids = self.merged_engine.get_keyspace_regions(keyspace_id);
         let raft = self.merged_engine.get_raft();
         for region_id in keyspace_region_ids {
-            Self::report_region_to_pd(&raft, &pd_client, region_id);
+            Self::report_region_to_pd(&raft, &pd_client, region_id, self.tx.clone());
         }
         let states = task_svc.get_states_mut();
         states
@@ -362,6 +367,19 @@ impl ReplicationWorker {
             .await;
             cb(res);
         });
+    }
+
+    fn handle_retry_report(&mut self, region_id: u64) {
+        let Some(keyspace_id) = self.try_get_keyspace_id(region_id) else {
+            return;
+        };
+        let Some(svc) = self.keyspaces.get_mut(&keyspace_id) else {
+            return;
+        };
+        let pd_client = svc.get_pd_client();
+        let raft = self.merged_engine.get_raft();
+        let sender = self.tx.clone();
+        Self::report_region_to_pd(&raft, &pd_client, region_id, sender);
     }
 
     fn handle_open_conn(&mut self, conn: Conn) {
@@ -544,6 +562,10 @@ impl ReplicationWorker {
         })
     }
 
+    fn try_get_keyspace_id(&self, region_id: u64) -> Option<u32> {
+        self.region_to_keyspace.get(&region_id).cloned()
+    }
+
     fn send_resolved_ts(&mut self) -> Result<()> {
         for task in self.keyspaces.values_mut() {
             task.get_resolver().resolve(self.last_update_time);
@@ -660,14 +682,22 @@ impl ReplicationWorker {
         store_stat.set_capacity(100 * 1024 * 1024 * 1024);
         store_stat.set_used_size(50 * 1024 * 1024 * 1024);
         let resp = pd_client.store_heartbeat(store_stat, None, None);
+        let new_pd_clinet = pd_client.clone();
         tokio::spawn(async move {
             if let Err(err) = resp.await {
                 warn!("store heartbeat failed"; "err" => ?err);
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Self::report_store_to_pd(&new_pd_clinet, store_id);
             }
         });
     }
 
-    fn report_region_to_pd(raft: &RfEngine, pd_client: &Arc<dyn PdClient>, region_id: u64) {
+    fn report_region_to_pd(
+        raft: &RfEngine,
+        pd_client: &Arc<dyn PdClient>,
+        region_id: u64,
+        sender: Sender<CdcMsg>,
+    ) {
         if raft.get_truncated_index(region_id) == Some(TRUNCATE_ALL_INDEX) {
             // region has been merged.
             return;
@@ -687,6 +717,8 @@ impl ReplicationWorker {
         tokio::spawn(async move {
             if let Err(err) = resp.await {
                 warn!("region heartbeat failed"; "err" => ?err);
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                let _ = sender.send(CdcMsg::RetryReportRegion { region_id });
             }
         });
     }
@@ -835,11 +867,16 @@ impl ReplicationWorker {
         let keyspace_id = self.get_keyspace_id(region_id);
         let task_ctx = self.keyspaces.get(&keyspace_id).unwrap();
         let pd_client = task_ctx.get_pd_client();
-        Self::report_region_to_pd(&raft, &pd_client, region_id);
+        Self::report_region_to_pd(&raft, &pd_client, region_id, self.tx.clone());
         if admin.has_splits() {
             let split = admin.get_splits();
             for req in split.get_requests() {
-                Self::report_region_to_pd(&raft, &pd_client, req.get_new_region_id());
+                Self::report_region_to_pd(
+                    &raft,
+                    &pd_client,
+                    req.get_new_region_id(),
+                    self.tx.clone(),
+                );
             }
         }
         if let Some(region_requests) = self.region_requests.get_mut(&region_id) {

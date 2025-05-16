@@ -117,6 +117,9 @@ pub enum CdcMsg {
         request: ChangefeedRequest,
         cb: Box<dyn FnOnce(Result<()>) + Send>,
     },
+    RetryReportRegion {
+        region_id: u64,
+    },
     OpenConn(cdc::Conn),
     Register {
         request: ChangeDataRequest,

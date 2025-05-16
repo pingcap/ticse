@@ -80,7 +80,7 @@ impl KeyspaceService for KeyspaceProvisionedService {
             initial_epoch.set_version(1);
             initial_epoch.set_conf_ver(1);
             initial_region.set_region_epoch(initial_epoch);
-            pd_client.bootstrap_cluster(store, initial_region).unwrap();
+            pd_client.bootstrap_cluster(store, initial_region)?;
         }
         self.pd_client = Some(pd_client);
         Ok(())
