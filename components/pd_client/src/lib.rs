@@ -628,9 +628,7 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
-    fn get_keyspace_encryption(&self, _keyspace_id: u32) -> Result<KeyspaceEncryptionConfig> {
-        unimplemented!();
-    }
+    fn get_keyspace_encryption(&self, _keyspace_id: u32) -> Result<KeyspaceEncryptionConfig>;
 
     fn get_buckets(&self, _region_id: u64) -> Option<BucketStat> {
         unimplemented!();

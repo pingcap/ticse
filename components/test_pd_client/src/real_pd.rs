@@ -15,6 +15,8 @@ use pd_client::{pd_control::PdControl, Config, PdClient};
 use security::{GetSecurityManager, SecurityConfig, SecurityManager};
 use tikv_util::config::ReadableDuration;
 use url::Url;
+use std::collections::HashMap;
+use txn_types::GcState;
 
 use crate::{PdClientExt, TestPdClient};
 
