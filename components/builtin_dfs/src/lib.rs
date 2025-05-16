@@ -258,6 +258,24 @@ impl BuiltinDfs {
 
 #[async_trait]
 impl dfs::Dfs for BuiltinDfs {
+    async fn exists(&self, file_id: u64, opts: Options) -> dfs::Result<bool> {
+        let mut stores = self.get_stores(&opts).await?;
+        stores.shuffle(&mut rand::thread_rng());
+        for store_id in stores {
+            let store_addr = self.get_store_addr(store_id).await?;
+            let uri = Uri::try_from(format!(
+                "http://{}/dfs/{}?file_type={}&check_exists_only=true",
+                store_addr, file_id, opts.file_type
+            ))
+            .unwrap();
+            let resp = self.http_client.get(uri).await?;
+            if resp.status().is_success() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     async fn read_file(&self, file_id: u64, opts: Options) -> dfs::Result<Bytes> {
         self.read_file_inner(file_id, opts).await
     }
