@@ -484,12 +484,23 @@ impl SchemaManager {
                 let seq = self.meta_file.get_write_sequence(keyspace_id);
                 let shard_stats = keyspace_shard_stats.first().unwrap();
                 if seq.is_some_and(|seq| seq == shard_stats.write_sequence) {
+                    debug!(
+                        "{}: write sequence is not changed, skip",
+                        keyspace_id;
+                        "seq" => ?seq, "shard_stats" => ?shard_stats
+                    );
                     continue;
                 }
                 Some(shard_stats.write_sequence)
             } else {
                 None
             };
+            debug!(
+                "{}: update write sequence: {}",
+                keyspace_id,
+                update_write_sequence.is_some()
+            );
+
             // 1. Try to read schema file from local.
             let local_schema_file =
                 match read_schema_file_from_local(&self.config.dir, &self.meta_file, keyspace_id) {
