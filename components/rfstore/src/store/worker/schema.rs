@@ -3,6 +3,7 @@
 use std::{
     fmt,
     fmt::{Display, Formatter},
+    time::Duration,
 };
 
 use kvengine::{
@@ -11,9 +12,7 @@ use kvengine::{
 };
 use kvproto::{metapb, metapb::Region};
 use schema::schema::StorageClass;
-use tikv_util::{
-    codec::bytes::encode_bytes, debug, info, time::Instant, warn, worker::Runnable, Either,
-};
+use tikv_util::{codec::bytes::encode_bytes, debug, info, warn, worker::Runnable, Either};
 
 use crate::{
     store::{Callback, CasualMessage, PeerMsg, PeerTag, RegionIdVer, StoreMsg},
@@ -169,39 +168,38 @@ impl SchemaRunner {
         storage_class: StorageClass,
         schema_version: i64,
     ) -> bool {
+        info!("{} update storage class", tag; "sc" => ?storage_class, "schema_ver" => schema_version);
         let mut cs = kvengine::new_change_set(shard.id, shard.ver);
         cs.set_property_key(STORAGE_CLASS_KEY.to_string());
         cs.set_property_value(storage_class.marshal());
-        info!("{} propose update storage class property", tag; "sc" => ?storage_class);
-        let msg = StoreMsg::GenerateEngineChangeSet(cs);
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        let cb = Callback::write(Box::new(move |res| {
+            let _ = tx.send(res);
+        }));
+        let msg = StoreMsg::GenerateEngineChangeSet(cs, cb);
         if let Err(e) = self.router.store_sender.send(msg) {
-            warn!("{} failed to to send meta change message", tag; "err" => ?e, "sc" => ?storage_class);
-            false
-        } else {
-            // Wait to finish updating the storage class property.
-            let begin = Instant::now_coarse();
-            let timeout = std::time::Duration::from_secs(10);
-            loop {
-                if let Some(schema_file) = shard.get_schema_file() {
-                    if schema_version != schema_file.get_version() {
-                        // If the schema version changes, recheck.
-                        return false;
-                    }
-                }
-                let current = shard.get_storage_class();
-                if current == storage_class {
-                    return true;
-                }
-                if begin.saturating_elapsed() < timeout {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                    continue;
-                }
+            warn!("{} update storage class: send failed: {:?}", tag, e);
+            return false;
+        }
+        let Ok(res) = rx.recv_timeout(Duration::from_secs(10)) else {
+            warn!("{} update storage class: wait timeout", tag);
+            return false;
+        };
+        if res.response.get_header().has_error() {
+            let err = res.response.get_header().get_error();
+            warn!("{} update storage class: propose failed: {:?}", tag, err);
+            return false;
+        }
 
-                warn!("{} wait for updating storage class property timeout", tag;
-                    "current" => ?current, "expect" => ?storage_class);
-                break false;
+        // Check whether schema version & storage class is matched.
+        if let Some(schema_file) = shard.get_schema_file() {
+            if schema_version != schema_file.get_version() {
+                // If the schema version changes, recheck.
+                return false;
             }
         }
+
+        shard.get_storage_class() == storage_class
     }
 }
 
