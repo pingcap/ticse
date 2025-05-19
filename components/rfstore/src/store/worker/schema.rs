@@ -12,7 +12,9 @@ use kvengine::{
 };
 use kvproto::{metapb, metapb::Region};
 use schema::schema::StorageClass;
-use tikv_util::{codec::bytes::encode_bytes, debug, info, warn, worker::Runnable, Either};
+use tikv_util::{
+    codec::bytes::encode_bytes, debug, info, time::Instant, warn, worker::Runnable, Either,
+};
 
 use crate::{
     store::{Callback, CasualMessage, PeerMsg, PeerTag, RegionIdVer, StoreMsg},
@@ -181,8 +183,10 @@ impl SchemaRunner {
             warn!("{} update storage class: send failed: {:?}", tag, e);
             return false;
         }
-        let Ok(res) = rx.recv_timeout(Duration::from_secs(10)) else {
-            warn!("{} update storage class: wait timeout", tag);
+        let begin = Instant::now_coarse();
+        let timeout = Duration::from_secs(10);
+        let Ok(res) = rx.recv_timeout(timeout) else {
+            warn!("{} update storage class: wait for propose timeout", tag);
             return false;
         };
         if res.response.get_header().has_error() {
@@ -192,14 +196,28 @@ impl SchemaRunner {
         }
 
         // Check whether schema version & storage class is matched.
-        if let Some(schema_file) = shard.get_schema_file() {
-            if schema_version != schema_file.get_version() {
-                // If the schema version changes, recheck.
-                return false;
+        // Note that callback with success does not mean the schema version is updated.
+        // Changesets are applied async.
+        loop {
+            if let Some(schema_file) = shard.get_schema_file() {
+                if schema_version != schema_file.get_version() {
+                    // If the schema version changes, recheck.
+                    return false;
+                }
             }
-        }
+            let current = shard.get_storage_class();
+            if current == storage_class {
+                return true;
+            }
+            if begin.saturating_elapsed() < timeout {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
 
-        shard.get_storage_class() == storage_class
+            warn!("{} update storage class: wait for storage class updated timeout", tag;
+                    "current" => ?current, "expect" => ?storage_class);
+            break false;
+        }
     }
 }
 
