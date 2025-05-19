@@ -4,7 +4,7 @@ use std::{fs, os::unix::fs::FileExt, path::Path, sync::atomic::Ordering};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
-use tikv_util::{info, warn};
+use tikv_util::{errors::Context as _, info, warn};
 
 use crate::{log_batch::RaftLogOp, manifest::Manifest, service_worker::ServiceTask, *};
 
@@ -160,7 +160,8 @@ impl RfEngineCore {
         last: u64,
     ) -> Result<()> {
         let rlog_filename = raft_log_file_name(&self.dir, peer_id, first, last);
-        let bin = fs::read(rlog_filename)?;
+        let bin = fs::read(&rlog_filename)
+            .with_ctx(|| format!("read rlog {}", rlog_filename.display()))?;
         // See format in Worker::write_raft_log_file
         let header = RlogHeader::decode(bin.as_slice())?;
         let mut data = &bin[RlogHeader::len()..];

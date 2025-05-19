@@ -272,14 +272,7 @@ pub fn backup_cluster_with_ts(
         .unwrap();
 
     let dfs_conf = config.dfs.clone();
-    let s3fs = S3Fs::new(
-        dfs_conf.prefix,
-        dfs_conf.s3_endpoint,
-        dfs_conf.s3_key_id,
-        dfs_conf.s3_secret_key,
-        dfs_conf.s3_region,
-        dfs_conf.s3_bucket,
-    );
+    let s3fs = S3Fs::new_from_config(dfs_conf);
     let mut cluster_backup_meta = match backup_type {
         BackupType::Full => ClusterBackupMeta::new(),
         BackupType::Incremental => {
@@ -322,11 +315,7 @@ pub fn backup_cluster_with_ts(
     cluster_backup_meta.set_cluster_id(cluster_id);
     cluster_backup_meta.set_is_lightweight(backup_type == BackupType::Lightweight);
 
-    if !config.skip_keyspace_meta {
-        runtime.block_on(backup_pd_keyspace_meta(&config, &mut cluster_backup_meta))?;
-    } else {
-        info!("skip backup keyspace meta");
-    }
+    runtime.block_on(backup_pd_keyspace_meta(&config, &mut cluster_backup_meta))?;
 
     let start_time = Instant::now_coarse();
     let mut bo = backoff::ExponentialBackoff::new(
@@ -354,7 +343,7 @@ pub fn backup_cluster_with_ts(
                 if next_delay.is_err() {
                     return Err(err);
                 }
-                if let Error::BackupErrorOnStores(missing_stores) = err {
+                if let Error::BackupErrorOnStores(_, missing_stores) = err {
                     stores = missing_stores;
                 }
                 std::thread::sleep(next_delay.unwrap());
@@ -419,6 +408,7 @@ async fn backup_stores(
     }
 
     let mut error_stores = vec![];
+    let mut errors = vec![];
     while let Some(res) = tasks.join_next().await {
         let (store, res) =
             res.map_err(|e| Error::BackupError(format!("backup stores: join task failed: {e:?}")))?;
@@ -429,6 +419,7 @@ async fn backup_stores(
             Err(err) => {
                 warn!("backup store failed"; "store" => store.id, "err" => ?err);
                 error_stores.push(store);
+                errors.push(err);
             }
         }
     }
@@ -447,11 +438,12 @@ async fn backup_stores(
     } else {
         let store_ids = error_stores.iter().map(|s| s.id).collect::<Vec<_>>();
         if error_stores.len() <= config.tolerate_err {
-            info!("backup stores: tolerated error: {}", error_stores.len(); "error_stores" => ?store_ids);
+            info!("backup stores: tolerated error: {}", error_stores.len();
+                "error_stores" => ?store_ids, "errors" => ?errors);
             Ok(error_stores.len())
         } else {
-            warn!("backup stores: not intact"; "error_stores" => ?store_ids);
-            Err(Error::BackupErrorOnStores(error_stores))
+            warn!("backup stores: not intact"; "error_stores" => ?store_ids, "errors" => ?errors);
+            Err(Error::BackupErrorOnStores(errors, error_stores))
         }
     }
 }
@@ -471,10 +463,15 @@ async fn backup_store(
         .body(Body::from(json_string.clone()))
         .unwrap();
     match send_request_to_store(req, store, security_mgr, timeout).await {
-        Ok(resp) => {
+        Ok((_, resp)) => {
             let mut store_backup_meta = StoreBackupMeta::default();
             store_backup_meta.merge_from_bytes(&resp).unwrap();
             Ok(store_backup_meta)
+        }
+        Err(Error::HttpError(_, err_msg))
+            if err_msg.contains(rfengine::RFENGINE_DFS_WORKER_UNHEALTHY_ERR_MSG) =>
+        {
+            Err(Error::RfengineDfsWorkerUnhealthy(err_msg))
         }
         Err(e) => Err(e),
     }
@@ -618,6 +615,12 @@ async fn backup_pd_keyspace_meta(
     config: &BackupConfig,
     cluster_backup_meta: &mut ClusterBackupMeta,
 ) -> Result<()> {
+    #[cfg(feature = "testexport")]
+    if config.skip_keyspace_meta {
+        warn!("skip backup keyspace meta");
+        return Ok(());
+    }
+
     info!("start backup PD keyspace meta"; "backup_meta" => %cluster_backup_meta);
     let cluster_id = cluster_backup_meta.cluster_id;
 
@@ -696,8 +699,9 @@ pub struct BackupConfig {
     pub security: SecurityConfig,
     pub dfs: DFSConfig,
     pub tolerate_err: usize,
-    pub skip_keyspace_meta: bool,
     pub timeout: ReadableDuration,
+    #[cfg(feature = "testexport")]
+    pub skip_keyspace_meta: bool,
 }
 
 impl Default for BackupConfig {
@@ -707,8 +711,9 @@ impl Default for BackupConfig {
             security: SecurityConfig::default(),
             dfs: DFSConfig::default(),
             tolerate_err: 0,
-            skip_keyspace_meta: false,
             timeout: ReadableDuration::secs(30),
+            #[cfg(feature = "testexport")]
+            skip_keyspace_meta: false,
         }
     }
 }
@@ -802,7 +807,7 @@ impl IncrementalBackupFile {
 #[cfg(test)]
 mod tests {
     use chrono::{DateTime, NaiveDateTime, Utc};
-    use kvengine::dfs::Dfs;
+    use kvengine::dfs::{DFSConnOptions, Dfs};
     use kvproto::metapb::Store;
     use rfenginepb::{ChangeSet, ClusterBackupMeta, StoreBackupMeta, WalChunk};
     use test_cloud_server::oss::ObjectStorageService;
@@ -956,6 +961,7 @@ mod tests {
             "admin".to_string(),
             "local".to_string(),
             "bkt".to_string(),
+            DFSConnOptions::default(),
         );
         let pd_client = TestPdClient::new(1, false);
 

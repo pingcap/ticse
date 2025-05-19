@@ -46,8 +46,6 @@ pub struct BackupArgs {
     /// Path of file that contains X509 key in PEM format
     #[clap(long, default_value = "")]
     pub key: PathBuf,
-    #[clap(long)]
-    pub skip_keyspace_meta: bool,
     /// The tolerate num of stores' backup failure.
     #[clap(long, default_value_t = 0)]
     pub tolerate_err: usize,
@@ -92,7 +90,6 @@ fn get_backup_config_from_args(args: &BackupArgs) -> BackupConfig {
     if args.key.exists() {
         config.security.key_path = args.key.to_str().unwrap().to_owned();
     }
-    config.skip_keyspace_meta = args.skip_keyspace_meta;
     if args.tolerate_err > 0 {
         config.tolerate_err = args.tolerate_err;
     }
@@ -129,14 +126,7 @@ pub fn execute_show_backup(args: ShowBackupArgs) {
     }
     config.dfs.override_from_env();
 
-    let s3fs = S3Fs::new(
-        config.dfs.prefix.clone(),
-        config.dfs.s3_endpoint,
-        config.dfs.s3_key_id,
-        config.dfs.s3_secret_key,
-        config.dfs.s3_region,
-        config.dfs.s3_bucket,
-    );
+    let s3fs = S3Fs::new_from_config(config.dfs.clone());
 
     let cluster_backup = native_br::restore::get_cluster_backup_meta(&s3fs, args.name.clone());
 
@@ -241,14 +231,7 @@ pub fn execute_show_backup_list(args: ShowBackupListArgs) {
     }
     config.dfs.override_from_env();
 
-    let s3fs = S3Fs::new(
-        config.dfs.prefix.clone(),
-        config.dfs.s3_endpoint,
-        config.dfs.s3_key_id,
-        config.dfs.s3_secret_key,
-        config.dfs.s3_region,
-        config.dfs.s3_bucket,
-    );
+    let s3fs = S3Fs::new_from_config(config.dfs);
     let rt = s3fs.get_runtime();
 
     let start = if args.start.is_empty() {

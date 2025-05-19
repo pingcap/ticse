@@ -20,7 +20,7 @@ use pd_client::{
 };
 use security::SecurityManager;
 use slog_global::{error, info};
-use tikv_util::config::ReadableSize;
+use tikv_util::{box_try, config::ReadableSize};
 
 use crate::{
     backup::show_backup_summary,
@@ -112,6 +112,8 @@ pub struct RestoreKeyspaceArgs {
     #[clap(long)]
     pub truncate_ts: Option<u64>,
     /// The local working path for temporary files during restore.
+    ///
+    /// Use current path if not specified.
     #[clap(long)]
     pub working_path: Option<String>,
     /// PD endpoints, use `,` to separate multiple PDs.
@@ -199,16 +201,18 @@ fn execute_restore_keyspace_impl(
     args: &RestoreKeyspaceArgs,
     config: restore::RestoreConfig,
 ) -> native_br::Result<RestoredKeyspace> {
+    let working_path = match &args.working_path {
+        Some(p) => {
+            let path = PathBuf::from(p);
+            box_try!(std::fs::create_dir_all(&path));
+            path
+        }
+        None => box_try!(std::env::current_dir()),
+    };
+
     let pd_client: Arc<dyn PdClient> = Arc::new(create_pd_client(&config.security, &config.pd));
     let dfs_config = config.dfs.clone();
-    let s3fs = S3Fs::new(
-        dfs_config.prefix,
-        dfs_config.s3_endpoint,
-        dfs_config.s3_key_id,
-        dfs_config.s3_secret_key,
-        dfs_config.s3_region,
-        dfs_config.s3_bucket,
-    );
+    let s3fs = S3Fs::new_from_config(dfs_config);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
         .enable_all()
@@ -225,7 +229,7 @@ fn execute_restore_keyspace_impl(
         &args.keyspace_name,
         target_keyspace_name,
         &args.name,
-        args.working_path.as_deref(),
+        Some(working_path),
         Arc::new(s3fs),
         pd_client,
         &runtime,
@@ -317,14 +321,7 @@ fn show_restore_keyspace_info(
     let pd_ctl = PdControl::new(config.pd.clone(), security_mgr).unwrap();
 
     let dfs_config = config.dfs.clone();
-    let s3fs = S3Fs::new(
-        dfs_config.prefix,
-        dfs_config.s3_endpoint,
-        dfs_config.s3_key_id,
-        dfs_config.s3_secret_key,
-        dfs_config.s3_region,
-        dfs_config.s3_bucket,
-    );
+    let s3fs = S3Fs::new_from_config(dfs_config);
     let rt = s3fs.get_runtime();
 
     println!("Restore Keyspace");

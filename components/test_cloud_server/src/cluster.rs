@@ -12,14 +12,14 @@ use std::{
 use anyhow::bail;
 use bstr::ByteSlice;
 use cloud_server::TikvServer;
-use cloud_worker::{local_gc::LocalGcConfig, CloudWorker};
+use cloud_worker::{local_gc::LocalGcConfig, native_br::NativeBrConfig, CloudWorker};
 use dashmap::DashMap;
 use futures::{executor::block_on, future::try_join_all};
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
 use hyper::{http, Body, Request};
 use kvengine::{
     dfs,
-    dfs::{Dfs, FileType},
+    dfs::{DFSConnOptions, Dfs, FileType},
     ia::{gc::IaGcConfig, util::IaConfig},
     table::{columnar::build_schema_file, sstable::BlockCacheType},
     txn_chunk_manager::TxnChunkManagerConfig,
@@ -182,14 +182,7 @@ impl ServerCluster {
         } else if dfs_conf.s3_endpoint == "memory" {
             Arc::new(kvengine::dfs::InMemFs::new())
         } else {
-            Arc::new(kvengine::dfs::S3Fs::new(
-                dfs_conf.prefix.clone(),
-                dfs_conf.s3_endpoint.clone(),
-                dfs_conf.s3_key_id.clone(),
-                dfs_conf.s3_secret_key.clone(),
-                dfs_conf.s3_region.clone(),
-                dfs_conf.s3_bucket.clone(),
-            ))
+            Arc::new(kvengine::dfs::S3Fs::new_from_config(dfs_conf.clone()))
         }
     }
 
@@ -808,17 +801,25 @@ impl ServerCluster {
         let (_, tikv_config) = self.confs.iter().next().unwrap_or_else(|| {
             panic!("no tikv config found");
         });
+        let worker_count = worker_ids.len();
+        let last_worker_idx = worker_ids[worker_count - 1];
         for idx in worker_ids {
             let data_dir = self.tmp_dir.path().join(format!("worker-{idx}"));
             std::fs::create_dir_all(&data_dir)
                 .unwrap_or_else(|e| panic!("create dir {:?} failed: {:?}", data_dir, e));
 
-            let memory_upper_threshold = if idx & 1 == 0 {
-                AbsoluteOrPercentSize::Percent(20.0)
-            } else {
+            let memory_upper_threshold = if worker_count > 1 && idx == last_worker_idx {
                 // Small threshold to cover the process of handling memory limit exceeded.
                 (opts.kv_target_file_size.0 * 32).into()
+            } else {
+                AbsoluteOrPercentSize::Percent(20.0)
             };
+
+            // Timeouts of `tikv_config.dfs.conn_options` is small to cover DFS worker
+            // unhealthy. Reset to normal values for tikv workers.
+            // TODO: Use small timeouts for tikv workers to cover scene of slow DFS as well.
+            let mut dfs = tikv_config.dfs.clone();
+            dfs.conn_options = DFSConnOptions::default();
 
             let tikv_worker_conf = cloud_worker::Config {
                 addr: tikv_worker_addr(idx),
@@ -826,7 +827,7 @@ impl ServerCluster {
                 pd: pd_client::Config::new(self.pd_endpoints().to_vec()),
                 update_interval: TIKV_WORKER_UPDATE_INTERVAL,
                 security: tikv_config.security.clone(),
-                dfs: tikv_config.dfs.clone(),
+                dfs,
                 register: opts.register,
                 txn_chunk_manager: TxnChunkManagerConfig {
                     gc_interval: TXN_CHUNK_MGR_GC_INTERVAL,
@@ -837,6 +838,13 @@ impl ServerCluster {
                 cop_block_cache_type: opts.cop_block_cache_type,
                 cop_block_size: tikv_config.rocksdb.writecf.block_size,
                 data_dir: data_dir.to_string_lossy().into_owned(),
+                native_br: NativeBrConfig {
+                    backup_interval: ReadableDuration(opts.backup_interval),
+                    #[cfg(feature = "testexport")]
+                    backup_skip_keyspace_meta: opts.backup_skip_keyspace_meta,
+                    restore_timeout_pd_control: ReadableDuration(opts.restore_timeout_pd_control),
+                    ..Default::default()
+                },
                 ia: IaConfig {
                     segment_size: opts.ia_segment_size,
                     freq_update_interval: ReadableDuration(opts.ia_freq_update_interval),
@@ -1214,6 +1222,7 @@ pub fn new_test_config(
     memory_capacity_ratio: f64,
 ) -> TikvConfig {
     let mut config = TikvConfig::default();
+    config.security.master_key.vendor = "test".to_string();
     config.storage.data_dir = format!("{}/{}", base_dir.to_str().unwrap(), node_id);
     config.storage.api_version = 2;
     config.storage.enable_ttl = true;
@@ -1231,6 +1240,7 @@ pub fn new_test_config(
     config.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(450);
     config.raft_store.split_region_check_tick_interval = ReadableDuration::millis(100);
     config.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(100);
+    config.raft_store.raft_log_gc_no_kv_count = 1;
     config.raft_store.pd_heartbeat_tick_interval = ReadableDuration::millis(100);
     config.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(100);
     config.raft_store.max_peer_down_duration = ReadableDuration::secs(4);
@@ -1281,6 +1291,23 @@ fn update_config_by_total_mem(
         ReadableSize((hard_store_mem_limit * REGION_MEM_LIMIT_RATIO) as u64);
 }
 
+pub trait TikvConfigExt {
+    fn disable_ia(&mut self);
+    fn enable_ia(&mut self);
+}
+
+impl TikvConfigExt for TikvConfig {
+    fn disable_ia(&mut self) {
+        self.kvengine.ia.mem_cap = 0.into();
+        self.kvengine.ia.disk_cap = 0.into();
+    }
+
+    fn enable_ia(&mut self) {
+        self.kvengine.ia.mem_cap = IA_MEM_CAP_DEF.into();
+        self.kvengine.ia.disk_cap = IA_DISK_CAP_DEF.into();
+    }
+}
+
 // Keep away from 20xxx ports to work around https://github.com/tidbcloud/cloud-storage-engine/issues/658.
 // TODO: Remove this work around.
 fn node_addr(node_id: u16) -> String {
@@ -1301,16 +1328,24 @@ pub fn tikv_worker_cop_url(idx: u16) -> String {
     format!("http://{}/coprocessor", tikv_worker_addr(idx))
 }
 
+#[derive(Clone)]
 pub struct TikvWorkerOptions {
     pub threads_cnt: usize,
     pub kv_target_file_size: ReadableSize,
     pub cop_block_cache_size: ReadableSize,
     pub cop_block_cache_type: BlockCacheType,
+
     pub register: bool,
+
     pub ia_segment_size: i64,
     pub ia_freq_update_interval: Duration,
     pub ia_mem_cap: u64,
     pub ia_disk_cap: u64,
+
+    pub backup_interval: Duration,
+    pub backup_skip_keyspace_meta: bool,
+
+    pub restore_timeout_pd_control: Duration,
 }
 
 impl Default for TikvWorkerOptions {
@@ -1325,7 +1360,17 @@ impl Default for TikvWorkerOptions {
             ia_freq_update_interval: IA_FREQ_UPDATE_INTERVAL_DEF,
             ia_mem_cap: IA_MEM_CAP_DEF,
             ia_disk_cap: IA_DISK_CAP_DEF,
+            backup_interval: Duration::ZERO,
+            backup_skip_keyspace_meta: false,
+            restore_timeout_pd_control: Duration::from_secs(10),
         }
+    }
+}
+
+impl TikvWorkerOptions {
+    pub fn disable_ia(&mut self) {
+        self.ia_mem_cap = 0;
+        self.ia_disk_cap = 0;
     }
 }
 
@@ -1387,6 +1432,22 @@ impl TryWaiter {
             sleep(self.interval)
         }
         false
+    }
+
+    pub fn try_wait_result<T, E, F>(&self, mut f: F) -> Result<T, E>
+    where
+        F: FnMut() -> Result<T, E>,
+    {
+        let begin = Instant::now_coarse();
+        let mut last_err: Option<E> = None;
+        while begin.saturating_elapsed() < self.timeout {
+            match f() {
+                Ok(t) => return Ok(t),
+                Err(e) => last_err = Some(e),
+            }
+            sleep(self.interval)
+        }
+        Err(last_err.unwrap())
     }
 
     pub fn must_wait<F, FnMsg>(&self, f: F, fail_msg: FnMsg)
@@ -1493,23 +1554,11 @@ where
     Err(last_err.unwrap())
 }
 
-pub fn try_wait_result<F, T, E>(mut f: F, seconds: usize) -> std::result::Result<T, E>
+pub fn try_wait_result<F, T, E>(f: F, seconds: usize) -> std::result::Result<T, E>
 where
     F: FnMut() -> std::result::Result<T, E>,
 {
-    let begin = Instant::now_coarse();
-    let timeout = Duration::from_secs(seconds as u64);
-    let mut last_err = None;
-    while begin.saturating_elapsed() < timeout {
-        match f() {
-            Ok(t) => return Ok(t),
-            Err(err) => {
-                last_err = Some(err);
-                sleep(Duration::from_millis(100));
-            }
-        }
-    }
-    Err(last_err.unwrap())
+    TryWaiter::timeout(seconds).try_wait_result(f)
 }
 
 #[derive(Default, Debug)]
@@ -1628,6 +1677,11 @@ impl ClusterDataStats {
             let shard_level_size: u64 =
                 region_shard_stats.total_size - region_shard_stats.mem_table_size;
             if shard_level_size == 0 {
+                continue;
+            }
+            // If the entries is too small, the bucket count is not accurate. The region
+            // only contains a few large keys.
+            if region_shard_stats.entries < 10 {
                 continue;
             }
 
@@ -1761,7 +1815,7 @@ impl RegionShardStats {
             let Some(&truncated_index) = self.truncated_index.get(store_id) else {
                 continue;
             };
-            if truncated_index != shard_stat.write_sequence {
+            if truncated_index < shard_stat.write_sequence {
                 bail!(
                     "{}:{}: empty mem-table shard not truncated, expect: {}, got: {}",
                     store_id,

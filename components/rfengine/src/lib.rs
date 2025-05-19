@@ -12,6 +12,7 @@ extern crate tikv_alloc;
 extern crate serde_derive;
 
 mod config;
+
 pub use config::Config as RfEngineConfig;
 
 pub mod compact_worker;
@@ -22,7 +23,10 @@ pub mod load;
 mod log_batch;
 pub mod manifest;
 mod metrics;
-pub use metrics::RFENGINE_DFS_WORKER_HEALTHY_GAUGE; // For test purpose.
+#[cfg(feature = "testexport")]
+pub use metrics::{
+    RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER, RFENGINE_DFS_WORKER_HEALTHY_GAUGE,
+};
 pub mod service_worker;
 pub mod traits;
 pub mod utils;
@@ -38,6 +42,7 @@ use iterator::*;
 pub use log_batch::RaftLogOp;
 use metrics::*;
 use thiserror::Error as ThisError;
+use tikv_util::errors::IoError;
 pub use traits::*;
 pub use utils::*;
 pub use write_batch::WriteBatch;
@@ -45,10 +50,12 @@ pub use writer::*;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+pub const RFENGINE_DFS_WORKER_UNHEALTHY_ERR_MSG: &str = "DFS worker unhealthy";
+
 #[derive(Debug, ThisError)]
 pub enum Error {
-    #[error("IO error: {0:?}")]
-    Io(std::io::Error),
+    #[error("IO error: {0}")]
+    Io(#[from] IoError),
     #[error("EOF")]
     Eof,
     #[error("parse error")]
@@ -68,6 +75,11 @@ pub enum Error {
     SnapshotOversize(u64),
     #[error("Memory limit exceed, request {request}, available {available}")]
     MemoryLimitExceed { request: usize, available: i64 },
+    // Should contain `RFENGINE_DFS_WORKER_UNHEALTHY_ERR_MSG`.
+    #[error("DFS worker unhealthy, store_id {store_id}, epoch_id {epoch_id}")]
+    DfsWorkerUnhealthy { store_id: u64, epoch_id: u32 },
+    #[error("Backup error: {0}")]
+    Backup(String),
     #[error("Other error: {0}")]
     Other(String),
 }
@@ -77,7 +89,7 @@ impl From<std::io::Error> for Error {
         if e.kind() == std::io::ErrorKind::UnexpectedEof {
             return Error::Eof;
         }
-        Error::Io(e)
+        Error::Io(IoError::new(e, "".to_string()))
     }
 }
 

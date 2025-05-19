@@ -141,6 +141,7 @@ dependencies = [
  "bytes",
  "codec",
  "engine_traits",
+ "hex 0.4.3",
  "kvproto",
  "match-template",
  "panic_hook",
@@ -4415,6 +4416,7 @@ dependencies = [
  "api_version",
  "bytes",
  "cloud_encryption",
+ "collections",
  "crc32fast",
  "file_system",
  "kvengine",
@@ -6358,9 +6360,11 @@ name = "replication_worker"
 version = "0.1.0"
 dependencies = [
  "api_version",
+ "async-trait",
  "bytes",
  "cdc",
  "chrono",
+ "dashmap 5.1.0",
  "futures 0.3.28",
  "grpcio",
  "grpcio-health",
@@ -6369,6 +6373,7 @@ dependencies = [
  "kvproto",
  "merged_engine",
  "native_br",
+ "nix 0.24.3",
  "pd_client",
  "resolved_ts",
  "rfengine",
@@ -6382,6 +6387,7 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
+ "thiserror",
  "tidb_query_datatype",
  "tikv",
  "tikv_kv",
@@ -7016,9 +7022,9 @@ dependencies = [
 
 [[package]]
 name = "ryu"
-version = "1.0.4"
+version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed3d612bc64430efeb3f7ee6ef26d590dce0c43249217bddc62112540c7941e1"
+checksum = "f3cb5ba0dc43242ce17de99c180e96db90b235b8a9fdc9543c96d2209116bd9f"
 
 [[package]]
 name = "safemem"
@@ -8279,10 +8285,12 @@ dependencies = [
  "cloud_server",
  "cloud_worker",
  "codec",
+ "collections",
  "crc32c",
  "crc32fast",
  "dashmap 4.0.2",
  "engine_traits",
+ "file_system",
  "futures 0.3.28",
  "glob",
  "grpcio",
