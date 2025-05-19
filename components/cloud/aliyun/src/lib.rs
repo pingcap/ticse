@@ -117,7 +117,7 @@ pub async fn decrypt_master_key(
 ) -> Result<Vec<u8>, CredentialsError> {
     let credential_provider = AssumeRoleWithOidcProvider::new()?;
     let cred = credential_provider.credentials().await?;
-    let region = if master_key_conf.region.is_empty() {
+    let region = if !master_key_conf.region.is_empty() {
         &master_key_conf.region
     } else {
         &credential_provider.region
