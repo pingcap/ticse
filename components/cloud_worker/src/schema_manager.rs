@@ -75,8 +75,8 @@ struct MetaFile {
 
 struct MetaFileCore {
     files: DashMap<u32 /* keyspace_id */, Vec<(u64 /* file_id */, i64 /* schema_version */)>>,
-    checked_version: DashMap<u32 /* keyspace_id */, i64 /* schema_version */>,
-    write_sequence: DashMap<u32 /* keyspace_id */, u64 /* write_sequence */>,
+    checked_versions: DashMap<u32 /* keyspace_id */, i64 /* schema_version */>,
+    write_sequences: DashMap<u32 /* keyspace_id */, u64 /* write_sequence */>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -129,8 +129,8 @@ impl MetaFile {
     fn new() -> Self {
         let core = MetaFileCore {
             files: DashMap::default(),
-            checked_version: DashMap::default(),
-            write_sequence: DashMap::default(),
+            checked_versions: DashMap::default(),
+            write_sequences: DashMap::default(),
         };
         Self {
             core: Arc::new(core),
@@ -173,28 +173,28 @@ impl MetaFile {
             files.insert(keyspace_id, keyspace_files);
         }
         let checked_count = data.get_u64_le();
-        let checked_version = DashMap::with_capacity(checked_count as usize);
+        let checked_versions = DashMap::with_capacity(checked_count as usize);
         for _ in 0..checked_count {
             let keyspace_id = data.get_u32_le();
             let version = data.get_i64_le();
-            checked_version.insert(keyspace_id, version);
+            checked_versions.insert(keyspace_id, version);
         }
-        let write_sequence = if footer.format_version == META_FILE_FORMAT_VER_V2 {
+        let write_sequences = if footer.format_version == META_FILE_FORMAT_VER_V2 {
             let seq_count = data.get_u64_le();
-            let write_sequence = DashMap::with_capacity(seq_count as usize);
+            let write_sequences = DashMap::with_capacity(seq_count as usize);
             for _ in 0..seq_count {
                 let keyspace_id = data.get_u32_le();
                 let seq = data.get_u64_le();
-                write_sequence.insert(keyspace_id, seq);
+                write_sequences.insert(keyspace_id, seq);
             }
-            write_sequence
+            write_sequences
         } else {
             DashMap::default()
         };
         let core = MetaFileCore {
             files,
-            checked_version,
-            write_sequence,
+            checked_versions,
+            write_sequences,
         };
         Ok(MetaFile {
             core: Arc::new(core),
@@ -215,17 +215,17 @@ impl MetaFile {
                 data.put_i64_le(*schema_version);
             }
         }
-        let checked_count = self.core.checked_version.len();
+        let checked_count = self.core.checked_versions.len();
         data.put_u64_le(checked_count as u64);
-        for kv in self.core.checked_version.iter() {
+        for kv in self.core.checked_versions.iter() {
             let keyspace_id = kv.key();
             let ver = kv.value();
             data.put_u32_le(*keyspace_id);
             data.put_i64_le(*ver);
         }
-        let write_sequence_count = self.core.write_sequence.len();
+        let write_sequence_count = self.core.write_sequences.len();
         data.put_u64_le(write_sequence_count as u64);
-        for kv in self.core.write_sequence.iter() {
+        for kv in self.core.write_sequences.iter() {
             let keyspace_id = kv.key();
             let seq = kv.value();
             data.put_u32_le(*keyspace_id);
@@ -251,24 +251,24 @@ impl MetaFile {
     }
 
     fn add_checked_version(&self, keyspace_id: u32, version: i64) {
-        self.core.checked_version.insert(keyspace_id, version);
+        self.core.checked_versions.insert(keyspace_id, version);
     }
 
     fn get_checked_version(&self, keyspace_id: u32) -> Option<i64> {
         self.core
-            .checked_version
+            .checked_versions
             .get(&keyspace_id)
             .as_deref()
             .cloned()
     }
 
     fn add_write_sequence(&self, keyspace_id: u32, seq: u64) {
-        self.core.write_sequence.insert(keyspace_id, seq);
+        self.core.write_sequences.insert(keyspace_id, seq);
     }
 
     fn get_write_sequence(&self, keyspace_id: u32) -> Option<u64> {
         self.core
-            .write_sequence
+            .write_sequences
             .get(&keyspace_id)
             .as_deref()
             .cloned()
@@ -288,8 +288,8 @@ impl MetaFile {
 
     fn remove_keyspace(&self, keyspace_id: u32) -> Option<(u32, Vec<(u64, i64)>)> {
         // The schema file will be removed by gc.
-        self.core.checked_version.remove(&keyspace_id);
-        self.core.write_sequence.remove(&keyspace_id);
+        self.core.checked_versions.remove(&keyspace_id);
+        self.core.write_sequences.remove(&keyspace_id);
         self.core.files.remove(&keyspace_id)
     }
 }
