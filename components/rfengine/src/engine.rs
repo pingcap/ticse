@@ -337,7 +337,6 @@ impl RfEngineCore {
             let peer_data = self.get_or_init_peer_data(peer_id, region_id);
             let mut peer_data = peer_data.write().unwrap();
             let mut truncated = peer_data.apply(batch_data);
-
             if let Some(offload_idx) = find_offload_index(
                 peer_rlog_files.get(&peer_id),
                 &peer_data.raft_logs,
@@ -857,11 +856,6 @@ impl RfEngineCore {
                     total_size += entry.compute_size() as usize;
                     buf.push(entry);
                     if max_size.map_or(false, |s| total_size >= s) {
-                        info!(
-                            "peer {}: fetch_raft_entries_to returned {} entries in the middle",
-                            peer_id,
-                            buf.len() - old_len
-                        );
                         // At least return one entry regardless of size limit.
                         return Ok(buf.len() - old_len);
                     }
@@ -2285,26 +2279,27 @@ mod tests {
         const STATE_PREFIX: u8 = b'p';
 
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = Config::new(8 * 1024); // 8KB
-        cfg.rlog_soft_memory_limit = ReadableSize(8 * 1024);
+        let mut cfg = Config::new(8 * 1024); // WAL size
+        cfg.rlog_soft_memory_limit = ReadableSize(8 * 1024); // Offload raft entries immediately after compaction. 
+
         let engine = RfEngine::open(dir.path(), &cfg, None, None).unwrap();
-
-        // Write 10 logs and states to 2 region.
+        // Record the entries and states inserted into rfengine. Will be used
+        // for comparison later.
         let mut data_map = HashMap::new();
-
-        let mut peer_next_index = [1, 1, 1];
+        // Track the next index that should be inserted for each peer.
+        let mut next_index = [1u64; 2];
         for peer_id in [1, 2, 1, 2] {
             let mut wb = WriteBatch::new();
             for i in 1..=1000 {
-                let next_index = peer_next_index[peer_id];
-                peer_next_index[peer_id] += 1;
+                let entry_index = next_index[peer_id - 1];
+                next_index[peer_id - 1] += 1;
 
                 let peer_id = peer_id as u64;
-                let region_id = peer_id + 1;
+                let region_id = peer_id + 1000;
                 let entry = new_raft_entry(
                     EntryType::EntryNormal,
                     peer_id as u64,
-                    next_index,
+                    entry_index,
                     b"data",
                     0,
                 );
@@ -2319,60 +2314,101 @@ mod tests {
                 states.insert(state_key.to_vec(), state_val.to_vec());
             }
             engine.write(wb).unwrap();
+            // Wait for the compaction to finish.
             eventually(Duration::from_millis(100), Duration::from_secs(1), || {
                 engine.current_epoch_id.load(Ordering::SeqCst)
                     == engine.compacted_epoch.load(Ordering::SeqCst) + 1
             });
         }
+        assert_eq!(engine.get_last_index(1), Some(2000));
+        assert_eq!(engine.get_last_index(2), Some(2000));
 
-        info!("{:?}", engine.peer_rlog_files);
-        info!(
-            "in_mem_rlog_epoch_count: {}",
-            engine.in_mem_rlog_epoch_count
+        // Overwrite one entry at index 500 on peer 2.
+        let mut wb = WriteBatch::new();
+        wb.append_raft_log(
+            2,
+            1002,
+            &new_raft_entry(EntryType::EntryNormal, 10 as u64, 500, b"data", 0),
         );
-        info!("current_epoch_id: {:?}", engine.current_epoch_id);
-        info!("compacted_epoch: {:?}", engine.compacted_epoch);
+        engine.write(wb).unwrap();
+        assert_eq!(engine.get_last_index(2), Some(500));
 
-        let peer_ref = engine.peers.get(&1).unwrap();
-        let logs = &peer_ref.read().unwrap().raft_logs;
-        // offloaded
-        assert!(logs.first_index() > 1000);
-        assert!(logs.get(1000).is_none());
+        let peer_meta_1 = extract_peer_meta(&engine, 1, |raft_logs| {
+            // Entries [1,1000] are offloaded, [1001,2000] are eligible for
+            // offloading but still in memory.
+            assert_eq!(raft_logs.first_index(), 1001);
+        });
+        let peer_meta_2 = extract_peer_meta(&engine, 2, |_| {});
+        check_engine_data(&engine, &data_map);
 
-        info!("data peer 1: {}-{}", logs.first_index(), logs.last_index());
-        let peer_ref = engine.peers.get(&2).unwrap();
-        let logs = &peer_ref.read().unwrap().raft_logs;
-        info!("data peer 2: {}-{}", logs.first_index(), logs.last_index());
+        // Restart rfengine.
+        engine.stop_worker(true);
+        let engine = RfEngine::open(dir.path(), &cfg, None, None).unwrap();
 
+        // Check rfengine again after the restart.
+        check_engine_data(&engine, &data_map);
+        assert_eq!(
+            peer_meta_1,
+            extract_peer_meta(&engine, 1, |raft_logs| {
+                // all entries are offloaded after the restart.
+                assert_eq!(raft_logs.first_index(), 0);
+            })
+        );
+        assert_eq!(peer_meta_2, extract_peer_meta(&engine, 2, |_| {}));
+    }
+
+    fn extract_peer_meta<F>(engine: &RfEngine, peer_id: u64, raft_logs_check: F) -> PeerMeta
+    where
+        F: FnOnce(&RaftLogs),
+    {
+        let peer_ref = engine.peers.get(&peer_id).unwrap();
+        let peer = peer_ref.read().unwrap();
+        raft_logs_check(&peer.raft_logs);
+        peer.meta.clone()
+    }
+
+    fn check_engine_data(
+        engine: &RfEngine,
+        data_map: &HashMap<u64, (Vec<Entry>, BTreeMap<Vec<u8>, Vec<u8>>)>,
+    ) {
+        assert_eq!(engine.get_term(1, 100), Some(1));
         assert_eq!(engine.get_term(1, 1000), Some(1)); // offloaded entry
-        assert!(engine.get_raft_entry(1, 1000).is_some()); // offloaded entry
-        assert!(engine.get_raft_entry(1, 2000).is_some());
-
         assert_eq!(engine.get_term(1, 1001), Some(1));
-        assert_eq!(engine.get_last_index(1).unwrap(), 2000);
+        assert!(engine.get_raft_entry(1, 1000).is_some());
+        assert!(engine.get_raft_entry(1, 2000).is_some());
 
         // Test `fetch_entries_to`.
         let mut buf = vec![];
-        for peer_id in 1..=2 {
-            for (low, high) in [(100, 200), (900, 1100), (1200, 1300), (1, 2000)] {
-                assert_eq!(
-                    engine
-                        .fetch_raft_entries_to(peer_id, low, high, None, &mut buf)
-                        .unwrap(),
-                    (high - low) as usize
-                );
-                assert_eq!(
-                    data_map.get(&peer_id).unwrap().0[(low - 1) as usize..(high - 1) as usize],
-                    buf
-                );
-                buf.clear();
-            }
+
+        for (low, high) in [(100, 200), (900, 1100), (1200, 1300), (1, 2001)] {
+            assert_eq!(
+                engine
+                    .fetch_raft_entries_to(1, low, high, None, &mut buf)
+                    .unwrap(),
+                (high - low) as usize
+            );
+            assert_eq!(
+                data_map.get(&1).unwrap().0[(low - 1) as usize..(high - 1) as usize],
+                buf
+            );
+            buf.clear();
         }
 
-        // assert!(matches!(
-        //     engine.fetch_raft_entries_to(1, 11, 12, None, &mut buf),
-        //     Err(TraitError::EntriesUnavailable),
-        // ));
+        // Test fetch unavailable entries.
+        assert!(matches!(
+            engine.fetch_raft_entries_to(1, 2001, 2002, None, &mut buf),
+            Err(TraitError::EntriesUnavailable),
+        ));
+
+        // Test fetch empty logs.
+        buf.clear();
+        assert_eq!(
+            engine
+                .fetch_raft_entries_to(1, 1, 1, None, &mut buf)
+                .unwrap(),
+            0
+        );
+        assert!(buf.is_empty());
 
         // Test `fetch_entries_to` should push logs to the buf.
         let peer1_entries = &data_map.get(&1).unwrap().0;
@@ -2386,7 +2422,6 @@ mod tests {
             assert_eq!(buf, peer1_entries[..i as usize]);
         }
 
-        warn!("peer1_entries.len(): {}", peer1_entries.len());
         // Test `fetch_entries_to` should respect size limit.
         let mut max_size = 0;
         for (i, entry) in peer1_entries.iter().enumerate() {
@@ -2404,16 +2439,28 @@ mod tests {
             assert_eq!(buf, peer1_entries[..=i]);
         }
 
-        // Test fetch empty logs.
+        // Peer 2: entries [1, 499] are offloaded, entry at index 500 is
+        // in-memory.
+        assert_eq!(engine.get_term(2, 100), Some(2));
+        assert_eq!(engine.get_term(2, 499), Some(2));
+        assert_eq!(engine.get_term(2, 500), Some(10));
+        assert_eq!(engine.get_term(2, 501), None);
+        assert!(matches!(
+            engine.fetch_raft_entries_to(2, 501, 502, None, &mut buf),
+            Err(TraitError::EntriesUnavailable),
+        ));
+
         buf.clear();
         assert_eq!(
             engine
-                .fetch_raft_entries_to(1, 1, 1, None, &mut buf)
+                .fetch_raft_entries_to(2, 1, 501, None, &mut buf)
                 .unwrap(),
-            0
+            500
         );
-        assert!(buf.is_empty());
-        // TODO: Test reload rfengine. Make sure that even if all entries have
-        // been offloaded, the states are always the most freshed.
+
+        let last_idx = buf.len() - 1;
+        let second_last_idx = last_idx - 1;
+        assert_eq!(buf[last_idx].term, 10);
+        assert_eq!(buf[second_last_idx].term, 2);
     }
 }

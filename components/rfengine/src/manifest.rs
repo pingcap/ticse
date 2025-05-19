@@ -160,11 +160,8 @@ pub(crate) fn range_to_rlog_mapping(files: &VecDeque<PeerFile>) -> Vec<(EntryRan
 /// Traverses from newest to oldest, respecting semantics that newer rlog files
 /// overwrite older ones.
 pub(crate) fn rlog_by_entry_index(files: &VecDeque<PeerFile>, idx: u64) -> Option<PeerFile> {
-    info!("rlog_by_entry_index files:{:?} idx:{}", files, idx);
     let mut next_start_index = None;
     for file in files.iter().rev() {
-        info!("file {:?}", file);
-
         if next_start_index.map_or(false, |n| file.last_index + 1 < n) {
             // If a gap exists between this file and the previously seen (newer)
             // file, entries from this and all older files are considered
