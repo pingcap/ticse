@@ -146,13 +146,15 @@ async fn decrypt_key_with_credential(
     let client = hyper::Client::builder().build(hyper_tls::HttpsConnector::new());
     let request = hyper::Request::get(uri).body(hyper::Body::empty()).unwrap();
     let resp = client.request(request).await?;
-    if !resp.status().is_success() {
+    let status = resp.status();
+    let body = hyper::body::to_bytes(resp.into_body()).await?;
+    if !status.is_success() {
         return Err(CredentialsError::new(format!(
-            "failed to decrypt: {}",
-            resp.status()
+            "failed to decrypt: {}, reason: {}",
+            status,
+            String::from_utf8_lossy(&body)
         )));
     }
-    let body = hyper::body::to_bytes(resp.into_body()).await?;
     let resp: DecryptResponse = serde_json::from_slice(&body)?;
     Ok(resp)
 }
