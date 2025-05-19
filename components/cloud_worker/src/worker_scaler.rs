@@ -819,6 +819,24 @@ impl WorkerScaler {
         self.svc_api.create(&PostParams::default(), &svc).await?;
         Ok(())
     }
+
+    pub(crate) async fn delete_by_task_id_prefix(&self, task_id_prefix: &str) {
+        info!("Deleting tasks with prefix: {}", task_id_prefix);
+        let task_ids: Vec<String> = self
+            .pods_map
+            .iter()
+            .filter(|entry| entry.key().starts_with(task_id_prefix))
+            .map(|entry| entry.key().clone())
+            .collect();
+
+        for task_id in task_ids {
+            info!("clean up task in scaler {}", task_id);
+            self.delete_sts(&task_id).await;
+            self.delete_svc(&task_id).await;
+            self.delete_pvc(&task_id).await;
+            self.pods_map.remove(&task_id);
+        }
+    }
 }
 
 fn parse_task_id_by_pod_name(pod_name: &str) -> String {

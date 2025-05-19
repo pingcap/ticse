@@ -265,7 +265,9 @@ pub(crate) async fn handle_load_data(
             let keyspace_id = get_param::<u32>(&query_pairs, "keyspace_id").unwrap_or_default();
             // Handle bulk delete by import_task_id and keyspace_id if provided
             if import_task_id.is_non_zero() && keyspace_id.is_non_zero() {
-                manager.delete_by_import_task_id(&keyspace_id, &import_task_id);
+                manager
+                    .delete_by_import_task_id(&keyspace_id, &import_task_id)
+                    .await;
                 return Ok(make_response(StatusCode::OK, ""));
             }
 
@@ -543,16 +545,21 @@ impl LoadDataManager {
         }
     }
 
-    pub(crate) fn delete_by_import_task_id(&self, keyspace_id: &u32, import_task_id: &i64) {
+    pub(crate) async fn delete_by_import_task_id(&self, keyspace_id: &u32, import_task_id: &i64) {
         // The task ID format is: {keyspace_id}-{import_task_id}-{table_id}-{engine_id}
         let task_id_prefix = format!("{}-{}-", keyspace_id, import_task_id);
         info!("Deleting tasks with prefix: {}", task_id_prefix);
-        self.running_tasks.iter().for_each(|entry| {
-            info!("Iterating task {} with prefix: {}", task_id_prefix, entry.key());
-            if entry.key().starts_with(task_id_prefix.as_str()) {
-                info!("Deleting task {} with prefix: {}", task_id_prefix, entry.key());
-                entry.value().cancel("deleted".to_string())
-            }
-        });
+        self.running_tasks
+            .iter()
+            .filter(|entry| entry.key().starts_with(&task_id_prefix))
+            .for_each(|entry| {
+                info!("clean up task: {}", entry.key());
+                entry.value().cancel("deleted".to_string());
+            });
+
+        // clean up task in scaler
+        if let Some(scaler) = &self.worker_scaler {
+            scaler.delete_by_task_id_prefix(&task_id_prefix).await;
+        }
     }
 }
