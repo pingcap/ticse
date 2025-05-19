@@ -1778,7 +1778,7 @@ impl<'a> PeerMsgHandler<'a> {
         req.set_custom_request(custom_req);
         let router = self.ctx.global.router.clone();
         let kv = self.ctx.global.engines.kv.clone();
-        let cb = Callback::write(Box::new(move |resp| {
+        let propose_cb = Callback::write(Box::new(move |resp| {
             if resp.response.get_header().has_error() {
                 let err_msg = resp.response.get_header().get_error().get_message();
                 warn!("{} failed to propose engine change set", tag; "err" => ?err_msg, "cs" => ?cs);
@@ -1795,7 +1795,7 @@ impl<'a> PeerMsgHandler<'a> {
                 cb.invoke_with_response(resp.response);
             }
         }));
-        self.propose_raft_command(req, cb, None);
+        self.propose_raft_command(req, propose_cb, None);
     }
 
     fn new_raft_cmd_request(&self) -> RaftCmdRequest {
