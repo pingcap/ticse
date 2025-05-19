@@ -1455,6 +1455,21 @@ def ThreadCPU() -> RowPanel:
                     ),
                 ],
             ),
+            graph_panel(
+                title="IA CPU",
+                description="The CPU utilization of IA threads",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_thread_cpu_seconds_total",
+                            label_selectors=['name=~"s3fifo.*"'],
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{instance}}",
+                    ),
+                ],
+            ),
         ]
     )
     layout.row(
