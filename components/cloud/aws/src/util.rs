@@ -20,7 +20,7 @@ use cloud::metrics;
 use futures::{Future, TryFutureExt};
 use hyper::Client;
 use hyper_tls::HttpsConnector;
-use rusoto_credential::{AwsCredentials, ProvideAwsCredentials};
+use rusoto_credential::{AutoRefreshingProvider, AwsCredentials, ProvideAwsCredentials};
 use tikv_util::{
     stream::{block_on_external_io, retry_ext, RetryError, RetryExt},
     warn,
@@ -63,8 +63,9 @@ pub fn new_http_client() -> SharedHttpClient {
         .build(HttpsConnector::new())
 }
 
-pub fn new_credentials_provider_rusoto_wrapper() -> RusotoCredentialsWrapper {
-    RusotoCredentialsWrapper(tokio::sync::OnceCell::new())
+pub fn new_credentials_provider_rusoto_wrapper() -> AutoRefreshingProvider<RusotoCredentialsWrapper>
+{
+    AutoRefreshingProvider::new(RusotoCredentialsWrapper(tokio::sync::OnceCell::new())).unwrap()
 }
 
 pub fn new_credentials_provider(http: impl HttpClient + 'static) -> DefaultCredentialsProvider {
@@ -178,6 +179,10 @@ impl rusoto_credential::ProvideAwsCredentials for RusotoCredentialsWrapper {
                 .provide_credentials()
                 .await
                 .map(|a| {
+                    warn!(
+                        "provide cred expire at {:?}",
+                        a.expiry().map(|t| DateTime::<Utc>::from(t))
+                    );
                     rusoto_credential::AwsCredentials::new(
                         a.access_key_id().to_string(),
                         a.secret_access_key().to_string(),
