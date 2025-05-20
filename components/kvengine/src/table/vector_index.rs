@@ -244,8 +244,7 @@ impl Default for VectorIndexFileFooter {
         VectorIndexFileFooter {
             index_size: 0,
             props_size: 0,
-            // TODO: change to FORMAT_VERSION_V2 after all tikv-servers updated.
-            format_ver: FORMAT_VERSION,
+            format_ver: FORMAT_VERSION_V2,
             magic_number: MAGIC_NUMBER,
         }
     }
@@ -1194,8 +1193,7 @@ mod tests {
         VectorIndexFile::new(Arc::new(local_file)).unwrap()
     }
 
-    // TODO: uncomment this test after update to v2 format.
-    #[allow(dead_code)]
+    #[test]
     fn test_vector_index_mvcc_delete() {
         ::test_util::init_log_for_test();
         {
