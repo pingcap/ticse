@@ -17,7 +17,7 @@ use cdc::{CdcEvent, Conn, ConnId};
 use futures::executor::block_on;
 use grpcio::{ChannelBuilder, EnvBuilder, ServerBuilder};
 use grpcio_health::{create_health, HealthService, ServingStatus};
-use hyper::{http, StatusCode};
+use hyper::{http, StatusCode, Uri};
 use kvengine::{
     dfs::{Dfs, S3Fs},
     table::InnerKey,
@@ -41,7 +41,9 @@ use pd_client::{PdClient, RegionStat, RpcClient};
 use rfengine::{RfEngine, TRUNCATE_ALL_INDEX};
 use rfstore::store::ApplyContext;
 use security::{HttpClient, SecurityConfig, SecurityManager};
-use tikv_util::{codec, codec::bytes::decode_bytes, error, info, thd_name, warn};
+use tikv_util::{
+    codec, codec::bytes::decode_bytes, error, info, mpsc::Sender, thd_name, time::Instant, warn,
+};
 use txn_types::{LockType, TimeStamp};
 
 use crate::{
@@ -54,7 +56,9 @@ use crate::{
 };
 
 const MAX_INITIALIZE_SCAN_BATCH_BYTES: usize = 1024 * 1024;
-const FETCH_WAL_TIMEOUT: Duration = Duration::from_secs(120);
+const FETCH_WAL_TIMEOUT: Duration = Duration::from_secs(30);
+const DISPATCH_CDC_TIMEOUT: Duration = Duration::from_secs(30);
+const UPDATE_STORES_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// information about a ChangeDataRequest.
 struct RequestInfo {
@@ -305,6 +309,9 @@ impl ReplicationWorker {
             } => {
                 self.handle_new_task(keyspace_id, request, cb);
             }
+            CdcMsg::RetryReportRegion { region_id } => {
+                self.handle_retry_report(region_id);
+            }
             CdcMsg::OpenConn(conn) => self.handle_open_conn(conn),
             CdcMsg::Register { request, conn_id } => {
                 let res = self.handle_register(request, conn_id);
@@ -361,7 +368,7 @@ impl ReplicationWorker {
         let keyspace_region_ids = self.merged_engine.get_keyspace_regions(keyspace_id);
         let raft = self.merged_engine.get_raft();
         for region_id in keyspace_region_ids {
-            Self::report_region_to_pd(&raft, &pd_client, region_id);
+            Self::report_region_to_pd(&raft, &pd_client, region_id, self.tx.clone());
         }
         let states = task_svc.get_states_mut();
         states
@@ -370,25 +377,41 @@ impl ReplicationWorker {
         self.merged_engine
             .set_keyspace_states(keyspace_id, states.marshal())
             .unwrap();
-        let client = self
-            .ctx
-            .pd
-            .get_security_mgr()
-            .http_client(hyper::Client::builder())
-            .unwrap();
+        let sec_mgr = self.ctx.pd.get_security_mgr();
+        let client = sec_mgr.http_client(hyper::Client::builder()).unwrap();
         let cdc_addr = states.cdc_addr.clone();
         self.cdc_addrs.insert(keyspace_id, cdc_addr.clone());
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            let new_cdc_task_uri = format!("http://{}/api/v2/changefeeds", &cdc_addr);
+            let new_cdc_task_uri = sec_mgr
+                .build_uri(format!("{}/api/v2/changefeeds", &cdc_addr))
+                .unwrap();
             let new_cdc_task_body = serde_json::to_string(&request).unwrap();
             info!(
                 "create new cdc task {} {}",
                 new_cdc_task_uri, new_cdc_task_body
             );
-            let res = dispatch_http_post(client, new_cdc_task_uri, new_cdc_task_body).await;
+            let res = dispatch_http_post_with_retry(
+                &client,
+                &new_cdc_task_uri,
+                &new_cdc_task_body,
+                DISPATCH_CDC_TIMEOUT,
+            )
+            .await;
             cb(res);
         });
+    }
+
+    fn handle_retry_report(&mut self, region_id: u64) {
+        let Some(keyspace_id) = self.try_get_keyspace_id(region_id) else {
+            return;
+        };
+        let Some(svc) = self.keyspaces.get_mut(&keyspace_id) else {
+            return;
+        };
+        let pd_client = svc.get_pd_client();
+        let raft = self.merged_engine.get_raft();
+        let sender = self.tx.clone();
+        Self::report_region_to_pd(&raft, &pd_client, region_id, sender);
     }
 
     fn handle_open_conn(&mut self, conn: Conn) {
@@ -571,6 +594,10 @@ impl ReplicationWorker {
         })
     }
 
+    fn try_get_keyspace_id(&self, region_id: u64) -> Option<u32> {
+        self.region_to_keyspace.get(&region_id).cloned()
+    }
+
     fn send_resolved_ts(&mut self) -> Result<()> {
         for task in self.keyspaces.values_mut() {
             task.get_resolver().resolve(self.last_update_time);
@@ -604,23 +631,50 @@ impl ReplicationWorker {
         if TimeStamp::physical_now() - self.last_update_time.physical() < 3000 {
             return Ok(());
         }
-        let _enter = self.ctx.fs.get_runtime().enter();
-        let new_timestamp = block_on(self.ctx.pd.get_tso()).unwrap();
-
-        let stores = native_br::common::get_all_stores_except_tiflash(self.ctx.pd.as_ref())?;
-        for store in stores {
-            self.update_store_wal(store)?;
-        }
+        let new_timestamp = self.update_stores_with_retry(UPDATE_STORES_TIMEOUT)?;
         self.merged_engine.sync_merged(&mut self.apply_ctx)?;
         self.apply_ctx.flush_observer();
         self.last_update_time = new_timestamp;
         Ok(())
     }
 
+    fn update_stores_with_retry(&mut self, timeout: Duration) -> Result<TimeStamp> {
+        let mut last_err: Option<Error> = None;
+        let start_time = Instant::now_coarse();
+        while start_time.saturating_elapsed() < timeout {
+            match self.update_stores() {
+                Ok(ts) => return Ok(ts),
+                Err(err) => {
+                    last_err = Some(err);
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+        Err(last_err.unwrap())
+    }
+
+    fn update_stores(&mut self) -> Result<TimeStamp> {
+        let _enter = self.ctx.fs.get_runtime().enter();
+        let stores = native_br::common::get_all_stores_except_tiflash(self.ctx.pd.as_ref())?;
+        let ts = block_on(self.ctx.pd.get_tso())?;
+        let mut errors = vec![];
+        for store in stores {
+            let store_id = store.id;
+            if let Err(err) = self.update_store_wal(store) {
+                warn!("failed to update store {}, err {:?}", store_id, err);
+                errors.push(err);
+            }
+        }
+        if errors.len() <= 1 {
+            return Ok(ts);
+        }
+        Err(errors.pop().unwrap())
+    }
+
     fn update_store_wal(&mut self, store: metapb::Store) -> Result<()> {
         let security_mgr = self.ctx.pd.get_security_mgr();
         let store_id = store.get_id();
-        let store_progress = self.merged_engine.get_store_progress(store_id).unwrap();
+        let store_progress = self.merged_engine.get_or_insert_store_progress(store_id);
         let mut epoch = store_progress.epoch;
         let mut start_off = store_progress.offset;
         loop {
@@ -660,14 +714,23 @@ impl ReplicationWorker {
         store_stat.set_capacity(100 * 1024 * 1024 * 1024);
         store_stat.set_used_size(50 * 1024 * 1024 * 1024);
         let resp = pd_client.store_heartbeat(store_stat, None, None);
+
+        let new_pd_clinet = pd_client.clone();
         tokio::spawn(async move {
             if let Err(err) = resp.await {
                 warn!("store heartbeat failed"; "err" => ?err);
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Self::report_store_to_pd(&new_pd_clinet, store_id);
             }
         });
     }
 
-    fn report_region_to_pd(raft: &RfEngine, pd_client: &Arc<dyn PdClient>, region_id: u64) {
+    fn report_region_to_pd(
+        raft: &RfEngine,
+        pd_client: &Arc<dyn PdClient>,
+        region_id: u64,
+        sender: Sender<CdcMsg>,
+    ) {
         if raft.get_truncated_index(region_id) == Some(TRUNCATE_ALL_INDEX) {
             // region has been merged.
             return;
@@ -687,6 +750,8 @@ impl ReplicationWorker {
         tokio::spawn(async move {
             if let Err(err) = resp.await {
                 warn!("region heartbeat failed"; "err" => ?err);
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                let _ = sender.send(CdcMsg::RetryReportRegion { region_id });
             }
         });
     }
@@ -858,11 +923,16 @@ impl ReplicationWorker {
         let keyspace_id = self.get_keyspace_id(region_id);
         let task_ctx = self.keyspaces.get(&keyspace_id).unwrap();
         let pd_client = task_ctx.get_pd_client();
-        Self::report_region_to_pd(&raft, &pd_client, region_id);
+        Self::report_region_to_pd(&raft, &pd_client, region_id, self.tx.clone());
         if admin.has_splits() {
             let split = admin.get_splits();
             for req in split.get_requests() {
-                Self::report_region_to_pd(&raft, &pd_client, req.get_new_region_id());
+                Self::report_region_to_pd(
+                    &raft,
+                    &pd_client,
+                    req.get_new_region_id(),
+                    self.tx.clone(),
+                );
             }
         }
         if let Some(region_requests) = self.region_requests.get_mut(&region_id) {
@@ -894,11 +964,33 @@ impl ReplicationWorker {
     }
 }
 
-async fn dispatch_http_post(client: HttpClient, url: String, body: String) -> Result<()> {
+async fn dispatch_http_post_with_retry(
+    client: &HttpClient,
+    uri: &Uri,
+    body: &str,
+    timeout: Duration,
+) -> Result<()> {
+    let mut last_err: Option<Error> = None;
+    let start_time = Instant::now_coarse();
+    while start_time.saturating_elapsed() < timeout {
+        match dispatch_http_post(client, uri, body).await {
+            Ok(_) => {
+                return Ok(());
+            }
+            Err(err) => {
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+    Err(last_err.unwrap())
+}
+
+async fn dispatch_http_post(client: &HttpClient, uri: &Uri, body: &str) -> Result<()> {
     let req = http::Request::builder()
-        .uri(url)
+        .uri(uri)
         .method("POST")
-        .body(body.into())
+        .body(body.to_string().into())
         .unwrap();
     let resp = client.request(req).await?;
     if !resp.status().is_success() {

@@ -253,7 +253,7 @@ impl ReplicationScheduler {
             .replace("/cdc/", "/");
         let cdc_addr = cdc_addr.unwrap();
         let new_uri = Uri::builder()
-            .scheme("http")
+            .scheme(uri.scheme().cloned().unwrap())
             .authority(cdc_addr.as_str())
             .path_and_query(new_path_query)
             .build()
@@ -287,12 +287,12 @@ impl ReplicationScheduler {
                     None
                 });
                 let (cb, fut) = paired_future_callback();
-                let res = self.sender.send(CdcMsg::NewTask {
+
+                self.schedule(CdcMsg::NewTask {
                     keyspace_id,
                     request: request.clone(),
                     cb,
                 });
-                info!("send change feed {:?}", res);
                 let res = fut.await.unwrap();
                 if let Err(err) = res {
                     return Self::error_response(
@@ -301,6 +301,7 @@ impl ReplicationScheduler {
                         "CDC:ErrCreateChangefeed",
                     );
                 }
+                // TODO: use response from CDC server.
                 let response = ChangefeedResponse {
                     admin_job_type: 0,
                     checkpoint_time: "0".to_string(),

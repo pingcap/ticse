@@ -26,7 +26,9 @@ use protobuf::Message;
 use raft_proto::{eraftpb, eraftpb::Entry};
 use rfenginepb::{ClusterBackupMeta, KeySpaceBackupMeta, StoreBackupMeta, StoreRaftLogBackupMeta};
 use tikv_util::{
-    error, info,
+    error,
+    errors::Context as _,
+    info,
     mpsc::{SendError, Sender},
     panic_mark_dfs_worker_file_exists,
     time::Instant,
@@ -234,7 +236,7 @@ impl RfEngineCore {
                         dir.to_owned(),
                         cfg.wal_chunk_target_file_size.0 as usize,
                         CompressionType::Lz4Compression,
-                        CompressionType::NoCompression,
+                        CompressionType::Lz4Compression,
                         dfs_conf.unwrap(),
                         cfg.rlog_cache_capacity.0 as usize,
                         cfg.rlog_cache_size_threshold.0 as usize,
