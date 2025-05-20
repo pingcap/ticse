@@ -1119,8 +1119,8 @@ mod tests {
             .search(&query_vector, 3, u64::MAX, None, None, false)
             .unwrap();
 
-        // each file returns 3， total is 9, remains 5 after deduplicate.
-        assert_eq!(items.len(), 5);
+        // each file returns 3, total is 9, truncated to 3.
+        assert_eq!(items.len(), 3);
         items.sort_by(|a, b| a.distance.total_cmp(&b.distance));
         assert_eq!(items[0].value, vec![50.0f32, 150.0f32, 250.0f32]);
         assert_eq!(items[0].version, 2);
