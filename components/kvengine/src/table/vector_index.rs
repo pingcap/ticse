@@ -174,7 +174,7 @@ impl VectorIndex {
         }
 
         // Filter the results by the start_handle and end_handle.
-        if let Some(mut start_handle) = start_handle {
+        if let Some(start_handle) = start_handle {
             let mut i = 0;
             while i < results.len() {
                 let mut handle = results[i].handle.as_slice();
@@ -184,6 +184,7 @@ impl VectorIndex {
                         continue;
                     }
                 } else {
+                    let mut start_handle = start_handle;
                     let start_int_handle = start_handle.get_i64_le();
                     let end_int_handle = end_handle.map(|mut h| h.get_i64_le());
                     let int_handle = handle.get_i64_le();
