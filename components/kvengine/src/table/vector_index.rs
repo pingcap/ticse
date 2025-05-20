@@ -815,8 +815,12 @@ impl VectorIndexBuilder {
         let mut opts = new_index_opts();
         opts.dimensions = dimension;
         opts.metric = match metric {
-            "l2" => usearch::MetricKind::L2sq,
-            "cosine" => usearch::MetricKind::Cos,
+            tidb_query_datatype::VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC_VAL_L2 => {
+                usearch::MetricKind::L2sq
+            }
+            tidb_query_datatype::VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC_VAL_COSINE => {
+                usearch::MetricKind::Cos
+            }
             _ => usearch::MetricKind::Cos,
         };
         let mut header = VectorIndexFileFooter::default();
@@ -1072,14 +1076,7 @@ mod tests {
                 }
             }
             let (items, _) = vec_idx
-                .search(
-                    &[50.0f32, 150.0f32, 250.0f32],
-                    3,
-                    u64::MAX,
-                    None,
-                    None,
-                    common_handle,
-                )
+                .search(&[50.0f32, 150.0f32, 250.0f32], 3, u64::MAX)
                 .unwrap();
             assert_eq!(items.len(), 3);
             assert_eq!(items[0].value, vec![50.0f32, 150.0f32, 250.0f32]);
