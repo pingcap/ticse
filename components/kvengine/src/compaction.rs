@@ -4816,6 +4816,7 @@ async fn update_vector_index(
         .get(VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC)
         .unwrap()
         .to_str_lossy();
+    info!("update vector index metric: {}", metric);
     let opts = dfs::Options::default()
         .with_type(FileType::Columnar)
         .with_shard(ctx.req.shard_id, ctx.req.shard_ver);

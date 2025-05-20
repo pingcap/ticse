@@ -159,14 +159,7 @@ impl VectorIndex {
         let mut results = vec![];
         let mut handles_dedup = HashSet::new();
         for file in &self.files {
-            let (items, deleted_handles) = file.search(
-                target,
-                count,
-                start_ts,
-                start_handle,
-                end_handle,
-                is_common_handle,
-            )?;
+            let (items, deleted_handles) = file.search(target, count, start_ts)?;
             // Add the deleted handles to the dedup set to avoid read the same handle in
             // next VectorIndexFile.
             handles_dedup.extend(deleted_handles);
@@ -179,6 +172,40 @@ impl VectorIndex {
                 results.push(item);
             }
         }
+
+        // Filter the results by the start_handle and end_handle.
+        if let Some(mut start_handle) = start_handle {
+            let mut i = 0;
+            while i < results.len() {
+                let mut handle = results[i].handle.as_slice();
+                if is_common_handle {
+                    if handle < start_handle || end_handle.map_or(false, |e| handle >= e) {
+                        results.swap_remove(i);
+                        continue;
+                    }
+                } else {
+                    let start_int_handle = start_handle.get_i64_le();
+                    let end_int_handle = end_handle.map(|mut h| h.get_i64_le());
+                    let int_handle = handle.get_i64_le();
+                    if int_handle < start_int_handle
+                        || end_int_handle.map_or(false, |e| int_handle >= e)
+                    {
+                        results.swap_remove(i);
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+        }
+
+        // Select n_th by distance.
+        if count < results.len() {
+            results
+                .select_nth_unstable_by(count, |a, b| a.distance.partial_cmp(&b.distance).unwrap());
+            results.truncate(count);
+        }
+
+        // Sort by handle.
         if is_common_handle {
             results.sort_by(|a, b| a.handle.cmp(&b.handle));
         } else {
@@ -225,7 +252,8 @@ impl Default for VectorIndexFileFooter {
         VectorIndexFileFooter {
             index_size: 0,
             props_size: 0,
-            format_ver: FORMAT_VERSION_V2,
+            // TODO: change to FORMAT_VERSION_V2 after all tikv-servers updated.
+            format_ver: FORMAT_VERSION,
             magic_number: MAGIC_NUMBER,
         }
     }
@@ -481,9 +509,6 @@ impl VectorIndexFile {
         target: &[f32],
         count: usize,
         start_ts: u64,
-        start_handle: Option<&[u8]>,
-        end_handle: Option<&[u8]>,
-        is_common_handle: bool,
     ) -> Result<(Vec<VectorItem>, Vec<Vec<u8>>)> {
         let versions = self.get_versions();
         let mut results = vec![];
@@ -493,7 +518,7 @@ impl VectorIndexFile {
         let matches = self
             .index
             .filtered_search(target, count, |key| {
-                let mut handle = self.get_handle(key);
+                let handle = self.get_handle(key);
                 let version = versions[key as usize];
                 if version > start_ts {
                     return false;
@@ -517,24 +542,6 @@ impl VectorIndexFile {
                         deleted_handles.push(handle.to_vec());
                     });
                     return false;
-                }
-
-                // Filter the handle if the start_handle and end_handle are provided.
-                if is_common_handle {
-                    if let Some(start_handle) = start_handle {
-                        if handle < start_handle || end_handle.map_or(false, |e| handle >= e) {
-                            return false;
-                        }
-                    }
-                } else if let Some(mut start_handle) = start_handle {
-                    let start_int_handle = start_handle.get_i64_le();
-                    let end_int_handle = end_handle.map(|mut h| h.get_i64_le());
-                    let int_handle = handle.get_i64_le();
-                    if int_handle < start_int_handle
-                        || end_int_handle.map_or(false, |e| int_handle >= e)
-                    {
-                        return false;
-                    }
                 }
                 true
             })
@@ -808,8 +815,12 @@ impl VectorIndexBuilder {
         let mut opts = new_index_opts();
         opts.dimensions = dimension;
         opts.metric = match metric {
-            "l2" => usearch::MetricKind::L2sq,
-            "cosine" => usearch::MetricKind::Cos,
+            tidb_query_datatype::VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC_VAL_L2 => {
+                usearch::MetricKind::L2sq
+            }
+            tidb_query_datatype::VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC_VAL_COSINE => {
+                usearch::MetricKind::Cos
+            }
             _ => usearch::MetricKind::Cos,
         };
         let mut header = VectorIndexFileFooter::default();
@@ -1065,14 +1076,7 @@ mod tests {
                 }
             }
             let (items, _) = vec_idx
-                .search(
-                    &[50.0f32, 150.0f32, 250.0f32],
-                    3,
-                    u64::MAX,
-                    None,
-                    None,
-                    common_handle,
-                )
+                .search(&[50.0f32, 150.0f32, 250.0f32], 3, u64::MAX)
                 .unwrap();
             assert_eq!(items.len(), 3);
             assert_eq!(items[0].value, vec![50.0f32, 150.0f32, 250.0f32]);
