@@ -175,28 +175,19 @@ impl VectorIndex {
 
         // Filter the results by the start_handle and end_handle.
         if let Some(start_handle) = start_handle {
-            let mut i = 0;
-            while i < results.len() {
-                let mut handle = results[i].handle.as_slice();
+            results.retain(|item| {
+                let mut handle = item.handle.as_slice();
                 if is_common_handle {
-                    if handle < start_handle || end_handle.map_or(false, |e| handle >= e) {
-                        results.swap_remove(i);
-                        continue;
-                    }
+                    handle >= start_handle && end_handle.map_or(true, |e| handle < e)
                 } else {
                     let mut start_handle = start_handle;
+                    let int_handle = handle.get_i64_le();
                     let start_int_handle = start_handle.get_i64_le();
                     let end_int_handle = end_handle.map(|mut h| h.get_i64_le());
-                    let int_handle = handle.get_i64_le();
-                    if int_handle < start_int_handle
-                        || end_int_handle.map_or(false, |e| int_handle >= e)
-                    {
-                        results.swap_remove(i);
-                        continue;
-                    }
+                    int_handle >= start_int_handle
+                        && end_int_handle.map_or(true, |e| int_handle < e)
                 }
-                i += 1;
-            }
+            });
         }
 
         // Select n_th by distance.
