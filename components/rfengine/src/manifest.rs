@@ -297,6 +297,13 @@ impl Manifest {
         }
     }
 
+    pub(crate) fn peer_rlog_files(&self) -> HashMap<u64, VecDeque<PeerFile>> {
+        self.peers
+            .iter()
+            .map(|(&peer_id, meta_files)| (peer_id, VecDeque::from(meta_files.files.clone())))
+            .collect()
+    }
+
     pub(crate) fn get_engine_id(&self) -> u64 {
         self.engine_id.load(Ordering::SeqCst)
     }
