@@ -1,6 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::HashMap,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -14,9 +15,8 @@ use kvproto::{metapb, pdpb};
 use pd_client::{pd_control::PdControl, Config, PdClient};
 use security::{GetSecurityManager, SecurityConfig, SecurityManager};
 use tikv_util::config::ReadableDuration;
-use url::Url;
-use std::collections::HashMap;
 use txn_types::GcState;
+use url::Url;
 
 use crate::{PdClientExt, TestPdClient};
 
