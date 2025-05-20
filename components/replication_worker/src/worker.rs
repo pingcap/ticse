@@ -17,7 +17,7 @@ use cdc::{CdcEvent, Conn, ConnId};
 use futures::executor::block_on;
 use grpcio::{ChannelBuilder, EnvBuilder, ServerBuilder};
 use grpcio_health::{create_health, HealthService, ServingStatus};
-use hyper::{http, StatusCode};
+use hyper::{http, StatusCode, Uri};
 use kvengine::{
     dfs::{Dfs, S3Fs},
     table::InnerKey,
@@ -343,16 +343,14 @@ impl ReplicationWorker {
         self.merged_engine
             .set_keyspace_states(keyspace_id, states.marshal())
             .unwrap();
-        let client = self
-            .ctx
-            .pd
-            .get_security_mgr()
-            .http_client(hyper::Client::builder())
-            .unwrap();
+        let sec_mgr = self.ctx.pd.get_security_mgr();
+        let client = sec_mgr.http_client(hyper::Client::builder()).unwrap();
         let cdc_addr = states.cdc_addr.clone();
         self.cdc_addrs.insert(keyspace_id, cdc_addr.clone());
         tokio::spawn(async move {
-            let new_cdc_task_uri = format!("http://{}/api/v2/changefeeds", &cdc_addr);
+            let new_cdc_task_uri = sec_mgr
+                .build_uri(format!("{}/api/v2/changefeeds", &cdc_addr))
+                .unwrap();
             let new_cdc_task_body = serde_json::to_string(&request).unwrap();
             info!(
                 "create new cdc task {} {}",
@@ -910,14 +908,14 @@ impl ReplicationWorker {
 
 async fn dispatch_http_post_with_retry(
     client: &HttpClient,
-    url: &str,
+    uri: &Uri,
     body: &str,
     timeout: Duration,
 ) -> Result<()> {
     let mut last_err: Option<Error> = None;
     let start_time = Instant::now_coarse();
     while start_time.saturating_elapsed() < timeout {
-        match dispatch_http_post(client, url, body).await {
+        match dispatch_http_post(client, uri, body).await {
             Ok(_) => {
                 return Ok(());
             }
@@ -930,9 +928,9 @@ async fn dispatch_http_post_with_retry(
     Err(last_err.unwrap())
 }
 
-async fn dispatch_http_post(client: &HttpClient, url: &str, body: &str) -> Result<()> {
+async fn dispatch_http_post(client: &HttpClient, uri: &Uri, body: &str) -> Result<()> {
     let req = http::Request::builder()
-        .uri(url)
+        .uri(uri)
         .method("POST")
         .body(body.to_string().into())
         .unwrap();

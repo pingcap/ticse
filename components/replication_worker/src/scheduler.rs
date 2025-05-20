@@ -218,7 +218,7 @@ impl ReplicationScheduler {
             .replace("/cdc/", "/");
         let cdc_addr = cdc_addr.unwrap();
         let new_uri = Uri::builder()
-            .scheme("http")
+            .scheme(uri.scheme().cloned().unwrap())
             .authority(cdc_addr.as_str())
             .path_and_query(new_path_query)
             .build()
