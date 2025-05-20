@@ -803,7 +803,9 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::Tick => self.on_tick(),
             StoreMsg::Start { store } => self.start(store),
             StoreMsg::StoreUnreachable { store_id } => self.on_store_unreachable(store_id),
-            StoreMsg::GenerateEngineChangeSet(cs) => self.on_generate_engine_meta_change(cs),
+            StoreMsg::GenerateEngineChangeSet(cs, cb) => {
+                self.on_generate_engine_meta_change(cs, cb)
+            }
             StoreMsg::RaftMessage(msg) => {
                 tikv_util::set_current_region_thread_local(msg.region_id);
                 self.on_raft_message(msg)
@@ -1224,13 +1226,13 @@ impl<'a> StoreMsgHandler<'a> {
         }
     }
 
-    fn on_generate_engine_meta_change(&self, change_set: kvenginepb::ChangeSet) {
+    fn on_generate_engine_meta_change(&self, change_set: kvenginepb::ChangeSet, cb: Callback) {
         debug!("store on generate engine meta change {:?}", &change_set);
         // GenerateEngineMetaChange message is first sent to store handler,
         // Then send it to the router to create a raft log then propose this log,
         // replicate to followers.
         let id = change_set.get_shard_id();
-        let peer_msg = PeerMsg::GenerateEngineChangeSet(change_set);
+        let peer_msg = PeerMsg::GenerateEngineChangeSet(change_set, cb);
         // If the region is not found, there is no need to handle the engine meta
         // change, so we can ignore not found error.
         self.ctx.global.router.send(id, peer_msg);
@@ -1958,26 +1960,6 @@ impl<'a> StoreMsgHandler<'a> {
             None => return,
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
-
-        if let Some(ref pending_merge_state) = peer_fsm.peer.pending_merge_state {
-            let pending_commit = pending_merge_state.get_commit();
-            // The `pending_merge_state` would be overwritten by a later prepare_merge.
-            // Check `commit` and skip `clear_merge_in_mem_data` for stale
-            // `on_rollback_merge`.
-            // See https://github.com/tidbcloud/cloud-storage-engine/issues/664.
-            if commit != 0 && pending_commit == commit {
-                peer_fsm.peer.clear_merge_in_mem_data();
-            } else {
-                info!("skip clear_merge_in_mem_data for stale on_rollback_merge";
-                    "tag" => peer_fsm.peer.tag(),
-                    "peer_id" => peer_fsm.peer_id(),
-                    "commit_index" => commit,
-                    "pending_commit" => pending_commit,
-                );
-                return;
-            }
-        }
-
         self.ctx.store_meta.set_region(
             region,
             &mut peer_fsm.peer,
