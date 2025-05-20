@@ -255,7 +255,11 @@ impl ChangeData for ReplicationService {
 
 impl Tikv for ReplicationService {
     fn kv_scan(&mut self, _ctx: RpcContext<'_>, req: ScanRequest, sink: UnarySink<ScanResponse>) {
-        debug_assert!(!req.reverse);
+        if req.reverse {
+            let status = RpcStatus::new(RpcStatusCode::INVALID_ARGUMENT);
+            sink.fail(status);
+            return;
+        }
         let mut resp = ScanResponse::default();
         let region_id = req.get_context().get_region_id();
         let region_version = req.get_context().get_region_epoch().get_version();
@@ -290,6 +294,7 @@ impl Tikv for ReplicationService {
             kv_pair.set_key(key[keyspace_prefix_len..].to_vec());
             let val = iter.val();
             if val.is_empty() {
+                iter.next();
                 continue;
             }
             kv_pair.set_value(val.to_vec());
