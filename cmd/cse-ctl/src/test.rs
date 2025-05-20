@@ -1,17 +1,18 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::HashSet,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::{Duration, Instant}, collections::HashSet,
+    time::{Duration, Instant},
 };
 
 use clap::{Args, Subcommand};
 use engine_traits::ObjectStorage;
 use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
-use tikv_util::{warn, error, info};
+use tikv_util::{error, info, warn};
 
 #[derive(Args)]
 pub struct TestArgs {
@@ -85,9 +86,9 @@ fn execute_s3_read_write(args: S3PermissionArgs) {
         config.dfs.prefix
     };
 
-    if !args.prefix.is_empty() && prefix != args.prefix{
+    if !args.prefix.is_empty() && prefix != args.prefix {
         error!("args prefix and env prefix are not match");
-        return
+        return;
     }
 
     let start_time = Instant::now();
@@ -105,14 +106,13 @@ fn execute_s3_read_write(args: S3PermissionArgs) {
 
         if args.read_only {
             info!("Start to list objects from {}", start_after);
-            let (files, _has_more) =
-                match s3fs.list_objects(start_after.as_str(), None, None) {
-                    Ok(result) => result,
-                    Err(err) => {
-                        error!("Failed to list objects: {:?}", err);
-                        break;
-                    }
-                };
+            let (files, _has_more) = match s3fs.list_objects(start_after.as_str(), None, None) {
+                Ok(result) => result,
+                Err(err) => {
+                    error!("Failed to list objects: {:?}", err);
+                    break;
+                }
+            };
 
             info!("Listed {} files", files.len());
             if files.is_empty() {
@@ -138,18 +138,10 @@ fn execute_s3_read_write(args: S3PermissionArgs) {
             if counter > 10 {
                 counter = 0
             }
-            let key = format!(
-                "{}/test_{}.txt",
-                prefix,
-                counter
-            );
+            let key = format!("{}/test_{}.txt", prefix, counter);
             let content = bytes::Bytes::from(format!("test content #{}", counter));
 
-            match runtime.block_on(s3fs.put_object(
-                key.clone(),
-                content.clone(),
-                key.clone(),
-            )) {
+            match runtime.block_on(s3fs.put_object(key.clone(), content.clone(), key.clone())) {
                 Ok(_) => {
                     info!("Uploaded object: {}", key);
                     to_be_cleanup.insert(key.clone());
