@@ -500,7 +500,7 @@ mod tests {
                     let actual: Vec<_> = result
                         .unwrap()
                         .iter()
-                        .map(|(r, pf)| (r.start, r.end, pf.clone()))
+                        .map(|(r, pf)| (r.start, r.end, *pf))
                         .collect();
                     assert_eq!(actual, ranges, "{}", desc);
                 }

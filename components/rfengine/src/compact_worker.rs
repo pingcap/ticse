@@ -858,7 +858,7 @@ impl RlogHeader {
 /// - `start_index`: start index of the target range (inclusive)
 /// - `end_index`: end index of the target range (inclusive)
 pub(crate) fn fetch_entries_from_rlog(
-    dir: &PathBuf,
+    dir: &Path,
     peer_id: u64,
     file_first_idx: u64,
     file_last_idx: u64,
@@ -1500,7 +1500,7 @@ mod tests {
             (9, 21, Err(())),
         ] {
             let result = fetch_entries_from_rlog(
-                &tmp_path.to_path_buf(),
+                tmp_path,
                 peer_id,
                 raft_log_file.first_index,
                 raft_log_file.last_index,
@@ -1518,7 +1518,7 @@ mod tests {
                     }
                 }
                 Err(_) => {
-                    assert!(result.is_err());
+                    result.unwrap_err();
                 }
             }
         }
