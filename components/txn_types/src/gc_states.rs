@@ -1,7 +1,8 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 
+use collections::HashMap;
 use kvproto::pdpb;
 use tikv_util::time::Instant;
 
@@ -67,6 +68,17 @@ pub struct GcState {
 }
 
 impl GcState {
+    pub fn default(keyspace_id: u32) -> Self {
+        Self {
+            keyspace_id,
+            is_keyspace_level_gc: keyspace_id != NULL_KEYSPACE_ID,
+            gc_safe_point: TimeStamp::zero(),
+            txn_safe_point: TimeStamp::zero(),
+            gc_barriers: vec![],
+            fetched_start_time: Instant::now_coarse(),
+        }
+    }
+
     pub fn new(
         keyspace_id: u32,
         is_keyspace_level_gc: bool,

@@ -13,7 +13,7 @@ use std::{
     },
     time::{Duration, SystemTime},
 };
-use std::io::ErrorKind::TimedOut;
+
 use cloud_encryption::KeyspaceEncryptionConfig;
 use collections::{HashMap, HashMapEntry, HashSet};
 use fail::fail_point;
@@ -49,7 +49,7 @@ use tikv_util::{
     Either, HandyRwLock,
 };
 use tokio_timer::timer::Handle;
-use txn_types::{GcState, TimeStamp, TSO_PHYSICAL_SHIFT_BITS};
+use txn_types::{GcState, TimeStamp, NULL_KEYSPACE_ID, TSO_PHYSICAL_SHIFT_BITS};
 
 use super::*;
 
@@ -406,6 +406,7 @@ struct PdCluster {
     gc_safe_point: u64,
     gc_service_safe_points: HashMap<String, GcServiceSafePoint>,
     min_resolved_ts: u64,
+    keyspace_info_provider: Option<Arc<dyn KeyspaceInfoProvider>>,
     keyspace_gc_states: HashMap<u32, GcState>,
 
     replication_status: Option<ReplicationStatus>,
@@ -448,6 +449,7 @@ impl PdCluster {
 
             gc_safe_point: 0,
             gc_service_safe_points: HashMap::default(),
+            keyspace_info_provider: None,
             keyspace_gc_states: HashMap::default(),
             min_resolved_ts: 0,
             replication_status: None,
@@ -864,20 +866,90 @@ impl PdCluster {
         self.gc_safe_point
     }
 
-    fn get_keyspace_gc_states_map(&self) -> HashMap<u32, GcState> {
-        self.keyspace_gc_states.clone()
+    fn set_keyspace_info_provider(
+        &mut self,
+        keyspace_info_provider: Option<Arc<dyn KeyspaceInfoProvider>>,
+    ) {
+        self.keyspace_info_provider = keyspace_info_provider;
     }
 
-    fn advance_gc_safe_point(&mut self, keyspace_id: u32, target: TimeStamp) -> Result<(TimeStamp, TimeStamp)> {
-        let target = TimeStamp::from(target);
-        let state = self.keyspace_gc_states.entry(keyspace_id).or_insert_with(|| GcState::new(
-            keyspace_id,
-            true,
-            0.into(),
-            0.into(),
-            Vec::new(),
-            Instant::now(),
-        ));
+    fn get_all_keyspaces(&self) -> HashMap<u32, KeyspaceInfo> {
+        match &self.keyspace_info_provider {
+            Some(p) => p.get_all_keyspaces(),
+            None => HashMap::from_iter(std::iter::once((
+                NULL_KEYSPACE_ID,
+                KeyspaceInfo {
+                    id: NULL_KEYSPACE_ID,
+                    name: "".into(),
+                    keyspace_level_gc_enabled: false,
+                    is_active: true,
+                },
+            ))),
+        }
+    }
+
+    fn get_keyspace_info(&self, keyspace_id: u32) -> Option<KeyspaceInfo> {
+        match &self.keyspace_info_provider {
+            Some(p) => p.get_keyspace_info(keyspace_id),
+            None => {
+                if keyspace_id == NULL_KEYSPACE_ID {
+                    Some(KeyspaceInfo {
+                        id: NULL_KEYSPACE_ID,
+                        name: "".into(),
+                        keyspace_level_gc_enabled: false,
+                        is_active: true,
+                    })
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn mut_gc_state(&mut self, keyspace_id: u32) -> Result<&mut GcState> {
+        if let Some(keyspace_info) = self.get_keyspace_info(keyspace_id) {
+            if !keyspace_info.is_active {
+                return Err(Error::Other(
+                    format!(
+                        "keyspace {} (\"{}\") is not in an active state",
+                        keyspace_id, keyspace_info.name
+                    )
+                    .into(),
+                ));
+            }
+        } else {
+            return Err(Error::Other(
+                format!("keyspace id {} not found", keyspace_id).into(),
+            ));
+        }
+
+        Ok(self
+            .keyspace_gc_states
+            .entry(keyspace_id)
+            .or_insert_with(|| GcState::default(keyspace_id)))
+    }
+
+    fn advance_txn_safe_point(
+        &mut self,
+        keyspace_id: u32,
+        target: TimeStamp,
+    ) -> Result<(TimeStamp, TimeStamp)> {
+        // TODO: Check GC barriers which is not yet implement here.
+        let state = self.mut_gc_state(keyspace_id)?;
+        let (old_txn_safe_point, new_txn_safe_point) = (state.txn_safe_point, target);
+        if target < state.txn_safe_point {
+            return Err(Error::Other("decreasing txn safe point".into()));
+        }
+        state.txn_safe_point = new_txn_safe_point;
+        Ok((old_txn_safe_point, new_txn_safe_point))
+    }
+
+    fn advance_gc_safe_point(
+        &mut self,
+        keyspace_id: u32,
+        target: TimeStamp,
+    ) -> Result<(TimeStamp, TimeStamp)> {
+        let state = self.mut_gc_state(keyspace_id)?;
 
         let (old_gc_safe_point, new_gc_safe_point) = (state.gc_safe_point, target);
         if target < old_gc_safe_point {
@@ -886,8 +958,20 @@ impl PdCluster {
         if target > state.txn_safe_point {
             return Err(Error::Other("gc safe point exceeds txn safe point".into()));
         }
-        state.gc_safe_point = TimeStamp::from(target);
+        state.gc_safe_point = target;
         Ok((old_gc_safe_point, new_gc_safe_point))
+    }
+
+    fn get_all_keyspace_gc_states(&self) -> HashMap<u32, GcState> {
+        let keyspaces = self.get_all_keyspaces();
+        let mut keyspace_gc_states = self.keyspace_gc_states.clone();
+        keyspace_gc_states.retain(|id, _| keyspaces.get(id).map_or(false, |v| v.is_active));
+        for (id, keyspace_info) in keyspaces {
+            if keyspace_info.is_active && !keyspace_gc_states.contains_key(&id) {
+                keyspace_gc_states.insert(id, GcState::default(id));
+            }
+        }
+        keyspace_gc_states
     }
 
     fn update_gc_service_safe_point(
@@ -1460,14 +1544,6 @@ impl TestPdClient {
         self.cluster.rl().get_gc_service_safe_points()
     }
 
-    pub fn advance_gc_safe_point(&self, keyspace_id: u32, target: TimeStamp) -> Result<(TimeStamp, TimeStamp)> {
-        self.cluster.wl().advance_gc_safe_point(keyspace_id, target)
-    }
-
-    pub fn get_all_keyspaces_gc_states(&self) -> HashMap<u32, GcState> {
-        self.cluster.rl().get_keyspace_gc_states_map()
-    }
-
     pub fn get_min_resolved_ts(&self) -> u64 {
         self.cluster.rl().get_min_resolved_ts()
     }
@@ -1532,6 +1608,10 @@ impl TestPdClient {
                 panic!("region {} not found", region_id);
             });
         Box::pin(ok(region))
+    }
+    
+    pub(crate) fn set_keyspace_info_provider(&self, keyspace_info_provider: Option<Arc<dyn KeyspaceInfoProvider>>) {
+        self.cluster.wl().set_keyspace_info_provider(keyspace_info_provider);
     }
 }
 
@@ -1953,9 +2033,45 @@ impl PdClient for TestPdClient {
         Box::pin(ok(safe_point))
     }
 
-    // fn get_gc_state_manager(&self) -> PdFuture<> {
+    fn advance_txn_safe_point(
+        &self,
+        keyspace_id: u32,
+        target: TimeStamp,
+    ) -> PdFuture<(TimeStamp, TimeStamp)> {
+        if let Err(e) = self.check_bootstrap() {
+            return Box::pin(err(e));
+        }
+        Box::pin(ready(
+            self.cluster
+                .wl()
+                .advance_txn_safe_point(keyspace_id, target),
+        ))
+    }
 
-    // }
+    fn advance_gc_safe_point(
+        &self,
+        keyspace_id: u32,
+        target: TimeStamp,
+    ) -> PdFuture<(TimeStamp, TimeStamp)> {
+        if let Err(e) = self.check_bootstrap() {
+            return Box::pin(err(e));
+        }
+        Box::pin(ready(
+            self.cluster.wl().advance_gc_safe_point(keyspace_id, target),
+        ))
+    }
+
+    fn get_all_keyspaces_gc_states(&self) -> PdFuture<txn_types::ClusterGcStates> {
+        if let Err(e) = self.check_bootstrap() {
+            return Box::pin(err(e));
+        }
+        let req_start_time = Instant::now();
+        let keyspace_gc_states = self.cluster.rl().get_all_keyspace_gc_states();
+        Box::pin(ok(txn_types::ClusterGcStates::new(
+            keyspace_gc_states,
+            req_start_time,
+        )))
+    }
 
     fn get_store_stats_async(&self, store_id: u64) -> BoxFuture<'_, Result<pdpb::StoreStats>> {
         let cluster = self.cluster.rl();
@@ -2043,7 +2159,6 @@ impl PdClient for TestPdClient {
         block_on(self.get_tso())
     }
 
-    // Deprecated
     fn update_service_safe_point(
         &self,
         name: String,
@@ -2237,6 +2352,37 @@ impl PdClientExt for TestPdClient {
     }
 }
 
+/// The abstract keyspace info decoupled with the actual implementation of
+/// KeyspaceMeta.
+#[derive(Debug, Clone)]
+pub struct KeyspaceInfo {
+    pub id: u32,
+    pub name: String,
+    pub keyspace_level_gc_enabled: bool,
+    /// Marks whether this keyspace is in an active (enabled) state. Set to
+    /// false when the keyspace is being deleted (archived), disabled, etc.
+    pub is_active: bool,
+}
+
+/// The abstract source of keyspace information.
+pub trait KeyspaceInfoProvider: Send + Sync {
+    /// Returns a map of all keyspaces in the cluster. The implementation should
+    /// guarantee that there always exist a *null keyspace* such that:
+    ///
+    /// - id == [`NULL_KEYSPACE_ID`]
+    /// - name is empty
+    /// - keyspace_level_gc_enabled is false
+    /// - is_active is true
+    ///
+    /// It's also guaranteed that the `id` field of each [`KeyspaceInfo`] always
+    /// matches the key of the map.
+    fn get_all_keyspaces(&self) -> HashMap<u32, KeyspaceInfo>;
+
+    fn get_keyspace_info(&self, keyspace_id: u32) -> Option<KeyspaceInfo> {
+        self.get_all_keyspaces().get(&keyspace_id).cloned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2360,7 +2506,7 @@ mod tests {
     // fn test_get_all_keyspaces_gc_states() {
     //     let pd_client = TestPdClient::new(1, false);
     //     pd_client.set_bootstrap(true);
-    // 
+    //
     //     pd_client.advance_gc_safe_point(0, 1000);
     //     let h = pd_client.get_all_keyspaces_gc_states();
     //     assert_eq!(h.get(&0).unwrap().gc_safe_point.into_inner(), 1000);

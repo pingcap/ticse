@@ -8282,6 +8282,7 @@ dependencies = [
  "cloud_server",
  "cloud_worker",
  "codec",
+ "collections",
  "crc32c",
  "crc32fast",
  "dashmap 4.0.2",

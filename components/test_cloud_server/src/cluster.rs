@@ -130,6 +130,8 @@ impl ServerCluster {
             .prefix("cluster_")
             .tempdir()
             .unwrap();
+        let keyspace_manager = KeyspaceManager::default();
+        pd_wrapper.set_keyspace_info_provider_for_mock_pd(Some(Arc::new(keyspace_manager.clone())));
         let pd_client = pd_wrapper.client();
         let nodes_count = nodes.len();
         let mut cluster = Self {
@@ -144,7 +146,7 @@ impl ServerCluster {
             ref_store: Arc::new(Mutex::new(RefStore::default())),
             schedule_lock: Arc::new(DashMap::new()),
             confs: Default::default(),
-            keyspace_manager: Default::default(),
+            keyspace_manager,
             nodes_count,
             tikv_worker_configs: Default::default(),
             tikv_workers: Default::default(),

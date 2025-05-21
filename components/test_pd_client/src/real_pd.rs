@@ -1,7 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::HashMap,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -15,10 +14,9 @@ use kvproto::{metapb, pdpb};
 use pd_client::{pd_control::PdControl, Config, PdClient};
 use security::{GetSecurityManager, SecurityConfig, SecurityManager};
 use tikv_util::config::ReadableDuration;
-use txn_types::GcState;
 use url::Url;
 
-use crate::{PdClientExt, TestPdClient};
+use crate::{KeyspaceInfoProvider, PdClientExt, TestPdClient};
 
 const SCAN_REGION_BATCH_SIZE: usize = 256;
 
@@ -224,6 +222,12 @@ impl PdWrapper {
         match self {
             PdWrapper::Test(_) => unimplemented!("test PD does not support PD control interfaces"),
             PdWrapper::Real(c) => c.get_pd_control(),
+        }
+    }
+    
+    pub fn set_keyspace_info_provider_for_mock_pd(&self, keyspace_info_provider: Option<Arc<dyn KeyspaceInfoProvider>>) {
+        if let Self::Test(test_pd) = self {
+            test_pd.client.set_keyspace_info_provider(keyspace_info_provider)
         }
     }
 }
