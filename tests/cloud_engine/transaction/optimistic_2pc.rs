@@ -2,25 +2,14 @@
 
 use std::{thread, time::Duration};
 
-use kvproto::kvrpcpb::Op;
 use test_cloud_server::{
     client::{ClusterClient, Error, TxnMutations},
-    util::Mutation,
     ServerCluster,
 };
 use txn_types::{LockType, TimeStamp, WriteType};
 
-use super::helper::{must_locked_with_properties, must_unlocked, must_written_with_properties};
+use super::helper::*;
 use crate::{alloc_node_id_vec, i_to_key, i_to_val};
-
-// Helper to create a Put mutation
-fn new_put_mutation(key: Vec<u8>, value: Vec<u8>) -> Mutation {
-    Mutation {
-        key: key.into(),
-        value: value.into(),
-        op: Op::Put,
-    }
-}
 
 // Helper to set an initial value for a key and verify it
 fn setup_initial_value(
@@ -31,7 +20,7 @@ fn setup_initial_value(
     let start_ts_init = client.get_ts();
     let init_mutations_vec = vec![new_put_mutation(key.to_vec(), value)];
     let commit_ts_init = client
-        .prewrite_and_commit(start_ts_init, &init_mutations_vec)
+        .prewrite_and_commit(start_ts_init, &init_mutations_vec, TimeStamp::zero())
         .expect("Initial prewrite_and_commit failed");
     must_written_with_properties(client, key, start_ts_init, commit_ts_init, WriteType::Put);
     (start_ts_init, commit_ts_init)
@@ -89,7 +78,7 @@ fn test_opt_commit_single_existing_key_overwrite() {
     let start_ts_init = client.get_ts();
     let init_mutations_vec = vec![new_put_mutation(k1.clone(), v_old.clone())];
     let commit_ts_init = client
-        .prewrite_and_commit(start_ts_init, &init_mutations_vec)
+        .prewrite_and_commit(start_ts_init, &init_mutations_vec, TimeStamp::zero())
         .expect("Initial prewrite_and_commit failed");
     must_written_with_properties(
         &mut client,
@@ -232,6 +221,7 @@ fn test_opt_write_conflict_key_locked_by_uncommitted_opt_txn() {
         start_ts1,
         false,
         3000,
+        TimeStamp::zero(),
     );
 
     // Assert
@@ -271,7 +261,7 @@ fn test_opt_write_conflict_during_prewrite_check() {
     let start_ts_init = client.get_ts();
     let init_mutations_vec = vec![new_put_mutation(k1.clone(), v_old.clone())];
     let commit_ts_init = client
-        .prewrite_and_commit(start_ts_init, &init_mutations_vec)
+        .prewrite_and_commit(start_ts_init, &init_mutations_vec, TimeStamp::zero())
         .expect("Initial prewrite_and_commit failed");
     must_written_with_properties(
         &mut client,
@@ -293,7 +283,7 @@ fn test_opt_write_conflict_during_prewrite_check() {
     );
     let muts_other_vec = vec![new_put_mutation(k1.clone(), v_t_other.clone())];
     let commit_ts_other = client
-        .prewrite_and_commit(start_ts_other, &muts_other_vec)
+        .prewrite_and_commit(start_ts_other, &muts_other_vec, TimeStamp::zero())
         .expect("T_other prewrite_and_commit failed");
     must_written_with_properties(
         &mut client,
@@ -396,6 +386,7 @@ fn test_opt_rollback_lock_cleaned_by_other_txn_access() {
             start_ts_t1,
             false,
             1, // 1ms TTL
+            TimeStamp::zero(),
         )
         .expect("T1 prewrite failed");
 

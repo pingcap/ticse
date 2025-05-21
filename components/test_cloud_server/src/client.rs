@@ -269,6 +269,13 @@ impl Clone for ClusterClient {
     }
 }
 
+// TODO: current implementation serves two different levels of tests:
+// 1. Tests which assumes the client contains client-side transaction logic.
+//    Users are transaction users.
+// 2. Tests which assumes the client a simple RPC client of tikv-server. Users
+//    are the client-side of the transaction protocol.
+// We should separate the two levels of tests and have different client
+// implementations for them.
 impl ClusterClient {
     pub fn pd_client(&self) -> Arc<dyn PdClient> {
         self.pd_client.clone() as Arc<dyn PdClient>
@@ -404,7 +411,7 @@ impl ClusterClient {
             mutations.push(m)
         }
         if let Some(gen_index) = options.gen_index {
-            let index_kv = gen_index(start_ts.into_inner(), &mutations);
+            let index_kv = gen_index(start_ts.into_inner(), &mut mutations);
             for (key, value) in index_kv {
                 mutations.push(Mutation {
                     op: Op::Put,
@@ -458,6 +465,7 @@ impl ClusterClient {
         &mut self,
         start_ts: TimeStamp,
         mutations_slice: &[Mutation],
+        for_update_ts: TimeStamp,
     ) -> Result<TimeStamp> {
         assert!(
             !mutations_slice.is_empty(),
@@ -467,11 +475,14 @@ impl ClusterClient {
         let secondaries = self.async_commit.then(|| txn_muts.secondaries());
 
         // Prewrite
-        self.kv_prewrite_with_retry(
+        self.kv_prewrite_with_retry_opt(
             txn_muts.primary(),
             secondaries.as_ref(),
             txn_muts.clone(),
             start_ts,
+            true,
+            3000,
+            for_update_ts,
         )?;
 
         // Commit
@@ -525,7 +536,7 @@ impl ClusterClient {
         muts: TxnMutations,
         ts: TimeStamp,
     ) -> Result<()> {
-        self.kv_prewrite_with_retry_opt(pk, secondaries, muts, ts, true, 3000)
+        self.kv_prewrite_with_retry_opt(pk, secondaries, muts, ts, true, 3000, TimeStamp::zero())
     }
 
     pub fn kv_prewrite_with_retry_opt(
@@ -536,6 +547,7 @@ impl ClusterClient {
         ts: TimeStamp,
         resolve_locks: bool,
         ttl: u64,
+        for_update_ts: TimeStamp,
     ) -> Result<()> {
         // Don't use muts.primary() for pk & muts.secondaries() for secondary keys, as
         // `kv_prewrite` will recursively be invoked in `kv_prewrite_single_region`.
@@ -549,6 +561,7 @@ impl ClusterClient {
                 ts,
                 resolve_locks,
                 ttl,
+                for_update_ts,
             )?;
         }
         Ok(())
@@ -563,6 +576,7 @@ impl ClusterClient {
         ts: TimeStamp,
         resolve_locks: bool,
         ttl: u64,
+        for_update_ts: TimeStamp,
     ) -> Result<()> {
         let region_id = id_ver.id();
         let mut errors: Vec<(ShardTag, Error)> = vec![];
@@ -587,6 +601,13 @@ impl ClusterClient {
             prewrite_req.lock_ttl = ttl;
             prewrite_req.min_commit_ts = prewrite_req.start_version + 1;
             prewrite_req.use_async_commit = self.async_commit;
+            if for_update_ts.into_inner() > 0 {
+                prewrite_req.set_for_update_ts(for_update_ts.into_inner());
+                prewrite_req.set_pessimistic_actions(vec![
+                    kvrpcpb::PrewriteRequestPessimisticAction::DoPessimisticCheck;
+                    prewrite_req.mutations.len()
+                ]);
+            }
             if let Some(secondary_keys) = secondary_keys {
                 if muts.primary() == pk {
                     prewrite_req.set_secondaries(
@@ -2003,6 +2024,153 @@ impl ClusterClient {
             log_wrappers::hex_encode_upper(key),
             store_id_errors
         ))
+    }
+    pub fn kv_pessimistic_lock(
+        &mut self,
+        mutations: Vec<Mutation>,
+        primary_key: Bytes,
+        start_ts: TimeStamp,
+        lock_ttl: u64,
+        for_update_ts: TimeStamp,
+        wait_timeout: Option<i64>,
+    ) -> Result<(
+        Vec<kvrpcpb::PessimisticLockKeyResult>,
+        Vec<kvrpcpb::KeyError>,
+    )> {
+        if mutations.is_empty() {
+            return Err(Error::Other(box_err!(
+                "Empty mutations for pessimistic lock"
+            )));
+        }
+
+        let grouped_mutations = self.group_mutations_by_region(mutations);
+
+        let mut all_results: Vec<kvrpcpb::PessimisticLockKeyResult> = Vec::new();
+        let mut all_key_errors: Vec<kvrpcpb::KeyError> = Vec::new();
+
+        for (id_ver, muts_in_region) in grouped_mutations {
+            match self.kv_pessimistic_lock_single_region_with_retry(
+                id_ver,
+                muts_in_region,
+                &primary_key,
+                start_ts,
+                lock_ttl,
+                for_update_ts,
+                wait_timeout,
+            ) {
+                Ok(resp) => {
+                    all_results.extend(resp.get_results().iter().cloned());
+                    all_key_errors.extend(resp.get_errors().iter().cloned());
+                }
+                Err(Error::RegionError(region_err)) => {
+                    if self.handle_region_epoch_not_match_or_not_found(&region_err) {
+                        error!(
+                            "Pessimistic lock for region {:?} failed due to epoch/not_found: {:?}",
+                            id_ver, region_err
+                        );
+                        return Err(Error::RegionError(region_err));
+                    } else {
+                        error!(
+                            "Pessimistic lock for region {:?} failed with unhandled region error: {:?}",
+                            id_ver, region_err
+                        );
+                        return Err(Error::RegionError(region_err));
+                    }
+                }
+                Err(e) => {
+                    error!(
+                        "Pessimistic lock for region {:?} failed with error: {:?}",
+                        id_ver, e
+                    );
+                    return Err(e);
+                }
+            }
+        }
+
+        Ok((all_results, all_key_errors))
+    }
+
+    fn kv_pessimistic_lock_single_region_with_retry(
+        &mut self,
+        id_ver: RegionIdVer,
+        mutations_in_region: Vec<Mutation>,
+        primary_key: &Bytes,
+        start_ts: TimeStamp,
+        lock_ttl: u64,
+        for_update_ts: TimeStamp,
+        wait_timeout: Option<i64>,
+    ) -> Result<kvrpcpb::PessimisticLockResponse> {
+        let region_id = id_ver.id();
+        let mut last_err: Option<Error> = None;
+        let start_time = Instant::now();
+        let timeout = Duration::from_secs(15);
+
+        let representative_key = if mutations_in_region.is_empty() {
+            return Err(Error::Other(box_err!(
+                "Empty mutations for single region pessimistic lock"
+            )));
+        } else {
+            mutations_in_region[0].get_key()
+        };
+
+        while start_time.saturating_elapsed() < timeout {
+            let ctx = self
+                .new_rpc_ctx(region_id, representative_key)
+                .filter(|x| x.get_region_epoch().get_version() == id_ver.ver());
+
+            if ctx.is_none() {
+                return Err(Error::RpcContext(region_id));
+            }
+            let ctx = ctx.unwrap();
+            let tag = Self::tag_from_ctx(&ctx);
+            let store_id = ctx.get_peer().get_store_id();
+            let kv_client = self.get_kv_client(store_id);
+
+            let mut req = kvrpcpb::PessimisticLockRequest::default();
+            req.set_context(ctx.clone());
+            req.set_mutations(mutations_in_region.iter().map(|m| m.into()).collect());
+            req.set_primary_lock(primary_key.to_vec());
+            req.set_start_version(start_ts.into_inner());
+            req.set_lock_ttl(lock_ttl);
+            req.set_for_update_ts(for_update_ts.into_inner());
+            if let Some(wt) = wait_timeout {
+                req.set_wait_timeout(wt);
+            }
+            // req.set_return_values(return_values);
+            // req.set_min_commit_ts(min_commit_ts.into_inner());
+            req.set_wake_up_mode(kvrpcpb::PessimisticLockWakeUpMode::WakeUpModeNormal);
+
+            debug!("{} pessimistic_lock {:?}", tag, req);
+            let result = kv_client.kv_pessimistic_lock(&req);
+
+            match result {
+                Ok(mut resp) => {
+                    if resp.has_region_error() {
+                        let region_err = resp.take_region_error();
+                        if self.handle_retryable_error(&tag, &region_err) {
+                            last_err = Some(Error::RegionError(region_err));
+                            continue;
+                        }
+                        if self.handle_region_epoch_not_match_or_not_found(&region_err) {
+                            return Err(Error::RegionError(region_err));
+                        }
+                        return Err(Error::RegionError(region_err));
+                    }
+                    return Ok(resp);
+                }
+                Err(err) => {
+                    error!("{} pessimistic_lock grpc error: {:?}", tag, err);
+                    last_err = Some(err.into());
+                    self.update_cache_by_id(region_id, None);
+                    sleep(Duration::from_millis(100));
+                }
+            }
+        }
+        error!(
+            "{} pessimistic_lock timed out or failed: {:?}",
+            region_id, last_err
+        );
+        Err(last_err.unwrap_or_else(|| Error::Other(box_err!("pessimistic_lock timeout"))))
     }
 }
 

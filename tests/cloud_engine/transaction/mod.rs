@@ -4,6 +4,7 @@ mod commit;
 mod helper;
 mod ia;
 mod optimistic_2pc;
+mod pessimistic;
 mod resolve_lock;
 mod txn_file;
 
