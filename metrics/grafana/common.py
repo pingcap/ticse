@@ -222,8 +222,7 @@ def expr_aggr(
         by_labels=by_labels,
         label_selectors=label_selectors,
     )
-    if skip_default_instance:
-        expr.skip_default_instance = True
+    expr.skip_default_instance = skip_default_instance
     return expr
 
 
@@ -363,8 +362,7 @@ def expr_aggr_func(
         label_selectors=label_selectors,
         range_selector=range_selector,
     )
-    if skip_default_instance:
-        expr.skip_default_instance = True
+    expr.skip_default_instance = skip_default_instance
     return expr
 
 
@@ -388,7 +386,7 @@ def expr_sum_rate(
     # $__rate_interval is a Grafana variable that is specialized for Prometheus
     # rate and increase function.
     # See https://grafana.com/blog/2020/09/28/new-in-grafana-7.2-__rate_interval-for-prometheus-rate-queries-that-just-work/
-    expr = expr_aggr_func(
+    return expr_aggr_func(
         metric=metric,
         aggr_op="sum",
         func="rate",
@@ -397,7 +395,6 @@ def expr_sum_rate(
         by_labels=by_labels,
         skip_default_instance=skip_default_instance,
     )
-    return expr
 
 
 def expr_sum_delta(
@@ -566,8 +563,7 @@ def expr_simple(
     """
     expr = Expr(metric=metric)
     expr.function("", label_selectors=label_selectors)
-    if skip_default_instance:
-        expr.skip_default_instance = True
+    expr.skip_default_instance = skip_default_instance
     return expr
 
 
@@ -621,8 +617,7 @@ def expr_histogram_quantile(
         # Do not attach default label selector again.
         default_label_selectors=[],
     )
-    if skip_default_instance:
-        expr.skip_default_instance = True
+    expr.skip_default_instance = skip_default_instance
     return expr
 
 
