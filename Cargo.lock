@@ -4664,7 +4664,6 @@ dependencies = [
  "bstr",
  "byteorder",
  "bytes",
- "cfg-if 1.0.0",
  "chrono",
  "cloud_encryption",
  "cloud_server",
