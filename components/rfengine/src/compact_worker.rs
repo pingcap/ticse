@@ -914,24 +914,22 @@ pub(crate) fn fetch_entries_from_rlog(
         )
     };
 
-    // Step 3: read the target entries into a buffer.
-    let (buf_start, _) = entry_offsets(start_idx);
-    let (_, buf_end) = entry_offsets(end_idx);
-    let mut buf = vec![0u8; buf_end - buf_start];
+    // Step 3: read and decode the raft log entries.
     // RaftLogFile format:
     // RlogHeader + [end_offsets] + [RaftLogOp] + [RaftLogOp] + ...
+    let (buf_start, _) = entry_offsets(start_idx);
     reader.seek(SeekFrom::Start(
         (RlogHeader::len() + 4 * header.count as usize + buf_start) as u64,
     ))?;
-    reader.read_exact(&mut buf)?;
 
-    // Step 4: decode the raft log entries.
     let mut result = Vec::with_capacity((end_idx - start_idx + 1) as usize);
+    let mut log_buf: Vec<u8> = Vec::new();
     for log_idx in start_idx..=end_idx {
         let (log_start, log_end) = entry_offsets(log_idx);
-        let (data_start, data_end) = (log_start - buf_start, log_end - buf_start);
-        let data = &buf[data_start..data_end];
-        let (log_bytes, checksum_bytes) = data.split_at(data.len() - 4);
+        let len = log_end - log_start;
+        log_buf.resize(len, 0);
+        reader.read_exact(&mut log_buf)?;
+        let (log_bytes, checksum_bytes) = log_buf.split_at(len - 4);
         let checksum = LittleEndian::read_u32(checksum_bytes);
         let actual_checksum = crc32c::crc32c(log_bytes);
         if checksum != actual_checksum {
