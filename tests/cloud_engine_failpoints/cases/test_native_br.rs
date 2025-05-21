@@ -460,6 +460,7 @@ fn test_backup_pessimistic_lock() {
         conf.dfs = dfs_config.clone();
         conf.rfengine.lightweight_backup = true;
         conf.enable_inner_key_offset = true;
+        conf.raft_store.allow_remove_leader = true;
     });
     cluster.wait_region_replicated(&[], 1);
 
