@@ -47,7 +47,8 @@ use tempdir::TempDir;
 use tikv::{config::TikvConfig, storage::mvcc::Key};
 use tikv_util::{
     backoff::ExponentialBackoff, box_err, box_try, http::CONTENT_TYPE_PROTOBUF,
-    merge_range::MergeRanges, mpsc, retry::try_wait_result_async, time::Instant, HandyRwLock,
+    merge_range::MergeRanges, mpsc, retry::try_wait_result_async,
+    sys::thread::StdThreadBuildWrapper, time::Instant, HandyRwLock,
 };
 use tokio::runtime::Runtime;
 use txn_types::TimeStamp;
