@@ -34,8 +34,6 @@ use kvproto::{
 };
 use pdpb::{LoadGlobalConfigRequest, QueryStats, WatchGlobalConfigResponse};
 use tikv_util::{
-    backoff::ExponentialBackoff,
-    retry::try_wait_result,
     time::{Instant, UnixSecs},
     timer::GLOBAL_TIMER_HANDLE,
 };
@@ -421,6 +419,7 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     /// Retry to tolerate region holes during split.
     #[cfg(feature = "testexport")]
     fn get_region_with_retry(&self, key: &[u8], timeout: Duration) -> Result<metapb::Region> {
+        use tikv_util::{backoff::ExponentialBackoff, retry::try_wait_result};
         let mut bo = ExponentialBackoff::new(
             Duration::from_millis(100),
             Duration::from_secs(1),
