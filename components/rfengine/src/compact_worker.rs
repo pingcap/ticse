@@ -870,8 +870,8 @@ pub(crate) fn fetch_entries_from_rlog(
     }
     if start_idx < file_first_idx || end_idx > file_last_idx {
         return Err(Error::Other(format!(
-            "index range [{}, {}] out of file range [{}, {}]",
-            start_idx, end_idx, file_first_idx, file_last_idx
+            "peer {} index range [{}, {}] out of file range [{}, {}]",
+            peer_id, start_idx, end_idx, file_first_idx, file_last_idx
         )));
     }
 
@@ -898,8 +898,13 @@ pub(crate) fn fetch_entries_from_rlog(
         .collect();
     for i in 1..header.count as usize {
         debug_assert!(
-            end_offs[i] > end_offs[i - 1],
-            "corrupted rlog file, end offsets not increasing: {} <= {}",
+            end_offs[i - 1] < end_offs[i],
+            "corrupted rlog file, peer {}, file range [{},{}], \
+            end offset[{}]={} > {}",
+            peer_id,
+            file_first_idx,
+            file_last_idx,
+            i - 1,
             end_offs[i - 1],
             end_offs[i]
         );
@@ -934,8 +939,9 @@ pub(crate) fn fetch_entries_from_rlog(
         let actual_checksum = crc32c::crc32c(log_bytes);
         if checksum != actual_checksum {
             return Err(Error::Other(format!(
-                "checksum mismatch for index {}, expected: {:x}, actual: {:x}",
-                log_idx, checksum, actual_checksum
+                "rlog checksum mismatch, peer {}, file range [{},{}], \
+                idx {}, expected {:x}, actual {:x}",
+                peer_id, file_first_idx, file_last_idx, log_idx, checksum, actual_checksum
             )));
         }
         let entry = RaftLogOp::decode(log_bytes);
