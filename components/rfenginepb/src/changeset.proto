@@ -47,6 +47,12 @@ message StoreBackupMeta {
     // for lightweight backup, wal_chunks filed will be deleted in future
     uint32 epoch = 5;
     uint64 offset = 6;
+
+    // Increase the field number to avoid possible conflict with upstream...
+    // The in-disk size rfengine used.
+    uint64 rfengine_size = 100;
+    // The in-disk size kvengine used.
+    uint64 kvengine_size = 101;
 }
 
 message WalChunk {

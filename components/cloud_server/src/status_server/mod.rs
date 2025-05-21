@@ -19,6 +19,7 @@ use api_version::{api_v2::TXN_KEY_PREFIX, ApiV2};
 use async_stream::stream;
 use bytes::{Buf, BufMut, BytesMut};
 use collections::HashMap;
+use engine_traits::MiscExt;
 use flate2::{write::GzEncoder, Compression};
 use futures::{
     compat::Compat01As03,
@@ -1353,6 +1354,7 @@ impl StatusServer {
     async fn backup_rfengine(
         req: Request<Body>,
         engine: rfengine::RfEngine,
+        kvengine: kvengine::Engine,
         dfs_conf: DFSConfig,
     ) -> hyper::Result<Response<Body>> {
         let body = hyper::body::to_bytes(req.into_body()).await?;
@@ -1401,7 +1403,10 @@ impl StatusServer {
         engine.backup(task);
         Ok(match future.await {
             Ok(resp) => match resp {
-                Ok(meta) => {
+                Ok(mut meta) => {
+                    meta.rfengine_size = engine.get_engine_stats().disk_size;
+                    // kvengine's get_engine_used_size doesn't return an Err.
+                    meta.kvengine_size = kvengine.get_engine_used_size().expect("kvengine_size");
                     info!("{}: backup finished", meta.store_id);
                     Response::builder()
                         .body(Body::from(meta.write_to_bytes().unwrap()))
@@ -2003,6 +2008,7 @@ impl StatusServer {
                                 Self::backup_rfengine(
                                     req,
                                     rfengine,
+                                    engine,
                                     cfg_controller.get_current().dfs.clone(),
                                 )
                                 .await

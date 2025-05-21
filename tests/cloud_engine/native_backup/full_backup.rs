@@ -1,15 +1,18 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::HashMap,
     iter::FromIterator,
     path::{Path, PathBuf},
 };
 
+use engine_traits::MiscExt;
 use kvengine::dfs::DFSConfig;
 use native_br::{backup, restore};
 use rand::Rng;
+use rfenginepb::ClusterBackupMeta;
 use security::SecurityConfig;
-use test_cloud_server::{client, oss::ObjectStorageService, ServerClusterBuilder};
+use test_cloud_server::{client, oss::ObjectStorageService, ServerCluster, ServerClusterBuilder};
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
 use tikv_util::{config::ReadableSize, info};
@@ -23,6 +26,45 @@ const DATA_SIZE: usize = 2000;
 const WAL_TARGET_SIZE: ReadableSize = ReadableSize::mb(1);
 
 // TODO: test on more conditions (e.g. split and merge).
+
+struct BackupSize(HashMap<u64, (u64, u64)> /* (kv, rf) */);
+
+impl BackupSize {
+    fn from_cluster(cluster: &ServerCluster) -> Self {
+        let inner = cluster
+            .get_nodes()
+            .into_iter()
+            .map(|id| {
+                (
+                    cluster.get_store_id(id),
+                    (
+                        cluster.get_kvengine(id).get_engine_used_size().unwrap(),
+                        cluster.get_rfengine(id).get_engine_stats().disk_size,
+                    ),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        Self(inner)
+    }
+
+    #[track_caller]
+    fn verify(&self, meta: &ClusterBackupMeta) {
+        for store_meta in meta.stores.iter() {
+            let store_id = store_meta.get_store_id();
+            let (kv_size, raft_size) = self.0.get(&store_id).unwrap();
+            assert_eq!(
+                store_meta.get_kvengine_size(),
+                *kv_size,
+                "store_id: {store_id}"
+            );
+            assert_eq!(
+                store_meta.get_rfengine_size(),
+                *raft_size,
+                "store_id: {store_id}"
+            );
+        }
+    }
+}
 
 fn start_cluster_and_backup(
     backup_name: String,
@@ -51,6 +93,8 @@ fn start_cluster_and_backup(
     client.put_kv(0..DATA_SIZE, i_to_key, i_to_val);
     client.verify_data_with_ref_store();
 
+    let engine_sizes = BackupSize::from_cluster(&cluster);
+
     // execute backup
     // `skip_keyspace_meta: true` as there is no ETCD in CI.
     // TODO: support testing for keyspace meta backup.
@@ -75,6 +119,7 @@ fn start_cluster_and_backup(
     )
     .expect("backup::backup_cluster");
     info!("backup_cluster result: {:?}", backup_meta);
+    engine_sizes.verify(&backup_meta);
 
     cluster.stop();
 
