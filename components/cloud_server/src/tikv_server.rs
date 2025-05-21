@@ -1071,6 +1071,8 @@ impl TikvServer {
         kv_opts.compaction_tombs_count = conf.kvengine.compaction_tombs_count;
         kv_opts.for_restore = for_restore;
 
+        kv_opts.dfs_load_concurrency_per_request = conf.kvengine.dfs_load_concurrency_per_request;
+
         kv_opts.flow_control.enable = conf.storage.flow_control.enable;
         kv_opts.flow_control.soft_region_mem_limit =
             conf.storage.flow_control.soft_region_mem_limit.0;
