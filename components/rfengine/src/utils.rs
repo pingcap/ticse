@@ -266,7 +266,7 @@ pub mod test_util {
     use raft_proto::{eraftpb, eraftpb::EntryType};
     use tikv_util::time::Instant;
 
-    use crate::{manifest::PeerFile, region_state_key};
+    use crate::region_state_key;
 
     static INIT: Once = Once::new();
 
@@ -350,14 +350,6 @@ pub mod test_util {
             entry.set_context(vec![context].into());
         }
         entry
-    }
-
-    // Convenience helper for building a `PeerFile`.
-    pub fn peer_file(first_index: u64, last_index: u64) -> PeerFile {
-        PeerFile {
-            first_index,
-            last_index,
-        }
     }
 }
 

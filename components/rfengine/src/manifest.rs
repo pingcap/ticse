@@ -92,6 +92,15 @@ pub struct PeerFile {
     pub last_index: u64,
 }
 
+impl PeerFile {
+    pub fn new(first_index: u64, last_index: u64) -> Self {
+        Self {
+            first_index,
+            last_index,
+        }
+    }
+}
+
 impl From<&rfenginepb::RaftLogFile> for PeerFile {
     fn from(file: &rfenginepb::RaftLogFile) -> Self {
         Self {
@@ -420,7 +429,6 @@ pub(crate) fn rlog_by_entry_index(files: &VecDeque<PeerFile>, idx: u64) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::peer_file;
     #[test]
     fn test_next_snapshot_epoch() {
         assert_eq!(Manifest::next_snapshot_epoch(0), 4);
@@ -432,11 +440,11 @@ mod tests {
     #[test]
     fn test_get_rlog_by_entry_index() {
         let files = VecDeque::from(vec![
-            peer_file(1, 5),    // discarded due to gap
-            peer_file(8, 9),    // actual mapped range: 8–9
-            peer_file(10, 100), // actual mapped range: 10–29
-            peer_file(30, 90),  // actual mapped range: 30–49
-            peer_file(50, 70),  // actual mapped range: 50–70
+            PeerFile::new(1, 5),    // discarded due to gap
+            PeerFile::new(8, 9),    // actual mapped range: 8–9
+            PeerFile::new(10, 100), // actual mapped range: 10–29
+            PeerFile::new(30, 90),  // actual mapped range: 30–49
+            PeerFile::new(50, 70),  // actual mapped range: 50–70
         ]);
 
         let mapping = range_to_rlog_mapping(&files);
@@ -462,10 +470,10 @@ mod tests {
     #[test]
     fn test_generate_rlog_read_plan() {
         let files = VecDeque::from(vec![
-            peer_file(1, 5),    // discarded due to gap
-            peer_file(10, 100), // 10–29
-            peer_file(30, 90),  // 30–49
-            peer_file(50, 70),  // 50–70
+            PeerFile::new(1, 5),    // discarded due to gap
+            PeerFile::new(10, 100), // 10–29
+            PeerFile::new(30, 90),  // 30–49
+            PeerFile::new(50, 70),  // 50–70
         ]);
 
         for (desc, low, high, expected) in [
