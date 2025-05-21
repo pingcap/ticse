@@ -454,6 +454,37 @@ impl ClusterClient {
         Ok(commit_ts)
     }
 
+    pub fn prewrite_and_commit(
+        &mut self,
+        start_ts: TimeStamp,
+        mutations_slice: &[Mutation],
+    ) -> Result<TimeStamp> {
+        assert!(
+            !mutations_slice.is_empty(),
+            "Mutations for prewrite_and_commit cannot be empty"
+        );
+        let txn_muts = TxnMutations::from_normal(mutations_slice.to_vec());
+        let secondaries = self.async_commit.then(|| txn_muts.secondaries());
+
+        // Prewrite
+        self.kv_prewrite_with_retry(
+            txn_muts.primary(),
+            secondaries.as_ref(),
+            txn_muts.clone(),
+            start_ts,
+        )?;
+
+        // Commit
+        let commit_ts_hint = self.get_ts();
+        let final_commit_ts = self.kv_commit(txn_muts, start_ts, commit_ts_hint)?;
+
+        // Update ref_store and max_ts
+        self.put_kv_in_ref_store(mutations_slice.to_vec());
+        self.set_max_ts(final_commit_ts.into_inner());
+
+        Ok(final_commit_ts)
+    }
+
     pub fn put_kv_in_ref_store(&mut self, mutations: Vec<Mutation>) {
         let mut ref_store = self.ref_store.lock().unwrap();
         for mut m in mutations {
@@ -494,28 +525,44 @@ impl ClusterClient {
         muts: TxnMutations,
         ts: TimeStamp,
     ) -> Result<()> {
+        self.kv_prewrite_with_retry_opt(pk, secondaries, muts, ts, true, 3000)
+    }
+
+    pub fn kv_prewrite_with_retry_opt(
+        &mut self,
+        pk: Bytes,
+        secondaries: Option<&Vec<Bytes>>,
+        muts: TxnMutations,
+        ts: TimeStamp,
+        resolve_locks: bool,
+        ttl: u64,
+    ) -> Result<()> {
         // Don't use muts.primary() for pk & muts.secondaries() for secondary keys, as
         // `kv_prewrite` will recursively be invoked in `kv_prewrite_single_region`.
         let groups = muts.group_by_regions(self, PrimaryFilter::All).unwrap();
         for (id_ver, group_muts) in groups {
-            self.kv_prewrite_single_region_with_retry(
+            self.kv_prewrite_single_region_with_retry_opt(
                 id_ver,
                 pk.clone(),
                 secondaries,
                 group_muts,
                 ts,
+                resolve_locks,
+                ttl,
             )?;
         }
         Ok(())
     }
 
-    fn kv_prewrite_single_region_with_retry(
+    fn kv_prewrite_single_region_with_retry_opt(
         &mut self,
         id_ver: RegionIdVer,
         pk: Bytes,
         secondary_keys: Option<&Vec<Bytes>>,
         muts: TxnMutations,
         ts: TimeStamp,
+        resolve_locks: bool,
+        ttl: u64,
     ) -> Result<()> {
         let region_id = id_ver.id();
         let mut errors: Vec<(ShardTag, Error)> = vec![];
@@ -537,7 +584,7 @@ impl ClusterClient {
             muts.set_prewrite_req(&mut prewrite_req);
             prewrite_req.primary_lock = pk.to_vec();
             prewrite_req.start_version = ts.into_inner();
-            prewrite_req.lock_ttl = 3000;
+            prewrite_req.lock_ttl = ttl;
             prewrite_req.min_commit_ts = prewrite_req.start_version + 1;
             prewrite_req.use_async_commit = self.async_commit;
             if let Some(secondary_keys) = secondary_keys {
@@ -574,10 +621,14 @@ impl ClusterClient {
             }
             let key_errors = resp.take_errors();
             if !key_errors.is_empty() {
-                info!("{} prewrite: encounters key_errors: {:?}", tag, key_errors);
-                let key_errors = key_errors.into_vec();
-                errors.push((tag, Error::KeyErrors(key_errors.clone())));
-                self.handle_key_errors(&tag, prewrite_req.start_version, false, key_errors)?;
+                if resolve_locks {
+                    info!("{} prewrite: encounters key_errors: {:?}", tag, key_errors);
+                    let key_errors = key_errors.into_vec();
+                    errors.push((tag, Error::KeyErrors(key_errors.clone())));
+                    self.handle_key_errors(&tag, prewrite_req.start_version, false, key_errors)?;
+                } else {
+                    return Err(Error::KeyErrors(key_errors.into_vec()));
+                }
                 continue;
             }
             return Ok(());

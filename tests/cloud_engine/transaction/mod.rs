@@ -3,6 +3,7 @@
 mod commit;
 mod helper;
 mod ia;
+mod optimistic_2pc;
 mod resolve_lock;
 mod txn_file;
 

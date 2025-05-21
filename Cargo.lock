@@ -1243,7 +1243,7 @@ dependencies = [
  "js-sys",
  "num-traits",
  "serde",
- "time",
+ "time 0.1.43",
  "wasm-bindgen",
  "winapi 0.3.9",
 ]
@@ -1928,7 +1928,7 @@ dependencies = [
  "tikv",
  "tikv-client",
  "tikv_util",
- "time",
+ "time 0.1.43",
  "tokio",
  "toml",
  "txn_types",
@@ -2130,6 +2130,15 @@ dependencies = [
  "const-oid",
  "crypto-bigint",
  "pem-rfc7468",
+]
+
+[[package]]
+name = "deranged"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c9e6a11ca8224451684bc0d7d5a7adbf8f2fd6887261a1cfc3c0432f9d4068e"
+dependencies = [
+ "powerfmt",
 ]
 
 [[package]]
@@ -2381,7 +2390,7 @@ dependencies = [
  "tempfile",
  "tikv_alloc",
  "tikv_util",
- "time",
+ "time 0.1.43",
  "toml",
  "tracker",
  "txn_types",
@@ -3969,7 +3978,7 @@ dependencies = [
  "tidb_query_datatype",
  "tikv_alloc",
  "tikv_util",
- "time",
+ "time 0.1.43",
  "tipb",
  "tokio",
  "tracker",
@@ -4915,6 +4924,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "num-conv"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "51d515d32fb182ee37cda2ccdcb92950d6a3c2893aa280e540671c2cd0f3b1d9"
+
+[[package]]
 name = "num-derive"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5509,6 +5524,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "powerfmt"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
+
+[[package]]
 name = "pprof"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5974,7 +5995,7 @@ dependencies = [
  "slog",
  "slog-global",
  "tikv_util",
- "time",
+ "time 0.1.43",
  "tracker",
 ]
 
@@ -6041,7 +6062,7 @@ dependencies = [
  "tidb_query_datatype",
  "tikv_alloc",
  "tikv_util",
- "time",
+ "time 0.1.43",
  "tokio",
  "tracker",
  "txn_types",
@@ -6082,7 +6103,7 @@ dependencies = [
  "test_pd",
  "test_util",
  "tikv_util",
- "time",
+ "time 0.1.43",
  "tracker",
  "txn_types",
  "yatp",
@@ -6604,7 +6625,7 @@ dependencies = [
  "tidb_query_datatype",
  "tikv_alloc",
  "tikv_util",
- "time",
+ "time 0.1.43",
  "tokio",
  "txn_types",
  "uuid 0.8.2",
@@ -6864,7 +6885,7 @@ dependencies = [
  "libc 0.2.161",
  "rand 0.3.23",
  "rustc-serialize",
- "time",
+ "time 0.1.43",
 ]
 
 [[package]]
@@ -7658,15 +7679,15 @@ dependencies = [
 
 [[package]]
 name = "slog-term"
-version = "2.8.1"
+version = "2.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3668dd2252f4381d64de0c79e6c8dc6bd509d1cab3535b35a3fc9bafd1241d5"
+checksum = "b6e022d0b998abfe5c3782c1f03551a596269450ccd677ea51c56f8b214610e8"
 dependencies = [
- "atty",
- "chrono",
+ "is-terminal",
  "slog",
  "term",
  "thread_local",
+ "time 0.3.41",
 ]
 
 [[package]]
@@ -8566,7 +8587,7 @@ dependencies = [
  "slog-global",
  "tempfile",
  "tikv_util",
- "time",
+ "time 0.1.43",
 ]
 
 [[package]]
@@ -8672,7 +8693,7 @@ dependencies = [
  "tikv-client",
  "tikv_kv",
  "tikv_util",
- "time",
+ "time 0.1.43",
  "tipb",
  "tipb_helper",
  "tokio",
@@ -8772,7 +8793,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tikv_util",
- "time",
+ "time 0.1.43",
  "yatp",
 ]
 
@@ -8882,7 +8903,7 @@ dependencies = [
  "tidb_query_common",
  "tidb_query_datatype",
  "tikv_util",
- "time",
+ "time 0.1.43",
  "tipb",
  "tipb_helper",
  "twoway",
@@ -9014,7 +9035,7 @@ dependencies = [
  "tikv_alloc",
  "tikv_kv",
  "tikv_util",
- "time",
+ "time 0.1.43",
  "tipb",
  "tokio",
  "tokio-openssl",
@@ -9101,7 +9122,7 @@ dependencies = [
  "tikv",
  "tikv_alloc",
  "tikv_util",
- "time",
+ "time 0.1.43",
  "tokio",
  "toml",
  "txn_types",
@@ -9149,7 +9170,7 @@ dependencies = [
  "serde_json",
  "server",
  "tikv",
- "time",
+ "time 0.1.43",
  "toml",
 ]
 
@@ -9170,7 +9191,7 @@ dependencies = [
  "slog-term",
  "tikv",
  "tikv_util",
- "time",
+ "time 0.1.43",
  "toml",
 ]
 
@@ -9283,7 +9304,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tikv_alloc",
- "time",
+ "time 0.1.43",
  "tokio",
  "tokio-executor",
  "tokio-timer",
@@ -9302,6 +9323,37 @@ checksum = "ca8a50ef2360fbd1eeb0ecd46795a87a19024eb4b53c5dc916ca1fd95fe62438"
 dependencies = [
  "libc 0.2.161",
  "winapi 0.3.9",
+]
+
+[[package]]
+name = "time"
+version = "0.3.41"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a7619e19bc266e0f9c5e6686659d394bc57973859340060a69221e57dbc0c40"
+dependencies = [
+ "deranged",
+ "itoa 1.0.6",
+ "num-conv",
+ "powerfmt",
+ "serde",
+ "time-core",
+ "time-macros",
+]
+
+[[package]]
+name = "time-core"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9e9a38711f559d9e3ce1cdb06dd7c5b8ea546bc90052da6d06bb76da74bb07c"
+
+[[package]]
+name = "time-macros"
+version = "0.2.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3526739392ec93fd8b359c8e98514cb3e8e021beb4e5f597b00a0221f8ed8a49"
+dependencies = [
+ "num-conv",
+ "time-core",
 ]
 
 [[package]]
