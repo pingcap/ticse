@@ -7,7 +7,7 @@ use std::{
     fmt::{Display, Formatter},
     fs,
     fs::File,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{BufReader, Read, Seek, SeekFrom, Write},
     mem,
     path::{Path, PathBuf},
     sync::{
@@ -855,61 +855,92 @@ impl RlogHeader {
 /// - `peer_id`: rlog peer id
 /// - `file_first_idx`: rlog file first index
 /// - `file_last_idx`: rlog file last index
-/// - `start_index`: start index of the target range (inclusive)
-/// - `end_index`: end index of the target range (inclusive)
+/// - `start_idx`: start index of the target range (inclusive)
+/// - `end_idx`: end index of the target range (inclusive)
 pub(crate) fn fetch_entries_from_rlog(
     dir: &Path,
     peer_id: u64,
     file_first_idx: u64,
     file_last_idx: u64,
-    start_index: u64, // inclusive
-    end_index: u64,   // inclusive
+    start_idx: u64, // inclusive
+    end_idx: u64,   // inclusive
 ) -> Result<Vec<RaftLogOp>> {
-    if start_index > end_index {
+    if start_idx > end_idx {
         return Ok(Vec::new());
     }
-
-    if start_index < file_first_idx || end_index > file_last_idx {
+    if start_idx < file_first_idx || end_idx > file_last_idx {
         return Err(Error::Other(format!(
-            "start_index {start_index} or end_index {end_index} out of range peer_file [{file_first_idx},{file_last_idx}]",
+            "index range [{}, {}] out of file range [{}, {}]",
+            start_idx, end_idx, file_first_idx, file_last_idx
         )));
     }
 
-    let rlog_filename = raft_log_file_name(dir, peer_id, file_first_idx, file_last_idx);
-    let bin = fs::read(rlog_filename)?;
     // See format in Worker::write_raft_log_file
-    let header = RlogHeader::decode(bin.as_slice())?;
-    let mut data = &bin[RlogHeader::len()..];
-    let mut end_offs = vec![];
-    for _ in 0..header.count {
-        end_offs.push(data.get_u32_le());
+    let file = File::open(raft_log_file_name(
+        dir,
+        peer_id,
+        file_first_idx,
+        file_last_idx,
+    ))?;
+    let mut reader = BufReader::new(file);
+
+    // Step 1: read rlog header.
+    let mut header_buf = [0u8; RlogHeader::len()];
+    reader.read_exact(&mut header_buf)?;
+    let header = RlogHeader::decode(&header_buf)?;
+
+    // Step 2: read end offsets.
+    let mut end_offs_buf = vec![0u8; 4 * header.count as usize];
+    reader.read_exact(&mut end_offs_buf)?;
+    let end_offs: Vec<u32> = end_offs_buf
+        .chunks_exact(4)
+        .map(LittleEndian::read_u32)
+        .collect();
+    for i in 1..header.count as usize {
+        debug_assert!(
+            end_offs[i] > end_offs[i - 1],
+            "corrupted rlog file, end offsets not increasing: {} <= {}",
+            end_offs[i - 1],
+            end_offs[i]
+        );
     }
 
-    if end_offs.len() as u64 != file_last_idx - file_first_idx + 1 {
-        // Corrupted file.
-        return Err(Error::Other(format!(
-            "end_offs len {} != last_index {} - first_index {} + 1",
-            end_offs.len(),
-            file_last_idx,
-            file_first_idx
-        )));
-    }
+    // Helper function to get the start and end offsets of a log entry.
+    let entry_offsets = |log_idx: u64| -> (usize, usize) {
+        let i = (log_idx - file_first_idx) as usize;
+        (
+            if i == 0 { 0 } else { end_offs[i - 1] as usize },
+            end_offs[i] as usize,
+        )
+    };
 
-    let mut result = Vec::with_capacity((end_index - start_index + 1) as usize);
-    for curr_idx in start_index..=end_index {
-        let i = (curr_idx - file_first_idx) as usize;
-        let start_off = if i == 0 { 0 } else { end_offs[i - 1] as usize };
-        let end_off = end_offs[i] as usize;
-        let log_data = &data[start_off..end_off - 4];
-        let checksum = LittleEndian::read_u32(&data[end_off - 4..]);
-        let actual_checksum = crc32c::crc32c(log_data);
+    // Step 3: read the target entries into a buffer.
+    let (buf_start, _) = entry_offsets(start_idx);
+    let (_, buf_end) = entry_offsets(end_idx);
+    let mut buf = vec![0u8; buf_end - buf_start];
+    // RaftLogFile format:
+    // RlogHeader + [end_offsets] + [RaftLogOp] + [RaftLogOp] + ...
+    reader.seek(SeekFrom::Start(
+        (RlogHeader::len() + 4 * header.count as usize + buf_start) as u64,
+    ))?;
+    reader.read_exact(&mut buf)?;
+
+    // Step 4: decode the raft log entries.
+    let mut result = Vec::with_capacity((end_idx - start_idx + 1) as usize);
+    for log_idx in start_idx..=end_idx {
+        let (log_start, log_end) = entry_offsets(log_idx);
+        let (data_start, data_end) = (log_start - buf_start, log_end - buf_start);
+        let data = &buf[data_start..data_end];
+        let (log_bytes, checksum_bytes) = data.split_at(data.len() - 4);
+        let checksum = LittleEndian::read_u32(checksum_bytes);
+        let actual_checksum = crc32c::crc32c(log_bytes);
         if checksum != actual_checksum {
             return Err(Error::Other(format!(
-                "checksum mismatch for index {curr_idx}, expected: {:x}, actual: {:x}",
-                checksum, actual_checksum
+                "checksum mismatch for index {}, expected: {:x}, actual: {:x}",
+                log_idx, checksum, actual_checksum
             )));
         }
-        let entry = RaftLogOp::decode(log_data);
+        let entry = RaftLogOp::decode(log_bytes);
         result.push(entry);
     }
     Ok(result)

@@ -329,14 +329,11 @@ pub(crate) fn persist_change_set(
 /// the range should be read from which file.
 #[allow(dead_code)]
 pub(crate) fn generate_rlog_read_plan(
-    rlog_files: Option<&VecDeque<PeerFile>>,
+    rlog_files: &VecDeque<PeerFile>,
     low: u64,  // inclusive
     high: u64, // exclusive
 ) -> engine_traits::Result<Vec<(EntryRange, PeerFile)>> {
-    if rlog_files.is_none() {
-        return Err(engine_traits::Error::EntriesUnavailable);
-    }
-    let ranges = range_to_rlog_mapping(rlog_files.unwrap());
+    let ranges = range_to_rlog_mapping(rlog_files);
     let mut plan = vec![];
     let mut current = low;
     for (range, file) in ranges {
@@ -494,7 +491,7 @@ mod tests {
                 ]),
             ),
         ] {
-            let result = generate_rlog_read_plan(Some(&files), low, high);
+            let result = generate_rlog_read_plan(&files, low, high);
             match expected {
                 Some(ranges) => {
                     let actual: Vec<_> = result
