@@ -15,11 +15,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use api_version::{api_v2::TXN_KEY_PREFIX, ApiV2, KvFormat};
+use api_version::{api_v2::TXN_KEY_PREFIX, ApiV2};
 use async_stream::stream;
 use bytes::{Buf, BufMut, BytesMut};
 use collections::HashMap;
-use engine_traits::MiscExt;
 use flate2::{write::GzEncoder, Compression};
 use futures::{
     compat::Compat01As03,
@@ -114,7 +113,6 @@ fn estimate_backup_size_by(
         size.size += shard.get_estimated_size();
         size.entries += shard.get_estimated_entries();
         size.kv_size += shard.get_estimated_kv_size();
-        dbg!(size);
     });
 }
 

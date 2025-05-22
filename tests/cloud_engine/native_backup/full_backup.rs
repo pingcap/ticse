@@ -7,7 +7,6 @@ use std::{
     time::Duration,
 };
 
-use engine_traits::MiscExt;
 use kvengine::dfs::DFSConfig;
 use native_br::{backup, restore};
 use rand::Rng;
