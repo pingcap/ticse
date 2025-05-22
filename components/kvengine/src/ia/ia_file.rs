@@ -23,12 +23,13 @@ use crate::{
         manager::{IaManager, ReadAt},
         types::{FileSegmentIdent, TABLE_META_LOCAL_FILE_SUFFIX},
     },
-    new_columnar_filename, new_sst_filename,
+    new_columnar_filename, new_sst_filename, new_vector_index_filename,
     table::{
         columnar::{ColumnarFileFooter, TableMeta, TableOffsets},
         file::{File, MmapData},
         search, sstable,
         sstable::SsTable,
+        vector_index::{VectorIndexFile, VectorIndexFileFooter},
         Error, Result,
     },
     IoContext,
@@ -67,6 +68,7 @@ impl IaFile {
         match ftype {
             FileType::Sst => Self::open_for_sst(id, ftype, table_meta_file, mgr),
             FileType::Columnar => Self::open_for_columnar(id, table_meta_file, mgr),
+            FileType::VectorIndex => Self::open_for_vector(id, table_meta_file, mgr),
             _ => Err(Error::IaMgr(format!(
                 "{id} open: file type not supported: {ftype:?}"
             ))),
@@ -184,6 +186,27 @@ impl IaFile {
         }
 
         debug!("{} ia open for columnar: {:?}", id, f);
+        Ok(f)
+    }
+
+    fn open_for_vector(id: u64, table_meta_file: Arc<dyn File>, mgr: IaManager) -> Result<Self> {
+        let footer_data = table_meta_file.read_footer(VectorIndexFileFooter::size())?;
+        let mut footer = VectorIndexFileFooter::default();
+        footer.unmarshal(&footer_data);
+        let props_data = table_meta_file.read_table_meta(0, footer.props_size())?;
+        let meta_offset = VectorIndexFile::get_meta_offset(&props_data).unwrap_or(0) as u64;
+        let meta_size = (footer.props_size() + VectorIndexFileFooter::size()) as u64;
+        let f = Self {
+            id,
+            size: meta_offset + meta_size,
+            ftype: FileType::VectorIndex,
+            table_meta_off: meta_offset,
+            segment_offsets: vec![meta_offset],
+            table_meta_file: table_meta_file.clone(),
+            mgr,
+        };
+
+        debug!("{} ia open for vector: {:?}", id, f);
         Ok(f)
     }
 
@@ -343,6 +366,24 @@ impl File for IaFile {
         unimplemented!()
     }
 
+    async fn mmap_async(&self) -> Result<MmapData> {
+        let file_size = self.size();
+        if file_size == 0 {
+            return Err(Error::Other("file size is 0".to_string()));
+        }
+
+        let ident = FileSegmentIdent {
+            file_id: self.id(),
+            start_off: 0,
+            end_off: file_size,
+        };
+
+        let segment_handle = self.mgr.get_segment_handle(ident, self.ftype).await?;
+
+        let file = segment_handle.into_inner();
+        file.mmap()
+    }
+
     fn get_remote_segments(
         &self,
         ranges: &[(u64 /* start_off */, u64 /* end_off */)],
@@ -481,6 +522,11 @@ pub fn table_meta_file_local_path(file_id: u64, file_type: FileType, data_dir: &
         FileType::Columnar => data_dir.join(format!(
             "{}.{}",
             new_columnar_filename(file_id).display(),
+            TABLE_META_LOCAL_FILE_SUFFIX
+        )),
+        FileType::VectorIndex => data_dir.join(format!(
+            "{}.{}",
+            new_vector_index_filename(file_id).display(),
             TABLE_META_LOCAL_FILE_SUFFIX
         )),
         _ => unimplemented!("file type not supported: {:?}", file_type),

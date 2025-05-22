@@ -246,6 +246,7 @@ impl PeerStorage {
             }
             meta.recover_txn_file_locks_from_kv(&engines.kv);
             meta.fix_table_meta_offset(&engines.kv);
+            meta.fix_vector_index_meta_offset(&engines.kv);
             shard_meta = Some(meta);
         }
         let last_term = init_last_term(&engines, peer_id, &region, raft_state)?;
