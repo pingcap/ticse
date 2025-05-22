@@ -1,13 +1,14 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{ops::Deref, sync::Arc, time::Duration};
+use std::{collections::VecDeque, fmt::Write, ops::Deref, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};
+use codec::number::NumberDecoder;
 use http::header;
 use kvengine::{SnapAccess, LOCK_CF};
 use kvproto::{coprocessor::Response, kvrpcpb::ExecDetailsV2};
-use protobuf::Message;
+use protobuf::{Message, ProtobufEnum};
 use security::SecurityManager;
 use tidb_query_common::execute_stats::ExecSummary;
 use tikv_alloc::MemoryTraceGuard;
@@ -18,7 +19,7 @@ use tikv_util::{
     http::{HeaderExt, CONTENT_TYPE_PROTOBUF},
     retry::sleep_async,
 };
-use tipb::DagRequest;
+use tipb::{DagRequest, ExecType, ExprType::ColumnRef, IndexScan, TableScan};
 use txn_types::{TimeStamp, TsSet};
 
 use crate::{
@@ -175,6 +176,7 @@ pub struct RemoteContextCore {
     pub runtime: tokio::runtime::Handle,
     pub remote_request_cache: moka::future::Cache<String, Response>,
     pub client: security::HttpClient,
+    lazy_remote_patterns: Arc<dashmap::DashMap<String, RemotePatternStats>>,
 }
 
 pub trait CopWorkerProvider: Send + Sync {
@@ -216,6 +218,7 @@ impl RemoteContext {
         let cop_worker_provider = Arc::new(StaticCopWorkerProvider {
             worker_url: cop_worker_url,
         });
+        let lazy_remote_patterns = Arc::new(dashmap::DashMap::new());
         Some(Self {
             core: Arc::new(RemoteContextCore {
                 remote_worker_url,
@@ -225,8 +228,22 @@ impl RemoteContext {
                 runtime,
                 remote_request_cache,
                 client,
+                lazy_remote_patterns,
             }),
         })
+    }
+
+    pub fn report_lazy_remote_pattern(&self, pattern: String, processed_size: usize) {
+        let mut stats = self.lazy_remote_patterns.entry(pattern).or_default();
+        stats.push(processed_size);
+    }
+
+    pub fn should_offload(&self, pattern: &str) -> bool {
+        if let Some(stats) = self.lazy_remote_patterns.get(pattern) {
+            stats.should_offload(self.cop_min_blocks_size)
+        } else {
+            false
+        }
     }
 }
 
@@ -247,9 +264,17 @@ pub(crate) fn try_remote_dag_handler(
     if last_executor.has_limit() {
         let limit = last_executor.get_limit();
         if limit.get_partition_by().is_empty() {
-            // Do not offload coprocessor with limit because the actual cost may be much
-            // smaller.
-            return None;
+            let Some(lazy_remote_pattern) = &req_ctx.lazy_remote_pattern else {
+                // Do not offload coprocessor with limit because the actual cost may be much
+                // smaller.
+                return None;
+            };
+            // limit with selection should be offloaded to remote coprocessor based on
+            // actual execution cost for the dag pattern.
+            let pattern_stats = remote_ctx.lazy_remote_patterns.get(lazy_remote_pattern)?;
+            if !pattern_stats.should_offload(remote_ctx.cop_min_blocks_size) {
+                return None;
+            }
         }
     }
     let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
@@ -459,6 +484,99 @@ impl RequestHandler for RemoteDagDispatcher {
                 dest.time_processed_ns = time_details.process_wall_time_ms as usize * 1000000;
             }
         }
+    }
+}
+
+pub struct LazyRemotePattern {}
+
+impl LazyRemotePattern {
+    pub fn extract(keyspace_id: u32, dag: &DagRequest) -> Option<String> {
+        let executors = dag.get_executors();
+        if executors.len() < 3 {
+            return None;
+        }
+        let scan_executor = &executors[0];
+        let last_executor = &executors[executors.len() - 1];
+        let second_last_executor = &executors[executors.len() - 2];
+        if !last_executor.has_limit() || !second_last_executor.has_selection() {
+            return None;
+        }
+        let mut str_buf = String::new();
+        write!(str_buf, "k{}", keyspace_id).unwrap();
+        match scan_executor.get_tp() {
+            ExecType::TypeTableScan => {
+                Self::write_table_scan_digest(&mut str_buf, scan_executor.get_tbl_scan());
+            }
+            ExecType::TypeIndexScan => {
+                Self::write_index_scan_digest(&mut str_buf, scan_executor.get_idx_scan());
+            }
+            _ => {
+                return None;
+            }
+        }
+        let selection = second_last_executor.get_selection();
+        Self::write_selection_digest(&mut str_buf, selection);
+        Some(str_buf)
+    }
+
+    fn write_table_scan_digest(s: &mut String, tbl_scan: &TableScan) {
+        write!(s, "r{}", tbl_scan.get_table_id()).unwrap();
+        for col in tbl_scan.get_columns() {
+            write!(s, "c{}", col.get_column_id()).unwrap();
+        }
+    }
+
+    fn write_index_scan_digest(s: &mut String, idx_scan: &IndexScan) {
+        write!(s, "t{}", idx_scan.get_table_id()).unwrap();
+        write!(s, "i{}", idx_scan.get_index_id()).unwrap();
+        for col in idx_scan.get_columns() {
+            write!(s, "c{}", col.get_column_id()).unwrap();
+        }
+    }
+
+    fn write_selection_digest(s: &mut String, selection: &tipb::Selection) {
+        s.push('s');
+        for expr in selection.get_conditions() {
+            Self::extract_expr(s, expr);
+        }
+    }
+
+    fn extract_expr(s: &mut String, expr: &tipb::Expr) {
+        if expr.get_tp() == ColumnRef {
+            write!(s, "c{}", expr.get_val().read_i64().unwrap_or_default()).unwrap();
+        } else {
+            write!(s, "e{}", expr.get_tp().value()).unwrap();
+        }
+        if !expr.get_children().is_empty() {
+            s.push('(');
+            for child in expr.get_children() {
+                Self::extract_expr(s, child);
+            }
+            s.push('}');
+        }
+    }
+}
+
+#[derive(Default)]
+struct RemotePatternStats {
+    processed_size: VecDeque<usize>,
+}
+
+impl RemotePatternStats {
+    fn push(&mut self, processed_size: usize) {
+        self.processed_size.push_back(processed_size);
+        if self.processed_size.len() > 5 {
+            self.processed_size.pop_front();
+        }
+    }
+
+    fn should_offload(&self, threshold: usize) -> bool {
+        if self.processed_size.len() < 2 {
+            return false;
+        }
+        let sum: usize = self.processed_size.iter().sum();
+        let avg = sum / self.processed_size.len();
+        avg > threshold
     }
 }
 
