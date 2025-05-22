@@ -2031,7 +2031,7 @@ mod tests {
     fn test_calc_offload_epoch() {
         let current_epoch = Arc::new(AtomicU32::new(10)); // unchanged
         let compacted_epoch = Arc::new(AtomicU32::new(0));
-        for (count, compacted, expected) in vec![
+        for (count, compacted, expected) in [
             (0, 10, 0),
             (0, 9, 0),
             (5, 4, 4),
