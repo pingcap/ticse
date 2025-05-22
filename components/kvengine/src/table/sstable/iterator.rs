@@ -260,12 +260,15 @@ impl TableIterator {
         self.iter_state = IterState::NewVersion;
         self.old_bi.reset_current_entry();
     }
-    
+
     pub fn is_eof(&self) -> bool {
-        self.err.as_ref().is_some_and(|e| matches!(e, table::Error::Eof))
+        self.err
+            .as_ref()
+            .is_some_and(|e| matches!(e, table::Error::Eof))
     }
 
     #[maybe_async::both]
+    #[must_use]
     async fn set_block(&mut self, b_pos: i32) -> bool {
         self.b_pos = b_pos;
         let block = match self
@@ -277,7 +280,8 @@ impl TableIterator {
                 &mut self.decryption_buf,
                 self.fill_cache,
             )
-            .await {
+            .await
+        {
             Ok(block) => block,
             Err(err) => {
                 self.err = Some(err);

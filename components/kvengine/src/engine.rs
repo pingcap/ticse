@@ -664,16 +664,16 @@ impl EngineCore {
         }
 
         iter.rewind();
-        while iter.valid() {
+        while iter.valid()? {
             if fids.is_empty() {
                 fids = self.id_allocator.alloc_id(10).unwrap();
             }
             let id = fids.pop().unwrap();
             builder.reset(id);
-            while iter.valid() {
+            while iter.valid()? {
                 builder.add(iter.key(), &iter.value(), None);
                 iter.next();
-                if builder.estimated_size() > max_table_size || !iter.valid() {
+                if builder.estimated_size() > max_table_size || !iter.valid()? {
                     info!("builder estimated_size {}", builder.estimated_size());
                     let mut buf = Vec::with_capacity(builder.estimated_size());
                     let res = builder.finish(0, &mut buf);

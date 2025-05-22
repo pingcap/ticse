@@ -75,6 +75,9 @@ pub enum Error {
     #[error("{0}")]
     Engine(Box<dyn StdError + Send + Sync + 'static>),
 
+    #[error("{0}")]
+    KvEngine(#[from] kvengine::Error),
+
     #[error("Cannot read {url}/{name} into {}: {err}", local_path.display())]
     CannotReadExternalStorage {
         url: String,
@@ -184,6 +187,7 @@ impl ErrorCodeExt for Error {
             Error::InvalidSstPath(_) => error_code::sst_importer::INVALID_SST_PATH,
             Error::InvalidChunk => error_code::sst_importer::INVALID_CHUNK,
             Error::Engine(_) => error_code::sst_importer::ENGINE,
+            Error::KvEngine(_) => error_code::sst_importer::KV_ENGINE,
             Error::CannotReadExternalStorage { .. } => {
                 error_code::sst_importer::CANNOT_READ_EXTERNAL_STORAGE
             }

@@ -47,7 +47,7 @@ impl<S: Snapshot> DuplicateDetector<S> {
             "end_key" => log_wrappers::Value::key(snap.get_end_key()),
             "request_start" => log_wrappers::Value::key(&start_key),
             "request_end" => end_key.as_ref().map(|k| log_wrappers::Value::key(k)),
-            "valid" => iter.valid(),
+            "valid" => iter.valid()?,
         );
         Ok(DuplicateDetector {
             iter,
@@ -73,7 +73,7 @@ impl<S: Snapshot> DuplicateDetector<S> {
     }
 
     fn move_to_next_import_key(&mut self) -> Option<(Vec<u8>, TimeStamp)> {
-        while self.iter.valid() {
+        while self.iter.valid().expect("valid") {
             let user_meta = UserMeta::from_slice(self.iter.user_meta());
             let (current_key, commit_ts) = (self.iter.key(), TimeStamp::from(user_meta.commit_ts));
             if commit_ts > self.min_commit_ts {
@@ -109,7 +109,7 @@ impl<S: Snapshot> DuplicateDetector<S> {
         };
 
         self.iter.next();
-        while self.iter.valid() && self.iter.key() == start_key {
+        while self.iter.valid()? && self.iter.key() == start_key {
             let user_meta = UserMeta::from_slice(self.iter.user_meta());
             let val = self.iter.val();
             let (commit_ts, write) = parse_write(&user_meta, val);
@@ -147,7 +147,7 @@ impl<S: Snapshot> DuplicateDetector<S> {
 
     fn skip_all_version(&mut self, start_key: &[u8]) {
         self.iter.next();
-        while self.iter.valid() && self.iter.key() == start_key {
+        while self.iter.valid().expect("valid") && self.iter.key() == start_key {
             self.iter.next();
         }
     }

@@ -177,7 +177,7 @@ impl CfTableCore {
             let tbl = &self.tbls[cf];
             let mut iter = tbl.new_iterator(false);
             iter.seek(bound.lower_bound);
-            if iter.valid() && !bound.less_than_key(iter.key()) {
+            if iter.valid().expect("valid") && !bound.less_than_key(iter.key()) {
                 return true;
             }
         }

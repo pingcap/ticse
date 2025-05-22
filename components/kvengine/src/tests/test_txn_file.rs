@@ -439,7 +439,7 @@ fn verify_lock(engine: &TestEngine, start: usize, end: usize, kb: &KeyBuilder) {
     let mut it = snap.new_iterator(LOCK_CF, false, false, None, false);
     it.rewind();
     let mut i = start;
-    while it.valid() {
+    while it.valid().unwrap() {
         let lock = txn_types::Lock::parse(it.val()).unwrap();
         let val = kb.i_to_key(i);
         assert_eq!(lock.short_value.unwrap(), val.as_slice());
@@ -460,7 +460,7 @@ fn verify_write(engine: &TestEngine, start: usize, end: usize, kb: &KeyBuilder) 
     let mut it = snap.new_iterator(WRITE_CF, false, false, None, false);
     it.rewind();
     let mut i = start;
-    while it.valid() {
+    while it.valid().unwrap() {
         let val = kb.i_to_key(i);
         assert_eq!(it.val(), val.as_slice());
         it.next();

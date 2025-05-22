@@ -135,7 +135,7 @@ async fn test_merge_iterator_seek_invalid() {
     merge_it
         .seek(InnerKey::from_inner_buf("f".as_bytes()))
         .await;
-    assert!(!merge_it.valid());
+    assert!(!merge_it.valid().unwrap());
 }
 
 #[maybe_async::test]
@@ -151,7 +151,7 @@ async fn test_merge_iterator_seek_invalid_reversed() {
     merge_it
         .seek(InnerKey::from_inner_buf("0".as_bytes()))
         .await;
-    assert!(!merge_it.valid());
+    assert!(!merge_it.valid().unwrap());
 }
 
 #[maybe_async::test]
@@ -163,7 +163,7 @@ async fn merge_iterator_duplicated() {
     let mut merge_it = new_merge_iterator(vec![it1, it2, it3], false).await;
     merge_it.rewind().await;
     let mut cnt = 0;
-    while merge_it.valid() {
+    while merge_it.valid().unwrap() {
         assert_eq!(cnt + 48, merge_it.key()[0] as i32);
         cnt += 1;
         next!(merge_it).await;
@@ -184,7 +184,7 @@ async fn test_multi_version_merge_iterator() {
         let mut cur_key = Bytes::copy_from_slice(it.key().deref());
         for _ in 1..100 {
             next!(it).await;
-            assert_eq!(it.valid(), true);
+            assert_eq!(it.valid().unwrap(), true);
             assert_ne!(cur_key.chunk(), it.key().deref());
             cur_key = Bytes::copy_from_slice(it.key().deref());
             let cur_ver = it.value().version;
@@ -195,7 +195,7 @@ async fn test_multi_version_merge_iterator() {
         for _ in 0..100 {
             let key = Bytes::from(format!("key{:03}", rnd.gen_range::<u8, _>(0..100)));
             it.seek(InnerKey::from_inner_buf(&key));
-            assert_eq!(it.valid(), true);
+            assert_eq!(it.valid().unwrap(), true);
             assert_eq!(it.key().deref(), key.chunk());
             let mut cur_ver = it.value().version;
             while next_version!(it).await {

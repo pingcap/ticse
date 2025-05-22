@@ -302,7 +302,7 @@ impl TxnFile {
     pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> bool {
         let mut iter = TxnFileIterator::new(self.clone(), false);
         iter.seek(bound.lower_bound);
-        iter.valid() && !bound.less_than_key(iter.key())
+        iter.valid().expect("valid") && !bound.less_than_key(iter.key())
     }
 
     pub fn has_over_bound_data(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
@@ -845,7 +845,7 @@ impl SkipOpTxnFileIterator {
     }
 
     fn should_skip(&self) -> bool {
-        if self.inner.valid() {
+        if self.inner.valid().expect("valid") {
             let op = self.inner.get_op();
             if self.skip_lock && op == OP_LOCK {
                 return true;
@@ -978,7 +978,7 @@ impl TxnFileIterator {
     }
 
     fn sync_val(&mut self) {
-        if !self.valid() {
+        if !self.valid().expect("valid") {
             return;
         }
         if self.sync_over_bound() {
@@ -1014,7 +1014,7 @@ impl TxnFileIterator {
 
 impl Iterator for TxnFileIterator {
     fn next(&mut self) {
-        if !self.valid() {
+        if !self.valid().expect("valid") {
             return;
         }
         let chunk_iter = self.chunk_iter.as_mut().unwrap();
@@ -2139,7 +2139,7 @@ mod tests {
         let mut iter = TxnFileIterator::new(txn_file.clone(), false);
         iter.rewind();
         let mut i = 50;
-        while iter.valid() {
+        while iter.valid().unwrap() {
             let key = kb.i_to_inner_key(i);
             let val = get_test_value(i);
             assert_eq!(iter.key(), key.as_ref());
@@ -2156,9 +2156,9 @@ mod tests {
             let expect_key = kb.i_to_inner_key(i + i % 2);
             let expect_val = get_test_value(i + i % 2);
             if i == 299 {
-                assert!(!iter.valid());
+                assert!(!iter.valid().unwrap());
             } else {
-                assert!(iter.valid());
+                assert!(iter.valid().unwrap());
                 assert_eq!(iter.key(), expect_key.as_ref());
                 assert_eq!(iter.value().get_value(), expect_val.as_bytes());
                 let next_i = i + i % 2 + 2;
@@ -2166,7 +2166,7 @@ mod tests {
                     // next after seek.
                     let next_key = kb.i_to_inner_key(next_i);
                     iter.next();
-                    assert!(iter.valid());
+                    assert!(iter.valid().unwrap());
                     assert_eq!(iter.key(), next_key.as_ref());
                 }
             }
@@ -2175,7 +2175,7 @@ mod tests {
         iter = TxnFileIterator::new(txn_file.clone(), true);
         iter.rewind();
         let mut i = 300;
-        while iter.valid() {
+        while iter.valid().unwrap() {
             i -= 2;
             let key = kb.i_to_inner_key(i);
             let val = get_test_value(i);
@@ -2192,9 +2192,9 @@ mod tests {
             let expect_key = kb.i_to_inner_key(i - i % 2);
             let expect_val = get_test_value(i - i % 2);
             if i == 49 {
-                assert!(!iter.valid());
+                assert!(!iter.valid().unwrap());
             } else {
-                assert!(iter.valid(), "{}", i);
+                assert!(iter.valid().unwrap(), "{}", i);
                 assert_eq!(iter.key(), expect_key.as_ref());
                 assert_eq!(iter.value().get_value(), expect_val.as_bytes());
                 let next_i = i - i % 2 - 2;
@@ -2202,7 +2202,7 @@ mod tests {
                     // next after seek.
                     let next_key = kb.i_to_inner_key(next_i);
                     iter.next();
-                    assert!(iter.valid());
+                    assert!(iter.valid().unwrap());
                     assert_eq!(iter.key(), next_key.as_ref(), "{}", i);
                 }
             }
@@ -2212,7 +2212,7 @@ mod tests {
         let mut skip_op_iter = SkipOpTxnFileIterator::new(iter, false, true);
         skip_op_iter.rewind();
         let mut cnt = 0;
-        while skip_op_iter.valid() {
+        while skip_op_iter.valid().unwrap() {
             skip_op_iter.next();
             cnt += 1;
         }
@@ -2220,14 +2220,14 @@ mod tests {
         let check_not_exist_start_key = kb.i_to_inner_key(150);
         skip_op_iter.seek(check_not_exist_start_key.as_ref());
         let expect_key = kb.i_to_inner_key(200);
-        assert!(skip_op_iter.valid());
+        assert!(skip_op_iter.valid().unwrap());
         assert_eq!(skip_op_iter.key(), expect_key.as_ref());
 
         iter = TxnFileIterator::new(txn_file.clone(), false);
         let mut skip_op_iter = SkipOpTxnFileIterator::new(iter, true, true);
         skip_op_iter.rewind();
         cnt = 0;
-        while skip_op_iter.valid() {
+        while skip_op_iter.valid().unwrap() {
             skip_op_iter.next();
             cnt += 1;
         }
@@ -2293,7 +2293,7 @@ mod tests {
         iter = TxnFileIterator::new(txn_file, false);
         iter.rewind();
         let mut i = 50;
-        while iter.valid() {
+        while iter.valid().unwrap() {
             let key = kb.i_to_inner_key(i);
             assert_eq!(iter.key(), key.as_ref());
             let val = iter.value();
@@ -2484,7 +2484,7 @@ mod tests {
 
                 let chunk_ref = chunk_ref.slice(lower_bound_key.as_ref(), upper_bound_key.as_ref());
                 for r in chunk_ref.iter(reverse) {
-                    prop_assert!(iter.valid());
+                    prop_assert!(iter.valid().unwrap());
                     let key = iter.key();
                     let val = iter.value();
                     prop_assert_eq!(key, r.key.as_ref());
@@ -2492,7 +2492,7 @@ mod tests {
                     prop_assert_eq!(val.get_value(), r.val.as_bytes());
                     iter.next();
                 }
-                prop_assert!(!iter.valid(), "iter: {:?}, chunk_ref: {:?}", iter, chunk_ref);
+                prop_assert!(!iter.valid().unwrap(), "iter: {:?}, chunk_ref: {:?}", iter, chunk_ref);
 
                 let mut outer_owner = vec![];
                 for (i, key) in keys.into_iter().enumerate() {
@@ -2512,7 +2512,7 @@ mod tests {
                     {
                         iter.seek(key.as_ref());
                         for r in chunk_ref.seek(key.as_ref(), reverse) {
-                            prop_assert!(iter.valid());
+                            prop_assert!(iter.valid().unwrap());
                             let key = iter.key();
                             let val = iter.value();
                             prop_assert_eq!(key, r.key.as_ref());
@@ -2520,7 +2520,7 @@ mod tests {
                             prop_assert_eq!(val.get_value(), r.val.as_bytes());
                             iter.next();
                         }
-                        prop_assert!(!iter.valid(), "case {}, key {:?}, iter {:?}", i, key, iter);
+                        prop_assert!(!iter.valid().unwrap(), "case {}, key {:?}, iter {:?}", i, key, iter);
                     }
                 }
 

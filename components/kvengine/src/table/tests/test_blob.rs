@@ -91,7 +91,7 @@ fn test_value_external_storage() {
     let mut it = t.new_iterator(false, true);
     let mut count = 0;
     it.rewind();
-    while it.valid() {
+    while it.valid().unwrap() {
         let k = it.key();
         assert_eq!(k.deref(), get_test_key("key", count).as_bytes());
         let value = test_fetch_value_from_blob_table(&bt, it.value());

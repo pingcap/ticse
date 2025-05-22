@@ -750,12 +750,14 @@ impl Engine {
                 delete.set_level(0);
                 delete.set_cf(-1);
                 deletes.push(delete);
-            } else if del_prefixes
-                .inner_delete_bounds()
-                .any(|bound| t.has_data_in_bound(bound))
-            {
-                overlaps.push((t.id(), 0, -1));
-                total_size += t.size();
+            } else {
+                for bound in del_prefixes.inner_delete_bounds() {
+                    if t.has_data_in_bound(bound)? {
+                        overlaps.push((t.id(), 0, -1));
+                        total_size += t.size();
+                        break;
+                    }
+                }
             }
         }
         for cf in 0..NUM_CFS {
@@ -770,7 +772,7 @@ impl Engine {
                         deletes.push(delete);
                     } else if t
                         .has_any_overlap_async(del_prefixes.inner_delete_bounds())
-                        .await
+                        .await?
                     {
                         overlaps.push((t.id(), lh.level as u32, cf as i32));
                         total_size += t.size();
@@ -2690,7 +2692,7 @@ async fn compact_destroy_range(
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
                     iter.seek(req.inner_start());
-                    while iter.valid() {
+                    while iter.valid()? {
                         let key = iter.key();
                         if key >= req.inner_end() {
                             break;
@@ -2720,7 +2722,7 @@ async fn compact_destroy_range(
             );
             let mut iter = t.new_iterator(false, false);
             iter.seek(req.inner_start());
-            while iter.valid() {
+            while iter.valid()? {
                 let key = iter.key();
                 if key >= req.inner_end() {
                     break;
@@ -2961,7 +2963,7 @@ async fn compact_truncate_ts(
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
                     iter.rewind();
-                    while iter.valid() {
+                    while iter.valid()? {
                         let key = iter.key();
                         let value = iter.value();
                         // Keep data in LOCK_CF. Locks would be resolved by TiDB.
@@ -2991,7 +2993,7 @@ async fn compact_truncate_ts(
             );
             let mut iter = t.new_iterator(false, false);
             iter.rewind();
-            while iter.valid() {
+            while iter.valid()? {
                 let key = iter.key();
                 let value = iter.value();
                 // Keep data in LOCK_CF. Locks would be resolved by TiDB.
@@ -3216,7 +3218,7 @@ async fn compact_trim_over_bound(
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
                     iter.seek(req.inner_start());
-                    while iter.valid() {
+                    while iter.valid()? {
                         let key = iter.key();
                         if key >= req.inner_end() {
                             break;
@@ -3244,7 +3246,7 @@ async fn compact_trim_over_bound(
             );
             let mut iter = t.new_iterator(false, false);
             iter.seek(req.inner_start());
-            while iter.valid() {
+            while iter.valid()? {
                 let key = iter.key();
                 if key >= req.inner_end() {
                     break;
@@ -3616,7 +3618,7 @@ async fn compact_for_cf(
     //   * Or this function is iterating the LOCK CF.
     let mut skip_same_key = false;
     iter.seek(start);
-    while iter.valid() && iter.key() < end {
+    while iter.valid()? && iter.key() < end {
         let mut val = iter.value();
         let key = iter.key();
         // See if we need to skip this key.

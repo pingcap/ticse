@@ -188,7 +188,7 @@ impl Iterator for SimpleIterator {
     fn next(&mut self) {
         self.next_inner();
 
-        if self.valid() {
+        if self.valid().unwrap() {
             assert!(self.value_is_sync(), "next: value is async: {:?}", self);
         }
     }
@@ -196,7 +196,7 @@ impl Iterator for SimpleIterator {
     async fn next_async(&mut self) {
         self.next_inner();
 
-        if self.valid() {
+        if self.valid().unwrap() {
             assert!(
                 !self.value_is_sync(),
                 "next_async: value is sync: {:?}",
@@ -268,7 +268,7 @@ impl Iterator for SimpleIterator {
             self.keys[self.latest_offsets[idx]].chunk().cmp(key.deref()) != Less
         }) as i32;
         self.ver_idx = 0;
-        if self.reversed && (!self.valid() || self.key().cmp(&key) != Equal) {
+        if self.reversed && (!self.valid().unwrap() || self.key().cmp(&key) != Equal) {
             self.idx -= 1;
         }
     }
@@ -282,8 +282,8 @@ impl Iterator for SimpleIterator {
         Value::decode(buf)
     }
 
-    fn valid(&self) -> bool {
-        self.idx >= 0 && self.idx < self.latest_offsets.len() as i32
+    fn valid(&self) -> Result<bool> {
+        Ok(self.idx >= 0 && self.idx < self.latest_offsets.len() as i32)
     }
 }
 
@@ -291,7 +291,7 @@ impl Iterator for SimpleIterator {
 async fn get_all(it: &mut dyn Iterator) -> (Vec<Bytes>, Vec<Bytes>) {
     let mut keys = vec![];
     let mut vals = vec![];
-    while it.valid() {
+    while it.valid().unwrap() {
         let key_b = Bytes::copy_from_slice(it.key().deref());
         keys.push(key_b);
         vals.push(Bytes::copy_from_slice(it.value().get_value()));
@@ -306,7 +306,7 @@ async fn get_all_versions(it: &mut dyn Iterator) -> (Vec<Bytes>, Vec<Bytes>, Vec
     let mut keys = vec![];
     let mut vals = vec![];
     let mut vers = vec![];
-    while it.valid() {
+    while it.valid().unwrap() {
         let key_b = Bytes::copy_from_slice(it.key().deref());
         keys.push(key_b);
         let val = it.value();
@@ -431,8 +431,8 @@ async fn verify_iter_core(
     ref_it: &mut SimpleIterator,
     check_versions: bool,
 ) -> TestCaseResult {
-    while it.valid() {
-        prop_assert!(ref_it.valid());
+    while it.valid().unwrap() {
+        prop_assert!(ref_it.valid().unwrap());
         verify_kv(it, ref_it)?;
 
         if check_versions {
@@ -448,7 +448,7 @@ async fn verify_iter_core(
         next!(it).await;
         next!(ref_it).await;
     }
-    prop_assert!(!ref_it.valid());
+    prop_assert!(!ref_it.valid().unwrap());
     Ok(())
 }
 

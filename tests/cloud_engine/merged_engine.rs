@@ -251,7 +251,7 @@ fn kv_engine_to_ref_store(kv: &kvengine::Engine) -> RefStore {
         let snap_access = shard.new_snap_access();
         let mut iter = snap_access.new_iterator(WRITE_CF, false, false, None, false);
         iter.rewind();
-        while iter.valid() {
+        while iter.valid().unwrap() {
             if iter.meta() == BIT_DELETE {
                 ref_store.insert(iter.key().to_vec(), None);
             } else {

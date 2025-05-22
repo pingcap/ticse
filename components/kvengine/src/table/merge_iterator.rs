@@ -39,7 +39,7 @@ impl<'a> MergeIteratorChild<'a> {
     }
 
     fn reset(&mut self) {
-        self.valid = self.iter.valid();
+        self.valid = self.iter.valid().expect("valid");
         if self.valid {
             self.ver = self.iter.value().version;
         }
@@ -62,7 +62,7 @@ impl Iterator for MergeIterator<'_> {
         if self.smaller.iter.next_version() {
             self.smaller.reset();
             if self.same_key
-                && self.bigger.is_valid()
+                && self.bigger.valid
                 && self.bigger.ver < curr_version
                 && self.bigger.ver > self.smaller.ver
             {
@@ -73,7 +73,7 @@ impl Iterator for MergeIterator<'_> {
         if !self.same_key {
             return false;
         }
-        if !self.bigger.is_valid() {
+        if !self.bigger.valid {
             return false;
         }
         if self.smaller.ver < self.bigger.ver {
@@ -121,7 +121,7 @@ impl Iterator for MergeIterator<'_> {
     }
 
     fn valid(&self) -> Result<bool> {
-        self.smaller.valid
+        Ok(self.smaller.valid)
     }
 
     #[cfg(debug_assertions)]
@@ -153,10 +153,10 @@ impl<'a> MergeIterator<'a> {
     }
 
     fn fix(&mut self) {
-        if !self.bigger.is_valid() {
+        if !self.bigger.valid {
             return;
         }
-        if self.smaller.is_valid() {
+        if self.smaller.valid {
             match self.smaller.iter.key().cmp(&self.bigger.iter.key()) {
                 Equal => {
                     self.same_key = true;
@@ -373,7 +373,9 @@ impl Iterator for AsyncMergeIterator<'_> {
                     && (!self.reverse && key >= last_key || self.reverse && key <= last_key)
             );
             if i == 0 || key == last_key {
-                next!(self.heap[i]).await;
+                if let Err(err) = next!(self.heap[i]).await {
+                    self.err = Some(err);
+                }
                 if self.heap[i].valid {
                     self.down(i);
                 } else {
@@ -414,6 +416,7 @@ impl Iterator for AsyncMergeIterator<'_> {
 
     #[maybe_async]
     async fn rewind(&mut self) {
+        self.err = None;
         for n in self.heap.iter_mut() {
             #[allow(clippy::if_same_then_else)]
             if self.is_always_sync {
@@ -431,6 +434,7 @@ impl Iterator for AsyncMergeIterator<'_> {
 
     #[maybe_async]
     async fn seek(&mut self, key: InnerKey<'_>) {
+        self.err = None;
         for n in self.heap.iter_mut() {
             #[allow(clippy::if_same_then_else)]
             if self.is_always_sync {
@@ -455,6 +459,9 @@ impl Iterator for AsyncMergeIterator<'_> {
     }
 
     fn valid(&self) -> Result<bool> {
+        if let Some(err) = &self.err {
+            return Err(err.clone());
+        }
         Ok(self.len > 0)
     }
 

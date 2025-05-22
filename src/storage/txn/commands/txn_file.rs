@@ -289,7 +289,7 @@ impl TxnFileCommand {
             .await;
         snap_iter.set_range(start_key.into(), end_key.into()).await;
         txn_file_iter.rewind();
-        while txn_file_iter.valid() && snap_iter.valid() {
+        while txn_file_iter.valid()? && snap_iter.valid()? {
             let txn_key = txn_file_iter.key();
             let snap_key = snap_iter.key();
             let txn_op = txn_file_iter.get_op();

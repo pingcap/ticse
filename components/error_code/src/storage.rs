@@ -42,5 +42,7 @@ define_error_codes!(
     ASSERTION_FAILED => ("AssertionFailed", "", ""),
     LOCK_IF_EXISTS_FAILED => ("LockIfExistsFailed", "", ""),
 
+    KV_ENGINE => ("KvEngine", "", ""),
+
     UNKNOWN => ("Unknown", "", "")
 );

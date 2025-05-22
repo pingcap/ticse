@@ -130,7 +130,7 @@ pub trait Iterator: Send {
         use bytes::Bytes;
         let mut kvs = vec![];
         self.rewind();
-        while self.valid() {
+        while self.valid().unwrap_or_default() {
             let key = OwnedInnerKey::from(self.key());
             let v = self.value();
             let value = if v.is_deleted() {

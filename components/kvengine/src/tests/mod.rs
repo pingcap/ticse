@@ -431,7 +431,7 @@ async fn test_read_iterator_all_versions() {
     }
     let mut expected_keys_iter = expected_keys.iter();
 
-    while iter.valid() {
+    while iter.valid().unwrap() {
         let key = engine
             .key_builder
             .i_to_outer_key(expected_keys_iter.next().unwrap().to_owned());
@@ -458,7 +458,7 @@ fn test_lock_cf_repeatable_read() {
 
         if del {
             assert!(
-                !it.valid() || it.key() >= kb.i_to_outer_key(end).as_slice(),
+                !it.valid().unwrap() || it.key() >= kb.i_to_outer_key(end).as_slice(),
                 "{}",
                 tag
             );
@@ -466,7 +466,7 @@ fn test_lock_cf_repeatable_read() {
         }
 
         for i in start..end {
-            assert!(it.valid(), "{}", tag);
+            assert!(it.valid().unwrap(), "{}", tag);
             assert_eq!(it.key(), kb.i_to_outer_key(i).as_slice(), "{}", tag);
             assert_eq!(it.version(), version, "{}", tag);
             assert_eq!(table::is_deleted(it.meta()), del, "{}", tag);
@@ -1035,7 +1035,7 @@ fn test_l0table_ignore_lock() {
 fn print_locks(snap: &SnapAccess, all_versions: bool, read_ts: Option<u64>) {
     let mut it = snap.new_iterator(LOCK_CF, false, all_versions, read_ts, false);
     it.rewind();
-    while it.valid() {
+    while it.valid().unwrap() {
         debug!(
             "key: {:?}, version: {:?}, meta: {:?}",
             tikv_util::escape(it.key()),
@@ -1661,7 +1661,7 @@ async fn check_iterator(begin: usize, end: usize, en: &Engine) {
             let snap = SnapAccess::new(&shard);
             let mut iter = snap.new_iterator(cf, false, false, None, true).await;
             iter.seek(shard.outer_start.chunk()).await;
-            while iter.valid() {
+            while iter.valid().unwrap() {
                 if iter.key.chunk() >= shard.outer_end.chunk() {
                     break;
                 }
