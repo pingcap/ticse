@@ -148,7 +148,7 @@ impl SsTable {
         let mut it = self.new_iterator(false, true);
         it.seek(data_bound.lower_bound).await;
         if !it.valid() {
-            return it.error().is_some();
+            return it.is_eof();
         }
         !data_bound.less_than_key(it.key())
     }

@@ -895,7 +895,7 @@ impl Iterator for SkipOpTxnFileIterator {
         self.inner.value()
     }
 
-    fn valid(&self) -> bool {
+    fn valid(&self) -> Result<bool> {
         self.inner.valid()
     }
 
@@ -1096,14 +1096,14 @@ impl Iterator for TxnFileIterator {
         )
     }
 
-    fn valid(&self) -> bool {
-        !self.file.is_empty()
+    fn valid(&self) -> Result<bool> {
+        Ok(!self.file.is_empty()
             && !self.over_bounded
             && self
                 .chunk_iter
                 .as_ref()
                 .map(|it| it.valid())
-                .unwrap_or_default()
+                .unwrap_or_default())
     }
 
     #[cfg(debug_assertions)]

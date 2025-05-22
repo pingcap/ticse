@@ -11,7 +11,7 @@ use crate::table::{
     search,
     sstable::{Index, BLOCK_FORMAT_V1},
     table::{self, is_old_version, Value, VALUE_VERSION_LEN},
-    InnerKey, Iterator, LocalAddr,
+    InnerKey, Iterator, LocalAddr, Result,
 };
 
 #[derive(Default)]
@@ -260,15 +260,15 @@ impl TableIterator {
         self.iter_state = IterState::NewVersion;
         self.old_bi.reset_current_entry();
     }
-
-    pub fn error(&self) -> &Option<table::Error> {
-        &self.err
+    
+    pub fn is_eof(&self) -> bool {
+        self.err.as_ref().is_some_and(|e| matches!(e, table::Error::Eof))
     }
 
     #[maybe_async::both]
     async fn set_block(&mut self, b_pos: i32) -> bool {
         self.b_pos = b_pos;
-        let block = self
+        let block = match self
             .t
             .load_block(
                 &self.idx,
@@ -277,8 +277,13 @@ impl TableIterator {
                 &mut self.decryption_buf,
                 self.fill_cache,
             )
-            .await
-            .unwrap();
+            .await {
+            Ok(block) => block,
+            Err(err) => {
+                self.err = Some(err);
+                return false;
+            }
+        };
         self.bi.set_block(block);
         true
     }
@@ -379,7 +384,7 @@ impl TableIterator {
         // to the first    element of block[idx].
         // 2) Some element in block[idx-1] is >= key. We should go to that element.
         self.seek_in_block(idx - 1, key).await;
-        if self.err.is_some() {
+        if self.is_eof() {
             // Case 1. Need to visit block[idx].
             if idx == self.idx.num_blocks() {
                 // If idx == len(itr.t.blockEndOffsets), then input key is greater than ANY
@@ -423,7 +428,7 @@ impl TableIterator {
         }
         self.bi.next();
         self.sync_block_iterator();
-        if self.err.is_some() {
+        if self.is_eof() {
             self.b_pos += 1;
             self.bi.b.clear();
             self.next_inner().await;
@@ -453,7 +458,7 @@ impl TableIterator {
 
         self.bi.prev();
         self.sync_block_iterator();
-        if self.err.is_some() {
+        if self.is_eof() {
             self.b_pos -= 1;
             self.bi.b.clear();
             self.prev_inner().await;
@@ -627,8 +632,12 @@ impl table::Iterator for TableIterator {
         Value::new_with_meta_version(bi.meta, bi.ver, bi.user_meta_len, buf)
     }
 
-    fn valid(&self) -> bool {
-        self.err.is_none()
+    fn valid(&self) -> Result<bool> {
+        match &self.err {
+            Some(table::Error::Eof) => Ok(false),
+            Some(err) => Err(err.clone()),
+            None => Ok(true),
+        }
     }
 
     #[cfg(debug_assertions)]

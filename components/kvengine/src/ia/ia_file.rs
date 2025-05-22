@@ -297,11 +297,17 @@ impl File for IaFile {
     }
 
     fn read(&self, _off: u64, _length: usize) -> Result<Bytes> {
-        unimplemented!()
+        debug_assert!(false, "read sync is not supported");
+        let bt = backtrace::Backtrace::new();
+        error!("{} read sync: not supported", self.id; "bt" => ?bt);
+        Err(Error::Io(format!("{} read sync is not supported", self.id)))
     }
 
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> Result<()> {
-        unimplemented!()
+        debug_assert!(false, "read sync is not supported");
+        let bt = backtrace::Backtrace::new();
+        error!("{} read sync: not supported", self.id; "bt" => ?bt);
+        Err(Error::Io(format!("{} read sync is not supported", self.id)))
     }
 
     fn read_table_meta(&self, off: u64, length: usize) -> Result<Bytes> {

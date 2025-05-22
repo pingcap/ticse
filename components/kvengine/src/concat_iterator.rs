@@ -11,6 +11,7 @@ use crate::{
     },
     LevelHandler,
 };
+use crate::table::table;
 
 // ConcatIterator concatenates the sequences defined by several iterators.  (It
 // only works with TableIterators, probably just because it's faster to not be
@@ -182,11 +183,11 @@ impl Iterator for ConcatIterator {
         self.iter.as_ref().unwrap().value()
     }
 
-    fn valid(&self) -> bool {
-        match &self.iter {
-            Some(x) => x.valid(),
+    fn valid(&self) -> table::Result<bool> {
+        Ok(match &self.iter {
+            Some(x) => x.valid()?,
             None => false,
-        }
+        })
     }
 
     #[cfg(debug_assertions)]

@@ -102,7 +102,7 @@ pub trait Iterator: Send {
 
     fn value(&self) -> Value;
 
-    fn valid(&self) -> bool;
+    fn valid(&self) -> Result<bool>;
 
     #[maybe_async]
     async fn seek_to_version(&mut self, version: u64) -> bool {
@@ -481,8 +481,8 @@ impl Iterator for EmptyIterator {
         Value::new()
     }
 
-    fn valid(&self) -> bool {
-        false
+    fn valid(&self) -> Result<bool> {
+        Ok(false)
     }
 }
 

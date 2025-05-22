@@ -62,7 +62,7 @@ impl Iterator for MergeIterator<'_> {
         if self.smaller.iter.next_version() {
             self.smaller.reset();
             if self.same_key
-                && self.bigger.valid
+                && self.bigger.is_valid()
                 && self.bigger.ver < curr_version
                 && self.bigger.ver > self.smaller.ver
             {
@@ -73,7 +73,7 @@ impl Iterator for MergeIterator<'_> {
         if !self.same_key {
             return false;
         }
-        if !self.bigger.valid {
+        if !self.bigger.is_valid() {
             return false;
         }
         if self.smaller.ver < self.bigger.ver {
@@ -120,7 +120,7 @@ impl Iterator for MergeIterator<'_> {
         self.smaller.iter.value()
     }
 
-    fn valid(&self) -> bool {
+    fn valid(&self) -> Result<bool> {
         self.smaller.valid
     }
 
@@ -153,10 +153,10 @@ impl<'a> MergeIterator<'a> {
     }
 
     fn fix(&mut self) {
-        if !self.bigger.valid {
+        if !self.bigger.is_valid() {
             return;
         }
-        if self.smaller.valid {
+        if self.smaller.is_valid() {
             match self.smaller.iter.key().cmp(&self.bigger.iter.key()) {
                 Equal => {
                     self.same_key = true;
@@ -221,19 +221,20 @@ impl<'a> HeapNode<'a> {
         }
     }
 
-    fn reset(&mut self) {
-        self.valid = self.iter.valid();
+    fn reset(&mut self) -> Result<()> {
+        self.valid = self.iter.valid()?;
         if self.valid {
             self.ver = Some(self.iter.value().version);
             self.is_next_sync = self.iter.is_next_sync();
         }
+        Ok(())
     }
 
     #[maybe_async::both]
     #[inline]
-    async fn next(&mut self) {
+    async fn next(&mut self) -> Result<()> {
         self.iter.next().await;
-        self.reset();
+        self.reset()
     }
 
     // To make `HeapNode` be able to use with `next!`.
@@ -262,6 +263,7 @@ pub struct AsyncMergeIterator<'a> {
     len: usize,
     reverse: bool,
     is_always_sync: bool,
+    err: Option<Error>,
 }
 
 impl<'a> AsyncMergeIterator<'a> {
@@ -272,6 +274,7 @@ impl<'a> AsyncMergeIterator<'a> {
             len: 0,
             reverse,
             is_always_sync,
+            err: None,
         }
     }
 
@@ -418,7 +421,10 @@ impl Iterator for AsyncMergeIterator<'_> {
             } else {
                 n.iter.rewind().await;
             }
-            n.reset()
+            if let Err(err) = n.reset() {
+                self.err = Some(err);
+                return;
+            }
         }
         self.init_heap();
     }
@@ -432,7 +438,10 @@ impl Iterator for AsyncMergeIterator<'_> {
             } else {
                 n.iter.seek(key).await;
             }
-            n.reset();
+            if let Err(err) = n.reset() {
+                self.err = Some(err);
+                return;
+            }
         }
         self.init_heap();
     }
@@ -445,8 +454,8 @@ impl Iterator for AsyncMergeIterator<'_> {
         self.heap[0].iter.value()
     }
 
-    fn valid(&self) -> bool {
-        self.len > 0
+    fn valid(&self) -> Result<bool> {
+        Ok(self.len > 0)
     }
 
     #[cfg(debug_assertions)]
