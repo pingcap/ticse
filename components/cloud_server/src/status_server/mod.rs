@@ -104,18 +104,6 @@ static MISSING_ACTIONS: &[u8] = b"Missing param actions";
 #[cfg(feature = "failpoints")]
 static FAIL_POINTS_REQUEST_PATH: &str = "/fail";
 
-fn estimate_backup_size_by(
-    engine: &kvengine::Engine,
-    result: &mut std::collections::HashMap<u32, rfenginepb::BackupSize>,
-) {
-    engine.for_shards(|shard| {
-        let size = result.entry(shard.keyspace_id).or_default();
-        size.size += shard.get_estimated_size();
-        size.entries += shard.get_estimated_entries();
-        size.kv_size += shard.get_estimated_kv_size();
-    });
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct LogLevelRequest {
@@ -1415,6 +1403,7 @@ impl StatusServer {
         Ok(match future.await {
             Ok(resp) => match resp {
                 Ok(mut meta) => {
+                    info!("{}: backup finished", meta.store_id);
                     meta.rfengine_size = engine.get_engine_stats().disk_size;
                     estimate_backup_size_by(&kvengine, meta.mut_keyspace_size());
                     Response::builder()
@@ -2396,4 +2385,16 @@ pub struct TruncateTsConfig {
     pub cluster_id: u64,
     pub ts: u64,
     pub range: Option<(Vec<u8>, Vec<u8>)>, // None means apply to all keyspaces.
+}
+
+fn estimate_backup_size_by(
+    engine: &kvengine::Engine,
+    result: &mut std::collections::HashMap<u32, rfenginepb::BackupSize>,
+) {
+    engine.for_shards(|shard| {
+        let size = result.entry(shard.keyspace_id).or_default();
+        size.size += shard.get_estimated_size();
+        size.entries += shard.get_estimated_entries();
+        size.kv_size += shard.get_estimated_kv_size();
+    });
 }
