@@ -1609,9 +1609,14 @@ impl TestPdClient {
             });
         Box::pin(ok(region))
     }
-    
-    pub(crate) fn set_keyspace_info_provider(&self, keyspace_info_provider: Option<Arc<dyn KeyspaceInfoProvider>>) {
-        self.cluster.wl().set_keyspace_info_provider(keyspace_info_provider);
+
+    pub(crate) fn set_keyspace_info_provider(
+        &self,
+        keyspace_info_provider: Option<Arc<dyn KeyspaceInfoProvider>>,
+    ) {
+        self.cluster
+            .wl()
+            .set_keyspace_info_provider(keyspace_info_provider);
     }
 }
 

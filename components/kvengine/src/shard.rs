@@ -20,7 +20,8 @@ use kvenginepb::{self as pb, TxnFileRef};
 use rand::Rng;
 use schema::schema::StorageClass;
 use slog_global::*;
-use tikv_util::{box_err, box_try};
+use tikv_util::{box_err, box_try, HandyRwLock};
+use txn_types::TimeStamp;
 
 use crate::{
     context::{IaCtx, PrepareType, SnapCtx},
@@ -115,6 +116,9 @@ pub struct Shard {
     pub(crate) outdated_schema_ver: AtomicI64,
 
     pub(crate) checked_schema_ver: AtomicI64,
+
+    #[cfg(any(test, feature = "testexport"))]
+    pub(crate) max_used_gc_safe_point: RwLock<TimeStamp>,
 }
 
 // Note: when add new property, consider whether to add it to following process:
@@ -233,6 +237,8 @@ impl Shard {
             encryption_key,
             outdated_schema_ver: Default::default(),
             checked_schema_ver: Default::default(),
+            #[cfg(any(test, feature = "testexport"))]
+            max_used_gc_safe_point: RwLock::new(0.into()),
         };
         {
             let mut pending_ops = shard.pending_ops.write().unwrap();
@@ -1462,6 +1468,17 @@ impl Shard {
 
     pub(crate) fn set_outdated_schema_ver(&self, ver: i64) {
         self.outdated_schema_ver.store(ver, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn record_max_used_gc_safe_point(&self, gc_safe_point: TimeStamp) {
+        #[cfg(any(test, feature = "testexport"))]
+        {
+            let mut current = self.max_used_gc_safe_point.wl();
+            if *current < gc_safe_point {
+                *current = gc_safe_point;
+            }
+        }
     }
 }
 

@@ -34,7 +34,9 @@ use tidb_query_datatype::{
     },
     VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC,
 };
-use tikv_util::{box_err, retry::sleep_async, sys::thread::ThreadBuildWrapper, time::Instant};
+use tikv_util::{
+    box_err, retry::sleep_async, sys::thread::ThreadBuildWrapper, time::Instant, HandyRwLock,
+};
 use tokio::sync::mpsc;
 use txn_types::{ClusterGcStates, TimeStamp};
 
@@ -365,6 +367,9 @@ pub struct CompactionRequest {
     /// Must be set to `CURRENT_COMPACTOR_VERSION`.
     pub compactor_version: u32,
 
+    // TODO: Confirm if there's other components other than TiKV needs this field. If no other
+    // component need this field, then we don't need to keep the old name "safe-ts".
+    #[serde(rename = "safe-ts")]
     pub gc_safe_point: u64,
     pub exported_encryption_key: Vec<u8>,
 }
@@ -1213,6 +1218,7 @@ impl Engine {
             sst_config,
             bt_config,
         };
+        shard.record_max_used_gc_safe_point(l0_compaction.gc_safe_point.into());
         req.compaction_tp = CompactionType::L0(l0_compaction);
         info!("start compact L0 for {}", tag);
         Some(self.comp_client.compact(req).await)
@@ -1437,6 +1443,7 @@ impl Engine {
             lower_level: lower_level_table_ids,
             sst_config,
         };
+        shard.record_max_used_gc_safe_point(l1_plus.gc_safe_point.into());
         req.compaction_tp = CompactionType::L1Plus(l1_plus);
         info!(
             "start compact L{} CF{} for {}, num_ids: {}, input_size: {}",
@@ -1510,6 +1517,7 @@ impl Engine {
             sst_config,
             bt_config,
         };
+        shard.record_max_used_gc_safe_point(major_compaction.gc_safe_point.into());
         req.compaction_tp = CompactionType::Major(major_compaction);
         info!(
             "start major compact for {}, num_ids: {}, input_size: {}",
@@ -1584,6 +1592,7 @@ impl Engine {
             schema_file_id: schema_file.get_file_id(),
             columnar_config: self.opts.columnar_build_options,
         };
+        shard.record_max_used_gc_safe_point(columnar_compaction.gc_safe_point.into());
         req.compaction_tp = CompactionType::Columnar(columnar_compaction);
         self.set_alloc_ids_for_request(&mut req, num_l0s, num_l0s)
             .await;
@@ -1726,6 +1735,7 @@ impl Engine {
             snap_version,
             target_level,
         };
+        shard.record_max_used_gc_safe_point(major_compaction.gc_safe_point.into());
         req.compaction_tp = CompactionType::ColumnarMajor(major_compaction);
         info!(
             "start columnar major compact for columnar {}, num_ids: {}, input_size: {}",
@@ -1791,6 +1801,7 @@ impl Engine {
             schema_file_id,
             columnar_config,
         };
+        shard.record_max_used_gc_safe_point(col_compaction.gc_safe_point.into());
         req.compaction_tp = CompactionType::Columnar(col_compaction);
         info!("start columnar compact L0 for {}", tag);
         Some(self.comp_client.compact(req).await)
@@ -1878,6 +1889,7 @@ impl Engine {
             schema_file_id,
             columnar_config,
         };
+        shard.record_max_used_gc_safe_point(columnar_compaction.gc_safe_point.into());
         req.compaction_tp = CompactionType::Columnar(columnar_compaction);
         info!(
             "start compact columnar L{} for {}, num_ids: {}, input_size: {}",
@@ -1945,6 +1957,13 @@ impl Engine {
 
     pub(crate) fn handle_compact_response(&self, cs: pb::ChangeSet) {
         self.meta_change_listener.on_change_set(cs);
+    }
+
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn get_max_used_gc_safe_point(&self, region_id: u64) -> TimeStamp {
+        self.shards
+            .get(&region_id)
+            .map_or(0.into(), |shard| *shard.value().max_used_gc_safe_point.rl())
     }
 }
 
@@ -3436,7 +3455,7 @@ fn persist_columnar_file(
 async fn compact_for_cf(
     ctx: &CompactionCtx,
     iter: &mut Box<dyn table::Iterator>,
-    safe_ts: u64,
+    gc_safe_point: u64,
     opts: dfs::Options,
     cf: usize,
     target_lvl: u32,
@@ -3541,7 +3560,7 @@ async fn compact_for_cf(
 
         // Only consider the versions which are below the minReadTs, otherwise, we might
         // end up discarding the only valid version for a running transaction.
-        if cf == LOCK_CF || val.version <= safe_ts {
+        if cf == LOCK_CF || val.version <= gc_safe_point {
             // key is the latest readable version of this key, so we simply discard all the
             // rest of the versions.
 
@@ -3556,14 +3575,14 @@ async fn compact_for_cf(
                 let user_meta = val.user_meta();
                 if user_meta.len() == USER_META_SIZE {
                     let um = UserMeta::from_slice(user_meta);
-                    if cf == WRITE_CF && um.commit_ts < safe_ts && val.is_value_empty() {
+                    if cf == WRITE_CF && um.commit_ts < gc_safe_point && val.is_value_empty() {
                         if keep_latest_obsolete_tombstone {
                             sst_builder.add(key, &table::Value::new_tombstone(val.version), None);
                         }
                         iter.next_all_version();
                         continue;
                     }
-                    if cf == EXTRA_CF && um.start_ts < safe_ts {
+                    if cf == EXTRA_CF && um.start_ts < gc_safe_point {
                         iter.next_all_version();
                         continue;
                     }

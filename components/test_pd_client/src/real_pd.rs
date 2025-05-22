@@ -224,10 +224,15 @@ impl PdWrapper {
             PdWrapper::Real(c) => c.get_pd_control(),
         }
     }
-    
-    pub fn set_keyspace_info_provider_for_mock_pd(&self, keyspace_info_provider: Option<Arc<dyn KeyspaceInfoProvider>>) {
+
+    pub fn set_keyspace_info_provider_for_mock_pd(
+        &self,
+        keyspace_info_provider: Option<Arc<dyn KeyspaceInfoProvider>>,
+    ) {
         if let Self::Test(test_pd) = self {
-            test_pd.client.set_keyspace_info_provider(keyspace_info_provider)
+            test_pd
+                .client
+                .set_keyspace_info_provider(keyspace_info_provider)
         }
     }
 }
