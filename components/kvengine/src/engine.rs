@@ -512,6 +512,14 @@ impl EngineCore {
         None
     }
 
+    /// Iterate over shards.
+    ///
+    /// Notice: this iter may acquire the internal lock. Holding it for too long
+    /// may lead to performance. Prefer don't block in `f`.
+    pub fn for_shards(&self, mut f: impl FnMut(&Arc<Shard>)) {
+        self.shards.iter().for_each(|ent| f(ent.value()))
+    }
+
     pub fn get_shard_with_ver(&self, shard_id: u64, shard_ver: u64) -> Result<Arc<Shard>> {
         let shard = self.get_shard(shard_id).ok_or(Error::ShardNotFound)?;
         if shard.ver != shard_ver {

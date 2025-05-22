@@ -26,6 +26,7 @@ test-engines-panic = [
 nortcheck = ["engine_rocks/nortcheck"]
 
 [dependencies]
+rfenginepb = { workspace = true }
 api_version = { path = "../api_version" }
 async-stream = "0.2"
 backtrace = "0.3"

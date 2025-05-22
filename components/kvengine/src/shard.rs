@@ -540,7 +540,7 @@ impl Shard {
         self.active.load(Acquire)
     }
 
-    pub(crate) fn refresh_states(&self) {
+    pub fn refresh_states(&self) {
         self.refresh_estimated_size_and_entries();
         self.refresh_compaction_priority();
     }

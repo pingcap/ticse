@@ -4,6 +4,7 @@ use std::{
     collections::HashMap,
     iter::FromIterator,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use engine_traits::MiscExt;
@@ -27,41 +28,106 @@ const WAL_TARGET_SIZE: ReadableSize = ReadableSize::mb(1);
 
 // TODO: test on more conditions (e.g. split and merge).
 
-struct BackupSize(HashMap<u64, (u64, u64)> /* (kv, rf) */);
+#[derive(Debug, PartialEq, Eq)]
+struct BackupSize(HashMap<u64, (u64, HashMap<u32, KeyspaceBackupSize>)>);
+
+#[derive(Debug, PartialEq, Eq, Default)]
+struct KeyspaceBackupSize {
+    kv_size: u64,
+    size: u64,
+    entries: u64,
+}
 
 impl BackupSize {
+    fn fixed_point_from_cluster(cluster: &ServerCluster) -> Self {
+        let mut this_one = Self::from_cluster(cluster);
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let next_one = Self::from_cluster(cluster);
+            if this_one == next_one {
+                return next_one;
+            }
+            this_one = next_one;
+        }
+    }
+
     fn from_cluster(cluster: &ServerCluster) -> Self {
-        let inner = cluster
-            .get_nodes()
-            .into_iter()
-            .map(|id| {
+        // Calculate keyspace sizes per store, similar to estimate_by in the
+        // status_server
+        let mut store_keyspace_sizes = HashMap::new();
+        for node_id in cluster.get_nodes() {
+            let store_id = cluster.get_store_id(node_id);
+            let engine = cluster.get_kvengine(node_id);
+            let mut keyspace_sizes: HashMap<u32, KeyspaceBackupSize> = HashMap::new();
+
+            engine.for_shards(|shard| {
+                let size = keyspace_sizes.entry(shard.keyspace_id).or_default();
+                size.size += shard.get_estimated_size();
+                size.entries += shard.get_estimated_entries();
+                size.kv_size += shard.get_estimated_kv_size();
+            });
+
+            store_keyspace_sizes.insert(
+                store_id,
                 (
-                    cluster.get_store_id(id),
-                    (
-                        cluster.get_kvengine(id).get_engine_used_size().unwrap(),
-                        cluster.get_rfengine(id).get_engine_stats().disk_size,
-                    ),
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        Self(inner)
+                    cluster.get_rfengine(node_id).get_engine_stats().disk_size,
+                    keyspace_sizes,
+                ),
+            );
+        }
+
+        Self(store_keyspace_sizes)
     }
 
     #[track_caller]
     fn verify(&self, meta: &ClusterBackupMeta) {
         for store_meta in meta.stores.iter() {
             let store_id = store_meta.get_store_id();
-            let (kv_size, raft_size) = self.0.get(&store_id).unwrap();
-            assert_eq!(
-                store_meta.get_kvengine_size(),
-                *kv_size,
-                "store_id: {store_id}"
-            );
+            let (raft_size, expected_keyspace_sizes) = self.0.get(&store_id).unwrap();
             assert_eq!(
                 store_meta.get_rfengine_size(),
                 *raft_size,
                 "store_id: {store_id}"
             );
+
+            // Keyspace sizes should be populated
+            assert!(
+                !store_meta.get_keyspace_size().is_empty(),
+                "store {} should have keyspace size information",
+                store_id
+            );
+
+            // Verify each keyspace's size information against our expected values for this
+            // store
+            for (keyspace_id, expected_size) in expected_keyspace_sizes {
+                if let Some(size_info) = store_meta.get_keyspace_size().get(keyspace_id) {
+                    assert_eq!(
+                        expected_size.kv_size, size_info.kv_size,
+                        "kv size not match store {} keyspace {} ",
+                        store_id, keyspace_id,
+                    );
+
+                    assert_eq!(
+                        expected_size.size, size_info.size,
+                        "phy size not match store {} keyspace {}",
+                        store_id, keyspace_id,
+                    );
+
+                    assert_eq!(
+                        size_info.get_entries(),
+                        expected_size.entries,
+                        "store {} keyspace {} should have {} entries",
+                        store_id,
+                        keyspace_id,
+                        expected_size.entries
+                    );
+                } else {
+                    panic!(
+                        "keyspace {} size info missing in store {}",
+                        keyspace_id, store_id
+                    );
+                }
+            }
         }
     }
 }
@@ -93,8 +159,6 @@ fn start_cluster_and_backup(
     client.put_kv(0..DATA_SIZE, i_to_key, i_to_val);
     client.verify_data_with_ref_store();
 
-    let engine_sizes = BackupSize::from_cluster(&cluster);
-
     // execute backup
     // `skip_keyspace_meta: true` as there is no ETCD in CI.
     // TODO: support testing for keyspace meta backup.
@@ -109,6 +173,7 @@ fn start_cluster_and_backup(
     } else {
         backup::BackupType::Full
     };
+    let engine_sizes = BackupSize::fixed_point_from_cluster(&cluster);
     let (_, backup_meta) = backup::backup_cluster_with_ts(
         backup_config,
         backup_type,

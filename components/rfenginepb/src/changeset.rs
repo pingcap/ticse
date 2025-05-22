@@ -1059,7 +1059,7 @@ pub struct StoreBackupMeta {
     pub epoch: u32,
     pub offset: u64,
     pub rfengine_size: u64,
-    pub kvengine_size: u64,
+    pub keyspace_size: ::std::collections::HashMap<u32, BackupSize>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -1209,19 +1209,29 @@ impl StoreBackupMeta {
         self.rfengine_size = v;
     }
 
-    // uint64 kvengine_size = 101;
+    // repeated .rfpb.StoreBackupMeta.keyspace_size_MapEntry keyspace_size = 101;
 
 
-    pub fn get_kvengine_size(&self) -> u64 {
-        self.kvengine_size
+    pub fn get_keyspace_size(&self) -> &::std::collections::HashMap<u32, BackupSize> {
+        &self.keyspace_size
     }
-    pub fn clear_kvengine_size(&mut self) {
-        self.kvengine_size = 0;
+    pub fn clear_keyspace_size(&mut self) {
+        self.keyspace_size.clear();
     }
 
     // Param is passed by value, moved
-    pub fn set_kvengine_size(&mut self, v: u64) {
-        self.kvengine_size = v;
+    pub fn set_keyspace_size(&mut self, v: ::std::collections::HashMap<u32, BackupSize>) {
+        self.keyspace_size = v;
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_keyspace_size(&mut self) -> &mut ::std::collections::HashMap<u32, BackupSize> {
+        &mut self.keyspace_size
+    }
+
+    // Take field
+    pub fn take_keyspace_size(&mut self) -> ::std::collections::HashMap<u32, BackupSize> {
+        ::std::mem::replace(&mut self.keyspace_size, ::std::collections::HashMap::new())
     }
 }
 
@@ -1286,11 +1296,7 @@ impl ::protobuf::Message for StoreBackupMeta {
                     self.rfengine_size = tmp;
                 },
                 101 => {
-                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
-                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
-                    }
-                    let tmp = is.read_uint64()?;
-                    self.kvengine_size = tmp;
+                    ::protobuf::rt::read_map_into::<::protobuf::types::ProtobufTypeUint32, ::protobuf::types::ProtobufTypeMessage<BackupSize>>(wire_type, is, &mut self.keyspace_size)?;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -1327,9 +1333,7 @@ impl ::protobuf::Message for StoreBackupMeta {
         if self.rfengine_size != 0 {
             my_size += ::protobuf::rt::value_size(100, self.rfengine_size, ::protobuf::wire_format::WireTypeVarint);
         }
-        if self.kvengine_size != 0 {
-            my_size += ::protobuf::rt::value_size(101, self.kvengine_size, ::protobuf::wire_format::WireTypeVarint);
-        }
+        my_size += ::protobuf::rt::compute_map_size::<::protobuf::types::ProtobufTypeUint32, ::protobuf::types::ProtobufTypeMessage<BackupSize>>(101, &self.keyspace_size);
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -1361,9 +1365,7 @@ impl ::protobuf::Message for StoreBackupMeta {
         if self.rfengine_size != 0 {
             os.write_uint64(100, self.rfengine_size)?;
         }
-        if self.kvengine_size != 0 {
-            os.write_uint64(101, self.kvengine_size)?;
-        }
+        ::protobuf::rt::write_map_with_cached_sizes::<::protobuf::types::ProtobufTypeUint32, ::protobuf::types::ProtobufTypeMessage<BackupSize>>(101, &self.keyspace_size, os)?;
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -1441,10 +1443,10 @@ impl ::protobuf::Message for StoreBackupMeta {
                     |m: &StoreBackupMeta| { &m.rfengine_size },
                     |m: &mut StoreBackupMeta| { &mut m.rfengine_size },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
-                    "kvengine_size",
-                    |m: &StoreBackupMeta| { &m.kvengine_size },
-                    |m: &mut StoreBackupMeta| { &mut m.kvengine_size },
+                fields.push(::protobuf::reflect::accessor::make_map_accessor::<_, ::protobuf::types::ProtobufTypeUint32, ::protobuf::types::ProtobufTypeMessage<BackupSize>>(
+                    "keyspace_size",
+                    |m: &StoreBackupMeta| { &m.keyspace_size },
+                    |m: &mut StoreBackupMeta| { &mut m.keyspace_size },
                 ));
                 ::protobuf::reflect::MessageDescriptor::new::<StoreBackupMeta>(
                     "StoreBackupMeta",
@@ -1475,7 +1477,7 @@ impl ::protobuf::Clear for StoreBackupMeta {
         self.epoch = 0;
         self.offset = 0;
         self.rfengine_size = 0;
-        self.kvengine_size = 0;
+        self.keyspace_size.clear();
         self.unknown_fields.clear();
     }
 }
@@ -1492,7 +1494,7 @@ impl ::protobuf::PbPrint for StoreBackupMeta {
         ::protobuf::PbPrint::fmt(&self.epoch, "epoch", buf);
         ::protobuf::PbPrint::fmt(&self.offset, "offset", buf);
         ::protobuf::PbPrint::fmt(&self.rfengine_size, "rfengine_size", buf);
-        ::protobuf::PbPrint::fmt(&self.kvengine_size, "kvengine_size", buf);
+        ::protobuf::PbPrint::fmt(&self.keyspace_size, "keyspace_size", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -1510,12 +1512,263 @@ impl ::std::fmt::Debug for StoreBackupMeta {
         ::protobuf::PbPrint::fmt(&self.epoch, "epoch", &mut s);
         ::protobuf::PbPrint::fmt(&self.offset, "offset", &mut s);
         ::protobuf::PbPrint::fmt(&self.rfengine_size, "rfengine_size", &mut s);
-        ::protobuf::PbPrint::fmt(&self.kvengine_size, "kvengine_size", &mut s);
+        ::protobuf::PbPrint::fmt(&self.keyspace_size, "keyspace_size", &mut s);
         write!(f, "{}", s)
     }
 }
 
 impl ::protobuf::reflect::ProtobufValue for StoreBackupMeta {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
+        ::protobuf::reflect::ProtobufValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
+pub struct BackupSize {
+    // message fields
+    pub size: u64,
+    pub kv_size: u64,
+    pub entries: u64,
+    // special fields
+    pub unknown_fields: ::protobuf::UnknownFields,
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a BackupSize {
+    fn default() -> &'a BackupSize {
+        <BackupSize as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl BackupSize {
+    pub fn new() -> BackupSize {
+        ::std::default::Default::default()
+    }
+
+    // uint64 size = 1;
+
+
+    pub fn get_size(&self) -> u64 {
+        self.size
+    }
+    pub fn clear_size(&mut self) {
+        self.size = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_size(&mut self, v: u64) {
+        self.size = v;
+    }
+
+    // uint64 kv_size = 2;
+
+
+    pub fn get_kv_size(&self) -> u64 {
+        self.kv_size
+    }
+    pub fn clear_kv_size(&mut self) {
+        self.kv_size = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_kv_size(&mut self, v: u64) {
+        self.kv_size = v;
+    }
+
+    // uint64 entries = 3;
+
+
+    pub fn get_entries(&self) -> u64 {
+        self.entries
+    }
+    pub fn clear_entries(&mut self) {
+        self.entries = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_entries(&mut self, v: u64) {
+        self.entries = v;
+    }
+}
+
+impl ::protobuf::Message for BackupSize {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.size = tmp;
+                },
+                2 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.kv_size = tmp;
+                },
+                3 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.entries = tmp;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        if self.size != 0 {
+            my_size += ::protobuf::rt::value_size(1, self.size, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.kv_size != 0 {
+            my_size += ::protobuf::rt::value_size(2, self.kv_size, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.entries != 0 {
+            my_size += ::protobuf::rt::value_size(3, self.entries, ::protobuf::wire_format::WireTypeVarint);
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
+        if self.size != 0 {
+            os.write_uint64(1, self.size)?;
+        }
+        if self.kv_size != 0 {
+            os.write_uint64(2, self.kv_size)?;
+        }
+        if self.entries != 0 {
+            os.write_uint64(3, self.entries)?;
+        }
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> BackupSize {
+        BackupSize::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static mut descriptor: ::protobuf::lazy::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const ::protobuf::reflect::MessageDescriptor,
+        };
+        unsafe {
+            descriptor.get(|| {
+                let mut fields = ::std::vec::Vec::new();
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "size",
+                    |m: &BackupSize| { &m.size },
+                    |m: &mut BackupSize| { &mut m.size },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "kv_size",
+                    |m: &BackupSize| { &m.kv_size },
+                    |m: &mut BackupSize| { &mut m.kv_size },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "entries",
+                    |m: &BackupSize| { &m.entries },
+                    |m: &mut BackupSize| { &mut m.entries },
+                ));
+                ::protobuf::reflect::MessageDescriptor::new::<BackupSize>(
+                    "BackupSize",
+                    fields,
+                    file_descriptor_proto()
+                )
+            })
+        }
+    }
+
+    fn default_instance() -> &'static BackupSize {
+        static mut instance: ::protobuf::lazy::Lazy<BackupSize> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const BackupSize,
+        };
+        unsafe {
+            instance.get(BackupSize::new)
+        }
+    }
+}
+
+impl ::protobuf::Clear for BackupSize {
+    fn clear(&mut self) {
+        self.size = 0;
+        self.kv_size = 0;
+        self.entries = 0;
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::protobuf::PbPrint for BackupSize {
+    #[allow(unused_variables)]
+    fn fmt(&self, name: &str, buf: &mut String) {
+        ::protobuf::push_message_start(name, buf);
+        let old_len = buf.len();
+        ::protobuf::PbPrint::fmt(&self.size, "size", buf);
+        ::protobuf::PbPrint::fmt(&self.kv_size, "kv_size", buf);
+        ::protobuf::PbPrint::fmt(&self.entries, "entries", buf);
+        if old_len < buf.len() {
+          buf.push(' ');
+        }
+        buf.push('}');
+    }
+}
+impl ::std::fmt::Debug for BackupSize {
+    #[allow(unused_variables)]
+    fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
+        let mut s = String::new();
+        ::protobuf::PbPrint::fmt(&self.size, "size", &mut s);
+        ::protobuf::PbPrint::fmt(&self.kv_size, "kv_size", &mut s);
+        ::protobuf::PbPrint::fmt(&self.entries, "entries", &mut s);
+        write!(f, "{}", s)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for BackupSize {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
@@ -3276,36 +3529,41 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     fpb.RaftLogFileB\0:\0\"-\n\tPeerState\x12\r\n\x03key\x18\x01\x20\x01(\
     \x0cB\0\x12\x0f\n\x05value\x18\x02\x20\x01(\x0cB\0:\0\"<\n\x0bRaftLogFil\
     e\x12\x15\n\x0bfirst_index\x18\x01\x20\x01(\x04B\0\x12\x14\n\nlast_index\
-    \x18\x02\x20\x01(\x04B\0:\0\"\xe6\x01\n\x0fStoreBackupMeta\x12\x12\n\x08\
+    \x18\x02\x20\x01(\x04B\0:\0\"\xdc\x02\n\x0fStoreBackupMeta\x12\x12\n\x08\
     store_id\x18\x01\x20\x01(\x04B\0\x12#\n\x08manifest\x18\x02\x20\x01(\x0b\
     2\x0f.rfpb.ChangeSetB\0\x12$\n\nwal_chunks\x18\x03\x20\x03(\x0b2\x0e.rfp\
     b.WalChunkB\0\x12\x1d\n\x13raft_meta_start_off\x18\x04\x20\x01(\x04B\0\
     \x12\x0f\n\x05epoch\x18\x05\x20\x01(\rB\0\x12\x10\n\x06offset\x18\x06\
-    \x20\x01(\x04B\0\x12\x17\n\rrfengine_size\x18d\x20\x01(\x04B\0\x12\x17\n\
-    \rkvengine_size\x18e\x20\x01(\x04B\0:\0\"E\n\x08WalChunk\x12\x0f\n\x05ep\
-    och\x18\x01\x20\x01(\rB\0\x12\x13\n\tstart_off\x18\x02\x20\x01(\x04B\0\
-    \x12\x11\n\x07end_off\x18\x03\x20\x01(\x04B\0:\0\"\xdb\x02\n\x11ClusterB\
-    ackupMeta\x12'\n\x06stores\x18\x01\x20\x03(\x0b2\x15.rfpb.StoreBackupMet\
-    aB\0\x12\x14\n\ncluster_id\x18\x02\x20\x01(\x04B\0\x12\x13\n\tbackup_ts\
-    \x18\x03\x20\x01(\x04B\0\x12\x12\n\x08alloc_id\x18\x04\x20\x01(\x04B\0\
-    \x12\x11\n\x07safe_ts\x18\x05\x20\x01(\x04B\0\x12G\n\rkeyspace_meta\x18\
-    \x06\x20\x03(\x0b2..rfpb.ClusterBackupMeta.keyspace_meta_MapEntryB\0\x12\
-    \x17\n\rmeta_revision\x18\x07\x20\x01(\x03B\0\x12\x18\n\x0eis_lightweigh\
-    t\x18\x08\x20\x01(\x08B\0\x12\x17\n\rtolerated_err\x18\t\x20\x01(\rB\0\
-    \x1a4\n\x16keyspace_meta_MapEntry\x12\t\n\x03key\x18\x01(\x0c\x12\x0b\n\
-    \x05value\x18\x02(\x0c:\x028\x01:\0\"}\n\x11RaftLogBackupFile\x12\x11\n\
-    \x07peer_id\x18\x01\x20\x01(\x04B\0\x12\x15\n\x0bfirst_index\x18\x02\x20\
-    \x01(\x04B\0\x12\x14\n\nlast_index\x18\x03\x20\x01(\x04B\0\x12\x13\n\tst\
-    art_off\x18\x04\x20\x01(\x04B\0\x12\x11\n\x07end_off\x18\x05\x20\x01(\
-    \x04B\0:\0\"W\n\x12KeySpaceBackupMeta\x12\x15\n\x0bkeyspace_id\x18\x01\
-    \x20\x01(\rB\0\x12(\n\x05files\x18\x02\x20\x03(\x0b2\x17.rfpb.RaftLogBac\
-    kupFileB\0:\0\"D\n\x11RaftLogMetaHeader\x12\x11\n\x07version\x18\x01\x20\
-    \x01(\x04B\0\x12\x1a\n\x10compression_type\x18\x02\x20\x01(\rB\0:\0\"\
-    \xd7\x01\n\x16StoreRaftLogBackupMeta\x12)\n\x06header\x18\x01\x20\x01(\
-    \x0b2\x17.rfpb.RaftLogMetaHeaderB\0\x12D\n\traft_logs\x18\x02\x20\x03(\
-    \x0b2/.rfpb.StoreRaftLogBackupMeta.raft_logs_MapEntryB\0\x1aJ\n\x12raft_\
-    logs_MapEntry\x12\t\n\x03key\x18\x01(\r\x12%\n\x05value\x18\x02(\x0b2\
-    \x18.rfpb.KeySpaceBackupMeta:\x028\x01:\0B\0b\x06proto3\
+    \x20\x01(\x04B\0\x12\x17\n\rrfengine_size\x18d\x20\x01(\x04B\0\x12E\n\rk\
+    eyspace_size\x18e\x20\x03(\x0b2,.rfpb.StoreBackupMeta.keyspace_size_MapE\
+    ntryB\0\x1aF\n\x16keyspace_size_MapEntry\x12\t\n\x03key\x18\x01(\r\x12\
+    \x1d\n\x05value\x18\x02(\x0b2\x10.rfpb.BackupSize:\x028\x01:\0\"D\n\nBac\
+    kupSize\x12\x0e\n\x04size\x18\x01\x20\x01(\x04B\0\x12\x11\n\x07kv_size\
+    \x18\x02\x20\x01(\x04B\0\x12\x11\n\x07entries\x18\x03\x20\x01(\x04B\0:\0\
+    \"E\n\x08WalChunk\x12\x0f\n\x05epoch\x18\x01\x20\x01(\rB\0\x12\x13\n\tst\
+    art_off\x18\x02\x20\x01(\x04B\0\x12\x11\n\x07end_off\x18\x03\x20\x01(\
+    \x04B\0:\0\"\xdb\x02\n\x11ClusterBackupMeta\x12'\n\x06stores\x18\x01\x20\
+    \x03(\x0b2\x15.rfpb.StoreBackupMetaB\0\x12\x14\n\ncluster_id\x18\x02\x20\
+    \x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x03\x20\x01(\x04B\0\x12\x12\n\x08a\
+    lloc_id\x18\x04\x20\x01(\x04B\0\x12\x11\n\x07safe_ts\x18\x05\x20\x01(\
+    \x04B\0\x12G\n\rkeyspace_meta\x18\x06\x20\x03(\x0b2..rfpb.ClusterBackupM\
+    eta.keyspace_meta_MapEntryB\0\x12\x17\n\rmeta_revision\x18\x07\x20\x01(\
+    \x03B\0\x12\x18\n\x0eis_lightweight\x18\x08\x20\x01(\x08B\0\x12\x17\n\rt\
+    olerated_err\x18\t\x20\x01(\rB\0\x1a4\n\x16keyspace_meta_MapEntry\x12\t\
+    \n\x03key\x18\x01(\x0c\x12\x0b\n\x05value\x18\x02(\x0c:\x028\x01:\0\"}\n\
+    \x11RaftLogBackupFile\x12\x11\n\x07peer_id\x18\x01\x20\x01(\x04B\0\x12\
+    \x15\n\x0bfirst_index\x18\x02\x20\x01(\x04B\0\x12\x14\n\nlast_index\x18\
+    \x03\x20\x01(\x04B\0\x12\x13\n\tstart_off\x18\x04\x20\x01(\x04B\0\x12\
+    \x11\n\x07end_off\x18\x05\x20\x01(\x04B\0:\0\"W\n\x12KeySpaceBackupMeta\
+    \x12\x15\n\x0bkeyspace_id\x18\x01\x20\x01(\rB\0\x12(\n\x05files\x18\x02\
+    \x20\x03(\x0b2\x17.rfpb.RaftLogBackupFileB\0:\0\"D\n\x11RaftLogMetaHeade\
+    r\x12\x11\n\x07version\x18\x01\x20\x01(\x04B\0\x12\x1a\n\x10compression_\
+    type\x18\x02\x20\x01(\rB\0:\0\"\xd7\x01\n\x16StoreRaftLogBackupMeta\x12)\
+    \n\x06header\x18\x01\x20\x01(\x0b2\x17.rfpb.RaftLogMetaHeaderB\0\x12D\n\
+    \traft_logs\x18\x02\x20\x03(\x0b2/.rfpb.StoreRaftLogBackupMeta.raft_logs\
+    _MapEntryB\0\x1aJ\n\x12raft_logs_MapEntry\x12\t\n\x03key\x18\x01(\r\x12%\
+    \n\x05value\x18\x02(\x0b2\x18.rfpb.KeySpaceBackupMeta:\x028\x01:\0B\0b\
+    \x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use api_version::{api_v2::TXN_KEY_PREFIX, ApiV2};
+use api_version::{api_v2::TXN_KEY_PREFIX, ApiV2, KvFormat};
 use async_stream::stream;
 use bytes::{Buf, BufMut, BytesMut};
 use collections::HashMap;
@@ -104,6 +104,19 @@ static MISSING_NAME: &[u8] = b"Missing param name";
 static MISSING_ACTIONS: &[u8] = b"Missing param actions";
 #[cfg(feature = "failpoints")]
 static FAIL_POINTS_REQUEST_PATH: &str = "/fail";
+
+fn estimate_backup_size_by(
+    engine: &kvengine::Engine,
+    result: &mut std::collections::HashMap<u32, rfenginepb::BackupSize>,
+) {
+    engine.for_shards(|shard| {
+        let size = result.entry(shard.keyspace_id).or_default();
+        size.size += shard.get_estimated_size();
+        size.entries += shard.get_estimated_entries();
+        size.kv_size += shard.get_estimated_kv_size();
+        dbg!(size);
+    });
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -1405,9 +1418,7 @@ impl StatusServer {
             Ok(resp) => match resp {
                 Ok(mut meta) => {
                     meta.rfengine_size = engine.get_engine_stats().disk_size;
-                    // kvengine's get_engine_used_size doesn't return an Err.
-                    meta.kvengine_size = kvengine.get_engine_used_size().expect("kvengine_size");
-                    info!("{}: backup finished", meta.store_id);
+                    estimate_backup_size_by(&kvengine, meta.mut_keyspace_size());
                     Response::builder()
                         .body(Body::from(meta.write_to_bytes().unwrap()))
                         .unwrap()
