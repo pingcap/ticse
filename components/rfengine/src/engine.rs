@@ -209,7 +209,7 @@ impl RfEngineCore {
         let mut en = Self {
             dir: dir.to_owned(),
             wal_sync_dir,
-            peers: Default::default(),
+            peers: RaftPeers::new(dir.to_path_buf()),
             dependants: Default::default(),
             writer: Mutex::new(writer_ext),
             task_sender: service_tx,

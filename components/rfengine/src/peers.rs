@@ -1,6 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, sync::RwLock};
+use std::{collections::HashMap, path::PathBuf, sync::RwLock};
 
 use bytes::Bytes;
 use kvproto::raft_serverpb;
@@ -9,19 +9,30 @@ use raft_proto::eraftpb::Entry;
 use tikv_util::time::Instant;
 
 use crate::{
-    PeerStats, TRUNCATE_ALL_INDEX, WriteBatch,
+    Error, PeerStats, TRUNCATE_ALL_INDEX, WriteBatch,
+    compact_worker::fetch_entries_from_rlog,
     engine::PeerData,
     log_batch::RaftLogBlock,
+    manifest::PeerFile,
     metrics::{ENGINE_APPLY_DURATION_HISTOGRAM, ENGINE_FETCH_ENTRIES_DURATION_HISTOGRAM},
     region_state_key,
 };
 
 #[derive(Default)]
 pub struct RaftPeers {
+    /// The primary directory holding engine data (e.g. WAL, rlog files).
+    pub(crate) dir: PathBuf,
     pub(crate) peers: papaya::HashMap<u64, RwLock<PeerData>>,
 }
 
 impl RaftPeers {
+    pub fn new(dir: PathBuf) -> RaftPeers {
+        Self {
+            dir,
+            peers: Default::default(),
+        }
+    }
+
     /// Applies the write batch to memory without persisting it to WAL.
     pub fn apply(&self, wb: &WriteBatch) -> Vec<Vec<RaftLogBlock>> {
         let timer = Instant::now_coarse();
@@ -45,6 +56,32 @@ impl RaftPeers {
 
     pub fn is_empty(&self) -> bool {
         self.peers.is_empty()
+    }
+
+    #[allow(dead_code)]
+    pub fn get_entry_from_rlog(
+        &self,
+        peer_id: u64,
+        target_index: u64,
+        peer_file: PeerFile,
+    ) -> crate::Result<Entry> {
+        fetch_entries_from_rlog(
+            &self.dir,
+            peer_id,
+            peer_file.first_index,
+            peer_file.last_index,
+            target_index,
+            target_index,
+        )?
+        .into_iter()
+        .next()
+        .map(|op| op.to_entry())
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "peer {peer_id} entry {target_index} not found in {:?}",
+                peer_file
+            ))
+        })
     }
 
     pub fn get_term(&self, peer_id: u64, index: u64) -> Option<u64> {
