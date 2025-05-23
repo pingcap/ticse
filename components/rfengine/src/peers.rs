@@ -1,6 +1,10 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, path::PathBuf, sync::RwLock};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    sync::RwLock,
+};
 
 use bytes::Bytes;
 use kvproto::raft_serverpb;
@@ -12,7 +16,7 @@ use crate::{
     Error, PeerStats, TRUNCATE_ALL_INDEX, WriteBatch,
     compact_worker::fetch_entries_from_rlog,
     engine::PeerData,
-    log_batch::RaftLogBlock,
+    log_batch::{RaftLogBlock, RaftLogs},
     manifest::PeerFile,
     metrics::{ENGINE_APPLY_DURATION_HISTOGRAM, ENGINE_FETCH_ENTRIES_DURATION_HISTOGRAM},
     region_state_key,
@@ -339,5 +343,115 @@ impl RaftPeers {
         }
         drop(new_peers_guard);
         new_peers
+    }
+}
+
+/// Finds the largest index eligible for offloading, given a target
+/// `offload_epoch`.
+///
+/// Scans rlog files from newest to oldest and returns the last index of the
+/// first file that satisfies:
+/// 1. Has a valid epoch and `epoch_id <= offload_epoch`.
+/// 2. Its last term matches the term of the corresponding in-memory entry. If
+///    the terms don't match, the in-memory entry is newer and must not be
+///    offloaded.
+///
+/// Returns:
+/// - Some(index) if offloading can proceed up to that index
+/// - None if nothing is eligible
+#[allow(dead_code)]
+pub(crate) fn find_offload_index(
+    rlog_files: &VecDeque<PeerFile>,
+    raft_logs: &RaftLogs,
+    offload_epoch: u32,
+) -> Option<u64> {
+    if offload_epoch == 0 || raft_logs.first_index() == 0 {
+        return None;
+    }
+
+    for f in rlog_files.iter().rev() {
+        if f.epoch_id == 0 || f.epoch_id > offload_epoch {
+            continue;
+        }
+
+        match raft_logs.get(f.last_index) {
+            Some(entry) if entry.term == f.last_term as u64 => return Some(f.last_index),
+            Some(_) => continue, // term mismatch - skip
+            None => {
+                if f.last_index > raft_logs.last_index() {
+                    // In-memory entries with lower index have overwritten this
+                    // rlog file. Skip it.
+                    continue;
+                } else {
+                    // Entries in this rlog file are not in memory (i.e. already
+                    // offloaded). No need to check older files.
+                    return None;
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use super::*;
+    use crate::{RaftLogOp, log_batch::RaftLogs};
+
+    #[test]
+    fn test_find_offload_index() {
+        let mut logs = RaftLogs::default();
+        let index_and_terms = vec![
+            (20, 5),
+            (21, 5),
+            (22, 5),
+            (23, 7),
+            (24, 7),
+            (25, 7),
+            (26, 9),
+            (27, 9),
+            (28, 9),
+        ];
+        for (index, term) in index_and_terms {
+            let mut e = Entry::default();
+            e.index = index;
+            e.term = term;
+            logs.append(1, RaftLogOp::new(&e));
+        }
+
+        let files = VecDeque::from(vec![
+            PeerFile::new(1, 15, 19, 4), // offloaded
+            PeerFile::new(2, 20, 21, 5), // term matched
+            PeerFile::new(0, 22, 22, 5), // rlog epoch == 0 (skipped)
+            PeerFile::new(4, 23, 25, 6), // term mismatch
+            PeerFile::new(5, 23, 24, 7), // term matched
+            PeerFile::new(0, 25, 25, 7), // rlog epoch == 0 (skipped)
+            PeerFile::new(7, 26, 30, 8), // term mismatch
+            PeerFile::new(8, 26, 27, 9), // term matched
+        ]);
+
+        assert_eq!(find_offload_index(&files, &logs, 0), None);
+        assert_eq!(find_offload_index(&files, &logs, 1), None);
+        assert_eq!(find_offload_index(&files, &logs, 2), Some(21));
+        assert_eq!(find_offload_index(&files, &logs, 3), Some(21));
+        assert_eq!(find_offload_index(&files, &logs, 4), Some(21));
+        assert_eq!(find_offload_index(&files, &logs, 5), Some(24));
+        assert_eq!(find_offload_index(&files, &logs, 6), Some(24));
+        assert_eq!(find_offload_index(&files, &logs, 7), Some(24));
+        assert_eq!(find_offload_index(&files, &logs, 8), Some(27));
+
+        // Edge cases: empty raft log or empty rlog files
+        for offload_epoch in 0..=10 {
+            assert_eq!(
+                find_offload_index(&VecDeque::new(), &logs, offload_epoch),
+                None
+            );
+            assert_eq!(
+                find_offload_index(&files, &RaftLogs::default(), offload_epoch),
+                None
+            );
+        }
     }
 }

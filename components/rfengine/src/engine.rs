@@ -559,6 +559,31 @@ impl RfEngineCore {
     }
 }
 
+/// Calculates the epoch up to which raft logs can be offloaded.
+///
+/// Keeps `in_mem_rlog_epoch_count` most recent epochs in memory. Also,
+/// offloaded epoch must not exceed `compacted_epoch`.
+///
+/// Returns:
+/// - 0 if offloading is disabled (`in_mem_rlog_epoch_count == 0`)
+/// - otherwise, `min(current_epoch - N, compacted_epoch)`
+#[allow(dead_code)]
+pub(crate) fn calc_offload_epoch(
+    in_mem_rlog_epoch_count: u32,
+    current_epoch: &AtomicU32,
+    compacted_epoch: &AtomicU32,
+) -> u32 {
+    if in_mem_rlog_epoch_count == 0 {
+        return 0;
+    }
+
+    let current_epoch = current_epoch.load(Ordering::SeqCst);
+    let compacted_epoch = compacted_epoch.load(Ordering::SeqCst);
+    current_epoch
+        .saturating_sub(in_mem_rlog_epoch_count)
+        .min(compacted_epoch)
+}
+
 pub(crate) fn get_delayed_to_epoch_id(manifest: &ChangeSet) -> u32 {
     manifest.get_epoch_id() + manifest.get_delayed_epoches()
 }
@@ -1861,5 +1886,29 @@ mod tests {
 
         let state = engine.load_region_state(peer_id, region_epoch);
         assert!(state.is_some(), "the region state should not be None");
+    }
+
+    #[test]
+    fn test_calc_offload_epoch() {
+        let current_epoch = Arc::new(AtomicU32::new(10)); // unchanged
+        let compacted_epoch = Arc::new(AtomicU32::new(0));
+        for (count, compacted, expected) in [
+            (0, 10, 0),
+            (0, 9, 0),
+            (5, 4, 4),
+            (5, 5, 5),
+            (5, 6, 5),
+            (10, 5, 0),
+            (10, 10, 0),
+            (20, 10, 0),
+        ] {
+            compacted_epoch.store(compacted, Ordering::SeqCst);
+            let offload_epoch = calc_offload_epoch(count, &current_epoch, &compacted_epoch);
+            assert_eq!(
+                offload_epoch, expected,
+                "current_epoch=10, compacted={}, in_mem_rlog_epoch_count={}, expected offload_epoch={}, got {}",
+                compacted, count, expected, offload_epoch,
+            );
+        }
     }
 }
