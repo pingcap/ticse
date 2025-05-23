@@ -55,7 +55,7 @@ use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
 use grpcio_health::HealthService;
 use kvengine::{
-    dfs::Dfs,
+    dfs::{DFSConnOptions, Dfs},
     table::sstable::BlockCache,
     txn_chunk_manager::{with_pool_size, TxnChunkManager, TxnChunkManagerConfig},
 };
@@ -160,6 +160,7 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
         None,
         tikv.dfs.clone(),
         BlockCache::None,
+        None,
         with_pool_size(tikv.config.kvengine.txn_file_worker_pool_size.unwrap_or(8)),
         TxnChunkManagerConfig::default(),
     );
@@ -308,6 +309,7 @@ fn run_impl_only_for_decryption<CER: ConfiguredRaftEngine, F: KvFormat>(
         None,
         tikv.dfs.clone(),
         BlockCache::None,
+        None,
         with_pool_size(tikv.config.kvengine.txn_file_worker_pool_size.unwrap_or(8)),
         TxnChunkManagerConfig::default(),
     );
@@ -707,6 +709,7 @@ impl<ER: RaftEngine> TiKvServer<ER> {
                 dfs_s3_secret_key,
                 dfs_s3_region,
                 dfs_s3_bucket,
+                DFSConnOptions::default(),
             ))
         } else {
             Arc::new(kvengine::dfs::S3Fs::new(
@@ -716,6 +719,7 @@ impl<ER: RaftEngine> TiKvServer<ER> {
                 dfs_conf.s3_secret_key.clone(),
                 dfs_conf.s3_region.clone(),
                 dfs_conf.s3_bucket.clone(),
+                DFSConnOptions::default(),
             ))
         };
 

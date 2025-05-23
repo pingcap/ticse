@@ -23,12 +23,13 @@ use crate::{
         manager::{IaManager, ReadAt},
         types::{FileSegmentIdent, TABLE_META_LOCAL_FILE_SUFFIX},
     },
-    new_columnar_filename, new_sst_filename,
+    new_columnar_filename, new_sst_filename, new_vector_index_filename,
     table::{
         columnar::{ColumnarFileFooter, TableMeta, TableOffsets},
         file::{File, MmapData},
         search, sstable,
         sstable::SsTable,
+        vector_index::{VectorIndexFile, VectorIndexFileFooter},
         Error, Result,
     },
     IoContext,
@@ -67,6 +68,7 @@ impl IaFile {
         match ftype {
             FileType::Sst => Self::open_for_sst(id, ftype, table_meta_file, mgr),
             FileType::Columnar => Self::open_for_columnar(id, table_meta_file, mgr),
+            FileType::VectorIndex => Self::open_for_vector(id, table_meta_file, mgr),
             _ => Err(Error::IaMgr(format!(
                 "{id} open: file type not supported: {ftype:?}"
             ))),
@@ -96,7 +98,7 @@ impl IaFile {
 
         let meta_size = table_meta_file.size();
         let segment_size = mgr.segment_size();
-        let table_meta_off = footer.index_offset as u64;
+        let table_meta_off = footer.meta_offset() as u64;
         let mut f = Self {
             id,
             size: table_meta_off + meta_size,
@@ -184,6 +186,34 @@ impl IaFile {
         }
 
         debug!("{} ia open for columnar: {:?}", id, f);
+        Ok(f)
+    }
+
+    // table_meta_file maybe the whole vector index file if table_offset is 0.
+    fn open_for_vector(id: u64, table_meta_file: Arc<dyn File>, mgr: IaManager) -> Result<Self> {
+        let file_len = table_meta_file.size();
+        let footer_size = VectorIndexFileFooter::size();
+        let footer_data = table_meta_file.read_footer(footer_size)?;
+        let mut footer = VectorIndexFileFooter::default();
+        footer.unmarshal(&footer_data);
+        // Calculate the offset of the props data from the end of the file.
+        let props_data = table_meta_file.read_table_meta(
+            file_len - footer_size as u64 - footer.props_size() as u64,
+            footer.props_size(),
+        )?;
+        let meta_offset = VectorIndexFile::get_meta_offset(&props_data).unwrap_or(0) as u64;
+        let meta_size = (footer.props_size() + footer_size) as u64;
+        let f = Self {
+            id,
+            size: meta_offset + meta_size,
+            ftype: FileType::VectorIndex,
+            table_meta_off: meta_offset,
+            segment_offsets: vec![meta_offset],
+            table_meta_file: table_meta_file.clone(),
+            mgr,
+        };
+
+        debug!("{} ia open for vector: {:?}", id, f);
         Ok(f)
     }
 
@@ -343,6 +373,24 @@ impl File for IaFile {
         unimplemented!()
     }
 
+    async fn mmap_async(&self) -> Result<MmapData> {
+        let file_size = self.size();
+        if file_size == 0 {
+            return Err(Error::Other("file size is 0".to_string()));
+        }
+
+        let ident = FileSegmentIdent {
+            file_id: self.id(),
+            start_off: 0,
+            end_off: file_size,
+        };
+
+        let segment_handle = self.mgr.get_segment_handle(ident, self.ftype).await?;
+
+        let file = segment_handle.into_inner();
+        file.mmap()
+    }
+
     fn get_remote_segments(
         &self,
         ranges: &[(u64 /* start_off */, u64 /* end_off */)],
@@ -483,6 +531,11 @@ pub fn table_meta_file_local_path(file_id: u64, file_type: FileType, data_dir: &
             new_columnar_filename(file_id).display(),
             TABLE_META_LOCAL_FILE_SUFFIX
         )),
+        FileType::VectorIndex => data_dir.join(format!(
+            "{}.{}",
+            new_vector_index_filename(file_id).display(),
+            TABLE_META_LOCAL_FILE_SUFFIX
+        )),
         _ => unimplemented!("file type not supported: {:?}", file_type),
     }
 }
@@ -504,10 +557,13 @@ impl IaFile {
         use crate::table::file::LocalFile;
 
         // mtime is set during prepare.
-        let table_meta_file =
-            LocalFile::open(id, &table_meta_file_local_path(id, ftype, data_dir), false).map_err(
-                |err| Error::IaMgr(format!("{} open: open meta file failed: {:?}", id, err)),
-            )?;
+        let table_meta_file = LocalFile::open(
+            id,
+            table_meta_file_local_path(id, ftype, data_dir),
+            None,
+            false,
+        )
+        .map_err(|err| Error::IaMgr(format!("{} open: open meta file failed: {:?}", id, err)))?;
         Self::open(id, ftype, Arc::new(table_meta_file), mgr)
     }
 
