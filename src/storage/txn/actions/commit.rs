@@ -1,6 +1,7 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
 // #[PerformanceCriticalPath]
+use concurrency_manager::BackupTs;
 use txn_types::{Key, TimeStamp, Write, WriteType};
 
 use crate::storage::{
@@ -18,18 +19,24 @@ pub async fn commit<S: Snapshot>(
     reader: &mut SnapshotReader<S>,
     key: Key,
     commit_ts: TimeStamp,
-    check_backup_ts: bool,
-) -> MvccResult<Option<ReleasedLock>> {
+    check_backup_ts: Option<&BackupTs>,
+) -> MvccResult<(Option<ReleasedLock>, bool /* backup_ts_checked */)> {
     fail_point!("commit", |err| Err(
         crate::storage::mvcc::txn::make_txn_error(err, &key, reader.start_ts,).into()
     ));
 
+    let mut backup_ts_checked = false;
     let mut lock = match reader.load_lock(&key)? {
         Some(mut lock) if lock.ts == reader.start_ts => {
             let mut min_commit_ts = lock.min_commit_ts;
-            if check_backup_ts && key.is_encoded_from(&lock.primary) {
-                min_commit_ts = std::cmp::max(min_commit_ts, txn.concurrency_manager.backup_ts());
+
+            if let Some(backup_ts) = check_backup_ts {
+                if key.is_encoded_from(&lock.primary) {
+                    min_commit_ts = std::cmp::max(min_commit_ts, backup_ts.get());
+                    backup_ts_checked = true;
+                }
             }
+
             // A lock with larger min_commit_ts than current commit_ts can't be committed
             if commit_ts < min_commit_ts {
                 info!(
@@ -119,7 +126,8 @@ pub async fn commit<S: Snapshot>(
     }
 
     txn.put_write(key.clone(), commit_ts, write.as_ref().to_bytes());
-    Ok(txn.unlock_key(key, lock.is_pessimistic_txn(), commit_ts))
+    let released = txn.unlock_key(key, lock.is_pessimistic_txn(), commit_ts);
+    Ok((released, backup_ts_checked))
 }
 
 pub mod tests {

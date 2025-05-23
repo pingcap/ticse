@@ -43,7 +43,7 @@ pub use cleanup::Cleanup;
 use collections::HashMap;
 pub use commit::Commit;
 pub use compare_and_swap::RawCompareAndSwap;
-use concurrency_manager::{ConcurrencyManager, KeyHandleGuard};
+use concurrency_manager::{BackupTs, ConcurrencyManager, KeyHandleGuard};
 pub use flashback_to_version::FlashbackToVersion;
 pub use flashback_to_version_read_phase::{
     new_flashback_rollback_lock_cmd, new_flashback_write_cmd, FlashbackToVersionReadPhase,
@@ -451,6 +451,7 @@ pub struct WriteResult {
     pub released_locks: ReleasedLocks,
     pub lock_guards: Vec<KeyHandleGuard>,
     pub response_policy: ResponsePolicy,
+    pub backup_ts_checked: Option<BackupTs>,
 }
 
 pub struct WriteResultLockInfo {

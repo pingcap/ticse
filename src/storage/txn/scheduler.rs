@@ -1291,6 +1291,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             released_locks,
             lock_guards,
             response_policy,
+            backup_ts_checked,
         } = match deadline
             .check()
             .map_err(StorageError::from)
@@ -1497,6 +1498,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             (!removed_pessimistic_locks.is_empty()).then(|| RwLockWriteGuard::downgrade(guard))
         });
         let on_applied = Box::new(move |res: &mut kv::Result<()>| {
+            drop(backup_ts_checked);
             if res.is_ok() && !removed_pessimistic_locks.is_empty() {
                 // Removing pessimistic locks when it succeeds to apply. This should be done in
                 // the apply thread, to make sure it happens before other admin commands are

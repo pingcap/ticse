@@ -17,12 +17,14 @@ mod lock_table;
 
 use std::{
     mem::MaybeUninit,
+    ops::DerefMut,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
 };
 
+use parking_lot::RwLock;
 use txn_types::{Key, Lock, TimeStamp};
 
 pub use self::{
@@ -35,7 +37,7 @@ pub use self::{
 #[derive(Clone)]
 pub struct ConcurrencyManager {
     max_ts: Arc<AtomicU64>,
-    backup_ts: Arc<AtomicU64>,
+    backup_ts: Arc<RwLock<BackupTs>>,
     lock_table: LockTable,
 }
 
@@ -43,7 +45,7 @@ impl ConcurrencyManager {
     pub fn new(latest_ts: TimeStamp) -> Self {
         ConcurrencyManager {
             max_ts: Arc::new(AtomicU64::new(latest_ts.into_inner())),
-            backup_ts: Arc::new(AtomicU64::new(latest_ts.into_inner())),
+            backup_ts: Arc::new(RwLock::new(BackupTs::new(latest_ts))),
             lock_table: LockTable::default(),
         }
     }
@@ -60,13 +62,13 @@ impl ConcurrencyManager {
         }
     }
 
-    pub fn backup_ts(&self) -> TimeStamp {
-        TimeStamp::new(self.backup_ts.load(Ordering::SeqCst))
+    pub fn backup_ts(&self) -> BackupTs {
+        self.backup_ts.read().clone()
     }
 
-    pub fn update_backup_ts(&self, backup_ts: TimeStamp) {
-        self.backup_ts
-            .fetch_max(backup_ts.into_inner(), Ordering::SeqCst);
+    pub fn replace_backup_ts(&self, backup_ts: TimeStamp) -> BackupTs {
+        let mut guard = self.backup_ts.write();
+        std::mem::replace(guard.deref_mut(), BackupTs::new(backup_ts))
     }
 
     /// Acquires a mutex of the key and returns an RAII guard. When the guard
@@ -134,6 +136,19 @@ impl ConcurrencyManager {
             }
         });
         min_lock_ts
+    }
+}
+
+#[derive(Clone)]
+pub struct BackupTs(pub Arc<AtomicU64>);
+
+impl BackupTs {
+    pub fn new(ts: TimeStamp) -> Self {
+        BackupTs(Arc::new(AtomicU64::new(ts.into_inner())))
+    }
+
+    pub fn get(&self) -> TimeStamp {
+        TimeStamp::new(self.0.load(Ordering::SeqCst))
     }
 }
 

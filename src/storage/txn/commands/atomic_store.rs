@@ -64,6 +64,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for RawAtomicStor
             released_locks: ReleasedLocks::new(),
             lock_guards: raw_ext.into_iter().map(|r| r.key_guard).collect(),
             response_policy: ResponsePolicy::OnApplied,
+            backup_ts_checked: None,
         })
     }
 }
