@@ -553,7 +553,7 @@ impl LoadDataManager {
             .iter()
             .filter(|entry| entry.key().starts_with(&task_id_prefix))
             .for_each(|entry| {
-                info!("clean up task: {}", entry.key());
+                info!("{} task is being cleaned up", entry.key());
                 entry.value().cancel("deleted".to_string());
             });
 
