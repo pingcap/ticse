@@ -22,6 +22,7 @@ use kvengine::{
             filter::TableScanCtx, Block, ColumnarFilterReader, ColumnarMvccReader, Schema,
             SchemaBuf, SchemaFile, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
         },
+        vector_index::VectorIndexHelper,
         is_deleted,
         sstable::BlockCache,
     },
@@ -763,13 +764,14 @@ impl CloudColumnarReader {
                 .ok_or(crate::Error::Other(
                     "read vector float32 failed".to_string(),
                 ))?;
-            let col_id = ann_query_info.get_column_id();
+            let col_id = ann_query_info.get_column().get_column_id();
             let top_k = ann_query_info.get_top_k();
             let schema = snap_access
                 .new_schema_from_columns(table_id, columns)
                 .ok_or(crate::Error::Other(
                     "construct schema from columns failed".to_string(),
                 ))?;
+            let vector_index_helper = VectorIndexHelper::new(ann_query_info.get_enable_distance_proj(), col_id, ann_query_info.get_distance_metric(), ann_query_info.get_ref_vec_f32());
             snap_access
                 .new_vector_index_reader(
                     table_id,
@@ -781,6 +783,7 @@ impl CloudColumnarReader {
                     start_ts,
                     None, // Pass None to disable filter by handle range.
                     None,
+                    Some(&vector_index_helper),
                 )
                 .or_else(|| {
                     warn!("no vector index reader available, use columnar reader instead");

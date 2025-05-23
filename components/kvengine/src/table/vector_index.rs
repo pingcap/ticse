@@ -5,11 +5,13 @@ use std::{collections::HashSet, ops::Deref, sync::Arc};
 use async_trait::async_trait;
 use bytes::{Buf, BufMut};
 use cloud_encryption::EncryptionKey;
+use codec::number::NumberEncoder;
 use tidb_query_datatype::codec::{
     mysql::{VectorFloat32Encoder, VectorFloat32Ref},
     table::{encode_common_handle_row_key, encode_row_key},
 };
 use usearch::IndexOptions;
+use tipb::VectorDistanceMetric;
 
 use crate::{
     table,
@@ -120,6 +122,25 @@ impl VectorIndexes {
     }
 }
 
+#[derive(Default, Clone)]
+pub struct VectorIndexHelper {
+    pub is_enable_distance: bool,
+    pub vec_col_id: i64,
+    pub distance_metric: VectorDistanceMetric,
+    pub ref_vec: Vec<u8>,
+}
+
+impl VectorIndexHelper {
+    pub fn new(is_enable_distance:bool, vec_col_id:i64, distance_metric:VectorDistanceMetric, ref_vec: &[u8]) -> VectorIndexHelper {
+        VectorIndexHelper{
+            is_enable_distance,
+            vec_col_id,
+            distance_metric,
+            ref_vec: ref_vec.to_vec().clone(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct VectorIndex {
     pub table_id: i64,
@@ -155,11 +176,12 @@ impl VectorIndex {
         start_handle: Option<&[u8]>,
         end_handle: Option<&[u8]>,
         is_common_handle: bool,
+        is_enable_distance:bool,
     ) -> Result<Vec<VectorItem>> {
         let mut results = vec![];
         let mut handles_dedup = HashSet::new();
         for file in &self.files {
-            let (items, deleted_handles) = file.search(target, count, start_ts)?;
+            let (items, deleted_handles) = file.search(target, count, start_ts, is_enable_distance)?;
             // Add the deleted handles to the dedup set to avoid read the same handle in
             // next VectorIndexFile.
             handles_dedup.extend(deleted_handles);
@@ -500,6 +522,7 @@ impl VectorIndexFile {
         target: &[f32],
         count: usize,
         start_ts: u64,
+        is_enable_distance: bool,
     ) -> Result<(Vec<VectorItem>, Vec<Vec<u8>>)> {
         let versions = self.get_versions();
         let mut results = vec![];
@@ -537,21 +560,38 @@ impl VectorIndexFile {
                 true
             })
             .map_err(|e| Other(e.to_string()))?;
-        for (i, &key) in matches.keys.iter().enumerate() {
-            let handle = self.get_handle(key);
-            let version = versions[key as usize];
-            let mut value = vec![0f32; self.index.dimensions()];
-            self.index
-                .get(key, &mut value)
-                .map_err(|e| Other(e.to_string()))?;
-            let item = VectorItem {
-                handle: handle.to_vec(),
-                version,
-                distance: matches.distances[i],
-                value,
-            };
-            results.push(item);
+        // if is_enable_distance is true, we will fill the vector data as empty vec.
+        if is_enable_distance{
+            for (i, &key) in matches.keys.iter().enumerate() {
+                let handle = self.get_handle(key);
+                let version = versions[key as usize];
+                let item = VectorItem {
+                    handle: handle.to_vec(),
+                    version,
+                    distance: matches.distances[i],
+                    value: Vec::new(),
+                };
+                results.push(item);
+            }
         }
+        else{
+            for (i, &key) in matches.keys.iter().enumerate() {
+                let handle = self.get_handle(key);
+                let version = versions[key as usize];
+                let mut value = vec![0f32; self.index.dimensions()];
+                self.index
+                    .get(key, &mut value)
+                    .map_err(|e| Other(e.to_string()))?;
+                let item = VectorItem {
+                    handle: handle.to_vec(),
+                    version,
+                    distance: matches.distances[i],
+                    value,
+                };
+                results.push(item);
+            }
+        }
+        
         let deleted_handles =
             DELETED_HANDLES.with_borrow_mut(|deleted_handles| std::mem::take(deleted_handles));
         Ok((results, deleted_handles))
@@ -590,6 +630,9 @@ pub(crate) struct VectorItemsReader {
     // If we need to read other columns, we can use the inner reader to read them.
     // The inner reader's schema doesn't contains the vector column.
     inner_reader: Option<Box<dyn ColumnarReader>>,
+    // The vector index may no need to read vector data just need distance,
+    // is_enable_distance indicate if we need to read distance directly.
+    is_enable_distance: bool,
 }
 
 impl VectorItemsReader {
@@ -603,6 +646,7 @@ impl VectorItemsReader {
         end_handle: Option<&[u8]>,
         col_levels: &ColumnarLevels,
         encryption_key: Option<EncryptionKey>,
+        is_enable_distance: bool,
     ) -> Result<Self> {
         let items = Self::search_items(
             &schema,
@@ -612,6 +656,7 @@ impl VectorItemsReader {
             read_ts,
             start_handle,
             end_handle,
+            is_enable_distance,
         )?;
         let vector_col_idx = schema
             .columns
@@ -626,6 +671,7 @@ impl VectorItemsReader {
             items,
             idx: 0,
             inner_reader,
+            is_enable_distance,
         })
     }
 
@@ -637,6 +683,7 @@ impl VectorItemsReader {
         read_ts: u64,
         start_handle: Option<&[u8]>,
         end_handle: Option<&[u8]>,
+        is_enable_distance:bool,
     ) -> Result<Vec<VectorItem>> {
         let items = vector_index.search(
             target,
@@ -645,6 +692,7 @@ impl VectorItemsReader {
             start_handle,
             end_handle,
             schema.is_common_handle(),
+            is_enable_distance,
         )?;
         Ok(items)
     }
@@ -723,29 +771,60 @@ impl ColumnarReader for VectorItemsReader {
     }
 
     async fn read(&mut self, block: &mut Block, limit: usize) -> Result<usize> {
-        let mut vector_col = block.columns.remove(self.vector_col_idx);
-        let mut vec_val_buf = vec![];
-        let old_idx = self.idx;
-        for _ in 0..limit {
-            if self.idx >= self.items.len() {
-                break;
+        // if is_enable_distance is true, we don't need to read vector data just fill 
+        // the block with distance value.
+        if self.is_enable_distance{
+            let dis_idx = block.columns.len()-1;
+            let mut distance_col = block.columns.remove(dis_idx);
+            let dis_val_buf = vec![];
+
+            let old_idx = self.idx;
+            for _ in 0..limit{
+                if self.idx >= self.items.len(){
+                    break;
+                }
+                let item = &self.items[self.idx];
+                let data = &item.distance;
+                let data_bytes = data.to_le_bytes();
+                distance_col.push_value(&dis_val_buf);
+                if let Some(inner) = &mut self.inner_reader{
+                    inner.seek(&item.handle).await?;
+                    inner.read(block, 1).await?;
+                } else {
+                    block.handles.push_value(&item.handle);
+                    block.versions.push_version(item.version, false);
+                }
+                self.idx += 1;
             }
-            let item = &self.items[self.idx];
-            let data = VectorFloat32Ref::from_f32(&item.value);
-            vec_val_buf.truncate(0);
-            vec_val_buf.write_vector_float32(data).unwrap();
-            vector_col.push_value(&vec_val_buf);
-            if let Some(inner) = &mut self.inner_reader {
-                inner.seek(&item.handle).await?;
-                inner.read(block, 1).await?;
-            } else {
-                block.handles.push_value(&item.handle);
-                block.versions.push_version(item.version, false);
-            }
-            self.idx += 1;
+            block.columns.insert(block.columns.len(), distance_col);
+            Ok(self.idx - old_idx)
         }
-        block.columns.insert(self.vector_col_idx, vector_col);
-        Ok(self.idx - old_idx)
+        else{
+            let mut vector_col = block.columns.remove(self.vector_col_idx);
+            let mut vec_val_buf = vec![];
+            let old_idx = self.idx;
+            for _ in 0..limit {
+                if self.idx >= self.items.len() {
+                    break;
+                }
+                let item = &self.items[self.idx];
+                let data = VectorFloat32Ref::from_f32(&item.value);
+                vec_val_buf.truncate(0);
+                vec_val_buf.write_vector_float32(data).unwrap();
+                vector_col.push_value(&vec_val_buf);
+                if let Some(inner) = &mut self.inner_reader {
+                    inner.seek(&item.handle).await?;
+                    inner.read(block, 1).await?;
+                } else {
+                    block.handles.push_value(&item.handle);
+                    block.versions.push_version(item.version, false);
+                }
+                self.idx += 1;
+            }
+            block.columns.insert(self.vector_col_idx, vector_col);
+            Ok(self.idx - old_idx)
+        }
+        
     }
 }
 
@@ -1067,7 +1146,7 @@ mod tests {
                 }
             }
             let (items, _) = vec_idx
-                .search(&[50.0f32, 150.0f32, 250.0f32], 3, u64::MAX)
+                .search(&[50.0f32, 150.0f32, 250.0f32], 3, u64::MAX,false)
                 .unwrap();
             assert_eq!(items.len(), 3);
             assert_eq!(items[0].value, vec![50.0f32, 150.0f32, 250.0f32]);
@@ -1107,7 +1186,7 @@ mod tests {
         // Perform a search
         let query_vector = vec![50.0f32, 150.0f32, 250.0f32];
         let mut items = vector_index
-            .search(&query_vector, 3, u64::MAX, None, None, false)
+            .search(&query_vector, 3, u64::MAX, None, None, false, false)
             .unwrap();
 
         // each file returns 3， total is 9, remains 5 after deduplicate.
@@ -1208,7 +1287,7 @@ mod tests {
 
             let query_vector = vec![50.0f32, 150.0f32, 250.0f32];
             let items = vector_index
-                .search(&query_vector, 100, u64::MAX, None, None, false)
+                .search(&query_vector, 100, u64::MAX, None, None, false, false)
                 .unwrap();
 
             for item in items {
@@ -1239,13 +1318,73 @@ mod tests {
 
             let query_vector = vec![50.0f32, 150.0f32, 250.0f32];
             let items = vector_index
-                .search(&query_vector, 100, u64::MAX, None, None, false)
+                .search(&query_vector, 100, u64::MAX, None, None, false, false)
                 .unwrap();
             for item in items {
                 let handle = item.handle;
                 let int_handle = i64::from_le_bytes(handle.try_into().unwrap());
                 assert!(!(150..160).contains(&int_handle));
             }
+        }
+    }
+
+    #[test]
+    fn test_vector_index_file() {
+        for common_handle in [true, false] {
+            let vec_idx = build_vector_index_file(common_handle, 100, 200, 1);
+            assert_eq!(vec_idx.index.size(), 100);
+            assert_eq!(vec_idx.table_id, 1);
+            assert_eq!(vec_idx.index_id, 1);
+            assert_eq!(vec_idx.column_id, 1);
+            assert_eq!(vec_idx.snap_version, 1);
+            assert_eq!(vec_idx.is_common_handle, common_handle);
+            if common_handle {
+                assert_eq!(
+                    vec_idx.smallest.as_bytes(),
+                    encode_common_handle_row_key(1, &i_to_common_handle(100)).as_slice()
+                );
+                assert_eq!(
+                    vec_idx.biggest.as_bytes(),
+                    encode_common_handle_row_key(1, &i_to_common_handle(199)).as_slice()
+                );
+            } else {
+                assert_eq!(
+                    vec_idx.smallest.as_bytes(),
+                    encode_row_key(1, 100).as_slice()
+                );
+                assert_eq!(
+                    vec_idx.biggest.as_bytes(),
+                    encode_row_key(1, 199).as_slice()
+                );
+            }
+            for key in 0u64..100 {
+                let mut vec_val = vec![0f32; TEST_DIMENSION];
+                let cnt = vec_idx.index.get(key, &mut vec_val).unwrap();
+                assert_eq!(cnt, 1);
+                if common_handle {
+                    assert_eq!(
+                        vec_idx.get_handle(key),
+                        i_to_common_handle(100 + key as i64)
+                    );
+                } else {
+                    assert_eq!(vec_idx.get_handle(key), &(100 + key as i64).to_le_bytes());
+                }
+            }
+            let (items, _) = vec_idx
+                .search(&[50.0f32, 150.0f32, 250.0f32], 3, u64::MAX,false)
+                .unwrap();
+            assert_eq!(items.len(), 3);
+            assert_eq!(items[0].value, vec![50.0f32, 150.0f32, 250.0f32]);
+            assert_eq!(items[1].value, vec![51.0f32, 151.0f32, 251.0f32]);
+            assert_eq!(items[2].value, vec![49.0f32, 149.0f32, 249.0f32]);
+
+            let (items, _) = vec_idx
+                .search(&[50.0f32, 150.0f32, 250.0f32], 3, u64::MAX,true)
+                .unwrap();
+            assert_eq!(items.len(), 3);
+            assert_eq!(items[0].value, vec![50.0f32, 150.0f32, 250.0f32]);
+            assert_eq!(items[1].value, vec![51.0f32, 151.0f32, 251.0f32]);
+            assert_eq!(items[2].value, vec![49.0f32, 149.0f32, 249.0f32]);
         }
     }
 }
