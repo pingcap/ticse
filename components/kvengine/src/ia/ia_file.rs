@@ -189,13 +189,20 @@ impl IaFile {
         Ok(f)
     }
 
+    // table_meta_file maybe the whole vector index file if table_offset is 0.
     fn open_for_vector(id: u64, table_meta_file: Arc<dyn File>, mgr: IaManager) -> Result<Self> {
-        let footer_data = table_meta_file.read_footer(VectorIndexFileFooter::size())?;
+        let file_len = table_meta_file.size();
+        let footer_size = VectorIndexFileFooter::size();
+        let footer_data = table_meta_file.read_footer(footer_size)?;
         let mut footer = VectorIndexFileFooter::default();
         footer.unmarshal(&footer_data);
-        let props_data = table_meta_file.read_table_meta(0, footer.props_size())?;
+        // Calculate the offset of the props data from the end of the file.
+        let props_data = table_meta_file.read_table_meta(
+            file_len - footer_size as u64 - footer.props_size() as u64,
+            footer.props_size(),
+        )?;
         let meta_offset = VectorIndexFile::get_meta_offset(&props_data).unwrap_or(0) as u64;
-        let meta_size = (footer.props_size() + VectorIndexFileFooter::size()) as u64;
+        let meta_size = (footer.props_size() + footer_size) as u64;
         let f = Self {
             id,
             size: meta_offset + meta_size,

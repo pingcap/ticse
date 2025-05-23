@@ -204,8 +204,9 @@ impl ShardMeta {
                 for vec_idx in data.vector_indexes.get_all() {
                     for vec_idx_file in vec_idx.files.iter() {
                         if let Some(fm) = to_fix_files.remove(&vec_idx_file.file_id()) {
-                            // vec_idx_file maybe incomplete, so we get offset from meta.
-                            fm.table_meta_off = vec_idx_file.meta_offset();
+                            // For old vector index file with meta_offset 0, the vec_idx_file will
+                            // be the whole file. We calculate the offset from the end of the file.
+                            fm.table_meta_off = vec_idx_file.meta_offset(vec_idx_file.file_size());
                         }
                     }
                 }
