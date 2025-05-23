@@ -433,7 +433,7 @@ impl RfEngineCore {
         );
         self.get_entry_from_rlog(peer_id, index, file)
             .ok()
-            .map(|entry| entry.term as u64)
+            .map(|entry| entry.term)
     }
 
     pub fn get_truncated_index(&self, peer_id: u64) -> Option<u64> {
@@ -2293,13 +2293,8 @@ mod tests {
 
                 let peer_id = peer_id as u64;
                 let region_id = peer_id + 1000;
-                let entry = new_raft_entry(
-                    EntryType::EntryNormal,
-                    peer_id as u64,
-                    entry_index,
-                    b"data",
-                    0,
-                );
+                let entry =
+                    new_raft_entry(EntryType::EntryNormal, peer_id, entry_index, b"data", 0);
                 let (state_key, state_val) = (&[STATE_PREFIX, i as u8], &[i as u8]);
                 wb.append_raft_log(peer_id, region_id, &entry);
                 wb.set_state(peer_id, region_id, state_key, state_val);
@@ -2325,7 +2320,7 @@ mod tests {
         wb.append_raft_log(
             2,
             1002,
-            &new_raft_entry(EntryType::EntryNormal, 10 as u64, 500, b"data", 0),
+            &new_raft_entry(EntryType::EntryNormal, 10_u64, 500, b"data", 0),
         );
         engine.write(wb).unwrap();
         assert_eq!(engine.get_last_index(2), Some(500));
