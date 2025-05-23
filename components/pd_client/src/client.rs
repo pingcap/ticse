@@ -1328,7 +1328,10 @@ impl PdClient for RpcClient {
                 let inner = client.inner.rl();
                 inner
                     .client_stub
-                    .split_regions_async_opt(&req, call_option_inner(&inner))
+                    // split region is a time-consuming operation, so we need to set a longer timeout
+                    // or we will get timeout error and retry send same request
+                    // and this request will never succeed
+                    .split_regions_async_opt(&req, call_option_inner(&inner).timeout(Duration::from_secs(600)))
                     .unwrap_or_else(|e| {
                         panic!("fail to request PD {} err {:?}", "split regions", e)
                     })
