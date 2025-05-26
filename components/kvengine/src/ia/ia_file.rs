@@ -402,10 +402,11 @@ impl File for IaFile {
             return Err(Error::Other("file size is 0".to_string()));
         }
 
+        assert!(self.table_meta_off > 0);
         let ident = FileSegmentIdent {
             file_id: self.id(),
             start_off: 0,
-            end_off: file_size,
+            end_off: self.table_meta_off,
         };
 
         let segment_handle = self.mgr.get_segment_handle(ident, self.ftype).await?;

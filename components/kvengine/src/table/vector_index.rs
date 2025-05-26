@@ -338,14 +338,8 @@ impl VectorIndexFile {
         InnerKey::from_inner_buf(&self.core.biggest)
     }
 
-    pub fn meta_offset(&self, total_size: u64) -> u32 {
-        if self.core.meta_offset == 0 {
-            total_size as u32
-                - self.footer.props_size() as u32
-                - VectorIndexFileFooter::size() as u32
-        } else {
-            self.core.meta_offset
-        }
+    pub fn meta_offset(&self) -> u32 {
+        self.core.meta_offset
     }
 
     pub fn is_legacy_format(&self) -> bool {
@@ -655,7 +649,7 @@ impl VectorIndexFile {
         vec_idx_file_pb.set_snap_version(self.snap_version());
         vec_idx_file_pb.set_smallest(self.smallest().to_vec());
         vec_idx_file_pb.set_biggest(self.biggest().to_vec());
-        vec_idx_file_pb.set_meta_offset(self.meta_offset(self.file_size()));
+        vec_idx_file_pb.set_meta_offset(self.meta_offset());
         vec_idx_file_pb
     }
 
