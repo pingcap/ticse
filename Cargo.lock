@@ -7195,6 +7195,7 @@ dependencies = [
  "slog-global",
  "tempfile",
  "tikv_util",
+ "tokio",
 ]
 
 [[package]]

@@ -501,6 +501,11 @@ impl SchemaManager {
                 update_write_sequence.is_some()
             );
 
+            if self.check_if_keyspace_restore_in_progress(keyspace_shard_stats) {
+                info!("{}: keyspace restore in progress, skip", keyspace_id);
+                continue;
+            }
+
             // 1. Try to read schema file from local.
             let local_schema_file =
                 match read_schema_file_from_local(&self.config.dir, &self.meta_file, keyspace_id) {
@@ -638,9 +643,8 @@ impl SchemaManager {
             }
 
             let schema_restore_version = keyspace_shard_stats
-                .iter()
+                .first()
                 .map(|s| s.schema_restore_version)
-                .max()
                 .unwrap_or(0);
             info!("{}: sync schema: rebuild schema", keyspace_id;
                 "cur_schema_ver" => ?cur_schema_version,
@@ -686,21 +690,18 @@ impl SchemaManager {
             runtime.spawn(async move {
                 let data = Bytes::from(new_schema_file_data.clone());
                 let opts = dfs::Options::default().with_type(dfs::FileType::Schema);
-                if let Err(err) = dfs.create(file_id, data.clone(), opts).await {
-                    tx_clone
-                        .send((
-                            keyspace_id,
-                            file_id,
-                            schema_version,
-                            data,
-                            Err(Error::DfsError(err)),
-                        ))
-                        .unwrap();
-                } else {
-                    tx_clone
-                        .send((keyspace_id, file_id, schema_version, data, Ok(file_id)))
-                        .unwrap();
-                }
+                let res: Result<u64> = dfs
+                    .create(file_id, data.clone(), opts)
+                    .await
+                    .map(|()| file_id)
+                    .map_err(Into::into);
+                let _ = tx_clone
+                    .send((keyspace_id, file_id, schema_version, data, res))
+                    .map_err(|err| {
+                        // Should happen only when `refresh_keyspace_schema` is aborted.
+                        warn!("{} refresh keyspace schema: send failed: {:?}", keyspace_id, err;
+                            "file_id" => file_id, "schema_ver" => schema_version);
+                    });
             });
         }
 
@@ -766,10 +767,10 @@ impl SchemaManager {
             .map(|s| s.schema_version)
             .max()
             .unwrap_or_default();
+        // NOTE: schema_restore_version is the same for all shards.
         let stats_restore_version = keyspace_shard_stats
-            .iter()
+            .first()
             .map(|s| s.schema_restore_version)
-            .max()
             .unwrap_or_default();
         // If the schema_version in local schema file is larger than shard stats, or the
         // restore_version is inconsistent, it means the keyspace is just restored.
@@ -784,6 +785,19 @@ impl SchemaManager {
             return true;
         }
         false
+    }
+
+    fn check_if_keyspace_restore_in_progress(
+        &self,
+        keyspace_shard_stats: &[ShardStatsLite],
+    ) -> bool {
+        let first_restore_version = keyspace_shard_stats
+            .first()
+            .map(|s| s.schema_restore_version)
+            .unwrap_or(0);
+        keyspace_shard_stats
+            .iter()
+            .any(|s| s.schema_restore_version != first_restore_version)
     }
 
     // return true if sent broadcast to stores
