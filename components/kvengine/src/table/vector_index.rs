@@ -343,7 +343,7 @@ impl VectorIndexFile {
     }
 
     pub fn is_legacy_format(&self) -> bool {
-        self.footer.format_version() == FORMAT_VERSION
+        self.footer.format_version() == FORMAT_VERSION || self.meta_offset() == 0
     }
 }
 

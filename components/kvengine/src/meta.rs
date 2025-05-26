@@ -1495,7 +1495,7 @@ impl FileMeta {
         match self.file_type {
             FileType::Sst => shard_use_ia && (self.cf as usize == WRITE_CF && self.level > 0),
             FileType::Columnar => true,
-            FileType::VectorIndex => false, // Disable IA in tikv-server.
+            FileType::VectorIndex => true,
             _ => false,
         }
     }
