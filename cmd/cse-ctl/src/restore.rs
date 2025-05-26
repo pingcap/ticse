@@ -159,7 +159,7 @@ fn execute_restore_pd(args: RestorePdArgs) {
 
 fn execute_restore_keyspace(args: RestoreKeyspaceArgs) {
     if std::env::var("LOG_FILE").is_err() {
-        let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let timestamp = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%z");
         std::env::set_var("LOG_FILE", format!("cse-ctl_{}.log", timestamp));
     }
     // The logger for test is enough.
