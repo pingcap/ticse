@@ -27,7 +27,6 @@ use load_data::{
     },
 };
 use pd_client::PdClient;
-use protobuf::reflect::ProtobufValue;
 use tikv_util::{debug, error, info};
 
 use crate::{
@@ -260,13 +259,12 @@ pub(crate) async fn handle_load_data(
                 .unwrap())
         }
         Method::DELETE => {
-            let import_task_id =
-                get_param::<i64>(&query_pairs, "import_task_id").unwrap_or_default();
-            let keyspace_id = get_param::<u32>(&query_pairs, "keyspace_id").unwrap_or_default();
-            // Handle bulk delete by import_task_id and keyspace_id if provided
-            if import_task_id.is_non_zero() && keyspace_id.is_non_zero() {
+            let task_id_prefix =
+                get_param::<String>(&query_pairs, "task_id_prefix").unwrap_or_default();
+            // Handle bulk delete by task_id_prefix
+            if !task_id_prefix.is_empty() {
                 manager
-                    .delete_by_import_task_id(&keyspace_id, &import_task_id)
+                    .delete_by_task_id_prefix(task_id_prefix.as_str())
                     .await;
                 return Ok(make_response(StatusCode::OK, ""));
             }
@@ -545,13 +543,11 @@ impl LoadDataManager {
         }
     }
 
-    pub(crate) async fn delete_by_import_task_id(&self, keyspace_id: &u32, import_task_id: &i64) {
-        // The task ID format is: {keyspace_id}-{import_task_id}-{table_id}-{engine_id}
-        let task_id_prefix = format!("{}-{}-", keyspace_id, import_task_id);
+    pub(crate) async fn delete_by_task_id_prefix(&self, task_id_prefix: &str) {
         info!("Deleting tasks with prefix: {}", task_id_prefix);
         self.running_tasks
             .iter()
-            .filter(|entry| entry.key().starts_with(&task_id_prefix))
+            .filter(|entry| entry.key().starts_with(task_id_prefix))
             .for_each(|entry| {
                 info!("{} task is being cleaned up", entry.key());
                 entry.value().cancel("deleted".to_string());
@@ -559,7 +555,7 @@ impl LoadDataManager {
 
         // clean up task in scaler
         if let Some(scaler) = &self.worker_scaler {
-            scaler.delete_by_task_id_prefix(&task_id_prefix).await;
+            scaler.delete_by_task_id_prefix(task_id_prefix).await;
         }
     }
 }
