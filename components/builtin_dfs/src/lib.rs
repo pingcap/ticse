@@ -288,7 +288,10 @@ impl dfs::Dfs for BuiltinDfs {
                     }
                 }
                 Err(e) => {
-                    errors.push(dfs::Error::Other(format!("check file existence failed: {}", e)));
+                    errors.push(dfs::Error::Other(format!(
+                        "check file existence failed: {}",
+                        e
+                    )));
                 }
             }
         }
