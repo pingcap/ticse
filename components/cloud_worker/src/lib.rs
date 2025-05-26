@@ -5,7 +5,7 @@ mod error;
 mod load_data;
 pub mod local_gc;
 mod metrics;
-mod native_br;
+pub mod native_br; // pub for tests.
 mod remote_cop;
 mod schema_manager;
 mod server;
@@ -43,6 +43,7 @@ use kvengine::{
 use kvproto::metapb::Store;
 #[cfg(feature = "testexport")]
 pub use metrics::REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM;
+use metrics::WORKER_MEMORY_LIMITER_CURRENT_USED;
 use pd_client::PdClient;
 use prometheus::labels;
 use replication_worker::{ReplicationWorker, ReplicationWorkerConfig};
@@ -53,7 +54,8 @@ use security::{SecurityConfig, SecurityManager};
 pub use server::get_cop_req_tag;
 use slog_global::{error, info, warn};
 use tikv_util::{
-    config::{ReadableDuration, ReadableSize},
+    config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
+    memory::MemoryLimiter,
     quota_limiter::QuotaLimiter,
     sys::{
         record_global_memory_usage,
@@ -236,17 +238,30 @@ fn start_server(
         config.worker_scaler.clone(),
         load_data_config,
     ));
+
+    let native_br_data_dir = PathBuf::from(&config.data_dir).join("native_br");
+    if let Err(e) = fs::create_dir_all(&native_br_data_dir) {
+        // Avoid panic on disk full.
+        warn!("create data dir failed: {:?}", e; "path" => native_br_data_dir.display());
+    }
     let br_manager = Arc::new(NativeBrManager::new(
         thread_pool.clone(),
         pd.clone(),
         s3fs.clone(),
-        Some(config.data_dir.clone()),
+        native_br_data_dir,
         config.clone(),
     ));
     spawn_br_background_worker(br_manager.clone(), config_file_path);
+
     let txn_chunk_handler = Arc::new(TxnChunkHandler::new(config.txn_chunk_target_block_entries));
 
     let worker_limiter = WorkerLimiter::new(config.worker_limiter.clone());
+
+    let memory_upper_threshold = config.memory_upper_threshold.as_memory_size();
+    let memory_limiter = MemoryLimiter::new(
+        memory_upper_threshold,
+        Some(WORKER_MEMORY_LIMITER_CURRENT_USED.clone()),
+    );
 
     let ia_ctx =
         create_ia_ctx(&config, &s3fs, thread_pool.handle()).expect("create IA context failed");
@@ -293,6 +308,7 @@ fn start_server(
         txn_chunk_handler,
         master_key,
         quota_limiter: Arc::new(QuotaLimiter::default()),
+        memory_limiter,
         block_cache,
         schema_files: Some(Arc::new(DashMap::new())),
         worker_limiter,
@@ -720,6 +736,8 @@ pub struct Config {
     /// Enable columnar reader. Default is false.
     pub read_columnar: bool,
 
+    pub memory_upper_threshold: AbsoluteOrPercentSize,
+
     // Embedded configurations must be placed at the end of the struct.
     // Otherwise, it will fail to serialize to toml.
     pub pd: pd_client::Config,
@@ -774,6 +792,7 @@ impl Default for Config {
             push_metrics_addr: String::default(),
             push_metrics_interval: ReadableDuration::secs(30),
             read_columnar: false,
+            memory_upper_threshold: AbsoluteOrPercentSize::Percent(80.0),
             local_gc: LocalGcConfig::default(),
             replication_worker: ReplicationWorkerConfig::default(),
         }
@@ -788,23 +807,24 @@ impl Config {
             security: self.security.clone(),
             dfs: self.dfs.clone(),
             tolerate_err,
-            skip_keyspace_meta: false,
             timeout: self.native_br.instant_backup_timeout / 2,
+            #[cfg(feature = "testexport")]
+            skip_keyspace_meta: self.native_br.backup_skip_keyspace_meta,
         }
     }
     pub fn to_restore_config(&self) -> RestoreConfig {
+        let tolerate_err = usize::from(self.native_br.restore_tolerate_err);
         RestoreConfig {
             pd: self.pd.clone(),
             security: self.security.clone(),
             dfs: self.dfs.clone(),
-            // resolve_lock is to solve the Async Commit locks. Async Commit is not supported
-            // for now. TODO: Change it to false when Async Commit is enabled, and impl resolve
-            // locks in restore_keyspace.
-            skip_resolve_lock: true,
             timeout_wait_flush: self.native_br.restore_timeout_wait_flush,
             timeout_restore_snapshot: self.native_br.restore_timeout_restore_snapshot,
             timeout_fetch_wal: self.native_br.restore_timeout_fetch_wal,
+            timeout_pd_control: self.native_br.restore_timeout_pd_control,
             max_retry: self.native_br.restore_max_retry,
+            tolerate_err,
+            coarse_split_regions_factor: self.native_br.restore_coarse_split_regions_factor,
             ..Default::default()
         }
     }

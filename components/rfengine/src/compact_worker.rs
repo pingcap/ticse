@@ -7,7 +7,7 @@ use std::{
     fmt::{Display, Formatter},
     fs,
     fs::File,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{BufReader, Read, Seek, SeekFrom, Write},
     mem,
     path::{Path, PathBuf},
     sync::{
@@ -19,11 +19,10 @@ use std::{
     time::Duration,
 };
 
-use api_version::ApiV2;
+use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
 use kvengine::dfs::S3Fs;
-use kvproto::raft_serverpb::RegionLocalState;
 use protobuf::Message;
 use quick_cache::unsync::Cache as QuickCache;
 use rfenginepb::{
@@ -78,6 +77,7 @@ pub(crate) struct CompactWorker {
 
     // Used to cache small rlogs to reduce disk IO when taking snapshot.
     rlog_cache: RlogCache,
+    rlog_compression_type: CompressionType,
     healthy: Healthy,
 
     sync_concurrency: usize,
@@ -100,10 +100,13 @@ impl CompactWorker {
         pending_compact_wb_count: Arc<AtomicUsize>,
     ) -> Self {
         // Create new thread for object storage worker if lightweight backup enabled.
-        let rlog_cache = if let Some(config) = lightweight_backup_cfg {
-            RlogCache::new(config.rlog_cache_capacity, config.rlog_cache_size_threshold)
+        let (rlog_cache, compress_type) = if let Some(config) = lightweight_backup_cfg {
+            (
+                RlogCache::new(config.rlog_cache_capacity, config.rlog_cache_size_threshold),
+                config.rlog_compression_type,
+            )
         } else {
-            RlogCache::none()
+            (RlogCache::none(), CompressionType::NoCompression)
         };
 
         Self {
@@ -116,6 +119,7 @@ impl CompactWorker {
             s3fs,
             last_snap_epoch_id: 0,
             rlog_cache,
+            rlog_compression_type: compress_type,
             healthy,
             sync_concurrency,
             files_to_sync: vec![],
@@ -293,7 +297,7 @@ impl CompactWorker {
             }
             peer_batch.truncate(peer_batch.truncated_idx);
             if !peer_batch.raft_logs.is_empty() {
-                let (file, is_cached) = self.write_raft_log_file(peer_batch)?;
+                let (file, is_cached) = self.write_raft_log_file(peer_batch, epoch_id)?;
                 peer_meta_pb.mut_files().push(file);
                 generated_files += 1;
                 cached_files += is_cached as usize;
@@ -327,9 +331,11 @@ impl CompactWorker {
     fn write_raft_log_file(
         &mut self,
         peer_batch: PeerBatch,
+        epoch_id: u32,
     ) -> Result<(rfenginepb::RaftLogFile, bool /* is_cached */)> {
         let first = peer_batch.raft_logs.front().unwrap().index;
         let last = peer_batch.raft_logs.back().unwrap().index;
+        let last_term = peer_batch.raft_logs.back().unwrap().term;
         let filename = raft_log_file_name(self.dir.as_path(), peer_batch.peer_id, first, last);
         self.buf.truncate(0);
         let header = RlogHeader::new(peer_batch.raft_logs.len() as u32);
@@ -353,6 +359,8 @@ impl CompactWorker {
         let mut file = rfenginepb::RaftLogFile::default();
         file.first_index = first;
         file.last_index = last;
+        file.last_term = last_term;
+        file.epoch_id = epoch_id;
 
         let is_cached = self
             .rlog_cache
@@ -506,18 +514,8 @@ impl CompactWorker {
     }
 
     fn get_keyspace_id_from_peer(store_id: u64, peer_meta: &rfenginepb::PeerMeta) -> u32 {
-        match peer_meta
-            .get_states()
-            .iter()
-            .rev() // the states are got from BTreeMap iter, so the last one is latest.
-            .find(|s| s.get_key().starts_with(REGION_META_KEY_PREFIX))
-        {
-            Some(state) => {
-                let mut local_state = RegionLocalState::default();
-                local_state.merge_from_bytes(state.get_value()).unwrap();
-                ApiV2::get_u32_keyspace_id_by_key(local_state.get_region().get_start_key())
-                    .unwrap_or_default()
-            }
+        match utils::get_keyspace_id_from_peer(peer_meta) {
+            Some(keyspace_id) => keyspace_id,
             None => {
                 if peer_meta.peer_id != 0 || peer_meta.region_id != 0 {
                     warn!(
@@ -584,7 +582,10 @@ impl CompactWorker {
         // Reserve 10MB for `rlog_meta`, which should be enough in most scenarios.
         let mut object = BytesMut::with_capacity(raft_log_size + 10 * 1024 * 1024);
         let mut rlog_meta = StoreRaftLogBackupMeta::default();
-        rlog_meta.mut_header().version = 1;
+        rlog_meta.mut_header().version = 2;
+        rlog_meta
+            .mut_header()
+            .set_compression_type(self.rlog_compression_type.to());
 
         // Aggregate the raft log data with keyspace id.
         let (mut total_file_cnt, mut cached_file_cnt, mut cached_file_size) = (0, 0, 0);
@@ -603,10 +604,18 @@ impl CompactWorker {
                     self.rlog_cache.add_rlog(peer_id, file, &data);
                     Cow::from(data)
                 };
+                let compressed_data = match self.rlog_compression_type {
+                    CompressionType::Lz4Compression => {
+                        let mut chunk = Vec::with_capacity(data.len());
+                        compress_lz4(&data, &mut chunk)?;
+                        Cow::Owned(chunk)
+                    }
+                    _ => Cow::Borrowed(data.as_ref()),
+                };
                 let mut backup_file = RaftLogBackupFile::default();
                 backup_file.peer_id = peer_id;
                 backup_file.start_off = object.len() as u64;
-                object.put_slice(data.as_ref());
+                object.put_slice(compressed_data.as_ref());
                 backup_file.end_off = object.len() as u64;
                 backup_file.first_index = file.first_index;
                 backup_file.last_index = file.last_index;
@@ -624,6 +633,7 @@ impl CompactWorker {
         store_meta.raft_meta_start_off = object.len() as u64;
         let meta = rlog_meta.write_to_bytes().unwrap();
         object.put_slice(&meta);
+
         Ok((object_key, object.freeze()))
     }
 
@@ -829,6 +839,107 @@ impl RlogHeader {
             count,
         })
     }
+}
+
+/// Returns raft logs within a target index range from a given rlog file.
+///
+/// - `dir`: rlog file directory
+/// - `peer_id`: rlog peer id
+/// - `file_first_idx`: rlog file first index
+/// - `file_last_idx`: rlog file last index
+/// - `start_idx`: start index of the target range (inclusive)
+/// - `end_idx`: end index of the target range (inclusive)
+pub(crate) fn fetch_entries_from_rlog(
+    dir: &Path,
+    peer_id: u64,
+    file_first_idx: u64,
+    file_last_idx: u64,
+    start_idx: u64, // inclusive
+    end_idx: u64,   // inclusive
+) -> Result<Vec<RaftLogOp>> {
+    if start_idx > end_idx {
+        return Ok(Vec::new());
+    }
+    if start_idx < file_first_idx || end_idx > file_last_idx {
+        return Err(Error::Other(format!(
+            "peer {} index range [{}, {}] out of file range [{}, {}]",
+            peer_id, start_idx, end_idx, file_first_idx, file_last_idx
+        )));
+    }
+
+    // See format in Worker::write_raft_log_file
+    let file = File::open(raft_log_file_name(
+        dir,
+        peer_id,
+        file_first_idx,
+        file_last_idx,
+    ))?;
+    let mut reader = BufReader::new(file);
+
+    // Step 1: read rlog header.
+    let mut header_buf = [0u8; RlogHeader::len()];
+    reader.read_exact(&mut header_buf)?;
+    let header = RlogHeader::decode(&header_buf)?;
+
+    // Step 2: read end offsets.
+    let mut end_offs_buf = vec![0u8; 4 * header.count as usize];
+    reader.read_exact(&mut end_offs_buf)?;
+    let end_offs: Vec<u32> = end_offs_buf
+        .chunks_exact(4)
+        .map(LittleEndian::read_u32)
+        .collect();
+    for i in 1..header.count as usize {
+        debug_assert!(
+            end_offs[i - 1] < end_offs[i],
+            "corrupted rlog file, peer {}, file range [{},{}], \
+            end offset[{}]={} > {}",
+            peer_id,
+            file_first_idx,
+            file_last_idx,
+            i - 1,
+            end_offs[i - 1],
+            end_offs[i]
+        );
+    }
+
+    // Helper function to get the start and end offsets of a log entry.
+    let entry_offsets = |log_idx: u64| -> (usize, usize) {
+        let i = (log_idx - file_first_idx) as usize;
+        (
+            if i == 0 { 0 } else { end_offs[i - 1] as usize },
+            end_offs[i] as usize,
+        )
+    };
+
+    // Step 3: read and decode the raft log entries.
+    // RaftLogFile format:
+    // RlogHeader + [end_offsets] + [RaftLogOp] + [RaftLogOp] + ...
+    let (buf_start, _) = entry_offsets(start_idx);
+    reader.seek(SeekFrom::Start(
+        (RlogHeader::len() + 4 * header.count as usize + buf_start) as u64,
+    ))?;
+
+    let mut result = Vec::with_capacity((end_idx - start_idx + 1) as usize);
+    let mut log_buf: Vec<u8> = Vec::new();
+    for log_idx in start_idx..=end_idx {
+        let (log_start, log_end) = entry_offsets(log_idx);
+        let len = log_end - log_start;
+        log_buf.resize(len, 0);
+        reader.read_exact(&mut log_buf)?;
+        let (log_bytes, checksum_bytes) = log_buf.split_at(len - 4);
+        let checksum = LittleEndian::read_u32(checksum_bytes);
+        let actual_checksum = crc32c::crc32c(log_bytes);
+        if checksum != actual_checksum {
+            return Err(Error::Other(format!(
+                "rlog checksum mismatch, peer {}, file range [{},{}], \
+                idx {}, expected {:x}, actual {:x}",
+                peer_id, file_first_idx, file_last_idx, log_idx, checksum, actual_checksum
+            )));
+        }
+        let entry = RaftLogOp::decode(log_bytes);
+        result.push(entry);
+    }
+    Ok(result)
 }
 
 pub(crate) fn wal_file_name(dir: &Path, epoch_id: u32) -> PathBuf {
@@ -1069,9 +1180,10 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case(false)]
-    #[case::with_cache(true)]
-    fn test_backup_raft_log_files(#[case] with_cache: bool) {
+    #[case(false, false)]
+    #[case::with_cache(true, false)]
+    #[case::with_cache_and_compress(true, true)]
+    fn test_backup_raft_log_files(#[case] with_cache: bool, #[case] with_compress: bool) {
         init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
@@ -1094,6 +1206,11 @@ mod tests {
             RlogCache::new(RANDOM_STR_MAX_LEN * 80, RANDOM_STR_MAX_LEN / 2)
         } else {
             RlogCache::none()
+        };
+        worker.rlog_compression_type = if with_compress {
+            CompressionType::Lz4Compression
+        } else {
+            CompressionType::NoCompression
         };
 
         let epoch = 990;
@@ -1134,7 +1251,6 @@ mod tests {
             cs.mut_peers().push(meta_pb);
         }
         assert!(!with_cache || cached_file_cnt > 0);
-
         let mut store_meta = StoreBackupMeta::default();
         let (key, object) = worker
             .backup_raft_log_files(&cs, &mut store_meta, false)
@@ -1145,14 +1261,26 @@ mod tests {
         let size = object.len();
         let meta_bytes = &object.chunk()[store_meta.raft_meta_start_off as usize..size];
         raft_meta.merge_from_bytes(meta_bytes).unwrap();
-        assert_eq!(raft_meta.get_header().version, 1);
+        assert_eq!(raft_meta.get_header().version, 2);
+        let header = raft_meta.get_header();
+        if with_compress {
+            assert_eq!(header.compression_type, 1);
+        } else {
+            assert_eq!(header.compression_type, 0);
+        };
+
         let mut ret_file_cnt = 0;
         for (keyspace_id, keyspace_data) in raft_meta.take_raft_logs() {
             assert_eq!(keyspace_id, keyspace_data.get_keyspace_id());
             for file in keyspace_data.get_files() {
                 let peer_id = file.peer_id;
                 assert_eq!(keyspace_id as u64, peer_id / 5);
-                let data = &object.chunk()[file.start_off as usize..file.end_off as usize];
+                let data = if with_compress {
+                    decompress_lz4(&object.chunk()[file.start_off as usize..file.end_off as usize])
+                        .unwrap()
+                } else {
+                    object.chunk()[file.start_off as usize..file.end_off as usize].to_vec()
+                };
                 let rlog_files = peer_rlog_files[&peer_id].clone();
                 let idx = ((file.first_index - 1) / 100) as usize;
                 let file_data = rlog_files[idx].clone();
@@ -1165,7 +1293,7 @@ mod tests {
                     file.last_index
                 );
                 assert_eq!(
-                    &file_data, data,
+                    &file_data, &data,
                     "peer id {}, index {}-{}",
                     peer_id, file.first_index, file.last_index
                 );
@@ -1195,13 +1323,18 @@ mod tests {
             peer_batch.append_raft_log(op.clone());
             raft_logs.append(op);
         }
-        worker.write_raft_log_file(peer_batch).unwrap()
+        let rlog_epoch = 3;
+        let (file, is_cached) = worker.write_raft_log_file(peer_batch, rlog_epoch).unwrap();
+        assert!(file.last_term == last_index as u32);
+        assert!(file.epoch_id == rlog_epoch);
+        (file, is_cached)
     }
 
     #[rstest::rstest]
-    #[case(false)]
-    #[case::with_cache(true)]
-    fn test_backup_and_load_raft_log_files(#[case] with_cache: bool) {
+    #[case(false, false)]
+    #[case::with_cache(true, false)]
+    #[case::with_cache_and_compress(true, true)]
+    fn test_backup_and_load_raft_log_files(#[case] with_cache: bool, #[case] with_compress: bool) {
         init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
@@ -1224,6 +1357,11 @@ mod tests {
             RlogCache::new(RANDOM_STR_MAX_LEN * 100 * 5, RANDOM_STR_MAX_LEN * 100 / 2)
         } else {
             RlogCache::none()
+        };
+        worker.rlog_compression_type = if with_compress {
+            CompressionType::Lz4Compression
+        } else {
+            CompressionType::NoCompression
         };
 
         let mut cs = ChangeSet::new();
@@ -1274,8 +1412,13 @@ mod tests {
         let size = object.len();
         let meta_bytes = &object.chunk()[store_meta.raft_meta_start_off as usize..size];
         raft_meta.merge_from_bytes(meta_bytes).unwrap();
-        assert_eq!(raft_meta.get_header().version, 1);
-
+        assert_eq!(raft_meta.get_header().version, 2);
+        let header = raft_meta.get_header();
+        if with_compress {
+            assert_eq!(header.compression_type, 1);
+        } else {
+            assert_eq!(header.compression_type, 0);
+        };
         // 2. restore to new dir
         let tmp_dir2 = tempfile::tempdir().unwrap();
         let tmp_path2 = tmp_dir2.path();
@@ -1287,7 +1430,12 @@ mod tests {
             for file in keyspace_data.get_files() {
                 let peer_id = file.peer_id;
                 assert_eq!(peer_id / 10, keyspace_id as u64);
-                let data = &object.chunk()[file.start_off as usize..file.end_off as usize];
+                let data = if with_compress {
+                    decompress_lz4(&object.chunk()[file.start_off as usize..file.end_off as usize])
+                        .unwrap()
+                } else {
+                    object.chunk()[file.start_off as usize..file.end_off as usize].to_vec()
+                };
                 let file_name =
                     raft_log_file_name(tmp_path2, peer_id, file.first_index, file.last_index);
                 fs::write(file_name, data).unwrap();
@@ -1333,5 +1481,77 @@ mod tests {
         write_keyspace_state(&mut peer_meta, 100);
         write_keyspace_state(&mut peer_meta, 200);
         assert_eq!(CompactWorker::get_keyspace_id_from_peer(1, &peer_meta), 200);
+    }
+
+    #[test]
+    fn test_fetch_entries_from_rlog() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_path = tmp_dir.path();
+        defer!(fs::remove_dir_all(tmp_path).unwrap());
+        let (_, rx) = tikv_util::mpsc::unbounded();
+
+        let manifest = Manifest::open(tmp_path, AtomicU64::new(1).into()).unwrap();
+        let mut worker = CompactWorker::new(
+            tmp_path.to_path_buf(),
+            rx,
+            manifest,
+            AtomicU32::new(0).into(),
+            None,
+            None,
+            dfs_worker::Healthy::default(),
+            1,
+            Arc::new(AtomicUsize::default()),
+        );
+
+        let peer_id = 1001;
+        let (raft_log_file, _) = generate_rlog_files(
+            &mut worker,
+            &mut RaftLogs::default(),
+            peer_id,
+            1000, // region id
+            10,   // first_index
+            20,   // last_index
+        );
+
+        for (start_idx, end_idx, expected_len) in vec![
+            // Success cases
+            (11, 10, Ok(0)),
+            (10, 10, Ok(1)),
+            (15, 15, Ok(1)),
+            (20, 20, Ok(1)),
+            (15, 19, Ok(5)),
+            (10, 15, Ok(6)),
+            (10, 20, Ok(11)),
+            // Failure cases
+            (9, 9, Err(())),
+            (21, 21, Err(())),
+            (9, 10, Err(())),
+            (10, 21, Err(())),
+            (9, 21, Err(())),
+        ] {
+            let result = fetch_entries_from_rlog(
+                tmp_path,
+                peer_id,
+                raft_log_file.first_index,
+                raft_log_file.last_index,
+                start_idx,
+                end_idx,
+            );
+            match expected_len {
+                Ok(expected_len) => {
+                    let logs = result.expect("expected success");
+                    assert_eq!(logs.len(), expected_len);
+                    for (i, entry) in logs.iter().enumerate() {
+                        let expected_idx = start_idx + i as u64;
+                        assert_eq!(entry.index, expected_idx);
+                        assert_eq!(entry.term, expected_idx as u32);
+                    }
+                }
+                Err(_) => {
+                    result.unwrap_err();
+                }
+            }
+        }
     }
 }

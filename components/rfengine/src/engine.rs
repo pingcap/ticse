@@ -1,7 +1,8 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    borrow::Cow,
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fmt::{Display, Formatter},
     fs,
     fs::{create_dir_all, File, OpenOptions},
@@ -23,16 +24,16 @@ use kvengine::dfs::DFSConfig;
 use kvproto::raft_serverpb::{self, StoreIdent};
 use protobuf::Message;
 use raft_proto::{eraftpb, eraftpb::Entry};
-use rfenginepb::{ClusterBackupMeta, StoreBackupMeta, StoreRaftLogBackupMeta};
+use rfenginepb::{ClusterBackupMeta, KeySpaceBackupMeta, StoreBackupMeta, StoreRaftLogBackupMeta};
 use tikv_util::{
-    error, info, mpsc::Sender, panic_mark_dfs_worker_file_exists, spawn_anonymous_thread_with,
-    sys::thread::StdThreadBuildWrapper, time::Instant, warn,
+    error, errors::Context as _, info, mpsc::Sender, panic_mark_dfs_worker_file_exists,
+    spawn_anonymous_thread_with, sys::thread::StdThreadBuildWrapper, time::Instant, warn,
 };
 
 use crate::{
     config::Config,
     log_batch::{RaftLogBlock, RaftLogs},
-    manifest::{manifest_path, persist_change_set, Manifest},
+    manifest::{manifest_path, persist_change_set, Manifest, PeerFile},
     metrics::*,
     service_worker::{ServiceTask, ServiceWorker},
     write_batch::{PeerBatch, WriteBatch},
@@ -246,6 +247,7 @@ impl RfEngineCore {
                         dir.to_owned(),
                         cfg.wal_chunk_target_file_size.0 as usize,
                         CompressionType::Lz4Compression,
+                        CompressionType::NoCompression,
                         dfs_conf.unwrap(),
                         cfg.rlog_cache_capacity.0 as usize,
                         cfg.rlog_cache_size_threshold.0 as usize,
@@ -344,6 +346,32 @@ impl RfEngineCore {
 
     pub fn is_empty(&self) -> bool {
         self.peers.is_empty()
+    }
+
+    #[allow(dead_code)]
+    fn get_entry_from_rlog(
+        &self,
+        peer_id: u64,
+        target_index: u64,
+        peer_file: PeerFile,
+    ) -> Result<Entry> {
+        fetch_entries_from_rlog(
+            &self.dir,
+            peer_id,
+            peer_file.first_index,
+            peer_file.last_index,
+            target_index,
+            target_index,
+        )?
+        .into_iter()
+        .next()
+        .map(|op| op.to_entry())
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "peer {peer_id} entry {target_index} not found in {:?}",
+                peer_file
+            ))
+        })
     }
 
     pub fn get_term(&self, peer_id: u64, index: u64) -> Option<u64> {
@@ -730,12 +758,84 @@ impl RfEngineCore {
     }
 }
 
+/// Calculates the epoch up to which raft logs can be offloaded.
+///
+/// Keeps `in_mem_rlog_epoch_count` most recent epochs in memory. Also,
+/// offloaded epoch must not exceed `compacted_epoch`.
+///
+/// Returns:
+/// - 0 if offloading is disabled (`in_mem_rlog_epoch_count == 0`)
+/// - otherwise, `min(current_epoch - N, compacted_epoch)`
+#[allow(dead_code)]
+pub(crate) fn calc_offload_epoch(
+    in_mem_rlog_epoch_count: u32,
+    current_epoch: &AtomicU32,
+    compacted_epoch: &AtomicU32,
+) -> u32 {
+    if in_mem_rlog_epoch_count == 0 {
+        return 0;
+    }
+
+    let current_epoch = current_epoch.load(Ordering::SeqCst);
+    let compacted_epoch = compacted_epoch.load(Ordering::SeqCst);
+    current_epoch
+        .saturating_sub(in_mem_rlog_epoch_count)
+        .min(compacted_epoch)
+}
+
+/// Finds the largest index eligible for offloading, given a target
+/// `offload_epoch`.
+///
+/// Scans rlog files from newest to oldest and returns the last index of the
+/// first file that satisfies:
+/// 1. Has a valid epoch and `epoch_id <= offload_epoch`.
+/// 2. Its last term matches the term of the corresponding in-memory entry. If
+/// the terms don't match, the in-memory entry is newer and must not be
+/// offloaded.
+///
+/// Returns:
+/// - Some(index) if offloading can proceed up to that index
+/// - None if nothing is eligible
+#[allow(dead_code)]
+pub(crate) fn find_offload_index(
+    rlog_files: &VecDeque<PeerFile>,
+    raft_logs: &RaftLogs,
+    offload_epoch: u32,
+) -> Option<u64> {
+    if offload_epoch == 0 || raft_logs.first_index() == 0 {
+        return None;
+    }
+
+    for f in rlog_files.iter().rev() {
+        if f.epoch_id == 0 || f.epoch_id > offload_epoch {
+            continue;
+        }
+
+        match raft_logs.get(f.last_index) {
+            Some(entry) if entry.term == f.last_term as u64 => return Some(f.last_index),
+            Some(_) => continue, // term mismatch - skip
+            None => {
+                if f.last_index > raft_logs.last_index() {
+                    // In-memory entries with lower index have overwritten this
+                    // rlog file. Skip it.
+                    continue;
+                } else {
+                    // Entries in this rlog file are not in memory (i.e. already
+                    // offloaded). No need to check older files.
+                    return None;
+                }
+            }
+        }
+    }
+    None
+}
+
 fn restore_all_raft_logs(
     object_storage: &Arc<dyn ObjectStorage>,
     store_meta: &StoreBackupMeta,
     dir: &Path,
     snapshot_rlog: Option<String>,
-) {
+) -> Result<()> {
     let store_id = store_meta.store_id;
     let raft_file_key = snapshot_rlog
         .unwrap_or_else(|| store_raft_log_file_key(store_id, store_meta.get_manifest().epoch_id));
@@ -743,30 +843,57 @@ fn restore_all_raft_logs(
         .get_objects(vec![(raft_file_key, GetObjectOptions::default())])
         .unwrap();
     let (_, rlog_data) = raft_file.first().unwrap();
-    restore_all_raft_logs_with_snap_rlog_file(store_meta, dir, rlog_data);
+    restore_all_raft_logs_with_snap_rlog_file(None, store_meta, dir, rlog_data)
+}
+
+fn decompress_snap_rlog_file(compression_type: u32, content: &[u8]) -> Result<Cow<'_, [u8]>> {
+    match CompressionType::from(compression_type) {
+        CompressionType::Lz4Compression => {
+            let decompressed = decompress_lz4(content).map_err(Error::from)?;
+            Ok(Cow::Owned(decompressed))
+        }
+        CompressionType::NoCompression => Ok(Cow::Borrowed(content)),
+    }
 }
 
 fn restore_all_raft_logs_with_snap_rlog_file(
+    keyspace_id: Option<u32>,
     store_meta: &StoreBackupMeta,
     dir: &Path,
     rlog_data: &Bytes,
-) {
+) -> Result<()> {
     let mut raft_meta = StoreRaftLogBackupMeta::default();
     let size = rlog_data.len();
     debug_assert!(size as u64 > store_meta.raft_meta_start_off);
+
     raft_meta
         .merge_from_bytes(&rlog_data.chunk()[store_meta.raft_meta_start_off as usize..size])
         .unwrap();
-    for (_, keyspace_meta) in raft_meta.raft_logs {
+
+    let compression_type = raft_meta.get_header().get_compression_type();
+    let handle_keyspace = |keyspace_meta: &KeySpaceBackupMeta| -> Result<()> {
         for file in keyspace_meta.get_files() {
             let path = raft_log_file_name(dir, file.peer_id, file.first_index, file.last_index);
-            fs::write(
-                path,
+            let content = decompress_snap_rlog_file(
+                compression_type,
                 &rlog_data.chunk()[file.start_off as usize..file.end_off as usize],
             )
             .unwrap();
+            fs::write(&path, &content).with_ctx(|| format!("write rlog {}", path.display()))?;
+        }
+        Ok(())
+    };
+
+    if let Some(keyspace_id) = keyspace_id {
+        if let Some(keyspace_meta) = raft_meta.raft_logs.get(&keyspace_id) {
+            handle_keyspace(keyspace_meta)?;
+        }
+    } else {
+        for (_, keyspace_meta) in raft_meta.raft_logs {
+            handle_keyspace(&keyspace_meta)?;
         }
     }
+    Ok(())
 }
 
 fn restore_keyspace_raft_logs(
@@ -870,31 +997,57 @@ pub fn find_latest_snapshot(
 // `cluster_backup.backup_ts` and replay all WAL chunk files from snapshot epoch
 // to epoch of the backup.
 pub fn lightweight_restore(
+    store_id: u64,
+    keyspace_id: Option<u32>,
     dir: &Path,
     snap_epoch: u32,
     snap_meta: Bytes,
     snap_rlog: Bytes,
 ) -> Result<u32> {
-    init_wal_files(dir, None).unwrap();
+    let start_time = Instant::now_coarse();
+
+    init_wal_files(dir, None)?;
 
     let mut snap_store_meta = StoreBackupMeta::default();
     if snap_epoch > 0 {
         snap_store_meta.merge_from_bytes(snap_meta.chunk()).unwrap();
         assert_eq!(snap_epoch, snap_store_meta.get_manifest().epoch_id);
-        restore_all_raft_logs_with_snap_rlog_file(&snap_store_meta, dir, &snap_rlog);
+        restore_all_raft_logs_with_snap_rlog_file(keyspace_id, &snap_store_meta, dir, &snap_rlog)?;
     }
+    let dur_restore_rlogs = start_time.saturating_elapsed();
 
-    info!("manifest file path: {:?}", manifest_path(dir));
+    info!("{} manifest file path: {:?}", store_id, manifest_path(dir); "keyspace" => ?keyspace_id);
     let manifest_file = OpenOptions::new()
         .create(true)
         .truncate(true)
         .write(true)
         .open(manifest_path(dir))
-        .unwrap();
+        .ctx("open manifest")?;
+    if let Some(keyspace_id) = keyspace_id {
+        let before = snap_store_meta.get_manifest().peers.len();
+        filter_manifest_peers_for_keyspace(snap_store_meta.mut_manifest(), keyspace_id);
+        let after = snap_store_meta.get_manifest().peers.len();
+        info!("{} filter manifest peers: {} -> {}", store_id, before, after; "keyspace" => keyspace_id);
+    }
+    persist_change_set(&manifest_file, 0, snap_store_meta.get_manifest())
+        .ctx("persist change set")?;
+    let dur_persist_manifest = start_time.saturating_elapsed() - dur_restore_rlogs;
 
-    persist_change_set(&manifest_file, 0, snap_store_meta.get_manifest()).unwrap();
-
+    info!("{} restore rfengine", store_id;
+        "restore_rlogs" => ?dur_restore_rlogs, "persist_manifest" => ?dur_persist_manifest);
     Ok(snap_store_meta.get_manifest().epoch_id)
+}
+
+fn filter_manifest_peers_for_keyspace(cs: &mut rfenginepb::ChangeSet, keyspace_id: u32) {
+    let peers = cs.take_peers();
+    peers
+        .into_iter()
+        .filter(|peer| {
+            peer.region_id == 0
+                || peer.peer_id == 0
+                || get_keyspace_id_from_peer(peer).is_some_and(|x| x == keyspace_id)
+        })
+        .for_each(|peer| cs.mut_peers().push(peer));
 }
 
 // If keyspace is none, restore all keyspaces, else, only restore given one.
@@ -939,7 +1092,7 @@ pub fn restore(
         Some(keyspace_id) => {
             restore_keyspace_raft_logs(&object_storage, store_meta, dir, keyspace_id, None)
         }
-        None => restore_all_raft_logs(&object_storage, store_meta, dir, None),
+        None => restore_all_raft_logs(&object_storage, store_meta, dir, None).unwrap(),
     }
     let manifest_file = OpenOptions::new()
         .create(true)
@@ -1912,5 +2065,84 @@ mod tests {
 
         let state = engine.load_region_state(peer_id, region_epoch);
         assert!(state.is_some(), "the region state should not be None");
+    }
+
+    #[test]
+    fn test_calc_offload_epoch() {
+        let current_epoch = Arc::new(AtomicU32::new(10)); // unchanged
+        let compacted_epoch = Arc::new(AtomicU32::new(0));
+        for (count, compacted, expected) in [
+            (0, 10, 0),
+            (0, 9, 0),
+            (5, 4, 4),
+            (5, 5, 5),
+            (5, 6, 5),
+            (10, 5, 0),
+            (10, 10, 0),
+            (20, 10, 0),
+        ] {
+            compacted_epoch.store(compacted, Ordering::SeqCst);
+            let offload_epoch = calc_offload_epoch(count, &current_epoch, &compacted_epoch);
+            assert_eq!(
+                offload_epoch, expected,
+                "current_epoch=10, compacted={}, in_mem_rlog_epoch_count={}, expected offload_epoch={}, got {}",
+                compacted, count, expected, offload_epoch,
+            );
+        }
+    }
+
+    #[test]
+    fn test_find_offload_index() {
+        let mut logs = RaftLogs::default();
+        let index_and_terms = vec![
+            (20, 5),
+            (21, 5),
+            (22, 5),
+            (23, 7),
+            (24, 7),
+            (25, 7),
+            (26, 9),
+            (27, 9),
+            (28, 9),
+        ];
+        for (index, term) in index_and_terms {
+            let mut e = Entry::default();
+            e.index = index;
+            e.term = term;
+            logs.append(RaftLogOp::new(&e));
+        }
+
+        let files = VecDeque::from(vec![
+            PeerFile::new(1, 15, 19, 4), // offloaded
+            PeerFile::new(2, 20, 21, 5), // term matched
+            PeerFile::new(0, 22, 22, 5), // rlog epoch == 0 (skipped)
+            PeerFile::new(4, 23, 25, 6), // term mismatch
+            PeerFile::new(5, 23, 24, 7), // term matched
+            PeerFile::new(0, 25, 25, 7), // rlog epoch == 0 (skipped)
+            PeerFile::new(7, 26, 30, 8), // term mismatch
+            PeerFile::new(8, 26, 27, 9), // term matched
+        ]);
+
+        assert_eq!(find_offload_index(&files, &logs, 0), None);
+        assert_eq!(find_offload_index(&files, &logs, 1), None);
+        assert_eq!(find_offload_index(&files, &logs, 2), Some(21));
+        assert_eq!(find_offload_index(&files, &logs, 3), Some(21));
+        assert_eq!(find_offload_index(&files, &logs, 4), Some(21));
+        assert_eq!(find_offload_index(&files, &logs, 5), Some(24));
+        assert_eq!(find_offload_index(&files, &logs, 6), Some(24));
+        assert_eq!(find_offload_index(&files, &logs, 7), Some(24));
+        assert_eq!(find_offload_index(&files, &logs, 8), Some(27));
+
+        // Edge cases: empty raft log or empty rlog files
+        for offload_epoch in 0..=10 {
+            assert_eq!(
+                find_offload_index(&VecDeque::new(), &logs, offload_epoch),
+                None
+            );
+            assert_eq!(
+                find_offload_index(&files, &RaftLogs::default(), offload_epoch),
+                None
+            );
+        }
     }
 }

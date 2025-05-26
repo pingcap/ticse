@@ -12,7 +12,7 @@ use std::{
 use anyhow::bail;
 use bstr::ByteSlice;
 use cloud_server::TikvServer;
-use cloud_worker::{local_gc::LocalGcConfig, CloudWorker};
+use cloud_worker::{local_gc::LocalGcConfig, native_br::NativeBrConfig, CloudWorker};
 use dashmap::DashMap;
 use futures::{executor::block_on, future::try_join_all};
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
@@ -28,7 +28,7 @@ use kvengine::{
 use kvproto::{
     kvrpcpb::{Mutation, Op},
     metapb,
-    metapb::{PeerRole, Store},
+    metapb::{Peer, PeerRole, Store},
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse, RaftRequestHeader},
 };
 use log_wrappers::Value;
@@ -78,6 +78,9 @@ const IA_SEGMENT_SIZE_DEF: i64 = BLOCK_SIZE_DEF as i64 * 8; // 32 KiB
 pub const IA_FREQ_UPDATE_INTERVAL_DEF: Duration = Duration::from_secs(3);
 pub const IA_MEM_CAP_DEF: u64 = 1 << 20; // 1 MiB
 pub const IA_DISK_CAP_DEF: u64 = 10 << 20; // 10 MiB
+
+pub const TIKV_WORKER_MEMORY_UPPER_THRESHOLD_DEF: AbsoluteOrPercentSize =
+    AbsoluteOrPercentSize::Percent(20.0);
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -491,6 +494,38 @@ impl ServerCluster {
         );
     }
 
+    pub fn evict_peer(&mut self, peer_id: u64) {
+        let (peer_state, old_store_id) = self
+            .servers
+            .values()
+            .find_map(|server| {
+                let ps = server.get_raft_engine().get_peer_stats(peer_id);
+                (ps.peer_id != 0).then_some((ps, server.get_store_id()))
+            })
+            .unwrap();
+
+        let region_id = peer_state.region_id;
+        let region = block_on(self.pd_client.get_region_by_id(region_id))
+            .unwrap()
+            .unwrap();
+
+        let target_store_id = self
+            .get_stores()
+            .iter()
+            .copied()
+            .find(|id| region.peers.iter().all(|p| p.get_store_id() != *id))
+            .unwrap();
+
+        let mut new_peer = Peer::new();
+        new_peer.set_store_id(target_store_id);
+        new_peer.set_id(self.pd_client.alloc_id().unwrap());
+        self.pd_client.must_add_peer(region_id, new_peer);
+        let mut old_peer = Peer::new();
+        old_peer.set_store_id(old_store_id);
+        old_peer.set_id(peer_state.peer_id);
+        self.pd_client.must_remove_peer(region_id, old_peer);
+    }
+
     pub fn remove_node_peers(&mut self, node_id: u16) {
         let server = self.servers.get(&node_id).unwrap();
         let store_id = server.get_store_id();
@@ -815,6 +850,13 @@ impl ServerCluster {
             std::fs::create_dir_all(&data_dir)
                 .unwrap_or_else(|e| panic!("create dir {:?} failed: {:?}", data_dir, e));
 
+            let memory_upper_threshold = if idx & 1 == 0 {
+                AbsoluteOrPercentSize::Percent(20.0)
+            } else {
+                // Small threshold to cover the process of handling memory limit exceeded.
+                (opts.kv_target_file_size.0 * 32).into()
+            };
+
             let tikv_worker_conf = cloud_worker::Config {
                 addr: tikv_worker_addr(idx),
                 cop_addr: "".to_string(),
@@ -832,6 +874,13 @@ impl ServerCluster {
                 cop_block_cache_type: opts.cop_block_cache_type,
                 cop_block_size: tikv_config.rocksdb.writecf.block_size,
                 data_dir: data_dir.to_string_lossy().into_owned(),
+                native_br: NativeBrConfig {
+                    backup_interval: ReadableDuration(opts.backup_interval),
+                    #[cfg(feature = "testexport")]
+                    backup_skip_keyspace_meta: opts.backup_skip_keyspace_meta,
+                    restore_timeout_pd_control: ReadableDuration(opts.restore_timeout_pd_control),
+                    ..Default::default()
+                },
                 ia: IaConfig {
                     segment_size: opts.ia_segment_size,
                     freq_update_interval: ReadableDuration(opts.ia_freq_update_interval),
@@ -844,6 +893,7 @@ impl ServerCluster {
                     interval: ReadableDuration::secs(10),
                     ia: IaGcConfig::new_for_test(),
                 },
+                memory_upper_threshold,
                 ..Default::default()
             };
 
@@ -1302,21 +1352,31 @@ fn process_offset() -> u16 {
     (tikv_util::sys::thread::process_id() as u32 * 50 % 1023) as u16
 }
 
+#[derive(Clone)]
 pub struct TikvWorkerOptions {
     pub threads_cnt: usize,
+    pub kv_target_file_size: ReadableSize,
     pub cop_block_cache_size: ReadableSize,
     pub cop_block_cache_type: BlockCacheType,
+
     pub register: bool,
+
     pub ia_segment_size: i64,
     pub ia_freq_update_interval: Duration,
     pub ia_mem_cap: u64,
     pub ia_disk_cap: u64,
+
+    pub backup_interval: Duration,
+    pub backup_skip_keyspace_meta: bool,
+
+    pub restore_timeout_pd_control: Duration,
 }
 
 impl Default for TikvWorkerOptions {
     fn default() -> Self {
         Self {
             threads_cnt: 2,
+            kv_target_file_size: ReadableSize::kb(16),
             cop_block_cache_size: ReadableSize::mb(8),
             cop_block_cache_type: BlockCacheType::Quick,
             register: true,
@@ -1324,6 +1384,9 @@ impl Default for TikvWorkerOptions {
             ia_freq_update_interval: IA_FREQ_UPDATE_INTERVAL_DEF,
             ia_mem_cap: IA_MEM_CAP_DEF,
             ia_disk_cap: IA_DISK_CAP_DEF,
+            backup_interval: Duration::ZERO,
+            backup_skip_keyspace_meta: false,
+            restore_timeout_pd_control: Duration::from_secs(10),
         }
     }
 }
@@ -1386,6 +1449,22 @@ impl TryWaiter {
             sleep(self.interval)
         }
         false
+    }
+
+    pub fn try_wait_result<T, E, F>(&self, mut f: F) -> Result<T, E>
+    where
+        F: FnMut() -> Result<T, E>,
+    {
+        let begin = Instant::now_coarse();
+        let mut last_err: Option<E> = None;
+        while begin.saturating_elapsed() < self.timeout {
+            match f() {
+                Ok(t) => return Ok(t),
+                Err(e) => last_err = Some(e),
+            }
+            sleep(self.interval)
+        }
+        Err(last_err.unwrap())
     }
 
     pub fn must_wait<F, FnMsg>(&self, f: F, fail_msg: FnMsg)
@@ -1492,23 +1571,11 @@ where
     Err(last_err.unwrap())
 }
 
-pub fn try_wait_result<F, T, E>(mut f: F, seconds: usize) -> std::result::Result<T, E>
+pub fn try_wait_result<F, T, E>(f: F, seconds: usize) -> std::result::Result<T, E>
 where
     F: FnMut() -> std::result::Result<T, E>,
 {
-    let begin = Instant::now_coarse();
-    let timeout = Duration::from_secs(seconds as u64);
-    let mut last_err = None;
-    while begin.saturating_elapsed() < timeout {
-        match f() {
-            Ok(t) => return Ok(t),
-            Err(err) => {
-                last_err = Some(err);
-                sleep(Duration::from_millis(100));
-            }
-        }
-    }
-    Err(last_err.unwrap())
+    TryWaiter::timeout(seconds).try_wait_result(f)
 }
 
 #[derive(Default, Debug)]
