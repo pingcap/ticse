@@ -732,7 +732,15 @@ impl Peer {
             notify_req_region_removed(self.region_id, cb);
         }
 
-        PdRunner::set_storage_size_metric(self.region(), None, false, &self.get_store().engines.kv);
+        PdRunner::set_storage_size_metric(
+            self.region(),
+            None,
+            false,
+            self.get_store()
+                .engines
+                .kv
+                .get_shard(self.region().get_id()),
+        );
 
         info!(
             "peer destroy itself";
@@ -1351,7 +1359,10 @@ impl Peer {
                         self.region(),
                         None,
                         false,
-                        &ctx.global.engines.kv,
+                        self.get_store()
+                            .engines
+                            .kv
+                            .get_shard(self.region().get_id()),
                     );
                 }
                 _ => {}
