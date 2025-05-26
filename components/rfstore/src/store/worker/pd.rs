@@ -17,7 +17,7 @@ use engine_traits::{CfNamesExt, MiscExt};
 #[cfg(feature = "failpoints")]
 use fail::fail_point;
 use futures::{compat::Future01CompatExt, FutureExt};
-use kvengine::{context::IaCtx, GLOBAL_SHARD_END_KEY};
+use kvengine::{context::IaCtx, Shard, GLOBAL_SHARD_END_KEY};
 use kvproto::{
     metapb,
     metapb::Region,
@@ -606,11 +606,12 @@ impl PdRunner {
                 .map_or(false, |is_tiflash| *is_tiflash)
         });
 
+        let shard = self.kv.get_shard(region.get_id());
         PdRunner::set_storage_size_metric(
             &region,
             Some(region_stat.approximate_kv_size),
             has_tiflash_replicas,
-            &self.kv,
+            shard,
         );
 
         let changed = self
@@ -661,7 +662,7 @@ impl PdRunner {
         region: &metapb::Region,
         kv_size: Option<u64>,
         has_tiflash_replicas: bool,
-        kv: &kvengine::Engine,
+        shard: Option<Arc<Shard>>,
     ) {
         let keyspace_id = rfengine::get_region_keyspace_id_str(region);
         let region_id = region.get_id();
@@ -706,8 +707,8 @@ impl PdRunner {
                             "kv_size"=>size,
                             "has_tiflash_replicas" => has_tiflash_replicas,
                         );
-                        // Get storage class from region
-                        let storage_class = if let Some(shard) = kv.get_shard(region_id) {
+                        // Get storage class from shard if present
+                        let storage_class = if let Some(shard) = &shard {
                             match shard.get_storage_class() {
                                 StorageClass::Ia => "ia",
                                 _ => "standard",
