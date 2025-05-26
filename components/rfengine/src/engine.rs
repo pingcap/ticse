@@ -20,7 +20,7 @@ use bytes::{Buf, Bytes};
 use dashmap::mapref::one::Ref;
 use engine_traits::{GetObjectOptions, ObjectStorage};
 use file_system::open_direct_file;
-use kvengine::dfs::S3Fs;
+use kvengine::dfs::{Dfs, S3Fs};
 use kvproto::raft_serverpb::{self, StoreIdent};
 use protobuf::Message;
 use raft_proto::{eraftpb, eraftpb::Entry};
@@ -110,11 +110,13 @@ impl Deref for RfEngine {
 }
 
 impl RfEngine {
+    // NOTE: Pass `Some(dfs)` for usage of TiKV servers ONLY. Otherwise, it would
+    // corrupt the WAL chunks in DFS.
     pub fn open(
         dir: &Path,
         cfg: &Config,
         data_dir: Option<&Path>, // for check panic mark file exists
-        dfs: Option<Arc<S3Fs>>,
+        dfs: Option<Arc<dyn Dfs>>,
     ) -> Result<Self> {
         let core = RfEngineCore::open(dir, cfg, data_dir, dfs)?;
         Ok(Self {
@@ -156,7 +158,7 @@ impl RfEngineCore {
         dir: &Path,
         cfg: &Config,
         data_dir: Option<&Path>,
-        dfs: Option<Arc<S3Fs>>,
+        dfs: Option<Arc<dyn Dfs>>,
     ) -> Result<Self> {
         let wal_size = cfg.target_file_size.0 as usize;
         let compression_threshold = cfg.batch_compression_threshold.0 as usize;
@@ -222,8 +224,10 @@ impl RfEngineCore {
 
             let lightweight_backup_args: Option<(LightweightBackupConfig, Arc<S3Fs>)> = if cfg
                 .lightweight_backup
+                && dfs.is_some()
             {
-                if dfs.is_none() {
+                let s3fs = dfs.unwrap().get_s3fs();
+                if s3fs.is_none() {
                     warn!("lightweight backup is enabled, but dfs is not configured for S3");
                     None
                 } else if data_dir.is_some() && panic_mark_dfs_worker_file_exists(data_dir.unwrap())
@@ -245,7 +249,7 @@ impl RfEngineCore {
                         cfg.rlog_cache_size_threshold.0 as usize,
                         cfg.dfs_worker_memory_limit.as_memory_size() as usize,
                     );
-                    Some((cfg, dfs.unwrap()))
+                    Some((cfg, s3fs.unwrap()))
                 }
             } else {
                 None

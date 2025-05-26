@@ -74,7 +74,7 @@ impl Default for Config {
             target_file_size: ReadableSize::mb(512),
             worker_rate_limit: ReadableSize::mb(125),
             wal_sync_dir: "".to_owned(),
-            lightweight_backup: true,
+            lightweight_backup: false,
             wal_chunk_target_file_size: ReadableSize::mb(64),
             cli_mode: false,
             rlog_cache_capacity: ReadableSize::mb(128),

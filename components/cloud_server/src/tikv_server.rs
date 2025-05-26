@@ -36,7 +36,7 @@ use fs2::FileExt;
 use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
 use kvengine::{
-    dfs::{Dfs, S3Fs},
+    dfs::Dfs,
     limiter::{LimiterOptions, StoreLimiter},
 };
 use kvproto::{
@@ -158,8 +158,8 @@ struct Servers {
 
 impl TikvServer {
     pub fn new(mut config: TikvConfig) -> TikvServer {
-        let (security_mgr, env, pd, dfs, s3fs) = Self::prepare(&mut config);
-        Self::setup(config, security_mgr, env, pd, dfs, s3fs)
+        let (security_mgr, env, pd, dfs) = Self::prepare(&mut config);
+        Self::setup(config, security_mgr, env, pd, dfs)
     }
 
     #[allow(clippy::type_complexity)]
@@ -170,7 +170,6 @@ impl TikvServer {
         Arc<Environment>,
         Arc<dyn PdClient>,
         Arc<dyn Dfs>,
-        Option<Arc<S3Fs>>,
     ) {
         // Sets the global logger ASAP.
         // It is okay to use the config w/o `validate()`,
@@ -217,18 +216,17 @@ impl TikvServer {
         }
 
         let dfs_conf = &config.dfs;
-        let (dfs, s3fs): (Arc<dyn Dfs>, _) =
-            if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty() {
-                let builtin_dfs = builtin_dfs::BuiltinDfs::new(pd_client.clone());
-                (Arc::new(builtin_dfs), None)
-            } else if dfs_conf.s3_endpoint == "memory" {
-                (Arc::new(kvengine::dfs::InMemFs::new()), None)
-            } else {
-                let s3fs = Arc::new(kvengine::dfs::S3Fs::new_from_config(dfs_conf.clone()));
-                (s3fs.clone(), Some(s3fs))
-            };
+        let dfs: Arc<dyn Dfs> = if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty()
+        {
+            let builtin_dfs = builtin_dfs::BuiltinDfs::new(pd_client.clone());
+            Arc::new(builtin_dfs)
+        } else if dfs_conf.s3_endpoint == "memory" {
+            Arc::new(kvengine::dfs::InMemFs::new())
+        } else {
+            Arc::new(kvengine::dfs::S3Fs::new_from_config(dfs_conf.clone()))
+        };
 
-        (security_mgr, env, pd_client, dfs, s3fs)
+        (security_mgr, env, pd_client, dfs)
     }
 
     pub fn setup(
@@ -237,7 +235,6 @@ impl TikvServer {
         env: Arc<Environment>,
         pd_client: Arc<dyn PdClient>,
         dfs: Arc<dyn Dfs>,
-        s3fs: Option<Arc<S3Fs>>,
     ) -> TikvServer {
         // Initialize and check config
         let cfg_controller = Self::init_config(config);
@@ -251,7 +248,6 @@ impl TikvServer {
             pd_client.clone(),
             &config,
             dfs,
-            s3fs,
             io_rate_limiter.clone(),
             store_limiter,
             master_key,
@@ -996,21 +992,23 @@ impl TikvServer {
 }
 
 impl TikvServer {
-    // This method is also used by cse-ctl for cluster restore.
+    // This method is also used for restore.
+    // NOTE: Pass `Some(dfs)` for usage of TiKV servers ONLY. Otherwise, it would
+    // corrupt the WAL chunks in DFS.
     pub fn init_raft_engine(
         conf: &TikvConfig,
-        s3fs: Option<Arc<S3Fs>>,
+        dfs: Option<Arc<dyn Dfs>>,
     ) -> rfengine::Result<RfEngine> {
         let raft_db_path = Path::new(&conf.raft_store.raftdb_path);
         let data_dir = Path::new(&conf.storage.data_dir);
-        RfEngine::open(raft_db_path, &conf.rfengine, Some(data_dir), s3fs)
+        RfEngine::open(raft_db_path, &conf.rfengine, Some(data_dir), dfs)
     }
 
     pub fn kv_engine_path(conf: &TikvConfig) -> PathBuf {
         PathBuf::from(conf.storage.data_dir.clone()).join(Path::new("db"))
     }
 
-    // This method is also used by cse-ctl for cluster restore.
+    // This method is also used for restore.
     pub fn init_kv_engine(
         pd: Arc<dyn PdClient>,
         conf: &TikvConfig,
@@ -1142,7 +1140,6 @@ impl TikvServer {
         pd: Arc<dyn PdClient>,
         conf: &TikvConfig,
         dfs: Arc<dyn Dfs>,
-        s3fs: Option<Arc<S3Fs>>,
         rate_limiter: Arc<IoRateLimiter>,
         store_limiter: Arc<StoreLimiter>,
         master_key: MasterKey,
@@ -1156,7 +1153,7 @@ impl TikvServer {
             .filter(|(_, count)| *count > 1)
             .map(|(id, _)| id)
             .collect::<Vec<_>>();
-        let rf_engine = Self::init_raft_engine(conf, s3fs).unwrap();
+        let rf_engine = Self::init_raft_engine(conf, Some(dfs.clone())).unwrap();
         let (black_list_tables, black_list_keyspaces) = Self::escalate_blacklist_level(
             &rf_engine,
             &panic_region_ids,
