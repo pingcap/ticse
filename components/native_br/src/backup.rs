@@ -545,6 +545,7 @@ fn get_backup_config(
         start_offset: 0,
         lightweight,
         backup_ts: Some(backup_ts),
+        backup_ts_wait_secs: None,
     };
     if incremental {
         // store id existence is checked in check_backup_meta_consistency

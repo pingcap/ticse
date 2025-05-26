@@ -95,8 +95,6 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
         let mut scan_key = self.scan_key.take();
         let rows = key_locks.len();
         let mut released_locks = ReleasedLocks::new();
-        let mut backup_ts = None;
-        let mut any_backup_ts_checked = false;
         for (current_key, current_lock) in key_locks {
             txn.start_ts = current_lock.ts;
             reader.start_ts = current_lock.ts;
@@ -117,24 +115,8 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
                 // Continue to resolve locks if the not found committed locks are pessimistic
                 // type. They could be left if the transaction is finally committed and
                 // pessimistic conflict retry happens during execution.
-                if context.check_backup_ts && backup_ts.is_none() {
-                    backup_ts = Some(context.concurrency_manager.backup_ts());
-                }
-                match commit(
-                    &mut txn,
-                    &mut reader,
-                    current_key.clone(),
-                    commit_ts,
-                    backup_ts.as_ref(),
-                )
-                .await
-                {
-                    Ok((res, backup_ts_checked)) => {
-                        if backup_ts_checked {
-                            any_backup_ts_checked = true;
-                        }
-                        res
-                    }
+                match commit(&mut txn, &mut reader, current_key.clone(), commit_ts, None).await {
+                    Ok((res, _)) => res,
                     Err(MvccError(box MvccErrorInner::TxnLockNotFound { .. }))
                         if current_lock.is_pessimistic_lock() =>
                     {
@@ -172,9 +154,6 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
         write_data.set_req_type(ReqType::ResolveLock);
         write_data.set_allowed_on_disk_almost_full();
-        if !any_backup_ts_checked {
-            backup_ts.take();
-        }
         Ok(WriteResult {
             ctx,
             to_be_write: write_data,
@@ -184,7 +163,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
             released_locks,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
-            backup_ts_checked: backup_ts,
+            backup_ts_checked: None,
         })
     }
 }

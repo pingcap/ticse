@@ -22,9 +22,11 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
+    time::Duration,
 };
 
 use parking_lot::RwLock;
+use tikv_util::{retry::sleep_async, time::Instant, warn};
 use txn_types::{Key, Lock, TimeStamp};
 
 pub use self::{
@@ -32,21 +34,25 @@ pub use self::{
     lock_table::LockTable,
 };
 
+const BACKUP_TS_TTL_DEFAULT: Duration = Duration::from_secs(60);
+
 // Pay attention that the async functions of ConcurrencyManager should not hold
 // the mutex.
 #[derive(Clone)]
 pub struct ConcurrencyManager {
     max_ts: Arc<AtomicU64>,
-    backup_ts: Arc<RwLock<BackupTs>>,
     lock_table: LockTable,
+    backup_ts: Arc<RwLock<BackupTs>>,
+    backup_ts_set: BackupTsSet,
 }
 
 impl ConcurrencyManager {
     pub fn new(latest_ts: TimeStamp) -> Self {
         ConcurrencyManager {
             max_ts: Arc::new(AtomicU64::new(latest_ts.into_inner())),
-            backup_ts: Arc::new(RwLock::new(BackupTs::new(latest_ts))),
             lock_table: LockTable::default(),
+            backup_ts: Arc::new(RwLock::new(BackupTs::new(latest_ts))),
+            backup_ts_set: BackupTsSet::new(BACKUP_TS_TTL_DEFAULT),
         }
     }
 
@@ -60,15 +66,6 @@ impl ConcurrencyManager {
         if new_ts != TimeStamp::max() {
             self.max_ts.fetch_max(new_ts.into_inner(), Ordering::SeqCst);
         }
-    }
-
-    pub fn backup_ts(&self) -> BackupTs {
-        self.backup_ts.read().clone()
-    }
-
-    pub fn replace_backup_ts(&self, backup_ts: TimeStamp) -> BackupTs {
-        let mut guard = self.backup_ts.write();
-        std::mem::replace(guard.deref_mut(), BackupTs::new(backup_ts))
     }
 
     /// Acquires a mutex of the key and returns an RAII guard. When the guard
@@ -137,6 +134,19 @@ impl ConcurrencyManager {
         });
         min_lock_ts
     }
+
+    pub fn backup_ts(&self) -> BackupTs {
+        self.backup_ts.read().clone()
+    }
+
+    pub fn replace_backup_ts(&self, backup_ts: TimeStamp) -> BackupTs {
+        let mut guard = self.backup_ts.write();
+        std::mem::replace(guard.deref_mut(), BackupTs::new(backup_ts))
+    }
+
+    pub fn backup_ts_set(&self) -> BackupTsSet {
+        self.backup_ts_set.clone()
+    }
 }
 
 #[derive(Clone)]
@@ -149,6 +159,76 @@ impl BackupTs {
 
     pub fn get(&self) -> TimeStamp {
         TimeStamp::new(self.0.load(Ordering::SeqCst))
+    }
+
+    // Not include itself.
+    pub fn ref_count(&self) -> usize {
+        Arc::strong_count(&self.0).saturating_sub(1)
+    }
+
+    pub fn elapsed_ms(&self) -> u64 {
+        TimeStamp::physical_now().saturating_sub(self.get().physical())
+    }
+}
+
+#[derive(Clone)]
+pub struct BackupTsSet {
+    inner: Arc<tokio::sync::Mutex<Vec<BackupTs>>>,
+    /// ttl: The time to live for each backup_ts in the set.
+    ttl_ms: Arc<AtomicU64>,
+}
+
+impl BackupTsSet {
+    pub fn new(ttl: Duration) -> Self {
+        BackupTsSet {
+            inner: Default::default(),
+            ttl_ms: Arc::new(AtomicU64::new(ttl.as_millis() as u64)),
+        }
+    }
+
+    fn ttl(&self) -> u64 {
+        self.ttl_ms.load(Ordering::Relaxed)
+    }
+
+    pub async fn insert(&self, backup_ts: BackupTs) {
+        self.inner.lock().await.push(backup_ts);
+    }
+
+    /// Return false when timeout.
+    pub async fn wait_released(&self, wait_timeout: Duration, retry_interval: Duration) -> bool {
+        let start_time = Instant::now_coarse();
+        loop {
+            let mut set = self.inner.lock().await;
+            let Some(first) = set.first() else {
+                return true;
+            };
+
+            let ref_count = first.ref_count();
+            if ref_count == 0 {
+                set.swap_remove(0);
+            } else if set[0].elapsed_ms() >= self.ttl() {
+                warn!(
+                    "backup_ts is dropped: {}: ref count: {}",
+                    first.get(),
+                    ref_count
+                );
+                set.swap_remove(0);
+            }
+
+            if set.is_empty() {
+                return true;
+            }
+            if start_time.saturating_elapsed() > wait_timeout {
+                warn!(
+                    "backup_ts: wait_released timeout: {}: ref count: {}",
+                    set[0].get(),
+                    ref_count
+                );
+                return false;
+            }
+            drop(set);
+            sleep_async(retry_interval).await;
+        }
     }
 }
 

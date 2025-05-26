@@ -3,6 +3,7 @@
 use std::{cmp::Ordering, iter::Iterator as StdIterator, mem, ops::Deref};
 
 use api_version::ApiV2;
+use concurrency_manager::BackupTs;
 use kvengine::{
     table::{
         txn_file::{TxnCtx, TxnFile, TxnFileId, TxnFileIterator, OP_CHECK_NOT_EXIST, OP_INSERT},
@@ -15,7 +16,6 @@ use kvenginepb::TxnFileRef;
 use kvproto::kvrpcpb::{CommandPri, WriteConflictReason};
 use log_wrappers::Value as LogValue;
 use protobuf::Message;
-use concurrency_manager::BackupTs;
 use tikv_kv::{Snapshot, WriteData};
 use txn_types::{Key, LockType, TimeStamp, WriteType};
 
@@ -583,8 +583,7 @@ impl TxnFileCommand {
             let mut min_commit_ts = lock.min_commit_ts;
             let backup_ts = (context.check_backup_ts && is_primary_txn_file).then(|| {
                 let backup_ts = context.concurrency_manager.backup_ts();
-                min_commit_ts =
-                    std::cmp::max(min_commit_ts, backup_ts.get());
+                min_commit_ts = std::cmp::max(min_commit_ts, backup_ts.get());
                 backup_ts
             });
             if commit_ts < min_commit_ts {
@@ -604,17 +603,23 @@ impl TxnFileCommand {
                 .into());
             }
             self.modified = true;
-            return Ok((ProcessResult::TxnStatus {
-                txn_status: TxnStatus::committed(commit_ts),
-            }, backup_ts));
+            return Ok((
+                ProcessResult::TxnStatus {
+                    txn_status: TxnStatus::committed(commit_ts),
+                },
+                backup_ts,
+            ));
         } else if let Some(keys) = keys.as_ref() {
             if keys.is_empty() {
                 // There is no way to check committed when there is no key in commit request.
                 // So we just return committed.
                 info!("process_commit: no keys in txn file commit request"; "start_ts" => self.ts(), "commit_ts" => commit_ts);
-                return Ok((ProcessResult::TxnStatus {
-                    txn_status: TxnStatus::committed(commit_ts),
-                }, None));
+                return Ok((
+                    ProcessResult::TxnStatus {
+                        txn_status: TxnStatus::committed(commit_ts),
+                    },
+                    None,
+                ));
             }
 
             if let Some(_new_commit_ts) = self
@@ -623,9 +628,12 @@ impl TxnFileCommand {
             {
                 // Normal txn return the commit_ts in request other than the committed record.
                 // We keep the same here.
-                return Ok((ProcessResult::TxnStatus {
-                    txn_status: TxnStatus::committed(commit_ts),
-                }, None));
+                return Ok((
+                    ProcessResult::TxnStatus {
+                        txn_status: TxnStatus::committed(commit_ts),
+                    },
+                    None,
+                ));
             }
         }
         Err(ErrorInner::TxnLockNotFound {
@@ -843,11 +851,12 @@ impl TxnFileCommand {
             self.process_rollback(snap_access, resolve_keys).await
         } else {
             self.process_commit(snap_access, commit_ts, resolve_keys, context)
-                .await.map(|(res, backup_ts_checked)| {
-                // Resolve lock should not happen on primary.
-                debug_assert!(backup_ts_checked.is_none());
-                res
-            })
+                .await
+                .map(|(res, backup_ts_checked)| {
+                    // Resolve lock should not happen on primary.
+                    debug_assert!(backup_ts_checked.is_none());
+                    res
+                })
         };
         match res {
             Ok(_) => Ok(ProcessResult::Res),
@@ -961,7 +970,8 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
         let pr = match *cmd {
             Command::Prewrite(_) => self.process_prewrite(snap).await?,
             Command::Commit(commit) => {
-                let (res, backup_ts_checked_) = self.process_commit(snap, commit.commit_ts, Some(commit.keys), context)
+                let (res, backup_ts_checked_) = self
+                    .process_commit(snap, commit.commit_ts, Some(commit.keys), context)
                     .await?;
                 backup_ts_checked = backup_ts_checked_;
                 res

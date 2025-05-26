@@ -811,6 +811,7 @@ pub struct BackupConfig {
     pub start_offset: u64,
     pub lightweight: bool,
     pub backup_ts: Option<u64>,
+    pub backup_ts_wait_secs: Option<u64>,
 }
 
 impl Display for BackupConfig {
