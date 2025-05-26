@@ -282,13 +282,13 @@ impl dfs::Dfs for BuiltinDfs {
                             .await
                             .map(|b| String::from_utf8_lossy(&b).to_string())?;
                         errors.push(dfs::Error::Other(format!(
-                            "create file failed: {}:{}",
+                            "check file existence failed: {}:{}",
                             status, err_msg,
                         )));
                     }
                 }
                 Err(e) => {
-                    errors.push(dfs::Error::Other(format!("create file failed: {}", e)));
+                    errors.push(dfs::Error::Other(format!("check file existence failed: {}", e)));
                 }
             }
         }
