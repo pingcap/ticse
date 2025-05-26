@@ -19,7 +19,7 @@ use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
 use hyper::{http, Body, Request};
 use kvengine::{
     dfs,
-    dfs::{DFSConnOptions, Dfs, FileType},
+    dfs::{DFSConnOptions, Dfs, FileType, S3Fs},
     ia::{gc::IaGcConfig, util::IaConfig},
     table::{columnar::build_schema_file, sstable::BlockCacheType},
     txn_chunk_manager::TxnChunkManagerConfig,
@@ -172,17 +172,21 @@ impl ServerCluster {
         self.dfs.clone()
     }
 
-    fn prepare_dfs(config: &TikvConfig, pd_client: Arc<dyn PdClient>) -> Arc<dyn Dfs> {
+    fn prepare_dfs(
+        config: &TikvConfig,
+        pd_client: Arc<dyn PdClient>,
+    ) -> (Arc<dyn Dfs>, Option<Arc<S3Fs>>) {
         let dfs_conf = &config.dfs;
         if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty()
             || dfs_conf.s3_endpoint == "local"
         {
             let builtin_dfs = builtin_dfs::BuiltinDfs::new(pd_client.clone());
-            Arc::new(builtin_dfs)
+            (Arc::new(builtin_dfs), None)
         } else if dfs_conf.s3_endpoint == "memory" {
-            Arc::new(kvengine::dfs::InMemFs::new())
+            (Arc::new(kvengine::dfs::InMemFs::new()), None)
         } else {
-            Arc::new(kvengine::dfs::S3Fs::new_from_config(dfs_conf.clone()))
+            let s3fs = Arc::new(S3Fs::new_from_config(dfs_conf.clone()));
+            (s3fs.clone(), Some(s3fs))
         }
     }
 
@@ -207,15 +211,16 @@ impl ServerCluster {
         self.confs.insert(node_id, config.clone());
 
         std::fs::create_dir_all(&config.storage.data_dir).unwrap();
-        let dfs = self
-            .dfs
-            .get_or_insert_with(|| Self::prepare_dfs(&config, pd_client.clone()));
+        // Always use new DFS instance for each node.
+        let (dfs, s3fs) = Self::prepare_dfs(&config, pd_client.clone());
+        let _ = self.dfs.get_or_insert_with(|| dfs.clone());
         let mut server = TikvServer::setup(
             config,
             self.security_mgr.clone(),
             self.env.clone(),
             pd_client,
-            dfs.clone(),
+            dfs,
+            s3fs,
         );
         server.run();
         let store_id = server.get_store_id();

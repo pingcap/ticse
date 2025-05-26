@@ -36,7 +36,7 @@ use fs2::FileExt;
 use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
 use kvengine::{
-    dfs::Dfs,
+    dfs::{Dfs, S3Fs},
     limiter::{LimiterOptions, StoreLimiter},
 };
 use kvproto::{
@@ -158,8 +158,8 @@ struct Servers {
 
 impl TikvServer {
     pub fn new(mut config: TikvConfig) -> TikvServer {
-        let (security_mgr, env, pd, dfs) = Self::prepare(&mut config);
-        Self::setup(config, security_mgr, env, pd, dfs)
+        let (security_mgr, env, pd, dfs, s3fs) = Self::prepare(&mut config);
+        Self::setup(config, security_mgr, env, pd, dfs, s3fs)
     }
 
     #[allow(clippy::type_complexity)]
@@ -170,6 +170,7 @@ impl TikvServer {
         Arc<Environment>,
         Arc<dyn PdClient>,
         Arc<dyn Dfs>,
+        Option<Arc<S3Fs>>,
     ) {
         // Sets the global logger ASAP.
         // It is okay to use the config w/o `validate()`,
@@ -216,17 +217,18 @@ impl TikvServer {
         }
 
         let dfs_conf = &config.dfs;
-        let dfs: Arc<dyn Dfs> = if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty()
-        {
-            let builtin_dfs = builtin_dfs::BuiltinDfs::new(pd_client.clone());
-            Arc::new(builtin_dfs)
-        } else if dfs_conf.s3_endpoint == "memory" {
-            Arc::new(kvengine::dfs::InMemFs::new())
-        } else {
-            Arc::new(kvengine::dfs::S3Fs::new_from_config(dfs_conf.clone()))
-        };
+        let (dfs, s3fs): (Arc<dyn Dfs>, _) =
+            if dfs_conf.s3_bucket.is_empty() && dfs_conf.s3_endpoint.is_empty() {
+                let builtin_dfs = builtin_dfs::BuiltinDfs::new(pd_client.clone());
+                (Arc::new(builtin_dfs), None)
+            } else if dfs_conf.s3_endpoint == "memory" {
+                (Arc::new(kvengine::dfs::InMemFs::new()), None)
+            } else {
+                let s3fs = Arc::new(kvengine::dfs::S3Fs::new_from_config(dfs_conf.clone()));
+                (s3fs.clone(), Some(s3fs))
+            };
 
-        (security_mgr, env, pd_client, dfs)
+        (security_mgr, env, pd_client, dfs, s3fs)
     }
 
     pub fn setup(
@@ -235,6 +237,7 @@ impl TikvServer {
         env: Arc<Environment>,
         pd_client: Arc<dyn PdClient>,
         dfs: Arc<dyn Dfs>,
+        s3fs: Option<Arc<S3Fs>>,
     ) -> TikvServer {
         // Initialize and check config
         let cfg_controller = Self::init_config(config);
@@ -248,6 +251,7 @@ impl TikvServer {
             pd_client.clone(),
             &config,
             dfs,
+            s3fs,
             io_rate_limiter.clone(),
             store_limiter,
             master_key,
@@ -993,15 +997,13 @@ impl TikvServer {
 
 impl TikvServer {
     // This method is also used by cse-ctl for cluster restore.
-    pub fn init_raft_engine(conf: &TikvConfig) -> rfengine::Result<RfEngine> {
+    pub fn init_raft_engine(
+        conf: &TikvConfig,
+        s3fs: Option<Arc<S3Fs>>,
+    ) -> rfengine::Result<RfEngine> {
         let raft_db_path = Path::new(&conf.raft_store.raftdb_path);
         let data_dir = Path::new(&conf.storage.data_dir);
-        RfEngine::open(
-            raft_db_path,
-            &conf.rfengine,
-            Some(data_dir),
-            Some(conf.dfs.clone()),
-        )
+        RfEngine::open(raft_db_path, &conf.rfengine, Some(data_dir), s3fs)
     }
 
     pub fn kv_engine_path(conf: &TikvConfig) -> PathBuf {
@@ -1140,6 +1142,7 @@ impl TikvServer {
         pd: Arc<dyn PdClient>,
         conf: &TikvConfig,
         dfs: Arc<dyn Dfs>,
+        s3fs: Option<Arc<S3Fs>>,
         rate_limiter: Arc<IoRateLimiter>,
         store_limiter: Arc<StoreLimiter>,
         master_key: MasterKey,
@@ -1153,7 +1156,7 @@ impl TikvServer {
             .filter(|(_, count)| *count > 1)
             .map(|(id, _)| id)
             .collect::<Vec<_>>();
-        let rf_engine = Self::init_raft_engine(conf).unwrap();
+        let rf_engine = Self::init_raft_engine(conf, s3fs).unwrap();
         let (black_list_tables, black_list_keyspaces) = Self::escalate_blacklist_level(
             &rf_engine,
             &panic_region_ids,
