@@ -1338,7 +1338,7 @@ impl PdClient for RpcClient {
                     .split_regions_async_opt(
                         &req,
                         call_option_inner(&inner)
-                    )
+                    ).timeout(request_timeout)
                     .unwrap_or_else(|e| {
                         panic!("fail to request PD {} err {:?}", "split regions", e)
                     })
