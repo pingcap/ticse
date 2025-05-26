@@ -26,7 +26,7 @@ use crate::{
     new_columnar_filename, new_sst_filename, new_vector_index_filename,
     table::{
         columnar::{ColumnarFileFooter, TableMeta, TableOffsets},
-        file::{File, MmapData},
+        file::{File, InMemFile, MmapData},
         search, sstable,
         sstable::SsTable,
         vector_index::{VectorIndexFile, VectorIndexFileFooter},
@@ -201,15 +201,38 @@ impl IaFile {
             file_len - footer_size as u64 - footer.props_size() as u64,
             footer.props_size(),
         )?;
-        let meta_offset = VectorIndexFile::get_meta_offset(&props_data).unwrap_or(0) as u64;
-        let meta_size = (footer.props_size() + footer_size) as u64;
+        let meta_offset_prop = VectorIndexFile::get_meta_offset(&props_data).unwrap_or(0) as u64;
+        let (file_size, meta_offset) = if meta_offset_prop == 0 {
+            // If the meta_offset_prop is 0, it means the vector index file is built by old
+            // version, and the table_meta_file is the whole file.
+            let meta_offset = file_len - footer_size as u64 - footer.props_size() as u64;
+            (file_len, meta_offset)
+        } else {
+            (
+                meta_offset_prop + (footer.props_size() + footer_size) as u64,
+                meta_offset_prop,
+            )
+        };
+        let meta_size = footer.props_size() + footer_size;
+        // If the table_meta_file is the whole file, we need to truncate it from the
+        // meta_offset to the end.
+        // NOTE: If all the tikv-server & tikv-worker are upgraded to the new version,
+        // we can remove this logic.
+        let table_meta_file = if table_meta_file.size() > meta_size as u64 {
+            let truncated_meta_data = table_meta_file.read_table_meta(meta_offset, meta_size)?;
+            let truncated_meta_file: Arc<dyn File> =
+                Arc::new(InMemFile::new(id, truncated_meta_data));
+            truncated_meta_file
+        } else {
+            table_meta_file
+        };
         let f = Self {
             id,
-            size: meta_offset + meta_size,
+            size: file_size,
             ftype: FileType::VectorIndex,
             table_meta_off: meta_offset,
             segment_offsets: vec![meta_offset],
-            table_meta_file: table_meta_file.clone(),
+            table_meta_file,
             mgr,
         };
 
