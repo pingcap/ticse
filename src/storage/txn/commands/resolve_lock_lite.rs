@@ -50,7 +50,7 @@ impl CommandExt for ResolveLockLite {
 impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLockLite {
     #[maybe_async]
     async fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult> {
-        let mut txn = MvccTxn::new(self.start_ts, context.concurrency_manager);
+        let mut txn = MvccTxn::new(self.start_ts, context.concurrency_manager.clone());
         let mut reader = ReaderWithStats::new(
             SnapshotReader::new_with_ctx(self.start_ts, snapshot, &self.ctx),
             context.statistics,
@@ -60,21 +60,25 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLockLi
         // ti-client guarantees the size of resolve_keys will not too large, so no
         // necessary to control the write_size as ResolveLock.
         let mut released_locks = ReleasedLocks::new();
-        let mut check_backup_ts = None;
+        let mut backup_ts = None;
         let mut any_backup_ts_checked = false;
         for key in self.resolve_keys {
             released_locks.push(if !self.commit_ts.is_zero() {
-                if context.check_backup_ts && check_backup_ts.is_none() {
-                    check_backup_ts = Some(context.concurrency_manager.backup_ts());
+                if context.check_backup_ts && backup_ts.is_none() {
+                    backup_ts = Some(context.concurrency_manager.backup_ts());
                 }
                 let (released, backup_ts_checked) = commit(
                     &mut txn,
                     &mut reader,
                     key,
                     self.commit_ts,
-                    check_backup_ts.as_ref(),
+                    backup_ts.as_ref(),
                 )
                 .await?;
+                if backup_ts_checked {
+                    any_backup_ts_checked = true;
+                }
+                released
             } else {
                 cleanup(&mut txn, &mut reader, key, TimeStamp::zero(), false).await?
             });
@@ -83,6 +87,9 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLockLi
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
         write_data.set_req_type(ReqType::ResolveLock);
         write_data.set_allowed_on_disk_almost_full();
+        if !any_backup_ts_checked {
+            backup_ts.take();
+        }
         Ok(WriteResult {
             ctx: self.ctx,
             to_be_write: write_data,
@@ -92,6 +99,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLockLi
             released_locks,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
+            backup_ts_checked: backup_ts,
         })
     }
 }

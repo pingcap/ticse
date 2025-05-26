@@ -95,7 +95,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
         let mut scan_key = self.scan_key.take();
         let rows = key_locks.len();
         let mut released_locks = ReleasedLocks::new();
-        let mut check_backup_ts = None;
+        let mut backup_ts = None;
         let mut any_backup_ts_checked = false;
         for (current_key, current_lock) in key_locks {
             txn.start_ts = current_lock.ts;
@@ -117,30 +117,31 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
                 // Continue to resolve locks if the not found committed locks are pessimistic
                 // type. They could be left if the transaction is finally committed and
                 // pessimistic conflict retry happens during execution.
-                if context.check_backup_ts && check_backup_ts.is_none() {
-                    check_backup_ts = Some(context.concurrency_manager.backup_ts());
+                if context.check_backup_ts && backup_ts.is_none() {
+                    backup_ts = Some(context.concurrency_manager.backup_ts());
                 }
-                let (released, backup_ts_checked) = match commit(
+                match commit(
                     &mut txn,
                     &mut reader,
                     current_key.clone(),
                     commit_ts,
-                    check_backup_ts.as_ref(),
+                    backup_ts.as_ref(),
                 )
                 .await
                 {
-                    Ok(res) => res,
+                    Ok((res, backup_ts_checked)) => {
+                        if backup_ts_checked {
+                            any_backup_ts_checked = true;
+                        }
+                        res
+                    }
                     Err(MvccError(box MvccErrorInner::TxnLockNotFound { .. }))
                         if current_lock.is_pessimistic_lock() =>
                     {
-                        (None, false)
+                        None
                     }
                     Err(err) => return Err(err.into()),
-                };
-                if backup_ts_checked {
-                    any_backup_ts_checked = true;
                 }
-                released
             } else {
                 return Err(Error::from(ErrorInner::InvalidTxnTso {
                     start_ts: current_lock.ts,
@@ -172,7 +173,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
         write_data.set_req_type(ReqType::ResolveLock);
         write_data.set_allowed_on_disk_almost_full();
         if !any_backup_ts_checked {
-            check_backup_ts.take();
+            backup_ts.take();
         }
         Ok(WriteResult {
             ctx,
@@ -183,7 +184,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
             released_locks,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
-            backup_ts_checked: check_backup_ts,
+            backup_ts_checked: backup_ts,
         })
     }
 }

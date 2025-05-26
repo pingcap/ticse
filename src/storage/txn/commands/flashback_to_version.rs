@@ -176,6 +176,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for FlashbackToVe
             released_locks: ReleasedLocks::new(),
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
+            backup_ts_checked: None,
         })
     }
 }

@@ -101,6 +101,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for PessimisticRo
             released_locks,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
+            backup_ts_checked: None,
         })
     }
 }

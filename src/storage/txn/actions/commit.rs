@@ -19,7 +19,7 @@ pub async fn commit<S: Snapshot>(
     reader: &mut SnapshotReader<S>,
     key: Key,
     commit_ts: TimeStamp,
-    check_backup_ts: Option<&BackupTs>,
+    backup_ts: Option<&BackupTs>,
 ) -> MvccResult<(Option<ReleasedLock>, bool /* backup_ts_checked */)> {
     fail_point!("commit", |err| Err(
         crate::storage::mvcc::txn::make_txn_error(err, &key, reader.start_ts,).into()
@@ -30,7 +30,7 @@ pub async fn commit<S: Snapshot>(
         Some(mut lock) if lock.ts == reader.start_ts => {
             let mut min_commit_ts = lock.min_commit_ts;
 
-            if let Some(backup_ts) = check_backup_ts {
+            if let Some(backup_ts) = backup_ts {
                 if key.is_encoded_from(&lock.primary) {
                     min_commit_ts = std::cmp::max(min_commit_ts, backup_ts.get());
                     backup_ts_checked = true;
@@ -101,7 +101,7 @@ pub async fn commit<S: Snapshot>(
                 | Some((_, WriteType::Delete))
                 | Some((_, WriteType::Lock)) => {
                     MVCC_DUPLICATE_CMD_COUNTER_VEC.commit.inc();
-                    Ok(None)
+                    Ok((None, backup_ts_checked))
                 }
             };
         }
@@ -198,7 +198,7 @@ pub mod tests {
             &mut reader,
             Key::from_raw(key),
             commit_ts.into(),
-            false,
+            None,
         )
         .unwrap();
         write(engine, &ctx, txn.into_modifies());
@@ -220,7 +220,7 @@ pub mod tests {
             &mut reader,
             Key::from_raw(key),
             commit_ts.into(),
-            false,
+            None,
         )
         .unwrap_err();
     }

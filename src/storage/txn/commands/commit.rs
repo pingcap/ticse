@@ -62,23 +62,16 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
             context.statistics,
         );
 
-        let mut check_backup_ts = context
-            .check_backup_ts
-            .then(|| context.concurrency_manager.backup_ts());
-        let mut any_backup_ts_checked = false;
-
         let rows = self.keys.len();
         // Pessimistic txn needs key_hashes to wake up waiters
         let mut released_locks = ReleasedLocks::new();
+        let mut backup_ts = context
+            .check_backup_ts
+            .then(|| txn.concurrency_manager.backup_ts());
+        let mut any_backup_ts_checked = false;
         for k in self.keys {
-            let (released, backup_ts_checked) = commit(
-                &mut txn,
-                &mut reader,
-                k,
-                self.commit_ts,
-                check_backup_ts.as_ref(),
-            )
-            .await?;
+            let (released, backup_ts_checked) =
+                commit(&mut txn, &mut reader, k, self.commit_ts, backup_ts.as_ref()).await?;
             released_locks.push(released);
             if backup_ts_checked {
                 any_backup_ts_checked = true;
@@ -86,7 +79,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
         }
 
         if !any_backup_ts_checked {
-            check_backup_ts.take();
+            backup_ts.take();
         }
 
         let pr = ProcessResult::TxnStatus {
@@ -104,7 +97,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
             released_locks,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
-            backup_ts_checked: check_backup_ts,
+            backup_ts_checked: backup_ts,
         })
     }
 }

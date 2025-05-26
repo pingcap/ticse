@@ -714,6 +714,7 @@ impl<K: PrewriteKind> Prewriter<K> {
                 released_locks,
                 lock_guards,
                 response_policy: ResponsePolicy::OnApplied,
+                backup_ts_checked: None,
             }
         } else {
             // Skip write stage if some keys are locked.
@@ -733,6 +734,7 @@ impl<K: PrewriteKind> Prewriter<K> {
                 released_locks: ReleasedLocks::new(),
                 lock_guards: vec![],
                 response_policy: ResponsePolicy::OnApplied,
+                backup_ts_checked: None,
             }
         };
 

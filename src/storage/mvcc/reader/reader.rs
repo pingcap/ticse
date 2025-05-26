@@ -1092,7 +1092,7 @@ pub mod tests {
                 &mut reader,
                 Key::from_raw(pk),
                 commit_ts.into(),
-                false,
+                None,
             )
             .unwrap();
             self.write(txn.into_modifies());
