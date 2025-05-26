@@ -55,6 +55,7 @@ fn keyspace_id_from_keyspace_scope_pb(pb: Option<&pdpb::KeyspaceScope>) -> u32 {
 }
 
 pub const NULL_KEYSPACE_ID: u32 = 0xffffffff;
+pub const DEFAULT_KEYSPACE_ID: u32 = 0;
 
 #[derive(Clone)]
 pub struct GcState {

@@ -42,7 +42,9 @@ use test_cloud_server::{
     },
     must_wait,
     oss::prepare_dfs,
-    try_wait, ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
+    try_wait,
+    util::request_major_compaction,
+    ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
 };
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
@@ -55,9 +57,7 @@ use tikv_util::{
 use tokio::runtime::Runtime;
 use txn_types::TimeStamp;
 
-use crate::{
-    alloc_node_id_vec, new_security_config, request_major_compaction, wait_for_keyspace_stats,
-};
+use crate::{alloc_node_id_vec, new_security_config, wait_for_keyspace_stats};
 
 const BASIC_DATA_COUNT: usize = 10;
 const RANDOM_VALUE_LEN: usize = 64;

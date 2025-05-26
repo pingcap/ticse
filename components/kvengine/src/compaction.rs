@@ -521,6 +521,23 @@ const MAX_COMPACTION_EXPAND_SIZE: u64 = 256 * 1024 * 1024;
 
 impl Engine {
     pub fn update_cluster_gc_states_cache(&self, gc_states: ClusterGcStates) {
+        let mut unified_gc_keyspaces = gc_states
+            .keyspace_gc_states
+            .iter()
+            .filter_map(|(&id, s)| {
+                if id != txn_types::NULL_KEYSPACE_ID
+                    && id != txn_types::DEFAULT_KEYSPACE_ID
+                    && !s.is_keyspace_level_gc
+                {
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .peekable();
+        if unified_gc_keyspaces.peek().is_some() {
+            warn!("some keyspaces are still using unified GC"; "keyspace_ids" => ?unified_gc_keyspaces.format(", "));
+        }
         self.cluster_gc_states.put(Arc::new(gc_states));
     }
 
@@ -535,7 +552,6 @@ impl Engine {
                 if gc_state.keyspace_id != txn_types::NULL_KEYSPACE_ID
                     && !gc_state.is_keyspace_level_gc
                 {
-                    warn!("a keyspace is still using unified GC"; "keyspace_id" => keyspace_id);
                     gc_states
                         .keyspace_gc_states
                         .get(&txn_types::NULL_KEYSPACE_ID)

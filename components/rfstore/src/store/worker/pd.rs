@@ -17,6 +17,7 @@ use engine_traits::{CfNamesExt, MiscExt};
 #[cfg(feature = "failpoints")]
 use fail::fail_point;
 use futures::{compat::Future01CompatExt, FutureExt};
+use itertools::Itertools;
 use kvengine::{context::IaCtx, GLOBAL_SHARD_END_KEY};
 use kvproto::{
     metapb,
@@ -133,7 +134,7 @@ pub enum PdTask {
         initial_status: u64,
         txn_ext: Arc<TxnExt>,
     },
-    UpdateSafeTs,
+    UpdateGcSafePoint,
     SyncRegion {
         start: Vec<u8>,
         end: Vec<u8>,
@@ -337,7 +338,7 @@ impl Display for PdTask {
                 "update the max timestamp for region {} in the concurrency manager",
                 region_id
             ),
-            PdTask::UpdateSafeTs => write!(f, "update safe ts"),
+            PdTask::UpdateGcSafePoint => write!(f, "update GC safe point"),
             PdTask::SyncRegion { start, end, .. } => {
                 write!(
                     f,
@@ -1198,7 +1199,7 @@ impl PdRunner {
         }
     }
 
-    fn handle_update_safe_ts(&mut self) {
+    fn handle_update_gc_safe_point(&mut self) {
         let pd_client = self.pd_client.clone();
         let kv = self.kv.clone();
         let f = async move {
@@ -1213,12 +1214,22 @@ impl PdRunner {
                         // Other keyspaces are omitted as it might be too verbose.
                         raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE
                             .set(gc_safe_point.into_inner() as i64);
-                        info!("update gc_safe_point {} (null_keyspace)", gc_safe_point);
                     }
+                    info!(
+                        "updating gc_safe_point (keyspace, gc_safe_point)";
+                        "keyspace_gc_safe_points" => ?cluster_gc_states
+                            .keyspace_gc_states
+                            .iter()
+                            .map(|(k, v)| (*k, v.gc_safe_point))
+                            .format(", ")
+                    );
                     kv.update_cluster_gc_states_cache(cluster_gc_states);
                 }
                 Err(err) => {
-                    warn!("failed to update gc_safe_point (null_keyspace) {:?}", err);
+                    warn!(
+                        "failed to update gc_safe_point (null_keyspace)";
+                        "err" => ?err
+                    );
                 }
             }
         };
@@ -1499,7 +1510,7 @@ impl Runnable for PdRunner {
                 initial_status,
                 txn_ext,
             } => self.handle_update_max_timestamp(region_id, initial_status, txn_ext),
-            PdTask::UpdateSafeTs => self.handle_update_safe_ts(),
+            PdTask::UpdateGcSafePoint => self.handle_update_gc_safe_point(),
             PdTask::SyncRegion {
                 start,
                 end,
