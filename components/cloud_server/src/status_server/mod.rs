@@ -1860,6 +1860,15 @@ impl StatusServer {
         }
         let read_res = spawn_res.unwrap();
         if let Err(read_err) = read_res {
+            if check_exists_only
+                && matches!(
+                    &read_err,
+                    kvengine::Error::Io { err, .. } if err.kind() == std::io::ErrorKind::NotFound
+                )
+            {
+                return Ok(make_response(StatusCode::NOT_FOUND, ""));
+            }
+
             error!("Failed to read file: {:?}", read_err);
             return Ok(make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
