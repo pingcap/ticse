@@ -194,7 +194,6 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
             released_locks: ReleasedLocks::new(),
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnProposed,
-            backup_ts_checked: None,
         })
     }
 }
@@ -275,7 +274,6 @@ mod tests {
                     extra_op: Default::default(),
                     statistics: &mut Default::default(),
                     async_apply_prewrite: false,
-                    check_backup_ts: false,
                     raw_ext: None,
                 },
             )

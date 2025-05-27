@@ -702,7 +702,7 @@ impl<K: PrewriteKind> Prewriter<K> {
             // If an error (KeyIsLocked or WriteConflict) occurs before, these lock guards
             // are dropped along with `txn` automatically.
             let lock_guards = txn.take_guards();
-            let mut to_be_write = WriteData::new(txn.into_modifies(), extra);
+            let mut to_be_write = WriteData::new(txn.into_modifies(), extra, None);
             to_be_write.set_disk_full_opt(self.ctx.get_disk_full_opt());
 
             WriteResult {
@@ -714,7 +714,6 @@ impl<K: PrewriteKind> Prewriter<K> {
                 released_locks,
                 lock_guards,
                 response_policy: ResponsePolicy::OnApplied,
-                backup_ts_checked: None,
             }
         } else {
             // Skip write stage if some keys are locked.
@@ -734,7 +733,6 @@ impl<K: PrewriteKind> Prewriter<K> {
                 released_locks: ReleasedLocks::new(),
                 lock_guards: vec![],
                 response_policy: ResponsePolicy::OnApplied,
-                backup_ts_checked: None,
             }
         };
 
@@ -1582,7 +1580,6 @@ mod tests {
                     extra_op: ExtraOp::Noop,
                     statistics: &mut Statistics::default(),
                     async_apply_prewrite: false,
-                    check_backup_ts: false,
                     raw_ext: None,
                 }
             };
@@ -1754,7 +1751,6 @@ mod tests {
                 extra_op: ExtraOp::Noop,
                 statistics: &mut statistics,
                 async_apply_prewrite: case.async_apply_prewrite,
-                check_backup_ts: false,
                 raw_ext: None,
             };
             let mut engine = TestEngineBuilder::new().build().unwrap();
@@ -1866,7 +1862,6 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
-            check_backup_ts: false,
             raw_ext: None,
         };
         let snap = engine.snapshot(Default::default()).unwrap();
@@ -1895,7 +1890,6 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
-            check_backup_ts: false,
             raw_ext: None,
         };
         let snap = engine.snapshot(Default::default()).unwrap();
@@ -1978,7 +1972,6 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
-            check_backup_ts: false,
             raw_ext: None,
         };
         let snap = engine.snapshot(Default::default()).unwrap();
@@ -2011,7 +2004,6 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
-            check_backup_ts: false,
             raw_ext: None,
         };
         let snap = engine.snapshot(Default::default()).unwrap();
@@ -2282,7 +2274,6 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
-            check_backup_ts: false,
             raw_ext: None,
         };
         let snap = engine.snapshot(Default::default()).unwrap();
@@ -2307,7 +2298,6 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
-            check_backup_ts: false,
             raw_ext: None,
         };
         let snap = engine.snapshot(Default::default()).unwrap();
@@ -2515,7 +2505,6 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
-            check_backup_ts: false,
             raw_ext: None,
         };
         let snap = engine.snapshot(Default::default()).unwrap();

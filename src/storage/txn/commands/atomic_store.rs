@@ -64,7 +64,6 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for RawAtomicStor
             released_locks: ReleasedLocks::new(),
             lock_guards: raw_ext.into_iter().map(|r| r.key_guard).collect(),
             response_policy: ResponsePolicy::OnApplied,
-            backup_ts_checked: None,
         })
     }
 }
@@ -117,7 +116,6 @@ mod tests {
             extra_op: kvproto::kvrpcpb::ExtraOp::Noop,
             statistics: &mut statistic,
             async_apply_prewrite: false,
-            check_backup_ts: false,
             raw_ext,
         };
         let cmd: Command = cmd.into();

@@ -1,7 +1,7 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
 // #[PerformanceCriticalPath]
-use txn_types::{Key, ReqType};
+use txn_types::{Key, ReqType, TxnExtra};
 
 use crate::storage::{
     kv::WriteData,
@@ -56,7 +56,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
                 commit_ts: self.commit_ts,
             }));
         }
-        let mut txn = MvccTxn::new(self.lock_ts, context.concurrency_manager);
+        let mut txn = MvccTxn::new_with_backup_ts(self.lock_ts, context.concurrency_manager);
         let mut reader = ReaderWithStats::new(
             SnapshotReader::new_with_ctx(self.lock_ts, snapshot, &self.ctx),
             context.statistics,
@@ -65,27 +65,16 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
         let rows = self.keys.len();
         // Pessimistic txn needs key_hashes to wake up waiters
         let mut released_locks = ReleasedLocks::new();
-        let mut backup_ts = context
-            .check_backup_ts
-            .then(|| txn.concurrency_manager.backup_ts());
-        let mut any_backup_ts_checked = false;
         for k in self.keys {
-            let (released, backup_ts_checked) =
-                commit(&mut txn, &mut reader, k, self.commit_ts, backup_ts.as_ref()).await?;
-            released_locks.push(released);
-            if backup_ts_checked {
-                any_backup_ts_checked = true;
-            }
-        }
-
-        if !any_backup_ts_checked {
-            backup_ts.take();
+            released_locks.push(commit(&mut txn, &mut reader, k, self.commit_ts).await?);
         }
 
         let pr = ProcessResult::TxnStatus {
             txn_status: TxnStatus::committed(self.commit_ts),
         };
-        let mut write_data = WriteData::from_modifies(txn.into_modifies());
+        let backup_ts_checked = txn.take_checked_backup_ts();
+        let mut write_data =
+            WriteData::new(txn.into_modifies(), TxnExtra::default(), backup_ts_checked);
         write_data.set_req_type(ReqType::Commit);
         write_data.set_allowed_on_disk_almost_full();
         Ok(WriteResult {
@@ -97,7 +86,6 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
             released_locks,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
-            backup_ts_checked: backup_ts,
         })
     }
 }

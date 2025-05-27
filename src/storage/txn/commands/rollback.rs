@@ -75,7 +75,6 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Rollback {
             released_locks,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
-            backup_ts_checked: None,
         })
     }
 }

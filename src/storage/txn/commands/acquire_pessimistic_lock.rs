@@ -185,7 +185,6 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
             released_locks: ReleasedLocks::new(),
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnProposed,
-            backup_ts_checked: None,
         })
     }
 }
@@ -203,7 +202,7 @@ pub(super) fn make_write_data(
             for_flashback: false,
             req_type,
         };
-        WriteData::new(modifies, extra)
+        WriteData::new(modifies, extra, None)
     } else {
         WriteData::default()
     }

@@ -9139,6 +9139,7 @@ version = "0.1.0"
 dependencies = [
  "backtrace",
  "collections",
+ "concurrency_manager",
  "engine_panic",
  "engine_rocks",
  "engine_test",

@@ -3,7 +3,7 @@
 // #[PerformanceCriticalPath]
 use std::fmt;
 
-use concurrency_manager::{ConcurrencyManager, KeyHandleGuard};
+use concurrency_manager::{BackupTs, ConcurrencyManager, KeyHandleGuard};
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use txn_types::{Key, Lock, PessimisticLock, TimeStamp, Value};
 
@@ -74,6 +74,11 @@ pub struct MvccTxn {
     // reading requests should be able to read the locks from the engine.
     // So these guards can be released after finishing writing.
     pub(crate) guards: Vec<KeyHandleGuard>,
+    // Used to indicate that the `commit_ts` of current transaction has checked with this
+    // `backup_ts`.
+    pub(crate) backup_ts: Option<BackupTs>,
+    // Used to indicate that the `backup_ts` has been checked.
+    pub(crate) backup_ts_checked: bool,
 }
 
 impl MvccTxn {
@@ -87,7 +92,20 @@ impl MvccTxn {
             locks_for_1pc: Vec::new(),
             concurrency_manager,
             guards: vec![],
+            backup_ts: None,
+            backup_ts_checked: false,
         }
+    }
+
+    pub fn new_with_backup_ts(
+        start_ts: TimeStamp,
+        concurrency_manager: ConcurrencyManager,
+    ) -> MvccTxn {
+        let mut mvcc_txn = Self::new(start_ts, concurrency_manager);
+        if mvcc_txn.concurrency_manager.check_backup_ts() {
+            mvcc_txn.backup_ts = Some(mvcc_txn.concurrency_manager.backup_ts());
+        }
+        mvcc_txn
     }
 
     pub fn into_modifies(self) -> Vec<Modify> {
@@ -208,11 +226,21 @@ impl MvccTxn {
         // self.put_lock(key.clone(), &lock);
     }
 
+    pub(crate) fn take_checked_backup_ts(&mut self) -> Option<BackupTs> {
+        if self.backup_ts_checked {
+            self.backup_ts.take()
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
         self.write_size = 0;
         self.modifies.clear();
         self.locks_for_1pc.clear();
         self.guards.clear();
+        self.backup_ts.take();
+        self.backup_ts_checked = false;
     }
 }
 
@@ -809,7 +837,7 @@ pub(crate) mod tests {
         let snapshot = engine.snapshot(Default::default()).unwrap();
         let mut txn = MvccTxn::new(10.into(), cm);
         let mut reader = SnapshotReader::new(10.into(), snapshot, true);
-        commit(&mut txn, &mut reader, key, 15.into(), None).unwrap();
+        commit(&mut txn, &mut reader, key, 15.into()).unwrap();
         assert!(txn.write_size() > 0);
         engine
             .write(&ctx, WriteData::from_modifies(txn.into_modifies()))

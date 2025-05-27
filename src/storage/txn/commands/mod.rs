@@ -43,7 +43,7 @@ pub use cleanup::Cleanup;
 use collections::HashMap;
 pub use commit::Commit;
 pub use compare_and_swap::RawCompareAndSwap;
-use concurrency_manager::{BackupTs, ConcurrencyManager, KeyHandleGuard};
+use concurrency_manager::{ConcurrencyManager, KeyHandleGuard};
 pub use flashback_to_version::FlashbackToVersion;
 pub use flashback_to_version_read_phase::{
     new_flashback_rollback_lock_cmd, new_flashback_write_cmd, FlashbackToVersionReadPhase,
@@ -451,7 +451,6 @@ pub struct WriteResult {
     pub released_locks: ReleasedLocks,
     pub lock_guards: Vec<KeyHandleGuard>,
     pub response_policy: ResponsePolicy,
-    pub backup_ts_checked: Option<BackupTs>,
 }
 
 pub struct WriteResultLockInfo {
@@ -610,7 +609,6 @@ pub struct WriteContext<'a, L: LockManager> {
     pub extra_op: ExtraOp,
     pub statistics: &'a mut Statistics,
     pub async_apply_prewrite: bool,
-    pub check_backup_ts: bool,
     pub raw_ext: Option<RawExt>, // use for apiv2
 }
 
@@ -893,7 +891,6 @@ pub mod test_util {
             extra_op: ExtraOp::Noop,
             statistics,
             async_apply_prewrite: false,
-            check_backup_ts: false,
             raw_ext: None,
         };
         let ret = cmd.cmd.process_write(snap, context)?;
@@ -1033,7 +1030,6 @@ pub mod test_util {
             extra_op: ExtraOp::Noop,
             statistics,
             async_apply_prewrite: false,
-            check_backup_ts: false,
             raw_ext: None,
         };
 
@@ -1059,7 +1055,6 @@ pub mod test_util {
             extra_op: ExtraOp::Noop,
             statistics,
             async_apply_prewrite: false,
-            check_backup_ts: false,
             raw_ext: None,
         };
 

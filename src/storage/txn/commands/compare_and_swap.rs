@@ -119,7 +119,6 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for RawCompareAnd
             released_locks: ReleasedLocks::new(),
             lock_guards,
             response_policy: ResponsePolicy::OnApplied,
-            backup_ts_checked: None,
         })
     }
 }
@@ -217,7 +216,6 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistic,
             async_apply_prewrite: false,
-            check_backup_ts: false,
             raw_ext,
         };
         let ret = cmd.cmd.process_write(snap, context)?;
@@ -272,7 +270,6 @@ mod tests {
             extra_op: kvproto::kvrpcpb::ExtraOp::Noop,
             statistics: &mut statistic,
             async_apply_prewrite: false,
-            check_backup_ts: false,
             raw_ext,
         };
         let cmd: Command = cmd.into();

@@ -146,7 +146,6 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckTxnStatu
             released_locks,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
-            backup_ts_checked: None,
         })
     }
 }
@@ -209,7 +208,6 @@ pub mod tests {
                     extra_op: Default::default(),
                     statistics: &mut Default::default(),
                     async_apply_prewrite: false,
-                    check_backup_ts: false,
                     raw_ext: None,
                 },
             )
@@ -259,7 +257,6 @@ pub mod tests {
                         extra_op: Default::default(),
                         statistics: &mut Default::default(),
                         async_apply_prewrite: false,
-                        check_backup_ts: false,
                         raw_ext: None,
                     },
                 )

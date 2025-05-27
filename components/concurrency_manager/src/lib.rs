@@ -40,18 +40,24 @@ pub use self::{
 pub struct ConcurrencyManager {
     max_ts: Arc<AtomicU64>,
     lock_table: LockTable,
+    check_backup_ts: bool,
     backup_ts: Arc<RwLock<BackupTs>>,
     backup_ts_set: BackupTsSet,
 }
 
 impl ConcurrencyManager {
-    pub fn new(latest_ts: TimeStamp) -> Self {
+    pub fn new_opt(latest_ts: TimeStamp, check_backup_ts: bool) -> Self {
         ConcurrencyManager {
             max_ts: Arc::new(AtomicU64::new(latest_ts.into_inner())),
             lock_table: LockTable::default(),
+            check_backup_ts,
             backup_ts: Arc::new(RwLock::new(BackupTs::new(latest_ts))),
             backup_ts_set: BackupTsSet::default(),
         }
+    }
+
+    pub fn new(latest_ts: TimeStamp) -> Self {
+        Self::new_opt(latest_ts, false)
     }
 
     pub fn max_ts(&self) -> TimeStamp {
@@ -131,6 +137,10 @@ impl ConcurrencyManager {
             }
         });
         min_lock_ts
+    }
+
+    pub fn check_backup_ts(&self) -> bool {
+        self.check_backup_ts
     }
 
     pub fn backup_ts(&self) -> BackupTs {
