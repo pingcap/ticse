@@ -18,6 +18,7 @@ use test_raftstore::{
     peer_on_store, sleep_ms,
 };
 use test_rfstore::*;
+use test_util::init_log_for_test;
 use tikv_util::{config::*, debug};
 use txn_types::Key;
 
@@ -81,6 +82,7 @@ fn test_server_base_split_region() {
 
 #[test]
 fn test_server_split_region_twice() {
+    init_log_for_test();
     let count = 5;
     let mut cluster = new_node_cluster(1, count);
     cluster.run();
