@@ -100,6 +100,16 @@ def Templates() -> Templating:
                 all_value=".*",
             ),
             template(
+                name="worker_instance",
+                type="query",
+                query='label_values(tikv_worker_cpu_cores_quota{k8s_cluster ="$k8s_cluster", tidb_cluster="$tidb_cluster"}, instance)',
+                data_source=DATASOURCE,
+                hide=SHOW,
+                multi=True,
+                include_all=True,
+                all_value=".*",
+            ),
+            template(
                 name="titan_db",
                 type="query",
                 query='label_values(tikv_engine_titandb_num_live_blob_file{k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster"}, db)',
@@ -1243,7 +1253,7 @@ def ThreadCPU() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "tikv_thread_cpu_seconds_total",
-                            label_selectors=['name=~"(raftstore|rs)_.*"'],
+                            label_selectors=['name=~"(raftstore|rs|rfstore)_.*"'],
                         ),
                     ),
                 ],
@@ -1452,6 +1462,21 @@ def ThreadCPU() -> RowPanel:
                         ),
                         legend_format="{{instance}}-{{name}}",
                         hide=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="IA CPU",
+                description="The CPU utilization of IA threads",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_thread_cpu_seconds_total",
+                            label_selectors=['name=~"s3fifo.*"'],
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{instance}}",
                     ),
                 ],
             ),
@@ -4955,6 +4980,14 @@ def KvEngine() -> RowPanel:
                         ),
                         additional_groupby=True,
                     ),
+                    target(
+                        expr=expr_max(
+                            "kv_engine_ia_manager_segments_memory_size",
+                            by_labels=[],  # override default by instance.
+                        ),
+                        legend_format="segment",
+                        additional_groupby=True,
+                    ),
                 ],
             ),
         ]
@@ -5287,6 +5320,106 @@ def KvEngine() -> RowPanel:
             ),
         ]
     )
+    layout.row(
+        [
+            graph_panel(
+                title="IA Segment Memory Cache",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "kv_engine_ia_manager_segments_memory_size",
+                        ),
+                        legend_format="used-{{instance}}",
+                    ),
+                    target(
+                        expr=expr_max(
+                            "kv_engine_ia_small_queue_capacity",
+                        ),
+                        legend_format="cap-{{instance}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="IA Segment Disk Cache",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "kv_engine_ia_manager_segments_disk_size",
+                        ),
+                        legend_format="used-{{instance}}",
+                    ),
+                    target(
+                        expr=expr_max(
+                            "kv_engine_ia_main_queue_capacity",
+                        ),
+                        legend_format="cap-{{instance}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="IA Segment Cache Hit",
+                description="Count of IA segment hit",
+                targets=[
+                    target(
+                        expr=expr_operator(
+                            expr_sum_rate(
+                                "kv_engine_ia_read_segment_duration_seconds_count",
+                            ),
+                            "-",
+                            expr_sum_rate(
+                                "kv_engine_ia_read_segment_cache_miss",
+                            ),
+                        ),
+                        legend_format="count-{{instance}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="IA Segment Cache Hit Rate",
+                description="IA Segment hit rate",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_operator(
+                            "1",
+                            "-",
+                            expr_operator(
+                                expr_sum_rate(
+                                    "kv_engine_ia_read_segment_cache_miss",
+                                    by_labels=["instance"],
+                                ),
+                                "/",
+                                expr_sum_rate(
+                                    "kv_engine_ia_read_segment_duration_seconds_count",
+                                    by_labels=["instance"],
+                                ),
+                            ),
+                        ),
+                        legend_format="rate-{{instance}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        heatmap_panel_graph_panel_histogram_quantile_pairs(
+            heatmap_title="IA Segmenet Read Duration",
+            heatmap_description="The time taken by KvEngine to complete read a IA segment",
+            graph_title="99% IA segment read duration",
+            graph_description="The time taken by KvEngine to complete read a IA segment",
+            graph_by_labels=["instance"],
+            graph_hides=["count", "avg"],
+            yaxis_format=UNITS.SECONDS,
+            metric="kv_engine_ia_read_segment_duration_seconds",
+        )
+    )
     return layout.row_panel
 
 
@@ -5580,6 +5713,8 @@ def CloudWorkerService() -> RowPanel:
             graph_description="The time consumed to handle remote compaction requests",
             yaxis_format=UNITS.SECONDS,
             metric="tikv_worker_remote_compact_request_duration_seconds",
+            label_selectors=['instance=~"$worker_instance"'],
+            skip_default_instance=True,
         ),
     )
     layout.row(
@@ -5590,6 +5725,8 @@ def CloudWorkerService() -> RowPanel:
             graph_description="The time consumed to handle remote copr snapshot duration",
             yaxis_format=UNITS.SECONDS,
             metric="tikv_worker_remote_cop_snapshot_duration_seconds",
+            label_selectors=['instance=~"$worker_instance"'],
+            skip_default_instance=True,
         ),
     )
     layout.row(
@@ -5600,6 +5737,8 @@ def CloudWorkerService() -> RowPanel:
             graph_description="The time consumed to handle remote coprocessor read requests",
             yaxis_format=UNITS.SECONDS,
             metric="tikv_worker_remote_cop_request_duration_seconds",
+            label_selectors=['instance=~"$worker_instance"'],
+            skip_default_instance=True,
         ),
     )
     layout.row(
@@ -5612,7 +5751,9 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "tikv_worker_remote_cop_dag_response_size",
+                            label_selectors=['instance=~"$worker_instance"'],
                             by_labels=[],
+                            skip_default_instance=True,
                         ),
                         legend_format="dag",
                         additional_groupby=True,
@@ -5620,7 +5761,9 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "tikv_worker_remote_analyze_response_size",
+                            label_selectors=['instance=~"$worker_instance"'],
                             by_labels=[],
+                            skip_default_instance=True,
                         ),
                         legend_format="analyze",
                         additional_groupby=True,
@@ -5628,7 +5771,9 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "tikv_worker_remote_checksum_response_size",
+                            label_selectors=['instance=~"$worker_instance"'],
                             by_labels=[],
+                            skip_default_instance=True,
                         ),
                         legend_format="checksum",
                         additional_groupby=True,
@@ -5643,7 +5788,9 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "tikv_worker_remote_cop_dag_request_counter",
+                            label_selectors=['instance=~"$worker_instance"'],
                             by_labels=[],
+                            skip_default_instance=True,
                         ),
                         legend_format="dag",
                         additional_groupby=True,
@@ -5651,7 +5798,9 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "tikv_worker_remote_cop_dag_request_counter",
+                            label_selectors=['instance=~"$worker_instance"'],
                             by_labels=[],
+                            skip_default_instance=True,
                         ),
                         legend_format="analyze",
                         additional_groupby=True,
@@ -5659,7 +5808,9 @@ def CloudWorkerService() -> RowPanel:
                     target(
                         expr=expr_sum_rate(
                             "tikv_worker_remote_cop_dag_request_counter",
+                            label_selectors=['instance=~"$worker_instance"'],
                             by_labels=[],
+                            skip_default_instance=True,
                         ),
                         legend_format="checksum",
                         additional_groupby=True,
@@ -5680,6 +5831,7 @@ def CloudWorkerService() -> RowPanel:
                             0.99,
                             "tikv_worker_native_br_duration_seconds",
                             is_optional_quantile=True,
+                            skip_default_instance=True,
                         ),
                         legend_format="total-" + OPTIONAL_QUANTILE_INPUT,
                         additional_groupby=True,
@@ -5690,6 +5842,7 @@ def CloudWorkerService() -> RowPanel:
                             "tikv_worker_native_br_duration_seconds",
                             by_labels=["type"],
                             is_optional_quantile=True,
+                            skip_default_instance=True,
                         ),
                         legend_format="{{type}}-" + OPTIONAL_QUANTILE_INPUT,
                         additional_groupby=True,
@@ -5704,6 +5857,7 @@ def CloudWorkerService() -> RowPanel:
                         expr=expr_sum_rate(
                             "tikv_worker_native_br_counter",
                             by_labels=["type"],
+                            skip_default_instance=True,
                         ),
                         additional_groupby=True,
                     )
