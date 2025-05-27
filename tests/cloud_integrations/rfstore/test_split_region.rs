@@ -19,7 +19,7 @@ use test_raftstore::{
 };
 use test_rfstore::*;
 use test_util::init_log_for_test;
-use tikv_util::{config::*, debug};
+use tikv_util::{config::*, debug, warn};
 use txn_types::Key;
 
 #[test]
@@ -102,6 +102,7 @@ fn test_server_split_region_twice() {
     let key = split_key.clone();
     let (tx, rx) = channel();
     let c = Box::new(move |write_resp: WriteResponse| {
+        warn!("Response: {:?}", write_resp);
         let mut resp = write_resp.response;
         let admin_resp = resp.mut_admin_response();
         let split_resp = admin_resp.mut_splits();
