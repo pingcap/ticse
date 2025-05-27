@@ -124,7 +124,7 @@ impl S3FsCore {
         let mut config = rusoto_core::HttpConfig::new();
         config.read_buf_size(256 * 1024);
         let use_tls = endpoint.starts_with("https");
-        let default_provider = aws::CredentialsProvider::new().unwrap();
+        let default_provider = aws::new_credentials_provider_rusoto_wrapper();
         let static_provider =
             rusoto_credential::StaticProvider::new(key_id.clone(), secret_key, None, None);
         let mut http_connector = hyper::client::connect::HttpConnector::new();
@@ -1209,25 +1209,90 @@ fn parse_content_range<S: AsRef<str>>(content_range: Option<S>) -> Option<u64> {
 
 #[cfg(any(test, feature = "testexport"))]
 pub mod test_util {
-    use std::str;
+    use std::sync::{Arc, Mutex};
 
-    use rusoto_mock::{
-        MockCredentialsProvider, MockRequestDispatcher, MultipleMockRequestDispatcher,
-    };
+    use rusoto_core::signature::SignedRequest;
+    use rusoto_mock::{MockCredentialsProvider, MockRequestDispatcher};
 
     use crate::dfs::S3Fs;
 
+    struct State {
+        created: bool,
+        file_data: Vec<u8>,
+    }
+
+    #[derive(Clone)]
+    struct S3TestDispatcher {
+        state: Arc<Mutex<State>>,
+    }
+
+    impl rusoto_core::request::DispatchSignedRequest for S3TestDispatcher {
+        fn dispatch(
+            &self,
+            request: SignedRequest,
+            _timeout: Option<std::time::Duration>,
+        ) -> rusoto_core::request::DispatchSignedRequestFuture {
+            let method = request.method.clone();
+            let state = self.state.clone();
+            Box::pin(async move {
+                match method.as_str() {
+                    "HEAD" => {
+                        let created = {
+                            let state = state.lock().unwrap();
+                            state.created
+                        };
+                        if created {
+                            MockRequestDispatcher::with_status(200)
+                                .dispatch(request, _timeout)
+                                .await
+                        } else {
+                            MockRequestDispatcher::with_status(404)
+                                .dispatch(request, _timeout)
+                                .await
+                        }
+                    }
+                    "PUT" => {
+                        {
+                            let mut state = state.lock().unwrap();
+                            state.created = true;
+                        }
+                        MockRequestDispatcher::with_status(200)
+                            .dispatch(request, _timeout)
+                            .await
+                    }
+                    "GET" => {
+                        let (created, file_data) = {
+                            let state = state.lock().unwrap();
+                            (state.created, state.file_data.clone())
+                        };
+                        if created {
+                            MockRequestDispatcher::with_status(200)
+                                .with_body(std::str::from_utf8(&file_data).unwrap())
+                                .dispatch(request, _timeout)
+                                .await
+                        } else {
+                            MockRequestDispatcher::with_status(404)
+                                .dispatch(request, _timeout)
+                                .await
+                        }
+                    }
+                    _ => {
+                        MockRequestDispatcher::with_status(200)
+                            .dispatch(request, _timeout)
+                            .await
+                    }
+                }
+            })
+        }
+    }
+
     pub fn new_test_s3fs(file_data: &[u8]) -> S3Fs {
-        let s3c = rusoto_core::Client::new_with(
-            MockCredentialsProvider,
-            MultipleMockRequestDispatcher::new(vec![
-                MockRequestDispatcher::with_status(200),
-                MockRequestDispatcher::with_status(200)
-                    .with_body(str::from_utf8(file_data).unwrap()),
-                MockRequestDispatcher::with_status(200),
-                MockRequestDispatcher::with_status(200),
-            ]),
-        );
+        let state = Arc::new(Mutex::new(State {
+            created: false,
+            file_data: file_data.to_vec(),
+        }));
+        let dispatcher = S3TestDispatcher { state };
+        let s3c = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
         S3Fs::new_for_test(s3c, "shard-db".into(), "prefix".into())
     }
 }
