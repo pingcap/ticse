@@ -184,7 +184,11 @@ impl RfEngineCore {
         dfs_conf: Option<DFSConfig>,
     ) -> Result<Self> {
         let wal_size = cfg.target_file_size.0;
-        let compression_threshold = cfg.batch_compression_threshold.0 as usize;
+        if wal_size == 0 {
+            return Err(Error::Other(
+                "invalid config: wal_size must be non-zero".to_owned(),
+            ));
+        }
         let in_mem_rlog_epoch_count = (cfg.rlog_soft_memory_limit.0 + wal_size - 1) / wal_size;
         info!(
             "rfengine in_mem_rlog_epoch_count: {}",
@@ -210,6 +214,7 @@ impl RfEngineCore {
         } else {
             WriterType::Sync
         };
+        let compression_threshold = cfg.batch_compression_threshold.0 as usize;
         let writer = WalWriter::new(
             wal_dir,
             wal_size as usize,
@@ -383,7 +388,6 @@ impl RfEngineCore {
         self.peers.is_empty()
     }
 
-    #[allow(dead_code)]
     fn get_entry_from_rlog(
         &self,
         peer_id: u64,
@@ -723,6 +727,7 @@ impl RfEngineCore {
     }
 
     // This is used in test only.
+    #[cfg(test)]
     pub fn get_raft_entry(&self, peer_id: u64, index: u64) -> Option<Entry> {
         let peer_data_ref = self.peers.get(&peer_id)?;
         let data = peer_data_ref.read().unwrap();
@@ -928,7 +933,6 @@ impl RfEngineCore {
 /// Returns:
 /// - 0 if offloading is disabled (`in_mem_rlog_epoch_count == 0`)
 /// - otherwise, `min(current_epoch - N, compacted_epoch)`
-#[allow(dead_code)]
 pub(crate) fn calc_offload_epoch(
     in_mem_rlog_epoch_count: u32,
     current_epoch: &AtomicU32,
@@ -958,7 +962,6 @@ pub(crate) fn calc_offload_epoch(
 /// Returns:
 /// - Some(index) if offloading can proceed up to that index
 /// - None if nothing is eligible
-#[allow(dead_code)]
 pub(crate) fn find_offload_index(
     rlog_files: &VecDeque<PeerFile>,
     raft_logs: &RaftLogs,

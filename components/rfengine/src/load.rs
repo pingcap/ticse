@@ -211,7 +211,6 @@ pub(crate) fn is_last_wal(dir: &Path, epoch_id: u32) -> bool {
 /// compatibility, files without an epoch should also be loaded, unless they
 /// appear before a file that is definitively offloadable (i.e., with `epoch_id
 /// > 0 && epoch_id <= offload_epoch`).
-#[allow(dead_code)]
 pub(crate) fn rlog_files_to_load(
     rlog_files: &VecDeque<PeerFile>,
     offload_epoch: u32,
