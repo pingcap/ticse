@@ -812,11 +812,22 @@ pub struct BackupConfig {
     pub lightweight: bool,
     pub backup_ts: Option<u64>,
     pub backup_ts_wait_secs: Option<u64>,
+    pub backup_ts_ttl_secs: Option<u64>,
 }
 
 impl Display for BackupConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         fmt::Debug::fmt(self, f)
+    }
+}
+
+impl BackupConfig {
+    pub fn backup_ts_wait_timeout(&self) -> Duration {
+        Duration::from_secs(self.backup_ts_wait_secs.unwrap_or(30))
+    }
+
+    pub fn backup_ts_ttl(&self) -> Duration {
+        Duration::from_secs(self.backup_ts_ttl_secs.unwrap_or(60))
     }
 }
 

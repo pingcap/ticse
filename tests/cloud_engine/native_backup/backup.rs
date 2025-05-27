@@ -75,6 +75,7 @@ fn start_cluster_and_backup(
     // TODO: support testing for keyspace meta backup.
     let backup_config = backup::BackupConfig {
         dfs: dfs_config,
+        backup_delay: ReadableDuration::secs(1),
         skip_keyspace_meta: true,
         ..Default::default()
     };
@@ -248,7 +249,6 @@ fn test_periodic_backup() {
         conf.dfs = dfs_config.clone();
         conf.rfengine.lightweight_backup = true;
         conf.enable_inner_key_offset = true;
-        conf.storage.check_backup_ts = true;
     });
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();

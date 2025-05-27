@@ -100,9 +100,9 @@ fn test_random_all() {
 
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
+        backup_delay: ReadableDuration::secs(1),
         tolerate_err: 1,
         skip_keyspace_meta: true,
-        backup_delay: ReadableDuration::secs(1),
         ..Default::default()
     };
     let backup_worker = {

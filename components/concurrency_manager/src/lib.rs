@@ -34,8 +34,6 @@ pub use self::{
     lock_table::LockTable,
 };
 
-const BACKUP_TS_TTL_DEFAULT: Duration = Duration::from_secs(60);
-
 // Pay attention that the async functions of ConcurrencyManager should not hold
 // the mutex.
 #[derive(Clone)]
@@ -52,7 +50,7 @@ impl ConcurrencyManager {
             max_ts: Arc::new(AtomicU64::new(latest_ts.into_inner())),
             lock_table: LockTable::default(),
             backup_ts: Arc::new(RwLock::new(BackupTs::new(latest_ts))),
-            backup_ts_set: BackupTsSet::new(BACKUP_TS_TTL_DEFAULT),
+            backup_ts_set: BackupTsSet::default(),
         }
     }
 
@@ -166,65 +164,61 @@ impl BackupTs {
         Arc::strong_count(&self.0).saturating_sub(1)
     }
 
-    pub fn elapsed_ms(&self) -> u64 {
-        TimeStamp::physical_now().saturating_sub(self.get().physical())
+    pub fn elapsed_secs(&self) -> u64 {
+        TimeStamp::physical_now().saturating_sub(self.get().physical()) / 1000
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct BackupTsSet {
     inner: Arc<tokio::sync::Mutex<Vec<BackupTs>>>,
-    /// ttl: The time to live for each backup_ts in the set.
-    ttl_ms: Arc<AtomicU64>,
 }
 
 impl BackupTsSet {
-    pub fn new(ttl: Duration) -> Self {
-        BackupTsSet {
-            inner: Default::default(),
-            ttl_ms: Arc::new(AtomicU64::new(ttl.as_millis() as u64)),
-        }
-    }
-
-    fn ttl(&self) -> u64 {
-        self.ttl_ms.load(Ordering::Relaxed)
-    }
-
     pub async fn insert(&self, backup_ts: BackupTs) {
         self.inner.lock().await.push(backup_ts);
     }
 
     /// Return false when timeout.
-    pub async fn wait_released(&self, wait_timeout: Duration, retry_interval: Duration) -> bool {
+    pub async fn wait_released(
+        &self,
+        current_backup_ts: TimeStamp,
+        wait_timeout: Duration,
+        ttl: Duration,
+        retry_interval: Duration,
+    ) -> bool /* ok */ {
+        let ttl_secs = ttl.as_secs();
+
+        let mut no_dropped = true;
         let start_time = Instant::now_coarse();
         loop {
             let mut set = self.inner.lock().await;
-            let Some(first) = set.first() else {
-                return true;
+            let Some(pos) = set.iter().position(|x| x.get() < current_backup_ts) else {
+                return no_dropped;
             };
 
-            let ref_count = first.ref_count();
+            let ref_count = set[pos].ref_count();
             if ref_count == 0 {
-                set.swap_remove(0);
-            } else if set[0].elapsed_ms() >= self.ttl() {
+                set.remove(pos);
+            } else if set[pos].elapsed_secs() >= ttl_secs {
                 warn!(
                     "backup_ts is dropped: {}: ref count: {}",
-                    first.get(),
+                    set[pos].get(),
                     ref_count
                 );
-                set.swap_remove(0);
+                set.remove(pos);
+                no_dropped = false;
+            } else if start_time.saturating_elapsed() > wait_timeout {
+                warn!(
+                    "backup_ts: wait_released timeout: {}: ref count: {}",
+                    set[pos].get(),
+                    ref_count
+                );
+                return false; // timeout
             }
 
             if set.is_empty() {
-                return true;
-            }
-            if start_time.saturating_elapsed() > wait_timeout {
-                warn!(
-                    "backup_ts: wait_released timeout: {}: ref count: {}",
-                    set[0].get(),
-                    ref_count
-                );
-                return false;
+                return no_dropped;
             }
             drop(set);
             sleep_async(retry_interval).await;

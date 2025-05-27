@@ -101,7 +101,7 @@ pub async fn commit<S: Snapshot>(
                 | Some((_, WriteType::Delete))
                 | Some((_, WriteType::Lock)) => {
                     MVCC_DUPLICATE_CMD_COUNTER_VEC.commit.inc();
-                    Ok((None, backup_ts_checked))
+                    Ok((None, false))
                 }
             };
         }

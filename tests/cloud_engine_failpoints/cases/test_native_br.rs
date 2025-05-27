@@ -38,7 +38,7 @@ use test_cloud_server::{
 };
 use test_pd_client::PdWrapper;
 use tikv::config::TikvConfig;
-use tikv_util::info;
+use tikv_util::{config::ReadableDuration, info};
 use tokio::{
     runtime::Runtime,
     sync::oneshot::{Receiver, Sender},
@@ -91,6 +91,7 @@ fn test_backup_on_scaling_up() {
 
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
+        backup_delay: ReadableDuration::secs(1),
         tolerate_err: 1,
         skip_keyspace_meta: true,
         ..Default::default()
@@ -250,6 +251,7 @@ fn test_restore_on_disk_full() {
 
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
+        backup_delay: ReadableDuration::secs(1),
         skip_keyspace_meta: true,
         ..Default::default()
     };
@@ -518,6 +520,7 @@ fn test_backup_pessimistic_lock() {
 
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
+        backup_delay: ReadableDuration::secs(1),
         tolerate_err: 1,
         skip_keyspace_meta: true,
         ..Default::default()

@@ -109,7 +109,6 @@ static FAIL_POINTS_REQUEST_PATH: &str = "/fail";
 const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(600);
 const SERVER_TCP_KEEPALIVE: Duration = Duration::from_secs(120);
 
-const BACKUP_TS_WAIT_TIMEOUT_DEFAULT: Duration = Duration::from_secs(30);
 const BACKUP_TS_WAIT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Serialize, Deserialize)]
@@ -1396,25 +1395,27 @@ impl StatusServer {
             ));
         }
 
-        let wait_backup_ts = if let Some(backup_ts) = backup_config.backup_ts {
-            concurrency_manager.update_max_ts(backup_ts.into());
-            let old_backup_ts = concurrency_manager.replace_backup_ts(backup_ts.into());
+        let (wait_backup_ts_ok, wait_backup_ts_dur) =
+            if let Some(backup_ts) = backup_config.backup_ts {
+                concurrency_manager.update_max_ts(backup_ts.into());
+                let old_backup_ts = concurrency_manager.replace_backup_ts(backup_ts.into());
 
-            let backup_ts_set = concurrency_manager.backup_ts_set();
-            backup_ts_set.insert(old_backup_ts).await;
+                let backup_ts_set = concurrency_manager.backup_ts_set();
+                backup_ts_set.insert(old_backup_ts).await;
 
-            let timeout = backup_config
-                .backup_ts_wait_secs
-                .map(|x| Duration::from_secs(x))
-                .unwrap_or(BACKUP_TS_WAIT_TIMEOUT_DEFAULT);
-            let start_time = Instant::now_coarse();
-            backup_ts_set
-                .wait_released(timeout, BACKUP_TS_WAIT_RETRY_INTERVAL)
-                .await;
-            Some(start_time.saturating_elapsed())
-        } else {
-            None
-        };
+                let start_time = Instant::now_coarse();
+                let ok = backup_ts_set
+                    .wait_released(
+                        backup_ts.into(),
+                        backup_config.backup_ts_wait_timeout(),
+                        backup_config.backup_ts_ttl(),
+                        BACKUP_TS_WAIT_RETRY_INTERVAL,
+                    )
+                    .await;
+                (ok, Some(start_time.saturating_elapsed()))
+            } else {
+                (true, None)
+            };
 
         let s3fs = kvengine::dfs::S3Fs::new_from_config(dfs_conf);
         let (callback, future) = paired_future_callback();
@@ -1422,8 +1423,9 @@ impl StatusServer {
         engine.backup(task);
         Ok(match future.await {
             Ok(resp) => match resp {
-                Ok(meta) => {
-                    info!("{}: backup finished", meta.store_id; "wait_backup_ts" => ?wait_backup_ts);
+                Ok(mut meta) => {
+                    meta.set_has_missing_commit_record(!wait_backup_ts_ok);
+                    info!("{}: backup finished", meta.store_id; "wait_backup_ts" => ?wait_backup_ts_dur);
                     Response::builder()
                         .body(Body::from(meta.write_to_bytes().unwrap()))
                         .unwrap()
