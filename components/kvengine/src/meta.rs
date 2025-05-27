@@ -184,43 +184,6 @@ impl ShardMeta {
         }
     }
 
-    pub fn fix_vector_index_meta_offset(&mut self, kv: &Engine) {
-        let tag = self.tag();
-        let mut to_fix_files: HashMap<&u64, &mut FileMeta> = self
-            .files
-            .iter_mut()
-            .filter(|(_, fm)| {
-                fm.is_vector_index_file() && fm.can_use_ia() && fm.table_meta_off == 0
-            })
-            .collect();
-        if to_fix_files.is_empty() {
-            return;
-        }
-
-        info!("{} fix_vector_index_meta_offset", tag; "files" => ?to_fix_files);
-        match kv.get_shard_with_ver(self.id, self.ver) {
-            Ok(shard) => {
-                let data = shard.get_data();
-                for vec_idx in data.vector_indexes.get_all() {
-                    for vec_idx_file in vec_idx.files.iter() {
-                        if let Some(fm) = to_fix_files.remove(&vec_idx_file.file_id()) {
-                            // vec_idx_file maybe incomplete, so we get offset from meta.
-                            fm.table_meta_off = vec_idx_file.meta_offset();
-                        }
-                    }
-                }
-                if !to_fix_files.is_empty() {
-                    warn!("{} fix_vector_index_meta_offset: failed to fix vector index meta offset", tag;
-                        "files" => ?to_fix_files);
-                }
-            }
-            Err(err) => {
-                warn!("{} fix_vector_index_meta_offset: failed to get shard", tag;
-                    "err" => ?err, "files" => ?to_fix_files);
-            }
-        }
-    }
-
     pub fn tag(&self) -> ShardTag {
         ShardTag::new(self.engine_id, IdVer::new(self.id, self.ver))
     }
@@ -1532,7 +1495,7 @@ impl FileMeta {
         match self.file_type {
             FileType::Sst => shard_use_ia && (self.cf as usize == WRITE_CF && self.level > 0),
             FileType::Columnar => true,
-            FileType::VectorIndex => false, // Disable IA in tikv-server.
+            FileType::VectorIndex => true,
             _ => false,
         }
     }
