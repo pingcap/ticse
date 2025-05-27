@@ -82,6 +82,7 @@ fn test_server_base_split_region() {
 
 #[test]
 fn test_server_split_region_twice() {
+    std::env::set_var("LOG_LEVEL", "warn");
     init_log_for_test();
     let count = 5;
     let mut cluster = new_node_cluster(1, count);
