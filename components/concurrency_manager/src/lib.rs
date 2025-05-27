@@ -307,4 +307,71 @@ mod tests {
             assert_eq!(concurrency_manager.global_min_lock_ts(), Some(20.into()));
         }
     }
+
+    #[tokio::test]
+    async fn test_backup_ts() {
+        let retry_interval = Duration::from_millis(100);
+        let dur100ms = Duration::from_millis(100);
+        let dur500ms = Duration::from_millis(500);
+        let dur1s = Duration::from_secs(1);
+
+        let set = BackupTsSet::default();
+
+        let ts10 = BackupTs::new(10.into());
+        set.insert(ts10.clone()).await;
+
+        assert!(
+            set.wait_released(1.into(), dur500ms, Duration::MAX, retry_interval)
+                .await
+        );
+
+        assert!(
+            !set.wait_released(20.into(), dur500ms, Duration::MAX, retry_interval)
+                .await
+        );
+        drop(ts10);
+        assert!(
+            set.wait_released(20.into(), dur500ms, Duration::MAX, retry_interval)
+                .await
+        );
+
+        let ts20 = BackupTs::new(20.into());
+        set.insert(ts20.clone()).await;
+        assert!(
+            !set.wait_released(30.into(), dur500ms, Duration::MAX, retry_interval)
+                .await
+        );
+        // TTL expired.
+        assert!(
+            !set.wait_released(30.into(), dur500ms, dur100ms, retry_interval)
+                .await
+        );
+        // Should be dropped.
+        assert!(
+            set.wait_released(30.into(), dur500ms, Duration::MAX, retry_interval)
+                .await
+        );
+        assert_eq!(Arc::strong_count(&ts20.0), 1);
+
+        // Test parallel.
+        let ts30 = BackupTs::new(30.into());
+        set.insert(ts30.clone()).await;
+        assert!(
+            !set.wait_released(50.into(), dur500ms, Duration::MAX, retry_interval)
+                .await
+        );
+        let mut js = tokio::task::JoinSet::new();
+        for _ in 0..5 {
+            let set = set.clone();
+            js.spawn(async move {
+                set.wait_released(50.into(), dur1s, Duration::MAX, retry_interval)
+                    .await
+            });
+        }
+        tokio::time::sleep(dur100ms).await;
+        drop(ts30);
+        while let Some(res) = js.join_next().await {
+            assert!(res.unwrap());
+        }
+    }
 }
