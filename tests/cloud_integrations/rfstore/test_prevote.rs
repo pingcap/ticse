@@ -11,6 +11,7 @@ use test_raftstore::{
     configure_for_lease_read, new_peer, new_region_leader_cmd, new_status_request,
 };
 use test_rfstore::*;
+use test_util::init_log_for_test;
 use tikv_util::{config::ReadableDuration, debug, HandyRwLock};
 
 enum FailureType<'a> {
@@ -250,6 +251,8 @@ fn test_pair_isolated() {
 
 #[test]
 fn test_isolated_follower_leader_does_not_change() {
+    std::env::set_var("LOG_LEVEL", "warn");
+    init_log_for_test();
     let mut cluster = new_node_cluster(0, 5);
     cluster.run();
     cluster.must_transfer_leader(1, new_peer(1, 1));
