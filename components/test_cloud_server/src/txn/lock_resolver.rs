@@ -10,7 +10,7 @@ use std::{
 use kvproto::kvrpcpb;
 use rfstore::store::RegionIdVer;
 use tikv::storage::mvcc::TimeStamp;
-use tikv_util::{box_err, debug, time::Instant};
+use tikv_util::{box_err, debug, info, time::Instant};
 
 use crate::client::{ClusterClient, Error, Result};
 
@@ -115,7 +115,7 @@ impl LockResolver {
         // TODO: optimize for read.
         for lock in opts.locks {
             let status = self.resolve_single_lock(&lock, opts.caller_start_ts, &mut clean_txns)?;
-            debug!("resolve_single_lock: lock {:?}, status {:?}", lock, status);
+            info!("resolve_single_lock: lock {:?}, status {:?}", lock, status);
             // `status.ttl != 0` means the lock is not resolved.
             if status.ttl != 0 {
                 let until_expire = self.lock_until_expired(lock.lock_version, status.ttl);
