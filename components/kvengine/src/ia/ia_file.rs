@@ -197,23 +197,18 @@ impl IaFile {
         let mut footer = VectorIndexFileFooter::default();
         footer.unmarshal(&footer_data);
         // Calculate the offset of the props data from the end of the file.
-        let props_data = table_meta_file.read_table_meta(
-            file_len - footer_size as u64 - footer.props_size() as u64,
-            footer.props_size(),
-        )?;
+        let meta_size = footer.props_size() + footer_size;
+        let props_data =
+            table_meta_file.read_table_meta(file_len - meta_size as u64, footer.props_size())?;
         let meta_offset_prop = VectorIndexFile::get_meta_offset(&props_data).unwrap_or(0) as u64;
         let (file_size, meta_offset) = if meta_offset_prop == 0 {
             // If the meta_offset_prop is 0, it means the vector index file is built by old
             // version, and the table_meta_file is the whole file.
-            let meta_offset = file_len - footer_size as u64 - footer.props_size() as u64;
+            let meta_offset = file_len - meta_size as u64;
             (file_len, meta_offset)
         } else {
-            (
-                meta_offset_prop + (footer.props_size() + footer_size) as u64,
-                meta_offset_prop,
-            )
+            (meta_offset_prop + meta_size as u64, meta_offset_prop)
         };
-        let meta_size = footer.props_size() + footer_size;
         // If the table_meta_file is the whole file, we need to truncate it from the
         // meta_offset to the end.
         // NOTE: If all the tikv-server & tikv-worker are upgraded to the new version,
