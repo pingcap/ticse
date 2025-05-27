@@ -17,7 +17,7 @@ use crate::{
     table::{
         is_deleted,
         table::{Iterator, Value, VALUE_VERSION_LEN, VALUE_VERSION_OFF},
-        InnerKey,
+        InnerKey, Result,
     },
     SnapAccess,
 };
@@ -214,12 +214,12 @@ impl SkipList {
     pub fn has_over_bound_data(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
         let mut iter = self.new_iterator(false);
         iter.rewind();
-        if iter.valid() && iter.key() < start {
+        if iter.valid().expect("valid") && iter.key() < start {
             return true;
         }
         let mut rev_iter = self.new_iterator(true);
         rev_iter.rewind();
-        if rev_iter.valid() && rev_iter.key() >= end {
+        if rev_iter.valid().expect("valid") && rev_iter.key() >= end {
             return true;
         }
         false
@@ -912,8 +912,8 @@ impl Iterator for SkIterator {
         self.v
     }
 
-    fn valid(&self) -> bool {
-        !self.n.is_null()
+    fn valid(&self) -> Result<bool> {
+        Ok(!self.n.is_null())
     }
 
     #[cfg(debug_assertions)]
@@ -956,13 +956,13 @@ mod tests {
         }
 
         let mut it = l.new_iterator(false);
-        assert_eq!(it.valid(), false);
+        assert_eq!(it.valid().unwrap(), false);
         it.seek_to_first();
-        assert_eq!(it.valid(), false);
+        assert_eq!(it.valid().unwrap(), false);
         it.seek_to_last();
-        assert_eq!(it.valid(), false);
+        assert_eq!(it.valid().unwrap(), false);
         it.seek(InnerKey::from_inner_buf(key));
-        assert_eq!(it.valid(), false);
+        assert_eq!(it.valid().unwrap(), false);
     }
 
     #[test]
@@ -1200,9 +1200,9 @@ mod tests {
         let n = 100;
         let l = SkipList::new(None);
         let mut it = l.new_iterator(false);
-        assert_eq!(it.valid(), false);
+        assert_eq!(it.valid().unwrap(), false);
         it.seek_to_first();
-        assert_eq!(it.valid(), false);
+        assert_eq!(it.valid().unwrap(), false);
         for i in 0..n {
             let mut wb = WriteBatch::new();
             wb.put(
@@ -1221,7 +1221,7 @@ mod tests {
             assert_eq!(it.value().get_value(), new_value(i).as_bytes());
             it.next();
         }
-        assert_eq!(it.valid(), false);
+        assert_eq!(it.valid().unwrap(), false);
     }
 
     #[test]
@@ -1229,9 +1229,9 @@ mod tests {
         let n = 100;
         let l = SkipList::new(None);
         let mut it = l.new_iterator(true);
-        assert_eq!(it.valid(), false);
+        assert_eq!(it.valid().unwrap(), false);
         it.seek_to_first();
-        assert_eq!(it.valid(), false);
+        assert_eq!(it.valid().unwrap(), false);
         for i in (0..n).rev() {
             let mut wb = WriteBatch::new();
             wb.put(
@@ -1245,11 +1245,11 @@ mod tests {
         }
         it.seek_to_last();
         for i in (0..n).rev() {
-            assert_eq!(it.valid(), true);
+            assert_eq!(it.valid().unwrap(), true);
             assert_eq!(it.value().get_value(), new_value(i).as_bytes());
             it.next();
         }
-        assert_eq!(it.valid(), false);
+        assert_eq!(it.valid().unwrap(), false);
     }
 
     #[test]
@@ -1257,9 +1257,9 @@ mod tests {
         let n = 100;
         let l = SkipList::new(None);
         let mut it = l.new_iterator(false);
-        assert_eq!(it.valid(), false);
+        assert_eq!(it.valid().unwrap(), false);
         it.seek_to_first();
-        assert_eq!(it.valid(), false);
+        assert_eq!(it.valid().unwrap(), false);
         // 1000, 1010, 1020, ..., 1990.
         for i in (0..n).rev() {
             let v = i * 10 + 1000;
@@ -1275,42 +1275,42 @@ mod tests {
             l.put_batch_impl(&mut wb, None, 0)
         }
         it.seek_to_first();
-        assert_eq!(it.valid(), true);
+        assert_eq!(it.valid().unwrap(), true);
         assert_eq!(it.value().get_value(), "01000".as_bytes());
 
         it.seek(InnerKey::from_inner_buf("01000".as_bytes()));
-        assert_eq!(it.valid(), true);
+        assert_eq!(it.valid().unwrap(), true);
         assert_eq!(it.value().get_value(), "01000".as_bytes());
 
         it.seek(InnerKey::from_inner_buf("01005".as_bytes()));
-        assert_eq!(it.valid(), true);
+        assert_eq!(it.valid().unwrap(), true);
         assert_eq!(it.value().get_value(), "01010".as_bytes());
 
         it.seek(InnerKey::from_inner_buf("01010".as_bytes()));
-        assert_eq!(it.valid(), true);
+        assert_eq!(it.valid().unwrap(), true);
         assert_eq!(it.value().get_value(), "01010".as_bytes());
 
         it.seek(InnerKey::from_inner_buf("99999".as_bytes()));
-        assert_eq!(it.valid(), false);
+        assert_eq!(it.valid().unwrap(), false);
 
         // try seek for prev
         it.seek_for_prev("00".as_bytes());
-        assert_eq!(it.valid(), false);
+        assert_eq!(it.valid().unwrap(), false);
 
         it.seek_for_prev("01000".as_bytes());
-        assert_eq!(it.valid(), true);
+        assert_eq!(it.valid().unwrap(), true);
         assert_eq!(it.value().get_value(), "01000".as_bytes());
 
         it.seek_for_prev("01005".as_bytes());
-        assert_eq!(it.valid(), true);
+        assert_eq!(it.valid().unwrap(), true);
         assert_eq!(it.value().get_value(), "01000".as_bytes());
 
         it.seek_for_prev("01010".as_bytes());
-        assert_eq!(it.valid(), true);
+        assert_eq!(it.valid().unwrap(), true);
         assert_eq!(it.value().get_value(), "01010".as_bytes());
 
         it.seek_for_prev("99999".as_bytes());
-        assert_eq!(it.valid(), true);
+        assert_eq!(it.valid().unwrap(), true);
         assert_eq!(it.value().get_value(), "01990".as_bytes());
     }
 
@@ -1350,7 +1350,7 @@ mod tests {
         let mut last_key = Vec::new();
         let mut cnt_got = 0;
         it.seek_to_first();
-        while it.valid() {
+        while it.valid().unwrap() {
             assert_eq!(last_key.as_slice() <= it.key().deref(), true);
             assert_eq!(it.key().deref() == it.value().get_value(), true);
             cnt_got += 1;
@@ -1407,7 +1407,7 @@ mod tests {
         let mut cnt = 0;
         let mut it = l.new_iterator(false);
         it.rewind();
-        while it.valid() {
+        while it.valid().unwrap() {
             cnt += 1;
             it.next();
         }

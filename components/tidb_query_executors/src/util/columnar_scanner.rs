@@ -383,7 +383,7 @@ pub fn build_columnar_scanner(
 }
 
 fn check_locks(lock_iter: &mut Iterator, read_ts: u64) -> Result<()> {
-    while lock_iter.valid() {
+    while lock_iter.valid().expect("valid") {
         let raw_key = lock_iter.key();
         let key = Key::from_raw(raw_key);
         let val = lock_iter.val();

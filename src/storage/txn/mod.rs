@@ -110,6 +110,9 @@ pub enum ErrorInner {
     Engine(#[from] crate::storage::kv::Error),
 
     #[error("{0}")]
+    KvEngine(#[from] kvengine::Error),
+
+    #[error("{0}")]
     Codec(#[from] tikv_util::codec::Error),
 
     #[error("{0}")]
@@ -155,6 +158,7 @@ impl ErrorInner {
     pub fn maybe_clone(&self) -> Option<ErrorInner> {
         match *self {
             ErrorInner::Engine(ref e) => e.maybe_clone().map(ErrorInner::Engine),
+            ErrorInner::KvEngine(_) => None,
             ErrorInner::Codec(ref e) => e.maybe_clone().map(ErrorInner::Codec),
             ErrorInner::Mvcc(ref e) => e.maybe_clone().map(ErrorInner::Mvcc),
             ErrorInner::InvalidTxnTso {
@@ -222,6 +226,7 @@ impl ErrorCodeExt for Error {
     fn error_code(&self) -> ErrorCode {
         match self.0.as_ref() {
             ErrorInner::Engine(e) => e.error_code(),
+            ErrorInner::KvEngine(_) => error_code::storage::KV_ENGINE,
             ErrorInner::Codec(e) => e.error_code(),
             ErrorInner::ProtoBuf(_) => error_code::storage::PROTOBUF,
             ErrorInner::Mvcc(e) => e.error_code(),

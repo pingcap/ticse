@@ -7922,6 +7922,7 @@ dependencies = [
  "futures-util",
  "grpcio",
  "keys",
+ "kvengine",
  "kvproto",
  "lazy_static",
  "log_wrappers",

@@ -304,7 +304,7 @@ mod tests {
         let mut iter = TxnFileIterator::new(txn_file, false);
         iter.rewind();
         let mut i = 0;
-        while iter.valid() {
+        while iter.valid().unwrap() {
             assert_eq!(iter.key().deref(), format!("key{:03}", i).as_bytes());
             assert_eq!(iter.value().get_value(), format!("val{:03}", i).as_bytes());
             assert_eq!(iter.get_op(), 1);

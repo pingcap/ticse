@@ -284,7 +284,7 @@ impl Tikv for ReplicationService {
         iter.set_range(outer_start_key, outer_end_key);
         let mut kv_pairs = vec![];
         let keyspace_prefix_len = ApiV2::get_keyspace_prefix_by_id(shard.keyspace_id).len();
-        while iter.valid() {
+        while iter.valid().expect("valid") {
             if kv_pairs.len() == req.get_limit() as usize {
                 break;
             }

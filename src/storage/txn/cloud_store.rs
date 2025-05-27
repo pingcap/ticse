@@ -223,7 +223,7 @@ pub fn check_locks(
     start_ts: u64,
     stats: &mut Statistics,
 ) -> mvcc::Result<()> {
-    while lock_iter.valid() {
+    while lock_iter.valid()? {
         let raw_key = lock_iter.key();
         let key = Key::from_raw(raw_key);
         let raw_key_len = raw_key.len();
@@ -367,7 +367,7 @@ impl CloudStoreScanner {
             self.is_started = true;
         }
         loop {
-            if !self.iter.valid() {
+            if !self.iter.valid()? {
                 return Ok(None);
             }
             let iter_key = self.iter.key();

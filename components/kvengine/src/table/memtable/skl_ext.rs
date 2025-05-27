@@ -345,7 +345,7 @@ mod tests {
         iter.rewind();
         let mut prev_key = vec![];
         let mut prev_version = 0;
-        while iter.valid() {
+        while iter.valid().unwrap() {
             count += 1;
             let key = iter.key();
             if prev_key.as_slice() == key.deref() {

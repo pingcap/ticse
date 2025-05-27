@@ -39,7 +39,7 @@ impl<'a> MergeIteratorChild<'a> {
     }
 
     fn reset(&mut self) {
-        self.valid = self.iter.valid();
+        self.valid = self.iter.valid().expect("valid");
         if self.valid {
             self.ver = self.iter.value().version;
         }
@@ -120,8 +120,8 @@ impl Iterator for MergeIterator<'_> {
         self.smaller.iter.value()
     }
 
-    fn valid(&self) -> bool {
-        self.smaller.valid
+    fn valid(&self) -> Result<bool> {
+        Ok(self.smaller.valid)
     }
 
     #[cfg(debug_assertions)]
@@ -221,19 +221,20 @@ impl<'a> HeapNode<'a> {
         }
     }
 
-    fn reset(&mut self) {
-        self.valid = self.iter.valid();
+    fn reset(&mut self) -> Result<()> {
+        self.valid = self.iter.valid()?;
         if self.valid {
             self.ver = Some(self.iter.value().version);
             self.is_next_sync = self.iter.is_next_sync();
         }
+        Ok(())
     }
 
     #[maybe_async::both]
     #[inline]
-    async fn next(&mut self) {
+    async fn next(&mut self) -> Result<()> {
         self.iter.next().await;
-        self.reset();
+        self.reset()
     }
 
     // To make `HeapNode` be able to use with `next!`.
@@ -262,6 +263,7 @@ pub struct AsyncMergeIterator<'a> {
     len: usize,
     reverse: bool,
     is_always_sync: bool,
+    err: Option<Error>,
 }
 
 impl<'a> AsyncMergeIterator<'a> {
@@ -272,6 +274,7 @@ impl<'a> AsyncMergeIterator<'a> {
             len: 0,
             reverse,
             is_always_sync,
+            err: None,
         }
     }
 
@@ -370,7 +373,9 @@ impl Iterator for AsyncMergeIterator<'_> {
                     && (!self.reverse && key >= last_key || self.reverse && key <= last_key)
             );
             if i == 0 || key == last_key {
-                next!(self.heap[i]).await;
+                if let Err(err) = next!(self.heap[i]).await {
+                    self.err = Some(err);
+                }
                 if self.heap[i].valid {
                     self.down(i);
                 } else {
@@ -411,6 +416,7 @@ impl Iterator for AsyncMergeIterator<'_> {
 
     #[maybe_async]
     async fn rewind(&mut self) {
+        self.err = None;
         for n in self.heap.iter_mut() {
             #[allow(clippy::if_same_then_else)]
             if self.is_always_sync {
@@ -418,13 +424,17 @@ impl Iterator for AsyncMergeIterator<'_> {
             } else {
                 n.iter.rewind().await;
             }
-            n.reset()
+            if let Err(err) = n.reset() {
+                self.err = Some(err);
+                return;
+            }
         }
         self.init_heap();
     }
 
     #[maybe_async]
     async fn seek(&mut self, key: InnerKey<'_>) {
+        self.err = None;
         for n in self.heap.iter_mut() {
             #[allow(clippy::if_same_then_else)]
             if self.is_always_sync {
@@ -432,7 +442,10 @@ impl Iterator for AsyncMergeIterator<'_> {
             } else {
                 n.iter.seek(key).await;
             }
-            n.reset();
+            if let Err(err) = n.reset() {
+                self.err = Some(err);
+                return;
+            }
         }
         self.init_heap();
     }
@@ -445,8 +458,11 @@ impl Iterator for AsyncMergeIterator<'_> {
         self.heap[0].iter.value()
     }
 
-    fn valid(&self) -> bool {
-        self.len > 0
+    fn valid(&self) -> Result<bool> {
+        if let Some(err) = &self.err {
+            return Err(err.clone());
+        }
+        Ok(self.len > 0)
     }
 
     #[cfg(debug_assertions)]

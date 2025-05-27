@@ -7,7 +7,7 @@ use crate::{
     table::{
         search,
         sstable::{SsTable, TableIterator},
-        InnerKey, Iterator, Value,
+        table, Error, InnerKey, Iterator, Value,
     },
     LevelHandler,
 };
@@ -24,6 +24,8 @@ pub(crate) struct ConcatIterator {
     reversed: bool,
     fill_cache: bool,
     is_tables_sync: bool,
+
+    err: Option<Error>,
 }
 
 impl fmt::Debug for ConcatIterator {
@@ -32,6 +34,7 @@ impl fmt::Debug for ConcatIterator {
             .field("idx", &self.idx)
             .field("iter", &self.iter)
             .field("reversed", &self.reversed)
+            .field("err", &self.err)
             .finish()
     }
 }
@@ -46,6 +49,7 @@ impl ConcatIterator {
             reversed,
             fill_cache,
             is_tables_sync,
+            err: None,
         }
     }
 
@@ -59,6 +63,7 @@ impl ConcatIterator {
             reversed,
             fill_cache,
             is_tables_sync,
+            err: None,
         }
     }
 
@@ -88,6 +93,18 @@ impl ConcatIterator {
     }
 }
 
+macro_rules! try_valid {
+    ($self:expr, $e:expr) => {{
+        match $e {
+            Ok(f) => f,
+            Err(err) => {
+                $self.err = Some(err);
+                return;
+            }
+        }
+    }};
+}
+
 #[maybe_async::async_trait]
 impl Iterator for ConcatIterator {
     #[maybe_async]
@@ -97,7 +114,7 @@ impl Iterator for ConcatIterator {
         }
         if let Some(iter) = &mut self.iter {
             next!(iter).await;
-            if iter.valid() {
+            if try_valid!(self, iter.valid()) {
                 return;
             }
         }
@@ -111,7 +128,7 @@ impl Iterator for ConcatIterator {
                 None => return,
                 Some(iter) => {
                     iter.rewind().await;
-                    if iter.valid() {
+                    if try_valid!(self, iter.valid()) {
                         return;
                     }
                 }
@@ -143,6 +160,7 @@ impl Iterator for ConcatIterator {
 
     #[maybe_async]
     async fn rewind(&mut self) {
+        self.err = None;
         if self.num_tables() == 0 {
             return;
         }
@@ -157,6 +175,7 @@ impl Iterator for ConcatIterator {
     #[maybe_async]
     async fn seek(&mut self, key: InnerKey<'_>) {
         use std::cmp::Ordering::*;
+        self.err = None;
         let idx = if !self.reversed {
             search(self.num_tables(), |idx| {
                 self.get_table(idx).biggest().cmp(&key) != Less
@@ -182,11 +201,11 @@ impl Iterator for ConcatIterator {
         self.iter.as_ref().unwrap().value()
     }
 
-    fn valid(&self) -> bool {
-        match &self.iter {
-            Some(x) => x.valid(),
+    fn valid(&self) -> table::Result<bool> {
+        Ok(match &self.iter {
+            Some(x) => x.valid()?,
             None => false,
-        }
+        })
     }
 
     #[cfg(debug_assertions)]
@@ -232,7 +251,7 @@ mod tests {
         let tables = vec![t];
         let mut it = ConcatIterator::new_with_tables(tables, false, true);
         it.rewind().await;
-        assert_eq!(it.valid(), true);
+        assert_eq!(it.valid().unwrap(), true);
         assert_eq!(it.key().deref(), "k1".as_bytes());
         let v = it.value();
         assert_eq!(v.get_value(), "a1".as_bytes());
@@ -247,9 +266,9 @@ mod tests {
         {
             let mut it = ConcatIterator::new_with_tables(tables.clone(), false, true);
             it.rewind().await;
-            assert_eq!(it.valid(), true);
+            assert_eq!(it.valid().unwrap(), true);
             let mut cnt = 0;
-            while it.valid() {
+            while it.valid().unwrap() {
                 let v = it.value();
                 assert_eq!(v.get_value(), get_test_value(cnt % 10000).as_bytes());
                 cnt += 1;
@@ -270,7 +289,7 @@ mod tests {
             assert_eq!(it.value().get_value(), get_test_value(0).as_bytes());
 
             it.seek(InnerKey::from_inner_buf("keyd".as_bytes())).await;
-            assert_eq!(it.valid(), false);
+            assert_eq!(it.valid().unwrap(), false);
 
             it.seek(InnerKey::from_inner_buf("keyb9999b".as_bytes()))
                 .await;
@@ -280,9 +299,9 @@ mod tests {
         {
             let mut it = ConcatIterator::new_with_tables(tables, true, true);
             it.rewind().await;
-            assert_eq!(it.valid(), true);
+            assert_eq!(it.valid().unwrap(), true);
             let mut cnt = 0;
-            while it.valid() {
+            while it.valid().unwrap() {
                 let v = it.value();
                 assert_eq!(
                     v.get_value(),
@@ -294,7 +313,7 @@ mod tests {
             assert_eq!(cnt, 30000);
 
             it.seek(InnerKey::from_inner_buf("a".as_bytes())).await;
-            assert_eq!(it.valid(), false);
+            assert_eq!(it.valid().unwrap(), false);
 
             it.seek(InnerKey::from_inner_buf("keyb".as_bytes())).await;
             assert_eq!(it.key().deref(), "keya9999".as_bytes());
@@ -473,13 +492,13 @@ mod tests {
             let k = it.key();
             let v = it.value();
 
-            prop_assert!(it.valid());
+            prop_assert!(it.valid().unwrap());
             prop_assert_eq!(k, InnerKey::from_inner_buf(ref_key.as_bytes()));
             prop_assert_eq!(v.get_value(), ref_val.as_bytes());
 
             next!(it).await;
         }
-        prop_assert!(!it.valid(), "{:?}", it);
+        prop_assert!(!it.valid().unwrap(), "{:?}", it);
         Ok(())
     }
 
@@ -504,7 +523,7 @@ mod tests {
             let k = it.key();
             let v = it.value();
 
-            prop_assert!(it.valid());
+            prop_assert!(it.valid().unwrap());
             prop_assert_eq!(k, InnerKey::from_inner_buf(ref_key.as_bytes()));
             prop_assert_eq!(v.get_value(), ref_val.as_bytes());
             total_vers += 1;
@@ -522,7 +541,7 @@ mod tests {
 
             next!(it).await;
         }
-        prop_assert!(!it.valid(), "{:?}", it);
+        prop_assert!(!it.valid().unwrap(), "{:?}", it);
 
         if let Some(expect_total_vers) = expect_total_vers {
             prop_assert_eq!(expect_total_vers, total_vers);
@@ -543,7 +562,7 @@ mod tests {
         } else {
             ref_pos > 0
         };
-        prop_assert_eq!(it.valid(), expect_valid);
+        prop_assert_eq!(it.valid().unwrap(), expect_valid);
         Ok(())
     }
 }

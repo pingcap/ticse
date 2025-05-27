@@ -1329,7 +1329,7 @@ impl<'a> PeerMsgHandler<'a> {
         iter.rewind();
         let mut i = 0;
         let mut keys = vec![];
-        while iter.valid() {
+        while iter.valid().expect("valid") {
             if i > 0 && i % split_keys == 0 {
                 keys.push(Key::from_raw(iter.key()).into_encoded());
             }

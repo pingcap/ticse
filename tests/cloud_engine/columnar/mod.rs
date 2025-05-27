@@ -652,7 +652,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
     let mut iter = snap_access.new_iterator(WRITE_CF, false, true, Some(start_ts), false);
     iter.rewind();
     let mut i = 0;
-    while iter.valid() {
+    while iter.valid().unwrap() {
         assert_eq!(iter.key(), &gen_row_key(keyspace_id, table_id, i));
         assert_eq!(iter.val(), &gen_row_val(&eval_ctx, i));
         iter.next();

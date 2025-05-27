@@ -14,6 +14,10 @@ pub enum Error {
     PdClientError(#[from] pd_client::Error),
     #[error("hyper error {0}")]
     HyperError(#[from] hyper::Error),
+    #[error("{0}")]
+    KvError(#[from] kvengine::Error),
+    #[error("{0}")]
+    KvTableError(#[from] kvengine::table::Error),
     #[error("other error {0}")]
     OtherError(String),
 }

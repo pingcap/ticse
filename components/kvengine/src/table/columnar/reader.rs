@@ -1773,7 +1773,7 @@ impl ColumnarReader for ColumnarRowTableReader {
 
     async fn read(&mut self, block: &mut Block, limit: usize) -> table::Result<usize> {
         let mut read_rows = 0;
-        while self.iter.valid() && read_rows < limit {
+        while self.iter.valid()? && read_rows < limit {
             let key = self.iter.key();
             if !key.starts_with(&self.prefix) {
                 break;

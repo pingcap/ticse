@@ -32,6 +32,9 @@ pub enum ErrorInner {
     Kv(#[from] crate::storage::kv::Error),
 
     #[error("{0}")]
+    KvEngine(#[from] kvengine::Error),
+
+    #[error("{0}")]
     Io(#[from] io::Error),
 
     #[error("{0}")]
@@ -173,6 +176,7 @@ impl ErrorInner {
     pub fn maybe_clone(&self) -> Option<ErrorInner> {
         match self {
             ErrorInner::Kv(e) => e.maybe_clone().map(ErrorInner::Kv),
+            ErrorInner::KvEngine(_) => None,
             ErrorInner::Codec(e) => e.maybe_clone().map(ErrorInner::Codec),
             ErrorInner::KeyIsLocked(info) => Some(ErrorInner::KeyIsLocked(info.clone())),
             ErrorInner::BadFormat(e) => e.maybe_clone().map(ErrorInner::BadFormat),
@@ -376,6 +380,7 @@ impl ErrorCodeExt for Error {
     fn error_code(&self) -> ErrorCode {
         match self.0.as_ref() {
             ErrorInner::Kv(e) => e.error_code(),
+            ErrorInner::KvEngine(_) => error_code::storage::KV_ENGINE,
             ErrorInner::Io(_) => error_code::storage::IO,
             ErrorInner::Codec(e) => e.error_code(),
             ErrorInner::KeyIsLocked(_) => error_code::storage::KEY_IS_LOCKED,

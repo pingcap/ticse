@@ -155,7 +155,7 @@ impl table::Iterator for EntriesIterator {
         Value::decode(&self.entries[self.idx].val)
     }
 
-    fn valid(&self) -> bool {
-        self.idx < self.entries.len()
+    fn valid(&self) -> table::Result<bool> {
+        Ok(self.idx < self.entries.len())
     }
 }

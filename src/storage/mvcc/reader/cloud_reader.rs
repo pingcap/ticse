@@ -67,7 +67,7 @@ impl CloudReader {
         data_iter
             .set_range(Bytes::from(raw_key), Bytes::from(next_key))
             .await;
-        while data_iter.valid() {
+        while data_iter.valid()? {
             debug_assert!(!kvengine::table::is_deleted(data_iter.meta()));
             // TODO: remove this check, iterator should not return deleted records.
             if kvengine::table::is_deleted(data_iter.meta()) {
@@ -239,7 +239,7 @@ impl CloudReader {
         if lock_iter.set_range(lower_bound, upper_bound) {
             self.statistics.lock.seek += 1;
         }
-        while lock_iter.valid() {
+        while lock_iter.valid()? {
             let key = Key::from_raw(lock_iter.key());
             if let Some(end) = end {
                 if key >= *end {
@@ -288,7 +288,7 @@ impl CloudReader {
             .snapshot
             .new_iterator(WRITE_CF, false, true, None, self.fill_cache);
         it.rewind();
-        while it.valid() {
+        while it.valid()? {
             debug_assert!(!kvengine::table::is_deleted(it.meta()));
             // TODO: remove this check, iterator should not return deleted records.
             if kvengine::table::is_deleted(it.meta()) {
@@ -311,7 +311,7 @@ impl CloudReader {
             .snapshot
             .new_iterator(EXTRA_CF, false, false, None, true);
         extra_iter.seek(&raw_key);
-        while extra_iter.valid() {
+        while extra_iter.valid().expect("valid") {
             if !extra_iter.key().starts_with(&raw_key) {
                 break;
             }

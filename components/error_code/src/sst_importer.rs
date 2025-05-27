@@ -14,6 +14,7 @@ define_error_codes!(
     INVALID_SST_PATH => ("InvalidSstPath", "",""),
     INVALID_CHUNK => ("InvalidChunk", "", ""),
     ENGINE => ("Engine", "", ""),
+    KV_ENGINE => ("KvEngine", "", ""),
     CANNOT_READ_EXTERNAL_STORAGE => ("CannotReadExternalStorage", "", ""),
     WRONG_KEY_PREFIX => ("WrongKeyPrefix", "", ""),
     BAD_FORMAT => ("BadFormat", "", ""),

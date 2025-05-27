@@ -418,13 +418,13 @@ pub async fn has_data_in_range<S: Snapshot>(
             .new_iterator(WRITE_CF, false, false, Some(u64::MAX), true)
             .await;
         iter.seek(&raw_left).await;
-        if iter.valid() && iter.key() < raw_right.as_slice() {
+        if iter.valid()? && iter.key() < raw_right.as_slice() {
             return Ok(true);
         }
         let mut extra_iter = snap.new_iterator(EXTRA_CF, false, false, Some(u64::MAX), true);
         extra_iter.seek(&raw_left);
         raw_right.put_u64(u64::MAX);
-        return Ok(extra_iter.valid() && extra_iter.key() < raw_right.as_slice());
+        return Ok(extra_iter.valid()? && extra_iter.key() < raw_right.as_slice());
     }
     let mut cursor = CursorBuilder::new(&snapshot, cf)
         .range(None, Some(right.clone()))

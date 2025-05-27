@@ -106,7 +106,7 @@ impl SsTable {
         mut key_hash: u64,
         out_val_owner: &mut Vec<u8>,
         level: usize,
-    ) -> table::Value {
+    ) -> Result<table::Value> {
         // For small value on level 3, load the filter is not cost-effective.
         // TODO: avoid build filter on level 3 small value table.
         let small_value = self.kv_size < self.entries as u64 * SMALL_VALUE_SIZE;
@@ -115,24 +115,24 @@ impl SsTable {
         if self.filter_size() > 0 && !skip_filter {
             let filter = self.get_filter();
             if !filter.contains(&key_hash) {
-                return table::Value::new();
+                return Ok(table::Value::new());
             }
         }
         let mut it = self.new_iterator(false, true);
         it.seek(key).await;
-        if !it.valid() || key != it.key() {
-            return table::Value::new();
+        if !it.valid()? || key != it.key() {
+            return Ok(table::Value::new());
         }
         while it.value().version > version {
             if !next_version!(it).await {
-                return table::Value::new();
+                return Ok(table::Value::new());
             }
         }
         // Reconstruct the value to avoid the lifetime issue.
         let val = it.value();
         out_val_owner.resize(val.encoded_size(), 0);
         val.encode(out_val_owner.as_mut_slice());
-        Value::decode(out_val_owner.as_slice())
+        Ok(Value::decode(out_val_owner.as_slice()))
     }
 
     fn maybe_update_key_hash(&self, key: InnerKey<'_>, key_hash: &mut u64) {
@@ -144,43 +144,43 @@ impl SsTable {
     }
 
     #[maybe_async::both]
-    async fn check_overlap_by_seek(&self, data_bound: DataBound<'_>) -> bool {
+    async fn check_overlap_by_seek(&self, data_bound: DataBound<'_>) -> Result<bool> {
         let mut it = self.new_iterator(false, true);
         it.seek(data_bound.lower_bound).await;
-        if !it.valid() {
-            return it.error().is_some();
+        if !it.valid()? {
+            return Ok(it.is_eof());
         }
-        !data_bound.less_than_key(it.key())
+        Ok(!data_bound.less_than_key(it.key()))
     }
 
     #[maybe_async::both]
-    pub async fn has_overlap(&self, data_bound: DataBound<'_>) -> bool {
+    pub async fn has_overlap(&self, data_bound: DataBound<'_>) -> Result<bool> {
         if !self.data_bound().overlap_bound(data_bound) {
-            return false;
+            return Ok(false);
         }
         self.check_overlap_by_seek(data_bound).await
     }
 
     /// Used when seek on async tables is expensive and strictly overlapped is
     /// not necessary.
-    pub fn has_overlap_loose(&self, data_bound: DataBound<'_>) -> bool {
+    pub fn has_overlap_loose(&self, data_bound: DataBound<'_>) -> Result<bool> {
         if !self.data_bound().overlap_bound(data_bound) {
-            return false;
+            return Ok(false);
         }
-        !self.is_sync() || self.check_overlap_by_seek(data_bound)
+        Ok(!self.is_sync() || self.check_overlap_by_seek(data_bound)?)
     }
 
     #[maybe_async::both]
     pub async fn has_any_overlap<'a>(
         &self,
         bounds: impl std::iter::Iterator<Item = DataBound<'a>>,
-    ) -> bool {
+    ) -> Result<bool> {
         for bound in bounds {
-            if self.has_overlap(bound).await {
-                return true;
+            if self.has_overlap(bound).await? {
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 
     #[maybe_async::both]
@@ -191,17 +191,17 @@ impl SsTable {
         key_hash: u64,
         out_val_owner: &mut Vec<u8>,
         level: usize,
-    ) -> table::Value {
+    ) -> Result<table::Value> {
         if self.max_ts < version {
-            return table::Value::new();
+            return Ok(table::Value::new());
         }
         let val = self
             .get(key, u64::MAX, key_hash, out_val_owner, level)
-            .await;
+            .await?;
         if val.version >= version {
-            return val;
+            return Ok(val);
         }
-        table::Value::new()
+        Ok(table::Value::new())
     }
 
     pub(crate) fn clone_smallest(&self) -> Bytes {
@@ -1218,7 +1218,7 @@ mod tests {
             let mut it = t.new_iterator(false, true);
             let mut count = 0;
             it.rewind().await;
-            while it.valid() {
+            while it.valid().unwrap() {
                 let k = it.key();
                 assert_eq!(k.deref(), get_test_key("key", count).as_bytes());
                 let v = it.value();
@@ -1244,7 +1244,8 @@ mod tests {
                     &mut owned_v,
                     1,
                 )
-                .await;
+                .await
+                .unwrap();
             assert!(!v.is_empty())
         }
         for i in 8000..10000 {
@@ -1259,7 +1260,8 @@ mod tests {
                     &mut owned_v,
                     1,
                 )
-                .await;
+                .await
+                .unwrap();
             assert!(v.is_empty())
         }
     }
@@ -1271,7 +1273,7 @@ mod tests {
             let (t, _) = create_sst_table("key", *n).await;
             let mut it = t.new_iterator(false, true);
             it.rewind().await;
-            assert!(it.valid());
+            assert!(it.valid().unwrap());
             let v = it.value();
             assert_eq!(v.get_value(), get_test_value(0).as_bytes());
             assert_eq!(v.user_meta(), &[0u8]);
@@ -1300,13 +1302,13 @@ mod tests {
             let (t, _) = create_sst_table("key", n).await;
             let mut it = t.new_iterator(true, true);
             it.rewind().await;
-            assert!(it.valid());
+            assert!(it.valid().unwrap());
             let v = it.value();
             assert_eq!(v.get_value(), get_test_value(n - 1).as_bytes());
             assert!(!v.is_blob_ref());
             assert_eq!(v.user_meta(), &[0u8]);
             next!(it).await;
-            assert!(it.valid());
+            assert!(it.valid().unwrap());
             let v = it.value();
             assert_eq!(v.get_value(), get_test_value(n - 2).as_bytes());
             assert!(!v.is_blob_ref());
@@ -1330,10 +1332,10 @@ mod tests {
         for td in test_datas {
             it.seek(InnerKey::from_inner_buf(td.input.as_bytes())).await;
             if !td.valid {
-                assert!(!it.valid());
+                assert!(!it.valid().unwrap());
                 continue;
             }
-            assert!(it.valid());
+            assert!(it.valid().unwrap());
             assert_eq!(it.key().deref(), td.output.as_bytes());
         }
     }
@@ -1354,10 +1356,10 @@ mod tests {
         for td in test_datas {
             it.seek(InnerKey::from_inner_buf(td.input.as_bytes())).await;
             if !td.valid {
-                assert!(!it.valid());
+                assert!(!it.valid().unwrap());
                 continue;
             }
-            assert!(it.valid());
+            assert!(it.valid().unwrap());
             assert_eq!(it.key().deref(), td.output.as_bytes());
         }
     }
@@ -1370,8 +1372,8 @@ mod tests {
             let mut it = t.new_iterator(false, true);
             let mut count = 0;
             it.rewind().await;
-            assert!(it.valid());
-            while it.valid() {
+            assert!(it.valid().unwrap());
+            while it.valid().unwrap() {
                 let k = it.key();
                 assert_eq!(k.deref(), get_test_key("key", count).as_bytes());
                 let v = it.value();
@@ -1390,17 +1392,17 @@ mod tests {
             let (t, _) = create_sst_table("key", n).await;
             let mut it = t.new_iterator(true, true);
             it.seek(InnerKey::from_inner_buf("zzzzzz".as_bytes())).await; // Seek to end, an invalid element.
-            assert!(it.valid());
+            assert!(it.valid().unwrap());
             it.rewind().await;
             for i in (0..n).rev() {
-                assert!(it.valid());
+                assert!(it.valid().unwrap());
                 let v = it.value();
                 assert_eq!(v.get_value(), get_test_value(i).as_bytes());
                 assert!(!v.is_blob_ref());
                 next!(it).await;
             }
             next!(it).await;
-            assert!(!it.valid());
+            assert!(!it.valid().unwrap());
         }
     }
 
@@ -1411,7 +1413,7 @@ mod tests {
         let mut kid = 1010_usize;
         let seek = get_test_key("key", kid);
         it.seek(InnerKey::from_inner_buf(seek.as_bytes())).await;
-        while it.valid() {
+        while it.valid().unwrap() {
             assert_eq!(it.key().deref(), get_test_key("key", kid).as_bytes());
             kid += 1;
             next!(it).await;
@@ -1422,11 +1424,11 @@ mod tests {
             get_test_key("key", 99999).as_bytes(),
         ))
         .await;
-        assert!(!it.valid());
+        assert!(!it.valid().unwrap());
 
         it.seek(InnerKey::from_inner_buf(get_test_key("kex", 0).as_bytes()))
             .await;
-        assert!(it.valid());
+        assert!(it.valid().unwrap());
         assert_eq!(it.key().deref(), get_test_key("key", 0).as_bytes());
     }
 
@@ -1436,31 +1438,31 @@ mod tests {
         let seek = get_test_key("key", 1010);
         let mut it = t.new_iterator(false, true);
         it.seek(InnerKey::from_inner_buf(seek.as_bytes())).await;
-        assert!(it.valid());
+        assert!(it.valid().unwrap());
         assert_eq!(it.key().deref(), seek.as_bytes());
 
         it.set_reversed(true);
         next!(it).await;
         next!(it).await;
-        assert!(it.valid());
+        assert!(it.valid().unwrap());
         assert_eq!(it.key().deref(), get_test_key("key", 1008).as_bytes());
 
         it.set_reversed(false);
         next!(it).await;
         next!(it).await;
-        assert_eq!(it.valid(), true);
+        assert_eq!(it.valid().unwrap(), true);
         assert_eq!(it.key().deref(), get_test_key("key", 1010).as_bytes());
 
         it.seek(InnerKey::from_inner_buf(
             get_test_key("key", 2000).as_bytes(),
         ))
         .await;
-        assert_eq!(it.valid(), true);
+        assert_eq!(it.valid().unwrap(), true);
         assert_eq!(it.key().deref(), get_test_key("key", 2000).as_bytes());
 
         it.set_reversed(true);
         next!(it).await;
-        assert_eq!(it.valid(), true);
+        assert_eq!(it.valid().unwrap(), true);
         assert_eq!(it.key().deref(), get_test_key("key", 1999).as_bytes());
 
         it.set_reversed(false);
@@ -1477,7 +1479,7 @@ mod tests {
         let mut it_cnt = 0;
         let mut last_key = BytesMut::new();
         it.rewind().await;
-        while it.valid() {
+        while it.valid().unwrap() {
             if !last_key.is_empty() {
                 assert!(last_key < it.key().deref());
             }
@@ -1504,7 +1506,8 @@ mod tests {
                     &mut owned_v,
                     1,
                 )
-                .await;
+                .await
+                .unwrap();
             if !val.is_empty() {
                 assert!(val.version <= ver);
             }
@@ -1512,7 +1515,7 @@ mod tests {
         let mut rev_it = t.new_iterator(true, true);
         last_key.truncate(0);
         rev_it.rewind().await;
-        while rev_it.valid() {
+        while rev_it.valid().unwrap() {
             if !last_key.is_empty() {
                 assert!(last_key > rev_it.key().deref());
             }
@@ -1524,7 +1527,7 @@ mod tests {
             let k = get_test_key("key", r.gen_range(0..num));
             // reverse iterator never seek to the same key with smaller version.
             rev_it.seek(InnerKey::from_inner_buf(k.as_bytes())).await;
-            if !rev_it.valid() {
+            if !rev_it.valid().unwrap() {
                 continue;
             }
             assert_eq!(rev_it.value().version, 9);
@@ -1539,7 +1542,7 @@ mod tests {
             let mut it = t.new_iterator(false, true);
             let mut cnt = 0;
             it.rewind().await;
-            while it.valid() {
+            while it.valid().unwrap() {
                 let v = it.value();
                 assert_eq!(v.get_value(), get_test_value(cnt).as_bytes());
                 assert!(!v.is_blob_ref());
@@ -1552,7 +1555,7 @@ mod tests {
             let mut it = t.new_iterator(true, true);
             let mut cnt = 0;
             it.rewind().await;
-            while it.valid() {
+            while it.valid().unwrap() {
                 let v = it.value();
                 assert_eq!(v.get_value(), get_test_value(10000 - 1 - cnt).as_bytes());
                 assert!(!v.is_blob_ref());
@@ -1581,12 +1584,12 @@ mod tests {
 
         for (k, _) in kvs {
             it.seek(InnerKey::from_inner_buf(k.as_bytes())).await;
-            assert!(it.valid());
+            assert!(it.valid().unwrap());
             next_version!(it).await;
             next_version!(it).await; // Reach the second version in old block.
 
             it.seek(InnerKey::from_inner_buf(k.as_bytes())).await;
-            assert!(it.valid());
+            assert!(it.valid().unwrap());
             // If old block iterator is not reset, it will point to the second version and
             // panic for version not match.
             next_version!(it).await;
@@ -1652,7 +1655,7 @@ mod tests {
                 upper_bound,
                 upper_inclusive,
             };
-            let has_overlap = t.has_overlap(data_bound).await;
+            let has_overlap = t.has_overlap(data_bound).await.unwrap();
             assert_eq!(
                 has_overlap, expected,
                 "case: {} {} {} {}",
@@ -1690,14 +1693,14 @@ mod tests {
                 upper_inclusive,
             };
 
-            let has_overlap = t_sync.has_overlap_loose(data_bound);
+            let has_overlap = t_sync.has_overlap_loose(data_bound).unwrap();
             assert_eq!(
                 has_overlap, sync_expected,
                 "sync case: {} {} {} {}",
                 lower, upper, upper_inclusive, sync_expected
             );
 
-            let has_overlap = t_async.has_overlap_loose(data_bound);
+            let has_overlap = t_async.has_overlap_loose(data_bound).unwrap();
             assert_eq!(
                 has_overlap, async_expected,
                 "async case: {} {} {} {}",

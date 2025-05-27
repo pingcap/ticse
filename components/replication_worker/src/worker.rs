@@ -435,7 +435,7 @@ impl ReplicationWorker {
         // scan locks for resolver to track.
         let mut lock_iter = snap_access.new_iterator(LOCK_CF, false, false, None, false);
         lock_iter.set_range(start_key.clone().into(), end_key.clone().into());
-        while lock_iter.valid() {
+        while lock_iter.valid()? {
             let mut event_row = EventRow::new();
             let lock_key = lock_iter.key();
             event_row.set_key(lock_key[keyspace_prefix_len..].to_vec());
@@ -476,7 +476,7 @@ impl ReplicationWorker {
         let mut write_iter = snap_access.new_delta_write_iterator(checkpoint_ts);
         write_iter.seek(InnerKey::from_outer_key(&start_key));
         let inner_end_key = InnerKey::from_outer_end_key(&end_key);
-        while write_iter.valid() {
+        while write_iter.valid()? {
             let key = write_iter.key();
             if key >= inner_end_key {
                 info!("delta break on {:?}", inner_end_key);

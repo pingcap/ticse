@@ -380,6 +380,7 @@ impl SnapAccessCore {
             blob_prefetcher: None,
             data,
             range: None,
+            err: None,
         }
     }
 
@@ -412,6 +413,7 @@ impl SnapAccessCore {
             blob_prefetcher,
             data,
             range: None,
+            err: None,
         }
     }
 
@@ -435,6 +437,7 @@ impl SnapAccessCore {
             blob_prefetcher: None,
             data,
             range: None,
+            err: None,
         }
     }
 
@@ -557,7 +560,9 @@ impl SnapAccessCore {
                 if inner_key < tbl.smallest() || tbl.biggest() < inner_key {
                     continue;
                 }
-                let v = tbl.get(inner_key, version, key_hash, out_val_owner, 0);
+                let v = tbl
+                    .get(inner_key, version, key_hash, out_val_owner, 0)
+                    .expect("valid");
                 path.l0 = path.l0.saturating_add(1);
                 if v.is_valid() {
                     return v;
@@ -568,9 +573,12 @@ impl SnapAccessCore {
         for lh in &scf.levels {
             #[allow(clippy::if_same_then_else)]
             let v = if cf == WRITE_CF {
-                lh.get(inner_key, version, key_hash, out_val_owner).await
+                lh.get(inner_key, version, key_hash, out_val_owner)
+                    .await
+                    .expect("valid")
             } else {
                 lh.get(inner_key, version, key_hash, out_val_owner)
+                    .expect("valid")
             };
             path.ln += 1;
             if v.is_valid() {
@@ -806,7 +814,9 @@ impl SnapAccessCore {
             }
             let l0_cf = l0_cf.as_ref().unwrap();
             let mut owned_val = vec![];
-            let val = l0_cf.get(key, u64::MAX, key_hash, &mut owned_val, 0);
+            let val = l0_cf
+                .get(key, u64::MAX, key_hash, &mut owned_val, 0)
+                .expect("valid");
             if val.is_valid() {
                 return !val.is_deleted();
             }
@@ -814,7 +824,9 @@ impl SnapAccessCore {
         for l in self.data.get_cf(cf).levels.as_slice() {
             if let Some(tbl) = l.get_table(key) {
                 let mut owned_val = vec![];
-                let val = tbl.get(key, u64::MAX, key_hash, &mut owned_val, l.level);
+                let val = tbl
+                    .get(key, u64::MAX, key_hash, &mut owned_val, l.level)
+                    .expect("valid");
                 if val.is_valid() {
                     return !val.is_deleted();
                 }
@@ -1024,12 +1036,13 @@ impl SnapAccessCore {
             blob_prefetcher: None,
             data,
             range: None,
+            err: None,
         };
 
         let mut rows = vec![];
         for (range_start, range_end) in ranges {
             mem_iterator.seek(range_start.chunk());
-            while mem_iterator.valid() {
+            while mem_iterator.valid().expect("valid") {
                 let key = mem_iterator.key();
                 if key >= range_end.chunk() {
                     break;
@@ -1134,7 +1147,9 @@ impl SnapAccessCore {
         }
         for l0 in &self.data.l0_tbls {
             if let Some(tbl) = &l0.get_cf(cf) {
-                let v = tbl.get_newer(inner_key, version, key_hash, out_val_owner, 0);
+                let v = tbl
+                    .get_newer(inner_key, version, key_hash, out_val_owner, 0)
+                    .expect("valid");
                 if v.is_valid() {
                     return v;
                 }
@@ -1144,7 +1159,8 @@ impl SnapAccessCore {
         for lh in &scf.levels {
             let v = lh
                 .get_newer(inner_key, version, key_hash, out_val_owner)
-                .await;
+                .await
+                .expect("valid");
             if v.is_valid() {
                 return v;
             }
@@ -1177,7 +1193,7 @@ impl SnapAccessCore {
             .new_iterator(WRITE_CF, false, false, Some(u64::MAX), true)
             .await;
         it.seek(prefix).await;
-        if !it.valid() {
+        if !it.valid().expect("valid") {
             return false;
         }
         it.key().starts_with(prefix)
@@ -1234,7 +1250,7 @@ impl SnapAccessCore {
             other_lock_txn_files.retain(|f| f.start_ts() != txn_file.start_ts());
             let mut txn_file_iter = TxnFileIterator::new(txn_file.clone(), false);
             txn_file_iter.rewind();
-            while txn_file_iter.valid() {
+            while txn_file_iter.valid().expect("valid") {
                 let mut val = vec![];
                 let txn_file_key = txn_file_iter.key();
                 let version = self.get_mem_table_version();
@@ -1263,7 +1279,7 @@ impl SnapAccessCore {
         let mut upper_bound_buf = vec![];
         let upper_bound = self.get_upper_bound(&mut upper_bound_buf, txn_file);
         let mut outer_val_buf = vec![];
-        while lock_iter.valid() {
+        while lock_iter.valid().expect("valid") {
             if lock_iter.key() >= upper_bound {
                 return None;
             }
@@ -1302,7 +1318,7 @@ impl SnapAccessCore {
         let mut upper_bound_buf = vec![];
         let upper_bound = self.get_upper_bound(&mut upper_bound_buf, txn_file);
         let mut outer_val_buf = vec![];
-        while write_iter.valid() {
+        while write_iter.valid().expect("valid") {
             if write_iter.key() >= upper_bound {
                 return None;
             }
@@ -1597,11 +1613,36 @@ pub struct Iterator {
     blob_prefetcher: Option<BlobPrefetcher>,
     data: ShardData,
     range: Option<(Bytes, Bytes)>, // [outer_lower_bound, outer_upper_bound)
+    err: Option<table::Error>,
+}
+
+macro_rules! try_valid {
+    ($self:expr, $e:expr) => {{
+        match $e {
+            Ok(f) => f,
+            Err(err) => {
+                $self.err = Some(err);
+                return;
+            }
+        }
+    }};
+    ($self:expr, $e:expr, $v:expr) => {{
+        match $e {
+            Ok(f) => f,
+            Err(err) => {
+                $self.err = Some(err);
+                return $v;
+            }
+        }
+    }};
 }
 
 impl Iterator {
-    pub fn valid(&self) -> bool {
-        self.val.is_valid()
+    pub fn valid(&self) -> Result<bool> {
+        if let Some(err) = &self.err {
+            return Err(err.clone().into());
+        }
+        Ok(self.val.is_valid())
     }
 
     pub fn key(&self) -> &[u8] {
@@ -1638,8 +1679,12 @@ impl Iterator {
 
     #[maybe_async::both]
     pub async fn next(&mut self) {
+        if self.valid().is_err() {
+            return;
+        }
+
         if self.all_versions
-            && self.valid()
+            && self.valid().unwrap()
             && next_version!(self.inner).await
             && !self.inner.value().is_deleted()
         {
@@ -1647,7 +1692,8 @@ impl Iterator {
             return;
         }
         next!(self.inner).await;
-        self.parse_item().await;
+        let res = self.parse_item().await;
+        try_valid!(self, res);
     }
 
     fn update_item(&mut self) {
@@ -1657,9 +1703,9 @@ impl Iterator {
     }
 
     #[maybe_async::both]
-    async fn parse_item(&mut self) {
-        while self.inner.valid() {
-            if self.is_inner_key_over_bound() {
+    async fn parse_item(&mut self) -> table::Result<()> {
+        while self.inner.valid()? {
+            if self.is_inner_key_over_bound()? {
                 break;
             }
             let val = self.inner.value();
@@ -1672,9 +1718,10 @@ impl Iterator {
                 continue;
             }
             self.update_item();
-            return;
+            return Ok(());
         }
         self.val = table::Value::new();
+        Ok(())
     }
 
     // seek would seek to the provided key if present. If absent, it would seek to
@@ -1682,12 +1729,14 @@ impl Iterator {
     // direction. Behavior would be reversed is iterating backwards.
     #[maybe_async::both]
     pub async fn seek(&mut self, key: &[u8]) {
+        self.err = None;
         if key.len() <= self.data.inner_key_off {
             self.inner.rewind().await;
         } else {
             self.inner.seek(InnerKey::from_outer_key(key)).await;
         }
-        self.parse_item().await;
+        let res = self.parse_item().await;
+        try_valid!(self, res);
     }
 
     // rewind would rewind the iterator cursor all the way to zero-th position,
@@ -1696,8 +1745,9 @@ impl Iterator {
     // with a seek().
     #[maybe_async::both]
     pub async fn rewind(&mut self) {
+        self.err = None;
         self.inner.rewind().await;
-        if self.inner.valid() {
+        if try_valid!(self, self.inner.valid()) {
             if self.reversed {
                 if self.inner.key() >= self.data.inner_end() {
                     self.inner.seek(self.data.inner_end()).await;
@@ -1709,7 +1759,8 @@ impl Iterator {
                 self.inner.seek(self.data.inner_start()).await
             }
         }
-        self.parse_item().await;
+        let res = self.parse_item().await;
+        try_valid!(self, res);
     }
 
     pub fn set_all_versions(&mut self, all_versions: bool) {
@@ -1729,6 +1780,7 @@ impl Iterator {
         outer_lower_bound_include: Bytes,
         outer_upper_bound_exclude: Bytes,
     ) -> bool {
+        self.err = None;
         let inner_lower_bound = InnerKey::from_outer_key(&outer_lower_bound_include);
         let inner_upper_bound = InnerKey::from_outer_end_key(&outer_upper_bound_exclude);
         let mut seeked = false;
@@ -1736,7 +1788,7 @@ impl Iterator {
         if self.is_reset_monotonic_range(inner_lower_bound, inner_upper_bound) {
             // If inner is not valid, the iterator has reached the end, there is no more
             // data to return, we can avoid the seek.
-            if self.inner.valid() {
+            if try_valid!(self, self.inner.valid(), seeked) {
                 if self.reversed {
                     // If the new inner_upper_bound is greater than the current key, we can
                     // continue to use the current key to iterate backward, avoid the seek.
@@ -1761,7 +1813,9 @@ impl Iterator {
             // always seek if not reset monotonic range.
             if self.reversed {
                 self.inner.seek(inner_upper_bound).await;
-                if self.inner.valid() && self.inner.key() == inner_upper_bound {
+                if try_valid!(self, self.inner.valid(), seeked)
+                    && self.inner.key() == inner_upper_bound
+                {
                     next!(self.inner).await;
                 }
             } else {
@@ -1770,7 +1824,8 @@ impl Iterator {
             seeked = true;
         }
         self.range = Some((outer_lower_bound_include, outer_upper_bound_exclude));
-        self.parse_item().await;
+        let res = self.parse_item().await;
+        try_valid!(self, res, seeked);
         seeked
     }
 
@@ -1790,9 +1845,9 @@ impl Iterator {
         }
     }
 
-    pub(crate) fn is_inner_key_over_bound(&self) -> bool {
-        if let Some((outer_lower, outer_upper)) = &self.range {
-            if self.inner.valid() {
+    pub(crate) fn is_inner_key_over_bound(&self) -> table::Result<bool> {
+        Ok(if let Some((outer_lower, outer_upper)) = &self.range {
+            if self.inner.valid()? {
                 if self.reversed {
                     self.inner.key() < InnerKey::from_outer_key(outer_lower)
                 } else {
@@ -1805,7 +1860,7 @@ impl Iterator {
             self.inner.key() < self.data.inner_start()
         } else {
             self.inner.key() >= self.data.inner_end()
-        }
+        })
     }
 }
 
@@ -2276,7 +2331,7 @@ mod tests {
         let mut count = 0;
         for &(start, end) in ranges {
             iter.seek(start);
-            while iter.valid() && iter.key() < end {
+            while iter.valid().unwrap() && iter.key() < end {
                 count += 1;
                 let expect = ref_store.get_value(iter.key());
                 prop_assert!(expect.is_some(), "key: {:?}", iter.key());

@@ -264,14 +264,16 @@ impl L0TableCore {
         self.footer.version
     }
 
-    pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> bool {
+    pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> Result<bool> {
         if !self.data_bound().overlap_bound(bound) {
-            return false;
+            return Ok(false);
         }
-        self.cfs
-            .iter()
-            .filter_map(|t| t.as_ref())
-            .any(|t| t.has_overlap(bound))
+        for t in self.cfs.iter().filter_map(|t| t.as_ref()) {
+            if t.has_overlap(bound)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub fn total_blob_size(&self) -> u64 {

@@ -168,7 +168,7 @@ impl Engine {
             }
             flush.set_properties(filtered_props);
         }
-        let results = self.build_l0_tables(m, &task).await;
+        let results = self.build_l0_tables(m, &task).await?;
         if results.is_empty() {
             return Ok(cs);
         }
@@ -237,7 +237,7 @@ impl Engine {
         let mut l0_ids = HashSet::new();
         for l0 in &flush.shard_data.l0_tbls {
             if task.table_double_overbound(l0.smallest(), l0.biggest())
-                && !l0.has_data_in_bound(task.range.data_bound())
+                && !l0.has_data_in_bound(task.range.data_bound())?
             {
                 // only double overbound tables may not have any data in the shard range.
                 continue;
@@ -250,7 +250,7 @@ impl Engine {
             for lvl in &scf.levels {
                 for tbl in lvl.tables.iter() {
                     if task.table_double_overbound(tbl.smallest(), tbl.biggest())
-                        && !tbl.has_overlap_async(task.range.data_bound()).await
+                        && !tbl.has_overlap_async(task.range.data_bound()).await?
                     {
                         // only double overbound tables may not have any data in the shard range.
                         continue;
@@ -315,7 +315,7 @@ impl Engine {
         let (tx, mut rx) = unbounded_channel();
         let mut send_cnt = 0;
         for m in &flush.mem_tbls {
-            let results = self.build_l0_tables(m, &task).await;
+            let results = self.build_l0_tables(m, &task).await?;
             for (l0_create, data) in results {
                 self.persist_table(l0_create, data, tx.clone(), task.id_ver);
                 send_cnt += 1;
@@ -348,7 +348,7 @@ impl Engine {
         &self,
         m: &CfTable,
         task: &FlushTask,
-    ) -> Vec<(L0Create, Bytes)> {
+    ) -> Result<Vec<(L0Create, Bytes)>> {
         let start = task.inner_start();
         let end = task.inner_end();
         let opts = &self.opts.table_builder_options;
@@ -381,7 +381,7 @@ impl Engine {
             let mut it = m.get_cf(WRITE_CF).new_iterator(false);
             it.seek(start);
             let mut last_key = vec![];
-            while it.valid() {
+            while it.valid()? {
                 let key = it.key();
                 if key >= end {
                     break;
@@ -433,7 +433,7 @@ impl Engine {
             let rc = !CF_MANAGED[cf];
             let mut prev_key = BytesMut::new();
             it.seek(start);
-            while it.valid() {
+            while it.valid()? {
                 let key = it.key();
                 if key >= end {
                     break;
@@ -459,7 +459,7 @@ impl Engine {
             let tag = ShardTag::new(self.get_engine_id(), task.id_ver);
             info!("{} flush split to {} files", tag, l0s.len());
         }
-        l0s
+        Ok(l0s)
     }
 
     fn finish_builder_for_l0(builder: &mut Builder) -> (L0Create, Bytes) {
