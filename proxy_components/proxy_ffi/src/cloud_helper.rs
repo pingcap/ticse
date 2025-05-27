@@ -22,6 +22,7 @@ use kvengine::{
             filter::TableScanCtx, Block, ColumnarFilterReader, ColumnarMvccReader, Schema,
             SchemaBuf, SchemaFile, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
         },
+        file::FdCache,
         is_deleted,
         sstable::BlockCache,
     },
@@ -416,7 +417,10 @@ impl CloudHelper {
                     }
                 }
             }
-            Ok(Err(e)) => Err(e),
+            Ok(Err(e)) => {
+                error!("failed to get snapshot"; "err" => ?e);
+                Err(e)
+            }
             Err(e) => {
                 error!("failed to recv"; "err" => e.to_string());
                 Err(Error::Other(e.to_string()))
@@ -433,7 +437,8 @@ fn build_ia_mgr(
 ) -> IaManager {
     let options = ia.to_manager_options(data_dir.to_path_buf()).unwrap();
     let handle = runtime.handle().clone();
-    let mgr = IaManager::new(options, dfs, handle.into()).unwrap();
+    let fd_cache = FdCache::new(ia.fd_cache_capacity);
+    let mgr = IaManager::new(options, dfs, Some(fd_cache), handle.into()).unwrap();
     mgr
 }
 

@@ -29,6 +29,15 @@ pub const DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB: u64 = 512;
 pub const DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 50;
 pub const DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 1;
 
+pub const DEFAULT_FD_CACHE_CAPCITY: usize = 200000;
+
+// If the number of panic regions of a table exceeds this threshold, the table
+// will be auto blacklisted.
+pub const DEFAULT_TABLE_AUTO_BLACKLIST_THRESHOLD: u64 = 3;
+// If the number of blacklisted tables of a keyspace exceeds this threshold,
+// the keyspace will be auto blacklisted.
+pub const DEFAULT_KEYSPACE_AUTO_BLACKLIST_THRESHOLD: u64 = 4;
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -75,6 +84,10 @@ pub struct Config {
     /// remote worker.
     pub remote_coprocessor_min_blocks_size: usize,
 
+    /// Always send to remote coprocessor if the number of ranges reach this
+    /// value.
+    pub remote_coprocessor_num_ranges: usize,
+
     /// If enabled, flush large L0 file will split into multiple files.
     pub flush_split_l0: bool,
     /// If enabled, major compaction will update inner key offset from 0 to 4.
@@ -88,6 +101,20 @@ pub struct Config {
     pub read_columnar: bool,
 
     pub txn_file_worker_pool_size: Option<usize>,
+
+    /// Concurrency per core for loading dfs files.
+    pub dfs_load_concurrency_per_core: usize,
+    /// Concurrency per request (e.g. prepare change set) for loading dfs files.
+    pub dfs_load_concurrency_per_request: usize,
+
+    /// the capacity of open fd cache.
+    pub fd_cache_capacity: usize,
+
+    /// The panic regions threshold of the table to auto blacklist.
+    pub table_auto_blacklist_threshold: u64,
+
+    /// The panic tables threshold of the keyspace to auto blacklist.
+    pub keyspace_auto_blacklist_threshold: u64,
 
     pub checksum_type: ChecksumType,
 
@@ -115,12 +142,19 @@ impl Default for Config {
             compaction_request_version: DEFAULT_COMPACTION_REQUEST_VERSION,
             compaction_tombs_ratio: DEFAULT_COMPACTION_TOMBS_RATIO,
             compaction_tombs_count: DEFAULT_COMPACTION_TOMBS_COUNT,
+            table_auto_blacklist_threshold: DEFAULT_TABLE_AUTO_BLACKLIST_THRESHOLD,
+            keyspace_auto_blacklist_threshold: DEFAULT_KEYSPACE_AUTO_BLACKLIST_THRESHOLD,
             remote_worker_addr: "".to_string(),
             remote_coprocessor_addr: "".to_string(),
             remote_coprocessor_min_blocks_size: 32 * 1024 * 1024,
+            remote_coprocessor_num_ranges: 2048,
             flush_split_l0: true,
             update_inner_key_offset: false,
             txn_file_worker_pool_size: None,
+            // 8GB memory per core, 64 * 16MB files consumes 1GB at max.
+            dfs_load_concurrency_per_core: 64,
+            dfs_load_concurrency_per_request: 16,
+            fd_cache_capacity: DEFAULT_FD_CACHE_CAPCITY,
             checksum_type: ChecksumType::Crc32,
             block_cache_type: BlockCacheType::Moka,
             blob_table_build_options: Default::default(),

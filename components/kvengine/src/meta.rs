@@ -146,6 +146,44 @@ impl ShardMeta {
         }
     }
 
+    pub fn fix_table_meta_offset(&mut self, kv: &Engine) {
+        let tag = self.tag();
+        let mut to_fix_files: HashMap<&u64, &mut FileMeta> = self
+            .files
+            .iter_mut()
+            .filter(|(_, fm)| {
+                // Columnar files must have `table_meta_off` > 0.
+                fm.is_sst_file() && fm.can_use_ia() && fm.table_meta_off == 0
+            })
+            .collect();
+        if to_fix_files.is_empty() {
+            return;
+        }
+
+        info!("{} fix_table_meta_offset", tag; "files" => ?to_fix_files);
+        match kv.get_shard_with_ver(self.id, self.ver) {
+            Ok(shard) => {
+                let data = shard.get_data();
+                data.for_each_level(|_cf, lh| {
+                    for t in lh.tables.iter() {
+                        if let Some(fm) = to_fix_files.remove(&t.id()) {
+                            fm.table_meta_off = t.meta_offset();
+                        }
+                    }
+                    to_fix_files.is_empty()
+                });
+                if !to_fix_files.is_empty() {
+                    warn!("{} fix_table_meta_offset: failed to fix table meta offset", tag;
+                        "files" => ?to_fix_files);
+                }
+            }
+            Err(err) => {
+                warn!("{} fix_table_meta_offset: failed to get shard", tag;
+                    "err" => ?err, "files" => ?to_fix_files);
+            }
+        }
+    }
+
     pub fn tag(&self) -> ShardTag {
         ShardTag::new(self.engine_id, IdVer::new(self.id, self.ver))
     }
@@ -325,24 +363,6 @@ impl ShardMeta {
                         .merge_prefix(prefix)
                         .marshal(),
                 );
-            } else if cs.get_property_key() == TRUNCATE_TS_KEY {
-                let truncate_ts = TruncateTs::unmarshal(cs.get_property_value());
-                match self.get_property(TRUNCATE_TS_KEY) {
-                    Some(v) => {
-                        let cur_truncate_ts = if v.is_empty() {
-                            None
-                        } else {
-                            Some(TruncateTs::unmarshal(v.chunk()))
-                        };
-                        if need_update_truncate_ts(cur_truncate_ts, truncate_ts) {
-                            self.properties
-                                .set(cs.get_property_key(), cs.get_property_value());
-                        }
-                    }
-                    None => self
-                        .properties
-                        .set(cs.get_property_key(), cs.get_property_value()),
-                };
             } else if cs.get_property_key() == STORAGE_CLASS_KEY {
                 let sc = StorageClass::unmarshal(Some(cs.get_property_value()));
                 // If the storage class of the cs is unspecified, do not set the storage class
@@ -827,27 +847,6 @@ impl ShardMeta {
         // During keyspace restoration, truncate_ts will be triggered. We also need
         // manipulate the unconverted_l0s.
         self.apply_table_change_to_unconverted_l0s(cs.get_truncate_ts());
-
-        // ChangeSet of TruncateTs contains the corresponding ts which should be cleaned
-        // up.
-        assert_eq!(cs.get_property_key(), TRUNCATE_TS_KEY);
-        if self.get_property(TRUNCATE_TS_KEY).is_some() {
-            let truncated_ts = TruncateTs::unmarshal(cs.get_property_value());
-            let v = self.get_property(TRUNCATE_TS_KEY).unwrap();
-            let cur_truncate_ts = if v.is_empty() {
-                None
-            } else {
-                Some(TruncateTs::unmarshal(v.chunk()))
-            };
-            // if applied truncate_ts is smaller than truncate ts in Meta, remove it.
-            if need_update_truncate_ts(cur_truncate_ts, truncated_ts) {
-                self.set_property(TRUNCATE_TS_KEY, b"");
-            }
-            info!(
-                "Request change truncate ts in meta from {:?} to {:?}",
-                cur_truncate_ts, truncated_ts
-            );
-        }
     }
 
     fn apply_trim_over_bound(&mut self, cs: &pb::ChangeSet) {
@@ -956,6 +955,10 @@ impl ShardMeta {
                 meta.data_sequence = initial_seq;
                 meta.seq = initial_seq;
             }
+            if is_whole_keyspace_range(&meta.range.outer_start, &meta.range.outer_end) {
+                new_shards.push(meta);
+                continue;
+            }
             let (min_table_id, max_table_id) = get_table_id_from_data_bound(meta.data_bound());
             let columnar_table_ids: Vec<_> = old
                 .columnar_table_ids
@@ -974,6 +977,9 @@ impl ShardMeta {
             new_shards.push(meta);
         }
         for new_shard in &mut new_shards {
+            if is_whole_keyspace_range(&new_shard.range.outer_start, &new_shard.range.outer_end) {
+                continue;
+            }
             let new_shard_bound = new_shard.range.data_bound();
             for (fid, fm) in &old.files {
                 if new_shard_bound.overlap_bound(fm.data_bound()) {
@@ -1292,8 +1298,27 @@ impl ShardMeta {
             source.data_bound(),
             self.data_bound(),
         );
+        // Remove columnar and vector if related table is not in the merged
+        // columnar_table_ids.
+        self.retain_columnar_and_vector();
         self.parent = Some(Box::new(parent));
         self.seq = sequence;
+    }
+
+    fn retain_columnar_and_vector(&mut self) {
+        let columnar_table_ids = self.columnar_table_ids.clone();
+        self.files.retain(|_, file| {
+            if !file.is_columnar_file() && !file.is_vector_index_file() {
+                return true;
+            }
+            let data_bound = file.data_bound();
+            let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
+            columnar_table_ids
+                .iter()
+                .any(|&id| id >= min_table_id && id <= max_table_id)
+        });
+        self.vector_indexes
+            .retain(|vec| columnar_table_ids.contains(&vec.table_id));
     }
 
     fn merge_vector_index(&mut self, vec_idx: &VectorIndex) {
@@ -1453,10 +1478,15 @@ impl FileMeta {
         self.file_type == FileType::Columnar
     }
 
+    pub fn is_vector_index_file(&self) -> bool {
+        self.file_type == FileType::VectorIndex
+    }
+
     pub fn can_use_ia(&self) -> bool {
         match self.file_type {
             FileType::Sst if (self.cf as usize == WRITE_CF && self.level > 0) => true,
             FileType::Columnar => true,
+            FileType::VectorIndex => true,
             _ => false,
         }
     }
@@ -1465,6 +1495,7 @@ impl FileMeta {
         match self.file_type {
             FileType::Sst => shard_use_ia && (self.cf as usize == WRITE_CF && self.level > 0),
             FileType::Columnar => true,
+            FileType::VectorIndex => true,
             _ => false,
         }
     }
@@ -1529,7 +1560,7 @@ impl FileMeta {
             vec_idx_file.get_smallest(),
             vec_idx_file.get_biggest(),
             0,
-            0,
+            vec_idx_file.get_meta_offset(),
         )
     }
 
@@ -1855,7 +1886,6 @@ mod tests {
                         // truncate_ts
                         let mut cs = pb::ChangeSet::default();
                         cs.set_truncate_ts(table_change.clone());
-                        cs.set_property_key(TRUNCATE_TS_KEY.to_string());
                         cs
                     },
                     {
