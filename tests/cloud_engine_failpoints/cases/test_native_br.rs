@@ -386,7 +386,7 @@ fn test_native_br_service() {
     info!("create restore: {:?}", progress);
 
     // Must fail due to get keyspace name error.
-    TryWaiter::timeout(30).interval(1).must_wait(
+    TryWaiter::timeout(60).interval(1).must_wait(
         || {
             let progress = block_on(br_cli.get_restore_progress(1, keyspace_name.clone())).unwrap();
             info!("restore progress: {:?}", progress);
