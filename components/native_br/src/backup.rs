@@ -380,9 +380,11 @@ pub fn backup_cluster_with_ts(
         .iter()
         .filter_map(|s| s.has_missing_commit_record.then_some(s.store_id))
         .collect::<Vec<_>>();
-    NATIVE_BR_BACKUP_MISSING_COMMIT_RECORD.inc();
-    warn!("backup cluster: has missing commit record";
+    if !stores_has_missing_commit_record.is_empty() {
+        NATIVE_BR_BACKUP_MISSING_COMMIT_RECORD.inc();
+        warn!("backup cluster: has missing commit record";
         "backup" => &backup_key, "stores" => ?stores_has_missing_commit_record);
+    }
 
     info!(
         "cluster backup cluster_id:{}, backup_ts:{}, alloc_id:{}, safe_ts:{}, num_stores:{}, tolerance_errors:{}, path:{}",

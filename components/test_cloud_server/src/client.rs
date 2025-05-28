@@ -387,14 +387,15 @@ impl ClusterClient {
         Ok(commit_ts)
     }
 
-    pub fn put_kv<R, F, G>(&mut self, rng: R, gen_key: F, gen_val: G)
+    // Return commit_ts.
+    pub fn put_kv<R, F, G>(&mut self, rng: R, gen_key: F, gen_val: G) -> u64
     where
         R: IntoIterator<Item = usize>,
         F: Fn(usize) -> Vec<u8>,
         G: Fn(usize) -> Vec<u8>,
     {
         self.try_put_kv(rng, gen_key, gen_val, MutateOptions::default())
-            .unwrap();
+            .unwrap()
     }
 
     pub fn try_put_kv<R, F, G>(
@@ -447,6 +448,8 @@ impl ClusterClient {
             start_ts,
         )?;
         let req_commit_ts = self.get_ts();
+
+        fail::fail_point!("client::before_kv_commit");
 
         let commit_ts = match options.commit_action {
             CommitAction::NoCommit => {

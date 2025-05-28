@@ -77,6 +77,9 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
             WriteData::new(txn.into_modifies(), TxnExtra::default(), backup_ts_checked);
         write_data.set_req_type(ReqType::Commit);
         write_data.set_allowed_on_disk_almost_full();
+
+        fail::fail_point!("txn::commit_process_write_finish");
+
         Ok(WriteResult {
             ctx: self.ctx,
             to_be_write: write_data,
