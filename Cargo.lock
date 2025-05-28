@@ -8976,7 +8976,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.3.0"
-source = "git+https://github.com/pingyu/client-rust.git?branch=handle-commit-ts-expired#7b32254ae73648b25e2e42fa0581d080592959a7"
+source = "git+https://github.com/tikv/client-rust.git?branch=cse#ac9542152fcc6020589be51e4aae2ee15b01d058"
 dependencies = [
  "async-recursion 0.3.2",
  "async-trait",
