@@ -695,6 +695,7 @@ impl S3FsCore {
                 KVENGINE_DFS_RETRY_COUNTER_VEC
                     .with_label_values(&["get", &file_type])
                     .inc();
+                warn!("retry read file {}, error {:?}", &file_name, &err);
                 continue;
             }
             return Err(err.into());
@@ -718,7 +719,7 @@ impl S3FsCore {
         file_name: String,
         tagging: Option<&Tagging>,
         storage_class: Option<&str>,
-        checksum: Option<u32>,
+        checksum: Option<u32>, // checksum saved in big-endian order
     ) -> crate::dfs::Result<()> {
         fail_point!(
             "s3fs_put_wal_chunks_error",
@@ -750,6 +751,7 @@ impl S3FsCore {
             }
             if let Some(checksum) = checksum {
                 if self.is_on_aws() {
+                    // `x-amz-checksum-crc32c` value is base64 encoded in big-endian order.
                     let checksum = base64::encode(checksum.to_be_bytes());
                     req.add_header("x-amz-checksum-crc32", &checksum);
                 } else {
@@ -771,7 +773,6 @@ impl S3FsCore {
                     start_time.saturating_elapsed(),
                     retry_cnt
                 );
-
                 KVENGINE_DFS_THROUGHPUT_VEC
                     .with_label_values(&["put", &file_type])
                     .inc_by(data_len as u64);
@@ -926,7 +927,6 @@ impl S3FsCore {
             KVENGINE_DFS_REQUEST_COUNTER_VEC
                 .with_label_values(&["copy", &file_type])
                 .inc();
-
             return Ok(());
         }
     }
