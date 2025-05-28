@@ -532,6 +532,10 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             if record_len > 0 {
                 chunks.push(chunk);
                 record_all += record_len;
+                // if chunks_size > MAX_RESPONSE_SIZE {
+                //     tikv_util::info!("reach max response size, row count {}",
+                // record_all);     self.paging_size =
+                // Some(record_all as u64); }
             }
 
             if drained.stop() || self.paging_size.map_or(false, |p| record_all >= p as usize) {
