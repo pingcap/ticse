@@ -74,11 +74,6 @@ fn test_read_write_conflict() {
 }
 
 #[test]
-fn test_lock_wait() {
-    todo!();
-}
-
-#[test]
 fn test_snapshot_read() {
     todo!("support multi-actions in key state preparation");
 }

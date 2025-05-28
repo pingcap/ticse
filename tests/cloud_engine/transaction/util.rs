@@ -1,5 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::{sync::mpsc, thread, time::Duration};
+
 use test_cloud_server::{
     client::{ClusterClient, TxnMutations},
     ServerCluster,
@@ -12,6 +14,63 @@ use crate::{alloc_node_id_vec, i_to_key, i_to_val};
 
 pub(crate) fn ts(ts: u64) -> TimeStamp {
     TimeStamp::compose(ts, 0)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum TestOperation {
+    Get {
+        ts: TimeStamp,
+    },
+    PessimisticLock {
+        start_ts: TimeStamp,
+        for_update_ts: TimeStamp,
+    },
+    AsyncPessimisticLock {
+        start_ts: TimeStamp,
+        for_update_ts: TimeStamp,
+        timeout_ms: u64,
+    },
+    Sleep {
+        duration_ms: u64,
+    },
+    Prewrite {
+        start_ts: TimeStamp,
+        expired: bool,
+    },
+    Commit {
+        start_ts: TimeStamp,
+        commit_ts: TimeStamp,
+    },
+    Rollback {
+        start_ts: TimeStamp,
+    },
+    CheckTxnStatus {
+        lock_ts: TimeStamp,
+        caller_start_ts: TimeStamp,
+        current_ts: TimeStamp,
+    },
+    Concurrent {
+        sequences: Vec<ConcurrentSequence>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ExpectedResult {
+    Success,
+    Fail,
+    Timeout,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TestCase {
+    pub(crate) operations: Vec<TestOperation>,
+    pub(crate) expected: ExpectedResult,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ConcurrentSequence {
+    pub(crate) operations: Vec<TestOperation>,
+    pub(crate) expected: ExpectedResult,
 }
 
 macro_rules! get {
@@ -51,6 +110,21 @@ macro_rules! lock {
             for_update_ts: ts($for_update_ts),
         }
     };
+    ($start_ts:expr, $for_update_ts:expr,async, $timeout_ms:expr) => {
+        TestOperation::AsyncPessimisticLock {
+            start_ts: ts($start_ts),
+            for_update_ts: ts($for_update_ts),
+            timeout_ms: $timeout_ms,
+        }
+    };
+}
+
+macro_rules! sleep {
+    ($duration_ms:expr) => {
+        TestOperation::Sleep {
+            duration_ms: $duration_ms,
+        }
+    };
 }
 
 macro_rules! check_txn_status {
@@ -62,6 +136,7 @@ macro_rules! check_txn_status {
         }
     };
 }
+
 macro_rules! rollback {
     ($start_ts:expr) => {
         TestOperation::Rollback {
@@ -82,6 +157,12 @@ macro_rules! fail {
     };
 }
 
+macro_rules! timeout {
+    () => {
+        ExpectedResult::Timeout
+    };
+}
+
 macro_rules! case {
     ($($ops:expr),+ ; $expected:expr) => {
         TestCase {
@@ -91,46 +172,81 @@ macro_rules! case {
     };
 }
 
-#[derive(Debug, Clone)]
-pub(crate) enum TestOperation {
-    Get {
-        ts: TimeStamp,
-    },
-    PessimisticLock {
-        start_ts: TimeStamp,
-        for_update_ts: TimeStamp,
-    },
-    Prewrite {
-        start_ts: TimeStamp,
-        expired: bool,
-    },
-    Commit {
-        start_ts: TimeStamp,
-        commit_ts: TimeStamp,
-    },
-    Rollback {
-        start_ts: TimeStamp,
-    },
-    CheckTxnStatus {
-        lock_ts: TimeStamp,
-        caller_start_ts: TimeStamp,
-        current_ts: TimeStamp,
-    },
+macro_rules! concurrent {
+    ($($seq:expr),+) => {
+        TestOperation::Concurrent {
+            sequences: vec![$($seq),+],
+        }
+    };
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum ExpectedResult {
-    Success,
-    Fail,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct TestCase {
-    pub(crate) operations: Vec<TestOperation>,
-    pub(crate) expected: ExpectedResult,
+macro_rules! sequence {
+    ($($ops:expr),+ ; $expected:expr) => {
+        ConcurrentSequence {
+            operations: vec![$($ops),+],
+            expected: $expected,
+        }
+    };
 }
 
 fn execute_operation(
+    client: &mut ClusterClient,
+    key: &[u8],
+    operation: &TestOperation,
+) -> ExpectedResult {
+    match operation {
+        TestOperation::Concurrent { sequences } => {
+            let mut handles = vec![];
+
+            for sequence in sequences {
+                let key_clone = key.to_vec();
+                let ops_clone = sequence.operations.clone();
+                let expected_clone = sequence.expected.clone();
+                let mut client_clone = client.clone();
+
+                let handle = thread::spawn(move || {
+                    let mut last_result = ExpectedResult::Success;
+                    for op in &ops_clone {
+                        last_result = execute_single_operation(&mut client_clone, &key_clone, op);
+                        info!("Concurrent operation result: {:?}", last_result);
+                    }
+
+                    (last_result, expected_clone)
+                });
+
+                handles.push(handle);
+            }
+
+            let mut all_success = true;
+            for handle in handles {
+                match handle.join() {
+                    Ok((actual_result, expected_result)) => {
+                        if actual_result != expected_result {
+                            info!(
+                                "Concurrent sequence failed: expected {:?}, got {:?}",
+                                expected_result, actual_result
+                            );
+                            all_success = false;
+                        }
+                    }
+                    Err(_) => {
+                        info!("Concurrent thread panicked");
+                        all_success = false;
+                    }
+                }
+            }
+
+            if all_success {
+                ExpectedResult::Success
+            } else {
+                ExpectedResult::Fail
+            }
+        }
+        _ => execute_single_operation(client, key, operation),
+    }
+}
+
+fn execute_single_operation(
     client: &mut ClusterClient,
     key: &[u8],
     operation: &TestOperation,
@@ -162,6 +278,54 @@ fn execute_operation(
                 }
                 Err(_) => ExpectedResult::Fail,
             }
+        }
+        TestOperation::AsyncPessimisticLock {
+            start_ts,
+            for_update_ts,
+            timeout_ms,
+        } => {
+            let (tx, rx) = mpsc::channel();
+            let key_clone = key.to_vec();
+            let start_ts_clone = *start_ts;
+            let for_update_ts_clone = *for_update_ts;
+
+            // Clone the client for the new thread
+            let mut client_clone = client.clone();
+
+            thread::spawn(move || {
+                let mutations = vec![new_pessimistic_lock_mutation(key_clone.clone())];
+                let result = client_clone.kv_pessimistic_lock(
+                    mutations,
+                    key_clone.into(),
+                    start_ts_clone,
+                    20000,
+                    for_update_ts_clone,
+                    None,
+                );
+
+                let expected_result = match result {
+                    Ok((_, key_errors)) => {
+                        if key_errors.is_empty() {
+                            ExpectedResult::Success
+                        } else {
+                            ExpectedResult::Fail
+                        }
+                    }
+                    Err(_) => ExpectedResult::Fail,
+                };
+
+                let _ = tx.send(expected_result);
+            });
+
+            match rx.recv_timeout(Duration::from_millis(*timeout_ms)) {
+                Ok(result) => result,
+                Err(_) => ExpectedResult::Timeout,
+            }
+        }
+        TestOperation::Sleep { duration_ms } => {
+            info!("Sleeping for {} ms", duration_ms);
+            thread::sleep(Duration::from_millis(*duration_ms));
+            ExpectedResult::Success
         }
         TestOperation::Prewrite { start_ts, expired } => {
             let mutations = vec![new_put_mutation(key.to_vec(), i_to_val(2))];
@@ -223,6 +387,7 @@ fn execute_operation(
                 Err(_) => ExpectedResult::Fail,
             }
         }
+        TestOperation::Concurrent { .. } => unreachable!(),
     }
 }
 

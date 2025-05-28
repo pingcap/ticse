@@ -6,7 +6,7 @@ use kvproto::kvrpcpb::Op;
 use test_cloud_server::{client::TxnMutations, util::Mutation, ServerCluster};
 use txn_types::{LockType, WriteType};
 
-use super::helper::*;
+use super::{helper::*, util::*};
 use crate::{alloc_node_id_vec, i_to_key, i_to_val};
 
 #[test]
@@ -385,4 +385,28 @@ fn test_pes_rollback_after_lock_and_prewrite() {
 
         cluster.stop();
     }
+}
+
+#[test]
+fn test_lock_waiting() {
+    let cases = vec![
+        case!(lock!(10, 10); ok!()),
+        case!(lock!(10, 10, async, 100); ok!()),
+        // should wait 1s, test 900ms
+        case!(lock!(10, 10), lock!(20, 20, async, 900); timeout!()),
+        // 1s timeout, write conflict
+        case!(lock!(10, 10), lock!(20, 20, async, 2000); fail!()),
+        case!(concurrent!(
+            sequence!(lock!(10, 10), sleep!(500), rollback!(10); ok!()),
+            // fail => it is woken up
+            sequence!(sleep!(300), lock!(20, 20, async, 500); fail!())
+        ); ok!()),
+        // 2 txns waiting
+        case!(concurrent!(
+            sequence!(lock!(10, 10), sleep!(500), rollback!(10); ok!()),
+            sequence!(sleep!(300), lock!(20, 20, async, 500); fail!()),
+            sequence!(sleep!(300), lock!(30, 30, async, 150); timeout!())
+        ); ok!()),
+    ];
+    run_test_cases(cases);
 }
