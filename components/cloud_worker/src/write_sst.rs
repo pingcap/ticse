@@ -187,16 +187,16 @@ pub async fn handle_write_sst(
 }
 
 /// Manages SST file writing sessions, including file ID allocation.
-pub struct SstWriteManager {
+pub struct WriteSstManager {
     id_allocator: Arc<dyn kvengine::IdAllocator>,
     // Cache for pre-allocated file IDs obtained from PD TSO.
     cached_file_ids: Mutex<Vec<u64>>,
 }
 
-impl SstWriteManager {
+impl WriteSstManager {
     /// Creates a new instance of SstWriteManager.
     pub fn new(pd_client: Arc<dyn PdClient>) -> Self {
-        SstWriteManager {
+        WriteSstManager {
             id_allocator: Arc::new(PdIdAllocator::new(pd_client)),
             cached_file_ids: Mutex::new(Vec::new()),
         }

@@ -56,7 +56,7 @@ use crate::{
     txn_chunk::TxnChunkHandler,
     worker_limiter::WorkerLimiter,
     write_sst,
-    write_sst::SstWriteManager,
+    write_sst::WriteSstManager,
 };
 
 pub(crate) struct Context {
@@ -82,7 +82,7 @@ pub(crate) struct Context {
     pub txn_chunk_manager: TxnChunkManager,
     pub ia_ctx: IaCtx,
     pub read_columnar: bool,
-    pub write_sst_manager: SstWriteManager,
+    pub write_sst_manager: WriteSstManager,
 }
 
 impl Context {

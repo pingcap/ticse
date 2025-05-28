@@ -81,7 +81,7 @@ use crate::{
     worker_scaler::{
         WorkerScaler, WorkerScalerConfig, LOAD_DATA_WORKER_ENV, LOAD_DATA_WORKER_WORKER_NUM_ENV,
     },
-    write_sst::SstWriteManager,
+    write_sst::WriteSstManager,
 };
 
 const BACKGROUND_WORKER_INTERVAL: Duration = Duration::from_secs(60); //1min
@@ -342,7 +342,7 @@ fn start_server(
         txn_chunk_manager,
         ia_ctx,
         read_columnar: config.read_columnar,
-        write_sst_manager: SstWriteManager::new(pd.clone()),
+        write_sst_manager: WriteSstManager::new(pd.clone()),
     });
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
