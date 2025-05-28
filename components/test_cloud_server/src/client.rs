@@ -369,10 +369,11 @@ impl ClusterClient {
 
     pub fn put_commit(&mut self, start_ts: TimeStamp, mutations: &[Mutation]) -> Result<TimeStamp> {
         let put_time = Instant::now();
-        let commit_ts = self.get_ts();
+        let req_commit_ts = self.get_ts();
         let first = mutations.first().unwrap().clone();
         let txn_muts = TxnMutations::from_normal(mutations.to_vec());
-        self.kv_commit(txn_muts, start_ts, commit_ts)
+        let commit_ts = self
+            .kv_commit(txn_muts, start_ts, req_commit_ts)
             .expect("kv_commit");
         self.verify_key_value(
             first.get_key(),
@@ -445,16 +446,16 @@ impl ClusterClient {
             txn_muts.clone(),
             start_ts,
         )?;
-        let commit_ts = self.get_ts();
+        let req_commit_ts = self.get_ts();
 
-        match options.commit_action {
+        let commit_ts = match options.commit_action {
             CommitAction::NoCommit => {
                 return Ok(0);
             }
-            commit_action => {
-                self.kv_commit_ext(txn_muts, start_ts, commit_ts, commit_action)?;
-            }
-        }
+            commit_action => self
+                .kv_commit_ext(txn_muts, start_ts, req_commit_ts, commit_action)?
+                .unwrap_or(TimeStamp::max()),
+        };
 
         let commit_ts = commit_ts.into_inner();
         self.verify_key_value(
