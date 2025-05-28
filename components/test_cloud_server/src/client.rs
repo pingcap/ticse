@@ -313,6 +313,8 @@ impl ClusterClient {
             .unwrap();
     }
 
+    // Note: the returned `commit_ts` is the `commit_ts` of request for async
+    // commit.
     pub fn try_del_kv<F>(
         &mut self,
         rng: Range<usize>,
@@ -343,19 +345,19 @@ impl ClusterClient {
             txn_muts.clone(),
             start_ts,
         )?;
-        let commit_ts = self.get_ts();
+        let req_commit_ts = self.get_ts();
 
-        match options.commit_action {
+        let commit_ts = match options.commit_action {
             CommitAction::NoCommit => {
                 return Ok(0);
             }
             commit_action => {
-                self.kv_commit_ext(txn_muts, start_ts, commit_ts, commit_action)?;
+                self.kv_commit_ext(txn_muts, start_ts, req_commit_ts, commit_action)?
             }
-        }
+        };
 
         self.del_kv_in_ref_store(mutations);
-        let commit_ts = commit_ts.into_inner();
+        let commit_ts = commit_ts.unwrap_or(req_commit_ts).into_inner();
         self.set_max_ts(commit_ts);
         Ok(commit_ts)
     }
@@ -398,6 +400,8 @@ impl ClusterClient {
             .unwrap()
     }
 
+    // Note: the returned `commit_ts` is the `commit_ts` of request for async
+    // commit.
     pub fn try_put_kv<R, F, G>(
         &mut self,
         rng: R,
@@ -455,19 +459,28 @@ impl ClusterClient {
             CommitAction::NoCommit => {
                 return Ok(0);
             }
-            commit_action => self
-                .kv_commit_ext(txn_muts, start_ts, req_commit_ts, commit_action)?
-                .unwrap_or(TimeStamp::max()),
+            commit_action => {
+                self.kv_commit_ext(txn_muts, start_ts, req_commit_ts, commit_action)?
+            }
         };
 
-        let commit_ts = commit_ts.into_inner();
-        self.verify_key_value(
-            first.get_key(),
-            Some(first.get_value()),
-            commit_ts,
-            put_time,
-            &RequestOptions::default(),
-        )?;
+        let commit_ts = match commit_ts {
+            Some(commit_ts) => {
+                let commit_ts = commit_ts.into_inner();
+                self.verify_key_value(
+                    first.get_key(),
+                    Some(first.get_value()),
+                    commit_ts,
+                    put_time,
+                    &RequestOptions::default(),
+                )?;
+                commit_ts
+            }
+            None => {
+                // Actual commit_ts is unknown for async commit. Skip to verify.
+                req_commit_ts.into_inner()
+            }
+        };
         self.put_kv_in_ref_store(mutations);
         self.set_max_ts(commit_ts);
         Ok(commit_ts)
