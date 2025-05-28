@@ -2522,13 +2522,141 @@ mod tests {
         }
     }
 
-    // #[test]
-    // fn test_get_all_keyspaces_gc_states() {
-    //     let pd_client = TestPdClient::new(1, false);
-    //     pd_client.set_bootstrap(true);
-    //
-    //     pd_client.advance_gc_safe_point(0, 1000);
-    //     let h = pd_client.get_all_keyspaces_gc_states();
-    //     assert_eq!(h.get(&0).unwrap().gc_safe_point.into_inner(), 1000);
-    // }
+    #[tokio::test]
+    async fn test_gc_states() {
+        struct MockKeyspaceInfoProvider(HashMap<u32, KeyspaceInfo>);
+        impl KeyspaceInfoProvider for MockKeyspaceInfoProvider {
+            fn get_all_keyspaces(&self) -> HashMap<u32, KeyspaceInfo> {
+                self.0.clone()
+            }
+
+            fn get_keyspace_info(&self, keyspace_id: u32) -> Option<KeyspaceInfo> {
+                self.0.get(&keyspace_id).cloned()
+            }
+        }
+
+        let keyspaces = MockKeyspaceInfoProvider(
+            vec![
+                KeyspaceInfo {
+                    id: NULL_KEYSPACE_ID,
+                    name: "".to_string(),
+                    keyspace_level_gc_enabled: false,
+                    is_active: true,
+                },
+                KeyspaceInfo {
+                    id: 0,
+                    name: "DEFAULT".to_string(),
+                    keyspace_level_gc_enabled: false,
+                    is_active: true,
+                },
+                KeyspaceInfo {
+                    id: 1,
+                    name: "k1".to_string(),
+                    keyspace_level_gc_enabled: true,
+                    is_active: true,
+                },
+                KeyspaceInfo {
+                    id: 2,
+                    name: "k2".to_string(),
+                    keyspace_level_gc_enabled: true,
+                    is_active: false,
+                },
+            ]
+            .into_iter()
+            .map(|k| (k.id, k))
+            .collect(),
+        );
+
+        let pd_client = TestPdClient::new(1, false);
+        pd_client.set_bootstrap(true);
+        pd_client.set_keyspace_info_provider(Some(Arc::new(keyspaces)));
+
+        pd_client
+            .advance_txn_safe_point(NULL_KEYSPACE_ID, 10.into())
+            .await
+            .unwrap();
+        // GC safe point never exceeds txn safe point.
+        pd_client
+            .advance_gc_safe_point(NULL_KEYSPACE_ID, 11.into())
+            .await
+            .unwrap_err();
+        pd_client
+            .advance_gc_safe_point(NULL_KEYSPACE_ID, 8.into())
+            .await
+            .unwrap();
+
+        pd_client
+            .advance_txn_safe_point(0, 20.into())
+            .await
+            .unwrap();
+        // Txn safe point never decreases.
+        pd_client
+            .advance_txn_safe_point(0, 15.into())
+            .await
+            .unwrap_err();
+        pd_client.advance_gc_safe_point(0, 20.into()).await.unwrap();
+        // GC safe point never decreases either.
+        pd_client
+            .advance_gc_safe_point(0, 15.into())
+            .await
+            .unwrap_err();
+
+        pd_client
+            .advance_txn_safe_point(1, 30.into())
+            .await
+            .unwrap();
+        pd_client.advance_gc_safe_point(1, 30.into()).await.unwrap();
+
+        let cluster_gc_states = pd_client.get_all_keyspaces_gc_states().await.unwrap();
+        // Inactive keyspace (2) won't be collected.
+        assert_eq!(cluster_gc_states.keyspace_gc_states.len(), 3);
+        assert_eq!(
+            cluster_gc_states
+                .keyspace_gc_states
+                .get(&NULL_KEYSPACE_ID)
+                .unwrap()
+                .txn_safe_point,
+            10.into()
+        );
+        assert_eq!(
+            cluster_gc_states
+                .keyspace_gc_states
+                .get(&NULL_KEYSPACE_ID)
+                .unwrap()
+                .gc_safe_point,
+            8.into()
+        );
+        assert_eq!(
+            cluster_gc_states
+                .keyspace_gc_states
+                .get(&0)
+                .unwrap()
+                .txn_safe_point,
+            20.into()
+        );
+        assert_eq!(
+            cluster_gc_states
+                .keyspace_gc_states
+                .get(&0)
+                .unwrap()
+                .gc_safe_point,
+            20.into()
+        );
+        assert_eq!(
+            cluster_gc_states
+                .keyspace_gc_states
+                .get(&1)
+                .unwrap()
+                .txn_safe_point,
+            30.into()
+        );
+        assert_eq!(
+            cluster_gc_states
+                .keyspace_gc_states
+                .get(&1)
+                .unwrap()
+                .gc_safe_point,
+            30.into()
+        );
+    }
 }

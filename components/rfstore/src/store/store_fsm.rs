@@ -838,7 +838,7 @@ impl<'a> StoreMsgHandler<'a> {
             .ticker
             .is_on_store_tick(STORE_TICK_UPDATE_GC_SAFE_POINT)
         {
-            self.on_update_safe_ts();
+            self.on_update_gc_safe_point();
         }
         if self.store.ticker.is_on_store_tick(STORE_TICK_LOCAL_FILE_GC) {
             self.on_local_file_gc();
