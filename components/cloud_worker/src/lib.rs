@@ -77,6 +77,7 @@ use crate::{
     txn_chunk::TxnChunkHandler,
     worker_limiter::{
         CompactionLimiterConfig, CoprocessorLimiterConfig, WorkerLimiter, WorkerType,
+        WriteSstLimiterConfig,
     },
     worker_scaler::{
         WorkerScaler, WorkerScalerConfig, LOAD_DATA_WORKER_ENV, LOAD_DATA_WORKER_WORKER_NUM_ENV,
@@ -280,6 +281,16 @@ fn start_server(
         config.compaction_limiter.max_queue_size as u64,
         WorkerType::Compaction,
     );
+    let write_sst_limiter = WorkerLimiter::new(
+        config.write_sst_limiter.global_concurrency_factor,
+        // keyspace_concurrency_factor is not supported for write sst limiter.
+        // Use a safe value that won't cause overflow when calculating the permit by multiplying
+        // number of cpu cores.
+        1_000_000.0,
+        config.write_sst_limiter.wait_timeout.0,
+        config.write_sst_limiter.max_queue_size as u64,
+        WorkerType::WriteSst,
+    );
 
     let memory_upper_threshold = config.memory_upper_threshold.as_memory_size();
     let memory_limiter = MemoryLimiter::new(
@@ -342,7 +353,7 @@ fn start_server(
         txn_chunk_manager,
         ia_ctx,
         read_columnar: config.read_columnar,
-        write_sst_manager: WriteSstManager::new(pd.clone()),
+        write_sst_manager: WriteSstManager::new(pd.clone(), write_sst_limiter),
     });
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
@@ -775,6 +786,7 @@ pub struct Config {
     pub worker_scaler: WorkerScalerConfig,
     pub coprocessor_limiter: CoprocessorLimiterConfig,
     pub compaction_limiter: CompactionLimiterConfig,
+    pub write_sst_limiter: WriteSstLimiterConfig,
     pub schema_manager: SchemaManagerConfig,
     pub txn_chunk_manager: TxnChunkManagerConfig,
 
@@ -815,6 +827,7 @@ impl Default for Config {
             checksum_type: ChecksumType::Crc32,
             coprocessor_limiter: CoprocessorLimiterConfig::default(),
             compaction_limiter: CompactionLimiterConfig::default(),
+            write_sst_limiter: WriteSstLimiterConfig::default(),
             schema_manager: SchemaManagerConfig::default(),
             txn_chunk_manager: TxnChunkManagerConfig::default(),
             txn_chunk_target_block_entries: txn_chunk::TARGET_BLOCK_ENTRIES_DEF,
@@ -862,6 +875,7 @@ impl Config {
     pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
         self.coprocessor_limiter.validate()?;
         self.compaction_limiter.validate()?;
+        self.write_sst_limiter.validate()?;
         Ok(())
     }
 

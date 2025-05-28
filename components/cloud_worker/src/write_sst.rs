@@ -17,7 +17,7 @@ use tikv_util::info;
 use tokio::sync::Mutex;
 use url::form_urlencoded;
 
-use crate::common::make_response;
+use crate::{common::make_response, worker_limiter::WorkerLimiter};
 
 /// Handle the /write_sst HTTP endpoint for chunked SST file writing and
 /// building. TiDB calls this API to write kv pairs, returns the SST filename in
@@ -61,6 +61,18 @@ pub async fn handle_write_sst(
         ));
     }
     let commit_ts = commit_ts.unwrap();
+
+    let timeout = ctx.write_sst_manager.limiter.wait_timeout();
+    let _permit =
+        match tokio::time::timeout(timeout, ctx.compaction_limiter.acquire_permit(0)).await {
+            Ok(permit) => permit,
+            Err(_) => {
+                return Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "request wait timed out".to_string(),
+                ));
+            }
+        };
 
     // TODO: support encryption
     let encryption_key: Option<cloud_encryption::EncryptionKey> = None;
@@ -134,7 +146,7 @@ pub async fn handle_write_sst(
                 buffer.advance(total_len);
             }
         }
-        if buffer.len() > 0 {
+        if !buffer.is_empty() {
             // If there are remaining bytes in the buffer, we need to handle them.
             // This could be a partial entry or an error.
             return Ok(make_response(
@@ -191,14 +203,16 @@ pub struct WriteSstManager {
     id_allocator: Arc<dyn kvengine::IdAllocator>,
     // Cache for pre-allocated file IDs obtained from PD TSO.
     cached_file_ids: Mutex<Vec<u64>>,
+    pub limiter: WorkerLimiter,
 }
 
 impl WriteSstManager {
     /// Creates a new instance of SstWriteManager.
-    pub fn new(pd_client: Arc<dyn PdClient>) -> Self {
+    pub fn new(pd_client: Arc<dyn PdClient>, limiter: WorkerLimiter) -> Self {
         WriteSstManager {
             id_allocator: Arc::new(PdIdAllocator::new(pd_client)),
             cached_file_ids: Mutex::new(Vec::new()),
+            limiter,
         }
     }
 
