@@ -2170,7 +2170,7 @@ impl ClusterTxnClient {
                 Err(elapsed) => {
                     let err_msg = format!("{} kv_scan timeout: {:?}", tag, elapsed);
                     error!("{}", err_msg);
-                    return Err(tikv_client::Error::StringError(err_msg));
+                    return Err(tikv_client::Error::OtherError(err_msg));
                 }
             }
         }
