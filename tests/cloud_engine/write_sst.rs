@@ -147,7 +147,7 @@ fn test_write_sst() {
     // Verify data in TiKV
     std::thread::sleep(Duration::from_secs(1));
     for (key, expected_val) in &kvs {
-        let (val, _) = tikv_client.must_get_key(&key, tikv_util::time::Instant::now());
+        let (val, _) = tikv_client.must_get_key(key, tikv_util::time::Instant::now());
         assert_eq!(
             val,
             *expected_val,
@@ -185,7 +185,6 @@ fn test_write_sst() {
     let left_epoch = left_region.get_region_epoch().clone();
 
     // Create SST for new data
-    let new_sst_meta: SstMeta;
     let mut body_buf = BytesMut::new();
     for (key, val) in &new_kvs {
         body_buf.put_u16_le(key.len() as u16);
@@ -224,7 +223,7 @@ fn test_write_sst() {
         .unwrap();
     let new_resp_body: JsonValue = serde_json::from_slice(&new_bytes).unwrap();
     let new_sst_meta_json = new_resp_body.get("sst_meta").unwrap();
-    new_sst_meta = serde_json::from_value(new_sst_meta_json.clone()).unwrap();
+    let new_sst_meta: SstMeta = serde_json::from_value(new_sst_meta_json.clone()).unwrap();
 
     // Try to Ingest New SST to Left Region (Failure Case)
     let node_id = nodes[0];
