@@ -414,9 +414,17 @@ mod profiling {
             // The given prefix is already allocated with a specific arena index,
             // shares and binds it to this calling thread.
             unsafe {
-                if let Err(e) = tikv_jemalloc_ctl::raw::write(THREAD_ARENA, index) {
+                #[cfg(test)]
+                {
+                    let count: usize = tikv_jemalloc_ctl::raw::read(
+                        format!("stats.arenas.{}.nthreads\0", index).as_bytes(),
+                    )
+                    .unwrap_or(0);
+                    assert!(count >= 1);
+                }
+                if let Err(e) = tikv_jemalloc_ctl::raw::update(THREAD_ARENA, *index) {
                     return Err(ProfError::JemallocError(format!(
-                        "failed to set thread's shared arena: {}",
+                        "failed to reset thread's arena with a shared index: {}",
                         e
                     )));
                 }
