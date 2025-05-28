@@ -427,7 +427,7 @@ impl Dfs for LocalFs {
             buf
         };
         KVENGINE_DFS_THROUGHPUT_VEC
-            .with_label_values(&["read"])
+            .with_label_values(&["local", "read", opts.file_type.suffix()])
             .inc_by(buf.len() as u64);
         Ok(Bytes::from(buf))
     }
@@ -447,7 +447,7 @@ impl Dfs for LocalFs {
         std::fs::rename(&tmp_file_name, local_file_name)?;
         file_system::sync_dir(&self.dir)?;
         KVENGINE_DFS_THROUGHPUT_VEC
-            .with_label_values(&["write"])
+            .with_label_values(&["local", "write", opts.file_type.suffix()])
             .inc_by(data.len() as u64);
         Ok(())
     }

@@ -5245,7 +5245,10 @@ def KvEngine() -> RowPanel:
                         expr=expr_sum_rate(
                             "kv_engine_dfs_throughput_bytes",
                             by_labels=["type"],
-                            label_selectors=['type~="get|put"'],
+                            # Currently, only S3 is supported.
+                            # LocalFs is unnecessary since it is only used for testing,
+                            # and other types are not supported yet.
+                            label_selectors=['dfs_type="s3"'],
                         ),
                         legend_format="{{type}}",
                         additional_groupby=True,
@@ -5253,7 +5256,7 @@ def KvEngine() -> RowPanel:
                 ],
             ),
             graph_panel_histogram_quantiles(
-                title="DFS duration",
+                title="DFS Request Duration",
                 description="The duration of DFS operations in ms",
                 yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
                 metric="kv_engine_dfs_latency_ms",

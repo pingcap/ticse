@@ -6,8 +6,8 @@ use prometheus::*;
 lazy_static! {
     pub static ref KVENGINE_DFS_THROUGHPUT_VEC: IntCounterVec = register_int_counter_vec!(
         "kv_engine_dfs_throughput_bytes",
-        "Throughput of kvengine dfs by S3 API type and file type",
-        &["type", "file_type"]
+        "Throughput of kvengine dfs by backend type (dfs_type), S3 API type and file type",
+        &["dfs_type", "type", "file_type"]
     )
     .unwrap();
     pub static ref KVENGINE_DFS_LATENCY_VEC: HistogramVec = register_histogram_vec!(
@@ -30,9 +30,9 @@ lazy_static! {
     )
     .unwrap();
     pub static ref KVENGINE_CACHEFS_REQ_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
-        "kv_engine_cachefs_req_counter",
-        "Count of kvengine cachefs requests by S3 API type and file type",
-        &["type", "file_type"]
+        "kv_engine_cachefs_req_count",
+        "Count of kvengine cachefs requests hit/miss",
+        &["type"]
     )
     .unwrap();
 }

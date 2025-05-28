@@ -661,7 +661,7 @@ impl S3FsCore {
                         };
 
                         KVENGINE_DFS_THROUGHPUT_VEC
-                            .with_label_values(&["get", &file_type])
+                            .with_label_values(&["s3", "get", &file_type])
                             .inc_by(data.len() as u64);
                         KVENGINE_DFS_LATENCY_VEC
                             .with_label_values(&["get", &file_type])
@@ -774,7 +774,7 @@ impl S3FsCore {
                     retry_cnt
                 );
                 KVENGINE_DFS_THROUGHPUT_VEC
-                    .with_label_values(&["put", &file_type])
+                    .with_label_values(&["s3", "put", &file_type])
                     .inc_by(data_len as u64);
                 KVENGINE_DFS_LATENCY_VEC
                     .with_label_values(&["put", &file_type])
