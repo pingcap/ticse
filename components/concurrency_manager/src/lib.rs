@@ -147,9 +147,10 @@ impl ConcurrencyManager {
         self.backup_ts.read().clone()
     }
 
-    pub fn replace_backup_ts(&self, backup_ts: TimeStamp) -> BackupTs {
-        let mut guard = self.backup_ts.write();
-        std::mem::replace(guard.deref_mut(), BackupTs::new(backup_ts))
+    pub fn replace_backup_ts(&self, backup_ts: TimeStamp) -> Option<BackupTs> {
+        let mut curr = self.backup_ts.write();
+        (curr.get() < backup_ts)
+            .then(|| std::mem::replace(curr.deref_mut(), BackupTs::new(backup_ts)))
     }
 
     pub fn backup_ts_set(&self) -> BackupTsSet {
@@ -308,8 +309,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_backup_ts() {
+        let cm = ConcurrencyManager::new_opt(10.into(), true);
+        assert!(cm.replace_backup_ts(1.into()).is_none());
+        assert_eq!(cm.replace_backup_ts(20.into()).unwrap().get(), 10.into());
+    }
+
     #[tokio::test]
-    async fn test_backup_ts() {
+    async fn test_backup_ts_set() {
         let retry_interval = Duration::from_millis(100);
         let dur100ms = Duration::from_millis(100);
         let dur500ms = Duration::from_millis(500);
