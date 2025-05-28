@@ -6,10 +6,11 @@ use prometheus::*;
 lazy_static! {
     pub static ref KVENGINE_DFS_THROUGHPUT_VEC: IntCounterVec = register_int_counter_vec!(
         "kv_engine_dfs_throughput_bytes",
-        "Throughput of kvengine dfs by backend type (dfs_type), S3 API type and file type",
+        "Throughput of kvengine dfs by dfs_type, S3 API type and file type",
         &["dfs_type", "type", "file_type"]
     )
     .unwrap();
+    // TODO(hhwyt): The following metrics may also need to be grouped by dfs_type.
     pub static ref KVENGINE_DFS_LATENCY_VEC: HistogramVec = register_histogram_vec!(
         "kv_engine_dfs_latency_ms",
         "Latency of kvengine dfs in ms by S3 API type and file type",
