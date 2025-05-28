@@ -38,7 +38,8 @@ use hyper::{
 };
 use kvengine::{
     dfs::{DFSConfig, FileType},
-    IdVer, Shard, ShardStats, ShardTag, GLOBAL_SHARD_END_KEY,
+    util::new_table_create_pb,
+    IdVer, Shard, ShardStats, ShardTag, GLOBAL_SHARD_END_KEY, WRITE_CF, WRITE_CF_BOTTOM_LEVEL,
 };
 use kvproto::{coprocessor::DelegateResponse, raft_serverpb::StoreIdent};
 use online_config::OnlineConfig;
@@ -93,9 +94,6 @@ use crate::{
     server::Result, status_server::metrics::STATUS_REQUEST_DURATION,
     tikv_util::codec::number::NumberEncoder,
 };
-use kvengine::util::new_table_create_pb;
-use kvengine::WRITE_CF;
-use kvengine::WRITE_CF_BOTTOM_LEVEL;
 
 mod metrics;
 

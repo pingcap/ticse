@@ -577,7 +577,19 @@ mod tests {
         // Test exists before create
         let fs = localfs.clone();
         let (tx, rx) = tikv_util::mpsc::bounded(1);
-        let file_id = 321u64;
+        let f_exists_before = async move {
+            match fs.exists(file_id, opts).await {
+                Ok(exists) => {
+                    tx.send(exists).unwrap();
+                }
+                Err(_) => {
+                    tx.send(true).unwrap();
+                }
+            }
+        };
+        localfs.runtime.spawn(f_exists_before);
+        assert!(!rx.recv().unwrap());
+
         let fs = localfs.clone();
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         let file_data_clone = file_data.clone();
@@ -598,6 +610,23 @@ mod tests {
         };
         localfs.runtime.spawn(f);
         assert!(rx.recv().unwrap());
+
+        // Test exists after create
+        let fs = localfs.clone();
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        let f_exists_after = async move {
+            match fs.exists(file_id, opts).await {
+                Ok(exists) => {
+                    tx.send(exists).unwrap();
+                }
+                Err(_) => {
+                    tx.send(false).unwrap();
+                }
+            }
+        };
+        localfs.runtime.spawn(f_exists_after);
+        assert!(rx.recv().unwrap());
+
         let fs = localfs.clone();
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         let file_data_clone_read = file_data.clone(); // Clone for assertion
@@ -631,5 +660,21 @@ mod tests {
         localfs.runtime.spawn(f_remove);
         assert!(rx.recv().unwrap());
         std::fs::File::open(&local_file).unwrap_err();
+
+        // Test exists after remove
+        let fs = localfs.clone();
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        let f_exists_after_remove = async move {
+            match fs.exists(file_id, opts).await {
+                Ok(exists) => {
+                    tx.send(exists).unwrap();
+                }
+                Err(_) => {
+                    tx.send(true).unwrap();
+                }
+            }
+        };
+        localfs.runtime.spawn(f_exists_after_remove);
+        assert!(!rx.recv().unwrap());
     }
 }
