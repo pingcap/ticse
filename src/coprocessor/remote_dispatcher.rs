@@ -8,7 +8,7 @@ use codec::number::NumberDecoder;
 use http::header;
 use kvengine::{SnapAccess, LOCK_CF};
 use kvproto::{coprocessor::Response, kvrpcpb::ExecDetailsV2};
-use protobuf::{Message, ProtobufEnum};
+use protobuf::Message;
 use security::SecurityManager;
 use tidb_query_common::execute_stats::ExecSummary;
 use tikv_alloc::MemoryTraceGuard;
@@ -261,22 +261,21 @@ pub(crate) fn try_remote_dag_handler(
         .get(snap.get_keyspace_id(), start_ts)?;
     let keyspace_id = snap.get_keyspace_id();
     let last_executor = dag.get_executors().last().unwrap();
-    if last_executor.has_limit() {
-        let limit = last_executor.get_limit();
-        if limit.get_partition_by().is_empty() {
-            let Some(lazy_remote_pattern) = &req_ctx.lazy_remote_pattern else {
-                // Do not offload coprocessor with limit because the actual cost may be much
-                // smaller.
-                return None;
-            };
-            // limit with selection should be offloaded to remote coprocessor based on
-            // actual execution cost for the dag pattern.
-            let pattern_stats = remote_ctx.lazy_remote_patterns.get(lazy_remote_pattern)?;
-            if !pattern_stats.should_offload(remote_ctx.cop_min_blocks_size) {
-                return None;
-            }
+    let lazy_remote_pattern = if last_executor.has_limit() {
+        let Some(lazy_remote_pattern) = &req_ctx.lazy_remote_pattern else {
+            // Do not offload coprocessor with limit because the actual cost may be much
+            // smaller.
+            return None;
+        };
+        // limit with selection should be offloaded to remote coprocessor based on
+        // actual execution cost for the dag pattern.
+        if !remote_ctx.should_offload(lazy_remote_pattern) {
+            return None;
         }
-    }
+        lazy_remote_pattern
+    } else {
+        ""
+    };
     let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
     for ran in &req_ctx.ranges {
         let start = Bytes::copy_from_slice(&ran.start);
@@ -303,8 +302,9 @@ pub(crate) fn try_remote_dag_handler(
         req_ctx.txn_start_ts.into_inner()
     );
     info!(
-        "{} send remote coprocessor blocks_size:{} ranges:{}",
+        "{} {} send remote coprocessor blocks_size:{} ranges:{}",
         tag,
+        lazy_remote_pattern,
         blocks_size,
         ranges.len(),
     );
@@ -520,7 +520,7 @@ impl LazyRemotePattern {
     }
 
     fn write_table_scan_digest(s: &mut String, tbl_scan: &TableScan) {
-        write!(s, "r{}", tbl_scan.get_table_id()).unwrap();
+        write!(s, "t{}", tbl_scan.get_table_id()).unwrap();
         for col in tbl_scan.get_columns() {
             write!(s, "c{}", col.get_column_id()).unwrap();
         }
@@ -544,15 +544,11 @@ impl LazyRemotePattern {
     fn extract_expr(s: &mut String, expr: &tipb::Expr) {
         if expr.get_tp() == ColumnRef {
             write!(s, "c{}", expr.get_val().read_i64().unwrap_or_default()).unwrap();
-        } else {
-            write!(s, "e{}", expr.get_tp().value()).unwrap();
         }
         if !expr.get_children().is_empty() {
-            s.push('(');
             for child in expr.get_children() {
                 Self::extract_expr(s, child);
             }
-            s.push('}');
         }
     }
 }
@@ -666,47 +662,168 @@ pub fn decode_remote_cop_request(body: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
     Ok((req_data, mem_data, snap_data))
 }
 
-#[test]
-fn test_remote_cop_coded() {
-    let cop_req = b"cop_req".to_vec();
-    let mem_data = b"mem_data".to_vec();
-    let snap_data = b"snap_data".to_vec();
-    let req_body = encode_remote_cop_request(&cop_req, &mem_data, &snap_data);
-    let (cop_req, mem_data, snap_data) = decode_remote_cop_request(&req_body).unwrap();
-    assert_eq!(cop_req, "cop_req".as_bytes());
-    assert_eq!(mem_data, "mem_data".as_bytes());
-    assert_eq!(snap_data, "snap_data".as_bytes());
-}
+#[cfg(test)]
+mod tests {
+    use codec::number::NumberEncoder;
+    use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
+    use tipb::{Expr, ScalarFuncSig};
 
-#[test]
-fn test_remote_cop_coded_with_empty_mem() {
-    let cop_req = b"cop_req".to_vec();
-    let mem_data = b"".to_vec();
-    let snap_data = b"snap_data".to_vec();
-    let req_body = encode_remote_cop_request(&cop_req, &mem_data, &snap_data);
-    let (cop_req, mem_data, snap_data) = decode_remote_cop_request(&req_body).unwrap();
-    assert_eq!(cop_req, "cop_req".as_bytes());
-    assert_eq!(mem_data, "".as_bytes());
-    assert_eq!(snap_data, "snap_data".as_bytes());
-}
+    use super::*;
 
-#[test]
-fn test_calc_min_blocks() {
-    let conf_min_blocks_size = 512usize;
-    let ts = TimeStamp::default();
-    assert_eq!(calc_min_blocks_size(ts, conf_min_blocks_size), 64);
-    let ts = TimeStamp::max();
-    assert_eq!(calc_min_blocks_size(ts, conf_min_blocks_size), 512);
+    #[test]
+    fn test_remote_cop_coded() {
+        let cop_req = b"cop_req".to_vec();
+        let mem_data = b"mem_data".to_vec();
+        let snap_data = b"snap_data".to_vec();
+        let req_body = encode_remote_cop_request(&cop_req, &mem_data, &snap_data);
+        let (cop_req, mem_data, snap_data) = decode_remote_cop_request(&req_body).unwrap();
+        assert_eq!(cop_req, "cop_req".as_bytes());
+        assert_eq!(mem_data, "mem_data".as_bytes());
+        assert_eq!(snap_data, "snap_data".as_bytes());
+    }
 
-    let phys_now = TimeStamp::physical_now();
-    let ts = TimeStamp::compose(phys_now - 70 * 1000, 1);
-    assert_eq!(calc_min_blocks_size(ts, conf_min_blocks_size), 64);
-    let ts = TimeStamp::compose(phys_now - 40 * 1000, 1);
-    assert_eq!(calc_min_blocks_size(ts, conf_min_blocks_size), 128);
-    let ts = TimeStamp::compose(phys_now - 20 * 1000, 1);
-    assert_eq!(calc_min_blocks_size(ts, conf_min_blocks_size), 256);
-    let ts = TimeStamp::compose(phys_now - 10 * 1000, 1);
-    assert_eq!(calc_min_blocks_size(ts, conf_min_blocks_size), 512);
-    let ts = TimeStamp::compose(phys_now + 20 * 1000, 1);
-    assert_eq!(calc_min_blocks_size(ts, conf_min_blocks_size), 512);
+    #[test]
+    fn test_remote_cop_coded_with_empty_mem() {
+        let cop_req = b"cop_req".to_vec();
+        let mem_data = b"".to_vec();
+        let snap_data = b"snap_data".to_vec();
+        let req_body = encode_remote_cop_request(&cop_req, &mem_data, &snap_data);
+        let (cop_req, mem_data, snap_data) = decode_remote_cop_request(&req_body).unwrap();
+        assert_eq!(cop_req, "cop_req".as_bytes());
+        assert_eq!(mem_data, "".as_bytes());
+        assert_eq!(snap_data, "snap_data".as_bytes());
+    }
+
+    #[test]
+    fn test_calc_min_blocks() {
+        let conf_min_blocks_size = 512usize;
+        let ts = TimeStamp::default();
+        assert_eq!(calc_min_blocks_size(ts, conf_min_blocks_size), 64);
+        let ts = TimeStamp::max();
+        assert_eq!(calc_min_blocks_size(ts, conf_min_blocks_size), 512);
+
+        let phys_now = TimeStamp::physical_now();
+        let ts = TimeStamp::compose(phys_now - 70 * 1000, 1);
+        assert_eq!(calc_min_blocks_size(ts, conf_min_blocks_size), 64);
+        let ts = TimeStamp::compose(phys_now - 40 * 1000, 1);
+        assert_eq!(calc_min_blocks_size(ts, conf_min_blocks_size), 128);
+        let ts = TimeStamp::compose(phys_now - 20 * 1000, 1);
+        assert_eq!(calc_min_blocks_size(ts, conf_min_blocks_size), 256);
+        let ts = TimeStamp::compose(phys_now - 10 * 1000, 1);
+        assert_eq!(calc_min_blocks_size(ts, conf_min_blocks_size), 512);
+        let ts = TimeStamp::compose(phys_now + 20 * 1000, 1);
+        assert_eq!(calc_min_blocks_size(ts, conf_min_blocks_size), 512);
+    }
+
+    #[test]
+    fn test_remote_patten() {
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(new_table_scan_executor(1, vec![1, 2, 3]));
+        assert!(LazyRemotePattern::extract(1, &dag).is_none());
+        dag.mut_executors().push(new_selection(vec![1, 2]));
+        assert!(LazyRemotePattern::extract(1, &dag).is_none());
+        dag.mut_executors().push(new_limit(100));
+        let tbl_pattern = LazyRemotePattern::extract(1, &dag).unwrap();
+        assert_eq!(tbl_pattern, "k1t1c1c2c3sc1c2");
+
+        let mut idx_dag = dag.clone();
+        let executors = idx_dag.mut_executors();
+        executors[0] = new_index_scan_executor(3, 2, vec![1, 2, 3]);
+        let idx_pattern = LazyRemotePattern::extract(1, &idx_dag).unwrap();
+        assert_eq!(idx_pattern, "k1t3i2c1c2c3sc1c2");
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            "a".to_string(),
+            "b".to_string(),
+            100,
+            10,
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+        )
+        .unwrap();
+        remote_ctx.report_lazy_remote_pattern(tbl_pattern.clone(), 101);
+        assert!(!remote_ctx.should_offload(&tbl_pattern));
+        remote_ctx.report_lazy_remote_pattern(tbl_pattern.clone(), 101);
+        assert!(remote_ctx.should_offload(&tbl_pattern));
+        for _ in 0..10 {
+            remote_ctx.report_lazy_remote_pattern(tbl_pattern.clone(), 50);
+        }
+        assert!(!remote_ctx.should_offload(&tbl_pattern));
+
+        assert!(!remote_ctx.should_offload(&idx_pattern));
+        remote_ctx.report_lazy_remote_pattern(idx_pattern.clone(), 101);
+        remote_ctx.report_lazy_remote_pattern(idx_pattern.clone(), 101);
+        assert!(remote_ctx.should_offload(&idx_pattern));
+    }
+
+    fn new_table_scan_executor(tbl_id: i64, col_ids: Vec<i64>) -> tipb::Executor {
+        let mut executor = tipb::Executor::default();
+        executor.set_tp(tipb::ExecType::TypeTableScan);
+        let tbl_scan = executor.mut_tbl_scan();
+        tbl_scan.set_table_id(tbl_id);
+        for col_id in col_ids {
+            let mut col = tipb::ColumnInfo::new();
+            col.set_column_id(col_id);
+            tbl_scan.mut_columns().push(col);
+        }
+        executor
+    }
+
+    fn new_index_scan_executor(tbl_id: i64, index_id: i64, col_ids: Vec<i64>) -> tipb::Executor {
+        let mut executor = tipb::Executor::default();
+        executor.set_tp(tipb::ExecType::TypeIndexScan);
+        let idx_scan = executor.mut_idx_scan();
+        idx_scan.set_table_id(tbl_id);
+        idx_scan.set_index_id(index_id);
+        for col_id in col_ids {
+            let mut col = tipb::ColumnInfo::new();
+            col.set_column_id(col_id);
+            idx_scan.mut_columns().push(col);
+        }
+        executor
+    }
+
+    fn new_selection(col_offs: Vec<i64>) -> tipb::Executor {
+        let mut executor = tipb::Executor::default();
+        executor.set_tp(tipb::ExecType::TypeSelection);
+        let conditions = executor.mut_selection().mut_conditions();
+        for col_off in col_offs {
+            let mut condition = tipb::Expr::default();
+            condition.set_tp(tipb::ExprType::Int64);
+            condition.set_sig(ScalarFuncSig::EqInt);
+            condition
+                .mut_field_type()
+                .as_mut_accessor()
+                .set_tp(FieldTypeTp::LongLong);
+
+            let mut col = Expr::default();
+            col.set_tp(tipb::ExprType::ColumnRef);
+            col.mut_val().write_i64(col_off).unwrap();
+            col.mut_field_type()
+                .as_mut_accessor()
+                .set_tp(FieldTypeTp::LongLong);
+
+            let mut value = Expr::default();
+            value.set_tp(tipb::ExprType::Int64);
+            value.mut_val().write_i64(1).unwrap();
+            value
+                .mut_field_type()
+                .as_mut_accessor()
+                .set_tp(FieldTypeTp::LongLong);
+            condition.mut_children().push(col);
+            condition.mut_children().push(value);
+            conditions.push(condition);
+        }
+        executor
+    }
+
+    fn new_limit(limit: u64) -> tipb::Executor {
+        let mut executor = tipb::Executor::default();
+        executor.set_tp(tipb::ExecType::TypeLimit);
+        let limit_executor = executor.mut_limit();
+        limit_executor.set_limit(limit);
+        executor
+    }
 }
