@@ -38,13 +38,16 @@ use crate::{
     },
     table::{file::FdCache, Error, Result},
     try_some,
-    util::WorkerPool,
+    util::{WorkerPool, WorkerPoolHandle},
 };
 
 const MANIFEST_PERSIST_INTERVAL: Duration = Duration::from_secs(60);
 
 const SMALL_QUEUE_MIN_SEGMENT_COUNT: i64 = 64;
 const MAIN_QUEUE_MIN_SEGMENT_COUNT: i64 = 256;
+
+const SYNC_READ_CONCURRENCY_LIMIT: usize = 2;
+pub(crate) const SYNC_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `buf` can be empty, which means to request the specified range of data but
 /// do not actually read it. Used to prefetch segments from remote.
@@ -223,6 +226,7 @@ impl IaManager {
             dfs_concurrency,
             dfs_keyspace_concurrency: Default::default(),
             last_persist_manifest_time: AtomicI64::new(Instant::now_coarse().second()),
+            sync_read_counter: Arc::new(()),
         });
 
         let mgr = Self { core };
@@ -251,11 +255,17 @@ pub struct IaManagerCore {
     dfs_keyspace_concurrency: Arc<DashMap<u32 /* keyspace_id */, Arc<Semaphore>>>,
 
     last_persist_manifest_time: AtomicI64,
+
+    sync_read_counter: Arc<()>,
 }
 
 impl IaManagerCore {
     pub fn enter_runtime(&self) -> tokio::runtime::EnterGuard<'_> {
         self.runtime.enter()
+    }
+
+    pub(crate) fn runtime_handle(&self) -> WorkerPoolHandle {
+        self.runtime.handle()
     }
 
     pub fn get_dfs(&self) -> &dyn Dfs {
@@ -617,6 +627,15 @@ impl IaManagerCore {
         let manifest = Manifest { main_queue_cap };
         if let Err(err) = manifest.persist_to_path(path) {
             warn!("persist manifest failed"; "err" => ?err);
+        }
+    }
+
+    pub(crate) fn acquire_sync_read(&self) -> Result<Arc<()>> {
+        let guard = self.sync_read_counter.clone();
+        if Arc::strong_count(&guard) > SYNC_READ_CONCURRENCY_LIMIT + 1 {
+            Err(Error::IaMgr("sync read denied".to_string()))
+        } else {
+            Ok(guard)
         }
     }
 

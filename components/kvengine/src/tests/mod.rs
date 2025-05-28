@@ -2,6 +2,7 @@
 
 mod test_columnar;
 mod test_txn_file;
+mod test_ia_file;
 
 use std::{
     env,
