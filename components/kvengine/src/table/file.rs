@@ -425,6 +425,7 @@ mod tests {
 
     use aligned_vec::{AVec, ConstAlign};
     use bytes::Bytes;
+    use rand::Rng;
 
     use crate::table::file::{MmapData, TtlCache};
 
@@ -432,8 +433,19 @@ mod tests {
     fn test_mmap_data_to_aligned() {
         // Test case 1: InMem data that is already 8-byte aligned
         // Create an 8-byte aligned vector
-        let base_vec = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
-        let base_bytes = Bytes::from(base_vec);
+        let mut base_bytes: Bytes;
+        // Guarantee the base_bytes is 8-byte aligned
+        loop {
+            let rand_len = rand::thread_rng().gen_range(16..=128);
+            let mut base_vec = Vec::with_capacity(rand_len);
+            for i in 0..rand_len {
+                base_vec.push(i as u8);
+            }
+            base_bytes = Bytes::from(base_vec);
+            if base_bytes.as_ptr() as usize % 8 == 0 {
+                break;
+            }
+        }
         let aligned_bytes = base_bytes.slice(0..8);
 
         assert_eq!(aligned_bytes.as_ptr() as usize % 8, 0);
