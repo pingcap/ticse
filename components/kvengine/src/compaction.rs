@@ -36,7 +36,7 @@ use tidb_query_datatype::{
 };
 use tikv_util::{
     backoff::ExponentialBackoff, box_err, memory::MemoryLimiter, retry::sleep_async,
-    sys::thread::ThreadBuildWrapper, time::Instant, HandyRwLock,
+    sys::thread::ThreadBuildWrapper, time::Instant,
 };
 use tokio::sync::mpsc;
 use txn_types::{ClusterGcStates, TimeStamp};
@@ -2037,6 +2037,7 @@ impl Engine {
 
     #[cfg(any(test, feature = "testexport"))]
     pub fn get_max_used_gc_safe_point(&self, region_id: u64) -> TimeStamp {
+        use tikv_util::HandyRwLock;
         self.shards
             .get(&region_id)
             .map_or(0.into(), |shard| *shard.value().max_used_gc_safe_point.rl())

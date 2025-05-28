@@ -1134,7 +1134,6 @@ impl TikvServer {
             meta_change_listener,
             rate_limiter,
             store_limiter,
-            None,
             master_key,
             security_mgr,
         )?;

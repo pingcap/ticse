@@ -91,8 +91,6 @@ impl Engine {
         meta_change_listener: Box<dyn MetaChangeListener>,
         rate_limiter: Arc<IoRateLimiter>,
         store_limiter: Arc<StoreLimiter>,
-        // TODO: Remove this
-        _ks_gc_sp_map: Option<Arc<DashMap<u32, u64>>>,
         master_key: MasterKey,
         security_mgr: Arc<SecurityManager>,
     ) -> Result<Engine> {

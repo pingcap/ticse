@@ -20,7 +20,9 @@ use kvenginepb::{self as pb, TxnFileRef};
 use rand::Rng;
 use schema::schema::StorageClass;
 use slog_global::*;
-use tikv_util::{box_err, box_try, HandyRwLock};
+#[cfg(any(test, feature = "testexport"))]
+use tikv_util::HandyRwLock;
+use tikv_util::{box_err, box_try};
 use txn_types::TimeStamp;
 
 use crate::{
@@ -1479,6 +1481,7 @@ impl Shard {
     }
 
     #[inline]
+    #[allow(unused_variables)]
     pub(crate) fn record_max_used_gc_safe_point(&self, gc_safe_point: TimeStamp) {
         #[cfg(any(test, feature = "testexport"))]
         {

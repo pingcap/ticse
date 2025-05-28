@@ -160,11 +160,7 @@ fn wait_max_used_gc_safe_point(
                 .get_kvengine(node_id)
                 .get_max_used_gc_safe_point(region_id);
             assert_le!(max_used_gc_safe_point, expected_gc_safe_point.into());
-            if max_used_gc_safe_point != expected_gc_safe_point.into() {
-                false
-            } else {
-                true
-            }
+            max_used_gc_safe_point == expected_gc_safe_point.into()
         });
         if satisfied {
             return;
