@@ -5237,14 +5237,15 @@ def KvEngine() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Throuputs of DFS",
+                title="DFS Throughput",
                 description="The throughput of DFS operations",
                 yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
                 targets=[
                     target(
                         expr=expr_sum_rate(
                             "kv_engine_dfs_throughput_bytes",
-                            by_labels=[],  # override default by instance.
+                            by_labels=["type"],
+                            label_selectors=['type~="get|put"'],
                         ),
                         legend_format="{{type}}",
                         additional_groupby=True,
@@ -5263,14 +5264,29 @@ def KvEngine() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Read/Write Retries of DFS",
-                description="The count of DFS Read/Write retries",
+                title="DFS Request Rate",
+                description="The OPS of DFS operations",
                 yaxes=yaxes(left_format=UNITS.COUNTS_PER_SEC),
                 targets=[
                     target(
                         expr=expr_sum_rate(
-                            "kv_engine_dfs_rw_retry_count",
-                            by_labels=[],  # override default by instance.
+                            "kv_engine_dfs_request_counter",
+                            by_labels=["type"],
+                        ),
+                        legend_format="{{type}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="DFS Request Retry Rate",
+                description="The OPS of DFS request retries",
+                yaxes=yaxes(left_format=UNITS.COUNTS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_dfs_retry_counter",
+                            by_labels=["type"],
                         ),
                         legend_format="{{type}}",
                         additional_groupby=True,
