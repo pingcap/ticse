@@ -5,7 +5,7 @@ use std::{
     iter::FromIterator,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use api_version::ApiV2;
@@ -43,7 +43,7 @@ const WAL_TARGET_SIZE: ReadableSize = ReadableSize::mb(1);
 // TODO: test on more conditions (e.g. split and merge).
 
 #[derive(Debug, PartialEq, Eq)]
-struct BackupSize(HashMap<u64, (u64, HashMap<u32, KeyspaceBackupSize>)>);
+struct BackupSize(HashMap<u64, HashMap<u32, KeyspaceBackupSize>>);
 
 #[derive(Debug, PartialEq, Eq, Default)]
 struct KeyspaceBackupSize {
@@ -53,9 +53,17 @@ struct KeyspaceBackupSize {
 }
 
 impl BackupSize {
+    /// The statistic varies after inserting.
+    ///
+    /// This creates a `KeyspaceBackupSize` when the statistic stable.
     fn fixed_point_from_cluster(cluster: &ServerCluster) -> Self {
         let mut this_one = Self::from_cluster(cluster);
+        let begin = Instant::now();
+        const MAX_WAIT_STABLE_DUR: Duration = Duration::from_secs(20);
         loop {
+            if begin.elapsed() > MAX_WAIT_STABLE_DUR {
+                panic!("takes too long to wait the statistic stable");
+            }
             std::thread::sleep(Duration::from_secs(2));
             let next_one = Self::from_cluster(cluster);
             if this_one == next_one {
@@ -74,20 +82,14 @@ impl BackupSize {
             let engine = cluster.get_kvengine(node_id);
             let mut keyspace_sizes: HashMap<u32, KeyspaceBackupSize> = HashMap::new();
 
-            engine.for_shards(|shard| {
+            for shard in engine.shards() {
                 let size = keyspace_sizes.entry(shard.keyspace_id).or_default();
                 size.size += shard.get_estimated_size();
                 size.entries += shard.get_estimated_entries();
                 size.kv_size += shard.get_estimated_kv_size();
-            });
+            }
 
-            store_keyspace_sizes.insert(
-                store_id,
-                (
-                    cluster.get_rfengine(node_id).get_engine_stats().disk_size,
-                    keyspace_sizes,
-                ),
-            );
+            store_keyspace_sizes.insert(store_id, keyspace_sizes);
         }
 
         Self(store_keyspace_sizes)
@@ -97,12 +99,7 @@ impl BackupSize {
     fn verify(&self, meta: &ClusterBackupMeta) {
         for store_meta in meta.stores.iter() {
             let store_id = store_meta.get_store_id();
-            let (raft_size, expected_keyspace_sizes) = self.0.get(&store_id).unwrap();
-            assert_eq!(
-                store_meta.get_rfengine_size(),
-                *raft_size,
-                "store_id: {store_id}"
-            );
+            let expected_keyspace_sizes = self.0.get(&store_id).unwrap();
 
             // Keyspace sizes should be populated
             assert!(

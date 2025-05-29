@@ -1439,7 +1439,6 @@ impl StatusServer {
             Ok(resp) => match resp {
                 Ok(mut meta) => {
                     info!("{}: backup finished", meta.store_id);
-                    meta.rfengine_size = engine.get_engine_stats().disk_size;
                     estimate_backup_size_by(&kvengine, meta.mut_keyspace_size());
                     Response::builder()
                         .body(Body::from(meta.write_to_bytes().unwrap()))
@@ -2450,12 +2449,12 @@ fn estimate_backup_size_by(
     engine: &kvengine::Engine,
     result: &mut std::collections::HashMap<u32, rfenginepb::BackupSize>,
 ) {
-    engine.for_shards(|shard| {
+    for shard in engine.shards() {
         let size = result.entry(shard.keyspace_id).or_default();
         size.size += shard.get_estimated_size();
         size.entries += shard.get_estimated_entries();
         size.kv_size += shard.get_estimated_kv_size();
-    });
+    }
 }
 
 fn tag_from_cs(engine: &kvengine::Engine, cs: &kvenginepb::ChangeSet) -> ShardTag {

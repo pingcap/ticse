@@ -50,11 +50,8 @@ message StoreBackupMeta {
     uint32 epoch = 5;
     uint64 offset = 6;
 
-    // Increase the field number to avoid possible conflict with upstream...
-    // The in-disk size rfengine used.
-    uint64 rfengine_size = 100;
     // The estimated size each keyspace used.
-    map<uint32, BackupSize> keyspace_size = 101;
+    map<uint32, BackupSize> keyspace_size = 7;
 }
 
 message BackupSize {
@@ -93,7 +90,6 @@ message RaftLogBackupFile {
 message KeySpaceBackupMeta {
     uint32 keyspace_id = 1;
     repeated RaftLogBackupFile files = 2;
-    
 }
 
 message RaftLogMetaHeader {

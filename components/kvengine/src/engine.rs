@@ -513,11 +513,9 @@ impl EngineCore {
     }
 
     /// Iterate over shards.
-    ///
-    /// Notice: During this function the lock of shards will be held. Prefer
-    /// don't block in `f`.
-    pub fn for_shards(&self, mut f: impl FnMut(&Arc<Shard>)) {
-        self.shards.iter().for_each(|ent| f(ent.value()))
+    pub fn shards(&self) -> impl Iterator<Item = Arc<Shard>> + '_ {
+        let ids = self.get_all_shard_id_vers();
+        ids.into_iter().filter_map(move |iv| self.get_shard(iv.id))
     }
 
     pub fn get_shard_with_ver(&self, shard_id: u64, shard_ver: u64) -> Result<Arc<Shard>> {
