@@ -349,11 +349,16 @@ impl File for IaFile {
         let (_guard, timeout): (Arc<()>, _) = self.mgr.acquire_sync_read().expect("acquire");
         let this = self.clone();
         let res = tokio::task::block_in_place(move || {
-            self.mgr.runtime_handle().block_on(async move {
+            let task = async move {
                 let res = tokio::time::timeout(timeout, this.read_async(off, length)).await;
                 drop(_guard);
                 res
-            })
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.block_on(task)
+            } else {
+                self.mgr.runtime_handle().block_on(task)
+            }
         })
         .expect("timeout");
 
