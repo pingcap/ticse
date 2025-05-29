@@ -176,7 +176,7 @@ pub struct RemoteContextCore {
     pub runtime: tokio::runtime::Handle,
     pub remote_request_cache: moka::future::Cache<String, Response>,
     pub client: security::HttpClient,
-    lazy_remote_patterns: Arc<dashmap::DashMap<String, RemotePatternStats>>,
+    lazy_remote_patterns: dashmap::DashMap<String, RemotePatternStats>,
 }
 
 pub trait CopWorkerProvider: Send + Sync {
@@ -218,7 +218,7 @@ impl RemoteContext {
         let cop_worker_provider = Arc::new(StaticCopWorkerProvider {
             worker_url: cop_worker_url,
         });
-        let lazy_remote_patterns = Arc::new(dashmap::DashMap::new());
+        let lazy_remote_patterns = dashmap::DashMap::new();
         Some(Self {
             core: Arc::new(RemoteContextCore {
                 remote_worker_url,
