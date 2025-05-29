@@ -46,7 +46,6 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         config: Arc<EvalConfig>,
         mut table_scan: TableScan,
         key_ranges: Vec<KeyRange>,
-        is_scanned_range_aware: bool,
         snap: Option<SnapAccess>,
     ) -> Result<Self> {
         let columnar_scanner = match build_columnar_scanner(
@@ -122,7 +121,6 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
                 is_backward,
                 is_key_only,
                 accept_point_range: no_common_handle,
-                is_scanned_range_aware,
             },
             columnar_scanner,
         )?;

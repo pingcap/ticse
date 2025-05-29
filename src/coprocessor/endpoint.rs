@@ -343,7 +343,6 @@ impl<E: Engine> Endpoint<E> {
                         store,
                         req_ctx.deadline,
                         batch_row_limit,
-                        is_streaming,
                         req.get_is_cache_enabled(),
                         paging_size,
                         quota_limiter,
@@ -618,7 +617,10 @@ impl<E: Engine> Endpoint<E> {
                 priority,
                 task_id,
             )
-            .map_err(|_| Error::MaxPendingTasksExceeded);
+            .map_err(|e| {
+                println!("Failed to spawn coprocessor request: {}", e);
+                Error::MaxPendingTasksExceeded
+            });
         async move { res.await? }
     }
 
@@ -873,7 +875,10 @@ impl<E: Engine> Endpoint<E> {
                 priority,
                 task_id,
             )
-            .map_err(|_| Error::MaxPendingTasksExceeded)?;
+            .map_err(|e| {
+                println!("Failed to spawn coprocessor stream request: {}", e);
+                Error::MaxPendingTasksExceeded
+            })?;
         Ok(rx)
     }
 
@@ -1055,7 +1060,6 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 store,
                 req_ctx.deadline,
                 64,
-                false,
                 req.get_is_cache_enabled(),
                 paging_size,
                 quota_limiter,
