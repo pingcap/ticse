@@ -5255,12 +5255,20 @@ def KvEngine() -> RowPanel:
                     ),
                 ],
             ),
-            graph_panel_histogram_quantiles(
-                title="DFS Request Duration",
-                description="The duration of DFS operations in ms",
-                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
-                metric="kv_engine_dfs_latency_ms",
-                hide_count=True,
+            graph_panel(
+                title="DFS Request Rate",
+                description="The OPS of DFS operations",
+                yaxes=yaxes(left_format=UNITS.COUNTS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_dfs_request_counter",
+                            by_labels=["type"],
+                        ),
+                        legend_format="{{type}}",
+                        additional_groupby=True,
+                    ),
+                ],
             ),
         ]
     )
@@ -5295,6 +5303,24 @@ def KvEngine() -> RowPanel:
                         additional_groupby=True,
                     ),
                 ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="DFS Request Duration",
+                description="The duration of DFS operations in ms",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                metric="kv_engine_dfs_latency_ms",
+                hide_count=True,
+            ),
+            graph_panel_histogram_quantiles(
+                title="DFS Request Duration with Retry",
+                description="The duration of DFS operations including retry times in ms",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                metric="kv_engine_dfs_latency_with_retry_ms",
+                hide_count=True,
             ),
         ]
     )

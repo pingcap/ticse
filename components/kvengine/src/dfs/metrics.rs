@@ -18,6 +18,13 @@ lazy_static! {
         exponential_buckets(1.0, 2.0, 21).unwrap()
     )
     .unwrap();
+    pub static ref KVENGINE_DFS_LATENCY_WITH_RETRY_VEC: HistogramVec = register_histogram_vec!(
+        "kv_engine_dfs_latency_with_retry_ms",
+        "Latency of kvengine dfs including retry time in ms by S3 API type and file type",
+        &["type", "file_type"],
+        exponential_buckets(1.0, 2.0, 21).unwrap()
+    )
+    .unwrap();
     pub static ref KVENGINE_DFS_REQUEST_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
         "kv_engine_dfs_request_counter",
         "Count of kvengine dfs requests by S3 API type and file type",
