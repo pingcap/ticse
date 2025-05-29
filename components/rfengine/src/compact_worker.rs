@@ -19,6 +19,7 @@ use std::{
     time::Duration,
 };
 
+use arc_swap::ArcSwap;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
@@ -57,7 +58,7 @@ macro_rules! try_force_stop_err {
 }
 
 use crate::{
-    manifest::Manifest,
+    manifest::{Manifest, PeerFile},
     metrics::{RFENGINE_BACKUP_COUNTER, RFENGINE_BACKUP_DURATION_HISTOGRAM},
     write_batch::PeerBatch,
     *,
@@ -109,6 +110,9 @@ pub(crate) struct CompactWorker {
 
     #[cfg(any(test, feature = "testexport"))]
     force_stop: Arc<AtomicBool>,
+
+    // Shared per-peer Rlog files; see `RfEngineCore::peer_rlog_files`.
+    peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
 }
 
 impl CompactWorker {
@@ -122,6 +126,7 @@ impl CompactWorker {
         lightweight_backup: Option<&(LightweightBackupConfig, Arc<dyn Dfs>)>,
         rate_limiter: Option<Arc<IoRateLimiter>>,
         #[cfg(any(test, feature = "testexport"))] force_stop: Arc<AtomicBool>,
+        peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
     ) -> Self {
         let (rlog_cache, compress_type) = if let Some((config, _)) = lightweight_backup {
             (
@@ -153,6 +158,7 @@ impl CompactWorker {
             rlog_file_size,
             #[cfg(any(test, feature = "testexport"))]
             force_stop,
+            peer_rlog_files,
         }
     }
 
@@ -310,6 +316,10 @@ impl CompactWorker {
 
         try_force_stop_err!(self);
         self.manifest.handle_compaction(change_set)?;
+
+        // Update the peer_rlog_files that is shared with rfengine core.
+        self.peer_rlog_files
+            .store(Arc::new(self.manifest.peer_rlog_files()));
 
         let engine_id = self.manifest.get_engine_id();
         let duration = timer.saturating_elapsed();
@@ -1074,6 +1084,7 @@ mod tests {
             None,
             None,
             Arc::new(AtomicBool::new(false)),
+            Arc::new(ArcSwap::default()),
         );
         worker.rlog_cache = if with_cache {
             RlogCache::new(RANDOM_STR_MAX_LEN * 80, RANDOM_STR_MAX_LEN / 2)
@@ -1229,6 +1240,7 @@ mod tests {
             None,
             None,
             Arc::new(AtomicBool::new(false)),
+            Arc::new(ArcSwap::default()),
         );
         worker.rlog_cache = if with_cache {
             RlogCache::new(RANDOM_STR_MAX_LEN * 100 * 5, RANDOM_STR_MAX_LEN * 100 / 2)
@@ -1380,6 +1392,7 @@ mod tests {
             None,
             None,
             Arc::new(AtomicBool::new(false)),
+            Arc::new(ArcSwap::default()),
         );
 
         let mut peer_batch = PeerBatch::new(1, 1000, 1);
@@ -1439,6 +1452,7 @@ mod tests {
             None,
             None,
             Arc::new(AtomicBool::new(false)),
+            Arc::new(ArcSwap::default()),
         );
         let peer_id = 1001;
         let (raft_log_file, _) = generate_rlog_files(
