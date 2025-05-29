@@ -426,8 +426,10 @@ impl Dfs for LocalFs {
             reader.read_to_end(&mut buf).dfs_ctx(file_id, "read")?;
             buf
         };
-        KVENGINE_DFS_THROUGHPUT_VEC
-            .with_label_values(&["local", "read", opts.file_type.suffix()])
+        KVENGINE_DFS_THROUGHPUT
+            .get(DfsType::local)
+            .get(S3ApiType::get)
+            .get(MetricsFileType::try_from(opts.file_type.suffix()).unwrap())
             .inc_by(buf.len() as u64);
         Ok(Bytes::from(buf))
     }
@@ -446,8 +448,10 @@ impl Dfs for LocalFs {
         }
         std::fs::rename(&tmp_file_name, local_file_name)?;
         file_system::sync_dir(&self.dir)?;
-        KVENGINE_DFS_THROUGHPUT_VEC
-            .with_label_values(&["local", "write", opts.file_type.suffix()])
+        KVENGINE_DFS_THROUGHPUT
+            .get(DfsType::local)
+            .get(S3ApiType::put)
+            .get(MetricsFileType::try_from(opts.file_type.suffix()).unwrap())
             .inc_by(data.len() as u64);
         Ok(())
     }
