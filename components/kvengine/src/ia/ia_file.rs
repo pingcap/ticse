@@ -23,6 +23,7 @@ use crate::{
         manager::{IaManager, ReadAt},
         types::{FileSegmentIdent, TABLE_META_LOCAL_FILE_SUFFIX},
     },
+    metrics::ENGINE_IA_SYNC_READ_COUNTER,
     new_columnar_filename, new_sst_filename, new_vector_index_filename,
     table::{
         columnar::{ColumnarFileFooter, TableMeta, TableOffsets},
@@ -357,6 +358,7 @@ impl File for IaFile {
         });
         let res = rx.recv().expect("recv").expect("timeout");
 
+        ENGINE_IA_SYNC_READ_COUNTER.inc();
         let bt = backtrace::Backtrace::new();
         warn!("sync read IA file"; "id" => self.id(), "off" => off, "len" => length, "bt" => ?bt);
         res
