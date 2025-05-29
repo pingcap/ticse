@@ -205,8 +205,10 @@ impl ReplicationScheduler {
                 ));
             }
             let cdc_addr = cdc_addr.unwrap();
-            let remove_cdc_task_uri =
-                format!("http://{}/api/v2/changefeeds/{}", &cdc_addr, change_id);
+            let remove_cdc_task_uri = format!(
+                "{}://{}/api/v2/changefeeds/{}",
+                &self.scheme, &cdc_addr, change_id
+            );
 
             let req = http::Request::delete(remove_cdc_task_uri)
                 .body(hyper::Body::empty())
