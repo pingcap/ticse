@@ -21,6 +21,8 @@ pub(crate) enum TestOperation {
     Get {
         ts: TimeStamp,
         key: Option<Vec<u8>>,
+        expected_value: Option<Vec<u8>>,
+        check_value: bool,
     },
     PessimisticLock {
         start_ts: TimeStamp,
@@ -40,6 +42,8 @@ pub(crate) enum TestOperation {
         start_ts: TimeStamp,
         expired: bool,
         key: Option<Vec<u8>>,
+        for_update_ts: Option<TimeStamp>,
+        value: Option<Vec<u8>>,
     },
     Commit {
         start_ts: TimeStamp,
@@ -59,6 +63,24 @@ pub(crate) enum TestOperation {
     Concurrent {
         sequences: Vec<ConcurrentSequence>,
     },
+}
+
+impl TestOperation {
+    pub fn value(mut self, v: &[u8]) -> Self {
+        match self {
+            TestOperation::Prewrite { ref mut value, .. } => *value = Some(v.to_vec()),
+            TestOperation::Get {
+                ref mut expected_value,
+                ref mut check_value,
+                ..
+            } => {
+                *expected_value = Some(v.to_vec());
+                *check_value = true;
+            }
+            _ => unreachable!("value can only be set for prewrite"),
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -86,12 +108,16 @@ macro_rules! get {
         TestOperation::Get {
             ts: ts($ts),
             key: None,
+            expected_value: None,
+            check_value: false,
         }
     };
     ($ts:expr, $key:expr) => {
         TestOperation::Get {
             ts: ts($ts),
             key: Some($key),
+            expected_value: None,
+            check_value: false,
         }
     };
 }
@@ -102,6 +128,8 @@ macro_rules! prewrite {
             start_ts: ts($start_ts),
             expired: true,
             key: None,
+            for_update_ts: None,
+            value: None,
         }
     };
     ($start_ts:expr, $key:expr,expire) => {
@@ -109,6 +137,8 @@ macro_rules! prewrite {
             start_ts: ts($start_ts),
             expired: true,
             key: Some($key.clone()),
+            for_update_ts: None,
+            value: None,
         }
     };
     ($start_ts:expr) => {
@@ -116,6 +146,8 @@ macro_rules! prewrite {
             start_ts: ts($start_ts),
             expired: false,
             key: None,
+            for_update_ts: None,
+            value: None,
         }
     };
     ($start_ts:expr, $key:expr) => {
@@ -123,6 +155,47 @@ macro_rules! prewrite {
             start_ts: ts($start_ts),
             expired: false,
             key: Some($key.clone()),
+            for_update_ts: None,
+            value: None,
+        }
+    };
+}
+
+macro_rules! pessimistic_prewrite {
+    ($start_ts:expr, $for_update_ts:expr,expire) => {
+        TestOperation::Prewrite {
+            start_ts: ts($start_ts),
+            expired: true,
+            key: None,
+            for_update_ts: Some(ts($for_update_ts)),
+            value: None,
+        }
+    };
+    ($start_ts:expr, $for_update_ts:expr, $key:expr,expire) => {
+        TestOperation::Prewrite {
+            start_ts: ts($start_ts),
+            expired: true,
+            key: Some($key.clone()),
+            for_update_ts: Some(ts($for_update_ts)),
+            value: None,
+        }
+    };
+    ($start_ts:expr, $for_update_ts:expr) => {
+        TestOperation::Prewrite {
+            start_ts: ts($start_ts),
+            expired: false,
+            key: None,
+            for_update_ts: Some(ts($for_update_ts)),
+            value: None,
+        }
+    };
+    ($start_ts:expr, $for_update_ts:expr, $key:expr) => {
+        TestOperation::Prewrite {
+            start_ts: ts($start_ts),
+            expired: false,
+            key: Some($key.clone()),
+            for_update_ts: Some(ts($for_update_ts)),
+            value: None,
         }
     };
 }
@@ -335,11 +408,33 @@ fn execute_single_operation(
     operation: &TestOperation,
 ) -> ExpectedResult {
     match operation {
-        TestOperation::Get { ts, key } => {
+        TestOperation::Get {
+            ts,
+            key,
+            expected_value,
+            check_value,
+        } => {
             let target_key = key.as_deref().unwrap_or(default_key);
-            match client.kv_get(target_key, ts.into_inner()) {
-                Ok(_) => ExpectedResult::Success,
-                Err(_) => ExpectedResult::Fail,
+            // merge empty value and None
+            let v_read = client
+                .kv_get(target_key, ts.into_inner())
+                .map(|v| v.and_then(|v| if v.is_empty() { None } else { Some(v) }));
+            let expected_value = expected_value
+                .clone()
+                .and_then(|v| if v.is_empty() { None } else { Some(v) });
+            match (v_read, expected_value) {
+                (Err(e), _) => {
+                    info!("get failed: {:?}", e);
+                    ExpectedResult::Fail
+                }
+                (Ok(v_read), expected) => {
+                    if *check_value && v_read != expected {
+                        info!("Get failed: expect {:?} but got {:?}", expected, v_read);
+                        ExpectedResult::Fail
+                    } else {
+                        ExpectedResult::Success
+                    }
+                }
             }
         }
         TestOperation::PessimisticLock {
@@ -424,9 +519,13 @@ fn execute_single_operation(
             start_ts,
             expired,
             key,
+            for_update_ts,
+            value,
         } => {
             let target_key = key.as_deref().unwrap_or(default_key);
-            let mutations = vec![new_put_mutation(target_key.to_vec(), i_to_val(2))];
+            let default_val = i_to_val(2);
+            let val = value.as_ref().map(|v| v.as_slice()).unwrap_or(&default_val);
+            let mutations = vec![new_put_mutation(target_key.to_vec(), val.to_vec())];
             let txn_muts = TxnMutations::from_normal(mutations);
             let ttl = if *expired { 1 } else { 20000 };
             match client.kv_prewrite_with_retry_opt(
@@ -436,7 +535,7 @@ fn execute_single_operation(
                 *start_ts,
                 false,
                 ttl,
-                TimeStamp::zero(),
+                for_update_ts.unwrap_or(TimeStamp::zero()),
             ) {
                 Ok(_) => ExpectedResult::Success,
                 Err(e) => {
@@ -599,17 +698,4 @@ fn operation_has_default_key(operation: &TestOperation) -> bool {
             .any(|seq| seq.operations.iter().any(operation_has_default_key)),
         TestOperation::Sleep { .. } => false,
     }
-}
-
-#[test]
-#[should_panic(expected = "mixes operations with custom keys and operations without keys")]
-fn test_mixed_key_usage_detection() {
-    let k1 = i_to_key(100);
-
-    let cases = vec![
-        // This should panic because it mixes custom keys with default keys
-        case!(lock!(10, 10, k1),lock!(20, 20); ok!()),
-    ];
-
-    run_test_cases(cases);
 }

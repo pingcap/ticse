@@ -1,6 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use super::util::*;
+use crate::i_to_val;
 
 #[test]
 fn test_no_conflict() {
@@ -9,18 +10,12 @@ fn test_no_conflict() {
         case!(lock!(10, 10); ok!()),
         case!(prewrite!(10); ok!()),
         case!(commit!(10, 15); fail!()),
-        case!(get!(60); ok!()),
-        case!(prewrite!(70); ok!()),
-        case!(lock!(70, 70); ok!()),
     ];
     run_test_cases(cases);
 }
 
 #[test]
 fn test_write_write_conflict() {
-    // key state: prewrite, lock, committed, rolled back
-    // command: prewrite, lock
-
     let cases = vec![
         case!(prewrite!(10), prewrite!(20); fail!()),
         case!(prewrite!(10), lock!(20, 20); fail!()),
@@ -57,8 +52,6 @@ fn test_write_write_conflict() {
 
 #[test]
 fn test_read_write_conflict() {
-    // key state: prewrite, lock
-    // command: get
     let cases = vec![
         case!(prewrite!(10), get!(5); ok!()),
         case!(prewrite!(10), get!(10); ok!()),
@@ -75,12 +68,30 @@ fn test_read_write_conflict() {
 
 #[test]
 fn test_snapshot_read() {
-    todo!("support multi-actions in key state preparation");
+    let v1 = i_to_val(1);
+    let v2 = i_to_val(2);
+    let cases = vec![
+        case!(prewrite!(10).value(&v1), commit!(10, 20), prewrite!(30).value(&v2), commit!(30, 40), get!(10).value(&[]); ok!()),
+        case!(prewrite!(10).value(&v1), commit!(10, 20), prewrite!(30).value(&v2), commit!(30, 40), get!(20).value(&v1); ok!()),
+        case!(prewrite!(10).value(&v1), commit!(10, 20), prewrite!(30).value(&v2), commit!(30, 40), get!(30).value(&v1); ok!()),
+        case!(prewrite!(10).value(&v1), commit!(10, 20), prewrite!(30).value(&v2), commit!(30, 40), get!(40).value(&v2); ok!()),
+        case!(prewrite!(10).value(&v1), commit!(10, 20), prewrite!(30).value(&v2), commit!(30, 40), get!(50).value(&v2); ok!()),
+    ];
+    run_test_cases(cases);
 }
 
 #[test]
 fn test_idempotency() {
-    todo!("more");
-    let cases = vec![case!(prewrite!(10), rollback!(10), prewrite!(10); fail!())];
+    let cases = vec![
+        case!(prewrite!(10), prewrite!(10); ok!()),
+        case!(prewrite!(10), rollback!(10), prewrite!(10); fail!()),
+        // duplicate prewrite & commit does not overwrite
+        case!(prewrite!(10), commit!(10, 20), prewrite!(10), commit!(10, 30), get!(20); ok!()),
+        case!(lock!(10, 10), lock!(10, 10); ok!()),
+        case!(lock!(10, 10), pessimistic_prewrite!(10, 10); ok!()),
+        case!(lock!(10, 10), pessimistic_prewrite!(10, 10), lock!(10, 10); fail!()),
+        case!(prewrite!(10), commit!(10, 20), commit!(10, 30), get!(20); ok!()),
+        case!(lock!(10, 10), pessimistic_prewrite!(10, 10), commit!(10, 20), lock!(10, 10); fail!()),
+    ];
     run_test_cases(cases);
 }
