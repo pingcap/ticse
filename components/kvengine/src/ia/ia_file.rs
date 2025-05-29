@@ -34,7 +34,6 @@ use crate::{
     },
     IoContext,
 };
-use crate::ia::manager::SYNC_READ_TIMEOUT;
 
 #[derive(Clone)]
 pub struct IaFile {
@@ -346,11 +345,13 @@ impl File for IaFile {
     }
 
     fn read(&self, off: u64, length: usize) -> Result<Bytes> {
-        let _guard: Arc<()> = self.mgr.acquire_sync_read().expect("acquire");
+        let (_guard, timeout): (Arc<()>, _) = self.mgr.acquire_sync_read().expect("acquire");
+
+        // Use channel to wait for async task. `block_on` will panic.
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         let this = self.clone();
         self.mgr.runtime_handle().spawn(async move {
-            let res = tokio::time::timeout(SYNC_READ_TIMEOUT, this.read_async(off, length)).await;
+            let res = tokio::time::timeout(timeout, this.read_async(off, length)).await;
             drop(_guard);
             let _ = tx.send(res);
         });
@@ -362,7 +363,6 @@ impl File for IaFile {
     }
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
-        let _guard: Arc<()> = self.mgr.acquire_sync_read().expect("acquire");
         let data = self.read(offset, buf.len())?;
         buf.copy_from_slice(&data);
         Ok(())

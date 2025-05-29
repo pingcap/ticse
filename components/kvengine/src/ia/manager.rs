@@ -46,9 +46,6 @@ const MANIFEST_PERSIST_INTERVAL: Duration = Duration::from_secs(60);
 const SMALL_QUEUE_MIN_SEGMENT_COUNT: i64 = 64;
 const MAIN_QUEUE_MIN_SEGMENT_COUNT: i64 = 256;
 
-const SYNC_READ_CONCURRENCY_LIMIT: usize = 2;
-pub(crate) const SYNC_READ_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// `buf` can be empty, which means to request the specified range of data but
 /// do not actually read it. Used to prefetch segments from remote.
 pub(crate) struct ReadAt<'a> {
@@ -139,6 +136,10 @@ pub struct IaManagerOptions {
     /// Used to dynamic adjust the cache capacity when total data size of IA
     /// changed.
     pub cache_cap_to_total_data_size_ratio: f64,
+
+    pub disable_sync_read: bool,
+    pub sync_read_concurrency: usize,
+    pub sync_read_timeout: Duration,
 }
 
 impl IaManagerOptions {
@@ -630,12 +631,15 @@ impl IaManagerCore {
         }
     }
 
-    pub(crate) fn acquire_sync_read(&self) -> Result<Arc<()>> {
+    pub(crate) fn acquire_sync_read(&self) -> Result<(Arc<()>, Duration)> {
+        if self.opts.disable_sync_read {
+            return Err(Error::IaMgr("sync read disabled".to_string()));
+        }
         let guard = self.sync_read_counter.clone();
-        if Arc::strong_count(&guard) > SYNC_READ_CONCURRENCY_LIMIT + 1 {
-            Err(Error::IaMgr("sync read denied".to_string()))
+        if Arc::strong_count(&guard) > self.opts.sync_read_concurrency + 1 {
+            Err(Error::IaMgr("sync read limit exceeded".to_string()))
         } else {
-            Ok(guard)
+            Ok((guard, self.opts.sync_read_timeout))
         }
     }
 
