@@ -3,7 +3,7 @@
 #[macro_use]
 mod util;
 mod commit;
-mod conflict;
+mod txn;
 mod helper;
 mod ia;
 mod optimistic_2pc;
