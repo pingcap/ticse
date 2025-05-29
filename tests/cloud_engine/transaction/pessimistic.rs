@@ -410,3 +410,27 @@ fn test_lock_waiting() {
     ];
     run_test_cases(cases);
 }
+
+#[test]
+fn test_deadlock_detection() {
+    let k1 = i_to_key(100);
+    let k2 = i_to_key(101);
+
+    let k3 = i_to_key(102);
+    let k4 = i_to_key(103);
+    let k5 = i_to_key(104);
+
+    let cases = vec![
+        case!(concurrent!(
+            sequence!(lock!(10, 10, k1), sleep!(200), lock!(10, 10, k2); fail!()),
+            sequence!(lock!(20, 20, k2), sleep!(400), lock!(20, 20, k1); deadlock!())
+        ); ok!()),
+        case!(concurrent!(
+            sequence!(lock!(10, 10, k3), sleep!(200), lock!(10, 10, k4); fail!()),
+            sequence!(lock!(20, 20, k4), sleep!(300), lock!(20, 20, k5); fail!()),
+            sequence!(lock!(30, 30, k5), sleep!(400), lock!(30, 30, k3); deadlock!())
+        ); ok!()),
+    ];
+
+    run_test_cases(cases);
+}

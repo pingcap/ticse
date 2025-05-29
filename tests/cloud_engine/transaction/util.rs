@@ -20,15 +20,18 @@ pub(crate) fn ts(ts: u64) -> TimeStamp {
 pub(crate) enum TestOperation {
     Get {
         ts: TimeStamp,
+        key: Option<Vec<u8>>,
     },
     PessimisticLock {
         start_ts: TimeStamp,
         for_update_ts: TimeStamp,
+        key: Option<Vec<u8>>,
     },
     AsyncPessimisticLock {
         start_ts: TimeStamp,
         for_update_ts: TimeStamp,
         timeout_ms: u64,
+        key: Option<Vec<u8>>,
     },
     Sleep {
         duration_ms: u64,
@@ -36,18 +39,22 @@ pub(crate) enum TestOperation {
     Prewrite {
         start_ts: TimeStamp,
         expired: bool,
+        key: Option<Vec<u8>>,
     },
     Commit {
         start_ts: TimeStamp,
         commit_ts: TimeStamp,
+        key: Option<Vec<u8>>,
     },
     Rollback {
         start_ts: TimeStamp,
+        key: Option<Vec<u8>>,
     },
     CheckTxnStatus {
         lock_ts: TimeStamp,
         caller_start_ts: TimeStamp,
         current_ts: TimeStamp,
+        key: Option<Vec<u8>>,
     },
     Concurrent {
         sequences: Vec<ConcurrentSequence>,
@@ -59,6 +66,7 @@ pub(crate) enum ExpectedResult {
     Success,
     Fail,
     Timeout,
+    Deadlock,
 }
 
 #[derive(Debug, Clone)]
@@ -75,21 +83,46 @@ pub(crate) struct ConcurrentSequence {
 
 macro_rules! get {
     ($ts:expr) => {
-        TestOperation::Get { ts: ts($ts) }
+        TestOperation::Get {
+            ts: ts($ts),
+            key: None,
+        }
+    };
+    ($ts:expr, $key:expr) => {
+        TestOperation::Get {
+            ts: ts($ts),
+            key: Some($key),
+        }
     };
 }
 
 macro_rules! prewrite {
-    ($start_ts:expr) => {
-        TestOperation::Prewrite {
-            start_ts: ts($start_ts),
-            expired: false,
-        }
-    };
     ($start_ts:expr,expire) => {
         TestOperation::Prewrite {
             start_ts: ts($start_ts),
             expired: true,
+            key: None,
+        }
+    };
+    ($start_ts:expr, $key:expr,expire) => {
+        TestOperation::Prewrite {
+            start_ts: ts($start_ts),
+            expired: true,
+            key: Some($key.clone()),
+        }
+    };
+    ($start_ts:expr) => {
+        TestOperation::Prewrite {
+            start_ts: ts($start_ts),
+            expired: false,
+            key: None,
+        }
+    };
+    ($start_ts:expr, $key:expr) => {
+        TestOperation::Prewrite {
+            start_ts: ts($start_ts),
+            expired: false,
+            key: Some($key.clone()),
         }
     };
 }
@@ -99,22 +132,47 @@ macro_rules! commit {
         TestOperation::Commit {
             start_ts: ts($start_ts),
             commit_ts: ts($commit_ts),
+            key: None,
+        }
+    };
+    ($start_ts:expr, $commit_ts:expr, $key:expr) => {
+        TestOperation::Commit {
+            start_ts: ts($start_ts),
+            commit_ts: ts($commit_ts),
+            key: Some($key.clone()),
         }
     };
 }
 
 macro_rules! lock {
-    ($start_ts:expr, $for_update_ts:expr) => {
-        TestOperation::PessimisticLock {
-            start_ts: ts($start_ts),
-            for_update_ts: ts($for_update_ts),
-        }
-    };
     ($start_ts:expr, $for_update_ts:expr,async, $timeout_ms:expr) => {
         TestOperation::AsyncPessimisticLock {
             start_ts: ts($start_ts),
             for_update_ts: ts($for_update_ts),
             timeout_ms: $timeout_ms,
+            key: None,
+        }
+    };
+    ($start_ts:expr, $for_update_ts:expr, $key:expr,async, $timeout_ms:expr) => {
+        TestOperation::AsyncPessimisticLock {
+            start_ts: ts($start_ts),
+            for_update_ts: ts($for_update_ts),
+            timeout_ms: $timeout_ms,
+            key: Some($key.clone()),
+        }
+    };
+    ($start_ts:expr, $for_update_ts:expr) => {
+        TestOperation::PessimisticLock {
+            start_ts: ts($start_ts),
+            for_update_ts: ts($for_update_ts),
+            key: None,
+        }
+    };
+    ($start_ts:expr, $for_update_ts:expr, $key:expr) => {
+        TestOperation::PessimisticLock {
+            start_ts: ts($start_ts),
+            for_update_ts: ts($for_update_ts),
+            key: Some($key.clone()),
         }
     };
 }
@@ -133,6 +191,15 @@ macro_rules! check_txn_status {
             lock_ts: ts($lock_ts),
             caller_start_ts: ts($caller_start_ts),
             current_ts: ts($current_ts),
+            key: None,
+        }
+    };
+    ($lock_ts:expr, $caller_start_ts:expr, $current_ts:expr, $key:expr) => {
+        TestOperation::CheckTxnStatus {
+            lock_ts: ts($lock_ts),
+            caller_start_ts: ts($caller_start_ts),
+            current_ts: ts($current_ts),
+            key: Some($key.clone()),
         }
     };
 }
@@ -141,6 +208,13 @@ macro_rules! rollback {
     ($start_ts:expr) => {
         TestOperation::Rollback {
             start_ts: ts($start_ts),
+            key: None,
+        }
+    };
+    ($start_ts:expr, $key:expr) => {
+        TestOperation::Rollback {
+            start_ts: ts($start_ts),
+            key: Some($key.clone()),
         }
     };
 }
@@ -160,6 +234,12 @@ macro_rules! fail {
 macro_rules! timeout {
     () => {
         ExpectedResult::Timeout
+    };
+}
+
+macro_rules! deadlock {
+    () => {
+        ExpectedResult::Deadlock
     };
 }
 
@@ -191,24 +271,27 @@ macro_rules! sequence {
 
 fn execute_operation(
     client: &mut ClusterClient,
-    key: &[u8],
+    default_key: &[u8],
     operation: &TestOperation,
 ) -> ExpectedResult {
     match operation {
         TestOperation::Concurrent { sequences } => {
             let mut handles = vec![];
 
-            for sequence in sequences {
-                let key_clone = key.to_vec();
+            for (seq_id, sequence) in sequences.iter().enumerate() {
                 let ops_clone = sequence.operations.clone();
                 let expected_clone = sequence.expected.clone();
                 let mut client_clone = client.clone();
-
+                let default_key_clone = default_key.to_vec();
                 let handle = thread::spawn(move || {
                     let mut last_result = ExpectedResult::Success;
                     for op in &ops_clone {
-                        last_result = execute_single_operation(&mut client_clone, &key_clone, op);
-                        info!("Concurrent operation result: {:?}", last_result);
+                        last_result =
+                            execute_single_operation(&mut client_clone, &default_key_clone, op);
+                        info!(
+                            "Concurrent operation result for sequence {}: {:?}",
+                            seq_id, last_result
+                        );
                     }
 
                     (last_result, expected_clone)
@@ -218,13 +301,13 @@ fn execute_operation(
             }
 
             let mut all_success = true;
-            for handle in handles {
+            for (seq_id, handle) in handles.into_iter().enumerate() {
                 match handle.join() {
                     Ok((actual_result, expected_result)) => {
                         if actual_result != expected_result {
                             info!(
-                                "Concurrent sequence failed: expected {:?}, got {:?}",
-                                expected_result, actual_result
+                                "Concurrent sequence {} failed: expected {:?}, got {:?}",
+                                seq_id, expected_result, actual_result
                             );
                             all_success = false;
                         }
@@ -242,28 +325,33 @@ fn execute_operation(
                 ExpectedResult::Fail
             }
         }
-        _ => execute_single_operation(client, key, operation),
+        _ => execute_single_operation(client, default_key, operation),
     }
 }
 
 fn execute_single_operation(
     client: &mut ClusterClient,
-    key: &[u8],
+    default_key: &[u8],
     operation: &TestOperation,
 ) -> ExpectedResult {
     match operation {
-        TestOperation::Get { ts } => match client.kv_get(key, ts.into_inner()) {
-            Ok(_) => ExpectedResult::Success,
-            Err(_) => ExpectedResult::Fail,
-        },
+        TestOperation::Get { ts, key } => {
+            let target_key = key.as_deref().unwrap_or(default_key);
+            match client.kv_get(target_key, ts.into_inner()) {
+                Ok(_) => ExpectedResult::Success,
+                Err(_) => ExpectedResult::Fail,
+            }
+        }
         TestOperation::PessimisticLock {
             start_ts,
             for_update_ts,
+            key,
         } => {
-            let mutations = vec![new_pessimistic_lock_mutation(key.to_vec())];
+            let target_key = key.as_deref().unwrap_or(default_key);
+            let mutations = vec![new_pessimistic_lock_mutation(target_key.to_vec())];
             match client.kv_pessimistic_lock(
                 mutations,
-                key.to_vec().into(),
+                target_key.to_vec().into(),
                 *start_ts,
                 20000,
                 *for_update_ts,
@@ -272,6 +360,8 @@ fn execute_single_operation(
                 Ok((_, key_errors)) => {
                     if key_errors.is_empty() {
                         ExpectedResult::Success
+                    } else if key_errors[0].has_deadlock() {
+                        ExpectedResult::Deadlock
                     } else {
                         ExpectedResult::Fail
                     }
@@ -283,9 +373,10 @@ fn execute_single_operation(
             start_ts,
             for_update_ts,
             timeout_ms,
+            key,
         } => {
             let (tx, rx) = mpsc::channel();
-            let key_clone = key.to_vec();
+            let target_key = key.as_deref().unwrap_or(default_key).to_vec();
             let start_ts_clone = *start_ts;
             let for_update_ts_clone = *for_update_ts;
 
@@ -293,10 +384,10 @@ fn execute_single_operation(
             let mut client_clone = client.clone();
 
             thread::spawn(move || {
-                let mutations = vec![new_pessimistic_lock_mutation(key_clone.clone())];
+                let mutations = vec![new_pessimistic_lock_mutation(target_key.clone())];
                 let result = client_clone.kv_pessimistic_lock(
                     mutations,
-                    key_clone.into(),
+                    target_key.into(),
                     start_ts_clone,
                     20000,
                     for_update_ts_clone,
@@ -307,6 +398,8 @@ fn execute_single_operation(
                     Ok((_, key_errors)) => {
                         if key_errors.is_empty() {
                             ExpectedResult::Success
+                        } else if key_errors[0].has_deadlock() {
+                            ExpectedResult::Deadlock
                         } else {
                             ExpectedResult::Fail
                         }
@@ -327,12 +420,17 @@ fn execute_single_operation(
             thread::sleep(Duration::from_millis(*duration_ms));
             ExpectedResult::Success
         }
-        TestOperation::Prewrite { start_ts, expired } => {
-            let mutations = vec![new_put_mutation(key.to_vec(), i_to_val(2))];
+        TestOperation::Prewrite {
+            start_ts,
+            expired,
+            key,
+        } => {
+            let target_key = key.as_deref().unwrap_or(default_key);
+            let mutations = vec![new_put_mutation(target_key.to_vec(), i_to_val(2))];
             let txn_muts = TxnMutations::from_normal(mutations);
             let ttl = if *expired { 1 } else { 20000 };
             match client.kv_prewrite_with_retry_opt(
-                key.to_vec().into(),
+                target_key.to_vec().into(),
                 None,
                 txn_muts,
                 *start_ts,
@@ -350,16 +448,19 @@ fn execute_single_operation(
         TestOperation::Commit {
             start_ts,
             commit_ts,
+            key,
         } => {
-            let mutations = vec![new_put_mutation(key.to_vec(), i_to_val(2))];
+            let target_key = key.as_deref().unwrap_or(default_key);
+            let mutations = vec![new_put_mutation(target_key.to_vec(), i_to_val(2))];
             let txn_muts = TxnMutations::from_normal(mutations);
             match client.kv_commit(txn_muts, *start_ts, *commit_ts) {
                 Ok(_) => ExpectedResult::Success,
                 Err(_) => ExpectedResult::Fail,
             }
         }
-        TestOperation::Rollback { start_ts } => {
-            let mutations = vec![new_put_mutation(key.to_vec(), i_to_val(2))];
+        TestOperation::Rollback { start_ts, key } => {
+            let target_key = key.as_deref().unwrap_or(default_key);
+            let mutations = vec![new_put_mutation(target_key.to_vec(), i_to_val(2))];
             let txn_muts = TxnMutations::from_normal(mutations);
             match client.kv_rollback(txn_muts, *start_ts) {
                 Ok(_) => ExpectedResult::Success,
@@ -370,9 +471,11 @@ fn execute_single_operation(
             lock_ts,
             caller_start_ts,
             current_ts,
+            key,
         } => {
+            let target_key = key.as_deref().unwrap_or(default_key);
             let resp = client.kv_check_txn_status(
-                key,
+                target_key,
                 lock_ts.into_inner(),
                 caller_start_ts.into_inner(),
                 current_ts.into_inner(),
@@ -400,12 +503,25 @@ pub(crate) fn run_test_cases(cases: Vec<TestCase>) {
     for (i, case) in cases.iter().enumerate() {
         info!("Running test case {}: {:?}", i + 1, case);
 
-        let key = i_to_key(i + 1);
+        // Check if the test case mixes custom keys with default keys
+        let has_custom_keys = has_any_custom_keys(&case.operations);
+        let has_default_keys = has_any_default_keys(&case.operations);
+
+        if has_custom_keys && has_default_keys {
+            panic!(
+                "Test case {} mixes operations with custom keys and operations without keys. This is not allowed.",
+                i + 1
+            );
+        }
+
+        // Generate default key for this test case
+        // Make it large to minimize the chance of collision with custom keys
+        let default_key = i_to_key(i * 10000 + 1);
 
         // Execute all operations except the last one
         let setup_ops = &case.operations[..case.operations.len() - 1];
         for (j, op) in setup_ops.iter().enumerate() {
-            let result = execute_operation(&mut client, &key, op);
+            let result = execute_operation(&mut client, &default_key, op);
             assert_eq!(
                 result,
                 ExpectedResult::Success,
@@ -418,7 +534,7 @@ pub(crate) fn run_test_cases(cases: Vec<TestCase>) {
 
         // Execute the last operation and assert the result
         let last_op = &case.operations[case.operations.len() - 1];
-        let actual = execute_operation(&mut client, &key, last_op);
+        let actual = execute_operation(&mut client, &default_key, last_op);
 
         assert_eq!(
             actual,
@@ -433,4 +549,67 @@ pub(crate) fn run_test_cases(cases: Vec<TestCase>) {
     }
 
     cluster.stop();
+}
+
+fn has_any_custom_keys(operations: &[TestOperation]) -> bool {
+    for op in operations {
+        if operation_has_custom_key(op) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_any_default_keys(operations: &[TestOperation]) -> bool {
+    for op in operations {
+        if operation_has_default_key(op) {
+            return true;
+        }
+    }
+    false
+}
+
+fn operation_has_custom_key(operation: &TestOperation) -> bool {
+    match operation {
+        TestOperation::Get { key, .. }
+        | TestOperation::PessimisticLock { key, .. }
+        | TestOperation::AsyncPessimisticLock { key, .. }
+        | TestOperation::Prewrite { key, .. }
+        | TestOperation::Commit { key, .. }
+        | TestOperation::Rollback { key, .. }
+        | TestOperation::CheckTxnStatus { key, .. } => key.is_some(),
+        TestOperation::Concurrent { sequences } => sequences
+            .iter()
+            .any(|seq| seq.operations.iter().any(operation_has_custom_key)),
+        TestOperation::Sleep { .. } => false,
+    }
+}
+
+fn operation_has_default_key(operation: &TestOperation) -> bool {
+    match operation {
+        TestOperation::Get { key, .. }
+        | TestOperation::PessimisticLock { key, .. }
+        | TestOperation::AsyncPessimisticLock { key, .. }
+        | TestOperation::Prewrite { key, .. }
+        | TestOperation::Commit { key, .. }
+        | TestOperation::Rollback { key, .. }
+        | TestOperation::CheckTxnStatus { key, .. } => key.is_none(),
+        TestOperation::Concurrent { sequences } => sequences
+            .iter()
+            .any(|seq| seq.operations.iter().any(operation_has_default_key)),
+        TestOperation::Sleep { .. } => false,
+    }
+}
+
+#[test]
+#[should_panic(expected = "mixes operations with custom keys and operations without keys")]
+fn test_mixed_key_usage_detection() {
+    let k1 = i_to_key(100);
+
+    let cases = vec![
+        // This should panic because it mixes custom keys with default keys
+        case!(lock!(10, 10, k1),lock!(20, 20); ok!()),
+    ];
+
+    run_test_cases(cases);
 }

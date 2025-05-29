@@ -2025,6 +2025,8 @@ impl ClusterClient {
             store_id_errors
         ))
     }
+
+    // TODO: flatten the error
     pub fn kv_pessimistic_lock(
         &mut self,
         mutations: Vec<Mutation>,
