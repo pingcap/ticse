@@ -20,3 +20,4 @@ pub mod manager;
 mod queue;
 pub mod types;
 pub mod util;
+mod ia_auto_file;
