@@ -617,10 +617,7 @@ impl<E: Engine> Endpoint<E> {
                 priority,
                 task_id,
             )
-            .map_err(|e| {
-                println!("Failed to spawn coprocessor request: {}", e);
-                Error::MaxPendingTasksExceeded
-            });
+            .map_err(|_| Error::MaxPendingTasksExceeded);
         async move { res.await? }
     }
 
@@ -875,10 +872,7 @@ impl<E: Engine> Endpoint<E> {
                 priority,
                 task_id,
             )
-            .map_err(|e| {
-                println!("Failed to spawn coprocessor stream request: {}", e);
-                Error::MaxPendingTasksExceeded
-            })?;
+            .map_err(|_| Error::MaxPendingTasksExceeded)?;
         Ok(rx)
     }
 

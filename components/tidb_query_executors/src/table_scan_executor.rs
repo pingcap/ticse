@@ -734,7 +734,6 @@ mod tests {
             Arc::new(EvalConfig::default()),
             table_scan,
             ranges,
-            false,
             None,
         )
         .unwrap();
@@ -816,7 +815,6 @@ mod tests {
             Arc::new(EvalConfig::default()),
             table_scan,
             vec![helper.whole_table_range()],
-            false,
             None,
         )
         .unwrap()
@@ -958,7 +956,6 @@ mod tests {
                     key_range_point[1].clone(),
                     key_range_point[corrupted_row_index].clone(),
                 ],
-                false,
                 None,
             )
             .unwrap();
@@ -1064,7 +1061,6 @@ mod tests {
                     key_range_point[1].clone(),
                     key_range_point[2].clone(),
                 ],
-                false,
                 None,
             )
             .unwrap();
@@ -1111,7 +1107,6 @@ mod tests {
                     key_range_point[1].clone(),
                     key_range_point[2].clone(),
                 ],
-                false,
                 None,
             )
             .unwrap();
@@ -1152,7 +1147,6 @@ mod tests {
                     key_range_point[1].clone(),
                     key_range_point[2].clone(),
                 ],
-                false,
                 None,
             )
             .unwrap();
@@ -1190,7 +1184,6 @@ mod tests {
                 Arc::new(EvalConfig::default()),
                 table_scan,
                 vec![key_range_point[1].clone(), key_range_point[2].clone()],
-                false,
                 None,
             )
             .unwrap();
@@ -1210,7 +1203,6 @@ mod tests {
                 Arc::new(EvalConfig::default()),
                 table_scan,
                 vec![key_range_point[2].clone(), key_range_point[0].clone()],
-                false,
                 None,
             )
             .unwrap();
@@ -1243,7 +1235,6 @@ mod tests {
                 Arc::new(EvalConfig::default()),
                 table_scan,
                 vec![key_range_point[1].clone()],
-                false,
                 None,
             )
             .unwrap();
@@ -1292,7 +1283,6 @@ mod tests {
             Arc::new(EvalConfig::default()),
             table_scan,
             vec![key_range],
-            false,
             None,
         )
         .unwrap();
@@ -1400,7 +1390,6 @@ mod tests {
             Arc::new(EvalConfig::default()),
             table_scan,
             vec![key_range],
-            false,
             None,
         )
         .unwrap();
@@ -1580,7 +1569,6 @@ mod tests {
             Arc::new(EvalConfig::default()),
             table_scan,
             vec![key_range],
-            false,
             None,
         )
         .unwrap();
