@@ -59,19 +59,16 @@ make_auto_flush_static_metric! {
     }
 }
 
-impl std::convert::TryFrom<&str> for MetricsFileType {
-    type Error = ();
-
-    fn try_from(s: &str) -> Result<Self, Self::Error> {
+impl From<&str> for MetricsFileType {
+    fn from(s: &str) -> Self {
         match s {
-            "sst" => Ok(MetricsFileType::sst),
-            "blob" => Ok(MetricsFileType::blob),
-            "txn" => Ok(MetricsFileType::txn),
-            "schema" => Ok(MetricsFileType::schema),
-            "col" => Ok(MetricsFileType::col),
-            "vec" => Ok(MetricsFileType::vec),
-            "unknown" => Ok(MetricsFileType::unknown),
-            _ => Err(()),
+            "sst" => MetricsFileType::sst,
+            "blob" => MetricsFileType::blob,
+            "txn" => MetricsFileType::txn,
+            "schema" => MetricsFileType::schema,
+            "col" => MetricsFileType::col,
+            "vec" => MetricsFileType::vec,
+            _ => MetricsFileType::unknown,
         }
     }
 }
@@ -85,17 +82,17 @@ lazy_static! {
     .unwrap();
     // TODO(hhwyt): The following metrics may also need to be grouped by dfs_type.
     pub static ref KVENGINE_DFS_LATENCY_VEC: HistogramVec = register_histogram_vec!(
-        "kv_engine_dfs_latency_ms",
-        "Latency of kvengine dfs in ms by S3 API type and file type",
+        "kv_engine_dfs_latency_seconds",
+        "Latency of kvengine dfs in seconds by S3 API type and file type",
         &["type", "file_type"],
-        exponential_buckets(1.0, 2.0, 21).unwrap()
+        exponential_buckets(0.001, 2.0, 20).unwrap()
     )
     .unwrap();
     pub static ref KVENGINE_DFS_LATENCY_WITH_RETRY_VEC: HistogramVec = register_histogram_vec!(
-        "kv_engine_dfs_latency_with_retry_ms",
-        "Latency of kvengine dfs including retry time in ms by S3 API type and file type",
+        "kv_engine_dfs_latency_with_retry_seconds",
+        "Latency of kvengine dfs including retry time in seconds by S3 API type and file type",
         &["type", "file_type"],
-        exponential_buckets(1.0, 2.0, 21).unwrap()
+        exponential_buckets(0.001, 2.0, 20).unwrap()
     )
     .unwrap();
     pub static ref KVENGINE_DFS_REQUEST_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
