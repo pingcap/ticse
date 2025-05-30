@@ -904,7 +904,7 @@ impl ColumnarFile {
                 max_version = val.get_u64_le();
             } else if key == PROP_KEY_SNAP_VERSION.as_bytes() {
                 l0_version = Some(val.get_u64_le());
-            } else if key == PROP_KEY_ENCRYPTION_VER.as_bytes() {
+            } else if key == PROP_KEY_ENCRYPTION_VER {
                 encryption_ver = val.get_u32_le();
             }
             prop_remain = remain;

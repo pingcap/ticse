@@ -214,7 +214,7 @@ impl ColumnarFileBuilder {
         if let Some(encryption_key) = &self.encryption_key {
             add_property(
                 &mut property_buf,
-                PROP_KEY_ENCRYPTION_VER.as_bytes(),
+                PROP_KEY_ENCRYPTION_VER,
                 &encryption_key.current_ver.to_le_bytes(),
             );
         }

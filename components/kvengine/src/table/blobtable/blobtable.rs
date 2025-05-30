@@ -46,7 +46,7 @@ impl BlobTable {
                 smallest_key = Bytes::copy_from_slice(val);
             } else if key == PROP_KEY_BIGGEST.as_bytes() {
                 biggest_key = Bytes::copy_from_slice(val);
-            } else if key == PROP_KEY_ENCRYPTION_VER.as_bytes() {
+            } else if key == PROP_KEY_ENCRYPTION_VER {
                 encryption_ver = LittleEndian::read_u32(val);
             }
         }
@@ -80,7 +80,7 @@ impl BlobTable {
                 smallest_key = Bytes::copy_from_slice(val);
             } else if key == PROP_KEY_BIGGEST.as_bytes() {
                 biggest_key = Bytes::copy_from_slice(val);
-            } else if key == PROP_KEY_ENCRYPTION_VER.as_bytes() {
+            } else if key == PROP_KEY_ENCRYPTION_VER {
                 encryption_ver = LittleEndian::read_u32(val);
             }
         }

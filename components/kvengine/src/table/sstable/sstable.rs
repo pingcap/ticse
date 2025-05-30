@@ -298,6 +298,10 @@ pub struct SsTableCore {
     pub keyspace_id: Option<u32>,
 }
 
+pub enum SsTableProperty {
+    MaxTs(u64),
+}
+
 impl SsTableCore {
     pub fn new(
         file: Arc<dyn File>,
@@ -341,25 +345,25 @@ impl SsTableCore {
         while !prop_slice.is_empty() {
             let (key, val, remain) = parse_prop_data(prop_slice);
             prop_slice = remain;
-            if key == PROP_KEY_SMALLEST.as_bytes() {
+            if key == PROP_KEY_SMALLEST {
                 smallest_buf = Bytes::copy_from_slice(val);
-            } else if key == PROP_KEY_BIGGEST.as_bytes() {
+            } else if key == PROP_KEY_BIGGEST {
                 biggest_buf = Bytes::copy_from_slice(val);
-            } else if key == PROP_KEY_MAX_TS.as_bytes() {
+            } else if key == PROP_KEY_MAX_TS {
                 max_ts = LittleEndian::read_u64(val);
-            } else if key == PROP_KEY_ENTRIES.as_bytes() {
+            } else if key == PROP_KEY_ENTRIES {
                 entries = LittleEndian::read_u32(val);
-            } else if key == PROP_KEY_OLD_ENTRIES.as_bytes() {
+            } else if key == PROP_KEY_OLD_ENTRIES {
                 old_entries = LittleEndian::read_u32(val);
-            } else if key == PROP_KEY_TOMBS.as_bytes() {
+            } else if key == PROP_KEY_TOMBS {
                 tombs = LittleEndian::read_u32(val);
-            } else if key == PROP_KEY_KV_SIZE.as_bytes() {
+            } else if key == PROP_KEY_KV_SIZE {
                 kv_size = Some(LittleEndian::read_u64(val));
-            } else if key == PROP_KEY_IN_USE_TOTAL_BLOB_SIZE.as_bytes() {
+            } else if key == PROP_KEY_IN_USE_TOTAL_BLOB_SIZE {
                 in_use_total_blob_size = LittleEndian::read_u64(val);
-            } else if key == PROP_KEY_ENCRYPTION_VER.as_bytes() {
+            } else if key == PROP_KEY_ENCRYPTION_VER {
                 encryption_ver = LittleEndian::read_u32(val);
-            } else if key == PROP_KEY_L0_VERSION.as_bytes() {
+            } else if key == PROP_KEY_L0_VERSION {
                 l0_version = LittleEndian::read_u64(val);
             }
         }
@@ -387,6 +391,38 @@ impl SsTableCore {
             keyspace_id,
         };
         Ok(core)
+    }
+
+    // Support max_ts only.
+    // TODO: Support other properties.
+    pub fn extract_property_from_file(file: &dyn File, prop_key: &[u8]) -> Result<SsTableProperty> {
+        assert_eq!(prop_key, PROP_KEY_MAX_TS);
+
+        let mut footer = Footer::default();
+        let footer_data = file.read_footer(FOOTER_SIZE)?;
+        footer.unmarshal(footer_data.chunk());
+        if footer.magic != MAGIC_NUMBER && footer.magic != MAGIC_NUMBER_SPLIT_L0 {
+            return Err(table::Error::InvalidMagicNumber);
+        }
+        let props_data = file.read_table_meta(
+            footer.properties_offset as u64,
+            footer.properties_len(file.size() as usize),
+        )?;
+        let mut prop_slice = props_data.chunk();
+        validate_checksum(file, prop_slice, &footer)?;
+        prop_slice = &prop_slice[4..];
+        while !prop_slice.is_empty() {
+            let (key, val, remain) = parse_prop_data(prop_slice);
+            prop_slice = remain;
+            if key == prop_key {
+                let v = match key {
+                    PROP_KEY_MAX_TS => SsTableProperty::MaxTs(LittleEndian::read_u64(val)),
+                    _ => unreachable!(),
+                };
+                return Ok(v);
+            }
+        }
+        Err(table::Error::Other("property not found".to_string()))
     }
 
     pub fn init_index(&self, offset: u32, length: usize) -> Result<Index> {

@@ -15,9 +15,9 @@
 
 mod debug;
 pub mod gc;
+mod ia_auto_file;
 pub mod ia_file;
 pub mod manager;
 mod queue;
 pub mod types;
 pub mod util;
-mod ia_auto_file;
