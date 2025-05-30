@@ -14,7 +14,7 @@ use native_br::{
     backup, backup_worker, common::get_all_incremental_backups, restore, restore::RestoreConfig,
     restore_keyspace,
 };
-use rand::{prelude::*, Rng};
+use rand::prelude::*;
 use security::SecurityConfig;
 use test_cloud_server::{
     alloc_node_id_vec, client,
