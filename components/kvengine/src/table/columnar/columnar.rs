@@ -7,7 +7,7 @@ use bytes::{Buf, BufMut};
 use collections::HashMap;
 use kvenginepb::ColumnarCreate;
 use protobuf::Message;
-use schema::schema::StorageClass;
+use schema::schema::{StorageClass, StorageClassTransitions};
 use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
 use tipb::ColumnInfo;
 
@@ -32,7 +32,8 @@ pub struct SchemaBuf {
     pub inner: Arc<SchemaBufInner>,
     pub partitions: Option<Vec<(i64, StorageClass)>>,
     pub table_id: i64,
-    pub property_sc: StorageClass,
+    pub prop_sc: StorageClass,
+    pub prop_sc_trans: StorageClassTransitions,
     pub is_sub_partition: bool,
 }
 
@@ -52,7 +53,8 @@ impl SchemaBuf {
         columns: Vec<ColumnInfo>,
         pk_col_ids: Vec<i64>,
         vector_indexes: Vec<VectorIndexDef>,
-        property_sc: StorageClass,
+        prop_sc: StorageClass,
+        prop_sc_trans: StorageClassTransitions,
         partitions: Option<Vec<(i64, StorageClass)>>,
     ) -> Self {
         Self {
@@ -65,7 +67,8 @@ impl SchemaBuf {
                 vector_indexes,
             }),
             partitions,
-            property_sc,
+            prop_sc,
+            prop_sc_trans,
             is_sub_partition: false,
         }
     }
@@ -83,7 +86,8 @@ impl SchemaBuf {
             columns,
             self.pk_col_ids.clone(),
             self.vector_indexes.clone(),
-            self.property_sc,
+            self.prop_sc,
+            self.prop_sc_trans.clone(),
             self.partitions.clone(),
         )
     }
@@ -93,7 +97,8 @@ impl SchemaBuf {
             table_id: partition_id,
             inner: self.inner.clone(),
             partitions: None,
-            property_sc: sc,
+            prop_sc: sc,
+            prop_sc_trans: Default::default(),
             is_sub_partition: true,
         }
     }
@@ -117,12 +122,22 @@ impl SchemaBuf {
 
     #[inline]
     pub fn set_storage_class(&mut self, storage_class: StorageClass) {
-        self.property_sc = storage_class;
+        self.prop_sc = storage_class;
     }
 
     #[inline]
     pub fn get_storage_class(&self) -> StorageClass {
-        self.property_sc
+        self.prop_sc
+    }
+
+    #[inline]
+    pub fn set_storage_class_transitions(&mut self, trans: StorageClassTransitions) {
+        self.prop_sc_trans = trans
+    }
+
+    #[inline]
+    pub fn get_storage_class_transitions(&self) -> &StorageClassTransitions {
+        &self.prop_sc_trans
     }
 
     #[inline]
@@ -152,7 +167,8 @@ pub struct SchemaBufBuilder {
     columns: Vec<ColumnInfo>,
     pk_col_ids: Vec<i64>,
     vector_indexes: Vec<VectorIndexDef>,
-    property_sc: StorageClass,
+    prop_sc: StorageClass,
+    prop_sc_trans: StorageClassTransitions,
     partitions: Option<Vec<(i64, StorageClass)>>,
 }
 
@@ -165,7 +181,15 @@ impl SchemaBufBuilder {
     }
 
     pub fn storage_class(&mut self, sc: StorageClass) -> &mut Self {
-        self.property_sc = sc;
+        self.prop_sc = sc;
+        self
+    }
+    
+    pub fn storage_class_transitions(
+        &mut self,
+        trans: StorageClassTransitions,
+    ) -> &mut Self {
+        self.prop_sc_trans = trans;
         self
     }
 
@@ -198,7 +222,8 @@ impl SchemaBufBuilder {
             self.columns,
             self.pk_col_ids,
             self.vector_indexes,
-            self.property_sc,
+            self.prop_sc,
+            self.prop_sc_trans,
             self.partitions,
         )
     }

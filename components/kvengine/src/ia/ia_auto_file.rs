@@ -19,12 +19,6 @@ use crate::{
 };
 
 #[derive(Clone, Debug)]
-pub struct TransitRule {
-    pub storage_class: StorageClass,
-    pub transit_after: Duration,
-}
-
-#[derive(Clone, Debug)]
 pub struct TransitProperties {
     max_ts: u64,
     rules: Vec<TransitRule>,

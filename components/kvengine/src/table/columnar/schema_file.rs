@@ -469,10 +469,13 @@ pub fn build_schema_file(
     data.put_u64_le(restore_version);
     for schema in &tables {
         let mut schema_pb = kvenginepb::Schema::default();
+        schema_pb.table_id = schema.table_id;
+
         schema
             .get_storage_class()
             .apply_to_schema_pb(&mut schema_pb);
-        schema_pb.table_id = schema.table_id;
+        schema.get_storage_class_transitions().apply_to_schema_pb(&mut schema_pb);
+
         if schema.with_columnar() {
             let mut columns = Vec::with_capacity(schema.columns.len() + 1);
             columns.extend_from_slice(&schema.columns);
@@ -510,7 +513,7 @@ mod tests {
 
     use api_version::{api_v2::TIDB_META_KEY_PREFIX, ApiV2};
     use bytes::Bytes;
-    use schema::schema::StorageClass;
+    use schema::schema::{StorageClass, StorageClassTransitions};
     use tidb_query_datatype::{
         codec::table::RECORD_PREFIX_SEP, Collation::Utf8Mb4GeneralCi, FieldTypeTp,
     };
@@ -549,6 +552,7 @@ mod tests {
             vec![],
             vec![],
             StorageClass::default(),
+            StorageClassTransitions::default(),
             None,
         ));
         let schema_2 = Schema::new(SchemaBuf::new(
@@ -559,6 +563,7 @@ mod tests {
             vec![],
             vec![],
             StorageClass::default(),
+            StorageClassTransitions::default(),
             None,
         ));
         let schemas = vec![schema_1, schema_2];
@@ -743,6 +748,7 @@ mod tests {
             vec![],
             vec![],
             StorageClass::default(),
+            StorageClassTransitions::default(),
             None,
         ));
         let mut schema_buf_2 = SchemaBuf::new(
@@ -753,6 +759,7 @@ mod tests {
             vec![],
             vec![],
             StorageClass::default(),
+            StorageClassTransitions::default(),
             None,
         );
         schema_buf_2.set_storage_class(StorageClass::Standard);
@@ -863,6 +870,7 @@ mod tests {
             vec![],
             vec![],
             StorageClass::default(),
+            StorageClassTransitions::default(),
             None,
         ));
         let schema_2 = Schema::new(SchemaBuf::new(
@@ -873,6 +881,7 @@ mod tests {
             vec![],
             vec![],
             StorageClass::default(),
+            StorageClassTransitions::default(),
             None,
         ));
         let schema_3 = Schema::new(SchemaBuf::new(
@@ -883,6 +892,7 @@ mod tests {
             vec![],
             vec![],
             StorageClass::default(),
+            StorageClassTransitions::default(),
             None,
         ));
         let schemas = vec![schema_1.clone(), schema_2.clone()];
@@ -910,6 +920,7 @@ mod tests {
             vec![],
             vec![],
             StorageClass::default(),
+            StorageClassTransitions::default(),
             None,
         ));
         let partitions = vec![
