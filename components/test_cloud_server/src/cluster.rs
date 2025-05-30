@@ -28,7 +28,7 @@ use kvengine::{
 use kvproto::{
     kvrpcpb::{Mutation, Op},
     metapb,
-    metapb::{PeerRole, Store},
+    metapb::{Peer, PeerRole, Store},
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse, RaftRequestHeader},
 };
 use log_wrappers::Value;
@@ -207,15 +207,15 @@ impl ServerCluster {
         self.confs.insert(node_id, config.clone());
 
         std::fs::create_dir_all(&config.storage.data_dir).unwrap();
-        let dfs = self
-            .dfs
-            .get_or_insert_with(|| Self::prepare_dfs(&config, pd_client.clone()));
+        // Use new DFS instance for each node to be the same as production env.
+        let dfs = Self::prepare_dfs(&config, pd_client.clone());
+        let _ = self.dfs.get_or_insert_with(|| dfs.clone());
         let mut server = TikvServer::setup(
             config,
             self.security_mgr.clone(),
             self.env.clone(),
             pd_client,
-            dfs.clone(),
+            dfs,
         );
         server.run();
         let store_id = server.get_store_id();
@@ -339,7 +339,10 @@ impl ServerCluster {
 
     pub fn get_snap(&self, node_id: u16, key: &[u8]) -> kvengine::SnapAccess {
         let engine = self.get_kvengine(node_id);
-        let region = self.pd_client.get_region(&encode_bytes(key)).unwrap();
+        let region = self
+            .pd_client
+            .get_region_with_retry(&encode_bytes(key), Duration::from_secs(10))
+            .unwrap();
         engine.get_snap_access(region.id).unwrap()
     }
 
@@ -354,7 +357,10 @@ impl ServerCluster {
     }
 
     pub fn get_active_shard_by_key(&self, key: &[u8]) -> Option<Arc<kvengine::Shard>> {
-        let region = self.pd_client.get_region(&encode_bytes(key)).unwrap();
+        let region = self
+            .pd_client
+            .get_region_with_retry(&encode_bytes(key), Duration::from_secs(10))
+            .unwrap();
         self.get_active_shard(region.id)
     }
 
@@ -362,7 +368,10 @@ impl ServerCluster {
     ///
     /// Return `None` when there is no active shard.
     pub fn get_active_snap(&self, key: &[u8]) -> Option<kvengine::SnapAccess> {
-        let region = self.pd_client.get_region(&encode_bytes(key)).unwrap();
+        let region = self
+            .pd_client
+            .get_region_with_retry(&encode_bytes(key), Duration::from_secs(10))
+            .unwrap();
         let snap = self.get_active_shard(region.id)?.new_snap_access();
         Some(snap)
     }
@@ -487,6 +496,38 @@ impl ServerCluster {
             "pd region count {} < min_count({})",
             region_count, min_count
         );
+    }
+
+    pub fn evict_peer(&mut self, peer_id: u64) {
+        let (peer_state, old_store_id) = self
+            .servers
+            .values()
+            .find_map(|server| {
+                let ps = server.get_raft_engine().get_peer_stats(peer_id);
+                (ps.peer_id != 0).then_some((ps, server.get_store_id()))
+            })
+            .unwrap();
+
+        let region_id = peer_state.region_id;
+        let region = block_on(self.pd_client.get_region_by_id(region_id))
+            .unwrap()
+            .unwrap();
+
+        let target_store_id = self
+            .get_stores()
+            .iter()
+            .copied()
+            .find(|id| region.peers.iter().all(|p| p.get_store_id() != *id))
+            .unwrap();
+
+        let mut new_peer = Peer::new();
+        new_peer.set_store_id(target_store_id);
+        new_peer.set_id(self.pd_client.alloc_id().unwrap());
+        self.pd_client.must_add_peer(region_id, new_peer);
+        let mut old_peer = Peer::new();
+        old_peer.set_store_id(old_store_id);
+        old_peer.set_id(peer_state.peer_id);
+        self.pd_client.must_remove_peer(region_id, old_peer);
     }
 
     pub fn remove_node_peers(&mut self, node_id: u16) {
@@ -1851,7 +1892,9 @@ mod tests {
             1,
         );
         assert!(!ok);
-        assert!(cnt >= 8);
+        // `>= 9` in theory, but use `2` to be stable.
+        // In a busy env, it may not have enough chance to retry.
+        assert!(cnt >= 2);
 
         let ok = try_wait(|| true, 1);
         assert!(ok);

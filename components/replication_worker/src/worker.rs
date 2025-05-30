@@ -99,6 +99,7 @@ impl RegionRequests {
 
 pub struct ReplicationWorker {
     ctx: MergedEngineContext,
+    http_client: Arc<HttpClient>,
     config: ReplicationWorkerConfig,
     merged_engine: MergedEngine,
     grpc_server: Option<grpcio::Server>,
@@ -142,7 +143,11 @@ impl ReplicationWorker {
             config: config.merged_engine.clone(),
             master_key,
         };
-
+        let http_client = ctx
+            .pd
+            .get_security_mgr()
+            .http_client(hyper::Client::builder())
+            .unwrap();
         let cluster_id = ctx.pd.get_cluster_id().unwrap();
         let runtime = ctx.fs.get_runtime();
         let cluster_backup = runtime.block_on(get_latest_backup_meta(&ctx.fs, cluster_id))?;
@@ -196,6 +201,7 @@ impl ReplicationWorker {
         let mut worker = Self {
             config,
             ctx,
+            http_client: Arc::new(http_client),
             merged_engine,
             grpc_server: None,
             kube_api,
@@ -244,7 +250,11 @@ impl ReplicationWorker {
     }
 
     pub fn scheduler(&self) -> ReplicationScheduler {
-        ReplicationScheduler::new(self.tx.clone(), self.cdc_addrs.clone())
+        ReplicationScheduler::new(
+            self.tx.clone(),
+            self.cdc_addrs.clone(),
+            self.http_client.clone(),
+        )
     }
 
     pub fn run(&mut self) {
@@ -343,7 +353,6 @@ impl ReplicationWorker {
                 let res = self.handle_remove_task(keyspace_id, change_feed_id);
                 cb(res);
             }
-
             CdcMsg::Stop => {
                 self.stop = true;
             }

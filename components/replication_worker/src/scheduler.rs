@@ -3,9 +3,8 @@
 use std::sync::Arc;
 
 use chrono::Utc;
-use hyper::{
-    client::HttpConnector, http, Body, Method, Request, Response, Result, StatusCode, Uri,
-};
+use hyper::{Body, Method, Request, Response, Result, StatusCode, Uri};
+use security::HttpClient;
 use serde::{Deserialize, Serialize};
 use tikv_util::{future::paired_future_callback, info};
 
@@ -15,19 +14,26 @@ use crate::{config::ReplicaConfig, CdcMsg};
 pub struct ReplicationScheduler {
     sender: tikv_util::mpsc::Sender<CdcMsg>,
     cdc_addrs: Arc<dashmap::DashMap<u32, String>>,
-    http_client: Arc<hyper::Client<HttpConnector>>,
+    http_client: Arc<HttpClient>,
+    scheme: String,
 }
 
 impl ReplicationScheduler {
     pub fn new(
         sender: tikv_util::mpsc::Sender<CdcMsg>,
         cdc_addrs: Arc<dashmap::DashMap<u32, String>>,
+        http_client: Arc<HttpClient>,
     ) -> Self {
-        let http_client = Arc::new(hyper::Client::new());
+        let scheme = if matches!(http_client.as_ref(), HttpClient::Http(_)) {
+            "http".to_string()
+        } else {
+            "https".to_string()
+        };
         ReplicationScheduler {
             sender,
             cdc_addrs,
             http_client,
+            scheme,
         }
     }
 
@@ -199,8 +205,10 @@ impl ReplicationScheduler {
                 ));
             }
             let cdc_addr = cdc_addr.unwrap();
-            let remove_cdc_task_uri =
-                format!("http://{}/api/v2/changefeeds/{}", &cdc_addr, change_id);
+            let remove_cdc_task_uri = format!(
+                "{}://{}/api/v2/changefeeds/{}",
+                &self.scheme, &cdc_addr, change_id
+            );
 
             let req = http::Request::delete(remove_cdc_task_uri)
                 .body(hyper::Body::empty())
@@ -253,7 +261,7 @@ impl ReplicationScheduler {
             .replace("/cdc/", "/");
         let cdc_addr = cdc_addr.unwrap();
         let new_uri = Uri::builder()
-            .scheme("http")
+            .scheme(self.scheme.as_str())
             .authority(cdc_addr.as_str())
             .path_and_query(new_path_query)
             .build()
@@ -428,7 +436,11 @@ mod tests {
             // TODO: Add proper initialization when needed
             let (sender, _) = tikv_util::mpsc::unbounded();
             let cdc_addrs = Arc::new(dashmap::DashMap::new());
-            ReplicationScheduler::new(sender, cdc_addrs)
+            ReplicationScheduler::new(
+                sender,
+                cdc_addrs,
+                Arc::new(HttpClient::Http(hyper::Client::new())),
+            )
         }
     }
 

@@ -1194,15 +1194,14 @@ impl Shard {
     ) -> (f64, bool) {
         // Trigger rebuild vector index file to v2 format.
         // TODO: remove this after v2 format is transitioned.
-        // Uncomment this logic when update to v2 format.
-        // if let Some(vec_idx) = data
-        //     .vector_indexes
-        //     .get(table_id, vec_idx.index_id, vec_idx.col_id)
-        // {
-        //     if vec_idx.files.iter().any(|file| !file.has_nulls()) {
-        //         return (2.0, true);
-        //     }
-        // }
+        if let Some(vec_idx) = data
+            .vector_indexes
+            .get(table_id, vec_idx.index_id, vec_idx.col_id)
+        {
+            if vec_idx.files.iter().any(|file| file.is_legacy_format()) {
+                return (2.0, true);
+            }
+        }
 
         let snap_version = if let Some(vec_idx) =
             data.vector_indexes
@@ -1394,6 +1393,41 @@ impl Shard {
     pub fn has_columnar_table(&self, table_id: i64) -> bool {
         let data = self.get_data();
         data.schema_file.is_some() && data.columnar_table_ids.contains(&table_id)
+    }
+
+    pub fn vector_index_ready(&self, table_id: i64, index_id: i64) -> bool {
+        let data = self.get_data();
+        let Some(schema_file) = data.schema_file.as_ref() else {
+            return false;
+        };
+        let Some(schema) = schema_file.get_table(table_id) else {
+            return false;
+        };
+        let col_id = schema
+            .vector_indexes
+            .iter()
+            .find(|idx| idx.index_id == index_id)
+            .map(|idx| idx.col_id);
+        let Some(col_id) = col_id else {
+            return false;
+        };
+        if data
+            .vector_indexes
+            .get(table_id, index_id, col_id)
+            .is_some()
+        {
+            return true;
+        }
+        if data.columnar_table_ids.contains(&table_id)
+            && !data
+                .col_levels
+                .levels
+                .iter()
+                .any(|cl| cl.files.iter().any(|f| f.has_table(table_id)))
+        {
+            return true;
+        }
+        false
     }
 
     pub fn has_unconverted_l0s(&self) -> bool {
@@ -1647,7 +1681,7 @@ impl fmt::Debug for ShardData {
             .field("unloaded_tbls", &self.unloaded_tbls)
             .field("update_counter", &self.update_counter)
             .field("schema_version", &self.schema_version)
-            .field("schema_file", &self.schema_file)
+            .field("schema_file", &self.schema_file_id())
             .field("columnar_table_ids", &self.columnar_table_ids)
             .finish()
     }
@@ -2083,6 +2117,10 @@ impl ShardDataCore {
 
     pub fn prepend_keyspace_id(&self) -> Option<u32> {
         (self.range.keyspace_id > 0 && self.inner_key_off == 0).then_some(self.range.keyspace_id)
+    }
+
+    pub fn schema_file_id(&self) -> Option<u64> {
+        self.schema_file.as_ref().map(|x| x.get_file_id())
     }
 }
 
