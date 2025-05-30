@@ -427,8 +427,8 @@ impl Dfs for LocalFs {
             buf
         };
         KVENGINE_DFS_THROUGHPUT
-            .get(DfsType::local)
-            .get(S3ApiType::get)
+            .local
+            .get
             .get(MetricsFileType::from(opts.file_type.suffix()))
             .inc_by(buf.len() as u64);
         Ok(Bytes::from(buf))
@@ -449,8 +449,8 @@ impl Dfs for LocalFs {
         std::fs::rename(&tmp_file_name, local_file_name)?;
         file_system::sync_dir(&self.dir)?;
         KVENGINE_DFS_THROUGHPUT
-            .get(DfsType::local)
-            .get(S3ApiType::put)
+            .local
+            .put
             .get(MetricsFileType::from(opts.file_type.suffix()))
             .inc_by(data.len() as u64);
         Ok(())
