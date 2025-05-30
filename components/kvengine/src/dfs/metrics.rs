@@ -80,7 +80,7 @@ lazy_static! {
         &["dfs_type", "type", "file_type"]
     )
     .unwrap();
-    // TODO(hhwyt): The following metrics may also need to be grouped by dfs_type.
+    // TODO(hhwyt): The following metrics may also need to be tagged by dfs_type.
     pub static ref KVENGINE_DFS_LATENCY_VEC: HistogramVec = register_histogram_vec!(
         "kv_engine_dfs_latency_seconds",
         "Latency of kvengine dfs in seconds by S3 API type and file type",
