@@ -1563,7 +1563,7 @@ impl ::protobuf::reflect::ProtobufValue for StoreBackupMeta {
 #[derive(PartialEq,Clone,Default)]
 pub struct BackupSize {
     // message fields
-    pub sst_size: u64,
+    pub size: u64,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -1580,19 +1580,19 @@ impl BackupSize {
         ::std::default::Default::default()
     }
 
-    // uint64 sst_size = 1;
+    // uint64 size = 1;
 
 
-    pub fn get_sst_size(&self) -> u64 {
-        self.sst_size
+    pub fn get_size(&self) -> u64 {
+        self.size
     }
-    pub fn clear_sst_size(&mut self) {
-        self.sst_size = 0;
+    pub fn clear_size(&mut self) {
+        self.size = 0;
     }
 
     // Param is passed by value, moved
-    pub fn set_sst_size(&mut self, v: u64) {
-        self.sst_size = v;
+    pub fn set_size(&mut self, v: u64) {
+        self.size = v;
     }
 }
 
@@ -1610,7 +1610,7 @@ impl ::protobuf::Message for BackupSize {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
                     let tmp = is.read_uint64()?;
-                    self.sst_size = tmp;
+                    self.size = tmp;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -1624,8 +1624,8 @@ impl ::protobuf::Message for BackupSize {
     #[allow(unused_variables)]
     fn compute_size(&self) -> u32 {
         let mut my_size = 0;
-        if self.sst_size != 0 {
-            my_size += ::protobuf::rt::value_size(1, self.sst_size, ::protobuf::wire_format::WireTypeVarint);
+        if self.size != 0 {
+            my_size += ::protobuf::rt::value_size(1, self.size, ::protobuf::wire_format::WireTypeVarint);
         }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
@@ -1633,8 +1633,8 @@ impl ::protobuf::Message for BackupSize {
     }
 
     fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
-        if self.sst_size != 0 {
-            os.write_uint64(1, self.sst_size)?;
+        if self.size != 0 {
+            os.write_uint64(1, self.size)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -1679,9 +1679,9 @@ impl ::protobuf::Message for BackupSize {
             descriptor.get(|| {
                 let mut fields = ::std::vec::Vec::new();
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
-                    "sst_size",
-                    |m: &BackupSize| { &m.sst_size },
-                    |m: &mut BackupSize| { &mut m.sst_size },
+                    "size",
+                    |m: &BackupSize| { &m.size },
+                    |m: &mut BackupSize| { &mut m.size },
                 ));
                 ::protobuf::reflect::MessageDescriptor::new::<BackupSize>(
                     "BackupSize",
@@ -1705,7 +1705,7 @@ impl ::protobuf::Message for BackupSize {
 
 impl ::protobuf::Clear for BackupSize {
     fn clear(&mut self) {
-        self.sst_size = 0;
+        self.size = 0;
         self.unknown_fields.clear();
     }
 }
@@ -1715,7 +1715,7 @@ impl ::protobuf::PbPrint for BackupSize {
     fn fmt(&self, name: &str, buf: &mut String) {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
-        ::protobuf::PbPrint::fmt(&self.sst_size, "sst_size", buf);
+        ::protobuf::PbPrint::fmt(&self.size, "size", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -1726,7 +1726,7 @@ impl ::std::fmt::Debug for BackupSize {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = String::new();
-        ::protobuf::PbPrint::fmt(&self.sst_size, "sst_size", &mut s);
+        ::protobuf::PbPrint::fmt(&self.size, "size", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -3501,8 +3501,8 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     ffset\x18\x06\x20\x01(\x04B\0\x12E\n\rkeyspace_size\x18\x07\x20\x03(\x0b\
     2,.rfpb.StoreBackupMeta.keyspace_size_MapEntryB\0\x1aF\n\x16keyspace_siz\
     e_MapEntry\x12\t\n\x03key\x18\x01(\r\x12\x1d\n\x05value\x18\x02(\x0b2\
-    \x10.rfpb.BackupSize:\x028\x01:\0\"\"\n\nBackupSize\x12\x12\n\x08sst_siz\
-    e\x18\x01\x20\x01(\x04B\0:\0\"E\n\x08WalChunk\x12\x0f\n\x05epoch\x18\x01\
+    \x10.rfpb.BackupSize:\x028\x01:\0\"\x1e\n\nBackupSize\x12\x0e\n\x04size\
+    \x18\x01\x20\x01(\x04B\0:\0\"E\n\x08WalChunk\x12\x0f\n\x05epoch\x18\x01\
     \x20\x01(\rB\0\x12\x13\n\tstart_off\x18\x02\x20\x01(\x04B\0\x12\x11\n\
     \x07end_off\x18\x03\x20\x01(\x04B\0:\0\"\xdb\x02\n\x11ClusterBackupMeta\
     \x12'\n\x06stores\x18\x01\x20\x03(\x0b2\x15.rfpb.StoreBackupMetaB\0\x12\

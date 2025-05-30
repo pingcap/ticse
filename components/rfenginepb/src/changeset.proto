@@ -55,7 +55,7 @@ message StoreBackupMeta {
 }
 
 message BackupSize {
-    uint64 sst_size = 1;
+    uint64 size = 1;
 }
 
 message WalChunk {

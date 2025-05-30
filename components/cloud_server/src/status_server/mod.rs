@@ -2451,7 +2451,7 @@ fn estimate_backup_size_by(
 ) {
     for shard in engine.shards() {
         let size = result.entry(shard.keyspace_id).or_default();
-        size.sst_size += shard.get_estimated_size();
+        size.size += shard.get_estimated_size();
     }
 }
 
