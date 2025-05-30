@@ -1,7 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::HashMap,
     iter::FromIterator,
     path::{Path, PathBuf},
     sync::Arc,
@@ -10,13 +9,12 @@ use std::{
 
 use api_version::ApiV2;
 use chrono::Utc;
-use kvengine::dfs::{DFSConfig, FileType, S3Fs};
+use kvengine::dfs::{DFSConfig,  S3Fs};
 use native_br::{
     backup, backup_worker, common::get_all_incremental_backups, restore, restore::RestoreConfig,
     restore_keyspace,
 };
 use rand::{prelude::*, Rng};
-use rfenginepb::{ClusterBackupMeta, FileRefs};
 use security::SecurityConfig;
 use test_cloud_server::{
     alloc_node_id_vec, client,
@@ -41,72 +39,6 @@ const DATA_SIZE: usize = 2000;
 const WAL_TARGET_SIZE: ReadableSize = ReadableSize::mb(1);
 
 // TODO: test on more conditions (e.g. split and merge).
-
-#[derive(Debug)]
-struct BackupSize(HashMap<u64, HashMap<u32, KeyspaceBackupSize>>);
-
-#[derive(Debug, Default)]
-struct KeyspaceBackupSize {
-    inner: rfenginepb::BackupSize,
-}
-
-impl BackupSize {
-    fn from_cluster(cluster: &ServerCluster) -> Self {
-        // Calculate keyspace sizes per store, similar to estimate_by in the
-        // status_server
-        let mut store_keyspace_sizes = HashMap::new();
-        for node_id in cluster.get_nodes() {
-            let store_id = cluster.get_store_id(node_id);
-            let engine = cluster.get_kvengine(node_id);
-            let mut keyspace_sizes: HashMap<u32, KeyspaceBackupSize> = HashMap::new();
-
-            for shard in engine.shards() {
-                let size = keyspace_sizes.entry(shard.keyspace_id).or_default();
-                size.inner.size += shard.get_estimated_size();
-                size.inner.mut_file_refs().push({
-                    let mut refs = FileRefs::default();
-                    refs.file_type = FileType::Sst as _;
-                    refs.file_ids.extend(shard.get_all_sst_files());
-                    refs
-                });
-            }
-
-            store_keyspace_sizes.insert(store_id, keyspace_sizes);
-        }
-
-        Self(store_keyspace_sizes)
-    }
-
-    #[track_caller]
-    fn verify(&self, meta: &ClusterBackupMeta) {
-        for store_meta in meta.stores.iter() {
-            let store_id = store_meta.get_store_id();
-            let expected_keyspace_sizes = self.0.get(&store_id).unwrap();
-
-            // Keyspace sizes should be populated
-            assert!(
-                !store_meta.get_keyspace_size().is_empty(),
-                "store {} should have keyspace size information",
-                store_id
-            );
-
-            // Verify each keyspace's size information against our expected values for this
-            // store
-            for (keyspace_id, expected_size) in expected_keyspace_sizes {
-                if let Some(size_info) = store_meta.get_keyspace_size().get(keyspace_id) {
-                    // verify the sst files only, because it is hard to sync size statistic in this
-                    // test case.
-                    assert_eq!(size_info.file_refs, expected_size.inner.file_refs);
-                } else {
-                    panic!(
-                        "keyspace {} size info missing in store {}",
-                        keyspace_id, store_id
-                    );
-                }
-            }
-        }
-    }
-}
 
 fn start_cluster_and_backup(
     backup_name: String,
@@ -149,7 +81,6 @@ fn start_cluster_and_backup(
     } else {
         backup::BackupType::Full
     };
-    let engine_sizes = BackupSize::from_cluster(&cluster);
     let (_, backup_meta) = backup::backup_cluster_with_ts(
         backup_config,
         backup_type,
@@ -160,7 +91,6 @@ fn start_cluster_and_backup(
     )
     .expect("backup::backup_cluster");
     info!("backup_cluster result: {:?}", backup_meta);
-    engine_sizes.verify(&backup_meta);
 
     cluster.stop();
 

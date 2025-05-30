@@ -54,7 +54,6 @@ use rfengine::{
     load_store_ident, raft_state_key, Error, RfEngine, WriteBatch, KV_ENGINE_META_KEY,
     RAFT_TRUNCATED_STATE_KEY,
 };
-use rfenginepb::FileRefs;
 use rfstore::{
     store::{
         peer_storage::{collect_prefix_regions, load_raft_engine_meta, load_region_state},
@@ -2452,15 +2451,7 @@ fn estimate_backup_size_by(
 ) {
     for shard in engine.shards() {
         let size = result.entry(shard.keyspace_id).or_default();
-        size.size += shard.get_estimated_size();
-        // Note: blob files are needed when enabled.
-        // For now blob feature isn't enabled.
-        size.mut_file_refs().push({
-            let mut refs = FileRefs::default();
-            refs.file_type = FileType::Sst as _;
-            refs.file_ids.extend(shard.get_all_sst_files());
-            refs
-        });
+        size.sst_size += shard.get_estimated_size();
     }
 }
 

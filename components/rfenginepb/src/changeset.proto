@@ -55,15 +55,7 @@ message StoreBackupMeta {
 }
 
 message BackupSize {
-    uint64 size = 1;
-    // The sst files contributes to the size.
-    // When calculating the restore size.
-    repeated FileRefs file_refs = 2;
-}
-
-message FileRefs {
-    uint32 file_type = 1;
-    repeated uint64 file_ids = 2;
+    uint64 sst_size = 1;
 }
 
 message WalChunk {
