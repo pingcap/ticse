@@ -429,7 +429,7 @@ impl Dfs for LocalFs {
         KVENGINE_DFS_THROUGHPUT
             .get(DfsType::local)
             .get(S3ApiType::get)
-            .get(MetricsFileType::try_from(opts.file_type.suffix()).unwrap())
+            .get(MetricsFileType::from(opts.file_type.suffix()))
             .inc_by(buf.len() as u64);
         Ok(Bytes::from(buf))
     }
@@ -451,7 +451,7 @@ impl Dfs for LocalFs {
         KVENGINE_DFS_THROUGHPUT
             .get(DfsType::local)
             .get(S3ApiType::put)
-            .get(MetricsFileType::try_from(opts.file_type.suffix()).unwrap())
+            .get(MetricsFileType::from(opts.file_type.suffix()))
             .inc_by(data.len() as u64);
         Ok(())
     }
