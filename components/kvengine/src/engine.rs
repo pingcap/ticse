@@ -550,20 +550,6 @@ impl EngineCore {
         let shard_id = shard.id;
         let keyspace_id = shard.keyspace_id;
         self.insert_keyspace_shard(keyspace_id, shard_id);
-        info!(
-            "insert shard {} to keyspace {}, len {}",
-            shard.tag(),
-            keyspace_id,
-            self.keyspace_shards.len(),
-        );
-        if let Some(keyspace_shards) = self.keyspace_shards.get(&keyspace_id) {
-            info!(
-                "keyspace_shards";
-                "keyspace_id" => keyspace_id,
-                "len" => keyspace_shards.len(),
-                "shard_ids" => ?keyspace_shards.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
-            );
-        }
         self.shards.insert(shard_id, shard)
     }
 
