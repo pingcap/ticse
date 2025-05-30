@@ -220,8 +220,8 @@ impl Engine {
                         continue;
                     }
                     Entry::Vacant(entry) => {
-                        entry.insert(shard.clone());
                         self.insert_keyspace_shard(shard.keyspace_id, id);
+                        entry.insert(shard.clone());
                     }
                 }
             } else {
