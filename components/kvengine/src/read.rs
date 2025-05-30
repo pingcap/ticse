@@ -7,7 +7,7 @@ use std::{
     iter::Iterator as _,
     marker::PhantomData,
     ops::Deref,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex}, borrow::BorrowMut,
 };
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -16,6 +16,7 @@ use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
 use protobuf::Message;
+use tidb_query_datatype::{FieldTypeAccessor, codec::mysql::vector};
 use tikv_util::{
     box_try,
     codec::number::{U32_SIZE, U64_SIZE},
@@ -31,14 +32,15 @@ use crate::{
     table::{
         blobtable::blobtable::BlobPrefetcher,
         columnar::{
-            filter::TableScanCtx, ColumnarConcatReader, ColumnarMergeReader, ColumnarMvccReader,
-            ColumnarReader, ColumnarRowTableReader, ColumnarTableReader, Schema, SchemaBuf,
+            new_common_handle_column_info, filter::TableScanCtx, ColumnarConcatReader, ColumnarMergeReader, ColumnarMvccReader,
+            ColumnarReader, ColumnarRowTableReader, VectorDistanceColumnarReader, VectorDistanceColumnarTableReader, ColumnarTableReader, Schema, SchemaBuf,
             SchemaFile, HANDLE_COL_ID,
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         sstable::SsTable,
         table,
         vector_index::VectorItemsReader,
+        vector_index::VectorIndexHelper,
         AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey,
         Iterator as TableIterator, SkipOpTxnFileIterator, TxnFile, TxnFileIterator,
     },
@@ -1398,7 +1400,7 @@ impl SnapAccessCore {
     ) -> Option<ColumnarMvccReader> {
         let schema = self.new_schema_from_columns(table_id, columns)?;
         let filter_op = scan_ctx.map(|ctx| ctx.to_filter_operator());
-        let mut readers = self.collect_column_row_readers(&schema);
+        let mut readers = self.collect_column_row_readers(&schema, None);
         for columnar_level in &self.data.col_levels.levels {
             if columnar_level.level == 2 {
                 let concat_reader = ColumnarConcatReader::new(
@@ -1428,40 +1430,77 @@ impl SnapAccessCore {
         Some(mvcc_reader)
     }
 
-    fn collect_column_row_readers(&self, schema: &Schema) -> Vec<Box<dyn ColumnarReader>> {
+    fn collect_column_row_readers(&self, schema: &Schema, vector_index_helper: Option<&VectorIndexHelper>) -> Vec<Box<dyn ColumnarReader>> {
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
-        for mem in &self.data.mem_tbls {
-            let skl = mem.get_cf(WRITE_CF);
-            if !skl.is_empty() {
-                let iter = skl.new_iterator(false);
-                let row_reader = ColumnarRowTableReader::new(
-                    schema.clone(),
-                    iter,
-                    None,
-                    false,
-                    self.encryption_key.clone(),
-                );
-                readers.push(Box::new(row_reader));
+        if let Some(help) = vector_index_helper{
+            if help.is_enable_distance{
+                for mem in &self.data.mem_tbls {
+                    let skl = mem.get_cf(WRITE_CF);
+                    if !skl.is_empty() {
+                        let iter = skl.new_iterator(false);
+                        let row_reader = VectorDistanceColumnarReader::new(
+                                schema.clone(),
+                                iter,
+                                self.encryption_key.clone(),
+                                help.clone(),
+                            );
+                            readers.push(Box::new(row_reader));
+                    }
+                }
+                for l0 in &self.data.col_levels.unconverted_l0s {
+                    if let Some(l0_write) = l0.get_cf(WRITE_CF) {
+                        info!(
+                            "{} add unconverted l0 columnar file {}",
+                            self.tag,
+                            l0_write.id()
+                        );
+                        let iter = l0_write.new_iterator(false, true);
+                        let row_reader = VectorDistanceColumnarReader::new(
+                            schema.clone(),
+                            iter,
+                            self.encryption_key.clone(),
+                            help.clone(),
+                        );
+                        readers.push(Box::new(row_reader));
+                    }
+                }
             }
         }
-        for l0 in &self.data.col_levels.unconverted_l0s {
-            if let Some(l0_write) = l0.get_cf(WRITE_CF) {
-                info!(
-                    "{} add unconverted l0 columnar file {}",
-                    self.tag,
-                    l0_write.id()
-                );
-                let iter = l0_write.new_iterator(false, true);
-                let row_reader = ColumnarRowTableReader::new(
-                    schema.clone(),
-                    iter,
-                    None,
-                    false,
-                    self.encryption_key.clone(),
-                );
-                readers.push(Box::new(row_reader));
+        else{
+            for mem in &self.data.mem_tbls {
+                let skl = mem.get_cf(WRITE_CF);
+                if !skl.is_empty() {
+                    let iter = skl.new_iterator(false);
+                    let row_reader = ColumnarRowTableReader::new(
+                        schema.clone(),
+                        iter,
+                        None,
+                        false,
+                        self.encryption_key.clone(),
+                    );
+                    readers.push(Box::new(row_reader));
+                }
+            }
+            for l0 in &self.data.col_levels.unconverted_l0s {
+                if let Some(l0_write) = l0.get_cf(WRITE_CF) {
+                    info!(
+                        "{} add unconverted l0 columnar file {}",
+                        self.tag,
+                        l0_write.id()
+                    );
+                    let iter = l0_write.new_iterator(false, true);
+                    let row_reader = ColumnarRowTableReader::new(
+                        schema.clone(),
+                        iter,
+                        None,
+                        false,
+                        self.encryption_key.clone(),
+                    );
+                    readers.push(Box::new(row_reader));
+                }
             }
         }
+        
         readers
     }
 
@@ -1476,11 +1515,16 @@ impl SnapAccessCore {
         read_ts: u64,
         start_handle: Option<&[u8]>,
         end_handle: Option<&[u8]>,
+        vector_index_helper: Option<&VectorIndexHelper>,
     ) -> Option<ColumnarMvccReader> {
         if !self.read_columnar {
             return None;
         }
         let vector_index = self.data.vector_indexes.get(table_id, index_id, col_id)?;
+        let mut is_enable_distance = false;
+        if let Some(helper) = vector_index_helper {
+            is_enable_distance = helper.is_enable_distance;
+        }
         let vector_items_reader = VectorItemsReader::new(
             schema.clone(),
             vector_index,
@@ -1491,6 +1535,7 @@ impl SnapAccessCore {
             end_handle,
             &self.data.col_levels,
             self.encryption_key.clone(),
+            is_enable_distance,
         )
         .map_err(|e| {
             warn!("{} failed to search vector index {:?}", self.tag, e,);
@@ -1499,29 +1544,57 @@ impl SnapAccessCore {
         .ok()?;
 
         info!("{} use vector index reader", self.tag);
-        let mut readers = self.collect_column_row_readers(&schema);
-        for columnar_level in &self.data.col_levels.levels {
-            if columnar_level.level == 2 {
-                // level 2 columnar files are all included in the vector index.
-                break;
-            }
-            for file in &columnar_level.files {
-                let snap_version = file.get_l0_version().unwrap_or_default();
-                if snap_version <= vector_index.snap_version() {
-                    continue;
+        let mut readers = self.collect_column_row_readers(&schema, vector_index_helper);
+        if is_enable_distance{
+            for columnar_level in &self.data.col_levels.levels {
+                if columnar_level.level == 2 {
+                    // level 2 columnar files are all included in the vector index.
+                    break;
                 }
-                if !file.has_table(schema.table_id) {
-                    continue;
+                for file in &columnar_level.files {
+                    let snap_version = file.get_l0_version().unwrap_or_default();
+                    if snap_version <= vector_index.snap_version() {
+                        continue;
+                    }
+                    if !file.has_table(schema.table_id) {
+                        continue;
+                    }
+                    let col_reader = VectorDistanceColumnarTableReader::new(
+                        file,
+                        schema.clone(),
+                        None,
+                        self.encryption_key.clone(),
+                        vector_index_helper.unwrap().clone(),
+                    );
+                    readers.push(Box::new(col_reader));
                 }
-                let col_reader = ColumnarTableReader::new(
-                    file,
-                    schema.clone(),
-                    None,
-                    self.encryption_key.clone(),
-                );
-                readers.push(Box::new(col_reader));
             }
         }
+        else{
+            for columnar_level in &self.data.col_levels.levels {
+                if columnar_level.level == 2 {
+                    // level 2 columnar files are all included in the vector index.
+                    break;
+                }
+                for file in &columnar_level.files {
+                    let snap_version = file.get_l0_version().unwrap_or_default();
+                    if snap_version <= vector_index.snap_version() {
+                        continue;
+                    }
+                    if !file.has_table(schema.table_id) {
+                        continue;
+                    }
+                    let col_reader = ColumnarTableReader::new(
+                        file,
+                        schema.clone(),
+                        None,
+                        self.encryption_key.clone(),
+                    );
+                    readers.push(Box::new(col_reader));
+                }
+            }
+        }
+
         readers.push(Box::new(vector_items_reader));
         let merged_reader = ColumnarMergeReader::new(schema.clone(), readers);
         let mvcc_reader = ColumnarMvccReader::new(Box::new(merged_reader), &schema, read_ts);
