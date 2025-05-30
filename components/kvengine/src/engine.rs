@@ -469,6 +469,7 @@ impl EngineCore {
         let shard = self.new_shard_from_change_set(cs);
         shard.set_active(active);
         self.refresh_shard_states(&shard);
+        self.insert_keyspace_shard(shard.keyspace_id, shard.id);
         match self.shards.entry(shard.id) {
             Entry::Occupied(entry) => {
                 let old = entry.get();
@@ -495,7 +496,6 @@ impl EngineCore {
                 }
             }
             Entry::Vacant(entry) => {
-                self.insert_keyspace_shard(shard.keyspace_id, shard.id);
                 entry.insert(Arc::new(shard));
             }
         }

@@ -213,6 +213,7 @@ impl Engine {
             self.refresh_shard_states(&shard);
             let id = shard.id;
             if id != old_shard.id {
+                self.insert_keyspace_shard(shard.keyspace_id, id);
                 match self.shards.entry(id) {
                     Entry::Occupied(_) => {
                         // The shard already exists, it must be created by ingest, and it maybe
@@ -220,7 +221,6 @@ impl Engine {
                         continue;
                     }
                     Entry::Vacant(entry) => {
-                        self.insert_keyspace_shard(shard.keyspace_id, id);
                         entry.insert(shard.clone());
                     }
                 }
