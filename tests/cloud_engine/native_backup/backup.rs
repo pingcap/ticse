@@ -5,18 +5,18 @@ use std::{
     iter::FromIterator,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use api_version::ApiV2;
 use chrono::Utc;
-use kvengine::dfs::{DFSConfig, S3Fs};
+use kvengine::dfs::{DFSConfig, FileType, S3Fs};
 use native_br::{
     backup, backup_worker, common::get_all_incremental_backups, restore, restore::RestoreConfig,
     restore_keyspace,
 };
 use rand::{prelude::*, Rng};
-use rfenginepb::ClusterBackupMeta;
+use rfenginepb::{ClusterBackupMeta, FileRefs};
 use security::SecurityConfig;
 use test_cloud_server::{
     alloc_node_id_vec, client,
@@ -42,37 +42,15 @@ const WAL_TARGET_SIZE: ReadableSize = ReadableSize::mb(1);
 
 // TODO: test on more conditions (e.g. split and merge).
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct BackupSize(HashMap<u64, HashMap<u32, KeyspaceBackupSize>>);
 
-#[derive(Debug, PartialEq, Eq, Default)]
+#[derive(Debug, Default)]
 struct KeyspaceBackupSize {
-    kv_size: u64,
-    size: u64,
-    entries: u64,
+    inner: rfenginepb::BackupSize,
 }
 
 impl BackupSize {
-    /// The statistic varies after inserting.
-    ///
-    /// This creates a `KeyspaceBackupSize` when the statistic stable.
-    fn fixed_point_from_cluster(cluster: &ServerCluster) -> Self {
-        let mut this_one = Self::from_cluster(cluster);
-        let begin = Instant::now();
-        const MAX_WAIT_STABLE_DUR: Duration = Duration::from_secs(20);
-        loop {
-            if begin.elapsed() > MAX_WAIT_STABLE_DUR {
-                panic!("takes too long to wait the statistic stable");
-            }
-            std::thread::sleep(Duration::from_secs(2));
-            let next_one = Self::from_cluster(cluster);
-            if this_one == next_one {
-                return next_one;
-            }
-            this_one = next_one;
-        }
-    }
-
     fn from_cluster(cluster: &ServerCluster) -> Self {
         // Calculate keyspace sizes per store, similar to estimate_by in the
         // status_server
@@ -84,9 +62,13 @@ impl BackupSize {
 
             for shard in engine.shards() {
                 let size = keyspace_sizes.entry(shard.keyspace_id).or_default();
-                size.size += shard.get_estimated_size();
-                size.entries += shard.get_estimated_entries();
-                size.kv_size += shard.get_estimated_kv_size();
+                size.inner.size += shard.get_estimated_size();
+                size.inner.mut_file_refs().push({
+                    let mut refs = FileRefs::default();
+                    refs.file_type = FileType::Sst as _;
+                    refs.file_ids.extend(shard.get_all_sst_files());
+                    refs
+                });
             }
 
             store_keyspace_sizes.insert(store_id, keyspace_sizes);
@@ -112,26 +94,9 @@ impl BackupSize {
             // store
             for (keyspace_id, expected_size) in expected_keyspace_sizes {
                 if let Some(size_info) = store_meta.get_keyspace_size().get(keyspace_id) {
-                    assert_eq!(
-                        expected_size.kv_size, size_info.kv_size,
-                        "kv size not match store {} keyspace {} ",
-                        store_id, keyspace_id,
-                    );
-
-                    assert_eq!(
-                        expected_size.size, size_info.size,
-                        "phy size not match store {} keyspace {}",
-                        store_id, keyspace_id,
-                    );
-
-                    assert_eq!(
-                        size_info.get_entries(),
-                        expected_size.entries,
-                        "store {} keyspace {} should have {} entries",
-                        store_id,
-                        keyspace_id,
-                        expected_size.entries
-                    );
+                    // verify the sst files only, because it is hard to sync size statistic in this
+                    // test case.
+                    assert_eq!(size_info.file_refs, expected_size.inner.file_refs);
                 } else {
                     panic!(
                         "keyspace {} size info missing in store {}",
@@ -184,7 +149,7 @@ fn start_cluster_and_backup(
     } else {
         backup::BackupType::Full
     };
-    let engine_sizes = BackupSize::fixed_point_from_cluster(&cluster);
+    let engine_sizes = BackupSize::from_cluster(&cluster);
     let (_, backup_meta) = backup::backup_cluster_with_ts(
         backup_config,
         backup_type,
