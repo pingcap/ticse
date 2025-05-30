@@ -16,6 +16,7 @@ use api_version::{
 };
 use bytes::{Buf, Bytes};
 use collections::HashSet;
+use dashmap::mapref::entry::Entry;
 use kvenginepb as pb;
 use schema::schema::StorageClass;
 use slog_global::info;
@@ -211,12 +212,21 @@ impl Engine {
         for shard in new_shards.drain(..) {
             self.refresh_shard_states(&shard);
             let id = shard.id;
-            if id != old_shard.id && self.get_shard(id).is_some() {
-                // The shard already exists, it must be created by ingest, and it maybe
-                // newer than this one, we avoid insert it.
-                continue;
+            if id != old_shard.id {
+                match self.shards.entry(id) {
+                    Entry::Occupied(_) => {
+                        // The shard already exists, it must be created by ingest, and it maybe
+                        // newer than this one, we avoid insert it.
+                        continue;
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert(shard.clone());
+                        self.insert_keyspace_shard(shard.keyspace_id, id);
+                    }
+                }
+            } else {
+                self.shards.insert(id, shard.clone());
             }
-            self.insert_shard(shard.clone());
             let all_files = shard.get_all_files();
             let all_col_files = shard.get_all_col_files();
             info!(

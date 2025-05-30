@@ -244,12 +244,12 @@ impl super::Engine {
             InnerKey::from_outer_end_key(&table_upper_key),
             false,
         );
-        let keyspace_shard_ids = self.keyspace_shards.get(&keyspace_id);
+        let keyspace_shard_ids = self.get_keyspace_shards(keyspace_id);
         if keyspace_shard_ids.is_none() {
             return ColumnarStatusResp {
                 ready: 0,
                 vector_index_ready: 0,
-                total: 1,
+                total: 0,
             };
         }
         keyspace_shard_ids.unwrap().iter().for_each(|shard_id| {

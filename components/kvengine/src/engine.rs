@@ -469,7 +469,6 @@ impl EngineCore {
         let shard = self.new_shard_from_change_set(cs);
         shard.set_active(active);
         self.refresh_shard_states(&shard);
-        self.insert_keyspace_shard(shard.keyspace_id, shard.id);
         match self.shards.entry(shard.id) {
             Entry::Occupied(entry) => {
                 let old = entry.get();
@@ -496,6 +495,7 @@ impl EngineCore {
                 }
             }
             Entry::Vacant(entry) => {
+                self.insert_keyspace_shard(shard.keyspace_id, shard.id);
                 entry.insert(Arc::new(shard));
             }
         }
@@ -553,11 +553,19 @@ impl EngineCore {
         self.shards.insert(shard_id, shard)
     }
 
+    // `insert_keyspace_shard` is used by `insert_shard` and using entry to insert
+    // shard in `split` and `ingest`.
     pub fn insert_keyspace_shard(&self, keyspace_id: u32, shard_id: u64) {
         self.keyspace_shards
             .entry(keyspace_id)
             .or_insert_with(HashSet::default)
             .insert(shard_id);
+    }
+
+    pub fn get_keyspace_shards(&self, keyspace_id: u32) -> Option<Vec<u64>> {
+        self.keyspace_shards
+            .get(&keyspace_id)
+            .map(|x| x.iter().cloned().collect())
     }
 
     pub fn get_files_in_blacklist(&self) -> Arc<HashSet<u64>> {
