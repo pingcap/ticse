@@ -624,7 +624,7 @@ impl RfEngineCore {
     pub fn get_engine_stats(&self) -> EngineStats {
         let mut total_mem_size = 0;
         let mut total_mem_entries = 0;
-        let mut total_disk_entries = 0;
+        let mut total_offloaded_entries = 0;
         let mut peers_stats = self
             .peers
             .iter()
@@ -632,11 +632,7 @@ impl RfEngineCore {
                 let peer_stats = data.read().unwrap().get_stats();
                 total_mem_size += peer_stats.size;
                 total_mem_entries += peer_stats.num_logs;
-
-                let on_disk_entries = peer_stats
-                    .first_idx
-                    .saturating_sub(1 + peer_stats.truncated_idx.max(RAFT_INIT_LOG_INDEX));
-                total_disk_entries += on_disk_entries;
+                total_offloaded_entries += peer_stats.num_logs_offloaded;
                 peer_stats
             })
             .collect::<Vec<PeerStats>>();
@@ -661,7 +657,7 @@ impl RfEngineCore {
         ENGINE_ENTRIES_COUNT.memory.set(total_mem_entries as i64);
         ENGINE_ENTRIES_COUNT
             .offloaded
-            .set(total_disk_entries as i64);
+            .set(total_offloaded_entries as i64);
         ENGINE_TOTAL_WALS_GAUGE.set(num_files as i64);
 
         EngineStats {
@@ -1472,16 +1468,32 @@ impl PeerData {
         } else {
             0
         };
+        let num_logs_offloaded = self.get_num_logs_offloaded() as usize;
         PeerStats {
             peer_id: self.peer_id,
             region_id: self.meta.region_id,
             size,
             num_logs,
+            num_logs_offloaded,
             num_states: self.meta.states.len(),
             first_idx,
             last_idx,
             truncated_idx: self.meta.truncated_idx,
         }
+    }
+
+    // Returns the number of raft log entries that have been offloaded.
+    //
+    // Caveat: if all raft logs have been offloaded (which can only happen if
+    // TiKV restarts and the peer has no new writes), the returned value will be
+    // 0, which is inaccurate.
+    fn get_num_logs_offloaded(&self) -> u64 {
+        self.raft_logs.first_index().saturating_sub(
+            self.meta
+                .truncated_idx
+                .max(RAFT_INIT_LOG_INDEX)
+                .saturating_add(1),
+        )
     }
 
     /// Returns the index such that truncating logs up to this index will reduce
@@ -1498,10 +1510,7 @@ impl PeerData {
         // Check if we need to truncate the on-disk raft logs. We estimate the
         // on-disk raft log size based on the average raft entry size in memory.
         let in_mem_cnt = self.raft_logs.len();
-        let on_disk_cnt = self
-            .raft_logs
-            .first_index()
-            .saturating_sub(1 + self.meta.truncated_idx.max(RAFT_INIT_LOG_INDEX));
+        let on_disk_cnt = self.get_num_logs_offloaded();
         if in_mem_cnt == 0 || on_disk_cnt == 0 || in_mem_bytes == 0 {
             return 0;
         }
@@ -1541,6 +1550,7 @@ pub struct PeerStats {
     pub region_id: u64,
     pub size: usize,
     pub num_logs: usize,
+    pub num_logs_offloaded: usize,
     pub num_states: usize,
     pub first_idx: u64,
     pub last_idx: u64,
@@ -1743,6 +1753,7 @@ mod tests {
                 region_id: 2,
                 size: 20,
                 num_logs: 5,
+                num_logs_offloaded: 0,
                 num_states: 0,
                 first_idx: 1,
                 last_idx: 5,
@@ -1771,6 +1782,7 @@ mod tests {
                 region_id: 2,
                 size: 0,
                 num_logs: 0,
+                num_logs_offloaded: 0,
                 num_states: 2,
                 first_idx: 0,
                 last_idx: 0,
