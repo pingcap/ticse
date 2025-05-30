@@ -190,7 +190,7 @@ impl RfEngineCore {
                 "invalid config: wal_size must be non-zero".to_owned(),
             ));
         }
-        let in_mem_rlog_epoch_count = (cfg.rlog_soft_memory_limit.0 + wal_size - 1) / wal_size;
+        let in_mem_rlog_epoch_count = cfg.rlog_soft_memory_limit.0.div_ceil(wal_size);
         info!(
             "rfengine in_mem_rlog_epoch_count: {}",
             in_mem_rlog_epoch_count
@@ -694,7 +694,7 @@ impl RfEngineCore {
             return 0;
         };
         let peer = peer_ref.read().unwrap();
-        return peer.index_to_truncate_to_size(size_limit);
+        peer.index_to_truncate_to_size(size_limit)
     }
 
     pub fn set_engine_id(&self, engine_id: u64) {
@@ -1514,7 +1514,7 @@ impl PeerData {
         if in_mem_cnt == 0 || on_disk_cnt == 0 || in_mem_bytes == 0 {
             return 0;
         }
-        let avg_entry_size = (in_mem_bytes + in_mem_cnt - 1) / in_mem_cnt;
+        let avg_entry_size = in_mem_bytes.div_ceil(in_mem_cnt);
         let on_disk_cnt_allowed = (size_limit - in_mem_bytes) / avg_entry_size;
         let to_truncate = on_disk_cnt.saturating_sub(on_disk_cnt_allowed as u64);
         if to_truncate == 0 {
