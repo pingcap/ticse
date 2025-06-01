@@ -33,6 +33,8 @@ command! {
             commit_ts: txn_types::TimeStamp,
             /// Used in file based transaction.
             is_txn_file: bool,
+            /// Used to check backup ts.
+            backup_ts: Option<concurrency_manager::BackupTs>,
         }
 }
 
@@ -49,14 +51,22 @@ impl CommandExt for Commit {
 #[maybe_async::async_trait]
 impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
     #[maybe_async]
-    async fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult> {
+    async fn process_write(
+        mut self,
+        snapshot: S,
+        context: WriteContext<'_, L>,
+    ) -> Result<WriteResult> {
         if self.commit_ts <= self.lock_ts {
             return Err(Error::from(ErrorInner::InvalidTxnTso {
                 start_ts: self.lock_ts,
                 commit_ts: self.commit_ts,
             }));
         }
-        let mut txn = MvccTxn::new_with_backup_ts(self.lock_ts, context.concurrency_manager);
+        let mut txn = MvccTxn::new_with_backup_ts(
+            self.lock_ts,
+            context.concurrency_manager,
+            self.backup_ts.take(),
+        );
         let mut reader = ReaderWithStats::new(
             SnapshotReader::new_with_ctx(self.lock_ts, snapshot, &self.ctx),
             context.statistics,

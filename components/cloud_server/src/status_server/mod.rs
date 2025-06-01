@@ -1405,29 +1405,26 @@ impl StatusServer {
             ));
         }
 
-        let (wait_backup_ts_ok, wait_backup_ts_dur) = if let Some(backup_ts) =
-            backup_config.backup_ts
-        {
-            concurrency_manager.update_max_ts(backup_ts.into());
+        let (wait_backup_ts_ok, wait_backup_ts_dur) =
+            if let Some(backup_ts) = backup_config.backup_ts {
+                concurrency_manager.update_max_ts(backup_ts.into());
 
-            let backup_ts_set = concurrency_manager.backup_ts_set();
-            if let Some(old_backup_ts) = concurrency_manager.replace_backup_ts(backup_ts.into()) {
-                backup_ts_set.insert(old_backup_ts).await;
-            }
-
-            let start_time = Instant::now_coarse();
-            let ok = backup_ts_set
-                .wait_released(
-                    backup_ts.into(),
-                    backup_config.backup_ts_wait_timeout(),
-                    backup_config.backup_ts_ttl(),
-                    BACKUP_TS_WAIT_RETRY_INTERVAL,
-                )
-                .await;
-            (ok, Some(start_time.saturating_elapsed()))
-        } else {
-            (true, None)
-        };
+                concurrency_manager
+                    .replace_backup_ts(backup_ts.into())
+                    .await;
+                let start_time = Instant::now_coarse();
+                let ok = concurrency_manager
+                    .wait_backup_ts_released(
+                        backup_ts.into(),
+                        backup_config.backup_ts_wait_timeout(),
+                        backup_config.backup_ts_ttl(),
+                        BACKUP_TS_WAIT_RETRY_INTERVAL,
+                    )
+                    .await;
+                (ok, Some(start_time.saturating_elapsed()))
+            } else {
+                (true, None)
+            };
 
         let s3fs = kvengine::dfs::S3Fs::new_from_config(dfs_conf);
         let (callback, future) = paired_future_callback();

@@ -100,11 +100,10 @@ impl MvccTxn {
     pub fn new_with_backup_ts(
         start_ts: TimeStamp,
         concurrency_manager: ConcurrencyManager,
+        backup_ts: Option<BackupTs>,
     ) -> MvccTxn {
         let mut mvcc_txn = Self::new(start_ts, concurrency_manager);
-        if mvcc_txn.concurrency_manager.check_backup_ts() {
-            mvcc_txn.backup_ts = Some(mvcc_txn.concurrency_manager.backup_ts());
-        }
+        mvcc_txn.backup_ts = backup_ts;
         mvcc_txn
     }
 

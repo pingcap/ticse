@@ -41,6 +41,7 @@ pub struct TxnFileCommand {
     // `SnapAccess::get_lock_txn_file()`.
     pub txn_file: TxnFile,
     pub inner_cmd: Option<Box<Command>>,
+    pub backup_ts: Option<concurrency_manager::BackupTs>,
 }
 
 impl TxnFileCommand {
@@ -62,6 +63,7 @@ impl TxnFileCommand {
             txn_file_ref,
             lock_prefix,
             txn_file,
+            backup_ts: None,
         })
     }
 
@@ -956,15 +958,22 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
         debug!("txn file process write"; "cmd" => ?cmd, "txn_file_ref" => ?self.txn_file_ref, "ctx" => ?ctx, "snap" => ?snap);
 
         let mut txn = if let box Command::Commit(_) = &cmd {
-            MvccTxn::new_with_backup_ts(self.ts(), context.concurrency_manager)
+            MvccTxn::new_with_backup_ts(
+                self.ts(),
+                context.concurrency_manager,
+                self.backup_ts.take(),
+            )
         } else {
             MvccTxn::new(self.ts(), context.concurrency_manager)
         };
         let pr = match *cmd {
             Command::Prewrite(_) => self.process_prewrite(snap).await?,
             Command::Commit(commit) => {
-                self.process_commit(snap, commit.commit_ts, Some(commit.keys), &mut txn)
-                    .await?
+                let pr = self
+                    .process_commit(snap, commit.commit_ts, Some(commit.keys), &mut txn)
+                    .await?;
+                fail::fail_point!("txn::txn_file_process_commit_finish");
+                pr
             }
             Command::Rollback(rollback) => self.process_rollback(snap, Some(rollback.keys)).await?,
             Command::TxnHeartBeat(txn_heartbeat) => {

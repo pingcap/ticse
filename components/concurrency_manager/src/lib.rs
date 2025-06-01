@@ -25,8 +25,8 @@ use std::{
     time::Duration,
 };
 
-use parking_lot::RwLock;
 use tikv_util::{retry::sleep_async, time::Instant, warn};
+use tokio::sync::RwLock;
 use txn_types::{Key, Lock, TimeStamp};
 
 pub use self::{
@@ -139,22 +139,35 @@ impl ConcurrencyManager {
         min_lock_ts
     }
 
-    pub fn check_backup_ts(&self) -> bool {
-        self.check_backup_ts
+    pub async fn backup_ts(&self) -> Option<BackupTs> {
+        if self.check_backup_ts {
+            Some(self.backup_ts.read().await.clone())
+        } else {
+            None
+        }
     }
 
-    pub fn backup_ts(&self) -> BackupTs {
-        self.backup_ts.read().clone()
+    pub async fn replace_backup_ts(&self, backup_ts: TimeStamp) -> bool /* replaced */ {
+        let mut curr = self.backup_ts.write().await;
+        if curr.get() < backup_ts {
+            let old = std::mem::replace(curr.deref_mut(), BackupTs::new(backup_ts));
+            self.backup_ts_set.insert(old).await;
+            true
+        } else {
+            false
+        }
     }
 
-    pub fn replace_backup_ts(&self, backup_ts: TimeStamp) -> Option<BackupTs> {
-        let mut curr = self.backup_ts.write();
-        (curr.get() < backup_ts)
-            .then(|| std::mem::replace(curr.deref_mut(), BackupTs::new(backup_ts)))
-    }
-
-    pub fn backup_ts_set(&self) -> BackupTsSet {
-        self.backup_ts_set.clone()
+    pub async fn wait_backup_ts_released(
+        &self,
+        current_backup_ts: TimeStamp,
+        wait_timeout: Duration,
+        ttl: Duration,
+        retry_interval: Duration,
+    ) -> bool /* ok */ {
+        self.backup_ts_set
+            .wait_released(current_backup_ts, wait_timeout, ttl, retry_interval)
+            .await
     }
 }
 
@@ -181,17 +194,17 @@ impl BackupTs {
 }
 
 #[derive(Clone, Default)]
-pub struct BackupTsSet {
+struct BackupTsSet {
     inner: Arc<tokio::sync::Mutex<Vec<BackupTs>>>,
 }
 
 impl BackupTsSet {
-    pub async fn insert(&self, backup_ts: BackupTs) {
+    async fn insert(&self, backup_ts: BackupTs) {
         self.inner.lock().await.push(backup_ts);
     }
 
     /// Return false when timeout.
-    pub async fn wait_released(
+    async fn wait_released(
         &self,
         current_backup_ts: TimeStamp,
         wait_timeout: Duration,
@@ -309,11 +322,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_backup_ts() {
+    #[tokio::test]
+    async fn test_backup_ts() {
         let cm = ConcurrencyManager::new_opt(10.into(), true);
-        assert!(cm.replace_backup_ts(1.into()).is_none());
-        assert_eq!(cm.replace_backup_ts(20.into()).unwrap().get(), 10.into());
+        assert!(!cm.replace_backup_ts(1.into()).await);
+        assert!(cm.replace_backup_ts(20.into()).await);
     }
 
     #[tokio::test]
