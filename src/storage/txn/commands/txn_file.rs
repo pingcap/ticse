@@ -957,15 +957,11 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
         let ctx = cmd.ctx().clone();
         debug!("txn file process write"; "cmd" => ?cmd, "txn_file_ref" => ?self.txn_file_ref, "ctx" => ?ctx, "snap" => ?snap);
 
-        let mut txn = if let box Command::Commit(_) = &cmd {
-            MvccTxn::new_with_backup_ts(
-                self.ts(),
-                context.concurrency_manager,
-                self.backup_ts.take(),
-            )
-        } else {
-            MvccTxn::new(self.ts(), context.concurrency_manager)
-        };
+        let mut txn = MvccTxn::new_with_backup_ts(
+            self.ts(),
+            context.concurrency_manager,
+            self.backup_ts.take(),
+        );
         let pr = match *cmd {
             Command::Prewrite(_) => self.process_prewrite(snap).await?,
             Command::Commit(commit) => {

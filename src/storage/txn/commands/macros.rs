@@ -18,13 +18,16 @@ macro_rules! ctx {
 /// Generate the struct definition and Debug, Display methods for a passed-in
 /// storage command.
 /// Parameters:
-/// cmd -> Used as the type name for the generated struct. A variant of the
-/// enum `storage::txns::commands::Command` must exist whose name matches the
-/// value of `cmd` and which accepts one parameter whose type name matches
-/// the value of `cmd`.
-/// cmd_ty -> The type of the result of executing this command.
-/// display -> Information needed to implement the `Display` trait for the
-/// command. content -> The fields of the struct definition for the command.
+/// - cmd -> Used as the type name for the generated struct. A variant of the
+///   enum `storage::txns::commands::Command` must exist whose name matches the
+///   value of `cmd` and which accepts one parameter whose type name matches the
+///   value of `cmd`.
+/// - cmd_ty -> The type of the result of executing this command.
+/// - display -> Information needed to implement the `Display` trait for the
+///   command.
+/// - content -> The fields of the struct definition for the command.
+/// - content_default -> The fields initialised by default value (not arguments
+///   of `new` method).
 macro_rules! command {
     (
         $(#[$outer_doc: meta])*
@@ -34,12 +37,16 @@ macro_rules! command {
             content => {
                 $($(#[$inner_doc:meta])* $arg: ident : $arg_ty: ty,)*
             }
+            content_default => {
+                $($(#[$def_inner_doc:meta])* $def_arg: ident : $def_arg_ty: ty,)*
+            }
     ) => {
         $(#[$outer_doc])*
         pub struct $cmd {
             pub ctx: crate::storage::Context,
             pub deadline: ::tikv_util::deadline::Deadline,
             $($(#[$inner_doc])* pub $arg: $arg_ty,)*
+            $($(#[$def_inner_doc])* pub $def_arg: $def_arg_ty,)*
         }
 
         impl $cmd {
@@ -58,6 +65,7 @@ macro_rules! command {
                         ctx,
                         deadline,
                         $($arg,)*
+                        $($def_arg: Default::default(),)*
                 }).into()
             }
         }

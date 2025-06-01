@@ -253,7 +253,6 @@ impl From<CommitRequest> for TypedCommand<TxnStatus> {
             req.get_start_version().into(),
             req.get_commit_version().into(),
             req.get_is_txn_file(),
-            None,
             req.take_context(),
         )
     }
@@ -1037,7 +1036,6 @@ pub mod test_util {
             TimeStamp::from(lock_ts),
             TimeStamp::from(commit_ts),
             false,
-            None,
             ctx,
         );
 

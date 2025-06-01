@@ -90,6 +90,7 @@ command! {
             end_key: Key,
             state: FlashbackToVersionState,
         }
+        content_default => {}
 }
 
 impl CommandExt for FlashbackToVersionReadPhase {

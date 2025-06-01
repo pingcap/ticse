@@ -33,6 +33,8 @@ command! {
             commit_ts: txn_types::TimeStamp,
             /// Used in file based transaction.
             is_txn_file: bool,
+        }
+        content_default => {
             /// Used to check backup ts.
             backup_ts: Option<concurrency_manager::BackupTs>,
         }

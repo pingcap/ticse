@@ -24,6 +24,7 @@ command! {
         content => {
             key: Key,
         }
+        content_default => {}
 }
 
 impl CommandExt for MvccByKey {

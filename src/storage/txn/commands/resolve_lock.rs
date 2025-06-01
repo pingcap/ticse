@@ -54,6 +54,7 @@ command! {
             // Used by file based transaction.
             txn_file_status: HashMap<TimeStamp, TimeStamp>,
         }
+        content_default => {}
 }
 
 impl CommandExt for ResolveLock {

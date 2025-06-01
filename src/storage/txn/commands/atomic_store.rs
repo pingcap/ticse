@@ -26,6 +26,7 @@ command! {
             cf: CfName,
             mutations: Vec<Modify>,
         }
+        content_default => {}
 }
 
 impl CommandExt for RawAtomicStore {

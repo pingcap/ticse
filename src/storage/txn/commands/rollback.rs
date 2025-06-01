@@ -32,6 +32,7 @@ command! {
             /// Used by file based transaction.
             is_txn_file: bool,
         }
+        content_default => {}
 }
 
 impl CommandExt for Rollback {

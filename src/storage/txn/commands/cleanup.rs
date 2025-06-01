@@ -33,6 +33,7 @@ command! {
             /// lock's TTL. 0 means do not check TTL.
             current_ts: TimeStamp,
         }
+        content_default => {}
 }
 
 impl CommandExt for Cleanup {

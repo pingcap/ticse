@@ -36,6 +36,7 @@ command! {
             /// The start timestamp of the transaction.
             start_ts: txn_types::TimeStamp,
         }
+        content_default => {}
 }
 
 impl CommandExt for CheckSecondaryLocks {

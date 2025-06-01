@@ -25,7 +25,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn Error + Sync + Send>>;
 pub struct TxnFileHelper {
     max_chunk_size: usize,
     cli: RestfulClient,
-    runtime: tokio::runtime::Handle,
+    runtime: tokio::runtime::Handle, // For hyper in cli.
 }
 
 impl TxnFileHelper {
