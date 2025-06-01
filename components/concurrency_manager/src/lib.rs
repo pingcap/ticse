@@ -183,13 +183,13 @@ impl BackupTs {
         TimeStamp::new(self.0.load(Ordering::SeqCst))
     }
 
-    // Not include itself.
+    // Exclude self.
     pub fn ref_count(&self) -> usize {
         Arc::strong_count(&self.0).saturating_sub(1)
     }
 
-    pub fn elapsed_secs(&self) -> u64 {
-        TimeStamp::physical_now().saturating_sub(self.get().physical()) / 1000
+    pub fn elapsed_secs(&self, current_ts: TimeStamp) -> u64 {
+        current_ts.physical().saturating_sub(self.get().physical()) / 1000
     }
 }
 
@@ -224,7 +224,7 @@ impl BackupTsSet {
             let ref_count = set[pos].ref_count();
             if ref_count == 0 {
                 set.remove(pos);
-            } else if set[pos].elapsed_secs() >= ttl_secs {
+            } else if set[pos].elapsed_secs(current_backup_ts) >= ttl_secs {
                 warn!(
                     "backup_ts is dropped: {}: ref count: {}",
                     set[pos].get(),
@@ -338,61 +338,73 @@ mod tests {
 
         let set = BackupTsSet::default();
 
-        let ts10 = BackupTs::new(10.into());
+        let ts10 = BackupTs::new(make_ts(10));
         set.insert(ts10.clone()).await;
 
         assert!(
-            set.wait_released(1.into(), dur500ms, Duration::MAX, retry_interval)
+            set.wait_released(make_ts(1), dur500ms, Duration::MAX, retry_interval)
                 .await
         );
 
+        let ts20 = make_ts(20);
         assert!(
-            !set.wait_released(20.into(), dur500ms, Duration::MAX, retry_interval)
+            !set.wait_released(ts20, dur500ms, Duration::MAX, retry_interval)
                 .await
         );
         drop(ts10);
         assert!(
-            set.wait_released(20.into(), dur500ms, Duration::MAX, retry_interval)
+            set.wait_released(ts20, dur500ms, Duration::MAX, retry_interval)
                 .await
         );
 
-        let ts20 = BackupTs::new(20.into());
-        set.insert(ts20.clone()).await;
+        let bts20 = BackupTs::new(ts20);
+        set.insert(bts20.clone()).await;
+        let ts30 = make_ts(30);
         assert!(
-            !set.wait_released(30.into(), dur500ms, Duration::MAX, retry_interval)
+            !set.wait_released(ts30, dur500ms, Duration::MAX, retry_interval)
+                .await
+        );
+        // TTL not expire.
+        assert!(
+            !set.wait_released(ts30, dur500ms, Duration::from_secs(11), retry_interval)
                 .await
         );
         // TTL expired.
         assert!(
-            !set.wait_released(30.into(), dur500ms, dur100ms, retry_interval)
+            !set.wait_released(ts30, Duration::MAX, Duration::from_secs(10), retry_interval)
                 .await
         );
         // Should be dropped.
         assert!(
-            set.wait_released(30.into(), dur500ms, Duration::MAX, retry_interval)
+            set.wait_released(ts30, Duration::MAX, Duration::MAX, retry_interval)
                 .await
         );
-        assert_eq!(Arc::strong_count(&ts20.0), 1);
+        assert_eq!(Arc::strong_count(&bts20.0), 1);
 
         // Test parallel.
-        let ts30 = BackupTs::new(30.into());
-        set.insert(ts30.clone()).await;
+        let bts30 = BackupTs::new(ts30);
+        set.insert(bts30.clone()).await;
+        let ts50 = make_ts(50);
         assert!(
-            !set.wait_released(50.into(), dur500ms, Duration::MAX, retry_interval)
+            !set.wait_released(ts50, dur500ms, Duration::MAX, retry_interval)
                 .await
         );
         let mut js = tokio::task::JoinSet::new();
         for _ in 0..5 {
             let set = set.clone();
             js.spawn(async move {
-                set.wait_released(50.into(), dur1s, Duration::MAX, retry_interval)
+                set.wait_released(ts50, dur1s, Duration::MAX, retry_interval)
                     .await
             });
         }
         tokio::time::sleep(dur100ms).await;
-        drop(ts30);
+        drop(bts30);
         while let Some(res) = js.join_next().await {
             assert!(res.unwrap());
         }
+    }
+
+    fn make_ts(secs: u64) -> TimeStamp {
+        TimeStamp::compose(secs * 1000, 0)
     }
 }
