@@ -21,7 +21,10 @@ use txn_types::{Key, LockType, TimeStamp, WriteType};
 use crate::storage::{
     lock_manager::LockManager,
     mvcc,
-    mvcc::{CloudReader, ErrorInner, MvccTxn, TxnCommitRecord},
+    mvcc::{
+        metrics::MVCC_COMMIT_REJECT_BY_BACKUP_TS_COUNTER_VEC, CloudReader, ErrorInner, MvccTxn,
+        TxnCommitRecord,
+    },
     txn::{
         commands::{
             CheckTxnStatus, CommandExt, Commit, Prewrite, ReleasedLocks, ResolveLock,
@@ -583,9 +586,14 @@ impl TxnFileCommand {
 
             debug_assert_eq!(lock.ts, self.ts());
             let mut min_commit_ts = lock.min_commit_ts;
+            let mut reject_by_backup_ts = false;
             if is_primary {
                 if let Some(backup_ts) = txn.backup_ts.as_ref() {
-                    min_commit_ts = std::cmp::max(min_commit_ts, backup_ts.get());
+                    let backup_ts = backup_ts.get();
+                    if min_commit_ts < backup_ts {
+                        min_commit_ts = backup_ts;
+                        reject_by_backup_ts = true;
+                    }
                     txn.backup_ts_checked = true;
                 }
             }
@@ -596,7 +604,11 @@ impl TxnFileCommand {
                     "start_ts" => start_ts,
                     "commit_ts" => commit_ts,
                     "min_commit_ts" => min_commit_ts,
+                    "reject_by_backup_ts" => reject_by_backup_ts,
                 );
+                if reject_by_backup_ts {
+                    MVCC_COMMIT_REJECT_BY_BACKUP_TS_COUNTER_VEC.txn_file.inc();
+                }
                 return Err(ErrorInner::CommitTsExpired {
                     start_ts,
                     commit_ts,
