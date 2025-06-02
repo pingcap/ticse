@@ -1208,7 +1208,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     /// Processes a write command within a worker thread, then posts either a
     /// `WriteFinished` message if successful or a `FinishedWithErr` message
     /// back to the `Scheduler`.
-    async fn process_write(self, snapshot: E::Snap, mut task: Task, statistics: &mut Statistics) {
+    async fn process_write(self, snapshot: E::Snap, task: Task, statistics: &mut Statistics) {
         fail_point!("txn_before_process_write");
         let snap = snapshot.get_kvengine_snap();
         let region_id = snap.as_ref().map(|snap| snap.get_id()).unwrap_or_default();
@@ -1242,7 +1242,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             return;
         }
         let raw_ext = raw_ext.unwrap();
-        Command::set_backup_ts_for_commit(&mut task.cmd, &concurrency_manager).await;
 
         let deadline = task.cmd.deadline();
         let write_result = {

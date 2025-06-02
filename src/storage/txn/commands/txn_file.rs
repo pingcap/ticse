@@ -41,7 +41,6 @@ pub struct TxnFileCommand {
     // `SnapAccess::get_lock_txn_file()`.
     pub txn_file: TxnFile,
     pub inner_cmd: Option<Box<Command>>,
-    pub backup_ts: Option<concurrency_manager::BackupTs>,
 }
 
 impl TxnFileCommand {
@@ -63,7 +62,6 @@ impl TxnFileCommand {
             txn_file_ref,
             lock_prefix,
             txn_file,
-            backup_ts: None,
         })
     }
 
@@ -957,11 +955,11 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
         let ctx = cmd.ctx().clone();
         debug!("txn file process write"; "cmd" => ?cmd, "txn_file_ref" => ?self.txn_file_ref, "ctx" => ?ctx, "snap" => ?snap);
 
-        let mut txn = MvccTxn::new_with_backup_ts(
-            self.ts(),
-            context.concurrency_manager,
-            self.backup_ts.take(),
-        );
+        let mut txn = if let box Command::Commit(_) = &cmd {
+            MvccTxn::new_with_backup_ts(self.ts(), context.concurrency_manager)
+        } else {
+            MvccTxn::new(self.ts(), context.concurrency_manager)
+        };
         let pr = match *cmd {
             Command::Prewrite(_) => self.process_prewrite(snap).await?,
             Command::Commit(commit) => {

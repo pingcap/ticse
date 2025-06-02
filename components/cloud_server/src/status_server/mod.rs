@@ -1409,9 +1409,7 @@ impl StatusServer {
             if let Some(backup_ts) = backup_config.backup_ts {
                 concurrency_manager.update_max_ts(backup_ts.into());
 
-                concurrency_manager
-                    .replace_backup_ts(backup_ts.into())
-                    .await;
+                concurrency_manager.replace_backup_ts(backup_ts.into());
                 let start_time = Instant::now_coarse();
                 let ok = concurrency_manager
                     .wait_backup_ts_released(

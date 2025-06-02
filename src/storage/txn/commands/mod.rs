@@ -805,21 +805,6 @@ impl Command {
     pub fn can_build_txn_file(&self) -> bool {
         self.command_ext().can_build_txn_file()
     }
-
-    pub async fn set_backup_ts_for_commit(cmd: &mut Command, cm: &ConcurrencyManager) {
-        match cmd {
-            Command::Commit(commit) => {
-                commit.backup_ts = cm.backup_ts().await;
-            }
-            Command::TxnFile(txn_file) => {
-                debug_assert!(txn_file.inner_cmd.is_some());
-                if matches!(txn_file.inner_cmd.as_ref(), Some(box Command::Commit(_))) {
-                    txn_file.backup_ts = cm.backup_ts().await;
-                }
-            }
-            _ => {}
-        }
-    }
 }
 
 impl Display for Command {

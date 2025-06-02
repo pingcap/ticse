@@ -28,7 +28,6 @@ command! {
             txn_status: HashMap<TimeStamp, TimeStamp>,
             scan_key: Option<Key>,
         }
-        content_default => {}
 }
 
 impl CommandExt for ResolveLockReadPhase {

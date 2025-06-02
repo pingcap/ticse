@@ -31,7 +31,6 @@ command! {
             /// The amount of time in milliseconds to latch for.
             duration: u64,
         }
-        content_default => {}
 }
 
 impl CommandExt for Pause {

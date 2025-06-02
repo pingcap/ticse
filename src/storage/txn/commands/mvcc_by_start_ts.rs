@@ -24,7 +24,6 @@ command! {
         content => {
             start_ts: TimeStamp,
         }
-        content_default => {}
 }
 
 impl CommandExt for MvccByStartTs {

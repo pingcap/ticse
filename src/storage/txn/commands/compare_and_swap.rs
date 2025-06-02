@@ -38,7 +38,6 @@ command! {
             ttl: u64,
             api_version: ApiVersion,
         }
-        content_default => {}
 }
 
 impl CommandExt for RawCompareAndSwap {

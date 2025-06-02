@@ -33,7 +33,6 @@ command! {
             start_ts: TimeStamp,
             for_update_ts: TimeStamp,
         }
-        content_default => {}
 }
 
 impl CommandExt for PessimisticRollback {

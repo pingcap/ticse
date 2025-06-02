@@ -51,7 +51,6 @@ command! {
             lock_only_if_exists: bool,
             allow_lock_with_conflict: bool,
         }
-        content_default => {}
 }
 
 impl CommandExt for AcquirePessimisticLock {

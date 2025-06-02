@@ -59,7 +59,6 @@ command! {
         content => {
             items: Vec<ResumedPessimisticLockItem>,
         }
-        content_default => {}
 }
 
 impl CommandExt for AcquirePessimisticLockResumed {

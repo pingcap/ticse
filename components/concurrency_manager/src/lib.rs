@@ -25,8 +25,8 @@ use std::{
     time::Duration,
 };
 
+use parking_lot::{Mutex, RwLock};
 use tikv_util::{retry::sleep_async, time::Instant, warn};
-use tokio::sync::RwLock;
 use txn_types::{Key, Lock, TimeStamp};
 
 pub use self::{
@@ -139,19 +139,22 @@ impl ConcurrencyManager {
         min_lock_ts
     }
 
-    pub async fn backup_ts(&self) -> Option<BackupTs> {
+    pub fn backup_ts(&self) -> Option<BackupTs> {
         if self.check_backup_ts {
-            Some(self.backup_ts.read().await.clone())
+            Some(self.backup_ts.read().clone())
         } else {
             None
         }
     }
 
-    pub async fn replace_backup_ts(&self, backup_ts: TimeStamp) -> bool /* replaced */ {
-        let mut curr = self.backup_ts.write().await;
-        if curr.get() < backup_ts {
-            let old = std::mem::replace(curr.deref_mut(), BackupTs::new(backup_ts));
-            self.backup_ts_set.insert(old).await;
+    pub fn replace_backup_ts(&self, backup_ts: TimeStamp) -> bool /* replaced */ {
+        let old = {
+            let mut curr = self.backup_ts.write();
+            (curr.get() < backup_ts)
+                .then(|| std::mem::replace(curr.deref_mut(), BackupTs::new(backup_ts)))
+        };
+        if let Some(old) = old {
+            self.backup_ts_set.insert(old);
             true
         } else {
             false
@@ -195,12 +198,12 @@ impl BackupTs {
 
 #[derive(Clone, Default)]
 struct BackupTsSet {
-    inner: Arc<tokio::sync::Mutex<Vec<BackupTs>>>,
+    inner: Arc<Mutex<Vec<BackupTs>>>,
 }
 
 impl BackupTsSet {
-    async fn insert(&self, backup_ts: BackupTs) {
-        self.inner.lock().await.push(backup_ts);
+    fn insert(&self, backup_ts: BackupTs) {
+        self.inner.lock().push(backup_ts);
     }
 
     /// Return false when timeout.
@@ -216,35 +219,38 @@ impl BackupTsSet {
         let mut no_dropped = true;
         let start_time = Instant::now_coarse();
         loop {
-            let mut set = self.inner.lock().await;
-            let Some(pos) = set.iter().position(|x| x.get() < current_backup_ts) else {
-                return no_dropped;
-            };
+            {
+                let mut set = self.inner.lock();
 
-            let ref_count = set[pos].ref_count();
-            if ref_count == 0 {
-                set.remove(pos);
-            } else if set[pos].elapsed_secs(current_backup_ts) >= ttl_secs {
-                warn!(
-                    "backup_ts is dropped: {}: ref count: {}",
-                    set[pos].get(),
-                    ref_count
-                );
-                set.remove(pos);
-                no_dropped = false;
-            } else if start_time.saturating_elapsed() > wait_timeout {
-                warn!(
-                    "backup_ts: wait_released timeout: {}: ref count: {}",
-                    set[pos].get(),
-                    ref_count
-                );
-                return false; // timeout
+                let Some(pos) = set.iter().position(|x| x.get() < current_backup_ts) else {
+                    return no_dropped;
+                };
+
+                let ref_count = set[pos].ref_count();
+                if ref_count == 0 {
+                    set.remove(pos);
+                } else if set[pos].elapsed_secs(current_backup_ts) >= ttl_secs {
+                    warn!(
+                        "backup_ts is dropped: {}: ref count: {}",
+                        set[pos].get(),
+                        ref_count
+                    );
+                    set.remove(pos);
+                    no_dropped = false;
+                } else if start_time.saturating_elapsed() > wait_timeout {
+                    warn!(
+                        "backup_ts: wait_released timeout: {}: ref count: {}",
+                        set[pos].get(),
+                        ref_count
+                    );
+                    return false; // timeout
+                }
+
+                if set.is_empty() {
+                    return no_dropped;
+                }
             }
 
-            if set.is_empty() {
-                return no_dropped;
-            }
-            drop(set);
             sleep_async(retry_interval).await;
         }
     }
@@ -322,11 +328,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_backup_ts() {
+    #[test]
+    fn test_backup_ts() {
         let cm = ConcurrencyManager::new_opt(10.into(), true);
-        assert!(!cm.replace_backup_ts(1.into()).await);
-        assert!(cm.replace_backup_ts(20.into()).await);
+        assert!(!cm.replace_backup_ts(1.into()));
+        assert!(cm.replace_backup_ts(20.into()));
     }
 
     #[tokio::test]
@@ -339,7 +345,7 @@ mod tests {
         let set = BackupTsSet::default();
 
         let ts10 = BackupTs::new(make_ts(10));
-        set.insert(ts10.clone()).await;
+        set.insert(ts10.clone());
 
         assert!(
             set.wait_released(make_ts(1), dur500ms, Duration::MAX, retry_interval)
@@ -358,7 +364,7 @@ mod tests {
         );
 
         let bts20 = BackupTs::new(ts20);
-        set.insert(bts20.clone()).await;
+        set.insert(bts20.clone());
         let ts30 = make_ts(30);
         assert!(
             !set.wait_released(ts30, dur500ms, Duration::MAX, retry_interval)
@@ -383,7 +389,7 @@ mod tests {
 
         // Test parallel.
         let bts30 = BackupTs::new(ts30);
-        set.insert(bts30.clone()).await;
+        set.insert(bts30.clone());
         let ts50 = make_ts(50);
         assert!(
             !set.wait_released(ts50, dur500ms, Duration::MAX, retry_interval)
