@@ -283,18 +283,14 @@ impl RaftPeers {
             .unwrap_or_default()
     }
 
-    /// Returns the index that truncating to the given index can limit the
-    /// memory usage to size.
-    pub fn index_to_truncate_to_size(&self, peer_id: u64, size: usize) -> u64 {
+    /// Returns the log index up to which logs should be truncated for the given
+    /// peer so that its total log usage (including in-memory and offloaded
+    /// entries) is reduced below the specified size limit.
+    pub fn index_to_truncate_to_size(&self, peer_id: u64, size_limit: usize) -> u64 {
         let peers = self.peers.pin();
         peers
             .get(&peer_id)
-            .map(|data| {
-                data.read()
-                    .unwrap()
-                    .raft_logs
-                    .index_to_truncate_to_size(size)
-            })
+            .map(|data| data.read().unwrap().index_to_truncate_to_size(size_limit))
             .unwrap_or_default()
     }
 

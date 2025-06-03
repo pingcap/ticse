@@ -21,11 +21,15 @@ impl RfEngineCore {
         &mut self,
         manifest: &Manifest,
     ) -> Result<Option<(u32, u64)> /* async_epoch_offset */> {
-        let offload_epoch = if self.in_mem_rlog_epoch_count == 0 {
-            0
-        } else {
-            (manifest.epoch_id + 1).saturating_sub(self.in_mem_rlog_epoch_count)
-        };
+        let first_wal_epoch = manifest.epoch_id + 1;
+        let sync_epoch =
+            Self::get_last_wal_epoch(self.wal_dir(), first_wal_epoch, self.epoch_rotate_len);
+        self.current_epoch_id.store(sync_epoch, Ordering::SeqCst);
+        let offload_epoch = calc_offload_epoch(
+            self.in_mem_rlog_epoch_count,
+            &self.current_epoch_id,
+            &self.compacted_epoch,
+        );
         for (&peer_id, peer_meta) in &manifest.peers {
             info!("load peer {}: {:?}", peer_id, peer_meta.files);
             let guard = self.peers.peers.guard();
@@ -49,7 +53,6 @@ impl RfEngineCore {
                 )?;
             }
         }
-        let first_wal_epoch = manifest.epoch_id + 1;
         let async_epoch = if self.is_async_wal_enabled() {
             Some(Self::get_last_wal_epoch(
                 &self.dir,
@@ -59,8 +62,6 @@ impl RfEngineCore {
         } else {
             None
         };
-        let sync_epoch =
-            Self::get_last_wal_epoch(self.wal_dir(), first_wal_epoch, self.epoch_rotate_len);
         let mut sync_wal_offset = 0;
         let mut async_wal_offset = None;
         for epoch in first_wal_epoch..=sync_epoch {
@@ -84,7 +85,6 @@ impl RfEngineCore {
         }
         let mut writer = self.writer.lock().unwrap();
         writer.open_file(sync_epoch, sync_wal_offset)?;
-        self.current_epoch_id.store(sync_epoch, Ordering::SeqCst);
         Ok(async_epoch.zip(async_wal_offset))
     }
 
