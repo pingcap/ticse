@@ -1426,21 +1426,11 @@ impl Shard {
         if vec_idx.is_some() {
             return true;
         }
-        let snap_version = if let Some(vec_idx) = vec_idx {
-            vec_idx.files.first().unwrap().snap_version()
-        } else {
-            0
-        };
         // If the table already applied the columnar major compaction, but no
         // columnar files contains the table or the columnar data is too small to
         // build vector index, treat it as ready.
         if data.columnar_table_ids.contains(&table_id)
-            && (!data
-                .col_levels
-                .levels
-                .iter()
-                .any(|cl| cl.files.iter().any(|f| f.has_table(table_id)))
-                || !self.need_build_vector_index(&data, table_id, vec_idx_def, snap_version))
+            && !self.need_build_vector_index(&data, table_id, vec_idx_def, 0)
         {
             return true;
         }
