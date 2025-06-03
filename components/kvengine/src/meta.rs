@@ -583,19 +583,17 @@ impl ShardMeta {
         u64, // ingest file id
     )> {
         let ingest_tables = ingest_files.get_table_creates();
-        // Ingest tables should be sorted, but we still check here for safety.
-        let is_sorted =
-            ingest_tables.is_sorted_by(|x, y| x.lower_bound().partial_cmp(&y.lower_bound()));
 
-        // Ingest files of load data will be in bottom level of WRITE_CF only.
-        for (&existed_file_id, existed_file) in self.files.iter().filter(|(_, f)| {
-            f.get_cf() == WRITE_CF as i32 && f.get_level() == WRITE_CF_BOTTOM_LEVEL
-        }) {
-            if let Some(i) = existed_file
-                .data_bound()
-                .find_overlap(ingest_tables, is_sorted)
-            {
-                return Some((existed_file_id, ingest_tables[i].id));
+        for ingest_file in ingest_tables {
+            for (existed_file_id, existed_file) in self.files.iter().filter(|(_, file)| {
+                file.get_cf() == WRITE_CF as i32 && file.get_level() == ingest_file.get_level()
+            }) {
+                if existed_file
+                    .data_bound()
+                    .overlap_bound(ingest_file.data_bound())
+                {
+                    return Some((*existed_file_id, ingest_file.id));
+                }
             }
         }
         None
@@ -1119,7 +1117,7 @@ impl ShardMeta {
     // may not be optimal but prevent compaction generate conflicting files.
     // It find the top most existing file's level as ingest level, if there is
     // overlap with existing files, it will use the one level upper.
-    pub(crate) fn get_ingest_level(&self, table_bound: DataBound<'_>) -> u32 {
+    pub fn get_ingest_level(&self, table_bound: DataBound<'_>) -> u32 {
         // find the top most level as ingest level.
         let mut ingest_level = self
             .files
@@ -1127,14 +1125,14 @@ impl ShardMeta {
             .filter(|f| f.file_type == FileType::Sst)
             .map(|f| f.level)
             .min()
-            .unwrap_or(3);
+            .unwrap_or(WRITE_CF_BOTTOM_LEVEL as u8);
         if ingest_level == 0 {
             return 0;
         }
         let overlap = self
             .files
             .values()
-            .filter(|f| f.level == ingest_level && f.cf == 0)
+            .filter(|f| f.level == ingest_level && f.cf == WRITE_CF as i8)
             .any(|file| table_bound.overlap_bound(file.data_bound()));
         if overlap {
             ingest_level -= 1;
