@@ -335,6 +335,15 @@ unset-override:
 	@# unset first in case of any previous overrides
 	@if rustup override list | grep `pwd` > /dev/null; then rustup override unset; fi
 
+check-protobuf:
+	@cargo build -p kvenginepb
+	@cargo build -p rfenginepb
+	@if ! git diff --quiet; then \
+		echo "Error: There are uncommitted protobuf changes"; \
+		git --no-pager diff; \
+		exit 1; \
+	fi
+
 pre-format: unset-override
 	@rustup component add rustfmt
 	@which cargo-sort &> /dev/null || cargo install -q cargo-sort --locked
