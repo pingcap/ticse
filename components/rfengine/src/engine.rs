@@ -678,23 +678,14 @@ impl RfEngineCore {
             .unwrap_or_default()
     }
 
-    /// Returns the index that truncating to the given index can limit the
-    /// memory usage to size.
-    ///
-    /// For example, given a size limit of 400 and the following blocks:
-    /// [
-    ///     {size=100, last_index=10},
-    ///     {size=200, last_index=30},
-    ///     {size=300, last_index=60}
-    /// ]
-    /// The function will return 30, meaning that truncating logs with index <=
-    /// 30 will reduce memory usage below 400.
+    /// Returns the log index up to which logs should be truncated for the given
+    /// peer so that its total log usage (including in-memory and offloaded
+    /// entries) is reduced below the specified size limit.
     pub fn index_to_truncate_to_size(&self, peer_id: u64, size_limit: usize) -> u64 {
-        let Some(peer_ref) = self.peers.get(&peer_id) else {
-            return 0;
-        };
-        let peer = peer_ref.read().unwrap();
-        peer.index_to_truncate_to_size(size_limit)
+        self.peers
+            .get(&peer_id)
+            .map(|data| data.read().unwrap().index_to_truncate_to_size(size_limit))
+            .unwrap_or_default()
     }
 
     pub fn set_engine_id(&self, engine_id: u64) {
@@ -1497,34 +1488,35 @@ impl PeerData {
     }
 
     /// Returns the index such that truncating logs up to this index will reduce
-    /// the combined in-memory and on-disk raft log usage to below the specified
-    /// size limit.
+    /// its total raft log usage (including in-memory and offloaded entries) to
+    /// below the specified size limit.
     fn index_to_truncate_to_size(&self, size_limit: usize) -> u64 {
         let in_mem_bytes = self.raft_logs.size();
-        // If in‑memory logs alone exceed the limit, no need to check on-disk
+        // If in‑memory logs alone exceed the limit, no need to check offloaded
         // entries.
         if in_mem_bytes >= size_limit {
             return self.raft_logs.index_to_truncate_to_size(size_limit);
         }
 
-        // Check if we need to truncate the on-disk raft logs. We estimate the
-        // on-disk raft log size based on the average raft entry size in memory.
+        // Check if we need to truncate the offloaded raft logs. We estimate the
+        // offloaded raft log size based on the average raft entry size in
+        // memory.
         let in_mem_cnt = self.raft_logs.len();
-        let on_disk_cnt = self.get_num_logs_offloaded();
-        if in_mem_cnt == 0 || on_disk_cnt == 0 || in_mem_bytes == 0 {
+        let offloaded_cnt = self.get_num_logs_offloaded();
+        if in_mem_cnt == 0 || offloaded_cnt == 0 || in_mem_bytes == 0 {
             return 0;
         }
         let avg_entry_size = in_mem_bytes.div_ceil(in_mem_cnt);
-        let on_disk_cnt_allowed = (size_limit - in_mem_bytes) / avg_entry_size;
-        let to_truncate = on_disk_cnt.saturating_sub(on_disk_cnt_allowed as u64);
+        let offloaded_cnt_allowed = (size_limit - in_mem_bytes) / avg_entry_size;
+        let to_truncate = offloaded_cnt.saturating_sub(offloaded_cnt_allowed as u64);
         if to_truncate == 0 {
             return 0;
         }
 
         info!(
-            "peer {}: truncating on-disk entries, \
-            in_mem_bytes {}, in_mem_cnt {}, on_disk_cnt {}, to_truncate {}",
-            self.peer_id, in_mem_bytes, in_mem_cnt, on_disk_cnt, to_truncate
+            "peer {}: truncating offloaded entries, \
+            in_mem_bytes {}, in_mem_cnt {}, offloaded_cnt {}, to_truncate {}",
+            self.peer_id, in_mem_bytes, in_mem_cnt, offloaded_cnt, to_truncate
         );
         self.meta.truncated_idx.max(RAFT_INIT_LOG_INDEX) + to_truncate
     }
