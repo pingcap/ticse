@@ -529,7 +529,7 @@ impl StatusServer {
         }
     }
 
-    // URI: /kvengine/columnar_status?keyspace_id=xxx&table_id=xxx
+    // URI: /kvengine/columnar_status?keyspace_id=xxx&table_id=xxx[&index_id=xxx]
     // Collect the columnar replica status of the table
     async fn collect_columnar_status(
         req: Request<Body>,
@@ -545,7 +545,15 @@ impl StatusServer {
             Ok(id) => id,
             Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
         };
-        let resp = engine.collect_columnar_status(keyspace_id, table_id);
+        let index_id = if query_pairs.contains_key("index_id") {
+            match i64::from_str(query_pairs.get("index_id").unwrap()) {
+                Ok(id) => Some(id),
+                Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
+            }
+        } else {
+            None
+        };
+        let resp = engine.collect_columnar_status(keyspace_id, table_id, index_id);
         let resp_json = serde_json::to_string_pretty(&resp).unwrap();
         Ok(Response::builder()
             .header(header::CONTENT_TYPE, "application/json")
@@ -1369,6 +1377,7 @@ impl StatusServer {
     async fn backup_rfengine(
         req: Request<Body>,
         engine: rfengine::RfEngine,
+        kvengine: kvengine::Engine,
         concurrency_manager: ConcurrencyManager,
         dfs_conf: DFSConfig,
     ) -> hyper::Result<Response<Body>> {
@@ -1431,6 +1440,7 @@ impl StatusServer {
         Ok(match future.await {
             Ok(resp) => match resp {
                 Ok(mut meta) => {
+                    estimate_backup_size_by(&kvengine, meta.mut_keyspace_size());
                     meta.set_has_missing_commit_record(!wait_backup_ts_ok);
                     info!("{}: backup finished", meta.store_id; "wait_backup_ts" => ?wait_backup_ts_dur);
                     Response::builder()
@@ -2062,7 +2072,7 @@ impl StatusServer {
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/backup") => {
                                 let dfs_conf = cfg_controller.get_current().dfs.clone();
-                                let res = Self::backup_rfengine(req, rfengine, concurrency_manager, dfs_conf).await;
+                                let res = Self::backup_rfengine(req, rfengine, engine, concurrency_manager, dfs_conf).await;
                                 STATUS_REQ_HISTOGRAM_STATIC
                                     .rf_backup
                                     .observe(start.saturating_elapsed().as_secs_f64());
@@ -2465,6 +2475,16 @@ pub struct TruncateTsConfig {
     pub cluster_id: u64,
     pub ts: u64,
     pub range: Option<(Vec<u8>, Vec<u8>)>, // None means apply to all keyspaces.
+}
+
+fn estimate_backup_size_by(
+    engine: &kvengine::Engine,
+    result: &mut std::collections::HashMap<u32, rfenginepb::BackupSize>,
+) {
+    for shard in engine.shards() {
+        let size = result.entry(shard.keyspace_id).or_default();
+        size.size += shard.get_estimated_size();
+    }
 }
 
 fn tag_from_cs(engine: &kvengine::Engine, cs: &kvenginepb::ChangeSet) -> ShardTag {

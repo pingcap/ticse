@@ -199,6 +199,7 @@ impl BackupRunner {
     ) {
         match res {
             Ok((backup_path, backup_meta)) => {
+                info!("backup succeeded"; "path" => ?backup_path, "meta" => %backup_meta);
                 if self.last_backup_ts < backup_meta.backup_ts {
                     self.last_backup_ts = backup_meta.backup_ts;
                     if self.periodic_backup_enabled() {
