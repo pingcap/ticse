@@ -2,12 +2,13 @@
 
 use core::panic;
 use std::{
+    borrow::BorrowMut,
     collections::HashSet,
     fmt::{Debug, Formatter},
     iter::Iterator as _,
     marker::PhantomData,
     ops::Deref,
-    sync::{Arc, Mutex}, borrow::BorrowMut,
+    sync::{Arc, Mutex},
 };
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -16,7 +17,6 @@ use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
 use protobuf::Message;
-use tidb_query_datatype::{FieldTypeAccessor, codec::mysql::vector};
 use tikv_util::{
     box_try,
     codec::number::{U32_SIZE, U64_SIZE},
@@ -32,15 +32,15 @@ use crate::{
     table::{
         blobtable::blobtable::BlobPrefetcher,
         columnar::{
-            new_common_handle_column_info, filter::TableScanCtx, ColumnarConcatReader, ColumnarMergeReader, ColumnarMvccReader,
-            ColumnarReader, ColumnarRowTableReader, VectorDistanceColumnarReader, VectorDistanceColumnarTableReader, ColumnarTableReader, Schema, SchemaBuf,
-            SchemaFile, HANDLE_COL_ID,
+            filter::TableScanCtx, ColumnarConcatReader, ColumnarMergeReader, ColumnarMvccReader,
+            ColumnarReader, ColumnarRowTableReader, ColumnarTableReader, Schema, SchemaBuf,
+            SchemaFile, VectorDistanceColumnarReader, VectorDistanceColumnarTableReader,
+            HANDLE_COL_ID,
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         sstable::SsTable,
         table,
-        vector_index::VectorItemsReader,
-        vector_index::VectorIndexHelper,
+        vector_index::{VectorIndexHelper, VectorItemsReader},
         AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey,
         Iterator as TableIterator, SkipOpTxnFileIterator, TxnFile, TxnFileIterator,
     },
@@ -1430,43 +1430,45 @@ impl SnapAccessCore {
         Some(mvcc_reader)
     }
 
-    fn collect_column_row_readers(&self, schema: &Schema, vector_index_helper: Option<&VectorIndexHelper>) -> Vec<Box<dyn ColumnarReader>> {
+    fn collect_column_row_readers(
+        &self,
+        schema: &Schema,
+        vector_index_helper: Option<&VectorIndexHelper>,
+    ) -> Vec<Box<dyn ColumnarReader>> {
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
-        if let Some(help) = vector_index_helper{
-            if help.is_enable_distance{
-                for mem in &self.data.mem_tbls {
-                    let skl = mem.get_cf(WRITE_CF);
-                    if !skl.is_empty() {
-                        let iter = skl.new_iterator(false);
-                        let row_reader = VectorDistanceColumnarReader::new(
-                                schema.clone(),
-                                iter,
-                                self.encryption_key.clone(),
-                                help.clone(),
-                            );
-                            readers.push(Box::new(row_reader));
-                    }
-                }
-                for l0 in &self.data.col_levels.unconverted_l0s {
-                    if let Some(l0_write) = l0.get_cf(WRITE_CF) {
-                        info!(
-                            "{} add unconverted l0 columnar file {}",
-                            self.tag,
-                            l0_write.id()
-                        );
-                        let iter = l0_write.new_iterator(false, true);
-                        let row_reader = VectorDistanceColumnarReader::new(
-                            schema.clone(),
-                            iter,
-                            self.encryption_key.clone(),
-                            help.clone(),
-                        );
-                        readers.push(Box::new(row_reader));
-                    }
+        if let Some(helper) = vector_index_helper {
+            for mem in &self.data.mem_tbls {
+                let skl = mem.get_cf(WRITE_CF);
+                if !skl.is_empty() {
+                    let iter = skl.new_iterator(false);
+                    let row_reader = VectorDistanceColumnarReader::new(
+                        schema.clone(),
+                        iter,
+                        self.encryption_key.clone(),
+                        helper.clone(),
+                    );
+                    readers.push(Box::new(row_reader));
                 }
             }
-        }
-        else{
+
+            for l0 in &self.data.col_levels.unconverted_l0s {
+                if let Some(l0_write) = l0.get_cf(WRITE_CF) {
+                    info!(
+                        "{} add unconverted l0 columnar file {}",
+                        self.tag,
+                        l0_write.id()
+                    );
+                    let iter = l0_write.new_iterator(false, true);
+                    let row_reader = VectorDistanceColumnarReader::new(
+                        schema.clone(),
+                        iter,
+                        self.encryption_key.clone(),
+                        helper.clone(),
+                    );
+                    readers.push(Box::new(row_reader));
+                }
+            }
+        } else {
             for mem in &self.data.mem_tbls {
                 let skl = mem.get_cf(WRITE_CF);
                 if !skl.is_empty() {
@@ -1500,7 +1502,6 @@ impl SnapAccessCore {
                 }
             }
         }
-        
         readers
     }
 
@@ -1545,7 +1546,7 @@ impl SnapAccessCore {
 
         info!("{} use vector index reader", self.tag);
         let mut readers = self.collect_column_row_readers(&schema, vector_index_helper);
-        if is_enable_distance{
+        if is_enable_distance {
             for columnar_level in &self.data.col_levels.levels {
                 if columnar_level.level == 2 {
                     // level 2 columnar files are all included in the vector index.
@@ -1569,8 +1570,7 @@ impl SnapAccessCore {
                     readers.push(Box::new(col_reader));
                 }
             }
-        }
-        else{
+        } else {
             for columnar_level in &self.data.col_levels.levels {
                 if columnar_level.level == 2 {
                     // level 2 columnar files are all included in the vector index.

@@ -10,9 +10,11 @@ use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2, KeyMode, KvFormat};
 use bytes::{buf::Buf, Bytes};
 use kvengine::{
     read::Iterator,
-    table::vector_index::VectorIndexHelper,
-    table::columnar::{
-        filter::TableScanCtx, Block, ColumnarFilterReader, ColumnarMvccReader, HANDLE_COL_ID,
+    table::{
+        columnar::{
+            filter::TableScanCtx, Block, ColumnarFilterReader, ColumnarMvccReader, HANDLE_COL_ID,
+        },
+        vector_index::VectorIndexHelper,
     },
     LOCK_CF,
 };
@@ -349,7 +351,12 @@ pub fn build_columnar_scanner(
         let ann_query = table_scan.get_deprecated_ann_query();
         let index_id = ann_query.get_index_id();
         let target = ann_query.get_ref_vec_f32().read_vector_float32().ok()?;
-        let vector_index_helper = VectorIndexHelper::new(ann_query.get_enable_distance_proj(), ann_query.get_column().get_column_id(), ann_query.get_distance_metric(), ann_query.get_ref_vec_f32());
+        let vector_index_helper = VectorIndexHelper::new(
+            ann_query.get_enable_distance_proj(),
+            ann_query.get_column().get_column_id(),
+            ann_query.get_distance_metric(),
+            ann_query.get_ref_vec_f32(),
+        );
         snap.new_vector_index_reader(
             table_id,
             index_id,
