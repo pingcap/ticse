@@ -154,8 +154,7 @@ impl BackupRunner {
     }
 
     fn prepare_backup(&self) -> Result<u64 /* backup_ts */> {
-        let backup_ts = backup::get_backup_ts(self.pd_client.as_ref())?;
-        Ok(backup_ts)
+        backup::get_backup_ts(self.pd_client.as_ref()).map_err(Into::into)
     }
 
     fn do_lightweight_backup_inner(&mut self, cb: Option<InstantBackupCallback>) {

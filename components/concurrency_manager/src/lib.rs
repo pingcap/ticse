@@ -40,19 +40,19 @@ pub use self::{
 pub struct ConcurrencyManager {
     max_ts: Arc<AtomicU64>,
     lock_table: LockTable,
-    check_backup_ts: bool,
-    backup_ts: Arc<RwLock<BackupTs>>,
-    backup_ts_set: BackupTsSet,
+    need_check_backup_ts: bool,
+    latest_backup_ts: Arc<RwLock<TrackedBackupTs>>,
+    old_backup_ts_set: TrackedBackupTsSet,
 }
 
 impl ConcurrencyManager {
-    pub fn new_opt(latest_ts: TimeStamp, check_backup_ts: bool) -> Self {
+    pub fn new_opt(latest_ts: TimeStamp, need_check_backup_ts: bool) -> Self {
         ConcurrencyManager {
             max_ts: Arc::new(AtomicU64::new(latest_ts.into_inner())),
             lock_table: LockTable::default(),
-            check_backup_ts,
-            backup_ts: Arc::new(RwLock::new(BackupTs::new(latest_ts))),
-            backup_ts_set: BackupTsSet::default(),
+            need_check_backup_ts,
+            latest_backup_ts: Arc::new(RwLock::new(TrackedBackupTs::new(latest_ts))),
+            old_backup_ts_set: TrackedBackupTsSet::default(),
         }
     }
 
@@ -139,55 +139,57 @@ impl ConcurrencyManager {
         min_lock_ts
     }
 
-    pub fn backup_ts(&self) -> Option<BackupTs> {
-        if self.check_backup_ts {
-            Some(self.backup_ts.read().clone())
+    pub fn get_latest_backup_ts(&self) -> Option<TrackedBackupTs> {
+        if self.need_check_backup_ts {
+            Some(self.latest_backup_ts.read().clone())
         } else {
             None
         }
     }
 
     pub fn replace_backup_ts(&self, backup_ts: TimeStamp) -> bool /* replaced */ {
-        let old = {
-            let mut curr = self.backup_ts.write();
-            (curr.get() < backup_ts)
-                .then(|| std::mem::replace(curr.deref_mut(), BackupTs::new(backup_ts)))
-        };
-        if let Some(old) = old {
-            self.backup_ts_set.insert(old);
+        // Hold the write lock when insert into `backup_ts_set`.
+        // Otherwise, a concurrent request will miss to wait for the old backup_ts.
+        // Be caution for deadlock. There is another lock in
+        // `old_backup_ts_set.insert()`.
+        let mut curr = self.latest_backup_ts.write();
+        if curr.get() < backup_ts {
+            let old = std::mem::replace(curr.deref_mut(), TrackedBackupTs::new(backup_ts));
+            self.old_backup_ts_set.insert(old);
             true
         } else {
             false
         }
     }
 
-    pub async fn wait_backup_ts_released(
+    pub async fn wait_old_backup_ts_released(
         &self,
         current_backup_ts: TimeStamp,
         wait_timeout: Duration,
         ttl: Duration,
         retry_interval: Duration,
     ) -> bool /* ok */ {
-        self.backup_ts_set
+        self.old_backup_ts_set
             .wait_released(current_backup_ts, wait_timeout, ttl, retry_interval)
             .await
     }
 }
 
+/// The backup timestamp using reference counting to track the transactions
+/// which has checked `commit_ts` with it but not applied yet.
 #[derive(Clone)]
-pub struct BackupTs(pub Arc<AtomicU64>);
+pub struct TrackedBackupTs(Arc<AtomicU64>);
 
-impl BackupTs {
+impl TrackedBackupTs {
     pub fn new(ts: TimeStamp) -> Self {
-        BackupTs(Arc::new(AtomicU64::new(ts.into_inner())))
+        TrackedBackupTs(Arc::new(AtomicU64::new(ts.into_inner())))
     }
 
     pub fn get(&self) -> TimeStamp {
         TimeStamp::new(self.0.load(Ordering::SeqCst))
     }
 
-    // Exclude self.
-    pub fn ref_count(&self) -> usize {
+    pub fn external_ref_count(&self) -> usize {
         Arc::strong_count(&self.0).saturating_sub(1)
     }
 
@@ -197,12 +199,12 @@ impl BackupTs {
 }
 
 #[derive(Clone, Default)]
-struct BackupTsSet {
-    inner: Arc<Mutex<Vec<BackupTs>>>,
+struct TrackedBackupTsSet {
+    inner: Arc<Mutex<Vec<TrackedBackupTs>>>,
 }
 
-impl BackupTsSet {
-    fn insert(&self, backup_ts: BackupTs) {
+impl TrackedBackupTsSet {
+    fn insert(&self, backup_ts: TrackedBackupTs) {
         self.inner.lock().push(backup_ts);
     }
 
@@ -226,7 +228,7 @@ impl BackupTsSet {
                     return no_dropped;
                 };
 
-                let ref_count = set[pos].ref_count();
+                let ref_count = set[pos].external_ref_count();
                 if ref_count == 0 {
                     set.remove(pos);
                 } else if set[pos].elapsed_secs(current_backup_ts) >= ttl_secs {
@@ -329,22 +331,22 @@ mod tests {
     }
 
     #[test]
-    fn test_backup_ts() {
+    fn test_tracked_backup_ts() {
         let cm = ConcurrencyManager::new_opt(10.into(), true);
         assert!(!cm.replace_backup_ts(1.into()));
         assert!(cm.replace_backup_ts(20.into()));
     }
 
     #[tokio::test]
-    async fn test_backup_ts_set() {
+    async fn test_tracked_backup_ts_set() {
         let retry_interval = Duration::from_millis(100);
         let dur100ms = Duration::from_millis(100);
         let dur500ms = Duration::from_millis(500);
         let dur1s = Duration::from_secs(1);
 
-        let set = BackupTsSet::default();
+        let set = TrackedBackupTsSet::default();
 
-        let ts10 = BackupTs::new(make_ts(10));
+        let ts10 = TrackedBackupTs::new(make_ts(10));
         set.insert(ts10.clone());
 
         assert!(
@@ -363,7 +365,7 @@ mod tests {
                 .await
         );
 
-        let bts20 = BackupTs::new(ts20);
+        let bts20 = TrackedBackupTs::new(ts20);
         set.insert(bts20.clone());
         let ts30 = make_ts(30);
         assert!(
@@ -388,7 +390,7 @@ mod tests {
         assert_eq!(Arc::strong_count(&bts20.0), 1);
 
         // Test parallel.
-        let bts30 = BackupTs::new(ts30);
+        let bts30 = TrackedBackupTs::new(ts30);
         set.insert(bts30.clone());
         let ts50 = make_ts(50);
         assert!(

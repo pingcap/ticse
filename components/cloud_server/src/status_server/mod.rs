@@ -1421,7 +1421,7 @@ impl StatusServer {
                 concurrency_manager.replace_backup_ts(backup_ts.into());
                 let start_time = Instant::now_coarse();
                 let ok = concurrency_manager
-                    .wait_backup_ts_released(
+                    .wait_old_backup_ts_released(
                         backup_ts.into(),
                         backup_config.backup_ts_wait_timeout(),
                         backup_config.backup_ts_ttl(),
