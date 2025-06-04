@@ -34,13 +34,12 @@ use crate::{
         columnar::{
             filter::TableScanCtx, ColumnarConcatReader, ColumnarMergeReader, ColumnarMvccReader,
             ColumnarReader, ColumnarRowTableReader, ColumnarTableReader, Schema, SchemaBuf,
-            SchemaFile, VectorDistanceReader,
-            HANDLE_COL_ID,
+            SchemaFile, VectorDistanceReader, HANDLE_COL_ID,
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         sstable::SsTable,
         table,
-        vector_index::{VectorIndexHelper, VectorItemsReader, VectorIndex},
+        vector_index::{VectorIndex, VectorIndexHelper, VectorItemsReader},
         AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey,
         Iterator as TableIterator, SkipOpTxnFileIterator, TxnFile, TxnFileIterator,
     },
@@ -1430,26 +1429,33 @@ impl SnapAccessCore {
         Some(mvcc_reader)
     }
 
-    fn create_reader_with_vector_index_helper(&self, readers: &mut Vec<Box<dyn ColumnarReader>>, schema: &Schema, vector_index_helper: &VectorIndexHelper, is_row_table: bool, vector_index: Option<&VectorIndex>){
-        if is_row_table{
+    fn create_reader_with_vector_index_helper(
+        &self,
+        readers: &mut Vec<Box<dyn ColumnarReader>>,
+        schema: &Schema,
+        vector_index_helper: &VectorIndexHelper,
+        is_row_table: bool,
+        vector_index: Option<&VectorIndex>,
+    ) {
+        if is_row_table {
             for mem in &self.data.mem_tbls {
                 let skl = mem.get_cf(WRITE_CF);
                 if !skl.is_empty() {
-                        let iter = skl.new_iterator(false);
-                        let row_reader = ColumnarRowTableReader::new(
-                            schema.clone(),
-                            iter,
-                            None,
-                            false,
-                            self.encryption_key.clone(),
-                        );
-                        let row_reader_distance = VectorDistanceReader::new(
-                            Box::new(row_reader),
-                            schema.clone(),
-                            vector_index_helper.clone(),
-                        );
-                        readers.push(Box::new(row_reader_distance));
-                    }
+                    let iter = skl.new_iterator(false);
+                    let row_reader = ColumnarRowTableReader::new(
+                        schema.clone(),
+                        iter,
+                        None,
+                        false,
+                        self.encryption_key.clone(),
+                    );
+                    let row_reader_distance = VectorDistanceReader::new(
+                        Box::new(row_reader),
+                        schema.clone(),
+                        vector_index_helper.clone(),
+                    );
+                    readers.push(Box::new(row_reader_distance));
+                }
             }
             for l0 in &self.data.col_levels.unconverted_l0s {
                 if let Some(l0_write) = l0.get_cf(WRITE_CF) {
@@ -1467,14 +1473,14 @@ impl SnapAccessCore {
                         self.encryption_key.clone(),
                     );
                     let row_reader_distance = VectorDistanceReader::new(
-                            Box::new(row_reader),
-                            schema.clone(),
-                            vector_index_helper.clone(),
-                        );
+                        Box::new(row_reader),
+                        schema.clone(),
+                        vector_index_helper.clone(),
+                    );
                     readers.push(Box::new(row_reader_distance));
                 }
             }
-        } else{
+        } else {
             for columnar_level in &self.data.col_levels.levels {
                 if columnar_level.level == 2 {
                     // level 2 columnar files are all included in the vector index.
@@ -1495,10 +1501,10 @@ impl SnapAccessCore {
                         self.encryption_key.clone(),
                     );
                     let col_reader_distance = VectorDistanceReader::new(
-                            Box::new(col_reader),
-                            schema.clone(),
-                            vector_index_helper.clone(),
-                        );
+                        Box::new(col_reader),
+                        schema.clone(),
+                        vector_index_helper.clone(),
+                    );
                     readers.push(Box::new(col_reader_distance));
                 }
             }
@@ -1567,8 +1573,8 @@ impl SnapAccessCore {
             return None;
         }
         let vector_index = self.data.vector_indexes.get(table_id, index_id, col_id)?;
-        let is_enable_distance = vector_index_helper
-            .map_or(false, |helper| helper.is_enable_distance);
+        let is_enable_distance =
+            vector_index_helper.map_or(false, |helper| helper.is_enable_distance);
         let vector_items_reader = VectorItemsReader::new(
             schema.clone(),
             vector_index,
@@ -1590,7 +1596,13 @@ impl SnapAccessCore {
         info!("{} use vector index reader", self.tag);
         let mut readers = self.collect_column_row_readers(&schema, vector_index_helper);
         if is_enable_distance {
-            self.create_reader_with_vector_index_helper(&mut readers, &schema, vector_index_helper.unwrap(), false, Some(vector_index));
+            self.create_reader_with_vector_index_helper(
+                &mut readers,
+                &schema,
+                vector_index_helper.unwrap(),
+                false,
+                Some(vector_index),
+            );
         } else {
             for columnar_level in &self.data.col_levels.levels {
                 if columnar_level.level == 2 {

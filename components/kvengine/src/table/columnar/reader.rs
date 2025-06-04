@@ -1835,11 +1835,7 @@ pub struct VectorDistanceReader {
 }
 
 impl VectorDistanceReader {
-    pub fn new(
-        inner: Box<dyn ColumnarReader>,
-        schema: Schema,
-        helper: VectorIndexHelper,
-    ) -> Self {
+    pub fn new(inner: Box<dyn ColumnarReader>, schema: Schema, helper: VectorIndexHelper) -> Self {
         Self {
             inner,
             schema,
@@ -1862,17 +1858,33 @@ impl ColumnarReader for VectorDistanceReader {
         self.inner.read(block, limit);
 
         // transform vector data to distance data.
-        let vec_col_index = block.columns.iter().position(|col| col.col_id as i64 == self.helper.vec_col_id)
-            .ok_or_else(|| table::Error::Other(format!("Vector column {} not found", self.helper.vec_col_id)))?;
+        let vec_col_index = block
+            .columns
+            .iter()
+            .position(|col| col.col_id as i64 == self.helper.vec_col_id)
+            .ok_or_else(|| {
+                table::Error::Other(format!(
+                    "Vector column {} not found",
+                    self.helper.vec_col_id
+                ))
+            })?;
 
         // create a distance column
         let mut dis_column_info = new_common_handle_column_info();
         let last_column = self.schema.columns.last();
         match last_column {
             Some(col) => dis_column_info.clone_from(col),
-            None => return Err(table::Error::Other(String::from("Null schema, please check the input"))),
+            None => {
+                return Err(table::Error::Other(String::from(
+                    "Null schema, please check the input",
+                )));
+            }
         }
-        assert_eq!(dis_column_info.get_column_id(), -2000, "column id of the last position is not equal to -2000");
+        assert_eq!(
+            dis_column_info.get_column_id(),
+            -2000,
+            "column id of the last position is not equal to -2000"
+        );
         // dis_column_info.set_column_id(-2000);
         // dis_column_info.set_tp(4); // FieldTypeTp::Float
         let mut dis_column = ColumnBuffer::new_from_col_info(&dis_column_info);
@@ -1880,10 +1892,13 @@ impl ColumnarReader for VectorDistanceReader {
         let num_rows = block.columns[vec_col_index].length();
         let rows_to_process = std::cmp::min(num_rows, limit);
 
-        // prepare the vector 
-        let ref_floats:Vec<f32> = self.helper.ref_vec.chunks(4)
-                .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
-                .collect();
+        // prepare the vector
+        let ref_floats: Vec<f32> = self
+            .helper
+            .ref_vec
+            .chunks(4)
+            .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+            .collect();
         let ref_vec = VectorFloat32Ref::from_f32(&ref_floats);
 
         for row in 0..rows_to_process {
@@ -1894,18 +1909,31 @@ impl ColumnarReader for VectorDistanceReader {
 
             // get vector data and parse to VectorFloat32Ref
             let vec_data = block.columns[vec_col_index].get_value(row).unwrap();
-            let floats: Vec<f32> = vec_data.chunks(4)
+            let floats: Vec<f32> = vec_data
+                .chunks(4)
                 .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
                 .collect();
             let vec = VectorFloat32Ref::from_f32(&floats);
 
             let mut distance = floats.iter().sum::<f32>();
             match self.helper.distance_metric {
-                tipb::VectorDistanceMetric::Cosine => distance=vec.cosine_distance(ref_vec).unwrap() as f32,
-                tipb::VectorDistanceMetric::L1 => distance=vec.l1_distance(ref_vec).unwrap() as f32,
-                tipb::VectorDistanceMetric::L2 => distance=vec.l2_distance(ref_vec).unwrap() as f32,
-                tipb::VectorDistanceMetric::InnerProduct => distance=vec.inner_product(ref_vec).unwrap() as f32,
-                _ => return Err(table::Error::Other(String::from("Unsupport vector index type"))),
+                tipb::VectorDistanceMetric::Cosine => {
+                    distance = vec.cosine_distance(ref_vec).unwrap() as f32
+                }
+                tipb::VectorDistanceMetric::L1 => {
+                    distance = vec.l1_distance(ref_vec).unwrap() as f32
+                }
+                tipb::VectorDistanceMetric::L2 => {
+                    distance = vec.l2_distance(ref_vec).unwrap() as f32
+                }
+                tipb::VectorDistanceMetric::InnerProduct => {
+                    distance = vec.inner_product(ref_vec).unwrap() as f32
+                }
+                _ => {
+                    return Err(table::Error::Other(String::from(
+                        "Unsupport vector index type",
+                    )));
+                }
             }
 
             dis_column.push_value(&distance.to_le_bytes());
