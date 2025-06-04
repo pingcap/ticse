@@ -814,18 +814,17 @@ impl VectorItemsReader {
             return None;
         }
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
-        let inner_schema: Schema;
-        if is_enable_distance {
-            inner_schema = schema
+        let inner_schema: Schema = if is_enable_distance {
+            schema
                 .to_schema_buf()
                 .retain_columns(|c| c.get_column_id() != -2000)
-                .into();
+                .into()
         } else {
-            inner_schema = schema
+            schema
                 .to_schema_buf()
                 .retain_columns(|c| c.get_column_id() != vector_index.col_id)
-                .into();
-        }
+                .into()
+        };
         for columnar_level in &col_levels.levels {
             if columnar_level.level == 2 {
                 let concat_reader = ColumnarConcatReader::new(

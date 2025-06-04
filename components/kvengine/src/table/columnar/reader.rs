@@ -1915,26 +1915,19 @@ impl ColumnarReader for VectorDistanceReader {
                 .collect();
             let vec = VectorFloat32Ref::from_f32(&floats);
 
-            let distance: f32;
-            match self.helper.distance_metric {
-                tipb::VectorDistanceMetric::Cosine => {
-                    distance = vec.cosine_distance(ref_vec).unwrap() as f32
-                }
-                tipb::VectorDistanceMetric::L1 => {
-                    distance = vec.l1_distance(ref_vec).unwrap() as f32
-                }
-                tipb::VectorDistanceMetric::L2 => {
-                    distance = vec.l2_distance(ref_vec).unwrap() as f32
-                }
+            let distance: f32 = match self.helper.distance_metric {
+                tipb::VectorDistanceMetric::Cosine => vec.cosine_distance(ref_vec).unwrap() as f32,
+                tipb::VectorDistanceMetric::L1 => vec.l1_distance(ref_vec).unwrap() as f32,
+                tipb::VectorDistanceMetric::L2 => vec.l2_distance(ref_vec).unwrap() as f32,
                 tipb::VectorDistanceMetric::InnerProduct => {
-                    distance = vec.inner_product(ref_vec).unwrap() as f32
+                    vec.inner_product(ref_vec).unwrap() as f32
                 }
                 _ => {
                     return Err(table::Error::Other(String::from(
                         "Unsupport vector index type",
                     )));
                 }
-            }
+            };
 
             dis_column.push_value(&distance.to_le_bytes());
         }
