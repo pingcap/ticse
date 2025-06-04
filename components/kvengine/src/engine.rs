@@ -322,7 +322,7 @@ pub struct EngineCore {
     pub per_keyspace_configs: Arc<HashMap<u32, PerKeyspaceConfig>>,
     pub(crate) flush_tx: mpsc::Sender<FlushMsg>,
     pub(crate) compact_tx: mpsc::Sender<CompactMsg>,
-    pub(crate) fs: Arc<dyn dfs::Dfs>,
+    pub fs: Arc<dyn dfs::Dfs>,
     pub(crate) cache: BlockCache,
     pub comp_client: CompactionClient,
     pub(crate) id_allocator: Arc<dyn IdAllocator>,
@@ -514,6 +514,12 @@ impl EngineCore {
             return Some(ptr.value().clone());
         }
         None
+    }
+
+    /// Iterate over shards.
+    pub fn shards(&self) -> impl Iterator<Item = Arc<Shard>> + '_ {
+        let ids = self.get_all_shard_id_vers();
+        ids.into_iter().filter_map(move |iv| self.get_shard(iv.id))
     }
 
     pub fn get_shard_with_ver(&self, shard_id: u64, shard_ver: u64) -> Result<Arc<Shard>> {

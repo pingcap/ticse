@@ -13,13 +13,24 @@ use crate::{
 
 impl RfEngineCore {
     pub(crate) fn load(&mut self, manifest: &Manifest) -> Result<u64> {
+        let mut current_epoch = manifest.epoch_id + 1;
+        while wal_exists(self.wal_dir(), current_epoch + 1) {
+            current_epoch += 1;
+        }
+        self.current_epoch_id.store(current_epoch, Ordering::SeqCst);
+        let offload_epoch = calc_offload_epoch(
+            self.in_mem_rlog_epoch_count,
+            &self.current_epoch_id,
+            &self.compacted_epoch,
+        );
         for (&peer_id, peer_meta) in &manifest.peers {
+            info!("load peer {}: {:?}", peer_id, peer_meta.files);
             let peer_ref = self.get_or_init_peer_data(peer_id, peer_meta.region_id);
             let mut peer_data = peer_ref.write().unwrap();
             peer_data.meta.merge(peer_meta, false);
             drop(peer_data);
             drop(peer_ref);
-            for file in &peer_meta.files {
+            for file in rlog_files_to_load(&peer_meta.files, offload_epoch) {
                 self.load_raft_log_file(
                     peer_id,
                     peer_meta.region_id,
@@ -34,7 +45,7 @@ impl RfEngineCore {
         if wal_exists(self.wal_dir(), epoch_id) {
             (wal_offset, async_offset) = self.load_wal_file(epoch_id, true)?;
         }
-        while wal_exists(self.wal_dir(), epoch_id + 1) {
+        while epoch_id < current_epoch {
             // `compact_wb` only gets set and starts collecting write batches after a WAL
             // rotation is triggered by new foreground writes; it remains uninitialized when
             // loading existing WALs on startup.
@@ -50,7 +61,6 @@ impl RfEngineCore {
         }
         let mut writer = self.writer.lock().unwrap();
         writer.open_file(epoch_id, wal_offset)?;
-        self.current_epoch_id.store(epoch_id, Ordering::SeqCst);
         Ok(async_offset)
     }
 
@@ -205,7 +215,6 @@ pub(crate) fn is_last_wal(dir: &Path, epoch_id: u32) -> bool {
 /// compatibility, files without an epoch should also be loaded, unless they
 /// appear before a file that is definitively offloadable (i.e., with `epoch_id
 /// > 0 && epoch_id <= offload_epoch`).
-#[allow(dead_code)]
 pub(crate) fn rlog_files_to_load(
     rlog_files: &VecDeque<PeerFile>,
     offload_epoch: u32,
