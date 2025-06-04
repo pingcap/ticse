@@ -531,6 +531,17 @@ const MAX_COMPACTION_EXPAND_SIZE: u64 = 256 * 1024 * 1024;
 
 impl Engine {
     pub fn update_cluster_gc_states_cache(&self, gc_states: ClusterGcStates) {
+        // Check if there's still any keyspaces configured to use unified GC. If any,
+        // print a warning log.
+        // There are two ways to GC for a keyspace: keyspace level GC and unified GC,
+        // the latter of which is not expected to be enabled anymore for user
+        // keyspaces. But there are exceptions:
+        // * The null keyspace: it's equivalent to not enabling keyspaces. The null
+        //   keyspace is always considered using unified GC.
+        // * The default keyspace: the keyspace that exists by default in a new cluster,
+        //   which the keyspace_id == 0. For this keyspace, it may be configured using
+        //   unified GC by default, and the user might not actually use this keyspace.
+        //   Therefore, we do not log it.
         let mut unified_gc_keyspaces = gc_states
             .keyspace_gc_states
             .iter()
