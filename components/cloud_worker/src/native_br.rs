@@ -1245,19 +1245,21 @@ pub mod v1x {
     impl<T: Into<Error>> From<T> for HttpError {
         fn from(err: T) -> Self {
             let crate_err: Error = err.into();
-            HttpError(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                crate_err.to_string(),
-            ))
+            match crate_err {
+                Error::CheckError(msg) => Self::error_response(StatusCode::BAD_REQUEST, msg),
+                otherwise => {
+                    Self::error_response(StatusCode::INTERNAL_SERVER_ERROR, otherwise.to_string())
+                }
+            }
         }
     }
 
-    impl serde::de::Error for HttpError {
+    impl serde::de::Error for Error {
         fn custom<T>(msg: T) -> Self
         where
             T: Display,
         {
-            HttpError(make_response(StatusCode::BAD_REQUEST, msg.to_string()))
+            Error::CheckError(msg.to_string())
         }
     }
 
@@ -1462,8 +1464,7 @@ pub mod v1x {
                         .iter()
                         .map(|(k, v)| (k.as_str(), FieldHinttedStrDe::new(v.as_str(), k))),
                 );
-            // Hacking: borrow json error here to avoid nested `HttpError`...
-            let de = MapDeserializer::<_, serde_json::Error>::new(it);
+            let de = MapDeserializer::<_, Error>::new(it);
 
             Ok(T::deserialize(de)?)
         }
