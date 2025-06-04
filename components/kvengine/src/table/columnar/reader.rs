@@ -2590,7 +2590,7 @@ pub mod tests {
         column_info.set_default_val(default_val);
         column_info.set_column_id(100);
         columns.push(column_info);
-        schema_buf_builder.columns(
+        schema_buf_builder.set_columns(
             schema.handle_column.clone(),
             schema.version_column.clone(),
             columns,

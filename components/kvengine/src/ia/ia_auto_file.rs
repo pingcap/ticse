@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use schema::schema::StorageClass;
+use schema::schema::{StorageClass, StorageClassTransitions};
 use tokio::sync::Mutex;
 use txn_types::{TimeStamp, TSO_PHYSICAL_SHIFT_BITS};
 
@@ -21,7 +21,7 @@ use crate::{
 #[derive(Clone, Debug)]
 pub struct TransitProperties {
     max_ts: u64,
-    rules: Vec<TransitRule>,
+    rules: StorageClassTransitions,
 }
 
 impl TransitProperties {

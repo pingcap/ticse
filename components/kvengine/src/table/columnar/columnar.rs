@@ -139,6 +139,18 @@ impl SchemaBuf {
     pub fn get_storage_class_transitions(&self) -> &StorageClassTransitions {
         &self.prop_sc_trans
     }
+    
+    pub fn target_storage_class(&self, elapsed: Option<std::time::Duration>) -> StorageClass {
+        if let Some(elapsed) = elapsed {
+            self.prop_sc_trans.target_storage_class(elapsed).unwrap_or(self.prop_sc)
+        } else {
+            self.prop_sc
+        }
+    }
+    
+    pub fn is_storage_class_specified(&self) -> bool {
+        self.prop_sc.is_specified() || self.prop_sc_trans.is_specified()
+    }
 
     #[inline]
     pub fn is_partitioned_table(&self) -> bool {
@@ -180,25 +192,25 @@ impl SchemaBufBuilder {
         }
     }
 
-    pub fn storage_class(&mut self, sc: StorageClass) -> &mut Self {
+    #[must_use]
+    pub fn storage_class(mut self, sc: StorageClass) -> Self {
         self.prop_sc = sc;
         self
     }
-    
-    pub fn storage_class_transitions(
-        &mut self,
-        trans: StorageClassTransitions,
-    ) -> &mut Self {
+
+    #[must_use]
+    pub fn storage_class_transitions(mut self, trans: StorageClassTransitions) -> Self {
         self.prop_sc_trans = trans;
         self
     }
 
-    pub fn partitions(&mut self, partitions: Option<Vec<(i64, StorageClass)>>) -> &mut Self {
+    #[must_use]
+    pub fn partitions(mut self, partitions: Option<Vec<(i64, StorageClass)>>) -> Self {
         self.partitions = partitions;
         self
     }
 
-    pub fn columns(
+    pub fn set_columns(
         &mut self,
         handle_column: ColumnInfo,
         version_column: ColumnInfo,
@@ -211,6 +223,25 @@ impl SchemaBufBuilder {
         self.columns = columns;
         self.pk_col_ids = pk_col_ids;
         self.vector_indexes = vector_indexes;
+        self
+    }
+
+    #[must_use]
+    pub fn columns(
+        mut self,
+        handle_column: ColumnInfo,
+        version_column: ColumnInfo,
+        columns: Vec<ColumnInfo>,
+        pk_col_ids: Vec<i64>,
+        vector_indexes: Vec<VectorIndexDef>,
+    ) -> Self {
+        self.set_columns(
+            handle_column,
+            version_column,
+            columns,
+            pk_col_ids,
+            vector_indexes,
+        );
         self
     }
 
@@ -921,13 +952,13 @@ impl ColumnarFile {
         let mut prop_remain = property_buf.as_ref();
         while !prop_remain.is_empty() {
             let (key, mut val, remain) = parse_prop_data(prop_remain);
-            if key == PROP_KEY_SMALLEST.as_bytes() {
+            if key == PROP_KEY_SMALLEST {
                 smallest_key = val.to_vec();
-            } else if key == PROP_KEY_BIGGEST.as_bytes() {
+            } else if key == PROP_KEY_BIGGEST {
                 biggest_key = val.to_vec();
-            } else if key == PROP_KEY_MAX_VERSION.as_bytes() {
+            } else if key == PROP_KEY_MAX_VERSION {
                 max_version = val.get_u64_le();
-            } else if key == PROP_KEY_SNAP_VERSION.as_bytes() {
+            } else if key == PROP_KEY_SNAP_VERSION {
                 l0_version = Some(val.get_u64_le());
             } else if key == PROP_KEY_ENCRYPTION_VER {
                 encryption_ver = val.get_u32_le();
