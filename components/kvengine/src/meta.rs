@@ -1129,13 +1129,21 @@ impl ShardMeta {
         if ingest_level == 0 {
             return 0;
         }
-        let overlap = self
-            .files
-            .values()
-            .filter(|f| f.level == ingest_level && f.cf == WRITE_CF as i8)
-            .any(|file| table_bound.overlap_bound(file.data_bound()));
-        if overlap {
-            ingest_level -= 1;
+        loop {
+            let overlap = self
+                .files
+                .values()
+                .filter(|f| f.level == ingest_level && f.cf == WRITE_CF as i8)
+                .any(|file| table_bound.overlap_bound(file.data_bound()));
+            if overlap {
+                ingest_level -= 1;
+            } else {
+                if ingest_level == 0 {
+                    break;
+                }
+                // If there is no overlap, we can use this level.
+                break;
+            }
         }
         ingest_level as u32
     }
@@ -1669,6 +1677,7 @@ mod tests {
 
     #[test]
     fn test_ingest_level() {
+        // Test basic single-level scenarios
         for level in 0..=3 {
             let mut cs = new_change_set(1, 1);
             let snap = cs.mut_snapshot();
@@ -1706,6 +1715,74 @@ mod tests {
             assert_get_ingest_level("1500", "2999", overlap_level);
             assert_get_ingest_level("2000", "2999", overlap_level);
             assert_get_ingest_level("2500", "2999", level);
+        }
+
+        // Test multiple-level overlap scenarios
+        {
+            let mut cs = new_change_set(1, 1);
+            let snap = cs.mut_snapshot();
+            snap.set_outer_end(GLOBAL_SHARD_END_KEY.to_vec());
+            snap.set_max_ts(100);
+
+            let mut id = 0;
+            let mut make_table = |level: u32, smallest: &str, biggest: &str| {
+                id += 1;
+                let mut tbl = pb::TableCreate::new();
+                tbl.id = id;
+                tbl.level = level;
+                tbl.smallest = smallest.as_bytes().to_vec();
+                tbl.biggest = biggest.as_bytes().to_vec();
+                tbl
+            };
+
+            let tables = snap.mut_table_creates();
+            // Add files at different levels that will create overlaps
+            tables.push(make_table(3, "1000", "2000")); // Level 3: 1000-2000
+            tables.push(make_table(2, "1500", "2500")); // Level 2: 1500-2500 (overlaps with level 3)
+            tables.push(make_table(1, "3000", "4000")); // Level 1: 3000-4000 (no overlap)
+
+            let meta = ShardMeta::new(1, &cs);
+
+            let assert_get_ingest_level = |smallest: &str, biggest: &str, expected_level| {
+                let actual_level = meta.get_ingest_level(DataBound::new(
+                    InnerKey::from_inner_buf(smallest.as_bytes()),
+                    InnerKey::from_inner_buf(biggest.as_bytes()),
+                    true,
+                ));
+                assert_eq!(
+                    actual_level, expected_level,
+                    "Failed for range {}-{}: expected level {}, got level {}",
+                    smallest, biggest, expected_level, actual_level
+                );
+            };
+
+            // Test case 1: New file overlaps with both level 3 and level 2 but not level 1
+            // Range 1200-1800 overlaps with level 3 (1000-2000) and level 2 (1500-2500) but
+            // not level 1 (3000-4000) Algorithm starts from level 1, finds no
+            // overlap, so returns level 1
+            assert_get_ingest_level("1200", "1800", 1);
+
+            // Test case 2: New file overlaps only with level 2 but not level 1
+            // Range 1600-2400 overlaps with level 2 (1500-2500) but not level 1 (3000-4000)
+            // or level 3 (1000-2000) Algorithm starts from level 1, finds no
+            // overlap, so returns level 1
+            assert_get_ingest_level("1600", "2400", 1);
+
+            // Test case 3: New file overlaps only with level 3
+            // Range 900-1200 overlaps with level 3 (1000-2000) but not level 2 (1500-2500)
+            // or level 1 (3000-4000) Algorithm starts from level 1, finds no
+            // overlap, so returns level 1
+            assert_get_ingest_level("900", "1200", 1);
+
+            // Test case 4: No overlap with any existing files
+            // Range 5000-6000 doesn't overlap with any existing files
+            // Should go to level 1 (the topmost existing level)
+            assert_get_ingest_level("5000", "6000", 1);
+
+            // Test case 5: File that overlaps with level 1 (the topmost level)
+            // Range 2800-3200 overlaps with level 1 (3000-4000)
+            // Algorithm starts from level 1, finds overlap, goes to level 0
+            assert_get_ingest_level("2800", "3200", 0);
         }
     }
 
