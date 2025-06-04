@@ -17,7 +17,6 @@ use engine_traits::{CfNamesExt, MiscExt};
 #[cfg(feature = "failpoints")]
 use fail::fail_point;
 use futures::{compat::Future01CompatExt, FutureExt};
-use itertools::Itertools;
 use kvengine::{context::IaCtx, Shard, GLOBAL_SHARD_END_KEY};
 use kvproto::{
     metapb,
@@ -1249,7 +1248,7 @@ impl PdRunner {
                             .keyspace_gc_states
                             .iter()
                             .map(|(k, v)| (*k, v.gc_safe_point))
-                            .format(", ")
+                            .collect::<Vec<_>>(),
                     );
                     kv.update_cluster_gc_states_cache(cluster_gc_states);
                 }
