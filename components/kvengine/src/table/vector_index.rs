@@ -5,7 +5,6 @@ use std::{collections::HashSet, ops::Deref, sync::Arc};
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::EncryptionKey;
-use codec::number::NumberEncoder;
 use tidb_query_datatype::codec::{
     mysql::{VectorFloat32Encoder, VectorFloat32Ref},
     table::{encode_common_handle_row_key, encode_row_key},
@@ -815,7 +814,7 @@ impl VectorItemsReader {
             return None;
         }
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
-        let mut inner_schema: Schema;
+        let inner_schema: Schema;
         if is_enable_distance {
             inner_schema = schema
                 .to_schema_buf()

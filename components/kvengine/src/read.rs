@@ -2,7 +2,6 @@
 
 use core::panic;
 use std::{
-    borrow::BorrowMut,
     collections::HashSet,
     fmt::{Debug, Formatter},
     iter::Iterator as _,

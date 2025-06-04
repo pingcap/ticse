@@ -55,7 +55,7 @@ use crate::{
         columnar::{
             columnar::{
                 decompress_pack, get_fixed_size, Block, ColumnBuffer, ColumnMeta, ColumnarFile,
-                Schema, SchemaBuf, TableMeta,
+                Schema, TableMeta,
             },
             get_primary_key, new_common_handle_column_info,
         },
@@ -1855,7 +1855,7 @@ impl ColumnarReader for VectorDistanceReader {
     }
 
     async fn read(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize> {
-        self.inner.read(block, limit);
+        let _ = self.inner.read(block, limit).await?;
 
         // transform vector data to distance data.
         let vec_col_index = block
@@ -1915,7 +1915,7 @@ impl ColumnarReader for VectorDistanceReader {
                 .collect();
             let vec = VectorFloat32Ref::from_f32(&floats);
 
-            let mut distance = floats.iter().sum::<f32>();
+            let distance: f32;
             match self.helper.distance_metric {
                 tipb::VectorDistanceMetric::Cosine => {
                     distance = vec.cosine_distance(ref_vec).unwrap() as f32
