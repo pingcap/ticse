@@ -193,6 +193,7 @@ fn test_build_vector_index() {
             u64::MAX,
             Some(&decode_int_handle(&start_table_key).unwrap().to_le_bytes()),
             Some(&decode_int_handle(&end_table_key).unwrap().to_le_bytes()),
+            None,
         )
         .unwrap();
     block_on(vector_reader.set_int_handle_range(0, Some(1000))).unwrap();
