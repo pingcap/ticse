@@ -10,7 +10,7 @@ use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2, KeyMode, KvFormat};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::Bytes;
 use cloud_encryption::MasterKey;
-use dashmap::{mapref::entry::Entry, DashMap};
+use dashmap::DashMap;
 use engine_traits::CF_RAFT;
 use hyper::{Body, Request};
 use kvengine::{
