@@ -381,7 +381,8 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
         let backup_x = TryWaiter::timeout(10)
             .interval(1)
             .try_wait_result(|| {
-                let mut backups = block_on(br_cli.list_backups_x("".to_string(), true, 1)).unwrap();
+                let mut backups =
+                    block_on(br_cli.list_backups_x("".to_string(), true, 1000)).unwrap();
                 backups
                     .data
                     .pop()
@@ -403,7 +404,7 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
                     kvengine_size_per_keyspace,
                 } = &v.typed;
 
-                kvengine_size_per_keyspace.len() > 0
+                !kvengine_size_per_keyspace.is_empty()
             }),
             "{:?}",
             backup_x
