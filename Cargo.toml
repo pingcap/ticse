@@ -431,7 +431,7 @@ opt-level = 1
 
 [profile.dev]
 opt-level = 0
-debug = 0
+debug = 1
 codegen-units = 4
 lto = false
 incremental = true
@@ -457,7 +457,7 @@ codegen-units = 4
 
 [profile.test]
 opt-level = 0
-debug = 0
+debug = 1
 codegen-units = 16
 lto = false
 incremental = true
@@ -471,6 +471,7 @@ codegen-units = 16
 incremental = true
 debug-assertions = true
 overflow-checks = true
+debug = 1
 
 # The benchmark profile is identical to release, except that lto = false
 [profile.bench]

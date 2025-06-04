@@ -557,7 +557,7 @@ impl Engine {
             })
             .peekable();
         if unified_gc_keyspaces.peek().is_some() {
-            warn!("some keyspaces are still using unified GC"; "keyspace_ids" => ?unified_gc_keyspaces.format(", "));
+            warn!("some keyspaces are still using unified GC"; "keyspace_ids" => ?unified_gc_keyspaces.collect::<Vec<_>>());
         }
         self.cluster_gc_states.put(Arc::new(gc_states));
     }
