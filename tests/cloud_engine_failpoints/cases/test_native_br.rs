@@ -11,7 +11,11 @@ use std::{
 
 use bytes::Bytes;
 use chrono::Utc;
-use cloud_worker::native_br::{test_utils::NativeBrSvcClient, BackupItem, RestoreState};
+use cloud_worker::native_br::{
+    test_utils::NativeBrSvcClient,
+    v1x::{Backup, TypedBackupDetails},
+    BackupItem, RestoreState,
+};
 use collections::HashMap;
 use fail::cfg_callback;
 use futures::executor::block_on;
@@ -312,8 +316,8 @@ fn test_restore_on_disk_full() {
     oss.shutdown();
 }
 
-#[test]
-fn test_native_br_service() {
+#[rstest::rstest]
+fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
     test_util::init_log_for_test();
     const KEYSPACE_ID: u32 = 1;
     const DATA_LEN: usize = 100;
@@ -360,17 +364,52 @@ fn test_native_br_service() {
     let security_mgr = Arc::new(SecurityManager::default());
     let br_cli =
         NativeBrSvcClient::new(cluster_id, cluster.tikv_worker_endpoints(), security_mgr).unwrap();
-    let backup = TryWaiter::timeout(10)
-        .interval(1)
-        .try_wait_result(|| {
-            let mut backups = block_on(br_cli.list_backups(&datetime0)).unwrap();
-            backups
-                .items
-                .pop()
-                .ok_or(Err::<BackupItem, String>("no backup found".to_string()))
-        })
-        .unwrap();
-    info!("backup: {:?}", backup);
+    let backup = if !use_api_v1x {
+        let backup = TryWaiter::timeout(10)
+            .interval(1)
+            .try_wait_result(|| {
+                let mut backups = block_on(br_cli.list_backups(&datetime0)).unwrap();
+                backups
+                    .items
+                    .pop()
+                    .ok_or(Err::<BackupItem, String>("no backup found".to_string()))
+            })
+            .unwrap();
+        info!("backup: {:?}", backup);
+        backup
+    } else {
+        let backup_x = TryWaiter::timeout(10)
+            .interval(1)
+            .try_wait_result(|| {
+                let mut backups = block_on(br_cli.list_backups_x("".to_string(), true, 1)).unwrap();
+                backups
+                    .data
+                    .pop()
+                    .ok_or(Err::<Backup, String>("no backup found".to_string()))
+            })
+            .unwrap();
+        info!("backup v1x: {:?}", backup_x);
+
+        let backup = backup_x.try_to_backup_item().unwrap();
+        assert_eq!(Some(backup.id), backup_x.v1_compat_id);
+        assert!(
+            backup_x.details.as_ref().is_some_and(|v| v.backup_ts > 0),
+            "{:?}",
+            backup_x
+        );
+        assert!(
+            backup_x.details.as_ref().is_some_and(|v| {
+                let TypedBackupDetails::Normal {
+                    kvengine_size_per_keyspace,
+                } = &v.typed;
+
+                kvengine_size_per_keyspace.len() > 0
+            }),
+            "{:?}",
+            backup_x
+        );
+        backup
+    };
 
     // More data.
     client.put_kv(
