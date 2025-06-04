@@ -92,6 +92,8 @@ fn test_gc_safe_point_passing_to_compaction() {
             * 2,
     );
 
+    fail::cfg("trigger_major_compaction_no_skip_on_empty", "return").unwrap();
+
     let runtime = tokio::runtime::Runtime::new().unwrap();
     request_major_compaction(&runtime, &pd_client, NULL_KEYSPACE_ID);
     for &keyspace_id in keyspace_ids {
@@ -144,6 +146,8 @@ fn test_gc_safe_point_passing_to_compaction() {
         10007,
         Duration::from_secs(5),
     );
+
+    fail::remove("trigger_major_compaction_no_skip_on_empty");
 }
 
 fn wait_max_used_gc_safe_point(

@@ -15,6 +15,7 @@ use api_version::ApiV2;
 use bstr::ByteSlice;
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, MasterKey};
+use fail::fail_point;
 use file_system::IoType;
 use futures::future::try_join_all;
 use http::StatusCode;
@@ -1545,7 +1546,12 @@ impl Engine {
             self.opts.update_inner_key_offset && data.prepend_keyspace_id().is_some();
         total_size += update_inner_key_offset as u64;
 
-        if total_size == 0 {
+        let no_skip = (|| {
+            fail_point!("trigger_major_compaction_no_skip_on_empty", |_| true);
+            false
+        })();
+
+        if total_size == 0 && !no_skip {
             info!(
                 "{} trigger_major_compaction skipped, no tables to compact", shard.tag();
                 "is_manual" => is_manual,
