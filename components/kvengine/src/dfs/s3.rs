@@ -34,9 +34,10 @@ use tikv_util::{box_join_err, errors::BoxError, sys::thread::ThreadBuildWrapper,
 use tokio::runtime::Runtime;
 
 use crate::dfs::{
-    self, Dfs, Error, Options, ReservableWriter,
+    self, Dfs, Error, KVENGINE_DFS_LATENCY, KVENGINE_DFS_LATENCY_WITH_RETRY,
+    KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER, KVENGINE_DFS_THROUGHPUT,
+    MetricsFileType, Options, ReservableWriter,
     config::{Config, ConnOptions},
-    metrics::*,
 };
 
 pub const STORAGE_CLASS_DEFAULT: &str = STORAGE_CLASS_INTELLIGENT_TIERING;
@@ -411,7 +412,9 @@ impl S3FsCore {
         let prefix = format!("{}/{}", self.prefix.clone(), prefix.unwrap_or_default());
         let start_after = format!("{}{}", prefix, start_after);
         let mut retry_cnt = 0;
+        let start_time_with_retry = Instant::now_coarse();
         loop {
+            let start_time = Instant::now_coarse();
             let mut req = self.new_request("GET", "");
             let mut params = Params::new();
             params.put("list-type", "2");
@@ -432,6 +435,19 @@ impl S3FsCore {
                     let next_start_after = list.is_truncated.then(|| {
                         list.contents.last().unwrap().key.as_str()[prefix.len()..].to_string()
                     });
+
+                    let duration = start_time.saturating_elapsed();
+                    KVENGINE_DFS_LATENCY
+                        .list
+                        .unknown
+                        .observe(duration.as_secs_f64());
+                    let duration_with_retry = start_time_with_retry.saturating_elapsed();
+                    KVENGINE_DFS_LATENCY_WITH_RETRY
+                        .list
+                        .unknown
+                        .observe(duration_with_retry.as_secs_f64());
+                    KVENGINE_DFS_REQUEST_COUNTER.list.unknown.inc();
+
                     return Ok((list.contents, list.is_truncated, next_start_after));
                 } else {
                     result = Err(body_res.unwrap_err().into());
@@ -441,6 +457,7 @@ impl S3FsCore {
             if self.is_err_not_found(&err) {
                 return Ok((vec![], false, None));
             } else if self.is_err_retryable(&err) && retry_cnt < self.opts.max_retry_count {
+                KVENGINE_DFS_RETRY_COUNTER.list.unknown.inc();
                 retry_cnt += 1;
                 let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
                 tokio::time::sleep(retry_sleep).await;
@@ -462,7 +479,9 @@ impl S3FsCore {
         let prefix = format!("{}/{}", self.prefix.clone(), prefix);
         let delimiter = delimiter.unwrap_or("/");
         let mut retry_cnt = 0;
+        let start_time_with_retry = Instant::now_coarse();
         loop {
+            let start_time = Instant::now_coarse();
             let mut req = self.new_request("GET", "");
             let mut params = Params::new();
             params.put("list-type", "2");
@@ -483,6 +502,17 @@ impl S3FsCore {
                         .into_iter()
                         .map(|p| p.prefix)
                         .collect::<Vec<_>>();
+                    let duration = start_time.saturating_elapsed();
+                    KVENGINE_DFS_LATENCY
+                        .list
+                        .unknown
+                        .observe(duration.as_secs_f64());
+                    let duration_with_retry = start_time_with_retry.saturating_elapsed();
+                    KVENGINE_DFS_LATENCY_WITH_RETRY
+                        .list
+                        .unknown
+                        .observe(duration_with_retry.as_secs_f64());
+                    KVENGINE_DFS_REQUEST_COUNTER.list.unknown.inc();
                     return Ok(prefixes);
                 } else {
                     result = Err(body_res.unwrap_err().into());
@@ -492,6 +522,7 @@ impl S3FsCore {
             if self.is_err_not_found(&err) {
                 return Ok(vec![]);
             } else if self.is_err_retryable(&err) && retry_cnt < self.opts.max_retry_count {
+                KVENGINE_DFS_RETRY_COUNTER.list.unknown.inc();
                 retry_cnt += 1;
                 let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
                 tokio::time::sleep(retry_sleep).await;
@@ -507,7 +538,10 @@ impl S3FsCore {
 
     pub async fn is_removed(&self, file_key: &str) -> Result<bool, dfs::Error> {
         let mut retry_cnt = 0;
+        let file_type = self.get_file_type_from_key(file_key);
+        let start_time_with_retry = Instant::now();
         loop {
+            let start_time = Instant::now();
             let req = self.new_tagging_request("GET", file_key);
             let mut result = self
                 .dispatch(req, GetObjectTaggingError::from_response)
@@ -519,6 +553,21 @@ impl S3FsCore {
                     let body = body_res.unwrap();
                     let body_str = body.to_str().unwrap();
                     let tagging: Tagging = quick_xml::de::from_str(body_str).unwrap();
+
+                    let duration = start_time.saturating_elapsed();
+                    KVENGINE_DFS_LATENCY
+                        .get_tagging
+                        .get(MetricsFileType::from(file_type))
+                        .observe(duration.as_secs_f64());
+                    let duration_with_retry = start_time_with_retry.saturating_elapsed();
+                    KVENGINE_DFS_LATENCY_WITH_RETRY
+                        .get_tagging
+                        .get(MetricsFileType::from(file_type))
+                        .observe(duration_with_retry.as_secs_f64());
+                    KVENGINE_DFS_REQUEST_COUNTER
+                        .get_tagging
+                        .get(MetricsFileType::from(file_type))
+                        .inc();
                     return Ok(tagging.has_deleted_tag());
                 } else {
                     result = Err(body_res.unwrap_err().into());
@@ -532,6 +581,10 @@ impl S3FsCore {
                 )));
             }
             if self.is_err_retryable(&err) && retry_cnt < self.opts.max_retry_count {
+                KVENGINE_DFS_RETRY_COUNTER
+                    .get_tagging
+                    .get(MetricsFileType::from(file_type))
+                    .inc();
                 retry_cnt += 1;
                 let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
                 warn!(
@@ -584,38 +637,53 @@ impl S3FsCore {
         file_name: String,
     ) -> Result<http::HeaderMap<String>, dfs::Error> {
         let mut retry_cnt = 0;
-        let start_time = Instant::now_coarse();
+        let metrics_file_type = MetricsFileType::from(self.get_file_type_from_key(&key));
+        let start_time_with_retry = Instant::now_coarse();
         loop {
+            let start_time = Instant::now_coarse();
             let req = self.new_request("HEAD", &key);
             let result = self.dispatch(req, HeadObjectError::from_response).await;
-            if result.is_ok() {
-                let resp = result.unwrap();
-                info!(
-                    "head object {}, takes {:?}, retry {}",
-                    &file_name,
-                    start_time.saturating_elapsed(),
-                    retry_cnt
-                );
-                return Ok(resp.headers.clone());
+            match result {
+                Ok(resp) => {
+                    let duration = start_time.saturating_elapsed();
+                    KVENGINE_DFS_LATENCY
+                        .head
+                        .get(metrics_file_type)
+                        .observe(duration.as_secs_f64());
+                    let duration_with_retry = start_time_with_retry.saturating_elapsed();
+                    KVENGINE_DFS_LATENCY_WITH_RETRY
+                        .head
+                        .get(metrics_file_type)
+                        .observe(duration_with_retry.as_secs_f64());
+                    KVENGINE_DFS_REQUEST_COUNTER
+                        .head
+                        .get(metrics_file_type)
+                        .inc();
+                    info!(
+                        "head object {}, takes {:?}, retry {}",
+                        &file_name, duration_with_retry, retry_cnt
+                    );
+                    return Ok(resp.headers.clone());
+                }
+                Err(err) => {
+                    if let RusotoError::Service(HeadObjectError::NoSuchKey(err_msg)) = &err {
+                        warn!("file {} not exist, err msg {}", &file_name, err_msg);
+                        return Err(dfs::Error::NoSuchKey(err_msg.to_string()));
+                    }
+                    if self.is_err_not_found(&err) {
+                        warn!("file {} not exist, err {}", &file_name, err.to_string());
+                        return Err(dfs::Error::NoSuchKey(err.to_string()));
+                    }
+                    if self.is_err_retryable(&err)
+                        && self.sleep_for_retry(&mut retry_cnt, &file_name).await
+                    {
+                        KVENGINE_DFS_RETRY_COUNTER.head.get(metrics_file_type).inc();
+                        warn!("retry head file {}, error {:?}", &file_name, &err);
+                        continue;
+                    }
+                    return Err(dfs::Error::S3(err.to_string()));
+                }
             }
-            let err = result.unwrap_err();
-            if let RusotoError::Service(HeadObjectError::NoSuchKey(err_msg)) = &err {
-                warn!("file {} not exist, err msg {}", &file_name, err_msg);
-                return Err(dfs::Error::NoSuchKey(err_msg.to_string()));
-            }
-            if self.is_err_not_found(&err) {
-                warn!("file {} not exist, err {}", &file_name, err.to_string());
-                return Err(dfs::Error::NoSuchKey(err.to_string()));
-            }
-            if self.is_err_retryable(&err) && self.sleep_for_retry(&mut retry_cnt, &file_name).await
-            {
-                KVENGINE_DFS_RETRY_COUNTER_VEC
-                    .with_label_values(&["head"])
-                    .inc();
-                warn!("retry head file {}, error {:?}", &file_name, &err);
-                continue;
-            }
-            return Err(dfs::Error::S3(err.to_string()));
         }
     }
 
@@ -733,8 +801,10 @@ impl S3FsCore {
         F: Fn() -> std::io::Result<W> + 'static,
     {
         let mut retry_cnt = 0;
-        let start_time = Instant::now_coarse();
+        let file_type = self.get_file_type_from_key(&key);
+        let start_time_with_retry = Instant::now_coarse();
         loop {
+            let start_time = Instant::now_coarse();
             let mut req = self.new_request("GET", &key);
             if !opts.is_full_range() {
                 req.add_header("Range", &format!("bytes={}", opts.range_string()));
@@ -754,12 +824,25 @@ impl S3FsCore {
                             retry_cnt
                         );
 
-                        KVENGINE_DFS_THROUGHPUT_VEC
-                            .with_label_values(&["read"])
+                        let duration = start_time.saturating_elapsed();
+                        KVENGINE_DFS_THROUGHPUT
+                            .s3
+                            .get
+                            .get(MetricsFileType::from(file_type))
                             .inc_by(object_len);
-                        KVENGINE_DFS_LATENCY_VEC
-                            .with_label_values(&["read"])
-                            .observe(start_time.saturating_elapsed().as_millis() as f64);
+                        KVENGINE_DFS_LATENCY
+                            .get
+                            .get(MetricsFileType::from(file_type))
+                            .observe(duration.as_secs_f64());
+                        let duration_with_retry = start_time_with_retry.saturating_elapsed();
+                        KVENGINE_DFS_LATENCY_WITH_RETRY
+                            .get
+                            .get(MetricsFileType::from(file_type))
+                            .observe(duration_with_retry.as_secs_f64());
+                        KVENGINE_DFS_REQUEST_COUNTER
+                            .get
+                            .get(MetricsFileType::from(file_type))
+                            .inc();
                         return Ok((writer, object_len));
                     }
                     Err(err) => result = Err(err.into()),
@@ -782,8 +865,9 @@ impl S3FsCore {
             }
             if self.is_err_retryable(&err) && self.sleep_for_retry(&mut retry_cnt, &file_name).await
             {
-                KVENGINE_DFS_RETRY_COUNTER_VEC
-                    .with_label_values(&["read"])
+                KVENGINE_DFS_RETRY_COUNTER
+                    .get
+                    .get(MetricsFileType::from(file_type))
                     .inc();
                 warn!("retry read file {}, error {:?}", &file_name, &err);
                 continue;
@@ -825,9 +909,11 @@ impl S3FsCore {
         );
 
         let mut retry_cnt = 0;
-        let start_time = Instant::now();
+        let start_time_with_retry = Instant::now();
         let data_len = data.len();
+        let file_type = self.get_file_type_from_key(&key);
         loop {
+            let start_time = Instant::now();
             let mut req = self.new_request("PUT", &key);
             req.add_header("Content-Length", &format!("{}", data.len()));
             if let Some(tagging) = tagging {
@@ -875,19 +961,32 @@ impl S3FsCore {
                     start_time.saturating_elapsed(),
                     retry_cnt
                 );
-                KVENGINE_DFS_THROUGHPUT_VEC
-                    .with_label_values(&["write"])
+                KVENGINE_DFS_THROUGHPUT
+                    .s3
+                    .put
+                    .get(MetricsFileType::from(file_type))
                     .inc_by(data_len as u64);
-                KVENGINE_DFS_LATENCY_VEC
-                    .with_label_values(&["write"])
-                    .observe(start_time.saturating_elapsed().as_millis() as f64);
+                KVENGINE_DFS_LATENCY
+                    .put
+                    .get(MetricsFileType::from(file_type))
+                    .observe(start_time.saturating_elapsed().as_secs_f64());
+                KVENGINE_DFS_LATENCY_WITH_RETRY
+                    .put
+                    .get(MetricsFileType::from(file_type))
+                    .observe(start_time_with_retry.saturating_elapsed().as_secs_f64());
+                KVENGINE_DFS_REQUEST_COUNTER
+                    .put
+                    .get(MetricsFileType::from(file_type))
+                    .inc();
+
                 return Ok(());
             }
             let err = result.unwrap_err();
             if self.is_err_retryable(&err) {
                 if retry_cnt < self.opts.max_retry_count {
-                    KVENGINE_DFS_RETRY_COUNTER_VEC
-                        .with_label_values(&["write"])
+                    KVENGINE_DFS_RETRY_COUNTER
+                        .put
+                        .get(MetricsFileType::from(file_type))
                         .inc();
                     retry_cnt += 1;
                     let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
@@ -898,7 +997,7 @@ impl S3FsCore {
                     error!(
                         "create file {}, takes {:?}, reach max retry count {}",
                         &file_name,
-                        start_time.saturating_elapsed(),
+                        start_time_with_retry.saturating_elapsed(),
                         self.opts.max_retry_count
                     );
                 }
@@ -914,8 +1013,10 @@ impl S3FsCore {
         }
 
         let mut retry_cnt = 0;
-        let start_time = Instant::now();
+        let file_type = self.get_file_type_from_key(&key);
+        let start_time_with_retry = Instant::now_coarse();
         loop {
+            let start_time = Instant::now_coarse();
             let req = self.new_request("DELETE", &key);
             let result = self.dispatch(req, DeleteObjectError::from_response).await;
             if result.is_ok() {
@@ -925,16 +1026,29 @@ impl S3FsCore {
                     start_time.saturating_elapsed(),
                     retry_cnt
                 );
-                KVENGINE_DFS_LATENCY_VEC
-                    .with_label_values(&["delete"])
-                    .observe(start_time.saturating_elapsed().as_millis() as f64);
+
+                let duration = start_time.saturating_elapsed();
+                KVENGINE_DFS_LATENCY
+                    .delete
+                    .get(MetricsFileType::from(file_type))
+                    .observe(duration.as_secs_f64());
+                let duration_with_retry = start_time_with_retry.saturating_elapsed();
+                KVENGINE_DFS_LATENCY_WITH_RETRY
+                    .delete
+                    .get(MetricsFileType::from(file_type))
+                    .observe(duration_with_retry.as_secs_f64());
+                KVENGINE_DFS_REQUEST_COUNTER
+                    .delete
+                    .get(MetricsFileType::from(file_type))
+                    .inc();
                 return Ok(());
             }
             let err = result.unwrap_err();
             if self.is_err_retryable(&err) {
                 if retry_cnt < self.opts.max_retry_count {
-                    KVENGINE_DFS_RETRY_COUNTER_VEC
-                        .with_label_values(&["delete"])
+                    KVENGINE_DFS_RETRY_COUNTER
+                        .delete
+                        .get(MetricsFileType::from(file_type))
                         .inc();
                     retry_cnt += 1;
                     let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
@@ -948,7 +1062,7 @@ impl S3FsCore {
                     error!(
                         "delete file {}, takes {:?}, reach max retry count {}",
                         &file_name,
-                        start_time.saturating_elapsed(),
+                        start_time_with_retry.saturating_elapsed(),
                         self.opts.max_retry_count
                     );
                 }
@@ -979,9 +1093,11 @@ impl S3FsCore {
         }
 
         let mut retry_cnt = 0;
-        let start_time = Instant::now_coarse();
+        let metrics_file_type = MetricsFileType::from(self.get_file_type_from_key(target_key));
+        let start_time_with_retry = Instant::now_coarse();
         let full_source_key = format!("/{}/{}", self.bucket, source_key);
         loop {
+            let start_time = Instant::now_coarse();
             let mut req = self.new_request("PUT", target_key);
             // `x-oss-copy-source` not effective on Aliyun, but `x-amz-copy-source` works.
             req.add_header("x-amz-copy-source", &full_source_key);
@@ -1006,6 +1122,7 @@ impl S3FsCore {
             }
             if let Err(err) = self.dispatch(req, CopyObjectError::from_response).await {
                 if retry_cnt < self.opts.max_retry_count {
+                    KVENGINE_DFS_RETRY_COUNTER.copy.get(metrics_file_type).inc();
                     retry_cnt += 1;
                     let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
                     warn!(
@@ -1023,12 +1140,25 @@ impl S3FsCore {
                     return Err(dfs::Error::S3(err_msg));
                 }
             }
+
+            let duration = start_time.saturating_elapsed();
+            KVENGINE_DFS_LATENCY
+                .copy
+                .get(metrics_file_type)
+                .observe(duration.as_secs_f64());
+            let duration_with_retry = start_time_with_retry.saturating_elapsed();
+            KVENGINE_DFS_LATENCY_WITH_RETRY
+                .copy
+                .get(metrics_file_type)
+                .observe(duration_with_retry.as_secs_f64());
+            KVENGINE_DFS_REQUEST_COUNTER
+                .copy
+                .get(metrics_file_type)
+                .inc();
+
             info!(
                 "copy object {} from {}, takes {:?}, retry {}",
-                target_key,
-                source_key,
-                start_time.saturating_elapsed(),
-                retry_cnt
+                target_key, source_key, duration_with_retry, retry_cnt
             );
             if self.verifier.should_verify() {
                 let size = self
@@ -1068,6 +1198,24 @@ impl S3FsCore {
             self.storage_class_str(StorageClass::InfrequentAccess)
         } else {
             self.storage_class_str(StorageClass::Default)
+        }
+    }
+
+    fn get_file_type_from_key(&self, key: &str) -> &'static str {
+        if key.ends_with(".sst") {
+            "sst"
+        } else if key.ends_with(".blob") {
+            "blob"
+        } else if key.ends_with(".txn") {
+            "txn"
+        } else if key.ends_with(".schema") {
+            "schema"
+        } else if key.ends_with(".col") {
+            "col"
+        } else if key.ends_with(".vec") {
+            "vec"
+        } else {
+            "unknown"
         }
     }
 }
