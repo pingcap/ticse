@@ -495,7 +495,7 @@ impl Shard {
                     )
                     .await?;
                     let table_meta_file = Arc::new(InMemFile::new(id, data));
-                    let file = IaFile::open(id, fm.file_type, table_meta_file, ia_mgr.clone())?;
+                    let file = IaFile::open(id, fm, table_meta_file, ia_mgr.clone())?;
                     Ok(Arc::new(file) as _)
                 } else if fm.is_l0_sst_with_size() {
                     // Cache the whole file as a segment.
@@ -1214,6 +1214,19 @@ impl Shard {
         } else {
             0
         };
+        if !self.need_build_vector_index(data, table_id, vec_idx, snap_version) {
+            return (0.0, false);
+        }
+        (1.1, snap_version == 0)
+    }
+
+    fn need_build_vector_index(
+        &self,
+        data: &ShardData,
+        table_id: i64,
+        vec_idx: &VectorIndexDef,
+        snap_version: u64,
+    ) -> bool {
         let mut total_row_count = 0usize;
         for col_level in &data.col_levels.levels {
             if col_level.level == 2 && snap_version > 0 {
@@ -1233,11 +1246,8 @@ impl Shard {
             }
         }
         let total_size = total_row_count * vec_idx.dimension * 4;
-        if total_size < self.opt.vector_index_build_options.delta_size {
-            // We don't need to build vector index for small number of vectors.
-            return (0.0, false);
-        }
-        (1.1, snap_version == 0)
+        // We don't need to build vector index for small number of vectors.
+        total_size >= self.opt.vector_index_build_options.delta_size
     }
 
     pub(crate) fn get_compaction_priority(&self) -> Option<CompactionPriority> {
@@ -1393,6 +1403,38 @@ impl Shard {
     pub fn has_columnar_table(&self, table_id: i64) -> bool {
         let data = self.get_data();
         data.schema_file.is_some() && data.columnar_table_ids.contains(&table_id)
+    }
+
+    pub fn vector_index_ready(&self, table_id: i64, index_id: i64) -> bool {
+        let data = self.get_data();
+        let Some(schema_file) = data.schema_file.as_ref() else {
+            return false;
+        };
+        let Some(schema) = schema_file.get_table(table_id) else {
+            return false;
+        };
+        let vec_idx_def = schema
+            .vector_indexes
+            .iter()
+            .find(|idx| idx.index_id == index_id);
+        let Some(vec_idx_def) = vec_idx_def else {
+            return false;
+        };
+        let vec_idx = data
+            .vector_indexes
+            .get(table_id, index_id, vec_idx_def.col_id);
+        if vec_idx.is_some() {
+            return true;
+        }
+        // If the table already applied the columnar major compaction, but no
+        // columnar files contains the table or the columnar data is too small to
+        // build vector index, treat it as ready.
+        if data.columnar_table_ids.contains(&table_id)
+            && !self.need_build_vector_index(&data, table_id, vec_idx_def, 0)
+        {
+            return true;
+        }
+        false
     }
 
     pub fn has_unconverted_l0s(&self) -> bool {
@@ -1646,7 +1688,7 @@ impl fmt::Debug for ShardData {
             .field("unloaded_tbls", &self.unloaded_tbls)
             .field("update_counter", &self.update_counter)
             .field("schema_version", &self.schema_version)
-            .field("schema_file", &self.schema_file)
+            .field("schema_file", &self.schema_file_id())
             .field("columnar_table_ids", &self.columnar_table_ids)
             .finish()
     }
@@ -2082,6 +2124,10 @@ impl ShardDataCore {
 
     pub fn prepend_keyspace_id(&self) -> Option<u32> {
         (self.range.keyspace_id > 0 && self.inner_key_off == 0).then_some(self.range.keyspace_id)
+    }
+
+    pub fn schema_file_id(&self) -> Option<u64> {
+        self.schema_file.as_ref().map(|x| x.get_file_id())
     }
 }
 
