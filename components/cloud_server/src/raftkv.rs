@@ -55,7 +55,7 @@ use tikv::{
         },
     },
 };
-use tikv_kv::{OnAppliedCb, WriteEvent};
+use tikv_kv::{OnAppliedCb, TrackerToken, WriteEvent};
 use tikv_util::{
     callback::must_call, codec::number::NumberEncoder, future::paired_must_called_future_callback,
     time::Instant,
@@ -359,6 +359,7 @@ impl Engine for RaftKv {
         mut batch: WriteData,
         subscribed: u8,
         on_applied: Option<OnAppliedCb>,
+        tracker: Option<TrackerToken>,
     ) -> Self::WriteRes {
         let mut res = (|| {
             fail_point!("raftkv_async_write");
@@ -407,14 +408,14 @@ impl Engine for RaftKv {
                 #[cfg(feature = "jepsen-debug")]
                 {
                     // Create logging-only callback when not subscribed
-                    tikv_util::txn_debug!(
-                        "RaftKv::async_write proposed_cb created (logging-only) for region_id: {}",
-                        region_id
+                    txn_debug!(
+                        "RaftKv::async_write proposed_cb created (logging-only)";
+                        "region_id" => region_id, "tracker" => ?tracker
                     );
                     Some(Box::new(move || {
-                        tikv_util::txn_debug!(
-                            "RaftKv::async_write proposed_cb executed (logging-only) for region_id: {}",
-                            region_id
+                        txn_debug!(
+                            "RaftKv::async_write proposed_cb executed (logging-only)";
+                            "region_id" => region_id, "tracker" => ?tracker
                         );
                     }) as store::ExtCallback)
                 }
@@ -422,14 +423,14 @@ impl Engine for RaftKv {
                 None
             } else {
                 let tx = tx.clone();
-                tikv_util::txn_debug!(
-                    "RaftKv::async_write proposed_cb created for region_id: {}",
-                    region_id
+                txn_debug!(
+                    "RaftKv::async_write proposed_cb created";
+                    "region_id" => region_id, "tracker" => ?tracker
                 );
                 Some(Box::new(move || {
-                    tikv_util::txn_debug!(
-                        "RaftKv::async_write proposed_cb executed for region_id: {}",
-                        region_id
+                    txn_debug!(
+                        "RaftKv::async_write proposed_cb executed";
+                        "region_id" => region_id, "tracker" => ?tracker
                     );
                     tx.notify_proposed()
                 }) as store::ExtCallback)
@@ -438,14 +439,14 @@ impl Engine for RaftKv {
                 #[cfg(feature = "jepsen-debug")]
                 {
                     // Create logging-only callback when not subscribed
-                    tikv_util::txn_debug!(
-                        "RaftKv::async_write committed_cb created (logging-only) for region_id: {}",
-                        region_id
+                    txn_debug!(
+                        "RaftKv::async_write committed_cb created (logging-only)";
+                        "region_id" => region_id, "tracker" => ?tracker
                     );
                     Some(Box::new(move || {
-                        tikv_util::txn_debug!(
-                            "RaftKv::async_write committed_cb executed (logging-only) for region_id: {}",
-                            region_id
+                        txn_debug!(
+                            "RaftKv::async_write committed_cb executed (logging-only)";
+                            "region_id" => region_id, "tracker" => ?tracker
                         );
                     }) as store::ExtCallback)
                 }
@@ -453,29 +454,28 @@ impl Engine for RaftKv {
                 None
             } else {
                 let tx = tx.clone();
-                tikv_util::txn_debug!(
-                    "RaftKv::async_write committed_cb created for region_id: {}",
-                    region_id
+                txn_debug!(
+                    "RaftKv::async_write committed_cb created";
+                    "region_id" => region_id, "tracker" => ?tracker
                 );
                 Some(Box::new(move || {
-                    tikv_util::txn_debug!(
-                        "RaftKv::async_write committed_cb executed for region_id: {}",
-                        region_id
+                    txn_debug!(
+                        "RaftKv::async_write committed_cb executed";
+                        "region_id" => region_id, "tracker" => ?tracker
                     );
                     tx.notify_committed()
                 }) as store::ExtCallback)
             };
             let applied_tx = tx.clone();
-            tikv_util::txn_debug!(
-                "RaftKv::async_write applied_cb created for region_id: {}",
-                region_id
+            txn_debug!(
+                "RaftKv::async_write applied_cb created";
+                "region_id" => region_id, "tracker" => ?tracker
             );
             let applied_cb = must_call(
                 Box::new(move |resp: WriteResponse| {
-                    tikv_util::txn_debug!(
-                        "RaftKv::async_write applied_cb executed for region_id: {}, resp: {:?}",
-                        region_id,
-                        resp
+                    txn_debug!(
+                        "RaftKv::async_write applied_cb executed";
+                        "region_id" => region_id, "resp" => ?resp, "tracker" => ?tracker
                     );
                     fail_point!("applied_cb_return_undetermined_err", |_| {
                         applied_tx.notify(Err(kv::Error::from(Error::Undetermined(
@@ -673,7 +673,12 @@ impl ReadIndexObserver for ReplicaReadLockChecker {
             let begin_instant = Instant::now();
 
             let start_ts = request.get_start_ts().into();
-            self.concurrency_manager.update_max_ts(start_ts);
+            if let Err(e) = self
+                .concurrency_manager
+                .update_max_ts(start_ts, "read_index_observer")
+            {
+                error!("failed to update max ts: {:?}", e);
+            }
             for range in request.mut_key_ranges().iter_mut() {
                 let key_bound = |key: Vec<u8>| {
                     if key.is_empty() {
@@ -1102,9 +1107,11 @@ mod tests {
             batch: WriteData,
             subscribed: u8,
             on_applied: Option<OnAppliedCb>,
+            tracker: Option<TrackerToken>,
         ) -> Self::WriteRes {
             self.set_write_data(&batch);
-            self.base.async_write(ctx, batch, subscribed, on_applied)
+            self.base
+                .async_write(ctx, batch, subscribed, on_applied, tracker)
         }
     }
 

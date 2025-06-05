@@ -49,7 +49,7 @@ use raftstore::{
     },
 };
 use thiserror::Error;
-use tikv_kv::{write_modifies, OnAppliedCb, WriteEvent};
+use tikv_kv::{write_modifies, OnAppliedCb, TrackerToken, WriteEvent};
 use tikv_util::{
     codec::number::NumberEncoder,
     future::{paired_future_callback, paired_must_called_future_callback},
@@ -419,6 +419,7 @@ where
         batch: WriteData,
         subscribed: u8,
         on_applied: Option<OnAppliedCb>,
+        _tracker: Option<TrackerToken>,
     ) -> Self::WriteRes {
         let mut res = (|| {
             fail_point!("raftkv_async_write");
@@ -702,7 +703,12 @@ impl ReadIndexObserver for ReplicaReadLockChecker {
             let begin_instant = Instant::now();
 
             let start_ts = request.get_start_ts().into();
-            self.concurrency_manager.update_max_ts(start_ts);
+            if let Err(e) = self
+                .concurrency_manager
+                .update_max_ts(start_ts, || format!("read_index-{}", start_ts))
+            {
+                error!("failed to update max_ts in concurrency manager"; "err" => ?e);
+            }
             for range in request.mut_key_ranges().iter_mut() {
                 let key_bound = |key: Vec<u8>| {
                     if key.is_empty() {

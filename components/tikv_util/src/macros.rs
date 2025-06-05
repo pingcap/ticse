@@ -166,9 +166,10 @@ macro_rules! impl_display_as_debug {
 /// Transaction debug logging macro for jepsen-debug feature.
 /// When jepsen-debug feature is enabled, logs at info level for visibility.
 /// Otherwise, logs at debug level.
-/// 
-/// This macro supports both slog-style structured logging and standard format strings:
-/// 
+///
+/// This macro supports both slog-style structured logging and standard format
+/// strings:
+///
 /// slog style: txn_debug!("message"; "key1" => value1, "key2" => ?value2)
 /// standard style: txn_debug!("message: {}, key2: {:?}", value1, value2)
 #[macro_export]

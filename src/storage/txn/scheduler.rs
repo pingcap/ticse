@@ -711,7 +711,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         set_tls_tracker_token(task.tracker);
         txn_debug!(
             "Scheduler::execute";
-            "cid" => task.cid, "cmd" => ?task.cmd, "region_id" => task.cmd.ctx().get_region_id()
+            "cid" => task.cid, "cmd" => ?task.cmd, "region_id" => task.cmd.ctx().get_region_id(), "tracker" => ?task.tracker
         );
         let sched = self.clone();
         let pri = task.cmd.priority();
@@ -797,15 +797,15 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         StorageError: From<ER>,
     {
         let err = StorageError::from(err);
-        txn_debug!(
-            "write command finished with error";
-            "cid" => cid, "err" => ?err
-        );
         #[cfg(feature = "debug-trace-txn-tasks")]
         crate::storage::txn::debug::trace_txn_task_error(cid, &err);
 
         let tctx = self.inner.dequeue_task_context(cid);
-
+        let tracker = tctx.task.as_ref().map(|t| t.tracker);
+        txn_debug!(
+            "write command finished with error";
+            "cid" => cid, "err" => ?err, "tracker" => ?tracker
+        );
         SCHED_STAGE_COUNTER_VEC.get(tctx.tag).error.inc();
 
         let pr = ProcessResult::Failed { err };
@@ -869,7 +869,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
         txn_debug!(
             "Scheduler::on_write_finished";
-            "cid" => cid, "tag" => ?tag, "pipelined" => pipelined, 
+            "cid" => cid, "tag" => ?tag, "pipelined" => pipelined,
             "async_apply_prewrite" => async_apply_prewrite, "result" => ?result, "pr" => ?pr
         );
         drop(lock_guards);
@@ -953,6 +953,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let start_ts = lock_info.parameters.start_ts;
         let is_first_lock = lock_info.parameters.is_first_lock;
         let wait_timeout = lock_info.parameters.wait_timeout;
+
+        txn_debug!("wait for lock"; "cid" => cid, "key" => %key, "start_ts" => ?start_ts, "tracker" => ?tracker, "is_first_lock" => is_first_lock, "wait_timeout" => ?wait_timeout);
 
         let diag_ctx = DiagnosticContext {
             key: lock_info.key.to_raw().unwrap(),
@@ -1110,7 +1112,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         tag: CommandKind,
         stage: CommandStageKind,
     ) {
-        txn_debug!("early return response"; "cid" => cid);
+        txn_debug!("early return response"; "cid" => cid, "tag" => ?tag, "stage" => ?stage);
         SCHED_STAGE_COUNTER_VEC.get(tag).get(stage).inc();
         cb.execute(pr);
         // It won't release locks here until write finished.
@@ -1173,7 +1175,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     /// `ReadFinished` message back to the `Scheduler`.
     async fn process_read(self, snapshot: E::Snap, task: Task, statistics: &mut Statistics) {
         fail_point!("txn_before_process_read");
-        txn_debug!("process read cmd in worker pool"; "cid" => task.cid);
+        txn_debug!("process read cmd in worker pool"; "cid" => task.cid, "tracker" => ?task.tracker);
 
         if let Some(snap_access) = snapshot.get_kvengine_snap() {
             tikv_util::set_current_region(snap_access.get_id());
@@ -1281,7 +1283,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             // the error to the callback, and releases the latches.
             Err(err) => {
                 SCHED_STAGE_COUNTER_VEC.get(tag).prepare_write_err.inc();
-                txn_debug!("write command failed, cid: {}, err: {:?}", cid, err);
+                txn_debug!("write command failed"; "cid" => cid, "err" => ?err, "tracker" => ?tracker);
                 scheduler.finish_with_err(cid, err);
                 return;
             }
@@ -1500,7 +1502,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let mut res = unsafe {
             with_tls_engine(|e: &mut E| {
                 tikv_util::set_current_region(region_id);
-                e.async_write(&ctx, to_be_write, subscribed, Some(on_applied))
+                e.async_write(
+                    &ctx,
+                    to_be_write,
+                    subscribed,
+                    Some(on_applied),
+                    Some(tracker),
+                )
             })
         };
         drop(downgraded_guard);
