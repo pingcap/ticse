@@ -6532,6 +6532,7 @@ dependencies = [
  "fslock",
  "futures 0.3.28",
  "kvengine",
+ "kvenginepb",
  "kvproto",
  "lazy_static",
  "libc 0.2.161",

@@ -2041,6 +2041,7 @@ impl<'a> PeerMsgHandler<'a> {
                     let mut shard_meta = store.shard_meta.take().unwrap();
                     shard_meta.data_sequence = to_truncate_idx;
                     shard_meta.set_property(TERM_KEY, &term.to_le_bytes());
+                    // TODO: write diff and add apply version change to apply_change_set.
                     write_engine_meta(&mut self.ctx.raft_wb, peer_id, &shard_meta);
                     self.peer.mut_store().shard_meta = Some(shard_meta);
                     persisted_log_idx = to_truncate_idx;

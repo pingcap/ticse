@@ -20,7 +20,10 @@ use bytes::{Buf, Bytes};
 use dashmap::mapref::one::Ref;
 use engine_traits::{GetObjectOptions, ObjectStorage};
 use file_system::open_direct_file;
-use kvengine::dfs::{Dfs, S3Fs};
+use kvengine::{
+    dfs::{Dfs, S3Fs},
+    ShardMeta,
+};
 use kvproto::raft_serverpb::{self, StoreIdent};
 use protobuf::Message;
 use raft_proto::{eraftpb, eraftpb::Entry};
@@ -1168,11 +1171,50 @@ impl PeerData {
         for (key, val) in &batch.states {
             if val.is_empty() {
                 self.states.remove(key.chunk());
+            } else if key == KV_ENGINE_META_DIFF_KEY {
+                self.apply_meta_diff(val);
             } else {
                 self.states.insert(key.clone(), val.clone());
             }
         }
         truncated_blocks
+    }
+
+    fn apply_meta_diff(&mut self, val: &Bytes) {
+        let mut delta_change_sets = kvenginepb::ChangeSets::default();
+        delta_change_sets.merge_from_bytes(val).unwrap();
+        let merged_change_sets =
+            if let Some(old_change_sets_state) = self.meta.states.get(KV_ENGINE_META_DIFF_KEY) {
+                let mut change_sets = kvenginepb::ChangeSets::default();
+                change_sets.merge_from_bytes(old_change_sets_state).unwrap();
+                for cs in &delta_change_sets.change_sets {
+                    change_sets.change_sets.push(cs.clone());
+                }
+                change_sets
+            } else {
+                delta_change_sets
+            };
+        // Check if the merged_change_sets size is over threshold, merge it to meta if
+        // so.
+        if merged_change_sets.compute_size() > 1024 {
+            let shard_meta_data = self.get_state(KV_ENGINE_META_KEY).unwrap();
+            let mut shard_cs = kvenginepb::ChangeSet::default();
+            shard_cs.merge_from_bytes(shard_meta_data).unwrap();
+            let mut shard_meta = ShardMeta::new(0, &shard_cs);
+            for cs in &merged_change_sets.change_sets {
+                shard_meta.apply_change_set(cs);
+            }
+            self.states.insert(
+                Bytes::from(KV_ENGINE_META_KEY),
+                Bytes::from(shard_meta.to_change_set().write_to_bytes().unwrap()),
+            );
+            self.states.remove(KV_ENGINE_META_DIFF_KEY);
+        } else {
+            self.states.insert(
+                Bytes::from(KV_ENGINE_META_DIFF_KEY),
+                Bytes::from(merged_change_sets.write_to_bytes().unwrap()),
+            );
+        }
     }
 
     pub(crate) fn get_stats(&self) -> PeerStats {

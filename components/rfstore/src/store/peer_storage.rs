@@ -20,8 +20,8 @@ use raft_proto::{
 use raft_serverpb::RegionLocalState;
 use raftstore::store::{util, util::conf_state_from_region};
 use rfengine::{
-    self, raft_state_key, region_state_key, KV_ENGINE_META_KEY, RAFT_STATE_KEY_BYTE,
-    RAFT_TRUNCATED_STATE_KEY, REGION_META_KEY_PREFIX,
+    self, raft_state_key, region_state_key, KV_ENGINE_META_DIFF_KEY, KV_ENGINE_META_KEY,
+    RAFT_STATE_KEY_BYTE, RAFT_TRUNCATED_STATE_KEY, REGION_META_KEY_PREFIX,
 };
 use tikv_util::{box_err, debug, info};
 
@@ -698,9 +698,40 @@ pub fn write_peer_state(
     raft_wb.set_state(peer_id, region.get_id(), &key, &state_bin);
 }
 
+// write_engine_meta write the latest meta to rfengine. The
+// `KV_ENGINE_META_DIFF_KEY` will be cleared.
 pub fn write_engine_meta(raft_wb: &mut rfengine::WriteBatch, peer_id: u64, meta: &ShardMeta) {
     info!("{} write engine meta, sequence: {}", meta.tag(), meta.seq);
     raft_wb.set_state(peer_id, meta.id, KV_ENGINE_META_KEY, &meta.marshal());
+    raft_wb.set_state(peer_id, meta.id, KV_ENGINE_META_DIFF_KEY, &[]);
+}
+
+pub fn write_engine_meta_diff(
+    raft_wb: &mut rfengine::WriteBatch,
+    peer_id: u64,
+    cs: &kvenginepb::ChangeSet,
+) {
+    info!(
+        "{}:{} write engine meta diff, sequence: {}",
+        cs.shard_id, cs.shard_ver, cs.sequence
+    );
+    // Merge the meta diff states in write batch if exists.
+    let mut change_sets = kvenginepb::ChangeSets::default();
+    let diffs =
+        if let Some(diffs) = raft_wb.get_state(peer_id, cs.shard_id, KV_ENGINE_META_DIFF_KEY) {
+            change_sets.merge_from_bytes(diffs).unwrap();
+            change_sets.change_sets.push(cs.clone());
+            change_sets
+        } else {
+            change_sets.change_sets.push(cs.clone());
+            change_sets
+        };
+    raft_wb.set_state(
+        peer_id,
+        cs.shard_id,
+        KV_ENGINE_META_DIFF_KEY,
+        &diffs.write_to_bytes().unwrap(),
+    );
 }
 
 pub(crate) fn write_raft_state(
@@ -715,6 +746,8 @@ pub(crate) fn write_raft_state(
     raft_wb.set_state(peer_id, meta.id, &key, &raft_state.marshal());
 }
 
+// load_engine_meta will get the meta and merge KV_ENGINE_META_DIFF_KEY and
+// merge it to meta.
 pub fn load_engine_meta(
     raft: &rfengine::RfEngine,
     store_id: u64,
@@ -723,7 +756,15 @@ pub fn load_engine_meta(
     let shard_meta_bin = raft.get_state(peer_id, KV_ENGINE_META_KEY)?;
     let mut change_set = kvenginepb::ChangeSet::default();
     change_set.merge_from_bytes(&shard_meta_bin).unwrap();
-    Some(ShardMeta::new(store_id, &change_set))
+    let mut shard_meta = ShardMeta::new(store_id, &change_set);
+    if let Some(shard_meta_diff) = raft.get_state(peer_id, KV_ENGINE_META_DIFF_KEY) {
+        let mut change_sets = kvenginepb::ChangeSets::default();
+        change_sets.merge_from_bytes(&shard_meta_diff).unwrap();
+        for cs in &change_sets.change_sets {
+            shard_meta.apply_change_set(cs);
+        }
+    }
+    Some(shard_meta)
 }
 
 pub fn encode_snap_data(region: &metapb::Region, change_set: &kvenginepb::ChangeSet) -> Bytes {
@@ -775,12 +816,8 @@ pub fn load_raft_engine_meta(
     raft: &rfengine::RfEngine,
     peer_id: u64,
 ) -> Option<kvenginepb::ChangeSet> {
-    raft.get_state(peer_id, rfengine::KV_ENGINE_META_KEY)
-        .map(|engine_meta_val| {
-            let mut cs = kvenginepb::ChangeSet::new();
-            cs.merge_from_bytes(&engine_meta_val).unwrap();
-            cs
-        })
+    let shard_meta = load_engine_meta(raft, 0, peer_id)?;
+    Some(shard_meta.to_change_set())
 }
 
 pub fn load_peer_raft_state(

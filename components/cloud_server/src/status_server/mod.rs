@@ -51,8 +51,8 @@ use profile::*;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
 use rfengine::{
-    load_store_ident, raft_state_key, Error, RfEngine, WriteBatch, KV_ENGINE_META_KEY,
-    RAFT_TRUNCATED_STATE_KEY,
+    load_store_ident, raft_state_key, Error, RfEngine, WriteBatch, KV_ENGINE_META_DIFF_KEY,
+    KV_ENGINE_META_KEY, RAFT_TRUNCATED_STATE_KEY,
 };
 use rfstore::{
     store::{
@@ -229,6 +229,7 @@ impl StatusServer {
         props.mut_values().push(term.to_le_bytes().to_vec());
         let cs_val = cs.write_to_bytes().unwrap();
         wb.set_state(peer_id, region_id, KV_ENGINE_META_KEY, &cs_val);
+        wb.set_state(peer_id, region_id, KV_ENGINE_META_DIFF_KEY, &[]);
         Ok(cs)
     }
 
@@ -1069,16 +1070,7 @@ impl StatusServer {
             let raft_log_term = rf
                 .get_term(peer_id, origin_last_index)
                 .unwrap_or(RAFT_INIT_LOG_TERM);
-            let old_kv_engine_meta = match rf.get_state(peer_id, KV_ENGINE_META_KEY) {
-                Some(meta) => meta,
-                None => {
-                    return Ok(bad_request_resp(
-                        format!("peer {} kv engine meta not exists", peer_id).as_str(),
-                    ));
-                }
-            };
-            let mut old_cs = kvenginepb::ChangeSet::new();
-            old_cs.merge_from_bytes(&old_kv_engine_meta).unwrap();
+            let old_cs = load_raft_engine_meta(&rf, peer_id).unwrap();
             let snap = old_cs.get_snapshot();
             let inner_key_off = snap.get_inner_key_off();
             let mut properties = kvengine::Properties::new();

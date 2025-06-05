@@ -346,6 +346,11 @@ impl ShardMeta {
             self.clear_columnar();
             return;
         }
+        // NOTE: Used for shard meta persist by diff.
+        if cs.has_version_change() {
+            self.apply_version_change(cs.get_version_change());
+            return;
+        }
         if !cs.get_property_key().is_empty() {
             if cs.get_property_merge() {
                 // Now only DEL_PREFIXES_KEY is mergeable.
@@ -1068,6 +1073,14 @@ impl ShardMeta {
         self.vector_indexes.push(vec_idx)
     }
 
+    pub fn apply_version_change(&mut self, snap: &pb::Snapshot) {
+        self.base_version = snap.get_base_version();
+        self.data_sequence = snap.get_data_sequence();
+        self.ver += 1;
+        self.data_sequence = snap.get_data_sequence();
+        self.parent = Some(Box::new(self.clone()));
+    }
+
     pub fn clear_columnar(&mut self) {
         info!("{} shard_meta apply clear_columnar", self.tag());
         self.schema.clear();
@@ -1079,6 +1092,19 @@ impl ShardMeta {
                 && fm.file_type != FileType::Schema
                 && fm.file_type != FileType::VectorIndex
         });
+    }
+
+    pub fn new_version_change_pb(&self) -> pb::ChangeSet {
+        let mut cs = pb::ChangeSet::default();
+        cs.set_sequence(self.seq);
+        let snap = cs.mut_version_change();
+        snap.set_base_version(self.base_version);
+        snap.set_data_sequence(self.data_sequence);
+        snap.set_properties(self.properties.to_pb(self.id));
+        if let Some(parent) = &self.parent {
+            cs.set_parent(parent.to_change_set());
+        }
+        cs
     }
 
     fn new_snapshop_pb(&self) -> pb::Snapshot {

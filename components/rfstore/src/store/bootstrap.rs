@@ -7,7 +7,8 @@ use kvproto::{
 };
 use protobuf::{Message, RepeatedField};
 use rfengine::{
-    raft_state_key, region_state_key, KV_ENGINE_META_KEY, PREPARE_BOOTSTRAP_KEY, STORE_IDENT_KEY,
+    raft_state_key, region_state_key, KV_ENGINE_META_DIFF_KEY, KV_ENGINE_META_KEY,
+    PREPARE_BOOTSTRAP_KEY, STORE_IDENT_KEY,
 };
 use tikv_util::{box_err, store::new_peer};
 
@@ -81,6 +82,7 @@ pub fn prepare_bootstrap_cluster(engines: &Engines, region: &metapb::Region) -> 
     let change_set = initial_change_set(region.get_id(), region_version);
     let cs_bin = change_set.write_to_bytes().unwrap();
     raft_wb.set_state(peer_id, region.get_id(), KV_ENGINE_META_KEY, &cs_bin);
+    raft_wb.set_state(peer_id, region.get_id(), KV_ENGINE_META_DIFF_KEY, &[]);
     engines.raft.write(raft_wb)?;
     engines.kv.ingest(change_set, true)?;
     Ok(())
@@ -122,6 +124,7 @@ pub fn clear_prepare_bootstrap_cluster(engines: &Engines, region: &metapb::Regio
     let raft_state_key = raft_state_key(region_ver);
     wb.set_state(peer_id, region_id, raft_state_key.chunk(), &[]);
     wb.set_state(peer_id, region_id, KV_ENGINE_META_KEY, &[]);
+    wb.set_state(peer_id, region_id, KV_ENGINE_META_DIFF_KEY, &[]);
     engines.raft.write(wb)?;
     engines.kv.remove_shard(region_id);
     Ok(())
