@@ -20,7 +20,7 @@ use dashmap::mapref::entry::Entry;
 use file_system::{IoOp, IoType};
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
-use schema::schema::StorageClass;
+use schema::schema::{StorageClass, StorageClassTransitions};
 use tikv_util::{mpsc::Receiver, time::Instant};
 
 use crate::{
@@ -824,6 +824,13 @@ fn validate_table_meta_off(tag: ShardTag, id: u64, fm: &FileMeta, data: Bytes) -
         }),
         _ => Ok(data),
     }
+}
+
+#[derive(Debug, Clone)]
+pub enum PrepareFileType {
+    Normal,
+    Ia,
+    AutoIa(StorageClassTransitions),
 }
 
 struct LoadRemoteResult {
