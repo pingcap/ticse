@@ -402,21 +402,81 @@ impl Engine for RaftKv {
 
         let (tx, rx) = WriteResFeed::pair();
         if res.is_ok() {
+            let region_id = ctx.get_region_id();
             let proposed_cb = if !WriteEvent::subscribed_proposed(subscribed) {
+                #[cfg(feature = "jepsen-debug")]
+                {
+                    // Create logging-only callback when not subscribed
+                    tikv_util::txn_debug!(
+                        "RaftKv::async_write proposed_cb created (logging-only) for region_id: {}",
+                        region_id
+                    );
+                    Some(Box::new(move || {
+                        tikv_util::txn_debug!(
+                            "RaftKv::async_write proposed_cb executed (logging-only) for region_id: {}",
+                            region_id
+                        );
+                    }) as store::ExtCallback)
+                }
+                #[cfg(not(feature = "jepsen-debug"))]
                 None
             } else {
                 let tx = tx.clone();
-                Some(Box::new(move || tx.notify_proposed()) as store::ExtCallback)
+                tikv_util::txn_debug!(
+                    "RaftKv::async_write proposed_cb created for region_id: {}",
+                    region_id
+                );
+                Some(Box::new(move || {
+                    tikv_util::txn_debug!(
+                        "RaftKv::async_write proposed_cb executed for region_id: {}",
+                        region_id
+                    );
+                    tx.notify_proposed()
+                }) as store::ExtCallback)
             };
             let committed_cb = if !WriteEvent::subscribed_committed(subscribed) {
+                #[cfg(feature = "jepsen-debug")]
+                {
+                    // Create logging-only callback when not subscribed
+                    tikv_util::txn_debug!(
+                        "RaftKv::async_write committed_cb created (logging-only) for region_id: {}",
+                        region_id
+                    );
+                    Some(Box::new(move || {
+                        tikv_util::txn_debug!(
+                            "RaftKv::async_write committed_cb executed (logging-only) for region_id: {}",
+                            region_id
+                        );
+                    }) as store::ExtCallback)
+                }
+                #[cfg(not(feature = "jepsen-debug"))]
                 None
             } else {
                 let tx = tx.clone();
-                Some(Box::new(move || tx.notify_committed()) as store::ExtCallback)
+                tikv_util::txn_debug!(
+                    "RaftKv::async_write committed_cb created for region_id: {}",
+                    region_id
+                );
+                Some(Box::new(move || {
+                    tikv_util::txn_debug!(
+                        "RaftKv::async_write committed_cb executed for region_id: {}",
+                        region_id
+                    );
+                    tx.notify_committed()
+                }) as store::ExtCallback)
             };
             let applied_tx = tx.clone();
+            tikv_util::txn_debug!(
+                "RaftKv::async_write applied_cb created for region_id: {}",
+                region_id
+            );
             let applied_cb = must_call(
                 Box::new(move |resp: WriteResponse| {
+                    tikv_util::txn_debug!(
+                        "RaftKv::async_write applied_cb executed for region_id: {}, resp: {:?}",
+                        region_id,
+                        resp
+                    );
                     fail_point!("applied_cb_return_undetermined_err", |_| {
                         applied_tx.notify(Err(kv::Error::from(Error::Undetermined(
                             ASYNC_WRITE_CALLBACK_DROPPED_ERR_MSG.to_string(),
