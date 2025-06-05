@@ -38,7 +38,8 @@ use hyper::{
 };
 use kvengine::{
     dfs::{DFSConfig, FileType},
-    Shard, ShardStats, GLOBAL_SHARD_END_KEY,
+    util::new_table_create_pb,
+    IdVer, Shard, ShardStats, ShardTag, GLOBAL_SHARD_END_KEY, WRITE_CF, WRITE_CF_BOTTOM_LEVEL,
 };
 use kvproto::{coprocessor::DelegateResponse, raft_serverpb::StoreIdent};
 use online_config::OnlineConfig;
@@ -74,6 +75,7 @@ use tikv_util::{
     codec::bytes::decode_bytes,
     config::ReadableSize,
     future::paired_future_callback,
+    http::{HeaderExt, CONTENT_TYPE_PROTOBUF},
     logger::set_log_level,
     metrics::{dump, dump_to},
     spawn_anonymous_thread_with,
@@ -139,6 +141,20 @@ pub struct StatusServer {
     security_config: Arc<SecurityConfig>,
     kvengine: kvengine::Engine,
     rfengine: rfengine::RfEngine,
+}
+
+#[derive(Default, Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct SstMeta {
+    pub id: u64,
+    pub smallest: Vec<u8>,
+    pub biggest: Vec<u8>,
+    pub meta_offset: u32,
+    pub commit_ts: u64,
+    pub size: usize,
+    pub uncompressed_size: usize,
+    pub keys: usize,
 }
 
 impl StatusServer {
@@ -792,17 +808,16 @@ impl StatusServer {
         Ok(cs)
     }
 
-    async fn ingest_files(
-        req: Request<Body>,
+    async fn handle_ingest_request(
+        cs: kvenginepb::ChangeSet,
         router: RaftRouter,
         engine: kvengine::Engine,
     ) -> hyper::Result<Response<Body>> {
-        let cs = Self::get_change_set_request(req).await?;
-        let shard_id = cs.get_shard_id();
-        info!("[{}] receive ingest_files request: {:?}", shard_id, cs);
+        let tag = tag_from_cs(&engine, &cs);
+        info!("[{}] receive ingest_files request: {:?}", tag, cs);
 
         if let Err(errpb) = check_available_space(&engine) {
-            warn!("[{}] reject ingest files, low space", shard_id);
+            warn!("[{}] reject ingest files, low space", tag);
             return Ok(make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 errpb.write_to_bytes().unwrap(),
@@ -821,7 +836,7 @@ impl StatusServer {
         let res = match fut.await {
             Ok(res) => res,
             Err(e) => {
-                let err_msg = format!("{} ingest_files channel error: {:?}", shard_id, e);
+                let err_msg = format!("{} ingest_files channel error: {:?}", tag, e);
                 error!("{}", err_msg);
                 // Return "not leader" to let callers retry.
                 let mut errpb = kvproto::errorpb::Error::default();
@@ -836,7 +851,7 @@ impl StatusServer {
         if res.response.get_header().has_error() {
             error!(
                 "{} ingest_files error: {:?}",
-                shard_id,
+                tag,
                 res.response.get_header().get_error()
             );
             let err_data = res
@@ -849,6 +864,127 @@ impl StatusServer {
         } else {
             Ok(make_response(StatusCode::OK, ""))
         }
+    }
+
+    async fn ingest_files(
+        req: Request<Body>,
+        router: RaftRouter,
+        engine: kvengine::Engine,
+    ) -> hyper::Result<Response<Body>> {
+        let cs = Self::get_change_set_request(req).await?;
+        Self::handle_ingest_request(cs, router, engine).await
+    }
+
+    async fn ingest_s3(
+        req: Request<Body>,
+        router: RaftRouter,
+        engine: kvengine::Engine,
+    ) -> hyper::Result<Response<Body>> {
+        let query = req.uri().query().unwrap_or("");
+        let params: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes())
+            .into_owned()
+            .collect();
+        let cluster_id = params.get("cluster_id").and_then(|v| v.parse::<u64>().ok());
+
+        let region_id = params.get("region_id").and_then(|v| v.parse::<u64>().ok());
+        let epoch_version = params
+            .get("epoch_version")
+            .and_then(|v| v.parse::<u64>().ok());
+
+        if cluster_id.is_none() || region_id.is_none() || epoch_version.is_none() {
+            let mut err = kvproto::errorpb::Error::default();
+            err.set_message("missing required parameter".to_string());
+            return Ok(Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(Body::from(err.write_to_bytes().unwrap()))
+                .unwrap());
+        }
+
+        // TODO: check cluster id
+        // if cluster_id.unwrap() != store_ident.cluster_id {
+        //     let mut err = kvproto::errorpb::Error::default();
+        //     err.set_message(format!(
+        //         "cluster id mismatch, expect {}, got {}",
+        //         self.store_ident.cluster_id,
+        //         cluster_id.unwrap()
+        //     ));
+        //     let mut buf = Vec::new();
+        //     err.encode(&mut buf).unwrap();
+        //     return Ok(Response::builder()
+        //         .status(StatusCode::BAD_REQUEST)
+        //         .body(Body::from(buf))
+        //         .unwrap());
+        // }
+
+        let body = match hyper::body::to_bytes(req.into_body()).await {
+            Ok(body) => body,
+            Err(e) => {
+                let mut err = kvproto::errorpb::Error::default();
+                err.set_message(format!("failed to read request body: {}", e));
+                return Ok(Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Body::from(err.write_to_bytes().unwrap()))
+                    .unwrap());
+            }
+        };
+
+        // Assuming SstMeta is a struct that can be deserialized from JSON.
+        let sst_meta: SstMeta = match serde_json::from_slice(&body) {
+            Ok(meta) => meta,
+            Err(e) => {
+                let mut err = kvproto::errorpb::Error::default();
+                err.set_message(format!("failed to deserialize SstMeta from body: {}", e));
+                return Ok(Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Body::from(err.write_to_bytes().unwrap()))
+                    .unwrap());
+            }
+        };
+        // Check s3 file exist
+        let file_exists = match engine
+            .core
+            .fs
+            .exists(sst_meta.id, kvengine::dfs::Options::default())
+            .await
+        {
+            Ok(exists) => exists,
+            Err(e) => {
+                let mut err = kvproto::errorpb::Error::default();
+                err.set_message(format!("failed to check s3 file existence: {}", e));
+                return Ok(Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Body::from(err.write_to_bytes().unwrap()))
+                    .unwrap());
+            }
+        };
+        if !file_exists {
+            let mut err = kvproto::errorpb::Error::default();
+            err.set_message(format!("file id {} not found in s3", sst_meta.id));
+            return Ok(Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Body::from(err.write_to_bytes().unwrap()))
+                .unwrap());
+        }
+
+        // Construct ChangeSet
+        let mut cs = kvenginepb::ChangeSet::default();
+        cs.set_shard_id(region_id.unwrap());
+        cs.set_shard_ver(epoch_version.unwrap());
+        let ingest_files = cs.mut_ingest_files();
+        ingest_files.set_max_ts(sst_meta.commit_ts);
+
+        // Don't set INGEST_ID_KEY property to indicate that it's from load data.
+        let table_create = new_table_create_pb(
+            sst_meta.id,
+            WRITE_CF_BOTTOM_LEVEL, // TODO: get ingest level instead of
+            WRITE_CF as i32,
+            sst_meta.smallest.clone(),
+            sst_meta.biggest.clone(),
+            sst_meta.meta_offset,
+        );
+        ingest_files.mut_table_creates().push(table_create);
+
+        Self::handle_ingest_request(cs, router, engine).await
     }
 
     async fn dump_rfengine_stats(
@@ -1241,10 +1377,12 @@ impl StatusServer {
         FileType,
         u64,         // start_off
         Option<u64>, // end_off
+        bool,        // check_exists_only
     ) {
         let mut file_type: Option<FileType> = None;
         let mut start_off: Option<u64> = None;
         let mut end_off: Option<u64> = None;
+        let mut check_exists_only: Option<bool> = None;
         if let Some(query) = req.uri().query() {
             let query_pairs: HashMap<_, _> =
                 url::form_urlencoded::parse(query.as_bytes()).collect();
@@ -1257,11 +1395,15 @@ impl StatusServer {
             end_off = query_pairs
                 .get("end_off")
                 .and_then(|s| s.parse::<u64>().ok());
+            check_exists_only = query_pairs
+                .get("check_exists_only")
+                .and_then(|s| s.parse::<bool>().ok());
         }
         (
             file_type.unwrap_or(FileType::Sst),
             start_off.unwrap_or_default(),
             end_off,
+            check_exists_only.unwrap_or(false),
         )
     }
 
@@ -1274,7 +1416,35 @@ impl StatusServer {
             return Ok(make_response(StatusCode::BAD_REQUEST, "invalid file id"));
         }
         let id = id_opt.unwrap();
-        let (file_type, start_off, end_off) = Self::get_dfs_read_args(&req);
+        let (file_type, start_off, end_off, check_exists_only) = Self::get_dfs_read_args(&req);
+
+        if check_exists_only {
+            let (callback, future) = paired_future_callback();
+            spawn_anonymous_thread_with!(move || {
+                let res = match file_type {
+                    FileType::TxnChunk => engine
+                        .get_txn_chunk_manager()
+                        .read_local_chunk(id)
+                        .map(|_| ()),
+                    _ => engine.open_local_file(id, file_type).map(|_| ()),
+                };
+                callback(res)
+            });
+            let res = future.await.unwrap();
+            return Ok(match res {
+                Ok(_) => make_response(StatusCode::OK, ""),
+                Err(kvengine::Error::Io { err, .. })
+                    if err.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    make_response(StatusCode::NOT_FOUND, "")
+                }
+                Err(_) => make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Error checking file existence",
+                ),
+            });
+        }
+
         let (callback, future) = paired_future_callback();
         spawn_anonymous_thread_with!(move || {
             let res = match file_type {
@@ -1353,6 +1523,7 @@ impl StatusServer {
     async fn backup_rfengine(
         req: Request<Body>,
         engine: rfengine::RfEngine,
+        kvengine: kvengine::Engine,
         dfs_conf: DFSConfig,
     ) -> hyper::Result<Response<Body>> {
         let body = hyper::body::to_bytes(req.into_body()).await?;
@@ -1401,8 +1572,9 @@ impl StatusServer {
         engine.backup(task);
         Ok(match future.await {
             Ok(resp) => match resp {
-                Ok(meta) => {
+                Ok(mut meta) => {
                     info!("{}: backup finished", meta.store_id);
+                    estimate_backup_size_by(&kvengine, meta.mut_keyspace_size());
                     Response::builder()
                         .body(Body::from(meta.write_to_bytes().unwrap()))
                         .unwrap()
@@ -1476,9 +1648,20 @@ impl StatusServer {
         router: RaftRouter,
         engine: kvengine::Engine,
     ) -> hyper::Result<Response<Body>> {
+        let accept_pb = req.headers().is_accept_protobuf();
         let req = Self::get_restore_shard_request(req).await?;
+        let tag = tag_from_cs(&engine, &req.cs);
         let shard_id = req.cs.get_shard_id();
-        debug!("[{}] receive restore_shard request: {:?}", shard_id, req);
+        debug!("[{}] receive restore_shard request: {:?}", tag, req);
+
+        if let Err(errpb) = check_available_space(&engine) {
+            warn!("[{}] reject restore shard, low space", tag; "err" => ?errpb);
+            return Ok(make_errpb_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &errpb,
+                accept_pb,
+            ));
+        }
 
         let (cb, fut) = paired_future_callback();
         let callback = Callback::write(Box::new(move |res| {
@@ -1503,16 +1686,13 @@ impl StatusServer {
         if res.response.get_header().has_error() {
             error!(
                 "{} restore_shard error: {:?}",
-                shard_id,
+                tag,
                 res.response.get_header().get_error()
             );
-            Ok(make_response(
+            Ok(make_errpb_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                res.response
-                    .get_header()
-                    .get_error()
-                    .get_message()
-                    .to_string(),
+                res.response.get_header().get_error(),
+                accept_pb,
             ))
         } else {
             let stat = engine.get_shard_stat(shard_id);
@@ -2003,6 +2183,7 @@ impl StatusServer {
                                 Self::backup_rfengine(
                                     req,
                                     rfengine,
+                                    engine,
                                     cfg_controller.get_current().dfs.clone(),
                                 )
                                 .await
@@ -2015,6 +2196,9 @@ impl StatusServer {
                             }
                             (Method::POST, path) if path.starts_with("/ingest_files") => {
                                 Self::ingest_files(req, router, engine).await
+                            }
+                            (Method::POST, path) if path.starts_with("/ingest_s3") => {
+                                Self::ingest_s3(req, router, engine).await
                             }
                             (Method::POST, path) if path.starts_with("/unsafe_recover") => {
                                 Self::unsafe_recover(req, rfengine, engine).await
@@ -2341,6 +2525,22 @@ where
         .unwrap()
 }
 
+fn make_errpb_response(
+    status_code: StatusCode,
+    errpb: &kvproto::errorpb::Error,
+    accept_pb: bool,
+) -> Response<Body> {
+    if !accept_pb {
+        make_response(status_code, errpb.get_message().to_string())
+    } else {
+        Response::builder()
+            .status(status_code)
+            .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+            .body(errpb.write_to_bytes().unwrap().into())
+            .unwrap()
+    }
+}
+
 fn check_available_space(
     engine: &kvengine::Engine,
 ) -> std::result::Result<(), kvproto::errorpb::Error> {
@@ -2381,4 +2581,21 @@ pub struct TruncateTsConfig {
     pub cluster_id: u64,
     pub ts: u64,
     pub range: Option<(Vec<u8>, Vec<u8>)>, // None means apply to all keyspaces.
+}
+
+fn estimate_backup_size_by(
+    engine: &kvengine::Engine,
+    result: &mut std::collections::HashMap<u32, rfenginepb::BackupSize>,
+) {
+    for shard in engine.shards() {
+        let size = result.entry(shard.keyspace_id).or_default();
+        size.size += shard.get_estimated_size();
+    }
+}
+
+fn tag_from_cs(engine: &kvengine::Engine, cs: &kvenginepb::ChangeSet) -> ShardTag {
+    ShardTag::new(
+        engine.get_engine_id(),
+        IdVer::new(cs.shard_id, cs.shard_ver),
+    )
 }

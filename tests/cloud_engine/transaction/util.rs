@@ -575,13 +575,14 @@ fn execute_single_operation(
             let target_key = key.as_deref().unwrap_or(default_key);
             let resp = client.kv_check_txn_status(
                 target_key,
-                lock_ts.into_inner(),
-                caller_start_ts.into_inner(),
-                current_ts.into_inner(),
+                *lock_ts,
+                *caller_start_ts,
+                *current_ts,
                 false,
                 false,
                 true,
                 false,
+                true,
             );
             info!("check_txn_status resp: {:?}", resp);
             match resp {

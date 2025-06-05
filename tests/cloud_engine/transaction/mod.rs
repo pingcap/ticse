@@ -2,13 +2,14 @@
 
 #[macro_use]
 mod util;
+mod check_txn_status;
 mod commit;
-mod txn;
 mod helper;
 mod ia;
 mod optimistic_2pc;
 mod pessimistic;
 mod resolve_lock;
+mod txn;
 mod txn_file;
 
 use bytes::Bytes;

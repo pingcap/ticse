@@ -56,8 +56,6 @@ use super::*;
 pub const INIT_EPOCH_CONF_VER: u64 = 1;
 pub const INIT_EPOCH_VER: u64 = 1;
 
-const LEADER_CHANGE_RETRY: usize = 10; // Ref: pd_client::LEADER_CHANGE_RETRY.
-
 struct Store {
     store: metapb::Store,
     region_ids: HashSet<u64>,
@@ -516,17 +514,25 @@ impl PdCluster {
 
     fn get_store(&self, store_id: u64) -> Result<metapb::Store> {
         match self.stores.get(&store_id) {
-            Some(s) if s.store.get_id() != 0 => Ok(s.store.clone()),
+            Some(s) if s.store.get_id() != 0 => {
+                if s.store.state != metapb::StoreState::Tombstone {
+                    Ok(s.store.clone())
+                } else {
+                    Err(Error::StoreTombstone(format!("{:?}", s.store)))
+                }
+            }
             _ => Err(box_err!("store {} not found", store_id)),
         }
     }
 
-    fn get_all_stores(&self) -> Result<Vec<metapb::Store>> {
+    fn get_all_stores(&self, exclude_tombstone: bool) -> Result<Vec<metapb::Store>> {
         Ok(self
             .stores
             .values()
             .filter_map(|s| {
-                if s.store.get_id() != 0 {
+                if s.store.get_id() != 0
+                    && (!exclude_tombstone || s.store.state != metapb::StoreState::Tombstone)
+                {
                     Some(s.store.clone())
                 } else {
                     None
@@ -1543,9 +1549,11 @@ impl PdClient for TestPdClient {
         Ok(cluster.replication_status.clone())
     }
 
-    fn get_all_stores(&self, _exclude_tombstone: bool) -> Result<Vec<metapb::Store>> {
+    fn get_all_stores(&self, exclude_tombstone: bool) -> Result<Vec<metapb::Store>> {
         self.check_bootstrap()?;
-        self.cluster.rl().get_all_stores()
+
+        fail::fail_point!("test_pd::get_all_stores");
+        self.cluster.rl().get_all_stores(exclude_tombstone)
     }
 
     fn get_store(&self, store_id: u64) -> Result<metapb::Store> {
@@ -1796,10 +1804,17 @@ impl PdClient for TestPdClient {
         Box::pin(ok(resp))
     }
 
-    // The number of returned region_ids would be less then number of keys.
+    // The number of returned region_ids would be less than number of keys.
     // Since split_regions is not an atomic operation, a latter splitted region
-    // would has the same region id with a former one.
-    fn split_regions(&self, keys: Vec<Vec<u8>>) -> BoxFuture<'_, Result<Vec<u64>>> {
+    // would have the same region id with a former one.
+    // Ref: https://github.com/tidbcloud/pd-cse/blob/release-8.1-keyspace/pkg/schedule/splitter/region_splitter.go
+    fn split_regions_opt(
+        &self,
+        keys: Vec<Vec<u8>>,
+        _request_timeout: Duration,
+        retry_limit: usize,
+    ) -> BoxFuture<'_, Result<(Vec<u64>, u64)>> {
+        let total_keys = keys.len();
         let mut keys_set: HashSet<Vec<u8>> = HashSet::from_iter(keys);
         let mut region_ids: HashSet<u64> = HashSet::default();
 
@@ -1807,7 +1822,7 @@ impl PdClient for TestPdClient {
         let start = Instant::now_coarse();
         let mut retry = 0;
         Box::pin(async move {
-            while !keys_set.is_empty() && retry < LEADER_CHANGE_RETRY {
+            while !keys_set.is_empty() && retry < retry_limit {
                 retry += 1;
                 let mut region_map: HashMap<
                     u64, // region_id
@@ -1842,14 +1857,15 @@ impl PdClient for TestPdClient {
             }
 
             if !keys_set.is_empty() {
-                return Err(box_err!(
-                    "split_regions timeout, rest of keys: {:?}, elapsed: {:?}",
+                warn!(
+                    "split_regions not finished, rest of keys: {:?}, elapsed: {:?}",
                     keys_set,
                     start.saturating_elapsed()
-                ));
+                );
             }
 
-            Ok(region_ids.into_iter().collect())
+            let finished_percent = 100 - keys_set.len() * 100 / total_keys;
+            Ok((region_ids.into_iter().collect(), finished_percent as u64))
         })
     }
 
@@ -2193,6 +2209,11 @@ impl PdClientExt for TestPdClient {
             policy: Arc::new(RwLock::new(SchedulePolicy::Repeat(5))),
         };
         self.schedule_operator(from, op);
+    }
+
+    fn must_add_peer(&self, region_id: u64, peer: metapb::Peer) {
+        self.add_peer(region_id, peer.clone());
+        self.must_have_peer(region_id, peer);
     }
 }
 

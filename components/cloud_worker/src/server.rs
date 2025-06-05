@@ -22,7 +22,7 @@ use kvengine::{
     dfs::{CacheFs, S3Fs},
     table::{columnar::SchemaFile, sstable::BlockCache, ChecksumType},
     txn_chunk_manager::TxnChunkManager,
-    SnapAccess,
+    CompactionRequest, SnapAccess,
 };
 use pd_client::PdClient;
 use prometheus::TEXT_FORMAT;
@@ -38,7 +38,9 @@ use tikv::{
 };
 use tikv_util::{
     deadline::Deadline,
-    error, info,
+    defer, error,
+    http::{HeaderExt, CONTENT_TYPE_PROTOBUF},
+    info,
     memory::MemoryLimiter,
     metrics::{dump, dump_to},
     quota_limiter::QuotaLimiter,
@@ -47,16 +49,19 @@ use tikv_util::{
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
-    common::{is_accept_protobuf, CONTENT_TYPE_PROTOBUF},
     load_data::{self, LoadDataManager},
     metrics::*,
     native_br::{self, NativeBrManager},
     txn_chunk,
     txn_chunk::TxnChunkHandler,
     worker_limiter::WorkerLimiter,
+    write_sst,
+    write_sst::WriteSstManager,
 };
 
 pub(crate) struct Context {
+    pub cluster_id: u64,
+    pub block_size: usize,
     pub compression_lvl: i32,
     pub checksum_type: ChecksumType,
     pub thread_pool: tokio::runtime::Handle,
@@ -71,11 +76,13 @@ pub(crate) struct Context {
     pub quota_limiter: Arc<QuotaLimiter>,
     pub block_cache: BlockCache,
     pub schema_files: Option<Arc<DashMap<u64, SchemaFile>>>,
-    pub worker_limiter: WorkerLimiter,
+    pub coprocessor_limiter: WorkerLimiter,
+    pub compaction_limiter: WorkerLimiter,
     pub memory_limiter: MemoryLimiter,
     pub txn_chunk_manager: TxnChunkManager,
     pub ia_ctx: IaCtx,
     pub read_columnar: bool,
+    pub write_sst_manager: WriteSstManager,
 }
 
 impl Context {
@@ -134,28 +141,7 @@ where
                             .status(200)
                             .body(hyper::Body::from("ok"))
                             .unwrap()),
-                        "/compact" => {
-                            let ob_start = Instant::now_coarse();
-
-                            let allocator = Arc::new(PdIdAllocator::new(ctx.pd.clone()));
-                            let resp = kvengine::handle_remote_compaction(
-                                ctx.thread_pool.clone(),
-                                ctx.s3fs.clone(),
-                                req,
-                                ctx.compression_lvl,
-                                ctx.checksum_type,
-                                allocator,
-                                ctx.master_key.clone(),
-                                ctx.memory_limiter.clone(),
-                            )
-                            .await;
-
-                            if resp.is_ok() && resp.as_ref().unwrap().status().is_success() {
-                                REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM
-                                    .observe(ob_start.saturating_elapsed().as_secs_f64());
-                            }
-                            resp
-                        }
+                        "/compact" => handle_compaction(ctx, req).await,
                         path if path.starts_with("/cdc") => {
                             replication_worker::handle_cdc_request(
                                 ctx.replication_scheduler.as_ref(),
@@ -192,6 +178,7 @@ where
                             handle_restore_keyspace(ctx, req).await
                         }
                         "/txn_chunk" => handle_txn_chunk(ctx, req).await,
+                        "/write_sst" => handle_write_sst(ctx, req).await,
                         _ => Ok(hyper::Response::builder()
                             .status(404)
                             .body(hyper::Body::from("Not Found"))
@@ -217,6 +204,84 @@ where
             panic!("spawn and await failed: {:?}", err);
         }
     }
+}
+
+async fn handle_compaction(
+    ctx: Arc<Context>,
+    req: Request<Body>,
+) -> hyper::Result<hyper::Response<Body>> {
+    // Parse the request body to get the compaction request.
+    let body_bytes = hyper::body::to_bytes(req.into_body()).await?;
+    let result: Result<CompactionRequest, _> = serde_json::from_slice(&body_bytes);
+    if let Err(err) = &result {
+        let err_str = err.to_string();
+        return Ok(hyper::Response::builder()
+            .status(http::StatusCode::BAD_REQUEST)
+            .body(err_str.into())
+            .unwrap());
+    }
+    let comp_req = result.unwrap();
+
+    let keyspace_id = 0; // Keyspace is not supported yet.
+    // Try to acquire a permit with timeout
+    let timeout = ctx.compaction_limiter.wait_timeout();
+    let res =
+        tokio::time::timeout(timeout, ctx.compaction_limiter.acquire_permit(keyspace_id)).await;
+
+    match res {
+        Ok(Some(_permit)) => handle_compaction_internal(ctx, comp_req).await,
+        Ok(None) => {
+            // Queue is full
+            REMOTE_COMPACT_FAILED_REQUESTS_COUNTER_VEC.queue_full.inc();
+            Ok(hyper::Response::builder()
+                .status(http::StatusCode::SERVICE_UNAVAILABLE)
+                .body(hyper::Body::from("compaction request wait queue is full"))
+                .unwrap())
+        }
+        Err(_) => {
+            // Timeout
+            REMOTE_COMPACT_FAILED_REQUESTS_COUNTER_VEC
+                .wait_timeout
+                .inc();
+            Ok(hyper::Response::builder()
+                .status(http::StatusCode::SERVICE_UNAVAILABLE)
+                .body(hyper::Body::from("wait permit timeout"))
+                .unwrap())
+        }
+    }
+}
+
+// Extract common compaction processing logic into a separate function
+async fn handle_compaction_internal(
+    ctx: Arc<Context>,
+    comp_req: CompactionRequest,
+) -> hyper::Result<hyper::Response<Body>> {
+    REMOTE_COMPACT_PROCESSING_REQUESTS_COUNTER.inc();
+    defer! {
+        REMOTE_COMPACT_PROCESSING_REQUESTS_COUNTER.dec()
+    }
+
+    let handle_start = Instant::now_coarse();
+    let allocator = Arc::new(PdIdAllocator::new(ctx.pd.clone()));
+    let resp = kvengine::handle_remote_compaction(
+        ctx.thread_pool.clone(),
+        ctx.s3fs.clone(),
+        comp_req,
+        ctx.compression_lvl,
+        ctx.checksum_type,
+        allocator,
+        ctx.master_key.clone(),
+        ctx.memory_limiter.clone(),
+    )
+    .await;
+
+    if resp.is_ok() && resp.as_ref().unwrap().status().is_success() {
+        // Record processing time histogram
+        REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM
+            .observe(handle_start.saturating_elapsed().as_secs_f64());
+    }
+
+    resp
 }
 
 async fn handle_coprocessor(
@@ -261,6 +326,17 @@ async fn handle_txn_chunk(
     .await
 }
 
+async fn handle_write_sst(
+    ctx: Arc<Context>,
+    req: hyper::Request<hyper::Body>,
+) -> hyper::Result<hyper::Response<hyper::Body>> {
+    spawn_and_await(
+        ctx.thread_pool.clone(),
+        write_sst::handle_write_sst(ctx, req),
+    )
+    .await
+}
+
 // Debug API to sleep for 60 seconds
 #[cfg(debug_assertions)]
 async fn handle_sleep(_ctx: Arc<Context>) -> hyper::Result<hyper::Response<hyper::Body>> {
@@ -279,7 +355,7 @@ async fn handle_remote_coprocessor(
     ctx: Arc<Context>,
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
-    let accept_pb = is_accept_protobuf(req.headers());
+    let accept_pb = req.headers().is_accept_protobuf();
     let req_body = hyper::body::to_bytes(req.into_body()).await?;
     let decode_res = decode_remote_cop_request(req_body.chunk());
     if let Err(err) = decode_res {
@@ -302,7 +378,8 @@ async fn handle_remote_coprocessor(
     }
     let deadline = Deadline::from_now(timeout);
 
-    let res = tokio::time::timeout(timeout, ctx.worker_limiter.acquire_permit(keyspace_id)).await;
+    let res =
+        tokio::time::timeout(timeout, ctx.coprocessor_limiter.acquire_permit(keyspace_id)).await;
     if res.is_err() {
         info!(
             "wait permit timeout";

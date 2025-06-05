@@ -394,7 +394,7 @@ impl ClusterClient {
         gen_key: F,
         gen_val: G,
         options: MutateOptions,
-    ) -> Result<u64 /* commit_ts */>
+    ) -> Result<u64 /* commit_ts or start_ts when NoCommit */>
     where
         R: IntoIterator<Item = usize>,
         F: Fn(usize) -> Vec<u8>,
@@ -441,7 +441,7 @@ impl ClusterClient {
 
         match options.commit_action {
             CommitAction::NoCommit => {
-                return Ok(0);
+                return Ok(start_ts.into_inner());
             }
             commit_action => {
                 self.kv_commit_ext(txn_muts, start_ts, commit_ts, commit_action)?;
@@ -587,7 +587,15 @@ impl ClusterClient {
                 .new_rpc_ctx(region_id, &pk)
                 .filter(|x| x.get_region_epoch().get_version() == id_ver.ver());
             if ctx.is_none() {
-                return self.kv_prewrite_with_retry(pk, secondary_keys, muts, ts);
+                return self.kv_prewrite_with_retry_opt(
+                    pk,
+                    secondary_keys,
+                    muts,
+                    ts,
+                    resolve_locks,
+                    ttl,
+                    for_update_ts,
+                );
             }
             let ctx = ctx.unwrap();
             let tag = Self::tag_from_ctx(&ctx);
@@ -635,7 +643,15 @@ impl ClusterClient {
                     continue;
                 }
                 if self.handle_region_epoch_not_match_or_not_found(&region_err) {
-                    return self.kv_prewrite_with_retry(pk, secondary_keys, muts, ts);
+                    return self.kv_prewrite_with_retry_opt(
+                        pk,
+                        secondary_keys,
+                        muts,
+                        ts,
+                        resolve_locks,
+                        ttl,
+                        for_update_ts,
+                    );
                 }
                 error!("{} unexpected error {:?}", tag, region_err);
                 return Err(Error::RegionError(region_err));
@@ -905,13 +921,14 @@ impl ClusterClient {
     pub fn kv_check_txn_status(
         &mut self,
         primary_key: &[u8],
-        lock_ts: u64,
-        caller_start_ts: u64,
-        current_ts: u64,
+        lock_ts: TimeStamp,
+        caller_start_ts: TimeStamp,
+        current_ts: TimeStamp,
         rollback_if_not_exist: bool,
         force_sync_commit: bool,
         resolving_pessimistic_lock: bool,
         is_txn_file: bool,
+        verify_is_primary: bool,
     ) -> Result<kvrpcpb::CheckTxnStatusResponse> {
         let stat_time = Instant::now();
         let timeout = Duration::from_secs(5);
@@ -925,14 +942,14 @@ impl ClusterClient {
             let mut req = kvrpcpb::CheckTxnStatusRequest::default();
             req.set_context(ctx);
             req.set_primary_key(primary_key.to_vec());
-            req.set_lock_ts(lock_ts);
-            req.set_caller_start_ts(caller_start_ts);
-            req.set_current_ts(current_ts);
+            req.set_lock_ts(lock_ts.into_inner());
+            req.set_caller_start_ts(caller_start_ts.into_inner());
+            req.set_current_ts(current_ts.into_inner());
             req.set_rollback_if_not_exist(rollback_if_not_exist);
             req.set_force_sync_commit(force_sync_commit);
             req.set_resolving_pessimistic_lock(resolving_pessimistic_lock);
             req.set_is_txn_file(is_txn_file);
-            // TODO: req.set_verify_is_primary
+            req.set_verify_is_primary(verify_is_primary);
             let result = client.kv_check_txn_status(&req);
             if result.is_err() {
                 last_err = Some(box_err!(

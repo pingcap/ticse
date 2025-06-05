@@ -36,6 +36,8 @@ fn test_node_merge_with_slow_learner() {
     let r1 = cluster.run_conf_change();
     let pd_client = Arc::clone(&cluster.pd_client);
     pd_client.must_add_peer(r1, new_learner_peer(2, 2));
+    cluster.must_put(b"k1", b"v0");
+    must_get_equal(&cluster.get_engine(2), r1, b"k1", b"v0");
 
     // Split the region.
     let pd_client = Arc::clone(&cluster.pd_client);
@@ -867,6 +869,10 @@ fn test_merge_isolated_stale_learner() {
     pd_client.must_remove_peer(left.get_id(), new_learner_peer(2, 2));
 
     pd_client.must_merge(right.get_id(), left.get_id());
+
+    // Ensure all other peers are already flushed and ready for split.
+    cluster.must_put(b"k1", b"v11");
+    must_get_equal(&cluster.get_engine(1), left.id, b"k1", b"v11");
 
     region = pd_client.get_region(b"k1").unwrap();
     cluster.must_split(&region, split_k2.as_encoded());

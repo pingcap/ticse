@@ -267,13 +267,14 @@ impl LockResolver {
         let is_txn_file = lock.map_or(false, |l| l.is_txn_file);
         let mut resp = self.cluster_client.kv_check_txn_status(
             primary,
-            txn_id,
-            caller_start_ts,
-            current_ts,
+            txn_id.into(),
+            caller_start_ts.into(),
+            current_ts.into(),
             rollback_if_not_exist,
             false,
             resolving_pessimistic_lock,
             is_txn_file,
+            true,
         )?;
         if resp.has_error() {
             let mut key_err = resp.take_error();
