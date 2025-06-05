@@ -2086,24 +2086,9 @@ impl ClusterClient {
                 for_update_ts,
                 wait_timeout,
             ) {
-                Ok(resp) => {
-                    all_results.extend(resp.get_results().iter().cloned());
-                    all_key_errors.extend(resp.get_errors().iter().cloned());
-                }
-                Err(Error::RegionError(region_err)) => {
-                    if self.handle_region_epoch_not_match_or_not_found(&region_err) {
-                        error!(
-                            "Pessimistic lock for region {:?} failed due to epoch/not_found: {:?}",
-                            id_ver, region_err
-                        );
-                        return Err(Error::RegionError(region_err));
-                    } else {
-                        error!(
-                            "Pessimistic lock for region {:?} failed with unhandled region error: {:?}",
-                            id_ver, region_err
-                        );
-                        return Err(Error::RegionError(region_err));
-                    }
+                Ok((results, key_errors)) => {
+                    all_results.extend(results);
+                    all_key_errors.extend(key_errors);
                 }
                 Err(e) => {
                     error!(
@@ -2127,7 +2112,10 @@ impl ClusterClient {
         lock_ttl: u64,
         for_update_ts: TimeStamp,
         wait_timeout: Option<i64>,
-    ) -> Result<kvrpcpb::PessimisticLockResponse> {
+    ) -> Result<(
+        Vec<kvrpcpb::PessimisticLockKeyResult>,
+        Vec<kvrpcpb::KeyError>,
+    )> {
         let region_id = id_ver.id();
         let mut last_err: Option<Error> = None;
         let start_time = Instant::now();
@@ -2180,11 +2168,22 @@ impl ClusterClient {
                             continue;
                         }
                         if self.handle_region_epoch_not_match_or_not_found(&region_err) {
-                            return Err(Error::RegionError(region_err));
+                            let keys = mutations_in_region
+                                .into_iter()
+                                .map(|m| m.get_key().to_vec().into())
+                                .collect();
+                            return self.kv_pessimistic_lock(
+                                primary_key.clone(),
+                                keys,
+                                start_ts,
+                                lock_ttl,
+                                for_update_ts,
+                                wait_timeout,
+                            );
                         }
                         return Err(Error::RegionError(region_err));
                     }
-                    return Ok(resp);
+                    return Ok((resp.get_results().to_vec(), resp.get_errors().to_vec()));
                 }
                 Err(err) => {
                     error!("{} pessimistic_lock grpc error: {:?}", tag, err);
