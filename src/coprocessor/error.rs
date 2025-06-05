@@ -36,6 +36,9 @@ pub enum Error {
     RemoteServiceUnavailable(String),
 
     #[error("{0}")]
+    InvalidMaxTsUpdate(#[from] concurrency_manager::InvalidMaxTsUpdate),
+
+    #[error("{0}")]
     Other(String),
 }
 
@@ -140,9 +143,13 @@ impl ErrorCodeExt for Error {
             Error::MaxPendingTasksExceeded => error_code::coprocessor::MAX_PENDING_TASKS_EXCEEDED,
             Error::OverloadProtection(_) => error_code::coprocessor::OVERLOAD_PROTECTION,
             Error::RemoteNetwork(_) => error_code::coprocessor::REMOTE_NETWORK,
+<<<<<<< HEAD
             Error::RemoteServiceUnavailable(_) => {
                 error_code::coprocessor::REMOTE_SERVICE_UNAVAILABLE
             }
+=======
+            Error::InvalidMaxTsUpdate(_) => error_code::coprocessor::INVALID_MAX_TS_UPDATE,
+>>>>>>> 24068eca74 (concurrency_manager: cherry pick max-ts checker from tikv (#2771))
             Error::Other(_) => error_code::UNKNOWN,
         }
     }

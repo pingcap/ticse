@@ -29,6 +29,7 @@ use tikv::{
     },
     storage::config::{
         BlockCacheConfig, Config as StorageConfig, FlowControlConfig, IoRateLimitConfig,
+        MaxTsConfig,
     },
 };
 use tikv_util::config::{AbsoluteOrPercentSize, LogFormat, ReadableDuration, ReadableSize};
@@ -706,7 +707,15 @@ fn test_serde_custom_tikv_config() {
         },
         background_error_recovery_window: ReadableDuration::hours(1),
         low_space_threshold: AbsoluteOrPercentSize::Percent(10.),
+<<<<<<< HEAD
         scheduler_background_worker_pool_size: 1,
+=======
+        max_ts: MaxTsConfig {
+            max_drift: ReadableDuration::secs(333),
+            cache_sync_interval: ReadableDuration::secs(44),
+            action_on_invalid_update: "error".to_owned(),
+        },
+>>>>>>> 24068eca74 (concurrency_manager: cherry pick max-ts checker from tikv (#2771))
     };
     value.coprocessor = CopConfig {
         split_region_on_table: false,
