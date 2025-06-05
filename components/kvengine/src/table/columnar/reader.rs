@@ -1885,8 +1885,6 @@ impl ColumnarReader for VectorDistanceReader {
             -2000,
             "column id of the last position is not equal to -2000"
         );
-        // dis_column_info.set_column_id(-2000);
-        // dis_column_info.set_tp(4); // FieldTypeTp::Float
         let mut dis_column = ColumnBuffer::new_from_col_info(&dis_column_info);
 
         let num_rows = block.columns[vec_col_index].length();
@@ -1915,13 +1913,11 @@ impl ColumnarReader for VectorDistanceReader {
                 .collect();
             let vec = VectorFloat32Ref::from_f32(&floats);
 
-            let distance: f32 = match self.helper.distance_metric {
-                tipb::VectorDistanceMetric::Cosine => vec.cosine_distance(ref_vec).unwrap() as f32,
-                tipb::VectorDistanceMetric::L1 => vec.l1_distance(ref_vec).unwrap() as f32,
-                tipb::VectorDistanceMetric::L2 => vec.l2_distance(ref_vec).unwrap() as f32,
-                tipb::VectorDistanceMetric::InnerProduct => {
-                    vec.inner_product(ref_vec).unwrap() as f32
-                }
+            let distance: f64 = match self.helper.distance_metric {
+                tipb::VectorDistanceMetric::Cosine => vec.cosine_distance(ref_vec).unwrap(),
+                tipb::VectorDistanceMetric::L1 => vec.l1_distance(ref_vec).unwrap(),
+                tipb::VectorDistanceMetric::L2 => vec.l2_distance(ref_vec).unwrap(),
+                tipb::VectorDistanceMetric::InnerProduct => vec.inner_product(ref_vec).unwrap(),
                 _ => {
                     return Err(table::Error::Other(String::from(
                         "Unsupport vector index type",
