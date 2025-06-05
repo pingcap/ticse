@@ -10,7 +10,7 @@ use std::{
 };
 
 use api_version::{
-    api_v2::{is_whole_keyspace_range, DEFAULT_KEYSPACE_ID},
+    api_v2::{is_whole_keyspace_range, DEFAULT_KEYSPACE_ID, KEYSPACE_PREFIX_LEN},
     ApiV2,
 };
 use async_trait::async_trait;
@@ -464,7 +464,7 @@ impl SchemaManager {
             return;
         };
         if keyspace_id != end_keyspace_id
-            && !is_whole_keyspace_range(&shard_stats.start, &shard_stats.end)
+            && !is_whole_keyspace_range(&shard_stats.start[..KEYSPACE_PREFIX_LEN], &shard_stats.end)
         {
             return;
         }
@@ -1509,5 +1509,8 @@ mod tests {
         let shard_stats = make_shard_stats(2, vec![120, 0, 0, 2], vec![120, 0, 0, 3]);
         SchemaManager::update_keyspace_stats(&mut keyspace_stats, shard_stats);
         assert_eq!(keyspace_stats.len(), 2);
+        let shard_stats = make_shard_stats(3, vec![120, 0, 0, 3, 3], vec![120, 0, 0, 4]);
+        SchemaManager::update_keyspace_stats(&mut keyspace_stats, shard_stats);
+        assert_eq!(keyspace_stats.len(), 3);
     }
 }
