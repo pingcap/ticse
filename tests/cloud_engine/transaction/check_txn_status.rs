@@ -2,8 +2,7 @@
 
 use std::time::Duration;
 
-use kvproto::kvrpcpb;
-use test_cloud_server::{client::TxnMutations, util::Mutation, ServerCluster};
+use test_cloud_server::{client::TxnMutations, ServerCluster};
 use txn_types::LockType;
 
 use super::helper::*;
@@ -24,12 +23,8 @@ fn test_verify_is_primary() {
     // Test with pessimistic lock
     let res = client
         .kv_pessimistic_lock(
-            vec![Mutation {
-                op: kvrpcpb::Op::PessimisticLock,
-                key: key.clone().into(),
-                value: vec![].into(),
-            }],
             primary.clone().into(),
+            vec![primary.clone().into(), key.clone().into()],
             start_ts,
             20000,
             start_ts,

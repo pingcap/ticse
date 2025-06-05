@@ -443,10 +443,9 @@ fn execute_single_operation(
             key,
         } => {
             let target_key = key.as_deref().unwrap_or(default_key);
-            let mutations = vec![new_pessimistic_lock_mutation(target_key.to_vec())];
             match client.kv_pessimistic_lock(
-                mutations,
                 target_key.to_vec().into(),
+                vec![target_key.to_vec().into()],
                 *start_ts,
                 20000,
                 *for_update_ts,
@@ -479,10 +478,9 @@ fn execute_single_operation(
             let mut client_clone = client.clone();
 
             thread::spawn(move || {
-                let mutations = vec![new_pessimistic_lock_mutation(target_key.clone())];
                 let result = client_clone.kv_pessimistic_lock(
-                    mutations,
-                    target_key.into(),
+                    target_key.clone().into(),
+                    vec![target_key.clone().into()],
                     start_ts_clone,
                     20000,
                     for_update_ts_clone,

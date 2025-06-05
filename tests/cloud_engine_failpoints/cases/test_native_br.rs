@@ -507,22 +507,10 @@ fn test_backup_pessimistic_lock() {
     );
 
     let start_ts = client.get_ts();
-    let mutations = vec![
-        Mutation {
-            op: Op::PessimisticLock,
-            key: pk.clone().into(),
-            value: vec![].into(),
-        },
-        Mutation {
-            op: Op::PessimisticLock,
-            key: sk.clone().into(),
-            value: vec![].into(),
-        },
-    ];
     client
         .kv_pessimistic_lock(
-            mutations,
             pk.clone().into(),
+            vec![pk.clone().into(), sk.clone().into()],
             start_ts,
             20000,
             start_ts,

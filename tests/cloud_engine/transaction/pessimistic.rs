@@ -27,16 +27,11 @@ fn test_pes_acquire_lock_single_new_key_then_commit() {
         let start_ts = client.get_ts();
         let for_update_ts = client.get_ts();
         let lock_ttl = 3000;
-        let mutations = vec![Mutation {
-            op: Op::PessimisticLock,
-            key: k1.clone().into(),
-            value: vec![].into(),
-        }];
 
         let (_, key_errors) = client
             .kv_pessimistic_lock(
-                mutations,
                 k1.clone().into(),
+                vec![k1.clone().into()],
                 start_ts,
                 lock_ttl,
                 for_update_ts,
@@ -94,16 +89,11 @@ fn test_pes_acquire_lock_key_locked_wait_and_write_conflict_after_release() {
         let start_ts_other = client.get_ts();
         let for_update_ts_other = client.get_ts();
         let lock_ttl = 10000;
-        let mutations_other = vec![Mutation {
-            op: Op::PessimisticLock,
-            key: k1.clone().into(),
-            value: vec![].into(),
-        }];
 
         client
             .kv_pessimistic_lock(
-                mutations_other,
                 k1.clone().into(),
+                vec![k1.clone().into()],
                 start_ts_other,
                 lock_ttl,
                 for_update_ts_other,
@@ -132,18 +122,13 @@ fn test_pes_acquire_lock_key_locked_wait_and_write_conflict_after_release() {
             let mut t1_client = client_clone;
             let start_ts_t1 = t1_client.get_ts();
             let for_update_ts_t1 = t1_client.get_ts();
-            let mutations_t1 = vec![Mutation {
-                op: Op::PessimisticLock,
-                key: k1_clone.clone().into(),
-                value: vec![].into(),
-            }];
 
             // T1 will wait up to 5 seconds for the lock
             let wait_timeout = Some(5000);
 
             let result = t1_client.kv_pessimistic_lock(
-                mutations_t1,
                 k1_clone.clone().into(),
+                vec![k1_clone.clone().into()],
                 start_ts_t1,
                 lock_ttl,
                 for_update_ts_t1,
@@ -199,16 +184,11 @@ fn test_pes_acquire_lock_key_locked_wait_and_timeout() {
         let start_ts_other = client.get_ts();
         let for_update_ts_other = client.get_ts();
         let lock_ttl = 10000;
-        let mutations_other = vec![Mutation {
-            op: Op::PessimisticLock,
-            key: k1.clone().into(),
-            value: vec![].into(),
-        }];
 
         client
             .kv_pessimistic_lock(
-                mutations_other,
                 k1.clone().into(),
+                vec![k1.clone().into()],
                 start_ts_other,
                 lock_ttl,
                 for_update_ts_other,
@@ -232,19 +212,14 @@ fn test_pes_acquire_lock_key_locked_wait_and_timeout() {
         // T1 tries to acquire the same lock with a short timeout
         let start_ts_t1 = client.get_ts();
         let for_update_ts_t1 = client.get_ts();
-        let mutations_t1 = vec![Mutation {
-            op: Op::PessimisticLock,
-            key: k1.clone().into(),
-            value: vec![].into(),
-        }];
 
         // T1 will only wait 100ms for the lock
         let wait_timeout = Some(100);
 
         let (_lock_result, errors) = client
             .kv_pessimistic_lock(
-                mutations_t1,
                 k1.clone().into(),
+                vec![k1.clone().into()],
                 start_ts_t1,
                 lock_ttl,
                 for_update_ts_t1,
@@ -300,8 +275,8 @@ fn test_pes_rollback_after_lock_and_prewrite() {
 
         let (_lock_result, key_errors) = client
             .kv_pessimistic_lock(
-                t1_mutations.clone(),
                 k1.clone().into(),
+                vec![k1.clone().into()],
                 t1_start_ts,
                 lock_ttl,
                 t1_for_update_ts,
@@ -359,11 +334,10 @@ fn test_pes_rollback_after_lock_and_prewrite() {
         // Subsequent transaction T3 LockKeys(K1) succeeds (T1's lock is released)
         let t3_start_ts = client.get_ts();
         let t3_for_update_ts = client.get_ts();
-        let t3_lock_mutations = vec![new_pessimistic_lock_mutation(k1.clone())];
         let (_t3_lock_result, t3_key_errors) = client
             .kv_pessimistic_lock(
-                t3_lock_mutations.clone(),
                 k1.clone().into(),
+                vec![k1.clone().into()],
                 t3_start_ts,
                 lock_ttl,
                 t3_for_update_ts,

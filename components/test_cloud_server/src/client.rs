@@ -2046,8 +2046,8 @@ impl ClusterClient {
     // TODO: flatten the error
     pub fn kv_pessimistic_lock(
         &mut self,
-        mutations: Vec<Mutation>,
         primary_key: Bytes,
+        keys: Vec<Bytes>,
         start_ts: TimeStamp,
         lock_ttl: u64,
         for_update_ts: TimeStamp,
@@ -2056,11 +2056,20 @@ impl ClusterClient {
         Vec<kvrpcpb::PessimisticLockKeyResult>,
         Vec<kvrpcpb::KeyError>,
     )> {
-        if mutations.is_empty() {
+        if keys.is_empty() {
             return Err(Error::Other(box_err!(
                 "Empty mutations for pessimistic lock"
             )));
         }
+
+        let mutations = keys
+            .iter()
+            .map(|k| Mutation {
+                op: Op::PessimisticLock,
+                key: k.clone(),
+                value: vec![].into(),
+            })
+            .collect();
 
         let grouped_mutations = self.group_mutations_by_region(mutations);
 
