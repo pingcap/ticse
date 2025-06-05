@@ -372,8 +372,8 @@ impl CloudHelper {
         ranges.sort_by(|a, b| a.get_low().cmp(b.get_low()));
 
         info!(
-            "make_columnar_reader, table_scan: {:?}, filter_conditions: {:?}, ranges: {:?}",
-            table_scan, filter_conditions, ranges
+            "make_columnar_reader, start_ts: {:?}, table_scan: {:?}, filter_conditions: {:?}, ranges: {:?}",
+            start_ts, table_scan, filter_conditions, ranges
         );
         let scan_ctx = TableScanCtx::new(table_scan, filter_conditions);
         let (tx, rx) = tikv_util::mpsc::bounded(1);
@@ -457,12 +457,12 @@ async fn request_snapshot_from_leader(
     let mut leader_changed = true;
     let tag = format!("{}:{}", shard_id, shard_ver);
     let mut store = None;
-    info!("{} request_snapshot_from_leader", tag);
     let mut backoff = tikv_util::backoff::ExponentialBackoff::new(
         BACKOFF_INITIAL,
         BACKOFF_MAX,
         BACKOFF_RETRY_COUNT,
     );
+    let start = Instant::now_coarse();
     while let Ok(next_delay) = backoff.next_delay() {
         if leader_changed {
             let store_res = pd_client.get_leader_store_by_region_id(shard_id).await;
@@ -517,6 +517,15 @@ async fn request_snapshot_from_leader(
                     let lock_info = delegate_resp.take_locked();
                     return Err(Error::KeyIsLocked(lock_info));
                 }
+                let elapsed = start.saturating_elapsed_secs();
+                info!(
+                    "{} request_snapshot_from_leader, resp size: {}, memtable size: {}, snapshot size: {}, cost: {:?}",
+                    tag,
+                    resp.len(),
+                    delegate_resp.get_mem_table_data().len(),
+                    delegate_resp.get_snapshot().len(),
+                    elapsed
+                );
 
                 let snap_ctx = SnapCtx {
                     dfs: dfs.clone(),
