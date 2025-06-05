@@ -318,7 +318,7 @@ pub(crate) async fn request_major_compact_on_store(
     )
     .await
     {
-        Ok((_, resp)) => {
+        Ok(resp) => {
             let msg = String::from_utf8_lossy(&resp);
             info!(
                 "{} request_major_compact_on_store success: {}",

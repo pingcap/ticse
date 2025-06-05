@@ -17,10 +17,12 @@ use resolved_ts::Resolver;
 use security::SecurityConfig;
 use tikv_util::{info, warn};
 
-use crate::{worker::new_keyspace_pd_client, Error, KeyspaceService, KeyspaceStates, Result};
+use crate::{
+    bootstrap, worker::new_keyspace_pd_client, Error, KeyspaceService, KeyspaceStates,
+    ReplicationWorkerConfig, Result,
+};
 
 pub(crate) const K8S_LABEL_NAME: &str = "app.kubernetes.io/name";
-pub(crate) const K8S_SERVICE_HOST: &str = "KUBERNETES_SERVICE_HOST";
 
 pub(crate) const PD_PORT: i32 = 2379;
 pub(crate) const CDC_PORT: i32 = 8300;
@@ -28,6 +30,7 @@ pub(crate) const CDC_PORT: i32 = 8300;
 pub(crate) struct KeyspaceKubeService {
     keyspace_id: u32,
     kube_api: Arc<KubeApi>,
+    conf: ReplicationWorkerConfig,
     sec_conf: SecurityConfig,
     task_states: KeyspaceStates,
     resolver: Resolver,
@@ -35,7 +38,12 @@ pub(crate) struct KeyspaceKubeService {
 }
 
 impl KeyspaceKubeService {
-    pub(crate) fn new(keyspace_id: u32, kube_api: Arc<KubeApi>, sec_conf: &SecurityConfig) -> Self {
+    pub(crate) fn new(
+        keyspace_id: u32,
+        kube_api: Arc<KubeApi>,
+        conf: &ReplicationWorkerConfig,
+        sec_conf: &SecurityConfig,
+    ) -> Self {
         let mut task_states = KeyspaceStates::default();
         task_states.pd_sts_name = kube_api.pd_sts_name(keyspace_id);
         task_states.cdc_sts_name = kube_api.cdc_sts_name(keyspace_id);
@@ -44,6 +52,7 @@ impl KeyspaceKubeService {
         Self {
             keyspace_id,
             kube_api,
+            conf: conf.clone(),
             sec_conf: sec_conf.clone(),
             task_states,
             resolver: Resolver::new(0),
@@ -63,6 +72,12 @@ impl KeyspaceService for KeyspaceKubeService {
         api.create_cdc(self.keyspace_id).await?;
         let pd_url = self.task_states.pd_url.clone();
         let pd_client = new_keyspace_pd_client(pd_url, &self.sec_conf).await;
+        bootstrap(
+            pd_client.clone(),
+            self.conf.merged_engine.merged_store_id,
+            self.conf.grpc_addr.clone(),
+        )
+        .await?;
         self.pd_client = Some(pd_client);
         Ok(())
     }
@@ -286,10 +301,6 @@ impl KubeApi {
     fn pd_sts_name(&self, keyspace_id: u32) -> String {
         format!("{}-ks{}", self.pd_sts_template_name, keyspace_id)
     }
-}
-
-pub(crate) fn is_in_k8s() -> bool {
-    std::env::var(K8S_SERVICE_HOST).is_ok()
 }
 
 #[test]

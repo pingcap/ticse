@@ -49,7 +49,7 @@ impl CdcApplyObserver {
 }
 
 impl ApplyObserver for CdcApplyObserver {
-    fn on_apply(&mut self, region_id: u64, _region_version: u64, log_index: u64, wb: &WriteBatch) {
+    fn on_apply(&mut self, region_id: u64, log_index: u64, wb: &WriteBatch) {
         let events = self
             .region_events
             .entry(region_id)

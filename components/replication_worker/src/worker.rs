@@ -48,7 +48,7 @@ use txn_types::{LockType, TimeStamp};
 
 use crate::{
     apply_observer::{CdcApplyObserver, RegionEvents},
-    kube::{is_in_k8s, KeyspaceKubeService, KubeApi},
+    kube::{KeyspaceKubeService, KubeApi},
     provisioned::KeyspaceProvisionedService,
     scheduler::ChangefeedRequest,
     CdcMsg, Error, KeyspaceService, KeyspaceStates, ReplicationScheduler, ReplicationService,
@@ -156,7 +156,7 @@ impl ReplicationWorker {
         let keyspace_ids = merged_engine.get_keyspaces();
         let mut keyspace_services = HashMap::new();
         let cdc_addrs = Arc::new(dashmap::DashMap::new());
-        let kube_api = if is_in_k8s() {
+        let kube_api = if config.is_kube_mode() {
             info!("init k8s api");
             let api = runtime.block_on(KubeApi::new(
                 config.pd_sts_name.clone(),
@@ -182,6 +182,7 @@ impl ReplicationWorker {
                 Box::new(KeyspaceKubeService::new(
                     keyspace_id,
                     kube_api.clone().unwrap(),
+                    &config,
                     &ctx.security_config,
                 ))
             };
@@ -785,11 +786,12 @@ impl ReplicationWorker {
             cb(Err(Error::OtherError("keyspace already exists".into())));
             return;
         }
-        let mut task_service: Box<dyn KeyspaceService> = if is_in_k8s() {
+        let mut task_service: Box<dyn KeyspaceService> = if self.config.is_kube_mode() {
             let kube_api = self.kube_api.clone().unwrap();
             Box::new(KeyspaceKubeService::new(
                 keyspace_id,
                 kube_api,
+                &self.config,
                 &self.ctx.security_config,
             ))
         } else {

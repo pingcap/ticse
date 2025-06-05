@@ -783,8 +783,7 @@ impl Applier {
         }
         let writable_mem_tbl_state = ctx.engine.write(wb, cl.get_raw());
         if let Some(observer) = &mut observer {
-            let region_version = self.region.get_region_epoch().get_version();
-            observer.on_apply(self.region_id(), region_version, log_index, wb);
+            observer.on_apply(self.region_id(), log_index, wb);
         }
         drop(wb_ref);
         ctx.observer = observer;
@@ -2055,7 +2054,7 @@ pub fn is_conf_change_cmd(msg: &RaftCmdRequest) -> bool {
     req.has_change_peer() || req.has_change_peer_v2()
 }
 
-pub fn split_gen_new_region_metas(
+pub(crate) fn split_gen_new_region_metas(
     store_id: u64,
     old_region: &metapb::Region,
     splits: &BatchSplitRequest,
@@ -2357,7 +2356,7 @@ pub(crate) struct ApplyRouter {}
 pub use kvengine::shard::TERM_KEY;
 
 pub trait ApplyObserver: Send {
-    fn on_apply(&mut self, region_id: u64, region_version: u64, log_index: u64, wb: &WriteBatch);
+    fn on_apply(&mut self, region_id: u64, log_index: u64, wb: &WriteBatch);
 
     fn on_apply_admin(
         &mut self,

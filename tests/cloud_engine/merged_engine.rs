@@ -99,7 +99,6 @@ fn test_merged_engine_once() {
     merged_engine
         .set_keyspace_states(keyspace_id, vec![0].into())
         .unwrap();
-
     let all_shards = merged_kv.get_all_shard_id_vers();
     assert_eq!(all_shards.len(), 2);
     let mut ref_store = kv_engine_to_ref_store(&merged_kv);

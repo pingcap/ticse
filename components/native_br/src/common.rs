@@ -148,7 +148,7 @@ pub async fn send_request_to_store_with_retry<F>(
     store: &Store,
     security_mgr: &SecurityManager,
     timeout: Duration,
-) -> Result<(StatusCode, Bytes)>
+) -> Result<Bytes>
 where
     F: Fn() -> Request<Body>,
 {
@@ -158,7 +158,7 @@ where
     while start_time.saturating_elapsed() < timeout {
         let req = build_req();
         match send_request_to_store(req, store, security_mgr, timeout / 2).await {
-            Ok((status, resp)) => return Ok((status, resp)),
+            Ok((_, resp)) => return Ok(resp),
             Err(err) if is_error_retryable(&err) => {
                 last_err = Some(err);
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -359,7 +359,7 @@ async fn fetch_rfengine_wal_chunk(
     end_off: u64,
     security_mgr: &SecurityManager,
     timeout: Duration,
-) -> Result<(StatusCode, Bytes)> {
+) -> Result<Bytes> {
     let uri = security_mgr.build_uri(format!(
         "{}/rfengine/wal_chunk?epoch_id={}&start_off={}&end_off={}",
         store.status_address, epoch_id, start_off, end_off
@@ -684,7 +684,7 @@ fn collect_wal_chunk_keys_with_online_rfengine(
     let security_mgr = ctx.pd_client.get_security_mgr();
     let fetch = || -> Result<Either<Bytes, Vec<String>>> {
         if !rf_epoch_unavailable.get() {
-            let (_, last_chunk) = runtime.block_on(fetch_rfengine_wal_chunk(
+            let last_chunk = runtime.block_on(fetch_rfengine_wal_chunk(
                 &store,
                 backup_epoch,
                 last_end_off,
