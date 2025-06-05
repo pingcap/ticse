@@ -444,19 +444,23 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
     cluster.start_tikv_workers(vec![tikv_worker_id], tikv_worker_opts.clone());
 
     // Check task persistence.
-    let progress = block_on(br_cli.get_restore_progress(1, keyspace_name.clone())).unwrap();
+    let restore_id = if use_api_v1x { 2 } else { 1 };
+    let progress =
+        block_on(br_cli.get_restore_progress(restore_id, keyspace_name.clone())).unwrap();
     info!("restore progress (after restart): {:?}", progress);
     assert_eq!(progress.status, RestoreState::Error);
     assert_eq!(progress.error, "interrupted");
 
     // Retry restore.
-    let progress = block_on(br_cli.restore_keyspace(1, keyspace_name.clone(), &backup)).unwrap();
+    let progress =
+        block_on(br_cli.restore_keyspace(restore_id, keyspace_name.clone(), &backup)).unwrap();
     info!("retry restore: {:?}", progress);
 
     // Wait succeed.
     TryWaiter::timeout(30).interval(1).must_wait(
         || {
-            let progress = block_on(br_cli.get_restore_progress(1, keyspace_name.clone())).unwrap();
+            let progress =
+                block_on(br_cli.get_restore_progress(restore_id, keyspace_name.clone())).unwrap();
             info!("restore progress: {:?}", progress);
             assert_ne!(
                 progress.status,
