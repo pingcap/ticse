@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     fmt,
     future::Future,
@@ -395,21 +396,27 @@ impl SsTableCore {
 
     // Support max_ts only.
     // TODO: Support other properties.
-    pub fn extract_property_from_file(file: &dyn File, prop_key: &[u8]) -> Result<SsTableProperty> {
-        assert_eq!(prop_key, PROP_KEY_MAX_TS);
-
+    pub fn extract_property_from_table_meta_file(
+        file: &dyn File,
+        prop_key: &[u8],
+    ) -> Result<SsTableProperty> {
         let mut footer = Footer::default();
         let footer_data = file.read_footer(FOOTER_SIZE)?;
         footer.unmarshal(footer_data.chunk());
-        if footer.magic != MAGIC_NUMBER && footer.magic != MAGIC_NUMBER_SPLIT_L0 {
+        if !footer.is_match() {
             return Err(table::Error::InvalidMagicNumber);
         }
+
+        let meta_size = file.size();
+        let table_meta_off = footer.meta_offset() as u64;
+        let table_size = table_meta_off + meta_size;
+
         let props_data = file.read_table_meta(
-            footer.properties_offset as u64,
-            footer.properties_len(file.size() as usize),
+            footer.properties_offset as u64 - table_meta_off,
+            footer.properties_len(table_size as usize),
         )?;
         let mut prop_slice = props_data.chunk();
-        validate_checksum(file, prop_slice, &footer)?;
+        validate_checksum_with_fix(prop_slice, &footer, file, None)?;
         prop_slice = &prop_slice[4..];
         while !prop_slice.is_empty() {
             let (key, val, remain) = parse_prop_data(prop_slice);
@@ -417,12 +424,20 @@ impl SsTableCore {
             if key == prop_key {
                 let v = match key {
                     PROP_KEY_MAX_TS => SsTableProperty::MaxTs(LittleEndian::read_u64(val)),
-                    _ => unreachable!(),
+                    _ => {
+                        return Err(table::Error::Other(format!(
+                            "property not supported: {:?}",
+                            key
+                        )));
+                    }
                 };
                 return Ok(v);
             }
         }
-        Err(table::Error::Other("property not found".to_string()))
+        Err(table::Error::Other(format!(
+            "property not found: {:?}",
+            prop_key
+        )))
     }
 
     pub fn init_index(&self, offset: u32, length: usize) -> Result<Index> {

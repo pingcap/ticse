@@ -12,7 +12,7 @@ use crate::{
     dfs::FileType,
     ia::{ia_file::IaFile, manager::IaManager},
     table::{
-        file::{File, MmapData},
+        file::{File, LocalFile, MmapData},
         sstable::{SsTableCore, SsTableProperty, PROP_KEY_MAX_TS},
         Result,
     },
@@ -21,7 +21,7 @@ use crate::{
 #[derive(Clone)]
 pub struct IaAutoFile {
     pub(crate) ia_file: IaFile,
-    pub(crate) local_file: Arc<Mutex<Option<Arc<dyn File>>>>,
+    pub(crate) local_file: Arc<Mutex<Option<Arc<LocalFile>>>>,
     max_ts: u64,
     trans: StorageClassTransitions,
 }
@@ -34,7 +34,7 @@ impl IaAutoFile {
         local_file: Option<Arc<dyn File>>,
         transitions: StorageClassTransitions,
     ) -> Result<Self> {
-        let ia_file = IaFile::open(id, FileType::Sst, table_meta_file, mgr)?;
+        let ia_file = IaFile::open_for_sst(id, table_meta_file, mgr)?;
         let SsTableProperty::MaxTs(max_ts) =
             SsTableCore::extract_property_from_file(&ia_file, PROP_KEY_MAX_TS)?;
         Ok(Self {
@@ -45,7 +45,22 @@ impl IaAutoFile {
         })
     }
 
-    fn local_file(&self) -> Option<Arc<dyn File>> {
+    pub fn new(
+        ia_file: IaFile,
+        local_file: Option<LocalFile>,
+        max_ts: u64,
+        trans: StorageClassTransitions,
+    ) -> Self {
+        let local_file = local_file.map(|f| Arc::new(f));
+        Self {
+            ia_file,
+            local_file: Arc::new(Mutex::new(local_file)),
+            max_ts,
+            trans,
+        }
+    }
+
+    fn local_file(&self) -> Option<Arc<LocalFile>> {
         self.local_file.lock().clone()
     }
 
@@ -70,6 +85,10 @@ impl IaAutoFile {
         let target = self.target_storage_class(current_ts);
         let curr = self.current_storage_class();
         (target != curr).then_some(target)
+    }
+
+    pub fn calc_elapsed(current_ts: u64, max_ts: u64) -> Duration {
+        Duration::from_millis(current_ts.saturating_sub(max_ts) >> TSO_PHYSICAL_SHIFT_BITS)
     }
 }
 

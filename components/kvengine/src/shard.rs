@@ -172,6 +172,11 @@ pub fn is_property_must_persist(key: &str) -> bool {
     matches!(key, TXN_FILE_REF)
 }
 
+#[inline]
+pub fn is_property_for_storage_class(key: &str) -> bool {
+    matches!(key, STORAGE_CLASS_KEY | STORAGE_CLASS_TRANSITIONS_KEY)
+}
+
 // Properties will change in parent shard during recovery.
 // See `Shard::add_parent_data`.
 const PROPERTIES_COPY_FROM_PARENT_IN_RECOVERY: &[&str] = &[DEL_PREFIXES_KEY, TXN_FILE_REF];

@@ -374,7 +374,9 @@ impl ShardMeta {
                     self.properties.remove(cs.get_property_key());
                 }
             } else if cs.get_property_key() == STORAGE_CLASS_TRANSITIONS_KEY {
-                let trans = StorageClassTransitions::unmarshal(Some(cs.get_property_value())).map_err(|e| warn!("{} unmarshal error: {:?}", self.tag(), e) ).unwrap_or_default();
+                let trans = StorageClassTransitions::unmarshal(Some(cs.get_property_value()))
+                    .map_err(|e| warn!("{} unmarshal error: {:?}", self.tag(), e))
+                    .unwrap_or_default();
                 if trans.is_specified() {
                     self.properties
                         .set(cs.get_property_key(), cs.get_property_value());
@@ -1403,7 +1405,7 @@ impl ShardMeta {
         &mut self,
         cs: &kvenginepb::ChangeSet,
     ) -> Option<pb::Snapshot> {
-        debug_assert_eq!(cs.get_property_key(), STORAGE_CLASS_KEY);
+        debug_assert!(is_property_for_storage_class(cs.get_property_key()));
         let mut snap = pb::Snapshot::new();
         for (&k, v) in self.files.iter() {
             if v.file_type == FileType::Sst && v.get_level() > 0 && v.get_cf() as usize == WRITE_CF
@@ -1420,7 +1422,7 @@ impl ShardMeta {
     pub fn use_ia(&self) -> bool {
         self.get_storage_class() == StorageClass::Ia
     }
-    
+
     pub fn use_auto_ia(&self) -> bool {
         self.get_storage_class_transitions().is_specified()
     }
@@ -1510,15 +1512,6 @@ impl FileMeta {
     pub fn can_use_ia(&self) -> bool {
         match self.file_type {
             FileType::Sst if (self.cf as usize == WRITE_CF && self.level > 0) => true,
-            FileType::Columnar => true,
-            FileType::VectorIndex => true,
-            _ => false,
-        }
-    }
-
-    pub fn use_ia(&self, shard_use_ia: bool) -> bool {
-        match self.file_type {
-            FileType::Sst => shard_use_ia && (self.cf as usize == WRITE_CF && self.level > 0),
             FileType::Columnar => true,
             FileType::VectorIndex => true,
             _ => false,

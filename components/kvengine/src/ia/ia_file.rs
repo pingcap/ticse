@@ -329,6 +329,10 @@ impl IaFile {
         fs::rename(&tmp_path, local_path).table_ctx(file_id, "rename")?;
         Ok(())
     }
+
+    pub(crate) fn table_meta_file(&self) -> &Arc<dyn File> {
+        &self.table_meta_file
+    }
 }
 
 #[async_trait]

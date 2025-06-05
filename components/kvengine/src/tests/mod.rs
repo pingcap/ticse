@@ -1257,7 +1257,14 @@ impl Applier {
                         self.engine.apply_change_set(
                             &self
                                 .engine
-                                .prepare_change_set(cs, false, false, None, None, None)
+                                .prepare_change_set(
+                                    cs,
+                                    false,
+                                    FilePrepareType::Local,
+                                    None,
+                                    None,
+                                    None
+                                )
                                 .unwrap()
                         ),
                         "applier apply changeset"
