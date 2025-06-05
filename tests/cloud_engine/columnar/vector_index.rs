@@ -412,7 +412,7 @@ fn test_read_distance_from_vector_index() {
     outer_end_key.extend_from_slice(&end_table_key);
 
     // test read distance from vector index
-    let query_vector = vec![99f32, 100f32, 101f32];
+    let query_vector = [99f32, 100f32, 101f32];
     let encoded_query_vector: Vec<u8> = query_vector
         .iter()
         .flat_map(|f| f.to_le_bytes()) // f32 -> [u8; 4]
