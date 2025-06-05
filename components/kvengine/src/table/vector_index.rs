@@ -761,7 +761,6 @@ impl VectorItemsReader {
         encryption_key: Option<EncryptionKey>,
         is_enable_distance: bool,
     ) -> Result<Self> {
-        info!("DEBUG INFO: start search items");
         let vector_col_idx = if !is_enable_distance {
             schema
                 .columns
@@ -898,10 +897,6 @@ impl ColumnarReader for VectorItemsReader {
         if self.is_enable_distance {
             let dis_idx = block.columns.len() - 1;
             let mut distance_col = block.columns.remove(dis_idx);
-            info!(
-                "DEBUG INFO: distance_col's col_id is {}, fixed_size is {}",
-                distance_col.col_id, distance_col.fixed_size,
-            );
 
             let old_idx = self.idx;
             let items = self.items.as_ref().unwrap();
