@@ -1499,7 +1499,11 @@ pub mod v1x {
         let br_ctx = ctx.br.context.as_ref();
         let full_prefix = &full_prefix;
         let load_details = params.load_details;
-        let keyspaces = keyspaces(&ctx.br).await?;
+        let keyspaces = if load_details {
+            load_keyspaces(&ctx.br).await?
+        } else {
+            Default::default()
+        };
         let keyspaces = &keyspaces;
         {
             let mut st = FuturesUnordered::new();
@@ -1585,9 +1589,9 @@ pub mod v1x {
         let mut next_page_token = None;
         loop {
             let kss = ctl.list_keyspaces(None, next_page_token).await?;
-            keyspaces.extend(kss.keyspaces.into_iter().map(|meta| (meta.id, meta)));
+            load_keyspaces.extend(kss.keyspaces.into_iter().map(|meta| (meta.id, meta)));
             if kss.next_page_token.is_empty() {
-                return Ok(keyspaces);
+                return Ok(load_keyspaces);
             }
             next_page_token = Some(kss.next_page_token);
         }
@@ -1596,7 +1600,7 @@ pub mod v1x {
     // for now the test cluster doesn't support PD's http API...
     // use a mocked keyspace meta to make the test case happy...
     #[cfg(feature = "testexport")]
-    async fn keyspaces(_br_ctx: &NativeBrManager) -> Result<HashMap<u32, KeyspaceMeta>> {
+    async fn load_keyspaces(_br_ctx: &NativeBrManager) -> Result<HashMap<u32, KeyspaceMeta>> {
         let meta = |id, name: &str| {
             let mut meta = KeyspaceMeta::default();
             meta.id = id;
