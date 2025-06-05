@@ -4,8 +4,8 @@ use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use parking_lot::Mutex;
 use schema::schema::{StorageClass, StorageClassTransitions};
-use tokio::sync::Mutex;
 use txn_types::{TimeStamp, TSO_PHYSICAL_SHIFT_BITS};
 
 use crate::{
@@ -18,38 +18,12 @@ use crate::{
     },
 };
 
-#[derive(Clone, Debug)]
-pub struct TransitProperties {
-    max_ts: u64,
-    rules: StorageClassTransitions,
-}
-
-impl TransitProperties {
-    pub fn new(max_ts: u64, mut rules: Vec<TransitRule>) -> Self {
-        rules.sort_by(|a, b| a.transit_after.cmp(&b.transit_after));
-        Self { max_ts, rules }
-    }
-}
-
-impl TransitProperties {
-    fn target_storage_class(&self, current_ts: Option<u64>) -> StorageClass {
-        let current_ts = current_ts
-            .unwrap_or_else(|| TimeStamp::compose(TimeStamp::physical_now(), 0).into_inner());
-        let dur_secs = (current_ts.saturating_sub(self.max_ts) >> TSO_PHYSICAL_SHIFT_BITS) / 1000;
-        for rule in self.rules.iter().rev() {
-            if dur_secs >= rule.transit_after.as_secs() {
-                return rule.storage_class;
-            }
-        }
-        StorageClass::Standard
-    }
-}
-
 #[derive(Clone)]
 pub struct IaAutoFile {
     pub(crate) ia_file: IaFile,
     pub(crate) local_file: Arc<Mutex<Option<Arc<dyn File>>>>,
-    props: TransitProperties,
+    max_ts: u64,
+    trans: StorageClassTransitions,
 }
 
 impl IaAutoFile {
@@ -58,34 +32,43 @@ impl IaAutoFile {
         table_meta_file: Arc<dyn File>,
         mgr: IaManager,
         local_file: Option<Arc<dyn File>>,
-        rules: Vec<TransitRule>,
+        transitions: StorageClassTransitions,
     ) -> Result<Self> {
         let ia_file = IaFile::open(id, FileType::Sst, table_meta_file, mgr)?;
         let SsTableProperty::MaxTs(max_ts) =
             SsTableCore::extract_property_from_file(&ia_file, PROP_KEY_MAX_TS)?;
-        let props = TransitProperties::new(max_ts, rules);
         Ok(Self {
             ia_file,
             local_file: Arc::new(Mutex::new(local_file)),
-            props,
+            max_ts,
+            trans: transitions,
         })
     }
 
-    async fn local_file(&self) -> Option<Arc<dyn File>> {
-        self.local_file.lock().await.clone()
+    fn local_file(&self) -> Option<Arc<dyn File>> {
+        self.local_file.lock().clone()
     }
 
-    pub async fn current_storage_class(&self) -> StorageClass {
-        if self.local_file().await.is_some() {
+    pub fn current_storage_class(&self) -> StorageClass {
+        if self.local_file().is_some() {
             StorageClass::Standard
         } else {
             StorageClass::Ia
         }
     }
 
+    pub fn target_storage_class(&self, current_ts: Option<u64>) -> StorageClass {
+        let current_ts = current_ts
+            .unwrap_or_else(|| TimeStamp::compose(TimeStamp::physical_now(), 0).into_inner());
+        let elapsed = Duration::from_millis(
+            current_ts.saturating_sub(self.max_ts) >> TSO_PHYSICAL_SHIFT_BITS,
+        );
+        self.trans.target_storage_class(elapsed)
+    }
+
     pub async fn should_transit(&self, current_ts: Option<u64>) -> Option<StorageClass> {
-        let target = self.props.target_storage_class(current_ts);
-        let curr = self.current_storage_class().await;
+        let target = self.target_storage_class(current_ts);
+        let curr = self.current_storage_class();
         (target != curr).then_some(target)
     }
 }
@@ -105,9 +88,7 @@ impl File for IaAutoFile {
     }
 
     fn read(&self, off: u64, length: usize) -> Result<Bytes> {
-        let local_file =
-            tokio::task::block_in_place(move || self.local_file.blocking_lock().clone());
-        if let Some(local_file) = local_file {
+        if let Some(local_file) = self.local_file() {
             local_file.read(off, length)
         } else {
             self.ia_file.read(off, length)
@@ -115,9 +96,11 @@ impl File for IaAutoFile {
     }
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
-        let data = self.read(offset, buf.len())?;
-        buf.copy_from_slice(&data);
-        Ok(())
+        if let Some(local_file) = self.local_file() {
+            local_file.read_at(buf, offset)
+        } else {
+            self.ia_file.read_at(buf, offset)
+        }
     }
 
     fn read_table_meta(&self, off: u64, length: usize) -> Result<Bytes> {
@@ -125,7 +108,7 @@ impl File for IaAutoFile {
     }
 
     async fn read_async(&self, off: u64, length: usize) -> Result<Bytes> {
-        if let Some(local_file) = self.local_file().await {
+        if let Some(local_file) = self.local_file() {
             local_file.read(off, length)
         } else {
             self.ia_file.read_async(off, length).await
@@ -133,7 +116,7 @@ impl File for IaAutoFile {
     }
 
     async fn read_at_async(&self, buf: &mut [u8], offset: u64) -> Result<()> {
-        if let Some(local_file) = self.local_file().await {
+        if let Some(local_file) = self.local_file() {
             local_file.read_at(buf, offset)
         } else {
             self.ia_file.read_at_async(buf, offset).await

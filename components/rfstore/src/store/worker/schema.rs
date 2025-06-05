@@ -8,10 +8,10 @@ use std::{
 
 use kvengine::{
     table::{columnar::SchemaFile, BoundedDataSet, OwnedInnerKey},
-    SchemaFileMeta, Shard, ShardMeta, STORAGE_CLASS_KEY,
+    SchemaFileMeta, Shard, ShardMeta, STORAGE_CLASS_KEY, STORAGE_CLASS_TRANSITIONS_KEY,
 };
 use kvproto::{metapb, metapb::Region};
-use schema::schema::StorageClass;
+use schema::schema::{StorageClass, StorageClassTransitRule, StorageClassTransitions};
 use tikv_util::{
     codec::bytes::encode_bytes, debug, info, time::Instant, warn, worker::Runnable, Either,
 };
@@ -26,6 +26,10 @@ pub enum SchemaTask {
         region: metapb::Region,
         schema_meta: SchemaFileMeta,
     },
+    StorageClassTransitions {
+        region: metapb::Region,
+        trans: StorageClassTransitions,
+    },
 }
 
 impl Display for SchemaTask {
@@ -39,6 +43,16 @@ impl Display for SchemaTask {
                     f,
                     "check schema of region {} schema_meta {:?}",
                     region.id, schema_meta
+                )
+            }
+            SchemaTask::StorageClassTransitions {
+                ref region,
+                ref trans,
+            } => {
+                write!(
+                    f,
+                    "check storage class transitions of region {} transitions {:?}",
+                    region.id, trans
                 )
             }
         }
@@ -59,6 +73,9 @@ impl Runnable for SchemaRunner {
                 region,
                 schema_meta,
             } => self.handle_storage_class(region, schema_meta),
+            SchemaTask::StorageClassTransitions { region, trans } => {
+                self.handle_storage_class_transitions(region, trans)
+            }
         }
     }
 }
@@ -125,7 +142,7 @@ impl SchemaRunner {
             }
 
             if let Some(storage_class) = storage_class_property {
-                if self.update_storage_class(&tag, &shard, storage_class, schema_version) {
+                if self.update_storage_class(tag, &shard, storage_class, schema_version) {
                     shard.set_checked_schema_ver(schema_version);
                     info!("{} update shard storage class to {:?}", tag, shard.get_storage_class(); "schema_version" => schema_version);
                 }
@@ -137,6 +154,32 @@ impl SchemaRunner {
         } else {
             info!("{} handle storage class: skip, shard not found/match", tag;
                 "region" => ?region, "schema_meta" => ?schema_meta);
+        }
+    }
+
+    fn handle_storage_class_transitions(
+        &self,
+        region: metapb::Region,
+        trans: StorageClassTransitions,
+    ) {
+        let tag = self.peer_tag(&region);
+        let Ok(shard) = self
+            .kv
+            .get_shard_with_ver(region.get_id(), region.get_region_epoch().version)
+        else {
+            info!("{} handle_sc_trans: skip, shard not found/match", tag;
+                "trans" => ?trans);
+            return;
+        };
+
+        if shard.get_storage_class_transitions() == trans {
+            info!("{} handle_sc_trans: skip, shard is up-to-date", tag;
+                "trans" => ?trans);
+            return;
+        }
+
+        if self.update_storage_class_transitions(tag, &shard, trans) {
+            info!("{} handle_sc_trans: succeed", tag);
         }
     }
 
@@ -166,7 +209,7 @@ impl SchemaRunner {
 
     fn update_storage_class(
         &self,
-        tag: &PeerTag,
+        tag: PeerTag,
         shard: &Shard,
         storage_class: StorageClass,
         schema_version: i64,
@@ -220,6 +263,57 @@ impl SchemaRunner {
             break false;
         }
     }
+
+    fn update_storage_class_transitions(
+        &self,
+        tag: PeerTag,
+        shard: &Shard,
+        trans: StorageClassTransitions,
+    ) -> bool {
+        info!("{} update_sc_trans", tag; "trans" => ?trans);
+        let mut cs = kvengine::new_change_set(shard.id, shard.ver);
+        cs.set_property_key(STORAGE_CLASS_TRANSITIONS_KEY.to_string());
+        cs.set_property_value(trans.marshal().unwrap_or_default());
+
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        let cb = Callback::write(Box::new(move |res| {
+            let _ = tx.send(res);
+        }));
+        let msg = StoreMsg::GenerateEngineChangeSet(cs, cb);
+        if let Err(e) = self.router.store_sender.send(msg) {
+            warn!("{} update_sc_trans: send failed: {:?}", tag, e);
+            return false;
+        }
+        let begin = Instant::now_coarse();
+        let timeout = Duration::from_secs(10);
+        let Ok(res) = rx.recv_timeout(timeout) else {
+            warn!("{} update_sc_trans: wait for propose timeout", tag);
+            return false;
+        };
+        if res.response.get_header().has_error() {
+            let err = res.response.get_header().get_error();
+            warn!("{} update_sc_trans: propose failed: {:?}", tag, err);
+            return false;
+        }
+
+        // Check whether schema version & storage class is matched.
+        // Note that callback with success does not mean the schema version is updated.
+        // Changesets are applied async.
+        loop {
+            let current = shard.get_storage_class_transitions();
+            if current == trans {
+                return true;
+            }
+            if begin.saturating_elapsed() < timeout {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+
+            warn!("{} update_sc_trans: timeout", tag;
+                    "current" => ?current, "expect" => ?trans);
+            break false;
+        }
+    }
 }
 
 pub(crate) fn schema_file_is_matched_with_meta(
@@ -239,6 +333,7 @@ pub(crate) fn shard_is_matched_with_meta(shard: &Shard, shard_meta: &ShardMeta) 
         shard.get_checked_schema_ver() >= schema_meta.file_ver()
     } else {
         !shard_meta.get_storage_class().is_specified()
+            && !shard_meta.get_storage_class_transitions().is_specified()
     }
 }
 
@@ -247,5 +342,24 @@ pub(crate) fn shard_is_matched_with_schema(shard: &Shard, schema_meta: &SchemaFi
         shard.get_checked_schema_ver() >= schema_meta.file_ver()
     } else {
         !shard.get_storage_class().is_specified()
+            && !shard.get_storage_class_transitions().is_specified()
     }
+}
+
+pub(crate) fn get_storage_class_transitions_from_options(
+    keyspace_id: u32,
+    options: &kvengine::Options,
+) -> Option<StorageClassTransitions> {
+    if let Some(cfg) = options.per_keyspace_configs.get(&keyspace_id) {
+        if !cfg.auto_ia.is_zero() {
+            return Some(StorageClassTransitions {
+                default_tier: StorageClass::Unspecified,
+                rules: vec![StorageClassTransitRule {
+                    tier: StorageClass::Ia,
+                    transit_after: cfg.auto_ia.0,
+                }],
+            });
+        }
+    }
+    None
 }

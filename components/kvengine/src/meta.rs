@@ -14,7 +14,7 @@ use bytes::{Buf, Bytes};
 use kvenginepb as pb;
 use kvenginepb::{get_any_snap_from_changeset, SchemaMeta, TxnFileRef, VectorIndex};
 use protobuf::Message;
-use schema::schema::StorageClass;
+use schema::schema::{StorageClass, StorageClassTransitions};
 use slog_global::*;
 use util::TxnFileRefExt as _;
 
@@ -373,6 +373,14 @@ impl ShardMeta {
                 } else {
                     self.properties.remove(cs.get_property_key());
                 }
+            } else if cs.get_property_key() == STORAGE_CLASS_TRANSITIONS_KEY {
+                let trans = StorageClassTransitions::unmarshal(Some(cs.get_property_value())).map_err(|e| warn!("{} unmarshal error: {:?}", self.tag(), e) ).unwrap_or_default();
+                if trans.is_specified() {
+                    self.properties
+                        .set(cs.get_property_key(), cs.get_property_value());
+                } else {
+                    self.properties.remove(cs.get_property_key());
+                }
             } else {
                 self.properties
                     .set(cs.get_property_key(), cs.get_property_value());
@@ -562,6 +570,12 @@ impl ShardMeta {
         if cs.get_property_key() == STORAGE_CLASS_KEY {
             let sc = StorageClass::unmarshal(Some(&cs.property_value));
             return self.get_storage_class() == sc;
+        }
+        if cs.get_property_key() == STORAGE_CLASS_TRANSITIONS_KEY {
+            let trans = StorageClassTransitions::unmarshal(Some(&cs.property_value))
+                .map_err(|e| warn!("{} unmarshal error: {:?}", self.tag(), e))
+                .unwrap_or_default();
+            return self.get_storage_class_transitions() == trans;
         }
         false
     }
@@ -1406,9 +1420,20 @@ impl ShardMeta {
     pub fn use_ia(&self) -> bool {
         self.get_storage_class() == StorageClass::Ia
     }
+    
+    pub fn use_auto_ia(&self) -> bool {
+        self.get_storage_class_transitions().is_specified()
+    }
 
     pub fn get_storage_class(&self) -> StorageClass {
         StorageClass::unmarshal(self.get_property(STORAGE_CLASS_KEY).as_deref())
+    }
+
+    pub fn get_storage_class_transitions(&self) -> StorageClassTransitions {
+        StorageClassTransitions::unmarshal(
+            self.get_property(STORAGE_CLASS_TRANSITIONS_KEY).as_deref(),
+        )
+        .unwrap_or_default()
     }
 }
 

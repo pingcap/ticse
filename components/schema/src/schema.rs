@@ -13,7 +13,10 @@ use tidb_query_datatype::{
     expr::EvalContext,
     Collation, FieldTypeFlag, FieldTypeTp,
 };
-use tikv_util::{box_err, box_try, warn};
+use tikv_util::{
+    box_err, box_try,
+    codec::number::{U32_SIZE, U64_SIZE},
+};
 
 pub type Error = Box<dyn std::error::Error + Sync + Send>;
 pub type Result<T> = StdResult<T, Error>;
@@ -42,13 +45,6 @@ pub struct CiStr {
 pub const STATE_PUBLIC: SchemaState = SchemaState(5);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct TidbStorageClassTransition {
-    tier: String,
-    after_days: u32,
-    after_seconds: u32,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TableInfo {
     pub id: i64,
     pub name: CiStr,
@@ -67,7 +63,6 @@ pub struct TableInfo {
     pub tiflash_replica: Option<TiFlashReplica>,
     // `None`: the storage class is never set.
     pub storage_class_tier: Option<String>,
-    pub storage_class_transitions: Option<Vec<TidbStorageClassTransition>>,
 }
 
 impl TableInfo {
@@ -94,7 +89,6 @@ impl TableInfo {
 
     pub fn with_storage_class(&self) -> bool {
         self.storage_class().is_specified() || self.partition_with_storage_class()
-        || self.with_storage_class_transitions()
     }
 
     fn partition_with_storage_class(&self) -> bool {
@@ -104,31 +98,17 @@ impl TableInfo {
     }
 
     pub fn storage_class(&self) -> StorageClass {
-        StorageClass::from_tidb_storage_class_tier(self.storage_class_tier.as_deref())
-    }
-
-    pub fn with_storage_class_transitions(&self) -> bool {
-        self.storage_class_transitions.as_ref().is_some_and(|trans| !trans.is_empty())
-    }
-
-    pub fn storage_class_transitions(&self) -> StorageClassTransitions {
-        let rules = self
-            .storage_class_transitions
-            .as_ref()
-            .map_or(vec![], |transitions| {
-                transitions
-                    .iter()
-                    .map(|t| StorageClassTransitRule {
-                        storage_class: StorageClass::from_tidb_storage_class_tier(Some(&t.tier)),
-                        transit_after: StdDuration::from_secs(
-                            t.after_days as u64 * 24 * 3600 + t.after_seconds as u64,
-                        ),
-                    })
-                    .collect()
-            });
-        let mut trans = StorageClassTransitions(rules);
-        trans.sort();
-        trans
+        let mut storage_class = self
+            .storage_class_tier
+            .as_deref()
+            .and_then(|x| x.try_into().ok())
+            .unwrap_or(StorageClass::Unspecified);
+        if storage_class == StorageClass::Standard {
+            // The standard storage class is not set to schema file and shard, need to be
+            // changed to unspecified.
+            storage_class = StorageClass::Unspecified;
+        }
+        storage_class
     }
 }
 
@@ -272,7 +252,17 @@ impl PartitionDefinition {
     }
 
     pub fn storage_class(&self) -> StorageClass {
-        StorageClass::from_tidb_storage_class_tier(self.storage_class_tier.as_deref())
+        let mut storage_class = self
+            .storage_class_tier
+            .as_deref()
+            .and_then(|x| x.try_into().ok())
+            .unwrap_or(StorageClass::Unspecified);
+        if storage_class == StorageClass::Standard {
+            // The standard storage class is not set to schema file and shard, need to be
+            // changed to unspecified.
+            storage_class = StorageClass::Unspecified;
+        }
+        storage_class
     }
 }
 
@@ -316,7 +306,6 @@ const STORAGE_CLASS_TIER_IA: &str = "IA";
 
 const STORAGE_CLASS_STR_UNSPECIFIED: &str = "UNSPECIFIED";
 const STORAGE_CLASS_KEY: &str = "_storage_class";
-const STORAGE_CLASS_TRANSITIONS_KEY: &str = "_sc_trans";
 
 #[derive(PartialEq, Clone, Copy, Default, Serialize_repr, Deserialize_repr)]
 #[repr(u8)]
@@ -337,18 +326,6 @@ pub enum StorageClass {
 }
 
 impl StorageClass {
-    pub fn from_tidb_storage_class_tier(tier: Option<&str>) -> Self {
-        let mut sc = tier
-            .and_then(|x| x.try_into().ok())
-            .unwrap_or(StorageClass::Unspecified);
-        if sc == StorageClass::Standard {
-            // We consider `Standard` & `Unspecified` as the same. So do the conversion for
-            // easy.
-            sc = StorageClass::Unspecified;
-        }
-        sc
-    }
-
     pub fn display(&self) -> &'static str {
         match self {
             Self::Unspecified => STORAGE_CLASS_STR_UNSPECIFIED,
@@ -411,10 +388,8 @@ impl TryFrom<&str> for StorageClass {
             STORAGE_CLASS_TIER_STANDARD => Ok(StorageClass::Standard),
             STORAGE_CLASS_TIER_IA => Ok(StorageClass::Ia),
             _ => {
-                let msg = format!("Unknown storage class: {}", value);
-                debug_assert!(false, "{}", &msg);
-                warn!("{}", &msg);
-                Err(msg)
+                debug_assert!(false, "Unknown storage class: {}", value);
+                Err(format!("Unknown storage class: {}", value))
             }
         }
     }
@@ -430,35 +405,26 @@ impl TryFrom<u8> for StorageClass {
             1 => Ok(StorageClass::Standard),
             2 => Ok(StorageClass::Ia),
             _ => {
-                let msg = format!("Unknown storage class: {}", value);
-                debug_assert!(false, "{}", &msg);
-                warn!("{}", &msg);
-                Err(msg)
+                debug_assert!(false, "Unknown storage class: {}", value);
+                Err(format!("Unknown storage class: {}", value))
             }
         }
     }
 }
 
-pub fn extract_storage_class_from_schema_pb(value: &kvenginepb::Schema) -> Result<(StorageClass, StorageClassTransitions)> {
-    let mut sc = StorageClass::default();
-    let mut sc_trans = StorageClassTransitions::default();
-
-    let keys = value.get_keys();
-    let vals = value.get_values();
-    for i in 0..keys.len() {
-        let key = &keys[i];
-        let val = &vals[i];
-        match key.as_str() {
-            STORAGE_CLASS_KEY => {
-                sc = StorageClass::unmarshal(Some(val.as_slice()));
+impl From<&kvenginepb::Schema> for StorageClass {
+    fn from(value: &kvenginepb::Schema) -> Self {
+        let keys = value.get_keys();
+        let vals = value.get_values();
+        for i in 0..keys.len() {
+            let key = &keys[i];
+            let val = &vals[i];
+            if key == STORAGE_CLASS_KEY {
+                return StorageClass::unmarshal(Some(val.as_slice()));
             }
-            STORAGE_CLASS_TRANSITIONS_KEY => {
-                sc_trans = StorageClassTransitions::unmarshall(val.as_slice())?;
-            }
-            _ => {}
         }
+        StorageClass::Unspecified
     }
-    Ok((sc, sc_trans))
 }
 
 impl From<&kvenginepb::Partition> for StorageClass {
@@ -488,83 +454,85 @@ impl fmt::Display for StorageClass {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StorageClassTransitRule {
-    pub storage_class: StorageClass,
+    pub tier: StorageClass,
     pub transit_after: StdDuration,
 }
 
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct StorageClassTransitions {
-    default: StorageClass,
-    rules: Vec<StorageClassTransitRule>,
+    pub default_tier: StorageClass,
+    pub rules: Vec<StorageClassTransitRule>,
 }
 
 impl StorageClassTransitions {
-    fn marshall(&self) -> Option<Vec<u8>> {
-        if !self.default.is_specified() && self.rules.is_empty() {
+    pub fn marshal(&self) -> Option<Vec<u8>> {
+        if !self.default_tier.is_specified() && self.rules.is_empty() {
             return None;
         }
 
         let mut buf = Vec::with_capacity(
-            1 /* ver */ + 4 /* len */ + self.0.len() * (1 /* tier */ + 8 /* duration */),
+            1 /* ver */ + 1 /* default_tier */ + U32_SIZE /* len */ + self.rules.len() * (1 /* tier */ + U64_SIZE /* duration */),
         );
         buf.put_u8(1); // ver
-        buf.put_u32_le(self.0.len() as u32); // len
-        for rule in &self.0 {
-            buf.put_u8(rule.storage_class as u8);
+        buf.put_u8(self.default_tier as u8); // default_tier
+        buf.put_u32_le(self.rules.len() as u32); // len
+        for rule in &self.rules {
+            buf.put_u8(rule.tier as u8);
             buf.put_u64_le(rule.transit_after.as_secs());
         }
         Some(buf)
     }
 
-    fn unmarshall(mut buf: &[u8]) -> Result<Self> {
+    pub fn unmarshal(buf: Option<&[u8]>) -> Result<Self> {
+        let Some(mut buf) = buf else {
+            return Ok(Self::default());
+        };
         if buf.is_empty() {
-            return Ok(Self(vec![]));
+            return Ok(Self::default());
         }
 
         let ver = buf.get_u8();
         if ver != 1 {
             return Err(box_err!("invalid version: {}", ver));
         }
+        let default_tier = StorageClass::try_from(buf.get_u8())
+            .map_err(|e| -> Error { box_err!("invalid default tier: {}", e) })?;
         let len = buf.get_u32_le() as usize;
         let mut rules = Vec::with_capacity(len);
         for _ in 0..len {
-            let tier = buf.get_u8();
-            let storage_class = StorageClass::try_from(buf.get_u8())
-                .map_err(|e| -> Error { box_err!("invalid tier: {}", tier) })?;
-            let dur = StdDuration::from_secs(buf.get_u64_le());
+            let tier = StorageClass::try_from(buf.get_u8())
+                .map_err(|e| -> Error { box_err!("invalid tier: {}", e) })?;
+            let transit_after = StdDuration::from_secs(buf.get_u64_le());
             rules.push(StorageClassTransitRule {
-                storage_class,
-                transit_after: dur,
+                tier,
+                transit_after,
             });
         }
 
-        Ok(Self(rules))
-    }
-
-    pub fn apply_to_schema_pb(&self, schema: &mut kvenginepb::Schema) {
-        if let Some(val) = self.marshall() {
-            schema
-                .mut_keys()
-                .push(STORAGE_CLASS_TRANSITIONS_KEY.to_string());
-            schema.mut_values().push(val);
-        }
+        Ok(Self {
+            default_tier,
+            rules,
+        })
     }
 
     pub fn sort(&mut self) {
-        self.0.sort_by(|a, b| a.transit_after.cmp(&b.transit_after));
+        self.rules
+            .sort_by(|a, b| a.transit_after.cmp(&b.transit_after));
     }
 
-    pub fn target_storage_class(&self, elapsed: StdDuration) -> Option<StorageClass> {
+    pub fn target_storage_class(&self, elapsed: StdDuration) -> StorageClass {
         // `rev()`: Rules are sorted by transit_after in ascending order,
-        self.0.iter().rev().find_map(|rule| {
-            (elapsed >= rule.transit_after).then_some(rule.storage_class)
-        })
+        self.rules
+            .iter()
+            .rev()
+            .find_map(|rule| (elapsed >= rule.transit_after).then_some(rule.tier))
+            .unwrap_or(self.default_tier)
     }
-    
+
     pub fn is_specified(&self) -> bool {
-        self.0.iter().any(|rule| rule.storage_class.is_specified())
+        self.default_tier.is_specified() || self.rules.iter().any(|rule| rule.tier.is_specified())
     }
 }
 

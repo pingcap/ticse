@@ -18,7 +18,7 @@ use cloud_encryption::{EncryptionKey, MasterKey};
 use dashmap::DashMap;
 use kvenginepb::{self as pb, TxnFileRef};
 use rand::Rng;
-use schema::schema::StorageClass;
+use schema::schema::{StorageClass, StorageClassTransitions};
 use slog_global::*;
 use tikv_util::{box_err, box_try};
 
@@ -48,7 +48,10 @@ pub(crate) struct ShardPendingOperations {
     pub(crate) truncate_ts: Option<u64>,
     pub(crate) trim_over_bound: bool,
     pub(crate) manual_major_compaction: bool,
+    // TODO: Combine these two and use `storage_class` as default tier of
+    // `storage_class_transitions`.
     pub(crate) storage_class: StorageClass,
+    pub(crate) storage_class_transitions: StorageClassTransitions,
 }
 
 impl ShardPendingOperations {
@@ -59,6 +62,7 @@ impl ShardPendingOperations {
             trim_over_bound: false,
             manual_major_compaction: false,
             storage_class: StorageClass::Unspecified,
+            storage_class_transitions: StorageClassTransitions::default(),
         }
     }
 }
@@ -137,6 +141,7 @@ pub const TXN_FILE_REF: &str = "_txn_file_ref";
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
 pub const ENCRYPTION_KEY: &str = "_encryption";
 pub const STORAGE_CLASS_KEY: &str = "_storage_class";
+pub const STORAGE_CLASS_TRANSITIONS_KEY: &str = "_sc_trans";
 pub const INNER_KEY_OFFSET_UPDATE_SEQ_KEY: &str = "_iko_upd_seq";
 
 // Note: TERM_KEY should not be flushed during initial flush, to keep
@@ -253,6 +258,10 @@ impl Shard {
             }
             if let Some(val) = get_shard_property(STORAGE_CLASS_KEY, props) {
                 pending_ops.storage_class = StorageClass::unmarshal(Some(&val));
+            }
+            if let Some(val) = get_shard_property(STORAGE_CLASS_TRANSITIONS_KEY, props) {
+                let trans = StorageClassTransitions::unmarshal(Some(&val)).unwrap_or_default();
+                pending_ops.storage_class_transitions = trans;
             }
         }
         shard
@@ -737,6 +746,10 @@ impl Shard {
             STORAGE_CLASS_KEY => {
                 let mut pending_ops = self.pending_ops.write().unwrap();
                 pending_ops.storage_class = StorageClass::unmarshal(Some(val));
+            }
+            STORAGE_CLASS_TRANSITIONS_KEY => {
+                let trans = StorageClassTransitions::unmarshal(Some(&val)).unwrap_or_default();
+                self.pending_ops.write().unwrap().storage_class_transitions = trans;
             }
             _ => {}
         }
@@ -1378,6 +1391,14 @@ impl Shard {
 
     pub fn get_storage_class(&self) -> StorageClass {
         self.pending_ops.read().unwrap().storage_class
+    }
+
+    pub fn get_storage_class_transitions(&self) -> StorageClassTransitions {
+        self.pending_ops
+            .read()
+            .unwrap()
+            .storage_class_transitions
+            .clone()
     }
 
     pub fn data_all_persisted(&self) -> bool {

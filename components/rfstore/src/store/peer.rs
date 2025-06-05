@@ -421,6 +421,12 @@ impl DiskFullPeers {
     }
 }
 
+pub enum PrepareFileType {
+    Local,
+    Ia,
+    AutoIa,
+}
+
 pub(crate) struct Peer {
     /// The ID of the Region which this Peer belongs to.
     pub(crate) region_id: u64,

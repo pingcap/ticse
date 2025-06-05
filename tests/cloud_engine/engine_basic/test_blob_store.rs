@@ -37,16 +37,19 @@ fn test_per_keyspace_config() {
                 keyspace: 1,
                 split_size_factor: 1.0,
                 enable_blob: true,
+                ..Default::default()
             },
             KvEnginePerKeyspaceConfig {
                 keyspace: 2,
                 split_size_factor: 1.0,
                 enable_blob: false,
+                ..Default::default()
             },
             KvEnginePerKeyspaceConfig {
                 keyspace: 3,
                 split_size_factor: 1.0,
                 enable_blob: true,
+                ..Default::default()
             },
         ];
     });

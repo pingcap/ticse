@@ -18,7 +18,7 @@ use self::config::{
 };
 use crate::{
     config::{
-        DEFAULT_COMPACTION_REQUEST_VERSION, DEFAULT_COMPACTION_TOMBS_COUNT,
+        PerKeyspaceConfig, DEFAULT_COMPACTION_REQUEST_VERSION, DEFAULT_COMPACTION_TOMBS_COUNT,
         DEFAULT_COMPACTION_TOMBS_RATIO,
     },
     ia::util::IaConfig,
@@ -106,6 +106,8 @@ pub struct Options {
     /// Threshold of low available space. Reject some requests when available
     /// space is lower than this.
     pub low_space_threshold: u64,
+
+    pub per_keyspace_configs: collections::HashMap<u32 /* keyspace_id */, PerKeyspaceConfig>,
 }
 
 impl Default for Options {
@@ -143,6 +145,7 @@ impl Default for Options {
             build_columnar: AtomicBool::new(false),
             read_columnar: false,
             low_space_threshold: 0,
+            per_keyspace_configs: Default::default(),
         }
     }
 }

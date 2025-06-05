@@ -7,7 +7,7 @@ use bytes::{Buf, BufMut};
 use collections::HashMap;
 use kvenginepb::ColumnarCreate;
 use protobuf::Message;
-use schema::schema::{StorageClass, StorageClassTransitions};
+use schema::schema::StorageClass;
 use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
 use tipb::ColumnInfo;
 
@@ -32,8 +32,7 @@ pub struct SchemaBuf {
     pub inner: Arc<SchemaBufInner>,
     pub partitions: Option<Vec<(i64, StorageClass)>>,
     pub table_id: i64,
-    pub prop_sc: StorageClass,
-    pub prop_sc_trans: StorageClassTransitions,
+    pub property_sc: StorageClass,
     pub is_sub_partition: bool,
 }
 
@@ -53,8 +52,7 @@ impl SchemaBuf {
         columns: Vec<ColumnInfo>,
         pk_col_ids: Vec<i64>,
         vector_indexes: Vec<VectorIndexDef>,
-        prop_sc: StorageClass,
-        prop_sc_trans: StorageClassTransitions,
+        property_sc: StorageClass,
         partitions: Option<Vec<(i64, StorageClass)>>,
     ) -> Self {
         Self {
@@ -67,8 +65,7 @@ impl SchemaBuf {
                 vector_indexes,
             }),
             partitions,
-            prop_sc,
-            prop_sc_trans,
+            property_sc,
             is_sub_partition: false,
         }
     }
@@ -86,8 +83,7 @@ impl SchemaBuf {
             columns,
             self.pk_col_ids.clone(),
             self.vector_indexes.clone(),
-            self.prop_sc,
-            self.prop_sc_trans.clone(),
+            self.property_sc,
             self.partitions.clone(),
         )
     }
@@ -97,8 +93,7 @@ impl SchemaBuf {
             table_id: partition_id,
             inner: self.inner.clone(),
             partitions: None,
-            prop_sc: sc,
-            prop_sc_trans: Default::default(),
+            property_sc: sc,
             is_sub_partition: true,
         }
     }
@@ -122,34 +117,12 @@ impl SchemaBuf {
 
     #[inline]
     pub fn set_storage_class(&mut self, storage_class: StorageClass) {
-        self.prop_sc = storage_class;
+        self.property_sc = storage_class;
     }
 
     #[inline]
     pub fn get_storage_class(&self) -> StorageClass {
-        self.prop_sc
-    }
-
-    #[inline]
-    pub fn set_storage_class_transitions(&mut self, trans: StorageClassTransitions) {
-        self.prop_sc_trans = trans
-    }
-
-    #[inline]
-    pub fn get_storage_class_transitions(&self) -> &StorageClassTransitions {
-        &self.prop_sc_trans
-    }
-    
-    pub fn target_storage_class(&self, elapsed: Option<std::time::Duration>) -> StorageClass {
-        if let Some(elapsed) = elapsed {
-            self.prop_sc_trans.target_storage_class(elapsed).unwrap_or(self.prop_sc)
-        } else {
-            self.prop_sc
-        }
-    }
-    
-    pub fn is_storage_class_specified(&self) -> bool {
-        self.prop_sc.is_specified() || self.prop_sc_trans.is_specified()
+        self.property_sc
     }
 
     #[inline]
@@ -179,8 +152,7 @@ pub struct SchemaBufBuilder {
     columns: Vec<ColumnInfo>,
     pk_col_ids: Vec<i64>,
     vector_indexes: Vec<VectorIndexDef>,
-    prop_sc: StorageClass,
-    prop_sc_trans: StorageClassTransitions,
+    property_sc: StorageClass,
     partitions: Option<Vec<(i64, StorageClass)>>,
 }
 
@@ -192,25 +164,17 @@ impl SchemaBufBuilder {
         }
     }
 
-    #[must_use]
-    pub fn storage_class(mut self, sc: StorageClass) -> Self {
-        self.prop_sc = sc;
+    pub fn storage_class(&mut self, sc: StorageClass) -> &mut Self {
+        self.property_sc = sc;
         self
     }
 
-    #[must_use]
-    pub fn storage_class_transitions(mut self, trans: StorageClassTransitions) -> Self {
-        self.prop_sc_trans = trans;
-        self
-    }
-
-    #[must_use]
-    pub fn partitions(mut self, partitions: Option<Vec<(i64, StorageClass)>>) -> Self {
+    pub fn partitions(&mut self, partitions: Option<Vec<(i64, StorageClass)>>) -> &mut Self {
         self.partitions = partitions;
         self
     }
 
-    pub fn set_columns(
+    pub fn columns(
         &mut self,
         handle_column: ColumnInfo,
         version_column: ColumnInfo,
@@ -226,25 +190,6 @@ impl SchemaBufBuilder {
         self
     }
 
-    #[must_use]
-    pub fn columns(
-        mut self,
-        handle_column: ColumnInfo,
-        version_column: ColumnInfo,
-        columns: Vec<ColumnInfo>,
-        pk_col_ids: Vec<i64>,
-        vector_indexes: Vec<VectorIndexDef>,
-    ) -> Self {
-        self.set_columns(
-            handle_column,
-            version_column,
-            columns,
-            pk_col_ids,
-            vector_indexes,
-        );
-        self
-    }
-
     pub fn build(self) -> SchemaBuf {
         SchemaBuf::new(
             self.table_id,
@@ -253,8 +198,7 @@ impl SchemaBufBuilder {
             self.columns,
             self.pk_col_ids,
             self.vector_indexes,
-            self.prop_sc,
-            self.prop_sc_trans,
+            self.property_sc,
             self.partitions,
         )
     }

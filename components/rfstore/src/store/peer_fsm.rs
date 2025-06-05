@@ -55,7 +55,10 @@ use crate::{
         msg::Callback,
         notify_req_region_removed,
         peer::{Peer, StaleState},
-        schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
+        schema::{
+            get_storage_class_transitions_from_options, schema_file_is_matched_with_meta,
+            shard_is_matched_with_meta,
+        },
         util as _util, ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines,
         MsgApplyResult, PdTask, PeerMsg, PersistReady, RaftApplyState, RaftCommand, RaftContext,
         SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker, TrimOverBoundParameter,
@@ -1243,7 +1246,12 @@ impl<'a> PeerMsgHandler<'a> {
             if !shard.get_initial_flushed() {
                 return false;
             }
-            self.check_schema(&shard);
+            let has_sc_trans = self.check_storage_class_transitions(&shard);
+            if !has_sc_trans {
+                // Ignore normal storage class when storage class transition is specified to
+                // avoid conflict.
+                self.check_schema(&shard);
+            }
             // When Lightning or BR is importing data to TiKV, their ingest-request may fail
             // because of region-epoch not matched. So we hope TiKV do not check
             // region size and split region during importing.
@@ -1646,6 +1654,29 @@ impl<'a> PeerMsgHandler<'a> {
         if let Err(e) = self.ctx.global.schema_scheduler.schedule(task) {
             info!("{} check schema: schedule task failed", tag; "err" => ?e, "schema_meta" => ?schema_meta);
         }
+    }
+
+    fn check_storage_class_transitions(&mut self, shard: &Arc<Shard>) -> bool /* has_sc_trans */ {
+        let Some(trans) = get_storage_class_transitions_from_options(
+            shard.keyspace_id,
+            self.ctx.global.engines.kv.opts.as_ref(),
+        ) else {
+            return false;
+        };
+
+        let tag = self.peer.tag();
+        let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
+        if shard_meta.get_storage_class_transitions() != trans {
+            let task = SchemaTask::StorageClassTransitions {
+                region: self.region().clone(),
+                trans,
+            };
+            if let Err(e) = self.ctx.global.schema_scheduler.schedule(task) {
+                info!("{} check storage class transitions: schedule task failed", tag; "err" => ?e);
+            }
+        }
+
+        true
     }
 
     fn on_check_leader(&mut self, shard_ver: u64, callback: Callback) {

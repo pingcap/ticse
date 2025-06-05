@@ -1107,6 +1107,13 @@ impl TikvServer {
                 0
             });
 
+        kv_opts.per_keyspace_configs = conf
+            .kvengine
+            .per_keyspace_configs
+            .iter()
+            .map(|c| (c.keyspace, c.clone()))
+            .collect();
+
         let opts = Arc::new(kv_opts);
         let id_allocator = Arc::new(PdIdAllocator::new(pd.clone()));
 

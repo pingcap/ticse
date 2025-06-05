@@ -911,9 +911,9 @@ fn table_info_to_partition_sc(ti: &TableInfo) -> Option<Vec<(i64, StorageClass)>
 }
 
 fn table_info_to_schema(ti: &TableInfo) -> Result<Schema> {
-    let mut builder = SchemaBufBuilder::new(ti.id)
+    let mut builder = SchemaBufBuilder::new(ti.id);
+    builder
         .storage_class(ti.storage_class())
-        .storage_class_transitions(ti.storage_class_transitions())
         .partitions(table_info_to_partition_sc(ti));
 
     if ti.with_columnar() {
@@ -946,7 +946,7 @@ fn table_info_to_schema(ti: &TableInfo) -> Result<Schema> {
         };
         let vector_indexes = parse_vector_indexes(ti_cols, ti.index_info.as_ref());
 
-        builder.set_columns(
+        builder.columns(
             handle_column,
             new_version_column_info(),
             columns,
