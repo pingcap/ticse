@@ -1578,10 +1578,19 @@ pub mod v1x {
         })
     }
 
+    #[cfg(not(feature = "testexport"))]
     async fn keyspaces(br_ctx: &NativeBrManager) -> Result<HashMap<u32, KeyspaceMeta>> {
         let ctl = br_ctx.get_pd_ctl()?;
-        let kss = ctl.list_keyspaces().await?;
-        Ok(kss.into_iter().map(|meta| (meta.id, meta)).collect())
+        let mut keyspaces = HashMap::default();
+        let mut next_page_token = None;
+        loop {
+            let kss = ctl.list_keyspaces(None, next_page_token).await?;
+            keyspaces.extend(kss.keyspaces.into_iter().map(|meta| (meta.id, meta)));
+            if kss.next_page_token.is_empty() {
+                return Ok(keyspaces);
+            }
+            next_page_token = Some(kss.next_page_token);
+        }
     }
 
     // for now the test cluster doesn't support PD's http API...
