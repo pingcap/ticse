@@ -12,9 +12,7 @@ use std::{
 use bytes::Bytes;
 use chrono::Utc;
 use cloud_worker::native_br::{
-    test_utils::NativeBrSvcClient,
-    v1x::{Backup, TypedBackupDetails},
-    BackupItem, RestoreState,
+    test_utils::NativeBrSvcClient, v1x::Backup, BackupItem, RestoreState,
 };
 use collections::HashMap;
 use fail::cfg_callback;
@@ -399,13 +397,10 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
             backup_x
         );
         assert!(
-            backup_x.details.as_ref().is_some_and(|v| {
-                let TypedBackupDetails::Normal {
-                    kvengine_size_per_keyspace,
-                } = &v.typed;
-
-                !kvengine_size_per_keyspace.is_empty()
-            }),
+            backup_x
+                .details
+                .as_ref()
+                .is_some_and(|v| { !v.keyspaces.is_empty() }),
             "{:?}",
             backup_x
         );

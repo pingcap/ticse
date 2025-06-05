@@ -67,6 +67,12 @@ pub struct PdControl {
     client: RestfulClient,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KeyspaceMetas {
+    pub keyspaces: Vec<KeyspaceMetas>,
+    pub next_page_token: String,
+}
+
 impl PdControl {
     pub fn new(config: Config, security_mgr: Arc<SecurityManager>) -> Result<Self> {
         let client = RestfulClient::new("pd_control", config.endpoints, security_mgr)?;
@@ -267,9 +273,21 @@ impl PdControl {
             sleep_async(Duration::from_millis(500)).await;
         }
     }
+
+    /// List all keyspaces in PD.
+    pub async fn list_keyspaces(&self, next_page_token: Option<String>) -> Result<KeyspaceMetas> {
+        let mut query = String::new();
+        let mut encode = url::form_urlencoded::Serializer::new(&mut query);
+        if let Some(token) = next_page_token {
+            encode.append_pair("next_page_token", &token);
+        }
+        self.client
+            .get(format!("{PD_KEYSPACE_PATH}/{}", encode.finish()))
+            .await
+    }
 }
 
-#[derive(Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[derive(Default, Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 #[serde(default)]
 pub struct KeyspaceMeta {
     pub id: u32,
