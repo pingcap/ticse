@@ -76,6 +76,7 @@ pub struct MergedEngineConfig {
     pub timeout_fetch_wal: ReadableDuration,
     pub merged_store_id: u64,
     pub mem_table_size: ReadableSize,
+    pub force_ia: bool,
 }
 
 impl Default for MergedEngineConfig {
@@ -85,6 +86,7 @@ impl Default for MergedEngineConfig {
             timeout_fetch_wal: ReadableDuration::secs(30),
             merged_store_id: 1024,
             mem_table_size: ReadableSize::mb(128),
+            force_ia: true,
         }
     }
 }
@@ -509,6 +511,9 @@ impl MergedEngine {
         kv_opts.max_mem_table_size = ctx.config.mem_table_size.0;
         kv_opts.max_block_cache_size = ctx.config.block_cache_size.0 as i64;
         kv_opts.for_restore = true;
+        if ctx.config.force_ia {
+            kv_opts.ia.force_ia = true;
+        }
         let kv_conf = kvengine::KvEngineConfig::default();
         let opts = Arc::new(kv_opts);
         let id_allocator = Arc::new(PdIdAllocator::new(ctx.pd.clone()));
