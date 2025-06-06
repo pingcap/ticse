@@ -1144,7 +1144,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         "result" => ?result.as_ref().map(|pairs| {
                             pairs.iter().map(|r| {
                                 match r {
-                                    Ok((key, value)) => format!("{}:{}", hex::encode(&key), hex::encode(&value)),
+                                    Ok((key, value)) => format!("{}:{}", hex::encode(key), hex::encode(value)),
                                     Err(e) => format!("Error: {}", e)
                                 }
                             }).collect::<Vec<_>>()
@@ -1379,7 +1379,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         "result" => ?final_results.as_ref().map(|pairs| {
                             pairs.iter().map(|r| {
                                 match r {
-                                    Ok((key, value)) => Ok((log_wrappers::Value::key(&key), log_wrappers::Value::value(&value))),
+                                    Ok((key, value)) => Ok((log_wrappers::Value::key(key), log_wrappers::Value::value(value))),
                                     Err(e) => Err(e)
                                 }
                             }).collect::<Vec<_>>()
