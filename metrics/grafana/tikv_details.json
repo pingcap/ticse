@@ -28686,244 +28686,6 @@
       "minSpan": null,
       "panels": [
         {
-          "cacheTimeout": null,
-          "cards": {
-            "cardPadding": null,
-            "cardRound": null
-          },
-          "color": {
-            "cardColor": "#b4ff00",
-            "colorScale": "sqrt",
-            "colorScheme": "interpolateSpectral",
-            "exponent": 0.5,
-            "max": null,
-            "min": null,
-            "mode": "spectrum"
-          },
-          "dataFormat": "tsbuckets",
-          "datasource": "${DS_TEST-CLUSTER}",
-          "description": "The distribution of ingestion levels (0-3) in the storage engine",
-          "editable": true,
-          "error": false,
-          "fieldConfig": {
-            "defaults": {
-              "thresholds": {
-                "mode": "absolute",
-                "steps": []
-              }
-            }
-          },
-          "gridPos": {
-            "h": 7,
-            "w": 12,
-            "x": 0,
-            "y": 0
-          },
-          "heatmap": {},
-          "height": null,
-          "hideTimeOverride": false,
-          "hideZeroBuckets": true,
-          "highlightCards": true,
-          "id": 210,
-          "interval": null,
-          "legend": {
-            "show": false
-          },
-          "links": [],
-          "maxDataPoints": 512,
-          "maxPerRow": null,
-          "minSpan": null,
-          "options": {},
-          "repeat": null,
-          "repeatDirection": null,
-          "reverseYBuckets": false,
-          "span": null,
-          "targets": [
-            {
-              "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(increase(\n    kv_engine_ingest_level_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by (le) ",
-              "format": "heatmap",
-              "hide": false,
-              "instant": false,
-              "interval": "",
-              "intervalFactor": 1,
-              "legendFormat": "{{le}}",
-              "metric": "",
-              "query": "sum(increase(\n    kv_engine_ingest_level_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by (le) ",
-              "refId": "",
-              "step": 10,
-              "target": ""
-            }
-          ],
-          "timeFrom": null,
-          "timeShift": null,
-          "title": "Ingest Level Distribution",
-          "tooltip": {
-            "msResolution": true,
-            "shared": true,
-            "show": true,
-            "showHistogram": true,
-            "sort": 0,
-            "value_type": "individual"
-          },
-          "transformations": [],
-          "transparent": false,
-          "type": "heatmap",
-          "xAxis": {
-            "mode": "time",
-            "name": null,
-            "show": true,
-            "values": []
-          },
-          "xBucketNumber": null,
-          "xBucketSize": null,
-          "yAxis": {
-            "decimals": 1,
-            "format": "short",
-            "label": null,
-            "logBase": 1,
-            "max": null,
-            "min": null,
-            "show": true
-          },
-          "yBucketBound": "upper",
-          "yBucketNumber": null,
-          "yBucketSize": null
-        },
-        {
-          "aliasColors": {},
-          "bars": false,
-          "cacheTimeout": null,
-          "datasource": "${DS_TEST-CLUSTER}",
-          "description": "The rate of ingestion operations by level",
-          "editable": true,
-          "error": false,
-          "fieldConfig": {
-            "defaults": {
-              "thresholds": {
-                "mode": "absolute",
-                "steps": []
-              }
-            }
-          },
-          "fill": 1,
-          "fillGradient": 1,
-          "grid": {
-            "threshold1": null,
-            "threshold1Color": "rgba(216, 200, 27, 0.27)",
-            "threshold2": null,
-            "threshold2Color": "rgba(234, 112, 112, 0.22)"
-          },
-          "gridPos": {
-            "h": 7,
-            "w": 12,
-            "x": 12,
-            "y": 0
-          },
-          "height": null,
-          "hideTimeOverride": false,
-          "id": 211,
-          "interval": null,
-          "isNew": true,
-          "legend": {
-            "alignAsTable": true,
-            "avg": false,
-            "current": true,
-            "hideEmpty": true,
-            "hideZero": true,
-            "max": true,
-            "min": false,
-            "rightSide": true,
-            "show": true,
-            "sideWidth": null,
-            "sort": "max",
-            "sortDesc": true,
-            "total": false,
-            "values": true
-          },
-          "lines": true,
-          "linewidth": 1,
-          "links": [],
-          "maxDataPoints": null,
-          "maxPerRow": null,
-          "minSpan": null,
-          "nullPointMode": "null as zero",
-          "options": {
-            "alertThreshold": true,
-            "dataLinks": []
-          },
-          "percentage": false,
-          "pointradius": 5,
-          "points": false,
-          "renderer": "flot",
-          "repeat": null,
-          "repeatDirection": null,
-          "seriesOverrides": [],
-          "span": null,
-          "stack": false,
-          "steppedLine": false,
-          "targets": [
-            {
-              "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    kv_engine_ingest_level_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by ($additional_groupby) ",
-              "format": "time_series",
-              "hide": false,
-              "instant": false,
-              "interval": "",
-              "intervalFactor": 1,
-              "legendFormat": "total ingestion rate {{$additional_groupby}}",
-              "metric": "",
-              "query": "sum(rate(\n    kv_engine_ingest_level_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by ($additional_groupby) ",
-              "refId": "",
-              "step": 10,
-              "target": ""
-            }
-          ],
-          "thresholds": [],
-          "timeFrom": null,
-          "timeShift": null,
-          "title": "Ingest Level Rate",
-          "tooltip": {
-            "msResolution": true,
-            "shared": true,
-            "sort": 0,
-            "value_type": "individual"
-          },
-          "transformations": [],
-          "transparent": false,
-          "type": "graph",
-          "xaxis": {
-            "mode": "time",
-            "name": null,
-            "show": true,
-            "values": []
-          },
-          "yaxes": [
-            {
-              "decimals": null,
-              "format": "ops",
-              "label": null,
-              "logBase": 1,
-              "max": null,
-              "min": null,
-              "show": true
-            },
-            {
-              "decimals": null,
-              "format": "short",
-              "label": null,
-              "logBase": 1,
-              "max": null,
-              "min": null,
-              "show": true
-            }
-          ],
-          "yaxis": {
-            "align": false,
-            "alignLevel": 0
-          }
-        },
-        {
           "aliasColors": {},
           "bars": false,
           "cacheTimeout": null,
@@ -28951,11 +28713,11 @@
             "h": 7,
             "w": 24,
             "x": 0,
-            "y": 7
+            "y": 0
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 212,
+          "id": 210,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -29099,11 +28861,11 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 14
+            "y": 7
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 213,
+          "id": 211,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -29232,11 +28994,11 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 14
+            "y": 7
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 214,
+          "id": 212,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -29395,11 +29157,11 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 21
+            "y": 14
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 215,
+          "id": 213,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -29528,11 +29290,11 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 21
+            "y": 14
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 216,
+          "id": 214,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -29691,11 +29453,11 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 28
+            "y": 21
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 217,
+          "id": 215,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -29824,11 +29586,11 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 28
+            "y": 21
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 218,
+          "id": 216,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -29987,11 +29749,11 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 35
+            "y": 28
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 219,
+          "id": 217,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -30120,11 +29882,11 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 35
+            "y": 28
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 220,
+          "id": 218,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -30321,11 +30083,11 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 42
+            "y": 35
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 221,
+          "id": 219,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -30454,11 +30216,11 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 42
+            "y": 35
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 222,
+          "id": 220,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -30655,11 +30417,11 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 49
+            "y": 42
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 223,
+          "id": 221,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -30788,11 +30550,11 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 49
+            "y": 42
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 224,
+          "id": 222,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -30921,11 +30683,11 @@
             "h": 7,
             "w": 24,
             "x": 0,
-            "y": 56
+            "y": 49
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 225,
+          "id": 223,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -31054,11 +30816,11 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 63
+            "y": 56
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 226,
+          "id": 224,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -31187,11 +30949,11 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 63
+            "y": 56
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 227,
+          "id": 225,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -31320,11 +31082,11 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 70
+            "y": 63
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 228,
+          "id": 226,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -31521,11 +31283,11 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 70
+            "y": 63
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 229,
+          "id": 227,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -31722,11 +31484,11 @@
             "h": 7,
             "w": 12,
             "x": 0,
-            "y": 77
+            "y": 70
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 230,
+          "id": 228,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -31855,11 +31617,11 @@
             "h": 7,
             "w": 12,
             "x": 12,
-            "y": 77
+            "y": 70
           },
           "height": null,
           "hideTimeOverride": false,
-          "id": 231,
+          "id": 229,
           "interval": null,
           "isNew": true,
           "legend": {
@@ -31939,6 +31701,244 @@
             {
               "decimals": null,
               "format": "percentunit",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            },
+            {
+              "decimals": null,
+              "format": "short",
+              "label": null,
+              "logBase": 1,
+              "max": null,
+              "min": null,
+              "show": true
+            }
+          ],
+          "yaxis": {
+            "align": false,
+            "alignLevel": 0
+          }
+        },
+        {
+          "cacheTimeout": null,
+          "cards": {
+            "cardPadding": null,
+            "cardRound": null
+          },
+          "color": {
+            "cardColor": "#b4ff00",
+            "colorScale": "sqrt",
+            "colorScheme": "interpolateSpectral",
+            "exponent": 0.5,
+            "max": null,
+            "min": null,
+            "mode": "spectrum"
+          },
+          "dataFormat": "tsbuckets",
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "The distribution of ingestion levels (0-3) in the storage engine",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 77
+          },
+          "heatmap": {},
+          "height": null,
+          "hideTimeOverride": false,
+          "hideZeroBuckets": true,
+          "highlightCards": true,
+          "id": 230,
+          "interval": null,
+          "legend": {
+            "show": false
+          },
+          "links": [],
+          "maxDataPoints": 512,
+          "maxPerRow": null,
+          "minSpan": null,
+          "options": {},
+          "repeat": null,
+          "repeatDirection": null,
+          "reverseYBuckets": false,
+          "span": null,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "sum(increase(\n    kv_engine_ingest_level_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by (le) ",
+              "format": "heatmap",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "{{le}}",
+              "metric": "",
+              "query": "sum(increase(\n    kv_engine_ingest_level_bucket\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by (le) ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Ingest Level Distribution",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "show": true,
+            "showHistogram": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "heatmap",
+          "xAxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "xBucketNumber": null,
+          "xBucketSize": null,
+          "yAxis": {
+            "decimals": 1,
+            "format": "short",
+            "label": null,
+            "logBase": 1,
+            "max": null,
+            "min": null,
+            "show": true
+          },
+          "yBucketBound": "upper",
+          "yBucketNumber": null,
+          "yBucketSize": null
+        },
+        {
+          "aliasColors": {},
+          "bars": false,
+          "cacheTimeout": null,
+          "datasource": "${DS_TEST-CLUSTER}",
+          "description": "The rate of ingestion operations by level",
+          "editable": true,
+          "error": false,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": []
+              }
+            }
+          },
+          "fill": 1,
+          "fillGradient": 1,
+          "grid": {
+            "threshold1": null,
+            "threshold1Color": "rgba(216, 200, 27, 0.27)",
+            "threshold2": null,
+            "threshold2Color": "rgba(234, 112, 112, 0.22)"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 77
+          },
+          "height": null,
+          "hideTimeOverride": false,
+          "id": 231,
+          "interval": null,
+          "isNew": true,
+          "legend": {
+            "alignAsTable": true,
+            "avg": false,
+            "current": true,
+            "hideEmpty": true,
+            "hideZero": true,
+            "max": true,
+            "min": false,
+            "rightSide": true,
+            "show": true,
+            "sideWidth": null,
+            "sort": "max",
+            "sortDesc": true,
+            "total": false,
+            "values": true
+          },
+          "lines": true,
+          "linewidth": 1,
+          "links": [],
+          "maxDataPoints": null,
+          "maxPerRow": null,
+          "minSpan": null,
+          "nullPointMode": "null as zero",
+          "options": {
+            "alertThreshold": true,
+            "dataLinks": []
+          },
+          "percentage": false,
+          "pointradius": 5,
+          "points": false,
+          "renderer": "flot",
+          "repeat": null,
+          "repeatDirection": null,
+          "seriesOverrides": [],
+          "span": null,
+          "stack": false,
+          "steppedLine": false,
+          "targets": [
+            {
+              "datasource": "${DS_TEST-CLUSTER}",
+              "expr": "sum(rate(\n    kv_engine_ingest_level_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by ($additional_groupby) ",
+              "format": "time_series",
+              "hide": false,
+              "instant": false,
+              "interval": "",
+              "intervalFactor": 1,
+              "legendFormat": "total ingestion rate {{$additional_groupby}}",
+              "metric": "",
+              "query": "sum(rate(\n    kv_engine_ingest_level_count\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by ($additional_groupby) ",
+              "refId": "",
+              "step": 10,
+              "target": ""
+            }
+          ],
+          "thresholds": [],
+          "timeFrom": null,
+          "timeShift": null,
+          "title": "Ingest Level Rate",
+          "tooltip": {
+            "msResolution": true,
+            "shared": true,
+            "sort": 0,
+            "value_type": "individual"
+          },
+          "transformations": [],
+          "transparent": false,
+          "type": "graph",
+          "xaxis": {
+            "mode": "time",
+            "name": null,
+            "show": true,
+            "values": []
+          },
+          "yaxes": [
+            {
+              "decimals": null,
+              "format": "ops",
               "label": null,
               "logBase": 1,
               "max": null,

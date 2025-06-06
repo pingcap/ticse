@@ -2090,7 +2090,15 @@ mod tests {
                 let (smallest, biggest) = make_smallest_biggest(t);
                 meta.files.insert(
                     id as u64,
-                    FileMeta::new(WRITE_CF as i32, WRITE_CF_BOTTOM_LEVEL, FileType::Sst, &smallest, &biggest, 0, 0),
+                    FileMeta::new(
+                        WRITE_CF as i32,
+                        WRITE_CF_BOTTOM_LEVEL,
+                        FileType::Sst,
+                        &smallest,
+                        &biggest,
+                        0,
+                        0,
+                    ),
                 );
             }
             meta
