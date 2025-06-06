@@ -416,14 +416,17 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
     client.verify_data_with_ref_store();
 
     // Restore.
+    let restore_id = 1;
     let keyspace_name = format!("ks{KEYSPACE_ID}");
-    let progress = block_on(br_cli.restore_keyspace(1, keyspace_name.clone(), &backup)).unwrap();
+    let progress =
+        block_on(br_cli.restore_keyspace(restore_id, keyspace_name.clone(), &backup)).unwrap();
     info!("create restore: {:?}", progress);
 
     // Must fail due to get keyspace name error.
     TryWaiter::timeout(30).interval(1).must_wait(
         || {
-            let progress = block_on(br_cli.get_restore_progress(1, keyspace_name.clone())).unwrap();
+            let progress =
+                block_on(br_cli.get_restore_progress(restore_id, keyspace_name.clone())).unwrap();
             info!("restore progress: {:?}", progress);
             progress.status == RestoreState::Error
         },
@@ -439,7 +442,6 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
     cluster.start_tikv_workers(vec![tikv_worker_id], tikv_worker_opts.clone());
 
     // Check task persistence.
-    let restore_id = if use_api_v1x { 2 } else { 1 };
     let progress =
         block_on(br_cli.get_restore_progress(restore_id, keyspace_name.clone())).unwrap();
     info!("restore progress (after restart): {:?}", progress);

@@ -1230,10 +1230,7 @@ pub mod v1x {
     use hyper::{Body, Request, Response};
     use kvengine::dfs::S3Fs;
     use native_br::backup::IncrementalBackupFile;
-    use pd_client::{
-        pd_control::{KeyspaceMeta, PdControl},
-        PdClient,
-    };
+    use pd_client::pd_control::KeyspaceMeta;
     use protobuf::Message;
     use rfenginepb::ClusterBackupMeta;
     use serde::{
@@ -1245,6 +1242,7 @@ pub mod v1x {
     use crate::{
         common::{make_json_response, make_response},
         error::Error,
+        metrics::{NATIVE_BR_COUNTER_VEC, NATIVE_BR_HISTOGRAM_VEC},
         native_br::{BackupItem, NativeBrManager},
     };
 
@@ -1363,6 +1361,7 @@ pub mod v1x {
 
     #[derive(Deserialize, Serialize)]
     pub struct ListBackupRequest {
+        #[serde(default)]
         from_prefix: String,
         #[serde(deserialize_with = "de_from_str", default)]
         load_details: bool,
@@ -1431,7 +1430,7 @@ pub mod v1x {
     }
 
     async fn handle_backup(ctx: RequestContext) -> Result<Response<Body>> {
-        match ctx.raw_req.method() {
+        let res = match ctx.raw_req.method() {
             &hyper::Method::GET => handle_list_backup(ctx)
                 .await
                 .map(|v| make_json_response(StatusCode::OK, &v)),
@@ -1439,7 +1438,13 @@ pub mod v1x {
                 StatusCode::METHOD_NOT_ALLOWED,
                 "",
             )),
+        };
+        if res.is_err() {
+            NATIVE_BR_COUNTER_VEC
+                .with_label_values(&["list_backup_x_fail"])
+                .inc();
         }
+        res
     }
 
     struct RequestContext {
@@ -1477,10 +1482,11 @@ pub mod v1x {
     }
 
     async fn handle_list_backup(ctx: RequestContext) -> Result<ListBackupResponse> {
+        let ob_start_time = tikv_util::time::Instant::now();
         let cluster_id = ctx.br.get_cluster_id()?;
 
         let params: ListBackupRequest = ctx.query_params()?;
-        let backup_prefix = "/backup";
+        let backup_prefix = "backup/";
         let (files, more, _) = ctx
             .br
             .context
@@ -1491,7 +1497,7 @@ pub mod v1x {
                 Some(params.max_count as _),
             )
             .await?;
-        let full_prefix = format!("{}{}", ctx.br.context.s3fs.get_prefix(), backup_prefix);
+        let full_prefix = format!("{}/{}", ctx.br.context.s3fs.get_prefix(), backup_prefix);
 
         let mut backups = Vec::with_capacity(files.len());
         let max_conc = 128;
@@ -1536,6 +1542,12 @@ pub mod v1x {
                 backups.push(v);
             }
         }
+
+        backups.sort_by(|bk1, bk2| bk1.name.cmp(&bk2.name));
+
+        NATIVE_BR_HISTOGRAM_VEC
+            .with_label_values(&["list_backup_x"])
+            .observe(ob_start_time.saturating_elapsed_secs());
 
         Ok(ListBackupResponse {
             data: backups,
@@ -1583,15 +1595,15 @@ pub mod v1x {
     }
 
     #[cfg(not(feature = "testexport"))]
-    async fn keyspaces(br_ctx: &NativeBrManager) -> Result<HashMap<u32, KeyspaceMeta>> {
+    async fn load_keyspaces(br_ctx: &NativeBrManager) -> Result<HashMap<u32, KeyspaceMeta>> {
         let ctl = br_ctx.get_pd_ctl()?;
         let mut keyspaces = HashMap::default();
         let mut next_page_token = None;
         loop {
             let kss = ctl.list_keyspaces(None, next_page_token).await?;
-            load_keyspaces.extend(kss.keyspaces.into_iter().map(|meta| (meta.id, meta)));
+            keyspaces.extend(kss.keyspaces.into_iter().map(|meta| (meta.id, meta)));
             if kss.next_page_token.is_empty() {
-                return Ok(load_keyspaces);
+                return Ok(keyspaces);
             }
             next_page_token = Some(kss.next_page_token);
         }

@@ -280,16 +280,19 @@ impl PdControl {
         limit: Option<usize>,
         next_page_token: Option<String>,
     ) -> Result<KeyspaceMetas> {
-        let mut query = String::new();
-        let mut encode = url::form_urlencoded::Serializer::new(&mut query);
-        if let Some(token) = next_page_token {
-            encode.append_pair("next_page_token", &token);
-        }
-        if let Some(l) = limit {
-            encode.append_pair("limit", &l.to_string());
-        }
+        let query_params = {
+            let query = String::new();
+            let mut encode = url::form_urlencoded::Serializer::new(query);
+            if let Some(token) = next_page_token {
+                encode.append_pair("next_page_token", &token);
+            }
+            if let Some(l) = limit {
+                encode.append_pair("limit", &l.to_string());
+            }
+            encode.finish()
+        };
         self.client
-            .get(format!("{PD_KEYSPACE_PATH}?{}", encode.finish()))
+            .get(format!("{PD_KEYSPACE_PATH}?{}", query_params))
             .await
     }
 }
