@@ -11,7 +11,7 @@ use kvengine::{
     SchemaFileMeta, Shard, ShardMeta, STORAGE_CLASS_KEY, STORAGE_CLASS_TRANSITIONS_KEY,
 };
 use kvproto::{metapb, metapb::Region};
-use schema::schema::{StorageClass, StorageClassTransitRule, StorageClassTransitions};
+use schema::schema::{StorageClass, StorageClassSpec, StorageClassTransitRule};
 use tikv_util::{
     codec::bytes::encode_bytes, debug, info, time::Instant, warn, worker::Runnable, Either,
 };
@@ -28,7 +28,7 @@ pub enum SchemaTask {
     },
     StorageClassTransitions {
         region: metapb::Region,
-        trans: StorageClassTransitions,
+        trans: StorageClassSpec,
     },
 }
 
@@ -157,11 +157,7 @@ impl SchemaRunner {
         }
     }
 
-    fn handle_storage_class_transitions(
-        &self,
-        region: metapb::Region,
-        trans: StorageClassTransitions,
-    ) {
+    fn handle_storage_class_transitions(&self, region: metapb::Region, trans: StorageClassSpec) {
         let tag = self.peer_tag(&region);
         let Ok(shard) = self
             .kv
@@ -268,7 +264,7 @@ impl SchemaRunner {
         &self,
         tag: PeerTag,
         shard: &Shard,
-        trans: StorageClassTransitions,
+        trans: StorageClassSpec,
     ) -> bool {
         info!("{} update_sc_trans", tag; "trans" => ?trans);
         let mut cs = kvengine::new_change_set(shard.id, shard.ver);
@@ -349,12 +345,12 @@ pub(crate) fn shard_is_matched_with_schema(shard: &Shard, schema_meta: &SchemaFi
 pub(crate) fn get_storage_class_transitions_from_options(
     keyspace_id: u32,
     options: &kvengine::Options,
-) -> Option<StorageClassTransitions> {
+) -> Option<StorageClassSpec> {
     if let Some(cfg) = options.per_keyspace_configs.get(&keyspace_id) {
         if !cfg.auto_ia.is_zero() {
-            return Some(StorageClassTransitions {
+            return Some(StorageClassSpec {
                 default_tier: StorageClass::Unspecified,
-                rules: vec![StorageClassTransitRule {
+                transit_rules: vec![StorageClassTransitRule {
                     tier: StorageClass::Ia,
                     transit_after: cfg.auto_ia.0,
                 }],

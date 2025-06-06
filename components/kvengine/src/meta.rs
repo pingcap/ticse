@@ -14,7 +14,7 @@ use bytes::{Buf, Bytes};
 use kvenginepb as pb;
 use kvenginepb::{get_any_snap_from_changeset, SchemaMeta, TxnFileRef, VectorIndex};
 use protobuf::Message;
-use schema::schema::{StorageClass, StorageClassTransitions};
+use schema::schema::{StorageClass, StorageClassSpec};
 use slog_global::*;
 use util::TxnFileRefExt as _;
 
@@ -274,6 +274,12 @@ impl ShardMeta {
         self.properties.set(key, value);
     }
 
+    pub fn set_property_opt(&mut self, key: &str, value: Option<&[u8]>) {
+        if let Some(value) = value {
+            self.set_property(key, value);
+        }
+    }
+
     pub fn set_property_bytes(&mut self, key: &str, value: Bytes) {
         self.properties.set_bytes(key, value);
     }
@@ -374,7 +380,7 @@ impl ShardMeta {
                     self.properties.remove(cs.get_property_key());
                 }
             } else if cs.get_property_key() == STORAGE_CLASS_TRANSITIONS_KEY {
-                let trans = StorageClassTransitions::unmarshal(Some(cs.get_property_value()))
+                let trans = StorageClassSpec::unmarshal(Some(cs.get_property_value()))
                     .map_err(|e| warn!("{} unmarshal error: {:?}", self.tag(), e))
                     .unwrap_or_default();
                 if trans.is_specified() {
@@ -574,7 +580,7 @@ impl ShardMeta {
             return self.get_storage_class() == sc;
         }
         if cs.get_property_key() == STORAGE_CLASS_TRANSITIONS_KEY {
-            let trans = StorageClassTransitions::unmarshal(Some(&cs.property_value))
+            let trans = StorageClassSpec::unmarshal(Some(&cs.property_value))
                 .map_err(|e| warn!("{} unmarshal error: {:?}", self.tag(), e))
                 .unwrap_or_default();
             return self.get_storage_class_transitions() == trans;
@@ -934,6 +940,7 @@ impl ShardMeta {
     ) -> Vec<ShardMeta> {
         let old = self;
         let old_storage_class = old.get_property(STORAGE_CLASS_KEY);
+        let old_sc_trans = old.get_property(STORAGE_CLASS_TRANSITIONS_KEY);
         let new_shards_len = split.get_new_shards().len();
         let mut new_shards = Vec::with_capacity(new_shards_len);
         let new_ver = old.ver + new_shards_len as u64 - 1;
@@ -987,9 +994,8 @@ impl ShardMeta {
             // avoid issue in unexpected corner case.
             meta.max_ts = self.max_ts;
             meta.schema = self.schema.clone();
-            if let Some(storage_class) = &old_storage_class {
-                meta.set_property(STORAGE_CLASS_KEY, storage_class);
-            }
+            meta.set_property_opt(STORAGE_CLASS_KEY, old_storage_class.as_deref());
+            meta.set_property_opt(STORAGE_CLASS_TRANSITIONS_KEY, old_sc_trans.as_deref());
             new_shards.push(meta);
         }
         for new_shard in &mut new_shards {
@@ -1258,6 +1264,7 @@ impl ShardMeta {
             // remove DEL_PREFIXES_KEY property if exists
             self.del_property(DEL_PREFIXES_KEY);
             self.del_property(STORAGE_CLASS_KEY);
+            self.del_property(STORAGE_CLASS_TRANSITIONS_KEY);
         }
         if !clear_source {
             for (&id, source_file) in &source.files {
@@ -1277,6 +1284,8 @@ impl ShardMeta {
 
                 parent.set_property_from_other(STORAGE_CLASS_KEY, source);
                 self.set_property_from_other(STORAGE_CLASS_KEY, source);
+                parent.set_property_from_other(STORAGE_CLASS_TRANSITIONS_KEY, source);
+                self.set_property_from_other(STORAGE_CLASS_TRANSITIONS_KEY, source);
             }
 
             // merge DEL_PREFIXES_KEY from source if needed
@@ -1423,19 +1432,17 @@ impl ShardMeta {
         self.get_storage_class() == StorageClass::Ia
     }
 
-    pub fn use_auto_ia(&self) -> bool {
-        self.get_storage_class_transitions().is_specified()
-    }
-
     pub fn get_storage_class(&self) -> StorageClass {
         StorageClass::unmarshal(self.get_property(STORAGE_CLASS_KEY).as_deref())
     }
 
-    pub fn get_storage_class_transitions(&self) -> StorageClassTransitions {
-        StorageClassTransitions::unmarshal(
-            self.get_property(STORAGE_CLASS_TRANSITIONS_KEY).as_deref(),
-        )
-        .unwrap_or_default()
+    pub fn use_auto_ia(&self) -> bool {
+        self.get_storage_class_transitions().is_specified()
+    }
+
+    pub fn get_storage_class_transitions(&self) -> StorageClassSpec {
+        StorageClassSpec::unmarshal(self.get_property(STORAGE_CLASS_TRANSITIONS_KEY).as_deref())
+            .unwrap_or_default()
     }
 }
 

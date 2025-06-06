@@ -43,6 +43,10 @@ pub trait File: Sync + Send {
     /// `read_at` reads the data to the buffer.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> table::Result<()>;
 
+    fn read_all(&self) -> table::Result<Bytes> {
+        self.read(0, self.size() as usize)
+    }
+
     /// `read_table_meta` read meta (e.g, index, filter) of tables.
     ///
     /// `read_table_meta` has the same result of `read`. But some implementation

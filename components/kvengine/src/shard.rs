@@ -18,7 +18,7 @@ use cloud_encryption::{EncryptionKey, MasterKey};
 use dashmap::DashMap;
 use kvenginepb::{self as pb, TxnFileRef};
 use rand::Rng;
-use schema::schema::{StorageClass, StorageClassTransitions};
+use schema::schema::{StorageClass, StorageClassSpec};
 use slog_global::*;
 use tikv_util::{box_err, box_try};
 
@@ -51,7 +51,7 @@ pub(crate) struct ShardPendingOperations {
     // TODO: Combine these two and use `storage_class` as default tier of
     // `storage_class_transitions`.
     pub(crate) storage_class: StorageClass,
-    pub(crate) storage_class_transitions: StorageClassTransitions,
+    pub(crate) storage_class_transitions: StorageClassSpec,
 }
 
 impl ShardPendingOperations {
@@ -62,7 +62,7 @@ impl ShardPendingOperations {
             trim_over_bound: false,
             manual_major_compaction: false,
             storage_class: StorageClass::Unspecified,
-            storage_class_transitions: StorageClassTransitions::default(),
+            storage_class_transitions: StorageClassSpec::default(),
         }
     }
 }
@@ -265,7 +265,7 @@ impl Shard {
                 pending_ops.storage_class = StorageClass::unmarshal(Some(&val));
             }
             if let Some(val) = get_shard_property(STORAGE_CLASS_TRANSITIONS_KEY, props) {
-                let trans = StorageClassTransitions::unmarshal(Some(&val)).unwrap_or_default();
+                let trans = StorageClassSpec::unmarshal(Some(&val)).unwrap_or_default();
                 pending_ops.storage_class_transitions = trans;
             }
         }
@@ -753,10 +753,16 @@ impl Shard {
                 pending_ops.storage_class = StorageClass::unmarshal(Some(val));
             }
             STORAGE_CLASS_TRANSITIONS_KEY => {
-                let trans = StorageClassTransitions::unmarshal(Some(&val)).unwrap_or_default();
+                let trans = StorageClassSpec::unmarshal(Some(&val)).unwrap_or_default();
                 self.pending_ops.write().unwrap().storage_class_transitions = trans;
             }
             _ => {}
+        }
+    }
+
+    pub fn set_property_opt(&self, key: &str, val: Option<&[u8]>) {
+        if let Some(val) = val {
+            self.set_property(key, val);
         }
     }
 
@@ -1398,7 +1404,7 @@ impl Shard {
         self.pending_ops.read().unwrap().storage_class
     }
 
-    pub fn get_storage_class_transitions(&self) -> StorageClassTransitions {
+    pub fn get_storage_class_transitions(&self) -> StorageClassSpec {
         self.pending_ops
             .read()
             .unwrap()

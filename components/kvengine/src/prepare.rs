@@ -20,7 +20,7 @@ use dashmap::mapref::entry::Entry;
 use file_system::{IoOp, IoType};
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
-use schema::schema::{StorageClass, StorageClassTransitions};
+use schema::schema::{StorageClass, StorageClassSpec};
 use tikv_util::{mpsc::Receiver, time::Instant};
 use txn_types::TimeStamp;
 
@@ -32,7 +32,6 @@ use crate::{
     ia::{
         ia_auto_file::IaAutoFile,
         ia_file::{table_meta_file_local_path, IaFile},
-        manager::IaManager,
     },
     limiter::DfsLoadLimiterPermit,
     metrics::ENGINE_LEVEL_WRITE_VEC,
@@ -337,12 +336,27 @@ impl EngineCore {
                     let permit = dfs_load_limiter.acquire_permit().await;
                     let res = match &prepare_type {
                         FilePrepareType::Local => {
-                            Self::load_remote_table(id, &fm, opts, fs.as_ref()).await
+                            let res = Self::load_remote_table(id, &fm, opts, fs.as_ref()).await;
+                            res.map(|local_data| PreparedFileData::Local { local_data })
                         }
                         FilePrepareType::Ia => {
-                            Self::load_remote_table_meta(tag, id, &fm, opts, fs.as_ref()).await
+                            let res =
+                                Self::load_remote_table_meta(tag, id, &fm, opts, fs.as_ref()).await;
+                            res.map(|table_meta_data| PreparedFileData::Ia { table_meta_data })
                         }
-                        FilePrepareType::AutoIa(trans) => unimplemented!(),
+                        FilePrepareType::AutoIa(trans) => {
+                            Self::load_remote_auto_ia_file(
+                                tag,
+                                id,
+                                &fm,
+                                opts,
+                                fs.as_ref(),
+                                table_meta_file,
+                                current_ts.unwrap(),
+                                trans,
+                            )
+                            .await
+                        }
                     };
                     let _ = tx.send(res.map(|data| LoadRemoteResult {
                         id,
@@ -382,14 +396,24 @@ impl EngineCore {
             prepare_type,
             permit,
         } = result_tx.recv().unwrap()?;
-        let file = match prepare_type {
-            FilePrepareType::Local => {
-                self.save_and_open_table(id, &fm, data, permit, use_direct_io)?
+        let file: Arc<dyn File> = match data {
+            PreparedFileData::Local {
+                local_data: local_file,
+            } => self
+                .save_and_open_table(id, &fm, local_file, permit, use_direct_io)
+                .map(|f| Arc::new(f) as _)?,
+            PreparedFileData::Ia {
+                table_meta_data: table_meta,
+            } => self
+                .save_and_open_ia_file(id, &fm, table_meta, Some(permit), use_direct_io)
+                .map(|f| Arc::new(f) as _)?,
+            data @ PreparedFileData::AutoIa { .. } => {
+                let FilePrepareType::AutoIa(trans) = prepare_type else {
+                    unreachable!();
+                };
+                self.save_and_open_auto_ia_file(id, &fm, data, trans, permit, use_direct_io)
+                    .map(|f| Arc::new(f) as _)?
             }
-            FilePrepareType::Ia => {
-                self.save_and_open_ia_file(id, &fm, data, permit, use_direct_io)?
-            }
-            FilePrepareType::AutoIa(_) => unimplemented!(),
         };
         cs.add_file(file.id(), file, &fm, self.cache.clone(), encryption_key)?;
         Ok(())
@@ -675,7 +699,7 @@ impl EngineCore {
         data: Bytes,
         permit: DfsLoadLimiterPermit,
         use_direct_io: bool,
-    ) -> Result<Arc<dyn File>> {
+    ) -> Result<LocalFile> {
         let data_len = data.len();
         self.write_local_file(id, data, use_direct_io, fm.file_type)?;
         drop(permit);
@@ -685,7 +709,7 @@ impl EngineCore {
             .inc_by(data_len as u64);
 
         let file = self.open_local_file(id, fm.file_type)?;
-        Ok(Arc::new(file))
+        Ok(file)
     }
 
     async fn load_remote_table_meta(
@@ -709,9 +733,9 @@ impl EngineCore {
         id: u64,
         fm: &FileMeta,
         table_meta_data: Bytes,
-        permit: DfsLoadLimiterPermit,
+        permit: Option<DfsLoadLimiterPermit>,
         use_direct_io: bool,
-    ) -> Result<Arc<dyn File>> {
+    ) -> Result<IaFile> {
         let IaCtx::Enabled(ia_mgr, data_dir) = &self.ia_ctx else {
             unreachable!("ia_ctx should be enabled");
         };
@@ -728,12 +752,7 @@ impl EngineCore {
         let meta_file =
             self.open_local_file_with_file_path(id, ia_mgr.get_meta_fd_cache(), meta_file_path)?;
         let table_meta_file = Arc::new(meta_file);
-        Ok(Arc::new(IaFile::open(
-            id,
-            fm,
-            table_meta_file,
-            ia_mgr.clone(),
-        )?))
+        Ok(IaFile::open(id, fm, table_meta_file, ia_mgr.clone())?)
     }
 
     fn try_open_local_auto_ia_file(
@@ -743,16 +762,12 @@ impl EngineCore {
         fm: &FileMeta,
         use_direct_io: bool,
         current_ts: u64,
-        trans: &StorageClassTransitions,
+        trans: &StorageClassSpec,
     ) -> Result<(
         Option<IaAutoFile>,
         Option<Arc<dyn File>>, // table_meta_file
     )> {
         debug_assert_eq!(fm.file_type, FileType::Sst);
-        let IaCtx::Enabled(ia_mgr, data_dir) = self.ia_ctx.clone() else {
-            return Ok((None, None));
-        };
-
         let ia_file = self.try_open_local_ia_file(tag, id, fm, use_direct_io)?;
         let Some(ia_file) = ia_file else {
             return Ok((None, None));
@@ -767,7 +782,7 @@ impl EngineCore {
         if target_sc.is_sync() {
             if let Ok(local_file) = self.open_local_file(id, fm.file_type) {
                 let auto_ia_file =
-                    IaAutoFile::new(ia_file, Some(local_file), max_ts, trans.clone());
+                    IaAutoFile::new(ia_file, Some(Arc::new(local_file)), max_ts, trans.clone());
                 return Ok((Some(auto_ia_file), None));
             }
         } else {
@@ -785,19 +800,15 @@ impl EngineCore {
         fs: &dyn dfs::Dfs,
         table_meta_file: Option<Arc<dyn File>>,
         current_ts: u64,
-        trans: &StorageClassTransitions,
-    ) -> Result<(
-        Option<Bytes>, // meta_data
-        Option<Bytes>, // table_data
-    )> {
+        trans: &StorageClassSpec,
+    ) -> Result<PreparedFileData> {
         debug_assert_eq!(fm.file_type, FileType::Sst);
 
-        let (table_meta_file, table_meta_data) = if let Some(table_meta_file) = table_meta_file {
-            (table_meta_file, None)
+        let table_meta_file = if let Some(table_meta_file) = table_meta_file {
+            table_meta_file
         } else {
             let table_meta = Self::load_remote_table_meta(tag, id, fm, opts, fs).await?;
-            let table_meta_file = InMemFile::new(id, table_meta.clone());
-            (Arc::new(table_meta_file) as _, Some(table_meta))
+            Arc::new(InMemFile::new(id, table_meta.clone()))
         };
 
         let SsTableProperty::MaxTs(max_ts) = SsTableCore::extract_property_from_table_meta_file(
@@ -811,7 +822,49 @@ impl EngineCore {
         } else {
             None
         };
-        Ok((table_meta_data, table_data))
+        Ok(PreparedFileData::AutoIa {
+            table_meta_file,
+            local_data: table_data,
+            max_ts,
+        })
+    }
+
+    fn save_and_open_auto_ia_file(
+        &self,
+        id: u64,
+        fm: &FileMeta,
+        data: PreparedFileData,
+        trans: StorageClassSpec,
+        permit: DfsLoadLimiterPermit,
+        use_direct_io: bool,
+    ) -> Result<IaAutoFile> {
+        let PreparedFileData::AutoIa {
+            table_meta_file,
+            local_data,
+            max_ts,
+        } = data
+        else {
+            unreachable!();
+        };
+        let ia_file = if table_meta_file.path().is_none() {
+            let table_meta_data = table_meta_file.read_all()?;
+            self.save_and_open_ia_file(id, fm, table_meta_data, None, use_direct_io)?
+        } else {
+            let IaCtx::Enabled(ia_mgr, _) = &self.ia_ctx else {
+                unreachable!("ia_ctx should be enabled");
+            };
+            IaFile::open(id, fm, table_meta_file, ia_mgr.clone())?
+        };
+
+        let local_file: Option<Arc<dyn File>> = if let Some(local_data) = local_data {
+            let local_file = self.save_and_open_table(id, fm, local_data, permit, use_direct_io)?;
+            Some(Arc::new(local_file) as _)
+        } else {
+            drop(permit);
+            None
+        };
+
+        Ok(IaAutoFile::new(ia_file, local_file, max_ts, trans))
     }
 
     pub async fn load_schema_file(&self, id: u64) -> Result<SchemaFile> {
@@ -940,7 +993,7 @@ pub enum FilePrepareType {
     #[default]
     Local,
     Ia,
-    AutoIa(StorageClassTransitions),
+    AutoIa(StorageClassSpec),
 }
 
 impl FilePrepareType {
@@ -956,7 +1009,7 @@ impl FilePrepareType {
     }
 
     pub fn from_snapshot(snap: &kvenginepb::Snapshot) -> Self {
-        let trans = StorageClassTransitions::unmarshal(
+        let trans = StorageClassSpec::unmarshal(
             get_shard_property(STORAGE_CLASS_TRANSITIONS_KEY, snap.get_properties()).as_deref(),
         )
         .map_err(|e| {
@@ -991,10 +1044,24 @@ impl FilePrepareType {
     }
 }
 
+enum PreparedFileData {
+    Local {
+        local_data: Bytes,
+    },
+    Ia {
+        table_meta_data: Bytes,
+    },
+    AutoIa {
+        table_meta_file: Arc<dyn File>,
+        local_data: Option<Bytes>,
+        max_ts: u64,
+    },
+}
+
 struct LoadRemoteResult {
     id: u64,
     fm: FileMeta,
-    data: Bytes,
+    data: PreparedFileData,
     prepare_type: FilePrepareType,
     permit: DfsLoadLimiterPermit,
 }

@@ -65,6 +65,7 @@ impl Engine {
         );
         let old_del_prefixes = old_shard.pending_ops.read().unwrap().del_prefixes.clone();
         let storage_class = old_shard.get_property(STORAGE_CLASS_KEY);
+        let sc_trans = old_shard.get_property(STORAGE_CLASS_TRANSITIONS_KEY);
         for i in 0..=split.keys.len() {
             let (start_key, end_key) = get_splitting_start_end(
                 old_shard.outer_start.chunk(),
@@ -120,9 +121,8 @@ impl Engine {
                     new_shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes.marshal());
                 }
             }
-            if let Some(storage_class) = &storage_class {
-                new_shard.set_property(STORAGE_CLASS_KEY, storage_class);
-            }
+            new_shard.set_property_opt(STORAGE_CLASS_KEY, storage_class.as_deref());
+            new_shard.set_property_opt(STORAGE_CLASS_TRANSITIONS_KEY, sc_trans.as_deref());
             new_shards.push(Arc::new(new_shard));
         }
         let unconverted_l0s: HashSet<u64> = old_data

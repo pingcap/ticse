@@ -461,24 +461,24 @@ pub struct StorageClassTransitRule {
 }
 
 #[derive(Default, Clone, Debug, PartialEq)]
-pub struct StorageClassTransitions {
+pub struct StorageClassSpec {
     pub default_tier: StorageClass,
-    pub rules: Vec<StorageClassTransitRule>,
+    pub transit_rules: Vec<StorageClassTransitRule>,
 }
 
-impl StorageClassTransitions {
+impl StorageClassSpec {
     pub fn marshal(&self) -> Option<Vec<u8>> {
-        if !self.default_tier.is_specified() && self.rules.is_empty() {
+        if !self.default_tier.is_specified() && self.transit_rules.is_empty() {
             return None;
         }
 
         let mut buf = Vec::with_capacity(
-            1 /* ver */ + 1 /* default_tier */ + U32_SIZE /* len */ + self.rules.len() * (1 /* tier */ + U64_SIZE /* duration */),
+            1 /* ver */ + 1 /* default_tier */ + U32_SIZE /* len */ + self.transit_rules.len() * (1 /* tier */ + U64_SIZE /* duration */),
         );
         buf.put_u8(1); // ver
         buf.put_u8(self.default_tier as u8); // default_tier
-        buf.put_u32_le(self.rules.len() as u32); // len
-        for rule in &self.rules {
+        buf.put_u32_le(self.transit_rules.len() as u32); // len
+        for rule in &self.transit_rules {
             buf.put_u8(rule.tier as u8);
             buf.put_u64_le(rule.transit_after.as_secs());
         }
@@ -506,25 +506,25 @@ impl StorageClassTransitions {
                 .map_err(|e| -> Error { box_err!("invalid tier: {}", e) })?;
             let transit_after = StdDuration::from_secs(buf.get_u64_le());
             rules.push(StorageClassTransitRule {
-                tier,
+                tier: tier,
                 transit_after,
             });
         }
 
         Ok(Self {
-            default_tier,
-            rules,
+            default_tier: default_tier,
+            transit_rules: rules,
         })
     }
 
     pub fn sort(&mut self) {
-        self.rules
+        self.transit_rules
             .sort_by(|a, b| a.transit_after.cmp(&b.transit_after));
     }
 
     pub fn target_storage_class(&self, elapsed: StdDuration) -> StorageClass {
         // `rev()`: Rules are sorted by transit_after in ascending order,
-        self.rules
+        self.transit_rules
             .iter()
             .rev()
             .find_map(|rule| (elapsed >= rule.transit_after).then_some(rule.tier))
@@ -532,7 +532,11 @@ impl StorageClassTransitions {
     }
 
     pub fn is_specified(&self) -> bool {
-        self.default_tier.is_specified() || self.rules.iter().any(|rule| rule.tier.is_specified())
+        self.default_tier.is_specified()
+            || self
+                .transit_rules
+                .iter()
+                .any(|rule| rule.tier.is_specified())
     }
 }
 
