@@ -348,7 +348,7 @@ impl ShardMeta {
         }
         // NOTE: Used for shard meta persist by diff.
         if cs.has_version_change() {
-            self.apply_version_change(cs.get_version_change());
+            self.apply_version_change(cs);
             return;
         }
         if !cs.get_property_key().is_empty() {
@@ -1073,12 +1073,20 @@ impl ShardMeta {
         self.vector_indexes.push(vec_idx)
     }
 
-    pub fn apply_version_change(&mut self, snap: &pb::Snapshot) {
-        self.base_version = snap.get_base_version();
-        self.data_sequence = snap.get_data_sequence();
-        self.ver += 1;
-        self.data_sequence = snap.get_data_sequence();
-        self.parent = Some(Box::new(self.clone()));
+    pub fn apply_version_change(&mut self, cs: &pb::ChangeSet) {
+        let snap = cs.get_version_change();
+        self.range = ShardRange::new(snap.get_outer_start(), snap.get_outer_end());
+        self.inner_key_off = snap.get_inner_key_off() as usize;
+        if snap.has_properties() {
+            let properties = Properties::new();
+            self.properties = properties.apply_pb(snap.get_properties());
+        }
+        if snap.get_data_sequence() > 0 {
+            self.data_sequence = snap.get_data_sequence();
+        }
+        if cs.has_parent() {
+            self.parent = Some(Box::new(ShardMeta::new(self.engine_id, &cs.get_parent())));
+        }
     }
 
     pub fn clear_columnar(&mut self) {
@@ -1094,16 +1102,36 @@ impl ShardMeta {
         });
     }
 
-    pub fn new_version_change_pb(&self) -> pb::ChangeSet {
+    pub fn new_version_change_pb_for_merge(&self, prepare_merge: bool) -> pb::ChangeSet {
         let mut cs = pb::ChangeSet::default();
+        cs.set_shard_id(self.id);
+        cs.set_shard_ver(self.ver);
         cs.set_sequence(self.seq);
         let snap = cs.mut_version_change();
-        snap.set_base_version(self.base_version);
-        snap.set_data_sequence(self.data_sequence);
-        snap.set_properties(self.properties.to_pb(self.id));
-        if let Some(parent) = &self.parent {
-            cs.set_parent(parent.to_change_set());
+        snap.set_outer_start(self.range.outer_start.to_vec());
+        snap.set_outer_end(self.range.outer_end.to_vec());
+        snap.set_inner_key_off(self.inner_key_off as u32);
+        if prepare_merge {
+            snap.set_base_version(self.base_version);
+            snap.set_data_sequence(self.data_sequence);
+            if let Some(parent) = &self.parent {
+                cs.set_parent(parent.to_change_set());
+            }
         }
+        cs
+    }
+
+    pub fn new_version_change_pb_for_tick(&self) -> pb::ChangeSet {
+        let mut cs = pb::ChangeSet::default();
+        cs.set_shard_id(self.id);
+        cs.set_shard_ver(self.ver);
+        cs.set_sequence(self.seq);
+        let snap = cs.mut_version_change();
+        snap.set_outer_start(self.range.outer_start.to_vec());
+        snap.set_outer_end(self.range.outer_end.to_vec());
+        snap.set_inner_key_off(self.inner_key_off as u32);
+        snap.set_properties(self.properties.to_pb(self.id));
+        snap.set_data_sequence(self.data_sequence);
         cs
     }
 

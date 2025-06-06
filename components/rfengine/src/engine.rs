@@ -51,6 +51,9 @@ use crate::{
 pub const TRUNCATE_ALL_INDEX: u64 = u64::MAX;
 pub const MAX_EPOCH_BACKWARD: u32 = 100;
 
+const KV_ENGINE_META_DIFF_SIZE_THRESHOLD: u32 = 1024; // 1KB
+const KV_ENGINE_META_DIFF_COUNT_THRESHOLD: usize = 64;
+
 /// `RfEngine` is a persistent storage engine for multi-raft logs.
 /// It stores part of raft logs and states(key/value pair) in memory and
 /// persists them to disk.
@@ -1184,7 +1187,7 @@ impl PeerData {
         let mut delta_change_sets = kvenginepb::ChangeSets::default();
         delta_change_sets.merge_from_bytes(val).unwrap();
         let merged_change_sets =
-            if let Some(old_change_sets_state) = self.meta.states.get(KV_ENGINE_META_DIFF_KEY) {
+            if let Some(old_change_sets_state) = self.get_state(KV_ENGINE_META_DIFF_KEY) {
                 let mut change_sets = kvenginepb::ChangeSets::default();
                 change_sets.merge_from_bytes(old_change_sets_state).unwrap();
                 for cs in &delta_change_sets.change_sets {
@@ -1196,7 +1199,9 @@ impl PeerData {
             };
         // Check if the merged_change_sets size is over threshold, merge it to meta if
         // so.
-        if merged_change_sets.compute_size() > 1024 {
+        if merged_change_sets.compute_size() > KV_ENGINE_META_DIFF_SIZE_THRESHOLD
+            || merged_change_sets.change_sets.len() > KV_ENGINE_META_DIFF_COUNT_THRESHOLD
+        {
             let shard_meta_data = self.get_state(KV_ENGINE_META_KEY).unwrap();
             let mut shard_cs = kvenginepb::ChangeSet::default();
             shard_cs.merge_from_bytes(shard_meta_data).unwrap();

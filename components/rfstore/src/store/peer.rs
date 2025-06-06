@@ -53,7 +53,7 @@ use raftstore::{
         TxnExt,
     },
 };
-use rfengine::KV_ENGINE_META_KEY;
+use rfengine::{KV_ENGINE_META_DIFF_KEY, KV_ENGINE_META_KEY};
 use tikv_util::{
     box_err,
     codec::bytes::decode_bytes,
@@ -2131,6 +2131,10 @@ impl<'a> PreprocessRef<'a> {
                         .raft_wb
                         .get_state(new_peer_id, new_region.id, KV_ENGINE_META_KEY)
                         .is_some()
+                        || ctx
+                            .raft_wb
+                            .get_state(new_peer_id, new_region.id, KV_ENGINE_META_DIFF_KEY)
+                            .is_some()
                 {
                     info!(
                         "{} avoid write region meta for region {:?}",
@@ -2180,7 +2184,7 @@ impl<'a> PreprocessRef<'a> {
             peer_state,
             merge_state,
         );
-        let cs = new_meta.new_version_change_pb();
+        let cs = new_meta.new_version_change_pb_for_merge(peer_state == PeerState::Merging);
         write_engine_meta_diff(ctx.raft_wb, self.peer_id(), &cs);
         // The raft state key changed when region version change, we need to set it
         // here. We handle committed entries before update peer storage's raft

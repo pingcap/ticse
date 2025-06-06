@@ -701,7 +701,12 @@ pub fn write_peer_state(
 // write_engine_meta write the latest meta to rfengine. The
 // `KV_ENGINE_META_DIFF_KEY` will be cleared.
 pub fn write_engine_meta(raft_wb: &mut rfengine::WriteBatch, peer_id: u64, meta: &ShardMeta) {
-    info!("{} write engine meta, sequence: {}", meta.tag(), meta.seq);
+    info!(
+        "{} write_engine_meta, sequence: {}, cs: {:?}",
+        meta.tag(),
+        meta.seq,
+        meta.to_change_set()
+    );
     raft_wb.set_state(peer_id, meta.id, KV_ENGINE_META_KEY, &meta.marshal());
     raft_wb.set_state(peer_id, meta.id, KV_ENGINE_META_DIFF_KEY, &[]);
 }
@@ -712,8 +717,8 @@ pub fn write_engine_meta_diff(
     cs: &kvenginepb::ChangeSet,
 ) {
     info!(
-        "{}:{} write engine meta diff, sequence: {}",
-        cs.shard_id, cs.shard_ver, cs.sequence
+        "0:{}:{} write_engine_meta_diff, sequence: {}, cs: {:?}",
+        cs.shard_id, cs.shard_ver, cs.sequence, cs
     );
     // Merge the meta diff states in write batch if exists.
     let mut change_sets = kvenginepb::ChangeSets::default();
@@ -756,14 +761,31 @@ pub fn load_engine_meta(
     let shard_meta_bin = raft.get_state(peer_id, KV_ENGINE_META_KEY)?;
     let mut change_set = kvenginepb::ChangeSet::default();
     change_set.merge_from_bytes(&shard_meta_bin).unwrap();
+    let shard_id = change_set.shard_id;
+    let shard_ver = change_set.shard_ver;
+    info!(
+        "{}:{}:{} load_engine_meta, meta cs: {:?}",
+        store_id, shard_id, shard_ver, change_set
+    );
     let mut shard_meta = ShardMeta::new(store_id, &change_set);
     if let Some(shard_meta_diff) = raft.get_state(peer_id, KV_ENGINE_META_DIFF_KEY) {
         let mut change_sets = kvenginepb::ChangeSets::default();
         change_sets.merge_from_bytes(&shard_meta_diff).unwrap();
         for cs in &change_sets.change_sets {
+            info!(
+                "{}:{}:{} load_engine_meta, merge meta diff cs: {:?}",
+                store_id, shard_id, shard_ver, cs
+            );
             shard_meta.apply_change_set(cs);
         }
     }
+    info!(
+        "{}:{}:{} load_engine_meta, after merge meta cs: {:?}",
+        store_id,
+        shard_id,
+        shard_ver,
+        shard_meta.to_change_set()
+    );
     Some(shard_meta)
 }
 
