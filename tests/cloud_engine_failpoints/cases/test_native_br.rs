@@ -379,8 +379,12 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
         let backup_x = TryWaiter::timeout(10)
             .interval(1)
             .try_wait_result(|| {
-                let mut backups =
-                    block_on(br_cli.list_backups_x("".to_string(), true, 1000)).unwrap();
+                let mut backups = block_on(br_cli.list_backups_x(
+                    datetime0.format("%Y%m%d/%H%M%S").to_string(),
+                    true,
+                    1000,
+                ))
+                .unwrap();
                 backups
                     .data
                     .pop()
