@@ -20,7 +20,7 @@ use dashmap::mapref::entry::Entry;
 use file_system::{IoOp, IoType};
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
-use schema::schema::{StorageClass, StorageClassSpec};
+use schema::schema::StorageClassSpec;
 use tikv_util::{mpsc::Receiver, time::Instant};
 use txn_types::TimeStamp;
 
@@ -997,37 +997,24 @@ pub enum FilePrepareType {
 }
 
 impl FilePrepareType {
-    pub fn from_shard_meta(meta: &ShardMeta) -> Self {
-        let trans = meta.get_storage_class_transitions();
-        if trans.is_specified() {
-            Self::AutoIa(trans)
-        } else if meta.use_ia() {
+    fn from_storage_class_spec(sc_spec: StorageClassSpec) -> Self {
+        if sc_spec.must_be_async() {
             Self::Ia
+        } else if sc_spec.can_be_async() {
+            Self::AutoIa(sc_spec)
         } else {
             Self::Local
         }
     }
+    
+    pub fn from_shard_meta(meta: &ShardMeta) -> Self {
+        Self::from_storage_class_spec(meta.get_storage_class_spec())
+    }
 
     pub fn from_snapshot(snap: &kvenginepb::Snapshot) -> Self {
-        let trans = StorageClassSpec::unmarshal(
-            get_shard_property(STORAGE_CLASS_TRANSITIONS_KEY, snap.get_properties()).as_deref(),
-        )
-        .map_err(|e| {
-            warn!("failed to unmarshal storage class transitions"; "err" => ?e, "snap" => ?snap);
-        })
-        .unwrap_or_default();
-        if trans.is_specified() {
-            Self::AutoIa(trans)
-        } else {
-            let sc = StorageClass::unmarshal(
-                get_shard_property(STORAGE_CLASS_KEY, snap.get_properties()).as_deref(),
-            );
-            if sc == StorageClass::Ia {
-                Self::Ia
-            } else {
-                Self::Local
-            }
-        }
+        Self::from_storage_class_spec(StorageClassSpec::unmarshal(
+            get_shard_property(STORAGE_CLASS_KEY, snap.get_properties()).as_deref(),
+        ))
     }
 
     pub fn not_local(&self) -> bool {

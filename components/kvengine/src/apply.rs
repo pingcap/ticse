@@ -11,7 +11,7 @@ use std::{
 use bytes::Buf;
 use cloud_encryption::EncryptionKey;
 use kvenginepb as pb;
-use schema::schema::{StorageClass, StorageClassSpec};
+use schema::schema::StorageClassSpec;
 
 use crate::{
     context::PrepareType,
@@ -362,9 +362,6 @@ impl EngineCore {
         } else if !cs.get_property_key().is_empty() {
             match cs.get_property_key() {
                 STORAGE_CLASS_KEY => self.apply_update_storage_class(&shard, cs),
-                STORAGE_CLASS_TRANSITIONS_KEY => {
-                    self.apply_update_storage_class_transitions(&shard, cs)
-                }
                 _ => {}
             }
         }
@@ -1040,10 +1037,10 @@ impl EngineCore {
 
         Self::reload_write_cf_level_n_tables(shard, cs);
 
-        let sc = StorageClass::unmarshal(Some(cs.get_property_value()));
+        let spec = StorageClassSpec::unmarshal(Some(cs.get_property_value()));
         // The unspecified storage class only reloads files, but does not set the
         // storage class property.
-        if !sc.is_specified() {
+        if !spec.is_specified() {
             info!(
                 "{} del storage class property, reload files {}",
                 tag,
@@ -1051,45 +1048,14 @@ impl EngineCore {
             );
             shard.del_property(STORAGE_CLASS_KEY);
             let mut pending_ops = shard.pending_ops.write().unwrap();
-            pending_ops.storage_class = StorageClass::Unspecified;
+            pending_ops.storage_class_spec = StorageClassSpec::default();
         } else {
             shard.set_property(STORAGE_CLASS_KEY, cs.get_property_value());
             info!(
                 "{} set storage class to {:?}, reload files {}",
                 tag,
-                sc,
+                spec,
                 cs.ln_tables.len(),
-            );
-        }
-    }
-
-    fn apply_update_storage_class_transitions(&self, shard: &Shard, cs: &ChangeSet) {
-        assert_eq!(cs.get_property_key(), STORAGE_CLASS_TRANSITIONS_KEY);
-        let tag = shard.tag();
-        info!("{} apply update storage class transitions", tag; "cs" => ?cs);
-
-        Self::reload_write_cf_level_n_tables(shard, cs);
-
-        let sc_trans = StorageClassSpec::unmarshal(Some(cs.get_property_value()))
-            .map_err(|e| {
-                warn!("{} sc_trans unmarshal error: {:?}", shard.tag(), e; "cs" => ?cs);
-            })
-            .unwrap_or_default();
-        if !sc_trans.is_specified() {
-            info!(
-                "{} del sc_trans property, reload files {}",
-                shard.tag(),
-                cs.ln_tables.len(),
-            );
-            shard.del_property(STORAGE_CLASS_TRANSITIONS_KEY);
-            let mut pending_ops = shard.pending_ops.write().unwrap();
-            pending_ops.storage_class_transitions = StorageClassSpec::default();
-        } else {
-            shard.set_property(STORAGE_CLASS_TRANSITIONS_KEY, cs.get_property_value());
-            info!(
-                "{} update storage class transitions", tag;
-                "trans" => ?sc_trans,
-                "reload files" => cs.ln_tables.len(),
             );
         }
     }

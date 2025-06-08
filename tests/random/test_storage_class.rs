@@ -9,7 +9,7 @@ use anyhow::Context;
 use collections::HashSet;
 use kvengine::IdVer;
 use rand::prelude::*;
-use schema::schema::StorageClass;
+use schema::schema::StorageClassSpec;
 use sqlx::Executor;
 use test_cloud_server::{
     keyspace::{make_row_key, KeyspaceManager},
@@ -49,12 +49,12 @@ pub(crate) async fn spawn_alter_storage_class(
             continue;
         }
 
-        let target_sc = if table.storage_class() != StorageClass::Ia {
-            StorageClass::Ia
+        let target_sc = if table.storage_class_spec() != StorageClassSpec::Ia {
+            StorageClassSpec::Ia
         } else if thread_rng().gen_bool(0.5) {
-            StorageClass::Standard
+            StorageClassSpec::Standard
         } else {
-            StorageClass::Unspecified
+            StorageClassSpec::Unspecified
         };
         info!("alter storage class"; "table" => ?table, "target" => ?target_sc);
         retry_or_panic!(
@@ -62,7 +62,7 @@ pub(crate) async fn spawn_alter_storage_class(
                 .await
                 .context("alter_sc")
         );
-        if target_sc == StorageClass::Ia {
+        if target_sc == StorageClassSpec::Ia {
             ALTER_TABLE_IA_COUNTER.fetch_add(1, Ordering::Relaxed);
         } else {
             ALTER_TABLE_NON_IA_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -74,18 +74,18 @@ async fn alter_storage_class(
     tc: &TidbCluster,
     keyspace_manager: &KeyspaceManager,
     table: &TableMeta,
-    storage_class: StorageClass,
+    storage_class: StorageClassSpec,
 ) -> Result<()> {
     let pool = connect_tidb(tc, keyspace_manager, table.keyspace_id()).await;
     let mut conn = pool.acquire().await.context("acquire")?;
     let storage_str = match storage_class {
-        StorageClass::Unspecified => "",
-        StorageClass::Standard => r#"{"storage_class": "STANDARD"}"#,
-        StorageClass::Ia => r#"{"storage_class": "IA"}"#,
+        StorageClassSpec::Unspecified => "",
+        StorageClassSpec::Standard => r#"{"storage_class": "STANDARD"}"#,
+        StorageClassSpec::Ia => r#"{"storage_class": "IA"}"#,
     };
     let expect_sc = match storage_class {
-        StorageClass::Unspecified | StorageClass::Standard => StorageClass::Standard, /* TiDB will set STANDARD as default. */
-        StorageClass::Ia => StorageClass::Ia,
+        StorageClassSpec::Unspecified | StorageClassSpec::Standard => StorageClassSpec::Standard, /* TiDB will set STANDARD as default. */
+        StorageClassSpec::Ia => StorageClassSpec::Ia,
     };
 
     let alter_table = format!(
@@ -104,7 +104,7 @@ async fn alter_storage_class(
         .context("query_schema")?;
     assert_eq!(table.id(), schema.id);
     assert_eq!(expect_sc, schema.storage_class);
-    table.set_storage_class(storage_class);
+    table.set_storage_class_spec(storage_class);
     Ok(())
 }
 
@@ -122,9 +122,11 @@ pub(crate) fn check_storage_class(
     while start_time.saturating_elapsed() < timeout {
         last_errs.clear();
         for table in tables {
-            let expect_sc = match table.storage_class() {
-                StorageClass::Unspecified | StorageClass::Standard => StorageClass::Unspecified, /* CSE will convert STANDARD to UNSPECIFIED. */
-                StorageClass::Ia => StorageClass::Ia,
+            let expect_sc = match table.storage_class_spec() {
+                StorageClassSpec::Unspecified | StorageClassSpec::Standard => {
+                    StorageClassSpec::Unspecified
+                } // CSE will convert STANDARD to UNSPECIFIED.
+                StorageClassSpec::Ia => StorageClassSpec::Ia,
             };
             let expect_sync = expect_sc.is_sync();
 
@@ -155,7 +157,7 @@ pub(crate) fn check_storage_class(
                         }
 
                         let snap = shard.new_snap_access();
-                        let ok = expect_sc == shard.get_storage_class();
+                        let ok = expect_sc == shard.get_storage_class_spec();
                         let check_sync = || {
                             if expect_sync {
                                 snap.is_sync()

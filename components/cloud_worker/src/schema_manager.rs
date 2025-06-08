@@ -36,7 +36,8 @@ use kvproto::metapb::Store;
 use native_br::common::send_request_to_store_with_retry;
 use rfstore::store::PdIdAllocator;
 use schema::schema::{
-    convert_column_infos_to_tipb, ColumnInfo, IndexInfo, StorageClass, TableInfo, VectorIndexInfo,
+    convert_column_infos_to_tipb, ColumnInfo, IndexInfo, StorageClassSpec, TableInfo,
+    VectorIndexInfo,
 };
 use security::{SecurityConfig, SecurityManager};
 use tidb_query_datatype::VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC;
@@ -913,11 +914,11 @@ impl SchemaManager {
     }
 }
 
-fn table_info_to_partition_sc(ti: &TableInfo) -> Option<Vec<(i64, StorageClass)>> {
+fn table_info_to_partition_sc(ti: &TableInfo) -> Option<Vec<(i64, StorageClassSpec)>> {
     ti.partition.as_ref().map(|p| {
         p.definitions
             .iter()
-            .map(|d| (d.id, d.storage_class()))
+            .map(|d| (d.id, d.storage_class_spec()))
             .collect::<Vec<_>>()
     })
 }
@@ -925,7 +926,7 @@ fn table_info_to_partition_sc(ti: &TableInfo) -> Option<Vec<(i64, StorageClass)>
 fn table_info_to_schema(ti: &TableInfo) -> Result<Schema> {
     let mut builder = SchemaBufBuilder::new(ti.id);
     builder
-        .storage_class(ti.storage_class())
+        .storage_class_spec(ti.storage_class_spec())
         .partitions(table_info_to_partition_sc(ti));
 
     if ti.with_columnar() {
@@ -1366,7 +1367,7 @@ mod tests {
         },
         ShardStatsLite,
     };
-    use schema::schema::StorageClass;
+    use schema::schema::StorageClassSpec;
     use tikv_util::info;
 
     use super::{
@@ -1410,7 +1411,7 @@ mod tests {
                 vec![new_int_handle_column_info()],
                 vec![],
                 vec![],
-                StorageClass::default(),
+                StorageClassSpec::default(),
                 None,
             );
             schemas.push(schema.into());
@@ -1425,7 +1426,7 @@ mod tests {
                 vec![new_int_handle_column_info()],
                 vec![],
                 vec![],
-                StorageClass::default(),
+                StorageClassSpec::default(),
                 None,
             )
             .into(),

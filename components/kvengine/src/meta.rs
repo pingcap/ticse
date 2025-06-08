@@ -14,7 +14,7 @@ use bytes::{Buf, Bytes};
 use kvenginepb as pb;
 use kvenginepb::{get_any_snap_from_changeset, SchemaMeta, TxnFileRef, VectorIndex};
 use protobuf::Message;
-use schema::schema::{StorageClass, StorageClassSpec};
+use schema::schema::StorageClassSpec;
 use slog_global::*;
 use util::TxnFileRefExt as _;
 
@@ -370,20 +370,10 @@ impl ShardMeta {
                         .marshal(),
                 );
             } else if cs.get_property_key() == STORAGE_CLASS_KEY {
-                let sc = StorageClass::unmarshal(Some(cs.get_property_value()));
+                let sc_spec = StorageClassSpec::unmarshal(Some(cs.get_property_value()));
                 // If the storage class of the cs is unspecified, do not set the storage class
                 // property to the shard meta.
-                if sc.is_specified() {
-                    self.properties
-                        .set(cs.get_property_key(), cs.get_property_value());
-                } else {
-                    self.properties.remove(cs.get_property_key());
-                }
-            } else if cs.get_property_key() == STORAGE_CLASS_TRANSITIONS_KEY {
-                let trans = StorageClassSpec::unmarshal(Some(cs.get_property_value()))
-                    .map_err(|e| warn!("{} unmarshal error: {:?}", self.tag(), e))
-                    .unwrap_or_default();
-                if trans.is_specified() {
+                if sc_spec.is_specified() {
                     self.properties
                         .set(cs.get_property_key(), cs.get_property_value());
                 } else {
@@ -576,14 +566,8 @@ impl ShardMeta {
             }
         }
         if cs.get_property_key() == STORAGE_CLASS_KEY {
-            let sc = StorageClass::unmarshal(Some(&cs.property_value));
-            return self.get_storage_class() == sc;
-        }
-        if cs.get_property_key() == STORAGE_CLASS_TRANSITIONS_KEY {
-            let trans = StorageClassSpec::unmarshal(Some(&cs.property_value))
-                .map_err(|e| warn!("{} unmarshal error: {:?}", self.tag(), e))
-                .unwrap_or_default();
-            return self.get_storage_class_transitions() == trans;
+            let sc_spec = StorageClassSpec::unmarshal(Some(&cs.property_value));
+            return self.get_storage_class_spec() == sc_spec;
         }
         false
     }
@@ -940,7 +924,6 @@ impl ShardMeta {
     ) -> Vec<ShardMeta> {
         let old = self;
         let old_storage_class = old.get_property(STORAGE_CLASS_KEY);
-        let old_sc_trans = old.get_property(STORAGE_CLASS_TRANSITIONS_KEY);
         let new_shards_len = split.get_new_shards().len();
         let mut new_shards = Vec::with_capacity(new_shards_len);
         let new_ver = old.ver + new_shards_len as u64 - 1;
@@ -995,7 +978,6 @@ impl ShardMeta {
             meta.max_ts = self.max_ts;
             meta.schema = self.schema.clone();
             meta.set_property_opt(STORAGE_CLASS_KEY, old_storage_class.as_deref());
-            meta.set_property_opt(STORAGE_CLASS_TRANSITIONS_KEY, old_sc_trans.as_deref());
             new_shards.push(meta);
         }
         for new_shard in &mut new_shards {
@@ -1264,7 +1246,6 @@ impl ShardMeta {
             // remove DEL_PREFIXES_KEY property if exists
             self.del_property(DEL_PREFIXES_KEY);
             self.del_property(STORAGE_CLASS_KEY);
-            self.del_property(STORAGE_CLASS_TRANSITIONS_KEY);
         }
         if !clear_source {
             for (&id, source_file) in &source.files {
@@ -1284,8 +1265,6 @@ impl ShardMeta {
 
                 parent.set_property_from_other(STORAGE_CLASS_KEY, source);
                 self.set_property_from_other(STORAGE_CLASS_KEY, source);
-                parent.set_property_from_other(STORAGE_CLASS_TRANSITIONS_KEY, source);
-                self.set_property_from_other(STORAGE_CLASS_TRANSITIONS_KEY, source);
             }
 
             // merge DEL_PREFIXES_KEY from source if needed
@@ -1414,7 +1393,7 @@ impl ShardMeta {
         &mut self,
         cs: &kvenginepb::ChangeSet,
     ) -> Option<pb::Snapshot> {
-        debug_assert!(is_property_for_storage_class(cs.get_property_key()));
+        debug_assert_eq!(cs.get_property_key(), STORAGE_CLASS_KEY);
         let mut snap = pb::Snapshot::new();
         for (&k, v) in self.files.iter() {
             if v.file_type == FileType::Sst && v.get_level() > 0 && v.get_cf() as usize == WRITE_CF
@@ -1428,21 +1407,8 @@ impl ShardMeta {
         Some(snap)
     }
 
-    pub fn use_ia(&self) -> bool {
-        self.get_storage_class() == StorageClass::Ia
-    }
-
-    pub fn get_storage_class(&self) -> StorageClass {
-        StorageClass::unmarshal(self.get_property(STORAGE_CLASS_KEY).as_deref())
-    }
-
-    pub fn use_auto_ia(&self) -> bool {
-        self.get_storage_class_transitions().is_specified()
-    }
-
-    pub fn get_storage_class_transitions(&self) -> StorageClassSpec {
-        StorageClassSpec::unmarshal(self.get_property(STORAGE_CLASS_TRANSITIONS_KEY).as_deref())
-            .unwrap_or_default()
+    pub fn get_storage_class_spec(&self) -> StorageClassSpec {
+        StorageClassSpec::unmarshal(self.get_property(STORAGE_CLASS_KEY).as_deref())
     }
 }
 

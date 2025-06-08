@@ -35,7 +35,7 @@ use raft::{self, eraftpb::MessageType, GetEntriesContext, Storage};
 use raft_proto::eraftpb;
 use raftstore::store::util;
 use rand::{thread_rng, Rng};
-use schema::schema::StorageClass;
+use schema::schema::StorageClassSpec;
 use tikv_util::{
     box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
@@ -56,7 +56,7 @@ use crate::{
         notify_req_region_removed,
         peer::{Peer, StaleState},
         schema::{
-            get_storage_class_transitions_from_options, schema_file_is_matched_with_meta,
+            get_storage_class_spec_from_options, schema_file_is_matched_with_meta,
             shard_is_matched_with_meta,
         },
         util as _util, ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines,
@@ -1310,7 +1310,7 @@ impl<'a> PeerMsgHandler<'a> {
         region_split_size: u64,
         ia_kv_size_discount: f64,
     ) {
-        if shard.get_storage_class() == StorageClass::Ia {
+        if shard.get_storage_class_spec().can_be_async() {
             // Adjust region size to prevent merge when the region is on the boundary of
             // table.
             if is_table_boundary_key(shard.inner_start())
@@ -1657,7 +1657,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn check_storage_class_transitions(&mut self, shard: &Arc<Shard>) -> bool /* has_sc_trans */ {
-        let Some(trans) = get_storage_class_transitions_from_options(
+        let Some(trans) = get_storage_class_spec_from_options(
             shard.keyspace_id,
             self.ctx.global.engines.kv.opts.as_ref(),
         ) else {

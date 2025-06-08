@@ -22,7 +22,7 @@ use pd_client::{
     pd_control::{OpKind, PdControl, PdScheduleConfig},
 };
 use rand::prelude::*;
-use schema::schema::StorageClass;
+use schema::schema::StorageClassSpec;
 use security::SecurityConfig;
 use sqlx::{ConnectOptions, Executor, Row as _};
 use test_cloud_server::{
@@ -880,7 +880,7 @@ pub(crate) async fn connect_tidb(
 
 pub(crate) struct TidbTableSchema {
     pub id: i64,
-    pub storage_class: StorageClass,
+    pub storage_class: StorageClassSpec,
 }
 
 pub(crate) async fn query_tidb_table_schema<'a, E>(

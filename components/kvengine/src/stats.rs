@@ -5,7 +5,7 @@ use std::{cmp, collections::HashSet};
 use api_version;
 use bytes::Bytes;
 use codec::{buffer::BufferWriter, number::NumberEncoder};
-use schema::schema::StorageClass;
+use schema::schema::StorageClassSpec;
 
 use crate::{
     metrics::{
@@ -184,7 +184,7 @@ impl super::Engine {
             }
             engine_stats.vector_indexes.data_size += shard.vector_indexes.data_size;
             engine_stats.vector_indexes.num_files += shard.vector_indexes.num_files;
-            if matches!(shard.storage_class, StorageClass::Ia) {
+            if matches!(shard.storage_class, StorageClassSpec::Ia) {
                 engine_stats.ia.add_ia_shard(shard);
             }
         }
@@ -329,7 +329,7 @@ pub struct ShardStats {
     pub ready_to_destroy_range: bool,
     pub trim_over_bound: bool,
     pub manual_major_compaction: bool,
-    pub storage_class: StorageClass,
+    pub storage_class: StorageClassSpec,
     pub is_sync: bool,
     pub checked_schema_version: i64,
     // Txn File Stats
@@ -381,7 +381,7 @@ pub struct ShardStatsLite {
     pub schema_version: i64,
     pub schema_restore_version: u64,
     pub write_sequence: u64,
-    pub storage_class: StorageClass,
+    pub storage_class: StorageClassSpec,
     pub columnar_tables: usize,
 }
 
@@ -743,7 +743,7 @@ impl super::Shard {
             ready_to_destroy_range: Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data),
             trim_over_bound: pending_ops.trim_over_bound,
             manual_major_compaction: pending_ops.manual_major_compaction,
-            storage_class: pending_ops.storage_class,
+            storage_class: pending_ops.storage_class_spec,
             is_sync: data.is_sync(),
             checked_schema_version: self.get_checked_schema_ver(),
             txn_file_locks,

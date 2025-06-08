@@ -18,7 +18,7 @@ use bytes::{Buf, Bytes};
 use collections::HashSet;
 use dashmap::mapref::entry::Entry;
 use kvenginepb as pb;
-use schema::schema::StorageClass;
+use schema::schema::StorageClassSpec;
 use slog_global::info;
 
 use crate::{
@@ -274,14 +274,14 @@ impl Engine {
             return Err(Error::CheckMerge("source has txn file locks".to_string()));
         }
         let source_storage_class =
-            StorageClass::unmarshal(source_shard.get_property(STORAGE_CLASS_KEY).as_deref());
+            StorageClassSpec::unmarshal(source_shard.get_property(STORAGE_CLASS_KEY).as_deref());
 
         let target_shard = self.get_shard_with_ver(target_id, target_ver)?;
         if !target_shard.get_initial_flushed() {
             return Err(Error::CheckMerge("target not initial flushed".to_string()));
         }
         let target_storage_class =
-            StorageClass::unmarshal(target_shard.get_property(STORAGE_CLASS_KEY).as_deref());
+            StorageClassSpec::unmarshal(target_shard.get_property(STORAGE_CLASS_KEY).as_deref());
 
         let belongs_to_same_keyspace = ApiV2::is_belongs_to_same_keyspace(
             &source_shard.outer_start,
@@ -306,8 +306,8 @@ impl Engine {
             if !source_storage_class.is_specified() && !target_storage_class.is_specified() {
                 false
             } else {
-                let source_ia = source_storage_class == StorageClass::Ia;
-                let target_ia = target_storage_class == StorageClass::Ia;
+                let source_ia = source_storage_class == StorageClassSpec::Ia;
+                let target_ia = target_storage_class == StorageClassSpec::Ia;
                 if source_ia && target_ia {
                     !keys_belong_to_same_table(
                         source_shard.inner_start(),
@@ -470,10 +470,10 @@ impl Engine {
                 new_shard.set_property(DEL_PREFIXES_KEY, &new_del_prefixes);
             }
 
-            let source_sc = StorageClass::unmarshal(
+            let source_sc = StorageClassSpec::unmarshal(
                 get_shard_property(STORAGE_CLASS_KEY, source_snap.get_properties()).as_deref(),
             );
-            let target_sc = old_shard.get_storage_class();
+            let target_sc = old_shard.get_storage_class_spec();
             if source_sc != target_sc {
                 warn!("{} commit merge: storage class mismatch", old_shard.tag();
                     "source" => ?source, "target" => ?target_sc);
