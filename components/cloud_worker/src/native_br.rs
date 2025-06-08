@@ -1392,7 +1392,7 @@ pub mod v1x {
 
     impl Backup {
         pub fn try_to_backup_item(&self) -> Option<BackupItem> {
-            IncrementalBackupFile::try_from_full_path(&format!("/backup{}", self.name))
+            IncrementalBackupFile::try_from_full_path(&format!("/backup/{}", self.name))
                 .map(From::from)
         }
     }
