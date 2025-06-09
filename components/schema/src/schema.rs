@@ -300,7 +300,9 @@ pub struct SchemaVersionResponse {
 const STORAGE_CLASS_TIER_STANDARD: &str = "STANDARD";
 const STORAGE_CLASS_TIER_IA: &str = "IA";
 
-const STORAGE_CLASS_STR_UNSPECIFIED: &str = "UNSPECIFIED";
+pub const STORAGE_CLASS_STR_UNSPECIFIED: &str = "UNSPECIFIED";
+pub const STORAGE_CLASS_SPEC_STR_AUTO: &str = "AUTO";
+
 const STORAGE_CLASS_KEY: &str = "_storage_class";
 
 #[derive(PartialEq, Clone, Copy, Default, Serialize_repr, Deserialize_repr)]
@@ -357,23 +359,13 @@ impl StorageClass {
 
     /// The storage class requires to occupy a region exclusively.
     #[inline]
-    pub fn require_exclusive_region(&self) -> bool {
+    fn require_exclusive_region(&self) -> bool {
         matches!(self, Self::Ia)
     }
 
     #[inline]
     pub fn is_sync(&self) -> bool {
         matches!(self, Self::Unspecified | Self::Standard)
-    }
-
-    pub fn apply_to_schema_pb(&self, schema: &mut kvenginepb::Schema) {
-        schema.mut_keys().push(STORAGE_CLASS_KEY.to_string());
-        schema.mut_values().push(self.marshal());
-    }
-
-    pub fn apply_to_partition_pb(&self, partition: &mut kvenginepb::Partition) {
-        partition.mut_keys().push(STORAGE_CLASS_KEY.to_string());
-        partition.mut_values().push(self.marshal());
     }
 
     pub fn from_tidb_storage_class_tier(tier: Option<&str>) -> Self {
@@ -421,7 +413,6 @@ impl TryFrom<u8> for StorageClass {
         }
     }
 }
-
 
 impl fmt::Debug for StorageClass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -557,6 +548,14 @@ impl StorageClassSpec {
         !self.default_tier.is_sync() || self.transit_rules.iter().any(|rule| !rule.tier.is_sync())
     }
 
+    pub fn require_exclusive_region(&self) -> bool {
+        self.default_tier.require_exclusive_region()
+            || self
+                .transit_rules
+                .iter()
+                .any(|rule| rule.tier.require_exclusive_region())
+    }
+
     pub fn from_tidb(
         tier: Option<&str>,
         transitions: Option<&[StorageClassTransitionInfo]>,
@@ -583,9 +582,7 @@ impl StorageClassSpec {
         spec
     }
 
-    pub fn from_schema_pb(
-        schema: &kvenginepb::Schema,
-    ) -> Self {
+    pub fn from_schema_pb(schema: &kvenginepb::Schema) -> Self {
         let keys = schema.get_keys();
         let vals = schema.get_values();
         for i in 0..keys.len() {
@@ -598,9 +595,12 @@ impl StorageClassSpec {
         Self::default()
     }
 
-    pub fn from_partition_pb(
-        partition: &kvenginepb::Partition,
-    ) -> Self {
+    pub fn apply_to_schema_pb(&self, schema: &mut kvenginepb::Schema) {
+        schema.mut_keys().push(STORAGE_CLASS_KEY.to_string());
+        schema.mut_values().push(self.marshal());
+    }
+
+    pub fn from_partition_pb(partition: &kvenginepb::Partition) -> Self {
         let keys = partition.get_keys();
         let vals = partition.get_values();
         for i in 0..keys.len() {
@@ -611,6 +611,11 @@ impl StorageClassSpec {
             }
         }
         Self::default()
+    }
+
+    pub fn apply_to_partition_pb(&self, partition: &mut kvenginepb::Partition) {
+        partition.mut_keys().push(STORAGE_CLASS_KEY.to_string());
+        partition.mut_values().push(self.marshal());
     }
 
     #[cfg(feature = "testexport")]

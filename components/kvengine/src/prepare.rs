@@ -1006,7 +1006,7 @@ impl FilePrepareType {
             Self::Local
         }
     }
-    
+
     pub fn from_shard_meta(meta: &ShardMeta) -> Self {
         Self::from_storage_class_spec(meta.get_storage_class_spec())
     }

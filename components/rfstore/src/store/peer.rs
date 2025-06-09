@@ -15,8 +15,8 @@ use collections::{HashMap, HashSet};
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
-    get_shard_property, is_property_for_storage_class, set_shard_property, util::PropertiesHelper,
-    FilePrepareType, ShardMeta, ENCRYPTION_KEY, STORAGE_CLASS_KEY,
+    get_shard_property, set_shard_property, util::PropertiesHelper, FilePrepareType, ShardMeta,
+    ENCRYPTION_KEY, STORAGE_CLASS_KEY,
 };
 use kvproto::{
     disk_usage::DiskUsage,
@@ -1955,13 +1955,12 @@ impl<'a> PreprocessRef<'a> {
         // After cs of updating the storage class property, the new files of other cs
         // will be directly loaded according to the target storage class
         // `shard_use_ia` and applied normally.
-        let reload_snap = if !cs.get_property_key().is_empty()
-            && is_property_for_storage_class(cs.get_property_key())
-        {
-            shard_meta.collect_files_for_storage_class(&cs)
-        } else {
-            None
-        };
+        let reload_snap =
+            if !cs.get_property_key().is_empty() && cs.get_property_key() == STORAGE_CLASS_KEY {
+                shard_meta.collect_files_for_storage_class(&cs)
+            } else {
+                None
+            };
         let prepare_file_type = FilePrepareType::from_shard_meta(shard_meta);
         ctx.raft_wb.set_state(
             peer_id,
@@ -2358,7 +2357,7 @@ impl<'a> PreprocessRef<'a> {
                 target_sc_spec.marshal(),
             );
             warn!("{} preprocess commit merge: storage class mismatch", self.tag();
-                "source_sc" => ?source_sc, "target_sc" => ?target_sc, "source" => ?source);
+                "source_sc_spec" => ?source_sc_spec, "target_sc_spec" => ?target_sc_spec, "source" => ?source);
         }
 
         let apply_msg = ApplyMsg::PrepareCommitMerge {

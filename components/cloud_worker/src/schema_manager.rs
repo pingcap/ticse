@@ -1490,7 +1490,7 @@ mod tests {
                 schema_version: 1000,
                 schema_restore_version: 0,
                 write_sequence: 0,
-                storage_class: Default::default(),
+                storage_class_spec: Default::default(),
                 columnar_tables: 0,
             }
         };

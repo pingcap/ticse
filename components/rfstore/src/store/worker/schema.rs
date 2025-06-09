@@ -26,10 +26,6 @@ pub enum SchemaTask {
         region: metapb::Region,
         schema_meta: SchemaFileMeta,
     },
-    StorageClassTransitions {
-        region: metapb::Region,
-        trans: StorageClassSpec,
-    },
 }
 
 impl Display for SchemaTask {
@@ -43,16 +39,6 @@ impl Display for SchemaTask {
                     f,
                     "check schema of region {} schema_meta {:?}",
                     region.id, schema_meta
-                )
-            }
-            SchemaTask::StorageClassTransitions {
-                ref region,
-                ref trans,
-            } => {
-                write!(
-                    f,
-                    "check storage class transitions of region {} transitions {:?}",
-                    region.id, trans
                 )
             }
         }
@@ -73,9 +59,6 @@ impl Runnable for SchemaRunner {
                 region,
                 schema_meta,
             } => self.handle_storage_class(region, schema_meta),
-            SchemaTask::StorageClassTransitions { region, trans } => {
-                self.handle_storage_class_transitions(region, trans)
-            }
         }
     }
 }
@@ -144,11 +127,11 @@ impl SchemaRunner {
             if let Some(sc_spec) = sc_spec_property {
                 if self.update_storage_class(tag, &shard, sc_spec, schema_version) {
                     shard.set_checked_schema_ver(schema_version);
-                    info!("{} update shard storage class to {:?}", tag, shard.get_storage_class(); "schema_version" => schema_version);
+                    info!("{} update shard storage class to {:?}", tag, shard.get_storage_class_spec(); "schema_version" => schema_version);
                 }
             } else {
                 debug!("{} handle storage class: skip, no need to update", tag;
-                    "schema_meta" => ?schema_meta, "schema_version" => schema_version, "shard.sc" => ?shard.get_storage_class());
+                    "schema_meta" => ?schema_meta, "schema_version" => schema_version, "shard.sc_spec" => ?shard.get_storage_class_spec());
                 shard.set_checked_schema_ver(schema_version);
             }
         } else {
@@ -188,7 +171,7 @@ impl SchemaRunner {
         sc_spec: StorageClassSpec,
         schema_version: i64,
     ) -> bool {
-        info!("{} update storage class", tag; "sc" => ?storage_class, "schema_ver" => schema_version);
+        info!("{} update storage class", tag; "sc_spec" => ?sc_spec, "schema_ver" => schema_version);
         let mut cs = kvengine::new_change_set(shard.id, shard.ver);
         cs.set_property_key(STORAGE_CLASS_KEY.to_string());
         cs.set_property_value(sc_spec.marshal());
@@ -233,7 +216,7 @@ impl SchemaRunner {
             }
 
             warn!("{} update storage class: wait for storage class updated timeout", tag;
-                    "current" => ?current, "expect" => ?storage_class);
+                    "current" => ?current, "expect" => ?sc_spec);
             break false;
         }
     }

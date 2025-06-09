@@ -1011,7 +1011,9 @@ impl EngineCore {
         shard.set_data(builder.build());
     }
 
-    fn reload_write_cf_level_n_tables(shard: &Shard, cs: &ChangeSet) {
+    fn apply_update_storage_class(&self, shard: &Shard, cs: &ChangeSet) {
+        assert_eq!(cs.get_property_key(), STORAGE_CLASS_KEY);
+        info!("{} apply update storage class", shard.tag(); "cs" => ?cs);
         if !cs.ln_tables.is_empty() {
             let old_data = shard.get_data();
             let mut scf_builder = ShardCfBuilder::new(WRITE_CF);
@@ -1028,22 +1030,13 @@ impl EngineCore {
             builder.set_cfs(new_cfs);
             shard.set_data(builder.build());
         }
-    }
-
-    fn apply_update_storage_class(&self, shard: &Shard, cs: &ChangeSet) {
-        assert_eq!(cs.get_property_key(), STORAGE_CLASS_KEY);
-        let tag = shard.tag();
-        info!("{} apply update storage class", tag; "cs" => ?cs);
-
-        Self::reload_write_cf_level_n_tables(shard, cs);
-
-        let spec = StorageClassSpec::unmarshal(Some(cs.get_property_value()));
+        let sc_spec = StorageClassSpec::unmarshal(Some(cs.get_property_value()));
         // The unspecified storage class only reloads files, but does not set the
         // storage class property.
-        if !spec.is_specified() {
+        if !sc_spec.is_specified() {
             info!(
                 "{} del storage class property, reload files {}",
-                tag,
+                shard.tag(),
                 cs.ln_tables.len(),
             );
             shard.del_property(STORAGE_CLASS_KEY);
@@ -1052,9 +1045,9 @@ impl EngineCore {
         } else {
             shard.set_property(STORAGE_CLASS_KEY, cs.get_property_value());
             info!(
-                "{} set storage class to {:?}, reload files {}",
-                tag,
-                spec,
+                "{} set storage class spec to {:?}, reload files {}",
+                shard.tag(),
+                sc_spec,
                 cs.ln_tables.len(),
             );
         }

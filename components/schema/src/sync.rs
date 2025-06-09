@@ -230,9 +230,7 @@ pub mod test_utils {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::schema::{
-        DbInfo, PartitionDefinition, PartitionInfo, StorageClass, StorageClassSpec,
-    };
+    use crate::schema::{DbInfo, PartitionDefinition, PartitionInfo, StorageClassSpec};
 
     const TIDB_DBS: &[u8] = b"DBs";
 

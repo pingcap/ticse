@@ -126,7 +126,10 @@ impl SchemaFile {
             let partitions = if !schema_pb.partitions.is_empty() {
                 let mut partition_sc = Vec::with_capacity(schema_pb.partitions.len());
                 for partition in &schema_pb.partitions {
-                    partition_sc.push((partition.get_id(), StorageClassSpec::from_partition_pb(partition)));
+                    partition_sc.push((
+                        partition.get_id(),
+                        StorageClassSpec::from_partition_pb(partition),
+                    ));
                 }
                 Some(partition_sc)
             } else {
@@ -341,8 +344,8 @@ impl SchemaFile {
                 continue;
             }
 
-            let sc = schema.get_storage_class_spec();
-            if !sc.is_specified() {
+            let sc_spec = schema.get_storage_class_spec();
+            if !sc_spec.is_specified() {
                 continue;
             }
 
@@ -354,7 +357,7 @@ impl SchemaFile {
                 return Either::Left(table_id);
             }
 
-            if sc.require_exclusive_region() {
+            if sc_spec.require_exclusive_region() {
                 if range.exclusive_overlap_key(table_start_key.as_ref()) {
                     overlapped_keys.push(table_start_key);
                 }
@@ -426,13 +429,15 @@ impl SchemaFile {
             .tables
             .iter()
             .filter_map(|(&table_id, schema)| {
-                let with_storage_class = match schema.partitions.as_ref() {
-                    Some(partitions) => partitions.iter().any(|(_, sc)| sc.is_specified()),
+                let with_sc_spec = match schema.partitions.as_ref() {
+                    Some(partitions) => {
+                        partitions.iter().any(|(_, sc_spec)| sc_spec.is_specified())
+                    }
                     None => {
                         !schema.is_sub_partition() && schema.get_storage_class_spec().is_specified()
                     }
                 };
-                with_storage_class.then_some(table_id)
+                with_sc_spec.then_some(table_id)
             })
             .collect()
     }
@@ -488,10 +493,10 @@ pub fn build_schema_file(
             }
         }
         if let Some(partitions) = &schema.partitions {
-            for &(id, sc) in partitions {
+            for (id, sc_spec) in partitions {
                 let mut partition_pb = kvenginepb::Partition::default();
-                sc.apply_to_partition_pb(&mut partition_pb);
-                partition_pb.set_id(id);
+                sc_spec.apply_to_partition_pb(&mut partition_pb);
+                partition_pb.set_id(*id);
                 schema_pb.mut_partitions().push(partition_pb);
             }
         }
@@ -512,7 +517,7 @@ mod tests {
 
     use api_version::{api_v2::TIDB_META_KEY_PREFIX, ApiV2};
     use bytes::Bytes;
-    use schema::schema::StorageClassSpec;
+    use schema::schema::{StorageClass, StorageClassSpec};
     use tidb_query_datatype::{
         codec::table::RECORD_PREFIX_SEP, Collation::Utf8Mb4GeneralCi, FieldTypeTp,
     };
@@ -648,11 +653,11 @@ mod tests {
         let schema_version = 1234i64;
         let mut schema_buf_1 = SchemaBuf::default();
         schema_buf_1.table_id = 10;
-        schema_buf_1.set_storage_class_spec(StorageClassSpec::Ia);
+        schema_buf_1.set_storage_class(StorageClass::Ia);
         let schema_1 = Schema::new(schema_buf_1);
         let mut schema_buf_2 = SchemaBuf::default();
         schema_buf_2.table_id = 20;
-        schema_buf_2.set_storage_class_spec(StorageClassSpec::Standard);
+        schema_buf_2.set_storage_class(StorageClass::Standard);
         let schema_2 = Schema::new(schema_buf_2);
         let schemas = vec![schema_1, schema_2];
         let data = build_schema_file(keyspace_id, schema_version, schemas.clone(), 0);
@@ -757,11 +762,11 @@ mod tests {
             StorageClassSpec::default(),
             None,
         );
-        schema_buf_2.set_storage_class_spec(StorageClassSpec::Standard);
+        schema_buf_2.set_storage_class(StorageClass::Standard);
         let schema_2 = Schema::new(schema_buf_2);
         let mut schema_buf_3 = SchemaBuf::default();
         schema_buf_3.table_id = 30;
-        schema_buf_3.set_storage_class_spec(StorageClassSpec::Ia);
+        schema_buf_3.set_storage_class(StorageClass::Ia);
         let schema_3 = Schema::new(schema_buf_3);
         let schemas = vec![schema_1, schema_2, schema_3];
         let data = build_schema_file(keyspace_id, schema_version, schemas.clone(), 0);
@@ -1041,13 +1046,13 @@ mod tests {
             vec![new_column_info(3, true), new_column_info(4, false)],
             vec![],
             vec![],
-            StorageClassSpec::Ia,
+            StorageClass::Ia.into(),
             None,
         ));
 
         let partitions = vec![
             (21, StorageClassSpec::default()),
-            (22, StorageClassSpec::Ia),
+            (22, StorageClass::Ia.into()),
             (23, StorageClassSpec::default()),
         ];
         let schema_2 = Schema::new(SchemaBuf::new(

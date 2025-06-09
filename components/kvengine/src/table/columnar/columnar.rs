@@ -7,7 +7,7 @@ use bytes::{Buf, BufMut};
 use collections::HashMap;
 use kvenginepb::ColumnarCreate;
 use protobuf::Message;
-use schema::schema::StorageClassSpec;
+use schema::schema::{StorageClass, StorageClassSpec};
 use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp};
 use tipb::ColumnInfo;
 
@@ -104,7 +104,7 @@ impl SchemaBuf {
             .map(|btree| {
                 btree
                     .iter()
-                    .map(|(id, sc)| self.to_partition_schema(*id, *sc).into())
+                    .map(|(id, sc_spec)| self.to_partition_schema(*id, sc_spec.clone()).into())
                     .collect()
             })
             .unwrap_or_default()
@@ -113,6 +113,11 @@ impl SchemaBuf {
     #[inline]
     pub fn is_sub_partition(&self) -> bool {
         self.is_sub_partition
+    }
+
+    #[inline]
+    pub fn set_storage_class(&mut self, sc: StorageClass) {
+        self.set_storage_class_spec(sc.into());
     }
 
     #[inline]
