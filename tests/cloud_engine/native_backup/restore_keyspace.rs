@@ -1031,7 +1031,8 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
                             ..Default::default()
                         },
                     )
-                    .unwrap(),
+                    .unwrap()
+                    .into_inner(),
             );
         }
     }
