@@ -156,31 +156,27 @@ impl Manifest {
     }
 
     fn get_shard_meta(&self, peer_meta: &rfenginepb::PeerMeta) -> Option<ShardMeta> {
-        if let Some(shard_meta_data) = peer_meta
+        let shard_meta_data = peer_meta
             .get_states()
             .iter()
             .find(|s| s.get_key() == KV_ENGINE_META_KEY)
             .map(|s| s.get_value())
-        {
-            if !shard_meta_data.is_empty() {
-                let mut shard_cs = kvenginepb::ChangeSet::default();
-                shard_cs.merge_from_bytes(shard_meta_data).unwrap();
-                let shard_meta = ShardMeta::new(0, &shard_cs);
-                return Some(shard_meta);
-            }
+            .or_else(|| {
+                self.peers
+                    .get(&peer_meta.get_peer_id())?
+                    .meta
+                    .states
+                    .get(KV_ENGINE_META_KEY)
+                    .map(|data| data.as_ref())
+            })?;
+
+        if shard_meta_data.is_empty() {
+            return None;
         }
-        if let Some(peer_meta_files) = self.peers.get(&peer_meta.get_peer_id()) {
-            if let Some(shard_meta_data) = peer_meta_files.meta.states.get(KV_ENGINE_META_KEY) {
-                if shard_meta_data.is_empty() {
-                    return None;
-                }
-                let mut shard_cs = kvenginepb::ChangeSet::default();
-                shard_cs.merge_from_bytes(shard_meta_data).unwrap();
-                let shard_meta = ShardMeta::new(0, &shard_cs);
-                return Some(shard_meta);
-            }
-        }
-        None
+
+        let mut shard_cs = kvenginepb::ChangeSet::default();
+        shard_cs.merge_from_bytes(shard_meta_data).ok()?;
+        Some(ShardMeta::new(0, &shard_cs))
     }
 
     // KV_ENGINE_META_DIFF_KEY will be applied to ShardMeta. So manifest should not
