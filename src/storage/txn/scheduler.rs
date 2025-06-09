@@ -262,6 +262,9 @@ struct SchedulerInner<L: LockManager> {
     // worker pool
     worker_pool: ReadPoolHandle,
 
+    // background pool, introduced for deadline check tasks
+    background_pool: tokio::runtime::Handle,
+
     // used to control write flow
     running_write_bytes: CachePadded<AtomicUsize>,
 
@@ -408,6 +411,18 @@ impl<L: LockManager> SchedulerInner<L> {
     fn dump_wait_for_entries(&self, cb: waiter_manager::Callback) {
         self.lock_mgr.dump_wait_for_entries(cb);
     }
+
+    /// Spawn a task in the background pool with monitoring
+    fn spawn_background<F>(&self, f: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.background_pool.spawn(async move {
+            SCHED_BACKGROUND_POOL_RUNNING_TASKS_GAUGE.inc();
+            f.await;
+            SCHED_BACKGROUND_POOL_RUNNING_TASKS_GAUGE.dec();
+        });
+    }
 }
 
 /// Scheduler which schedules the execution of `storage::Command`s.
@@ -452,6 +467,12 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             running_write_bytes: AtomicUsize::new(0).into(),
             sched_pending_write_threshold: config.scheduler_pending_write_threshold.0 as usize,
             worker_pool: read_pool_handle,
+            background_pool: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(config.scheduler_background_worker_pool_size)
+                .build()
+                .unwrap()
+                .handle()
+                .clone(),
             lock_mgr,
             concurrency_manager,
             pipelined_pessimistic_lock: dynamic_configs.pipelined_pessimistic_lock,
@@ -570,51 +591,51 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         deadline: Deadline,
     ) {
         let sched = self.clone();
-        // Force spawn as we just re-enqueue the task here.
-        self.force_spawn(
-            async move {
-                match unsafe {
-                    with_tls_engine(|engine: &mut E| engine.precheck_write_with_ctx(&cmd_ctx))
-                } {
-                    // Precheck failed, try to return err early.
-                    Err(e) => {
-                        let cb = sched.inner.try_own_and_take_cb(cid);
-                        // The task is not processing or finished currently. It's safe
-                        // to response early here. In the future, the task will be waked up
-                        // and it will finished with DeadlineExceeded error.
-                        // As the cb is taken here, it will not be executed anymore.
-                        if let Some(cb) = cb {
-                            let pr = ProcessResult::Failed {
-                                err: StorageError::from(e),
-                            };
-                            Self::early_response(
-                                cid,
-                                cb,
-                                pr,
-                                tag,
-                                CommandStageKind::precheck_write_err,
-                            );
-                        }
-                    }
-                    Ok(()) => {
-                        SCHED_STAGE_COUNTER_VEC.get(tag).precheck_write_ok.inc();
-                        // Check deadline in background.
-                        GLOBAL_TIMER_HANDLE
-                            .delay(deadline.to_std_instant())
-                            .compat()
-                            .await
-                            .unwrap();
-                        let cb = sched.inner.try_own_and_take_cb(cid);
-                        if let Some(cb) = cb {
-                            cb.execute(ProcessResult::Failed {
-                                err: StorageErrorInner::DeadlineExceeded.into(),
-                            })
-                        }
+        // Spawn the task in the background pool
+        // There is no cancellation for deadline check tasks, they can pile up
+        // even if the tasks already finished successfully. See
+        // cloud-storage-engine#2516.
+        self.inner.spawn_background(async move {
+            match unsafe {
+                with_tls_engine(|engine: &mut E| engine.precheck_write_with_ctx(&cmd_ctx))
+            } {
+                // Precheck failed, try to return err early.
+                Err(e) => {
+                    let cb = sched.inner.try_own_and_take_cb(cid);
+                    // The task is not processing or finished currently. It's safe
+                    // to response early here. In the future, the task will be waked up
+                    // and it will finished with DeadlineExceeded error.
+                    // As the cb is taken here, it will not be executed anymore.
+                    if let Some(cb) = cb {
+                        let pr = ProcessResult::Failed {
+                            err: StorageError::from(e),
+                        };
+                        Self::early_response(
+                            cid,
+                            cb,
+                            pr,
+                            tag,
+                            CommandStageKind::precheck_write_err,
+                        );
                     }
                 }
-            },
-            cid,
-        );
+                Ok(()) => {
+                    SCHED_STAGE_COUNTER_VEC.get(tag).precheck_write_ok.inc();
+                    // Check deadline in background.
+                    GLOBAL_TIMER_HANDLE
+                        .delay(deadline.to_std_instant())
+                        .compat()
+                        .await
+                        .unwrap();
+                    let cb = sched.inner.try_own_and_take_cb(cid);
+                    if let Some(cb) = cb {
+                        cb.execute(ProcessResult::Failed {
+                            err: StorageErrorInner::DeadlineExceeded.into(),
+                        })
+                    }
+                }
+            }
+        });
     }
 
     /// Tries to acquire all the necessary latches. If all the necessary latches
