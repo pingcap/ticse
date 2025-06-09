@@ -9,7 +9,6 @@ use tidb_query_datatype::codec::{
     mysql::{VectorFloat32Encoder, VectorFloat32Ref},
     table::{encode_common_handle_row_key, encode_row_key},
 };
-use tipb::VectorDistanceMetric;
 use usearch::IndexOptions;
 
 use crate::{
@@ -118,30 +117,6 @@ impl VectorIndexes {
 
     pub fn retain(&mut self, f: impl Fn(&VectorIndex) -> bool) {
         self.indexes.retain(f);
-    }
-}
-
-#[derive(Default, Clone)]
-pub struct VectorIndexHelper {
-    pub is_enable_distance: bool,
-    pub vec_col_id: i64,
-    pub distance_metric: VectorDistanceMetric,
-    pub ref_vec: Vec<u8>,
-}
-
-impl VectorIndexHelper {
-    pub fn new(
-        is_enable_distance: bool,
-        vec_col_id: i64,
-        distance_metric: VectorDistanceMetric,
-        ref_vec: &[u8],
-    ) -> VectorIndexHelper {
-        VectorIndexHelper {
-            is_enable_distance,
-            vec_col_id,
-            distance_metric,
-            ref_vec: ref_vec.to_vec().clone(),
-        }
     }
 }
 

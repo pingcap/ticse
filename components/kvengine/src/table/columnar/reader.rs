@@ -3,7 +3,6 @@
 use std::{
     cmp::{min, Ordering},
     collections::HashMap,
-    convert::TryInto,
     mem,
     ops::Deref,
     sync::Arc,
@@ -43,7 +42,7 @@ use tikv_util::{
     },
     deadline::Deadline,
 };
-use tipb::ColumnInfo;
+use tipb::{AnnQueryInfo, ColumnInfo};
 
 use super::filter::{FilterOpResult, FilterOpResults, FilterOperator};
 use crate::{
@@ -60,9 +59,7 @@ use crate::{
             get_primary_key, new_common_handle_column_info,
         },
         file::File,
-        search,
-        vector_index::VectorIndexHelper,
-        InnerKey,
+        search, InnerKey,
     },
 };
 
@@ -1828,18 +1825,23 @@ impl ColumnarReader for ColumnarRowTableReader {
     }
 }
 
+/// VectorDistanceReader is used to read the unindexed vector data without
+/// changing the schema when we need to read a distance column with an id of
+/// -2000 and the vector index is not fully built successfully.
 pub struct VectorDistanceReader {
     inner: Box<dyn ColumnarReader>,
     schema: Schema,
-    helper: VectorIndexHelper,
+    ann_query: AnnQueryInfo,
+    is_seek: bool,
 }
 
 impl VectorDistanceReader {
-    pub fn new(inner: Box<dyn ColumnarReader>, schema: Schema, helper: VectorIndexHelper) -> Self {
+    pub fn new(inner: Box<dyn ColumnarReader>, schema: Schema, ann_query: AnnQueryInfo) -> Self {
         Self {
             inner,
             schema,
-            helper,
+            ann_query,
+            is_seek: false,
         }
     }
 }
@@ -1851,69 +1853,69 @@ impl ColumnarReader for VectorDistanceReader {
     }
 
     async fn seek(&mut self, handle: &[u8]) -> crate::table::Result<()> {
+        self.is_seek = true;
         self.inner.seek(handle).await
     }
 
+    // VectorDistanceReader does not perform any read operations, but only
+    // transforms the data read by the inner reader. the process is:
+    // VectorDistanceReader::read -> VectorDistanceReader::inner::read -> (vector)
+    // -> transform(vector) -> distance
     async fn read(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize> {
-        let _ = self.inner.read(block, limit).await?;
-
-        // transform vector data to distance data.
-        let vec_col_index = block
-            .columns
-            .iter()
-            .position(|col| col.col_id as i64 == self.helper.vec_col_id)
-            .ok_or_else(|| {
-                table::Error::Other(format!(
-                    "Vector column {} not found",
-                    self.helper.vec_col_id
-                ))
-            })?;
-
-        // create a distance column
-        let mut dis_column_info = new_common_handle_column_info();
-        let last_column = self.schema.columns.last();
-        match last_column {
-            Some(col) => dis_column_info.clone_from(col),
-            None => {
-                return Err(table::Error::Other(String::from(
-                    "Null schema, please check the input",
-                )));
-            }
+        if self.is_seek {
+            self.is_seek = false;
+            return self.inner.read(block, limit).await;
         }
+        // When using VectorDistanceReader, the last column of the schema must be the
+        // distance column with id -2000
         assert_eq!(
-            dis_column_info.get_column_id(),
+            block.columns.last().unwrap().col_id,
             -2000,
-            "column id of the last position is not equal to -2000"
+            "the col_id of last column is not -2000, please check the creation of VectorDistanceReader"
         );
-        let mut dis_column = ColumnBuffer::new_from_col_info(&dis_column_info);
 
-        let num_rows = block.columns[vec_col_index].length();
-        let rows_to_process = std::cmp::min(num_rows, limit);
+        // Use the vector column to replace the distance column and read the specific
+        // vector data in the inner reader.
+        let mut dis_column = block.columns.pop().unwrap();
+        let mut vec_column_info = new_common_handle_column_info();
+        vec_column_info.set_column_id(self.ann_query.get_column().get_column_id());
+        vec_column_info.set_tp(FieldTypeTp::TiDbVectorFloat32 as i32);
+        let mut vec_column = ColumnBuffer::new_from_col_info(&vec_column_info);
+        vec_column.nullable = dis_column.nullable;
+        block.columns.push(vec_column);
 
-        // prepare the vector
-        let ref_floats: Vec<f32> = self
-            .helper
-            .ref_vec
-            .chunks(4)
-            .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
-            .collect();
-        let ref_vec = VectorFloat32Ref::from_f32(&ref_floats);
+        // read vector data and fill in block
+        let total_read_row = self.inner.read(block, limit).await?;
 
-        for row in 0..rows_to_process {
+        let vec_col_index = block.columns.len() - 1;
+
+        // prepare the ref vector
+        let ref_bytes: &[u8] = self.ann_query.get_ref_vec_f32();
+        assert!(
+            ref_bytes.len() % 4 == 0,
+            "ref_vec_f32 must be a multiple of 4"
+        );
+        let ref_floats: &[f32] = unsafe {
+            std::slice::from_raw_parts(ref_bytes.as_ptr() as *const f32, ref_bytes.len() / 4)
+        };
+        let ref_vec = VectorFloat32Ref::from_f32(ref_floats);
+
+        //
+        for row in 0..total_read_row {
             if block.columns[vec_col_index].is_null(row) {
                 dis_column.push_null();
                 continue;
             }
 
             // get vector data and parse to VectorFloat32Ref
-            let vec_data = block.columns[vec_col_index].get_value(row).unwrap();
-            let floats: Vec<f32> = vec_data
-                .chunks(4)
-                .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
-                .collect();
-            let vec = VectorFloat32Ref::from_f32(&floats);
+            let data = block.columns[vec_col_index].get_value(row).unwrap();
+            let vec_data = &data[4..];
+            let vec_floats: &[f32] = unsafe {
+                std::slice::from_raw_parts(vec_data.as_ptr() as *const f32, vec_data.len() / 4)
+            };
+            let vec = VectorFloat32Ref::from_f32(vec_floats);
 
-            let distance: f64 = match self.helper.distance_metric {
+            let distance: f64 = match self.ann_query.get_distance_metric() {
                 tipb::VectorDistanceMetric::Cosine => vec.cosine_distance(ref_vec).unwrap(),
                 tipb::VectorDistanceMetric::L1 => vec.l1_distance(ref_vec).unwrap(),
                 tipb::VectorDistanceMetric::L2 => vec.l2_distance(ref_vec).unwrap(),
@@ -1930,7 +1932,7 @@ impl ColumnarReader for VectorDistanceReader {
         block.columns.pop();
         block.columns.push(dis_column);
 
-        Ok(rows_to_process)
+        Ok(total_read_row)
     }
 
     fn get_remote_segments(&self) -> crate::table::Result<(Vec<FileSegmentIdent>, usize)> {
