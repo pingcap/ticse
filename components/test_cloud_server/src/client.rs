@@ -318,12 +318,10 @@ impl ClusterClient {
         rng: Range<usize>,
         gen_key: F,
         options: MutateOptions,
-    ) -> Result<u64 /* commit_ts */>
+    ) -> Result<TimeStamp /* commit_ts */>
     where
         F: Fn(usize) -> Vec<u8>,
     {
-        let start_ts = options.start_ts.unwrap_or_else(|| self.get_ts());
-
         let mut mutations = vec![];
         for i in rng {
             let mut m = Mutation::default();
@@ -336,27 +334,27 @@ impl ClusterClient {
             options.write_method,
             self.txn_file_helper.clone(),
         ))?;
-        let secondaries = self.async_commit.then(|| txn_muts.secondaries());
-        let min_commit_ts = self.kv_prewrite(
+        let mut txn = self.begin_transaction(options.start_ts);
+        let secondaries = txn.async_commit.then(|| txn_muts.secondaries());
+        self.kv_prewrite_ext(
             txn_muts.primary(),
             secondaries.as_ref(),
             txn_muts.clone(),
-            start_ts,
+            &mut txn,
+            PrewriteExt::default(),
         )?;
-        let req_commit_ts = self.get_commit_ts(min_commit_ts.into());
 
         let commit_ts = match options.commit_action {
             CommitAction::NoCommit => {
-                return Ok(0);
+                return Ok(0.into());
             }
             commit_action => {
-                self.kv_commit_ext(txn_muts, start_ts, req_commit_ts, commit_action)?
+                self.kv_commit_ext(txn_muts, txn.start_ts, txn.get_commit_ts(), commit_action)?
             }
         };
 
         self.del_kv_in_ref_store(mutations);
-        let commit_ts = commit_ts.into_inner();
-        self.set_max_ts(commit_ts);
+        self.set_max_ts(commit_ts.into_inner());
         Ok(commit_ts)
     }
 
@@ -389,7 +387,7 @@ impl ClusterClient {
     }
 
     // Return commit_ts.
-    pub fn put_kv<R, F, G>(&mut self, rng: R, gen_key: F, gen_val: G) -> u64
+    pub fn put_kv<R, F, G>(&mut self, rng: R, gen_key: F, gen_val: G) -> TimeStamp
     where
         R: IntoIterator<Item = usize>,
         F: Fn(usize) -> Vec<u8>,
@@ -405,7 +403,7 @@ impl ClusterClient {
         gen_key: F,
         gen_val: G,
         options: MutateOptions,
-    ) -> Result<u64 /* commit_ts */>
+    ) -> Result<TimeStamp /* commit_ts */>
     where
         R: IntoIterator<Item = usize>,
         F: Fn(usize) -> Vec<u8>,
@@ -439,36 +437,36 @@ impl ClusterClient {
             options.write_method,
             self.txn_file_helper.clone(),
         ))?;
-        let secondaries = self.async_commit.then(|| txn_muts.secondaries());
+        let mut txn = self.begin_transaction(Some(start_ts));
+        let secondaries = txn.async_commit.then(|| txn_muts.secondaries());
 
         let put_time = Instant::now();
-        let min_commit_ts = self.kv_prewrite(
+        self.kv_prewrite_ext(
             txn_muts.primary(),
             secondaries.as_ref(),
             txn_muts.clone(),
-            start_ts,
+            &mut txn,
+            PrewriteExt::default(),
         )?;
-        let req_commit_ts = self.get_commit_ts(min_commit_ts.into());
 
         let commit_ts = match options.commit_action {
             CommitAction::NoCommit => {
-                return Ok(0);
+                return Ok(0.into());
             }
             commit_action => {
-                self.kv_commit_ext(txn_muts, start_ts, req_commit_ts, commit_action)?
+                self.kv_commit_ext(txn_muts, txn.start_ts, txn.get_commit_ts(), commit_action)?
             }
         };
 
-        let commit_ts = commit_ts.into_inner();
         self.verify_key_value(
             first.get_key(),
             Some(first.get_value()),
-            commit_ts,
+            commit_ts.into_inner(),
             put_time,
             &RequestOptions::default(),
         )?;
         self.put_kv_in_ref_store(mutations);
-        self.set_max_ts(commit_ts);
+        self.set_max_ts(commit_ts.into_inner());
         Ok(commit_ts)
     }
 
@@ -487,23 +485,21 @@ impl ClusterClient {
         self.max_ts.load(Ordering::Relaxed)
     }
 
-    pub fn kv_mutate(&mut self, muts: Vec<Mutation>) -> Result<u64 /* commit_ts */> {
+    pub fn kv_mutate(&mut self, muts: Vec<Mutation>) -> Result<TimeStamp /* commit_ts */> {
         assert!(!muts.is_empty());
         let txn_muts = TxnMutations::from_normal(muts);
-        let secondaries = self.async_commit.then(|| txn_muts.secondaries());
-        let start_ts = self.get_ts();
-        let min_commit_ts = self.kv_prewrite(
+        let mut txn = self.begin_transaction(None);
+        let secondaries = txn.async_commit.then(|| txn_muts.secondaries());
+        self.kv_prewrite_ext(
             txn_muts.primary(),
             secondaries.as_ref(),
             txn_muts.clone(),
-            start_ts,
+            &mut txn,
+            PrewriteExt::default(),
         )?;
 
-        let req_commit_ts = self.get_commit_ts(min_commit_ts.into());
-        let commit_ts = self
-            .kv_commit(txn_muts, start_ts, req_commit_ts)?
-            .into_inner();
-        self.set_max_ts(commit_ts);
+        let commit_ts = self.kv_commit(txn_muts, txn.start_ts, txn.get_commit_ts())?;
+        self.set_max_ts(commit_ts.into_inner());
         Ok(commit_ts)
     }
 
@@ -604,32 +600,31 @@ impl ClusterClient {
         Ok(())
     }
 
+    pub fn begin_transaction(&self, start_ts: Option<TimeStamp>) -> Transaction {
+        let start_ts = start_ts.unwrap_or_else(|| self.get_ts());
+        Transaction {
+            start_ts,
+            min_commit_ts: 0.into(),
+            async_commit: self.async_commit,
+            pd_client: self.pd_client.clone(),
+        }
+    }
+
     pub fn kv_prewrite_ext(
         &mut self,
         pk: Bytes,
         secondaries: Option<&Vec<Bytes>>,
         muts: TxnMutations,
-        ts: TimeStamp,
+        txn: &mut Transaction,
         ext: PrewriteExt,
-    ) -> Result<u64 /* min_commit_ts */> {
+    ) -> Result<()> {
         // Don't use muts.primary() for pk & muts.secondaries() for secondary keys, as
         // `kv_prewrite` will recursively be invoked in `kv_prewrite_single_region`.
-        let mut min_commit_ts = 0;
         let groups = muts.group_by_regions(self, PrimaryFilter::All).unwrap();
         for (id_ver, group_muts) in groups {
-            let this_min_commit_ts = self.kv_prewrite_single_region(
-                id_ver,
-                pk.clone(),
-                secondaries,
-                group_muts,
-                ts,
-                ext,
-            )?;
-            if self.async_commit {
-                min_commit_ts = min_commit_ts.max(this_min_commit_ts);
-            }
+            self.kv_prewrite_single_region(id_ver, pk.clone(), secondaries, group_muts, txn, ext)?;
         }
-        Ok(min_commit_ts)
+        Ok(())
     }
 
     pub fn kv_prewrite(
@@ -638,8 +633,10 @@ impl ClusterClient {
         secondaries: Option<&Vec<Bytes>>,
         muts: TxnMutations,
         ts: TimeStamp,
-    ) -> Result<u64 /* min_commit_ts */> {
-        self.kv_prewrite_ext(pk, secondaries, muts, ts, PrewriteExt::default())
+    ) -> Result<TimeStamp /* min_commit_ts */> {
+        let mut txn = self.begin_transaction(Some(ts));
+        self.kv_prewrite_ext(pk, secondaries, muts, &mut txn, PrewriteExt::default())?;
+        Ok(txn.min_commit_ts)
     }
 
     pub fn kv_prewrite_single_region(
@@ -648,9 +645,9 @@ impl ClusterClient {
         pk: Bytes,
         secondary_keys: Option<&Vec<Bytes>>,
         muts: TxnMutations,
-        ts: TimeStamp,
+        txn: &mut Transaction,
         ext: PrewriteExt,
-    ) -> Result<u64 /* min_commit_ts */> {
+    ) -> Result<()> {
         let region_id = id_ver.id();
         let mut errors: Vec<(ShardTag, Error)> = vec![];
         let start_time = Instant::now();
@@ -659,7 +656,7 @@ impl ClusterClient {
                 .new_rpc_ctx(region_id, &pk)
                 .filter(|x| x.get_region_epoch().get_version() == id_ver.ver());
             if ctx.is_none() {
-                return self.kv_prewrite_ext(pk, secondary_keys, muts, ts, ext);
+                return self.kv_prewrite_ext(pk, secondary_keys, muts, txn, ext);
             }
             let ctx = ctx.unwrap();
             let tag = Self::tag_from_ctx(&ctx);
@@ -669,10 +666,10 @@ impl ClusterClient {
             prewrite_req.set_context(ctx);
             muts.set_prewrite_req(&mut prewrite_req);
             prewrite_req.primary_lock = pk.to_vec();
-            prewrite_req.start_version = ts.into_inner();
+            prewrite_req.start_version = txn.start_ts.into_inner();
             prewrite_req.lock_ttl = 3000;
             prewrite_req.min_commit_ts = prewrite_req.start_version + 1;
-            prewrite_req.use_async_commit = self.async_commit;
+            prewrite_req.use_async_commit = txn.async_commit;
             if ext.pessimistic_action != PrewriteRequestPessimisticAction::SkipPessimisticCheck {
                 prewrite_req.set_pessimistic_actions(vec![
                     ext.pessimistic_action;
@@ -707,7 +704,7 @@ impl ClusterClient {
                     continue;
                 }
                 if self.handle_region_epoch_not_match_or_not_found(&region_err) {
-                    return self.kv_prewrite_ext(pk, secondary_keys, muts, ts, ext);
+                    return self.kv_prewrite_ext(pk, secondary_keys, muts, txn, ext);
                 }
                 error!("{} unexpected error {:?}", tag, region_err);
                 return Err(Error::RegionError(region_err));
@@ -720,23 +717,20 @@ impl ClusterClient {
                 self.handle_key_errors(&tag, prewrite_req.start_version, false, key_errors)?;
                 continue;
             }
-            if self.async_commit && resp.min_commit_ts == 0 {
-                info!("{} fallback to 2pc", tag);
-                self.async_commit = false;
+
+            if txn.async_commit {
+                if resp.min_commit_ts == 0 {
+                    info!("{} fallback to 2pc", tag);
+                    txn.async_commit = false;
+                    txn.min_commit_ts = 0.into();
+                } else {
+                    txn.min_commit_ts = txn.min_commit_ts.max(resp.min_commit_ts.into());
+                }
             }
-            return Ok(resp.min_commit_ts);
+            return Ok(());
         }
         error!("{} prewrite failed {:?}", region_id, errors);
         Err(errors.pop().unwrap().1)
-    }
-
-    fn get_commit_ts(&self, min_commit_ts: TimeStamp) -> TimeStamp {
-        if !self.async_commit {
-            self.get_ts()
-        } else {
-            assert_ne!(min_commit_ts.into_inner(), 0);
-            min_commit_ts
-        }
     }
 
     // Return the actual commit_ts, which would be larger than commit_ts in request.
@@ -2644,5 +2638,23 @@ fn api_version_of_key(key: &[u8]) -> kvrpcpb::ApiVersion {
     match ApiV2::parse_key_mode(key) {
         KeyMode::Txn | KeyMode::Raw => kvrpcpb::ApiVersion::V2,
         _ => kvrpcpb::ApiVersion::V1,
+    }
+}
+
+pub struct Transaction {
+    start_ts: TimeStamp,
+    min_commit_ts: TimeStamp,
+    async_commit: bool,
+
+    pd_client: Arc<dyn PdClient>,
+}
+
+impl Transaction {
+    fn get_commit_ts(&self) -> TimeStamp {
+        if !self.async_commit {
+            block_on(self.pd_client.get_tso()).unwrap()
+        } else {
+            self.min_commit_ts
+        }
     }
 }
