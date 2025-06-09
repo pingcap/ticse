@@ -227,13 +227,18 @@ impl ShardMeta {
     }
 
     fn move_down_file(&mut self, id: u64, cf: i32, level: u32, meta_offset: u32) {
-        let fm = self.files.get_mut(&id).unwrap();
+        let tag = self.tag();
+        let fm = self
+            .files
+            .get_mut(&id)
+            .unwrap_or_else(|| panic!("{} move_down_file, file {} not found", tag, id));
         assert_eq!(
             fm.get_level() + 1,
             level,
-            "fm.level {} level {}",
+            "fm.level {} level {} id: {}",
             fm.get_level(),
-            level
+            level,
+            id
         );
         if fm.cf == -1 {
             fm.cf = cf as i8;
@@ -1085,7 +1090,7 @@ impl ShardMeta {
             self.data_sequence = snap.get_data_sequence();
         }
         if cs.has_parent() {
-            self.parent = Some(Box::new(ShardMeta::new(self.engine_id, &cs.get_parent())));
+            self.parent = Some(Box::new(ShardMeta::new(self.engine_id, cs.get_parent())));
         }
     }
 
@@ -1103,9 +1108,7 @@ impl ShardMeta {
     }
 
     pub fn new_version_change_pb_for_merge(&self, prepare_merge: bool) -> pb::ChangeSet {
-        let mut cs = pb::ChangeSet::default();
-        cs.set_shard_id(self.id);
-        cs.set_shard_ver(self.ver);
+        let mut cs = new_change_set(self.id, self.ver);
         cs.set_sequence(self.seq);
         let snap = cs.mut_version_change();
         snap.set_outer_start(self.range.outer_start.to_vec());
@@ -1122,9 +1125,7 @@ impl ShardMeta {
     }
 
     pub fn new_version_change_pb_for_tick(&self) -> pb::ChangeSet {
-        let mut cs = pb::ChangeSet::default();
-        cs.set_shard_id(self.id);
-        cs.set_shard_ver(self.ver);
+        let mut cs = new_change_set(self.id, self.ver);
         cs.set_sequence(self.seq);
         let snap = cs.mut_version_change();
         snap.set_outer_start(self.range.outer_start.to_vec());

@@ -4,6 +4,7 @@ use std::{fs, os::unix::fs::FileExt, path::Path, sync::atomic::Ordering};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
+use protobuf::Message;
 use tikv_util::{errors::Context as _, info, warn};
 
 use crate::{log_batch::RaftLogOp, manifest::Manifest, service_worker::ServiceTask, *};
@@ -80,7 +81,7 @@ impl RfEngineCore {
                 let peer_ref =
                     self.get_or_init_peer_data(peer_batch.peer_id, peer_batch.meta.region_id);
                 let mut peer_data = peer_ref.write().unwrap();
-                let _ = peer_data.apply(&peer_batch);
+                let _ = peer_data.apply(&peer_batch, true);
                 if let Some(wb) = &mut wb {
                     wb.peers.insert(peer_batch.peer_id, peer_batch);
                 }
@@ -115,6 +116,33 @@ impl RfEngineCore {
                 file.sync_all()?;
             }
             Err(e) => return Err(e),
+        }
+
+        // Debug
+        for peer_data_ref in &self.peers {
+            let peer_data = peer_data_ref.read().unwrap();
+            let mut meta_diffs = kvenginepb::ChangeSets::default();
+            if let Some(shard_meta_data) = peer_data.get_state(KV_ENGINE_META_KEY) {
+                let mut shard_cs = kvenginepb::ChangeSet::default();
+                shard_cs.merge_from_bytes(shard_meta_data).unwrap();
+                info!(
+                    "{}:{}:{} load_wal_file, shard_meta: {:?}",
+                    self.get_engine_id(),
+                    shard_cs.shard_id,
+                    shard_cs.shard_ver,
+                    shard_cs
+                );
+            }
+            if let Some(diffs) = peer_data.get_state(KV_ENGINE_META_DIFF_KEY) {
+                meta_diffs.merge_from_bytes(diffs).unwrap();
+                info!(
+                    "{}:{}:{} load_wal_file, meta_diffs: {:?}",
+                    self.get_engine_id(),
+                    peer_data.region_id,
+                    peer_data.peer_id,
+                    meta_diffs
+                );
+            }
         }
 
         info!("load wal done, it.offset {}", it.offset);

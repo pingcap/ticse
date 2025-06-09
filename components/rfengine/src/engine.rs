@@ -51,8 +51,7 @@ use crate::{
 pub const TRUNCATE_ALL_INDEX: u64 = u64::MAX;
 pub const MAX_EPOCH_BACKWARD: u32 = 100;
 
-const KV_ENGINE_META_DIFF_SIZE_THRESHOLD: u32 = 1024; // 1KB
-const KV_ENGINE_META_DIFF_COUNT_THRESHOLD: usize = 64;
+const KV_ENGINE_META_DIFF_COUNT_THRESHOLD: usize = 0;
 
 /// `RfEngine` is a persistent storage engine for multi-raft logs.
 /// It stores part of raft logs and states(key/value pair) in memory and
@@ -310,7 +309,7 @@ impl RfEngineCore {
             tikv_util::set_current_region_thread_local(region_id);
             let peer_data = self.get_or_init_peer_data(peer_id, region_id);
             let mut peer_data = peer_data.write().unwrap();
-            let truncated = peer_data.apply(batch_data);
+            let truncated = peer_data.apply(batch_data, true);
             drop(peer_data);
             if !truncated.is_empty() {
                 truncated_logs.push(truncated);
@@ -1096,6 +1095,24 @@ impl PeerMeta {
         }
         for (key, val) in &other.states {
             if keep_empty || !val.is_empty() {
+                if key == KV_ENGINE_META_DIFF_KEY {
+                    if val.is_empty() {
+                        self.states.insert(key.clone(), Bytes::new());
+                        continue;
+                    }
+                    let mut meta_diffs = kvenginepb::ChangeSets::default();
+                    if let Some(diff) = self.states.get(KV_ENGINE_META_DIFF_KEY) {
+                        meta_diffs.merge_from_bytes(diff).unwrap();
+                    }
+                    let mut diffs = kvenginepb::ChangeSets::default();
+                    diffs.merge_from_bytes(val).unwrap();
+                    merge_kv_engine_meta_diffs(&mut meta_diffs, &mut diffs);
+                    self.states.insert(
+                        KV_ENGINE_META_DIFF_KEY.to_vec().into(),
+                        meta_diffs.write_to_bytes().unwrap().into(),
+                    );
+                    continue;
+                }
                 self.states.insert(key.clone(), val.clone());
             } else {
                 self.states.remove(key);
@@ -1147,7 +1164,7 @@ impl PeerData {
         self.states.get(key)
     }
 
-    pub(crate) fn apply(&mut self, batch: &PeerBatch) -> Vec<RaftLogBlock> {
+    pub(crate) fn apply(&mut self, batch: &PeerBatch, is_recover: bool) -> Vec<RaftLogBlock> {
         debug_assert_eq!(self.peer_id, batch.peer_id);
         let mut truncated_blocks = vec![];
         for op in &batch.raft_logs {
@@ -1175,12 +1192,56 @@ impl PeerData {
             if val.is_empty() {
                 self.states.remove(key.chunk());
             } else if key == KV_ENGINE_META_DIFF_KEY {
-                self.apply_meta_diff(val);
+                if is_recover {
+                    self.apply_meta_diff_for_recover(val);
+                } else {
+                    self.apply_meta_diff(val);
+                }
             } else {
                 self.states.insert(key.clone(), val.clone());
             }
         }
         truncated_blocks
+    }
+
+    /// During recover, we can't get_state from PeerData.
+    fn apply_meta_diff_for_recover(&mut self, val: &Bytes) {
+        // The first KV_ENGINE_META_KEY must be exists.
+        let Some(shard_meta_data) = self.get_state(KV_ENGINE_META_KEY) else {
+            info!(
+                "{}:{}:{} apply_meta_diff_for_recover, shard_meta_data not found",
+                self.peer_id, self.region_id, 0
+            );
+            return;
+        };
+        let mut meta_diffs = kvenginepb::ChangeSets::default();
+        meta_diffs.merge_from_bytes(val).unwrap();
+        let mut shard_cs = kvenginepb::ChangeSet::default();
+        shard_cs.merge_from_bytes(shard_meta_data).unwrap();
+        info!(
+            "{}:{}:{} apply_meta_diff_for_recover, before shard_cs: {:?}, meta_diffs: {:?}",
+            self.peer_id, self.region_id, shard_cs.shard_ver, shard_cs, meta_diffs,
+        );
+        let mut shard_meta = ShardMeta::new(0, &shard_cs);
+        for cs in &meta_diffs.change_sets {
+            // If the diff already applied, skip it.
+            if cs.sequence < shard_meta.seq {
+                continue;
+            }
+            shard_meta.apply_change_set(cs);
+        }
+        info!(
+            "{}:{}:{} apply_meta_diff_for_recover, after apply shard_cs: {:?}",
+            self.peer_id,
+            self.region_id,
+            shard_meta.ver,
+            shard_meta.to_change_set(),
+        );
+        self.states.insert(
+            Bytes::from(KV_ENGINE_META_KEY),
+            Bytes::from(shard_meta.to_change_set().write_to_bytes().unwrap()),
+        );
+        self.states.remove(KV_ENGINE_META_DIFF_KEY);
     }
 
     fn apply_meta_diff(&mut self, val: &Bytes) {
@@ -1199,16 +1260,34 @@ impl PeerData {
             };
         // Check if the merged_change_sets size is over threshold, merge it to meta if
         // so.
-        if merged_change_sets.compute_size() > KV_ENGINE_META_DIFF_SIZE_THRESHOLD
-            || merged_change_sets.change_sets.len() > KV_ENGINE_META_DIFF_COUNT_THRESHOLD
-        {
+        if merged_change_sets.change_sets.len() > KV_ENGINE_META_DIFF_COUNT_THRESHOLD {
             let shard_meta_data = self.get_state(KV_ENGINE_META_KEY).unwrap();
             let mut shard_cs = kvenginepb::ChangeSet::default();
             shard_cs.merge_from_bytes(shard_meta_data).unwrap();
+            info!(
+                "{}:{}:{} apply_meta_diff, before merged meta cs: {:?}",
+                self.peer_id, self.region_id, shard_cs.shard_ver, shard_cs,
+            );
             let mut shard_meta = ShardMeta::new(0, &shard_cs);
-            for cs in &merged_change_sets.change_sets {
+            for (i, cs) in merged_change_sets.change_sets.iter().enumerate() {
+                info!(
+                    "{}:{}:{} apply_meta_diff, apply {}/{} to meta cs: {:?}",
+                    self.peer_id,
+                    self.region_id,
+                    cs.shard_ver,
+                    i + 1,
+                    merged_change_sets.change_sets.len(),
+                    cs,
+                );
                 shard_meta.apply_change_set(cs);
             }
+            info!(
+                "{}:{}:{} apply_meta_diff, after merged meta cs: {:?}",
+                self.peer_id,
+                self.region_id,
+                shard_meta.ver,
+                shard_meta.to_change_set(),
+            );
             self.states.insert(
                 Bytes::from(KV_ENGINE_META_KEY),
                 Bytes::from(shard_meta.to_change_set().write_to_bytes().unwrap()),
@@ -1413,7 +1492,7 @@ mod tests {
                 0,
             )));
         }
-        assert!(region_data.apply(&region_batch).is_empty());
+        assert!(region_data.apply(&region_batch, false).is_empty());
         for i in 1..=5 {
             assert_eq!(
                 region_data.get(i).unwrap(),
@@ -1441,7 +1520,7 @@ mod tests {
         region_batch.truncate(5);
         region_batch.set_state(b"k1", b"v1");
         region_batch.set_state(b"k2", b"v2");
-        let truncated = region_data.apply(&region_batch);
+        let truncated = region_data.apply(&region_batch, false);
         assert_eq!(truncated.len(), 1);
         assert_eq!(truncated[0].first_index(), 1);
         assert_eq!(truncated[0].last_index(), 5);
@@ -1468,13 +1547,13 @@ mod tests {
         region_batch = PeerBatch::new(1, 2);
         region_batch.truncate(5);
         region_batch.set_state(b"k1", b"");
-        assert!(region_data.apply(&region_batch).is_empty());
+        assert!(region_data.apply(&region_batch, false).is_empty());
         assert!(region_data.get_state(b"k1").is_none());
         assert_eq!(region_data.get_state(b"k2"), Some(&b"v2".to_vec().into()));
 
         region_batch = PeerBatch::new(1, 2);
         region_batch.truncate(100);
-        assert!(region_data.apply(&region_batch).is_empty());
+        assert!(region_data.apply(&region_batch, false).is_empty());
         assert_eq!(region_data.truncated_idx, 100);
     }
 

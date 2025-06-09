@@ -270,6 +270,16 @@ pub fn get_keyspace_id_from_peer(peer_meta: &rfenginepb::PeerMeta) -> Option<u32
         })
 }
 
+pub fn merge_kv_engine_meta_diffs(
+    target: &mut kvenginepb::ChangeSets,
+    source: &mut kvenginepb::ChangeSets,
+) {
+    let source_cs = std::mem::take(&mut source.change_sets);
+    for diff in source_cs.into_iter() {
+        target.change_sets.push(diff);
+    }
+}
+
 #[cfg(test)]
 pub mod test_util {
     use std::{sync::Once, time::Duration};

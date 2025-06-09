@@ -15,12 +15,13 @@ use std::{
 };
 
 use bytes::{Buf, BufMut};
+use kvengine::ShardMeta;
 use protobuf::Message;
 use tikv_util::{error, info, warn};
 
 use crate::{
     metrics::RFENGINE_RLOG_GC_SIZE, raft_log_file_name, writer::EPOCH_SNAPSHOT_LEN, PeerMeta,
-    TRUNCATE_ALL_INDEX,
+    KV_ENGINE_META_DIFF_KEY, KV_ENGINE_META_KEY, TRUNCATE_ALL_INDEX,
 };
 
 const REWRITE_DIFF: u32 = 10;
@@ -154,6 +155,36 @@ impl Manifest {
         Ok(())
     }
 
+    fn get_shard_meta(&self, peer_meta: &rfenginepb::PeerMeta) -> Option<ShardMeta> {
+        if let Some(shard_meta_data) = peer_meta
+            .get_states()
+            .iter()
+            .find(|s| s.get_key() == KV_ENGINE_META_KEY)
+            .map(|s| s.get_value())
+        {
+            if !shard_meta_data.is_empty() {
+                let mut shard_cs = kvenginepb::ChangeSet::default();
+                shard_cs.merge_from_bytes(shard_meta_data).unwrap();
+                let shard_meta = ShardMeta::new(0, &shard_cs);
+                return Some(shard_meta);
+            }
+        }
+        if let Some(peer_meta_files) = self.peers.get(&peer_meta.get_peer_id()) {
+            if let Some(shard_meta_data) = peer_meta_files.meta.states.get(KV_ENGINE_META_KEY) {
+                if shard_meta_data.is_empty() {
+                    return None;
+                }
+                let mut shard_cs = kvenginepb::ChangeSet::default();
+                shard_cs.merge_from_bytes(shard_meta_data).unwrap();
+                let shard_meta = ShardMeta::new(0, &shard_cs);
+                return Some(shard_meta);
+            }
+        }
+        None
+    }
+
+    // KV_ENGINE_META_DIFF_KEY will be applied to ShardMeta. So manifest should not
+    // contains the KV_ENGINE_META_DIFF_KEY key.
     fn apply_change_set(&mut self, cs: &rfenginepb::ChangeSet) -> crate::Result<()> {
         assert!(cs.epoch_id > self.epoch_id);
         self.epoch_id = cs.epoch_id;
@@ -161,6 +192,7 @@ impl Manifest {
             self.first_epoch = cs.epoch_id;
         }
         for peer_meta_pb in cs.get_peers() {
+            let mut shard_meta = self.get_shard_meta(peer_meta_pb);
             let peer_meta = self
                 .peers
                 .entry(peer_meta_pb.peer_id)
@@ -168,15 +200,30 @@ impl Manifest {
             if peer_meta.truncated_idx < peer_meta_pb.truncated_index {
                 peer_meta.truncated_idx = peer_meta_pb.truncated_index;
             }
+
             for state_pb in peer_meta_pb.get_states() {
                 if state_pb.value.is_empty() {
                     peer_meta.states.remove(state_pb.get_key());
                 } else {
-                    peer_meta.states.insert(
-                        state_pb.get_key().to_vec().into(),
-                        state_pb.get_value().to_vec().into(),
-                    );
+                    let key = state_pb.get_key();
+                    if key == KV_ENGINE_META_DIFF_KEY && shard_meta.is_some() {
+                        let mut diffs = kvenginepb::ChangeSets::default();
+                        diffs.merge_from_bytes(state_pb.get_value()).unwrap();
+                        for cs in diffs.change_sets.iter() {
+                            shard_meta.as_mut().unwrap().apply_change_set(cs);
+                        }
+                        continue;
+                    }
+                    peer_meta
+                        .states
+                        .insert(key.to_vec().into(), state_pb.get_value().to_vec().into());
                 }
+            }
+            if let Some(shard_meta) = shard_meta {
+                peer_meta.states.insert(
+                    KV_ENGINE_META_KEY.to_vec().into(),
+                    shard_meta.to_change_set().write_to_bytes().unwrap().into(),
+                );
             }
             for file in peer_meta_pb.get_files() {
                 peer_meta.files.push_back(file.into());
