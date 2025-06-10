@@ -1114,6 +1114,7 @@ impl ShardMeta {
         snap.set_outer_start(self.range.outer_start.to_vec());
         snap.set_outer_end(self.range.outer_end.to_vec());
         snap.set_inner_key_off(self.inner_key_off as u32);
+        snap.set_properties(self.properties.to_pb(self.id));
         if prepare_merge {
             snap.set_base_version(self.base_version);
             snap.set_data_sequence(self.data_sequence);
