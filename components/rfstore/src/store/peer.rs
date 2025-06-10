@@ -1962,7 +1962,11 @@ impl<'a> PreprocessRef<'a> {
                 None
             };
         let shard_use_ia = shard_meta.use_ia();
-        write_engine_meta_diff(ctx.raft_wb, peer_id, &cs);
+        if ctx.cfg.enable_kv_engine_meta_diff {
+            write_engine_meta_diff(ctx.raft_wb, peer_id, &cs);
+        } else {
+            write_engine_meta(ctx.raft_wb, peer_id, shard_meta);
+        }
         if cs.has_initial_flush() || cs.has_snapshot() || cs.has_restore_shard() {
             if let Some(parent_id) = opt_parent_id {
                 ctx.add_remove_dependent(parent_id, self.region_id());
@@ -2184,8 +2188,12 @@ impl<'a> PreprocessRef<'a> {
             peer_state,
             merge_state,
         );
-        let cs = new_meta.new_version_change_pb_for_merge(peer_state == PeerState::Merging);
-        write_engine_meta_diff(ctx.raft_wb, self.peer_id(), &cs);
+        if ctx.cfg.enable_kv_engine_meta_diff {
+            let cs = new_meta.new_version_change_pb_for_merge(peer_state == PeerState::Merging);
+            write_engine_meta_diff(ctx.raft_wb, self.peer_id(), &cs);
+        } else {
+            write_engine_meta(ctx.raft_wb, self.peer_id(), new_meta);
+        }
         // The raft state key changed when region version change, we need to set it
         // here. We handle committed entries before update peer storage's raft
         // state, so the peer storage's raft state may not be update to date, we

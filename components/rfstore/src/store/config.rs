@@ -119,6 +119,10 @@ pub struct Config {
     pub ia_kv_size_discount: f64,
 
     pub idle_worker_tick_slow: bool,
+
+    // Enable kv engine meta persist by diff. Default is false.
+    // NOTE: Not support change to disable once enabled.
+    pub enable_kv_engine_meta_diff: bool,
 }
 
 impl Default for Config {
@@ -175,6 +179,7 @@ impl Default for Config {
             peer_idle_duration: ReadableDuration::secs(180),
             ia_kv_size_discount: 0.5,
             idle_worker_tick_slow: true,
+            enable_kv_engine_meta_diff: false,
         }
     }
 }
@@ -246,6 +251,8 @@ impl Config {
         cfg.ia_kv_size_discount = old.ia_kv_size_discount;
 
         cfg.idle_worker_tick_slow = old.idle_worker_tick_slow;
+
+        cfg.enable_kv_engine_meta_diff = old.enable_kv_engine_meta_diff;
 
         if cfg!(debug_assertions) && cfg.raft_base_tick_interval.as_millis() < 100 {
             // It is a test config, adjust the fields not included in the old.
