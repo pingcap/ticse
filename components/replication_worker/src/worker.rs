@@ -162,7 +162,7 @@ impl ReplicationWorker {
                 config.pd_sts_name.clone(),
                 config.cdc_sts_name.clone(),
                 config.namespace.clone(),
-            ));
+            ))?;
             Some(Arc::new(api))
         } else {
             None

@@ -119,19 +119,19 @@ impl KubeApi {
         pd_sts_template_name: String,
         cdc_sts_template_name: String,
         namespace: String,
-    ) -> Self {
-        let client = kube::Client::try_default().await.unwrap();
+    ) -> Result<Self> {
+        let client = kube::Client::try_default().await?;
         let sts_api = Api::namespaced(client.clone(), &namespace);
         let svc_api = Api::namespaced(client.clone(), &namespace);
         let pvc_api = Api::namespaced(client.clone(), &namespace);
-        Self {
+        Ok(Self {
             sts_api,
             svc_api,
             pvc_api,
             pd_sts_template_name,
             cdc_sts_template_name,
             namespace,
-        }
+        })
     }
 
     pub(crate) async fn create_pd(&self, keyspace_id: u32) -> Result<()> {
@@ -308,7 +308,7 @@ fn test_sts_create() {
     test_util::init_log_for_test();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let f = async {
-        let api = KubeApi::new("rep-pd".into(), "rep-cdc".into(), "default".to_string()).await;
+        let api = KubeApi::new("rep-pd".into(), "rep-cdc".into(), "default".to_string()).await.unwrap();
         api.create_pd(1).await.unwrap();
         let pd_name = api.pd_sts_name(1);
         let sts_res = api.sts_api.get(&pd_name).await;
@@ -337,7 +337,7 @@ fn test_sts_delete() {
     test_util::init_log_for_test();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let f = async {
-        let api = KubeApi::new("rep-pd".into(), "rep-cdc".into(), "default".to_string()).await;
+        let api = KubeApi::new("rep-pd".into(), "rep-cdc".into(), "default".to_string()).await.unwrap();
         let res = api.delete_pd(1).await;
         info!("delete pd {}", res.is_ok());
         let res = api.delete_cdc(1).await;
