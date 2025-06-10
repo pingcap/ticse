@@ -35,7 +35,6 @@ use raft::{self, eraftpb::MessageType, GetEntriesContext, Storage};
 use raft_proto::eraftpb;
 use raftstore::store::util;
 use rand::{thread_rng, Rng};
-use schema::schema::StorageClassSpec;
 use tikv_util::{
     box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
@@ -55,10 +54,7 @@ use crate::{
         msg::Callback,
         notify_req_region_removed,
         peer::{Peer, StaleState},
-        schema::{
-            get_storage_class_spec_from_options, schema_file_is_matched_with_meta,
-            shard_is_matched_with_meta,
-        },
+        schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util as _util, ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines,
         MsgApplyResult, PdTask, PeerMsg, PersistReady, RaftApplyState, RaftCommand, RaftContext,
         SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker, TrimOverBoundParameter,
@@ -1625,8 +1621,8 @@ impl<'a> PeerMsgHandler<'a> {
         let schema_file_id = schema_file.as_ref().map(|x| x.get_file_id());
         debug!("{} check schema", tag;
             "schema_file_meta" => ?schema_meta,
-            "meta.sc_spec" => ?shard_meta.get_storage_class_spec(),
-            "shard.sc_spec" => ?shard.get_storage_class_spec(),
+            "meta.spec" => ?shard_meta.get_storage_class_spec(),
+            "shard.spec" => ?shard.get_storage_class_spec(),
             "checked_schema_ver" => shard.get_checked_schema_ver(),
             "schema_file" => ?schema_file_id,
         );

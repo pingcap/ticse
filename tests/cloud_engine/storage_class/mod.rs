@@ -208,7 +208,7 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
     client.verify_data_with_ref_store();
 
     // Change IA files to Local files
-    update_schema(&mut client, StorageClassSpec::from(StorageClass::Standard));
+    update_schema(&mut client, StorageClass::Standard.into());
     must_wait(
         || {
             let all_id_vers = kvengine.get_all_shard_id_vers();

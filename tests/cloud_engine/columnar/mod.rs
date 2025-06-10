@@ -364,8 +364,8 @@ fn test_sst_and_columnar_with_ia() {
         .block_on(create_keyspace_and_split_tables(&mut cluster));
     let table_id = table_ids[1];
     let mut schema_buf = build_columnar_schema_buf(table_id);
-    let sc_spec = StorageClassSpec::from(StorageClass::Ia);
-    schema_buf.set_storage_class_spec(sc_spec.clone());
+    let sc_spec_ia = StorageClassSpec::from(StorageClass::Ia);
+    schema_buf.set_storage_class_spec(sc_spec_ia.clone());
     let schemas: Vec<Schema> = vec![schema_buf.clone().into()];
     let schema = schemas[0].clone();
     let schema_version = 10;
@@ -390,7 +390,7 @@ fn test_sst_and_columnar_with_ia() {
             for id_ver in all_id_vers {
                 if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
                     if shard.get_schema_file().is_some()
-                        && shard.get_storage_class_spec() == sc_spec
+                        && shard.get_storage_class_spec() == sc_spec_ia
                     {
                         return true;
                     }
@@ -474,7 +474,7 @@ fn test_sst_and_columnar_with_ia() {
 
     // Change IA files to Local amd remove storage class property
     let mut schema_buf_1 = schema_buf.clone();
-    schema_buf_1.set_storage_class_spec(StorageClass::Unspecified.into());
+    schema_buf_1.set_storage_class(StorageClass::Unspecified);
     let new_schemas: Vec<Schema> = vec![schema_buf_1.into()];
     let new_schema_version = 11;
     let new_schema_file_data = build_schema_file(keyspace_id, new_schema_version, new_schemas, 0);

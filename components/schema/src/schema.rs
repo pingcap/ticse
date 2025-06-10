@@ -332,7 +332,16 @@ impl StorageClass {
         }
     }
 
+    #[cfg(feature = "testexport")]
+    pub fn to_tidb(&self) -> String {
+        match self {
+            Self::Unspecified | Self::Standard => STORAGE_CLASS_TIER_STANDARD.to_string(),
+            Self::Ia => STORAGE_CLASS_TIER_IA.to_string(),
+        }
+    }
+
     // For compatibility test.
+    #[cfg(test)]
     fn marshal(&self) -> Vec<u8> {
         match self {
             Self::Unspecified => vec![],
@@ -341,6 +350,7 @@ impl StorageClass {
     }
 
     // For compatibility test.
+    #[cfg(test)]
     fn unmarshal(val: Option<&[u8]>) -> Self {
         match val {
             Some(val) if !val.is_empty() => {
@@ -582,6 +592,25 @@ impl StorageClassSpec {
         spec
     }
 
+    #[cfg(feature = "testexport")]
+    pub fn to_tidb(&self) -> (Option<String>, Option<Vec<StorageClassTransitionInfo>>) {
+        let tier = self
+            .default_tier
+            .is_specified()
+            .then(|| self.default_tier.to_tidb());
+        let transitions = (!self.transit_rules.is_empty()).then(|| {
+            self.transit_rules
+                .iter()
+                .map(|rule| StorageClassTransitionInfo {
+                    tier: rule.tier.to_tidb(),
+                    after_days: (rule.transit_after.as_secs() / 86400) as u32,
+                    after_seconds: (rule.transit_after.as_secs() % 86400) as u32,
+                })
+                .collect()
+        });
+        (tier, transitions)
+    }
+
     pub fn from_schema_pb(schema: &kvenginepb::Schema) -> Self {
         let keys = schema.get_keys();
         let vals = schema.get_values();
@@ -616,25 +645,6 @@ impl StorageClassSpec {
     pub fn apply_to_partition_pb(&self, partition: &mut kvenginepb::Partition) {
         partition.mut_keys().push(STORAGE_CLASS_KEY.to_string());
         partition.mut_values().push(self.marshal());
-    }
-
-    #[cfg(feature = "testexport")]
-    pub fn to_tidb(&self) -> (Option<String>, Option<Vec<StorageClassTransitionInfo>>) {
-        let tier = self
-            .default_tier
-            .is_specified()
-            .then(|| self.default_tier.display().to_string());
-        let transitions = (!self.transit_rules.is_empty()).then(|| {
-            self.transit_rules
-                .iter()
-                .map(|rule| StorageClassTransitionInfo {
-                    tier: rule.tier.display().to_string(),
-                    after_days: (rule.transit_after.as_secs() / 86400) as u32,
-                    after_seconds: (rule.transit_after.as_secs() % 86400) as u32,
-                })
-                .collect()
-        });
-        (tier, transitions)
     }
 }
 

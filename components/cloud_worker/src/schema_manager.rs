@@ -914,7 +914,7 @@ impl SchemaManager {
     }
 }
 
-fn table_info_to_partition_sc(ti: &TableInfo) -> Option<Vec<(i64, StorageClassSpec)>> {
+fn table_info_to_partition_sc_spec(ti: &TableInfo) -> Option<Vec<(i64, StorageClassSpec)>> {
     ti.partition.as_ref().map(|p| {
         p.definitions
             .iter()
@@ -927,7 +927,7 @@ fn table_info_to_schema(ti: &TableInfo) -> Result<Schema> {
     let mut builder = SchemaBufBuilder::new(ti.id);
     builder
         .storage_class_spec(ti.storage_class_spec())
-        .partitions(table_info_to_partition_sc(ti));
+        .partitions(table_info_to_partition_sc_spec(ti));
 
     if ti.with_columnar() {
         let ti_cols = ti.cols.as_ref().unwrap();

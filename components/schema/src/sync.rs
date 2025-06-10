@@ -243,7 +243,7 @@ pub mod test_utils {
         partition_id: Option<i64>, // The partition to be set as `storage_class`.
         partitions: Option<Vec<i64>>, // All partitions.
         schema_version: i64,
-        storage_class_spec: StorageClassSpec,
+        spec: StorageClassSpec,
         current: &mut Option<HashMap<i64 /* table_id */, TableInfo>>,
     ) -> Result<HashMap<Vec<u8>, Vec<u8>>, String> {
         let mut kv_pairs: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
@@ -293,7 +293,7 @@ pub mod test_utils {
             table_info.partition = Some(par_info);
         }
 
-        let (sc_tier, sc_trans) = storage_class_spec.to_tidb();
+        let (sc_tier, sc_trans) = spec.to_tidb();
         if let Some(partition_id) = partition_id {
             let part_def = table_info
                 .partition

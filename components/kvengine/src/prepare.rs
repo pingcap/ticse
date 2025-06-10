@@ -334,17 +334,17 @@ impl EngineCore {
             join_set.spawn_on(
                 async move {
                     let permit = dfs_load_limiter.acquire_permit().await;
-                    let res = match &prepare_type {
+                    let res = match prepare_type {
                         FilePrepareType::Local => {
                             let res = Self::load_remote_table(id, &fm, opts, fs.as_ref()).await;
-                            res.map(|local_data| PreparedFileData::Local { local_data })
+                            res.map(|local_data| PreparedFileResult::Local { local_data })
                         }
                         FilePrepareType::Ia => {
                             let res =
                                 Self::load_remote_table_meta(tag, id, &fm, opts, fs.as_ref()).await;
-                            res.map(|table_meta_data| PreparedFileData::Ia { table_meta_data })
+                            res.map(|table_meta_data| PreparedFileResult::Ia { table_meta_data })
                         }
-                        FilePrepareType::AutoIa(trans) => {
+                        FilePrepareType::AutoIa(spec) => {
                             Self::load_remote_auto_ia_file(
                                 tag,
                                 id,
@@ -353,16 +353,15 @@ impl EngineCore {
                                 fs.as_ref(),
                                 table_meta_file,
                                 current_ts.unwrap(),
-                                trans,
+                                spec,
                             )
                             .await
                         }
                     };
-                    let _ = tx.send(res.map(|data| LoadRemoteResult {
+                    let _ = tx.send(res.map(|prepared| LoadRemoteResult {
                         id,
                         fm,
-                        data,
-                        prepare_type,
+                        prepared,
                         permit,
                     }));
                 },
@@ -392,28 +391,23 @@ impl EngineCore {
         let LoadRemoteResult {
             id,
             fm,
-            data,
-            prepare_type,
+            prepared,
             permit,
         } = result_tx.recv().unwrap()?;
-        let file: Arc<dyn File> = match data {
-            PreparedFileData::Local {
+        let file: Arc<dyn File> = match prepared {
+            PreparedFileResult::Local {
                 local_data: local_file,
             } => self
                 .save_and_open_table(id, &fm, local_file, permit, use_direct_io)
                 .map(|f| Arc::new(f) as _)?,
-            PreparedFileData::Ia {
+            PreparedFileResult::Ia {
                 table_meta_data: table_meta,
             } => self
                 .save_and_open_ia_file(id, &fm, table_meta, Some(permit), use_direct_io)
                 .map(|f| Arc::new(f) as _)?,
-            data @ PreparedFileData::AutoIa { .. } => {
-                let FilePrepareType::AutoIa(trans) = prepare_type else {
-                    unreachable!();
-                };
-                self.save_and_open_auto_ia_file(id, &fm, data, trans, permit, use_direct_io)
-                    .map(|f| Arc::new(f) as _)?
-            }
+            prepared @ PreparedFileResult::AutoIa { .. } => self
+                .save_and_open_auto_ia_file(id, &fm, prepared, permit, use_direct_io)
+                .map(|f| Arc::new(f) as _)?,
         };
         cs.add_file(file.id(), file, &fm, self.cache.clone(), encryption_key)?;
         Ok(())
@@ -800,8 +794,8 @@ impl EngineCore {
         fs: &dyn dfs::Dfs,
         table_meta_file: Option<Arc<dyn File>>,
         current_ts: u64,
-        trans: &StorageClassSpec,
-    ) -> Result<PreparedFileData> {
+        spec: StorageClassSpec,
+    ) -> Result<PreparedFileResult> {
         debug_assert_eq!(fm.file_type, FileType::Sst);
 
         let table_meta_file = if let Some(table_meta_file) = table_meta_file {
@@ -816,16 +810,17 @@ impl EngineCore {
             PROP_KEY_MAX_TS,
         )?;
         let elapsed = IaAutoFile::calc_elapsed(current_ts, max_ts);
-        let target_sc = trans.target_storage_class(elapsed);
+        let target_sc = spec.target_storage_class(elapsed);
         let table_data = if target_sc.is_sync() {
             Some(Self::load_remote_table(id, fm, opts, fs).await?)
         } else {
             None
         };
-        Ok(PreparedFileData::AutoIa {
+        Ok(PreparedFileResult::AutoIa {
             table_meta_file,
             local_data: table_data,
             max_ts,
+            spec,
         })
     }
 
@@ -833,16 +828,16 @@ impl EngineCore {
         &self,
         id: u64,
         fm: &FileMeta,
-        data: PreparedFileData,
-        trans: StorageClassSpec,
+        prepared: PreparedFileResult,
         permit: DfsLoadLimiterPermit,
         use_direct_io: bool,
     ) -> Result<IaAutoFile> {
-        let PreparedFileData::AutoIa {
+        let PreparedFileResult::AutoIa {
             table_meta_file,
             local_data,
             max_ts,
-        } = data
+            spec,
+        } = prepared
         else {
             unreachable!();
         };
@@ -864,7 +859,7 @@ impl EngineCore {
             None
         };
 
-        Ok(IaAutoFile::new(ia_file, local_file, max_ts, trans))
+        Ok(IaAutoFile::new(ia_file, local_file, max_ts, spec))
     }
 
     pub async fn load_schema_file(&self, id: u64) -> Result<SchemaFile> {
@@ -1031,7 +1026,7 @@ impl FilePrepareType {
     }
 }
 
-enum PreparedFileData {
+enum PreparedFileResult {
     Local {
         local_data: Bytes,
     },
@@ -1042,13 +1037,13 @@ enum PreparedFileData {
         table_meta_file: Arc<dyn File>,
         local_data: Option<Bytes>,
         max_ts: u64,
+        spec: StorageClassSpec,
     },
 }
 
 struct LoadRemoteResult {
     id: u64,
     fm: FileMeta,
-    data: PreparedFileData,
-    prepare_type: FilePrepareType,
+    prepared: PreparedFileResult,
     permit: DfsLoadLimiterPermit,
 }

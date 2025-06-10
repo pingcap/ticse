@@ -122,22 +122,22 @@ impl SchemaFile {
             schema_pb.merge_from_bytes(&data[..schema_pb_len]).unwrap();
             data.advance(schema_pb_len);
             let table_id = schema_pb.get_table_id();
-            let property_sc = StorageClassSpec::from_schema_pb(&schema_pb);
+            let sc_spec = StorageClassSpec::from_schema_pb(&schema_pb);
             let partitions = if !schema_pb.partitions.is_empty() {
-                let mut partition_sc = Vec::with_capacity(schema_pb.partitions.len());
+                let mut partition_sc_spec = Vec::with_capacity(schema_pb.partitions.len());
                 for partition in &schema_pb.partitions {
-                    partition_sc.push((
+                    partition_sc_spec.push((
                         partition.get_id(),
                         StorageClassSpec::from_partition_pb(partition),
                     ));
                 }
-                Some(partition_sc)
+                Some(partition_sc_spec)
             } else {
                 None
             };
 
             let mut builder = SchemaBufBuilder::new(table_id);
-            builder.storage_class_spec(property_sc);
+            builder.storage_class_spec(sc_spec);
             builder.partitions(partitions.clone());
 
             if !schema_pb.columns.is_empty() {

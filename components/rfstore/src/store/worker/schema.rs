@@ -11,7 +11,7 @@ use kvengine::{
     SchemaFileMeta, Shard, ShardMeta, STORAGE_CLASS_KEY,
 };
 use kvproto::{metapb, metapb::Region};
-use schema::schema::{StorageClass, StorageClassSpec, StorageClassTransitRule};
+use schema::schema::StorageClassSpec;
 use tikv_util::{
     codec::bytes::encode_bytes, debug, info, time::Instant, warn, worker::Runnable, Either,
 };
@@ -97,7 +97,7 @@ impl SchemaRunner {
             }
 
             let schema_version = schema_file.as_ref().map_or(0, |x| x.get_version());
-            let mut sc_spec_property: Option<StorageClassSpec> = None;
+            let mut expect_sc_spec: Option<StorageClassSpec> = None;
             if let Some(schema_file) = schema_file {
                 let overlapped = schema_file.overlap_storage_class_tables(shard.range.data_bound());
                 info!("{} handle storage class", tag; "schema_version" => schema_version, "overlapped" => ?overlapped);
@@ -106,7 +106,7 @@ impl SchemaRunner {
                         // The table fully covers the region.
                         let schema = schema_file.get_table(table_id).unwrap();
                         if &shard.get_storage_class_spec() != schema.get_storage_class_spec() {
-                            sc_spec_property = Some(schema.get_storage_class_spec().clone());
+                            expect_sc_spec = Some(schema.get_storage_class_spec().clone());
                         }
                     }
                     Either::Right(table_inner_keys) => {
@@ -116,18 +116,18 @@ impl SchemaRunner {
                             return;
                         } else if shard.get_storage_class_spec().is_specified() {
                             // No table with specified storage class covers this region.
-                            sc_spec_property = Some(StorageClassSpec::default());
+                            expect_sc_spec = Some(StorageClassSpec::default());
                         }
                     }
                 }
             } else if shard.get_storage_class_spec().is_specified() {
-                sc_spec_property = Some(StorageClassSpec::default());
+                expect_sc_spec = Some(StorageClassSpec::default());
             }
 
-            if let Some(sc_spec) = sc_spec_property {
+            if let Some(sc_spec) = expect_sc_spec {
                 if self.update_storage_class(tag, &shard, sc_spec, schema_version) {
                     shard.set_checked_schema_ver(schema_version);
-                    info!("{} update shard storage class to {:?}", tag, shard.get_storage_class_spec(); "schema_version" => schema_version);
+                    info!("{} update shard storage class spec to {:?}", tag, shard.get_storage_class_spec(); "schema_version" => schema_version);
                 }
             } else {
                 debug!("{} handle storage class: skip, no need to update", tag;
@@ -168,13 +168,13 @@ impl SchemaRunner {
         &self,
         tag: PeerTag,
         shard: &Shard,
-        sc_spec: StorageClassSpec,
+        spec: StorageClassSpec,
         schema_version: i64,
     ) -> bool {
-        info!("{} update storage class", tag; "sc_spec" => ?sc_spec, "schema_ver" => schema_version);
+        info!("{} update storage class", tag; "spec" => ?spec, "schema_ver" => schema_version);
         let mut cs = kvengine::new_change_set(shard.id, shard.ver);
         cs.set_property_key(STORAGE_CLASS_KEY.to_string());
-        cs.set_property_value(sc_spec.marshal());
+        cs.set_property_value(spec.marshal());
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         let cb = Callback::write(Box::new(move |res| {
             let _ = tx.send(res);
@@ -207,7 +207,7 @@ impl SchemaRunner {
                 }
             }
             let current = shard.get_storage_class_spec();
-            if current == sc_spec {
+            if current == spec {
                 return true;
             }
             if begin.saturating_elapsed() < timeout {
@@ -216,7 +216,7 @@ impl SchemaRunner {
             }
 
             warn!("{} update storage class: wait for storage class updated timeout", tag;
-                    "current" => ?current, "expect" => ?sc_spec);
+                    "current" => ?current, "expect" => ?spec);
             break false;
         }
     }
@@ -248,22 +248,4 @@ pub(crate) fn shard_is_matched_with_schema(shard: &Shard, schema_meta: &SchemaFi
     } else {
         !shard.get_storage_class_spec().is_specified()
     }
-}
-
-pub(crate) fn get_storage_class_spec_from_options(
-    keyspace_id: u32,
-    options: &kvengine::Options,
-) -> Option<StorageClassSpec> {
-    if let Some(cfg) = options.per_keyspace_configs.get(&keyspace_id) {
-        if !cfg.auto_ia.is_zero() {
-            return Some(StorageClassSpec {
-                default_tier: StorageClass::Unspecified,
-                transit_rules: vec![StorageClassTransitRule {
-                    tier: StorageClass::Ia,
-                    transit_after: cfg.auto_ia.0,
-                }],
-            });
-        }
-    }
-    None
 }

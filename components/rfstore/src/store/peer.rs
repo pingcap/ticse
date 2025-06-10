@@ -2357,7 +2357,7 @@ impl<'a> PreprocessRef<'a> {
                 target_sc_spec.marshal(),
             );
             warn!("{} preprocess commit merge: storage class mismatch", self.tag();
-                "source_sc_spec" => ?source_sc_spec, "target_sc_spec" => ?target_sc_spec, "source" => ?source);
+                "source_spec" => ?source_sc_spec, "target_spec" => ?target_sc_spec, "source" => ?source);
         }
 
         let apply_msg = ApplyMsg::PrepareCommitMerge {

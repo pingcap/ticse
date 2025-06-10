@@ -542,7 +542,7 @@ fn prepare_cluster(
         table_count: 1,
         storage_class_spec_fn: Box::new(move |_| {
             if enable_ia {
-                StorageClassSpec::from(StorageClass::Ia)
+                StorageClass::Ia.into()
             } else {
                 StorageClassSpec::default()
             }
