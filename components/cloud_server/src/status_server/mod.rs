@@ -1440,9 +1440,9 @@ impl StatusServer {
         Ok(match future.await {
             Ok(resp) => match resp {
                 Ok(mut meta) => {
+                    info!("{}: backup finished", meta.store_id; "wait_backup_ts" => ?wait_backup_ts_dur);
                     estimate_backup_size_by(&kvengine, meta.mut_keyspace_size());
                     meta.set_has_missing_commit_record(!wait_backup_ts_ok);
-                    info!("{}: backup finished", meta.store_id; "wait_backup_ts" => ?wait_backup_ts_dur);
                     Response::builder()
                         .body(Body::from(meta.write_to_bytes().unwrap()))
                         .unwrap()
@@ -1810,7 +1810,7 @@ impl StatusServer {
         };
 
         let (start, end) = match (hex::decode(&start), hex::decode(&end)) {
-            (Ok(start), Ok(end)) if end.is_empty() || start <= end => (start, end),
+            (Ok(start), Ok(end)) if end.is_empty() || start < end => (start, end),
             _ => {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,

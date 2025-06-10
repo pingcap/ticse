@@ -383,7 +383,7 @@ pub fn backup_cluster_with_ts(
     if !stores_has_missing_commit_record.is_empty() {
         NATIVE_BR_BACKUP_MISSING_COMMIT_RECORD.inc();
         warn!("backup cluster: has missing commit record";
-        "backup" => &backup_key, "stores" => ?stores_has_missing_commit_record);
+            "backup" => &backup_key, "stores" => ?stores_has_missing_commit_record);
     }
 
     info!(
@@ -488,7 +488,7 @@ async fn backup_store(
     let uri = security_mgr
         .build_uri(format!("{}/rfengine/backup", &store.status_address))
         .unwrap();
-    info!("Start backup store with config {}", config);
+    info!("Start backup store with config {:?}", config);
     let json_string = serde_json::to_string(&config).unwrap();
     let req = Request::post(uri.clone())
         .body(Body::from(json_string.clone()))

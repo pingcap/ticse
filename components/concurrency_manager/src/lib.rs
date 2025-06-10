@@ -40,6 +40,7 @@ pub use self::{
 pub struct ConcurrencyManager {
     max_ts: Arc<AtomicU64>,
     lock_table: LockTable,
+
     need_check_backup_ts: bool,
     latest_backup_ts: Arc<RwLock<TrackedBackupTs>>,
     old_backup_ts_set: TrackedBackupTsSet,
@@ -151,7 +152,7 @@ impl ConcurrencyManager {
         // Hold the write lock when insert into `backup_ts_set`.
         // Otherwise, a concurrent request will miss to wait for the old backup_ts.
         // Be caution for deadlock. There is another lock in
-        // `old_backup_ts_set.insert()`.
+        // `TrackedBackupTsSet::insert()`.
         let mut curr = self.latest_backup_ts.write();
         if curr.get() < backup_ts {
             let old = std::mem::replace(curr.deref_mut(), TrackedBackupTs::new(backup_ts));
@@ -224,6 +225,8 @@ impl TrackedBackupTsSet {
             {
                 let mut set = self.inner.lock();
 
+                // Transactions tracked on larger `backup_ts` must have larger `commit_ts` as
+                // well.
                 let Some(pos) = set.iter().position(|x| x.get() < current_backup_ts) else {
                     return no_dropped;
                 };

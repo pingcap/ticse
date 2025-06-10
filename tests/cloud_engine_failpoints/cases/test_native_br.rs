@@ -556,14 +556,15 @@ fn test_backup_pessimistic_lock() {
             put(pk.clone(), random_value::<VALUE_SIZE>(0)),
             put(sk.clone(), random_value::<VALUE_SIZE>(0)),
         ];
-        let txn = TxnMutations::from_normal(muts.clone());
+        let txn_muts = TxnMutations::from_normal(muts);
         let _ = rx_finish.blocking_recv();
+        let mut txn = client.begin_transaction(Some(start_ts));
         client
             .kv_prewrite_ext(
                 Bytes::copy_from_slice(&pk),
                 Some(&vec![Bytes::copy_from_slice(&sk)]),
-                txn.clone(),
-                start_ts,
+                txn_muts,
+                &mut txn,
                 PrewriteExt {
                     pessimistic_action:
                         kvproto::kvrpcpb::PrewriteRequestPessimisticAction::DoPessimisticCheck,
@@ -732,7 +733,7 @@ fn test_check_backup_ts(#[case] write_method: TxnWriteMethod) {
 
         // Resume txn1.
         tx1.send(()).unwrap();
-        let commit_ts1 = h1.join().unwrap();
+        let commit_ts1 = h1.join().unwrap().into_inner();
         let ref_store0 = client.dump_ref_store();
         fail::cfg(process_commit_finish_fp, "off").unwrap();
 
@@ -742,7 +743,7 @@ fn test_check_backup_ts(#[case] write_method: TxnWriteMethod) {
 
         // Resume txn2.
         tx2.send(()).unwrap();
-        let commit_ts2 = h2.join().unwrap();
+        let commit_ts2 = h2.join().unwrap().into_inner();
         fail::cfg(client_before_kv_commit_fp, "off").unwrap();
 
         let (existed, deleted) = client.verify_data_with_ref_store();

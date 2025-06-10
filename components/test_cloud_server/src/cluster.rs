@@ -863,7 +863,7 @@ impl ServerCluster {
             let mut dfs = tikv_config.dfs.clone();
             dfs.conn_options = DFSConnOptions::default();
 
-            // Backup can be enabled on NO more than one tikv worker.
+            // Periodical backup can be enabled on NO more than one tikv worker.
             let backup_interval = if idx == first_worker_idx {
                 opts.backup_interval
             } else {
