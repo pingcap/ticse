@@ -294,7 +294,7 @@ impl EngineCore {
         for (&id, fm) in ids {
             let fs = self.fs.clone();
             let prepare_type = if self.ia_ctx.is_enabled() {
-                shard_prepare_type.convert_for_prepare_file(&fm)
+                shard_prepare_type.convert_for_prepare_file(fm)
             } else {
                 FilePrepareType::Local
             };

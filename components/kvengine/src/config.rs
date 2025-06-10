@@ -50,14 +50,6 @@ pub struct PerKeyspaceConfig {
 
     /// enable blob table for the keyspace.
     pub enable_blob: bool,
-
-    /// Convert to "IA" automatically when a table elapsed more than this
-    /// duration.
-    ///
-    /// Enabled when the value is NOT `ReadableDuration::ZERO`.
-    ///
-    /// For temporary use. TODO: config by schema.
-    pub auto_ia: ReadableDuration,
 }
 
 impl Default for PerKeyspaceConfig {
@@ -66,7 +58,6 @@ impl Default for PerKeyspaceConfig {
             keyspace: 0,
             split_size_factor: 1.0,
             enable_blob: false,
-            auto_ia: ReadableDuration::ZERO,
         }
     }
 }

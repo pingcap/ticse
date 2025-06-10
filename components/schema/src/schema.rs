@@ -45,9 +45,9 @@ pub struct CiStr {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StorageClassTransitionInfo {
-    tier: String,
-    after_days: u32,
-    after_seconds: u32,
+    pub tier: String,
+    pub after_days: u32,
+    pub after_seconds: u32,
 }
 
 pub const STATE_PUBLIC: SchemaState = SchemaState(5);
@@ -77,7 +77,7 @@ pub struct TableInfo {
 impl TableInfo {
     #[inline]
     pub fn with_required_changes(&self) -> bool {
-        self.with_columnar() || self.with_storage_class()
+        self.with_columnar() || self.with_storage_class_spec()
     }
 
     pub fn with_columnar(&self) -> bool {
@@ -96,14 +96,14 @@ impl TableInfo {
         false
     }
 
-    pub fn with_storage_class(&self) -> bool {
-        self.storage_class_spec().is_specified() || self.partition_with_storage_class()
+    pub fn with_storage_class_spec(&self) -> bool {
+        self.storage_class_spec().is_specified() || self.partition_with_storage_class_spec()
     }
 
-    fn partition_with_storage_class(&self) -> bool {
+    fn partition_with_storage_class_spec(&self) -> bool {
         self.partition
             .as_ref()
-            .is_some_and(|p| p.definitions.iter().any(|d| d.with_storage_class()))
+            .is_some_and(|p| p.definitions.iter().any(|d| d.with_storage_class_spec()))
     }
 
     pub fn storage_class_spec(&self) -> StorageClassSpec {
@@ -250,7 +250,7 @@ pub struct PartitionDefinition {
 }
 
 impl PartitionDefinition {
-    pub fn with_storage_class(&self) -> bool {
+    pub fn with_storage_class_spec(&self) -> bool {
         self.storage_class_spec().is_specified()
     }
 
@@ -297,8 +297,8 @@ pub struct SchemaVersionResponse {
 }
 
 /// Storage class tier strings which are the same with TiDB.
-const STORAGE_CLASS_TIER_STANDARD: &str = "STANDARD";
-const STORAGE_CLASS_TIER_IA: &str = "IA";
+pub const STORAGE_CLASS_TIER_STANDARD: &str = "STANDARD";
+pub const STORAGE_CLASS_TIER_IA: &str = "IA";
 
 pub const STORAGE_CLASS_STR_UNSPECIFIED: &str = "UNSPECIFIED";
 pub const STORAGE_CLASS_SPEC_STR_AUTO: &str = "AUTO";

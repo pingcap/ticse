@@ -360,9 +360,8 @@ impl EngineCore {
         } else if cs.get_clear_columnar() {
             self.apply_clear_columnar(&shard);
         } else if !cs.get_property_key().is_empty() {
-            match cs.get_property_key() {
-                STORAGE_CLASS_KEY => self.apply_update_storage_class(&shard, cs),
-                _ => {}
+            if cs.get_property_key() == STORAGE_CLASS_KEY {
+                self.apply_update_storage_class(&shard, cs);
             }
         }
         debug!("{} finished applying change set: {:?}", shard.tag(), cs);
