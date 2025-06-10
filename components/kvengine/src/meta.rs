@@ -1079,6 +1079,7 @@ impl ShardMeta {
     }
 
     pub fn apply_version_change(&mut self, cs: &pb::ChangeSet) {
+        self.ver = cs.get_shard_ver();
         let snap = cs.get_version_change();
         self.range = ShardRange::new(snap.get_outer_start(), snap.get_outer_end());
         self.inner_key_off = snap.get_inner_key_off() as usize;

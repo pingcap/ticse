@@ -717,8 +717,8 @@ pub fn write_engine_meta_diff(
     cs: &kvenginepb::ChangeSet,
 ) {
     info!(
-        "0:{}:{} write_engine_meta_diff, sequence: {}",
-        cs.shard_id, cs.shard_ver, cs.sequence
+        "0:{}:{} write_engine_meta_diff, sequence: {}, cs: {:?}",
+        cs.shard_id, cs.shard_ver, cs.sequence, cs
     );
     // Merge the meta diff states in write batch if exists.
     let mut change_sets = kvenginepb::ChangeSets::default();
