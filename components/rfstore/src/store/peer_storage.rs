@@ -717,8 +717,8 @@ pub fn write_engine_meta_diff(
     cs: &kvenginepb::ChangeSet,
 ) {
     info!(
-        "0:{}:{} write_engine_meta_diff, sequence: {}, cs: {:?}",
-        cs.shard_id, cs.shard_ver, cs.sequence, cs
+        "0:{}:{} write_engine_meta_diff, sequence: {}",
+        cs.shard_id, cs.shard_ver, cs.sequence
     );
     // Merge the meta diff states in write batch if exists.
     let mut change_sets = kvenginepb::ChangeSets::default();
@@ -751,8 +751,6 @@ pub(crate) fn write_raft_state(
     raft_wb.set_state(peer_id, meta.id, &key, &raft_state.marshal());
 }
 
-// load_engine_meta will get the meta and merge KV_ENGINE_META_DIFF_KEY and
-// merge it to meta.
 pub fn load_engine_meta(
     raft: &rfengine::RfEngine,
     store_id: u64,
@@ -761,32 +759,7 @@ pub fn load_engine_meta(
     let shard_meta_bin = raft.get_state(peer_id, KV_ENGINE_META_KEY)?;
     let mut change_set = kvenginepb::ChangeSet::default();
     change_set.merge_from_bytes(&shard_meta_bin).unwrap();
-    let shard_id = change_set.shard_id;
-    let shard_ver = change_set.shard_ver;
-    info!(
-        "{}:{}:{} load_engine_meta, meta cs: {:?}",
-        store_id, shard_id, shard_ver, change_set
-    );
-    let mut shard_meta = ShardMeta::new(store_id, &change_set);
-    if let Some(shard_meta_diff) = raft.get_state(peer_id, KV_ENGINE_META_DIFF_KEY) {
-        let mut change_sets = kvenginepb::ChangeSets::default();
-        change_sets.merge_from_bytes(&shard_meta_diff).unwrap();
-        for cs in &change_sets.change_sets {
-            info!(
-                "{}:{}:{} load_engine_meta, merge meta diff cs: {:?}",
-                store_id, shard_id, shard_ver, cs
-            );
-            shard_meta.apply_change_set(cs);
-        }
-    }
-    info!(
-        "{}:{}:{} load_engine_meta, after merge meta cs: {:?}",
-        store_id,
-        shard_id,
-        shard_ver,
-        shard_meta.to_change_set()
-    );
-    Some(shard_meta)
+    Some(ShardMeta::new(store_id, &change_set))
 }
 
 pub fn encode_snap_data(region: &metapb::Region, change_set: &kvenginepb::ChangeSet) -> Bytes {

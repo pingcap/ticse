@@ -179,8 +179,8 @@ impl Manifest {
         Some(ShardMeta::new(0, &shard_cs))
     }
 
-    // KV_ENGINE_META_DIFF_KEY will be applied to ShardMeta. So manifest should not
-    // contains the KV_ENGINE_META_DIFF_KEY key.
+    // KV_ENGINE_META_DIFF_KEY will be applied to ShardMeta. So manifest no need to
+    // persist the KV_ENGINE_META_DIFF_KEY key.
     fn apply_change_set(&mut self, cs: &rfenginepb::ChangeSet) -> crate::Result<()> {
         assert!(cs.epoch_id > self.epoch_id);
         self.epoch_id = cs.epoch_id;

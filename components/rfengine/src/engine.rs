@@ -1221,7 +1221,6 @@ impl PeerData {
             Bytes::from(KV_ENGINE_META_KEY),
             Bytes::from(shard_meta.to_change_set().write_to_bytes().unwrap()),
         );
-        self.states.remove(KV_ENGINE_META_DIFF_KEY);
     }
 
     pub(crate) fn get_stats(&self) -> PeerStats {

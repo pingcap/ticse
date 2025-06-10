@@ -82,7 +82,6 @@ pub fn prepare_bootstrap_cluster(engines: &Engines, region: &metapb::Region) -> 
     let change_set = initial_change_set(region.get_id(), region_version);
     let cs_bin = change_set.write_to_bytes().unwrap();
     raft_wb.set_state(peer_id, region.get_id(), KV_ENGINE_META_KEY, &cs_bin);
-    raft_wb.set_state(peer_id, region.get_id(), KV_ENGINE_META_DIFF_KEY, &[]);
     engines.raft.write(raft_wb)?;
     engines.kv.ingest(change_set, true)?;
     Ok(())
