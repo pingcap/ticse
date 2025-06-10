@@ -19,6 +19,7 @@ pub use util::{check_regions_boundary, grpc_error_is_unimplemented};
 
 mod config;
 pub mod errors;
+pub mod keyspace;
 pub mod pd_control;
 
 use std::{cmp::Ordering, collections::HashMap, ops::Deref, sync::Arc, time::Duration};
@@ -695,6 +696,14 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     }
 
     fn load_keyspace(&self, _keyspace_name: String) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
+        unimplemented!();
+    }
+    
+    fn get_all_keyspaces(
+        &self,
+        _start_id: Option<u32>,
+        _limit: Option<u32>,
+    ) -> Result<Vec<kvproto::keyspacepb::KeyspaceMeta>> {
         unimplemented!();
     }
 

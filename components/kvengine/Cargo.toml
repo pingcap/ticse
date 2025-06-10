@@ -107,6 +107,7 @@ xorf = { git = "https://github.com/youjiali1995/xorf", branch = "0.8.0-custom-se
     "serde",
 ] }
 zstd-sys = "2.0.9"
+pd_client = { path = "../pd_client" }
 
 [dependencies.rocksdb]
 git = "https://github.com/tikv/rust-rocksdb.git"
