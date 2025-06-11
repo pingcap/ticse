@@ -44,7 +44,7 @@ message ChangeSet {
   UpdateVectorIndex update_vector_index = 25;
   bool clear_columnar = 26;
   // Used for shard meta persist by diff.
-  Snapshot version_change = 27;
+  Snapshot snapshot_diff = 27;
 }
 
 // A set of small changesets of the same peer.

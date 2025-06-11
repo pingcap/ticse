@@ -2043,7 +2043,7 @@ impl<'a> PeerMsgHandler<'a> {
                     shard_meta.data_sequence = to_truncate_idx;
                     shard_meta.set_property(TERM_KEY, &term.to_le_bytes());
                     if self.ctx.cfg.enable_kv_engine_meta_diff {
-                        let cs = shard_meta.new_version_change_pb_for_tick();
+                        let cs = shard_meta.new_snapshot_pb_for_tick();
                         write_engine_meta_diff(&mut self.ctx.raft_wb, peer_id, &cs);
                     } else {
                         write_engine_meta(&mut self.ctx.raft_wb, peer_id, &shard_meta);

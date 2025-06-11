@@ -155,20 +155,14 @@ impl Manifest {
         Ok(())
     }
 
-    fn get_shard_meta(&self, peer_meta: &rfenginepb::PeerMeta) -> Option<ShardMeta> {
-        let shard_meta_data = peer_meta
-            .get_states()
-            .iter()
-            .find(|s| s.get_key() == KV_ENGINE_META_KEY)
-            .map(|s| s.get_value())
-            .or_else(|| {
-                self.peers
-                    .get(&peer_meta.get_peer_id())?
-                    .meta
-                    .states
-                    .get(KV_ENGINE_META_KEY)
-                    .map(|data| data.as_ref())
-            })?;
+    fn get_shard_meta(&self, peer_id: u64) -> Option<ShardMeta> {
+        let shard_meta_data = self
+            .peers
+            .get(&peer_id)?
+            .meta
+            .states
+            .get(KV_ENGINE_META_KEY)
+            .map(|data| data.as_ref())?;
 
         if shard_meta_data.is_empty() {
             return None;
@@ -188,7 +182,7 @@ impl Manifest {
             self.first_epoch = cs.epoch_id;
         }
         for peer_meta_pb in cs.get_peers() {
-            let mut shard_meta = self.get_shard_meta(peer_meta_pb);
+            let mut shard_meta = self.get_shard_meta(peer_meta_pb.get_peer_id());
             let peer_meta = self
                 .peers
                 .entry(peer_meta_pb.peer_id)
@@ -202,6 +196,12 @@ impl Manifest {
                     peer_meta.states.remove(state_pb.get_key());
                 } else {
                     let key = state_pb.get_key();
+                    if key == KV_ENGINE_META_KEY {
+                        let mut cs = kvenginepb::ChangeSet::default();
+                        cs.merge_from_bytes(state_pb.get_value()).unwrap();
+                        shard_meta = Some(ShardMeta::new(0, &cs));
+                        continue;
+                    }
                     if key == KV_ENGINE_META_DIFF_KEY && shard_meta.is_some() {
                         let mut diffs = kvenginepb::ChangeSets::default();
                         diffs.merge_from_bytes(state_pb.get_value()).unwrap();

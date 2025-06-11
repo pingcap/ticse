@@ -2188,12 +2188,8 @@ impl<'a> PreprocessRef<'a> {
             peer_state,
             merge_state,
         );
-        if ctx.cfg.enable_kv_engine_meta_diff {
-            let cs = new_meta.new_version_change_pb_for_merge(peer_state == PeerState::Merging);
-            write_engine_meta_diff(ctx.raft_wb, self.peer_id(), &cs);
-        } else {
-            write_engine_meta(ctx.raft_wb, self.peer_id(), new_meta);
-        }
+        // NOTE: We write the whole meta here in case of corner case.
+        write_engine_meta(ctx.raft_wb, self.peer_id(), new_meta);
         // The raft state key changed when region version change, we need to set it
         // here. We handle committed entries before update peer storage's raft
         // state, so the peer storage's raft state may not be update to date, we

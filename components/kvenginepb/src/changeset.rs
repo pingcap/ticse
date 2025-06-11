@@ -52,7 +52,7 @@ pub struct ChangeSet {
     pub columnar_compaction: ::protobuf::SingularPtrField<ColumnarCompaction>,
     pub update_vector_index: ::protobuf::SingularPtrField<UpdateVectorIndex>,
     pub clear_columnar: bool,
-    pub version_change: ::protobuf::SingularPtrField<Snapshot>,
+    pub snapshot_diff: ::protobuf::SingularPtrField<Snapshot>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -706,37 +706,37 @@ impl ChangeSet {
         self.clear_columnar = v;
     }
 
-    // .enginepb.Snapshot version_change = 27;
+    // .enginepb.Snapshot snapshot_diff = 27;
 
 
-    pub fn get_version_change(&self) -> &Snapshot {
-        self.version_change.as_ref().unwrap_or_else(|| Snapshot::default_instance())
+    pub fn get_snapshot_diff(&self) -> &Snapshot {
+        self.snapshot_diff.as_ref().unwrap_or_else(|| Snapshot::default_instance())
     }
-    pub fn clear_version_change(&mut self) {
-        self.version_change.clear();
+    pub fn clear_snapshot_diff(&mut self) {
+        self.snapshot_diff.clear();
     }
 
-    pub fn has_version_change(&self) -> bool {
-        self.version_change.is_some()
+    pub fn has_snapshot_diff(&self) -> bool {
+        self.snapshot_diff.is_some()
     }
 
     // Param is passed by value, moved
-    pub fn set_version_change(&mut self, v: Snapshot) {
-        self.version_change = ::protobuf::SingularPtrField::some(v);
+    pub fn set_snapshot_diff(&mut self, v: Snapshot) {
+        self.snapshot_diff = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_version_change(&mut self) -> &mut Snapshot {
-        if self.version_change.is_none() {
-            self.version_change.set_default();
+    pub fn mut_snapshot_diff(&mut self) -> &mut Snapshot {
+        if self.snapshot_diff.is_none() {
+            self.snapshot_diff.set_default();
         }
-        self.version_change.as_mut().unwrap()
+        self.snapshot_diff.as_mut().unwrap()
     }
 
     // Take field
-    pub fn take_version_change(&mut self) -> Snapshot {
-        self.version_change.take().unwrap_or_else(|| Snapshot::new())
+    pub fn take_snapshot_diff(&mut self) -> Snapshot {
+        self.snapshot_diff.take().unwrap_or_else(|| Snapshot::new())
     }
 }
 
@@ -817,7 +817,7 @@ impl ::protobuf::Message for ChangeSet {
                 return false;
             }
         };
-        for v in &self.version_change {
+        for v in &self.snapshot_diff {
             if !v.is_initialized() {
                 return false;
             }
@@ -923,7 +923,7 @@ impl ::protobuf::Message for ChangeSet {
                     self.clear_columnar = tmp;
                 },
                 27 => {
-                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.version_change)?;
+                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.snapshot_diff)?;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -1021,7 +1021,7 @@ impl ::protobuf::Message for ChangeSet {
         if self.clear_columnar != false {
             my_size += 3;
         }
-        if let Some(ref v) = self.version_change.as_ref() {
+        if let Some(ref v) = self.snapshot_diff.as_ref() {
             let len = v.compute_size();
             my_size += 2 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         }
@@ -1130,7 +1130,7 @@ impl ::protobuf::Message for ChangeSet {
         if self.clear_columnar != false {
             os.write_bool(26, self.clear_columnar)?;
         }
-        if let Some(ref v) = self.version_change.as_ref() {
+        if let Some(ref v) = self.snapshot_diff.as_ref() {
             os.write_tag(27, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
@@ -1293,9 +1293,9 @@ impl ::protobuf::Message for ChangeSet {
                     |m: &mut ChangeSet| { &mut m.clear_columnar },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<Snapshot>>(
-                    "version_change",
-                    |m: &ChangeSet| { &m.version_change },
-                    |m: &mut ChangeSet| { &mut m.version_change },
+                    "snapshot_diff",
+                    |m: &ChangeSet| { &m.snapshot_diff },
+                    |m: &mut ChangeSet| { &mut m.snapshot_diff },
                 ));
                 ::protobuf::reflect::MessageDescriptor::new::<ChangeSet>(
                     "ChangeSet",
@@ -1342,7 +1342,7 @@ impl ::protobuf::Clear for ChangeSet {
         self.columnar_compaction.clear();
         self.update_vector_index.clear();
         self.clear_columnar = false;
-        self.version_change.clear();
+        self.snapshot_diff.clear();
         self.unknown_fields.clear();
     }
 }
@@ -1375,7 +1375,7 @@ impl ::protobuf::PbPrint for ChangeSet {
         ::protobuf::PbPrint::fmt(&self.columnar_compaction, "columnar_compaction", buf);
         ::protobuf::PbPrint::fmt(&self.update_vector_index, "update_vector_index", buf);
         ::protobuf::PbPrint::fmt(&self.clear_columnar, "clear_columnar", buf);
-        ::protobuf::PbPrint::fmt(&self.version_change, "version_change", buf);
+        ::protobuf::PbPrint::fmt(&self.snapshot_diff, "snapshot_diff", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -1409,7 +1409,7 @@ impl ::std::fmt::Debug for ChangeSet {
         ::protobuf::PbPrint::fmt(&self.columnar_compaction, "columnar_compaction", &mut s);
         ::protobuf::PbPrint::fmt(&self.update_vector_index, "update_vector_index", &mut s);
         ::protobuf::PbPrint::fmt(&self.clear_columnar, "clear_columnar", &mut s);
-        ::protobuf::PbPrint::fmt(&self.version_change, "version_change", &mut s);
+        ::protobuf::PbPrint::fmt(&self.snapshot_diff, "snapshot_diff", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -10051,7 +10051,7 @@ impl ::protobuf::reflect::ProtobufValue for VectorIndexDef {
 }
 
 static file_descriptor_proto_data: &'static [u8] = b"\
-    \n\x0fchangeset.proto\x12\x08enginepb\"\xaf\x07\n\tChangeSet\x12\x11\n\
+    \n\x0fchangeset.proto\x12\x08enginepb\"\xae\x07\n\tChangeSet\x12\x11\n\
     \x07shardID\x18\x01\x20\x01(\x04B\0\x12\x12\n\x08shardVer\x18\x02\x20\
     \x01(\x04B\0\x12*\n\ncompaction\x18\x04\x20\x01(\x0b2\x14.enginepb.Compa\
     ctionB\0\x12\x20\n\x05flush\x18\x05\x20\x01(\x0b2\x0f.enginepb.FlushB\0\
@@ -10072,18 +10072,18 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     2\x14.enginepb.SchemaMetaB\0\x12;\n\x13columnar_compaction\x18\x18\x20\
     \x01(\x0b2\x1c.enginepb.ColumnarCompactionB\0\x12:\n\x13update_vector_in\
     dex\x18\x19\x20\x01(\x0b2\x1b.enginepb.UpdateVectorIndexB\0\x12\x18\n\
-    \x0eclear_columnar\x18\x1a\x20\x01(\x08B\0\x12,\n\x0eversion_change\x18\
-    \x1b\x20\x01(\x0b2\x12.enginepb.SnapshotB\0:\0\":\n\nChangeSets\x12*\n\
-    \x0bchange_sets\x18\x01\x20\x03(\x0b2\x13.enginepb.ChangeSetB\0:\0\"\xcd\
-    \x01\n\nCompaction\x12\x0c\n\x02cf\x18\x01\x20\x01(\x05B\0\x12\x0f\n\x05\
-    level\x18\x02\x20\x01(\rB\0\x12-\n\x0ctableCreates\x18\x03\x20\x03(\x0b2\
-    \x15.enginepb.TableCreateB\0\x12\x14\n\ntopDeletes\x18\x04\x20\x03(\x04B\
-    \0\x12\x17\n\rbottomDeletes\x18\x05\x20\x03(\x04B\0\x12\x14\n\nconflicte\
-    d\x18\x06\x20\x01(\x08B\0\x12*\n\nblobTables\x18\x07\x20\x03(\x0b2\x14.e\
-    nginepb.BlobCreateB\0:\0\"\xc4\x01\n\x0fMajorCompaction\x12.\n\rsstableC\
-    hange\x18\x01\x20\x01(\x0b2\x15.enginepb.TableChangeB\0\x12-\n\rnewBlobT\
-    ables\x18\x02\x20\x03(\x0b2\x14.enginepb.BlobCreateB\0\x12\x17\n\roldBlo\
-    bTables\x18\x03\x20\x03(\x04B\0\x12\x14\n\nconflicted\x18\x04\x20\x01(\
+    \x0eclear_columnar\x18\x1a\x20\x01(\x08B\0\x12+\n\rsnapshot_diff\x18\x1b\
+    \x20\x01(\x0b2\x12.enginepb.SnapshotB\0:\0\":\n\nChangeSets\x12*\n\x0bch\
+    ange_sets\x18\x01\x20\x03(\x0b2\x13.enginepb.ChangeSetB\0:\0\"\xcd\x01\n\
+    \nCompaction\x12\x0c\n\x02cf\x18\x01\x20\x01(\x05B\0\x12\x0f\n\x05level\
+    \x18\x02\x20\x01(\rB\0\x12-\n\x0ctableCreates\x18\x03\x20\x03(\x0b2\x15.\
+    enginepb.TableCreateB\0\x12\x14\n\ntopDeletes\x18\x04\x20\x03(\x04B\0\
+    \x12\x17\n\rbottomDeletes\x18\x05\x20\x03(\x04B\0\x12\x14\n\nconflicted\
+    \x18\x06\x20\x01(\x08B\0\x12*\n\nblobTables\x18\x07\x20\x03(\x0b2\x14.en\
+    ginepb.BlobCreateB\0:\0\"\xc4\x01\n\x0fMajorCompaction\x12.\n\rsstableCh\
+    ange\x18\x01\x20\x01(\x0b2\x15.enginepb.TableChangeB\0\x12-\n\rnewBlobTa\
+    bles\x18\x02\x20\x03(\x0b2\x14.enginepb.BlobCreateB\0\x12\x17\n\roldBlob\
+    Tables\x18\x03\x20\x03(\x04B\0\x12\x14\n\nconflicted\x18\x04\x20\x01(\
     \x08B\0\x12!\n\x17update_inner_key_offset\x18\x05\x20\x01(\x08B\0:\0\"f\
     \n\nSchemaMeta\x12\x15\n\x0bkeyspace_id\x18\x01\x20\x01(\rB\0\x12\x11\n\
     \x07file_id\x18\x02\x20\x01(\x04B\0\x12\x11\n\x07version\x18\x03\x20\x01\

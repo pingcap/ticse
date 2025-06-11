@@ -352,8 +352,8 @@ impl ShardMeta {
             return;
         }
         // NOTE: Used for shard meta persist by diff.
-        if cs.has_version_change() {
-            self.apply_version_change(cs);
+        if cs.has_snapshot_diff() {
+            self.apply_snapshot_diff(cs);
             return;
         }
         if !cs.get_property_key().is_empty() {
@@ -1078,20 +1078,15 @@ impl ShardMeta {
         self.vector_indexes.push(vec_idx)
     }
 
-    pub fn apply_version_change(&mut self, cs: &pb::ChangeSet) {
+    pub fn apply_snapshot_diff(&mut self, cs: &pb::ChangeSet) {
         self.ver = cs.get_shard_ver();
-        let snap = cs.get_version_change();
-        self.range = ShardRange::new(snap.get_outer_start(), snap.get_outer_end());
-        self.inner_key_off = snap.get_inner_key_off() as usize;
+        let snap = cs.get_snapshot_diff();
         if snap.has_properties() {
             let properties = Properties::new();
             self.properties = properties.apply_pb(snap.get_properties());
         }
         if snap.get_data_sequence() > 0 {
             self.data_sequence = snap.get_data_sequence();
-        }
-        if cs.has_parent() {
-            self.parent = Some(Box::new(ShardMeta::new(self.engine_id, cs.get_parent())));
         }
     }
 
@@ -1108,31 +1103,10 @@ impl ShardMeta {
         });
     }
 
-    pub fn new_version_change_pb_for_merge(&self, prepare_merge: bool) -> pb::ChangeSet {
+    pub fn new_snapshot_pb_for_tick(&self) -> pb::ChangeSet {
         let mut cs = new_change_set(self.id, self.ver);
         cs.set_sequence(self.seq);
-        let snap = cs.mut_version_change();
-        snap.set_outer_start(self.range.outer_start.to_vec());
-        snap.set_outer_end(self.range.outer_end.to_vec());
-        snap.set_inner_key_off(self.inner_key_off as u32);
-        snap.set_properties(self.properties.to_pb(self.id));
-        if prepare_merge {
-            snap.set_base_version(self.base_version);
-            snap.set_data_sequence(self.data_sequence);
-            if let Some(parent) = &self.parent {
-                cs.set_parent(parent.to_change_set());
-            }
-        }
-        cs
-    }
-
-    pub fn new_version_change_pb_for_tick(&self) -> pb::ChangeSet {
-        let mut cs = new_change_set(self.id, self.ver);
-        cs.set_sequence(self.seq);
-        let snap = cs.mut_version_change();
-        snap.set_outer_start(self.range.outer_start.to_vec());
-        snap.set_outer_end(self.range.outer_end.to_vec());
-        snap.set_inner_key_off(self.inner_key_off as u32);
+        let snap = cs.mut_snapshot_diff();
         snap.set_properties(self.properties.to_pb(self.id));
         snap.set_data_sequence(self.data_sequence);
         cs
