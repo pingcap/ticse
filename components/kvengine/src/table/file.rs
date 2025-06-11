@@ -15,6 +15,7 @@ use aligned_vec::{AVec, ConstAlign};
 use bytes::Bytes;
 use memmap2::Mmap;
 use quick_cache::sync::GuardResult;
+use schema::schema::StorageClass;
 
 use crate::{error::IoContext, ia::types::FileSegmentIdent, table::table};
 
@@ -94,6 +95,8 @@ pub trait File: std::any::Any + Sync + Send {
     fn get_segment_ident(&self, _offset: u64) -> table::Result<FileSegmentIdent> {
         unimplemented!()
     }
+
+    fn storage_class(&self) -> StorageClass;
 
     fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync>;
 }
@@ -233,6 +236,10 @@ impl File for LocalFile {
         Ok(MmapData::Local(mmap))
     }
 
+    fn storage_class(&self) -> StorageClass {
+        StorageClass::Standard
+    }
+
     fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
         self
     }
@@ -337,6 +344,10 @@ impl File for InMemFile {
 
     fn mmap(&self) -> table::Result<MmapData> {
         Ok(MmapData::InMem(self.data.clone()))
+    }
+
+    fn storage_class(&self) -> StorageClass {
+        StorageClass::Standard
     }
 
     fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {

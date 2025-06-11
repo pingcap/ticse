@@ -55,14 +55,6 @@ impl IaAutoFile {
         *self.local_file.lock() = Some(local_file);
     }
 
-    pub fn current_storage_class(&self) -> StorageClass {
-        if self.local_file().is_some() {
-            StorageClass::Standard
-        } else {
-            StorageClass::Ia
-        }
-    }
-
     pub fn target_storage_class(&self, current_ts: Option<u64>) -> StorageClass {
         let current_ts = current_ts.unwrap_or_else(|| TimeStamp::now().into_inner());
         let elapsed = Duration::from_millis(
@@ -73,7 +65,7 @@ impl IaAutoFile {
 
     pub fn should_transit(&self, current_ts: Option<u64>) -> Option<StorageClass> {
         let target = self.target_storage_class(current_ts);
-        let curr = self.current_storage_class();
+        let curr = self.storage_class();
         (target != curr).then_some(target)
     }
 
@@ -172,6 +164,14 @@ impl File for IaAutoFile {
 
     async fn mmap_async(&self) -> Result<MmapData> {
         self.ia_file.mmap_async().await
+    }
+
+    fn storage_class(&self) -> StorageClass {
+        if self.local_file().is_some() {
+            StorageClass::Standard
+        } else {
+            StorageClass::Ia
+        }
     }
 
     fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {

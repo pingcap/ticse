@@ -91,7 +91,7 @@ pub struct Shard {
     pub(crate) estimated_size: AtomicU64,
     pub(crate) estimated_entries: AtomicU64,
     pub(crate) max_ts: AtomicU64,
-    pub(crate) estimated_kv_size: AtomicU64,
+    pub(crate) estimated_effective_kv_size: AtomicU64,
 
     pub(crate) sst_max_ts: AtomicU64, // the max_ts of sst files (mem-tables excluded)
 
@@ -229,7 +229,7 @@ impl Shard {
             estimated_size: Default::default(),
             estimated_entries: Default::default(),
             max_ts: Default::default(),
-            estimated_kv_size: Default::default(),
+            estimated_effective_kv_size: Default::default(),
             sst_max_ts: Default::default(),
             lv2plus_max_ts: Default::default(),
             lv2plus_tombs: Default::default(),
@@ -556,10 +556,11 @@ impl Shard {
 
     fn refresh_estimated_size_and_entries(&self) {
         let data = self.get_data();
+        let ia_kv_size_discount = self.opt.ia.kv_size_discount;
 
         let mut lv_stats = data.get_l0_stats();
         data.for_each_level(|cf, l| {
-            lv_stats.add(&data.get_level_stats(cf, l), cf);
+            lv_stats.add(&data.get_level_stats(cf, l, ia_kv_size_discount), cf);
             false
         });
 
@@ -578,7 +579,10 @@ impl Shard {
             &self.max_ts,
             std::cmp::max(lv_stats.max_ts, data.get_mem_table_max_ts()),
         );
-        store_u64(&self.estimated_kv_size, lv_stats.kv_size);
+        store_u64(
+            &self.estimated_effective_kv_size,
+            lv_stats.effective_kv_size,
+        );
 
         store_u64(&self.lv2plus_max_ts, lv_stats.lv2plus_max_ts);
         store_u64(&self.lv2plus_tombs, lv_stats.lv2plus_tombs);
@@ -871,8 +875,8 @@ impl Shard {
         self.sst_max_ts.load(Ordering::Relaxed)
     }
 
-    pub fn get_estimated_kv_size(&self) -> u64 {
-        self.estimated_kv_size.load(Ordering::Relaxed)
+    pub fn get_estimated_effective_kv_size(&self) -> u64 {
+        self.estimated_effective_kv_size.load(Ordering::Relaxed)
     }
 
     pub fn get_initial_flushed(&self) -> bool {
@@ -985,10 +989,11 @@ impl Shard {
                 return;
             }
         }
+        let ia_kv_size_discount = self.opt.ia.kv_size_discount;
         for cf in 0..NUM_CFS {
             let scf = data.get_cf(cf);
             for lh in &scf.levels[..scf.levels.len() - 1] {
-                let lvl_stats = data.get_level_stats(cf, lh);
+                let lvl_stats = data.get_level_stats(cf, lh, ia_kv_size_discount);
                 let lvl_score = lvl_stats.data_size as f64
                     / ((self.opt.base_size as f64) * 10f64.powf((lh.level - 1) as f64));
                 if score < lvl_score {
@@ -2079,18 +2084,23 @@ impl ShardDataCore {
             if self.data_bound().contains_bound(l0.data_bound()) {
                 stats.data_size += l0.size();
                 stats.entries += l0.entries();
-                stats.kv_size += l0.kv_size();
+                stats.effective_kv_size += l0.kv_size();
             } else {
                 stats.data_size += l0.size() / 2;
                 stats.entries += l0.entries() / 2;
-                stats.kv_size += l0.kv_size() / 2;
+                stats.effective_kv_size += l0.kv_size() / 2;
             }
             stats.max_ts = cmp::max(stats.max_ts, l0.max_ts());
         });
         stats
     }
 
-    pub(crate) fn get_level_stats(&self, cf: usize, level: &LevelHandler) -> LevelStatsLite {
+    pub(crate) fn get_level_stats(
+        &self,
+        cf: usize,
+        level: &LevelHandler,
+        ia_kv_size_discount: f64,
+    ) -> LevelStatsLite {
         let mut stats = LevelStatsLite::default();
         level.tables.iter().enumerate().for_each(|(i, tbl)| {
             if self.is_over_bound_table(level, i, tbl) {
@@ -2098,7 +2108,8 @@ impl ShardDataCore {
                 stats.blob_size += tbl.in_use_total_blob_size / 2;
                 stats.entries += tbl.entries as u64 / 2;
                 if cf == WRITE_CF {
-                    stats.kv_size += tbl.kv_size / 2;
+                    stats.effective_kv_size +=
+                        get_sst_effective_kv_size(tbl, ia_kv_size_discount) / 2;
                     if level.level >= 2 {
                         stats.lv2plus_max_ts = cmp::max(stats.lv2plus_max_ts, tbl.max_ts);
                         stats.lv2plus_tombs += tbl.tombs as u64 / 2;
@@ -2110,7 +2121,7 @@ impl ShardDataCore {
                 stats.blob_size += tbl.in_use_total_blob_size;
                 stats.entries += tbl.entries as u64;
                 if cf == WRITE_CF {
-                    stats.kv_size += tbl.kv_size;
+                    stats.effective_kv_size += get_sst_effective_kv_size(tbl, ia_kv_size_discount);
                     if level.level >= 2 {
                         stats.lv2plus_max_ts = cmp::max(stats.lv2plus_max_ts, tbl.max_ts);
                         stats.lv2plus_tombs += tbl.tombs as u64;

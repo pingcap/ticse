@@ -16,8 +16,7 @@ use crate::{
         ENGINE_OPEN_FILES, ENGINE_REGION_HUGE_L0_TABLE_BYTES_HISTOGRAM,
         ENGINE_REGION_HUGE_MEM_TABLE_BYTES_HISTOGRAM,
     },
-    shard::ShardData,
-    table::{BoundedDataSet, DataBound, InnerKey},
+    table::{sstable::SsTable, BoundedDataSet, DataBound, InnerKey},
     IdVer, COLUMNAR_LEVELS, EXTRA_CF, NUM_CFS, WRITE_CF,
 };
 
@@ -55,7 +54,8 @@ pub struct EngineStats {
     pub entries: usize,
     pub old_entries: usize,
     pub tombs: usize,
-    pub kv_size: u64,
+    pub origin_kv_size: u64,
+    pub effective_kv_size: u64,
     pub txn_file_locks: usize,
     pub columnar_levels: Vec<ColumnarLevelStats>,
     pub vector_indexes: VectorIndexStats,
@@ -170,7 +170,8 @@ impl super::Engine {
             engine_stats.entries += shard.entries;
             engine_stats.old_entries += shard.old_entries;
             engine_stats.tombs += shard.tombs;
-            engine_stats.kv_size += shard.kv_size;
+            engine_stats.origin_kv_size += shard.origin_kv_size;
+            engine_stats.effective_kv_size += shard.effective_kv_size;
             for cf in 0..NUM_CFS {
                 let shard_cf_stat = &shard.cfs[cf];
                 for (i, level_stat) in shard_cf_stat.levels.iter().enumerate() {
@@ -188,10 +189,7 @@ impl super::Engine {
             }
             engine_stats.vector_indexes.data_size += shard.vector_indexes.data_size;
             engine_stats.vector_indexes.num_files += shard.vector_indexes.num_files;
-            if shard.storage_class_spec.must_be_async() {
-                engine_stats.ia.add_ia_shard(shard);
-            }
-            // TODO: Handle "can_be_async" storage class spec.
+            engine_stats.ia.add_ia_shard(shard);
         }
         ENGINE_OPEN_FILES.set(engine_stats.open_files);
         shard_stats.sort_by(|a, b| {
@@ -308,6 +306,9 @@ pub struct ShardStats {
     pub cfs: Vec<CfStats>,
     pub col_levels_stats: Vec<LevelStats>,
 
+    pub ia_table_count: usize,
+    pub ia_origin_table_size: u64,
+
     pub index_size: u64,
     pub in_mem_index_size: u64,
     pub filter_size: u64,
@@ -316,7 +317,9 @@ pub struct ShardStats {
     pub entries: usize,
     pub old_entries: usize,
     pub tombs: usize,
-    pub kv_size: u64,
+    pub origin_kv_size: u64,
+    pub ia_origin_kv_size: u64,
+    pub effective_kv_size: u64,
     pub keyspace_prefix_tables: u32,
     pub base_version: u64,
     pub meta_sequence: u64,
@@ -451,7 +454,7 @@ pub struct LevelStatsLite {
     pub blob_size: u64,
     pub entries: u64,
     // The followings are for WRITE_CF only.
-    pub kv_size: u64,
+    pub effective_kv_size: u64,
     // The followings are for WRITE_CF & level 2+ only.
     pub lv2plus_max_ts: u64,
     pub lv2plus_tombs: u64,
@@ -468,7 +471,7 @@ impl LevelStatsLite {
         self.blob_size += other.blob_size;
         self.entries += other.entries;
         if cf == WRITE_CF {
-            self.kv_size += other.kv_size;
+            self.effective_kv_size += other.effective_kv_size;
             self.lv2plus_max_ts = cmp::max(self.lv2plus_max_ts, other.lv2plus_max_ts);
             self.lv2plus_tombs += other.lv2plus_tombs;
             self.lv2plus_entries_write_cf += other.lv2plus_entries_write_cf;
@@ -485,6 +488,9 @@ pub struct LevelStats {
     pub level: usize,
     pub num_tables: usize,
     pub data_size: u64,
+    pub ia_num_tables: usize,
+    /// The original (not effective) data size of IA tables.
+    pub ia_origin_data_size: u64,
     pub index_size: u64,
     pub in_mem_index_size: u64,
     pub filter_size: u64,
@@ -493,7 +499,12 @@ pub struct LevelStats {
     pub entries: usize,
     pub old_entries: usize,
     pub tombs: usize,
-    pub kv_size: u64,
+    /// The original user kv size in the tables.
+    pub origin_kv_size: u64,
+    /// The original user kv size of IA tables.
+    pub ia_origin_kv_size: u64,
+    /// The kv size taken into account of storage class discount.
+    pub effective_kv_size: u64,
     pub in_use_blob_size: u64,
     pub columnar_size: u64,
 }
@@ -507,24 +518,19 @@ pub struct StorageClassStats {
     /// Number of tables (e.g. SsTables, not TiDB tables).
     pub num_tables: usize,
     /// Total size of the tables.
-    pub data_size: u64,
+    pub origin_data_size: u64,
     /// Total kv size (before discount).
     pub kv_size: u64,
 }
 
 impl StorageClassStats {
     pub fn add_ia_shard(&mut self, shard: &ShardStats) {
-        self.num_shards += 1;
-        if !shard.is_sync {
-            // Conversion to async would be later than storage class.
-            shard.for_each_cf_level(|(cf, lv)| {
-                if ShardData::can_use_ia(cf, lv.level) {
-                    self.num_tables += lv.num_tables;
-                    self.data_size += lv.data_size;
-                    self.kv_size += lv.kv_size;
-                }
-            })
+        if shard.storage_class_spec.is_specified() {
+            self.num_shards += 1;
         }
+        self.num_tables += shard.ia_table_count;
+        self.origin_data_size += shard.ia_origin_table_size;
+        self.kv_size += shard.ia_origin_kv_size;
     }
 }
 
@@ -549,7 +555,9 @@ impl super::Shard {
         let mut entries = 0;
         let mut old_entries = 0;
         let mut tombs = 0; // for WRITE_CF only
-        let mut kv_size = 0; // for WRITE_CF only
+        let mut origin_kv_size = 0; // for WRITE_CF only
+        let mut ia_origin_kv_size = 0; // for WRITE_CF only
+        let mut effective_kv_size = 0; // for WRITE_CF only
         let data = self.get_data();
         let mem_table_count = data.mem_tbls.len();
         let mut mem_table_size = 0;
@@ -571,6 +579,8 @@ impl super::Shard {
         let blob_table_count = data.blob_tbl_map.len();
         // FIXME: Calculate the total size of blob files.
         let mut blob_table_size = 0;
+        let mut ia_table_count = 0;
+        let mut ia_origin_table_size = 0;
         let shard_bound = self.data_bound();
         for v in data.blob_tbl_map.values() {
             if shard_bound.contains_bound(v.data_bound()) {
@@ -600,7 +610,8 @@ impl super::Shard {
                     old_entries += cf_tbl.old_entries as usize;
                     if cf == WRITE_CF {
                         tombs += cf_tbl.tombs as usize;
-                        kv_size += cf_tbl.kv_size;
+                        origin_kv_size += cf_tbl.kv_size;
+                        effective_kv_size += cf_tbl.kv_size;
                         cf_tbl.expire_cache(0);
                     }
                     if cf_tbl.keyspace_id.is_some() && !l0_keyspace_prefix_tables_counted {
@@ -634,6 +645,10 @@ impl super::Shard {
                     }
                     if shard_bound.contains_bound(t.data_bound()) {
                         level_stats.data_size += t.size();
+                        if t.is_storage_class_ia() {
+                            level_stats.ia_num_tables += 1;
+                            level_stats.ia_origin_data_size += t.size();
+                        }
                         level_stats.index_size += t.index_size();
                         level_stats.in_mem_index_size += t.in_mem_index_size();
                         level_stats.filter_size += t.filter_size();
@@ -642,18 +657,30 @@ impl super::Shard {
                         level_stats.old_entries += t.old_entries as usize;
                         if cf == WRITE_CF {
                             level_stats.tombs += t.tombs as usize;
-                            level_stats.kv_size += t.kv_size;
+                            level_stats.origin_kv_size += t.kv_size;
+                            if t.is_storage_class_ia() {
+                                level_stats.ia_origin_kv_size += t.kv_size;
+                            }
+                            level_stats.effective_kv_size += self.get_sst_effective_kv_size(t);
                         }
                         level_stats.in_use_blob_size += t.total_blob_size();
                     } else {
                         level_stats.data_size += t.size() / 2;
+                        if t.is_storage_class_ia() {
+                            level_stats.ia_num_tables += 1;
+                            level_stats.ia_origin_data_size += t.size() / 2;
+                        }
                         level_stats.index_size += t.index_size() / 2;
                         level_stats.filter_size += t.filter_size() / 2;
                         level_stats.entries += t.entries as usize / 2;
                         level_stats.old_entries += t.old_entries as usize / 2;
                         if cf == WRITE_CF {
                             level_stats.tombs += t.tombs as usize / 2;
-                            level_stats.kv_size += t.kv_size / 2;
+                            level_stats.origin_kv_size += t.kv_size / 2;
+                            if t.is_storage_class_ia() {
+                                level_stats.ia_origin_kv_size += t.kv_size / 2;
+                            }
+                            level_stats.effective_kv_size += self.get_sst_effective_kv_size(t) / 2;
                         }
                         partial_tbls += 1;
                         level_stats.in_use_blob_size += t.total_blob_size() / 2;
@@ -669,7 +696,11 @@ impl super::Shard {
                 entries += level_stats.entries;
                 old_entries += level_stats.old_entries;
                 tombs += level_stats.tombs;
-                kv_size += level_stats.kv_size;
+                origin_kv_size += level_stats.origin_kv_size;
+                ia_origin_kv_size += level_stats.ia_origin_kv_size;
+                effective_kv_size += level_stats.effective_kv_size;
+                ia_table_count += level_stats.ia_num_tables;
+                ia_origin_table_size += level_stats.ia_origin_data_size;
                 in_use_blob_size += level_stats.in_use_blob_size;
                 cf_stat.levels.push(level_stats);
             }
@@ -731,6 +762,8 @@ impl super::Shard {
             in_use_blob_size,
             cfs,
             col_levels_stats,
+            ia_table_count,
+            ia_origin_table_size,
             base_version: self.get_base_version(),
             meta_sequence: self.get_meta_sequence(),
             write_sequence: self.get_write_sequence(),
@@ -743,7 +776,9 @@ impl super::Shard {
             entries,
             old_entries,
             tombs,
-            kv_size,
+            origin_kv_size,
+            ia_origin_kv_size,
+            effective_kv_size,
             keyspace_prefix_tables,
             partial_l0s,
             shared_blob_tables,
@@ -767,6 +802,10 @@ impl super::Shard {
             vector_indexes,
         }
     }
+
+    fn get_sst_effective_kv_size(&self, t: &SsTable) -> u64 {
+        get_sst_effective_kv_size(t, self.opt.ia.kv_size_discount)
+    }
 }
 
 #[inline]
@@ -776,6 +815,13 @@ pub fn max_ts_by_cf(max_ts: u64, cf: usize, cf_max_ts: u64) -> u64 {
         cf_max_ts
     } else {
         max_ts
+    }
+}
+
+pub(crate) fn get_sst_effective_kv_size(t: &SsTable, ia_kv_size_discount: f64) -> u64 {
+    match t.file().storage_class() {
+        StorageClass::Unspecified | StorageClass::Standard => t.kv_size,
+        StorageClass::Ia => (t.kv_size as f64 * ia_kv_size_discount) as u64,
     }
 }
 
@@ -851,7 +897,7 @@ mod tests {
         let mut stats1 = LevelStatsLite {
             data_size: 10000,
             blob_size: 20000,
-            kv_size: 8000,
+            effective_kv_size: 8000,
             entries: 2000,
             lv2plus_max_ts: 50,
             lv2plus_tombs: 1000,
@@ -869,7 +915,7 @@ mod tests {
             LevelStatsLite {
                 data_size: 20000,
                 blob_size: 40000,
-                kv_size: 16000,
+                effective_kv_size: 16000,
                 entries: 4000,
                 lv2plus_max_ts: 60,
                 lv2plus_tombs: 2000,
@@ -887,7 +933,7 @@ mod tests {
             LevelStatsLite {
                 data_size: 30000,
                 blob_size: 60000,
-                kv_size: 16000, // unchanged
+                effective_kv_size: 16000, // unchanged
                 entries: 6000,
                 lv2plus_max_ts: 60,
                 lv2plus_tombs: 2000,            // unchanged
@@ -904,7 +950,7 @@ mod tests {
             LevelStatsLite {
                 data_size: 40000,
                 blob_size: 80000,
-                kv_size: 16000, // unchanged
+                effective_kv_size: 16000, // unchanged
                 entries: 8000,
                 lv2plus_max_ts: 60,             // unchanged
                 lv2plus_tombs: 2000,            // unchanged
@@ -922,7 +968,7 @@ mod tests {
             LevelStatsLite {
                 data_size: 40000,               // unchanged
                 blob_size: 80000,               // unchanged
-                kv_size: 16000,                 // unchanged
+                effective_kv_size: 16000,       // unchanged
                 entries: 8000,                  // unchanged
                 lv2plus_max_ts: 60,             // unchanged
                 lv2plus_tombs: 2000,            // unchanged

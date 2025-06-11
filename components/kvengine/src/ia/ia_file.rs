@@ -15,6 +15,7 @@ use std::{
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use log_wrappers::Value as LogValue;
+use schema::schema::StorageClass;
 
 use crate::{
     dfs,
@@ -466,6 +467,10 @@ impl File for IaFile {
 
     fn get_segment_ident(&self, offset: u64) -> Result<FileSegmentIdent> {
         align_to_segment(self.id, &self.segment_offsets, offset, offset + 1)
+    }
+
+    fn storage_class(&self) -> StorageClass {
+        StorageClass::Ia
     }
 
     fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {

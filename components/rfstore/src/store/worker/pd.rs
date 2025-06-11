@@ -831,7 +831,7 @@ impl PdRunner {
             .kv_engine
             .notify_memtables_size(kv_engine_stats.mem_tables_size);
         if let IaCtx::Enabled(mgr, _) = store_info.kv_engine.ia_ctx() {
-            mgr.notify_total_data_size(kv_engine_stats.ia.data_size);
+            mgr.notify_total_data_size(kv_engine_stats.ia.origin_data_size);
         }
         for &id_ver in &kv_engine_stats.ready_destroy_range_shards {
             store_info.kv_engine.trigger_compact(id_ver);
@@ -857,7 +857,7 @@ impl PdRunner {
 
         STORE_ENGINE_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "ia"])
-            .set(kv_engine_stats.ia.data_size as i64);
+            .set(kv_engine_stats.ia.origin_data_size as i64);
         STORE_ENGINE_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "ia_kv"])
             .set(kv_engine_stats.ia.kv_size as i64);
