@@ -4129,7 +4129,8 @@ async fn transform_for_columnar(
             );
             columnar_readers.push(Box::new(reader));
         }
-        let merge_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
+        let merge_reader =
+            ColumnarMergeReader::new(schema.clone(), None, columnar_readers, false, None, None);
         let mut compact_reader =
             ColumnarCompactReader::new(Box::new(merge_reader), target_lvl, schema, ctx.req.safe_ts);
         compact_reader.set_unbounded_handle_range().await?;
@@ -4535,7 +4536,8 @@ async fn convert_row_file_to_columnar_file(
         if columnar_readers.is_empty() {
             continue;
         }
-        let merge_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
+        let merge_reader =
+            ColumnarMergeReader::new(schema.clone(), None, columnar_readers, false, None, None);
         let mut compact_reader =
             ColumnarCompactReader::new(Box::new(merge_reader), 0, schema, ctx.req.safe_ts);
         compact_reader.set_unbounded_handle_range().await?;
@@ -4681,7 +4683,8 @@ async fn compact_columnar_l0_files(
         if readers.is_empty() {
             continue;
         }
-        let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
+        let merge_reader =
+            ColumnarMergeReader::new(schema.clone(), None, readers, false, None, None);
         let mut compact_reader =
             ColumnarCompactReader::new(Box::new(merge_reader), 1, schema, ctx.req.safe_ts);
         compact_reader.set_unbounded_handle_range().await?;
@@ -4834,7 +4837,8 @@ async fn compact_columnar_l1_files(
         let concat_reader =
             ColumnarConcatReader::new(&l2_tbls, schema.clone(), None, ctx.encryption_key.clone());
         readers.push(Box::new(concat_reader));
-        let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
+        let merge_reader =
+            ColumnarMergeReader::new(schema.clone(), None, readers, false, None, None);
         let mut compact_reader =
             ColumnarCompactReader::new(Box::new(merge_reader), 2, schema, ctx.req.safe_ts);
         compact_reader.set_unbounded_handle_range().await?;
@@ -4958,7 +4962,8 @@ async fn update_vector_index(
         vector_col_schema.is_common_handle(),
     )?;
     let mut block = Block::new(&vector_col_schema);
-    let mut merge_reader = ColumnarMergeReader::new(vector_col_schema, readers);
+    let mut merge_reader =
+        ColumnarMergeReader::new(vector_col_schema, None, readers, false, None, None);
     merge_reader.seek(&[]).await?;
     let mut res = merge_reader.read(&mut block, 1024).await?;
     while res > 0 {

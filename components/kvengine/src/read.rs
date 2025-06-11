@@ -1424,7 +1424,8 @@ impl SnapAccessCore {
                 }
             }
         }
-        let merged_reader = ColumnarMergeReader::new(schema.clone(), readers);
+        let merged_reader =
+            ColumnarMergeReader::new(schema.clone(), None, readers, false, None, None);
         let mvcc_reader = ColumnarMvccReader::new(Box::new(merged_reader), &schema, read_ts);
         Some(mvcc_reader)
     }
@@ -1554,7 +1555,15 @@ impl SnapAccessCore {
             return None;
         }
         let vector_index = self.data.vector_indexes.get(table_id, index_id, col_id)?;
-        let enable_distance = ann_query.map_or(false, |helper| helper.get_enable_distance_proj());
+        let mut distance_metric = None;
+        let mut ref_vec = None;
+        let enable_distance = if let Some(helper) = ann_query {
+            distance_metric = Some(helper.get_distance_metric());
+            ref_vec = Some(target.to_vec().clone());
+            helper.get_enable_distance_proj()
+        } else {
+            false
+        };
         let vector_items_reader = VectorItemsReader::new(
             schema.clone(),
             vector_index,
@@ -1566,6 +1575,7 @@ impl SnapAccessCore {
             &self.data.col_levels,
             self.encryption_key.clone(),
             enable_distance,
+            distance_metric.unwrap(),
         )
         .map_err(|e| {
             warn!("{} failed to search vector index {:?}", self.tag, e,);
@@ -1576,16 +1586,17 @@ impl SnapAccessCore {
         info!("{} use vector index reader", self.tag);
         let mut readers = self.collect_column_row_readers(&schema, ann_query);
 
+        let new_schema = if enable_distance {
+            Self::get_origin_schema_when_enable_distance(&schema, ann_query.unwrap())
+        } else {
+            schema.clone()
+        };
+
         for columnar_level in &self.data.col_levels.levels {
             if columnar_level.level == 2 {
                 // level 2 columnar files are all included in the vector index.
                 break;
             }
-            let new_schema = if enable_distance {
-                Self::get_origin_schema_when_enable_distance(&schema, ann_query.unwrap())
-            } else {
-                schema.clone()
-            };
 
             for file in &columnar_level.files {
                 let snap_version = file.get_l0_version().unwrap_or_default();
@@ -1615,7 +1626,14 @@ impl SnapAccessCore {
         }
 
         readers.push(Box::new(vector_items_reader));
-        let merged_reader = ColumnarMergeReader::new(schema.clone(), readers);
+        let merged_reader = ColumnarMergeReader::new(
+            schema.clone(),
+            Some(new_schema),
+            readers,
+            enable_distance,
+            distance_metric,
+            ref_vec,
+        );
         let mvcc_reader = ColumnarMvccReader::new(Box::new(merged_reader), &schema, read_ts);
         Some(mvcc_reader)
     }

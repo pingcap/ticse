@@ -452,7 +452,7 @@ fn test_read_distance_from_vector_index_and_table() {
             1,
             2,
             &target,
-            5,
+            10,
             schema_dis.clone(),
             u64::MAX,
             Some(&decode_int_handle(&start_table_key).unwrap().to_le_bytes()),
@@ -463,37 +463,41 @@ fn test_read_distance_from_vector_index_and_table() {
     block_on(vector_reader.set_int_handle_range(0, Some(1500))).unwrap();
     let mut block = Block::new(&schema_dis);
     assert_eq!(block.get_columns().len(), 1);
-    let cnt = block_on(vector_reader.read_block(&mut block, 6)).unwrap();
+
+    // will read 510 rows. (10 rows indexed data and 500 rows not-indexed data)
+    let cnt = block_on(vector_reader.read_block(&mut block, 1500)).unwrap();
     assert!(cnt >= 3, "cnt: {}", cnt);
     let handle_buf = block.get_handle_buf();
     let vec_col_buf = &block.get_columns()[0];
 
-    assert_eq!(handle_buf.get_int_handle_value(0), 991);
+    // indexed data
+    assert_eq!(handle_buf.get_int_handle_value(0), 986);
     let vec_val = vec_col_buf.get_value(0).unwrap();
     assert_eq!(
         decode_f64_vec_from_bytes(vec_val),
-        vec![3.7376123029897457e-11]
+        vec![8.055792144467944e-11]
     );
 
-    assert_eq!(handle_buf.get_int_handle_value(1), 992);
-    let vec_val = vec_col_buf.get_value(1).unwrap();
+    // not indexed data
+    assert_eq!(handle_buf.get_int_handle_value(11), 1001);
+    let vec_val = vec_col_buf.get_value(11).unwrap();
     assert_eq!(
         decode_f64_vec_from_bytes(vec_val),
-        vec![3.1755785501186296e-11]
+        vec![1.0211451169818256e-11]
     );
 
-    assert_eq!(handle_buf.get_int_handle_value(2), 994);
-    let vec_val = vec_col_buf.get_value(2).unwrap();
+    assert_eq!(handle_buf.get_int_handle_value(12), 1002);
+    let vec_val = vec_col_buf.get_value(12).unwrap();
     assert_eq!(
         decode_f64_vec_from_bytes(vec_val),
-        vec![2.2848755873439153e-11]
+        vec![1.1928769618902681e-11]
     );
 
-    assert_eq!(handle_buf.get_int_handle_value(5), 1000);
-    let vec_val = vec_col_buf.get_value(5).unwrap();
+    assert_eq!(handle_buf.get_int_handle_value(509), 1499);
+    let vec_val = vec_col_buf.get_value(509).unwrap();
     assert_eq!(
         decode_f64_vec_from_bytes(vec_val),
-        vec![2.2848755873439153e-11]
+        vec![3.682854014769535e-8]
     );
 }
 

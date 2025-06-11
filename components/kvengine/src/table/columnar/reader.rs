@@ -42,7 +42,7 @@ use tikv_util::{
     },
     deadline::Deadline,
 };
-use tipb::{AnnQueryInfo, ColumnInfo};
+use tipb::{AnnQueryInfo, ColumnInfo, VectorDistanceMetric};
 
 use super::filter::{FilterOpResult, FilterOpResults, FilterOperator};
 use crate::{
@@ -1150,6 +1150,9 @@ pub(crate) struct ColumnarMergeReader {
     origin_heap: Vec<Box<ColumnarReaderBuffer>>,
     is_int_handle: bool,
     first_batch_end_row_idx: usize,
+    is_enable_distance: bool,
+    distance_metric: Option<VectorDistanceMetric>,
+    ref_vec: Option<Vec<f32>>,
 }
 
 pub(crate) struct ColumnarReaderBuffer {
@@ -1203,7 +1206,48 @@ impl ColumnarReaderBuffer {
 
 #[allow(dead_code)]
 impl ColumnarMergeReader {
-    pub fn new(schema: Schema, readers: Vec<Box<dyn ColumnarReader>>) -> ColumnarMergeReader {
+    pub fn new(
+        schema: Schema,
+        new_schema: Option<Schema>,
+        readers: Vec<Box<dyn ColumnarReader>>,
+        is_enable_distance: bool,
+        metric: Option<VectorDistanceMetric>,
+        ref_vec: Option<Vec<f32>>,
+    ) -> ColumnarMergeReader {
+        if is_enable_distance {
+            let last_idx = readers.len() - 1;
+            let mut heap: Vec<Box<ColumnarReaderBuffer>> = Vec::with_capacity(readers.len());
+            for (index, reader) in readers.into_iter().enumerate() {
+                // new_schema includes the vector column, schema is origin columns which replace
+                // the vector column with distance column. the last reader is
+                // vectorIndex reader, so we don't need to use new_schema to read vector column.
+                if index == last_idx {
+                    heap.push(Box::new(ColumnarReaderBuffer {
+                        reader,
+                        block: Block::new(&schema),
+                        row_idx: 0,
+                    }));
+                    continue;
+                }
+                heap.push(Box::new(ColumnarReaderBuffer {
+                    reader,
+                    block: Block::new(new_schema.as_ref().unwrap()),
+                    row_idx: 0,
+                }));
+            }
+            let is_int_handle = !schema.is_common_handle();
+            return ColumnarMergeReader {
+                schema,
+                heap,
+                origin_heap: vec![],
+                is_int_handle,
+                first_batch_end_row_idx: 0,
+                is_enable_distance,
+                distance_metric: metric,
+                ref_vec,
+            };
+        }
+
         let heap: Vec<Box<ColumnarReaderBuffer>> = readers
             .into_iter()
             .map(|reader| {
@@ -1221,6 +1265,9 @@ impl ColumnarMergeReader {
             origin_heap: vec![],
             is_int_handle,
             first_batch_end_row_idx: 0,
+            is_enable_distance,
+            distance_metric: None,
+            ref_vec: None,
         }
     }
 
@@ -1356,6 +1403,58 @@ impl ColumnarReader for ColumnarMergeReader {
                 limit - read_row,
                 self.first_batch_end_row_idx - first.row_idx,
             );
+            // after reader.seek(), the columns data will include 1 rows. And if the reader
+            // includes vector index reader and distance reader, we need to
+            // transform the last column of columns to distance column. (seek will not
+            // change the block structure, so the block in distance reader
+            // is still vector column).
+            if self.is_enable_distance && (first.block.columns.last().unwrap().col_id != -2000) {
+                let vec_column = first.block.columns.pop().unwrap();
+
+                let mut dis_column_info = new_common_handle_column_info();
+                dis_column_info.set_column_id(-2000);
+                dis_column_info.set_tp(FieldTypeTp::Float as i32);
+                let mut dis_column = ColumnBuffer::new_from_col_info(&dis_column_info);
+                dis_column.nullable = vec_column.nullable;
+
+                for row in 0..vec_column.length() {
+                    if vec_column.is_null(row) {
+                        dis_column.push_null();
+                        continue;
+                    }
+
+                    // get vector data and parse to VectorFloat32Ref
+                    let data = vec_column.get_value(row).unwrap();
+                    let vec_data = &data[4..];
+                    let vec_floats: &[f32] = unsafe {
+                        std::slice::from_raw_parts(
+                            vec_data.as_ptr() as *const f32,
+                            vec_data.len() / 4,
+                        )
+                    };
+                    let vec = VectorFloat32Ref::from_f32(vec_floats);
+
+                    let ref_vec = VectorFloat32Ref::from_f32(self.ref_vec.as_ref().unwrap());
+
+                    let distance: f64 = match self.distance_metric.unwrap() {
+                        tipb::VectorDistanceMetric::Cosine => vec.cosine_distance(ref_vec).unwrap(),
+                        tipb::VectorDistanceMetric::L1 => vec.l1_distance(ref_vec).unwrap(),
+                        tipb::VectorDistanceMetric::L2 => vec.l2_distance(ref_vec).unwrap(),
+                        tipb::VectorDistanceMetric::InnerProduct => {
+                            vec.inner_product(ref_vec).unwrap()
+                        }
+                        _ => {
+                            return Err(table::Error::Other(String::from(
+                                "Unsupport vector index type",
+                            )));
+                        }
+                    };
+
+                    dis_column.push_value(&distance.to_le_bytes());
+                }
+                first.block.columns.push(dis_column);
+            }
+
             block.append(&first.block, first.row_idx, first.row_idx + remain);
             first.row_idx += remain;
             read_row += remain;
@@ -1900,7 +1999,7 @@ impl ColumnarReader for VectorDistanceReader {
         };
         let ref_vec = VectorFloat32Ref::from_f32(ref_floats);
 
-        //
+        // compute the distance between vector and ref_vector
         for row in 0..total_read_row {
             if block.columns[vec_col_index].is_null(row) {
                 dis_column.push_null();
@@ -1929,6 +2028,8 @@ impl ColumnarReader for VectorDistanceReader {
 
             dis_column.push_value(&distance.to_le_bytes());
         }
+
+        // remove the last column and append the distance column
         block.columns.pop();
         block.columns.push(dis_column);
 
@@ -2406,7 +2507,8 @@ pub mod tests {
             );
             readers.push(Box::new(reader));
         }
-        let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
+        let merge_reader =
+            ColumnarMergeReader::new(schema.clone(), None, readers, false, None, None);
         ColumnarMvccReader::new(Box::new(merge_reader), schema, read_ts)
     }
 
@@ -2425,7 +2527,8 @@ pub mod tests {
             let reader = ColumnarTableReader::new(&columnar_file, schema.clone(), None, None);
             readers.push(Box::new(reader));
         }
-        let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
+        let merge_reader =
+            ColumnarMergeReader::new(schema.clone(), None, readers, false, None, None);
         ColumnarCompactReader::new(Box::new(merge_reader), level, schema, safe_ts)
     }
 
