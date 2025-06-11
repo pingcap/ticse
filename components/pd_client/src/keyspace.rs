@@ -91,36 +91,35 @@ impl KeyspaceManager {
 
         // If not in any cache and no other thread is fetching, spawn a background task
         // to load from PD
-        if !PD_FETCH_IN_PROGRESS.load(Ordering::Acquire) {
-            if PD_FETCH_IN_PROGRESS
+        if !PD_FETCH_IN_PROGRESS.load(Ordering::Acquire)
+            && PD_FETCH_IN_PROGRESS
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
-            {
-                let pd_client = self.pd_client.clone();
-                std::thread::spawn(move || {
-                    // Use get_all_keyspaces with start_id and limit=1 to fetch single keyspace
-                    if let Ok(keyspaces) = pd_client.get_all_keyspaces(Some(keyspace_id), Some(1)) {
-                        // Only update cache if we got exactly one keyspace and its ID matches
-                        if let Some(meta) = keyspaces.first() {
-                            if meta.get_id() == keyspace_id {
-                                let name = meta.get_name().to_string();
-                                // Update global cache
-                                GLOBAL_KEYSPACE_CACHE
-                                    .write()
-                                    .unwrap()
-                                    .insert(keyspace_id, name);
-                            } else {
-                                warn!(
-                                    "keyspace-id not found in PD: requested {}, got {}",
-                                    keyspace_id,
-                                    meta.get_id()
-                                );
-                            }
+        {
+            let pd_client = self.pd_client.clone();
+            std::thread::spawn(move || {
+                // Use get_all_keyspaces with start_id and limit=1 to fetch single keyspace
+                if let Ok(keyspaces) = pd_client.get_all_keyspaces(Some(keyspace_id), Some(1)) {
+                    // Only update cache if we got exactly one keyspace and its ID matches
+                    if let Some(meta) = keyspaces.first() {
+                        if meta.get_id() == keyspace_id {
+                            let name = meta.get_name().to_string();
+                            // Update global cache
+                            GLOBAL_KEYSPACE_CACHE
+                                .write()
+                                .unwrap()
+                                .insert(keyspace_id, name);
+                        } else {
+                            warn!(
+                                "keyspace-id not found in PD: requested {}, got {}",
+                                keyspace_id,
+                                meta.get_id()
+                            );
                         }
                     }
-                    PD_FETCH_IN_PROGRESS.store(false, Ordering::Release);
-                });
-            }
+                }
+                PD_FETCH_IN_PROGRESS.store(false, Ordering::Release);
+            });
         }
 
         // Return empty string for this request
@@ -409,10 +408,13 @@ mod tests {
         assert_eq!(to_keyspace_name_str("2").unwrap(), "test2");
 
         // Test invalid keyspace id strings
-        assert!(to_keyspace_name_str("abc").is_err());
-        assert!(to_keyspace_name_str("").is_err());
-        assert!(to_keyspace_name_str("-1").is_err());
-        assert!(to_keyspace_name_str("999999999999999999999999").is_err());
+        assert!(matches!(to_keyspace_name_str("abc"), Err(_)));
+        assert!(matches!(to_keyspace_name_str(""), Err(_)));
+        assert!(matches!(to_keyspace_name_str("-1"), Err(_)));
+        assert!(matches!(
+            to_keyspace_name_str("999999999999999999999999"),
+            Err(_)
+        ));
 
         // Test unknown keyspace id
         assert_eq!(to_keyspace_name_str("999").unwrap(), "unknown-for-id:999");
