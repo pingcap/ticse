@@ -321,7 +321,7 @@ impl SnapAccessCore {
         let base_version = shard.get_base_version();
         let meta_seq = shard.get_meta_sequence();
         let write_sequence = shard.get_write_sequence();
-        let is_sync = data.is_sync() && !shard.opt.ia.force_ia;
+        let is_sync = data.is_sync();
         Self {
             tag: shard.tag(),
             write_sequence,
