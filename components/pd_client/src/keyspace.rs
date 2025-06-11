@@ -408,7 +408,7 @@ mod tests {
         assert_eq!(to_keyspace_name_str("2").unwrap(), "test2");
 
         // Test invalid keyspace ID strings
-        #[allow(clippy::redundant_pattern_matching)]
+        #[allow(clippy::assertions_on_result_states)]
         {
             assert!(to_keyspace_name_str("abc").is_err());
             assert!(to_keyspace_name_str("").is_err());
