@@ -698,7 +698,7 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     fn load_keyspace(&self, _keyspace_name: String) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
         unimplemented!();
     }
-    
+
     fn get_all_keyspaces(
         &self,
         _start_id: Option<u32>,
