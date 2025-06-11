@@ -88,16 +88,15 @@ impl IaAutoFile {
         };
 
         if target.is_sync() {
-            if let Some(local_file) = local_file {
+            if let Some(local_file) = local_file.or_else(|| {
+                en.open_local_file(self.id(), FileType::Sst)
+                    .map(|f| Arc::new(f) as _)
+                    .ok()
+            }) {
                 self.transit_to_sync(local_file);
                 TransitResult::TransitedToSync
             } else {
-                if let Ok(local_file) = en.open_local_file(self.id(), FileType::Sst) {
-                    self.transit_to_sync(Arc::new(local_file));
-                    TransitResult::TransitedToSync
-                } else {
-                    TransitResult::RequireLocalFile
-                }
+                TransitResult::RequireLocalFile
             }
         } else {
             self.transit_to_async();
