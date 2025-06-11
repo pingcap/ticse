@@ -1370,7 +1370,7 @@ fn stores_status_addr(stores: &[Store]) -> Vec<&str> {
 
 fn update_table_infos_by_keyspace_config(
     keyspace_id: u32,
-    table_infos: &mut Vec<TableInfo>,
+    table_infos: &mut [TableInfo],
     per_keyspace_configs: &[PerKeyspaceConfig],
 ) {
     let Some(cnf) = per_keyspace_configs
