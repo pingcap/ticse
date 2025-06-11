@@ -1441,7 +1441,7 @@ impl SnapAccessCore {
         // vector column.
         let enable_distance = ann_query.map_or(false, |helper| helper.get_enable_distance_proj());
         let new_schema = if enable_distance {
-            Self::get_origin_schema_when_enable_distance(&schema, ann_query.unwrap())
+            Self::get_origin_schema_when_enable_distance(schema, ann_query.unwrap())
         } else {
             schema.clone()
         };
@@ -1522,9 +1522,9 @@ impl SnapAccessCore {
         SchemaBuf {
             inner: Arc::new(new_inner),
             partitions: schema_buf.partitions.clone(),
-            table_id: schema_buf.table_id.clone(),
-            property_sc: schema_buf.property_sc.clone(),
-            is_sub_partition: schema_buf.is_sub_partition.clone(),
+            table_id: schema_buf.table_id,
+            property_sc: schema_buf.property_sc,
+            is_sub_partition: schema_buf.is_sub_partition,
         }
     }
 
