@@ -407,14 +407,11 @@ mod tests {
         assert_eq!(to_keyspace_name_str("1").unwrap(), "test1");
         assert_eq!(to_keyspace_name_str("2").unwrap(), "test2");
 
-        // Test invalid keyspace id strings
-        assert!(matches!(to_keyspace_name_str("abc"), Err(_)));
-        assert!(matches!(to_keyspace_name_str(""), Err(_)));
-        assert!(matches!(to_keyspace_name_str("-1"), Err(_)));
-        assert!(matches!(
-            to_keyspace_name_str("999999999999999999999999"),
-            Err(_)
-        ));
+        // Test invalid keyspace ID strings
+        assert!(to_keyspace_name_str("abc").is_err());
+        assert!(to_keyspace_name_str("").is_err());
+        assert!(to_keyspace_name_str("-1").is_err());
+        assert!(to_keyspace_name_str("999999999999999999999999").is_err());
 
         // Test unknown keyspace id
         assert_eq!(to_keyspace_name_str("999").unwrap(), "unknown-for-id:999");
