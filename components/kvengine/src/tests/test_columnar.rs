@@ -403,8 +403,7 @@ fn test_columnar_major_compaction() {
         let reader = ColumnarRowTableReader::new(schema.clone(), iter, None, false, None);
         columnar_readers.push(Box::new(reader));
     }
-    let merged_reader =
-        ColumnarMergeReader::new(schema.clone(), None, columnar_readers, false, None, None);
+    let merged_reader = ColumnarMergeReader::new(schema.clone(), None, columnar_readers, false);
     let mut mvcc_row_reader = ColumnarMvccReader::new(Box::new(merged_reader), &schema, 500);
     block_on(mvcc_row_reader.set_int_handle_range(0, Some(end_handle))).unwrap();
     let mut row_block = Block::new(&schema);
@@ -603,8 +602,7 @@ fn test_columnar_major_compaction_multiple_tables() {
             let reader = ColumnarRowTableReader::new(schema.clone(), iter, None, false, None);
             columnar_readers.push(Box::new(reader));
         }
-        let merged_reader =
-            ColumnarMergeReader::new(schema.clone(), None, columnar_readers, false, None, None);
+        let merged_reader = ColumnarMergeReader::new(schema.clone(), None, columnar_readers, false);
         let mut mvcc_row_reader = ColumnarMvccReader::new(Box::new(merged_reader), schema, 500);
         block_on(mvcc_row_reader.set_int_handle_range(0, Some(end_handle))).unwrap();
         let mut row_block = Block::new(schema);

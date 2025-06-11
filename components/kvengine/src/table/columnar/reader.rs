@@ -42,7 +42,7 @@ use tikv_util::{
     },
     deadline::Deadline,
 };
-use tipb::{AnnQueryInfo, ColumnInfo, VectorDistanceMetric};
+use tipb::{AnnQueryInfo, ColumnInfo};
 
 use super::filter::{FilterOpResult, FilterOpResults, FilterOperator};
 use crate::{
@@ -1150,9 +1150,6 @@ pub(crate) struct ColumnarMergeReader {
     origin_heap: Vec<Box<ColumnarReaderBuffer>>,
     is_int_handle: bool,
     first_batch_end_row_idx: usize,
-    is_enable_distance: bool,
-    distance_metric: Option<VectorDistanceMetric>,
-    ref_vec: Option<Vec<f32>>,
 }
 
 pub(crate) struct ColumnarReaderBuffer {
@@ -1211,8 +1208,6 @@ impl ColumnarMergeReader {
         new_schema: Option<Schema>,
         readers: Vec<Box<dyn ColumnarReader>>,
         is_enable_distance: bool,
-        metric: Option<VectorDistanceMetric>,
-        ref_vec: Option<Vec<f32>>,
     ) -> ColumnarMergeReader {
         if is_enable_distance {
             let last_idx = readers.len() - 1;
@@ -1242,9 +1237,6 @@ impl ColumnarMergeReader {
                 origin_heap: vec![],
                 is_int_handle,
                 first_batch_end_row_idx: 0,
-                is_enable_distance,
-                distance_metric: metric,
-                ref_vec,
             };
         }
 
@@ -1265,9 +1257,6 @@ impl ColumnarMergeReader {
             origin_heap: vec![],
             is_int_handle,
             first_batch_end_row_idx: 0,
-            is_enable_distance,
-            distance_metric: None,
-            ref_vec: None,
         }
     }
 
@@ -1403,57 +1392,6 @@ impl ColumnarReader for ColumnarMergeReader {
                 limit - read_row,
                 self.first_batch_end_row_idx - first.row_idx,
             );
-            // after reader.seek(), the columns data will include 1 rows. And if the reader
-            // includes vector index reader and distance reader, we need to
-            // transform the last column of columns to distance column. (seek will not
-            // change the block structure, so the block in distance reader
-            // is still vector column).
-            if self.is_enable_distance && (first.block.columns.last().unwrap().col_id != -2000) {
-                let vec_column = first.block.columns.pop().unwrap();
-
-                let mut dis_column_info = new_common_handle_column_info();
-                dis_column_info.set_column_id(-2000);
-                dis_column_info.set_tp(FieldTypeTp::Float as i32);
-                let mut dis_column = ColumnBuffer::new_from_col_info(&dis_column_info);
-                dis_column.nullable = vec_column.nullable;
-
-                for row in 0..vec_column.length() {
-                    if vec_column.is_null(row) {
-                        dis_column.push_null();
-                        continue;
-                    }
-
-                    // get vector data and parse to VectorFloat32Ref
-                    let data = vec_column.get_value(row).unwrap();
-                    let vec_data = &data[4..];
-                    let vec_floats: &[f32] = unsafe {
-                        std::slice::from_raw_parts(
-                            vec_data.as_ptr() as *const f32,
-                            vec_data.len() / 4,
-                        )
-                    };
-                    let vec = VectorFloat32Ref::from_f32(vec_floats);
-
-                    let ref_vec = VectorFloat32Ref::from_f32(self.ref_vec.as_ref().unwrap());
-
-                    let distance: f64 = match self.distance_metric.unwrap() {
-                        tipb::VectorDistanceMetric::Cosine => vec.cosine_distance(ref_vec).unwrap(),
-                        tipb::VectorDistanceMetric::L1 => vec.l1_distance(ref_vec).unwrap(),
-                        tipb::VectorDistanceMetric::L2 => vec.l2_distance(ref_vec).unwrap(),
-                        tipb::VectorDistanceMetric::InnerProduct => {
-                            vec.inner_product(ref_vec).unwrap()
-                        }
-                        _ => {
-                            return Err(table::Error::Other(String::from(
-                                "Unsupport vector index type",
-                            )));
-                        }
-                    };
-
-                    dis_column.push_value(&distance.to_le_bytes());
-                }
-                first.block.columns.push(dis_column);
-            }
 
             block.append(&first.block, first.row_idx, first.row_idx + remain);
             first.row_idx += remain;
@@ -1961,30 +1899,43 @@ impl ColumnarReader for VectorDistanceReader {
     // VectorDistanceReader::read -> VectorDistanceReader::inner::read -> (vector)
     // -> transform(vector) -> distance
     async fn read(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize> {
-        if self.is_seek {
-            self.is_seek = false;
-            return self.inner.read(block, limit).await;
-        }
-        // When using VectorDistanceReader, the last column of the schema must be the
-        // distance column with id -2000
-        assert_eq!(
-            block.columns.last().unwrap().col_id,
-            -2000,
-            "the col_id of last column is not -2000, please check the creation of VectorDistanceReader"
-        );
-
+        let mut dis_column: ColumnBuffer;
+        let mut vec_column: ColumnBuffer;
+        let total_read_row: usize;
         // Use the vector column to replace the distance column and read the specific
         // vector data in the inner reader.
-        let mut dis_column = block.columns.pop().unwrap();
-        let mut vec_column_info = new_common_handle_column_info();
-        vec_column_info.set_column_id(self.ann_query.get_column().get_column_id());
-        vec_column_info.set_tp(FieldTypeTp::TiDbVectorFloat32 as i32);
-        let mut vec_column = ColumnBuffer::new_from_col_info(&vec_column_info);
-        vec_column.nullable = dis_column.nullable;
-        block.columns.push(vec_column);
+        // note: if self.is_seek is true, it will read only 1 rows vector data and try
+        // to transform to distance result.
+        if self.is_seek {
+            self.is_seek = false;
 
-        // read vector data and fill in block
-        let total_read_row = self.inner.read(block, limit).await?;
+            total_read_row = self.inner.read(block, limit).await?;
+            assert_eq!(
+                block.columns.last().unwrap().col_id,
+                self.ann_query.get_column().get_column_id() as i32,
+                "the col_id of last column is not equal to vector column id"
+            );
+            let mut dis_column_info = new_common_handle_column_info();
+            dis_column_info.set_column_id(-2000);
+            dis_column_info.set_tp(FieldTypeTp::Float as i32);
+            dis_column = ColumnBuffer::new_from_col_info(&dis_column_info);
+            dis_column.nullable = block.columns.last().unwrap().nullable;
+        } else {
+            assert_eq!(
+                block.columns.last().unwrap().col_id,
+                -2000,
+                "the col_id of last column is not equal to vector column id"
+            );
+            dis_column = block.columns.pop().unwrap();
+            let mut vec_column_info = new_common_handle_column_info();
+            vec_column_info.set_column_id(self.ann_query.get_column().get_column_id());
+            vec_column_info.set_tp(FieldTypeTp::TiDbVectorFloat32 as i32);
+            vec_column = ColumnBuffer::new_from_col_info(&vec_column_info);
+            vec_column.nullable = dis_column.nullable;
+            block.columns.push(vec_column);
+
+            total_read_row = self.inner.read(block, limit).await?;
+        }
 
         let vec_col_index = block.columns.len() - 1;
 
@@ -2507,8 +2458,7 @@ pub mod tests {
             );
             readers.push(Box::new(reader));
         }
-        let merge_reader =
-            ColumnarMergeReader::new(schema.clone(), None, readers, false, None, None);
+        let merge_reader = ColumnarMergeReader::new(schema.clone(), None, readers, false);
         ColumnarMvccReader::new(Box::new(merge_reader), schema, read_ts)
     }
 
@@ -2527,8 +2477,7 @@ pub mod tests {
             let reader = ColumnarTableReader::new(&columnar_file, schema.clone(), None, None);
             readers.push(Box::new(reader));
         }
-        let merge_reader =
-            ColumnarMergeReader::new(schema.clone(), None, readers, false, None, None);
+        let merge_reader = ColumnarMergeReader::new(schema.clone(), None, readers, false);
         ColumnarCompactReader::new(Box::new(merge_reader), level, schema, safe_ts)
     }
 

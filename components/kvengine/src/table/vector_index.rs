@@ -9,7 +9,6 @@ use tidb_query_datatype::codec::{
     mysql::{VectorFloat32Encoder, VectorFloat32Ref},
     table::{encode_common_handle_row_key, encode_row_key},
 };
-use tipb::VectorDistanceMetric;
 use usearch::IndexOptions;
 
 use crate::{
@@ -736,7 +735,6 @@ impl VectorItemsReader {
         col_levels: &ColumnarLevels,
         encryption_key: Option<EncryptionKey>,
         is_enable_distance: bool,
-        metric: VectorDistanceMetric,
     ) -> Result<Self> {
         let vector_col_idx = if !is_enable_distance {
             schema
@@ -757,8 +755,6 @@ impl VectorItemsReader {
             col_levels,
             encryption_key,
             is_enable_distance,
-            metric,
-            target,
         );
         Ok(Self {
             schema,
@@ -782,8 +778,6 @@ impl VectorItemsReader {
         col_levels: &ColumnarLevels,
         encryption_key: Option<EncryptionKey>,
         is_enable_distance: bool,
-        metric: VectorDistanceMetric,
-        ref_vec: &[f32],
     ) -> Option<Box<dyn ColumnarReader>> {
         if schema.columns.len() == 1 {
             if is_enable_distance {
@@ -840,8 +834,6 @@ impl VectorItemsReader {
                 None,
                 readers,
                 false,
-                Some(metric),
-                Some(ref_vec.to_vec().clone()),
             )))
         }
     }

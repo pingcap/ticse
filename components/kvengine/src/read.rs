@@ -1424,8 +1424,7 @@ impl SnapAccessCore {
                 }
             }
         }
-        let merged_reader =
-            ColumnarMergeReader::new(schema.clone(), None, readers, false, None, None);
+        let merged_reader = ColumnarMergeReader::new(schema.clone(), None, readers, false);
         let mvcc_reader = ColumnarMvccReader::new(Box::new(merged_reader), &schema, read_ts);
         Some(mvcc_reader)
     }
@@ -1555,11 +1554,7 @@ impl SnapAccessCore {
             return None;
         }
         let vector_index = self.data.vector_indexes.get(table_id, index_id, col_id)?;
-        let mut distance_metric = None;
-        let mut ref_vec = None;
         let enable_distance = if let Some(helper) = ann_query {
-            distance_metric = Some(helper.get_distance_metric());
-            ref_vec = Some(target.to_vec().clone());
             helper.get_enable_distance_proj()
         } else {
             false
@@ -1575,7 +1570,6 @@ impl SnapAccessCore {
             &self.data.col_levels,
             self.encryption_key.clone(),
             enable_distance,
-            distance_metric.unwrap(),
         )
         .map_err(|e| {
             warn!("{} failed to search vector index {:?}", self.tag, e,);
@@ -1586,6 +1580,9 @@ impl SnapAccessCore {
         info!("{} use vector index reader", self.tag);
         let mut readers = self.collect_column_row_readers(&schema, ann_query);
 
+        // If enable_distance is true, we will read a non-existent column with id -2000.
+        // Since the vector index is not built, we need to get columnInfo of original
+        // vector column.
         let new_schema = if enable_distance {
             Self::get_origin_schema_when_enable_distance(&schema, ann_query.unwrap())
         } else {
@@ -1612,6 +1609,8 @@ impl SnapAccessCore {
                     None,
                     self.encryption_key.clone(),
                 );
+                // When enable_distance is true, we need to wrap a VectorDistanceReader to
+                // transform the read vector column.
                 if enable_distance {
                     let col_reader_distance = VectorDistanceReader::new(
                         Box::new(col_reader),
@@ -1626,14 +1625,8 @@ impl SnapAccessCore {
         }
 
         readers.push(Box::new(vector_items_reader));
-        let merged_reader = ColumnarMergeReader::new(
-            schema.clone(),
-            Some(new_schema),
-            readers,
-            enable_distance,
-            distance_metric,
-            ref_vec,
-        );
+        let merged_reader =
+            ColumnarMergeReader::new(schema.clone(), Some(new_schema), readers, enable_distance);
         let mvcc_reader = ColumnarMvccReader::new(Box::new(merged_reader), &schema, read_ts);
         Some(mvcc_reader)
     }
