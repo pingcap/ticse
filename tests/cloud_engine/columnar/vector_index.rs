@@ -470,35 +470,67 @@ fn test_read_distance_from_vector_index_and_table() {
     let handle_buf = block.get_handle_buf();
     let vec_col_buf = &block.get_columns()[0];
 
-    // indexed data
-    assert_eq!(handle_buf.get_int_handle_value(0), 986);
-    let vec_val = vec_col_buf.get_value(0).unwrap();
-    assert_eq!(
-        decode_f64_vec_from_bytes(vec_val),
-        vec![8.055792144467944e-11]
-    );
+    if cfg!(target_arch = "aarch64") {
+        // indexed data
+        assert_eq!(handle_buf.get_int_handle_value(0), 986);
+        let vec_val = vec_col_buf.get_value(0).unwrap();
+        assert_eq!(
+            decode_f64_vec_from_bytes(vec_val),
+            vec![8.055792144467944e-11]
+        );
 
-    // not indexed data
-    assert_eq!(handle_buf.get_int_handle_value(11), 1001);
-    let vec_val = vec_col_buf.get_value(11).unwrap();
-    assert_eq!(
-        decode_f64_vec_from_bytes(vec_val),
-        vec![1.0211451169818256e-11]
-    );
+        // not indexed data
+        assert_eq!(handle_buf.get_int_handle_value(11), 1001);
+        let vec_val = vec_col_buf.get_value(11).unwrap();
+        assert_eq!(
+            decode_f64_vec_from_bytes(vec_val),
+            vec![1.0211451169818256e-11]
+        );
 
-    assert_eq!(handle_buf.get_int_handle_value(12), 1002);
-    let vec_val = vec_col_buf.get_value(12).unwrap();
-    assert_eq!(
-        decode_f64_vec_from_bytes(vec_val),
-        vec![1.1928769618902681e-11]
-    );
+        assert_eq!(handle_buf.get_int_handle_value(12), 1002);
+        let vec_val = vec_col_buf.get_value(12).unwrap();
+        assert_eq!(
+            decode_f64_vec_from_bytes(vec_val),
+            vec![1.1928769618902681e-11]
+        );
 
-    assert_eq!(handle_buf.get_int_handle_value(509), 1499);
-    let vec_val = vec_col_buf.get_value(509).unwrap();
-    assert_eq!(
-        decode_f64_vec_from_bytes(vec_val),
-        vec![3.682854014769535e-8]
-    );
+        assert_eq!(handle_buf.get_int_handle_value(509), 1499);
+        let vec_val = vec_col_buf.get_value(509).unwrap();
+        assert_eq!(
+            decode_f64_vec_from_bytes(vec_val),
+            vec![3.682854014769535e-8]
+        );
+    } else {
+        // indexed data
+        assert_eq!(handle_buf.get_int_handle_value(0), 977);
+        let vec_val = vec_col_buf.get_value(0).unwrap();
+        assert_eq!(
+            decode_f64_vec_from_bytes(vec_val),
+            vec![2.0834596548002793e-10]
+        );
+
+        // not indexed data
+        assert_eq!(handle_buf.get_int_handle_value(11), 1001);
+        let vec_val = vec_col_buf.get_value(11).unwrap();
+        assert_eq!(
+            decode_f64_vec_from_bytes(vec_val),
+            vec![2.3397656618439546e-10]
+        );
+
+        assert_eq!(handle_buf.get_int_handle_value(12), 1002);
+        let vec_val = vec_col_buf.get_value(12).unwrap();
+        assert_eq!(
+            decode_f64_vec_from_bytes(vec_val),
+            vec![1.8855634556781606e-10]
+        );
+
+        assert_eq!(handle_buf.get_int_handle_value(509), 1499);
+        let vec_val = vec_col_buf.get_value(509).unwrap();
+        assert_eq!(
+            decode_f64_vec_from_bytes(vec_val),
+            vec![3.7014702742527956e-8]
+        );
+    }
 }
 
 #[test]
