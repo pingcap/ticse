@@ -148,16 +148,12 @@ impl EventBuilder {
     }
 
     fn add_row(&mut self, entry: &WriteBatchEntry, buf: &[u8]) {
-        let mut event_row = cdcpb::EventRow::default();
         let entry_key = entry.key(buf);
-        if entry_key.is_empty() {
-            // Skip empty keys, which can happen with certain operations.
-            return;
-        }
         if is_index_key(entry_key) {
             // Skip index keys as CDC does not need them.
             return;
         }
+        let mut event_row = cdcpb::EventRow::default();
         event_row.set_key(entry_key.to_vec());
         event_row.set_value(entry.value(buf).to_vec());
         event_row.set_commit_ts(entry.version);
@@ -173,16 +169,21 @@ impl EventBuilder {
     }
 
     fn add_lock(&mut self, entry: &WriteBatchEntry, buf: &[u8]) {
-        if entry.value(buf).is_empty() {
-            self.tracked_locks.push((entry.key(buf).to_vec(), 0));
+        let entry_key = entry.key(buf);
+        if is_index_key(entry_key) {
+            // Skip index keys as CDC does not need them.
             return;
         }
-        let mut event_row = cdcpb::EventRow::default();
-        event_row.set_key(entry.key(buf).to_vec());
+        if entry.value(buf).is_empty() {
+            self.tracked_locks.push((entry_key.to_vec(), 0));
+            return;
+        }
         let lock = Lock::parse(entry.value(buf)).unwrap();
-        event_row.set_start_ts(lock.ts.into_inner());
         self.tracked_locks
-            .push((entry.key(buf).to_vec(), event_row.get_start_ts()));
+            .push((entry.key(buf).to_vec(), lock.ts.into_inner()));
+        let mut event_row = cdcpb::EventRow::default();
+        event_row.set_key(entry_key.to_vec());
+        event_row.set_start_ts(lock.ts.into_inner());
         let short_value = lock.short_value.unwrap_or_default();
         event_row.set_value(short_value);
         match lock.lock_type {
