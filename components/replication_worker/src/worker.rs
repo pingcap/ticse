@@ -48,7 +48,7 @@ use tikv_util::{
 use txn_types::{LockType, TimeStamp};
 
 use crate::{
-    apply_observer::{CdcApplyObserver, RegionEvents},
+    apply_observer::{is_index_key, CdcApplyObserver, RegionEvents},
     provisioned::KeyspaceProvisionedService,
     scheduler::ChangefeedRequest,
     CdcMsg, Error, KeyspaceService, KeyspaceStates, ReplicationScheduler, ReplicationService,
@@ -970,6 +970,10 @@ impl RegisterHandler {
             let mut event_row = EventRow::new();
             let lock_key = lock_iter.key();
             event_row.set_key(lock_key[keyspace_prefix_len(keyspace_id)..].to_vec());
+            if is_index_key(event_row.get_key()) {
+                lock_iter.next();
+                continue;
+            }
             let lock_val = lock_iter.val();
             let mut lock = txn_types::Lock::parse(lock_val).unwrap();
             match lock.lock_type {
@@ -1018,7 +1022,7 @@ impl RegisterHandler {
                 break;
             }
             let val = write_iter.value();
-            if val.is_deleted() || val.version < self.checkpoint_ts {
+            if is_index_key(key.deref()) || val.is_deleted() || val.version < self.checkpoint_ts {
                 write_iter.next_async().await;
                 continue;
             }

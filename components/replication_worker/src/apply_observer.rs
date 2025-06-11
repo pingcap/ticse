@@ -229,7 +229,7 @@ impl EventBuilder {
     }
 }
 
-fn is_index_key(key: &[u8]) -> bool {
+pub(crate) fn is_index_key(key: &[u8]) -> bool {
     if key.len() < PREFIX_LEN {
         return false;
     }
