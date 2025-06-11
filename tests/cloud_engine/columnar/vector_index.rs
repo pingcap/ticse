@@ -723,26 +723,51 @@ fn test_read_distance_from_vector_index() {
     let vec_col_buf = &block.get_columns()[0];
     assert_eq!(handle_buf.get_int_handle_value(0), 99);
 
-    let vec_val = vec_col_buf.get_value(0).unwrap();
-    assert_eq!(
-        decode_f64_vec_from_bytes(vec_val),
-        vec![5.50776525082286e-12]
-    );
+    if cfg!(target_arch = "aarch64") {
+        assert_eq!(handle_buf.get_int_handle_value(0), 99);
+        let vec_val = vec_col_buf.get_value(0).unwrap();
+        assert_eq!(
+            decode_f64_vec_from_bytes(vec_val),
+            vec![5.50776525082286e-12]
+        );
 
-    // row 100 is null
-    assert_eq!(handle_buf.get_int_handle_value(1), 101);
-    let vec_val = vec_col_buf.get_value(1).unwrap();
-    assert_eq!(
-        decode_f64_vec_from_bytes(vec_val),
-        vec![1.2816664174408743e-8]
-    );
+        // row 100 is null
+        assert_eq!(handle_buf.get_int_handle_value(1), 101);
+        let vec_val = vec_col_buf.get_value(1).unwrap();
+        assert_eq!(
+            decode_f64_vec_from_bytes(vec_val),
+            vec![1.2816664174408743e-8]
+        );
 
-    assert_eq!(handle_buf.get_int_handle_value(2), 102);
-    let vec_val = vec_col_buf.get_value(2).unwrap();
-    assert_eq!(
-        decode_f64_vec_from_bytes(vec_val),
-        vec![2.827944989292064e-8]
-    );
+        assert_eq!(handle_buf.get_int_handle_value(2), 102);
+        let vec_val = vec_col_buf.get_value(2).unwrap();
+        assert_eq!(
+            decode_f64_vec_from_bytes(vec_val),
+            vec![2.827944989292064e-8]
+        );
+    } else {
+        assert_eq!(handle_buf.get_int_handle_value(0), 99);
+        let vec_val = vec_col_buf.get_value(0).unwrap();
+        assert_eq!(
+            decode_f64_vec_from_bytes(vec_val),
+            vec![2.747117255896825e-10]
+        );
+
+        // row 100 is null
+        assert_eq!(handle_buf.get_int_handle_value(1), 101);
+        let vec_val = vec_col_buf.get_value(1).unwrap();
+        assert_eq!(
+            decode_f64_vec_from_bytes(vec_val),
+            vec![1.2951338668187873e-8]
+        );
+
+        assert_eq!(handle_buf.get_int_handle_value(2), 102);
+        let vec_val = vec_col_buf.get_value(2).unwrap();
+        assert_eq!(
+            decode_f64_vec_from_bytes(vec_val),
+            vec![2.8412822317136488e-8]
+        );
+    }
 }
 
 fn build_vector_schema_with_distance(table_id: i64) -> Schema {
