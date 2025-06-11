@@ -643,6 +643,10 @@ impl SsTableCore {
         self.file.id()
     }
 
+    pub fn file(&self) -> &Arc<dyn File> {
+        &self.file
+    }
+
     /// The size on disk in bytes.
     /// Should be equal to `self.file.size()` for L1+, and less than or equal to
     /// for L0.

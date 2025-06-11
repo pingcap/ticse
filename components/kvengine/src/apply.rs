@@ -359,10 +359,8 @@ impl EngineCore {
             self.apply_update_schema_meta(&shard, cs);
         } else if cs.get_clear_columnar() {
             self.apply_clear_columnar(&shard);
-        } else if !cs.get_property_key().is_empty() {
-            if cs.get_property_key() == STORAGE_CLASS_KEY {
-                self.apply_update_storage_class(&shard, cs);
-            }
+        } else if cs.get_property_key() == STORAGE_CLASS_KEY {
+            self.apply_update_storage_class(&shard, cs);
         }
         debug!("{} finished applying change set: {:?}", shard.tag(), cs);
 

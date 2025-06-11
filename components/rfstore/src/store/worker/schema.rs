@@ -3,28 +3,40 @@
 use std::{
     fmt,
     fmt::{Display, Formatter},
+    sync::Arc,
     time::Duration,
 };
 
 use kvengine::{
-    table::{columnar::SchemaFile, BoundedDataSet, OwnedInnerKey},
-    SchemaFileMeta, Shard, ShardMeta, STORAGE_CLASS_KEY,
+    dfs,
+    dfs::FileType,
+    ia::ia_auto_file::{IaAutoFile, TransitResult},
+    table::{columnar::SchemaFile, file::File, BoundedDataSet, OwnedInnerKey},
+    LoadTableLiteReq, SchemaFileMeta, Shard, ShardMeta, STORAGE_CLASS_KEY,
 };
 use kvproto::{metapb, metapb::Region};
 use schema::schema::StorageClassSpec;
 use tikv_util::{
-    codec::bytes::encode_bytes, debug, info, time::Instant, warn, worker::Runnable, Either,
+    codec::bytes::encode_bytes, debug, error, info, time::Instant, warn, worker::Runnable, Either,
 };
+use txn_types::TimeStamp;
 
 use crate::{
     store::{Callback, CasualMessage, PeerMsg, PeerTag, RegionIdVer, StoreMsg},
     RaftRouter,
 };
 
+const AUTO_IA_LOAD_TABLE_CONCURRENCY: usize = 4;
+
 pub enum SchemaTask {
     StorageClass {
         region: metapb::Region,
         schema_meta: SchemaFileMeta,
+    },
+    TransitStorageClass {
+        region: metapb::Region,
+        meta_seq: u64,
+        require_local_file: Vec<(Arc<IaAutoFile>, u32 /* level */)>,
     },
 }
 
@@ -39,6 +51,19 @@ impl Display for SchemaTask {
                     f,
                     "check schema of region {} schema_meta {:?}",
                     region.id, schema_meta
+                )
+            }
+            SchemaTask::TransitStorageClass {
+                ref region,
+                meta_seq,
+                ref require_local_file,
+            } => {
+                write!(
+                    f,
+                    "transit storage class of region {} meta_seq {} require_local_file {}",
+                    region.id,
+                    meta_seq,
+                    require_local_file.len()
                 )
             }
         }
@@ -59,6 +84,11 @@ impl Runnable for SchemaRunner {
                 region,
                 schema_meta,
             } => self.handle_storage_class(region, schema_meta),
+            SchemaTask::TransitStorageClass {
+                region,
+                meta_seq,
+                require_local_file,
+            } => self.handle_transit_storage_class(region, meta_seq, require_local_file),
         }
     }
 }
@@ -125,8 +155,14 @@ impl SchemaRunner {
             }
 
             if let Some(sc_spec) = expect_sc_spec {
+                let can_transit_to_other_sc = sc_spec.can_transit_to_other_sc();
                 if self.update_storage_class(tag, &shard, sc_spec, schema_version) {
                     shard.set_checked_schema_ver(schema_version);
+                    if can_transit_to_other_sc {
+                        // `update_storage_class` will reload the snap and set the files to target
+                        // storage class.
+                        shard.set_last_transit_storage_class_instant_to_now();
+                    }
                     info!("{} update shard storage class spec to {:?}", tag, shard.get_storage_class_spec(); "schema_version" => schema_version);
                 }
             } else {
@@ -137,6 +173,77 @@ impl SchemaRunner {
         } else {
             info!("{} handle storage class: skip, shard not found/match", tag;
                 "region" => ?region, "schema_meta" => ?schema_meta);
+        }
+    }
+
+    fn handle_transit_storage_class(
+        &self,
+        region: metapb::Region,
+        meta_seq: u64,
+        mut require_local_file: Vec<(Arc<IaAutoFile>, u32 /* level */)>,
+    ) {
+        let tag = self.peer_tag(&region);
+        let Ok(shard) = self
+            .kv
+            .get_shard_with_ver(region.get_id(), region.get_region_epoch().version)
+        else {
+            info!("{} transit storage class: skip, shard not found/match", tag; "region" => ?region);
+            return;
+        };
+
+        let cur_meta_seq = shard.get_meta_sequence();
+        if cur_meta_seq > meta_seq {
+            info!("{} transit storage class: skip, meta updated", tag;
+                "meta_seq" => meta_seq, "cur_meta_seq" => cur_meta_seq);
+            return;
+        }
+
+        let current_ts = TimeStamp::now().into_inner();
+        let req_tables = require_local_file
+            .iter()
+            .map(|(file, level)| LoadTableLiteReq {
+                fid: file.id(),
+                ftype: FileType::Sst,
+                flevel: *level,
+            })
+            .collect::<Vec<_>>();
+        let dfs_opts = dfs::Options::default().with_shard(shard.id, shard.ver);
+        let mut transited_to_sync = 0;
+        let mut transited_to_async = 0;
+        let res = self.kv.load_tables_lite(
+            req_tables,
+            dfs_opts,
+            AUTO_IA_LOAD_TABLE_CONCURRENCY,
+            !shard.is_active(),
+            |local_file| {
+                let pos = require_local_file
+                    .iter()
+                    .position(|(ia_auto_f, _)| ia_auto_f.id() == local_file.id());
+                if let Some(pos) = pos {
+                    let ia_auto_f = require_local_file.swap_remove(pos).0;
+                    match ia_auto_f.try_transit(Some(current_ts), Some(local_file), &self.kv) {
+                        TransitResult::NoNeed => {}
+                        TransitResult::TransitedToSync => transited_to_sync += 1,
+                        TransitResult::TransitedToAsync => transited_to_async += 1,
+                        TransitResult::RequireLocalFile => {
+                            debug_assert!(false); // Should not happen.
+                        }
+                    }
+                } else {
+                    debug_assert!(false); // Should not happen.
+                }
+            },
+        );
+        match res {
+            Ok(()) => {
+                info!("{} transit_sc", tag; "meta_seq" => meta_seq,
+                    "transited_to_sync" => transited_to_sync,
+                    "transited_to_async" => transited_to_async,
+                );
+            }
+            Err(err) => {
+                error!("{} transit_sc failed: {:?}", tag, err);
+            }
         }
     }
 

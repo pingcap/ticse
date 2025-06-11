@@ -1633,18 +1633,36 @@ impl<'a> PeerMsgHandler<'a> {
                 "schema_meta" => ?schema_meta, "schema_file" => ?schema_file_id);
             return;
         }
-        if shard_is_matched_with_meta(shard.as_ref(), shard_meta) {
-            debug!("{} check schema: skip, shard is up-to-date", tag);
-            return;
-        }
 
-        let task = SchemaTask::StorageClass {
-            region: self.region().clone(),
-            schema_meta: schema_meta.clone(),
+        if !shard_is_matched_with_meta(shard.as_ref(), shard_meta) {
+            let task = SchemaTask::StorageClass {
+                region: self.region().clone(),
+                schema_meta: schema_meta.clone(),
+            };
+            if let Err(e) = self.ctx.global.schema_scheduler.schedule(task) {
+                info!("{} check schema: schedule update sc task failed", tag; "err" => ?e, "schema_meta" => ?schema_meta);
+            }
+        } else if shard.should_try_storage_class_transition() {
+            let kv = &self.ctx.global.engines.kv;
+            if let Some((meta_seq, require_local_file)) = shard.try_transit_storage_class(kv) {
+                let task = SchemaTask::TransitStorageClass {
+                    region: self.region().clone(),
+                    meta_seq,
+                    require_local_file,
+                };
+                if let Err(e) = self.ctx.global.schema_scheduler.schedule(task) {
+                    info!("{} check schema: schedule transit sc task failed", tag; "err" => ?e);
+                } else {
+                    // To prevent concurrent transitions.
+                    shard.set_last_transit_storage_class_instant_to_now();
+                }
+            } else {
+                shard.set_last_transit_storage_class_instant_to_now();
+                info!("{} check schema: try transit storage class succeed", tag);
+            }
+        } else {
+            debug!("{} check schema: skip, shard is up-to-date", tag);
         };
-        if let Err(e) = self.ctx.global.schema_scheduler.schedule(task) {
-            info!("{} check schema: schedule task failed", tag; "err" => ?e, "schema_meta" => ?schema_meta);
-        }
     }
 
     fn on_check_leader(&mut self, shard_ver: u64, callback: Callback) {

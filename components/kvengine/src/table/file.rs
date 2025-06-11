@@ -19,7 +19,7 @@ use quick_cache::sync::GuardResult;
 use crate::{error::IoContext, ia::types::FileSegmentIdent, table::table};
 
 #[async_trait::async_trait]
-pub trait File: Sync + Send {
+pub trait File: std::any::Any + Sync + Send {
     // id returns the id of the file.
     fn id(&self) -> u64;
 
@@ -94,6 +94,8 @@ pub trait File: Sync + Send {
     fn get_segment_ident(&self, _offset: u64) -> table::Result<FileSegmentIdent> {
         unimplemented!()
     }
+
+    fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync>;
 }
 
 pub enum MmapData {
@@ -230,6 +232,10 @@ impl File for LocalFile {
         let mmap = guard.as_ref().unwrap().clone();
         Ok(MmapData::Local(mmap))
     }
+
+    fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+        self
+    }
 }
 
 #[derive(Clone)]
@@ -331,6 +337,10 @@ impl File for InMemFile {
 
     fn mmap(&self) -> table::Result<MmapData> {
         Ok(MmapData::InMem(self.data.clone()))
+    }
+
+    fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+        self
     }
 }
 

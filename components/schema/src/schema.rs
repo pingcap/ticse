@@ -558,6 +558,12 @@ impl StorageClassSpec {
         !self.default_tier.is_sync() || self.transit_rules.iter().any(|rule| !rule.tier.is_sync())
     }
 
+    pub fn can_transit_to_other_sc(&self) -> bool {
+        self.transit_rules
+            .iter()
+            .any(|rule| rule.tier != self.default_tier)
+    }
+
     pub fn require_exclusive_region(&self) -> bool {
         self.default_tier.require_exclusive_region()
             || self

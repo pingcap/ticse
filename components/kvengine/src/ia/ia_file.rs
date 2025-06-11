@@ -467,6 +467,10 @@ impl File for IaFile {
     fn get_segment_ident(&self, offset: u64) -> Result<FileSegmentIdent> {
         align_to_segment(self.id, &self.segment_offsets, offset, offset + 1)
     }
+
+    fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+        self
+    }
 }
 
 struct SegmentOffsetsBuilder {

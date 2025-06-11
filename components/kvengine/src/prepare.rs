@@ -336,7 +336,8 @@ impl EngineCore {
                     let permit = dfs_load_limiter.acquire_permit().await;
                     let res = match prepare_type {
                         FilePrepareType::Local => {
-                            let res = Self::load_remote_table(id, &fm, opts, fs.as_ref()).await;
+                            let res =
+                                Self::load_remote_table(id, fm.file_type, opts, fs.as_ref()).await;
                             res.map(|local_data| PreparedFileResult::Local { local_data })
                         }
                         FilePrepareType::Ia => {
@@ -385,7 +386,7 @@ impl EngineCore {
         &self,
         cs: &mut ChangeSet,
         use_direct_io: bool,
-        result_tx: &Receiver<Result<LoadRemoteResult>>,
+        result_rx: &Receiver<Result<LoadRemoteResult>>,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<()> {
         let LoadRemoteResult {
@@ -393,12 +394,19 @@ impl EngineCore {
             fm,
             prepared,
             permit,
-        } = result_tx.recv().unwrap()?;
+        } = result_rx.recv().unwrap()?;
         let file: Arc<dyn File> = match prepared {
             PreparedFileResult::Local {
                 local_data: local_file,
             } => self
-                .save_and_open_table(id, &fm, local_file, permit, use_direct_io)
+                .save_and_open_table(
+                    id,
+                    fm.file_type,
+                    fm.get_level(),
+                    local_file,
+                    permit,
+                    use_direct_io,
+                )
                 .map(|f| Arc::new(f) as _)?,
             PreparedFileResult::Ia {
                 table_meta_data: table_meta,
@@ -410,6 +418,76 @@ impl EngineCore {
                 .map(|f| Arc::new(f) as _)?,
         };
         cs.add_file(file.id(), file, &fm, self.cache.clone(), encryption_key)?;
+        Ok(())
+    }
+
+    pub fn load_tables_lite(
+        &self,
+        tables: Vec<LoadTableLiteReq>,
+        dfs_opts: dfs::Options,
+        concurrency: usize,
+        use_direct_io: bool,
+        mut cb: impl FnMut(Arc<dyn File>),
+    ) -> Result<()> {
+        fn recv_remote(
+            en: &EngineCore,
+            use_direct_io: bool,
+            result_rx: &Receiver<Result<LoadRemoteTableLiteResult>>,
+        ) -> Result<LocalFile> {
+            let LoadRemoteTableLiteResult {
+                req,
+                table_data,
+                permit,
+            } = result_rx.recv().unwrap()?;
+            let local_file = en.save_and_open_table(
+                req.fid,
+                req.ftype,
+                req.flevel,
+                table_data,
+                permit,
+                use_direct_io,
+            )?;
+            Ok(local_file)
+        }
+
+        let (result_tx, result_rx) = tikv_util::mpsc::bounded(tables.len().min(concurrency));
+        let runtime = self.fs.get_runtime().handle();
+        let mut join_set = tokio::task::JoinSet::new();
+        let mut msg_count = 0;
+        for req in tables {
+            if let Ok(local_file) = self.open_local_file(req.fid, req.ftype) {
+                cb(Arc::new(local_file));
+                continue;
+            }
+            let tx = result_tx.clone();
+            let fs = self.fs.clone();
+            let dfs_load_limiter = self.dfs_load_limiter.clone();
+            join_set.spawn_on(
+                async move {
+                    let permit = dfs_load_limiter.acquire_permit().await;
+                    let res = Self::load_remote_table(req.fid, req.ftype, dfs_opts, fs.as_ref())
+                        .await
+                        .map(|table_data| LoadRemoteTableLiteResult {
+                            req,
+                            table_data,
+                            permit,
+                        });
+                    let _ = tx.send(res);
+                },
+                runtime,
+            );
+            if msg_count < concurrency {
+                msg_count += 1;
+            } else {
+                let local_file = recv_remote(self, use_direct_io, &result_rx)?;
+                cb(Arc::new(local_file));
+            }
+        }
+
+        for _ in 0..msg_count {
+            let local_file = recv_remote(self, use_direct_io, &result_rx)?;
+            cb(Arc::new(local_file));
+        }
         Ok(())
     }
 
@@ -609,7 +687,7 @@ impl EngineCore {
         }
     }
 
-    fn open_local_file(&self, id: u64, file_type: FileType) -> Result<LocalFile> {
+    pub(crate) fn open_local_file(&self, id: u64, file_type: FileType) -> Result<LocalFile> {
         let path = self.local_file_path(id, file_type);
         self.open_local_file_with_file_path(id, Some(self.fd_cache.clone()), path)
     }
@@ -677,11 +755,11 @@ impl EngineCore {
 
     async fn load_remote_table(
         id: u64,
-        fm: &FileMeta,
+        ftype: FileType,
         opts: dfs::Options,
         fs: &dyn dfs::Dfs,
     ) -> Result<Bytes> {
-        fs.read_file(id, opts.with_type(fm.file_type))
+        fs.read_file(id, opts.with_type(ftype))
             .await
             .map_err(Into::into)
     }
@@ -689,20 +767,21 @@ impl EngineCore {
     fn save_and_open_table(
         &self,
         id: u64,
-        fm: &FileMeta,
+        ftype: FileType,
+        level: u32,
         data: Bytes,
         permit: DfsLoadLimiterPermit,
         use_direct_io: bool,
     ) -> Result<LocalFile> {
         let data_len = data.len();
-        self.write_local_file(id, data, use_direct_io, fm.file_type)?;
+        self.write_local_file(id, data, use_direct_io, ftype)?;
         drop(permit);
 
         ENGINE_LEVEL_WRITE_VEC
-            .with_label_values(&[&fm.get_level().to_string()])
+            .with_label_values(&[&level.to_string()])
             .inc_by(data_len as u64);
 
-        let file = self.open_local_file(id, fm.file_type)?;
+        let file = self.open_local_file(id, ftype)?;
         Ok(file)
     }
 
@@ -812,7 +891,7 @@ impl EngineCore {
         let elapsed = IaAutoFile::calc_elapsed(current_ts, max_ts);
         let target_sc = spec.target_storage_class(elapsed);
         let table_data = if target_sc.is_sync() {
-            Some(Self::load_remote_table(id, fm, opts, fs).await?)
+            Some(Self::load_remote_table(id, fm.file_type, opts, fs).await?)
         } else {
             None
         };
@@ -852,7 +931,14 @@ impl EngineCore {
         };
 
         let local_file: Option<Arc<dyn File>> = if let Some(local_data) = local_data {
-            let local_file = self.save_and_open_table(id, fm, local_data, permit, use_direct_io)?;
+            let local_file = self.save_and_open_table(
+                id,
+                fm.file_type,
+                fm.get_level(),
+                local_data,
+                permit,
+                use_direct_io,
+            )?;
             Some(Arc::new(local_file) as _)
         } else {
             drop(permit);
@@ -1045,5 +1131,18 @@ struct LoadRemoteResult {
     id: u64,
     fm: FileMeta,
     prepared: PreparedFileResult,
+    permit: DfsLoadLimiterPermit,
+}
+
+#[derive(Clone, Copy)]
+pub struct LoadTableLiteReq {
+    pub fid: u64,
+    pub ftype: FileType,
+    pub flevel: u32,
+}
+
+struct LoadRemoteTableLiteResult {
+    req: LoadTableLiteReq,
+    table_data: Bytes,
     permit: DfsLoadLimiterPermit,
 }

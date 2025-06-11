@@ -9,11 +9,13 @@ use schema::schema::{StorageClass, StorageClassSpec};
 use txn_types::{TimeStamp, TSO_PHYSICAL_SHIFT_BITS};
 
 use crate::{
+    dfs::FileType,
     ia::ia_file::IaFile,
     table::{
         file::{File, MmapData},
         Result,
     },
+    Engine,
 };
 
 #[derive(Clone)]
@@ -43,6 +45,16 @@ impl IaAutoFile {
         self.local_file.lock().clone()
     }
 
+    fn transit_to_async(&self) {
+        info!("{} transit to async", self.id());
+        self.local_file.lock().take();
+    }
+
+    fn transit_to_sync(&self, local_file: Arc<dyn File>) {
+        info!("{} transit to sync", self.id());
+        *self.local_file.lock() = Some(local_file);
+    }
+
     pub fn current_storage_class(&self) -> StorageClass {
         if self.local_file().is_some() {
             StorageClass::Standard
@@ -52,23 +64,57 @@ impl IaAutoFile {
     }
 
     pub fn target_storage_class(&self, current_ts: Option<u64>) -> StorageClass {
-        let current_ts = current_ts
-            .unwrap_or_else(|| TimeStamp::compose(TimeStamp::physical_now(), 0).into_inner());
+        let current_ts = current_ts.unwrap_or_else(|| TimeStamp::now().into_inner());
         let elapsed = Duration::from_millis(
             current_ts.saturating_sub(self.max_ts) >> TSO_PHYSICAL_SHIFT_BITS,
         );
         self.trans.target_storage_class(elapsed)
     }
 
-    pub async fn should_transit(&self, current_ts: Option<u64>) -> Option<StorageClass> {
+    pub fn should_transit(&self, current_ts: Option<u64>) -> Option<StorageClass> {
         let target = self.target_storage_class(current_ts);
         let curr = self.current_storage_class();
         (target != curr).then_some(target)
     }
 
+    pub fn try_transit(
+        &self,
+        current_ts: Option<u64>,
+        local_file: Option<Arc<dyn File>>,
+        en: &Engine,
+    ) -> TransitResult {
+        let Some(target) = self.should_transit(current_ts) else {
+            return TransitResult::NoNeed;
+        };
+
+        if target.is_sync() {
+            if let Some(local_file) = local_file {
+                self.transit_to_sync(local_file);
+                TransitResult::TransitedToSync
+            } else {
+                if let Ok(local_file) = en.open_local_file(self.id(), FileType::Sst) {
+                    self.transit_to_sync(Arc::new(local_file));
+                    TransitResult::TransitedToSync
+                } else {
+                    TransitResult::RequireLocalFile
+                }
+            }
+        } else {
+            self.transit_to_async();
+            TransitResult::TransitedToAsync
+        }
+    }
+
     pub fn calc_elapsed(current_ts: u64, max_ts: u64) -> Duration {
         Duration::from_millis(current_ts.saturating_sub(max_ts) >> TSO_PHYSICAL_SHIFT_BITS)
     }
+}
+
+pub enum TransitResult {
+    TransitedToSync,
+    TransitedToAsync,
+    NoNeed,
+    RequireLocalFile,
 }
 
 #[async_trait]
@@ -127,5 +173,9 @@ impl File for IaAutoFile {
 
     async fn mmap_async(&self) -> Result<MmapData> {
         self.ia_file.mmap_async().await
+    }
+
+    fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+        self
     }
 }
