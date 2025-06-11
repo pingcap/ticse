@@ -4561,7 +4561,6 @@ dependencies = [
  "moka",
  "nix 0.24.3",
  "num_cpus",
- "pd_client",
  "prometheus",
  "prometheus-static-metric",
  "proptest",

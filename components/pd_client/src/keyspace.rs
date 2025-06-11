@@ -2,6 +2,10 @@
 //
 // Keyspace mapping management for id <-> name
 // Responsible for fetching from PD, caching locally, and providing lookup APIs
+// Usage:
+// 1. Initialize the keyspace manager with `init_keyspace_manager`
+// 2. Use `to_keyspace_name` to convert keyspace id to keyspace name
+// 3. Use `to_keyspace_name_str` to convert keyspace id string to keyspace name
 
 #[cfg(test)]
 use std::sync::Mutex;
@@ -17,8 +21,9 @@ use std::{
 use lazy_static::lazy_static;
 use tikv_util::{box_err, warn};
 
-use crate::{PdClient, Result};
+use crate::{Error, PdClient, Result};
 
+// Used to ensure test isolation.
 #[cfg(test)]
 lazy_static! {
     static ref TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -141,9 +146,9 @@ pub fn init_keyspace_manager(pd_client: Arc<dyn PdClient>) -> Result<()> {
     Ok(())
 }
 
-/// Get keyspace name by id.
+/// Convert keyspace id to keyspace name.
 /// This is the main public interface for looking up keyspace names.
-pub fn get_keyspace_name(keyspace_id: u32) -> Result<String> {
+pub fn to_keyspace_name(keyspace_id: u32) -> Result<String> {
     let manager = KEYSPACE_MANAGER.read().unwrap();
     match &*manager {
         Some(m) => {
@@ -153,6 +158,15 @@ pub fn get_keyspace_name(keyspace_id: u32) -> Result<String> {
         }
         None => Err(box_err!("keyspace manager not initialized")),
     }
+}
+
+/// Convert keyspace id string to keyspace name.
+/// This is useful for parsing keyspace id from string format (e.g., "123").
+pub fn to_keyspace_name_str(keyspace_id_str: &str) -> Result<String> {
+    let keyspace_id = keyspace_id_str
+        .parse::<u32>()
+        .map_err(|e| Error::Other(box_err!("invalid keyspace id: {}", e)))?;
+    to_keyspace_name(keyspace_id)
 }
 
 /// Reset all global state to ensure test isolation. This is necessary because:
@@ -268,12 +282,11 @@ mod tests {
         ];
         let mock_client = Arc::new(MockPdClient::new(keyspaces, false, false));
 
-        // Initialize manager
         init_keyspace_manager(mock_client.clone()).unwrap();
 
         // Test get_keyspace_name
-        assert_eq!(get_keyspace_name(1).unwrap(), "test1");
-        assert_eq!(get_keyspace_name(2).unwrap(), "test2");
+        assert_eq!(to_keyspace_name(1).unwrap(), "test1");
+        assert_eq!(to_keyspace_name(2).unwrap(), "test2");
 
         // Verify only one call to get_all_keyspaces was made
         assert_eq!(mock_client.get_call_count(), 1);
@@ -290,12 +303,11 @@ mod tests {
         ];
         let mock_client = Arc::new(MockPdClient::new(keyspaces, false, false));
 
-        // Initialize manager
         init_keyspace_manager(mock_client.clone()).unwrap();
 
         // First call should hit cache
-        assert_eq!(get_keyspace_name(1).unwrap(), "test1");
-        assert_eq!(get_keyspace_name(1).unwrap(), "test1");
+        assert_eq!(to_keyspace_name(1).unwrap(), "test1");
+        assert_eq!(to_keyspace_name(1).unwrap(), "test1");
     }
 
     #[test]
@@ -309,18 +321,17 @@ mod tests {
         ];
         let mock_client = Arc::new(MockPdClient::new(keyspaces, false, false));
 
-        // Initialize manager
         init_keyspace_manager(mock_client.clone()).unwrap();
 
         // Test unknown keyspace
-        assert_eq!(get_keyspace_name(2).unwrap(), "unknown-for-id:2");
+        assert_eq!(to_keyspace_name(2).unwrap(), "unknown-for-id:2");
         // Wait for background fetch task to complete
         std::thread::sleep(std::time::Duration::from_millis(100));
-        assert_eq!(get_keyspace_name(2).unwrap(), "unknown-for-id:2");
-        assert_eq!(get_keyspace_name(4).unwrap(), "unknown-for-id:4");
+        assert_eq!(to_keyspace_name(2).unwrap(), "unknown-for-id:2");
+        assert_eq!(to_keyspace_name(4).unwrap(), "unknown-for-id:4");
         // Wait for background fetch task to complete
         std::thread::sleep(std::time::Duration::from_millis(100));
-        assert_eq!(get_keyspace_name(4).unwrap(), "unknown-for-id:4");
+        assert_eq!(to_keyspace_name(4).unwrap(), "unknown-for-id:4");
     }
 
     #[test]
@@ -334,17 +345,16 @@ mod tests {
         ];
         let mock_client = Arc::new(MockPdClient::new(keyspaces, true, false));
 
-        // Initialize manager
         init_keyspace_manager(mock_client.clone()).unwrap();
 
         // First lookup should return unknown-for-id
-        assert_eq!(get_keyspace_name(1).unwrap(), "unknown-for-id:1");
+        assert_eq!(to_keyspace_name(1).unwrap(), "unknown-for-id:1");
 
         // Wait a bit for background task to complete
         std::thread::sleep(std::time::Duration::from_millis(200));
 
         // Second lookup should return the actual name
-        assert_eq!(get_keyspace_name(1).unwrap(), "test1");
+        assert_eq!(to_keyspace_name(1).unwrap(), "test1");
 
         // Verify that get_all_keyspaces was called twice: first for preload, then for
         // fetch specific keyspace
@@ -362,12 +372,11 @@ mod tests {
         ];
         let mock_client = Arc::new(MockPdClient::new(keyspaces, false, true));
 
-        // Initialize manager
         init_keyspace_manager(mock_client.clone()).unwrap();
 
         // Spawn multiple threads to request the same unknown keyspace
         let handles: Vec<_> = (0..10)
-            .map(|_| std::thread::spawn(move || get_keyspace_name(999).unwrap()))
+            .map(|_| std::thread::spawn(move || to_keyspace_name(999).unwrap()))
             .collect();
 
         // Wait for all threads to complete
@@ -380,5 +389,32 @@ mod tests {
         // Verify that get_all_keyspaces was called only three times: first for preload,
         // then for fetch specific keyspace
         assert_eq!(mock_client.get_call_count(), 2);
+    }
+
+    #[test]
+    fn test_to_keyspace_name_str() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        reset_global_state_for_test_isolation();
+
+        let keyspaces = vec![
+            create_test_keyspace(1, "test1"),
+            create_test_keyspace(2, "test2"),
+        ];
+        let mock_client = Arc::new(MockPdClient::new(keyspaces, false, false));
+
+        init_keyspace_manager(mock_client.clone()).unwrap();
+
+        // Test valid keyspace id strings
+        assert_eq!(to_keyspace_name_str("1").unwrap(), "test1");
+        assert_eq!(to_keyspace_name_str("2").unwrap(), "test2");
+
+        // Test invalid keyspace id strings
+        assert!(to_keyspace_name_str("abc").is_err());
+        assert!(to_keyspace_name_str("").is_err());
+        assert!(to_keyspace_name_str("-1").is_err());
+        assert!(to_keyspace_name_str("999999999999999999999999").is_err());
+
+        // Test unknown keyspace id
+        assert_eq!(to_keyspace_name_str("999").unwrap(), "unknown-for-id:999");
     }
 }
