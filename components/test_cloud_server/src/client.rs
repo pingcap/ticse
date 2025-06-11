@@ -440,6 +440,8 @@ impl ClusterClient {
             &mut txn,
         )?;
 
+        fail::fail_point!("client::before_kv_commit");
+
         let commit_ts = match options.commit_action {
             CommitAction::NoCommit => {
                 return Ok(start_ts);
