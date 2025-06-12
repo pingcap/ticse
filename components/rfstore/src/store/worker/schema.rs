@@ -208,8 +208,8 @@ impl SchemaRunner {
             })
             .collect::<Vec<_>>();
         let dfs_opts = dfs::Options::default().with_shard(shard.id, shard.ver);
-        let mut transited_to_sync = 0;
-        let mut transited_to_async = 0;
+        let mut transited_to_local = 0;
+        let mut transited_to_ia = 0;
         let res = self.kv.load_tables_lite(
             req_tables,
             dfs_opts,
@@ -223,8 +223,8 @@ impl SchemaRunner {
                     let ia_auto_f = require_local_file.swap_remove(pos).0;
                     match ia_auto_f.try_transit(Some(current_ts), Some(local_file), &self.kv) {
                         TransitResult::NoNeed => {}
-                        TransitResult::TransitedToSync => transited_to_sync += 1,
-                        TransitResult::TransitedToAsync => transited_to_async += 1,
+                        TransitResult::TransitedToLocal => transited_to_local += 1,
+                        TransitResult::TransitedToIa => transited_to_ia += 1,
                         TransitResult::RequireLocalFile => {
                             debug_assert!(false); // Should not happen.
                         }
@@ -237,8 +237,8 @@ impl SchemaRunner {
         match res {
             Ok(()) => {
                 info!("{} transit_sc", tag; "meta_seq" => meta_seq,
-                    "transited_to_sync" => transited_to_sync,
-                    "transited_to_async" => transited_to_async,
+                    "transited_to_local" => transited_to_local,
+                    "transited_to_ia" => transited_to_ia,
                 );
             }
             Err(err) => {

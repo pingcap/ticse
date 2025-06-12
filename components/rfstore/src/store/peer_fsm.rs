@@ -1298,7 +1298,7 @@ impl<'a> PeerMsgHandler<'a> {
         shard: &Shard,
         region_split_size: u64,
     ) {
-        if shard.get_storage_class_spec().can_be_async() {
+        if shard.get_storage_class_spec().can_be_ia() {
             // Adjust region size to prevent merge when the region is on the boundary of
             // table.
             if is_table_boundary_key(shard.inner_start())

@@ -374,6 +374,11 @@ impl StorageClass {
     }
 
     #[inline]
+    pub fn is_ia(&self) -> bool {
+        matches!(self, Self::Ia)
+    }
+
+    #[inline]
     pub fn is_sync(&self) -> bool {
         matches!(self, Self::Unspecified | Self::Standard)
     }
@@ -549,13 +554,17 @@ impl StorageClassSpec {
                 .any(|rule| rule.tier.is_specified())
     }
 
-    pub fn must_be_async(&self) -> bool {
-        !self.default_tier.is_sync() && self.transit_rules.iter().all(|rule| !rule.tier.is_sync())
+    pub fn must_be_ia(&self) -> bool {
+        self.default_tier.is_ia() && self.transit_rules.iter().all(|rule| rule.tier.is_ia())
     }
 
-    // Note: Include the conditions that `must_be_async()` is true.
-    pub fn can_be_async(&self) -> bool {
-        !self.default_tier.is_sync() || self.transit_rules.iter().any(|rule| !rule.tier.is_sync())
+    // Note: Include the conditions that `must_be_ia()` is true.
+    pub fn can_be_ia(&self) -> bool {
+        self.default_tier.is_ia() || self.transit_rules.iter().any(|rule| !rule.tier.is_ia())
+    }
+
+    pub fn is_auto_ia(&self) -> bool {
+        self.can_be_ia() && !self.must_be_ia()
     }
 
     pub fn can_transit_to_other_sc(&self) -> bool {

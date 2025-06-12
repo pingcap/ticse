@@ -852,17 +852,16 @@ impl EngineCore {
         )?;
         let elapsed = IaAutoFile::calc_elapsed(current_ts, max_ts);
         let target_sc = trans.target_storage_class(elapsed);
-        if target_sc.is_sync() {
-            if let Ok(local_file) = self.open_local_file(id, fm.file_type) {
-                let auto_ia_file =
-                    IaAutoFile::new(ia_file, Some(Arc::new(local_file)), max_ts, trans.clone());
-                return Ok((Some(auto_ia_file), None));
-            }
-        } else {
+        Ok(if target_sc.is_ia() {
             let auto_ia_file = IaAutoFile::new(ia_file, None, max_ts, trans.clone());
-            return Ok((Some(auto_ia_file), None));
-        }
-        Ok((None, Some(ia_file.table_meta_file().clone())))
+            (Some(auto_ia_file), None)
+        } else if let Ok(local_file) = self.open_local_file(id, fm.file_type) {
+            let auto_ia_file =
+                IaAutoFile::new(ia_file, Some(Arc::new(local_file)), max_ts, trans.clone());
+            (Some(auto_ia_file), None)
+        } else {
+            (None, Some(ia_file.table_meta_file().clone()))
+        })
     }
 
     async fn load_remote_auto_ia_file(
@@ -890,10 +889,10 @@ impl EngineCore {
         )?;
         let elapsed = IaAutoFile::calc_elapsed(current_ts, max_ts);
         let target_sc = spec.target_storage_class(elapsed);
-        let table_data = if target_sc.is_sync() {
-            Some(Self::load_remote_table(id, fm.file_type, opts, fs).await?)
-        } else {
+        let table_data = if target_sc.is_ia() {
             None
+        } else {
+            Some(Self::load_remote_table(id, fm.file_type, opts, fs).await?)
         };
         Ok(PreparedFileResult::AutoIa {
             table_meta_file,
@@ -1079,9 +1078,9 @@ pub enum FilePrepareType {
 
 impl FilePrepareType {
     fn from_storage_class_spec(sc_spec: StorageClassSpec) -> Self {
-        if sc_spec.must_be_async() {
+        if sc_spec.must_be_ia() {
             Self::Ia
-        } else if sc_spec.can_be_async() {
+        } else if sc_spec.can_be_ia() {
             Self::AutoIa(sc_spec)
         } else {
             Self::Local

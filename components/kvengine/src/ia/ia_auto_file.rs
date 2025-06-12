@@ -45,13 +45,13 @@ impl IaAutoFile {
         self.local_file.lock().clone()
     }
 
-    fn transit_to_async(&self) {
-        info!("{} transit to async", self.id());
+    fn transit_to_ia(&self) {
+        info!("{} transit to IA", self.id());
         self.local_file.lock().take();
     }
 
-    fn transit_to_sync(&self, local_file: Arc<dyn File>) {
-        info!("{} transit to sync", self.id());
+    fn transit_to_local(&self, local_file: Arc<dyn File>) {
+        info!("{} transit to local", self.id());
         *self.local_file.lock() = Some(local_file);
     }
 
@@ -79,20 +79,20 @@ impl IaAutoFile {
             return TransitResult::NoNeed;
         };
 
-        if target.is_sync() {
+        if target.is_ia() {
+            self.transit_to_ia();
+            TransitResult::TransitedToIa
+        } else {
             if let Some(local_file) = local_file.or_else(|| {
                 en.open_local_file(self.id(), FileType::Sst)
                     .map(|f| Arc::new(f) as _)
                     .ok()
             }) {
-                self.transit_to_sync(local_file);
-                TransitResult::TransitedToSync
+                self.transit_to_local(local_file);
+                TransitResult::TransitedToLocal
             } else {
                 TransitResult::RequireLocalFile
             }
-        } else {
-            self.transit_to_async();
-            TransitResult::TransitedToAsync
         }
     }
 
@@ -102,8 +102,8 @@ impl IaAutoFile {
 }
 
 pub enum TransitResult {
-    TransitedToSync,
-    TransitedToAsync,
+    TransitedToLocal,
+    TransitedToIa,
     NoNeed,
     RequireLocalFile,
 }
@@ -168,7 +168,7 @@ impl File for IaAutoFile {
 
     fn storage_class(&self) -> StorageClass {
         if self.local_file().is_some() {
-            StorageClass::Standard
+            StorageClass::Unspecified
         } else {
             StorageClass::Ia
         }

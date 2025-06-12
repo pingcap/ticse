@@ -237,7 +237,7 @@ impl File for LocalFile {
     }
 
     fn storage_class(&self) -> StorageClass {
-        StorageClass::Standard
+        StorageClass::Unspecified
     }
 
     fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
@@ -347,7 +347,7 @@ impl File for InMemFile {
     }
 
     fn storage_class(&self) -> StorageClass {
-        StorageClass::Standard
+        StorageClass::Unspecified
     }
 
     fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {

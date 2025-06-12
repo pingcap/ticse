@@ -1582,8 +1582,8 @@ impl Shard {
         let data = self.get_data();
         let meta_seq = self.get_meta_sequence();
 
-        let mut transited_to_sync = 0;
-        let mut transited_to_async = 0;
+        let mut transited_to_local = 0;
+        let mut transited_to_ia = 0;
         let mut require_local_file = vec![];
 
         let current_ts = TimeStamp::now().into_inner();
@@ -1598,8 +1598,8 @@ impl Shard {
 
                 match auto_file.try_transit(Some(current_ts), None, en) {
                     TransitResult::NoNeed => {}
-                    TransitResult::TransitedToSync => transited_to_sync += 1,
-                    TransitResult::TransitedToAsync => transited_to_async += 1,
+                    TransitResult::TransitedToLocal => transited_to_local += 1,
+                    TransitResult::TransitedToIa => transited_to_ia += 1,
                     TransitResult::RequireLocalFile => {
                         require_local_file.push((auto_file, level.level as u32));
                     }
@@ -1607,11 +1607,11 @@ impl Shard {
             }
         }
 
-        if transited_to_sync > 0 || transited_to_async > 0 || !require_local_file.is_empty() {
+        if transited_to_local > 0 || transited_to_ia > 0 || !require_local_file.is_empty() {
             info!(
                 "{} try_transit_sc", tag;
-                "transited_to_sync" => transited_to_sync,
-                "transited_to_async" => transited_to_async,
+                "transited_to_local" => transited_to_local,
+                "transited_to_ia" => transited_to_ia,
                 "require_local_file" => require_local_file.len(),
             );
         }
