@@ -11,6 +11,7 @@ use txn_types::{TimeStamp, TSO_PHYSICAL_SHIFT_BITS};
 use crate::{
     dfs::FileType,
     ia::ia_file::IaFile,
+    metrics::ENGINE_IA_TRANSITION_COUNTER,
     table::{
         file::{File, MmapData},
         Result,
@@ -174,5 +175,18 @@ impl File for IaAutoFile {
 
     fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
         self
+    }
+}
+
+pub fn report_transitions(transited_to_local: usize, transited_to_ia: usize) {
+    if transited_to_local > 0 {
+        ENGINE_IA_TRANSITION_COUNTER
+            .with_label_values(&["to_local"])
+            .inc_by(transited_to_local as u64);
+    }
+    if transited_to_ia > 0 {
+        ENGINE_IA_TRANSITION_COUNTER
+            .with_label_values(&["to_ia"])
+            .inc_by(transited_to_ia as u64);
     }
 }

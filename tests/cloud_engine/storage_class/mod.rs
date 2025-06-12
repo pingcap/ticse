@@ -5,6 +5,7 @@ use std::{collections::HashMap, sync::Mutex, time::Duration};
 use bytes::Bytes;
 use kvengine::{
     self,
+    metrics::ENGINE_IA_TRANSITION_COUNTER,
     table::{sstable::BlockCacheType, BoundedDataSet, DataBound},
     table_id::encode_table_prefix_key,
     STORAGE_CLASS_KEY,
@@ -14,7 +15,7 @@ use pd_client::PdClient;
 use rstest::rstest;
 use schema::{
     generate_storage_class_schema_data_for_test,
-    schema::{StorageClass, StorageClassSpec},
+    schema::{StorageClass, StorageClassSpec, StorageClassTransitRule},
 };
 use test_cloud_server::{
     client::ClusterClient,
@@ -227,6 +228,55 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
         },
         10,
         || "failed to reload local file or remove storage class property".to_string(),
+    );
+    client.verify_data_with_ref_store();
+
+    // Change to auto IA
+    let transited_to_ia_origin = ENGINE_IA_TRANSITION_COUNTER
+        .with_label_values(&["to_ia"])
+        .get();
+    let sc_spec_auto = StorageClassSpec {
+        default_tier: StorageClass::Unspecified,
+        transit_rules: vec![StorageClassTransitRule {
+            tier: StorageClass::Ia,
+            transit_after: Duration::from_secs(3),
+        }],
+    };
+    update_schema(&mut client, sc_spec_auto.clone());
+    must_wait(
+        || {
+            let all_id_vers = kvengine.get_all_shard_id_vers();
+            for id_ver in all_id_vers {
+                if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                    if shard.get_schema_file().is_some()
+                        && shard.storage_class_spec_equals(&sc_spec_auto)
+                    {
+                        assert!(table_bound.contains_bound(shard.range.data_bound()));
+                        return true;
+                    }
+                }
+            }
+            false
+        },
+        10,
+        || "failed to update schema to auto IA".to_string(),
+    );
+    client.verify_data_with_ref_store();
+
+    client.put_kv(
+        400..500,
+        |i: usize| gen_row_key(keyspace_id, backend_table_id, i),
+        |i: usize| gen_row_val(&ctx, i),
+    );
+    must_wait(
+        || {
+            let transited_to_ia = ENGINE_IA_TRANSITION_COUNTER
+                .with_label_values(&["to_ia"])
+                .get();
+            transited_to_ia > transited_to_ia_origin
+        },
+        10,
+        || "wait for transited to IA timeout".to_string(),
     );
     client.verify_data_with_ref_store();
 

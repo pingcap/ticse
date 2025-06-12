@@ -27,7 +27,7 @@ use txn_types::TimeStamp;
 use crate::{
     context::{IaCtx, PrepareType, SnapCtx},
     ia::{
-        ia_auto_file::{IaAutoFile, TransitResult},
+        ia_auto_file::{report_transitions, IaAutoFile, TransitResult},
         ia_file::IaFile,
         types::FileSegmentIdent,
     },
@@ -1619,6 +1619,7 @@ impl Shard {
                 "transited_to_ia" => transited_to_ia,
                 "require_local_file" => require_local_file.len(),
             );
+            report_transitions(transited_to_local, transited_to_ia);
         }
 
         (!require_local_file.is_empty()).then_some((meta_seq, require_local_file))

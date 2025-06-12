@@ -560,7 +560,7 @@ impl StorageClassSpec {
 
     // Note: Include the conditions that `must_be_ia()` is true.
     pub fn can_be_ia(&self) -> bool {
-        self.default_tier.is_ia() || self.transit_rules.iter().any(|rule| !rule.tier.is_ia())
+        self.default_tier.is_ia() || self.transit_rules.iter().any(|rule| rule.tier.is_ia())
     }
 
     pub fn is_auto_ia(&self) -> bool {

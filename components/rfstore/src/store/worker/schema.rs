@@ -10,7 +10,7 @@ use std::{
 use kvengine::{
     dfs,
     dfs::FileType,
-    ia::ia_auto_file::{IaAutoFile, TransitResult},
+    ia::ia_auto_file::{report_transitions, IaAutoFile, TransitResult},
     table::{columnar::SchemaFile, file::File, BoundedDataSet, OwnedInnerKey},
     LoadTableLiteReq, SchemaFileMeta, Shard, ShardMeta, STORAGE_CLASS_KEY,
 };
@@ -240,6 +240,7 @@ impl SchemaRunner {
                     "transited_to_local" => transited_to_local,
                     "transited_to_ia" => transited_to_ia,
                 );
+                report_transitions(transited_to_local, transited_to_ia);
             }
             Err(err) => {
                 error!("{} transit_sc failed: {:?}", tag, err);

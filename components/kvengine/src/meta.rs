@@ -370,15 +370,7 @@ impl ShardMeta {
                         .marshal(),
                 );
             } else if cs.get_property_key() == STORAGE_CLASS_KEY {
-                let sc_spec = StorageClassSpec::unmarshal(Some(cs.get_property_value()));
-                // If the storage class of the cs is unspecified, do not set the storage class
-                // property to the shard meta.
-                if sc_spec.is_specified() {
-                    self.properties
-                        .set(cs.get_property_key(), cs.get_property_value());
-                } else {
-                    self.properties.remove(cs.get_property_key());
-                }
+                self.apply_update_storage_class(cs);
             } else {
                 self.properties
                     .set(cs.get_property_key(), cs.get_property_value());
@@ -1409,6 +1401,19 @@ impl ShardMeta {
 
     pub fn get_storage_class_spec(&self) -> StorageClassSpec {
         StorageClassSpec::unmarshal(self.get_property(STORAGE_CLASS_KEY).as_deref())
+    }
+
+    fn apply_update_storage_class(&self, cs: &pb::ChangeSet) {
+        debug_assert_eq!(cs.get_property_key(), STORAGE_CLASS_KEY);
+        let sc_spec = StorageClassSpec::unmarshal(Some(cs.get_property_value()));
+        if sc_spec.is_specified() {
+            debug!("{} set storage class spec", self.tag(); "spec" => ?sc_spec);
+            self.properties
+                .set(cs.get_property_key(), cs.get_property_value());
+        } else {
+            debug!("{} clear storage class spec", self.tag());
+            self.properties.remove(cs.get_property_key());
+        }
     }
 }
 
