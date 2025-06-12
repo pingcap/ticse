@@ -234,9 +234,9 @@ unportable_release:
 
 # An optimized build with jepsen-debug feature enabled for detailed logging
 # during testing and debugging scenarios.
-build-jepsen-debug: export TIKV_PROFILE=release
+release-jepsen-debug: export TIKV_PROFILE=release
 ifeq ($(TIKV_FRAME_POINTER),1)
-build-jepsen-debug:
+release-jepsen-debug:
 	rustup component add rust-src
 	cargo build --release --no-default-features --features "${ENABLE_FEATURES} jepsen-debug" \
 		-Z build-std=core,std,alloc,proc_macro,test \
@@ -244,7 +244,7 @@ build-jepsen-debug:
 		--target "${TIKV_BUILD_RUSTC_TARGET}" \
 		--out-dir "${CARGO_TARGET_DIR}/release"
 else
-build-jepsen-debug:
+release-jepsen-debug:
 	cargo build --release --no-default-features --features "${ENABLE_FEATURES} jepsen-debug"
 endif
 
