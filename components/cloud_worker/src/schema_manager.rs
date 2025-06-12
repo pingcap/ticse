@@ -1414,17 +1414,10 @@ mod tests {
         },
         ShardStatsLite,
     };
-    use schema::schema::StorageClassSpec;
+    use schema::schema::{StorageClassSpec, StorageClassTransitRule};
     use tikv_util::info;
 
-    use super::{
-        read_schema_file_from_local, write_meta_file_to_local, write_schema_file_to_local,
-        META_FILE_NAME,
-    };
-    use crate::{
-        schema_manager::{find_latest_schema_file, MetaFile},
-        SchemaManager,
-    };
+    use super::*;
 
     #[test]
     fn test_find_latest_schema_file() {
@@ -1560,5 +1553,72 @@ mod tests {
         let shard_stats = make_shard_stats(3, vec![120, 0, 0, 3, 3], vec![120, 0, 0, 4]);
         SchemaManager::update_keyspace_stats(&mut keyspace_stats, shard_stats);
         assert_eq!(keyspace_stats.len(), 3);
+    }
+
+    #[test]
+    fn test_update_table_infos_by_keyspace_config() {
+        let mut table_infos = vec![
+            TableInfo {
+                storage_class_tier: None,
+                ..Default::default()
+            },
+            TableInfo {
+                storage_class_tier: Some("IA".to_string()),
+                ..Default::default()
+            },
+            TableInfo {
+                storage_class_tier: Some("IA".to_string()),
+                storage_class_transitions: Some(vec![StorageClassTransitionInfo {
+                    tier: "STANDARD".to_string(),
+                    after_days: 2,
+                    after_seconds: 2,
+                }]),
+                ..Default::default()
+            },
+        ];
+        let table_infos_origin = table_infos.clone();
+        let per_keyspace_configs = vec![PerKeyspaceConfig {
+            keyspace: 42,
+            auto_ia: ReadableDuration::days(1),
+        }];
+
+        // Keyspace not match.
+        update_table_infos_by_keyspace_config(1, &mut table_infos, &per_keyspace_configs);
+        for (i, ti) in table_infos.iter().enumerate() {
+            assert_eq!(
+                ti.storage_class_tier,
+                table_infos_origin[i].storage_class_tier
+            );
+            assert_eq!(
+                ti.storage_class_transitions,
+                table_infos_origin[i].storage_class_transitions
+            );
+        }
+
+        update_table_infos_by_keyspace_config(42, &mut table_infos, &per_keyspace_configs);
+        let expected = vec![
+            StorageClassSpec::default(),
+            StorageClassSpec {
+                default_tier: StorageClass::Unspecified,
+                transit_rules: vec![StorageClassTransitRule {
+                    tier: StorageClass::Ia,
+                    transit_after: Duration::from_secs(86400), // 1 day
+                }],
+            },
+            StorageClassSpec {
+                default_tier: StorageClass::Ia,
+                transit_rules: vec![StorageClassTransitRule {
+                    tier: StorageClass::Unspecified,
+                    transit_after: Duration::from_secs(86400 * 2 + 2), // 2 day + 2 secs
+                }],
+            },
+        ];
+        for (i, ti) in table_infos.iter().enumerate() {
+            let spec = StorageClassSpec::from_tidb(
+                ti.storage_class_tier.as_deref(),
+                ti.storage_class_transitions.as_deref(),
+            );
+            assert_eq!(spec, expected[i]);
+        }
     }
 }

@@ -43,7 +43,7 @@ pub struct CiStr {
     pub l: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct StorageClassTransitionInfo {
     pub tier: String,
     pub after_days: u32,

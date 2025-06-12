@@ -18,10 +18,9 @@ use crate::{
     Engine,
 };
 
-#[derive(Clone)]
 pub struct IaAutoFile {
     pub(crate) ia_file: IaFile,
-    pub(crate) local_file: Arc<Mutex<Option<Arc<dyn File>>>>,
+    pub(crate) local_file: Mutex<Option<Arc<dyn File>>>,
     max_ts: u64,
     trans: StorageClassSpec,
 }
@@ -35,7 +34,7 @@ impl IaAutoFile {
     ) -> Self {
         Self {
             ia_file,
-            local_file: Arc::new(Mutex::new(local_file)),
+            local_file: Mutex::new(local_file),
             max_ts,
             trans,
         }
@@ -57,9 +56,7 @@ impl IaAutoFile {
 
     pub fn target_storage_class(&self, current_ts: Option<u64>) -> StorageClass {
         let current_ts = current_ts.unwrap_or_else(|| TimeStamp::now().into_inner());
-        let elapsed = Duration::from_millis(
-            current_ts.saturating_sub(self.max_ts) >> TSO_PHYSICAL_SHIFT_BITS,
-        );
+        let elapsed = Self::calc_elapsed(current_ts, self.max_ts);
         self.trans.target_storage_class(elapsed)
     }
 
