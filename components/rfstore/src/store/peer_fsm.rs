@@ -2042,11 +2042,6 @@ impl<'a> PeerMsgHandler<'a> {
                     let mut shard_meta = store.shard_meta.take().unwrap();
                     shard_meta.data_sequence = to_truncate_idx;
                     shard_meta.set_property(TERM_KEY, &term.to_le_bytes());
-                    info!(
-                        "{} on_raft_log_gc_tick, shard_meta: {:?}",
-                        self.peer.tag(),
-                        shard_meta.to_change_set()
-                    );
                     if self.ctx.cfg.enable_kv_engine_meta_diff {
                         let cs = shard_meta.new_snapshot_pb_for_tick();
                         write_engine_meta_diff(
