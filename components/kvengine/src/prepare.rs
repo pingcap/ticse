@@ -79,7 +79,7 @@ impl EngineCore {
                 for bt in comp.get_blob_tables() {
                     ids.insert(bt.get_id(), FileMeta::from_blob_table(bt));
                 }
-            } else if comp.level == 0 && shard_use_ia {
+            } else if comp.level == 0 && (shard_use_ia || self.opts.ia.force_ia) {
                 for tbl in &comp.table_creates {
                     ids.insert(tbl.id, FileMeta::from_table(tbl));
                 }
@@ -290,7 +290,8 @@ impl EngineCore {
         let mut msg_count = 0;
         for (&id, fm) in ids {
             let fs = self.fs.clone();
-            let use_ia_file = self.ia_ctx.is_enabled() && fm.use_ia(shard_use_ia);
+            let use_ia_file =
+                self.ia_ctx.is_enabled() && fm.use_ia(shard_use_ia || self.opts.ia.force_ia);
 
             // Try open local file first.
             let file = if !use_ia_file {
