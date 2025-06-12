@@ -80,17 +80,15 @@ impl IaAutoFile {
         if target.is_ia() {
             self.transit_to_ia();
             TransitResult::TransitedToIa
+        } else if let Some(local_file) = local_file.or_else(|| {
+            en.open_local_file(self.id(), FileType::Sst)
+                .map(|f| Arc::new(f) as _)
+                .ok()
+        }) {
+            self.transit_to_local(local_file);
+            TransitResult::TransitedToLocal
         } else {
-            if let Some(local_file) = local_file.or_else(|| {
-                en.open_local_file(self.id(), FileType::Sst)
-                    .map(|f| Arc::new(f) as _)
-                    .ok()
-            }) {
-                self.transit_to_local(local_file);
-                TransitResult::TransitedToLocal
-            } else {
-                TransitResult::RequireLocalFile
-            }
+            TransitResult::RequireLocalFile
         }
     }
 

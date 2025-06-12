@@ -795,7 +795,7 @@ impl super::Shard {
         &self,
         sc_spec: &StorageClassSpec,
         l: &LevelHandler,
-        shard_bound: DataBound,
+        shard_bound: DataBound<'_>,
         level_stats: &mut LevelStats,
     ) {
         if sc_spec.must_be_ia() {
