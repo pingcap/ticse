@@ -301,7 +301,14 @@ impl EngineCore {
                 self.try_open_local_meta_file(tag, id, fm, use_direct_io)?
             };
             if let Some(file) = file {
-                cs.add_file(id, file, fm, self.cache.clone(), encryption_key.clone())?;
+                cs.add_file(
+                    id,
+                    file,
+                    fm,
+                    self.cache.clone(),
+                    None,
+                    encryption_key.clone(),
+                )?;
                 continue;
             }
 
@@ -360,7 +367,14 @@ impl EngineCore {
         } else {
             self.save_and_open_ia_file(id, &fm, data, permit, use_direct_io)?
         };
-        cs.add_file(file.id(), file, &fm, self.cache.clone(), encryption_key)?;
+        cs.add_file(
+            file.id(),
+            file,
+            &fm,
+            self.cache.clone(),
+            None,
+            encryption_key,
+        )?;
         Ok(())
     }
 
