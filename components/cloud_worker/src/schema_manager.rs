@@ -468,6 +468,12 @@ impl SchemaManager {
         {
             return;
         }
+        // Skip the empty keyspace or tombstone keyspace.
+        if is_whole_keyspace_range(&shard_stats.start, &shard_stats.end)
+            && shard_stats.total_size == 0
+        {
+            return;
+        }
         keyspace_stats
             .entry(keyspace_id)
             .or_default()
@@ -512,6 +518,15 @@ impl SchemaManager {
                 keyspace_id,
                 update_write_sequence.is_some()
             );
+
+            let keyspace_total_size = keyspace_shard_stats
+                .iter()
+                .map(|s| s.total_size)
+                .sum::<u64>();
+            if keyspace_total_size == 0 {
+                debug!("{}: keyspace total size is 0, ignore keyspace", keyspace_id);
+                continue;
+            }
 
             if self.check_if_keyspace_restore_in_progress(keyspace_shard_stats) {
                 info!("{}: keyspace restore in progress, skip", keyspace_id);
@@ -598,6 +613,13 @@ impl SchemaManager {
                 schema::sync_schema(kv_getter, kv_scanner, keyspace_id, checked_version)
                     .await
                     .map_err(|e| Error::SchemaError(e))?;
+            if table_infos.is_empty() {
+                debug!(
+                    "{}: sync schema: table_infos is empty, ignore keyspace",
+                    keyspace_id
+                );
+                continue;
+            }
             if checked_version.is_some_and(|v| v == schema_version) {
                 debug!("{}: schema is up-to-date, skip", keyspace_id; "schema_ver" => schema_version,
                     "cur_ver" => ?cur_schema_version, "checked_ver" => ?checked_version);
