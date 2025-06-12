@@ -7,9 +7,11 @@ use std::{
 
 use anyhow::Context;
 use collections::HashSet;
-use kvengine::IdVer;
+use kvengine::{metrics::ENGINE_IA_TRANSITION_COUNTER, IdVer};
 use rand::prelude::*;
-use schema::schema::{StorageClass, StorageClassSpec, StorageClassTransitionInfo};
+use schema::schema::{
+    StorageClass, StorageClassSpec, StorageClassTransitionInfo, STORAGE_CLASS_TIER_STANDARD,
+};
 use serde_derive::Serialize;
 use sqlx::Executor;
 use test_cloud_server::{
@@ -55,7 +57,7 @@ pub(crate) async fn spawn_alter_storage_class(
             if table.storage_class_spec() != StorageClass::Ia.into() {
                 StorageClass::Ia.into()
             } else {
-                // TiDB accept STANDARD only (but not UNSPECIFIED).
+                // TiDB accept STANDARD, not UNSPECIFIED.
                 StorageClass::Standard.into()
             };
         info!("alter storage class"; "table" => ?table, "target" => ?target_sc_spec);
@@ -72,10 +74,20 @@ pub(crate) async fn spawn_alter_storage_class(
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
-struct TidbEngineAttribute {
-    storage_class_tier: Option<String>,
-    storage_class_transitions: Option<Vec<StorageClassTransitionInfo>>,
+#[derive(Default, Serialize)]
+struct TidbEngineAttrStr {
+    storage_class: String,
+}
+
+#[derive(Default, Serialize)]
+struct TidbEngineAttr {
+    storage_class: TidbStorageClass,
+}
+
+#[derive(Default, Serialize)]
+struct TidbStorageClass {
+    tier: String,
+    transitions: Vec<StorageClassTransitionInfo>,
 }
 
 async fn alter_storage_class(
@@ -86,15 +98,19 @@ async fn alter_storage_class(
 ) -> Result<()> {
     let pool = connect_tidb(tc, keyspace_manager, table.keyspace_id()).await;
     let mut conn = pool.acquire().await.context("acquire")?;
-    let engine_attr_str = if sc_spec.is_specified() {
-        let (sc_tier, sc_trans) = sc_spec.to_tidb();
-        serde_json::to_string(&TidbEngineAttribute {
-            storage_class_tier: sc_tier,
-            storage_class_transitions: sc_trans,
+    let engine_attr_str = match sc_spec.to_tidb() {
+        (None, None) => "".to_string(),
+        (tier, None) => serde_json::to_string(&TidbEngineAttrStr {
+            storage_class: tier.unwrap_or_else(|| STORAGE_CLASS_TIER_STANDARD.to_string()),
         })
-        .unwrap()
-    } else {
-        "".to_string()
+        .unwrap(),
+        (tier, Some(trans)) => serde_json::to_string(&TidbEngineAttr {
+            storage_class: TidbStorageClass {
+                tier: tier.unwrap_or_else(|| STORAGE_CLASS_TIER_STANDARD.to_string()),
+                transitions: trans,
+            },
+        })
+        .unwrap(),
     };
 
     let alter_table = format!(
@@ -236,4 +252,11 @@ pub(crate) fn check_storage_class(
     }
 
     ASYNC_SHARD_COUNTER.fetch_add(async_shards, Ordering::Relaxed);
+}
+
+pub(crate) fn check_auto_ia() {
+    let transited_to_ia = ENGINE_IA_TRANSITION_COUNTER
+        .with_label_values(&["to_ia"])
+        .get();
+    assert!(transited_to_ia > 0, "no transition to IA found");
 }

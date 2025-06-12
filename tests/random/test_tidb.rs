@@ -14,7 +14,10 @@ use dashmap::{mapref::entry::Entry as DashMapEntry, DashMap};
 use kvengine::{
     dfs::DFSConfig,
     ia::util::IaConfig,
-    metrics::{ENGINE_IA_SYNC_READ_COUNTER, ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER},
+    metrics::{
+        ENGINE_IA_SYNC_READ_COUNTER, ENGINE_IA_TRANSITION_COUNTER,
+        ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
+    },
     table::sstable::BlockCacheType,
 };
 use native_br::metrics::NATIVE_BR_BACKUP_SUCCESS;
@@ -290,6 +293,17 @@ fn prepare_cluster(
         .pd(pd)
         .memory_capacity_ratio(MEMORY_CAPACITY_RATIO)
         .build();
+
+    let mut schema_manager_ks_confs = vec![];
+    if switches.auto_ia {
+        for keyspace_id in 1..=initial_keyspace_count {
+            let conf = cloud_worker::SchemaManagerPerKeyspaceConfig {
+                keyspace: keyspace_id as u32,
+                auto_ia: ReadableDuration::secs(rng.gen_range(1..=5)),
+            };
+            schema_manager_ks_confs.push(conf);
+        }
+    }
     cluster.start_tikv_workers(
         tikv_worker_nodes,
         TikvWorkerOptions {
@@ -299,6 +313,7 @@ fn prepare_cluster(
             backup_interval: Duration::from_secs(5),
             backup_delay: Duration::from_secs(3),
             backup_skip_keyspace_meta: false,
+            schema_manager_ks_confs,
             ..Default::default()
         },
     );
@@ -390,6 +405,7 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.kvengine.ia = IaConfig {
             segment_size: conf.rocksdb.writecf.block_size.0 as i64 * 4,
             freq_update_interval: ReadableDuration(IA_FREQ_UPDATE_INTERVAL_DEF),
+            auto_ia_check_interval: ReadableDuration::secs(3),
             ..Default::default()
         };
         if disable_ia {
@@ -791,6 +807,10 @@ pub(crate) async fn verify_cluster(
     }
     assert_eq!(ENGINE_IA_SYNC_READ_COUNTER.get(), 0);
 
+    if switches.auto_ia {
+        check_auto_ia();
+    }
+
     // Check statistics.
     // Check after verify data, to ensure that PD heartbeat have updated region
     // stats.
@@ -949,6 +969,7 @@ pub(crate) struct Switches {
     pub async_commit_switch_on: bool,
     pub ia_table_ratio: f64,
     pub vector_common_handle: bool,
+    pub auto_ia: bool,
 }
 
 impl Switches {
@@ -976,6 +997,7 @@ impl Switches {
         let restart_tso_svc = env_switch(RESTART_TSO_SVC_ENV_KEY);
         let async_commit_switch_on = rng.gen_bool(env_param("ASYNC_COMMIT_RATIO", 0.1));
         let ia_table_ratio = env_param("IA_TABLE_RATIO", 0.2);
+        let auto_ia = rng.gen_bool(env_param("AUTO_IA_RATIO", 0.2));
 
         Self {
             remote_cop_min_block_size,
@@ -991,6 +1013,7 @@ impl Switches {
             async_commit_switch_on,
             ia_table_ratio,
             vector_common_handle: rng.gen_bool(0.8),
+            auto_ia,
         }
     }
 }
@@ -1008,6 +1031,7 @@ pub(crate) struct WorkloadStats {
     pub async_shards: usize,
     pub remote_compact_exceed_memory_limit: u64,
     pub backup_count: u64,
+    pub transited_to_ia: u64,
 }
 
 impl WorkloadStats {
@@ -1023,6 +1047,9 @@ impl WorkloadStats {
         let remote_compact_exceed_memory_limit =
             ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER.get();
         let backup_count = NATIVE_BR_BACKUP_SUCCESS.get();
+        let transited_to_ia = ENGINE_IA_TRANSITION_COUNTER
+            .with_label_values(&["to_ia"])
+            .get();
         Self {
             keyspace_count,
             node_restart,
@@ -1034,6 +1061,7 @@ impl WorkloadStats {
             async_shards,
             remote_compact_exceed_memory_limit,
             backup_count,
+            transited_to_ia,
         }
     }
 }

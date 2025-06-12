@@ -118,6 +118,10 @@ while [[ $# -gt 0 ]]; do
 		RUN_ARGS+=("--ia-table-ratio" "$2")
 		shift
 		;;
+  --auto-ia-ratio)
+    RUN_ARGS+=("--auto-ia-ratio" "$2")
+    shift
+    ;;
 	--async-commit-ratio)
 		RUN_ARGS+=("--async-commit-ratio" "$2")
 		shift

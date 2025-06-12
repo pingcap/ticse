@@ -1309,7 +1309,7 @@ pub fn new_test_config(
     config.rfengine.target_file_size = ReadableSize::kb(128);
     config.rfengine.wal_sync_dir = format!("{}/{}/wal", base_dir.to_str().unwrap(), node_id);
     config.kvengine.block_cache_type = BlockCacheType::Quick;
-    config.kvengine.ia.auto_ia_check_interval = ReadableDuration::secs(1);
+    config.kvengine.ia.auto_ia_check_interval = ReadableDuration::secs(10);
 
     // Work around https://github.com/tidbcloud/cloud-storage-engine/issues/882.
     config.server.raft_client_initial_reconnect_backoff = ReadableDuration::millis(100);
@@ -1404,6 +1404,8 @@ pub struct TikvWorkerOptions {
     pub backup_skip_keyspace_meta: bool,
 
     pub restore_timeout_pd_control: Duration,
+
+    pub schema_manager_ks_confs: Vec<cloud_worker::SchemaManagerPerKeyspaceConfig>,
 }
 
 impl Default for TikvWorkerOptions {
@@ -1422,6 +1424,7 @@ impl Default for TikvWorkerOptions {
             backup_delay: Duration::ZERO,
             backup_skip_keyspace_meta: true,
             restore_timeout_pd_control: Duration::from_secs(10),
+            schema_manager_ks_confs: vec![],
         }
     }
 }
