@@ -860,7 +860,7 @@ impl PdRunner {
             .set(kv_engine_stats.ia.origin_data_size as i64);
         STORE_ENGINE_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "ia_kv"])
-            .set(kv_engine_stats.ia.kv_size as i64);
+            .set(kv_engine_stats.ia.origin_kv_size as i64);
 
         let rf_engine_stats = store_info.rf_engine.get_engine_stats();
         STORE_ENGINE_SIZE_GAUGE_VEC

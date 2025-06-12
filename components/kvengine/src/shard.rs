@@ -556,11 +556,15 @@ impl Shard {
 
     fn refresh_estimated_size_and_entries(&self) {
         let data = self.get_data();
+        let sc_spec = self.get_storage_class_spec();
         let ia_kv_size_discount = self.opt.ia.kv_size_discount;
 
         let mut lv_stats = data.get_l0_stats();
         data.for_each_level(|cf, l| {
-            lv_stats.add(&data.get_level_stats(cf, l, ia_kv_size_discount), cf);
+            lv_stats.add(
+                &data.get_level_stats(cf, l, &sc_spec, ia_kv_size_discount),
+                cf,
+            );
             false
         });
 
@@ -989,11 +993,12 @@ impl Shard {
                 return;
             }
         }
-        let ia_kv_size_discount = self.opt.ia.kv_size_discount;
         for cf in 0..NUM_CFS {
             let scf = data.get_cf(cf);
             for lh in &scf.levels[..scf.levels.len() - 1] {
-                let lvl_stats = data.get_level_stats(cf, lh, ia_kv_size_discount);
+                // Use `StorageClassSpec::default()`.
+                // The `sc_spec` just affect `effective_kv_size` which is not used here.
+                let lvl_stats = data.get_level_stats(cf, lh, &StorageClassSpec::default(), 1.0);
                 let lvl_score = lvl_stats.data_size as f64
                     / ((self.opt.base_size as f64) * 10f64.powf((lh.level - 1) as f64));
                 if score < lvl_score {
@@ -2084,10 +2089,12 @@ impl ShardDataCore {
             if self.data_bound().contains_bound(l0.data_bound()) {
                 stats.data_size += l0.size();
                 stats.entries += l0.entries();
+                stats.origin_kv_size += l0.kv_size();
                 stats.effective_kv_size += l0.kv_size();
             } else {
                 stats.data_size += l0.size() / 2;
                 stats.entries += l0.entries() / 2;
+                stats.origin_kv_size += l0.kv_size() / 2;
                 stats.effective_kv_size += l0.kv_size() / 2;
             }
             stats.max_ts = cmp::max(stats.max_ts, l0.max_ts());
@@ -2099,6 +2106,7 @@ impl ShardDataCore {
         &self,
         cf: usize,
         level: &LevelHandler,
+        sc_spec: &StorageClassSpec,
         ia_kv_size_discount: f64,
     ) -> LevelStatsLite {
         let mut stats = LevelStatsLite::default();
@@ -2108,8 +2116,7 @@ impl ShardDataCore {
                 stats.blob_size += tbl.in_use_total_blob_size / 2;
                 stats.entries += tbl.entries as u64 / 2;
                 if cf == WRITE_CF {
-                    stats.effective_kv_size +=
-                        get_sst_effective_kv_size(tbl, ia_kv_size_discount) / 2;
+                    stats.origin_kv_size += tbl.kv_size / 2;
                     if level.level >= 2 {
                         stats.lv2plus_max_ts = cmp::max(stats.lv2plus_max_ts, tbl.max_ts);
                         stats.lv2plus_tombs += tbl.tombs as u64 / 2;
@@ -2121,7 +2128,7 @@ impl ShardDataCore {
                 stats.blob_size += tbl.in_use_total_blob_size;
                 stats.entries += tbl.entries as u64;
                 if cf == WRITE_CF {
-                    stats.effective_kv_size += get_sst_effective_kv_size(tbl, ia_kv_size_discount);
+                    stats.origin_kv_size += tbl.kv_size;
                     if level.level >= 2 {
                         stats.lv2plus_max_ts = cmp::max(stats.lv2plus_max_ts, tbl.max_ts);
                         stats.lv2plus_tombs += tbl.tombs as u64;
@@ -2131,7 +2138,45 @@ impl ShardDataCore {
             }
             stats.max_ts = cmp::max(stats.max_ts, tbl.max_ts);
         });
+        if cf == WRITE_CF {
+            self.calc_level_stats_effective_kv_size(
+                level,
+                sc_spec,
+                ia_kv_size_discount,
+                &mut stats,
+            );
+        }
         stats
+    }
+
+    fn calc_level_stats_effective_kv_size(
+        &self,
+        level: &LevelHandler,
+        sc_spec: &StorageClassSpec,
+        ia_kv_size_discount: f64,
+        stats: &mut LevelStatsLite,
+    ) {
+        if sc_spec.must_be_ia() {
+            stats.effective_kv_size =
+                calc_effective_kv_size(stats.origin_kv_size, ia_kv_size_discount);
+        } else if sc_spec.can_be_ia() {
+            level.tables.iter().enumerate().for_each(|(i, tbl)| {
+                let size_factor = if self.is_over_bound_table(level, i, tbl) {
+                    2
+                } else {
+                    1
+                };
+
+                if tbl.is_storage_class_ia() {
+                    stats.effective_kv_size +=
+                        calc_effective_kv_size(tbl.kv_size, ia_kv_size_discount) / size_factor;
+                } else {
+                    stats.effective_kv_size += tbl.kv_size / size_factor;
+                }
+            });
+        } else {
+            stats.effective_kv_size = stats.origin_kv_size;
+        }
     }
 
     pub(crate) fn get_columnar_level_stats(&self, level: usize) -> LevelStatsLite {
