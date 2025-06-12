@@ -98,6 +98,7 @@ impl IaAutoFile {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransitResult {
     TransitedToLocal,
     TransitedToIa,

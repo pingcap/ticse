@@ -11,6 +11,7 @@ use crate::{
     dfs,
     dfs::FileType,
     ia::{ia_file::IaFile, manager::IaManager, util::IaManagerOptionsBuilder},
+    next, next_async,
     table::sstable::{BlockCache, SsTable},
     tests::{new_table, new_test_engine_opt},
     util::test_util::KeyBuilder,
@@ -104,11 +105,18 @@ fn test_sync_read(#[case] concurrency: usize) {
     verify_table_by_scan(&engine.key_builder, &t_async, 0, 100, 1000);
 }
 
+#[maybe_async::both]
 #[track_caller]
-fn verify_table_by_scan(kb: &KeyBuilder, t: &SsTable, begin: usize, end: usize, ver: u64) {
+pub(crate) async fn verify_table_by_scan(
+    kb: &KeyBuilder,
+    t: &SsTable,
+    begin: usize,
+    end: usize,
+    ver: u64,
+) {
     let mut i = begin;
     let mut it = t.new_iterator(false, false);
-    it.rewind();
+    it.rewind().await;
     while it.valid() {
         let key = it.key();
         assert_eq!(kb.i_to_inner_key(i).as_ref(), key);
@@ -116,7 +124,7 @@ fn verify_table_by_scan(kb: &KeyBuilder, t: &SsTable, begin: usize, end: usize, 
         assert_eq!(val.version, ver);
         assert_eq!(val.get_value(), key.repeat(2));
 
-        it.next();
+        next!(it).await;
         i += 1;
     }
     assert_eq!(i, end);
