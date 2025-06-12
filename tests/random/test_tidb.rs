@@ -294,16 +294,6 @@ fn prepare_cluster(
         .memory_capacity_ratio(MEMORY_CAPACITY_RATIO)
         .build();
 
-    let mut schema_manager_ks_confs = vec![];
-    if switches.auto_ia {
-        for keyspace_id in 1..=initial_keyspace_count {
-            let conf = cloud_worker::SchemaManagerPerKeyspaceConfig {
-                keyspace: keyspace_id as u32,
-                auto_ia: ReadableDuration::secs(rng.gen_range(1..=5)),
-            };
-            schema_manager_ks_confs.push(conf);
-        }
-    }
     cluster.start_tikv_workers(
         tikv_worker_nodes,
         TikvWorkerOptions {
@@ -313,12 +303,21 @@ fn prepare_cluster(
             backup_interval: Duration::from_secs(5),
             backup_delay: Duration::from_secs(3),
             backup_skip_keyspace_meta: false,
-            schema_manager_ks_confs,
             ..Default::default()
         },
     );
     if switches.columnar_switch_on || switches.ia_table_ratio > 0.0 {
-        cluster.start_schema_manager(alloc_node_id());
+        let mut ks_configs = vec![];
+        if switches.auto_ia {
+            for keyspace_id in 1..=initial_keyspace_count {
+                let conf = cloud_worker::SchemaManagerPerKeyspaceConfig {
+                    keyspace: keyspace_id as u32,
+                    auto_ia: ReadableDuration::secs(rng.gen_range(1..=5)),
+                };
+                ks_configs.push(conf);
+            }
+        }
+        cluster.start_schema_manager(alloc_node_id(), ks_configs);
     }
     cluster.wait_region_replicated(&[], 3);
 

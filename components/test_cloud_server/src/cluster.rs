@@ -954,7 +954,11 @@ impl ServerCluster {
         }
     }
 
-    pub fn start_schema_manager(&mut self, worker_idx: u16) {
+    pub fn start_schema_manager(
+        &mut self,
+        worker_idx: u16,
+        ks_configs: Vec<cloud_worker::SchemaManagerPerKeyspaceConfig>,
+    ) {
         assert!(self.schema_manager.is_none());
         let tikv_config = self.confs.iter().next().unwrap().1;
         let dir = self
@@ -972,6 +976,7 @@ impl ServerCluster {
                 enabled: true,
                 keyspace_refresh_interval: ReadableDuration::secs(3),
                 http_timeout: ReadableDuration::secs(3),
+                per_keyspace_configs: ks_configs,
                 ..Default::default()
             },
             ..Default::default()
@@ -1404,8 +1409,6 @@ pub struct TikvWorkerOptions {
     pub backup_skip_keyspace_meta: bool,
 
     pub restore_timeout_pd_control: Duration,
-
-    pub schema_manager_ks_confs: Vec<cloud_worker::SchemaManagerPerKeyspaceConfig>,
 }
 
 impl Default for TikvWorkerOptions {
@@ -1424,7 +1427,6 @@ impl Default for TikvWorkerOptions {
             backup_delay: Duration::ZERO,
             backup_skip_keyspace_meta: true,
             restore_timeout_pd_control: Duration::from_secs(10),
-            schema_manager_ks_confs: vec![],
         }
     }
 }

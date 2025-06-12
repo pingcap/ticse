@@ -70,7 +70,7 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
     })
     .pd(pd_wrapper)
     .build();
-    cluster.start_schema_manager(alloc_node_id());
+    cluster.start_schema_manager(alloc_node_id(), vec![]);
     let dfs = cluster.get_dfs().unwrap();
     let keyspace_id = 9;
     let db_id = 5;
@@ -347,7 +347,7 @@ fn test_region_split_and_merge_with_storage_class(#[case] partitioned: bool) {
     })
     .pd(pd_wrapper)
     .build();
-    cluster.start_schema_manager(alloc_node_id());
+    cluster.start_schema_manager(alloc_node_id(), vec![]);
     let dfs = cluster.get_dfs().unwrap();
     let keyspace_id = 9;
     let db_id = 5;

@@ -336,7 +336,17 @@ fn prepare_cluster(
     block_on(tikv_workers.must_all_healthy(WAIT_TIKV_WORKER_HEALTHY_TIMEOUT));
 
     if switches.columnar_switch_on || switches.ia_table_ratio > 0.0 {
-        cluster.start_schema_manager(alloc_node_id());
+        let mut ks_configs = vec![];
+        if switches.auto_ia {
+            for keyspace_id in 1..=initial_keyspace_count {
+                let conf = cloud_worker::SchemaManagerPerKeyspaceConfig {
+                    keyspace: keyspace_id as u32,
+                    auto_ia: ReadableDuration::secs(rng.gen_range(1..=5)),
+                };
+                ks_configs.push(conf);
+            }
+        }
+        cluster.start_schema_manager(alloc_node_id(), ks_configs);
     }
     cluster.wait_region_replicated(&[], 3);
 
