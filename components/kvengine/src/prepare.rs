@@ -83,7 +83,7 @@ impl EngineCore {
                 for bt in comp.get_blob_tables() {
                     ids.insert(bt.get_id(), FileMeta::from_blob_table(bt));
                 }
-            } else if comp.level == 0 && prepare_file_type.not_local() {
+            } else if comp.level == 0 && (prepare_file_type.not_local() || self.opts.ia.force_ia) {
                 for tbl in &comp.table_creates {
                     ids.insert(tbl.id, FileMeta::from_table(tbl));
                 }
@@ -294,7 +294,7 @@ impl EngineCore {
         for (&id, fm) in ids {
             let fs = self.fs.clone();
             let prepare_type = if self.ia_ctx.is_enabled() {
-                shard_prepare_type.convert_for_prepare_file(fm)
+                shard_prepare_type.convert_for_prepare_file(fm, self.opts.ia.force_ia)
             } else {
                 FilePrepareType::Local
             };
@@ -1101,9 +1101,15 @@ impl FilePrepareType {
         !matches!(self, Self::Local)
     }
 
-    pub fn convert_for_prepare_file(&self, fm: &FileMeta) -> Self {
+    pub fn convert_for_prepare_file(&self, fm: &FileMeta, force_ia: bool) -> Self {
         match fm.file_type {
-            FileType::Sst if fm.can_use_ia() => self.clone(),
+            FileType::Sst if fm.can_use_ia() => {
+                if force_ia {
+                    Self::Ia
+                } else {
+                    self.clone()
+                }
+            }
             FileType::Columnar => Self::Ia,
             FileType::VectorIndex => Self::Ia,
             _ => Self::Local,
