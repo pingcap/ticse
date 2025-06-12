@@ -873,17 +873,21 @@ impl ColumnarReader for VectorItemsReader {
     }
 
     async fn read(&mut self, block: &mut Block, limit: usize) -> Result<usize> {
-        if self.is_enable_distance {
+        let mut col = if self.is_enable_distance {
             let dis_idx = block.columns.len() - 1;
-            let mut distance_col = block.columns.remove(dis_idx);
-
-            let old_idx = self.idx;
-            let items = self.items.as_ref().unwrap();
-            for _ in 0..limit {
-                if self.idx >= items.len() {
-                    break;
-                }
-                let item = &items[self.idx];
+            block.columns.remove(dis_idx)
+        } else {
+            block.columns.remove(self.vector_col_idx)
+        };
+        let mut val_buf = vec![];
+        let old_idx = self.idx;
+        let items = self.items.as_ref().unwrap();
+        for _ in 0..limit {
+            if self.idx >= items.len() {
+                break;
+            }
+            let item = &items[self.idx];
+            if self.is_enable_distance {
                 // There is no square root of the l2 distance in the vector index. In order to
                 // maintain the consistency of the distance metric between the
                 // index data and the non-index data, a sqrt operation on the l2
@@ -894,42 +898,28 @@ impl ColumnarReader for VectorItemsReader {
                     item.distance as f64
                 };
                 let data_bytes = data_f64.to_le_bytes();
-                distance_col.push_value(&data_bytes);
-                if let Some(inner) = &mut self.inner_reader {
-                    inner.seek(&item.handle).await?;
-                    inner.read(block, 1).await?;
-                } else {
-                    block.handles.push_value(&item.handle);
-                    block.versions.push_version(item.version, false);
-                }
-                self.idx += 1;
+                col.push_value(&data_bytes);
+            } else {
+                let data = VectorFloat32Ref::from_f32(&item.value);
+                val_buf.truncate(0);
+                val_buf.write_vector_float32(data).unwrap();
+                col.push_value(&val_buf);
             }
-            block.columns.insert(block.columns.len(), distance_col);
+            if let Some(inner) = &mut self.inner_reader {
+                inner.seek(&item.handle).await?;
+                inner.read(block, 1).await?;
+            } else {
+                block.handles.push_value(&item.handle);
+                block.versions.push_version(item.version, false);
+            }
+            self.idx += 1;
+        }
+
+        if self.is_enable_distance {
+            block.columns.insert(block.columns.len(), col);
             Ok(self.idx - old_idx)
         } else {
-            let mut vector_col = block.columns.remove(self.vector_col_idx);
-            let mut vec_val_buf = vec![];
-            let old_idx = self.idx;
-            let items = self.items.as_ref().unwrap();
-            for _ in 0..limit {
-                if self.idx >= items.len() {
-                    break;
-                }
-                let item = &items[self.idx];
-                let data = VectorFloat32Ref::from_f32(&item.value);
-                vec_val_buf.truncate(0);
-                vec_val_buf.write_vector_float32(data).unwrap();
-                vector_col.push_value(&vec_val_buf);
-                if let Some(inner) = &mut self.inner_reader {
-                    inner.seek(&item.handle).await?;
-                    inner.read(block, 1).await?;
-                } else {
-                    block.handles.push_value(&item.handle);
-                    block.versions.push_version(item.version, false);
-                }
-                self.idx += 1;
-            }
-            block.columns.insert(self.vector_col_idx, vector_col);
+            block.columns.insert(self.vector_col_idx, col);
             Ok(self.idx - old_idx)
         }
     }
