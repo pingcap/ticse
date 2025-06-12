@@ -16,13 +16,12 @@ use kvproto::{
 };
 use protobuf::Message;
 use rfengine::{
-    raft_state_key, region_state_key, RfEngine, WriteBatch, KV_ENGINE_META_DIFF_KEY,
-    KV_ENGINE_META_KEY, REGION_META_KEY_BYTE, STORE_IDENT_KEY,
+    raft_state_key, region_state_key, RfEngine, WriteBatch, REGION_META_KEY_BYTE, STORE_IDENT_KEY,
 };
 use rfstore::store::{
     load_raft_engine_meta,
     peer_storage::{collect_prefix_regions, load_region_state},
-    RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, TERM_KEY,
+    write_engine_meta_bytes, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, TERM_KEY,
 };
 use tikv_util::{
     codec::{bytes::decode_bytes, number::NumberEncoder},
@@ -240,8 +239,7 @@ fn create_empty_regions(rf: &RfEngine, empty_region_file: String, commit: bool) 
         let engine_meta = empty_region.to_engine_meta();
         info!("create engine meta {:?}", &engine_meta);
         let engine_meta_data = engine_meta.write_to_bytes().unwrap();
-        wb.set_state(peer_id, region_id, KV_ENGINE_META_KEY, &engine_meta_data);
-        wb.set_state(peer_id, region_id, KV_ENGINE_META_DIFF_KEY, &[]);
+        write_engine_meta_bytes(&mut wb, peer_id, region_id, &engine_meta_data);
     }
     if commit {
         rf.write(wb).unwrap();

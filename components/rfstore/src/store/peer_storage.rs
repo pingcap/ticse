@@ -6,7 +6,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
 use collections::HashSet;
-use kvengine::{ShardMeta, ENCRYPTION_KEY};
+use kvengine::{new_change_set, ShardMeta, ENCRYPTION_KEY};
 use kvproto::{
     raft_serverpb::{MergeState, PeerState, RaftMessage},
     *,
@@ -21,7 +21,8 @@ use raft_serverpb::RegionLocalState;
 use raftstore::store::{util, util::conf_state_from_region};
 use rfengine::{
     self, raft_state_key, region_state_key, KV_ENGINE_META_DIFF_KEY, KV_ENGINE_META_KEY,
-    RAFT_STATE_KEY_BYTE, RAFT_TRUNCATED_STATE_KEY, REGION_META_KEY_PREFIX,
+    KV_ENGINE_META_SNAP_DIFF_KEY, RAFT_STATE_KEY_BYTE, RAFT_TRUNCATED_STATE_KEY,
+    REGION_META_KEY_PREFIX,
 };
 use tikv_util::{box_err, debug, info};
 
@@ -701,42 +702,269 @@ pub fn write_peer_state(
 // write_engine_meta write the latest meta to rfengine. The
 // `KV_ENGINE_META_DIFF_KEY` will be cleared.
 pub fn write_engine_meta(raft_wb: &mut rfengine::WriteBatch, peer_id: u64, meta: &ShardMeta) {
-    info!(
-        "{} write_engine_meta, sequence: {}, cs: {:?}",
-        meta.tag(),
-        meta.seq,
-        meta.to_change_set()
-    );
-    raft_wb.set_state(peer_id, meta.id, KV_ENGINE_META_KEY, &meta.marshal());
-    raft_wb.set_state(peer_id, meta.id, KV_ENGINE_META_DIFF_KEY, &[]);
+    info!("{} write_engine_meta, sequence: {}", meta.tag(), meta.seq);
+    write_engine_meta_bytes(raft_wb, peer_id, meta.id, &meta.marshal());
+}
+
+#[inline]
+pub fn write_engine_meta_bytes(
+    raft_wb: &mut rfengine::WriteBatch,
+    peer_id: u64,
+    region_id: u64,
+    meta: &[u8],
+) {
+    raft_wb.set_state(peer_id, region_id, KV_ENGINE_META_KEY, meta);
+    raft_wb.set_state(peer_id, region_id, KV_ENGINE_META_DIFF_KEY, &[]);
+    raft_wb.set_state(peer_id, region_id, KV_ENGINE_META_SNAP_DIFF_KEY, &[]);
 }
 
 pub fn write_engine_meta_diff(
+    raft: &rfengine::RfEngine,
     raft_wb: &mut rfengine::WriteBatch,
     peer_id: u64,
     cs: &kvenginepb::ChangeSet,
+    rewrite_percent: usize,
 ) {
+    let shard_id = cs.shard_id;
+    let store_id = raft.get_engine_id();
     info!(
-        "0:{}:{} write_engine_meta_diff, sequence: {}, cs: {:?}",
-        cs.shard_id, cs.shard_ver, cs.sequence, cs
+        "{}:{}:{} write_engine_meta_diff, sequence: {}",
+        store_id, shard_id, cs.shard_ver, cs.sequence
     );
-    // Merge the meta diff states in write batch if exists.
-    let mut change_sets = kvenginepb::ChangeSets::default();
-    let diffs =
-        if let Some(diffs) = raft_wb.get_state(peer_id, cs.shard_id, KV_ENGINE_META_DIFF_KEY) {
-            change_sets.merge_from_bytes(diffs).unwrap();
-            change_sets.change_sets.push(cs.clone());
-            change_sets
-        } else {
-            change_sets.change_sets.push(cs.clone());
-            change_sets
-        };
+
+    let mut merged_diffs = get_engine_meta_diffs(raft, Some(raft_wb), peer_id, shard_id);
+    merged_diffs.change_sets.push(cs.clone());
+    let Some(shard_meta_bin) =
+        get_states_from_wb_or_engine(raft, Some(raft_wb), peer_id, shard_id, KV_ENGINE_META_KEY)
+    else {
+        return;
+    };
+    let shard_meta_size = shard_meta_bin.len();
+    let need_rewrite = merged_diffs.compute_size() as usize
+        > shard_meta_size * 100 / rewrite_percent
+        || cs.has_initial_flush();
+    if need_rewrite {
+        let mut change_set = kvenginepb::ChangeSet::default();
+        change_set.merge_from_bytes(&shard_meta_bin).unwrap();
+        let mut shard_meta = ShardMeta::new(store_id, &change_set);
+        for cs in merged_diffs.change_sets.iter() {
+            shard_meta.apply_change_set(cs);
+        }
+        write_engine_meta(raft_wb, peer_id, &shard_meta);
+    } else if !cs.has_snapshot_diff() && !cs.has_update_schema_meta() {
+        raft_wb.set_state(
+            peer_id,
+            shard_id,
+            KV_ENGINE_META_DIFF_KEY,
+            &merged_diffs.write_to_bytes().unwrap(),
+        );
+    }
+    if cs.has_snapshot_diff()
+        || cs.has_update_schema_meta()
+        || cs.has_flush()
+        || cs.has_initial_flush()
+        || cs.has_restore_shard()
+    {
+        update_snapshot_diff_cs(raft, raft_wb, peer_id, shard_id, cs);
+    }
+}
+
+fn update_snapshot_diff_cs(
+    raft: &rfengine::RfEngine,
+    raft_wb: &mut rfengine::WriteBatch,
+    peer_id: u64,
+    shard_id: u64,
+    cs: &kvenginepb::ChangeSet,
+) {
+    let mut snap_diff_cs = if let Some(snap_diff_data) = get_states_from_wb_or_engine(
+        raft,
+        Some(raft_wb),
+        peer_id,
+        shard_id,
+        KV_ENGINE_META_SNAP_DIFF_KEY,
+    ) {
+        let mut snap_diff = kvenginepb::ChangeSet::default();
+        snap_diff.merge_from_bytes(&snap_diff_data).unwrap();
+        snap_diff
+    } else {
+        new_change_set(shard_id, cs.shard_ver)
+    };
+    let shard_ver = if cs.has_restore_shard() {
+        cs.get_shard_ver() + 1
+    } else {
+        cs.get_shard_ver()
+    };
+    snap_diff_cs.set_shard_ver(shard_ver);
+    snap_diff_cs.set_sequence(cs.get_sequence());
+    let old_prop = snap_diff_cs.get_snapshot_diff().get_properties().clone();
+    if cs.has_snapshot_diff() {
+        if cs.get_snapshot_diff().get_data_sequence() > 0 {
+            snap_diff_cs
+                .mut_snapshot_diff()
+                .set_data_sequence(cs.get_snapshot_diff().get_data_sequence());
+        }
+        if cs.get_snapshot_diff().has_properties() {
+            snap_diff_cs
+                .mut_snapshot_diff()
+                .set_properties(merge_properties(
+                    shard_id,
+                    cs.get_snapshot_diff().get_properties(),
+                    &old_prop,
+                    true,
+                ));
+        }
+    }
+    if cs.has_update_schema_meta() {
+        snap_diff_cs
+            .mut_snapshot_diff()
+            .set_schema_meta(cs.get_update_schema_meta().clone());
+    }
+    if cs.has_flush() {
+        let shard_meta_data = get_states_from_wb_or_engine(
+            raft,
+            Some(raft_wb),
+            peer_id,
+            shard_id,
+            KV_ENGINE_META_KEY,
+        )
+        .unwrap();
+        let mut shard_meta_cs = kvenginepb::ChangeSet::default();
+        shard_meta_cs.merge_from_bytes(&shard_meta_data).unwrap();
+        snap_diff_cs.mut_snapshot_diff().set_data_sequence(
+            cs.get_flush().get_version() - shard_meta_cs.get_snapshot().get_base_version(),
+        );
+        snap_diff_cs
+            .mut_snapshot_diff()
+            .set_properties(merge_properties(
+                shard_id,
+                cs.get_flush().get_properties(),
+                &old_prop,
+                true,
+            ));
+    }
+    if cs.has_initial_flush() {
+        let shard_meta_data = get_states_from_wb_or_engine(
+            raft,
+            Some(raft_wb),
+            peer_id,
+            shard_id,
+            KV_ENGINE_META_KEY,
+        )
+        .unwrap();
+        let mut shard_meta_cs = kvenginepb::ChangeSet::default();
+        shard_meta_cs.merge_from_bytes(&shard_meta_data).unwrap();
+        snap_diff_cs
+            .mut_snapshot_diff()
+            .set_data_sequence(std::cmp::max(
+                cs.get_initial_flush().data_sequence,
+                shard_meta_cs.get_snapshot().get_data_sequence(),
+            ));
+        snap_diff_cs
+            .mut_snapshot_diff()
+            .set_properties(merge_properties(
+                shard_id,
+                cs.get_initial_flush().get_properties(),
+                &old_prop,
+                false,
+            ));
+    }
+    if cs.has_restore_shard() {
+        snap_diff_cs
+            .mut_snapshot_diff()
+            .set_data_sequence(cs.get_sequence());
+        snap_diff_cs
+            .mut_snapshot_diff()
+            .set_properties(cs.get_restore_shard().get_properties().clone());
+    }
     raft_wb.set_state(
         peer_id,
-        cs.shard_id,
-        KV_ENGINE_META_DIFF_KEY,
-        &diffs.write_to_bytes().unwrap(),
+        shard_id,
+        KV_ENGINE_META_SNAP_DIFF_KEY,
+        &snap_diff_cs.write_to_bytes().unwrap(),
     );
+}
+
+fn merge_properties(
+    shard_id: u64,
+    new_prop: &kvenginepb::Properties,
+    old_prop: &kvenginepb::Properties,
+    replace: bool,
+) -> kvenginepb::Properties {
+    let mut properties = kvengine::Properties::new();
+    properties = properties.apply_pb(old_prop);
+    if replace {
+        properties = properties.apply_pb(new_prop);
+    } else {
+        let mut new_properties = kvengine::Properties::new();
+        new_properties = new_properties.apply_pb(new_prop);
+        properties.complement_merge(new_properties);
+    }
+    properties.to_pb(shard_id)
+}
+
+fn get_states_from_wb_or_engine(
+    raft: &rfengine::RfEngine,
+    raft_wb: Option<&mut rfengine::WriteBatch>,
+    peer_id: u64,
+    region_id: u64,
+    key: &[u8],
+) -> Option<Bytes> {
+    if let Some(raft_wb) = raft_wb {
+        match raft_wb.get_state(peer_id, region_id, key) {
+            Some(v) if !v.is_empty() => Some(Bytes::copy_from_slice(v)),
+            Some([]) => None,
+            None => raft.get_state(peer_id, key),
+            _ => unreachable!(),
+        }
+    } else {
+        match raft.get_state(peer_id, key) {
+            Some(v) if !v.is_empty() => Some(v),
+            Some(v) if v.is_empty() => None,
+            _ => None,
+        }
+    }
+}
+
+fn get_engine_meta_diffs(
+    raft: &rfengine::RfEngine,
+    mut raft_wb: Option<&mut rfengine::WriteBatch>,
+    peer_id: u64,
+    shard_id: u64,
+) -> kvenginepb::ChangeSets {
+    let mut last_seq = 0;
+
+    let mut merged_diffs = if let Some(diffs) = get_states_from_wb_or_engine(
+        raft,
+        raft_wb.as_deref_mut(),
+        peer_id,
+        shard_id,
+        KV_ENGINE_META_DIFF_KEY,
+    ) {
+        let mut change_sets = kvenginepb::ChangeSets::default();
+        change_sets.merge_from_bytes(&diffs).unwrap();
+        if !change_sets.change_sets.is_empty() {
+            last_seq = change_sets.change_sets.last().unwrap().get_sequence();
+        }
+        change_sets
+    } else {
+        kvenginepb::ChangeSets::default()
+    };
+
+    if let Some(snap_diff) = get_states_from_wb_or_engine(
+        raft,
+        raft_wb,
+        peer_id,
+        shard_id,
+        KV_ENGINE_META_SNAP_DIFF_KEY,
+    ) {
+        let mut cs = kvenginepb::ChangeSet::default();
+        cs.merge_from_bytes(&snap_diff).unwrap();
+        if cs.get_sequence() >= last_seq {
+            merged_diffs.change_sets.push(cs);
+        }
+    }
+
+    merged_diffs
 }
 
 pub(crate) fn write_raft_state(
@@ -751,6 +979,7 @@ pub(crate) fn write_raft_state(
     raft_wb.set_state(peer_id, meta.id, &key, &raft_state.marshal());
 }
 
+// load_engine_meta will get the meta and merge meta diffs.
 pub fn load_engine_meta(
     raft: &rfengine::RfEngine,
     store_id: u64,
@@ -759,7 +988,12 @@ pub fn load_engine_meta(
     let shard_meta_bin = raft.get_state(peer_id, KV_ENGINE_META_KEY)?;
     let mut change_set = kvenginepb::ChangeSet::default();
     change_set.merge_from_bytes(&shard_meta_bin).unwrap();
-    Some(ShardMeta::new(store_id, &change_set))
+    let mut shard_meta = ShardMeta::new(store_id, &change_set);
+    let meta_diffs = get_engine_meta_diffs(raft, None, peer_id, shard_meta.id);
+    for cs in meta_diffs.change_sets.iter() {
+        shard_meta.apply_change_set(cs);
+    }
+    Some(shard_meta)
 }
 
 pub fn encode_snap_data(region: &metapb::Region, change_set: &kvenginepb::ChangeSet) -> Bytes {

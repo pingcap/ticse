@@ -336,6 +336,9 @@ pub struct Config {
 
     /// Whether to enable kv engine meta diff.
     pub enable_kv_engine_meta_diff: bool,
+
+    /// The percent of kv engine meta diff to rewrite. Default is 50.
+    pub kv_engine_meta_diff_rewrite_percent: usize,
 }
 
 impl Default for Config {
@@ -452,6 +455,7 @@ impl Default for Config {
             ia_kv_size_discount: 0.5,
             idle_worker_tick_slow: true,
             enable_kv_engine_meta_diff: false,
+            kv_engine_meta_diff_rewrite_percent: 50,
         }
     }
 }
@@ -660,6 +664,15 @@ impl Config {
             return Err(box_err!(
                 "region-compact-tombstones-percent must between 1 and 100, current value is {}",
                 self.region_compact_tombstones_percent
+            ));
+        }
+
+        if self.kv_engine_meta_diff_rewrite_percent < 1
+            || self.kv_engine_meta_diff_rewrite_percent > 100
+        {
+            return Err(box_err!(
+                "kv-engine-meta-diff-rewrite-percent must between 1 and 100, current value is {}",
+                self.kv_engine_meta_diff_rewrite_percent
             ));
         }
 

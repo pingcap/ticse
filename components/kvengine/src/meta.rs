@@ -235,7 +235,8 @@ impl ShardMeta {
         assert_eq!(
             fm.get_level() + 1,
             level,
-            "fm.level {} level {} id: {}",
+            "{} fm.level {} level {} id: {}",
+            tag,
             fm.get_level(),
             level,
             id
@@ -1082,11 +1083,17 @@ impl ShardMeta {
         self.ver = cs.get_shard_ver();
         let snap = cs.get_snapshot_diff();
         if snap.has_properties() {
-            let properties = Properties::new();
+            let properties = std::mem::take(&mut self.properties);
             self.properties = properties.apply_pb(snap.get_properties());
         }
         if snap.get_data_sequence() > 0 {
             self.data_sequence = snap.get_data_sequence();
+        }
+        if snap.has_schema_meta() {
+            let schema_meta = snap.get_schema_meta();
+            self.schema.schema_file_id = schema_meta.get_file_id();
+            self.schema.schema_file_ver = schema_meta.get_version();
+            self.schema.schema_restore_ver = schema_meta.get_restore_version();
         }
     }
 

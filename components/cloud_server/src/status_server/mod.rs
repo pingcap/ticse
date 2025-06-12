@@ -51,15 +51,14 @@ use profile::*;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
 use rfengine::{
-    load_store_ident, raft_state_key, Error, RfEngine, WriteBatch, KV_ENGINE_META_DIFF_KEY,
-    KV_ENGINE_META_KEY, RAFT_TRUNCATED_STATE_KEY,
+    load_store_ident, raft_state_key, Error, RfEngine, WriteBatch, RAFT_TRUNCATED_STATE_KEY,
 };
 use rfstore::{
     store::{
         peer_storage::{collect_prefix_regions, load_raft_engine_meta, load_region_state},
         state::RaftState,
-        Callback, CasualMessage, RegionSnapshot, StoreMsg, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM,
-        TERM_KEY,
+        write_engine_meta_bytes, Callback, CasualMessage, RegionSnapshot, StoreMsg,
+        RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, TERM_KEY,
     },
     RaftRouter, RaftStoreRouter,
 };
@@ -228,8 +227,7 @@ impl StatusServer {
         props.mut_keys().push(TERM_KEY.to_string());
         props.mut_values().push(term.to_le_bytes().to_vec());
         let cs_val = cs.write_to_bytes().unwrap();
-        wb.set_state(peer_id, region_id, KV_ENGINE_META_KEY, &cs_val);
-        wb.set_state(peer_id, region_id, KV_ENGINE_META_DIFF_KEY, &[]);
+        write_engine_meta_bytes(wb, peer_id, region_id, &cs_val);
         Ok(cs)
     }
 

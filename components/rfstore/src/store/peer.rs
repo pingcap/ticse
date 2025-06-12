@@ -1963,7 +1963,13 @@ impl<'a> PreprocessRef<'a> {
             };
         let shard_use_ia = shard_meta.use_ia();
         if ctx.cfg.enable_kv_engine_meta_diff {
-            write_engine_meta_diff(ctx.raft_wb, peer_id, &cs);
+            write_engine_meta_diff(
+                ctx.raft,
+                ctx.raft_wb,
+                peer_id,
+                &cs,
+                ctx.cfg.kv_engine_meta_diff_rewrite_percent,
+            );
         } else {
             write_engine_meta(ctx.raft_wb, peer_id, shard_meta);
         }
