@@ -1441,7 +1441,7 @@ impl SnapAccessCore {
         // vector column.
         let enable_distance = ann_query.map_or(false, |helper| helper.get_enable_distance_proj());
         let new_schema = if enable_distance {
-            Self::get_origin_schema_when_enable_distance(schema, ann_query.unwrap())
+            Self::get_schema_with_vec_when_enable_distance(schema, ann_query.unwrap())
         } else {
             schema.clone()
         };
@@ -1528,7 +1528,7 @@ impl SnapAccessCore {
         }
     }
 
-    pub fn get_origin_schema_when_enable_distance(
+    pub fn get_schema_with_vec_when_enable_distance(
         schema: &Schema,
         ann_query: &AnnQueryInfo,
     ) -> Schema {
@@ -1587,7 +1587,7 @@ impl SnapAccessCore {
         // Since the vector index is not built, we need to get columnInfo of original
         // vector column.
         let new_schema = if enable_distance {
-            Self::get_origin_schema_when_enable_distance(&schema, ann_query.unwrap())
+            Self::get_schema_with_vec_when_enable_distance(&schema, ann_query.unwrap())
         } else {
             schema.clone()
         };

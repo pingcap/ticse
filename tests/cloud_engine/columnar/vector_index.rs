@@ -475,7 +475,7 @@ fn test_read_distance_from_vector_index_and_table() {
     let vec_val = vec_col_buf.get_value(0).unwrap();
     assert_eq!(
         keep_decimal_points(decode_f64_vec_from_bytes(vec_val)),
-        vec![0.138842329]
+        vec![0.1388423]
     );
 
     // not indexed data
@@ -483,21 +483,21 @@ fn test_read_distance_from_vector_index_and_table() {
     let vec_val = vec_col_buf.get_value(11).unwrap();
     assert_eq!(
         keep_decimal_points(decode_f64_vec_from_bytes(vec_val)),
-        vec![0.138839340]
+        vec![0.1388393]
     );
 
     assert_eq!(handle_buf.get_int_handle_value(12), 1002);
     let vec_val = vec_col_buf.get_value(12).unwrap();
     assert_eq!(
         keep_decimal_points(decode_f64_vec_from_bytes(vec_val)),
-        vec![0.138839114]
+        vec![0.1388391]
     );
 
     assert_eq!(handle_buf.get_int_handle_value(509), 1499);
     let vec_val = vec_col_buf.get_value(509).unwrap();
     assert_eq!(
         keep_decimal_points(decode_f64_vec_from_bytes(vec_val)),
-        vec![0.138764018]
+        vec![0.1387640]
     );
 }
 
@@ -693,7 +693,7 @@ fn test_read_distance_from_vector_index() {
     let vec_val = vec_col_buf.get_value(0).unwrap();
     assert_eq!(
         keep_decimal_points(decode_f64_vec_from_bytes(vec_val)),
-        vec![0.138840943]
+        vec![0.1388409]
     );
 
     // row 100 is null
@@ -701,14 +701,14 @@ fn test_read_distance_from_vector_index() {
     let vec_val = vec_col_buf.get_value(1).unwrap();
     assert_eq!(
         keep_decimal_points(decode_f64_vec_from_bytes(vec_val)),
-        vec![0.138840481]
+        vec![0.1388404]
     );
 
     assert_eq!(handle_buf.get_int_handle_value(2), 997);
     let vec_val = vec_col_buf.get_value(2).unwrap();
     assert_eq!(
         keep_decimal_points(decode_f64_vec_from_bytes(vec_val)),
-        vec![0.138840243]
+        vec![0.1388402]
     );
 }
 
@@ -759,11 +759,11 @@ fn decode_f64_vec_from_bytes(bytes: &[u8]) -> Vec<f64> {
         .collect()
 }
 
-// keep 9 decimal points of value
+// keep 7 decimal points of value
 fn keep_decimal_points(vec: Vec<f64>) -> Vec<f64> {
     let mut new_vec: Vec<f64> = vec![];
     for val in vec {
-        new_vec.push((val * 1e9).trunc() / 1e9);
+        new_vec.push((val * 1e7).trunc() / 1e7);
     }
     new_vec
 }

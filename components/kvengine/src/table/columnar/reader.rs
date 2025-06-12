@@ -1826,9 +1826,9 @@ impl ColumnarReader for ColumnarRowTableReader {
     }
 }
 
-/// VectorDistanceReader is used to read the unindexed vector data without
-/// changing the schema when we need to read a distance column with an id of
-/// -2000 and the vector index is not fully built successfully.
+/// When the vector data is not fully indexed, VectorDistanceReader is used to
+/// read the unindexed vector data, calculate the distance of the read vector
+/// data and return it.
 pub struct VectorDistanceReader {
     inner: Box<dyn ColumnarReader>,
     schema: Schema,
@@ -1855,31 +1855,45 @@ impl ColumnarReader for VectorDistanceReader {
         self.inner.seek(handle).await
     }
 
-    // VectorDistanceReader does not perform any read operations, but only
-    // transforms the data read by the inner reader. the process is:
-    // VectorDistanceReader::read -> VectorDistanceReader::inner::read -> (vector)
-    // -> transform(vector) -> distance
+    // VectorDistanceReader performs a read by delegating to its inner reader,
+    // which reads the original vector data. It then transforms the vector column
+    // into a distance column in place.
+    //
+    // Read flow:
+    // VectorDistanceReader::read
+    //     -> inner.read (fetch vector data)
+    //     -> transform vector -> compute distance
+    //     -> replace vector column with distance column
     async fn read(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize> {
         // self.inner.schema include vector column and self.schema include distance
         // column. The structure of block is same as self.schema, before filling
         // the block, we need to read a block which created by self.inner.schema
         // to read vector data and do a transform.
-        assert!(
-            (block.columns.last().unwrap().col_id == -2000)
-                && (self.inner.schema().columns.last().unwrap().get_column_id()
-                    == self.ann_query.get_column().get_column_id()),
-            "The last column id of block is not -2000, please check the creation of VectorDistanceReader"
-        );
+        if block.columns.last().map_or(true, |c| c.col_id != -2000)
+            || self.inner.schema().columns.last().map_or(true, |c| {
+                c.get_column_id() != self.ann_query.get_column().get_column_id()
+            })
+        {
+            return Err(table::Error::Other(
+                "The last column id of block is not -2000, please check the creation of VectorDistanceReader".into(),
+            ));
+        }
         let mut vec_block = Block::new(self.inner.schema());
         let total_read_row = self.inner.read(&mut vec_block, limit).await?;
         block.handles = vec_block.handles;
         block.versions = vec_block.versions;
         block.columns = vec_block.columns;
 
-        assert!(
-            self.schema().columns.last().unwrap().get_column_id() == -2000,
-            "The last column id of VectorDistanceReader schema is not -2000, please check the creation of VectorDistanceReader"
-        );
+        if self
+            .schema()
+            .columns
+            .last()
+            .map_or(true, |c| c.get_column_id() != -2000)
+        {
+            return Err(table::Error::Other(
+                "The last column id of VectorDistanceReader schema is not -2000, please check the creation of VectorDistanceReader".into(),
+            ));
+        }
         let mut dis_column = ColumnBuffer::new_from_col_info(self.schema().columns.last().unwrap());
 
         let vec_col_index = block.columns.len() - 1;

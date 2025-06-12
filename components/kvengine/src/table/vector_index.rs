@@ -16,8 +16,8 @@ use crate::{
     table,
     table::{
         columnar::{
-            get_fixed_size, Block, ColumnarConcatReader, ColumnarLevels, ColumnarMergeReader,
-            ColumnarReader, ColumnarTableReader, Schema,
+            get_fixed_size, Block, ColumnBuffer, ColumnarConcatReader, ColumnarLevels,
+            ColumnarMergeReader, ColumnarReader, ColumnarTableReader, Schema,
         },
         file::{File, MmapData},
         search, BoundedDataSet, DataBound, Error,
@@ -625,6 +625,9 @@ impl VectorIndexFile {
                 true
             })
             .map_err(|e| Other(e.to_string()))?;
+        // when is_enable_distance is true, that means we don't need to read vector data
+        // and just need distance result in IndexFile. So here we set item.value
+        // as empty vec to avoid memory usage.
         if is_enable_distance {
             for (i, &key) in matches.keys.iter().enumerate() {
                 let handle = self.get_handle(key);
@@ -739,6 +742,12 @@ impl VectorItemsReader {
         metric: Option<VectorDistanceMetric>,
         is_enable_distance: bool,
     ) -> Result<Self> {
+        // In the schema, we need to save the position of the index column so that we
+        // can insert the data in the index directly at this position later.
+        // When distance is true, this column will be replaced by the distance column,
+        // that is, the original vector type is changed to a float type column
+        // with an id of -2000. vector_col_idx records the specific column into which
+        // the index data needs to be inserted.
         let vector_col_idx = if !is_enable_distance {
             schema
                 .columns
@@ -839,6 +848,72 @@ impl VectorItemsReader {
             )))
         }
     }
+
+    /// read only distance from IndexFile and fill in block.
+    async fn read_distance_proj(&mut self, block: &mut Block, limit: usize) -> Result<usize> {
+        let dis_idx = block.columns.len() - 1;
+        let mut col = block.columns.remove(dis_idx);
+        let old_idx = self.idx;
+        let items = self.items.as_ref().unwrap();
+
+        for _ in 0..limit {
+            if self.idx >= items.len() {
+                break;
+            }
+            // There is no square root of the l2 distance in the vector index. In order to
+            // maintain the consistency of the distance metric between the
+            // index data and the non-index data, a sqrt operation on the l2
+            // distance is required here.
+            let item = &items[self.idx];
+            let data_f64 = if self.metric.unwrap() == VectorDistanceMetric::L2 {
+                item.distance.sqrt() as f64
+            } else {
+                item.distance as f64
+            };
+            let data_bytes = data_f64.to_le_bytes();
+            col.push_value(&data_bytes);
+
+            if let Some(inner) = &mut self.inner_reader {
+                inner.seek(&item.handle).await?;
+                inner.read(block, 1).await?;
+            } else {
+                block.handles.push_value(&item.handle);
+                block.versions.push_version(item.version, false);
+            }
+
+            self.idx += 1;
+        }
+
+        block.columns.insert(dis_idx, col);
+        Ok(self.idx - old_idx)
+    }
+
+    async fn read_vector(&mut self, block: &mut Block, limit: usize) -> Result<usize> {
+        let mut vector_col = block.columns.remove(self.vector_col_idx);
+        let mut vec_val_buf = vec![];
+        let old_idx = self.idx;
+        let items = self.items.as_ref().unwrap();
+        for _ in 0..limit {
+            if self.idx >= items.len() {
+                break;
+            }
+            let item = &items[self.idx];
+            let data = VectorFloat32Ref::from_f32(&item.value);
+            vec_val_buf.truncate(0);
+            vec_val_buf.write_vector_float32(data).unwrap();
+            vector_col.push_value(&vec_val_buf);
+            if let Some(inner) = &mut self.inner_reader {
+                inner.seek(&item.handle).await?;
+                inner.read(block, 1).await?;
+            } else {
+                block.handles.push_value(&item.handle);
+                block.versions.push_version(item.version, false);
+            }
+            self.idx += 1;
+        }
+        block.columns.insert(self.vector_col_idx, vector_col);
+        Ok(self.idx - old_idx)
+    }
 }
 
 #[async_trait]
@@ -873,54 +948,10 @@ impl ColumnarReader for VectorItemsReader {
     }
 
     async fn read(&mut self, block: &mut Block, limit: usize) -> Result<usize> {
-        let mut col = if self.is_enable_distance {
-            let dis_idx = block.columns.len() - 1;
-            block.columns.remove(dis_idx)
-        } else {
-            block.columns.remove(self.vector_col_idx)
-        };
-        let mut val_buf = vec![];
-        let old_idx = self.idx;
-        let items = self.items.as_ref().unwrap();
-        for _ in 0..limit {
-            if self.idx >= items.len() {
-                break;
-            }
-            let item = &items[self.idx];
-            if self.is_enable_distance {
-                // There is no square root of the l2 distance in the vector index. In order to
-                // maintain the consistency of the distance metric between the
-                // index data and the non-index data, a sqrt operation on the l2
-                // distance is required here.
-                let data_f64 = if self.metric.unwrap() == VectorDistanceMetric::L2 {
-                    item.distance.sqrt() as f64
-                } else {
-                    item.distance as f64
-                };
-                let data_bytes = data_f64.to_le_bytes();
-                col.push_value(&data_bytes);
-            } else {
-                let data = VectorFloat32Ref::from_f32(&item.value);
-                val_buf.truncate(0);
-                val_buf.write_vector_float32(data).unwrap();
-                col.push_value(&val_buf);
-            }
-            if let Some(inner) = &mut self.inner_reader {
-                inner.seek(&item.handle).await?;
-                inner.read(block, 1).await?;
-            } else {
-                block.handles.push_value(&item.handle);
-                block.versions.push_version(item.version, false);
-            }
-            self.idx += 1;
-        }
-
         if self.is_enable_distance {
-            block.columns.insert(block.columns.len(), col);
-            Ok(self.idx - old_idx)
+            self.read_distance_proj(block, limit).await
         } else {
-            block.columns.insert(self.vector_col_idx, col);
-            Ok(self.idx - old_idx)
+            self.read_vector(block, limit).await
         }
     }
 }
