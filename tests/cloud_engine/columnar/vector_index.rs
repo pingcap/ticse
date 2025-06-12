@@ -419,7 +419,7 @@ fn test_read_distance_from_vector_index_and_table() {
         || "failed to merge vector index region".to_string(),
     );
     let shard = kvengine.get_shard(target_region).unwrap();
-    let target = vec![1000f32, 1001f32, 1002f32];
+    let target = vec![1872f32, 324f32, 1024f32];
     let start_table_key = encode_row_key(t1, 99);
     let end_table_key = encode_row_key(t1, 1500);
     let mut outer_start_key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
@@ -470,67 +470,35 @@ fn test_read_distance_from_vector_index_and_table() {
     let handle_buf = block.get_handle_buf();
     let vec_col_buf = &block.get_columns()[0];
 
-    if cfg!(target_arch = "aarch64") {
-        // indexed data
-        assert_eq!(handle_buf.get_int_handle_value(0), 986);
-        let vec_val = vec_col_buf.get_value(0).unwrap();
-        assert_eq!(
-            decode_f64_vec_from_bytes(vec_val),
-            vec![8.055792144467944e-11]
-        );
+    // indexed data
+    assert_eq!(handle_buf.get_int_handle_value(0), 988);
+    let vec_val = vec_col_buf.get_value(0).unwrap();
+    assert_eq!(
+        keep_decimal_points(decode_f64_vec_from_bytes(vec_val)),
+        vec![0.138842329]
+    );
 
-        // not indexed data
-        assert_eq!(handle_buf.get_int_handle_value(11), 1001);
-        let vec_val = vec_col_buf.get_value(11).unwrap();
-        assert_eq!(
-            decode_f64_vec_from_bytes(vec_val),
-            vec![1.0211451169818256e-11]
-        );
+    // not indexed data
+    assert_eq!(handle_buf.get_int_handle_value(11), 1001);
+    let vec_val = vec_col_buf.get_value(11).unwrap();
+    assert_eq!(
+        keep_decimal_points(decode_f64_vec_from_bytes(vec_val)),
+        vec![0.138839340]
+    );
 
-        assert_eq!(handle_buf.get_int_handle_value(12), 1002);
-        let vec_val = vec_col_buf.get_value(12).unwrap();
-        assert_eq!(
-            decode_f64_vec_from_bytes(vec_val),
-            vec![1.1928769618902681e-11]
-        );
+    assert_eq!(handle_buf.get_int_handle_value(12), 1002);
+    let vec_val = vec_col_buf.get_value(12).unwrap();
+    assert_eq!(
+        keep_decimal_points(decode_f64_vec_from_bytes(vec_val)),
+        vec![0.138839114]
+    );
 
-        assert_eq!(handle_buf.get_int_handle_value(509), 1499);
-        let vec_val = vec_col_buf.get_value(509).unwrap();
-        assert_eq!(
-            decode_f64_vec_from_bytes(vec_val),
-            vec![3.682854014769535e-8]
-        );
-    } else {
-        // indexed data
-        assert_eq!(handle_buf.get_int_handle_value(0), 977);
-        let vec_val = vec_col_buf.get_value(0).unwrap();
-        assert_eq!(
-            decode_f64_vec_from_bytes(vec_val),
-            vec![2.0834596548002793e-10]
-        );
-
-        // not indexed data
-        assert_eq!(handle_buf.get_int_handle_value(11), 1001);
-        let vec_val = vec_col_buf.get_value(11).unwrap();
-        assert_eq!(
-            decode_f64_vec_from_bytes(vec_val),
-            vec![2.3397656618439546e-10]
-        );
-
-        assert_eq!(handle_buf.get_int_handle_value(12), 1002);
-        let vec_val = vec_col_buf.get_value(12).unwrap();
-        assert_eq!(
-            decode_f64_vec_from_bytes(vec_val),
-            vec![1.8855634556781606e-10]
-        );
-
-        assert_eq!(handle_buf.get_int_handle_value(509), 1499);
-        let vec_val = vec_col_buf.get_value(509).unwrap();
-        assert_eq!(
-            decode_f64_vec_from_bytes(vec_val),
-            vec![3.7014702742527956e-8]
-        );
-    }
+    assert_eq!(handle_buf.get_int_handle_value(509), 1499);
+    let vec_val = vec_col_buf.get_value(509).unwrap();
+    assert_eq!(
+        keep_decimal_points(decode_f64_vec_from_bytes(vec_val)),
+        vec![0.138764018]
+    );
 }
 
 #[test]
@@ -672,7 +640,7 @@ fn test_read_distance_from_vector_index() {
         || "failed to merge vector index region".to_string(),
     );
     let shard = kvengine.get_shard(target_region).unwrap();
-    let target = vec![99f32, 100f32, 101f32];
+    let target = vec![1872f32, 324f32, 1024f32];
     let start_table_key = encode_row_key(t1, 99);
     let end_table_key = encode_row_key(t1, 1000);
     let mut outer_start_key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
@@ -681,8 +649,7 @@ fn test_read_distance_from_vector_index() {
     outer_end_key.extend_from_slice(&end_table_key);
 
     // test read distance from vector index
-    let query_vector = [99f32, 100f32, 101f32];
-    let encoded_query_vector: Vec<u8> = query_vector
+    let encoded_query_vector: Vec<u8> = target
         .iter()
         .flat_map(|f| f.to_le_bytes()) // f32 -> [u8; 4]
         .collect();
@@ -721,53 +688,28 @@ fn test_read_distance_from_vector_index() {
     assert!(cnt >= 3, "cnt: {}", cnt);
     let handle_buf = block.get_handle_buf();
     let vec_col_buf = &block.get_columns()[0];
-    assert_eq!(handle_buf.get_int_handle_value(0), 99);
 
-    if cfg!(target_arch = "aarch64") {
-        assert_eq!(handle_buf.get_int_handle_value(0), 99);
-        let vec_val = vec_col_buf.get_value(0).unwrap();
-        assert_eq!(
-            decode_f64_vec_from_bytes(vec_val),
-            vec![5.50776525082286e-12]
-        );
+    assert_eq!(handle_buf.get_int_handle_value(0), 994);
+    let vec_val = vec_col_buf.get_value(0).unwrap();
+    assert_eq!(
+        keep_decimal_points(decode_f64_vec_from_bytes(vec_val)),
+        vec![0.138840943]
+    );
 
-        // row 100 is null
-        assert_eq!(handle_buf.get_int_handle_value(1), 101);
-        let vec_val = vec_col_buf.get_value(1).unwrap();
-        assert_eq!(
-            decode_f64_vec_from_bytes(vec_val),
-            vec![1.2816664174408743e-8]
-        );
+    // row 100 is null
+    assert_eq!(handle_buf.get_int_handle_value(1), 996);
+    let vec_val = vec_col_buf.get_value(1).unwrap();
+    assert_eq!(
+        keep_decimal_points(decode_f64_vec_from_bytes(vec_val)),
+        vec![0.138840481]
+    );
 
-        assert_eq!(handle_buf.get_int_handle_value(2), 102);
-        let vec_val = vec_col_buf.get_value(2).unwrap();
-        assert_eq!(
-            decode_f64_vec_from_bytes(vec_val),
-            vec![2.827944989292064e-8]
-        );
-    } else {
-        assert_eq!(handle_buf.get_int_handle_value(0), 99);
-        let vec_val = vec_col_buf.get_value(0).unwrap();
-        assert_eq!(
-            decode_f64_vec_from_bytes(vec_val),
-            vec![2.747117255896825e-10]
-        );
-
-        // row 100 is null
-        assert_eq!(handle_buf.get_int_handle_value(1), 101);
-        let vec_val = vec_col_buf.get_value(1).unwrap();
-        assert_eq!(
-            decode_f64_vec_from_bytes(vec_val),
-            vec![1.2951338668187873e-8]
-        );
-
-        assert_eq!(handle_buf.get_int_handle_value(2), 102);
-        let vec_val = vec_col_buf.get_value(2).unwrap();
-        assert_eq!(
-            decode_f64_vec_from_bytes(vec_val),
-            vec![2.8412822317136488e-8]
-        );
-    }
+    assert_eq!(handle_buf.get_int_handle_value(2), 997);
+    let vec_val = vec_col_buf.get_value(2).unwrap();
+    assert_eq!(
+        keep_decimal_points(decode_f64_vec_from_bytes(vec_val)),
+        vec![0.138840243]
+    );
 }
 
 fn build_vector_schema_with_distance(table_id: i64) -> Schema {
@@ -815,4 +757,13 @@ fn decode_f64_vec_from_bytes(bytes: &[u8]) -> Vec<f64> {
             f64::from_le_bytes(buf)
         })
         .collect()
+}
+
+// keep 9 decimal points of value
+fn keep_decimal_points(vec: Vec<f64>) -> Vec<f64> {
+    let mut new_vec: Vec<f64> = vec![];
+    for val in vec {
+        new_vec.push((val * 1e9).trunc() / 1e9);
+    }
+    new_vec
 }

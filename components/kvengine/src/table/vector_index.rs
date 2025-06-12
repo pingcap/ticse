@@ -9,6 +9,7 @@ use tidb_query_datatype::codec::{
     mysql::{VectorFloat32Encoder, VectorFloat32Ref},
     table::{encode_common_handle_row_key, encode_row_key},
 };
+use tipb::VectorDistanceMetric;
 use usearch::IndexOptions;
 
 use crate::{
@@ -718,6 +719,7 @@ pub(crate) struct VectorItemsReader {
     read_ts: u64,
     start_handle: Option<Vec<u8>>,
     end_handle: Option<Vec<u8>>,
+    metric: Option<VectorDistanceMetric>,
     // The vector index may no need to read vector data just need distance,
     // is_enable_distance indicate if we need to read distance directly.
     is_enable_distance: bool,
@@ -734,6 +736,7 @@ impl VectorItemsReader {
         end_handle: Option<&[u8]>,
         col_levels: &ColumnarLevels,
         encryption_key: Option<EncryptionKey>,
+        metric: Option<VectorDistanceMetric>,
         is_enable_distance: bool,
     ) -> Result<Self> {
         let vector_col_idx = if !is_enable_distance {
@@ -768,6 +771,7 @@ impl VectorItemsReader {
             read_ts,
             start_handle: start_handle.map(|h| h.to_vec()),
             end_handle: end_handle.map(|h| h.to_vec()),
+            metric,
             is_enable_distance,
         })
     }
@@ -831,9 +835,7 @@ impl VectorItemsReader {
         } else {
             Some(Box::new(ColumnarMergeReader::new(
                 inner_schema.clone(),
-                None,
                 readers,
-                false,
             )))
         }
     }
@@ -882,7 +884,15 @@ impl ColumnarReader for VectorItemsReader {
                     break;
                 }
                 let item = &items[self.idx];
-                let data_f64 = item.distance as f64;
+                // There is no square root of the l2 distance in the vector index. In order to
+                // maintain the consistency of the distance metric between the
+                // index data and the non-index data, a sqrt operation on the l2
+                // distance is required here.
+                let data_f64 = if self.metric.unwrap() == VectorDistanceMetric::L2 {
+                    item.distance.sqrt() as f64
+                } else {
+                    item.distance as f64
+                };
                 let data_bytes = data_f64.to_le_bytes();
                 distance_col.push_value(&data_bytes);
                 if let Some(inner) = &mut self.inner_reader {
