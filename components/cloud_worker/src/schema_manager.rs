@@ -1530,6 +1530,10 @@ mod tests {
         assert_eq!(keyspace_stats.len(), 1);
         let shard_stats = make_shard_stats(2, vec![120, 0, 0, 2], vec![120, 0, 0, 3]);
         SchemaManager::update_keyspace_stats(&mut keyspace_stats, shard_stats);
+        assert_eq!(keyspace_stats.len(), 1);
+        let mut shard_stats = make_shard_stats(2, vec![120, 0, 0, 2], vec![120, 0, 0, 3]);
+        shard_stats.total_size = 100;
+        SchemaManager::update_keyspace_stats(&mut keyspace_stats, shard_stats);
         assert_eq!(keyspace_stats.len(), 2);
         let shard_stats = make_shard_stats(3, vec![120, 0, 0, 3, 3], vec![120, 0, 0, 4]);
         SchemaManager::update_keyspace_stats(&mut keyspace_stats, shard_stats);
