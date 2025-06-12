@@ -52,6 +52,7 @@ pub struct ReplicationWorkerConfig {
     pub enabled: bool,
 
     pub grpc_addr: String,
+    pub advertise_addr: String,
 
     // used for k8s mode.
     pub pd_sts_name: String,
@@ -404,13 +405,13 @@ impl Tikv for ReplicationService {
     }
 }
 
-async fn bootstrap(pd_client: Arc<RpcClient>, store_id: u64, grpc_addr: String) -> Result<()> {
+async fn bootstrap(pd_client: Arc<RpcClient>, store_id: u64, advertise_addr: String) -> Result<()> {
     let bootstrapped = pd_client.is_cluster_bootstrapped()?;
     if !bootstrapped {
         let mut store = metapb::Store::new();
         store.set_id(store_id);
         store.set_node_state(NodeState::Serving);
-        store.set_address(grpc_addr);
+        store.set_address(advertise_addr);
         store.set_version(tikv_build_version().to_string());
         let mut initial_region = metapb::Region::new();
         initial_region.set_id(1);

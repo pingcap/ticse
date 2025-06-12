@@ -61,7 +61,7 @@ impl KeyspaceService for KeyspaceProvisionedService {
         bootstrap(
             pd_client.clone(),
             self.conf.merged_engine.merged_store_id,
-            self.conf.grpc_addr.clone(),
+            self.conf.advertise_addr.clone(),
         )
         .await?;
         self.pd_client = Some(pd_client);

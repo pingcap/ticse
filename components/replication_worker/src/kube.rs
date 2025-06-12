@@ -75,7 +75,7 @@ impl KeyspaceService for KeyspaceKubeService {
         bootstrap(
             pd_client.clone(),
             self.conf.merged_engine.merged_store_id,
-            self.conf.grpc_addr.clone(),
+            self.conf.advertise_addr.clone(),
         )
         .await?;
         self.pd_client = Some(pd_client);
@@ -308,7 +308,9 @@ fn test_sts_create() {
     test_util::init_log_for_test();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let f = async {
-        let api = KubeApi::new("rep-pd".into(), "rep-cdc".into(), "default".to_string()).await.unwrap();
+        let api = KubeApi::new("rep-pd".into(), "rep-cdc".into(), "default".to_string())
+            .await
+            .unwrap();
         api.create_pd(1).await.unwrap();
         let pd_name = api.pd_sts_name(1);
         let sts_res = api.sts_api.get(&pd_name).await;
@@ -337,7 +339,9 @@ fn test_sts_delete() {
     test_util::init_log_for_test();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let f = async {
-        let api = KubeApi::new("rep-pd".into(), "rep-cdc".into(), "default".to_string()).await.unwrap();
+        let api = KubeApi::new("rep-pd".into(), "rep-cdc".into(), "default".to_string())
+            .await
+            .unwrap();
         let res = api.delete_pd(1).await;
         info!("delete pd {}", res.is_ok());
         let res = api.delete_cdc(1).await;
