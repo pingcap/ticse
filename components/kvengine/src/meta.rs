@@ -13,6 +13,7 @@ use api_version::{
 use bytes::{Buf, Bytes};
 use kvenginepb as pb;
 use kvenginepb::{get_any_snap_from_changeset, SchemaMeta, TxnFileRef, VectorIndex};
+use proptest::strategy::W;
 use protobuf::Message;
 use schema::schema::StorageClass;
 use slog_global::*;
@@ -1113,39 +1114,26 @@ impl ShardMeta {
         blob_files
     }
 
-    // the ingest level never skip to lower level if upper level file exists, this
-    // may not be optimal but prevent compaction generate conflicting files.
-    // It find the top most existing file's level as ingest level, if there is
-    // overlap with existing files, it will use the one level upper.
+    // Find the appropriate ingest level by checking from top level (0) down to
+    // bottom level. Top-down approach: find the first level with overlap and
+    // ingest at the previous level
     pub fn get_ingest_level(&self, table_bound: DataBound<'_>) -> u32 {
-        // find the top most level as ingest level.
-        let mut ingest_level = self
-            .files
-            .values()
-            .filter(|f| f.file_type == FileType::Sst)
-            .map(|f| f.level)
-            .min()
-            .unwrap_or(WRITE_CF_BOTTOM_LEVEL as u8);
-        if ingest_level == 0 {
-            return 0;
-        }
-        loop {
-            let overlap = self
+        // Check each level from 0 to bottom level to find the first level with overlap
+        for level in 0..=WRITE_CF_BOTTOM_LEVEL as u8 {
+            let has_overlap = self
                 .files
                 .values()
-                .filter(|f| f.level == ingest_level && f.cf == WRITE_CF as i8)
+                .filter(|f| f.file_type == FileType::Sst && f.level == level)
                 .any(|file| table_bound.overlap_bound(file.data_bound()));
-            if overlap {
-                ingest_level -= 1;
-            } else {
-                if ingest_level == 0 {
-                    break;
-                }
-                // If there is no overlap, we can use this level.
-                break;
+
+            if has_overlap {
+                // Found first level with overlap, ingest at the previous level
+                return level.saturating_sub(1) as u32;
             }
         }
-        ingest_level as u32
+
+        // No overlap found at any level, ingest at the bottom level
+        WRITE_CF_BOTTOM_LEVEL
     }
 
     pub(crate) fn data_version(&self) -> u64 {
@@ -1708,13 +1696,13 @@ mod tests {
                 );
             };
             let overlap_level = level.saturating_sub(1);
-            assert_get_ingest_level("0000", "0999", level);
+            assert_get_ingest_level("0000", "0999", 3);
             assert_get_ingest_level("1000", "1500", overlap_level);
             assert_get_ingest_level("1000", "2000", overlap_level);
             assert_get_ingest_level("1500", "2000", overlap_level);
             assert_get_ingest_level("1500", "2999", overlap_level);
             assert_get_ingest_level("2000", "2999", overlap_level);
-            assert_get_ingest_level("2500", "2999", level);
+            assert_get_ingest_level("2500", "2999", 3);
         }
 
         // Test multiple-level overlap scenarios
@@ -1756,32 +1744,29 @@ mod tests {
                 );
             };
 
-            // Test case 1: New file overlaps with both level 3 and level 2 but not level 1
-            // Range 1200-1800 overlaps with level 3 (1000-2000) and level 2 (1500-2500) but
-            // not level 1 (3000-4000) Algorithm starts from level 1, finds no
-            // overlap, so returns level 1
+            // Test case 1: New file overlaps with level 2
+            // Range 1200-1800 overlaps with level 2 (1500-2500)
+            // Algorithm finds overlap at level 2, returns level 1
             assert_get_ingest_level("1200", "1800", 1);
 
-            // Test case 2: New file overlaps only with level 2 but not level 1
-            // Range 1600-2400 overlaps with level 2 (1500-2500) but not level 1 (3000-4000)
-            // or level 3 (1000-2000) Algorithm starts from level 1, finds no
-            // overlap, so returns level 1
+            // Test case 2: New file overlaps with level 2
+            // Range 1600-2400 overlaps with level 2 (1500-2500)
+            // Algorithm finds overlap at level 2, returns level 1
             assert_get_ingest_level("1600", "2400", 1);
 
-            // Test case 3: New file overlaps only with level 3
-            // Range 900-1200 overlaps with level 3 (1000-2000) but not level 2 (1500-2500)
-            // or level 1 (3000-4000) Algorithm starts from level 1, finds no
-            // overlap, so returns level 1
-            assert_get_ingest_level("900", "1200", 1);
+            // Test case 3: New file overlaps with level 3 but not level 2
+            // Range 0900-1200 overlaps with level 3 (1000-2000) but not level 2 (1500-2500)
+            // Algorithm finds overlap at level 3, returns level 2
+            assert_get_ingest_level("0900", "1200", 2);
 
             // Test case 4: No overlap with any existing files
             // Range 5000-6000 doesn't overlap with any existing files
-            // Should go to level 1 (the topmost existing level)
-            assert_get_ingest_level("5000", "6000", 1);
+            // Should go to bottom level (3)
+            assert_get_ingest_level("5000", "6000", 3);
 
             // Test case 5: File that overlaps with level 1 (the topmost level)
             // Range 2800-3200 overlaps with level 1 (3000-4000)
-            // Algorithm starts from level 1, finds overlap, goes to level 0
+            // Algorithm finds overlap at level 1, returns level 0
             assert_get_ingest_level("2800", "3200", 0);
         }
     }
