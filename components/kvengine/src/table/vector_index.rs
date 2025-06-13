@@ -16,8 +16,8 @@ use crate::{
     table,
     table::{
         columnar::{
-            get_fixed_size, Block, ColumnBuffer, ColumnarConcatReader, ColumnarLevels,
-            ColumnarMergeReader, ColumnarReader, ColumnarTableReader, Schema,
+            get_fixed_size, Block, ColumnarConcatReader, ColumnarLevels, ColumnarMergeReader,
+            ColumnarReader, ColumnarTableReader, Schema,
         },
         file::{File, MmapData},
         search, BoundedDataSet, DataBound, Error,
