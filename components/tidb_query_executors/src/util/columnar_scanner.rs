@@ -349,7 +349,7 @@ pub fn build_columnar_scanner(
         .iter()
         .find(|idx| idx.has_ann_query_info())
     {
-        let ann_query = columnar_index.get_ann_query_info();
+        let ann_query = columnar_index.get_ann_query_info().clone();
         let index_id = ann_query.get_index_id();
         let target = ann_query.get_ref_vec_f32().read_vector_float32().ok()?;
         snap.new_vector_index_reader(
@@ -362,7 +362,7 @@ pub fn build_columnar_scanner(
             start_ts,
             Some(&start_handle),
             end_handle.as_deref(),
-            Some(ann_query),
+            Arc::new(ann_query),
         )
         .or_else(|| {
             snap.new_columnar_mvcc_reader(table_id, table_scan.get_columns(), None, start_ts)

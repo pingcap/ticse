@@ -1,6 +1,9 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{sync::Mutex, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use api_version::ApiV2;
 use futures::executor::block_on;
@@ -25,7 +28,8 @@ use tidb_query_datatype::{
     },
     expr::EvalContext,
     FieldTypeAccessor, FieldTypeTp, VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC,
-    VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC_VAL_COSINE, VECTOR_INDEX_TYPE_VECTOR32_HNSW,
+    VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC_VAL_COSINE, VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC_VAL_L2,
+    VECTOR_INDEX_TYPE_VECTOR32_HNSW,
 };
 use tipb::{AnnQueryInfo, ColumnInfo};
 use txn_types::Key;
@@ -56,7 +60,7 @@ fn test_build_vector_index() {
         .get_runtime()
         .block_on(create_keyspace_and_split_tables(&mut cluster));
     let t1 = table_ids[0];
-    let schema = build_vector_schema(t1);
+    let schema = build_vector_schema(t1, tipb::VectorDistanceMetric::Cosine);
     let schema_file_data = build_schema_file(keyspace_id, 10, vec![schema.clone()], 0);
     let schema_file_id = 100;
     let opts = dfs::Options::default().with_type(FileType::Schema);
@@ -181,6 +185,11 @@ fn test_build_vector_index() {
     outer_start_key.extend_from_slice(&start_table_key);
     let mut outer_end_key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
     outer_end_key.extend_from_slice(&end_table_key);
+
+    let mut ann_query = AnnQueryInfo::new();
+    ann_query.set_enable_distance_proj(false);
+    let ann_query_arc = Arc::new(ann_query);
+
     let mut vector_reader = shard
         .new_snap_access()
         .new_vector_index_reader(
@@ -193,7 +202,7 @@ fn test_build_vector_index() {
             u64::MAX,
             Some(&decode_int_handle(&start_table_key).unwrap().to_le_bytes()),
             Some(&decode_int_handle(&end_table_key).unwrap().to_le_bytes()),
-            None,
+            ann_query_arc,
         )
         .unwrap();
     block_on(vector_reader.set_int_handle_range(0, Some(1000))).unwrap();
@@ -226,7 +235,8 @@ fn test_build_vector_index() {
     assert_eq!(vec_val.as_ref().data(), &[102f32, 103f32, 104f32]);
 }
 
-fn build_vector_schema(table_id: i64) -> Schema {
+// metric option: COSINE/L2
+fn build_vector_schema(table_id: i64, metric: tipb::VectorDistanceMetric) -> Schema {
     let pk_col_ids = vec![1];
     let mut handle_column = new_int_handle_column_info();
     handle_column.set_column_id(1);
@@ -241,12 +251,27 @@ fn build_vector_schema(table_id: i64) -> Schema {
     vector_index_def.index_id = 1;
     vector_index_def.col_id = 2;
     vector_index_def.index_kind = VECTOR_INDEX_TYPE_VECTOR32_HNSW.to_string();
-    vector_index_def.specs.insert(
-        VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC.to_string(),
-        VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC_VAL_COSINE
-            .as_bytes()
-            .to_vec(),
-    );
+    match metric {
+        tipb::VectorDistanceMetric::Cosine => {
+            vector_index_def.specs.insert(
+                VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC.to_string(),
+                VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC_VAL_COSINE
+                    .as_bytes()
+                    .to_vec(),
+            );
+        }
+        tipb::VectorDistanceMetric::L2 => {
+            vector_index_def.specs.insert(
+                VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC.to_string(),
+                VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC_VAL_L2
+                    .as_bytes()
+                    .to_vec(),
+            );
+        }
+        _ => {
+            panic!("Unsupported vector distance metric: {:?}", metric);
+        }
+    }
     let vector_indexes = vec![vector_index_def];
     SchemaBuf::new(
         table_id,
@@ -282,7 +307,8 @@ fn test_read_distance_from_vector_index_and_table() {
         .get_runtime()
         .block_on(create_keyspace_and_split_tables(&mut cluster));
     let t1 = table_ids[0];
-    let schema = build_vector_schema(t1);
+    // build vector index by L2 distance.
+    let schema = build_vector_schema(t1, tipb::VectorDistanceMetric::L2);
     let schema_file_data = build_schema_file(keyspace_id, 10, vec![schema.clone()], 0);
     let schema_file_id = 100;
     let opts = dfs::Options::default().with_type(FileType::Schema);
@@ -438,10 +464,12 @@ fn test_read_distance_from_vector_index_and_table() {
     vector_column.set_column_id(2);
     vector_column.set_flen(3);
     vector_column.set_tp(FieldTypeTp::TiDbVectorFloat32 as i32);
+    vector_column.set_flag(schema.columns[0].get_flag());
     ann_query.set_column(vector_column);
-    ann_query.set_distance_metric(tipb::VectorDistanceMetric::Cosine);
+    ann_query.set_distance_metric(tipb::VectorDistanceMetric::L2);
     ann_query.set_enable_distance_proj(true);
     ann_query.set_ref_vec_f32(encoded_query_vector);
+    let ann_query_arc = Arc::new(ann_query);
 
     let schema_dis = build_vector_schema_with_distance(t1);
 
@@ -457,7 +485,7 @@ fn test_read_distance_from_vector_index_and_table() {
             u64::MAX,
             Some(&decode_int_handle(&start_table_key).unwrap().to_le_bytes()),
             Some(&decode_int_handle(&end_table_key).unwrap().to_le_bytes()),
-            Some(&ann_query),
+            ann_query_arc,
         )
         .unwrap();
     block_on(vector_reader.set_int_handle_range(0, Some(1500))).unwrap();
@@ -475,7 +503,7 @@ fn test_read_distance_from_vector_index_and_table() {
     let vec_val = vec_col_buf.get_value(0).unwrap();
     assert_eq!(
         keep_decimal_points(decode_f64_vec_from_bytes(vec_val)),
-        vec![0.1388423]
+        vec![1106.7235107]
     );
 
     // not indexed data
@@ -483,21 +511,21 @@ fn test_read_distance_from_vector_index_and_table() {
     let vec_val = vec_col_buf.get_value(11).unwrap();
     assert_eq!(
         keep_decimal_points(decode_f64_vec_from_bytes(vec_val)),
-        vec![0.1388393]
+        vec![1103.9773548]
     );
 
     assert_eq!(handle_buf.get_int_handle_value(12), 1002);
     let vec_val = vec_col_buf.get_value(12).unwrap();
     assert_eq!(
         keep_decimal_points(decode_f64_vec_from_bytes(vec_val)),
-        vec![0.1388391]
+        vec![1103.7848522]
     );
 
     assert_eq!(handle_buf.get_int_handle_value(509), 1499);
     let vec_val = vec_col_buf.get_value(509).unwrap();
     assert_eq!(
         keep_decimal_points(decode_f64_vec_from_bytes(vec_val)),
-        vec![0.1387640]
+        vec![1322.7373133]
     );
 }
 
@@ -522,7 +550,8 @@ fn test_read_distance_from_vector_index() {
         .get_runtime()
         .block_on(create_keyspace_and_split_tables(&mut cluster));
     let t1 = table_ids[0];
-    let schema = build_vector_schema(t1);
+    // build vector index by L2 distance
+    let schema = build_vector_schema(t1, tipb::VectorDistanceMetric::L2);
     let schema_file_data = build_schema_file(keyspace_id, 10, vec![schema.clone()], 0);
     let schema_file_id = 100;
     let opts = dfs::Options::default().with_type(FileType::Schema);
@@ -659,10 +688,12 @@ fn test_read_distance_from_vector_index() {
     vector_column.set_column_id(2);
     vector_column.set_flen(3);
     vector_column.set_tp(FieldTypeTp::TiDbVectorFloat32 as i32);
+    vector_column.set_flag(schema.columns[0].get_flag());
     ann_query.set_column(vector_column);
-    ann_query.set_distance_metric(tipb::VectorDistanceMetric::Cosine);
+    ann_query.set_distance_metric(tipb::VectorDistanceMetric::L2);
     ann_query.set_enable_distance_proj(true);
     ann_query.set_ref_vec_f32(encoded_query_vector);
+    let ann_query_arc = Arc::new(ann_query);
 
     let schema_dis = build_vector_schema_with_distance(t1);
 
@@ -678,7 +709,7 @@ fn test_read_distance_from_vector_index() {
             u64::MAX,
             Some(&decode_int_handle(&start_table_key).unwrap().to_le_bytes()),
             Some(&decode_int_handle(&end_table_key).unwrap().to_le_bytes()),
-            Some(&ann_query),
+            ann_query_arc,
         )
         .unwrap();
     block_on(vector_reader.set_int_handle_range(0, Some(1000))).unwrap();
@@ -693,7 +724,7 @@ fn test_read_distance_from_vector_index() {
     let vec_val = vec_col_buf.get_value(0).unwrap();
     assert_eq!(
         keep_decimal_points(decode_f64_vec_from_bytes(vec_val)),
-        vec![0.1388409]
+        vec![1105.3999023]
     );
 
     // row 100 is null
@@ -701,17 +732,18 @@ fn test_read_distance_from_vector_index() {
     let vec_val = vec_col_buf.get_value(1).unwrap();
     assert_eq!(
         keep_decimal_points(decode_f64_vec_from_bytes(vec_val)),
-        vec![0.1388404]
+        vec![1104.9801025]
     );
 
     assert_eq!(handle_buf.get_int_handle_value(2), 997);
     let vec_val = vec_col_buf.get_value(2).unwrap();
     assert_eq!(
         keep_decimal_points(decode_f64_vec_from_bytes(vec_val)),
-        vec![0.1388402]
+        vec![1104.7741699]
     );
 }
 
+// only for L2 distance
 fn build_vector_schema_with_distance(table_id: i64) -> Schema {
     let pk_col_ids = vec![1];
     let mut handle_column = new_int_handle_column_info();
@@ -730,7 +762,7 @@ fn build_vector_schema_with_distance(table_id: i64) -> Schema {
     vector_index_def.index_kind = VECTOR_INDEX_TYPE_VECTOR32_HNSW.to_string();
     vector_index_def.specs.insert(
         VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC.to_string(),
-        VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC_VAL_COSINE
+        VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC_VAL_L2
             .as_bytes()
             .to_vec(),
     );
