@@ -492,7 +492,7 @@ impl MergedEngine {
             cluster_backup: backup_meta,
             rf_engine: &rf_engine,
             complete_wal_chunks: false,
-            full_restore: true,
+            full_restore: false,
             fetch_wal_timeout: ctx.config.timeout_fetch_wal.0,
         };
         let tag = &format!("merged_{}", store_id);
@@ -751,6 +751,7 @@ impl MergedEngine {
             let low = progress.synced_index.max(RAFT_INIT_LOG_INDEX) + 1;
             let high: u64 = progress.commit_index + 1;
             if low >= high {
+                finished_regions.insert(updated_region);
                 continue;
             }
             if self.raft.get_truncated_index(updated_region).is_none() {
