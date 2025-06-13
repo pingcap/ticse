@@ -35,6 +35,7 @@ pub(crate) struct KeyspaceKubeService {
     task_states: KeyspaceStates,
     resolver: Resolver,
     pd_client: Option<Arc<dyn PdClient>>,
+    scheme: String,
 }
 
 impl KeyspaceKubeService {
@@ -47,7 +48,13 @@ impl KeyspaceKubeService {
         let mut task_states = KeyspaceStates::default();
         task_states.pd_sts_name = kube_api.pd_sts_name(keyspace_id);
         task_states.cdc_sts_name = kube_api.cdc_sts_name(keyspace_id);
-        task_states.pd_url = kube_api.compose_url(&task_states.pd_sts_name, PD_PORT);
+        let scheme = if sec_conf.ca_path.is_empty() {
+            "http"
+        } else {
+            "https"
+        }
+        .to_string();
+        task_states.pd_url = kube_api.compose_url(&scheme, &task_states.pd_sts_name, PD_PORT);
         task_states.cdc_addr = kube_api.compose_addr(&task_states.cdc_sts_name, CDC_PORT);
         Self {
             keyspace_id,
@@ -57,6 +64,7 @@ impl KeyspaceKubeService {
             task_states,
             resolver: Resolver::new(0),
             pd_client: None,
+            scheme,
         }
     }
 }
@@ -68,8 +76,8 @@ impl KeyspaceService for KeyspaceKubeService {
     }
     async fn start(&mut self) -> Result<()> {
         let api = &self.kube_api;
-        api.create_pd(self.keyspace_id).await?;
-        api.create_cdc(self.keyspace_id).await?;
+        api.create_pd(&self.scheme, self.keyspace_id).await?;
+        api.create_cdc(&self.scheme, self.keyspace_id).await?;
         let pd_url = self.task_states.pd_url.clone();
         let pd_client = new_keyspace_pd_client(pd_url, &self.sec_conf).await;
         bootstrap(
@@ -134,7 +142,7 @@ impl KubeApi {
         })
     }
 
-    pub(crate) async fn create_pd(&self, keyspace_id: u32) -> Result<()> {
+    pub(crate) async fn create_pd(&self, scheme: &str, keyspace_id: u32) -> Result<()> {
         let pd_sts_name = self.pd_sts_name(keyspace_id);
         self.create_svc(pd_sts_name.clone(), 2379).await?;
         if self.sts_api.get_opt(&pd_sts_name).await?.is_some() {
@@ -153,7 +161,7 @@ impl KubeApi {
         let pod_spec = spec.template.spec.as_mut().unwrap();
         let container = pod_spec.containers.first_mut().unwrap();
         let command = container.command.as_mut().unwrap();
-        let pd_client_url = self.compose_url(&pd_sts_name, PD_PORT);
+        let pd_client_url = self.compose_url(scheme, &pd_sts_name, PD_PORT);
         command.push(format!("--advertise-client-urls={}", pd_client_url));
         match self.sts_api.create(&Default::default(), &pd_sts).await {
             Ok(_) => Ok(()),
@@ -165,7 +173,7 @@ impl KubeApi {
         Ok(())
     }
 
-    pub(crate) async fn create_cdc(&self, keyspace_id: u32) -> Result<()> {
+    pub(crate) async fn create_cdc(&self, scheme: &str, keyspace_id: u32) -> Result<()> {
         let cdc_sts_name = self.cdc_sts_name(keyspace_id);
         self.create_svc(cdc_sts_name.clone(), CDC_PORT).await?;
         if self.sts_api.get_opt(&cdc_sts_name).await?.is_some() {
@@ -189,7 +197,10 @@ impl KubeApi {
             "--addr={}",
             self.compose_addr(&cdc_sts_name, CDC_PORT)
         ));
-        command.push(format!("--pd={}", self.compose_url(&pd_sts_name, PD_PORT)));
+        command.push(format!(
+            "--pd={}",
+            self.compose_url(scheme, &pd_sts_name, PD_PORT)
+        ));
         match self.sts_api.create(&Default::default(), &cdc_sts).await {
             Ok(_) => Ok(()),
             Err(e) => {
@@ -199,8 +210,8 @@ impl KubeApi {
         }
     }
 
-    fn compose_url(&self, sts_name: &str, port: i32) -> String {
-        format!("http://{}", self.compose_addr(sts_name, port))
+    fn compose_url(&self, scheme: &str, sts_name: &str, port: i32) -> String {
+        format!("{}://{}", scheme, self.compose_addr(sts_name, port))
     }
 
     fn compose_addr(&self, sts_name: &str, port: i32) -> String {
@@ -311,7 +322,7 @@ fn test_sts_create() {
         let api = KubeApi::new("rep-pd".into(), "rep-cdc".into(), "default".to_string())
             .await
             .unwrap();
-        api.create_pd(1).await.unwrap();
+        api.create_pd("http", 1).await.unwrap();
         let pd_name = api.pd_sts_name(1);
         let sts_res = api.sts_api.get(&pd_name).await;
         info!("pd_sts: {:?}", sts_res);
@@ -320,7 +331,7 @@ fn test_sts_create() {
         let pvc_res = api.pvc_api.get(&KubeApi::pvc_name(&pd_name)).await;
         info!("pd_pvc: {:?}", pvc_res);
 
-        api.create_cdc(1).await.unwrap();
+        api.create_cdc("http", 1).await.unwrap();
         let cdc_name = api.cdc_sts_name(1);
         let sts_res = api.sts_api.get(&cdc_name).await;
         info!("cdc_sts: {:?}", sts_res);

@@ -7,7 +7,7 @@ use cloud_worker::CloudWorker;
 use futures::executor::block_on;
 use native_br::backup;
 use pd_client::pd_control::PdScheduleConfig;
-use replication_worker::{KeyspacesResp, LocalProvider, ReplicationWorkerConfig};
+use replication_worker::{KeyspacesResp, LocalProvider};
 use security::{HttpClient, SecurityConfig};
 use sqlx::Row;
 use test_cloud_server::{
