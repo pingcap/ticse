@@ -97,13 +97,11 @@ impl VectorIndexCache {
 
     fn start_cleanup_task(&self) {
         let cache = self.cache.clone();
-
+        let cleanup_handle = self.cleanup_handle.clone();
         let handle = self.handle.spawn(async move {
             let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(300));
             loop {
                 interval.tick().await;
-                // Check stopped.
-
                 Self::cleanup_invalid_entries(&cache).await;
             }
         });
@@ -169,4 +167,9 @@ impl Drop for VectorIndexCache {
             }
         }
     }
+}
+
+pub struct VectorIndexCacheStats {
+    pub expired: u64,
+    pub evicted: u64,
 }
