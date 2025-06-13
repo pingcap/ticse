@@ -97,6 +97,7 @@ impl SchemaRunner {
             }
 
             let schema_version = schema_file.as_ref().map_or(0, |x| x.get_version());
+            let shard_sc_spec = shard.get_storage_class_spec();
             let mut expect_sc_spec: Option<StorageClassSpec> = None;
             if let Some(schema_file) = schema_file {
                 let overlapped = schema_file.overlap_storage_class_tables(shard.range.data_bound());
@@ -105,7 +106,7 @@ impl SchemaRunner {
                     Either::Left(table_id) => {
                         // The table fully covers the region.
                         let schema = schema_file.get_table(table_id).unwrap();
-                        if &shard.get_storage_class_spec() != schema.get_storage_class_spec() {
+                        if &shard_sc_spec != schema.get_storage_class_spec() {
                             expect_sc_spec = Some(schema.get_storage_class_spec().clone());
                         }
                     }
@@ -114,13 +115,13 @@ impl SchemaRunner {
                             // The overlapped keys of tables require exclusive region.
                             self.split_regions_for_tables(&tag, &shard, &region, &table_inner_keys);
                             return;
-                        } else if shard.get_storage_class_spec().is_specified() {
+                        } else if shard_sc_spec.is_specified() {
                             // No table with specified storage class covers this region.
                             expect_sc_spec = Some(StorageClassSpec::default());
                         }
                     }
                 }
-            } else if shard.get_storage_class_spec().is_specified() {
+            } else if shard_sc_spec.is_specified() {
                 expect_sc_spec = Some(StorageClassSpec::default());
             }
 
@@ -131,7 +132,7 @@ impl SchemaRunner {
                 }
             } else {
                 debug!("{} handle storage class: skip, no need to update", tag;
-                    "schema_meta" => ?schema_meta, "schema_version" => schema_version, "shard.sc_spec" => ?shard.get_storage_class_spec());
+                    "schema_meta" => ?schema_meta, "schema_version" => schema_version, "shard.sc_spec" => ?shard_sc_spec);
                 shard.set_checked_schema_ver(schema_version);
             }
         } else {
