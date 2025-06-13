@@ -1,8 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{rc::Rc, sync::Arc, time::Duration};
+use std::{path::Path, rc::Rc, sync::Arc, time::Duration};
 
-use bytes::Bytes;
 use futures::executor::block_on;
 use schema::schema::{StorageClass, StorageClassSpec, StorageClassTransitRule};
 use test_util::init_log_for_test;
@@ -37,40 +36,13 @@ fn test_ia_auto_file() {
     let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
     let t = new_table(&engine, file_id, 0, 100, 1000, false, &mut saved_vals);
     let local_file = t.file().clone();
-
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .thread_name("ia-mgr")
-        .enable_all()
-        .worker_threads(2)
-        .build()
-        .unwrap();
-    let options = IaManagerOptionsBuilder::default()
-        .segment_size(4096)
-        .disable_sync_read()
-        .build()
-        .unwrap();
-    let mgr = IaManager::new(options, engine.fs.clone(), None, runtime.into()).unwrap();
-
-    let dfs_opts = dfs::Options::default().with_shard(1, 1);
-    block_on(IaFile::prepare_table_meta(
-        file_id,
-        FileType::Sst,
-        t.meta_offset() as u64,
-        local_path,
-        &dfs_opts,
-        &mgr,
-    ))
-    .unwrap();
-    let fm = FileMeta {
-        cf: 0,
-        level: 0,
-        file_type: FileType::Sst,
-        smallest: Bytes::new(),
-        biggest: Bytes::new(),
-        l0_size: 0,
-        table_meta_off: 0,
-    };
-    let ia_file = IaFile::open_in_path(file_id, &fm, local_path, mgr.clone()).unwrap();
+    let mgr = engine.new_ia_manager(
+        IaManagerOptionsBuilder::default()
+            .segment_size(4096)
+            .disable_sync_read()
+            .build()
+            .unwrap(),
+    );
 
     // Open IaAutoFile & SsTable.
     let sc_spec = StorageClassSpec {
@@ -87,13 +59,8 @@ fn test_ia_auto_file() {
         ],
     };
     let ts10 = TimeStamp::compose(10 * 1000, 0);
-    let ia_auto_file = Arc::new(IaAutoFile::new(
-        ia_file,
-        Some(local_file.clone()),
-        ts10.into_inner(),
-        sc_spec,
-    ));
-    let sst_auto = SsTable::new(ia_auto_file.clone(), BlockCache::None, None).unwrap();
+    let sst_auto =
+        convert_local_sst_to_auto(&t, sc_spec, Some(ts10.into_inner()), &mgr, local_path);
     verify_table_by_scan(&engine.key_builder, &sst_auto, 0, 100, 1000);
 
     // Downcast.
@@ -128,4 +95,35 @@ fn test_ia_auto_file() {
     let res = ia_auto_f.try_transit(Some(ts16.into_inner()), Some(local_file), &engine);
     assert_eq!(res, TransitResult::TransitedToLocal);
     verify_table_by_scan(&engine.key_builder, &sst_auto, 0, 100, 1000);
+}
+
+pub(crate) fn convert_local_sst_to_auto(
+    t: &SsTable,
+    sc_spec: StorageClassSpec,
+    max_ts: Option<u64>,
+    mgr: &IaManager,
+    local_path: &Path,
+) -> SsTable {
+    let dfs_opts = dfs::Options::default().with_shard(1, 1);
+    block_on(IaFile::prepare_table_meta(
+        t.id(),
+        FileType::Sst,
+        t.meta_offset() as u64,
+        local_path,
+        &dfs_opts,
+        &mgr,
+    ))
+    .unwrap();
+    let fm = FileMeta {
+        file_type: FileType::Sst,
+        ..Default::default()
+    };
+    let ia_file = IaFile::open_in_path(t.id(), &fm, local_path, mgr.clone()).unwrap();
+    let ia_auto_file = IaAutoFile::new(
+        ia_file,
+        Some(t.file().clone()),
+        max_ts.unwrap_or(t.max_ts),
+        sc_spec,
+    );
+    SsTable::new(Arc::new(ia_auto_file), BlockCache::None, None).unwrap()
 }

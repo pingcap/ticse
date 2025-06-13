@@ -1566,7 +1566,7 @@ impl StatusServer {
             let stat = engine.get_shard_stat(shard_id);
             let resp = RestoreShardResponse {
                 shard_id,
-                restore_bytes: stat.origin_kv_size,
+                restore_bytes: stat.kv_size,
             };
             let json = serde_json::to_string_pretty(&resp).unwrap();
             Ok(Response::builder()

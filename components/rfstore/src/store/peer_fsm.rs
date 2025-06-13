@@ -1221,11 +1221,12 @@ impl<'a> PeerMsgHandler<'a> {
         if let Some(shard) = self.ctx.global.engines.kv.get_shard(self.region_id()) {
             let estimated_size = shard.get_estimated_size();
             let estimated_entries = shard.get_estimated_entries();
-            let estimated_effective_kv_size = shard.get_estimated_effective_kv_size();
+            let estimated_kv_size = shard.get_estimated_kv_size();
+            let estimated_ia_kv_size = shard.get_estimated_ia_kv_size();
             // use 1 for empty size as 0 is for unknown size in PD.
             self.peer.peer_stat.approximate_size = cmp::max(estimated_size, 1);
             self.peer.peer_stat.approximate_keys = estimated_entries;
-            self.peer.peer_stat.approximate_kv_size = estimated_effective_kv_size;
+            self.peer.peer_stat.approximate_kv_size = estimated_kv_size;
 
             let region_split_size = self.ctx.cfg.region_split_size.0;
             Self::adjust_peer_stat_for_storage_class(

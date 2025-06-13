@@ -20,7 +20,7 @@ fn get_stats_by_shard_interface(engine: &kvengine::Engine) -> (u64, u64) {
         .fold((0u64, 0u64), |acc, x| {
             let shard = x.unwrap();
             (
-                acc.0 + shard.get_estimated_effective_kv_size(),
+                acc.0 + shard.get_estimated_kv_size(),
                 cmp::max(acc.1, shard.get_max_ts()),
             )
         })
@@ -79,10 +79,10 @@ fn test_shard_stats() {
                     let kv_size_lower_l0: u64 = x.cfs[WRITE_CF]
                         .levels
                         .iter()
-                        .map(|lv_stats| lv_stats.effective_kv_size)
+                        .map(|lv_stats| lv_stats.kv_size)
                         .sum();
                     (
-                        acc.0 + x.effective_kv_size,
+                        acc.0 + x.kv_size,
                         acc.1 + x.mem_table_size,
                         acc.2 + kv_size_lower_l0,
                         cmp::max(acc.3, x.max_ts),
@@ -114,7 +114,7 @@ fn test_shard_stats() {
         // Verify `Engine::get_engine_stats` interface.
         let engine_stats = engine.get_engine_stats(all_shard_stats);
         assert_eq!(
-            engine_stats.effective_kv_size, kv_size,
+            engine_stats.kv_size, kv_size,
             "engine.kv_size wrong, engine:{:?}",
             engine_stats
         );
@@ -127,7 +127,7 @@ fn test_shard_stats() {
                 let kv_size: u64 = engine
                     .get_all_shard_stats()
                     .into_iter()
-                    .map(|x| x.effective_kv_size)
+                    .map(|x| x.kv_size)
                     .sum();
                 let (estimated_kv_size, max_ts) = get_stats_by_shard_interface(&engine);
                 estimated_kv_size == kv_size && max_ts == expected_max_ts

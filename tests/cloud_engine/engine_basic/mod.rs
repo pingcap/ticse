@@ -90,7 +90,7 @@ fn test_split_whole_keyspace() {
     let kv = cluster.get_kvengine(node_id);
     let shard = kv.get_shard(region.id).unwrap();
     let stats = shard.get_stats();
-    assert_eq!(stats.effective_kv_size, 0);
+    assert_eq!(stats.kv_size, 0);
     cluster.stop();
 }
 

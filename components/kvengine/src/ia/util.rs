@@ -496,8 +496,6 @@ pub struct IaConfig {
     pub disable_sync_read: bool,
     pub sync_read_timeout: ReadableDuration,
     pub force_ia: bool,
-
-    pub kv_size_discount: f64,
     pub auto_ia_check_interval: ReadableDuration,
 }
 
@@ -517,7 +515,6 @@ impl Default for IaConfig {
             disable_sync_read: false,
             sync_read_timeout: ReadableDuration(SYNC_READ_TIMEOUT),
             force_ia: false,
-            kv_size_discount: 0.5,
             auto_ia_check_interval: ReadableDuration(AUTO_IA_CHECK_INTERVAL_DEF),
         }
     }

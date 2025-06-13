@@ -3,6 +3,7 @@
 mod test_columnar;
 mod test_ia_auto_file;
 mod test_ia_file;
+mod test_stats;
 mod test_txn_file;
 
 use std::{
@@ -32,6 +33,7 @@ use util::test_util::KeyBuilder;
 
 use crate::{
     dfs::InMemFs,
+    ia::manager::{IaManager, IaManagerOptions},
     limiter::StoreLimiter,
     table::{
         file::{File, InMemFile},
@@ -85,6 +87,16 @@ impl Drop for TestEngine {
 impl TestEngine {
     fn key_builder(&self) -> &KeyBuilder {
         &self.key_builder
+    }
+
+    fn new_ia_manager(&self, opts: IaManagerOptions) -> IaManager {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .thread_name("ia-mgr")
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        IaManager::new(opts, self.fs.clone(), None, runtime.into()).unwrap()
     }
 }
 
@@ -1006,7 +1018,7 @@ fn test_refresh_stats() {
     assert_eq!(shard.get_estimated_entries(), 440); // 100 + 100 + 20 + 100 + 20 + 100
     assert_eq!(load_u64(&shard.sst_max_ts), 150); // max(WRITE_CF, EXTRA_CF). TODO: test with mem tables.
     assert_eq!(shard.get_max_ts(), 150); // max(WRITE_CF, EXTRA_CF)
-    assert_eq!(shard.get_estimated_effective_kv_size(), 3780); // 100*27 + 120*9
+    assert_eq!(shard.get_estimated_kv_size(), 3780); // 100*27 + 120*9
     assert_eq!(load_u64(&shard.lv2plus_max_ts), 102); // max(WRITE_CF & Level 2+)
     assert_eq!(load_u64(&shard.lv2plus_tombs), 100); // WRITE_CF & Level 2+ only
     assert_eq!(load_u64(&shard.lv2plus_entries_write_cf), 200); // WRITE_CF & Level 2+ only

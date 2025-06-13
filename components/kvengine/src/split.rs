@@ -634,8 +634,12 @@ impl Engine {
         );
         store_u64(&new_shard.max_ts, old_shard.get_max_ts());
         store_u64(
-            &new_shard.estimated_effective_kv_size,
-            old_shard.get_estimated_effective_kv_size(),
+            &new_shard.estimated_kv_size,
+            old_shard.get_estimated_kv_size(),
+        );
+        store_u64(
+            &new_shard.estimated_ia_kv_size,
+            old_shard.get_estimated_ia_kv_size(),
         );
         store_u64(
             &new_shard.snap_version,
