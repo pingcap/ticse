@@ -162,7 +162,9 @@ impl KubeApi {
         let container = pod_spec.containers.first_mut().unwrap();
         let command = container.command.as_mut().unwrap();
         let pd_client_url = self.compose_url(scheme, &pd_sts_name, PD_PORT);
+        let pd_peer_url = self.compose_url(scheme, &pd_sts_name, PD_PORT + 1);
         command.push(format!("--advertise-client-urls={}", pd_client_url));
+        command.push(format!("--advertise-peer-urls={}", pd_client_url));
         match self.sts_api.create(&Default::default(), &pd_sts).await {
             Ok(_) => Ok(()),
             Err(e) => {
@@ -216,8 +218,7 @@ impl KubeApi {
 
     fn compose_addr(&self, sts_name: &str, port: i32) -> String {
         format!(
-            "{}.{}.{}.svc.cluster.local:{}",
-            Self::pod_name(sts_name),
+            "{}.{}.svc.cluster.local:{}",
             sts_name,
             self.namespace,
             port
