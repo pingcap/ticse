@@ -1,7 +1,10 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    sync::{Arc, RwLock, Weak},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, RwLock, Weak,
+    },
     time::Instant,
 };
 
@@ -21,7 +24,7 @@ pub struct IndexDataWeighter;
 
 impl quick_cache::Weighter<u64, CachedIndexData> for IndexDataWeighter {
     fn weight(&self, _key: &u64, val: &CachedIndexData) -> u64 {
-        val.index_data.index_size() as u64
+        val.index_data.index_size() as u64 + 1
     }
 }
 
@@ -30,6 +33,7 @@ pub struct VectorIndexCache {
     cache: Arc<Cache<u64, CachedIndexData, IndexDataWeighter>>,
     cleanup_handle: Arc<RwLock<Option<tokio::task::JoinHandle<()>>>>,
     handle: tokio::runtime::Handle,
+    stats: Arc<VectorIndexCacheStats>,
 }
 
 impl VectorIndexCache {
@@ -52,6 +56,12 @@ impl VectorIndexCache {
             cache: Arc::new(cache),
             cleanup_handle: Arc::new(RwLock::new(None)),
             handle,
+            stats: Arc::new(VectorIndexCacheStats {
+                expired: AtomicU64::new(0),
+                evicted: AtomicU64::new(0),
+                cache_hit: AtomicU64::new(0),
+                cache_miss: AtomicU64::new(0),
+            }),
         };
 
         cache_instance.start_cleanup_task();
@@ -61,18 +71,22 @@ impl VectorIndexCache {
     pub fn get(&self, file_id: u64) -> Option<Arc<IndexData>> {
         if let Some(cached) = self.cache.get(&file_id) {
             if cached.file_weak_ref.upgrade().is_some() {
-                debug!("vector index cache hit"; "file_id" => file_id);
+                info!("vector index cache hit"; "file_id" => file_id);
+                self.stats.cache_hit.fetch_add(1, Ordering::Relaxed);
                 return Some(cached.index_data.clone());
             } else {
-                debug!("vector index cache expired, removing"; "file_id" => file_id);
+                info!("vector index cache expired, removing"; "file_id" => file_id);
                 self.cache.remove(&file_id);
+                self.stats.evicted.fetch_add(1, Ordering::Relaxed);
             }
         }
+        self.stats.cache_miss.fetch_add(1, Ordering::Relaxed);
         debug!("vector index cache miss"; "file_id" => file_id);
         None
     }
 
     pub fn insert(&self, file_id: u64, index_data: Arc<IndexData>, file_ref: Arc<dyn File>) {
+        let index_size = index_data.index_size();
         let cached = CachedIndexData {
             index_data,
             file_weak_ref: Arc::downgrade(&file_ref),
@@ -80,12 +94,13 @@ impl VectorIndexCache {
         };
 
         self.cache.insert(file_id, cached);
-        info!("vector index cached"; "file_id" => file_id, "cache_weight" => self.cache.weight());
+        info!("vector index cached"; "file_id" => file_id, "cache_weight" => self.cache.weight(), "index_size" => index_size);
     }
 
     pub fn evict(&self, file_id: u64) {
         if self.cache.remove(&file_id).is_some() {
             info!("vector index cache evicted"; "file_id" => file_id);
+            self.stats.evicted.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -95,14 +110,18 @@ impl VectorIndexCache {
         }
     }
 
+    pub fn stats(&self) -> Arc<VectorIndexCacheStats> {
+        self.stats.clone()
+    }
+
     fn start_cleanup_task(&self) {
         let cache = self.cache.clone();
-        let cleanup_handle = self.cleanup_handle.clone();
+        let stats = self.stats.clone();
         let handle = self.handle.spawn(async move {
             let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(300));
             loop {
                 interval.tick().await;
-                Self::cleanup_invalid_entries(&cache).await;
+                Self::cleanup_invalid_entries(&cache, &stats).await;
             }
         });
 
@@ -111,7 +130,10 @@ impl VectorIndexCache {
         }
     }
 
-    async fn cleanup_invalid_entries(cache: &Cache<u64, CachedIndexData, IndexDataWeighter>) {
+    async fn cleanup_invalid_entries(
+        cache: &Cache<u64, CachedIndexData, IndexDataWeighter>,
+        stats: &VectorIndexCacheStats,
+    ) {
         let start_time = Instant::now();
         let mut removed_count = 0;
         let mut expired_count = 0;
@@ -126,6 +148,7 @@ impl VectorIndexCache {
                 to_remove.push(file_id);
                 if removed {
                     removed_count += 1;
+                    stats.expired.fetch_add(1, Ordering::Relaxed);
                 }
                 if expired {
                     expired_count += 1;
@@ -170,6 +193,8 @@ impl Drop for VectorIndexCache {
 }
 
 pub struct VectorIndexCacheStats {
-    pub expired: u64,
-    pub evicted: u64,
+    pub expired: AtomicU64,
+    pub evicted: AtomicU64,
+    pub cache_hit: AtomicU64,
+    pub cache_miss: AtomicU64,
 }
