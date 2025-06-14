@@ -23,8 +23,6 @@ const KV_SIZE_PER_ENTRY: u64 = 27;
 #[test]
 fn test_stats_and_gc() {
     init_log_for_test();
-    let tempdir = tempfile::tempdir().unwrap();
-    let local_path = tempdir.path();
 
     let (engine, _) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
     let shard = engine.get_shard(1).unwrap();
@@ -90,9 +88,9 @@ fn test_stats_and_gc() {
         let sc_spec: StorageClassSpec = StorageClass::Ia.into();
         shard.set_property(STORAGE_CLASS_KEY, &sc_spec.marshal());
 
-        let ia11 = convert_local_sst_to_ia(&t11, &mgr, local_path);
-        let ia12 = convert_local_sst_to_ia(&t12, &mgr, local_path);
-        let ia13 = convert_local_sst_to_ia(&t13, &mgr, local_path);
+        let ia11 = convert_local_sst_to_ia(&t11, mgr.clone());
+        let ia12 = convert_local_sst_to_ia(&t12, mgr.clone());
+        let ia13 = convert_local_sst_to_ia(&t13, mgr.clone());
         let mut cf_builder = ShardCfBuilder::new(WRITE_CF);
         cf_builder.add_table(ia11.clone(), 3);
         cf_builder.add_table(ia12.clone(), 2);
@@ -134,9 +132,9 @@ fn test_stats_and_gc() {
             transit_after: Duration::from_secs(10),
         }],
     };
-    let auto11 = convert_local_sst_to_auto(&t11, spec_auto.clone(), None, &mgr, local_path);
-    let auto12 = convert_local_sst_to_auto(&t12, spec_auto.clone(), None, &mgr, local_path);
-    let auto13 = convert_local_sst_to_auto(&t13, spec_auto.clone(), None, &mgr, local_path);
+    let auto11 = convert_local_sst_to_auto(&t11, spec_auto.clone(), None, mgr.clone());
+    let auto12 = convert_local_sst_to_auto(&t12, spec_auto.clone(), None, mgr.clone());
+    let auto13 = convert_local_sst_to_auto(&t13, spec_auto.clone(), None, mgr.clone());
 
     // Auto IA shard.
     {

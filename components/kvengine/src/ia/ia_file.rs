@@ -78,7 +78,11 @@ impl IaFile {
         }
     }
 
-    pub(crate) fn open_for_sst(id: u64, table_meta_file: Arc<dyn File>, mgr: IaManager) -> Result<Self> {
+    pub(crate) fn open_for_sst(
+        id: u64,
+        table_meta_file: Arc<dyn File>,
+        mgr: IaManager,
+    ) -> Result<Self> {
         let footer_data = table_meta_file.read_footer(SsTable::footer_size())?;
         let mut footer = sstable::Footer::default();
         footer.unmarshal(&footer_data);
