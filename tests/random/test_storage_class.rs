@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::Context;
 use collections::HashSet;
-use kvengine::{metrics::ENGINE_IA_TRANSITION_COUNTER, IdVer};
+use kvengine::{metrics::ENGINE_STORAGE_CLASS_TRANSITION_COUNTER, IdVer};
 use rand::prelude::*;
 use schema::schema::{
     StorageClass, StorageClassSpec, StorageClassTransitionInfo, STORAGE_CLASS_TIER_STANDARD,
@@ -255,7 +255,7 @@ pub(crate) fn check_storage_class(
 }
 
 pub(crate) fn check_auto_ia() {
-    let transited_to_ia = ENGINE_IA_TRANSITION_COUNTER
+    let transited_to_ia = ENGINE_STORAGE_CLASS_TRANSITION_COUNTER
         .with_label_values(&["to_ia"])
         .get();
     assert!(transited_to_ia > 0, "no transition to IA found");

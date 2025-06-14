@@ -5,7 +5,7 @@ use std::{collections::HashMap, sync::Mutex, time::Duration};
 use bytes::Bytes;
 use kvengine::{
     self,
-    metrics::ENGINE_IA_TRANSITION_COUNTER,
+    metrics::ENGINE_STORAGE_CLASS_TRANSITION_COUNTER,
     table::{sstable::BlockCacheType, BoundedDataSet, DataBound},
     table_id::encode_table_prefix_key,
     STORAGE_CLASS_KEY,
@@ -232,26 +232,17 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
     );
     client.verify_data_with_ref_store();
 
-    // Change to auto IA (unspecified -> IA -> unspecified)
-    let transited_to_ia_origin = ENGINE_IA_TRANSITION_COUNTER
+    // Change to auto IA (unspecified -> IA)
+    let transited_to_ia_origin = ENGINE_STORAGE_CLASS_TRANSITION_COUNTER
         .with_label_values(&["to_ia"])
-        .get();
-    let transited_to_local_origin = ENGINE_IA_TRANSITION_COUNTER
-        .with_label_values(&["to_local"])
         .get();
     {
         let sc_spec_auto = StorageClassSpec {
             default_tier: StorageClass::Unspecified,
-            transit_rules: vec![
-                StorageClassTransitRule {
-                    tier: StorageClass::Ia,
-                    transit_after: Duration::from_secs(3),
-                },
-                StorageClassTransitRule {
-                    tier: StorageClass::Unspecified,
-                    transit_after: Duration::from_secs(6),
-                },
-            ],
+            transit_rules: vec![StorageClassTransitRule {
+                tier: StorageClass::Ia,
+                transit_after: Duration::from_secs(3),
+            }],
         };
         update_schema(&mut client, sc_spec_auto.clone());
         must_wait(
@@ -284,33 +275,13 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
         );
         must_wait(
             || {
-                let transited_to_ia = ENGINE_IA_TRANSITION_COUNTER
+                let transited_to_ia = ENGINE_STORAGE_CLASS_TRANSITION_COUNTER
                     .with_label_values(&["to_ia"])
                     .get();
                 transited_to_ia > transited_to_ia_origin
             },
             10,
             || "wait for transited to IA timeout".to_string(),
-        );
-        client.verify_data_with_ref_store();
-    }
-
-    // Verify IA -> unspecified.
-    {
-        client.put_kv(
-            500..600,
-            |i: usize| gen_row_key(keyspace_id, backend_table_id, i),
-            |i: usize| gen_row_val(&ctx, i),
-        );
-        must_wait(
-            || {
-                let transited_to_local = ENGINE_IA_TRANSITION_COUNTER
-                    .with_label_values(&["to_local"])
-                    .get();
-                transited_to_local > transited_to_local_origin
-            },
-            10,
-            || "wait for transited to local timeout".to_string(),
         );
         client.verify_data_with_ref_store();
     }

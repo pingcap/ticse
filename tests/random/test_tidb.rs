@@ -15,8 +15,8 @@ use kvengine::{
     dfs::DFSConfig,
     ia::util::IaConfig,
     metrics::{
-        ENGINE_IA_SYNC_READ_COUNTER, ENGINE_IA_TRANSITION_COUNTER,
-        ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
+        ENGINE_IA_SYNC_READ_COUNTER, ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
+        ENGINE_STORAGE_CLASS_TRANSITION_COUNTER,
     },
     table::sstable::BlockCacheType,
 };
@@ -1046,7 +1046,7 @@ impl WorkloadStats {
         let remote_compact_exceed_memory_limit =
             ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER.get();
         let backup_count = NATIVE_BR_BACKUP_SUCCESS.get();
-        let transited_to_ia = ENGINE_IA_TRANSITION_COUNTER
+        let transited_to_ia = ENGINE_STORAGE_CLASS_TRANSITION_COUNTER
             .with_label_values(&["to_ia"])
             .get();
         Self {

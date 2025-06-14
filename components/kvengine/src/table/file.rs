@@ -98,6 +98,7 @@ pub trait File: std::any::Any + Sync + Send {
 
     fn storage_class(&self) -> StorageClass;
 
+    /// Cast to `Any`. Used for downcast.
     fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync>;
 }
 

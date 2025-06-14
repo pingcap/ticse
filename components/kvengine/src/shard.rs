@@ -27,7 +27,7 @@ use txn_types::TimeStamp;
 use crate::{
     context::{IaCtx, PrepareType, SnapCtx},
     ia::{
-        ia_auto_file::{report_transitions, IaAutoFile, TransitResult},
+        ia_auto_file::TransitResult,
         ia_file::IaFile,
         types::FileSegmentIdent,
     },
@@ -1575,26 +1575,16 @@ impl Shard {
             && self.last_transit_storage_class_elapsed() > self.opt.ia.auto_ia_check_interval.0
     }
 
-    // `level`: Used for metric `ENGINE_LEVEL_WRITE_VEC`.
-    pub fn try_transit_storage_class(
-        &self,
-        en: &Engine,
-    ) -> Option<(
-        u64,                                     // meta_seq
-        Vec<(Arc<IaAutoFile>, u32 /* level */)>, // require_local_file
-    )> {
+    pub fn try_transit_storage_class(&self) -> usize /* tables_transited_to_ia */ {
         let spec = self.get_storage_class_spec();
         if !spec.can_transit_to_other_sc() {
-            return None;
+            return 0;
         }
 
         let tag = self.tag();
         let data = self.get_data();
-        let meta_seq = self.get_meta_sequence();
 
-        let mut transited_to_local = 0;
         let mut transited_to_ia = 0;
-        let mut require_local_file = vec![];
 
         let current_ts = TimeStamp::now().into_inner();
 
@@ -1603,31 +1593,16 @@ impl Shard {
                 let Some(auto_file) = t.try_get_auto_ia_file() else {
                     // Must be updating storage class spec.
                     info!("{} try_transit_sc: skip, not auto IA file", tag);
-                    return None;
+                    return transited_to_ia;
                 };
 
-                match auto_file.try_transit(Some(current_ts), None, en) {
-                    TransitResult::NoNeed => {}
-                    TransitResult::TransitedToLocal => transited_to_local += 1,
+                match auto_file.try_transit(Some(current_ts)) {
+                    TransitResult::NoChange => {}
                     TransitResult::TransitedToIa => transited_to_ia += 1,
-                    TransitResult::RequireLocalFile => {
-                        require_local_file.push((auto_file, level.level as u32));
-                    }
                 }
             }
         }
-
-        if transited_to_local > 0 || transited_to_ia > 0 || !require_local_file.is_empty() {
-            info!(
-                "{} try_transit_sc", tag;
-                "transited_to_local" => transited_to_local,
-                "transited_to_ia" => transited_to_ia,
-                "require_local_file" => require_local_file.len(),
-            );
-            report_transitions(transited_to_local, transited_to_ia);
-        }
-
-        (!require_local_file.is_empty()).then_some((meta_seq, require_local_file))
+        transited_to_ia
     }
 }
 

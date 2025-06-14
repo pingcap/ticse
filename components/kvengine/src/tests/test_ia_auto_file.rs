@@ -28,7 +28,6 @@ fn test_ia_auto_file() {
     let (engine, _) = new_test_engine_opt(true, 1024, "");
     let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
     let t = new_table(&engine, file_id, 0, 100, 1000, false, &mut saved_vals);
-    let local_file = t.file().clone();
     let mgr = engine.new_ia_manager(
         IaManagerOptionsBuilder::default()
             .segment_size(4096)
@@ -60,11 +59,11 @@ fn test_ia_auto_file() {
 
     // Transit.
     let ts12 = TimeStamp::compose(12 * 1000, 0);
-    let res = ia_auto_f.try_transit(Some(ts12.into_inner()), None, &engine);
-    assert_eq!(res, TransitResult::NoNeed);
+    let res = ia_auto_f.try_transit(Some(ts12.into_inner()));
+    assert_eq!(res, TransitResult::NoChange);
 
     let ts13 = TimeStamp::compose(13 * 1000, 0);
-    let res = ia_auto_f.try_transit(Some(ts13.into_inner()), None, &engine);
+    let res = ia_auto_f.try_transit(Some(ts13.into_inner()));
     assert_eq!(res, TransitResult::TransitedToIa);
     // verify_table_by_scan() will panic for "IaMgr(sync read disabled)".
     block_on(verify_table_by_scan_async(
@@ -75,13 +74,17 @@ fn test_ia_auto_file() {
         1000,
     ));
 
+    // Transit from IA to unspecified will be ignored.
     let ts16 = TimeStamp::compose(16 * 1000, 0);
-    let res = ia_auto_f.try_transit(Some(ts16.into_inner()), None, &engine);
-    assert_eq!(res, TransitResult::RequireLocalFile);
-
-    let res = ia_auto_f.try_transit(Some(ts16.into_inner()), Some(local_file), &engine);
-    assert_eq!(res, TransitResult::TransitedToLocal);
-    verify_table_by_scan(&engine.key_builder, &sst_auto, 0, 100, 1000);
+    let res = ia_auto_f.try_transit(Some(ts16.into_inner()));
+    assert_eq!(res, TransitResult::NoChange);
+    block_on(verify_table_by_scan_async(
+        &engine.key_builder,
+        &sst_auto,
+        0,
+        100,
+        1000,
+    ));
 }
 
 pub(crate) fn convert_local_sst_to_auto(

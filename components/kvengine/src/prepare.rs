@@ -421,76 +421,6 @@ impl EngineCore {
         Ok(())
     }
 
-    pub fn load_tables_lite(
-        &self,
-        tables: Vec<LoadTableLiteReq>,
-        dfs_opts: dfs::Options,
-        concurrency: usize,
-        use_direct_io: bool,
-        mut cb: impl FnMut(Arc<dyn File>),
-    ) -> Result<()> {
-        fn recv_remote(
-            en: &EngineCore,
-            use_direct_io: bool,
-            result_rx: &Receiver<Result<LoadRemoteTableLiteResult>>,
-        ) -> Result<LocalFile> {
-            let LoadRemoteTableLiteResult {
-                req,
-                table_data,
-                permit,
-            } = result_rx.recv().unwrap()?;
-            let local_file = en.save_and_open_table(
-                req.fid,
-                req.ftype,
-                req.flevel,
-                table_data,
-                permit,
-                use_direct_io,
-            )?;
-            Ok(local_file)
-        }
-
-        let (result_tx, result_rx) = tikv_util::mpsc::bounded(tables.len().min(concurrency));
-        let runtime = self.fs.get_runtime().handle();
-        let mut join_set = tokio::task::JoinSet::new();
-        let mut msg_count = 0;
-        for req in tables {
-            if let Ok(local_file) = self.open_local_file(req.fid, req.ftype) {
-                cb(Arc::new(local_file));
-                continue;
-            }
-            let tx = result_tx.clone();
-            let fs = self.fs.clone();
-            let dfs_load_limiter = self.dfs_load_limiter.clone();
-            join_set.spawn_on(
-                async move {
-                    let permit = dfs_load_limiter.acquire_permit().await;
-                    let res = Self::load_remote_table(req.fid, req.ftype, dfs_opts, fs.as_ref())
-                        .await
-                        .map(|table_data| LoadRemoteTableLiteResult {
-                            req,
-                            table_data,
-                            permit,
-                        });
-                    let _ = tx.send(res);
-                },
-                runtime,
-            );
-            if msg_count < concurrency {
-                msg_count += 1;
-            } else {
-                let local_file = recv_remote(self, use_direct_io, &result_rx)?;
-                cb(Arc::new(local_file));
-            }
-        }
-
-        for _ in 0..msg_count {
-            let local_file = recv_remote(self, use_direct_io, &result_rx)?;
-            cb(Arc::new(local_file));
-        }
-        Ok(())
-    }
-
     pub fn load_unloaded_tables(
         &self,
         shard_id: u64,
@@ -1136,18 +1066,5 @@ struct LoadRemoteResult {
     id: u64,
     fm: FileMeta,
     prepared: PreparedFileResult,
-    permit: DfsLoadLimiterPermit,
-}
-
-#[derive(Clone, Copy)]
-pub struct LoadTableLiteReq {
-    pub fid: u64,
-    pub ftype: FileType,
-    pub flevel: u32,
-}
-
-struct LoadRemoteTableLiteResult {
-    req: LoadTableLiteReq,
-    table_data: Bytes,
     permit: DfsLoadLimiterPermit,
 }

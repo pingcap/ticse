@@ -9,14 +9,12 @@ use schema::schema::{StorageClass, StorageClassSpec};
 use txn_types::{TimeStamp, TSO_PHYSICAL_SHIFT_BITS};
 
 use crate::{
-    dfs::FileType,
     ia::ia_file::IaFile,
-    metrics::ENGINE_IA_TRANSITION_COUNTER,
+    metrics::ENGINE_STORAGE_CLASS_TRANSITION_COUNTER,
     table::{
         file::{File, MmapData},
         Result,
     },
-    Engine,
 };
 
 pub struct IaAutoFile {
@@ -49,14 +47,13 @@ impl IaAutoFile {
         self.local_file.lock().is_some()
     }
 
-    pub(crate) fn transit_to_ia(&self) {
-        info!("{} transit to IA", self.id());
-        self.local_file.lock().take();
-    }
-
-    fn transit_to_local(&self, local_file: Arc<dyn File>) {
-        info!("{} transit to local", self.id());
-        *self.local_file.lock() = Some(local_file);
+    pub(crate) fn transit_to_ia(&self) -> TransitResult {
+        if self.local_file.lock().take().is_some() {
+            info!("{} transit to IA", self.id());
+            TransitResult::TransitedToIa
+        } else {
+            TransitResult::NoChange
+        }
     }
 
     pub fn target_storage_class(&self, current_ts: Option<u64>) -> StorageClass {
@@ -71,28 +68,18 @@ impl IaAutoFile {
         (target != curr).then_some(target)
     }
 
-    pub fn try_transit(
-        &self,
-        current_ts: Option<u64>,
-        local_file: Option<Arc<dyn File>>,
-        en: &Engine,
-    ) -> TransitResult {
+    pub fn try_transit(&self, current_ts: Option<u64>) -> TransitResult {
         let Some(target) = self.should_transit(current_ts) else {
-            return TransitResult::NoNeed;
+            return TransitResult::NoChange;
         };
 
         if target.is_ia() {
-            self.transit_to_ia();
-            TransitResult::TransitedToIa
-        } else if let Some(local_file) = local_file.or_else(|| {
-            en.open_local_file(self.id(), FileType::Sst)
-                .map(|f| Arc::new(f) as _)
-                .ok()
-        }) {
-            self.transit_to_local(local_file);
-            TransitResult::TransitedToLocal
+            self.transit_to_ia()
         } else {
-            TransitResult::RequireLocalFile
+            if !self.has_local_file() {
+                warn!("{}: can not transit to local", self.id());
+            }
+            TransitResult::NoChange
         }
     }
 
@@ -103,10 +90,8 @@ impl IaAutoFile {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransitResult {
-    TransitedToLocal,
     TransitedToIa,
-    NoNeed,
-    RequireLocalFile,
+    NoChange,
 }
 
 #[async_trait]
@@ -180,14 +165,9 @@ impl File for IaAutoFile {
     }
 }
 
-pub fn report_transitions(transited_to_local: usize, transited_to_ia: usize) {
-    if transited_to_local > 0 {
-        ENGINE_IA_TRANSITION_COUNTER
-            .with_label_values(&["to_local"])
-            .inc_by(transited_to_local as u64);
-    }
+pub fn report_transitions(transited_to_ia: usize) {
     if transited_to_ia > 0 {
-        ENGINE_IA_TRANSITION_COUNTER
+        ENGINE_STORAGE_CLASS_TRANSITION_COUNTER
             .with_label_values(&["to_ia"])
             .inc_by(transited_to_ia as u64);
     }
