@@ -1650,7 +1650,7 @@ impl<'a> PeerMsgHandler<'a> {
         } else if shard.should_try_storage_class_transition() {
             let tables_transited_to_ia = shard.try_transit_storage_class();
             shard.set_last_transit_storage_class_instant_to_now();
-            
+
             if tables_transited_to_ia > 0 {
                 report_transitions(tables_transited_to_ia);
                 info!("{} check schema: transit storage class", tag;

@@ -26,11 +26,7 @@ use txn_types::TimeStamp;
 
 use crate::{
     context::{IaCtx, PrepareType, SnapCtx},
-    ia::{
-        ia_auto_file::TransitResult,
-        ia_file::IaFile,
-        types::FileSegmentIdent,
-    },
+    ia::{ia_auto_file::TransitResult, ia_file::IaFile, types::FileSegmentIdent},
     limiter::RegionLimiter,
     metrics::ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S,
     table::{
