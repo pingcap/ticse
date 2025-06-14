@@ -45,6 +45,10 @@ impl IaAutoFile {
         self.local_file.lock().clone()
     }
 
+    pub(crate) fn has_local_file(&self) -> bool {
+        self.local_file.lock().is_some()
+    }
+
     pub(crate) fn transit_to_ia(&self) {
         info!("{} transit to IA", self.id());
         self.local_file.lock().take();

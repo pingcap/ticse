@@ -1,6 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{rc::Rc, sync::Arc, time::Duration};
+use std::{path::Path, rc::Rc, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use futures::executor::block_on;
@@ -128,4 +128,23 @@ pub(crate) async fn verify_table_by_scan(
         i += 1;
     }
     assert_eq!(i, end);
+}
+
+pub(crate) fn convert_local_sst_to_ia(t: &SsTable, mgr: &IaManager, local_path: &Path) -> SsTable {
+    let dfs_opts = dfs::Options::default().with_shard(1, 1);
+    block_on(IaFile::prepare_table_meta(
+        t.id(),
+        FileType::Sst,
+        t.meta_offset() as u64,
+        local_path,
+        &dfs_opts,
+        &mgr,
+    ))
+    .unwrap();
+    let fm = FileMeta {
+        file_type: FileType::Sst,
+        ..Default::default()
+    };
+    let ia_file = IaFile::open_in_path(t.id(), &fm, local_path, mgr.clone()).unwrap();
+    SsTable::new(Arc::new(ia_file), BlockCache::None, None).unwrap()
 }

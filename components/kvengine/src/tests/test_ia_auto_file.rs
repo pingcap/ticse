@@ -64,12 +64,7 @@ fn test_ia_auto_file() {
     verify_table_by_scan(&engine.key_builder, &sst_auto, 0, 100, 1000);
 
     // Downcast.
-    let ia_auto_f = sst_auto
-        .file()
-        .clone()
-        .as_any()
-        .downcast::<IaAutoFile>()
-        .unwrap();
+    let ia_auto_f = sst_auto.try_get_auto_ia_file().unwrap();
 
     // Transit.
     let ts12 = TimeStamp::compose(12 * 1000, 0);

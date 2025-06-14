@@ -784,10 +784,15 @@ impl Shard {
         data.get_all_sst_files()
     }
 
-    // return STANDARD ids, IA ids
-    pub fn get_local_sst_files(&self) -> (Vec<u64>, Vec<u64>) {
+    pub fn get_local_sst_files(
+        &self,
+    ) -> (
+        Vec<u64>, // local_files
+        Vec<u64>, // ia_files
+    ) {
         let data = self.get_data();
-        data.get_local_sst_files()
+        let sc_spec = self.get_storage_class_spec();
+        data.get_local_sst_files(Some(sc_spec))
     }
 
     pub fn get_txn_chunks(&self) -> Vec<u64> {
@@ -1595,7 +1600,7 @@ impl Shard {
 
         for level in &data.cfs[WRITE_CF].levels {
             for t in level.tables.as_ref() {
-                let Ok(auto_file) = t.file().clone().as_any().downcast::<IaAutoFile>() else {
+                let Some(auto_file) = t.try_get_auto_ia_file() else {
                     // Must be updating storage class spec.
                     info!("{} try_transit_sc: skip, not auto IA file", tag);
                     return None;
@@ -1920,50 +1925,61 @@ impl ShardDataCore {
     }
 
     pub(crate) fn get_all_sst_files(&self) -> Vec<u64> {
-        let (mut files, async_files) = self.get_local_sst_files();
-        files.extend(async_files);
-        files.sort_unstable();
+        let (files, ia_files) = self.get_local_sst_files(None);
+        debug_assert!(ia_files.is_empty());
         files
     }
 
-    // return STANDARD ids, IA ids
-    pub(crate) fn get_local_sst_files(&self) -> (Vec<u64> /* files */, Vec<u64> /* async_files */) {
-        let mut files = Vec::new();
-        let mut async_files = Vec::new();
+    // Pass `sc_spec` as `None` if no need to distinguish local & ia files.
+    // Note: `local_files` & `ia_files` will have duplicated ids.
+    pub(crate) fn get_local_sst_files(
+        &self,
+        sc_spec: Option<StorageClassSpec>,
+    ) -> (
+        Vec<u64>, // local_files
+        Vec<u64>, // ia_files
+    ) {
+        let mut local_files = Vec::new();
+        let mut ia_files = Vec::new();
+
         for l0 in &self.l0_tbls {
-            files.push(l0.id());
+            local_files.push(l0.id());
         }
         for blob_tbl_id in self.blob_tbl_map.keys() {
-            files.push(*blob_tbl_id);
+            local_files.push(*blob_tbl_id);
         }
-        let mut is_sync: Option<bool> = None;
+
+        let shard_is_sync = self.is_sync();
+        let sc_spec = sc_spec.unwrap_or_default();
         self.for_each_level(|cf, lh| {
-            if !ShardData::can_use_ia(cf, lh.level) {
+            let cf_is_sync = shard_is_sync || !ShardData::can_use_ia(cf, lh.level);
+            if cf_is_sync || !sc_spec.can_be_ia() {
                 for tbl in lh.tables.iter() {
-                    files.push(tbl.id())
+                    debug_assert_eq!(tbl.is_sync(), cf_is_sync, "{}", tbl.id());
+                    local_files.push(tbl.id())
+                }
+            } else if sc_spec.must_be_ia() {
+                for tbl in lh.tables.iter() {
+                    debug_assert_eq!(tbl.is_sync(), cf_is_sync, "{}", tbl.id());
+                    ia_files.push(tbl.id())
                 }
             } else {
                 for tbl in lh.tables.iter() {
-                    let is_sync = *is_sync.get_or_insert(tbl.is_sync());
-                    if is_sync {
-                        files.push(tbl.id());
-                    } else {
-                        async_files.push(tbl.id())
+                    debug_assert_eq!(tbl.is_sync(), cf_is_sync, "{}", tbl.id());
+                    ia_files.push(tbl.id());
+                    if tbl
+                        .try_get_auto_ia_file()
+                        .is_some_and(|x| x.has_local_file())
+                    {
+                        local_files.push(tbl.id());
                     }
-                    debug_assert_eq!(
-                        is_sync,
-                        tbl.is_sync(),
-                        "files {:?}, async_files {:?}",
-                        files,
-                        async_files
-                    );
                 }
             }
             false
         });
-        files.sort_unstable();
-        async_files.sort_unstable();
-        (files, async_files)
+        local_files.sort_unstable();
+        ia_files.sort_unstable();
+        (local_files, ia_files)
     }
 
     pub(crate) fn get_txn_chunks(&self) -> Vec<u64> {
