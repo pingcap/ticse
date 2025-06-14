@@ -1,7 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    convert::TryFrom,
     io::Write as _,
     ops::Div,
     path::PathBuf,
@@ -26,7 +25,7 @@ use pd_client::{
     pd_control::{OpKind, PdControl, PdScheduleConfig},
 };
 use rand::prelude::*;
-use schema::schema::{StorageClass, StorageClassSpec};
+use schema::schema::StorageClassSpec;
 use security::SecurityConfig;
 use sqlx::{ConnectOptions, Executor, Row as _};
 use test_cloud_server::{
@@ -924,11 +923,11 @@ where
         .context("select_schema")?;
     let table_id: i64 = row.get("TIDB_TABLE_ID");
     let storage_class_str: String = row.get("TIDB_STORAGE_CLASS");
-    let default_tier = StorageClass::try_from(storage_class_str.as_str()).unwrap();
     // TODO: handle transitions.
+    let sc_spec = StorageClassSpec::from_tidb(Some(&storage_class_str), None);
     let meta = TidbTableSchema {
         id: table_id,
-        storage_class_spec: default_tier.into(),
+        storage_class_spec: sc_spec,
     };
     Ok(meta)
 }

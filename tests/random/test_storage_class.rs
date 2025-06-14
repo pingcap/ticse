@@ -57,8 +57,7 @@ pub(crate) async fn spawn_alter_storage_class(
             if table.storage_class_spec() != StorageClass::Ia.into() {
                 StorageClass::Ia.into()
             } else {
-                // TiDB accept STANDARD, not UNSPECIFIED.
-                StorageClass::Standard.into()
+                StorageClass::Unspecified.into()
             };
         info!("alter storage class"; "table" => ?table, "target" => ?target_sc_spec);
         retry_or_panic!(
