@@ -326,6 +326,8 @@ pub struct Config {
     // Interval to check peers availability info.
     pub check_peers_availability_interval: ReadableDuration,
 
+    /// Discount of `kv_size` for storage class IA.
+    pub ia_kv_size_discount: f64,
     /// When mem-table is empty and applied to last index,
     /// if no kv raft log entries exceeds this value, gc will be triggered.
     pub raft_log_gc_no_kv_count: u64,
@@ -444,6 +446,7 @@ impl Default for Config {
             unreachable_backoff: ReadableDuration::secs(10),
             // TODO: make its value reasonable
             check_peers_availability_interval: ReadableDuration::secs(30),
+            ia_kv_size_discount: 0.5,
             idle_worker_tick_slow: true,
         }
     }
