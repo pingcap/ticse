@@ -83,9 +83,6 @@ pub const IA_DISK_CAP_DEF: u64 = 10 << 20; // 10 MiB
 pub const TIKV_WORKER_MEMORY_UPPER_THRESHOLD_DEF: AbsoluteOrPercentSize =
     AbsoluteOrPercentSize::Percent(20.0);
 
-const COP_WORKER_GLOBAL_CONCURRENCY_FACTOR: f64 = 10.0;
-const COP_WORKER_KEYSPACE_CONCURRENCY_FACTOR: f64 = 8.0;
-
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 pub struct ServerCluster {
@@ -913,8 +910,10 @@ impl ServerCluster {
                     ia: IaGcConfig::new_for_test(),
                 },
                 worker_limiter: CloudWorkerLimiterConfig {
-                    global_concurrency_factor: COP_WORKER_GLOBAL_CONCURRENCY_FACTOR,
-                    keyspace_concurrency_factor: COP_WORKER_KEYSPACE_CONCURRENCY_FACTOR,
+                    // Temporary configs to fix https://github.com/tidbcloud/cloud-storage-engine/issues/2934.
+                    // TODO: remove after upgrade.
+                    global_concurrency_factor: 10.0,
+                    keyspace_concurrency_factor: 8.0,
                 },
                 memory_upper_threshold,
                 ..Default::default()
