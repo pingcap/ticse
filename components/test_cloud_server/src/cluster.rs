@@ -12,7 +12,9 @@ use std::{
 use anyhow::bail;
 use bstr::ByteSlice;
 use cloud_server::TikvServer;
-use cloud_worker::{local_gc::LocalGcConfig, native_br::NativeBrConfig, CloudWorker};
+use cloud_worker::{
+    local_gc::LocalGcConfig, native_br::NativeBrConfig, CloudWorker, CloudWorkerLimiterConfig,
+};
 use dashmap::DashMap;
 use futures::{executor::block_on, future::try_join_all};
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
@@ -80,6 +82,9 @@ pub const IA_DISK_CAP_DEF: u64 = 10 << 20; // 10 MiB
 
 pub const TIKV_WORKER_MEMORY_UPPER_THRESHOLD_DEF: AbsoluteOrPercentSize =
     AbsoluteOrPercentSize::Percent(20.0);
+
+const COP_WORKER_GLOBAL_CONCURRENCY_FACTOR: f64 = 10.0;
+const COP_WORKER_KEYSPACE_CONCURRENCY_FACTOR: f64 = 8.0;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -906,6 +911,10 @@ impl ServerCluster {
                 local_gc: LocalGcConfig {
                     interval: ReadableDuration::secs(10),
                     ia: IaGcConfig::new_for_test(),
+                },
+                worker_limiter: CloudWorkerLimiterConfig {
+                    global_concurrency_factor: COP_WORKER_GLOBAL_CONCURRENCY_FACTOR,
+                    keyspace_concurrency_factor: COP_WORKER_KEYSPACE_CONCURRENCY_FACTOR,
                 },
                 memory_upper_threshold,
                 ..Default::default()
