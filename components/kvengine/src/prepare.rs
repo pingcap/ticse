@@ -50,7 +50,7 @@ impl EngineCore {
         &self,
         cs: kvenginepb::ChangeSet,
         use_direct_io: bool,
-        prepare_file_type: FilePrepareType,
+        prepare_type: FilePrepareType,
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
         table_filter: Option<LoadTableFilterFn>,
@@ -83,7 +83,7 @@ impl EngineCore {
                 for bt in comp.get_blob_tables() {
                     ids.insert(bt.get_id(), FileMeta::from_blob_table(bt));
                 }
-            } else if comp.level == 0 && (prepare_file_type.not_local() || self.opts.ia.force_ia) {
+            } else if comp.level == 0 && (prepare_type.not_local() || self.opts.ia.force_ia) {
                 for tbl in &comp.table_creates {
                     ids.insert(tbl.id, FileMeta::from_table(tbl));
                 }
@@ -170,13 +170,13 @@ impl EngineCore {
             }
         }
         let mut encryption_key = encryption_key;
-        let mut prepare_file_type = prepare_file_type;
+        let mut prepare_type = prepare_type;
         if let Some(snap) = snap {
             self.collect_snap_ids(snap, &mut ids);
             lock_txn_file_refs.extend(collect_snap_lock_txn_file_refs(snap));
             encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
                 .map(|v| self.master_key.decrypt_encryption_key(&v).unwrap());
-            prepare_file_type = FilePrepareType::from_snapshot(snap);
+            prepare_type = FilePrepareType::from_snapshot(snap);
             if snap.has_schema_meta() {
                 schema_meta = Some(snap.get_schema_meta());
             }
@@ -218,7 +218,7 @@ impl EngineCore {
             "{} is preparing change set, loading file by ids", tag;
             "ids" => ?ids.keys(),
             "encryption_key" => ?encryption_key,
-            "prepare_file_type" => ?prepare_file_type,
+            "prepare_type" => ?prepare_type,
         );
         self.load_tables_by_ids(
             tag,
@@ -227,7 +227,7 @@ impl EngineCore {
             &ids,
             &mut cs,
             use_direct_io,
-            prepare_file_type,
+            prepare_type,
             encryption_key.clone(),
         )?;
 

@@ -1542,7 +1542,7 @@ impl Applier {
         encryption_key: Option<EncryptionKey>,
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
-        prepare_file_type: FilePrepareType,
+        prepare_type: FilePrepareType,
     ) {
         if cs.has_ingest_files() {
             self.paused_apply_queue
@@ -1562,7 +1562,7 @@ impl Applier {
             let res = engine.prepare_change_set(
                 cs,
                 !is_leader,
-                prepare_file_type,
+                prepare_type,
                 reload_snap,
                 None,
                 encryption_key,
@@ -1825,15 +1825,9 @@ impl Applier {
                 cs,
                 encryption_key,
                 reload_snap,
-                prepare_file_type,
+                prepare_type,
             } => {
-                self.handle_prepare_change_set(
-                    ctx,
-                    cs,
-                    encryption_key,
-                    reload_snap,
-                    prepare_file_type,
-                );
+                self.handle_prepare_change_set(ctx, cs, encryption_key, reload_snap, prepare_type);
             }
             ApplyMsg::ApplyChangeSet(cs) => {
                 self.handle_apply_change_set(ctx, cs);

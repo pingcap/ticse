@@ -1682,7 +1682,7 @@ impl Peer {
                 cs: change_set,
                 encryption_key: self.encryption_key.clone(),
                 reload_snap: None,
-                prepare_file_type: FilePrepareType::Local, // reset by snapshot
+                prepare_type: FilePrepareType::Local, // reset by snapshot
             });
         }
     }
@@ -1961,7 +1961,7 @@ impl<'a> PreprocessRef<'a> {
             } else {
                 None
             };
-        let prepare_file_type = FilePrepareType::from_shard_meta(shard_meta);
+        let prepare_type = FilePrepareType::from_shard_meta(shard_meta);
         ctx.raft_wb.set_state(
             peer_id,
             region_id,
@@ -1977,7 +1977,7 @@ impl<'a> PreprocessRef<'a> {
             cs,
             encryption_key: self.encryption_key.clone(),
             reload_snap,
-            prepare_file_type,
+            prepare_type,
         });
         Ok(())
     }
