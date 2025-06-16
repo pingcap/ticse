@@ -108,9 +108,10 @@ impl ColumnarReader for VectorDistanceReader {
         let ref_vec = match VectorFloat32Ref::from_bytes(ref_bytes) {
             Ok(vec) => vec,
             Err(e) => {
-                return Err(table::Error::Other(
-                    format!("failed to build VectorFloat32Ref: {}", e).into(),
-                ));
+                return Err(table::Error::Other(format!(
+                    "failed to build VectorFloat32Ref: {}",
+                    e
+                )));
             }
         };
 
@@ -130,9 +131,10 @@ impl ColumnarReader for VectorDistanceReader {
             let vec = match VectorFloat32Ref::from_bytes(vec_data) {
                 Ok(vec) => vec,
                 Err(e) => {
-                    return Err(table::Error::Other(
-                        format!("failed to build VectorFloat32Ref: {}", e).into(),
-                    ));
+                    return Err(table::Error::Other(format!(
+                        "failed to build VectorFloat32Ref: {}",
+                        e
+                    )));
                 }
             };
 

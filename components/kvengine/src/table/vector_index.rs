@@ -771,9 +771,7 @@ impl VectorItemsReader {
             None => None,
             Some(Ok(reader)) => Some(reader),
             Some(Err(e)) => {
-                return Err(Error::Other(
-                    format!("failed to build inner reader: {}", e).into(),
-                ));
+                return Err(Error::Other(format!("failed to build inner reader: {}", e)));
             }
         };
         Ok(Self {
@@ -807,12 +805,10 @@ impl VectorItemsReader {
                         "The last column id of schema is not -2000, please check the creation of VectorItemsReader when enable distance project".into(),
                     )));
                 }
-            } else {
-                if schema.columns[0].get_column_id() != vector_index.col_id {
-                    return Some(Err(table::Error::Other(
-                        "The last column id of schema is not vector_index.col_id, please check the creation of VectorItemsReader".into(),
-                    )));
-                }
+            } else if schema.columns[0].get_column_id() != vector_index.col_id {
+                return Some(Err(table::Error::Other(
+                     "The last column id of schema is not vector_index.col_id, please check the creation of VectorItemsReader".into(),
+                 )));
             }
             return None;
         }

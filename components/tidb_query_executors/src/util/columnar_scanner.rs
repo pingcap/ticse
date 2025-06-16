@@ -371,9 +371,10 @@ pub fn build_columnar_scanner(
             Some(Ok(reader)) => Some(reader),
             Some(Err(e)) => {
                 return Some(Err(tidb_query_common::error::Error::from(
-                    tidb_query_common::error::EvaluateError::Other(
-                        format!("kvengine error: {}", e).into(),
-                    ),
+                    tidb_query_common::error::EvaluateError::Other(format!(
+                        "kvengine error: {}",
+                        e
+                    )),
                 )));
             }
         }

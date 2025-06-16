@@ -281,7 +281,7 @@ fn build_vector_schema(table_id: i64, metric: tipb::VectorDistanceMetric) -> Sch
         columns,
         pk_col_ids,
         vector_indexes,
-        StorageClass::default(),
+        StorageClassSpec::default(),
         None,
     )
     .into()
