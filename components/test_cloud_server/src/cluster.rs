@@ -910,6 +910,8 @@ impl ServerCluster {
                     ia: IaGcConfig::new_for_test(),
                 },
                 worker_limiter: CloudWorkerLimiterConfig {
+                    // Temporary configs to fix https://github.com/tidbcloud/cloud-storage-engine/issues/2934.
+                    // TODO: remove after upgrade.
                     global_concurrency_factor: 10.0,
                     keyspace_concurrency_factor: 8.0,
                 },

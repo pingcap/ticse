@@ -115,6 +115,7 @@ impl SchemaBuf {
         self.is_sub_partition
     }
 
+    #[cfg(any(test, feature = "testexport"))]
     #[inline]
     pub fn set_storage_class(&mut self, sc: StorageClass) {
         self.set_storage_class_spec(sc.into());
