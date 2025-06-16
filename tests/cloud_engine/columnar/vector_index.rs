@@ -10,9 +10,12 @@ use futures::executor::block_on;
 use kvengine::{
     dfs,
     dfs::FileType,
-    table::columnar::{
-        build_schema_file, new_int_handle_column_info, new_version_column_info, Block,
-        ColumnarFilterReader, Schema, SchemaBuf, VectorIndexDef,
+    table::{
+        columnar::{
+            build_schema_file, new_int_handle_column_info, new_version_column_info, Block,
+            ColumnarFilterReader, Schema, SchemaBuf, VectorIndexDef,
+        },
+        vector_distance_reader::VIRTUAL_DISTANCE_COLUMN_ID,
     },
 };
 use pd_client::PdClient;
@@ -202,9 +205,9 @@ fn test_build_vector_index() {
         Some(&decode_int_handle(&end_table_key).unwrap().to_le_bytes()),
         ann_query_arc,
     ) {
-        Some(Ok(reader)) => reader,
-        Some(Err(e)) => panic!("error: {:?}", e),
-        None => panic!("no reader found"),
+        Ok(Some(reader)) => reader,
+        Ok(None) => panic!("get None reader"),
+        Err(e) => panic!("{}", e.to_string()),
     };
     block_on(vector_reader.set_int_handle_range(0, Some(1000))).unwrap();
     let mut block = Block::new(&schema);
@@ -486,9 +489,9 @@ fn test_read_distance_from_vector_index_and_table() {
         Some(&decode_int_handle(&end_table_key).unwrap().to_le_bytes()),
         ann_query_arc,
     ) {
-        Some(Ok(reader)) => reader,
-        Some(Err(e)) => panic!("error: {:?}", e),
-        None => panic!("no reader found"),
+        Ok(Some(reader)) => reader,
+        Ok(None) => panic!("get None reader"),
+        Err(e) => panic!("{}", e.to_string()),
     };
     block_on(vector_reader.set_int_handle_range(0, Some(1500))).unwrap();
     let mut block = Block::new(&schema_dis);
@@ -711,9 +714,9 @@ fn test_read_distance_from_vector_index() {
         Some(&decode_int_handle(&end_table_key).unwrap().to_le_bytes()),
         ann_query_arc,
     ) {
-        Some(Ok(reader)) => reader,
-        Some(Err(e)) => panic!("error: {:?}", e),
-        None => panic!("no reader found"),
+        Ok(Some(reader)) => reader,
+        Ok(None) => panic!("get None reader"),
+        Err(e) => panic!("{}", e.to_string()),
     };
     block_on(vector_reader.set_int_handle_range(0, Some(1000))).unwrap();
     let mut block = Block::new(&schema_dis);
@@ -754,7 +757,7 @@ fn build_vector_schema_with_distance(table_id: i64) -> Schema {
     handle_column.set_pk_handle(true);
     let version_column = new_version_column_info();
     let mut distance_column = ColumnInfo::new();
-    distance_column.set_column_id(-2000);
+    distance_column.set_column_id(VIRTUAL_DISTANCE_COLUMN_ID);
     distance_column.set_flen(3);
 
     distance_column.set_tp(FieldTypeTp::Float as i32);

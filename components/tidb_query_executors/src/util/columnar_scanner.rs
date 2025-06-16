@@ -365,11 +365,11 @@ pub fn build_columnar_scanner(
             end_handle.as_deref(),
             Arc::new(ann_query),
         ) {
-            None => {
+            Ok(Some(reader)) => Some(reader),
+            Ok(None) => {
                 snap.new_columnar_mvcc_reader(table_id, table_scan.get_columns(), None, start_ts)
             }
-            Some(Ok(reader)) => Some(reader),
-            Some(Err(e)) => {
+            Err(e) => {
                 return Some(Err(tidb_query_common::error::Error::from(
                     tidb_query_common::error::EvaluateError::Other(format!(
                         "kvengine error: {}",

@@ -15,6 +15,8 @@ use crate::{
     },
 };
 
+pub const VIRTUAL_DISTANCE_COLUMN_ID: i64 = -2000;
+
 /// A reader wrapper takes vector data column from the inner reader to calculate
 /// a vector distance column. The distance column will take place of the vector
 /// data column.
@@ -38,11 +40,11 @@ impl VectorDistanceReader {
         schema: Schema,
         ann_query: Arc<AnnQueryInfo>,
     ) -> Result<Self> {
-        // Check that the last column of schema is the synthetic distance column (-2000)
+        // Check that the last column of schema is the virtual distance column (-2000)
         if schema
             .columns
             .last()
-            .map_or(true, |c| c.get_column_id() != -2000)
+            .map_or(true, |c| c.get_column_id() != VIRTUAL_DISTANCE_COLUMN_ID)
         {
             return Err(table::Error::Other(
                 "The last column id of schema is not -2000, please check the creation of VectorDistanceReader".into(),
@@ -88,7 +90,11 @@ impl ColumnarReader for VectorDistanceReader {
         // The structure of block is same as self.schema, before filling
         // the block, we need to read a block which created by self.inner.schema
         // to read vector data and do a transform.
-        if block.columns.last().map_or(true, |c| c.col_id != -2000) {
+        if block
+            .columns
+            .last()
+            .map_or(true, |c| c.col_id != VIRTUAL_DISTANCE_COLUMN_ID as i32)
+        {
             return Err(table::Error::Other(
                 "The last column id of block is not -2000, please check the creation of VectorDistanceReader".into(),
             ));
@@ -105,15 +111,8 @@ impl ColumnarReader for VectorDistanceReader {
 
         // prepare the ref vector
         let ref_bytes: &[u8] = self.ann_query.get_ref_vec_f32();
-        let ref_vec = match VectorFloat32Ref::from_bytes(ref_bytes) {
-            Ok(vec) => vec,
-            Err(e) => {
-                return Err(table::Error::Other(format!(
-                    "failed to build VectorFloat32Ref: {}",
-                    e
-                )));
-            }
-        };
+        let ref_vec = VectorFloat32Ref::from_bytes(ref_bytes)
+            .map_err(|e| table::Error::Other(format!("failed to build VectorFloat32Ref: {}", e)))?;
 
         let vec_col = &block.columns[vec_col_index];
 
@@ -128,15 +127,9 @@ impl ColumnarReader for VectorDistanceReader {
             let data = vec_col.get_value(row).unwrap();
             let vec_data = &data[4..];
 
-            let vec = match VectorFloat32Ref::from_bytes(vec_data) {
-                Ok(vec) => vec,
-                Err(e) => {
-                    return Err(table::Error::Other(format!(
-                        "failed to build VectorFloat32Ref: {}",
-                        e
-                    )));
-                }
-            };
+            let vec = VectorFloat32Ref::from_bytes(vec_data).map_err(|e| {
+                table::Error::Other(format!("failed to build VectorFloat32Ref: {}", e))
+            })?;
 
             let distance: f64 = match self.ann_query.get_distance_metric() {
                 tipb::VectorDistanceMetric::Cosine => vec

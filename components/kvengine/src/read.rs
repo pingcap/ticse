@@ -39,7 +39,7 @@ use crate::{
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         sstable::SsTable,
         table,
-        vector_distance_reader::VectorDistanceReader,
+        vector_distance_reader::{VectorDistanceReader, VIRTUAL_DISTANCE_COLUMN_ID},
         vector_index::VectorItemsReader,
         AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey,
         Iterator as TableIterator, SkipOpTxnFileIterator, TxnFile, TxnFileIterator,
@@ -1479,14 +1479,11 @@ impl SnapAccessCore {
 
         let mut new_inner = (*schema_buf.inner).clone();
 
-        if new_inner.columns.is_empty() {
-            return Err(Error::Other(
-                "columns is empty, please check the creation of schema".into(),
-            ));
-        }
+        let last_column = new_inner.columns.last().ok_or_else(|| {
+            Error::Other("columns is empty, please check the creation of schema".into())
+        })?;
 
-        let last_column = new_inner.columns.last().unwrap();
-        if last_column.get_column_id() != -2000 {
+        if last_column.get_column_id() != VIRTUAL_DISTANCE_COLUMN_ID {
             return Err(Error::Other("the last column id is {}, expected -2000. Please check the creation of vector index reader".into()));
         }
 
@@ -1520,20 +1517,20 @@ impl SnapAccessCore {
         start_handle: Option<&[u8]>,
         end_handle: Option<&[u8]>,
         ann_query: Arc<AnnQueryInfo>,
-    ) -> Option<Result<ColumnarMvccReader>> {
+    ) -> Result<Option<ColumnarMvccReader>> {
         if !self.read_columnar {
-            return None;
+            return Ok(None);
         }
         let vector_index = match self.data.vector_indexes.get(table_id, index_id, col_id) {
             Some(v) => v,
             None => {
-                return Some(Err(Error::Other(
+                return Err(Error::Other(
                     format!(
                         "vector index not found for table_id={}, index_id={}, col_id={}",
                         table_id, index_id, col_id
                     )
                     .into(),
-                )));
+                ));
             }
         };
         let enable_distance = ann_query.get_enable_distance_proj();
@@ -1555,9 +1552,9 @@ impl SnapAccessCore {
             Ok(v) => v,
             Err(e) => {
                 warn!("{} failed to search vector index {:?}", self.tag, e);
-                return Some(Err(Error::Other(
+                return Err(Error::Other(
                     format!("failed to search vector index: {}", e).into(),
-                )));
+                ));
             }
         };
 
@@ -1570,7 +1567,7 @@ impl SnapAccessCore {
         let vec_schema = if enable_distance {
             match Self::get_schema_columns_when_distance_enable(&schema, &ann_query) {
                 Ok(s) => s,
-                Err(e) => return Some(Err(e)),
+                Err(e) => return Err(e),
             }
         } else {
             schema.clone()
@@ -1584,9 +1581,9 @@ impl SnapAccessCore {
                 match VectorDistanceReader::new(r, schema.clone(), Arc::clone(&ann_query)) {
                     Ok(vr) => tmp.push(Box::new(vr) as Box<dyn ColumnarReader>),
                     Err(e) => {
-                        return Some(Err(Error::Other(
+                        return Err(Error::Other(
                             format!("failed to create distance reader: {}", e).into(),
-                        )));
+                        ));
                     }
                 }
             }
@@ -1623,9 +1620,9 @@ impl SnapAccessCore {
                     ) {
                         Ok(vr) => vr,
                         Err(e) => {
-                            return Some(Err(Error::Other(
+                            return Err(Error::Other(
                                 format!("failed to create distance reader: {}", e).into(),
-                            )));
+                            ));
                         }
                     };
                     readers.push(Box::new(col_reader_distance));
@@ -1638,7 +1635,7 @@ impl SnapAccessCore {
         readers.push(Box::new(vector_items_reader));
         let merged_reader = ColumnarMergeReader::new(schema.clone(), readers);
         let mvcc_reader = ColumnarMvccReader::new(Box::new(merged_reader), &schema, read_ts);
-        Some(Ok(mvcc_reader))
+        Ok(Some(mvcc_reader))
     }
 
     #[inline]

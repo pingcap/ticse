@@ -20,7 +20,9 @@ use crate::{
             ColumnarReader, ColumnarTableReader, Schema,
         },
         file::{File, MmapData},
-        search, BoundedDataSet, DataBound, Error,
+        search,
+        vector_distance_reader::VIRTUAL_DISTANCE_COLUMN_ID,
+        BoundedDataSet, DataBound, Error,
         Error::Other,
         InnerKey, Result,
     },
@@ -627,7 +629,7 @@ impl VectorIndexFile {
             .map_err(|e| Other(e.to_string()))?;
         // when is_enable_distance is true, that means we don't need to read vector data
         // and just need distance result in IndexFile. So here we set item.value
-        // as empty vec to avoid memory usage.
+        // as empty vec to avoid memory alloc.
         if is_enable_distance {
             for (i, &key) in matches.keys.iter().enumerate() {
                 let handle = self.get_handle(key);
@@ -709,7 +711,7 @@ impl VectorItem {
 
 pub(crate) struct VectorItemsReader {
     schema: Schema,
-    vector_col_idx: usize,
+    vector_col_idx: Option<usize>,
     items: Option<Vec<VectorItem>>,
     idx: usize,
     // The vector item already has handle, version and vector column.
@@ -724,8 +726,8 @@ pub(crate) struct VectorItemsReader {
     end_handle: Option<Vec<u8>>,
     metric: VectorDistanceMetric,
     // The vector index may no need to read vector data just need distance,
-    // is_enable_distance indicate if we need to read distance directly.
-    is_enable_distance: bool,
+    // enable_distance_proj indicate if we need to read distance directly.
+    enable_distance_proj: bool,
 }
 
 impl VectorItemsReader {
@@ -740,40 +742,33 @@ impl VectorItemsReader {
         col_levels: &ColumnarLevels,
         encryption_key: Option<EncryptionKey>,
         metric: VectorDistanceMetric,
-        is_enable_distance: bool,
+        enable_distance_proj: bool,
     ) -> Result<Self> {
         // In the schema, we need to save the position of the index column so that we
         // can insert the data in the index directly at this position later.
-        // When distance is true, this column will be replaced by the distance column,
-        // that is, the original vector type is changed to a float type column
-        // with an id of -2000. vector_col_idx records the specific column into which
-        // the index data needs to be inserted.
-        let vector_col_idx = if !is_enable_distance {
-            schema
-                .columns
-                .iter()
-                .position(|c| c.get_column_id() == vector_index.col_id)
-                .unwrap()
+        // When enable_distance_proj is true, the last column of the schema is the
+        // distance column, so we do not need to save vector_col_idx.
+        let vector_col_idx = if !enable_distance_proj {
+            Some(
+                schema
+                    .columns
+                    .iter()
+                    .position(|c| c.get_column_id() == vector_index.col_id)
+                    .unwrap(),
+            )
         } else {
-            schema
-                .columns
-                .iter()
-                .position(|c| c.get_column_id() == -2000)
-                .unwrap()
+            None
         };
-        let inner_reader = match Self::build_inner_reader(
+
+        let inner_reader = Self::build_inner_reader(
             &schema,
             vector_index,
             col_levels,
             encryption_key,
-            is_enable_distance,
-        ) {
-            None => None,
-            Some(Ok(reader)) => Some(reader),
-            Some(Err(e)) => {
-                return Err(Error::Other(format!("failed to build inner reader: {}", e)));
-            }
-        };
+            enable_distance_proj,
+        )
+        .map_err(|e| Error::Other(format!("failed to build inner reader: {}", e).into()))?;
+
         Ok(Self {
             schema,
             vector_col_idx,
@@ -787,7 +782,7 @@ impl VectorItemsReader {
             start_handle: start_handle.map(|h| h.to_vec()),
             end_handle: end_handle.map(|h| h.to_vec()),
             metric,
-            is_enable_distance,
+            enable_distance_proj,
         })
     }
 
@@ -797,26 +792,26 @@ impl VectorItemsReader {
         col_levels: &ColumnarLevels,
         encryption_key: Option<EncryptionKey>,
         is_enable_distance: bool,
-    ) -> Option<Result<Box<dyn ColumnarReader>>> {
+    ) -> Result<Option<Box<dyn ColumnarReader>>> {
         if schema.columns.len() == 1 {
             if is_enable_distance {
-                if schema.columns[0].get_column_id() != -2000 {
-                    return Some(Err(table::Error::Other(
+                if schema.columns[0].get_column_id() != VIRTUAL_DISTANCE_COLUMN_ID {
+                    return Err(table::Error::Other(
                         "The last column id of schema is not -2000, please check the creation of VectorItemsReader when enable distance project".into(),
-                    )));
+                    ));
                 }
             } else if schema.columns[0].get_column_id() != vector_index.col_id {
-                return Some(Err(table::Error::Other(
+                return Err(table::Error::Other(
                      "The last column id of schema is not vector_index.col_id, please check the creation of VectorItemsReader".into(),
-                 )));
+                 ));
             }
-            return None;
+            return Ok(None);
         }
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         let inner_schema: Schema = if is_enable_distance {
             schema
                 .to_schema_buf()
-                .retain_columns(|c| c.get_column_id() != -2000)
+                .retain_columns(|c| c.get_column_id() != VIRTUAL_DISTANCE_COLUMN_ID)
                 .into()
         } else {
             schema
@@ -852,9 +847,9 @@ impl VectorItemsReader {
             }
         }
         if readers.len() == 1 {
-            Some(Ok(readers.pop().unwrap()))
+            Ok(Some(readers.pop().unwrap()))
         } else {
-            Some(Ok(Box::new(ColumnarMergeReader::new(
+            Ok(Some(Box::new(ColumnarMergeReader::new(
                 inner_schema.clone(),
                 readers,
             ))))
@@ -905,7 +900,7 @@ impl VectorItemsReader {
         block: &mut Block,
         limit: usize,
     ) -> Result<usize> {
-        let mut vector_col = block.columns.remove(self.vector_col_idx);
+        let mut vector_col = block.columns.remove(self.vector_col_idx.unwrap());
         let mut vec_val_buf = vec![];
         let old_idx = self.idx;
         let items = self.items.as_ref().unwrap();
@@ -927,7 +922,9 @@ impl VectorItemsReader {
             }
             self.idx += 1;
         }
-        block.columns.insert(self.vector_col_idx, vector_col);
+        block
+            .columns
+            .insert(self.vector_col_idx.unwrap(), vector_col);
         Ok(self.idx - old_idx)
     }
 }
@@ -948,7 +945,7 @@ impl ColumnarReader for VectorItemsReader {
                 self.start_handle.as_deref(),
                 self.end_handle.as_deref(),
                 self.schema.is_common_handle(),
-                self.is_enable_distance,
+                self.enable_distance_proj,
             )
             .await?;
         self.idx = if get_fixed_size(&self.schema.handle_column) > 0 {
@@ -964,7 +961,7 @@ impl ColumnarReader for VectorItemsReader {
     }
 
     async fn read(&mut self, block: &mut Block, limit: usize) -> Result<usize> {
-        if self.is_enable_distance {
+        if self.enable_distance_proj {
             self.read_distance_proj(block, limit).await
         } else {
             self.read_without_distance_proj(block, limit).await
