@@ -164,7 +164,7 @@ impl KubeApi {
         let pd_client_url = self.compose_url(scheme, &pd_sts_name, PD_PORT);
         let pd_peer_url = self.compose_url(scheme, &pd_sts_name, PD_PORT + 1);
         command.push(format!("--advertise-client-urls={}", pd_client_url));
-        command.push(format!("--advertise-peer-urls={}", pd_client_url));
+        command.push(format!("--advertise-peer-urls={}", pd_peer_url));
         match self.sts_api.create(&Default::default(), &pd_sts).await {
             Ok(_) => Ok(()),
             Err(e) => {

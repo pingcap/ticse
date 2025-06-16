@@ -592,7 +592,7 @@ impl ReplicationWorker {
                         resolved_ts.set_regions(vec![region_id]);
                         resolved_ts.set_request_id(request_id);
                         resolved_ts.set_ts(ts.into_inner());
-                        info!(
+                        debug!(
                             "send resolved_ts {:?} to request {}",
                             resolved_ts, request_id
                         );
@@ -765,6 +765,9 @@ impl ReplicationWorker {
                 &self.config,
                 &self.ctx.security_config,
             ))
+        } else if pd_url.is_empty() || cdc_addr.is_empty() {
+            cb(Err(Error::OtherError("pd_url or cdc_addr is empty".into())));
+            return;
         } else {
             let mut states = KeyspaceStates::default();
             states.pd_url = pd_url;
