@@ -61,11 +61,11 @@ fn test_ia_auto_file() {
 
     // Transit.
     let ts12 = TimeStamp::compose(12 * 1000, 0);
-    let res = ia_auto_f.try_transit(Some(ts12.into_inner()));
+    let res = ia_auto_f.try_transit(ts12.into_inner());
     assert_eq!(res, TransitResult::NoChange);
 
     let ts13 = TimeStamp::compose(13 * 1000, 0);
-    let res = ia_auto_f.try_transit(Some(ts13.into_inner()));
+    let res = ia_auto_f.try_transit(ts13.into_inner());
     assert_eq!(res, TransitResult::TransitedToIa);
     // verify_table_by_scan() will panic for "IaMgr(sync read disabled)".
     block_on(verify_table_by_scan_async(
@@ -78,7 +78,7 @@ fn test_ia_auto_file() {
 
     // Transit from IA to unspecified will be ignored.
     let ts16 = TimeStamp::compose(16 * 1000, 0);
-    let res = ia_auto_f.try_transit(Some(ts16.into_inner()));
+    let res = ia_auto_f.try_transit(ts16.into_inner());
     assert_eq!(res, TransitResult::NoChange);
     block_on(verify_table_by_scan_async(
         &engine.key_builder,

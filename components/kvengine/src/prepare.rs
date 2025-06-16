@@ -768,7 +768,7 @@ impl EngineCore {
             ia_file.table_meta_file().as_ref(),
             PROP_KEY_MAX_TS,
         )?;
-        let elapsed = IaAutoFile::calc_elapsed(current_ts, max_ts);
+        let elapsed = TimeStamp::new(current_ts).duration_since(max_ts.into());
         let target_sc = spec.target_storage_class(elapsed);
         Ok(if target_sc.is_ia() {
             let auto_ia_file = IaAutoFile::new(ia_file, None, max_ts, spec.clone());
@@ -805,7 +805,7 @@ impl EngineCore {
             table_meta_file.as_ref(),
             PROP_KEY_MAX_TS,
         )?;
-        let elapsed = IaAutoFile::calc_elapsed(current_ts, max_ts);
+        let elapsed = TimeStamp::new(current_ts).duration_since(max_ts.into());
         let target_sc = spec.target_storage_class(elapsed);
         let table_data = if target_sc.is_ia() {
             None
