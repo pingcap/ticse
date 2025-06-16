@@ -1502,7 +1502,7 @@ impl SnapAccessCore {
             inner: Arc::new(new_inner),
             partitions: schema_buf.partitions.clone(),
             table_id: schema_buf.table_id,
-            property_sc: schema_buf.property_sc,
+            sc_spec: schema_buf.sc_spec.clone(),
             is_sub_partition: schema_buf.is_sub_partition,
         };
         Ok(Schema::new(buf))
