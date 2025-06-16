@@ -71,6 +71,18 @@ impl<'a> VectorFloat32Ref<'a> {
         }
     }
 
+    pub fn from_bytes(values: &[u8]) -> Result<VectorFloat32Ref<'_>> {
+        let align = std::mem::align_of::<f32>();
+        let ptr = values.as_ptr();
+        if ptr.align_offset(align) != 0 {
+            return Err(box_err!("Data must be aligned to f32"));
+        }
+
+        let ref_floats: &[f32] =
+            unsafe { std::slice::from_raw_parts(values.as_ptr() as *const f32, values.len() / 4) };
+        Ok(VectorFloat32Ref::from_f32(ref_floats))
+    }
+
     #[inline]
     pub fn data(&self) -> &[f32] {
         // OrderedFloat is POD, so it is safe.

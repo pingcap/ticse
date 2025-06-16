@@ -722,7 +722,7 @@ pub(crate) struct VectorItemsReader {
     read_ts: u64,
     start_handle: Option<Vec<u8>>,
     end_handle: Option<Vec<u8>>,
-    metric: Option<VectorDistanceMetric>,
+    metric: VectorDistanceMetric,
     // The vector index may no need to read vector data just need distance,
     // is_enable_distance indicate if we need to read distance directly.
     is_enable_distance: bool,
@@ -739,7 +739,7 @@ impl VectorItemsReader {
         end_handle: Option<&[u8]>,
         col_levels: &ColumnarLevels,
         encryption_key: Option<EncryptionKey>,
-        metric: Option<VectorDistanceMetric>,
+        metric: VectorDistanceMetric,
         is_enable_distance: bool,
     ) -> Result<Self> {
         // In the schema, we need to save the position of the index column so that we
@@ -761,13 +761,21 @@ impl VectorItemsReader {
                 .position(|c| c.get_column_id() == -2000)
                 .unwrap()
         };
-        let inner_reader = Self::build_inner_reader(
+        let inner_reader = match Self::build_inner_reader(
             &schema,
             vector_index,
             col_levels,
             encryption_key,
             is_enable_distance,
-        );
+        ) {
+            None => None,
+            Some(Ok(reader)) => Some(reader),
+            Some(Err(e)) => {
+                return Err(Error::Other(
+                    format!("failed to build inner reader: {}", e).into(),
+                ));
+            }
+        };
         Ok(Self {
             schema,
             vector_col_idx,
@@ -791,12 +799,20 @@ impl VectorItemsReader {
         col_levels: &ColumnarLevels,
         encryption_key: Option<EncryptionKey>,
         is_enable_distance: bool,
-    ) -> Option<Box<dyn ColumnarReader>> {
+    ) -> Option<Result<Box<dyn ColumnarReader>>> {
         if schema.columns.len() == 1 {
             if is_enable_distance {
-                assert_eq!(schema.columns[0].get_column_id(), -2000);
+                if schema.columns[0].get_column_id() != -2000 {
+                    return Some(Err(table::Error::Other(
+                        "The last column id of schema is not -2000, please check the creation of VectorItemsReader when enable distance project".into(),
+                    )));
+                }
             } else {
-                assert_eq!(schema.columns[0].get_column_id(), vector_index.col_id);
+                if schema.columns[0].get_column_id() != vector_index.col_id {
+                    return Some(Err(table::Error::Other(
+                        "The last column id of schema is not vector_index.col_id, please check the creation of VectorItemsReader".into(),
+                    )));
+                }
             }
             return None;
         }
@@ -840,12 +856,12 @@ impl VectorItemsReader {
             }
         }
         if readers.len() == 1 {
-            Some(readers.pop().unwrap())
+            Some(Ok(readers.pop().unwrap()))
         } else {
-            Some(Box::new(ColumnarMergeReader::new(
+            Some(Ok(Box::new(ColumnarMergeReader::new(
                 inner_schema.clone(),
                 readers,
-            )))
+            ))))
         }
     }
 
@@ -865,7 +881,7 @@ impl VectorItemsReader {
             // index data and the non-index data, a sqrt operation on the l2
             // distance is required here.
             let item = &items[self.idx];
-            let data_f64 = if self.metric.unwrap() == VectorDistanceMetric::L2 {
+            let data_f64 = if self.metric == VectorDistanceMetric::L2 {
                 item.distance.sqrt() as f64
             } else {
                 item.distance as f64
@@ -888,7 +904,11 @@ impl VectorItemsReader {
         Ok(self.idx - old_idx)
     }
 
-    async fn read_vector(&mut self, block: &mut Block, limit: usize) -> Result<usize> {
+    async fn read_without_distance_proj(
+        &mut self,
+        block: &mut Block,
+        limit: usize,
+    ) -> Result<usize> {
         let mut vector_col = block.columns.remove(self.vector_col_idx);
         let mut vec_val_buf = vec![];
         let old_idx = self.idx;
@@ -951,7 +971,7 @@ impl ColumnarReader for VectorItemsReader {
         if self.is_enable_distance {
             self.read_distance_proj(block, limit).await
         } else {
-            self.read_vector(block, limit).await
+            self.read_without_distance_proj(block, limit).await
         }
     }
 }

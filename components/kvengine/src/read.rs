@@ -32,14 +32,14 @@ use crate::{
     table::{
         blobtable::blobtable::BlobPrefetcher,
         columnar::{
-            filter::TableScanCtx, vector_distance_reader::VectorDistanceReader,
-            ColumnarConcatReader, ColumnarMergeReader, ColumnarMvccReader, ColumnarReader,
-            ColumnarRowTableReader, ColumnarTableReader, Schema, SchemaBuf, SchemaFile,
-            HANDLE_COL_ID,
+            filter::TableScanCtx, ColumnarConcatReader, ColumnarMergeReader, ColumnarMvccReader,
+            ColumnarReader, ColumnarRowTableReader, ColumnarTableReader, Schema, SchemaBuf,
+            SchemaFile, HANDLE_COL_ID,
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         sstable::SsTable,
         table,
+        vector_distance_reader::VectorDistanceReader,
         vector_index::VectorItemsReader,
         AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey,
         Iterator as TableIterator, SkipOpTxnFileIterator, TxnFile, TxnFileIterator,
@@ -1468,31 +1468,32 @@ impl SnapAccessCore {
         readers
     }
 
-    /// When enable distance, that means we need to read distance from vector
-    /// index and raw vector data, so we need to create a new schema which
-    /// includes vector column for TableReader.
+    /// When enable distance projection, that means we need to read distance
+    /// from vector index and raw vector data, so we need to create a new
+    /// schema which includes vector column for TableReader.
     fn get_schema_columns_when_distance_enable(
         schema: &Schema,
         ann_query: &Arc<AnnQueryInfo>,
-    ) -> Schema {
+    ) -> Result<Schema> {
         let schema_buf = schema.to_schema_buf();
 
         let mut new_inner = (*schema_buf.inner).clone();
 
-        assert!(
-            !new_inner.columns.is_empty(),
-            "columns is empty, please check the creation of schema"
-        );
+        if new_inner.columns.is_empty() {
+            return Err(Error::Other(
+                "columns is empty, please check the creation of schema".into(),
+            ));
+        }
 
-        assert!(
-            new_inner.columns.last().unwrap().get_column_id() == -2000,
-            "the last columnd id is not -2000 but trying to modify schema, please check the creation of vector index reader"
-        );
+        let last_column = new_inner.columns.last().unwrap();
+        if last_column.get_column_id() != -2000 {
+            return Err(Error::Other("the last column id is {}, expected -2000. Please check the creation of vector index reader".into()));
+        }
 
         let mut new_column = ColumnInfo::new();
         new_column.set_column_id(ann_query.get_column().get_column_id());
         new_column.set_tp(FieldTypeTp::TiDbVectorFloat32 as i32);
-        new_column.set_flag(new_inner.columns.last().unwrap().get_flag());
+        new_column.set_flag(ann_query.get_column().get_flag());
 
         new_inner.columns.pop();
         new_inner.columns.push(new_column);
@@ -1504,7 +1505,7 @@ impl SnapAccessCore {
             property_sc: schema_buf.property_sc,
             is_sub_partition: schema_buf.is_sub_partition,
         };
-        Schema::new(buf)
+        Ok(Schema::new(buf))
     }
 
     pub fn new_vector_index_reader(
@@ -1519,15 +1520,26 @@ impl SnapAccessCore {
         start_handle: Option<&[u8]>,
         end_handle: Option<&[u8]>,
         ann_query: Arc<AnnQueryInfo>,
-    ) -> Option<ColumnarMvccReader> {
+    ) -> Option<Result<ColumnarMvccReader>> {
         if !self.read_columnar {
             return None;
         }
-        let vector_index = self.data.vector_indexes.get(table_id, index_id, col_id)?;
+        let vector_index = match self.data.vector_indexes.get(table_id, index_id, col_id) {
+            Some(v) => v,
+            None => {
+                return Some(Err(Error::Other(
+                    format!(
+                        "vector index not found for table_id={}, index_id={}, col_id={}",
+                        table_id, index_id, col_id
+                    )
+                    .into(),
+                )));
+            }
+        };
         let enable_distance = ann_query.get_enable_distance_proj();
         let metric = ann_query.get_distance_metric();
 
-        let vector_items_reader = VectorItemsReader::new(
+        let vector_items_reader = match VectorItemsReader::new(
             schema.clone(),
             vector_index,
             target,
@@ -1537,20 +1549,29 @@ impl SnapAccessCore {
             end_handle,
             &self.data.col_levels,
             self.encryption_key.clone(),
-            Some(metric),
+            metric,
             enable_distance,
-        )
-        .map_err(|e| {
-            warn!("{} failed to search vector index {:?}", self.tag, e,);
-            e
-        })
-        .ok()?;
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!("{} failed to search vector index {:?}", self.tag, e);
+                return Some(Err(Error::Other(
+                    format!("failed to search vector index: {}", e).into(),
+                )));
+            }
+        };
 
-        // If enable_distance is true, we will read a non-existent column with id -2000.
-        // Since the vector index is not built, we need to get columnInfo of original
-        // vector column.
+        // When `enable_distance` is true, we need to produce a vector column,
+        // which requires access to the original vector data.
+        // However, the vector column will be removed in the distance calculation
+        // process. Therefore, we construct a new schema that includes the
+        // vector column using `get_schema_columns_when_distance_enable`. At the
+        // same time, this new schema will be saved in TableReader.
         let vec_schema = if enable_distance {
-            Self::get_schema_columns_when_distance_enable(&schema, &ann_query)
+            match Self::get_schema_columns_when_distance_enable(&schema, &ann_query) {
+                Ok(s) => s,
+                Err(e) => return Some(Err(e)),
+            }
         } else {
             schema.clone()
         };
@@ -1558,16 +1579,18 @@ impl SnapAccessCore {
         info!("{} use vector index reader", self.tag);
         let mut readers = self.collect_column_row_readers(&vec_schema);
         if enable_distance {
-            readers = readers
-                .into_iter()
-                .map(|r| {
-                    Box::new(VectorDistanceReader::new(
-                        r,
-                        schema.clone(),
-                        Arc::clone(&ann_query),
-                    )) as Box<dyn ColumnarReader>
-                })
-                .collect();
+            let mut tmp = Vec::with_capacity(readers.len());
+            for r in readers {
+                match VectorDistanceReader::new(r, schema.clone(), Arc::clone(&ann_query)) {
+                    Ok(vr) => tmp.push(Box::new(vr) as Box<dyn ColumnarReader>),
+                    Err(e) => {
+                        return Some(Err(Error::Other(
+                            format!("failed to create distance reader: {}", e).into(),
+                        )));
+                    }
+                }
+            }
+            readers = tmp;
         }
 
         for columnar_level in &self.data.col_levels.levels {
@@ -1593,11 +1616,18 @@ impl SnapAccessCore {
                 // When enable_distance is true, we need to wrap a VectorDistanceReader to
                 // transform the read vector column.
                 if enable_distance {
-                    let col_reader_distance = VectorDistanceReader::new(
+                    let col_reader_distance = match VectorDistanceReader::new(
                         Box::new(col_reader),
                         schema.clone(),
                         Arc::clone(&ann_query),
-                    );
+                    ) {
+                        Ok(vr) => vr,
+                        Err(e) => {
+                            return Some(Err(Error::Other(
+                                format!("failed to create distance reader: {}", e).into(),
+                            )));
+                        }
+                    };
                     readers.push(Box::new(col_reader_distance));
                 } else {
                     readers.push(Box::new(col_reader));
@@ -1608,7 +1638,7 @@ impl SnapAccessCore {
         readers.push(Box::new(vector_items_reader));
         let merged_reader = ColumnarMergeReader::new(schema.clone(), readers);
         let mvcc_reader = ColumnarMvccReader::new(Box::new(merged_reader), &schema, read_ts);
-        Some(mvcc_reader)
+        Some(Ok(mvcc_reader))
     }
 
     #[inline]

@@ -5,7 +5,6 @@ mod columnar;
 pub mod filter;
 mod reader;
 mod schema_file;
-pub mod vector_distance_reader;
 
 pub use builder::*;
 pub use columnar::*;

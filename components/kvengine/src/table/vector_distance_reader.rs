@@ -10,7 +10,8 @@ use crate::{
     ia::types::FileSegmentIdent,
     table::{
         self,
-        columnar::{columnar::Schema, Block, ColumnBuffer, ColumnarReader},
+        columnar::{Block, ColumnBuffer, ColumnarReader, Schema},
+        Result,
     },
 };
 
@@ -36,21 +37,31 @@ impl VectorDistanceReader {
         inner: Box<dyn ColumnarReader>,
         schema: Schema,
         ann_query: Arc<AnnQueryInfo>,
-    ) -> Self {
-        assert!(
-            schema.columns.last().unwrap().get_column_id() == -2000,
-            "The last column id of schema is not -2000, please check the input schema"
-        );
-        assert!(
-            inner.schema().columns.last().unwrap().get_column_id()
-                == ann_query.get_column().get_column_id(),
-            "The last column id of inner.schema(ColumnarReader) is not vector id, please check the inner schema"
-        );
-        Self {
+    ) -> Result<Self> {
+        // Check that the last column of schema is the synthetic distance column (-2000)
+        if schema
+            .columns
+            .last()
+            .map_or(true, |c| c.get_column_id() != -2000)
+        {
+            return Err(table::Error::Other(
+                "The last column id of schema is not -2000, please check the creation of VectorDistanceReader".into(),
+            ));
+        }
+
+        // Check that the last column in the inner reader schema is the vector column
+        if inner.schema().columns.last().map_or(true, |c| {
+            c.get_column_id() != ann_query.get_column().get_column_id()
+        }) {
+            return Err(table::Error::Other(
+                "The last column id of inner.schema (ColumnarReader) is not vector id, please check the inner schema".into(),
+            ));
+        }
+        Ok(Self {
             inner,
             schema,
             ann_query,
-        }
+        })
     }
 }
 
@@ -94,24 +105,14 @@ impl ColumnarReader for VectorDistanceReader {
 
         // prepare the ref vector
         let ref_bytes: &[u8] = self.ann_query.get_ref_vec_f32();
-        // Check memory alignment
-        if ref_bytes.len() % 4 != 0 {
-            return Err(table::Error::Other(
-                "ref_vec_f32 must be a multiple of 4".into(),
-            ));
-        }
-        let align = std::mem::align_of::<f32>();
-        let ptr = ref_bytes.as_ptr();
-        if ptr.align_offset(align) != 0 {
-            return Err(table::Error::Other(
-                "ref_vec_f32 is not aligned for f32".into(),
-            ));
-        }
-
-        let ref_floats: &[f32] = unsafe {
-            std::slice::from_raw_parts(ref_bytes.as_ptr() as *const f32, ref_bytes.len() / 4)
+        let ref_vec = match VectorFloat32Ref::from_bytes(ref_bytes) {
+            Ok(vec) => vec,
+            Err(e) => {
+                return Err(table::Error::Other(
+                    format!("failed to build VectorFloat32Ref: {}", e).into(),
+                ));
+            }
         };
-        let ref_vec = VectorFloat32Ref::from_f32(ref_floats);
 
         let vec_col = &block.columns[vec_col_index];
 
@@ -125,23 +126,15 @@ impl ColumnarReader for VectorDistanceReader {
             // get vector data and parse to VectorFloat32Ref
             let data = vec_col.get_value(row).unwrap();
             let vec_data = &data[4..];
-            // Check memory alignment
-            if vec_data.len() % 4 != 0 {
-                return Err(table::Error::Other(
-                    "vec_data must be a multiple of 4".into(),
-                ));
-            }
-            let align = std::mem::align_of::<f32>();
-            let ptr = vec_data.as_ptr();
-            if ptr.align_offset(align) != 0 {
-                return Err(table::Error::Other(
-                    "vec_data is not aligned for f32".into(),
-                ));
-            }
-            let vec_floats: &[f32] = unsafe {
-                std::slice::from_raw_parts(vec_data.as_ptr() as *const f32, vec_data.len() / 4)
+
+            let vec = match VectorFloat32Ref::from_bytes(vec_data) {
+                Ok(vec) => vec,
+                Err(e) => {
+                    return Err(table::Error::Other(
+                        format!("failed to build VectorFloat32Ref: {}", e).into(),
+                    ));
+                }
             };
-            let vec = VectorFloat32Ref::from_f32(vec_floats);
 
             let distance: f64 = match self.ann_query.get_distance_metric() {
                 tipb::VectorDistanceMetric::Cosine => vec

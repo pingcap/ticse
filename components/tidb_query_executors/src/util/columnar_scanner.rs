@@ -352,7 +352,8 @@ pub fn build_columnar_scanner(
         let ann_query = columnar_index.get_ann_query_info().clone();
         let index_id = ann_query.get_index_id();
         let target = ann_query.get_ref_vec_f32().read_vector_float32().ok()?;
-        snap.new_vector_index_reader(
+
+        match snap.new_vector_index_reader(
             table_id,
             index_id,
             ann_query.get_column().get_column_id(),
@@ -363,10 +364,19 @@ pub fn build_columnar_scanner(
             Some(&start_handle),
             end_handle.as_deref(),
             Arc::new(ann_query),
-        )
-        .or_else(|| {
-            snap.new_columnar_mvcc_reader(table_id, table_scan.get_columns(), None, start_ts)
-        })
+        ) {
+            None => {
+                snap.new_columnar_mvcc_reader(table_id, table_scan.get_columns(), None, start_ts)
+            }
+            Some(Ok(reader)) => Some(reader),
+            Some(Err(e)) => {
+                return Some(Err(tidb_query_common::error::Error::from(
+                    tidb_query_common::error::EvaluateError::Other(
+                        format!("kvengine error: {}", e).into(),
+                    ),
+                )));
+            }
+        }
     } else {
         let mut executor = tipb::Executor::default();
         executor.set_tbl_scan(table_scan.clone());
