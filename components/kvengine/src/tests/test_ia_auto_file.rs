@@ -28,6 +28,7 @@ fn test_ia_auto_file() {
     let (engine, _) = new_test_engine_opt(true, 1024, "");
     let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
     let t = new_table(&engine, file_id, 0, 100, 1000, false, &mut saved_vals);
+    // `disable_sync_read()` to check that `IaAutoFile::local_file` is available.
     let mgr = engine.new_ia_manager(
         IaManagerOptionsBuilder::default()
             .segment_size(4096)
@@ -45,6 +46,7 @@ fn test_ia_auto_file() {
                 transit_after: Duration::from_secs(3),
             },
             StorageClassTransitRule {
+                // To check that `IA` -> `Unspecified` is ignored.
                 tier: StorageClass::Unspecified,
                 transit_after: Duration::from_secs(6),
             },

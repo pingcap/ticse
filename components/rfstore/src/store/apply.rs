@@ -1644,7 +1644,7 @@ impl Applier {
             let res = engine.prepare_change_set(
                 source,
                 !is_leader,
-                FilePrepareType::Local,
+                FilePrepareType::Local, // reset by snapshot
                 None,
                 None,
                 encryption_key,

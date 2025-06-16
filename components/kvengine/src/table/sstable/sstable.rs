@@ -396,26 +396,26 @@ impl SsTableCore {
     // Support max_ts only.
     // TODO: Support other properties.
     pub fn extract_property_from_table_meta_file(
-        file: &dyn File,
+        table_meta_file: &dyn File,
         prop_key: &[u8],
     ) -> Result<SsTableProperty> {
         let mut footer = Footer::default();
-        let footer_data = file.read_footer(FOOTER_SIZE)?;
+        let footer_data = table_meta_file.read_footer(FOOTER_SIZE)?;
         footer.unmarshal(footer_data.chunk());
         if !footer.is_match() {
             return Err(table::Error::InvalidMagicNumber);
         }
 
-        let meta_size = file.size();
+        let meta_size = table_meta_file.size();
         let table_meta_off = footer.meta_offset() as u64;
         let table_size = table_meta_off + meta_size;
 
-        let props_data = file.read_table_meta(
+        let props_data = table_meta_file.read_table_meta(
             footer.properties_offset as u64 - table_meta_off,
             footer.properties_len(table_size as usize),
         )?;
         let mut prop_slice = props_data.chunk();
-        validate_checksum_with_fix(prop_slice, &footer, file, None)?;
+        validate_checksum_with_fix(prop_slice, &footer, table_meta_file, None)?;
         prop_slice = &prop_slice[4..];
         while !prop_slice.is_empty() {
             let (key, val, remain) = parse_prop_data(prop_slice);
