@@ -13,7 +13,6 @@ use api_version::{
 use bytes::{Buf, Bytes};
 use kvenginepb as pb;
 use kvenginepb::{get_any_snap_from_changeset, SchemaMeta, TxnFileRef, VectorIndex};
-use proptest::strategy::W;
 use protobuf::Message;
 use schema::schema::StorageClass;
 use slog_global::*;
