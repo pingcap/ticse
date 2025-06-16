@@ -15,7 +15,7 @@ use tidb_query_datatype::{
 };
 use tikv_util::{
     box_err, box_try,
-    codec::number::{U32_SIZE, U64_SIZE},
+    codec::number::{U32_SIZE, U64_SIZE, U8_SIZE},
     warn,
 };
 
@@ -461,20 +461,25 @@ impl StorageClassSpec {
             return vec![];
         }
 
+        // Write `default_tier` first for compatibility.
         let marshal_len = if self.transit_rules.is_empty() {
-            1 /* default_tier */
+            U8_SIZE /* default_tier */
         } else {
-            1 /* default_tier */ + 1 /* ver */ + U32_SIZE /* len */ + self.transit_rules.len() * (1 /* tier */ + U64_SIZE /* duration */)
+            U8_SIZE /* default_tier */ + U8_SIZE /* ver */ + U32_SIZE /* len */
+                + self.transit_rules.len() * (U8_SIZE /* tier */ + U64_SIZE /* duration */)
         };
         let mut buf = Vec::with_capacity(marshal_len);
 
-        // Write `default_tier` first for compatibility.
+        // default_tier.
         buf.put_u8(self.default_tier as u8);
         if self.transit_rules.is_empty() {
             return buf;
         }
 
+        // ver.
         buf.put_u8(STORAGE_CLASS_SPEC_FORMAT_VER);
+
+        // transit_rules.
         buf.put_u32_le(self.transit_rules.len() as u32);
         for rule in &self.transit_rules {
             buf.put_u8(rule.tier as u8);
@@ -915,6 +920,7 @@ mod tests {
             assert_eq!(StorageClass::unmarshal(input.as_deref()), sc);
             assert_eq!(sc.marshal(), output);
 
+            // Compatibility tests.
             let spec = StorageClassSpec::unmarshal(input.as_deref());
             assert_eq!(spec, StorageClassSpec::from(sc));
             assert_eq!(StorageClass::unmarshal(Some(&spec.marshal())), sc);
@@ -942,7 +948,7 @@ mod tests {
                     },
                     StorageClassTransitRule {
                         tier: StorageClass::Ia,
-                        transit_after: StdDuration::from_secs(3600),
+                        transit_after: StdDuration::from_secs(7200),
                     },
                 ],
             },

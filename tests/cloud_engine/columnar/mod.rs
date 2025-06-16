@@ -390,7 +390,7 @@ fn test_sst_and_columnar_with_ia() {
             for id_ver in all_id_vers {
                 if let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) {
                     if shard.get_schema_file().is_some()
-                        && shard.get_storage_class_spec() == sc_spec_ia
+                        && shard.storage_class_spec_equals(&sc_spec_ia)
                     {
                         return true;
                     }
