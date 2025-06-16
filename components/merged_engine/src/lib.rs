@@ -911,7 +911,13 @@ impl MergedEngine {
             prepared_msgs.entry(id).or_default().push((id, peer_msg));
         }
         for (region_id, msgs) in prepared_msgs {
-            let applier = self.appliers.get_mut(&region_id).unwrap();
+            let Some(applier) = self.appliers.get_mut(&region_id) else {
+                warn!(
+                    "applier not found for region {}, skip prepared messages",
+                    region_id
+                );
+                continue;
+            };
             Self::apply_prepared_msgs(ctx, applier, msgs, apply_ctx);
         }
     }

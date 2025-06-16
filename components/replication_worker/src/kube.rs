@@ -217,12 +217,7 @@ impl KubeApi {
     }
 
     fn compose_addr(&self, sts_name: &str, port: i32) -> String {
-        format!(
-            "{}.{}.svc.cluster.local:{}",
-            sts_name,
-            self.namespace,
-            port
-        )
+        format!("{}.{}.svc.cluster.local:{}", sts_name, self.namespace, port)
     }
 
     fn create_label(sts_name: &str) -> BTreeMap<String, String> {
