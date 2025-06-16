@@ -35,7 +35,6 @@ const EXPANSION_ADD: usize = 128;
 const EXPANSION_SEARCH: usize = 64;
 
 const QUANTIZATION: usearch::ScalarKind = usearch::ScalarKind::F32;
-
 #[derive(Default, Clone)]
 pub struct VectorIndexes {
     indexes: Vec<VectorIndex>,
@@ -380,8 +379,8 @@ pub struct VectorIndexFileCore {
 }
 
 pub struct IndexData {
-    index: usearch::Index,
     file_data: MmapData,
+    index: usearch::Index,
     versions_start: u32,
     versions_end: u32,
     handles_start: u32,
@@ -487,7 +486,7 @@ impl VectorIndexFile {
     async fn load_data_inner(&self) -> Result<()> {
         if let Some(vector_index_cache) = &self.core.vector_index_cache {
             if let Some(index_data) = vector_index_cache.get(self.file_id()) {
-                self.core.index_data.set(index_data).map_err(|_| {
+                self.core.index_data.set(index_data.clone()).map_err(|_| {
                     Error::Other("Failed to set vector index loaded data to cache".to_string())
                 })?;
                 return Ok(());
@@ -941,6 +940,7 @@ impl VectorIndexBuilder {
         };
         let mut header = VectorIndexFileFooter::default();
         header.magic_number = MAGIC_NUMBER;
+        info!("VectorIndexBuilder index opts: {:?}", opts);
         let index = usearch::Index::new(&opts).map_err(|e| Other(e.to_string()))?;
         Ok(VectorIndexBuilder {
             index,

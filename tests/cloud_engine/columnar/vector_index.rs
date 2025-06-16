@@ -50,7 +50,7 @@ use txn_types::Key;
 use crate::{
     alloc_node_id,
     columnar::{create_keyspace_and_split_tables, send_schema_file_request, DelegateResponse},
-    info, request_dump_snapshot_on_store,
+    request_dump_snapshot_on_store,
 };
 #[test]
 fn test_build_vector_index() {
@@ -211,7 +211,8 @@ fn test_build_vector_index() {
         .unwrap();
     let schema_files = Arc::new(DashMap::new());
     let local_path = temp_dir.path().join("ia");
-    let ia_cap = IaCapacity::MemoryAndDiskCap(0.into(), local_path.clone(), 1000.into());
+    let ia_cap =
+        IaCapacity::MemoryAndDiskCap(0.into(), local_path.clone(), (100 * 1024 * 1024).into());
     let options = IaManagerOptionsBuilder::default()
         .capacity(ia_cap)
         .segment_size(64)
@@ -226,7 +227,7 @@ fn test_build_vector_index() {
     )
     .unwrap();
     let vector_index_cache =
-        VectorIndexCache::new(100, 100 * 1024 * 1024, dfs.get_runtime().handle().clone());
+        VectorIndexCache::new(100 * 1024 * 1024, 100, dfs.get_runtime().handle().clone());
     let ia_ctx = IaCtx::Enabled(ia_mgr, Arc::new(local_path));
     let snap_ctx = SnapCtx {
         dfs: dfs.clone(),
@@ -239,6 +240,17 @@ fn test_build_vector_index() {
         prepare_type: PrepareType::All,
         read_columnar: true,
     };
+    let remote_snap = dfs
+        .get_runtime()
+        .block_on(SnapAccess::construct_snapshot(
+            "test",
+            &snap_ctx,
+            delegate_resp.get_mem_table_data(),
+            delegate_resp.get_snapshot(),
+        ))
+        .unwrap();
+    shard_snaps.push(remote_snap);
+    // Read twice to check cache hit.
     let remote_snap = dfs
         .get_runtime()
         .block_on(SnapAccess::construct_snapshot(
@@ -301,13 +313,7 @@ fn test_build_vector_index() {
         assert_eq!(vec_val.as_ref().data(), &[102f32, 103f32, 104f32]);
     }
     let stats = vector_index_cache.stats();
-    info!(
-        "stats cache_hit: {}, cache_miss: {}, expired: {}, evicted: {}",
-        stats.cache_hit.load(Ordering::Relaxed),
-        stats.cache_miss.load(Ordering::Relaxed),
-        stats.expired.load(Ordering::Relaxed),
-        stats.evicted.load(Ordering::Relaxed)
-    );
+    assert!(stats.cache_hit.load(Ordering::Relaxed) > 0);
     cluster.stop();
     oss.shutdown();
 }
