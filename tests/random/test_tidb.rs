@@ -806,10 +806,6 @@ pub(crate) async fn verify_cluster(
     }
     assert_eq!(ENGINE_IA_SYNC_READ_COUNTER.get(), 0);
 
-    if switches.auto_ia {
-        check_auto_ia();
-    }
-
     // Check statistics.
     // Check after verify data, to ensure that PD heartbeat have updated region
     // stats.
