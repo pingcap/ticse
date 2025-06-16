@@ -1,12 +1,12 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use schema::schema::{StorageClass, StorageClassSpec};
-use txn_types::{TimeStamp, TSO_PHYSICAL_SHIFT_BITS};
+use txn_types::TimeStamp;
 
 use crate::{
     ia::ia_file::IaFile,
@@ -21,7 +21,7 @@ pub struct IaAutoFile {
     pub(crate) ia_file: IaFile,
     pub(crate) local_file: Mutex<Option<Arc<dyn File>>>,
     max_ts: u64,
-    trans: StorageClassSpec,
+    spec: StorageClassSpec,
 }
 
 impl IaAutoFile {
@@ -29,13 +29,13 @@ impl IaAutoFile {
         ia_file: IaFile,
         local_file: Option<Arc<dyn File>>,
         max_ts: u64,
-        trans: StorageClassSpec,
+        spec: StorageClassSpec,
     ) -> Self {
         Self {
             ia_file,
             local_file: Mutex::new(local_file),
             max_ts,
-            trans,
+            spec,
         }
     }
 
@@ -56,19 +56,18 @@ impl IaAutoFile {
         }
     }
 
-    pub fn target_storage_class(&self, current_ts: Option<u64>) -> StorageClass {
-        let current_ts = current_ts.unwrap_or_else(|| TimeStamp::now().into_inner());
-        let elapsed = Self::calc_elapsed(current_ts, self.max_ts);
-        self.trans.target_storage_class(elapsed)
+    fn target_storage_class(&self, current_ts: u64) -> StorageClass {
+        let elapsed = TimeStamp::new(current_ts).duration_since(self.max_ts.into());
+        self.spec.target_storage_class(elapsed)
     }
 
-    pub fn should_transit(&self, current_ts: Option<u64>) -> Option<StorageClass> {
+    fn should_transit(&self, current_ts: u64) -> Option<StorageClass> {
         let target = self.target_storage_class(current_ts);
         let curr = self.storage_class();
         (target != curr).then_some(target)
     }
 
-    pub fn try_transit(&self, current_ts: Option<u64>) -> TransitResult {
+    pub fn try_transit(&self, current_ts: u64) -> TransitResult {
         let Some(target) = self.should_transit(current_ts) else {
             return TransitResult::NoChange;
         };
@@ -81,10 +80,6 @@ impl IaAutoFile {
             }
             TransitResult::NoChange
         }
-    }
-
-    pub fn calc_elapsed(current_ts: u64, max_ts: u64) -> Duration {
-        Duration::from_millis(current_ts.saturating_sub(max_ts) >> TSO_PHYSICAL_SHIFT_BITS)
     }
 }
 

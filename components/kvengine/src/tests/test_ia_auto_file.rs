@@ -28,6 +28,7 @@ fn test_ia_auto_file() {
     let (engine, _) = new_test_engine_opt(true, 1024, "");
     let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
     let t = new_table(&engine, file_id, 0, 100, 1000, false, &mut saved_vals);
+    // `disable_sync_read()` to check that `IaAutoFile::local_file` is available.
     let mgr = engine.new_ia_manager(
         IaManagerOptionsBuilder::default()
             .segment_size(4096)
@@ -45,6 +46,7 @@ fn test_ia_auto_file() {
                 transit_after: Duration::from_secs(3),
             },
             StorageClassTransitRule {
+                // To check that `IA` -> `Unspecified` is ignored.
                 tier: StorageClass::Unspecified,
                 transit_after: Duration::from_secs(6),
             },
@@ -59,11 +61,11 @@ fn test_ia_auto_file() {
 
     // Transit.
     let ts12 = TimeStamp::compose(12 * 1000, 0);
-    let res = ia_auto_f.try_transit(Some(ts12.into_inner()));
+    let res = ia_auto_f.try_transit(ts12.into_inner());
     assert_eq!(res, TransitResult::NoChange);
 
     let ts13 = TimeStamp::compose(13 * 1000, 0);
-    let res = ia_auto_f.try_transit(Some(ts13.into_inner()));
+    let res = ia_auto_f.try_transit(ts13.into_inner());
     assert_eq!(res, TransitResult::TransitedToIa);
     // verify_table_by_scan() will panic for "IaMgr(sync read disabled)".
     block_on(verify_table_by_scan_async(
@@ -76,7 +78,7 @@ fn test_ia_auto_file() {
 
     // Transit from IA to unspecified will be ignored.
     let ts16 = TimeStamp::compose(16 * 1000, 0);
-    let res = ia_auto_f.try_transit(Some(ts16.into_inner()));
+    let res = ia_auto_f.try_transit(ts16.into_inner());
     assert_eq!(res, TransitResult::NoChange);
     block_on(verify_table_by_scan_async(
         &engine.key_builder,

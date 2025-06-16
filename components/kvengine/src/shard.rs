@@ -1592,7 +1592,7 @@ impl Shard {
                     return transited_to_ia;
                 };
 
-                match auto_file.try_transit(Some(current_ts)) {
+                match auto_file.try_transit(current_ts) {
                     TransitResult::NoChange => {}
                     TransitResult::TransitedToIa => transited_to_ia += 1,
                 }

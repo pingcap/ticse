@@ -50,7 +50,7 @@ impl EngineCore {
         &self,
         cs: kvenginepb::ChangeSet,
         use_direct_io: bool,
-        prepare_file_type: FilePrepareType,
+        prepare_type: FilePrepareType,
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
         table_filter: Option<LoadTableFilterFn>,
@@ -83,7 +83,7 @@ impl EngineCore {
                 for bt in comp.get_blob_tables() {
                     ids.insert(bt.get_id(), FileMeta::from_blob_table(bt));
                 }
-            } else if comp.level == 0 && (prepare_file_type.not_local() || self.opts.ia.force_ia) {
+            } else if comp.level == 0 && (prepare_type.not_local() || self.opts.ia.force_ia) {
                 for tbl in &comp.table_creates {
                     ids.insert(tbl.id, FileMeta::from_table(tbl));
                 }
@@ -170,13 +170,13 @@ impl EngineCore {
             }
         }
         let mut encryption_key = encryption_key;
-        let mut prepare_file_type = prepare_file_type;
+        let mut prepare_type = prepare_type;
         if let Some(snap) = snap {
             self.collect_snap_ids(snap, &mut ids);
             lock_txn_file_refs.extend(collect_snap_lock_txn_file_refs(snap));
             encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
                 .map(|v| self.master_key.decrypt_encryption_key(&v).unwrap());
-            prepare_file_type = FilePrepareType::from_snapshot(snap);
+            prepare_type = FilePrepareType::from_snapshot(snap);
             if snap.has_schema_meta() {
                 schema_meta = Some(snap.get_schema_meta());
             }
@@ -218,7 +218,7 @@ impl EngineCore {
             "{} is preparing change set, loading file by ids", tag;
             "ids" => ?ids.keys(),
             "encryption_key" => ?encryption_key,
-            "prepare_file_type" => ?prepare_file_type,
+            "prepare_type" => ?prepare_type,
         );
         self.load_tables_by_ids(
             tag,
@@ -227,7 +227,7 @@ impl EngineCore {
             &ids,
             &mut cs,
             use_direct_io,
-            prepare_file_type,
+            prepare_type,
             encryption_key.clone(),
         )?;
 
@@ -287,14 +287,14 @@ impl EngineCore {
         let runtime = self.fs.get_runtime().handle();
         let opts = dfs::Options::default().with_shard(shard_id, shard_ver);
         let current_ts: Option<u64> = matches!(shard_prepare_type, FilePrepareType::AutoIa(_))
-            .then(|| TimeStamp::compose(TimeStamp::physical_now(), 0).into_inner());
+            .then(|| TimeStamp::now().into_inner());
         let available_permits = self.dfs_load_limiter.available_permits();
         let mut join_set = tokio::task::JoinSet::new();
         let mut msg_count = 0;
         for (&id, fm) in ids {
             let fs = self.fs.clone();
             let prepare_type = if self.ia_ctx.is_enabled() {
-                shard_prepare_type.convert_for_prepare_file(fm, self.opts.ia.force_ia)
+                shard_prepare_type.convert_for_prepare_table(fm, self.opts.ia.force_ia)
             } else {
                 FilePrepareType::Local
             };
@@ -309,14 +309,14 @@ impl EngineCore {
                 FilePrepareType::Ia => self
                     .try_open_local_ia_file(tag, id, fm, use_direct_io)?
                     .map(|f| Arc::new(f) as _),
-                FilePrepareType::AutoIa(trans) => {
+                FilePrepareType::AutoIa(spec) => {
                     let (ia_auto_f, table_meta_f) = self.try_open_local_auto_ia_file(
                         tag,
                         id,
                         fm,
                         use_direct_io,
                         current_ts.unwrap(),
-                        trans,
+                        spec,
                     )?;
                     table_meta_file = table_meta_f;
                     ia_auto_f.map(|f| Arc::new(f) as _)
@@ -396,22 +396,11 @@ impl EngineCore {
             permit,
         } = result_rx.recv().unwrap()?;
         let file: Arc<dyn File> = match prepared {
-            PreparedFileResult::Local {
-                local_data: local_file,
-            } => self
-                .save_and_open_table(
-                    id,
-                    fm.file_type,
-                    fm.get_level(),
-                    local_file,
-                    permit,
-                    use_direct_io,
-                )
+            PreparedFileResult::Local { local_data } => self
+                .save_and_open_table(id, &fm, local_data, permit, use_direct_io)
                 .map(|f| Arc::new(f) as _)?,
-            PreparedFileResult::Ia {
-                table_meta_data: table_meta,
-            } => self
-                .save_and_open_ia_file(id, &fm, table_meta, Some(permit), use_direct_io)
+            PreparedFileResult::Ia { table_meta_data } => self
+                .save_and_open_ia_file(id, &fm, table_meta_data, Some(permit), use_direct_io)
                 .map(|f| Arc::new(f) as _)?,
             prepared @ PreparedFileResult::AutoIa { .. } => self
                 .save_and_open_auto_ia_file(id, &fm, prepared, permit, use_direct_io)
@@ -697,21 +686,20 @@ impl EngineCore {
     fn save_and_open_table(
         &self,
         id: u64,
-        ftype: FileType,
-        level: u32,
+        fm: &FileMeta,
         data: Bytes,
         permit: DfsLoadLimiterPermit,
         use_direct_io: bool,
     ) -> Result<LocalFile> {
         let data_len = data.len();
-        self.write_local_file(id, data, use_direct_io, ftype)?;
+        self.write_local_file(id, data, use_direct_io, fm.file_type)?;
         drop(permit);
 
         ENGINE_LEVEL_WRITE_VEC
-            .with_label_values(&[&level.to_string()])
+            .with_label_values(&[&fm.get_level().to_string()])
             .inc_by(data_len as u64);
 
-        let file = self.open_local_file(id, ftype)?;
+        let file = self.open_local_file(id, fm.file_type)?;
         Ok(file)
     }
 
@@ -765,7 +753,7 @@ impl EngineCore {
         fm: &FileMeta,
         use_direct_io: bool,
         current_ts: u64,
-        trans: &StorageClassSpec,
+        spec: &StorageClassSpec,
     ) -> Result<(
         Option<IaAutoFile>,
         Option<Arc<dyn File>>, // table_meta_file
@@ -780,14 +768,14 @@ impl EngineCore {
             ia_file.table_meta_file().as_ref(),
             PROP_KEY_MAX_TS,
         )?;
-        let elapsed = IaAutoFile::calc_elapsed(current_ts, max_ts);
-        let target_sc = trans.target_storage_class(elapsed);
+        let elapsed = TimeStamp::new(current_ts).duration_since(max_ts.into());
+        let target_sc = spec.target_storage_class(elapsed);
         Ok(if target_sc.is_ia() {
-            let auto_ia_file = IaAutoFile::new(ia_file, None, max_ts, trans.clone());
+            let auto_ia_file = IaAutoFile::new(ia_file, None, max_ts, spec.clone());
             (Some(auto_ia_file), None)
         } else if let Ok(local_file) = self.open_local_file(id, fm.file_type) {
             let auto_ia_file =
-                IaAutoFile::new(ia_file, Some(Arc::new(local_file)), max_ts, trans.clone());
+                IaAutoFile::new(ia_file, Some(Arc::new(local_file)), max_ts, spec.clone());
             (Some(auto_ia_file), None)
         } else {
             (None, Some(ia_file.table_meta_file().clone()))
@@ -817,7 +805,7 @@ impl EngineCore {
             table_meta_file.as_ref(),
             PROP_KEY_MAX_TS,
         )?;
-        let elapsed = IaAutoFile::calc_elapsed(current_ts, max_ts);
+        let elapsed = TimeStamp::new(current_ts).duration_since(max_ts.into());
         let target_sc = spec.target_storage_class(elapsed);
         let table_data = if target_sc.is_ia() {
             None
@@ -860,14 +848,7 @@ impl EngineCore {
         };
 
         let local_file: Option<Arc<dyn File>> = if let Some(local_data) = local_data {
-            let local_file = self.save_and_open_table(
-                id,
-                fm.file_type,
-                fm.get_level(),
-                local_data,
-                permit,
-                use_direct_io,
-            )?;
+            let local_file = self.save_and_open_table(id, fm, local_data, permit, use_direct_io)?;
             Some(Arc::new(local_file) as _)
         } else {
             drop(permit);
@@ -1031,7 +1012,7 @@ impl FilePrepareType {
         !matches!(self, Self::Local)
     }
 
-    pub fn convert_for_prepare_file(&self, fm: &FileMeta, force_ia: bool) -> Self {
+    pub fn convert_for_prepare_table(&self, fm: &FileMeta, force_ia: bool) -> Self {
         match fm.file_type {
             FileType::Sst if fm.can_use_ia() => {
                 if force_ia {

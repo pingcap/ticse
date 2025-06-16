@@ -109,7 +109,7 @@ pub(crate) enum ApplyMsg {
         encryption_key: Option<EncryptionKey>,
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
-        prepare_file_type: FilePrepareType,
+        prepare_type: FilePrepareType,
     },
     PrepareMerge,
     PrepareCommitMerge {
