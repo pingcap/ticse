@@ -1715,9 +1715,7 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
 
-        // Note: overlap is checked in preprocess stage.
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
-        debug_assert!(cs.has_ingest_files());
         let ingest_files = cs.mut_ingest_files();
         // Adjust the ingest level to make sure there is no overlap with existing files.
         for table_create in ingest_files.mut_table_creates().iter_mut() {
