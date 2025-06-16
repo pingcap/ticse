@@ -243,9 +243,11 @@ async fn handle_load_data(
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let load_data_manager = ctx.load_manager.clone();
+    let (parts, body) = req.into_parts();
+    let body = hyper::body::to_bytes(body).await?;
     spawn_and_await(
         ctx.thread_pool.clone(),
-        load_data::handle_load_data(load_data_manager, req),
+        load_data::handle_load_data(load_data_manager, parts, body),
     )
     .await
 }
@@ -255,9 +257,10 @@ async fn handle_restore_keyspace(
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let br_manager = ctx.br_manager.clone();
+    let (parts, _) = req.into_parts();
     spawn_and_await(
         ctx.thread_pool.clone(),
-        native_br::handle_restore_keyspace(br_manager, req),
+        native_br::handle_restore_keyspace(br_manager, parts),
     )
     .await
 }
@@ -266,9 +269,11 @@ async fn handle_txn_chunk(
     ctx: Arc<Context>,
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
+    let (parts, body) = req.into_parts();
+    let body = hyper::body::to_bytes(body).await?;
     spawn_and_await(
         ctx.thread_pool.clone(),
-        txn_chunk::handle_txn_chunk(ctx, req),
+        txn_chunk::handle_txn_chunk(ctx, parts, body),
     )
     .await
 }
