@@ -84,6 +84,10 @@ impl TimeStamp {
             .unwrap()
             .as_millis() as u64
     }
+
+    pub fn now() -> Self {
+        Self::compose(Self::physical_now(), 0)
+    }
 }
 
 impl From<u64> for TimeStamp {
