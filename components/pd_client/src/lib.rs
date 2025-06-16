@@ -699,6 +699,19 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    /// Get keyspaces from the keyspace manager. The name `get_all_keyspaces` is
+    /// somewhat misleading, as it does not return all keyspaces, but only a
+    /// subset of them.
+    ///
+    /// # Arguments
+    /// * `_start_id` - Optional starting keyspace ID for pagination. If None,
+    ///   starts from the beginning.
+    /// * `_limit` - Optional maximum number of keyspaces to return. If None,
+    ///   returns all keyspaces.
+    ///
+    /// NOTE: Will return the next keyspace ID if the specified ID does not
+    /// exist. Callers should verify the returned keyspace IDs match
+    /// their requirements.
     fn get_all_keyspaces(
         &self,
         _start_id: Option<u32>,
