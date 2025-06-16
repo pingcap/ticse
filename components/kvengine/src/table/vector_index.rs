@@ -767,7 +767,7 @@ impl VectorItemsReader {
             encryption_key,
             enable_distance_proj,
         )
-        .map_err(|e| Error::Other(format!("failed to build inner reader: {}", e).into()))?;
+        .map_err(|e| Error::Other(format!("failed to build inner reader: {}", e)))?;
 
         Ok(Self {
             schema,
