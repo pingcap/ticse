@@ -50,6 +50,7 @@ fn test_stats_and_gc() {
         "ln sst size {} {} {}",
         t11.kv_size, t12.kv_size, t13.kv_size
     );
+
     let t_lock = new_table(&engine, 14, 0, 200, 104, false, &mut saved_vals);
 
     let total_kv_size = t00.kv_size() + t11.kv_size + t12.kv_size + t13.kv_size;
