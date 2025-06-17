@@ -198,7 +198,7 @@ impl ColumnarReader for VectorDistanceProjector {
             .map_err(|e| Error::Other(format!("invalid ann_query_info ref_vec: {}", e)))?;
         let vec_col = &block.columns[vec_col_index];
 
-        // compute the distance between vector and ref_vector
+        // dis_col[x]=distance_fn(ref_vec, vec_col[x])
         for row in 0..total_read_row {
             if vec_col.is_nullable() && vec_col.is_null(row) {
                 dis_col.push_null();
@@ -218,8 +218,8 @@ impl ColumnarReader for VectorDistanceProjector {
             dis_col.push_value(&distance.to_le_bytes());
         }
 
-        // remove the last column and append the distance column
-        block.columns.pop();
+        // Replace the last column (vec column) to be the distance column
+        block.columns.pop().unwrap();
         block.columns.push(dis_col);
 
         Ok(total_read_row)
