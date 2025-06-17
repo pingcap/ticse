@@ -50,7 +50,7 @@ use txn_types::Key;
 use crate::{
     alloc_node_id,
     columnar::{create_keyspace_and_split_tables, send_schema_file_request, DelegateResponse},
-    request_dump_snapshot_on_store,
+    info, request_dump_snapshot_on_store,
 };
 #[test]
 fn test_build_vector_index() {
@@ -229,6 +229,7 @@ fn test_build_vector_index() {
     let vector_index_cache = VectorIndexCache::new(
         VectorIndexConfig::default(),
         dfs.get_runtime().handle().clone(),
+        ia_mgr.clone(),
     );
     let ia_ctx = IaCtx::Enabled(ia_mgr, Arc::new(local_path));
     let snap_ctx = SnapCtx {
@@ -313,6 +314,12 @@ fn test_build_vector_index() {
             .read_vector_float32()
             .unwrap();
         assert_eq!(vec_val.as_ref().data(), &[102f32, 103f32, 104f32]);
+        let stats = vector_index_cache.stats();
+        info!(
+            "stats, cache_hit: {}, cache_miss: {}",
+            stats.cache_hit.load(Ordering::Relaxed),
+            stats.cache_miss.load(Ordering::Relaxed)
+        );
     }
     let stats = vector_index_cache.stats();
     assert!(stats.cache_hit.load(Ordering::Relaxed) > 0);

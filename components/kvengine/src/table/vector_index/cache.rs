@@ -16,15 +16,15 @@ use quick_cache::{
 use tikv_util::config::ReadableSize;
 
 use crate::{
+    ia::{manager::IaManager, types::FileSegmentIdent},
     metrics::{ENGINE_VECTOR_INDEX_CACHE_HIT, ENGINE_VECTOR_INDEX_CACHE_MISS},
-    table::{file::File, vector_index::IndexData},
+    table::vector_index::IndexData,
 };
 
 #[derive(Clone)]
 pub(crate) struct CachedIndexData {
     pub(crate) index_data: Arc<IndexData>,
-    pub(crate) file_ref: Arc<dyn File>,
-    pub(crate) cached_at: Instant,
+    pub(crate) segment_ident: FileSegmentIdent,
 }
 
 #[derive(Clone)]
@@ -55,10 +55,15 @@ pub struct VectorIndexCacheCore {
     handle: tokio::runtime::Handle,
     stats: Arc<VectorIndexCacheStats>,
     config: VectorIndexConfig,
+    ia_mgr: IaManager,
 }
 
 impl VectorIndexCache {
-    pub fn new(config: VectorIndexConfig, handle: tokio::runtime::Handle) -> Self {
+    pub fn new(
+        config: VectorIndexConfig,
+        handle: tokio::runtime::Handle,
+        ia_mgr: IaManager,
+    ) -> Self {
         info!("create vector index cache using config: {:?}", config);
         let opts = quick_cache::OptionsBuilder::new()
             .shards(config.cache_shards)
@@ -86,6 +91,7 @@ impl VectorIndexCache {
                     cache_miss: AtomicU64::new(0),
                 }),
                 config,
+                ia_mgr,
             }),
         };
 
@@ -95,29 +101,26 @@ impl VectorIndexCache {
 
     pub fn get(&self, file_id: u64) -> Option<Arc<IndexData>> {
         if let Some(cached) = self.cache.get(&file_id) {
-            if Self::is_file_valid(&cached, self.config.cache_ttl) {
-                debug!("vector index cache hit"; "file_id" => file_id);
-                self.stats.cache_hit.fetch_add(1, Ordering::Relaxed);
-                ENGINE_VECTOR_INDEX_CACHE_HIT.inc();
-                return Some(cached.index_data.clone());
-            } else {
-                debug!("vector index cache expired, removing"; "file_id" => file_id);
-                self.cache.remove(&file_id);
-                self.stats.evicted.fetch_add(1, Ordering::Relaxed);
-                ENGINE_VECTOR_INDEX_CACHE_MISS.inc();
-                return None;
-            }
+            debug!("vector index cache hit"; "file_id" => file_id);
+            self.stats.cache_hit.fetch_add(1, Ordering::Relaxed);
+            ENGINE_VECTOR_INDEX_CACHE_HIT.inc();
+            return Some(cached.index_data.clone());
         }
         debug!("vector index cache miss"; "file_id" => file_id);
         self.stats.cache_miss.fetch_add(1, Ordering::Relaxed);
+        ENGINE_VECTOR_INDEX_CACHE_MISS.inc();
         None
     }
 
-    pub fn insert(&self, file_id: u64, index_data: Arc<IndexData>, file_ref: Arc<dyn File>) {
+    pub fn insert(
+        &self,
+        file_id: u64,
+        index_data: Arc<IndexData>,
+        segment_ident: FileSegmentIdent,
+    ) {
         let cached = CachedIndexData {
             index_data,
-            file_ref,
-            cached_at: Instant::now(),
+            segment_ident,
         };
 
         self.cache.insert(file_id, cached);
@@ -136,13 +139,13 @@ impl VectorIndexCache {
     fn start_cleanup_task(&self) {
         let cache = self.cache.clone();
         let stats = self.stats.clone();
-        let cache_ttl = self.config.cache_ttl;
+        let ia_mgr = self.ia_mgr.clone();
         let interval = self.config.cache_cleanup_interval;
         let handle = self.handle.spawn(async move {
             let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(interval));
             loop {
                 interval.tick().await;
-                Self::cleanup_invalid_entries(&cache, &stats, cache_ttl).await;
+                Self::cleanup_invalid_entries(&cache, &ia_mgr, &stats).await;
             }
         });
 
@@ -153,14 +156,14 @@ impl VectorIndexCache {
 
     async fn cleanup_invalid_entries(
         cache: &Cache<u64, CachedIndexData, IndexDataWeighter>,
+        ia_mgr: &IaManager,
         stats: &VectorIndexCacheStats,
-        cache_ttl: u64,
     ) {
         let start_time = Instant::now();
         let mut expired_count = 0;
 
         for (file_id, cached) in cache.iter() {
-            let should_remove = !Self::is_file_valid(&cached, cache_ttl);
+            let should_remove = !Self::is_file_valid(&cached.segment_ident, ia_mgr);
             if should_remove {
                 cache.remove(&file_id);
                 stats.expired.fetch_add(1, Ordering::Relaxed);
@@ -180,12 +183,8 @@ impl VectorIndexCache {
         }
     }
 
-    fn is_file_valid(cached: &CachedIndexData, cache_ttl: u64) -> bool {
-        if cached.file_ref.is_sync() {
-            cached.cached_at.elapsed() < tokio::time::Duration::from_secs(cache_ttl)
-        } else {
-            Arc::strong_count(&cached.file_ref) > 1
-        }
+    fn is_file_valid(segment_ident: &FileSegmentIdent, ia_mgr: &IaManager) -> bool {
+        ia_mgr.is_segment_cached(segment_ident)
     }
 
     pub async fn stop_cleanup_task(&self) {
@@ -221,7 +220,6 @@ pub struct VectorIndexConfig {
     pub cache_size: usize,
     pub cache_cap: ReadableSize,
     pub cache_shards: usize,
-    pub cache_ttl: u64,
     pub cache_cleanup_interval: u64,
 }
 
@@ -231,7 +229,6 @@ impl Default for VectorIndexConfig {
             cache_size: 1024,
             cache_cap: ReadableSize::gb(5),
             cache_shards: 4,
-            cache_ttl: 300,
             cache_cleanup_interval: 60,
         }
     }
