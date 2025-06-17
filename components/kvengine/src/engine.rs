@@ -19,7 +19,6 @@ use std::{
 use bytes::BufMut;
 use cloud_encryption::MasterKey;
 use collections::HashSet;
-use crossbeam::channel::RecvTimeoutError;
 use dashmap::{mapref::entry::Entry, DashMap};
 use file_system::IoRateLimiter;
 use fslock;
@@ -1077,9 +1076,6 @@ pub fn new_vector_index_filename(file_id: u64) -> PathBuf {
     PathBuf::from(format!("{:016x}.vec", file_id))
 }
 
-const FREE_MEM_BATCH_SIZE: usize = 512 * 1024 * 1024; // 512 MB, 4 mem tables of 128 MB each.
-const FREE_MEM_TIMEOUT: Duration = Duration::from_secs(5);
-
 pub(crate) enum FreeMemMsg {
     /// Free CfTable
     FreeMem(CfTable),
@@ -1088,60 +1084,29 @@ pub(crate) enum FreeMemMsg {
 }
 
 fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
-    let mut tables = vec![];
-    let mut skl_size = 0;
-
-    let check_and_free_mem = |tables: &mut Vec<CfTable>, skl_size: &mut usize| {
-        info!("free mem: count {}, size {}", tables.len(), skl_size);
-        for tbl in tables.drain(..) {
-            for txn_file in tbl.get_cf(WRITE_CF).get_txn_files() {
-                txn_file.expire_ttl_cache();
+    loop {
+        let cnt = free_rx.len();
+        let mut tables = Vec::with_capacity(cnt);
+        let mut txn_files = vec![];
+        for _ in 0..cnt {
+            match free_rx.recv().unwrap() {
+                FreeMemMsg::FreeMem(tbl) => {
+                    for txn_file in tbl.get_cf(WRITE_CF).get_txn_files() {
+                        txn_files.push(txn_file);
+                    }
+                    tables.push(tbl);
+                }
+                FreeMemMsg::Stop => {
+                    drop(tables);
+                    info!("Engine free mem worker receive stop msg and stop now");
+                    return;
+                }
             }
         }
-        *skl_size = 0;
-    };
-
-    loop {
-        let msg = if tables.is_empty() {
-            // No tables to free, block until a message is received.
-            match free_rx.recv() {
-                Ok(msg) => msg,
-                Err(_) => {
-                    info!("Engine free mem worker channel disconnected, stopping");
-                    return;
-                }
-            }
-        } else {
-            // There are tables to check, use timeout.
-            match free_rx.recv_timeout(FREE_MEM_TIMEOUT) {
-                Ok(msg) => msg,
-                Err(RecvTimeoutError::Timeout) => {
-                    check_and_free_mem(&mut tables, &mut skl_size);
-                    continue;
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    info!("Engine free mem worker channel disconnected, stopping");
-                    return;
-                }
-            }
-        };
-
-        match msg {
-            FreeMemMsg::FreeMem(tbl) => {
-                if Arc::strong_count(&tbl.core) == 1 {
-                    skl_size += tbl.skip_list_size();
-                    tables.push(tbl);
-
-                    if skl_size >= FREE_MEM_BATCH_SIZE {
-                        check_and_free_mem(&mut tables, &mut skl_size);
-                    }
-                }
-            }
-            FreeMemMsg::Stop => {
-                drop(tables);
-                info!("Engine free mem worker receive stop msg and stop now");
-                return;
-            }
+        drop(tables);
+        thread::sleep(Duration::from_secs(5));
+        for txn_file in txn_files {
+            txn_file.expire_ttl_cache();
         }
     }
 }
