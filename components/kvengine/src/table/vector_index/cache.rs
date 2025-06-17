@@ -13,7 +13,7 @@ use quick_cache::{
     sync::{Cache, DefaultLifecycle},
     DefaultHashBuilder,
 };
-use tikv_util::config::ReadableSize;
+use tikv_util::config::AbsoluteOrPercentSize;
 
 use crate::{
     ia::{manager::IaManager, types::FileSegmentIdent},
@@ -67,7 +67,7 @@ impl VectorIndexCache {
         info!("create vector index cache using config: {:?}", config);
         let opts = quick_cache::OptionsBuilder::new()
             .shards(config.cache_shards)
-            .weight_capacity(config.cache_cap.0)
+            .weight_capacity(config.cache_cap.as_memory_size())
             .estimated_items_capacity(config.cache_size)
             .build()
             .unwrap();
@@ -218,7 +218,7 @@ pub struct VectorIndexCacheStats {
 #[serde(rename_all = "kebab-case")]
 pub struct VectorIndexConfig {
     pub cache_size: usize,
-    pub cache_cap: ReadableSize,
+    pub cache_cap: AbsoluteOrPercentSize,
     pub cache_shards: usize,
     pub cache_cleanup_interval: u64,
 }
@@ -227,7 +227,7 @@ impl Default for VectorIndexConfig {
     fn default() -> Self {
         Self {
             cache_size: 1024,
-            cache_cap: ReadableSize::gb(5),
+            cache_cap: AbsoluteOrPercentSize::Percent(10.0),
             cache_shards: 4,
             cache_cleanup_interval: 60,
         }
