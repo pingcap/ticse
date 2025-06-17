@@ -33,6 +33,7 @@ type DistanceFn = for<'a, 'b> fn(
 /// so that we must calculate one by using this struct.
 ///
 /// # Errors
+///
 /// The last column of the schema must be the distance projection column.
 /// The inner reader must have a schema that last column matches the vector
 /// column in the `AnnQueryInfo`. Otherwise errors will be returned.
@@ -160,14 +161,14 @@ impl ColumnarReader for VectorDistanceProjector {
         self.inner.seek(handle).await
     }
 
-    // VectorDistanceReader performs a read by delegating to its inner reader and
-    // transforms the vector column into a distance column in place.
-    //
-    // Read flow:
-    // VectorDistanceReader::read
-    //     -> inner.read (fetch vector data)
-    //     -> transform vector -> compute distance
-    //     -> replace vector column with distance column
+    /// VectorDistanceReader performs a read by delegating to its inner reader
+    /// and transforms the vector column into a distance column in place.
+    ///
+    /// Read flow:
+    /// VectorDistanceReader::read
+    ///     -> inner.read (fetch vector data)
+    ///     -> transform vector -> compute distance
+    ///     -> replace vector column with distance column
     async fn read(&mut self, block: &mut Block, limit: usize) -> crate::table::Result<usize> {
         // Perform a quick check for the block schema
         if block
