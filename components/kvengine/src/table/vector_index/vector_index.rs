@@ -486,14 +486,12 @@ impl VectorIndexFile {
     async fn load_data_inner(&self) -> Result<()> {
         if let Some(vector_index_cache) = &self.core.vector_index_cache {
             if let Some(index_data) = vector_index_cache.get(self.file_id()) {
-                info!("vector index cache hit"; "file_id" => self.file_id());
                 self.core.index_data.set(index_data.clone()).map_err(|_| {
                     Error::Other("Failed to set vector index loaded data to cache".to_string())
                 })?;
                 return Ok(());
             }
         }
-        info!("vector index cache miss"; "file_id" => self.file_id());
         let file_data = if self.file.is_sync() {
             self.file.mmap()?
         } else {
@@ -545,7 +543,6 @@ impl VectorIndexFile {
             .set(index_data.clone())
             .map_err(|_| Error::Other("Failed to set loaded data".to_string()))?;
         if let Some(vector_index_cache) = &self.core.vector_index_cache {
-            info!("vector index cache insert"; "file_id" => self.file_id());
             vector_index_cache.insert(self.file_id(), index_data, self.file.clone());
         }
 
@@ -943,7 +940,6 @@ impl VectorIndexBuilder {
         };
         let mut header = VectorIndexFileFooter::default();
         header.magic_number = MAGIC_NUMBER;
-        info!("VectorIndexBuilder index opts: {:?}", opts);
         let index = usearch::Index::new(&opts).map_err(|e| Other(e.to_string()))?;
         Ok(VectorIndexBuilder {
             index,
