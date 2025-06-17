@@ -1579,11 +1579,9 @@ impl Shard {
 
         let tag = self.tag();
         let data = self.get_data();
-
-        let mut transited_to_ia = 0;
-
         let current_ts = TimeStamp::now().into_inner();
 
+        let mut transited_to_ia = 0;
         for level in &data.cfs[WRITE_CF].levels {
             for t in level.tables.as_ref() {
                 let Some(auto_file) = t.try_get_auto_ia_file() else {
