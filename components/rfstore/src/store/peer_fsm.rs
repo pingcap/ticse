@@ -1230,14 +1230,14 @@ impl<'a> PeerMsgHandler<'a> {
 
             self.adjust_peer_stat_for_storage_class(shard.as_ref());
 
-            let is_leader = self.fsm.peer.is_leader();
+            if !shard.get_initial_flushed() {
+                return false;
+            }
 
+            let is_leader = self.fsm.peer.is_leader();
             self.check_schema(&shard, is_leader);
 
             if !is_leader {
-                return false;
-            }
-            if !shard.get_initial_flushed() {
                 return false;
             }
             // When Lightning or BR is importing data to TiKV, their ingest-request may fail
