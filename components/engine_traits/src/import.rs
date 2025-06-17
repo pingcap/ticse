@@ -13,7 +13,11 @@ pub trait IngestExternalFileOptions {
 
     fn move_files(&mut self, f: bool);
 
-    fn get_write_global_seqno(&self) -> bool;
+    fn get_write_global_seqno(&self) -> bool {
+        panic!()
+    }
 
-    fn set_write_global_seqno(&mut self, f: bool);
+    fn set_write_global_seqno(&mut self, f: bool) {
+        panic!()
+    }
 }

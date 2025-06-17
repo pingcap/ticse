@@ -25,6 +25,7 @@ use kvengine::{
         file::FdCache,
         is_deleted,
         sstable::BlockCache,
+        vector_index::{VectorIndexCache, VectorIndexConfig},
     },
     txn_chunk_manager::TxnChunkManager,
     IdVer, Shard, SnapAccess, GLOBAL_SHARD_END_KEY,
@@ -179,7 +180,7 @@ pub struct CloudHelper {
     shard_map: Arc<DashMap<(IdVer, u64), Arc<Shard>>>,
     txn_chunk_mgr: TxnChunkManager,
     pd_client: Option<Arc<PdClientWithCache>>,
-    // snapshot_cache:
+    vector_index_cache: VectorIndexCache,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     runtime: Arc<tokio::runtime::Runtime>,
     ia_ctx: IaCtx,
@@ -192,6 +193,7 @@ impl CloudHelper {
         pd_client: Option<Arc<dyn PdClient>>,
         data_dir: &PathBuf,
         ia: &IaConfig,
+        vector_index_config: VectorIndexConfig,
     ) -> Self {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
@@ -204,11 +206,14 @@ impl CloudHelper {
         let local_path = Arc::new(data_dir.join("ia"));
         let ia_mgr = build_ia_mgr(dfs.clone(), runtime.clone(), local_path.clone(), ia);
         let ia_ctx = IaCtx::Enabled(ia_mgr, local_path);
+        let vector_index_cache =
+            VectorIndexCache::new(vector_index_config, runtime.handle().clone());
         Self {
             dfs: dfs.clone(),
             shard_map: Arc::new(DashMap::new()),
             txn_chunk_mgr,
             pd_client: pd_client.map(|c| Arc::new(PdClientWithCache::new(c))),
+            vector_index_cache,
             schema_files: Arc::new(DashMap::new()),
             runtime,
             ia_ctx,
@@ -252,6 +257,7 @@ impl CloudHelper {
                 dfs: self.dfs.clone(),
                 master_key: master_key.clone().unwrap(),
                 block_cache: BlockCache::None,
+                vector_index_cache: None,
                 schema_files: Some(self.schema_files.clone()),
                 txn_chunk_manager: self.txn_chunk_mgr.clone(),
                 ia_ctx: IaCtx::Disabled,
@@ -378,11 +384,13 @@ impl CloudHelper {
         let scan_ctx = TableScanCtx::new(table_scan, filter_conditions);
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         let start = Instant::now_coarse();
+        let vector_index_cache = self.vector_index_cache.clone();
         self.runtime.spawn(async move {
             let snap = request_snapshot_from_leader(
                 pd_client,
                 dfs,
                 ia_ctx,
+                vector_index_cache,
                 schema_files,
                 txn_mgr,
                 shard_id,
@@ -450,6 +458,7 @@ async fn request_snapshot_from_leader(
     pd_client: Arc<PdClientWithCache>,
     dfs: Arc<dyn dfs::Dfs>,
     ia_ctx: IaCtx,
+    vector_index_cache: VectorIndexCache,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     txn_chunk_manager: TxnChunkManager,
     shard_id: u64,
@@ -535,6 +544,7 @@ async fn request_snapshot_from_leader(
                     dfs: dfs.clone(),
                     master_key: master_key.clone(),
                     block_cache: BlockCache::None,
+                    vector_index_cache: Some(vector_index_cache),
                     schema_files: Some(schema_files),
                     txn_chunk_manager,
                     ia_ctx,
