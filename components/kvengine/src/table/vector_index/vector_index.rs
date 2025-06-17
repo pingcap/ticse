@@ -940,7 +940,6 @@ impl VectorIndexBuilder {
         };
         let mut header = VectorIndexFileFooter::default();
         header.magic_number = MAGIC_NUMBER;
-        info!("VectorIndexBuilder index opts: {:?}", opts);
         let index = usearch::Index::new(&opts).map_err(|e| Other(e.to_string()))?;
         Ok(VectorIndexBuilder {
             index,
