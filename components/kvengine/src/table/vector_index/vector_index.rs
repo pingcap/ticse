@@ -34,7 +34,7 @@ const CONNECTIVITY: usize = 16;
 const EXPANSION_ADD: usize = 128;
 const EXPANSION_SEARCH: usize = 64;
 
-const QUANTIZATION: usearch::ScalarKind = usearch::ScalarKind::F32;
+const QUANTIZATION: usearch::ScalarKind = usearch::ScalarKind::F64;
 #[derive(Default, Clone)]
 pub struct VectorIndexes {
     indexes: Vec<VectorIndex>,

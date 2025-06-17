@@ -22,7 +22,7 @@ use kvengine::{
             ColumnarFilterReader, Schema, SchemaBuf, VectorIndexDef,
         },
         sstable::BlockCache,
-        vector_index::VectorIndexCache,
+        vector_index::{VectorIndexCache, VectorIndexConfig},
     },
     SnapAccess,
 };
@@ -226,8 +226,10 @@ fn test_build_vector_index() {
         dfs.get_runtime().handle().clone().into(),
     )
     .unwrap();
-    let vector_index_cache =
-        VectorIndexCache::new(100, 100 * 1024 * 1024, dfs.get_runtime().handle().clone());
+    let vector_index_cache = VectorIndexCache::new(
+        VectorIndexConfig::default(),
+        dfs.get_runtime().handle().clone(),
+    );
     let ia_ctx = IaCtx::Enabled(ia_mgr, Arc::new(local_path));
     let snap_ctx = SnapCtx {
         dfs: dfs.clone(),
