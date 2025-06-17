@@ -106,6 +106,7 @@ impl VectorDistanceProjector {
                 last_col.get_column_id()
             )));
         }
+        // TODO: Validate column type should be NotNull & Float64.
         Ok(())
     }
 

@@ -21,7 +21,7 @@ use crate::{
         },
         file::{File, MmapData},
         search,
-        vector_distance_projector::VIRTUAL_DISTANCE_COLUMN_ID,
+        vector_distance_projector::{VectorDistanceProjector, VIRTUAL_DISTANCE_COLUMN_ID},
         BoundedDataSet, DataBound, Error,
         Error::Other,
         InnerKey, Result,
@@ -158,13 +158,13 @@ impl VectorIndex {
         start_handle: Option<&[u8]>,
         end_handle: Option<&[u8]>,
         is_common_handle: bool,
-        is_enable_distance: bool,
+        enable_distance_proj: bool,
     ) -> Result<Vec<VectorItem>> {
         let mut results = vec![];
         let mut handles_dedup = HashSet::new();
         for file in &self.files {
             let (items, deleted_handles) = file
-                .search(target, count, start_ts, is_enable_distance)
+                .search(target, count, start_ts, enable_distance_proj)
                 .await?;
             // Add the deleted handles to the dedup set to avoid read the same handle in
             // next VectorIndexFile.
@@ -586,7 +586,7 @@ impl VectorIndexFile {
         target: &[f32],
         count: usize,
         start_ts: u64,
-        is_enable_distance: bool,
+        enable_distance_proj: bool,
     ) -> Result<(Vec<VectorItem>, Vec<Vec<u8>>)> {
         if !self.is_loaded() {
             self.load_data().await?;
@@ -627,10 +627,9 @@ impl VectorIndexFile {
                 true
             })
             .map_err(|e| Other(e.to_string()))?;
-        // when is_enable_distance is true, that means we don't need to read vector data
-        // and just need distance result in IndexFile. So here we set item.value
-        // as empty vec to avoid memory alloc.
-        if is_enable_distance {
+        if enable_distance_proj {
+            // In distance proj, TableScan expects a distance column and expects no vector
+            // column. Thus there is no need to read vector data.
             for (i, &key) in matches.keys.iter().enumerate() {
                 let handle = self.get_handle(key);
                 let version = versions[key as usize];
@@ -744,21 +743,29 @@ impl VectorItemsReader {
         metric: VectorDistanceMetric,
         enable_distance_proj: bool,
     ) -> Result<Self> {
-        // In the schema, we need to save the position of the index column so that we
-        // can insert the data in the index directly at this position later.
-        // When enable_distance_proj is true, the last column of the schema is the
-        // distance column, so we do not need to save vector_col_idx.
         let vector_col_idx = if !enable_distance_proj {
             Some(
                 schema
                     .columns
                     .iter()
                     .position(|c| c.get_column_id() == vector_index.col_id)
-                    .unwrap(),
+                    .ok_or_else(|| {
+                        Error::Other(format!(
+                            "vector column {} not found in schema",
+                            vector_index.col_id
+                        ))
+                    })?,
             )
         } else {
+            // There is no vector column at all in distance projection mode.
             None
         };
+
+        if enable_distance_proj {
+            // We expect this reader to have the same schema requirements as the
+            // VectorDistanceProjector.
+            VectorDistanceProjector::validate_schema(&schema)?;
+        }
 
         let inner_reader = Self::build_inner_reader(
             &schema,
@@ -766,8 +773,7 @@ impl VectorItemsReader {
             col_levels,
             encryption_key,
             enable_distance_proj,
-        )
-        .map_err(|e| Error::Other(format!("failed to build inner reader: {}", e)))?;
+        )?;
 
         Ok(Self {
             schema,
@@ -786,29 +792,36 @@ impl VectorItemsReader {
         })
     }
 
+    /// inner_reader reads rest of the column (i.e. all columns to read except
+    /// the vector column).
+    /// It could be possible that the inner_reader is None, which means
+    /// there is no other columns to read.
     fn build_inner_reader(
         schema: &Schema,
         vector_index: &VectorIndex,
         col_levels: &ColumnarLevels,
         encryption_key: Option<EncryptionKey>,
-        is_enable_distance: bool,
+        enable_distance_proj: bool,
     ) -> Result<Option<Box<dyn ColumnarReader>>> {
         if schema.columns.len() == 1 {
-            if is_enable_distance {
+            if enable_distance_proj {
                 if schema.columns[0].get_column_id() != VIRTUAL_DISTANCE_COLUMN_ID {
-                    return Err(table::Error::Other(
-                        "The last column id of schema is not -2000, please check the creation of VectorItemsReader when enable distance project".into(),
-                    ));
+                    return Err(table::Error::Other(format!(
+                        "Invalid schema, expect virtual distance column, but got {}",
+                        schema.columns[0].get_column_id()
+                    )));
                 }
             } else if schema.columns[0].get_column_id() != vector_index.col_id {
-                return Err(table::Error::Other(
-                     "The last column id of schema is not vector_index.col_id, please check the creation of VectorItemsReader".into(),
-                 ));
+                return Err(table::Error::Other(format!(
+                    "Invalid schema, expect vector column {}, but got {}",
+                    vector_index.col_id,
+                    schema.columns[0].get_column_id()
+                )));
             }
             return Ok(None);
         }
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
-        let inner_schema: Schema = if is_enable_distance {
+        let inner_schema: Schema = if enable_distance_proj {
             schema
                 .to_schema_buf()
                 .retain_columns(|c| c.get_column_id() != VIRTUAL_DISTANCE_COLUMN_ID)
@@ -819,6 +832,14 @@ impl VectorItemsReader {
                 .retain_columns(|c| c.get_column_id() != vector_index.col_id)
                 .into()
         };
+        if inner_schema.columns.len() + 1 != schema.columns.len() {
+            return Err(table::Error::Other(format!(
+                "Invalid schema, expect {} columns, but got {}",
+                inner_schema.columns.len() + 1,
+                schema.columns.len()
+            )));
+        }
+
         for columnar_level in &col_levels.levels {
             if columnar_level.level == 2 {
                 let concat_reader = ColumnarConcatReader::new(
@@ -856,8 +877,9 @@ impl VectorItemsReader {
         }
     }
 
-    /// read only distance from IndexFile and fill in block.
-    async fn read_distance_proj(&mut self, block: &mut Block, limit: usize) -> Result<usize> {
+    /// In distance projection, last column is the distance col. We fill it
+    /// directly from the index.
+    async fn read_in_distance_proj(&mut self, block: &mut Block, limit: usize) -> Result<usize> {
         let dis_idx = block.columns.len() - 1;
         let mut col = block.columns.remove(dis_idx);
         let old_idx = self.idx;
@@ -867,11 +889,9 @@ impl VectorItemsReader {
             if self.idx >= items.len() {
                 break;
             }
-            // There is no square root of the l2 distance in the vector index. In order to
-            // maintain the consistency of the distance metric between the
-            // index data and the non-index data, a sqrt operation on the l2
-            // distance is required here.
+
             let item = &items[self.idx];
+            // Vector index produce L2 squared distance instead of L2 distance
             let data_f64 = if self.metric == VectorDistanceMetric::L2 {
                 item.distance.sqrt() as f64
             } else {
@@ -962,7 +982,7 @@ impl ColumnarReader for VectorItemsReader {
 
     async fn read(&mut self, block: &mut Block, limit: usize) -> Result<usize> {
         if self.enable_distance_proj {
-            self.read_distance_proj(block, limit).await
+            self.read_in_distance_proj(block, limit).await
         } else {
             self.read_without_distance_proj(block, limit).await
         }

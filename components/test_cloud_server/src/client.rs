@@ -420,7 +420,7 @@ impl ClusterClient {
             mutations.push(m)
         }
         if let Some(gen_index) = options.gen_index {
-            let index_kv = gen_index(start_ts.into_inner(), &mut mutations);
+            let index_kv = gen_index(start_ts.into_inner(), &mutations);
             for (key, value) in index_kv {
                 mutations.push(Mutation {
                     op: Op::Put,
