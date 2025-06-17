@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use chrono::Utc;
+use http::{HeaderMap, HeaderValue};
 use hyper::{Body, Method, Request, Response, Result, StatusCode, Uri};
 use security::HttpClient;
 use serde::{Deserialize, Serialize};
@@ -162,23 +163,33 @@ impl ReplicationScheduler {
                 ));
             }
         };
-        let response = match (req.method(), req.uri().path()) {
-            (&Method::GET, _) => self.forward_get_request(keyspace_id, req.uri()).await?,
+
+        let (parts, body) = req.into_parts();
+        let method = &parts.method;
+        let uri = &parts.uri;
+        let path = uri.path();
+        let headers = parts.headers;
+
+        let response = match (method, path) {
             (&Method::POST, "/cdc/api/v2/changefeeds") => {
-                let body_bytes = hyper::body::to_bytes(req.into_body()).await?;
+                let body_bytes = hyper::body::to_bytes(body).await?;
                 self.handle_create_changefeed(keyspace_id, &body_bytes)
                     .await
             }
             (&Method::POST, "/cdc/keyspace") => {
-                let body_bytes = hyper::body::to_bytes(req.into_body()).await?;
+                let body_bytes = hyper::body::to_bytes(body).await?;
                 self.handle_add_keyspace(keyspace_id, &body_bytes).await
             }
             (&Method::DELETE, "/cdc/keyspace") => self.handle_remove_keyspace(keyspace_id).await,
             (&Method::DELETE, path) if path.starts_with("/cdc/api/v2/changefeeds/") => {
                 self.handle_delete_changefeed(keyspace_id, path).await?
             }
+            (method, path) if path.starts_with("/cdc/") => {
+                self.forward_request_to_cdc(keyspace_id, method, uri, headers, body)
+                    .await?
+            }
             _ => {
-                info!("Invalid request {} {}", req.method(), req.uri());
+                info!("Invalid request {} {}", method, uri);
                 Self::error_response(
                     StatusCode::NOT_FOUND,
                     "Route not found",
@@ -241,10 +252,13 @@ impl ReplicationScheduler {
         }
     }
 
-    async fn forward_get_request(
+    async fn forward_request_to_cdc(
         &self,
         keyspace_id: u32,
-        uri: &hyper::Uri,
+        method: &Method,
+        uri: &Uri,
+        headers: HeaderMap<HeaderValue>,
+        body: Body,
     ) -> Result<Response<Body>> {
         let cdc_addr = self.cdc_addrs.get(&keyspace_id).map(|r| r.value().clone());
         if cdc_addr.is_none() {
@@ -266,7 +280,16 @@ impl ReplicationScheduler {
             .path_and_query(new_path_query)
             .build()
             .unwrap();
-        self.http_client.get(new_uri).await
+
+        let mut req_builder = Request::builder().method(method).uri(new_uri);
+
+        for (key, value) in headers.iter() {
+            req_builder = req_builder.header(key, value);
+        }
+
+        let req = req_builder.body(body).unwrap();
+
+        self.http_client.request(req).await
     }
 
     async fn handle_create_changefeed(
@@ -295,6 +318,7 @@ impl ReplicationScheduler {
                     None
                 });
                 let (cb, fut) = paired_future_callback();
+
                 self.schedule(CdcMsg::NewTask {
                     keyspace_id,
                     request: request.clone(),
@@ -340,35 +364,35 @@ impl ReplicationScheduler {
 
     async fn handle_add_keyspace(&self, keyspace_id: u32, body_bytes: &[u8]) -> Response<Body> {
         info!("handle add keyspace");
-        match serde_json::from_slice::<ProvisionedKeyspace>(body_bytes) {
-            Ok(provisioned) => {
-                info!("provisioned keyspace {:?}", provisioned);
-                let (cb, fut) = paired_future_callback();
-                self.schedule(CdcMsg::AddKeyspace {
-                    keyspace_id,
-                    pd_url: provisioned.pd_url,
-                    cdc_addr: provisioned.cdc_addr,
-                    cb,
-                });
-                let res = fut.await.unwrap();
-                if let Err(err) = res {
-                    return Self::error_response(
-                        StatusCode::BAD_REQUEST,
-                        &err.to_string(),
-                        "CDC:ErrAddKeyspace",
-                    );
-                }
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .body(Body::empty())
-                    .unwrap()
-            }
-            Err(e) => Self::error_response(
+        let (cb, fut) = paired_future_callback();
+        let msg = match serde_json::from_slice::<crate::scheduler::ProvisionedKeyspace>(body_bytes)
+        {
+            Ok(provisioned) => CdcMsg::AddKeyspace {
+                keyspace_id,
+                pd_url: provisioned.pd_url,
+                cdc_addr: provisioned.cdc_addr,
+                cb,
+            },
+            Err(_err) => CdcMsg::AddKeyspace {
+                keyspace_id,
+                pd_url: "".into(),
+                cdc_addr: "".into(),
+                cb,
+            },
+        };
+        self.schedule(msg);
+        let res = fut.await.unwrap();
+        if let Err(err) = res {
+            return Self::error_response(
                 StatusCode::BAD_REQUEST,
-                &e.to_string(),
-                "CDC:ErrInvalidRequestBody",
-            ),
+                &err.to_string(),
+                "CDC:ErrAddKeyspace",
+            );
         }
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(Body::empty())
+            .unwrap()
     }
 
     async fn handle_remove_keyspace(&self, keyspace_id: u32) -> Response<Body> {

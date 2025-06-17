@@ -29,7 +29,7 @@ use native_br::{
 use pd_client::PdClient;
 use rand::prelude::*;
 use rstest::rstest;
-use schema::schema::StorageClass;
+use schema::schema::StorageClassSpec;
 use security::{SecurityConfig, SecurityManager};
 use test_cloud_server::{
     client::{
@@ -241,6 +241,7 @@ fn test_restore_keyspace_impl(
 
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
+        backup_delay: ReadableDuration::secs(1),
         skip_keyspace_meta: true,
         ..Default::default()
     };
@@ -609,6 +610,7 @@ fn test_restore_archived_keyspace_impl(
 
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
+        backup_delay: ReadableDuration::secs(1),
         security: security_config.clone(),
         skip_keyspace_meta: true,
         ..Default::default()
@@ -1020,6 +1022,7 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
         let backup_ts = client.get_ts().into_inner();
         let backup_config = backup::BackupConfig {
             dfs: dfs_config,
+            backup_delay: ReadableDuration::secs(1),
             skip_keyspace_meta: true,
             ..Default::default()
         };
@@ -1118,6 +1121,7 @@ fn test_restore_keyspace_with_no_chunk() {
         let backup_ts = client.get_ts().into_inner();
         let backup_config = backup::BackupConfig {
             dfs: dfs_config,
+            backup_delay: ReadableDuration::secs(1),
             skip_keyspace_meta: true,
             ..Default::default()
         };
@@ -1216,6 +1220,7 @@ fn test_restore_keyspace_with_slow_dfs() {
         let backup_ts = client.get_ts().into_inner();
         let backup_config = backup::BackupConfig {
             dfs: dfs_config.clone(),
+            backup_delay: ReadableDuration::secs(1),
             skip_keyspace_meta: true,
             ..Default::default()
         };
@@ -1304,7 +1309,7 @@ fn test_restore_keyspace_with_schema() {
             vec![new_int_handle_column_info()],
             vec![],
             vec![],
-            StorageClass::default(),
+            StorageClassSpec::default(),
             None,
         )
         .into();
@@ -1359,6 +1364,7 @@ fn test_restore_keyspace_with_schema() {
         let backup_ts = client.get_ts().into_inner();
         let backup_config = backup::BackupConfig {
             dfs: dfs_config,
+            backup_delay: ReadableDuration::secs(1),
             skip_keyspace_meta: true,
             ..Default::default()
         };
@@ -1497,6 +1503,7 @@ fn test_restore_keyspace_with_failed_store(
         let backup_ts = client.get_ts().into_inner();
         let backup_config = backup::BackupConfig {
             dfs: dfs_config,
+            backup_delay: ReadableDuration::secs(1),
             tolerate_err: 1,
             skip_keyspace_meta: true,
             timeout: ReadableDuration::secs(3),

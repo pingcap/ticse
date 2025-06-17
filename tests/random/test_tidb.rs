@@ -1,7 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    convert::TryInto,
+    convert::TryFrom,
     io::Write as _,
     ops::Div,
     path::PathBuf,
@@ -17,12 +17,13 @@ use kvengine::{
     metrics::{ENGINE_IA_SYNC_READ_COUNTER, ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER},
     table::sstable::BlockCacheType,
 };
+use native_br::metrics::NATIVE_BR_BACKUP_SUCCESS;
 use pd_client::{
     pd_control,
     pd_control::{OpKind, PdControl, PdScheduleConfig},
 };
 use rand::prelude::*;
-use schema::schema::StorageClass;
+use schema::schema::{StorageClass, StorageClassSpec};
 use security::SecurityConfig;
 use sqlx::{ConnectOptions, Executor, Row as _};
 use test_cloud_server::{
@@ -297,6 +298,9 @@ fn prepare_cluster(
             kv_target_file_size: KV_TARGET_FILE_SIZE,
             cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
             cop_block_cache_type: switches.block_cache_type,
+            backup_interval: Duration::from_secs(5),
+            backup_delay: Duration::from_secs(3),
+            backup_skip_keyspace_meta: false,
             ..Default::default()
         },
     );
@@ -399,6 +403,7 @@ pub(crate) fn generate_update_conf_fn<'a>(
 
         conf.storage.flow_control.enable = true;
         conf.storage.scheduler_worker_pool_size = cpu_cores as usize;
+        conf.storage.check_backup_ts = switches.txn_check_backup_ts;
         conf.gc.enable_safe_point_v2 = true;
 
         if switches.remote_cop_min_block_size > 0 {
@@ -883,7 +888,7 @@ pub(crate) async fn connect_tidb(
 
 pub(crate) struct TidbTableSchema {
     pub id: i64,
-    pub storage_class: StorageClass,
+    pub storage_class_spec: StorageClassSpec,
 }
 
 pub(crate) async fn query_tidb_table_schema<'a, E>(
@@ -903,10 +908,12 @@ where
         .await
         .context("select_schema")?;
     let table_id: i64 = row.get("TIDB_TABLE_ID");
-    let storage_class: String = row.get("TIDB_STORAGE_CLASS");
+    let storage_class_str: String = row.get("TIDB_STORAGE_CLASS");
+    let default_tier = StorageClass::try_from(storage_class_str.as_str()).unwrap();
+    // TODO: handle transitions.
     let meta = TidbTableSchema {
         id: table_id,
-        storage_class: storage_class.as_str().try_into().unwrap(),
+        storage_class_spec: default_tier.into(),
     };
     Ok(meta)
 }
@@ -927,7 +934,7 @@ async fn query_table_meta(
         keyspace_id,
         db.to_string(),
         table.to_string(),
-        schema.storage_class,
+        schema.storage_class_spec,
     ))
 }
 
@@ -947,6 +954,7 @@ pub(crate) struct Switches {
     pub ia_table_ratio: f64,
     pub vector_common_handle: bool,
     pub enable_kv_engine_meta_diff: bool,
+    pub txn_check_backup_ts: bool,
 }
 
 impl Switches {
@@ -973,6 +981,7 @@ impl Switches {
 
         let restart_tso_svc = env_switch(RESTART_TSO_SVC_ENV_KEY);
         let async_commit_switch_on = rng.gen_bool(env_param("ASYNC_COMMIT_RATIO", 0.1));
+        let txn_check_backup_ts = env_switch_opt("TXN_CHECK_BACKUP_TS", 0);
         let ia_table_ratio = env_param("IA_TABLE_RATIO", 0.2);
         let enable_kv_engine_meta_diff = env_switch(ENABLE_KV_ENGINE_META_DIFF_ENV_KEY);
 
@@ -991,6 +1000,7 @@ impl Switches {
             ia_table_ratio,
             vector_common_handle: rng.gen_bool(0.8),
             enable_kv_engine_meta_diff,
+            txn_check_backup_ts,
         }
     }
 }
@@ -1007,6 +1017,7 @@ pub(crate) struct WorkloadStats {
     pub unique_conflict: usize,
     pub async_shards: usize,
     pub remote_compact_exceed_memory_limit: u64,
+    pub backup_count: u64,
 }
 
 impl WorkloadStats {
@@ -1021,6 +1032,7 @@ impl WorkloadStats {
         let async_shards = ASYNC_SHARD_COUNTER.load(Ordering::SeqCst);
         let remote_compact_exceed_memory_limit =
             ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER.get();
+        let backup_count = NATIVE_BR_BACKUP_SUCCESS.get();
         Self {
             keyspace_count,
             node_restart,
@@ -1031,6 +1043,7 @@ impl WorkloadStats {
             unique_conflict,
             async_shards,
             remote_compact_exceed_memory_limit,
+            backup_count,
         }
     }
 }

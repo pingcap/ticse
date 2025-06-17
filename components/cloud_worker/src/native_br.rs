@@ -16,10 +16,11 @@ use std::{
 };
 
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
-use http::{Method, StatusCode};
+use http::{request::Parts, Method, StatusCode};
 use hyper::{Body, Response};
 use kvengine::dfs::S3Fs;
 use native_br::{
+    backup,
     backup::IncrementalBackupFile,
     backup_worker,
     backup_worker::BackupWorker,
@@ -210,9 +211,9 @@ async fn get_backup_from_query(
 
 pub(crate) async fn handle_restore_keyspace(
     manager: Arc<NativeBrManager>,
-    req: hyper::Request<hyper::Body>,
+    parts: Parts,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
-    let query = req.uri().query().unwrap_or("");
+    let query = parts.uri.query().unwrap_or("");
     let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
 
     match get_param::<u64>(&query_pairs, "cluster_id") {
@@ -224,12 +225,12 @@ pub(crate) async fn handle_restore_keyspace(
             ));
         }
     }
-    let sub_path = req
-        .uri()
+    let sub_path = parts
+        .uri
         .path()
         .strip_prefix(RESTORE_KEYSPACE_API_PATH)
         .unwrap();
-    if sub_path.is_empty() && *req.method() == Method::GET {
+    if sub_path.is_empty() && parts.method == Method::GET {
         return handle_get_all_restore_task(&manager);
     }
 
@@ -259,7 +260,7 @@ pub(crate) async fn handle_restore_keyspace(
 
     let keyspace_tag = format!("{}->{}", source_keyspace, target_keyspace);
 
-    match *req.method() {
+    match parts.method {
         Method::GET => {
             debug!(
                 "{} request to GET restore_keyspace, restore_id {}",
@@ -988,6 +989,11 @@ pub struct NativeBrConfig {
     pub instant_backup_timeout: ReadableDuration,
     /// Interval for periodic backup. `0s` to disable periodic backup.
     pub backup_interval: ReadableDuration,
+    /// Delay before perform backup. Also used as the switch for passing
+    /// `backup_ts` to rfengine during backup.
+    pub backup_delay: ReadableDuration,
+    pub backup_ts_wait_timeout: ReadableDuration,
+    pub backup_ts_ttl: ReadableDuration,
     #[cfg(feature = "testexport")]
     pub backup_skip_keyspace_meta: bool,
 
@@ -1011,6 +1017,9 @@ impl Default for NativeBrConfig {
             restore_coarse_split_regions_factor: 64,
             instant_backup_timeout: backup_worker::DEFAULT_TIMEOUT_INSTANT_BACKUP,
             backup_interval: ReadableDuration::ZERO,
+            backup_delay: ReadableDuration::ZERO,
+            backup_ts_wait_timeout: backup::BACKUP_TS_WAIT_TIMEOUT_DEFAULT,
+            backup_ts_ttl: backup::BACKUP_TS_TTL_DEFAULT,
             #[cfg(feature = "testexport")]
             backup_skip_keyspace_meta: false,
             backup_tolerate_err: false,
