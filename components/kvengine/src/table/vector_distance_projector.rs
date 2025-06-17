@@ -44,13 +44,10 @@ impl VectorDistanceProjector {
             .last()
             .ok_or_else(|| Error::Other("schema must not be empty for distance proj".into()))?;
         if last_col.get_column_id() != VIRTUAL_DISTANCE_COLUMN_ID {
-            return Err(Error::Other(
-                format!(
-                    "schema last column id must be -2000 for distance proj, but got {}",
-                    last_col.get_column_id()
-                )
-                .into(),
-            ));
+            return Err(Error::Other(format!(
+                "schema last column id must be -2000 for distance proj, but got {}",
+                last_col.get_column_id()
+            )));
         }
         Ok(())
     }
@@ -67,14 +64,11 @@ impl VectorDistanceProjector {
             Error::Other("inner schema must not be empty for distance proj".into())
         })?;
         if last_inner_col.get_column_id() != ann_query.get_column().get_column_id() {
-            return Err(Error::Other(
-                format!(
-                    "inner schema last column id {} does not match ann_query which is {}",
-                    last_inner_col.get_column_id(),
-                    ann_query.get_column().get_column_id()
-                )
-                .into(),
-            ));
+            return Err(Error::Other(format!(
+                "inner schema last column id {} does not match ann_query which is {}",
+                last_inner_col.get_column_id(),
+                ann_query.get_column().get_column_id()
+            )));
         }
         Ok(Self {
             inner,
