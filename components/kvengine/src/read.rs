@@ -1540,11 +1540,11 @@ impl SnapAccessCore {
             self.encryption_key.clone(),
             metric,
             enable_distance,
-        ).map_err(|e| {
+        )
+        .map_err(|e| {
             warn!("{} failed to search vector index {:?}", self.tag, e);
             Error::Other(format!("failed to search vector index: {}", e).into())
         })?;
-
 
         // When `enable_distance` is true, we need to produce a vector column,
         // which requires access to the original vector data.
@@ -1602,7 +1602,10 @@ impl SnapAccessCore {
                         Box::new(col_reader),
                         schema.clone(),
                         Arc::clone(&ann_query),
-                    ).map_err(|e| Error::Other(format!("failed to create distance reader: {}", e).into()))?;
+                    )
+                    .map_err(|e| {
+                        Error::Other(format!("failed to create distance reader: {}", e).into())
+                    })?;
 
                     readers.push(Box::new(col_reader_distance));
                 } else {
