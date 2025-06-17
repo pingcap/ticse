@@ -15,7 +15,7 @@ use kvengine::{
             build_schema_file, new_int_handle_column_info, new_version_column_info, Block,
             ColumnarFilterReader, Schema, SchemaBuf, VectorIndexDef,
         },
-        vector_distance_reader::VIRTUAL_DISTANCE_COLUMN_ID,
+        vector_distance_projector::VIRTUAL_DISTANCE_COLUMN_ID,
     },
 };
 use pd_client::PdClient;

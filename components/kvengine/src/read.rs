@@ -39,7 +39,7 @@ use crate::{
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         sstable::SsTable,
         table,
-        vector_distance_reader::{VectorDistanceReader, VIRTUAL_DISTANCE_COLUMN_ID},
+        vector_distance_projector::VectorDistanceProjector,
         vector_index::VectorItemsReader,
         AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey,
         Iterator as TableIterator, SkipOpTxnFileIterator, TxnFile, TxnFileIterator,
@@ -1468,39 +1468,53 @@ impl SnapAccessCore {
         readers
     }
 
-    /// When enable distance projection, that means we need to read distance
-    /// from vector index and raw vector data, so we need to create a new
-    /// schema which includes vector column for TableReader.
-    fn get_schema_columns_when_distance_enable(
+    /// When vector search distance proj is enabled, TableScan's schema contains
+    /// a VirtualDistance column at the end, and does not contain the vector
+    /// column. However, when we are reading from data that vector index is
+    /// not built yet, we need to read out the vector column in order
+    /// to calculate the distance column that TableScan asks for. So this
+    /// function builds the schema for that case.
+    ///
+    /// The schema produced by this function will have the vector column
+    /// at the end, and the VirtualDistance column will be removed.
+    fn get_schema_with_vec_for_distance_proj(
         schema: &Schema,
         ann_query: &Arc<AnnQueryInfo>,
     ) -> Result<Schema> {
-        let schema_buf = schema.to_schema_buf();
+        VectorDistanceProjector::validate_schema(schema)?;
 
-        let mut new_inner = (*schema_buf.inner).clone();
-
-        let last_column = new_inner.columns.last().ok_or_else(|| {
-            Error::Other("columns is empty, please check the creation of schema".into())
-        })?;
-
-        if last_column.get_column_id() != VIRTUAL_DISTANCE_COLUMN_ID {
-            return Err(Error::Other("the last column id is {}, expected -2000. Please check the creation of vector index reader".into()));
+        // Also verify whether ann_query.column is valid. We will use ann_query.column
+        // to reconstruct the vector column for reading.
+        if !ann_query.get_column().has_column_id() {
+            return Err(Error::Other(
+                "missing ann_query.column.column_id for distance proj".into(),
+            ));
+        }
+        if ann_query.get_column().get_tp() != FieldTypeTp::TiDbVectorFloat32 as i32 {
+            return Err(Error::Other(
+                format!(
+                    "ann_query.column.tp must be TiDbVectorFloat32 for distance proj, but got {}",
+                    ann_query.get_column().get_tp()
+                )
+                .into(),
+            ));
         }
 
-        let mut new_column = ColumnInfo::new();
-        new_column.set_column_id(ann_query.get_column().get_column_id());
-        new_column.set_tp(FieldTypeTp::TiDbVectorFloat32 as i32);
-        new_column.set_flag(ann_query.get_column().get_flag());
+        let mut new_col = ColumnInfo::new();
+        new_col.set_column_id(ann_query.get_column().get_column_id());
+        new_col.set_tp(ann_query.get_column().get_tp());
+        new_col.set_flag(ann_query.get_column().get_flag());
 
-        new_inner.columns.pop();
-        new_inner.columns.push(new_column);
+        let mut new_inner = (*schema.inner).clone();
+        new_inner.columns.pop().unwrap();
+        new_inner.columns.push(new_col);
 
         let buf = SchemaBuf {
             inner: Arc::new(new_inner),
-            partitions: schema_buf.partitions.clone(),
-            table_id: schema_buf.table_id,
-            sc_spec: schema_buf.sc_spec.clone(),
-            is_sub_partition: schema_buf.is_sub_partition,
+            partitions: schema.partitions.clone(),
+            table_id: schema.table_id,
+            sc_spec: schema.sc_spec.clone(),
+            is_sub_partition: schema.is_sub_partition,
         };
         Ok(Schema::new(buf))
     }
@@ -1521,10 +1535,14 @@ impl SnapAccessCore {
         if !self.read_columnar {
             return Ok(None);
         }
-        let Some(vector_index) = self.data.vector_indexes.get(table_id, index_id, col_id) else {
-            return Ok(None);
+        let vector_index = {
+            let vi = self.data.vector_indexes.get(table_id, index_id, col_id);
+            if vi.is_none() {
+                return Ok(None);
+            }
+            vi.unwrap()
         };
-        let enable_distance = ann_query.get_enable_distance_proj();
+        let enable_distance_proj = ann_query.get_enable_distance_proj();
         let metric = ann_query.get_distance_metric();
 
         let vector_items_reader = VectorItemsReader::new(
@@ -1538,36 +1556,40 @@ impl SnapAccessCore {
             &self.data.col_levels,
             self.encryption_key.clone(),
             metric,
-            enable_distance,
+            enable_distance_proj,
         )
         .map_err(|e| {
             warn!("{} failed to search vector index {:?}", self.tag, e);
             Error::Other(format!("failed to search vector index: {}", e).into())
         })?;
 
-        // When `enable_distance` is true, we need to produce a vector column,
-        // which requires access to the original vector data.
-        // However, the vector column will be removed in the distance calculation
-        // process. Therefore, we construct a new schema that includes the
-        // vector column using `get_schema_columns_when_distance_enable`. At the
-        // same time, this new schema will be saved in TableReader.
-        let vec_schema = if enable_distance {
-            Self::get_schema_columns_when_distance_enable(&schema, &ann_query)?
+        // When vector search distance proj is enabled, TableScan's schema
+        // contains a VirtualDistance column at the end, and does not
+        // contain the vector column. However, when we are reading from
+        // data that vector index is not built yet, we need to read out
+        // the vector column in order to calculate the distance column
+        // that TableScan asks for.
+        let schema_with_vec = if enable_distance_proj {
+            Self::get_schema_with_vec_for_distance_proj(&schema, &ann_query)?
         } else {
             schema.clone()
         };
 
         info!("{} use vector index reader", self.tag);
-        let mut readers = self.collect_column_row_readers(&vec_schema);
-        if enable_distance {
+
+        // For all readers except for the vector index reader, they will always read
+        // with the vector column. We wrap a distance projection transformation
+        // over these column readers so that they finally produce the expected output.
+        // For vector index reader, it produces the vector distance column directly.
+
+        let mut readers = self.collect_column_row_readers(&schema_with_vec);
+        if enable_distance_proj {
             readers = readers
                 .into_iter()
                 .map(|r| {
-                    VectorDistanceReader::new(r, schema.clone(), Arc::clone(&ann_query))
+                    VectorDistanceProjector::new(r, schema.clone(), Arc::clone(&ann_query))
                         .map(|vr| Box::new(vr) as Box<dyn ColumnarReader>)
-                        .map_err(|e| {
-                            Error::Other(format!("failed to create distance reader: {}", e).into())
-                        })
+                        .map_err(|e| Error::Other(e.into()))
                 })
                 .collect::<Result<Vec<_>>>()?;
         }
@@ -1577,7 +1599,6 @@ impl SnapAccessCore {
                 // level 2 columnar files are all included in the vector index.
                 break;
             }
-
             for file in &columnar_level.files {
                 let snap_version = file.get_l0_version().unwrap_or_default();
                 if snap_version <= vector_index.snap_version() {
@@ -1588,29 +1609,24 @@ impl SnapAccessCore {
                 }
                 let col_reader = ColumnarTableReader::new(
                     file,
-                    vec_schema.clone(),
+                    schema_with_vec.clone(),
                     None,
                     self.encryption_key.clone(),
                 );
-                // When enable_distance is true, we need to wrap a VectorDistanceReader to
-                // transform the read vector column.
-                if enable_distance {
-                    let col_reader_distance = VectorDistanceReader::new(
+                // The same as above, in distance projection, we wrap a distance projector over
+                // the reader who reads the vector column.
+                if enable_distance_proj {
+                    let col_reader_distance = VectorDistanceProjector::new(
                         Box::new(col_reader),
                         schema.clone(),
                         Arc::clone(&ann_query),
-                    )
-                    .map_err(|e| {
-                        Error::Other(format!("failed to create distance reader: {}", e).into())
-                    })?;
-
+                    )?;
                     readers.push(Box::new(col_reader_distance));
                 } else {
                     readers.push(Box::new(col_reader));
                 }
             }
         }
-
         readers.push(Box::new(vector_items_reader));
         let merged_reader = ColumnarMergeReader::new(schema.clone(), readers);
         let mvcc_reader = ColumnarMvccReader::new(Box::new(merged_reader), &schema, read_ts);

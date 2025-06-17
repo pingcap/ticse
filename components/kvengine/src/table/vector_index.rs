@@ -21,7 +21,7 @@ use crate::{
         },
         file::{File, MmapData},
         search,
-        vector_distance_reader::VIRTUAL_DISTANCE_COLUMN_ID,
+        vector_distance_projector::VIRTUAL_DISTANCE_COLUMN_ID,
         BoundedDataSet, DataBound, Error,
         Error::Other,
         InnerKey, Result,
