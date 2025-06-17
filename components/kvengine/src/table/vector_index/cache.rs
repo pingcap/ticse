@@ -1,6 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    ops::Deref,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, RwLock,
@@ -36,6 +37,18 @@ impl quick_cache::Weighter<u64, CachedIndexData> for IndexDataWeighter {
 
 #[derive(Clone)]
 pub struct VectorIndexCache {
+    core: Arc<VectorIndexCacheCore>,
+}
+
+impl Deref for VectorIndexCache {
+    type Target = VectorIndexCacheCore;
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+#[derive(Clone)]
+pub struct VectorIndexCacheCore {
     cache: Arc<Cache<u64, CachedIndexData, IndexDataWeighter, DefaultHashBuilder>>,
     cleanup_handle: Arc<RwLock<Option<tokio::task::JoinHandle<()>>>>,
     handle: tokio::runtime::Handle,
@@ -43,11 +56,11 @@ pub struct VectorIndexCache {
 }
 
 impl VectorIndexCache {
-    pub fn new(size: u64, capacity: usize, handle: tokio::runtime::Handle) -> Self {
+    pub fn new(size: usize, capacity: u64, handle: tokio::runtime::Handle) -> Self {
         let opts = quick_cache::OptionsBuilder::new()
             .shards(16)
-            .weight_capacity(size)
-            .estimated_items_capacity(capacity)
+            .weight_capacity(capacity)
+            .estimated_items_capacity(size)
             .build()
             .unwrap();
 
@@ -59,14 +72,16 @@ impl VectorIndexCache {
         );
 
         let cache_instance = Self {
-            cache: Arc::new(cache),
-            cleanup_handle: Arc::new(RwLock::new(None)),
-            handle,
-            stats: Arc::new(VectorIndexCacheStats {
-                expired: AtomicU64::new(0),
-                evicted: AtomicU64::new(0),
-                cache_hit: AtomicU64::new(0),
-                cache_miss: AtomicU64::new(0),
+            core: Arc::new(VectorIndexCacheCore {
+                cache: Arc::new(cache),
+                cleanup_handle: Arc::new(RwLock::new(None)),
+                handle,
+                stats: Arc::new(VectorIndexCacheStats {
+                    expired: AtomicU64::new(0),
+                    evicted: AtomicU64::new(0),
+                    cache_hit: AtomicU64::new(0),
+                    cache_miss: AtomicU64::new(0),
+                }),
             }),
         };
 
@@ -86,9 +101,12 @@ impl VectorIndexCache {
                 self.cache.remove(&file_id);
                 self.stats.evicted.fetch_add(1, Ordering::Relaxed);
                 ENGINE_VECTOR_INDEX_CACHE_MISS.inc();
+                return None;
             }
         }
+        debug!("vector index cache miss"; "file_id" => file_id);
         self.stats.cache_miss.fetch_add(1, Ordering::Relaxed);
+        ENGINE_VECTOR_INDEX_CACHE_MISS.inc();
         None
     }
 

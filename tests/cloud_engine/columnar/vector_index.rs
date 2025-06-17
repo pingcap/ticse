@@ -227,7 +227,7 @@ fn test_build_vector_index() {
     )
     .unwrap();
     let vector_index_cache =
-        VectorIndexCache::new(100 * 1024 * 1024, 100, dfs.get_runtime().handle().clone());
+        VectorIndexCache::new(100, 100 * 1024 * 1024, dfs.get_runtime().handle().clone());
     let ia_ctx = IaCtx::Enabled(ia_mgr, Arc::new(local_path));
     let snap_ctx = SnapCtx {
         dfs: dfs.clone(),
