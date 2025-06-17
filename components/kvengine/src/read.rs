@@ -16,7 +16,6 @@ use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
 use protobuf::Message;
-use tidb_query_datatype::FieldTypeTp;
 use tikv_util::{
     box_try,
     codec::number::{U32_SIZE, U64_SIZE},
@@ -1468,57 +1467,6 @@ impl SnapAccessCore {
         readers
     }
 
-    /// When vector search distance proj is enabled, TableScan's schema contains
-    /// a VirtualDistance column at the end, and does not contain the vector
-    /// column. However, when we are reading from data that vector index is
-    /// not built yet, we need to read out the vector column in order
-    /// to calculate the distance column that TableScan asks for. So this
-    /// function builds the schema for that case.
-    ///
-    /// The schema produced by this function will have the vector column
-    /// at the end, and the VirtualDistance column will be removed.
-    fn get_schema_with_vec_for_distance_proj(
-        schema: &Schema,
-        ann_query: &Arc<AnnQueryInfo>,
-    ) -> Result<Schema> {
-        VectorDistanceProjector::validate_schema(schema)?;
-
-        // Also verify whether ann_query.column is valid. We will use ann_query.column
-        // to reconstruct the vector column for reading.
-        if !ann_query.get_column().has_column_id() {
-            return Err(Error::Other(
-                "missing ann_query.column.column_id for distance proj".into(),
-            ));
-        }
-        if ann_query.get_column().get_tp() != FieldTypeTp::TiDbVectorFloat32 as i32 {
-            return Err(Error::Other(
-                format!(
-                    "ann_query.column.tp must be TiDbVectorFloat32 for distance proj, but got {}",
-                    ann_query.get_column().get_tp()
-                )
-                .into(),
-            ));
-        }
-
-        let mut new_col = ColumnInfo::new();
-        new_col.set_column_id(ann_query.get_column().get_column_id());
-        new_col.set_tp(ann_query.get_column().get_tp());
-        new_col.set_flag(ann_query.get_column().get_flag());
-
-        let mut new_inner = (*schema.inner).clone();
-        new_inner.columns.pop().unwrap();
-        new_inner.columns.push(new_col);
-
-        let buf = SchemaBuf {
-            inner: Arc::new(new_inner),
-            partitions: schema.partitions.clone(),
-            table_id: schema.table_id,
-            sc_spec: schema.sc_spec.clone(),
-            is_sub_partition: schema.is_sub_partition,
-        };
-        Ok(Schema::new(buf))
-    }
-
     pub fn new_vector_index_reader(
         &self,
         table_id: i64,
@@ -1570,7 +1518,7 @@ impl SnapAccessCore {
         // the vector column in order to calculate the distance column
         // that TableScan asks for.
         let schema_with_vec = if enable_distance_proj {
-            Self::get_schema_with_vec_for_distance_proj(&schema, &ann_query)?
+            VectorDistanceProjector::generate_inner_schema(&schema, &ann_query)?
         } else {
             schema.clone()
         };

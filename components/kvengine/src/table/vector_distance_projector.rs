@@ -3,13 +3,16 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use tidb_query_datatype::codec::mysql::{VectorFloat32Decoder, VectorFloat32Ref};
-use tipb::AnnQueryInfo;
+use tidb_query_datatype::{
+    codec::mysql::{VectorFloat32Decoder, VectorFloat32Ref},
+    FieldTypeTp,
+};
+use tipb::{AnnQueryInfo, ColumnInfo};
 
 use crate::{
     ia::types::FileSegmentIdent,
     table::{
-        columnar::{Block, ColumnBuffer, ColumnarReader, Schema},
+        columnar::{Block, ColumnBuffer, ColumnarReader, Schema, SchemaBuf},
         Error, Result,
     },
 };
@@ -35,6 +38,51 @@ pub struct VectorDistanceProjector {
 }
 
 impl VectorDistanceProjector {
+    /// When vector search distance proj is enabled, TableScan's schema contains
+    /// a VirtualDistance column at the end, and does not contain the vector
+    /// column. However, when we are reading from data that vector index is
+    /// not built yet, we need to read out the vector column in order
+    /// to calculate the distance column that TableScan asks for. So this
+    /// function builds the schema for that case.
+    ///
+    /// The schema produced by this function will have the vector column
+    /// at the end, and the VirtualDistance column will be removed.
+    pub fn generate_inner_schema(schema: &Schema, ann_query: &Arc<AnnQueryInfo>) -> Result<Schema> {
+        Self::validate_schema(schema)?;
+
+        // Also verify whether ann_query.column is valid. We will use ann_query.column
+        // to reconstruct the vector column for reading.
+        if !ann_query.get_column().has_column_id() {
+            return Err(Error::Other(
+                "missing ann_query.column.column_id for distance proj".into(),
+            ));
+        }
+        if ann_query.get_column().get_tp() != FieldTypeTp::TiDbVectorFloat32 as i32 {
+            return Err(Error::Other(format!(
+                "ann_query.column.tp must be TiDbVectorFloat32 for distance proj, but got {}",
+                ann_query.get_column().get_tp()
+            )));
+        }
+
+        let mut new_col = ColumnInfo::new();
+        new_col.set_column_id(ann_query.get_column().get_column_id());
+        new_col.set_tp(ann_query.get_column().get_tp());
+        new_col.set_flag(ann_query.get_column().get_flag());
+
+        let mut new_inner = (*schema.inner).clone();
+        new_inner.columns.pop().unwrap();
+        new_inner.columns.push(new_col);
+
+        let buf = SchemaBuf {
+            inner: Arc::new(new_inner),
+            partitions: schema.partitions.clone(),
+            table_id: schema.table_id,
+            sc_spec: schema.sc_spec.clone(),
+            is_sub_partition: schema.is_sub_partition,
+        };
+        Ok(Schema::new(buf))
+    }
+
     /// Checks whether this schema is a valid schema for distance projection to
     /// produce, which is: the last column of the schema must be the virtual
     /// distance column (-2000).
@@ -52,6 +100,7 @@ impl VectorDistanceProjector {
         Ok(())
     }
 
+    /// inner must have a schema that matches `generate_inner_schema`.
     pub fn new(
         inner: Box<dyn ColumnarReader>,
         schema_with_distance: Schema,
