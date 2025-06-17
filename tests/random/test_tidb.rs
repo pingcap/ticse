@@ -1,7 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    convert::TryInto,
+    convert::TryFrom,
     io::Write as _,
     ops::Div,
     path::PathBuf,
@@ -23,7 +23,7 @@ use pd_client::{
     pd_control::{OpKind, PdControl, PdScheduleConfig},
 };
 use rand::prelude::*;
-use schema::schema::StorageClass;
+use schema::schema::{StorageClass, StorageClassSpec};
 use security::SecurityConfig;
 use sqlx::{ConnectOptions, Executor, Row as _};
 use test_cloud_server::{
@@ -400,6 +400,7 @@ pub(crate) fn generate_update_conf_fn<'a>(
 
         conf.storage.flow_control.enable = true;
         conf.storage.scheduler_worker_pool_size = cpu_cores as usize;
+        conf.storage.check_backup_ts = switches.txn_check_backup_ts;
         conf.gc.enable_safe_point_v2 = true;
 
         if switches.remote_cop_min_block_size > 0 {
@@ -884,7 +885,7 @@ pub(crate) async fn connect_tidb(
 
 pub(crate) struct TidbTableSchema {
     pub id: i64,
-    pub storage_class: StorageClass,
+    pub storage_class_spec: StorageClassSpec,
 }
 
 pub(crate) async fn query_tidb_table_schema<'a, E>(
@@ -904,10 +905,12 @@ where
         .await
         .context("select_schema")?;
     let table_id: i64 = row.get("TIDB_TABLE_ID");
-    let storage_class: String = row.get("TIDB_STORAGE_CLASS");
+    let storage_class_str: String = row.get("TIDB_STORAGE_CLASS");
+    let default_tier = StorageClass::try_from(storage_class_str.as_str()).unwrap();
+    // TODO: handle transitions.
     let meta = TidbTableSchema {
         id: table_id,
-        storage_class: storage_class.as_str().try_into().unwrap(),
+        storage_class_spec: default_tier.into(),
     };
     Ok(meta)
 }
@@ -928,7 +931,7 @@ async fn query_table_meta(
         keyspace_id,
         db.to_string(),
         table.to_string(),
-        schema.storage_class,
+        schema.storage_class_spec,
     ))
 }
 
@@ -947,6 +950,7 @@ pub(crate) struct Switches {
     pub async_commit_switch_on: bool,
     pub ia_table_ratio: f64,
     pub vector_common_handle: bool,
+    pub txn_check_backup_ts: bool,
 }
 
 impl Switches {
@@ -973,6 +977,7 @@ impl Switches {
 
         let restart_tso_svc = env_switch(RESTART_TSO_SVC_ENV_KEY);
         let async_commit_switch_on = rng.gen_bool(env_param("ASYNC_COMMIT_RATIO", 0.1));
+        let txn_check_backup_ts = env_switch_opt("TXN_CHECK_BACKUP_TS", 0);
         let ia_table_ratio = env_param("IA_TABLE_RATIO", 0.2);
 
         Self {
@@ -989,6 +994,7 @@ impl Switches {
             async_commit_switch_on,
             ia_table_ratio,
             vector_common_handle: rng.gen_bool(0.8),
+            txn_check_backup_ts,
         }
     }
 }

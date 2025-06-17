@@ -34,7 +34,7 @@ const CONNECTIVITY: usize = 16;
 const EXPANSION_ADD: usize = 128;
 const EXPANSION_SEARCH: usize = 64;
 
-const QUANTIZATION: usearch::ScalarKind = usearch::ScalarKind::F64;
+const QUANTIZATION: usearch::ScalarKind = usearch::ScalarKind::F32;
 #[derive(Default, Clone)]
 pub struct VectorIndexes {
     indexes: Vec<VectorIndex>,
@@ -1147,7 +1147,7 @@ mod tests {
 
     use bstr::ByteSlice;
     use futures::executor::block_on;
-    use schema::schema::StorageClass;
+    use schema::schema::StorageClassSpec;
     use tidb_query_datatype::{
         codec::{
             data_type::VectorFloat32,
@@ -1294,7 +1294,7 @@ mod tests {
             columns,
             vec![],
             vec![],
-            StorageClass::default(),
+            StorageClassSpec::default(),
             None,
         );
         let schema = Schema::new(schema_buf);

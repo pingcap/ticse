@@ -15,8 +15,8 @@ use collections::{HashMap, HashSet};
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
-    get_shard_property, set_shard_property, util::PropertiesHelper, ShardMeta, ENCRYPTION_KEY,
-    STORAGE_CLASS_KEY,
+    get_shard_property, set_shard_property, util::PropertiesHelper, FilePrepareType, ShardMeta,
+    ENCRYPTION_KEY, STORAGE_CLASS_KEY,
 };
 use kvproto::{
     disk_usage::DiskUsage,
@@ -1682,7 +1682,7 @@ impl Peer {
                 cs: change_set,
                 encryption_key: self.encryption_key.clone(),
                 reload_snap: None,
-                shard_use_ia: false, // reset by snapshot
+                prepare_type: FilePrepareType::Local, // reset by snapshot
             });
         }
     }
@@ -1961,7 +1961,7 @@ impl<'a> PreprocessRef<'a> {
             } else {
                 None
             };
-        let shard_use_ia = shard_meta.use_ia();
+        let prepare_type = FilePrepareType::from_shard_meta(shard_meta);
         ctx.raft_wb.set_state(
             peer_id,
             region_id,
@@ -1977,7 +1977,7 @@ impl<'a> PreprocessRef<'a> {
             cs,
             encryption_key: self.encryption_key.clone(),
             reload_snap,
-            shard_use_ia,
+            prepare_type,
         });
         Ok(())
     }
@@ -2348,16 +2348,16 @@ impl<'a> PreprocessRef<'a> {
 
         // Get storage class after `new_meta.commit_merge`. As storage class would be
         // changed in there.
-        let source_sc = source_meta.get_storage_class();
-        let target_sc = new_meta.get_storage_class();
-        if source_sc != target_sc {
+        let source_sc_spec = source_meta.get_storage_class_spec();
+        let target_sc_spec = new_meta.get_storage_class_spec();
+        if source_sc_spec != target_sc_spec {
             set_shard_property(
                 STORAGE_CLASS_KEY,
                 source.mut_snapshot().mut_properties(),
-                target_sc.marshal(),
+                target_sc_spec.marshal(),
             );
             warn!("{} preprocess commit merge: storage class mismatch", self.tag();
-                "source_sc" => ?source_sc, "target_sc" => ?target_sc, "source" => ?source);
+                "source_spec" => ?source_sc_spec, "target_spec" => ?target_sc_spec, "source" => ?source);
         }
 
         let apply_msg = ApplyMsg::PrepareCommitMerge {
