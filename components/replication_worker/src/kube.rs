@@ -144,7 +144,7 @@ impl KubeApi {
 
     pub(crate) async fn create_pd(&self, scheme: &str, keyspace_id: u32) -> Result<()> {
         let pd_sts_name = self.pd_sts_name(keyspace_id);
-        self.create_svc(pd_sts_name.clone(), 2379).await?;
+        self.create_svc(pd_sts_name.clone(), PD_PORT).await?;
         if self.sts_api.get_opt(&pd_sts_name).await?.is_some() {
             info!("sts {} exists", pd_sts_name);
             return Ok(());
