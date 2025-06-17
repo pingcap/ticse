@@ -458,10 +458,8 @@ fn test_read_distance_from_vector_index_and_table() {
     outer_end_key.extend_from_slice(&end_table_key);
 
     // test read distance from vector index
-    let encoded_query_vector: Vec<u8> = target
-        .iter()
-        .flat_map(|f| f.to_le_bytes()) // f32 -> [u8; 4]
-        .collect();
+    let mut encoded_query_vector: Vec<u8> = (target.len() as u32).to_le_bytes().to_vec();
+    encoded_query_vector.extend(target.iter().flat_map(|f| f.to_le_bytes()));
 
     let mut ann_query = AnnQueryInfo::new();
     let mut vector_column = ColumnInfo::new();
@@ -683,10 +681,8 @@ fn test_read_distance_from_vector_index() {
     outer_end_key.extend_from_slice(&end_table_key);
 
     // test read distance from vector index
-    let encoded_query_vector: Vec<u8> = target
-        .iter()
-        .flat_map(|f| f.to_le_bytes()) // f32 -> [u8; 4]
-        .collect();
+    let mut encoded_query_vector: Vec<u8> = (target.len() as u32).to_le_bytes().to_vec();
+    encoded_query_vector.extend(target.iter().flat_map(|f| f.to_le_bytes()));
 
     let mut ann_query = AnnQueryInfo::new();
     let mut vector_column = ColumnInfo::new();

@@ -110,7 +110,8 @@ impl ColumnarReader for VectorDistanceReader {
         let vec_col_index = block.columns.len() - 1;
 
         // prepare the ref vector
-        let ref_bytes: &[u8] = self.ann_query.get_ref_vec_f32();
+        let ref_bytes_pre: &[u8] = self.ann_query.get_ref_vec_f32();
+        let ref_bytes = &ref_bytes_pre[4..];
         let ref_vec = VectorFloat32Ref::from_bytes(ref_bytes)
             .map_err(|e| table::Error::Other(format!("failed to build VectorFloat32Ref: {}", e)))?;
 
@@ -118,7 +119,7 @@ impl ColumnarReader for VectorDistanceReader {
 
         // compute the distance between vector and ref_vector
         for row in 0..total_read_row {
-            if vec_col.is_null(row) {
+            if vec_col.is_nullable() && vec_col.is_null(row) {
                 dis_column.push_null();
                 continue;
             }
