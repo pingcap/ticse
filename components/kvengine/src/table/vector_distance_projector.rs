@@ -19,6 +19,11 @@ use crate::{
 
 pub const VIRTUAL_DISTANCE_COLUMN_ID: i64 = -2000;
 
+type DistanceFn = for<'a, 'b> fn(
+    VectorFloat32Ref<'a>,
+    VectorFloat32Ref<'b>,
+) -> tidb_query_datatype::codec::Result<f64>;
+
 /// A reader wrapper takes vector data column from the inner reader and produce
 /// a vector distance column. The distance column will take place of the vector
 /// data column.
@@ -35,6 +40,9 @@ pub struct VectorDistanceProjector {
     inner: Box<dyn ColumnarReader>,
     schema: Schema,
     ann_query: Arc<AnnQueryInfo>,
+
+    /// Pre-populated from ann_query
+    distance_fn: DistanceFn,
 }
 
 impl VectorDistanceProjector {
@@ -119,10 +127,25 @@ impl VectorDistanceProjector {
                 ann_query.get_column().get_column_id()
             )));
         }
+
+        let distance_fn: DistanceFn = match ann_query.get_distance_metric() {
+            tipb::VectorDistanceMetric::Cosine => |a, b| a.cosine_distance(b),
+            tipb::VectorDistanceMetric::L1 => |a, b| a.l1_distance(b),
+            tipb::VectorDistanceMetric::L2 => |a, b| a.l2_distance(b),
+            tipb::VectorDistanceMetric::InnerProduct => |a, b| a.inner_product(b),
+            _ => {
+                return Err(Error::Other(format!(
+                    "unsupported distance metric: {:?}",
+                    ann_query.get_distance_metric()
+                )));
+            }
+        };
+
         Ok(Self {
             inner,
             schema: schema_with_distance,
             ann_query,
+            distance_fn,
         })
     }
 }
@@ -175,24 +198,6 @@ impl ColumnarReader for VectorDistanceProjector {
             .map_err(|e| Error::Other(format!("invalid ann_query_info ref_vec: {}", e)))?;
         let vec_col = &block.columns[vec_col_index];
 
-        let dis_fn: for<'a, 'b> fn(
-            VectorFloat32Ref<'a>,
-            VectorFloat32Ref<'b>,
-        ) -> tidb_query_datatype::codec::Result<f64> = {
-            match self.ann_query.get_distance_metric() {
-                tipb::VectorDistanceMetric::Cosine => |a, b| a.cosine_distance(b),
-                tipb::VectorDistanceMetric::L1 => |a, b| a.l1_distance(b),
-                tipb::VectorDistanceMetric::L2 => |a, b| a.l2_distance(b),
-                tipb::VectorDistanceMetric::InnerProduct => |a, b| a.inner_product(b),
-                _ => {
-                    return Err(Error::Other(format!(
-                        "unsupported distance metric: {:?}",
-                        self.ann_query.get_distance_metric()
-                    )));
-                }
-            }
-        };
-
         // compute the distance between vector and ref_vector
         for row in 0..total_read_row {
             if vec_col.is_nullable() && vec_col.is_null(row) {
@@ -208,8 +213,9 @@ impl ColumnarReader for VectorDistanceProjector {
                 .to_aligned_ref()
                 .map_err(|e| Error::Other(format!("invalid data vec: {}", e)))?;
 
-            let d: f64 = dis_fn(data_vec, ref_vec).map_err(|e| Error::Other(format!("{}", e)))?;
-            dis_col.push_value(&d.to_le_bytes());
+            let distance: f64 = (self.distance_fn)(data_vec, ref_vec)
+                .map_err(|e| Error::Other(format!("{}", e)))?;
+            dis_col.push_value(&distance.to_le_bytes());
         }
 
         // remove the last column and append the distance column
