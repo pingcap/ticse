@@ -1642,17 +1642,13 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
 
-        if !shard_is_matched_with_meta(shard.as_ref(), shard_meta) {
-            if is_leader {
-                let task = SchemaTask::StorageClass {
-                    region: self.region().clone(),
-                    schema_meta: schema_meta.clone(),
-                };
-                if let Err(e) = self.ctx.global.schema_scheduler.schedule(task) {
-                    info!("{} check schema: schedule update sc task failed", tag; "err" => ?e, "schema_meta" => ?schema_meta);
-                }
-            } else {
-                debug!("{} check schema: skip schedule task, not leader", tag)
+        if is_leader && !shard_is_matched_with_meta(shard.as_ref(), shard_meta) {
+            let task = SchemaTask::StorageClass {
+                region: self.region().clone(),
+                schema_meta: schema_meta.clone(),
+            };
+            if let Err(e) = self.ctx.global.schema_scheduler.schedule(task) {
+                info!("{} check schema: schedule update sc task failed", tag; "err" => ?e, "schema_meta" => ?schema_meta);
             }
         } else if shard.should_try_storage_class_transition() {
             let tables_transited_to_ia = shard.try_transit_storage_class();

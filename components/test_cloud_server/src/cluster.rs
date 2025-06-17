@@ -962,11 +962,7 @@ impl ServerCluster {
         }
     }
 
-    pub fn start_schema_manager(
-        &mut self,
-        worker_idx: u16,
-        ks_configs: Vec<cloud_worker::SchemaManagerPerKeyspaceConfig>,
-    ) {
+    pub fn start_schema_manager(&mut self, worker_idx: u16) {
         assert!(self.schema_manager.is_none());
         let tikv_config = self.confs.iter().next().unwrap().1;
         let dir = self
@@ -984,7 +980,6 @@ impl ServerCluster {
                 enabled: true,
                 keyspace_refresh_interval: ReadableDuration::secs(3),
                 http_timeout: ReadableDuration::secs(3),
-                per_keyspace_configs: ks_configs,
                 ..Default::default()
             },
             ..Default::default()

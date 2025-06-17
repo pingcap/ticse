@@ -29,8 +29,7 @@ UNIQUE_WORKLOAD=0
 COLUMNAR_WORKLOAD=0
 
 RESTART_TSO_SVC=1
-IA_TABLE_RATIO=0.2
-AUTO_IA_RATIO=0.2
+IA_TABLE_RATIO=0.5
 ASYNC_COMMIT_RATIO=0.1
 TXN_CHECK_BACKUP_TS=0
 OSS_CHAOS_RATIO=0.2
@@ -93,10 +92,6 @@ while [ $# -gt 0 ]; do
         IA_TABLE_RATIO="$2"
         shift
         ;;
-    --auto-ia-ratio)
-        AUTO_IA_RATIO="$2"
-        shift
-        ;;
     --async-commit-ratio)
         ASYNC_COMMIT_RATIO="$2"
         shift
@@ -148,7 +143,6 @@ export COLUMNAR_WORKLOAD
 
 export RESTART_TSO_SVC
 export IA_TABLE_RATIO
-export AUTO_IA_RATIO
 export ASYNC_COMMIT_RATIO
 export TXN_CHECK_BACKUP_TS
 export OSS_CHAOS_RATIO

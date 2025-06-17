@@ -25,8 +25,9 @@ use pd_client::{
     pd_control::{OpKind, PdControl, PdScheduleConfig},
 };
 use rand::prelude::*;
-use schema::schema::StorageClassSpec;
+use schema::schema::{StorageClassSpec, StorageClassTransitionInfo};
 use security::SecurityConfig;
+use serde_derive::Deserialize;
 use sqlx::{ConnectOptions, Executor, Row as _};
 use test_cloud_server::{
     oss::prepare_dfs, table::TableMeta, tidb::*, tikv_worker_cop_url, try_wait_async,
@@ -306,17 +307,7 @@ fn prepare_cluster(
         },
     );
     if switches.columnar_switch_on || switches.ia_table_ratio > 0.0 {
-        let mut ks_configs = vec![];
-        if switches.auto_ia {
-            for keyspace_id in 1..=initial_keyspace_count {
-                let conf = cloud_worker::SchemaManagerPerKeyspaceConfig {
-                    keyspace: keyspace_id as u32,
-                    auto_ia: ReadableDuration::secs(rng.gen_range(1..=5)),
-                };
-                ks_configs.push(conf);
-            }
-        }
-        cluster.start_schema_manager(alloc_node_id(), ks_configs);
+        cluster.start_schema_manager(alloc_node_id());
     }
     cluster.wait_region_replicated(&[], 3);
 
@@ -902,6 +893,12 @@ pub(crate) struct TidbTableSchema {
     pub storage_class_spec: StorageClassSpec,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct TidbStorageClassSpec {
+    tier: String,
+    transitions: Vec<StorageClassTransitionInfo>,
+}
+
 pub(crate) async fn query_tidb_table_schema<'a, E>(
     executor: E,
     db: &str,
@@ -919,9 +916,14 @@ where
         .await
         .context("select_schema")?;
     let table_id: i64 = row.get("TIDB_TABLE_ID");
-    let storage_class_str: String = row.get("TIDB_STORAGE_CLASS");
-    // TODO: handle transitions.
-    let sc_spec = StorageClassSpec::from_tidb(Some(&storage_class_str), None);
+    let tidb_storage_class: String = row.get("TIDB_STORAGE_CLASS");
+    let sc_spec = if let Ok(tidb_sc_spec) =
+        serde_json::from_str::<TidbStorageClassSpec>(&tidb_storage_class)
+    {
+        StorageClassSpec::from_tidb(Some(&tidb_sc_spec.tier), Some(&tidb_sc_spec.transitions))
+    } else {
+        StorageClassSpec::from_tidb(Some(&tidb_storage_class), None)
+    };
     let meta = TidbTableSchema {
         id: table_id,
         storage_class_spec: sc_spec,
@@ -965,7 +967,6 @@ pub(crate) struct Switches {
     pub ia_table_ratio: f64,
     pub vector_common_handle: bool,
     pub txn_check_backup_ts: bool,
-    pub auto_ia: bool,
 }
 
 impl Switches {
@@ -993,8 +994,7 @@ impl Switches {
         let restart_tso_svc = env_switch(RESTART_TSO_SVC_ENV_KEY);
         let async_commit_switch_on = rng.gen_bool(env_param("ASYNC_COMMIT_RATIO", 0.1));
         let txn_check_backup_ts = env_switch_opt("TXN_CHECK_BACKUP_TS", 0);
-        let ia_table_ratio = env_param("IA_TABLE_RATIO", 0.2);
-        let auto_ia = rng.gen_bool(env_param("AUTO_IA_RATIO", 0.2));
+        let ia_table_ratio = env_param("IA_TABLE_RATIO", 0.5);
 
         Self {
             remote_cop_min_block_size,
@@ -1011,7 +1011,6 @@ impl Switches {
             ia_table_ratio,
             vector_common_handle: rng.gen_bool(0.8),
             txn_check_backup_ts,
-            auto_ia,
         }
     }
 }
