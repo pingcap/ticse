@@ -1028,6 +1028,7 @@ pub(crate) struct WorkloadStats {
     pub async_shards: usize,
     pub remote_compact_exceed_memory_limit: u64,
     pub backup_count: u64,
+    pub alter_tables: (usize, usize, usize), // (STANDARD, IA, AUTO)
     pub transited_to_ia: u64,
 }
 
@@ -1044,6 +1045,11 @@ impl WorkloadStats {
         let remote_compact_exceed_memory_limit =
             ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER.get();
         let backup_count = NATIVE_BR_BACKUP_SUCCESS.get();
+        let alter_tables = (
+            ALTER_TABLE_NON_IA_COUNTER.load(Ordering::SeqCst),
+            ALTER_TABLE_IA_COUNTER.load(Ordering::SeqCst),
+            ALTER_TABLE_NON_IA_COUNTER.load(Ordering::SeqCst),
+        );
         let transited_to_ia = ENGINE_STORAGE_CLASS_TRANSITION_COUNTER
             .with_label_values(&["to_ia"])
             .get();
@@ -1058,6 +1064,7 @@ impl WorkloadStats {
             async_shards,
             remote_compact_exceed_memory_limit,
             backup_count,
+            alter_tables,
             transited_to_ia,
         }
     }
