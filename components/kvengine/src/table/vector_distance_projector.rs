@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use tidb_query_datatype::codec::mysql::VectorFloat32Decoder;
+use tidb_query_datatype::codec::mysql::{VectorFloat32Decoder, VectorFloat32Ref};
 use tipb::AnnQueryInfo;
 
 use crate::{
@@ -123,7 +123,6 @@ impl ColumnarReader for VectorDistanceProjector {
 
         let mut dis_col = ColumnBuffer::new_from_col_info(self.schema().columns.last().unwrap());
 
-        // prepare the ref vector
         let mut ref_vec_bytes = self.ann_query.get_ref_vec_f32();
         let ref_vec = ref_vec_bytes
             .read_vector_float32_ref()
@@ -132,6 +131,24 @@ impl ColumnarReader for VectorDistanceProjector {
             .to_aligned_ref()
             .map_err(|e| Error::Other(format!("invalid ann_query_info ref_vec: {}", e)))?;
         let vec_col = &block.columns[vec_col_index];
+
+        let dis_fn: for<'a, 'b> fn(
+            VectorFloat32Ref<'a>,
+            VectorFloat32Ref<'b>,
+        ) -> tidb_query_datatype::codec::Result<f64> = {
+            match self.ann_query.get_distance_metric() {
+                tipb::VectorDistanceMetric::Cosine => |a, b| a.cosine_distance(b),
+                tipb::VectorDistanceMetric::L1 => |a, b| a.l1_distance(b),
+                tipb::VectorDistanceMetric::L2 => |a, b| a.l2_distance(b),
+                tipb::VectorDistanceMetric::InnerProduct => |a, b| a.inner_product(b),
+                _ => {
+                    return Err(Error::Other(format!(
+                        "unsupported distance metric: {:?}",
+                        self.ann_query.get_distance_metric()
+                    )));
+                }
+            }
+        };
 
         // compute the distance between vector and ref_vector
         for row in 0..total_read_row {
@@ -148,25 +165,8 @@ impl ColumnarReader for VectorDistanceProjector {
                 .to_aligned_ref()
                 .map_err(|e| Error::Other(format!("invalid data vec: {}", e)))?;
 
-            let distance: f64 = match self.ann_query.get_distance_metric() {
-                tipb::VectorDistanceMetric::Cosine => data_vec
-                    .cosine_distance(ref_vec)
-                    .map_err(|e| Error::Other(format!("{}", e)))?,
-                tipb::VectorDistanceMetric::L1 => data_vec
-                    .l1_distance(ref_vec)
-                    .map_err(|e| Error::Other(format!("{}", e)))?,
-                tipb::VectorDistanceMetric::L2 => data_vec
-                    .l2_distance(ref_vec)
-                    .map_err(|e| Error::Other(format!("{}", e)))?,
-                tipb::VectorDistanceMetric::InnerProduct => data_vec
-                    .inner_product(ref_vec)
-                    .map_err(|e| Error::Other(format!("{}", e)))?,
-                _ => {
-                    return Err(Error::Other("Unsupported vector distance metric".into()));
-                }
-            };
-
-            dis_col.push_value(&distance.to_le_bytes());
+            let d: f64 = dis_fn(data_vec, ref_vec).map_err(|e| Error::Other(format!("{}", e)))?;
+            dis_col.push_value(&d.to_le_bytes());
         }
 
         // remove the last column and append the distance column
