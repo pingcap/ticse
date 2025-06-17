@@ -1420,7 +1420,7 @@ fn update_table_infos_by_keyspace_config(
                 after_seconds: (cnf.auto_ia.as_secs() % 86400) as u32,
             }]);
 
-            info!("{} updated storage class to Auto IA", keyspace_id;
+            info!("{} update storage class to Auto IA", keyspace_id;
                 "table" => ti.id, "table_name" => ?ti.name,
                 "old" => ?old_spec, "new" => ?ti.storage_class_spec());
         }
