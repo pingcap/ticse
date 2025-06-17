@@ -6,6 +6,7 @@ use std::{
     sync::Arc,
 };
 
+use anyhow::anyhow;
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2, KeyMode, KvFormat};
 use bytes::{buf::Buf, Bytes};
 use kvengine::{
@@ -17,7 +18,7 @@ use kvengine::{
 };
 use kvproto::{coprocessor::KeyRange, kvrpcpb::IsolationLevel};
 use tidb_query_common::{
-    error::{ErrorInner, EvaluateError},
+    error::{ErrorInner, EvaluateError, StorageError},
     storage::IntervalRange,
     util::convert_to_prefix_next,
     Result,
@@ -369,14 +370,7 @@ pub fn build_columnar_scanner(
             Ok(None) => {
                 snap.new_columnar_mvcc_reader(table_id, table_scan.get_columns(), None, start_ts)
             }
-            Err(e) => {
-                return Some(Err(tidb_query_common::error::Error::from(
-                    tidb_query_common::error::EvaluateError::Other(format!(
-                        "kvengine error: {}",
-                        e
-                    )),
-                )));
-            }
+            Err(e) => return Some(Err(StorageError(anyhow!(e)).into())),
         }
     } else {
         let mut executor = tipb::Executor::default();

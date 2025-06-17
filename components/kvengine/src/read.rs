@@ -1521,9 +1521,8 @@ impl SnapAccessCore {
         if !self.read_columnar {
             return Ok(None);
         }
-        let vector_index = match self.data.vector_indexes.get(table_id, index_id, col_id) {
-            Some(v) => v,
-            None => return Ok(None),
+        let Some(vector_index) = self.data.vector_indexes.get(table_id, index_id, col_id) else {
+            return Ok(None);
         };
         let enable_distance = ann_query.get_enable_distance_proj();
         let metric = ann_query.get_distance_metric();
@@ -1561,18 +1560,16 @@ impl SnapAccessCore {
         info!("{} use vector index reader", self.tag);
         let mut readers = self.collect_column_row_readers(&vec_schema);
         if enable_distance {
-            let mut tmp = Vec::with_capacity(readers.len());
-            for r in readers {
-                match VectorDistanceReader::new(r, schema.clone(), Arc::clone(&ann_query)) {
-                    Ok(vr) => tmp.push(Box::new(vr) as Box<dyn ColumnarReader>),
-                    Err(e) => {
-                        return Err(Error::Other(
-                            format!("failed to create distance reader: {}", e).into(),
-                        ));
-                    }
-                }
-            }
-            readers = tmp;
+            readers = readers
+                .into_iter()
+                .map(|r| {
+                    VectorDistanceReader::new(r, schema.clone(), Arc::clone(&ann_query))
+                        .map(|vr| Box::new(vr) as Box<dyn ColumnarReader>)
+                        .map_err(|e| {
+                            Error::Other(format!("failed to create distance reader: {}", e).into())
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?;
         }
 
         for columnar_level in &self.data.col_levels.levels {
