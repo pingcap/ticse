@@ -12,6 +12,7 @@ use tidb_query_datatype::codec::{
 use usearch::IndexOptions;
 
 use crate::{
+    ia::types::FileSegmentIdent,
     table,
     table::{
         columnar::{
@@ -543,7 +544,12 @@ impl VectorIndexFile {
             .set(index_data.clone())
             .map_err(|_| Error::Other("Failed to set loaded data".to_string()))?;
         if let Some(vector_index_cache) = &self.core.vector_index_cache {
-            vector_index_cache.insert(self.file_id(), index_data, self.file.clone());
+            let ident = FileSegmentIdent {
+                file_id: self.file_id(),
+                start_off: 0,
+                end_off: self.meta_offset() as u64,
+            };
+            vector_index_cache.insert(self.file_id(), index_data, ident);
         }
 
         Ok(())
@@ -1147,7 +1153,7 @@ mod tests {
 
     use bstr::ByteSlice;
     use futures::executor::block_on;
-    use schema::schema::StorageClass;
+    use schema::schema::StorageClassSpec;
     use tidb_query_datatype::{
         codec::{
             data_type::VectorFloat32,
@@ -1294,7 +1300,7 @@ mod tests {
             columns,
             vec![],
             vec![],
-            StorageClass::default(),
+            StorageClassSpec::default(),
             None,
         );
         let schema = Schema::new(schema_buf);

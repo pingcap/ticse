@@ -205,9 +205,9 @@ impl CloudHelper {
         );
         let local_path = Arc::new(data_dir.join("ia"));
         let ia_mgr = build_ia_mgr(dfs.clone(), runtime.clone(), local_path.clone(), ia);
-        let ia_ctx = IaCtx::Enabled(ia_mgr, local_path);
+        let ia_ctx = IaCtx::Enabled(ia_mgr.clone(), local_path);
         let vector_index_cache =
-            VectorIndexCache::new(vector_index_config, runtime.handle().clone());
+            VectorIndexCache::new(vector_index_config, runtime.handle().clone(), ia_mgr);
         Self {
             dfs: dfs.clone(),
             shard_map: Arc::new(DashMap::new()),
