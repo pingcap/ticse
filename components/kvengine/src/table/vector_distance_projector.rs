@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use tidb_query_datatype::codec::mysql::VectorFloat32Ref;
+use tidb_query_datatype::codec::mysql::VectorFloat32Decoder;
 use tipb::AnnQueryInfo;
 
 use crate::{
@@ -124,11 +124,13 @@ impl ColumnarReader for VectorDistanceProjector {
         let mut dis_col = ColumnBuffer::new_from_col_info(self.schema().columns.last().unwrap());
 
         // prepare the ref vector
-        let ref_bytes_pre: &[u8] = self.ann_query.get_ref_vec_f32();
-        let ref_bytes = &ref_bytes_pre[4..];
-        let ref_vec = VectorFloat32Ref::from_bytes(ref_bytes)
-            .map_err(|e| Error::Other(format!("failed to build VectorFloat32Ref: {}", e)))?;
-
+        let mut ref_vec_bytes = self.ann_query.get_ref_vec_f32();
+        let ref_vec = ref_vec_bytes
+            .read_vector_float32_ref()
+            .map_err(|e| Error::Other(format!("invalid ann_query_info ref_vec: {}", e)))?;
+        let ref_vec = ref_vec
+            .to_aligned_ref()
+            .map_err(|e| Error::Other(format!("invalid ann_query_info ref_vec: {}", e)))?;
         let vec_col = &block.columns[vec_col_index];
 
         // compute the distance between vector and ref_vector
@@ -138,26 +140,27 @@ impl ColumnarReader for VectorDistanceProjector {
                 continue;
             }
 
-            // get vector data and parse to VectorFloat32Ref
-            let data = vec_col.get_value(row).unwrap();
-            let vec_data = &data[4..];
-
-            let vec = VectorFloat32Ref::from_bytes(vec_data)
-                .map_err(|e| Error::Other(format!("failed to build VectorFloat32Ref: {}", e)))?;
+            let mut data = vec_col.get_value(row).unwrap();
+            let data_vec = data
+                .read_vector_float32_ref()
+                .map_err(|e| Error::Other(format!("invalid data vec: {}", e)))?;
+            let data_vec = data_vec
+                .to_aligned_ref()
+                .map_err(|e| Error::Other(format!("invalid data vec: {}", e)))?;
 
             let distance: f64 = match self.ann_query.get_distance_metric() {
-                tipb::VectorDistanceMetric::Cosine => vec
+                tipb::VectorDistanceMetric::Cosine => data_vec
                     .cosine_distance(ref_vec)
-                    .map_err(|e| Error::Other(format!("cosine_distance failed: {}", e)))?,
-                tipb::VectorDistanceMetric::L1 => vec
+                    .map_err(|e| Error::Other(format!("{}", e)))?,
+                tipb::VectorDistanceMetric::L1 => data_vec
                     .l1_distance(ref_vec)
-                    .map_err(|e| Error::Other(format!("l1_distance failed: {}", e)))?,
-                tipb::VectorDistanceMetric::L2 => vec
+                    .map_err(|e| Error::Other(format!("{}", e)))?,
+                tipb::VectorDistanceMetric::L2 => data_vec
                     .l2_distance(ref_vec)
-                    .map_err(|e| Error::Other(format!("l2_distance failed: {}", e)))?,
-                tipb::VectorDistanceMetric::InnerProduct => vec
+                    .map_err(|e| Error::Other(format!("{}", e)))?,
+                tipb::VectorDistanceMetric::InnerProduct => data_vec
                     .inner_product(ref_vec)
-                    .map_err(|e| Error::Other(format!("inner_product failed: {}", e)))?,
+                    .map_err(|e| Error::Other(format!("{}", e)))?,
                 _ => {
                     return Err(Error::Other("Unsupported vector distance metric".into()));
                 }
