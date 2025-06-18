@@ -1,7 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    convert::TryInto,
+    io::Write as _,
     ops::Div,
     path::PathBuf,
     sync::{atomic::Ordering, Arc},
@@ -11,23 +11,30 @@ use std::{
 use anyhow::Context;
 use dashmap::{mapref::entry::Entry as DashMapEntry, DashMap};
 use kvengine::{
-    dfs::DFSConfig, ia::util::IaConfig, metrics::ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
+    dfs::DFSConfig,
+    ia::util::IaConfig,
+    metrics::{
+        ENGINE_IA_SYNC_READ_COUNTER, ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
+        ENGINE_STORAGE_CLASS_TRANSITION_COUNTER,
+    },
 };
+use native_br::metrics::NATIVE_BR_BACKUP_SUCCESS;
 use pd_client::{
     pd_control,
     pd_control::{OpKind, PdControl, PdScheduleConfig},
 };
 use rand::prelude::*;
-use schema::schema::StorageClass;
+use schema::schema::{StorageClassSpec, StorageClassTransitionInfo};
 use security::SecurityConfig;
+use serde_derive::Deserialize;
 use sqlx::{ConnectOptions, Executor, Row as _};
 use test_cloud_server::{
     oss::prepare_dfs, table::TableMeta, tidb::*, tikv_worker_cop_url, try_wait_async,
-    ServerCluster, ServerClusterBuilder, TikvWorkerOptions, IA_DISK_CAP_DEF,
-    IA_FREQ_UPDATE_INTERVAL_DEF, IA_MEM_CAP_DEF,
+    ServerCluster, ServerClusterBuilder, TikvConfigExt, TikvWorkerOptions,
+    IA_FREQ_UPDATE_INTERVAL_DEF,
 };
 use test_pd_client::PdWrapper;
-use tikv::config::TikvConfig;
+use tikv::{config::TikvConfig, server::config::GrpcCompressionType};
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
@@ -118,6 +125,8 @@ pub(crate) const RESTART_TSO_SVC_ENV_KEY: &str = "RESTART_TSO_SVC";
 
 pub(crate) const MEMORY_CAPACITY_RATIO: f64 = 0.8; // Reserve 20% memory for PD, TiDB, and TiFlash.
 
+const DFS_LOAD_MEMORY_USAGE: u64 = 256 * 1024 * 1024; // 256MB
+
 #[test]
 fn test_random_with_tidb() {
     init_logger();
@@ -158,6 +167,7 @@ fn test_random_with_tidb() {
         &tc,
         &keyspace_manager,
         &switches,
+        false,
         &runtime,
         &tables,
         running.clone(),
@@ -196,14 +206,17 @@ fn test_random_with_tidb() {
 
     // Statistics.
     let stats = WorkloadStats::collect();
-
-    println!(
+    let stdout = std::io::stdout();
+    writeln!(
+        stdout.lock(),
         "TEST SUCCEED: elapsed {:?},{:?}, region_number {}, {:?}",
         prepare_time.saturating_elapsed(),
         start_time.saturating_elapsed(),
         region_number,
         stats
-    );
+    )
+    .unwrap();
+    stdout.lock().flush().unwrap();
 }
 
 pub(crate) fn prepare_tidb_cluster(security_config: &SecurityConfig) -> TidbCluster {
@@ -266,8 +279,14 @@ fn prepare_cluster(
     let mut rng = rand::thread_rng();
     let nodes = alloc_node_id_vec(nodes_count);
     let tikv_worker_nodes = alloc_node_id_vec(TIKV_WORKERS_COUNT);
-    let update_conf_fn =
-        generate_update_conf_fn(dfs_config, security_conf, &tikv_worker_nodes, switches);
+    let update_conf_fn = generate_update_conf_fn(
+        dfs_config,
+        security_conf,
+        nodes_count,
+        &tikv_worker_nodes,
+        switches,
+        false,
+    );
     let pd = PdWrapper::new_real(tc.pd.endpoints(), security_conf, PD_CLIENT_UPDATE_INTERVAL);
     let mut cluster = ServerClusterBuilder::new(nodes, update_conf_fn)
         .pd(pd)
@@ -278,6 +297,9 @@ fn prepare_cluster(
         TikvWorkerOptions {
             kv_target_file_size: KV_TARGET_FILE_SIZE,
             cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
+            backup_interval: Duration::from_secs(5),
+            backup_delay: Duration::from_secs(3),
+            backup_skip_keyspace_meta: false,
             ..Default::default()
         },
     );
@@ -310,16 +332,23 @@ fn prepare_cluster(
 pub(crate) fn generate_update_conf_fn<'a>(
     dfs_config: &'a DFSConfig,
     security_conf: &'a SecurityConfig,
+    tikv_server_nodes_count: usize,
     tikv_worker_nodes: &'a [u16],
     switches: &'a Switches,
+    disable_ia: bool,
 ) -> impl Fn(u16, &mut TikvConfig) + 'a {
-    let cpu_cores = SysQuota::cpu_cores_quota() as usize;
+    let cpu_cores = SysQuota::cpu_cores_quota() as u64;
+    // It's 512 for 4 cores & 4 nodes.
+    let dfs_load_concurrency_per_core =
+        DFS_LOAD_MEMORY_USAGE / cpu_cores / tikv_server_nodes_count as u64 / KV_TARGET_FILE_SIZE.0;
+    let dfs_load_concurrency_per_request = dfs_load_concurrency_per_core / 8; // 64
 
     move |_node_id: u16, conf: &mut TikvConfig| {
         let mut rng = thread_rng();
         conf.dfs = dfs_config.clone();
         conf.dfs.allow_fallback_local = false;
         conf.enable_inner_key_offset = true;
+        conf.server.grpc_compression_type = GrpcCompressionType::Gzip;
         conf.security = security_conf.clone();
 
         conf.coprocessor.region_split_size = REGION_SIZE;
@@ -332,6 +361,8 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(500);
         conf.raft_store.pd_heartbeat_tick_interval = ReadableDuration::secs(5);
         conf.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(500);
+        conf.raft_store.local_file_gc_timeout = ReadableDuration::secs(60);
+        conf.raft_store.local_file_gc_tick_interval = ReadableDuration::secs(10);
 
         conf.rocksdb.writecf.block_size = ReadableSize::kb(2);
         conf.rocksdb.writecf.target_file_size_base = KV_TARGET_FILE_SIZE;
@@ -353,17 +384,24 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.kvengine.columnar_table_build_options.pack_max_size = 32 * 128;
         conf.kvengine.vector_index_build_options.delta_size = 128;
         conf.kvengine.vector_index_build_options.rebuild_file_count = 2;
+        conf.kvengine.dfs_load_concurrency_per_core = dfs_load_concurrency_per_core as usize;
+        conf.kvengine.dfs_load_concurrency_per_request = dfs_load_concurrency_per_request as usize;
 
         conf.kvengine.ia = IaConfig {
-            mem_cap: IA_MEM_CAP_DEF.into(),
-            disk_cap: IA_DISK_CAP_DEF.into(),
             segment_size: conf.rocksdb.writecf.block_size.0 as i64 * 4,
             freq_update_interval: ReadableDuration(IA_FREQ_UPDATE_INTERVAL_DEF),
+            auto_ia_check_interval: ReadableDuration::secs(3),
             ..Default::default()
         };
+        if disable_ia {
+            conf.disable_ia();
+        } else {
+            conf.enable_ia();
+        }
 
         conf.storage.flow_control.enable = true;
-        conf.storage.scheduler_worker_pool_size = cpu_cores;
+        conf.storage.scheduler_worker_pool_size = cpu_cores as usize;
+        conf.storage.check_backup_ts = switches.txn_check_backup_ts;
         conf.gc.enable_safe_point_v2 = true;
 
         if switches.remote_cop_min_block_size > 0 {
@@ -426,13 +464,14 @@ pub(crate) fn start_components(
         let tc = tc.clone();
         let columnar_switch_on = switches.columnar_switch_on;
         let dfs_config = dfs_config.clone();
-        runtime.spawn_blocking(move || {
+        runtime.spawn(async move {
             tc.start_tiflash(
                 TIFLASH_SERVER_COUNT as u16,
                 &dfs_config,
                 TIFLASH_HEALTHY_TIMEOUT,
                 columnar_switch_on,
-            );
+            )
+            .await
         })
     };
     let (start_tidb, start_tiflash) =
@@ -485,6 +524,7 @@ pub(crate) fn prepare_workloads(
             tc.clone(),
             keyspace_manager.clone(),
             COLUMNAR_WORKLOAD_KEYSPACE,
+            switches.vector_common_handle,
         )));
     }
     runtime
@@ -599,6 +639,7 @@ pub(crate) fn start_workloads(
     tc: &TidbCluster,
     keyspace_manager: &KeyspaceManager,
     switches: &Switches,
+    disable_ia: bool,
     runtime: &Runtime,
     tables: &[Arc<TableMeta>],
     running: Running,
@@ -642,9 +683,10 @@ pub(crate) fn start_workloads(
             keyspace_manager.clone(),
             COLUMNAR_WORKLOAD_KEYSPACE,
             running.clone(),
+            switches.vector_common_handle,
         )));
     }
-    if switches.ia_table_ratio > 0.0 && !tables.is_empty() {
+    if !disable_ia && switches.ia_table_ratio > 0.0 && !tables.is_empty() {
         async_handles.push(runtime.spawn(spawn_alter_storage_class(
             tc.clone(),
             keyspace_manager.clone(),
@@ -749,6 +791,7 @@ pub(crate) async fn verify_cluster(
     if switches.ia_table_ratio > 0.0 {
         check_storage_class(cluster, tables, Duration::from_secs(180));
     }
+    assert_eq!(ENGINE_IA_SYNC_READ_COUNTER.get(), 0);
 
     // Check statistics.
     // Check after verify data, to ensure that PD heartbeat have updated region
@@ -843,7 +886,14 @@ pub(crate) async fn connect_tidb(
 
 pub(crate) struct TidbTableSchema {
     pub id: i64,
-    pub storage_class: StorageClass,
+    pub storage_class_spec: StorageClassSpec,
+}
+
+// Ref: https://github.com/tidbcloud/tidb-cse/blob/release-7.5-keyspace/pkg/parser/model/model.go, buildStorageClassString
+#[derive(Debug, Default, Deserialize)]
+struct TidbStorageClassSpec {
+    tier: String,
+    transitions: Vec<StorageClassTransitionInfo>,
 }
 
 pub(crate) async fn query_tidb_table_schema<'a, E>(
@@ -863,10 +913,17 @@ where
         .await
         .context("select_schema")?;
     let table_id: i64 = row.get("TIDB_TABLE_ID");
-    let storage_class: String = row.get("TIDB_STORAGE_CLASS");
+    let tidb_storage_class: String = row.get("TIDB_STORAGE_CLASS");
+    let sc_spec = if let Ok(tidb_sc_spec) =
+        serde_json::from_str::<TidbStorageClassSpec>(&tidb_storage_class)
+    {
+        StorageClassSpec::from_tidb(Some(&tidb_sc_spec.tier), Some(&tidb_sc_spec.transitions))
+    } else {
+        StorageClassSpec::from_tidb(Some(&tidb_storage_class), None)
+    };
     let meta = TidbTableSchema {
         id: table_id,
-        storage_class: storage_class.as_str().try_into().unwrap(),
+        storage_class_spec: sc_spec,
     };
     Ok(meta)
 }
@@ -887,7 +944,7 @@ async fn query_table_meta(
         keyspace_id,
         db.to_string(),
         table.to_string(),
-        schema.storage_class,
+        schema.storage_class_spec,
     ))
 }
 
@@ -904,6 +961,8 @@ pub(crate) struct Switches {
     pub restart_tso_svc: bool,
     pub async_commit_switch_on: bool,
     pub ia_table_ratio: f64,
+    pub vector_common_handle: bool,
+    pub txn_check_backup_ts: bool,
 }
 
 impl Switches {
@@ -925,7 +984,8 @@ impl Switches {
 
         let restart_tso_svc = env_switch(RESTART_TSO_SVC_ENV_KEY);
         let async_commit_switch_on = rng.gen_bool(env_param("ASYNC_COMMIT_RATIO", 0.1));
-        let ia_table_ratio = env_param("IA_TABLE_RATIO", 0.2);
+        let txn_check_backup_ts = env_switch_opt("TXN_CHECK_BACKUP_TS", 0);
+        let ia_table_ratio = env_param("IA_TABLE_RATIO", 0.5);
 
         Self {
             remote_cop_min_block_size,
@@ -939,6 +999,8 @@ impl Switches {
             restart_tso_svc,
             async_commit_switch_on,
             ia_table_ratio,
+            vector_common_handle: rng.gen_bool(0.8),
+            txn_check_backup_ts,
         }
     }
 }
@@ -955,6 +1017,9 @@ pub(crate) struct WorkloadStats {
     pub unique_conflict: usize,
     pub async_shards: usize,
     pub remote_compact_exceed_memory_limit: u64,
+    pub backup_count: u64,
+    pub alter_tables: (usize, usize, usize), // (NON_IA, IA, AUTO)
+    pub transited_to_ia: u64,
 }
 
 impl WorkloadStats {
@@ -969,6 +1034,15 @@ impl WorkloadStats {
         let async_shards = ASYNC_SHARD_COUNTER.load(Ordering::SeqCst);
         let remote_compact_exceed_memory_limit =
             ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER.get();
+        let backup_count = NATIVE_BR_BACKUP_SUCCESS.get();
+        let alter_tables = (
+            ALTER_TABLE_NON_IA_COUNTER.load(Ordering::SeqCst),
+            ALTER_TABLE_IA_COUNTER.load(Ordering::SeqCst),
+            ALTER_TABLE_AUTO_IA_COUNTER.load(Ordering::SeqCst),
+        );
+        let transited_to_ia = ENGINE_STORAGE_CLASS_TRANSITION_COUNTER
+            .with_label_values(&["to_ia"])
+            .get();
         Self {
             keyspace_count,
             node_restart,
@@ -979,6 +1053,9 @@ impl WorkloadStats {
             unique_conflict,
             async_shards,
             remote_compact_exceed_memory_limit,
+            backup_count,
+            alter_tables,
+            transited_to_ia,
         }
     }
 }

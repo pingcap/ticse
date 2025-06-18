@@ -14,12 +14,13 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
 use kvenginepb::TableCreate;
+use schema::schema::StorageClass;
 use tikv_util::sys::SysQuota;
 use xorf::{BinaryFuse8, Filter};
 
 use super::{builder::*, iterator::TableIterator};
 use crate::{
-    ia::types::FileSegmentIdent,
+    ia::{ia_auto_file::IaAutoFile, types::FileSegmentIdent},
     next_version, next_version_async,
     table::{
         file::{File, TtlCache},
@@ -245,6 +246,26 @@ impl SsTable {
 
         self.file.get_remote_segments(&[(start_off, end_off)])
     }
+
+    pub fn get_meta_data(file_data: &[u8]) -> Result<Bytes> {
+        let data_len = file_data.len();
+        let footer_size = SsTable::footer_size();
+        if data_len < footer_size {
+            error!("get_meta_data: invalid fie size"; "data_len" => data_len);
+            return Err(Error::InvalidFileSize);
+        }
+        let footer_data = &file_data[data_len - footer_size..];
+
+        let mut footer = Footer::default();
+        footer.unmarshal(footer_data);
+
+        let meta_off = footer.meta_offset() as usize;
+        if data_len < meta_off {
+            error!("get_meta_data: invalid meta offset"; "data_len" => data_len, "footer" => ?footer);
+            return Err(Error::InvalidFileSize);
+        }
+        Ok(Bytes::copy_from_slice(&file_data[meta_off..]))
+    }
 }
 
 impl BoundedDataSet for SsTable {
@@ -276,6 +297,10 @@ pub struct SsTableCore {
     // Legacy table has key with keyspace_id prefix,
     // We need to prepend it to perform bloom filter get.
     pub keyspace_id: Option<u32>,
+}
+
+pub enum SsTableProperty {
+    MaxTs(u64),
 }
 
 impl SsTableCore {
@@ -321,25 +346,25 @@ impl SsTableCore {
         while !prop_slice.is_empty() {
             let (key, val, remain) = parse_prop_data(prop_slice);
             prop_slice = remain;
-            if key == PROP_KEY_SMALLEST.as_bytes() {
+            if key == PROP_KEY_SMALLEST {
                 smallest_buf = Bytes::copy_from_slice(val);
-            } else if key == PROP_KEY_BIGGEST.as_bytes() {
+            } else if key == PROP_KEY_BIGGEST {
                 biggest_buf = Bytes::copy_from_slice(val);
-            } else if key == PROP_KEY_MAX_TS.as_bytes() {
+            } else if key == PROP_KEY_MAX_TS {
                 max_ts = LittleEndian::read_u64(val);
-            } else if key == PROP_KEY_ENTRIES.as_bytes() {
+            } else if key == PROP_KEY_ENTRIES {
                 entries = LittleEndian::read_u32(val);
-            } else if key == PROP_KEY_OLD_ENTRIES.as_bytes() {
+            } else if key == PROP_KEY_OLD_ENTRIES {
                 old_entries = LittleEndian::read_u32(val);
-            } else if key == PROP_KEY_TOMBS.as_bytes() {
+            } else if key == PROP_KEY_TOMBS {
                 tombs = LittleEndian::read_u32(val);
-            } else if key == PROP_KEY_KV_SIZE.as_bytes() {
+            } else if key == PROP_KEY_KV_SIZE {
                 kv_size = Some(LittleEndian::read_u64(val));
-            } else if key == PROP_KEY_IN_USE_TOTAL_BLOB_SIZE.as_bytes() {
+            } else if key == PROP_KEY_IN_USE_TOTAL_BLOB_SIZE {
                 in_use_total_blob_size = LittleEndian::read_u64(val);
-            } else if key == PROP_KEY_ENCRYPTION_VER.as_bytes() {
+            } else if key == PROP_KEY_ENCRYPTION_VER {
                 encryption_ver = LittleEndian::read_u32(val);
-            } else if key == PROP_KEY_L0_VERSION.as_bytes() {
+            } else if key == PROP_KEY_L0_VERSION {
                 l0_version = LittleEndian::read_u64(val);
             }
         }
@@ -367,6 +392,52 @@ impl SsTableCore {
             keyspace_id,
         };
         Ok(core)
+    }
+
+    // Support max_ts only.
+    // TODO: Support other properties.
+    pub fn extract_property_from_table_meta_file(
+        table_meta_file: &dyn File,
+        prop_key: &[u8],
+    ) -> Result<SsTableProperty> {
+        let mut footer = Footer::default();
+        let footer_data = table_meta_file.read_footer(FOOTER_SIZE)?;
+        footer.unmarshal(footer_data.chunk());
+        if !footer.is_match() {
+            return Err(table::Error::InvalidMagicNumber);
+        }
+
+        let meta_size = table_meta_file.size();
+        let table_meta_off = footer.meta_offset() as u64;
+        let table_size = table_meta_off + meta_size;
+
+        let props_data = table_meta_file.read_table_meta(
+            footer.properties_offset as u64 - table_meta_off,
+            footer.properties_len(table_size as usize),
+        )?;
+        let mut prop_slice = props_data.chunk();
+        validate_checksum_with_fix(prop_slice, &footer, table_meta_file, None)?;
+        prop_slice = &prop_slice[4..];
+        while !prop_slice.is_empty() {
+            let (key, val, remain) = parse_prop_data(prop_slice);
+            prop_slice = remain;
+            if key == prop_key {
+                let v = match key {
+                    PROP_KEY_MAX_TS => SsTableProperty::MaxTs(LittleEndian::read_u64(val)),
+                    _ => {
+                        return Err(table::Error::Other(format!(
+                            "property not supported: {:?}",
+                            key
+                        )));
+                    }
+                };
+                return Ok(v);
+            }
+        }
+        Err(table::Error::Other(format!(
+            "property not found: {:?}",
+            prop_key
+        )))
     }
 
     pub fn init_index(&self, offset: u32, length: usize) -> Result<Index> {
@@ -573,6 +644,19 @@ impl SsTableCore {
         self.file.id()
     }
 
+    pub fn file(&self) -> &Arc<dyn File> {
+        &self.file
+    }
+
+    pub fn try_get_auto_ia_file(&self) -> Option<Arc<IaAutoFile>> {
+        self.file.clone().as_any().downcast::<IaAutoFile>().ok()
+    }
+
+    #[inline]
+    pub(crate) fn is_storage_class_ia(&self) -> bool {
+        self.file.storage_class() == StorageClass::Ia
+    }
+
     /// The size on disk in bytes.
     /// Should be equal to `self.file.size()` for L1+, and less than or equal to
     /// for L0.
@@ -605,7 +689,7 @@ impl SsTableCore {
     /// The offset of first table meta (index).
     #[inline]
     pub fn meta_offset(&self) -> u32 {
-        self.index_offset()
+        self.start_off as u32 + self.footer.meta_offset()
     }
 
     pub fn index_offset(&self) -> u32 {
@@ -1671,5 +1755,27 @@ mod tests {
                 lower, upper, upper_inclusive, async_expected
             );
         }
+    }
+
+    #[test]
+    fn test_get_meta_data() {
+        let mut sst_builder = new_table_builder_for_test(100);
+        for (k, v) in generate_key_values("k", 10) {
+            let value_buf = Value::encode_buf(0u8, &[0], 0, v.as_bytes());
+            let value = &mut Value::decode(value_buf.as_slice());
+            sst_builder.add(InnerKey::from_inner_buf(k.as_bytes()), value, None);
+        }
+
+        let mut buf = Vec::with_capacity(sst_builder.estimated_size());
+        sst_builder.finish(0, &mut buf);
+        let buf = Bytes::from(buf);
+        let sst_file = file::InMemFile::new(100, buf.clone());
+        let sst = SsTable::new(Arc::new(sst_file), new_test_cache(), None).unwrap();
+
+        let meta_data = SsTable::get_meta_data(&buf).unwrap();
+        assert_eq!(meta_data.as_ref(), &buf[sst.meta_offset() as usize..]);
+
+        SsTable::get_meta_data(&[]).unwrap_err();
+        SsTable::get_meta_data(&[0xff; SsTable::footer_size()]).unwrap_err();
     }
 }

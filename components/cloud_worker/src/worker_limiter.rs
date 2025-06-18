@@ -17,16 +17,16 @@ pub struct WorkerLimiterConfig {
 impl Default for WorkerLimiterConfig {
     fn default() -> Self {
         Self {
-            global_concurrency_factor: 6.0,
-            keyspace_concurrency_factor: 2.0,
+            global_concurrency_factor: 96.0,
+            keyspace_concurrency_factor: 32.0,
         }
     }
 }
 
 impl WorkerLimiterConfig {
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
-        if self.global_concurrency_factor > 10.0 {
-            return Err("global concurrency factor must be less than 10".into());
+        if self.global_concurrency_factor > 256.0 {
+            return Err("global concurrency factor must be less than 256".into());
         }
         if self.global_concurrency_factor < self.keyspace_concurrency_factor {
             return Err(
@@ -108,7 +108,10 @@ mod tests {
 
     #[test]
     fn test_worker_limiter_concurrency() {
-        let config = WorkerLimiterConfig::default();
+        let config = WorkerLimiterConfig {
+            global_concurrency_factor: 6.0,
+            keyspace_concurrency_factor: 2.0,
+        };
         let worker_limiter = WorkerLimiter::new(config);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()

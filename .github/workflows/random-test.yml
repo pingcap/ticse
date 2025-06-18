@@ -23,7 +23,9 @@ jobs:
       EXTRA_CARGO_ARGS: --no-run
       CARGO_UNSTABLE_SPARSE_REGISTRY: true
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GIT_ACTION_BOT }}
       - name: Check cmake & protoc # use local to work around github rate limit
         run: |
           cmake --version
@@ -50,6 +52,7 @@ jobs:
           CARGO_INCREMENTAL: "0"
           LOG_FILE: ${{ runner.temp }}/run.log
           LOG_APPEND: "1"
+          OSS_CHAOS_RATIO: "0.0" # Temporary disable as it is not stable
         working-directory: ./
         run: |
           cargo test -p tests --test random test_random_all

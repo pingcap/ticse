@@ -3,7 +3,7 @@
 use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Formatter, sync::Arc};
 
 use cloud_encryption::EncryptionKey;
-use kvengine::table::columnar::SchemaFile;
+use kvengine::{table::columnar::SchemaFile, FilePrepareType};
 use kvenginepb::TxnFileRef;
 use kvproto::{
     kvrpcpb::ExtraOp as TxnExtraOp,
@@ -35,7 +35,7 @@ pub enum PeerMsg {
     /// bad things happen like some peers will be considered dead in the
     /// group.
     SignificantMsg(SignificantMsg),
-    GenerateEngineChangeSet(kvenginepb::ChangeSet),
+    GenerateEngineChangeSet(kvenginepb::ChangeSet, Callback),
     ApplySnapshotResult(kvenginepb::ChangeSet),
     PrepareChangeSetResult(
         kvengine::Result<kvengine::ChangeSet>,
@@ -85,7 +85,7 @@ impl PeerMsg {
             PeerMsg::ApplyResult(_) => "ApplyResult",
             PeerMsg::CasualMessage(_) => "CasualMessage",
             PeerMsg::SignificantMsg(_) => "SignificantMsg",
-            PeerMsg::GenerateEngineChangeSet(_) => "GenerateEngineChangeSet",
+            PeerMsg::GenerateEngineChangeSet(..) => "GenerateEngineChangeSet",
             PeerMsg::ApplySnapshotResult(_) => "ApplySnapshotResult",
             PeerMsg::PrepareChangeSetResult(..) => "PrepareChangeSetResult",
             PeerMsg::PrepareCommitMergeResult(..) => "PrepareCommitMergeResult",
@@ -109,7 +109,7 @@ pub(crate) enum ApplyMsg {
         encryption_key: Option<EncryptionKey>,
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
-        shard_use_ia: bool, // The shard_use_ia means shard's storage class is IA.
+        prepare_type: FilePrepareType,
     },
     PrepareMerge,
     PrepareCommitMerge {
@@ -143,7 +143,7 @@ pub enum StoreMsg {
     StoreUnreachable {
         store_id: u64,
     },
-    GenerateEngineChangeSet(kvenginepb::ChangeSet),
+    GenerateEngineChangeSet(kvenginepb::ChangeSet, Callback),
     RaftMessage(kvproto::raft_serverpb::RaftMessage),
     SnapshotReady(u64),
     GetRegionsInRange {

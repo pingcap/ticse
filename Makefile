@@ -164,7 +164,7 @@ endif
 # Almost all the rules in this Makefile are PHONY
 # Declaring a rule as PHONY could improve correctness
 # But probably instead just improves performance by a little bit
-.PHONY: audit clippy format pre-format pre-clippy pre-audit unset-override pre-test
+.PHONY: audit check-protobuf clippy format pre-format pre-clippy pre-audit unset-override pre-test
 .PHONY: all build clean dev check-udeps doc error-code fuzz run test
 .PHONY: docker docker-tag docker-tag-with-git-hash docker-tag-with-git-tag
 .PHONY: ctl dist_artifacts dist_tarballs x-build-dist
@@ -335,6 +335,15 @@ unset-override:
 	@# unset first in case of any previous overrides
 	@if rustup override list | grep `pwd` > /dev/null; then rustup override unset; fi
 
+check-protobuf:
+	@cargo build -p kvenginepb
+	@cargo build -p rfenginepb
+	@if ! git diff --quiet; then \
+		echo "Error: There are uncommitted protobuf changes"; \
+		git --no-pager diff; \
+		exit 1; \
+	fi
+
 pre-format: unset-override
 	@rustup component add rustfmt
 	@which cargo-sort &> /dev/null || cargo install -q cargo-sort --locked
@@ -471,9 +480,11 @@ test-cloud-engine: pre-test
 		-p test_cloud_server -p test_pd_client \
 		-p native_br -p load_data -p cloud_encryption \
 		-p cloud_server -p pd_client -p api_version \
+		-p concurrency_manager \
 		--tests
 
 test-cloud-engine-integration: pre-test
 	cargo nextest run -P ci -p tests \
 		--test cloud_engine --test cloud_engine_failpoints \
-		--test-threads=4
+		--test-threads=4 \
+		--features jemalloc

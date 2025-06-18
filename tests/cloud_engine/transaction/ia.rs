@@ -7,7 +7,7 @@ use futures::{executor::block_on, future::try_join_all};
 use kvengine::ia::util::IaConfig;
 use kvproto::kvrpcpb;
 use rstest::rstest;
-use schema::schema::StorageClass;
+use schema::schema::{StorageClass, StorageClassSpec};
 use test_cloud_server::{
     alloc_node_id_vec,
     client::{
@@ -540,11 +540,11 @@ fn prepare_cluster(
 
     let ks_opts = CreateKeyspaceOptions {
         table_count: 1,
-        storage_class_fn: Box::new(move |_| {
+        storage_class_spec_fn: Box::new(move |_| {
             if enable_ia {
-                StorageClass::Ia
+                StorageClass::Ia.into()
             } else {
-                StorageClass::default()
+                StorageClassSpec::default()
             }
         }),
         ..Default::default()
@@ -584,7 +584,7 @@ fn prepare_cluster(
                     return false;
                 };
                 let stats = shard.get_stats();
-                let compacted = stats.is_major_compacted();
+                let compacted = !stats.write_cf_level_n_is_empty();
                 if !compacted && last_retry_time.saturating_elapsed() >= Duration::from_secs(5) {
                     info!("retry major compaction, stats {:?}", stats);
                     cluster.request_major_compaction(

@@ -65,11 +65,12 @@ maybe-async = { workspace = true }
 memmap2 = "0.9"
 nix = "0.24"
 num_cpus = "1"
+parking_lot = "0.12"
 prometheus = { version = "0.13", features = ["nightly"] }
 prometheus-static-metric = "0.5"
 protobuf = "2.8"
 quick-xml = { version = "0.23.1", features = ["serialize"] }
-quick_cache = "0.6.9"
+quick_cache = "0.6.14"
 rand = "0.8"
 recovery = { workspace = true }
 regex = "1"
@@ -100,7 +101,7 @@ tokio = { version = "1.5", features = ["full"] }
 tracker = { path = "../tracker" }
 txn_types = { path = "../txn_types", default-features = false }
 url = "2"
-usearch = "2.13"
+usearch = "2.15"
 # xorf = { version = "0.8", features = ["serde"] }
 xorf = { git = "https://github.com/youjiali1995/xorf", branch = "0.8.0-custom-serde", features = [
     "serde",

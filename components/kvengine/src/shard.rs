@@ -10,6 +10,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering::*, *},
         Arc, RwLock,
     },
+    time::Duration,
 };
 
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
@@ -18,13 +19,14 @@ use cloud_encryption::{EncryptionKey, MasterKey};
 use dashmap::DashMap;
 use kvenginepb::{self as pb, TxnFileRef};
 use rand::Rng;
-use schema::schema::StorageClass;
+use schema::schema::StorageClassSpec;
 use slog_global::*;
-use tikv_util::{box_err, box_try};
+use tikv_util::{box_err, box_try, time::Instant};
+use txn_types::TimeStamp;
 
 use crate::{
     context::{IaCtx, PrepareType, SnapCtx},
-    ia::{ia_file::IaFile, types::FileSegmentIdent},
+    ia::{ia_auto_file::TransitResult, ia_file::IaFile, types::FileSegmentIdent},
     limiter::RegionLimiter,
     metrics::ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S,
     table::{
@@ -48,7 +50,7 @@ pub(crate) struct ShardPendingOperations {
     pub(crate) truncate_ts: Option<u64>,
     pub(crate) trim_over_bound: bool,
     pub(crate) manual_major_compaction: bool,
-    pub(crate) storage_class: StorageClass,
+    pub(crate) storage_class_spec: StorageClassSpec,
 }
 
 impl ShardPendingOperations {
@@ -58,7 +60,7 @@ impl ShardPendingOperations {
             truncate_ts: None,
             trim_over_bound: false,
             manual_major_compaction: false,
-            storage_class: StorageClass::Unspecified,
+            storage_class_spec: StorageClassSpec::default(),
         }
     }
 }
@@ -86,6 +88,7 @@ pub struct Shard {
     pub(crate) estimated_entries: AtomicU64,
     pub(crate) max_ts: AtomicU64,
     pub(crate) estimated_kv_size: AtomicU64,
+    pub(crate) estimated_ia_kv_size: AtomicU64,
 
     pub(crate) sst_max_ts: AtomicU64, // the max_ts of sst files (mem-tables excluded)
 
@@ -115,6 +118,7 @@ pub struct Shard {
     pub(crate) outdated_schema_ver: AtomicI64,
 
     pub(crate) checked_schema_ver: AtomicI64,
+    pub(crate) last_transit_storage_class_instant_sec: AtomicI64,
 }
 
 // Note: when add new property, consider whether to add it to following process:
@@ -204,6 +208,7 @@ impl Shard {
         let encryption_key = get_shard_property(ENCRYPTION_KEY, props)
             .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
         let limiter = RegionLimiter::new((&opt.flow_control).into());
+        let now = Instant::now_coarse();
         let shard = Self {
             engine_id,
             id: props.shard_id,
@@ -222,6 +227,7 @@ impl Shard {
             estimated_entries: Default::default(),
             max_ts: Default::default(),
             estimated_kv_size: Default::default(),
+            estimated_ia_kv_size: Default::default(),
             sst_max_ts: Default::default(),
             lv2plus_max_ts: Default::default(),
             lv2plus_tombs: Default::default(),
@@ -233,6 +239,7 @@ impl Shard {
             encryption_key,
             outdated_schema_ver: Default::default(),
             checked_schema_ver: Default::default(),
+            last_transit_storage_class_instant_sec: AtomicI64::new(now.second()),
         };
         {
             let mut pending_ops = shard.pending_ops.write().unwrap();
@@ -252,7 +259,7 @@ impl Shard {
                 }
             }
             if let Some(val) = get_shard_property(STORAGE_CLASS_KEY, props) {
-                pending_ops.storage_class = StorageClass::unmarshal(Some(&val));
+                pending_ops.storage_class_spec = StorageClassSpec::unmarshal(Some(&val));
             }
         }
         shard
@@ -412,6 +419,7 @@ impl Shard {
                         file,
                         &fm,
                         ctx.block_cache.clone(),
+                        ctx.vector_index_cache.clone(),
                         encryption_key.clone(),
                     )?;
                     if fm.is_schema_file() {
@@ -495,7 +503,7 @@ impl Shard {
                     )
                     .await?;
                     let table_meta_file = Arc::new(InMemFile::new(id, data));
-                    let file = IaFile::open(id, fm.file_type, table_meta_file, ia_mgr.clone())?;
+                    let file = IaFile::open(id, fm, table_meta_file, ia_mgr.clone())?;
                     Ok(Arc::new(file) as _)
                 } else if fm.is_l0_sst_with_size() {
                     // Cache the whole file as a segment.
@@ -547,10 +555,11 @@ impl Shard {
 
     fn refresh_estimated_size_and_entries(&self) {
         let data = self.get_data();
+        let sc_spec = self.get_storage_class_spec();
 
         let mut lv_stats = data.get_l0_stats();
         data.for_each_level(|cf, l| {
-            lv_stats.add(&data.get_level_stats(cf, l), cf);
+            lv_stats.add(&data.get_level_stats(cf, l, &sc_spec), cf);
             false
         });
 
@@ -570,6 +579,7 @@ impl Shard {
             std::cmp::max(lv_stats.max_ts, data.get_mem_table_max_ts()),
         );
         store_u64(&self.estimated_kv_size, lv_stats.kv_size);
+        store_u64(&self.estimated_ia_kv_size, lv_stats.ia_kv_size);
 
         store_u64(&self.lv2plus_max_ts, lv_stats.lv2plus_max_ts);
         store_u64(&self.lv2plus_tombs, lv_stats.lv2plus_tombs);
@@ -736,9 +746,15 @@ impl Shard {
             }
             STORAGE_CLASS_KEY => {
                 let mut pending_ops = self.pending_ops.write().unwrap();
-                pending_ops.storage_class = StorageClass::unmarshal(Some(val));
+                pending_ops.storage_class_spec = StorageClassSpec::unmarshal(Some(val));
             }
             _ => {}
+        }
+    }
+
+    pub fn set_property_opt(&self, key: &str, val: Option<&[u8]>) {
+        if let Some(val) = val {
+            self.set_property(key, val);
         }
     }
 
@@ -765,10 +781,14 @@ impl Shard {
         data.get_all_sst_files()
     }
 
-    // return STANDARD ids, IA ids
-    pub fn get_local_sst_files(&self) -> (Vec<u64>, Vec<u64>) {
+    pub fn get_local_sst_files(
+        &self,
+    ) -> (
+        Vec<u64>, // local_files
+        Vec<u64>, // ia_files
+    ) {
         let data = self.get_data();
-        data.get_local_sst_files()
+        data.get_local_sst_files(true)
     }
 
     pub fn get_txn_chunks(&self) -> Vec<u64> {
@@ -858,6 +878,10 @@ impl Shard {
 
     pub fn get_estimated_kv_size(&self) -> u64 {
         self.estimated_kv_size.load(Ordering::Relaxed)
+    }
+
+    pub fn get_estimated_ia_kv_size(&self) -> u64 {
+        self.estimated_ia_kv_size.load(Ordering::Relaxed)
     }
 
     pub fn get_initial_flushed(&self) -> bool {
@@ -973,7 +997,9 @@ impl Shard {
         for cf in 0..NUM_CFS {
             let scf = data.get_cf(cf);
             for lh in &scf.levels[..scf.levels.len() - 1] {
-                let lvl_stats = data.get_level_stats(cf, lh);
+                // Use `StorageClassSpec::default()`.
+                // The `sc_spec` just affect `ia_kv_size` which is not used here.
+                let lvl_stats = data.get_level_stats(cf, lh, &StorageClassSpec::default());
                 let lvl_score = lvl_stats.data_size as f64
                     / ((self.opt.base_size as f64) * 10f64.powf((lh.level - 1) as f64));
                 if score < lvl_score {
@@ -1198,7 +1224,7 @@ impl Shard {
             .vector_indexes
             .get(table_id, vec_idx.index_id, vec_idx.col_id)
         {
-            if vec_idx.files.iter().any(|file| !file.has_nulls()) {
+            if vec_idx.files.iter().any(|file| file.is_legacy_format()) {
                 return (2.0, true);
             }
         }
@@ -1214,6 +1240,19 @@ impl Shard {
         } else {
             0
         };
+        if !self.need_build_vector_index(data, table_id, vec_idx, snap_version) {
+            return (0.0, false);
+        }
+        (1.1, snap_version == 0)
+    }
+
+    fn need_build_vector_index(
+        &self,
+        data: &ShardData,
+        table_id: i64,
+        vec_idx: &VectorIndexDef,
+        snap_version: u64,
+    ) -> bool {
         let mut total_row_count = 0usize;
         for col_level in &data.col_levels.levels {
             if col_level.level == 2 && snap_version > 0 {
@@ -1233,11 +1272,8 @@ impl Shard {
             }
         }
         let total_size = total_row_count * vec_idx.dimension * 4;
-        if total_size < self.opt.vector_index_build_options.delta_size {
-            // We don't need to build vector index for small number of vectors.
-            return (0.0, false);
-        }
-        (1.1, snap_version == 0)
+        // We don't need to build vector index for small number of vectors.
+        total_size >= self.opt.vector_index_build_options.delta_size
     }
 
     pub(crate) fn get_compaction_priority(&self) -> Option<CompactionPriority> {
@@ -1362,12 +1398,13 @@ impl Shard {
         self.pending_ops.read().unwrap().manual_major_compaction
     }
 
-    pub fn use_ia(&self) -> bool {
-        self.get_storage_class() == StorageClass::Ia
+    pub fn get_storage_class_spec(&self) -> StorageClassSpec {
+        self.pending_ops.read().unwrap().storage_class_spec.clone()
     }
 
-    pub fn get_storage_class(&self) -> StorageClass {
-        self.pending_ops.read().unwrap().storage_class
+    #[cfg(feature = "testexport")]
+    pub fn storage_class_spec_equals(&self, spec: &StorageClassSpec) -> bool {
+        &self.pending_ops.read().unwrap().storage_class_spec == spec
     }
 
     pub fn data_all_persisted(&self) -> bool {
@@ -1393,6 +1430,38 @@ impl Shard {
     pub fn has_columnar_table(&self, table_id: i64) -> bool {
         let data = self.get_data();
         data.schema_file.is_some() && data.columnar_table_ids.contains(&table_id)
+    }
+
+    pub fn vector_index_ready(&self, table_id: i64, index_id: i64) -> bool {
+        let data = self.get_data();
+        let Some(schema_file) = data.schema_file.as_ref() else {
+            return false;
+        };
+        let Some(schema) = schema_file.get_table(table_id) else {
+            return false;
+        };
+        let vec_idx_def = schema
+            .vector_indexes
+            .iter()
+            .find(|idx| idx.index_id == index_id);
+        let Some(vec_idx_def) = vec_idx_def else {
+            return false;
+        };
+        let vec_idx = data
+            .vector_indexes
+            .get(table_id, index_id, vec_idx_def.col_id);
+        if vec_idx.is_some() {
+            return true;
+        }
+        // If the table already applied the columnar major compaction, but no
+        // columnar files contains the table or the columnar data is too small to
+        // build vector index, treat it as ready.
+        if data.columnar_table_ids.contains(&table_id)
+            && !self.need_build_vector_index(&data, table_id, vec_idx_def, 0)
+        {
+            return true;
+        }
+        false
     }
 
     pub fn has_unconverted_l0s(&self) -> bool {
@@ -1481,6 +1550,53 @@ impl Shard {
 
     pub(crate) fn set_outdated_schema_ver(&self, ver: i64) {
         self.outdated_schema_ver.store(ver, Ordering::Release);
+    }
+
+    pub fn set_last_transit_storage_class_instant_to_now(&self) {
+        let now = Instant::now_coarse();
+        self.last_transit_storage_class_instant_sec
+            .fetch_max(now.second(), Ordering::Relaxed);
+    }
+
+    fn last_transit_storage_class_elapsed(&self) -> Duration {
+        Instant::from_timespec_second_coarse(
+            self.last_transit_storage_class_instant_sec
+                .load(Ordering::Relaxed),
+        )
+        .saturating_elapsed()
+    }
+
+    pub fn should_try_storage_class_transition(&self) -> bool {
+        self.get_storage_class_spec().can_transit_to_other_sc()
+            && self.last_transit_storage_class_elapsed() > self.opt.ia.auto_ia_check_interval.0
+    }
+
+    pub fn try_transit_storage_class(&self) -> usize /* tables_transited_to_ia */ {
+        let spec = self.get_storage_class_spec();
+        if !spec.can_transit_to_other_sc() {
+            return 0;
+        }
+
+        let tag = self.tag();
+        let data = self.get_data();
+        let current_ts = TimeStamp::now().into_inner();
+
+        let mut transited_to_ia = 0;
+        for level in &data.cfs[WRITE_CF].levels {
+            for t in level.tables.as_ref() {
+                let Some(auto_file) = t.try_get_auto_ia_file() else {
+                    // Must be updating storage class spec.
+                    info!("{} try_transit_sc: skip, not auto IA file", tag);
+                    return transited_to_ia;
+                };
+
+                match auto_file.try_transit(current_ts) {
+                    TransitResult::NoChange => {}
+                    TransitResult::TransitedToIa => transited_to_ia += 1,
+                }
+            }
+        }
+        transited_to_ia
     }
 }
 
@@ -1646,7 +1762,7 @@ impl fmt::Debug for ShardData {
             .field("unloaded_tbls", &self.unloaded_tbls)
             .field("update_counter", &self.update_counter)
             .field("schema_version", &self.schema_version)
-            .field("schema_file", &self.schema_file)
+            .field("schema_file", &self.schema_file_id())
             .field("columnar_table_ids", &self.columnar_table_ids)
             .finish()
     }
@@ -1778,50 +1894,50 @@ impl ShardDataCore {
     }
 
     pub(crate) fn get_all_sst_files(&self) -> Vec<u64> {
-        let (mut files, async_files) = self.get_local_sst_files();
-        files.extend(async_files);
-        files.sort_unstable();
+        let (files, ia_files) = self.get_local_sst_files(false);
+        debug_assert!(ia_files.is_empty());
         files
     }
 
-    // return STANDARD ids, IA ids
-    pub(crate) fn get_local_sst_files(&self) -> (Vec<u64> /* files */, Vec<u64> /* async_files */) {
-        let mut files = Vec::new();
-        let mut async_files = Vec::new();
+    // Set `distinguish_ia` to true when need to distinguish local & ia files.
+    // Note: `local_files` & `ia_files` may have duplicated ids.
+    pub(crate) fn get_local_sst_files(
+        &self,
+        distinguish_ia: bool,
+    ) -> (
+        Vec<u64>, // local_files
+        Vec<u64>, // ia_files
+    ) {
+        let mut local_files = Vec::new();
+        let mut ia_files = Vec::new();
+
         for l0 in &self.l0_tbls {
-            files.push(l0.id());
+            local_files.push(l0.id());
         }
         for blob_tbl_id in self.blob_tbl_map.keys() {
-            files.push(*blob_tbl_id);
+            local_files.push(*blob_tbl_id);
         }
-        let mut is_sync: Option<bool> = None;
+
+        let shard_is_sync = self.is_sync();
         self.for_each_level(|cf, lh| {
-            if !ShardData::can_use_ia(cf, lh.level) {
-                for tbl in lh.tables.iter() {
-                    files.push(tbl.id())
-                }
-            } else {
-                for tbl in lh.tables.iter() {
-                    let is_sync = *is_sync.get_or_insert(tbl.is_sync());
-                    if is_sync {
-                        files.push(tbl.id());
-                    } else {
-                        async_files.push(tbl.id())
+            let cf_is_sync = shard_is_sync || !ShardData::can_use_ia(cf, lh.level);
+            for tbl in lh.tables.iter() {
+                debug_assert_eq!(tbl.is_sync(), cf_is_sync, "{}", tbl.id());
+                if !distinguish_ia || tbl.is_sync() {
+                    local_files.push(tbl.id())
+                } else {
+                    ia_files.push(tbl.id());
+                    if !tbl.is_storage_class_ia() {
+                        // Async tables with storage class not IA, must have local file.
+                        local_files.push(tbl.id());
                     }
-                    debug_assert_eq!(
-                        is_sync,
-                        tbl.is_sync(),
-                        "files {:?}, async_files {:?}",
-                        files,
-                        async_files
-                    );
                 }
             }
             false
         });
-        files.sort_unstable();
-        async_files.sort_unstable();
-        (files, async_files)
+        local_files.sort_unstable();
+        ia_files.sort_unstable();
+        (local_files, ia_files)
     }
 
     pub(crate) fn get_txn_chunks(&self) -> Vec<u64> {
@@ -1959,7 +2075,12 @@ impl ShardDataCore {
         stats
     }
 
-    pub(crate) fn get_level_stats(&self, cf: usize, level: &LevelHandler) -> LevelStatsLite {
+    pub(crate) fn get_level_stats(
+        &self,
+        cf: usize,
+        level: &LevelHandler,
+        sc_spec: &StorageClassSpec,
+    ) -> LevelStatsLite {
         let mut stats = LevelStatsLite::default();
         level.tables.iter().enumerate().for_each(|(i, tbl)| {
             if self.is_over_bound_table(level, i, tbl) {
@@ -1989,7 +2110,35 @@ impl ShardDataCore {
             }
             stats.max_ts = cmp::max(stats.max_ts, tbl.max_ts);
         });
+        if cf == WRITE_CF {
+            stats.ia_kv_size = self.calc_storage_class_stats_for_level(level, sc_spec, &stats);
+        }
         stats
+    }
+
+    fn calc_storage_class_stats_for_level(
+        &self,
+        level: &LevelHandler,
+        sc_spec: &StorageClassSpec,
+        stats: &LevelStatsLite,
+    ) -> u64 {
+        if sc_spec.must_be_ia() {
+            stats.kv_size
+        } else if sc_spec.can_be_ia() {
+            let mut ia_kv_size = 0;
+            level.tables.iter().enumerate().for_each(|(i, tbl)| {
+                if tbl.is_storage_class_ia() {
+                    if self.is_over_bound_table(level, i, tbl) {
+                        ia_kv_size += tbl.kv_size / 2;
+                    } else {
+                        ia_kv_size += tbl.kv_size;
+                    }
+                }
+            });
+            ia_kv_size
+        } else {
+            0
+        }
     }
 
     pub(crate) fn get_columnar_level_stats(&self, level: usize) -> LevelStatsLite {
@@ -2082,6 +2231,10 @@ impl ShardDataCore {
 
     pub fn prepend_keyspace_id(&self) -> Option<u32> {
         (self.range.keyspace_id > 0 && self.inner_key_off == 0).then_some(self.range.keyspace_id)
+    }
+
+    pub fn schema_file_id(&self) -> Option<u64> {
+        self.schema_file.as_ref().map(|x| x.get_file_id())
     }
 }
 

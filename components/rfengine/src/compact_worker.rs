@@ -4,8 +4,7 @@ use std::{
     borrow::Cow,
     cmp::min,
     collections::HashMap,
-    fmt::{Display, Formatter},
-    fs,
+    fmt, fs,
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     mem,
@@ -31,7 +30,7 @@ use rfenginepb::{
 use slog_global::*;
 use tikv_util::{
     backoff,
-    mpsc::{Receiver, Sender},
+    mpsc::{Receiver, SendError, Sender},
     sys::thread::StdThreadBuildWrapper,
     time::Instant,
     DFS_WORKER_THREAD_NAME,
@@ -55,6 +54,14 @@ const COMPACT_RETRY_TIMES: usize = 30;
 pub(crate) struct WorkerHandle {
     pub(crate) task_sender: Sender<CompactTask>,
     pub(crate) handle: Option<JoinHandle<()>>,
+}
+
+impl WorkerHandle {
+    pub(crate) fn try_send(&self, task: CompactTask) {
+        if let Err(SendError(t)) = self.task_sender.send(task) {
+            warn!("failed to send task {:?}", t);
+        }
+    }
 }
 
 pub(crate) struct CompactWorker {
@@ -89,19 +96,19 @@ impl CompactWorker {
         task_rx: Receiver<CompactTask>,
         manifest: Manifest,
         compacted_epoch: Arc<AtomicU32>,
-        lightweight_backup_cfg: Option<&LightweightBackupConfig>,
-        s3fs: Option<Arc<S3Fs>>,
+        lightweight_backup: Option<&(LightweightBackupConfig, Arc<S3Fs>)>,
         healthy: Healthy,
         sync_concurrency: usize,
     ) -> Self {
         // Create new thread for object storage worker if lightweight backup enabled.
-        let (rlog_cache, compress_type) = if let Some(config) = lightweight_backup_cfg {
+        let (rlog_cache, compress_type, s3fs) = if let Some((config, s3fs)) = lightweight_backup {
             (
                 RlogCache::new(config.rlog_cache_capacity, config.rlog_cache_size_threshold),
                 config.rlog_compression_type,
+                Some(s3fs.clone()),
             )
         } else {
-            (RlogCache::none(), CompressionType::NoCompression)
+            (RlogCache::none(), CompressionType::NoCompression, None)
         };
 
         Self {
@@ -782,6 +789,7 @@ pub(crate) fn wal_file_name(dir: &Path, epoch_id: u32) -> PathBuf {
     dir.join(format!("{}.wal", idx))
 }
 
+#[derive(Debug)]
 pub(crate) enum CompactTask {
     Compact { epoch_id: u32 },
     HeavyBackup(BackupTask),
@@ -800,19 +808,28 @@ pub struct BackupConfig {
     pub wal_epoch: u32,
     pub start_offset: u64,
     pub lightweight: bool,
+    pub backup_ts: Option<u64>,
+    pub backup_ts_wait_secs: Option<u64>,
+    pub backup_ts_ttl_secs: Option<u64>,
 }
 
-impl Display for BackupConfig {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "cluster_id {}, store_id {}, incremental {}, lightweight {} wal_epoch {}, start_offset {} ",
-            self.cluster_id,
-            self.store_id,
-            self.incremental,
-            self.lightweight,
-            self.wal_epoch,
-            self.start_offset,
+// Ref `BACKUP_TS_WAIT_TIMEOUT_DEFAULT` & `BACKUP_TS_TTL_DEFAULT` in
+// `native_br`.
+const BACKUP_TS_WAIT_SECS_DEFAULT: u64 = 30;
+const BACKUP_TS_TTL_SECS_DEFAULT: u64 = 60;
+
+impl BackupConfig {
+    pub fn backup_ts_wait_timeout(&self) -> Duration {
+        Duration::from_secs(
+            self.backup_ts_wait_secs
+                .unwrap_or(BACKUP_TS_WAIT_SECS_DEFAULT),
+        )
+    }
+
+    pub fn backup_ts_ttl(&self) -> Duration {
+        Duration::from_secs(
+            self.backup_ts_ttl_secs
+                .unwrap_or(BACKUP_TS_TTL_SECS_DEFAULT),
         )
     }
 }
@@ -822,6 +839,15 @@ pub struct BackupTask {
     pub callback: Box<dyn FnOnce(Result<StoreBackupMeta>) + Send>,
     pub(crate) file_off: u64,
     pub(crate) config: BackupConfig,
+}
+
+impl fmt::Debug for BackupTask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackupTask")
+            .field("file_off", &self.file_off)
+            .field("config", &self.config)
+            .finish()
+    }
 }
 
 impl BackupTask {
@@ -1029,7 +1055,6 @@ mod tests {
             manifest,
             AtomicU32::new(0).into(),
             None,
-            None,
             dfs_worker::Healthy::default(),
             1,
         );
@@ -1174,7 +1199,6 @@ mod tests {
             rx,
             manifest,
             AtomicU32::new(0).into(),
-            None,
             None,
             dfs_worker::Healthy::default(),
             1,

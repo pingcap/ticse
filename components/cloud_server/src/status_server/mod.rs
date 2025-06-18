@@ -19,6 +19,7 @@ use api_version::{api_v2::TXN_KEY_PREFIX, ApiV2};
 use async_stream::stream;
 use bytes::{Buf, BufMut, BytesMut};
 use collections::HashMap;
+use concurrency_manager::ConcurrencyManager;
 use flate2::{write::GzEncoder, Compression};
 use futures::{
     compat::Compat01As03,
@@ -108,6 +109,8 @@ static FAIL_POINTS_REQUEST_PATH: &str = "/fail";
 const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(600);
 const SERVER_TCP_KEEPALIVE: Duration = Duration::from_secs(120);
 
+const BACKUP_TS_WAIT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct LogLevelRequest {
@@ -143,6 +146,7 @@ pub struct StatusServer {
     security_config: Arc<SecurityConfig>,
     kvengine: kvengine::Engine,
     rfengine: rfengine::RfEngine,
+    concurrency_manager: ConcurrencyManager,
 }
 
 impl StatusServer {
@@ -153,6 +157,7 @@ impl StatusServer {
         router: RaftRouter,
         kvengine: kvengine::Engine,
         rfengine: rfengine::RfEngine,
+        concurrency_manager: ConcurrencyManager,
     ) -> Result<Self> {
         let thread_pool = Builder::new_multi_thread()
             .enable_all()
@@ -174,6 +179,7 @@ impl StatusServer {
             security_config,
             kvengine,
             rfengine,
+            concurrency_manager,
         })
     }
 
@@ -523,7 +529,7 @@ impl StatusServer {
         }
     }
 
-    // URI: /kvengine/columnar_status?keyspace_id=xxx&table_id=xxx
+    // URI: /kvengine/columnar_status?keyspace_id=xxx&table_id=xxx[&index_id=xxx]
     // Collect the columnar replica status of the table
     async fn collect_columnar_status(
         req: Request<Body>,
@@ -539,7 +545,15 @@ impl StatusServer {
             Ok(id) => id,
             Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
         };
-        let resp = engine.collect_columnar_status(keyspace_id, table_id);
+        let index_id = if query_pairs.contains_key("index_id") {
+            match i64::from_str(query_pairs.get("index_id").unwrap()) {
+                Ok(id) => Some(id),
+                Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
+            }
+        } else {
+            None
+        };
+        let resp = engine.collect_columnar_status(keyspace_id, table_id, index_id);
         let resp_json = serde_json::to_string_pretty(&resp).unwrap();
         Ok(Response::builder()
             .header(header::CONTENT_TYPE, "application/json")
@@ -623,6 +637,7 @@ impl StatusServer {
         }
         Ok(match engine.get_shard_with_ver(shard_id, shard_ver) {
             Ok(shard) => {
+                let start = Instant::now_coarse();
                 let snap_access = shard.new_snap_access();
                 let outer_ranges = vec![(shard.outer_start.clone(), shard.outer_end.clone())];
                 let start_ts = u64::from_str(query_pairs.get("start_ts").unwrap()).unwrap();
@@ -645,9 +660,18 @@ impl StatusServer {
                     false,
                     false,
                 );
+                let mem_data_len = mem_data.len();
+                let snap_data_len = snap_data.len();
                 delegate_resp.set_mem_table_data(mem_data);
                 delegate_resp.set_snapshot(snap_data);
                 let body = delegate_resp.write_to_bytes().unwrap();
+                debug!(
+                    "dump_kvengine_snapshot time: {:?}, mem_data_size: {:?}, snap_data_size: {:?}, total_size: {:?}",
+                    start.saturating_elapsed(),
+                    mem_data_len,
+                    snap_data_len,
+                    body.len()
+                );
                 make_ok_response(body)
             }
             Err(e) => make_response(StatusCode::NOT_FOUND, e.to_string()),
@@ -1353,6 +1377,8 @@ impl StatusServer {
     async fn backup_rfengine(
         req: Request<Body>,
         engine: rfengine::RfEngine,
+        kvengine: kvengine::Engine,
+        concurrency_manager: ConcurrencyManager,
         dfs_conf: DFSConfig,
     ) -> hyper::Result<Response<Body>> {
         let body = hyper::body::to_bytes(req.into_body()).await?;
@@ -1388,14 +1414,35 @@ impl StatusServer {
             ));
         }
 
+        let (wait_backup_ts_ok, wait_backup_ts_dur) =
+            if let Some(backup_ts) = backup_config.backup_ts {
+                concurrency_manager.update_max_ts(backup_ts.into());
+
+                concurrency_manager.replace_backup_ts(backup_ts.into());
+                let start_time = Instant::now_coarse();
+                let ok = concurrency_manager
+                    .wait_old_backup_ts_released(
+                        backup_ts.into(),
+                        backup_config.backup_ts_wait_timeout(),
+                        backup_config.backup_ts_ttl(),
+                        BACKUP_TS_WAIT_RETRY_INTERVAL,
+                    )
+                    .await;
+                (ok, Some(start_time.saturating_elapsed()))
+            } else {
+                (true, None)
+            };
+
         let s3fs = kvengine::dfs::S3Fs::new_from_config(dfs_conf);
         let (callback, future) = paired_future_callback();
         let task = rfengine::BackupTask::new(Box::new(s3fs), callback, backup_config);
         engine.backup(task);
         Ok(match future.await {
             Ok(resp) => match resp {
-                Ok(meta) => {
-                    info!("{}: backup finished", meta.store_id);
+                Ok(mut meta) => {
+                    info!("{}: backup finished", meta.store_id; "wait_backup_ts" => ?wait_backup_ts_dur);
+                    estimate_backup_size_by(&kvengine, meta.mut_keyspace_size());
+                    meta.set_has_missing_commit_record(!wait_backup_ts_ok);
                     Response::builder()
                         .body(Body::from(meta.write_to_bytes().unwrap()))
                         .unwrap()
@@ -1763,7 +1810,7 @@ impl StatusServer {
         };
 
         let (start, end) = match (hex::decode(&start), hex::decode(&end)) {
-            (Ok(start), Ok(end)) if end.is_empty() || start <= end => (start, end),
+            (Ok(start), Ok(end)) if end.is_empty() || start < end => (start, end),
             _ => {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
@@ -1878,6 +1925,7 @@ impl StatusServer {
         let router = self.router.clone();
         let engine = self.kvengine.clone();
         let rfengine = self.rfengine.clone();
+        let concurrency_manager = self.concurrency_manager.clone();
         // Start to serve.
         let server = builder.serve(make_service_fn(move |conn: &C| {
             let x509 = conn.get_x509();
@@ -1886,6 +1934,7 @@ impl StatusServer {
             let router = router.clone();
             let engine = engine.clone();
             let rfengine = rfengine.clone();
+            let concurrency_manager = concurrency_manager.clone();
             async move {
                 // Create a status service.
                 Ok::<_, hyper::Error>(service_fn(move |req: Request<Body>| {
@@ -1896,6 +1945,7 @@ impl StatusServer {
                     let router = router.clone();
                     let engine = engine.clone();
                     let rfengine = rfengine.clone();
+                    let concurrency_manager = concurrency_manager.clone();
                     tikv_util::init_task_local(async move {
                         let path = req.uri().path().to_owned();
                         let method = req.method().to_owned();
@@ -2022,7 +2072,7 @@ impl StatusServer {
                             }
                             (Method::POST, path) if path.starts_with("/rfengine/backup") => {
                                 let dfs_conf = cfg_controller.get_current().dfs.clone();
-                                let res = Self::backup_rfengine(req, rfengine, dfs_conf).await;
+                                let res = Self::backup_rfengine(req, rfengine, engine, concurrency_manager, dfs_conf).await;
                                 STATUS_REQ_HISTOGRAM_STATIC
                                     .rf_backup
                                     .observe(start.saturating_elapsed().as_secs_f64());
@@ -2425,6 +2475,16 @@ pub struct TruncateTsConfig {
     pub cluster_id: u64,
     pub ts: u64,
     pub range: Option<(Vec<u8>, Vec<u8>)>, // None means apply to all keyspaces.
+}
+
+fn estimate_backup_size_by(
+    engine: &kvengine::Engine,
+    result: &mut std::collections::HashMap<u32, rfenginepb::BackupSize>,
+) {
+    for shard in engine.shards() {
+        let size = result.entry(shard.keyspace_id).or_default();
+        size.size += shard.get_estimated_size();
+    }
 }
 
 fn tag_from_cs(engine: &kvengine::Engine, cs: &kvenginepb::ChangeSet) -> ShardTag {

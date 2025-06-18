@@ -14,7 +14,7 @@ use bytes::{Buf, Bytes};
 use kvenginepb as pb;
 use kvenginepb::{get_any_snap_from_changeset, SchemaMeta, TxnFileRef, VectorIndex};
 use protobuf::Message;
-use schema::schema::StorageClass;
+use schema::schema::StorageClassSpec;
 use slog_global::*;
 use util::TxnFileRefExt as _;
 
@@ -146,6 +146,44 @@ impl ShardMeta {
         }
     }
 
+    pub fn fix_table_meta_offset(&mut self, kv: &Engine) {
+        let tag = self.tag();
+        let mut to_fix_files: HashMap<&u64, &mut FileMeta> = self
+            .files
+            .iter_mut()
+            .filter(|(_, fm)| {
+                // Columnar files must have `table_meta_off` > 0.
+                fm.is_sst_file() && fm.can_use_ia() && fm.table_meta_off == 0
+            })
+            .collect();
+        if to_fix_files.is_empty() {
+            return;
+        }
+
+        info!("{} fix_table_meta_offset", tag; "files" => ?to_fix_files);
+        match kv.get_shard_with_ver(self.id, self.ver) {
+            Ok(shard) => {
+                let data = shard.get_data();
+                data.for_each_level(|_cf, lh| {
+                    for t in lh.tables.iter() {
+                        if let Some(fm) = to_fix_files.remove(&t.id()) {
+                            fm.table_meta_off = t.meta_offset();
+                        }
+                    }
+                    to_fix_files.is_empty()
+                });
+                if !to_fix_files.is_empty() {
+                    warn!("{} fix_table_meta_offset: failed to fix table meta offset", tag;
+                        "files" => ?to_fix_files);
+                }
+            }
+            Err(err) => {
+                warn!("{} fix_table_meta_offset: failed to get shard", tag;
+                    "err" => ?err, "files" => ?to_fix_files);
+            }
+        }
+    }
+
     pub fn tag(&self) -> ShardTag {
         ShardTag::new(self.engine_id, IdVer::new(self.id, self.ver))
     }
@@ -234,6 +272,12 @@ impl ShardMeta {
 
     pub fn set_property(&mut self, key: &str, value: &[u8]) {
         self.properties.set(key, value);
+    }
+
+    pub fn set_property_opt(&mut self, key: &str, value: Option<&[u8]>) {
+        if let Some(value) = value {
+            self.set_property(key, value);
+        }
     }
 
     pub fn set_property_bytes(&mut self, key: &str, value: Bytes) {
@@ -326,15 +370,7 @@ impl ShardMeta {
                         .marshal(),
                 );
             } else if cs.get_property_key() == STORAGE_CLASS_KEY {
-                let sc = StorageClass::unmarshal(Some(cs.get_property_value()));
-                // If the storage class of the cs is unspecified, do not set the storage class
-                // property to the shard meta.
-                if sc.is_specified() {
-                    self.properties
-                        .set(cs.get_property_key(), cs.get_property_value());
-                } else {
-                    self.properties.remove(cs.get_property_key());
-                }
+                self.apply_update_storage_class(cs);
             } else {
                 self.properties
                     .set(cs.get_property_key(), cs.get_property_value());
@@ -522,8 +558,8 @@ impl ShardMeta {
             }
         }
         if cs.get_property_key() == STORAGE_CLASS_KEY {
-            let sc = StorageClass::unmarshal(Some(&cs.property_value));
-            return self.get_storage_class() == sc;
+            let sc_spec = StorageClassSpec::unmarshal(Some(&cs.property_value));
+            return self.get_storage_class_spec() == sc_spec;
         }
         false
     }
@@ -917,6 +953,10 @@ impl ShardMeta {
                 meta.data_sequence = initial_seq;
                 meta.seq = initial_seq;
             }
+            if is_whole_keyspace_range(&meta.range.outer_start, &meta.range.outer_end) {
+                new_shards.push(meta);
+                continue;
+            }
             let (min_table_id, max_table_id) = get_table_id_from_data_bound(meta.data_bound());
             let columnar_table_ids: Vec<_> = old
                 .columnar_table_ids
@@ -929,12 +969,13 @@ impl ShardMeta {
             // avoid issue in unexpected corner case.
             meta.max_ts = self.max_ts;
             meta.schema = self.schema.clone();
-            if let Some(storage_class) = &old_storage_class {
-                meta.set_property(STORAGE_CLASS_KEY, storage_class);
-            }
+            meta.set_property_opt(STORAGE_CLASS_KEY, old_storage_class.as_deref());
             new_shards.push(meta);
         }
         for new_shard in &mut new_shards {
+            if is_whole_keyspace_range(&new_shard.range.outer_start, &new_shard.range.outer_end) {
+                continue;
+            }
             let new_shard_bound = new_shard.range.data_bound();
             for (fid, fm) in &old.files {
                 if new_shard_bound.overlap_bound(fm.data_bound()) {
@@ -1358,12 +1399,21 @@ impl ShardMeta {
         Some(snap)
     }
 
-    pub fn use_ia(&self) -> bool {
-        self.get_storage_class() == StorageClass::Ia
+    pub fn get_storage_class_spec(&self) -> StorageClassSpec {
+        StorageClassSpec::unmarshal(self.get_property(STORAGE_CLASS_KEY).as_deref())
     }
 
-    pub fn get_storage_class(&self) -> StorageClass {
-        StorageClass::unmarshal(self.get_property(STORAGE_CLASS_KEY).as_deref())
+    fn apply_update_storage_class(&self, cs: &pb::ChangeSet) {
+        debug_assert_eq!(cs.get_property_key(), STORAGE_CLASS_KEY);
+        let sc_spec = StorageClassSpec::unmarshal(Some(cs.get_property_value()));
+        if sc_spec.is_specified() {
+            debug!("{} set storage class spec", self.tag(); "spec" => ?sc_spec);
+            self.properties
+                .set(cs.get_property_key(), cs.get_property_value());
+        } else {
+            debug!("{} clear storage class spec", self.tag());
+            self.properties.remove(cs.get_property_key());
+        }
     }
 }
 
@@ -1441,14 +1491,7 @@ impl FileMeta {
         match self.file_type {
             FileType::Sst if (self.cf as usize == WRITE_CF && self.level > 0) => true,
             FileType::Columnar => true,
-            _ => false,
-        }
-    }
-
-    pub fn use_ia(&self, shard_use_ia: bool) -> bool {
-        match self.file_type {
-            FileType::Sst => shard_use_ia && (self.cf as usize == WRITE_CF && self.level > 0),
-            FileType::Columnar => true,
+            FileType::VectorIndex => true,
             _ => false,
         }
     }
@@ -1513,7 +1556,7 @@ impl FileMeta {
             vec_idx_file.get_smallest(),
             vec_idx_file.get_biggest(),
             0,
-            0,
+            vec_idx_file.get_meta_offset(),
         )
     }
 

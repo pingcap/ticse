@@ -28,8 +28,8 @@ use kvengine::{
     ia::util::IaConfig,
     limiter::StoreLimiter,
     table::{BoundedDataSet, DataBound, InnerKey},
-    IdAllocator, IdVer, LoadTableFilterFn, ShardMeta, ShardRange, ShardStats, ShardTag,
-    ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY,
+    FilePrepareType, IdAllocator, IdVer, LoadTableFilterFn, ShardMeta, ShardRange, ShardStats,
+    ShardTag, ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY,
 };
 use kvenginepb as pb;
 use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
@@ -70,7 +70,7 @@ use crate::{
     lock::LockResolver,
     restore::RestoreConfig,
     step,
-    tiflash::remove_tiflash_replia_of_keyspace,
+    tiflash::remove_tiflash_replica_of_keyspace,
 };
 
 const WORKING_PATH_PREFIX: &str = "keyspace-restore";
@@ -139,7 +139,7 @@ pub fn restore_keyspace_with_cfg(
     keyspace_name: &str,
     target_keyspace_name: &str,
     backup_name: &str,
-    working_path: Option<&str>,
+    working_path: Option<PathBuf>,
     s3fs: Arc<S3Fs>,
     pd_client: Arc<dyn PdClient>,
     runtime: &Runtime,
@@ -147,7 +147,7 @@ pub fn restore_keyspace_with_cfg(
     reporter: Arc<dyn ReportRestoreStepTrait>,
 ) -> Result<RestoredKeyspace> {
     let mut pd_control = PdControl::new(config.pd.clone(), pd_client.get_security_mgr())?;
-    pd_control.set_retry_timeout(config.timeout_pd_control.0);
+    pd_control.set_timeout(config.timeout_pd_control.0);
     let keyspace_id = {
         let keyspace = runtime.block_on(pd_control.get_keyspace_by_name(keyspace_name))?;
         assert_eq!(keyspace_name, keyspace.name);
@@ -166,7 +166,7 @@ pub fn restore_keyspace_with_cfg(
         target_id
     } else {
         reporter.report_step(RestoreStep::RemoveTiFlashReplicas);
-        if let Err(e) = runtime.block_on(remove_tiflash_replia_of_keyspace(
+        if let Err(e) = runtime.block_on(remove_tiflash_replica_of_keyspace(
             keyspace_id,
             &pd_control,
             pd_client.clone(),
@@ -196,7 +196,7 @@ pub fn restore_keyspace(
     keyspace_id: u32,
     target_keyspace_id: u32,
     backup_name: &str,
-    working_path: Option<&str>,
+    working_path: Option<PathBuf>,
     s3fs: Arc<S3Fs>,
     config: RestoreConfig,
     pd_client: Arc<dyn PdClient>,
@@ -218,12 +218,14 @@ pub fn restore_keyspace(
         return Err(Error::RestoreWithDefaultKeyspace);
     }
 
-    let working_dir = match working_path {
-        Some(p) => TempDir::new_in(p, WORKING_PATH_PREFIX),
-        None => TempDir::new(WORKING_PATH_PREFIX),
-    }
-    .unwrap();
-    let working_path = working_dir.path().to_path_buf();
+    let (working_path, _guard) = match working_path {
+        Some(path) => (path, None),
+        None => {
+            let temp_dir = box_try!(TempDir::new(WORKING_PATH_PREFIX));
+            let path = temp_dir.path().to_path_buf();
+            (path, Some(temp_dir))
+        }
+    };
 
     let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
     let (target_keyspace_start, target_keyspace_end) =
@@ -728,36 +730,24 @@ impl BackupCluster {
             }
         };
         let mut raft_engines: HashMap<u64, RfEngine> = Default::default();
+        let mut errors = vec![];
         let mut cluster_tolerated_err = 0;
         let mut recv_restore_rfengine =
-            |result_rx: &mpsc::Receiver<Result<(u64, TikvConfig, RfEngine)>>| -> Result<()> {
+            |result_rx: &mpsc::Receiver<Result<(u64, TikvConfig, RfEngine)>>| {
                 // We can tolerate one store failure for lightweight restoration during fetch
                 // latest wal chunk from store.
                 match result_rx.recv().unwrap() {
-                    Err(err) if is_error_can_tolerate(&err) => {
-                        if tolerate_err == 0 {
-                            return Err(err);
-                        }
-                        warn!(
-                            "Keyspace {} setup raft engine failed, tolerate it: {:?}",
-                            cluster.tag(),
-                            err
-                        );
-                        tolerate_err -= 1;
-                        cluster_tolerated_err += 1;
-                    }
-                    Err(err) => return Err(err),
+                    Err(err) => errors.push(err),
                     Ok((store_id, store_config, rf_engine)) => {
                         store_configs.insert(store_id, store_config);
                         raft_engines.insert(store_id, rf_engine);
-                        tikv_util::info!(
+                        info!(
                             "Keyspace {} setup raft engine for store {} done",
                             cluster.tag(),
                             store_id
                         );
                     }
                 }
-                Ok(())
             };
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(cluster_meta.stores.len());
         let mut msg_count = 0;
@@ -803,12 +793,31 @@ impl BackupCluster {
             if msg_count < restore_conf.store_concurrency {
                 msg_count += 1;
             } else {
-                recv_restore_rfengine(&result_rx)?;
+                // Do NOT return on error to avoid thread leaky.
+                recv_restore_rfengine(&result_rx);
             }
         }
         for _ in 0..msg_count {
-            recv_restore_rfengine(&result_rx)?;
+            recv_restore_rfengine(&result_rx);
         }
+
+        for err in errors {
+            if is_error_can_tolerate(&err) {
+                if tolerate_err == 0 {
+                    return Err(err);
+                }
+                warn!(
+                    "Keyspace {} setup raft engine failed, tolerate it: {:?}",
+                    cluster.tag(),
+                    err
+                );
+                tolerate_err -= 1;
+                cluster_tolerated_err += 1;
+            } else {
+                return Err(err);
+            }
+        }
+
         cluster.raft_engines = raft_engines;
         cluster.store_configs = store_configs;
         cluster.tolerated_err = cluster_tolerated_err;
@@ -862,7 +871,7 @@ impl BackupCluster {
         )
         .map_err(|x| Error::RfEngine(x))?;
 
-        let rf_engine = TikvServer::init_raft_engine(conf)?;
+        let rf_engine = TikvServer::init_raft_engine(conf, None)?;
 
         // When archiving, the dfs should have complete wal chunks.
         let complete_wal_chunks = archiving;
@@ -893,7 +902,7 @@ impl BackupCluster {
             Path::new(&conf.raft_store.raftdb_path),
             None, // TODO: pass `Some(keyspace_id)` in.
         );
-        let rf_engine = TikvServer::init_raft_engine(conf)?;
+        let rf_engine = TikvServer::init_raft_engine(conf, None)?;
         Ok(rf_engine)
     }
 
@@ -1071,6 +1080,7 @@ impl BackupCluster {
     }
 
     fn collect_keyspace_shards(
+        tag: &str,
         store_id: u64,
         rf: &RfEngine,
         keyspace_start: &[u8],
@@ -1078,6 +1088,7 @@ impl BackupCluster {
     ) -> Result<Vec<BackupShard>> {
         let region_peers = rf.get_region_peer_map();
         let mut prefix_shards = vec![];
+        let mut no_meta_peers = vec![];
         for (region_id, peer_id) in region_peers {
             if region_id == 0 {
                 continue;
@@ -1085,10 +1096,13 @@ impl BackupCluster {
             let meta = match load_rf_engine_meta(rf, peer_id) {
                 Some(meta) => meta,
                 None => {
-                    warn!(
+                    debug!(
                         "region {} peer {} has no rf_engine meta",
                         region_id, peer_id
                     );
+                    if no_meta_peers.len() < 5 {
+                        no_meta_peers.push((region_id, peer_id));
+                    }
                     continue;
                 }
             };
@@ -1100,6 +1114,12 @@ impl BackupCluster {
                 debug!("{} collect_keyspace_shards", shard.tag(); "inner_key_off" => shard.inner_key_off());
                 prefix_shards.push(shard);
             }
+        }
+        if !no_meta_peers.is_empty() {
+            warn!(
+                "{} collect_keyspace_shards: peers has no meta: {:?}",
+                tag, no_meta_peers
+            );
         }
         Ok(prefix_shards)
     }
@@ -1185,6 +1205,7 @@ impl BackupCluster {
     }
 
     fn load_shards(&mut self) -> Result<()> {
+        let tag = self.tag();
         // Will need to retry when `get_leader_shards_and_preprocess` produce new shards
         // after preprocess.
         let mut leader_shards = HashMap::new();
@@ -1197,6 +1218,7 @@ impl BackupCluster {
                     Self::collect_full_shards(store_id, rf_engine)?
                 } else {
                     Self::collect_keyspace_shards(
+                        tag,
                         store_id,
                         rf_engine,
                         &self.keyspace_start,
@@ -2366,7 +2388,7 @@ impl MetaApplier {
                 }
             };
             match msg {
-                StoreMsg::GenerateEngineChangeSet(mut cs) => {
+                StoreMsg::GenerateEngineChangeSet(mut cs, _) => {
                     let tag =
                         ShardTag::new(self.engine.get_engine_id(), IdVer::from_change_set(&cs));
                     let engine_shard = self.engine.get_shard(cs.shard_id).unwrap();
@@ -2407,7 +2429,7 @@ impl MetaApplier {
                         .prepare_change_set(
                             cs,
                             false,
-                            false,
+                            FilePrepareType::Local,
                             None,
                             None,
                             self.encryption_key.clone(),
@@ -2711,6 +2733,7 @@ struct PeerPreprocessor {
     raft_hard_state: eraftpb::HardState,
     raft_state: RaftState,
     pending_merge_state: Option<MergeState>,
+    want_rollback_merge_peers: HashSet<u64>,
     learner_skip_idx: u64,
     encryption_key: Option<EncryptionKey>,
 }
@@ -2756,6 +2779,7 @@ impl PeerPreprocessor {
             raft_hard_state: shard.raft_state.get_hard_state(),
             raft_state: shard.raft_state,
             pending_merge_state: merge_state,
+            want_rollback_merge_peers: HashSet::default(),
             learner_skip_idx: 0,
             encryption_key: None,
         }
@@ -2773,6 +2797,7 @@ impl PeerPreprocessor {
             raft_hard_state: self.raft_hard_state.clone(),
             raft_state: &mut self.raft_state,
             pending_merge_state: &mut self.pending_merge_state,
+            want_rollback_merge_peers: &mut self.want_rollback_merge_peers,
             learner_skip_idx: &mut self.learner_skip_idx,
             encryption_key: &mut self.encryption_key,
         }

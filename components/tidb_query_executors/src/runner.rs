@@ -175,10 +175,8 @@ impl BatchExecutorsRunner<()> {
 }
 
 #[inline]
-fn is_arrow_encodable(schema: &[FieldType]) -> bool {
-    schema
-        .iter()
-        .all(|schema| EvalType::try_from(schema.as_accessor().tp()).is_ok())
+fn is_arrow_encodable<'a>(mut schema: impl Iterator<Item = &'a FieldType>) -> bool {
+    schema.all(|schema| EvalType::try_from(schema.as_accessor().tp()).is_ok())
 }
 
 #[allow(clippy::explicit_counter_loop)]
@@ -187,7 +185,6 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     storage: S,
     ranges: Vec<KeyRange>,
     config: Arc<EvalConfig>,
-    is_scanned_range_aware: bool,
     snap: Option<kvengine::SnapAccess>,
 ) -> Result<Box<dyn BatchExecutor<StorageStats = S::Statistics>>> {
     let mut executor_descriptors = executor_descriptors.into_iter();
@@ -213,7 +210,6 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     config.clone(),
                     table_scan,
                     ranges,
-                    is_scanned_range_aware,
                     snap,
                 )?
                 .collect_summary(summary_slot_index),
@@ -234,7 +230,6 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     primary_column_ids_len,
                     descriptor.get_desc(),
                     descriptor.get_unique(),
-                    is_scanned_range_aware,
                 )?
                 .collect_summary(summary_slot_index),
             )
@@ -428,7 +423,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         storage: S,
         deadline: Deadline,
         stream_row_limit: usize,
-        is_streaming: bool,
         paging_size: Option<u64>,
         quota_limiter: Arc<QuotaLimiter>,
         snap: Option<kvengine::SnapAccess>,
@@ -444,17 +438,8 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             storage,
             ranges,
             config.clone(),
-            is_streaming || paging_size.is_some(), /* For streaming and paging request,
-                                                    * executors will continue scan from range
-                                                    * end where last scan is finished */
             snap,
         )?;
-
-        let encode_type = if !is_arrow_encodable(out_most_executor.schema()) {
-            EncodeType::TypeDefault
-        } else {
-            req.get_encode_type()
-        };
 
         // Check output offsets
         let output_offsets = req.take_output_offsets();
@@ -468,6 +453,16 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                 ));
             }
         }
+
+        // Only check output schema field types
+        let new_schema = output_offsets
+            .iter()
+            .map(|&i| &out_most_executor.schema()[i as usize]);
+        let encode_type = if !is_arrow_encodable(new_schema) {
+            EncodeType::TypeDefault
+        } else {
+            req.get_encode_type()
+        };
 
         let exec_stats = ExecuteStats::new(executors_len);
 

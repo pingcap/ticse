@@ -18,7 +18,9 @@ use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::MasterKey;
 pub use error::{Error, Result};
 use file_system::{IoRateLimitMode, IoRateLimiter};
-use kvengine::{dfs::S3Fs, limiter::StoreLimiter, MetaIterator, Shard, ShardMeta, TERM_KEY};
+use kvengine::{
+    dfs::S3Fs, ia::util::IaConfig, limiter::StoreLimiter, MetaIterator, Shard, ShardMeta, TERM_KEY,
+};
 use kvenginepb::ChangeSet;
 use kvproto::{
     metapb,
@@ -50,7 +52,7 @@ use security::SecurityConfig;
 use serde_derive::{Deserialize, Serialize};
 use tikv::config::TikvConfig;
 use tikv_util::{
-    config::{ReadableDuration, ReadableSize},
+    config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     info, mpsc, warn,
 };
 
@@ -76,6 +78,7 @@ pub struct MergedEngineConfig {
     pub timeout_fetch_wal: ReadableDuration,
     pub merged_store_id: u64,
     pub mem_table_size: ReadableSize,
+    pub force_ia: bool,
 }
 
 impl Default for MergedEngineConfig {
@@ -85,6 +88,7 @@ impl Default for MergedEngineConfig {
             timeout_fetch_wal: ReadableDuration::secs(30),
             merged_store_id: 1024,
             mem_table_size: ReadableSize::mb(128),
+            force_ia: true,
         }
     }
 }
@@ -159,13 +163,13 @@ impl MetaIterator for EmptyMetaIterator {
 }
 
 pub struct MergedEngine {
-    ctx: MergedEngineContext,
+    pub ctx: MergedEngineContext,
     manifest: Manifest,
     region_progresses: HashMap<u64, RegionProgress>,
     updated_regions: HashSet<u64>,
     raft: RfEngine,
-    kv: kvengine::Engine,
-    recover_handler: RecoverHandler,
+    pub kv: kvengine::Engine,
+    pub recover_handler: RecoverHandler,
     preprocessors: HashMap<u64, Preprocessor>,
     appliers: HashMap<u64, Applier>,
     peer_receiver: mpsc::Receiver<(u64, Box<PeerMsg>)>,
@@ -225,12 +229,14 @@ impl MergedEngine {
             recover_handler.clone(),
         )
         .unwrap();
-        Self::load_shards(
-            &ctx,
-            &kv,
-            recover_handler.clone(),
-            manifest.keyspace_ids.clone(),
-        )?;
+        tikv_util::init_task_local_sync(|| {
+            Self::load_shards(
+                &ctx,
+                &kv,
+                recover_handler.clone(),
+                &manifest.keyspace_states,
+            )
+        })?;
 
         let (store_sender, store_receiver) = mpsc::unbounded();
         let (peer_sender, peer_receiver) = mpsc::unbounded();
@@ -251,38 +257,43 @@ impl MergedEngine {
         })
     }
 
-    pub fn load_keyspaces(&mut self, keyspace_ids: Vec<u32>) -> Result<()> {
-        let mut new_keyspaces = HashSet::new();
-        for keyspace_id in keyspace_ids {
-            if self.manifest.add_keyspace_id(keyspace_id) {
-                new_keyspaces.insert(keyspace_id);
-            }
+    pub fn set_keyspace_states(&mut self, keyspace_id: u32, states: Bytes) -> Result<()> {
+        let old = self
+            .manifest
+            .set_keyspace_states(keyspace_id, states.clone());
+        if old == Some(states.clone()) {
+            return Ok(()); // no change
         }
-        info!("load keyspaces {:?}", new_keyspaces);
-        self.manifest.persist()?;
-        Self::load_shards(
-            &self.ctx,
-            &self.kv,
-            self.recover_handler.clone(),
-            new_keyspaces,
-        )
+        self.manifest.persist()
+    }
+
+    pub fn remove_keyspace(&mut self, keyspace_id: u32) {
+        self.manifest.keyspace_states.remove(&keyspace_id);
+    }
+
+    pub fn get_keyspaces(&self) -> Vec<u32> {
+        self.manifest.keyspace_states.keys().cloned().collect()
+    }
+
+    pub fn get_keyspace_states(&self, keyspace_id: u32) -> Option<Bytes> {
+        self.manifest.keyspace_states.get(&keyspace_id).cloned()
     }
 
     pub fn get_router(&self) -> RaftRouter {
         self.router.clone()
     }
 
-    fn load_shards(
+    pub fn load_shards(
         ctx: &MergedEngineContext,
         kv: &kvengine::Engine,
         mut recoverer: RecoverHandler,
-        keyspace_ids: HashSet<u32>,
+        keyspace_states: &HashMap<u32, Bytes>,
     ) -> Result<()> {
         let engine_id = ctx.config.merged_store_id;
         let mut metas = HashMap::new();
         recoverer.iterate(|cs| {
             let meta = ShardMeta::new(engine_id, &cs);
-            if keyspace_ids.contains(&meta.range.keyspace_id) {
+            if keyspace_states.contains_key(&meta.range.keyspace_id) {
                 info!("load keyspace insert cs {:?}", cs);
                 metas.insert(meta.id, meta);
             }
@@ -473,12 +484,7 @@ impl MergedEngine {
         )?;
         let raft_db_path = Path::new(&store_config.raft_store.raftdb_path);
         let data_dir = Path::new(&store_config.storage.data_dir);
-        let rf_engine = RfEngine::open(
-            raft_db_path,
-            &store_config.rfengine,
-            Some(data_dir),
-            Some(store_config.dfs.clone()),
-        )?;
+        let rf_engine = RfEngine::open(raft_db_path, &store_config.rfengine, Some(data_dir), None)?;
         let ctx = ReplayWalLogsContext {
             pd_client: ctx.pd.clone(),
             dfs: ctx.fs.clone(),
@@ -486,7 +492,7 @@ impl MergedEngine {
             cluster_backup: backup_meta,
             rf_engine: &rf_engine,
             complete_wal_chunks: false,
-            full_restore: true,
+            full_restore: false,
             fetch_wal_timeout: ctx.config.timeout_fetch_wal.0,
         };
         let tag = &format!("merged_{}", store_id);
@@ -507,6 +513,15 @@ impl MergedEngine {
         kv_opts.max_mem_table_size = ctx.config.mem_table_size.0;
         kv_opts.max_block_cache_size = ctx.config.block_cache_size.0 as i64;
         kv_opts.for_restore = true;
+        if ctx.config.force_ia {
+            kv_opts.ia = IaConfig {
+                mem_cap: AbsoluteOrPercentSize::Percent(10.0),
+                disk_cap: AbsoluteOrPercentSize::Percent(60.0),
+                dynamic_capacity: false,
+                force_ia: true,
+                ..Default::default()
+            };
+        }
         let kv_conf = kvengine::KvEngineConfig::default();
         let opts = Arc::new(kv_opts);
         let id_allocator = Arc::new(PdIdAllocator::new(ctx.pd.clone()));
@@ -544,6 +559,18 @@ impl MergedEngine {
 
     pub fn get_store_progress(&self, store_id: u64) -> Option<StoreProgress> {
         self.manifest.store_progresses.get(&store_id).cloned()
+    }
+
+    pub fn get_or_insert_store_progress(&mut self, store_id: u64) -> StoreProgress {
+        *self
+            .manifest
+            .store_progresses
+            .entry(store_id)
+            .or_insert_with(|| StoreProgress {
+                store_id,
+                epoch: 1,
+                offset: 0,
+            })
     }
 
     pub fn get_keyspace_regions(&self, keyspace_id: u32) -> Vec<u64> {
@@ -589,6 +616,9 @@ impl MergedEngine {
         for mut origin_wb in origin_batches {
             let region_peer_map = origin_wb.get_region_peer_map();
             for (&region_id, &peer_id) in &region_peer_map {
+                if region_id == 0 {
+                    continue;
+                }
                 let progress = self.region_progresses.entry(region_id).or_insert_with(|| {
                     let bin = origin_wb
                         .get_latest_state(peer_id, region_id, REGION_META_KEY_PREFIX)
@@ -710,6 +740,7 @@ impl MergedEngine {
         destroyed_regions: &mut HashSet<u64>,
         prepared_msgs: &mut HashMap<u64, Vec<(u64, Box<PeerMsg>)>>,
     ) -> Result<()> {
+        info!("sync merged for regions {:?}", updated_regions);
         let mut update_queue = VecDeque::from(updated_regions.to_vec());
         let merged_store_id = self.ctx.config.merged_store_id;
         let mut merged_wb = rfengine::WriteBatch::new();
@@ -720,11 +751,13 @@ impl MergedEngine {
             let low = progress.synced_index.max(RAFT_INIT_LOG_INDEX) + 1;
             let high: u64 = progress.commit_index + 1;
             if low >= high {
+                finished_regions.insert(updated_region);
                 continue;
             }
             if self.raft.get_truncated_index(updated_region).is_none() {
                 // region is newly inserted, should process parent first.
                 update_queue.push_back(updated_region);
+                info!("newly inserted region {}", updated_region);
                 continue;
             }
             let preprocessor = self.preprocessors.entry(updated_region).or_insert_with(|| {
@@ -800,8 +833,6 @@ impl MergedEngine {
                             source.shard_id,
                             TRUNCATE_ALL_INDEX,
                         );
-                        // the source must have been applied already, we can remove it now.
-                        self.kv.remove_shard(source.shard_id);
                     }
                 }
                 entries.push(entry);
@@ -880,7 +911,9 @@ impl MergedEngine {
             prepared_msgs.entry(id).or_default().push((id, peer_msg));
         }
         for (region_id, msgs) in prepared_msgs {
-            let applier = self.appliers.get_mut(&region_id).unwrap();
+            let Some(applier) = self.appliers.get_mut(&region_id) else {
+                continue;
+            };
             Self::apply_prepared_msgs(ctx, applier, msgs, apply_ctx);
         }
     }

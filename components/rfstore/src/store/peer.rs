@@ -15,8 +15,8 @@ use collections::{HashMap, HashSet};
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
-    get_shard_property, set_shard_property, util::PropertiesHelper, ShardMeta, ENCRYPTION_KEY,
-    STORAGE_CLASS_KEY,
+    get_shard_property, set_shard_property, util::PropertiesHelper, FilePrepareType, ShardMeta,
+    ENCRYPTION_KEY, STORAGE_CLASS_KEY,
 };
 use kvproto::{
     disk_usage::DiskUsage,
@@ -1458,10 +1458,11 @@ impl Peer {
             bucket_meta.version = self.bucket_version;
             bucket_meta.incr_version(self.term());
             info!(
-                "{} update buckets version {}, keys {}",
+                "{} update buckets version {}, keys {}, estimated_size {}",
                 self.tag(),
                 bucket_meta.version,
-                bucket_meta.keys.len()
+                bucket_meta.keys.len(),
+                estimated_size
             );
             let stats = new_bucket_write_stats(&bucket_meta);
             let bucket_stat = BucketStat::new(Arc::new(bucket_meta), stats);
@@ -1681,7 +1682,7 @@ impl Peer {
                 cs: change_set,
                 encryption_key: self.encryption_key.clone(),
                 reload_snap: None,
-                shard_use_ia: false, // reset by snapshot
+                prepare_type: FilePrepareType::Local, // reset by snapshot
             });
         }
     }
@@ -1960,7 +1961,7 @@ impl<'a> PreprocessRef<'a> {
             } else {
                 None
             };
-        let shard_use_ia = shard_meta.use_ia();
+        let prepare_type = FilePrepareType::from_shard_meta(shard_meta);
         ctx.raft_wb.set_state(
             peer_id,
             region_id,
@@ -1976,7 +1977,7 @@ impl<'a> PreprocessRef<'a> {
             cs,
             encryption_key: self.encryption_key.clone(),
             reload_snap,
-            shard_use_ia,
+            prepare_type,
         });
         Ok(())
     }
@@ -2291,6 +2292,8 @@ impl<'a> PreprocessRef<'a> {
                 commit
             );
         }
+        self.clear_merge_in_mem_data();
+
         let mut region = self.get_preprocessed_region().clone();
         let version = region.get_region_epoch().get_version();
         // Update version to avoid duplicated rollback requests.
@@ -2345,16 +2348,16 @@ impl<'a> PreprocessRef<'a> {
 
         // Get storage class after `new_meta.commit_merge`. As storage class would be
         // changed in there.
-        let source_sc = source_meta.get_storage_class();
-        let target_sc = new_meta.get_storage_class();
-        if source_sc != target_sc {
+        let source_sc_spec = source_meta.get_storage_class_spec();
+        let target_sc_spec = new_meta.get_storage_class_spec();
+        if source_sc_spec != target_sc_spec {
             set_shard_property(
                 STORAGE_CLASS_KEY,
                 source.mut_snapshot().mut_properties(),
-                target_sc.marshal(),
+                target_sc_spec.marshal(),
             );
             warn!("{} preprocess commit merge: storage class mismatch", self.tag();
-                "source_sc" => ?source_sc, "target_sc" => ?target_sc, "source" => ?source);
+                "source_spec" => ?source_sc_spec, "target_spec" => ?target_sc_spec, "source" => ?source);
         }
 
         let apply_msg = ApplyMsg::PrepareCommitMerge {
@@ -3720,6 +3723,7 @@ impl Peer {
         }
     }
 
+    // Keep consistent with PreprocessRef::clear_merge_in_mem_data.
     pub(crate) fn clear_merge_in_mem_data(&mut self) {
         if self.pending_merge_state.is_some() {
             self.pending_merge_state = None;
@@ -3961,6 +3965,7 @@ pub struct PreprocessRef<'a> {
     pub last_committed_split_idx: &'a mut u64,
     pub pending_truncate: &'a mut Option<(u64 /* term */, u64 /* index */)>,
     pub pending_merge_state: &'a mut Option<MergeState>,
+    pub want_rollback_merge_peers: &'a mut HashSet<u64>,
     pub learner_skip_idx: &'a mut u64,
 
     pub encryption_key: &'a mut Option<EncryptionKey>,
@@ -3975,6 +3980,7 @@ impl<'a> PreprocessRef<'a> {
             last_committed_split_idx,
             pending_truncate,
             pending_merge_state,
+            want_rollback_merge_peers,
             preprocessed_index,
             learner_skip_idx,
             encryption_key,
@@ -3983,6 +3989,7 @@ impl<'a> PreprocessRef<'a> {
             &mut peer.last_committed_split_idx,
             &mut peer.pending_truncate,
             &mut peer.pending_merge_state,
+            &mut peer.want_rollback_merge_peers,
             &mut peer.preprocessed_index,
             &mut peer.learner_skip_idx,
             &mut peer.encryption_key,
@@ -4007,6 +4014,7 @@ impl<'a> PreprocessRef<'a> {
             last_committed_split_idx,
             pending_truncate,
             pending_merge_state,
+            want_rollback_merge_peers,
             learner_skip_idx,
             encryption_key,
         }
@@ -4055,6 +4063,12 @@ impl<'a> PreprocessRef<'a> {
             self.shard_meta(),
             self.raft_state,
         );
+    }
+
+    // Keep consistent with Peer::clear_merge_in_mem_data.
+    fn clear_merge_in_mem_data(&mut self) {
+        *self.pending_merge_state = None;
+        self.want_rollback_merge_peers.clear();
     }
 }
 

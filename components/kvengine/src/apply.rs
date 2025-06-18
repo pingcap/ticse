@@ -11,7 +11,7 @@ use std::{
 use bytes::Buf;
 use cloud_encryption::EncryptionKey;
 use kvenginepb as pb;
-use schema::schema::StorageClass;
+use schema::schema::StorageClassSpec;
 
 use crate::{
     context::PrepareType,
@@ -22,7 +22,7 @@ use crate::{
         columnar::{ColumnarFile, ColumnarLevels, SchemaFile},
         file::File,
         sstable::{BlockCache, L0Table, SsTable},
-        vector_index::{VectorIndexFile, VectorIndexes},
+        vector_index::{VectorIndexCache, VectorIndexFile, VectorIndexes},
         BoundedDataSet, TxnFile,
     },
     *,
@@ -105,6 +105,7 @@ impl ChangeSet {
         file: Arc<dyn File>,
         meta: &FileMeta,
         cache: BlockCache,
+        vector_index_cache: Option<VectorIndexCache>, // For vector index file.
         encryption_key: Option<EncryptionKey>,
     ) -> Result<()> {
         match meta.file_type {
@@ -128,7 +129,7 @@ impl ChangeSet {
                 self.schema_file = Some(SchemaFile::open(file)?);
             }
             FileType::VectorIndex => {
-                let file = VectorIndexFile::new(file)?;
+                let file = VectorIndexFile::new(file, meta.table_meta_off, vector_index_cache)?;
                 self.vec_index_files.insert(id, file);
             }
             file_type => unreachable!("unexpected file type {:?}", file_type),
@@ -143,6 +144,10 @@ impl ChangeSet {
     #[inline]
     pub fn get_schema_file(&self) -> Option<SchemaFile> {
         self.schema_file.clone()
+    }
+
+    pub fn get_schema_file_id(&self) -> Option<u64> {
+        self.schema_file.as_ref().map(|x| x.get_file_id())
     }
 
     pub fn get_schema_version(&self) -> i64 {
@@ -355,9 +360,8 @@ impl EngineCore {
             self.apply_update_schema_meta(&shard, cs);
         } else if cs.get_clear_columnar() {
             self.apply_clear_columnar(&shard);
-        }
-        if !cs.get_property_key().is_empty() && cs.get_property_key() == STORAGE_CLASS_KEY {
-            self.apply_update_storage_class(&shard, cs)
+        } else if cs.get_property_key() == STORAGE_CLASS_KEY {
+            self.apply_update_storage_class(&shard, cs);
         }
         debug!("{} finished applying change set: {:?}", shard.tag(), cs);
 
@@ -850,16 +854,21 @@ impl EngineCore {
         if !shard.is_active() {
             return;
         }
+        let shard_use_ia = shard.get_storage_class_spec().can_be_ia();
         for (id, _cover) in del_files {
-            self.set_local_file_mtime(id);
+            self.set_local_file_mtime(id, shard_use_ia);
         }
     }
 
     // On remove local file, we need to retain the file for a while as SnapAccess
     // hold the file may reopen it, update the mtime so local file gc worker
     // will delay the remove.
-    fn set_local_file_mtime(&self, file_id: u64) {
+    fn set_local_file_mtime(&self, file_id: u64, shard_use_ia: bool) {
         let path = self.local_sst_file_path(file_id);
+        if !path.exists() && shard_use_ia {
+            // Ia file may not exists.
+            return;
+        }
         if let Err(err) = filetime::set_file_mtime(path, filetime::FileTime::now()) {
             error!("failed to set local file mtime {} {:?}", file_id, err);
         }
@@ -992,13 +1001,13 @@ impl EngineCore {
                 new_inner_key_off
             );
         }
-        self.shards.insert(new_shard.id, Arc::new(new_shard));
+        self.insert_shard(Arc::new(new_shard));
 
         Ok(())
     }
 
     fn apply_update_schema_meta(&self, shard: &Shard, cs: &ChangeSet) {
-        info!("{} apply update schema meta", shard.tag(); "schema_file" => ?cs.schema_file);
+        info!("{} apply update schema meta", shard.tag(); "schema_file" => ?cs.get_schema_file_id());
         let old_data = shard.get_data();
         let mut builder = ShardDataBuilder::new(old_data);
         builder.set_schema(cs.get_schema_version(), cs.get_schema_file());
@@ -1024,24 +1033,24 @@ impl EngineCore {
             builder.set_cfs(new_cfs);
             shard.set_data(builder.build());
         }
-        let sc = StorageClass::unmarshal(Some(cs.get_property_value()));
+        let sc_spec = StorageClassSpec::unmarshal(Some(cs.get_property_value()));
         // The unspecified storage class only reloads files, but does not set the
         // storage class property.
-        if !sc.is_specified() {
+        if !sc_spec.is_specified() {
             info!(
-                "shard {} del storage class property, reload files {}",
+                "{} del storage class property, reload files {}",
                 shard.tag(),
                 cs.ln_tables.len(),
             );
             shard.del_property(STORAGE_CLASS_KEY);
             let mut pending_ops = shard.pending_ops.write().unwrap();
-            pending_ops.storage_class = StorageClass::Unspecified;
+            pending_ops.storage_class_spec = StorageClassSpec::default();
         } else {
             shard.set_property(STORAGE_CLASS_KEY, cs.get_property_value());
             info!(
-                "shard {} set storage class to {:?}, reload files {}",
+                "{} set storage class spec to {:?}, reload files {}",
                 shard.tag(),
-                sc,
+                sc_spec,
                 cs.ln_tables.len(),
             );
         }
@@ -1102,7 +1111,7 @@ impl EngineCore {
             clear_schema = old_data.has_too_many_unconverted_l0s();
             if clear_schema {
                 warn!("{} apply columnar compaction: too many unconverted l0s, clear schema", shard.tag();
-                    "schema" => ?old_data.schema_file, "schema_version" => old_data.schema_version);
+                    "schema_file" => ?old_data.schema_file_id(), "schema_version" => old_data.schema_version);
             }
         } else {
             columnar_table_ids.extend_from_slice(col_comp.get_columnar_table_ids());

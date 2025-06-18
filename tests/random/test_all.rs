@@ -1,6 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    io::Write as _,
     sync::{atomic::Ordering, Arc, RwLock},
     time::Duration,
 };
@@ -11,7 +12,7 @@ use futures::executor::block_on;
 use kvengine::{
     dfs::{self, DFSConfig, DFSConnOptions, FileType, S3Fs},
     ia::util::IaConfig,
-    metrics::ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
+    metrics::{ENGINE_IA_SYNC_READ_COUNTER, ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER},
     table::{columnar::build_schema_file, ChecksumType},
 };
 use kvproto::pdpb::CheckPolicy;
@@ -20,7 +21,7 @@ use native_br::{backup, backup_worker, restore::RestoreConfig};
 use pd_client::PdClient;
 use rand::prelude::*;
 use rfengine::RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER;
-use schema::schema::StorageClass;
+use schema::schema::{StorageClass, StorageClassSpec};
 use security::SecurityConfig;
 use test_cloud_server::{
     client::ClusterClientOptions,
@@ -31,6 +32,7 @@ use test_cloud_server::{
     IA_FREQ_UPDATE_INTERVAL_DEF, IA_MEM_CAP_DEF,
 };
 use test_pd_client::{PdClientExt, PdWrapper};
+use tikv::server::config::GrpcCompressionType;
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     info,
@@ -98,6 +100,7 @@ fn test_random_all() {
 
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
+        backup_delay: ReadableDuration::secs(1),
         tolerate_err: 1,
         skip_keyspace_meta: true,
         ..Default::default()
@@ -288,14 +291,18 @@ fn test_random_all() {
     // Statistics.
     let stats = WorkloadStats::collect();
     let region_number = pd_client.get_regions_number();
-    println!(
+    let stdout = std::io::stdout();
+    writeln!(
+        stdout.lock(),
         "TEST SUCCEED: elapsed {:?},{:?}, region {}, verified_records {}, {:?}",
         prepare_time.saturating_elapsed(),
         start_time.saturating_elapsed(),
         region_number,
         verified_records_count,
         stats,
-    );
+    )
+    .unwrap();
+    stdout.lock().flush().unwrap();
 }
 
 fn prepare_cluster(
@@ -354,8 +361,9 @@ fn prepare_cluster(
     };
     // 10MB/s (Prod env: 10GB/s, 16MB/sst -> 640 sst/s)
     oss.set_max_read_bytes_per_sec(KV_TARGET_FILE_SIZE.0 as usize * 640);
-    // 1MB/s (Prod env: 1GB/s)
-    oss.set_max_write_bytes_per_sec(KV_TARGET_FILE_SIZE.0 as usize * 64);
+    // 10MB/s (Prod env: 1GB/s)
+    // TODO: adjust rate for oss chaos.
+    oss.set_max_write_bytes_per_sec(KV_TARGET_FILE_SIZE.0 as usize * 640);
 
     info!("prepare_cluster";
         "per_keyspace_configs" => ?per_keyspace_configs,
@@ -370,6 +378,7 @@ fn prepare_cluster(
         conf.dfs = dfs.clone();
         conf.dfs.allow_fallback_local = false;
         conf.enable_inner_key_offset = true;
+        conf.server.grpc_compression_type = GrpcCompressionType::Gzip;
         conf.security = security_conf.clone();
 
         conf.coprocessor.region_split_size = ReadableSize::kb(256);
@@ -407,6 +416,7 @@ fn prepare_cluster(
 
         conf.storage.flow_control.enable = true;
         conf.storage.scheduler_worker_pool_size = cpu_cores;
+        conf.storage.check_backup_ts = switches.txn_check_backup_ts;
     };
     let pd_wrapper = PdWrapper::new_test(1, security_conf, None);
     let mut cluster = ServerClusterBuilder::new(nodes, update_conf_fn)
@@ -467,11 +477,11 @@ fn prepare_cluster(
         .map(|&keyspace_id| TidbCluster::keyspace_name(keyspace_id as u16))
         .collect();
     let ia_table_ratio = switches.ia_table_ratio;
-    let storage_class_fn = Box::new(move |_| {
+    let sc_spec_fn = Box::new(move |_| {
         if thread_rng().gen_bool(ia_table_ratio) {
-            StorageClass::Ia
+            StorageClass::Ia.into()
         } else {
-            StorageClass::default()
+            StorageClassSpec::default()
         }
     });
     cluster.keyspace_manager().create_keyspaces(
@@ -480,7 +490,7 @@ fn prepare_cluster(
         &CreateKeyspaceOptions {
             table_count: INITIAL_TABLE_COUNT,
             schema_enable_ratio: TABLE_SCHEMA_ENABLE_RATIO,
-            storage_class_fn,
+            storage_class_spec_fn: sc_spec_fn,
         },
         Some(&mut rng),
     );
@@ -567,6 +577,7 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count i
     check_drop_table();
 
     // TODO: check storage class property.
+    assert_eq!(ENGINE_IA_SYNC_READ_COUNTER.get(), 0);
 
     records_cnt
 }
@@ -575,17 +586,20 @@ async fn verify_cluster(cluster: &mut ServerCluster) -> usize /* records count i
 pub(crate) struct Switches {
     pub ia_table_ratio: f64,
     pub enable_oss_chaos: bool,
+    pub txn_check_backup_ts: bool,
 }
 
 impl Switches {
     pub fn from_env() -> Self {
         let mut rng = thread_rng();
-        let ia_table_ratio: f64 = env_param("IA_TABLE_RATIO", 0.2);
+        let ia_table_ratio: f64 = env_param("IA_TABLE_RATIO", 0.5);
         let enable_oss_chaos = rng.gen_bool(env_param("OSS_CHAOS_RATIO", 0.2));
+        let txn_check_backup_ts = env_switch_opt("TXN_CHECK_BACKUP_TS", 0);
 
         Self {
             ia_table_ratio,
             enable_oss_chaos,
+            txn_check_backup_ts,
         }
     }
 }

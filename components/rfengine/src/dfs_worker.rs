@@ -13,15 +13,18 @@ use std::{
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
-use kvengine::dfs::{DFSConfig, Dfs, S3Fs};
+use kvengine::dfs::{Dfs, S3Fs};
 use slog_global::*;
-use tikv_util::mpsc::{Receiver, Sender};
+use tikv_util::{
+    errors::{Context as _, IoError},
+    mpsc::{Receiver, Sender},
+};
 
 use crate::{
     compact_worker::CompactTask, compress_lz4, decompress_lz4, get_integral_wal_chunks,
     last_wal_chunk_file_key, manifest::Manifest, metrics::RFENGINE_DFS_WORKER_HEALTHY_GAUGE,
     parse_wal_chunk_key, wal_chunk_file_key, wal_chunk_file_prefix, wal_file_name,
-    writer::EPOCH_ROTATE_LEN, Error, IoContext, Result,
+    writer::EPOCH_ROTATE_LEN, Error, Result,
 };
 
 #[derive(Debug)]
@@ -32,7 +35,6 @@ pub(crate) struct LightweightBackupConfig {
     // for upgrade compatibility, set rlog_compression_type to false first
     // so we need another compress configuration.
     pub(crate) rlog_compression_type: CompressionType,
-    pub(crate) dfs_config: DFSConfig,
 
     pub(crate) rlog_cache_capacity: usize,
     pub(crate) rlog_cache_size_threshold: usize,
@@ -45,7 +47,6 @@ impl LightweightBackupConfig {
         wal_chunk_target_file_size: usize,
         compression_type: CompressionType,
         rlog_compression_type: CompressionType,
-        dfs_config: DFSConfig,
         rlog_cache_capacity: usize,
         rlog_cache_size_threshold: usize,
         memory_limit: usize,
@@ -55,7 +56,6 @@ impl LightweightBackupConfig {
             wal_chunk_target_file_size,
             compression_type,
             rlog_compression_type,
-            dfs_config,
             rlog_cache_capacity,
             rlog_cache_size_threshold,
             memory_limit,
@@ -90,6 +90,7 @@ impl ObjectStorageWorker {
 
     pub(crate) fn new(
         config: LightweightBackupConfig,
+        s3fs: Arc<S3Fs>,
         epoch_id: u32,
         engine_id: Arc<AtomicU64>,
         dfs_worker_healthy: Healthy,
@@ -98,9 +99,7 @@ impl ObjectStorageWorker {
         service_worker_epoch: Arc<AtomicU32>,
     ) -> Self {
         info!("dfs worker config: {:?}", config);
-        let dfs_config = config.dfs_config.clone();
         let wal_chunk_target_file_size = config.wal_chunk_target_file_size;
-        let s3fs = Arc::new(S3Fs::new_from_config(dfs_config.clone()));
         let memory_limiter = MemoryLimiter::new(config.memory_limit);
         Self {
             config,
@@ -421,7 +420,7 @@ impl ObjectStorageWorker {
         let res = if self.need_compression() {
             compress_lz4(&self.buf, &mut chunk).map(|_| chunk).map_err(|err| {
                 error!("{} take chunk data: compress_lz4 failed", self.get_engine_id(); "err" => ?err);
-                Error::Io(err, "compress_chunk".to_string())
+                Error::Io(IoError::new(err, "compress_chunk".to_string()))
             })
         } else {
             chunk.extend_from_slice(&self.buf);
@@ -587,6 +586,7 @@ impl ChunkHeader {
     }
 }
 
+#[derive(Debug)]
 pub(crate) enum ObjectStorageTask {
     Sync { epoch_id: u32, file_off: u64 }, // Sync the `epoch_id` wal file to `file_off`.
     Rotate { epoch_id: u32, file_off: u64 }, // Rotate to next epoch.
@@ -693,6 +693,7 @@ impl Drop for MemoryLimiterGuard {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+    use kvengine::dfs::DFSConfig;
     use rand::Rng;
 
     use super::*;
@@ -710,19 +711,19 @@ mod tests {
     fn test_wal_chunk_integrity() {
         let (_, rx) = tikv_util::mpsc::unbounded();
         let (tx, _) = tikv_util::mpsc::unbounded();
-        let dfs_config = kvengine::dfs::DFSConfig::default();
+        let s3fs = Arc::new(S3Fs::new_from_config(DFSConfig::default()));
         let overwritten_epoch = Arc::new(AtomicU32::new(0));
         let mut worker = ObjectStorageWorker::new(
             LightweightBackupConfig::new(
                 std::env::temp_dir(),
                 1024 * 1024,
                 CompressionType::Lz4Compression,
-                CompressionType::NoCompression,
-                dfs_config,
+                CompressionType::Lz4Compression,
                 1024 * 1024,
                 4096,
                 1 << 20,
             ),
+            s3fs,
             1,
             Arc::new(AtomicU64::new(1)),
             Healthy::default(),

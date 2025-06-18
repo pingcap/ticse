@@ -12,13 +12,14 @@ use std::{
 };
 
 use bytes::Bytes;
+use kvengine::dfs::S3Fs;
 use rfenginepb::StoreBackupMeta;
 use slog_global::{error, info};
 use tikv_util::{
-    mpsc::{Receiver, Sender},
+    mpsc::{Receiver, SendError, Sender},
     sys::thread::StdThreadBuildWrapper,
     time::Instant,
-    DFS_WORKER_THREAD_NAME,
+    warn, DFS_WORKER_THREAD_NAME,
 };
 
 use crate::{
@@ -33,6 +34,14 @@ use crate::{
 pub(crate) struct ObjectStorageWorkerHandle {
     task_sender: Sender<ObjectStorageTask>,
     handle: JoinHandle<()>,
+}
+
+impl ObjectStorageWorkerHandle {
+    fn try_send(&self, task: ObjectStorageTask) {
+        if let Err(SendError(t)) = self.task_sender.send(task) {
+            warn!("send task failed"; "task" => ?t);
+        }
+    }
 }
 
 pub(crate) enum ServiceTask {
@@ -90,14 +99,10 @@ impl ServiceWorker {
         rx: Receiver<ServiceTask>,
         manifest: Manifest,
         compacted_epoch: Arc<AtomicU32>,
-        lightweight_backup_config: Option<LightweightBackupConfig>,
+        lightweight_backup: Option<(LightweightBackupConfig, Arc<S3Fs>)>,
         healthy: Healthy,
         compact_wal_sync_concurrency: usize,
     ) -> Self {
-        let s3fs = lightweight_backup_config.as_ref().map(|cfg| {
-            let s3fs = kvengine::dfs::S3Fs::new_from_config(cfg.dfs_config.clone());
-            Arc::new(s3fs)
-        });
         let engine_id = manifest.engine_id.clone();
         let (compact_worker_tx, compact_rx) = tikv_util::mpsc::unbounded();
         let mut compact_worker = CompactWorker::new(
@@ -105,8 +110,7 @@ impl ServiceWorker {
             compact_rx,
             manifest,
             compacted_epoch.clone(),
-            lightweight_backup_config.as_ref(),
-            s3fs.clone(),
+            lightweight_backup.as_ref(),
             healthy.clone(),
             compact_wal_sync_concurrency,
         );
@@ -120,10 +124,11 @@ impl ServiceWorker {
         };
 
         let service_worker_epoch = Arc::new(AtomicU32::new(epoch_id));
-        let dfs_worker_handle = if let Some(cfg) = lightweight_backup_config {
+        let dfs_worker_handle = if let Some((cfg, s3fs)) = lightweight_backup {
             let (dfs_worker_tx, dfs_worker_rx) = tikv_util::mpsc::unbounded();
             let mut dfs_worker = ObjectStorageWorker::new(
                 cfg,
+                s3fs,
                 epoch_id,
                 engine_id.clone(),
                 healthy.clone(),
@@ -201,12 +206,7 @@ impl ServiceWorker {
             if self.is_lightweight_enabled() {
                 // Send write task to object storage worker.
                 let task = crate::dfs_worker::ObjectStorageTask::Sync { epoch_id, file_off };
-                self.dfs_worker_handle
-                    .as_ref()
-                    .unwrap()
-                    .task_sender
-                    .send(task)
-                    .unwrap();
+                self.dfs_worker_handle.as_ref().unwrap().try_send(task);
             }
         }
     }
@@ -240,10 +240,6 @@ impl ServiceWorker {
                 return;
             }
             // Dump the WAL chunk from offset start_off to end_off.
-            info!(
-                "{}: dump latest wal epoch {} start_off {} end_off {} writer epoch {}",
-                store_id, epoch_id, start_off, end_off, writer.epoch_id,
-            );
             let effective_end_off = if end_off == 0 {
                 if writer.epoch_id == epoch_id {
                     writer.file_off
@@ -256,6 +252,10 @@ impl ServiceWorker {
             } else {
                 end_off
             };
+            info!(
+                "{}: dump latest wal epoch {} start_off {} end_off {} effective_end_off {} writer epoch {}",
+                store_id, epoch_id, start_off, end_off, effective_end_off, writer.epoch_id,
+            );
             match dump_wal_chunk(&writer.dir, epoch_id, start_off, effective_end_off) {
                 Ok(chunk) => callback(Ok((chunk, partial_content))),
                 Err(err) => {
@@ -280,9 +280,7 @@ impl ServiceWorker {
             self.dfs_worker_handle
                 .as_ref()
                 .unwrap()
-                .task_sender
-                .send(ObjectStorageTask::Flush)
-                .unwrap();
+                .try_send(ObjectStorageTask::Flush);
         }
     }
 
@@ -294,36 +292,25 @@ impl ServiceWorker {
             writer.rotate().unwrap();
             if let Some(dfs_worker_handle) = &self.dfs_worker_handle {
                 // Send rotate task to object storage worker.
-                dfs_worker_handle
-                    .task_sender
-                    .send(ObjectStorageTask::Rotate { epoch_id, file_off })
-                    .unwrap();
+                dfs_worker_handle.try_send(ObjectStorageTask::Rotate { epoch_id, file_off });
             }
         }
         self.compact_worker_handle
-            .task_sender
-            .send(CompactTask::Compact { epoch_id })
-            .unwrap();
+            .try_send(CompactTask::Compact { epoch_id });
     }
 
     fn handle_close(&mut self, force: bool) {
         // Close and join object storage thread.
-        if let Some(ObjectStorageWorkerHandle {
-            task_sender,
-            handle,
-        }) = self.dfs_worker_handle.take()
-        {
+        if let Some(dfs_worker_handle) = self.dfs_worker_handle.take() {
             // If force close, we skip flushing wal chunk and close task thread.
             if !force {
-                task_sender.send(ObjectStorageTask::Flush).unwrap();
+                dfs_worker_handle.try_send(ObjectStorageTask::Flush);
             }
-            task_sender.send(ObjectStorageTask::Close).unwrap();
-            handle.join().unwrap();
+            dfs_worker_handle.try_send(ObjectStorageTask::Close);
+            dfs_worker_handle.handle.join().unwrap();
         }
         self.compact_worker_handle
-            .task_sender
-            .send(CompactTask::Close { force })
-            .unwrap();
+            .try_send(CompactTask::Close { force });
         let join_handle = self.compact_worker_handle.handle.take().unwrap();
         join_handle.join().unwrap();
     }
@@ -336,9 +323,7 @@ impl ServiceWorker {
             self.lightweight_backup(task);
         } else {
             self.compact_worker_handle
-                .task_sender
-                .send(CompactTask::HeavyBackup(task))
-                .unwrap();
+                .try_send(CompactTask::HeavyBackup(task));
         }
     }
 

@@ -89,12 +89,14 @@ pub fn new_vector_index_file_pb(
     snap_version: u64,
     smallest: Vec<u8>,
     biggest: Vec<u8>,
+    offset: u32,
 ) -> kvenginepb::VectorIndexFile {
     let mut vec_idx_file = kvenginepb::VectorIndexFile::new();
     vec_idx_file.set_id(id);
     vec_idx_file.set_snap_version(snap_version);
     vec_idx_file.set_smallest(smallest);
     vec_idx_file.set_biggest(biggest);
+    vec_idx_file.set_meta_offset(offset);
     vec_idx_file
 }
 
@@ -411,14 +413,22 @@ impl TxnFileLocks {
 
 #[derive(Debug)]
 pub enum WorkerPool {
-    Pool(tokio::runtime::Runtime),
+    Pool(Option<tokio::runtime::Runtime>),
     Handle(tokio::runtime::Handle),
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        if let Self::Pool(pool) = self {
+            pool.take().unwrap().shutdown_background();
+        }
+    }
 }
 
 impl WorkerPool {
     pub fn handle(&self) -> WorkerPoolHandle {
         match self {
-            Self::Pool(pool) => WorkerPoolHandle::new(pool.handle().clone()),
+            Self::Pool(pool) => WorkerPoolHandle::new(pool.as_ref().unwrap().handle().clone()),
             Self::Handle(handle) => WorkerPoolHandle::new(handle.clone()),
         }
     }
@@ -430,14 +440,14 @@ impl WorkerPool {
     {
         let future = tikv_util::init_task_local(future);
         match self {
-            Self::Pool(pool) => pool.spawn(future),
+            Self::Pool(pool) => pool.as_ref().unwrap().spawn(future),
             Self::Handle(handle) => handle.spawn(future),
         }
     }
 
     pub fn enter(&self) -> tokio::runtime::EnterGuard<'_> {
         match self {
-            Self::Pool(pool) => pool.enter(),
+            Self::Pool(pool) => pool.as_ref().unwrap().enter(),
             Self::Handle(handle) => handle.enter(),
         }
     }
@@ -451,7 +461,7 @@ impl From<tokio::runtime::Handle> for WorkerPool {
 
 impl From<tokio::runtime::Runtime> for WorkerPool {
     fn from(runtime: tokio::runtime::Runtime) -> Self {
-        Self::Pool(runtime)
+        Self::Pool(Some(runtime))
     }
 }
 
@@ -480,6 +490,14 @@ impl WorkerPoolHandle {
     {
         self.handle
             .spawn_blocking(move || tikv_util::init_task_local_sync(func))
+    }
+
+    pub fn block_on<F, R>(&self, future: F) -> R
+    where
+        F: Future<Output = R> + Send + 'static,
+        R: Send + 'static,
+    {
+        self.handle.block_on(tikv_util::init_task_local(future))
     }
 }
 
