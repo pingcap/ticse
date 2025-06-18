@@ -46,7 +46,7 @@ use tikv_util::{
 };
 use txn_types::{Key, WriteBatchFlags};
 
-use super::{write_engine_meta, PeerStat, RequestInspector, SchemaTask, WorkerType};
+use super::{write_engine_meta, RequestInspector, SchemaTask, WorkerType};
 use crate::{
     store::{
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
@@ -1228,22 +1228,18 @@ impl<'a> PeerMsgHandler<'a> {
             self.peer.peer_stat.approximate_keys = estimated_entries;
             self.peer.peer_stat.approximate_kv_size = estimated_kv_size;
 
-            let region_split_size = self.ctx.cfg.region_split_size.0;
-            let ia_kv_size_discount = self.ctx.cfg.ia_kv_size_discount;
-            Self::adjust_peer_stat_for_storage_class(
-                &mut self.peer.peer_stat,
-                shard.as_ref(),
-                region_split_size,
-                ia_kv_size_discount,
-            );
+            self.adjust_peer_stat_for_storage_class(shard.as_ref());
 
-            if !self.fsm.peer.is_leader() {
-                return false;
-            }
             if !shard.get_initial_flushed() {
                 return false;
             }
-            self.check_schema(&shard);
+
+            let is_leader = self.fsm.peer.is_leader();
+            self.check_schema(&shard, is_leader);
+
+            if !is_leader {
+                return false;
+            }
             // When Lightning or BR is importing data to TiKV, their ingest-request may fail
             // because of region-epoch not matched. So we hope TiKV do not check
             // region size and split region during importing.
@@ -1296,13 +1292,12 @@ impl<'a> PeerMsgHandler<'a> {
         false
     }
 
-    fn adjust_peer_stat_for_storage_class(
-        peer_stat: &mut PeerStat,
-        shard: &Shard,
-        region_split_size: u64,
-        ia_kv_size_discount: f64,
-    ) {
+    fn adjust_peer_stat_for_storage_class(&mut self, shard: &Shard) {
         if shard.get_storage_class_spec().can_be_ia() {
+            let region_split_size = self.ctx.cfg.region_split_size.0;
+            let ia_kv_size_discount = self.ctx.cfg.ia_kv_size_discount;
+            let peer_stat = &mut self.peer.peer_stat;
+
             // Adjust region size to prevent merge when the region is on the boundary of
             // table.
             if is_table_boundary_key(shard.inner_start())
@@ -1312,9 +1307,21 @@ impl<'a> PeerMsgHandler<'a> {
                     cmp::max(peer_stat.approximate_size, region_split_size);
             }
 
-            peer_stat.approximate_kv_size =
-                (peer_stat.approximate_kv_size as f64 * ia_kv_size_discount) as u64;
+            peer_stat.approximate_kv_size = Self::calc_kv_size_for_storage_class(
+                peer_stat.approximate_kv_size,
+                shard.get_estimated_ia_kv_size(),
+                ia_kv_size_discount,
+            );
         }
+    }
+
+    fn calc_kv_size_for_storage_class(
+        estimated_kv_size: u64,
+        estimated_ia_kv_size: u64,
+        ia_kv_size_discount: f64,
+    ) -> u64 {
+        estimated_kv_size.saturating_sub(estimated_ia_kv_size)
+            + (estimated_ia_kv_size as f64 * ia_kv_size_discount) as u64
     }
 
     fn schedule_ask_split(&mut self, split_keys: Vec<Vec<u8>>) {
@@ -1614,7 +1621,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.propose_change_set(change_set, Callback::None);
     }
 
-    fn check_schema(&mut self, shard: &Arc<Shard>) {
+    fn check_schema(&mut self, shard: &Arc<Shard>, is_leader: bool) {
         let tag = self.peer.tag();
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
         let schema_meta = &shard_meta.schema;
@@ -1635,7 +1642,7 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
 
-        if !shard_is_matched_with_meta(shard.as_ref(), shard_meta) {
+        if is_leader && !shard_is_matched_with_meta(shard.as_ref(), shard_meta) {
             let task = SchemaTask::StorageClass {
                 region: self.region().clone(),
                 schema_meta: schema_meta.clone(),
@@ -2675,5 +2682,33 @@ impl std::fmt::Display for MsgDebug<'_> {
             msg.reject,
             msg.get_entries().len(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PeerMsgHandler;
+
+    #[test]
+    fn test_calc_kv_size_for_storage_class() {
+        let ia_kv_size_discount = 0.5;
+
+        let cases = vec![
+            (0, 0, 0),
+            (100, 0, 100),
+            (100, 50, 75),
+            (100, 100, 50),
+            (100, 200, 100),
+        ];
+        for (estimated_kv_size, estimated_ia_kv_size, expect) in cases {
+            assert_eq!(
+                PeerMsgHandler::calc_kv_size_for_storage_class(
+                    estimated_kv_size,
+                    estimated_ia_kv_size,
+                    ia_kv_size_discount
+                ),
+                expect,
+            );
+        }
     }
 }
