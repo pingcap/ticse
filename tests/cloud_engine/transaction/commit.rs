@@ -6,6 +6,7 @@ use test_cloud_server::{
     util::Mutation,
     ServerCluster,
 };
+use tikv_util::info;
 use txn_types::{LockType, WriteType};
 
 use super::helper::{
@@ -112,8 +113,8 @@ fn test_commit_err() {
 
     let ts1 = client.get_ts();
     let ts2 = client.get_ts();
-    println!("ts1: {}", ts1);
-    println!("ts2: {}", ts2);
+    info!("ts1: {}", ts1);
+    info!("ts2: {}", ts2);
 
     // 1. Not prewrite yet
     let commit_muts_k = TxnMutations::from_normal(vec![Mutation {

@@ -1999,11 +1999,10 @@ impl ClusterClient {
 
     pub fn kv_get_mvcc_by_key(&mut self, key: &[u8]) -> Result<Option<kvrpcpb::MvccInfo>> {
         let start_time = Instant::now();
-        let timeout = Duration::from_secs(15);
         let mut tag = ShardTag::default();
         let mut store_id_errors = vec![];
 
-        while start_time.saturating_elapsed() < timeout {
+        while start_time.saturating_elapsed() < self.opts.req_timeout {
             let region_id = self.get_region_id(key);
             let ctx = self.new_rpc_ctx_opt(region_id, key, &RequestOptions::default());
             if ctx.is_none() {
