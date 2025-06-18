@@ -1409,17 +1409,22 @@ impl SnapAccessCore {
             .map(|q| q.get_enable_distance_proj())
             .unwrap_or(false);
 
-        // 若需要向下投影 VectorDistance，则生成一个包含 vector 列的 schema。
+        // When distance projection is enabled, it means the vector index reader
+        // returned None and we fall back to building an MVCC reader instead.
+        // In this case, the schema contains a virtual distance column that does not
+        // actually exist in the table storage. To compute this column during scan,
+        // we must include the original vector column in the schema used for reading.
         let schema_with_vec = if enable_distance_proj {
             VectorDistanceProjector::generate_inner_schema(&schema, ann_query.as_ref().unwrap())?
         } else {
             schema.clone()
         };
 
-        // 读取 ColumnRowReaders（未封装 VectorDistance）
         let mut readers = self.collect_column_row_readers(&schema_with_vec);
 
-        // 如果需要距离投影，则封装每个 reader
+        // For all readers except for the vector index reader, they will always read
+        // with the vector column. We wrap a distance projection transformation
+        // over these column readers so that they finally produce the expected output.
         if enable_distance_proj {
             readers = readers
                 .into_iter()
@@ -1443,6 +1448,8 @@ impl SnapAccessCore {
                     filter_op.clone(),
                     self.encryption_key.clone(),
                 );
+                // The same as above, in distance projection, we wrap a distance projector over
+                // the reader who reads the vector column.
                 let boxed: Box<dyn ColumnarReader> = if enable_distance_proj {
                     Box::new(VectorDistanceProjector::new(
                         Box::new(concat_reader),
@@ -1455,7 +1462,7 @@ impl SnapAccessCore {
                 readers.push(boxed);
             } else {
                 for col_file in &columnar_level.files {
-                    if !col_file.has_table(schema.table_id) {
+                    if !col_file.has_table(schema_with_vec.table_id) {
                         continue;
                     }
                     let col_reader = ColumnarTableReader::new(
@@ -1464,6 +1471,8 @@ impl SnapAccessCore {
                         filter_op.clone(),
                         self.encryption_key.clone(),
                     );
+                    // The same as above, in distance projection, we wrap a distance projector over
+                    // the reader who reads the vector column.
                     let boxed: Box<dyn ColumnarReader> = if enable_distance_proj {
                         Box::new(VectorDistanceProjector::new(
                             Box::new(col_reader),
@@ -1547,7 +1556,7 @@ impl SnapAccessCore {
         let enable_distance_proj = ann_query.get_enable_distance_proj();
         let metric = ann_query.get_distance_metric();
 
-        let vector_items_reader = VectorItemsReader::new(
+        let vector_items_reader = match VectorItemsReader::new(
             schema.clone(),
             vector_index,
             target,
@@ -1559,11 +1568,13 @@ impl SnapAccessCore {
             self.encryption_key.clone(),
             metric,
             enable_distance_proj,
-        )
-        .map_err(|e| {
-            warn!("{} failed to search vector index {:?}", self.tag, e);
-            Error::Other(format!("failed to search vector index: {}", e).into())
-        })?;
+        ) {
+            Ok(reader) => reader,
+            Err(e) => {
+                warn!("{} failed to search vector index {:?}", self.tag, e);
+                return Ok(None);
+            }
+        };
 
         // When vector search distance proj is enabled, TableScan's schema
         // contains a VirtualDistance column at the end, and does not

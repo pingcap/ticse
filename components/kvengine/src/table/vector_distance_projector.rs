@@ -100,13 +100,20 @@ impl VectorDistanceProjector {
             .columns
             .last()
             .ok_or_else(|| Error::Other("schema must not be empty for distance proj".into()))?;
+        // check column_id if is equal to -2000
         if last_col.get_column_id() != VIRTUAL_DISTANCE_COLUMN_ID {
             return Err(Error::Other(format!(
                 "schema last column id must be -2000 for distance proj, but got {}",
                 last_col.get_column_id()
             )));
         }
-        // TODO: Validate column type should be NotNull & Float64.
+        // check column_id if is float32
+        if last_col.get_tp() != FieldTypeTp::Float as i32 {
+            return Err(Error::Other(format!(
+                "schema last column type must be float32 for distance proj, but got {}",
+                last_col.get_tp()
+            )));
+        }
         Ok(())
     }
 
