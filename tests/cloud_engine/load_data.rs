@@ -16,10 +16,8 @@ use log_wrappers::hex;
 use pd_client::PdClient;
 use protobuf::Message;
 use test_cloud_server::{
-    client::{RefStore, RequestOptions},
-    load_data::{
-        build, cleanup, init_task, put_chunks, Error as LoadDataError, Result as LoadDataResult,
-    },
+    client::RequestOptions,
+    load_data::{build, cleanup, init_task, put_chunks},
     oss::ObjectStorageService,
     util::request_major_compact_on_store,
     ServerCluster,
