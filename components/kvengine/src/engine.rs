@@ -35,6 +35,7 @@ use crate::{
     ia::manager::IaManager,
     limiter::{DfsLoadLimiter, StoreLimiter},
     meta::ShardMeta,
+    metrics::ENGINE_FREE_MEM_BYTES_HISTOGRAM,
     table::{
         columnar::SchemaFile,
         file::FdCache,
@@ -1092,7 +1093,8 @@ fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
     let mut skl_size = 0;
 
     let check_and_free_mem = |tables: &mut Vec<CfTable>, skl_size: &mut usize| {
-        info!("free mem: count {}, size {}", tables.len(), skl_size);
+        debug!("free mem: count {}, size {}", tables.len(), *skl_size);
+        ENGINE_FREE_MEM_BYTES_HISTOGRAM.observe(*skl_size as f64);
         for tbl in tables.drain(..) {
             for txn_file in tbl.get_cf(WRITE_CF).get_txn_files() {
                 txn_file.expire_ttl_cache();
