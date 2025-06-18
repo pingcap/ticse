@@ -36,9 +36,8 @@ use kvproto::metapb::Store;
 use native_br::common::send_request_to_store_with_retry;
 use rfstore::store::PdIdAllocator;
 use schema::schema::{
-    convert_column_infos_to_tipb, ColumnInfo, IndexInfo, StorageClass, StorageClassSpec,
-    StorageClassTransitionInfo, TableInfo, VectorIndexInfo, STORAGE_CLASS_TIER_IA,
-    STORAGE_CLASS_TIER_STANDARD,
+    convert_column_infos_to_tipb, ColumnInfo, IndexInfo, StorageClassSpec, TableInfo,
+    VectorIndexInfo,
 };
 use security::{SecurityConfig, SecurityManager};
 use tidb_query_datatype::VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC;
@@ -302,31 +301,6 @@ impl MetaFile {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
-pub struct PerKeyspaceConfig {
-    pub keyspace: u32,
-
-    /// Tables with storage class of "IA" will convert to "Auto IA", i.e.,
-    /// storage class spec that convert to "IA" automatically when a table
-    /// elapsed more than this duration.
-    ///
-    /// Enabled when the value is NOT `ReadableDuration::ZERO`.
-    ///
-    /// For temporary use. TODO: config by TiDB schema.
-    pub auto_ia: ReadableDuration,
-}
-
-impl Default for PerKeyspaceConfig {
-    fn default() -> Self {
-        Self {
-            keyspace: 0,
-            auto_ia: ReadableDuration::ZERO,
-        }
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
-#[serde(default)]
-#[serde(rename_all = "kebab-case")]
 pub struct SchemaManagerConfig {
     pub dir: PathBuf,
     pub keyspace_refresh_interval: ReadableDuration,
@@ -336,7 +310,6 @@ pub struct SchemaManagerConfig {
     pub whitelist_file: PathBuf,
     // The tier of TiKV stores to push schema file. Used for canary release.
     pub tikv_stores_tier: String,
-    pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
 }
 
 impl Default for SchemaManagerConfig {
@@ -348,7 +321,6 @@ impl Default for SchemaManagerConfig {
             enabled: false,
             whitelist_file: PathBuf::new(), // Empty means no whitelist filtering.
             tikv_stores_tier: "".to_string(), // Empty means match all stores.
-            per_keyspace_configs: vec![],
         }
     }
 }
@@ -618,7 +590,7 @@ impl SchemaManager {
 
             let kv_scanner = Arc::new(self.clone());
             let kv_getter = Arc::new(self.clone());
-            let (schema_version, mut table_infos) = match schema::sync_schema(
+            let (schema_version, table_infos) = match schema::sync_schema(
                 kv_getter,
                 kv_scanner,
                 keyspace_id,
@@ -655,13 +627,6 @@ impl SchemaManager {
                 table_infos.len()
             );
             debug!("{}: sync schema", keyspace_id; "schema_ver" => schema_version, "tables" => ?table_infos);
-
-            // Update table_infos by per_keyspace_configs.
-            update_table_infos_by_keyspace_config(
-                keyspace_id,
-                &mut table_infos,
-                &self.config.per_keyspace_configs,
-            );
 
             let old_storage_class_tables = local_schema_file
                 .as_ref()
@@ -1395,38 +1360,6 @@ fn stores_status_addr(stores: &[Store]) -> Vec<&str> {
     stores.iter().map(|s| s.get_status_address()).collect()
 }
 
-fn update_table_infos_by_keyspace_config(
-    keyspace_id: u32,
-    table_infos: &mut [TableInfo],
-    per_keyspace_configs: &[PerKeyspaceConfig],
-) {
-    let Some(cnf) = per_keyspace_configs
-        .iter()
-        .find(|c| c.keyspace == keyspace_id)
-    else {
-        return;
-    };
-    if cnf.auto_ia == ReadableDuration::ZERO {
-        return;
-    }
-
-    for ti in table_infos.iter_mut() {
-        let old_spec = ti.storage_class_spec();
-        if old_spec == StorageClass::Ia.into() {
-            ti.storage_class_tier = Some(STORAGE_CLASS_TIER_STANDARD.to_string());
-            ti.storage_class_transitions = Some(vec![StorageClassTransitionInfo {
-                tier: STORAGE_CLASS_TIER_IA.to_string(),
-                after_days: (cnf.auto_ia.as_secs() / 86400) as u32,
-                after_seconds: (cnf.auto_ia.as_secs() % 86400) as u32,
-            }]);
-
-            info!("{} update storage class to Auto IA", keyspace_id;
-                "table" => ti.id, "table_name" => ?ti.name,
-                "old" => ?old_spec, "new" => ?ti.storage_class_spec());
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{collections::HashMap, fs};
@@ -1441,7 +1374,7 @@ mod tests {
         },
         ShardStatsLite,
     };
-    use schema::schema::{StorageClassSpec, StorageClassTransitRule};
+    use schema::schema::StorageClassSpec;
     use tikv_util::info;
 
     use super::*;
@@ -1584,72 +1517,5 @@ mod tests {
         let shard_stats = make_shard_stats(3, vec![120, 0, 0, 3, 3], vec![120, 0, 0, 4]);
         SchemaManager::update_keyspace_stats(&mut keyspace_stats, shard_stats);
         assert_eq!(keyspace_stats.len(), 3);
-    }
-
-    #[test]
-    fn test_update_table_infos_by_keyspace_config() {
-        let mut table_infos = vec![
-            TableInfo {
-                storage_class_tier: None,
-                ..Default::default()
-            },
-            TableInfo {
-                storage_class_tier: Some("IA".to_string()),
-                ..Default::default()
-            },
-            TableInfo {
-                storage_class_tier: Some("IA".to_string()),
-                storage_class_transitions: Some(vec![StorageClassTransitionInfo {
-                    tier: "STANDARD".to_string(),
-                    after_days: 2,
-                    after_seconds: 2,
-                }]),
-                ..Default::default()
-            },
-        ];
-        let table_infos_origin = table_infos.clone();
-        let per_keyspace_configs = vec![PerKeyspaceConfig {
-            keyspace: 42,
-            auto_ia: ReadableDuration::days(1),
-        }];
-
-        // Keyspace not match.
-        update_table_infos_by_keyspace_config(1, &mut table_infos, &per_keyspace_configs);
-        for (i, ti) in table_infos.iter().enumerate() {
-            assert_eq!(
-                ti.storage_class_tier,
-                table_infos_origin[i].storage_class_tier
-            );
-            assert_eq!(
-                ti.storage_class_transitions,
-                table_infos_origin[i].storage_class_transitions
-            );
-        }
-
-        update_table_infos_by_keyspace_config(42, &mut table_infos, &per_keyspace_configs);
-        let expected = vec![
-            StorageClassSpec::default(),
-            StorageClassSpec {
-                default_tier: StorageClass::Unspecified,
-                transit_rules: vec![StorageClassTransitRule {
-                    tier: StorageClass::Ia,
-                    transit_after: Duration::from_secs(86400), // 1 day
-                }],
-            },
-            StorageClassSpec {
-                default_tier: StorageClass::Ia,
-                transit_rules: vec![StorageClassTransitRule {
-                    tier: StorageClass::Unspecified,
-                    transit_after: Duration::from_secs(86400 * 2 + 2), // 2 day + 2 secs
-                }],
-            },
-        ];
-        for (i, ti) in table_infos.iter().enumerate() {
-            let spec = StorageClassSpec::from_tidb(
-                ti.storage_class_tier.as_deref(),
-                ti.storage_class_transitions.as_deref(),
-            );
-            assert_eq!(spec, expected[i]);
-        }
     }
 }

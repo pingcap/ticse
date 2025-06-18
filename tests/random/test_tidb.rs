@@ -293,7 +293,6 @@ fn prepare_cluster(
         .pd(pd)
         .memory_capacity_ratio(MEMORY_CAPACITY_RATIO)
         .build();
-
     cluster.start_tikv_workers(
         tikv_worker_nodes,
         TikvWorkerOptions {
@@ -1028,7 +1027,7 @@ pub(crate) struct WorkloadStats {
     pub async_shards: usize,
     pub remote_compact_exceed_memory_limit: u64,
     pub backup_count: u64,
-    pub alter_tables: (usize, usize, usize), // (STANDARD, IA, AUTO)
+    pub alter_tables: (usize, usize, usize), // (UNSPECIFIED, IA, AUTO)
     pub transited_to_ia: u64,
 }
 
@@ -1048,7 +1047,7 @@ impl WorkloadStats {
         let alter_tables = (
             ALTER_TABLE_NON_IA_COUNTER.load(Ordering::SeqCst),
             ALTER_TABLE_IA_COUNTER.load(Ordering::SeqCst),
-            ALTER_TABLE_NON_IA_COUNTER.load(Ordering::SeqCst),
+            ALTER_TABLE_AUTO_IA_COUNTER.load(Ordering::SeqCst),
         );
         let transited_to_ia = ENGINE_STORAGE_CLASS_TRANSITION_COUNTER
             .with_label_values(&["to_ia"])
