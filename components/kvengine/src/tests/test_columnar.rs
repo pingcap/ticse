@@ -124,9 +124,12 @@ fn test_columnar_l0_compaction() {
     );
     assert!(ok, "columnar l0 compaction failed");
     let snap = shard.new_snap_access();
-    let mut mvcc_reader = snap
-        .new_columnar_mvcc_reader(table_id, &schema.columns, None, 500)
-        .unwrap();
+    let mut mvcc_reader =
+        match snap.new_columnar_mvcc_reader(table_id, &schema.columns, None, 500, None) {
+            Ok(Some(reader)) => reader,
+            Ok(None) => panic!("ColumnarMvccReader is not available"),
+            Err(e) => panic!("Error occurred: {:?}", e),
+        };
     block_on(mvcc_reader.set_handle_range(&i_to_common_handle(0), &i_to_common_handle(2100)))
         .unwrap();
     let mut block = Block::new(&schema);
@@ -141,9 +144,12 @@ fn test_columnar_l0_compaction() {
     assert_eq!(block.length(), tbl_refs.len());
     verify_with_ref_rows(&block, &tbl_refs);
 
-    let mut mvcc_reader2 = snap
-        .new_columnar_mvcc_reader(table_id2, &schema2.columns, None, 500)
-        .unwrap();
+    let mut mvcc_reader2 =
+        match snap.new_columnar_mvcc_reader(table_id2, &schema2.columns, None, 500, None) {
+            Ok(Some(reader)) => reader,
+            Ok(None) => panic!("ColumnarMvccReader is not available"),
+            Err(e) => panic!("Error occurred: {:?}", e),
+        };
     block_on(mvcc_reader2.set_handle_range(&i_to_common_handle(0), &i_to_common_handle(2100)))
         .unwrap();
     let mut block2 = Block::new(&schema2);
@@ -242,9 +248,12 @@ fn test_columnar_l1_compaction() {
     );
     assert!(ok, "columnar l1 compaction failed");
     let snap = shard.new_snap_access();
-    let mut mvcc_reader = snap
-        .new_columnar_mvcc_reader(table_id, &schema.columns, None, 500)
-        .unwrap();
+    let mut mvcc_reader =
+        match snap.new_columnar_mvcc_reader(table_id, &schema.columns, None, 500, None) {
+            Ok(Some(reader)) => reader,
+            Ok(None) => panic!("ColumnarMvccReader is not available"),
+            Err(e) => panic!("Error occurred: {:?}", e),
+        };
     block_on(mvcc_reader.set_handle_range(&i_to_common_handle(0), &i_to_common_handle(2100)))
         .unwrap();
     let mut block = Block::new(&schema);
@@ -265,9 +274,12 @@ fn test_columnar_l1_compaction() {
     assert_eq!(block.length(), tbl_refs.len());
     verify_with_ref_rows(&block, &tbl_refs);
 
-    let mut mvcc_reader2 = snap
-        .new_columnar_mvcc_reader(table_id2, &schema2.columns, None, 600)
-        .unwrap();
+    let mut mvcc_reader2 =
+        match snap.new_columnar_mvcc_reader(table_id2, &schema2.columns, None, 600, None) {
+            Ok(Some(reader)) => reader,
+            Ok(None) => panic!("ColumnarMvccReader is not available"),
+            Err(e) => panic!("Error occurred: {:?}", e),
+        };
     block_on(mvcc_reader2.set_handle_range(&i_to_common_handle(0), &i_to_common_handle(2100)))
         .unwrap();
     let mut block2 = Block::new(&schema2);
@@ -388,9 +400,12 @@ fn test_columnar_major_compaction() {
     );
     assert!(ok, "columnar major compaction failed");
     let snap = shard.new_snap_access();
-    let mut mvcc_reader = snap
-        .new_columnar_mvcc_reader(table_id, &schema.columns, None, 500)
-        .unwrap();
+    let mut mvcc_reader =
+        match snap.new_columnar_mvcc_reader(table_id, &schema.columns, None, 500, None) {
+            Ok(Some(reader)) => reader,
+            Ok(None) => panic!("ColumnarMvccReader is not available"),
+            Err(e) => panic!("Error occurred: {:?}", e),
+        };
     // Use a random end int handle
     let end_handle = thread_rng().gen_range(500..2100);
     block_on(mvcc_reader.set_int_handle_range(0, Some(end_handle))).unwrap();
@@ -582,9 +597,12 @@ fn test_columnar_major_compaction_multiple_tables() {
     assert!(ok, "columnar major compaction failed");
     let verify_columnar_for_table = |schema_file: &SchemaFile, snap: &SnapAccess, table_id: i64| {
         let schema = schema_file.get_table(table_id).unwrap();
-        let mut mvcc_reader = snap
-            .new_columnar_mvcc_reader(table_id, &schema.columns, None, 500)
-            .unwrap();
+        let mut mvcc_reader =
+            match snap.new_columnar_mvcc_reader(table_id, &schema.columns, None, 500, None) {
+                Ok(Some(reader)) => reader,
+                Ok(None) => panic!("ColumnarMvccReader is not available"),
+                Err(e) => panic!("Error occurred: {:?}", e),
+            };
         // Use a random end int handle
         let end_handle = thread_rng().gen_range(500..2100);
         block_on(mvcc_reader.set_int_handle_range(0, Some(end_handle))).unwrap();
@@ -872,9 +890,12 @@ fn test_columnar_truncate_ts() {
     );
     assert!(ok, "columnar truncate_ts compaction failed");
     let snap = shard.new_snap_access();
-    let mut mvcc_reader = snap
-        .new_columnar_mvcc_reader(table_id, &schema.columns, None, u64::MAX)
-        .unwrap();
+    let mut mvcc_reader =
+        match snap.new_columnar_mvcc_reader(table_id, &schema.columns, None, u64::MAX, None) {
+            Ok(Some(reader)) => reader,
+            Ok(None) => panic!("ColumnarMvccReader is not available"),
+            Err(e) => panic!("Error occurred: {:?}", e),
+        };
     block_on(mvcc_reader.set_int_handle_range(0, Some(3000))).unwrap();
     let mut block = Block::new(&schema);
     let counts = block_on(mvcc_reader.read_block(&mut block, usize::MAX)).unwrap();
@@ -961,9 +982,12 @@ fn test_columnar_trim_over_bound() {
     // Read before trim over bound data.
     shard.initial_flushed.store(true, Ordering::SeqCst);
     let snap = shard.new_snap_access();
-    let mut mvcc_reader = snap
-        .new_columnar_mvcc_reader(table_id, &schema.columns, None, u64::MAX)
-        .unwrap();
+    let mut mvcc_reader =
+        match snap.new_columnar_mvcc_reader(table_id, &schema.columns, None, u64::MAX, None) {
+            Ok(Some(reader)) => reader,
+            Ok(None) => panic!("ColumnarMvccReader is not available"),
+            Err(e) => panic!("Error occurred: {:?}", e),
+        };
     block_on(mvcc_reader.set_int_handle_range(0, Some(3000))).unwrap();
     let mut block = Block::new(&schema);
     let read_before_trim = block_on(mvcc_reader.read_block(&mut block, usize::MAX)).unwrap();
@@ -983,9 +1007,12 @@ fn test_columnar_trim_over_bound() {
     assert!(ok, "columnar trim over bound compaction failed");
     std::thread::sleep(Duration::from_secs(2));
     let snap = shard.new_snap_access();
-    let mut mvcc_reader = snap
-        .new_columnar_mvcc_reader(table_id, &schema.columns, None, u64::MAX)
-        .unwrap();
+    let mut mvcc_reader =
+        match snap.new_columnar_mvcc_reader(table_id, &schema.columns, None, u64::MAX, None) {
+            Ok(Some(reader)) => reader,
+            Ok(None) => panic!("ColumnarMvccReader is not available"),
+            Err(e) => panic!("Error occurred: {:?}", e),
+        };
     block_on(mvcc_reader.set_int_handle_range(0, Some(3000))).unwrap();
     let mut block = Block::new(&schema);
     let read_after_trim = block_on(mvcc_reader.read_block(&mut block, usize::MAX)).unwrap();
@@ -1005,9 +1032,12 @@ fn test_columnar_trim_over_bound() {
         }
     }
     // Check old version exists
-    let mut mvcc_reader = snap
-        .new_columnar_mvcc_reader(table_id, &schema.columns, None, 300)
-        .unwrap();
+    let mut mvcc_reader =
+        match snap.new_columnar_mvcc_reader(table_id, &schema.columns, None, 300, None) {
+            Ok(Some(reader)) => reader,
+            Ok(None) => panic!("ColumnarMvccReader is not available"),
+            Err(e) => panic!("Error occurred: {:?}", e),
+        };
     block_on(mvcc_reader.set_int_handle_range(0, Some(3000))).unwrap();
     let mut block = Block::new(&schema);
     let read_old_version = block_on(mvcc_reader.read_block(&mut block, usize::MAX)).unwrap();

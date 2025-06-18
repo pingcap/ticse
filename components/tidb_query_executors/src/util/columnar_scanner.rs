@@ -351,6 +351,7 @@ pub fn build_columnar_scanner(
         .find(|idx| idx.has_ann_query_info())
     {
         let ann_query = columnar_index.get_ann_query_info().clone();
+        let enable_distance_proj = ann_query.get_enable_distance_proj();
         let index_id = ann_query.get_index_id();
         let target = ann_query.get_ref_vec_f32().read_vector_float32().ok()?;
 
@@ -364,11 +365,26 @@ pub fn build_columnar_scanner(
             start_ts,
             Some(&start_handle),
             end_handle.as_deref(),
-            Arc::new(ann_query),
+            Arc::new(ann_query.clone()),
         ) {
-            Ok(Some(reader)) => Some(reader),
+            Ok(Some(reader)) => reader,
             Ok(None) => {
-                snap.new_columnar_mvcc_reader(table_id, table_scan.get_columns(), None, start_ts)
+                let maybe_reader = match snap.new_columnar_mvcc_reader(
+                    table_id,
+                    table_scan.get_columns(),
+                    None,
+                    start_ts,
+                    if enable_distance_proj {
+                        Some(Arc::new(ann_query))
+                    } else {
+                        None
+                    },
+                ) {
+                    Ok(Some(r)) => r,
+                    Ok(None) => return None,
+                    Err(e) => return Some(Err(StorageError(anyhow!(e)).into())),
+                };
+                maybe_reader
             }
             Err(e) => return Some(Err(StorageError(anyhow!(e)).into())),
         }
@@ -376,13 +392,19 @@ pub fn build_columnar_scanner(
         let mut executor = tipb::Executor::default();
         executor.set_tbl_scan(table_scan.clone());
         let scan_ctx = TableScanCtx::new(executor, vec![]);
-        snap.new_columnar_mvcc_reader(
+        let maybe_reader = match snap.new_columnar_mvcc_reader(
             table_id,
             table_scan.get_columns(),
             Some(&scan_ctx),
             start_ts,
-        )
-    }?;
+            None,
+        ) {
+            Ok(Some(r)) => r,
+            Ok(None) => return None,
+            Err(e) => return Some(Err(StorageError(anyhow!(e)).into())),
+        };
+        maybe_reader
+    };
     Some(Ok(ColumnarScanner::new(
         reader,
         get_output_offsets(table_scan),

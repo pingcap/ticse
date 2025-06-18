@@ -309,9 +309,17 @@ fn test_covert_row_to_columnar_with_ia() {
     let shard = kvengine.get_shard(shard_id).unwrap();
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
-    let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts)
-        .unwrap();
+    let mut columnar_reader = match snap_access.new_columnar_mvcc_reader(
+        schema.table_id,
+        &schema.columns,
+        None,
+        ts,
+        None,
+    ) {
+        Ok(Some(reader)) => reader,
+        Ok(None) => panic!("ColumnarMvccReader is not available"),
+        Err(e) => panic!("Error occurred: {:?}", e),
+    };
     block_on(columnar_reader.set_int_handle_range(0, Some(190))).unwrap();
     let mut block = columnar::Block::new(&schema);
     let read_rows = block_on(columnar_reader.read_block(&mut block, 200)).unwrap();
@@ -456,9 +464,17 @@ fn test_sst_and_columnar_with_ia() {
     let shard = kvengine.get_shard(shard_id).unwrap();
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
-    let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts)
-        .unwrap();
+    let mut columnar_reader = match snap_access.new_columnar_mvcc_reader(
+        schema.table_id,
+        &schema.columns,
+        None,
+        ts,
+        None,
+    ) {
+        Ok(Some(reader)) => reader,
+        Ok(None) => panic!("ColumnarMvccReader is not available"),
+        Err(e) => panic!("Error occurred: {:?}", e),
+    };
     block_on(columnar_reader.set_int_handle_range(0, Some(190))).unwrap();
     let mut block = columnar::Block::new(&schema);
     let read_rows = block_on(columnar_reader.read_block(&mut block, 200)).unwrap();
@@ -816,9 +832,17 @@ fn test_region_merge_with_columnar() {
     let shard = kvengine.get_shard(shard_id).unwrap();
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
-    let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts)
-        .unwrap();
+    let mut columnar_reader = match snap_access.new_columnar_mvcc_reader(
+        schema.table_id,
+        &schema.columns,
+        None,
+        ts,
+        None,
+    ) {
+        Ok(Some(reader)) => reader,
+        Ok(None) => panic!("ColumnarMvccReader is not available"),
+        Err(e) => panic!("Error occurred: {:?}", e),
+    };
     block_on(columnar_reader.set_int_handle_range(0, Some(190))).unwrap();
     let mut block = columnar::Block::new(&schema);
     let read_rows = block_on(columnar_reader.read_block(&mut block, 200)).unwrap();
@@ -970,9 +994,17 @@ fn test_columnar_ia_file() {
     assert!(snap_access.has_schema_file());
     assert!(schema_files.contains_key(&schema_file_id));
     let ts = client.get_ts().into_inner();
-    let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts)
-        .unwrap();
+    let mut columnar_reader = match snap_access.new_columnar_mvcc_reader(
+        schema.table_id,
+        &schema.columns,
+        None,
+        ts,
+        None,
+    ) {
+        Ok(Some(reader)) => reader,
+        Ok(None) => panic!("ColumnarMvccReader is not available"),
+        Err(e) => panic!("Error occurred: {:?}", e),
+    };
     block_on(columnar_reader.set_unbounded_handle_range()).unwrap();
     let mut block = columnar::Block::new(&schema);
     let read_rows = block_on(columnar_reader.read_block(&mut block, 5000)).unwrap();
@@ -1076,9 +1108,17 @@ fn test_columnar_scan_with_filter() {
         .mut_tbl_scan()
         .set_columns(schema.columns.clone().into());
     let scan_ctx = TableScanCtx::new(table_scan, vec![expr]);
-    let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, Some(&scan_ctx), ts)
-        .unwrap();
+    let mut columnar_reader = match snap_access.new_columnar_mvcc_reader(
+        schema.table_id,
+        &schema.columns,
+        Some(&scan_ctx),
+        ts,
+        None,
+    ) {
+        Ok(Some(reader)) => reader,
+        Ok(None) => panic!("ColumnarMvccReader is not available"),
+        Err(e) => panic!("Error occurred: {:?}", e),
+    };
     block_on(columnar_reader.set_unbounded_handle_range()).unwrap();
     let mut block = columnar::Block::new(&schema);
     let read_rows = block_on(columnar_reader.read_block(&mut block, usize::MAX)).unwrap();

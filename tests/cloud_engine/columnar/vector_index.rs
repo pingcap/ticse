@@ -21,8 +21,8 @@ use kvengine::{
             build_schema_file, new_int_handle_column_info, new_version_column_info, Block,
             ColumnarFilterReader, Schema, SchemaBuf, VectorIndexDef,
         },
-        vector_distance_projector::VIRTUAL_DISTANCE_COLUMN_ID,
         sstable::BlockCache,
+        vector_distance_projector::VIRTUAL_DISTANCE_COLUMN_ID,
         vector_index::{VectorIndexCache, VectorIndexConfig},
     },
     SnapAccess,
@@ -274,7 +274,7 @@ fn test_build_vector_index() {
     outer_start_key.extend_from_slice(&start_table_key);
     let mut outer_end_key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
     outer_end_key.extend_from_slice(&end_table_key);
-    
+
     for shard_snap in shard_snaps {
         let mut ann_query = AnnQueryInfo::new();
         ann_query.set_enable_distance_proj(false);

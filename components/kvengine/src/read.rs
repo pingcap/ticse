@@ -1396,19 +1396,63 @@ impl SnapAccessCore {
         columns: &[ColumnInfo],
         scan_ctx: Option<&TableScanCtx>,
         read_ts: u64,
-    ) -> Option<ColumnarMvccReader> {
-        let schema = self.new_schema_from_columns(table_id, columns)?;
+        ann_query: Option<Arc<AnnQueryInfo>>,
+    ) -> Result<Option<ColumnarMvccReader>> {
+        let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
+            return Ok(None);
+        };
+
         let filter_op = scan_ctx.map(|ctx| ctx.to_filter_operator());
-        let mut readers = self.collect_column_row_readers(&schema);
+
+        let enable_distance_proj = ann_query
+            .as_ref()
+            .map(|q| q.get_enable_distance_proj())
+            .unwrap_or(false);
+
+        // 若需要向下投影 VectorDistance，则生成一个包含 vector 列的 schema。
+        let schema_with_vec = if enable_distance_proj {
+            VectorDistanceProjector::generate_inner_schema(&schema, ann_query.as_ref().unwrap())?
+        } else {
+            schema.clone()
+        };
+
+        // 读取 ColumnRowReaders（未封装 VectorDistance）
+        let mut readers = self.collect_column_row_readers(&schema_with_vec);
+
+        // 如果需要距离投影，则封装每个 reader
+        if enable_distance_proj {
+            readers = readers
+                .into_iter()
+                .map(|r| {
+                    VectorDistanceProjector::new(
+                        r,
+                        schema.clone(),
+                        Arc::clone(ann_query.as_ref().unwrap()),
+                    )
+                    .map(|vr| Box::new(vr) as Box<dyn ColumnarReader>)
+                    .map_err(|e| Error::Other(e.into()))
+                })
+                .collect::<Result<Vec<_>>>()?;
+        }
+
         for columnar_level in &self.data.col_levels.levels {
             if columnar_level.level == 2 {
                 let concat_reader = ColumnarConcatReader::new(
                     &columnar_level.files,
-                    schema.clone(),
+                    schema_with_vec.clone(),
                     filter_op.clone(),
                     self.encryption_key.clone(),
                 );
-                readers.push(Box::new(concat_reader));
+                let boxed: Box<dyn ColumnarReader> = if enable_distance_proj {
+                    Box::new(VectorDistanceProjector::new(
+                        Box::new(concat_reader),
+                        schema.clone(),
+                        Arc::clone(ann_query.as_ref().unwrap()),
+                    )?)
+                } else {
+                    Box::new(concat_reader)
+                };
+                readers.push(boxed);
             } else {
                 for col_file in &columnar_level.files {
                     if !col_file.has_table(schema.table_id) {
@@ -1416,17 +1460,27 @@ impl SnapAccessCore {
                     }
                     let col_reader = ColumnarTableReader::new(
                         col_file,
-                        schema.clone(),
+                        schema_with_vec.clone(),
                         filter_op.clone(),
                         self.encryption_key.clone(),
                     );
-                    readers.push(Box::new(col_reader));
+                    let boxed: Box<dyn ColumnarReader> = if enable_distance_proj {
+                        Box::new(VectorDistanceProjector::new(
+                            Box::new(col_reader),
+                            schema.clone(),
+                            Arc::clone(ann_query.as_ref().unwrap()),
+                        )?)
+                    } else {
+                        Box::new(col_reader)
+                    };
+                    readers.push(boxed);
                 }
             }
         }
+
         let merged_reader = ColumnarMergeReader::new(schema.clone(), readers);
         let mvcc_reader = ColumnarMvccReader::new(Box::new(merged_reader), &schema, read_ts);
-        Some(mvcc_reader)
+        Ok(Some(mvcc_reader))
     }
 
     fn collect_column_row_readers(&self, schema: &Schema) -> Vec<Box<dyn ColumnarReader>> {
