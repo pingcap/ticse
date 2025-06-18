@@ -892,6 +892,7 @@ pub(crate) struct TidbTableSchema {
     pub storage_class_spec: StorageClassSpec,
 }
 
+// Ref: https://github.com/tidbcloud/tidb-cse/blob/release-7.5-keyspace/pkg/parser/model/model.go, buildStorageClassString
 #[derive(Debug, Default, Deserialize)]
 struct TidbStorageClassSpec {
     tier: String,
@@ -1027,7 +1028,7 @@ pub(crate) struct WorkloadStats {
     pub async_shards: usize,
     pub remote_compact_exceed_memory_limit: u64,
     pub backup_count: u64,
-    pub alter_tables: (usize, usize, usize), // (UNSPECIFIED, IA, AUTO)
+    pub alter_tables: (usize, usize, usize), // (NON_IA, IA, AUTO)
     pub transited_to_ia: u64,
 }
 
