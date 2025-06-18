@@ -72,11 +72,6 @@ impl VectorDistanceProjector {
                 ann_query.get_column().get_tp()
             )));
         }
-        if schema.columns.last().unwrap().get_flag() != ann_query.get_column().get_flag() {
-            return Err(Error::Other(
-                "distance column flag must be same as vector column".into(),
-            ));
-        }
 
         let mut new_col = ColumnInfo::new();
         new_col.set_column_id(ann_query.get_column().get_column_id());
