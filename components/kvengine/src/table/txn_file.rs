@@ -1395,7 +1395,7 @@ pub struct TxnChunkBuilder {
     block_keys: EntrySlice,
     block_offsets: Vec<u32>,
     idx_buf: Vec<u8>,
-    target_block_entries: usize,
+    target_block_size: u64,
     biggest_key: Vec<u8>,
     hash_idx_builder: HashIndexBuilder,
     insert_count: u32,
@@ -1408,12 +1408,12 @@ pub struct TxnChunkBuilder {
 impl TxnChunkBuilder {
     pub fn new(
         chunk_id: u64,
-        target_block_entries: usize,
+        target_block_size: u64,
         encryption_key: Option<EncryptionKey>,
     ) -> Self {
         Self {
             chunk_id,
-            target_block_entries,
+            target_block_size,
             checksum_type: ChecksumType::Crc32,
             encryption_key,
             ..Default::default()
@@ -1429,10 +1429,13 @@ impl TxnChunkBuilder {
         let key_idx = self.block.tmp_keys.length() as u16;
         self.hash_idx_builder
             .add_key_hash(key_hash, KeyAddr::new(block_idx, key_idx));
+        let entry_size = 1 /* op */ + key.len() + val.len();
         self.block.tmp_ops.push(op);
         self.block.tmp_keys.append(key);
         self.block.tmp_vals.append(val);
-        if self.block.tmp_keys.length() == self.target_block_entries {
+        self.block.kv_size += entry_size;
+        self.block.update_common_prefix_len();
+        if self.block.block_size() as u64 >= self.target_block_size {
             self.finish_block();
         }
     }
@@ -1478,7 +1481,7 @@ impl TxnChunkBuilder {
     fn finish_block(&mut self) {
         self.block_keys.append(self.block.tmp_keys.get_entry(0));
         self.block_offsets.push(self.data_buf.len() as u32);
-        let common_prefix_len = self.block.common_prefix_len();
+        let common_prefix_len = self.block.common_prefix_len;
         let num_entries = self.block.tmp_keys.length();
         let block_offset = self.data_buf.len();
         self.data_buf.put_u32_le(num_entries as u32);
@@ -1609,6 +1612,8 @@ struct TxnChunkBlockBuffer {
     tmp_keys: EntrySlice,
     tmp_ops: Vec<u8>,
     tmp_vals: EntrySlice,
+    kv_size: usize,
+    common_prefix_len: usize,
 }
 
 impl TxnChunkBlockBuffer {
@@ -1616,16 +1621,22 @@ impl TxnChunkBlockBuffer {
         self.tmp_keys.length()
     }
 
-    fn common_prefix_len(&self) -> usize {
+    fn update_common_prefix_len(&mut self) {
         let first_key = self.tmp_keys.get_entry(0);
         let last_key = self.tmp_keys.get_last();
-        key_diff_idx(first_key, last_key)
+        self.common_prefix_len = key_diff_idx(first_key, last_key);
+    }
+
+    fn block_size(&self) -> usize {
+        self.kv_size - self.length() * self.common_prefix_len
     }
 
     fn reset(&mut self) {
         self.tmp_keys.reset();
         self.tmp_ops.truncate(0);
         self.tmp_vals.reset();
+        self.kv_size = 0;
+        self.common_prefix_len = 0;
     }
 }
 
@@ -2063,7 +2074,7 @@ mod tests {
     where
         F: Fn(usize) -> u8,
     {
-        let mut chunk_builder = TxnChunkBuilder::new(id, 10, enc_key.cloned());
+        let mut chunk_builder = TxnChunkBuilder::new(id, 64, enc_key.cloned());
         let kb = new_key_builder();
         for i in (start..end).step_by(2) {
             let key = kb.i_to_key(i);
@@ -2097,6 +2108,7 @@ mod tests {
             }
         };
         let chunk_1 = build_txn_chunk(50, 100, 1, op_fn, enc_key);
+        println!("chunk_1: {:?}", chunk_1);
         let chunk_2 = build_txn_chunk(100, 150, 2, op_fn, enc_key);
         let chunk_3 = build_txn_chunk(150, 200, 3, op_fn, enc_key);
         let chunk_4 = build_txn_chunk(200, 250, 4, op_fn, enc_key);
