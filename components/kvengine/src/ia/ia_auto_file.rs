@@ -50,7 +50,7 @@ impl IaAutoFile {
     }
 
     pub(crate) fn has_local_file(&self) -> bool {
-        self.local_file.lock().is_some()
+        self.has_local_file.load(Ordering::SeqCst)
     }
 
     pub(crate) fn transit_to_ia(&self) -> TransitResult {
@@ -155,7 +155,7 @@ impl File for IaAutoFile {
     }
 
     fn storage_class(&self) -> StorageClass {
-        if self.has_local_file.load(Ordering::SeqCst) {
+        if self.has_local_file() {
             StorageClass::Unspecified
         } else {
             StorageClass::Ia
