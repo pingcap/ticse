@@ -24,7 +24,7 @@ use crate::{
 };
 
 const GET_SHARD_META_TIMEOUT: Duration = Duration::from_secs(60);
-pub(crate) const TARGET_BLOCK_SIZE_DEF: u64 = 65536; // 64KB
+pub(crate) const TARGET_BLOCK_SIZE_DEF: usize = 65536; // 64KB
 
 /// Txn Chunk API
 ///
@@ -118,7 +118,7 @@ pub(crate) async fn create_txn_chunk(
     parts: Parts,
     body: Bytes,
     keyspace_info: &KeyspaceInfo,
-    target_block_size: u64,
+    target_block_size: usize,
 ) -> hyper::Result<Response<Body>> {
     if parts.method != http::Method::POST {
         return Ok(make_response(StatusCode::BAD_REQUEST, "invalid method"));
@@ -171,12 +171,12 @@ pub(crate) struct KeyspaceInfo {
 }
 
 pub(crate) struct TxnChunkHandler {
-    target_block_size: u64,
+    target_block_size: usize,
     keyspaces: DashMap<u32 /* keyspace_id */, KeyspaceInfo>,
 }
 
 impl TxnChunkHandler {
-    pub(crate) fn new(target_block_size: u64) -> Self {
+    pub(crate) fn new(target_block_size: usize) -> Self {
         Self {
             target_block_size,
             keyspaces: DashMap::new(),

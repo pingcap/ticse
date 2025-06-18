@@ -742,7 +742,7 @@ pub struct Config {
     pub enable_load_data_check_point: bool,
     pub checksum_type: ChecksumType,
 
-    pub txn_chunk_target_block_size: u64,
+    pub txn_chunk_target_block_size: usize,
 
     pub push_metrics_addr: String,
     pub push_metrics_interval: ReadableDuration,

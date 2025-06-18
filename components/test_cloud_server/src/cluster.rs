@@ -71,7 +71,7 @@ const TIKV_WORKER_UPDATE_INTERVAL: ReadableDuration = ReadableDuration::secs(10)
 
 const TXN_CHUNK_MGR_GC_INTERVAL: ReadableDuration = ReadableDuration::secs(10);
 const TXN_CHUNK_MGR_GC_TTL: ReadableDuration = ReadableDuration::secs(10);
-const TXN_CHUNK_TARGET_BLOCK_SIZE: u64 = 8092;
+const TXN_CHUNK_TARGET_BLOCK_SIZE: usize = 8092;
 
 const BLOCK_SIZE_DEF: u64 = 4096;
 

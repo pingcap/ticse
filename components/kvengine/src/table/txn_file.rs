@@ -1395,7 +1395,7 @@ pub struct TxnChunkBuilder {
     block_keys: EntrySlice,
     block_offsets: Vec<u32>,
     idx_buf: Vec<u8>,
-    target_block_size: u64,
+    target_block_size: usize,
     biggest_key: Vec<u8>,
     hash_idx_builder: HashIndexBuilder,
     insert_count: u32,
@@ -1408,7 +1408,7 @@ pub struct TxnChunkBuilder {
 impl TxnChunkBuilder {
     pub fn new(
         chunk_id: u64,
-        target_block_size: u64,
+        target_block_size: usize,
         encryption_key: Option<EncryptionKey>,
     ) -> Self {
         Self {
@@ -1435,7 +1435,7 @@ impl TxnChunkBuilder {
         self.block.tmp_vals.append(val);
         self.block.kv_size += entry_size;
         self.block.update_common_prefix_len();
-        if self.block.block_size() as u64 >= self.target_block_size {
+        if self.block.block_size() >= self.target_block_size {
             self.finish_block();
         }
     }
@@ -1870,7 +1870,7 @@ mod tests {
     };
 
     const KEYSPACE_ID: u32 = 42;
-    const BLOCK_SIZE_DEF: u64 = 64;
+    const BLOCK_SIZE_DEF: usize = 64;
 
     fn new_key_builder() -> KeyBuilder {
         KeyBuilder::new(KEYSPACE_ID, "t_batch")
@@ -2074,7 +2074,7 @@ mod tests {
     }
 
     fn build_txn_chunk(start: usize, end: usize, id: u64) -> TxnChunk {
-        build_txn_chunk_ext(start, end, id, |_| OP_PUT, None, 64)
+        build_txn_chunk_ext(start, end, id, |_| OP_PUT, None, BLOCK_SIZE_DEF)
     }
 
     fn build_txn_chunk_ext<F>(
@@ -2083,7 +2083,7 @@ mod tests {
         id: u64,
         op_fn: F,
         enc_key: Option<&EncryptionKey>,
-        target_block_size: u64,
+        target_block_size: usize,
     ) -> TxnChunk
     where
         F: Fn(usize) -> u8,
@@ -2786,7 +2786,6 @@ mod tests {
         iter.block_pos = block_pos;
         iter.load_block();
         iter.block_iter.set_idx(0);
-        println!("iter: {:?}", iter);
         iter.block_iter.block_data.len() - iter.block_iter.num_keys * U16_SIZE /* key_len */
     }
 }
