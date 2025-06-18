@@ -37,10 +37,6 @@ use super::{
 // may consider accepting this value from TiDB side.
 const BATCH_INITIAL_SIZE: usize = 32;
 
-// When the response reached the MAX_RESPONSE_SIZE, we update paging_size to
-// return early.
-const MAX_RESPONSE_SIZE: u64 = 256 * 1024 * 1024;
-
 // TODO: This value is chosen based on MonetDB/X100's research without our own
 // benchmarks.
 pub use tidb_query_expr::types::BATCH_MAX_SIZE;
@@ -185,7 +181,6 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     storage: S,
     ranges: Vec<KeyRange>,
     config: Arc<EvalConfig>,
-    is_scanned_range_aware: bool,
     snap: Option<kvengine::SnapAccess>,
 ) -> Result<Box<dyn BatchExecutor<StorageStats = S::Statistics>>> {
     let mut executor_descriptors = executor_descriptors.into_iter();
@@ -211,7 +206,6 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     config.clone(),
                     table_scan,
                     ranges,
-                    is_scanned_range_aware,
                     snap,
                 )?
                 .collect_summary(summary_slot_index),
@@ -232,7 +226,6 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     primary_column_ids_len,
                     descriptor.get_desc(),
                     descriptor.get_unique(),
-                    is_scanned_range_aware,
                 )?
                 .collect_summary(summary_slot_index),
             )
@@ -426,7 +419,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         storage: S,
         deadline: Deadline,
         stream_row_limit: usize,
-        is_streaming: bool,
         paging_size: Option<u64>,
         quota_limiter: Arc<QuotaLimiter>,
         snap: Option<kvengine::SnapAccess>,
@@ -442,9 +434,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             storage,
             ranges,
             config.clone(),
-            is_streaming || paging_size.is_some(), /* For streaming and paging request,
-                                                    * executors will continue scan from range
-                                                    * end where last scan is finished */
             snap,
         )?;
 
@@ -505,7 +494,6 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         let mut warnings = self.config.new_eval_warnings();
         let mut ctx = EvalContext::new(self.config.clone());
         let mut record_all = 0;
-        let mut chunks_size = 0u64;
 
         loop {
             let mut chunk = Chunk::default();
@@ -535,13 +523,12 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             }
 
             if record_len > 0 {
-                chunks_size += chunk.compute_size() as u64;
                 chunks.push(chunk);
                 record_all += record_len;
-                if chunks_size > MAX_RESPONSE_SIZE {
-                    tikv_util::info!("reach max response size, row count {}", record_all);
-                    self.paging_size = Some(record_all as u64);
-                }
+                // if chunks_size > MAX_RESPONSE_SIZE {
+                //     tikv_util::info!("reach max response size, row count {}",
+                // record_all);     self.paging_size =
+                // Some(record_all as u64); }
             }
 
             if drained.stop() || self.paging_size.map_or(false, |p| record_all >= p as usize) {

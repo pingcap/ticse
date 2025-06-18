@@ -17,7 +17,7 @@ use engine_traits::{CfNamesExt, MiscExt};
 #[cfg(feature = "failpoints")]
 use fail::fail_point;
 use futures::{compat::Future01CompatExt, FutureExt};
-use kvengine::{context::IaCtx, GLOBAL_SHARD_END_KEY};
+use kvengine::{context::IaCtx, Shard, GLOBAL_SHARD_END_KEY};
 use kvproto::{
     metapb,
     metapb::Region,
@@ -34,6 +34,7 @@ use pd_client::{merge_bucket_stats, metrics::*, BucketStat, PdClient, RegionStat
 use prometheus::local::LocalHistogram;
 use raft::{eraftpb::ConfChangeType, StateRole};
 use raftstore::store::{util, util::ConfChangeKind, ReadStats, TxnExt, WriteStats};
+use schema::schema::StorageClass;
 use tikv_util::{
     debug, error, info,
     store::{find_peer, QueryStats},
@@ -43,7 +44,7 @@ use tikv_util::{
     warn,
     worker::{Runnable, Scheduler},
 };
-use txn_types::Key;
+use txn_types::{Key, NULL_KEYSPACE_ID};
 use yatp::Remote;
 
 use crate::{
@@ -133,7 +134,7 @@ pub enum PdTask {
         initial_status: u64,
         txn_ext: Arc<TxnExt>,
     },
-    UpdateSafeTs,
+    UpdateGcSafePoint,
     SyncRegion {
         start: Vec<u8>,
         end: Vec<u8>,
@@ -337,7 +338,7 @@ impl Display for PdTask {
                 "update the max timestamp for region {} in the concurrency manager",
                 region_id
             ),
-            PdTask::UpdateSafeTs => write!(f, "update safe ts"),
+            PdTask::UpdateGcSafePoint => write!(f, "update GC safe point"),
             PdTask::SyncRegion { start, end, .. } => {
                 write!(
                     f,
@@ -605,10 +606,12 @@ impl PdRunner {
                 .map_or(false, |is_tiflash| *is_tiflash)
         });
 
+        let shard = self.kv.get_shard(region.get_id());
         PdRunner::set_storage_size_metric(
             &region,
             Some(region_stat.approximate_kv_size),
             has_tiflash_replicas,
+            shard,
         );
 
         let changed = self
@@ -659,6 +662,7 @@ impl PdRunner {
         region: &metapb::Region,
         kv_size: Option<u64>,
         has_tiflash_replicas: bool,
+        shard: Option<Arc<Shard>>,
     ) {
         let keyspace_id = rfengine::get_region_keyspace_id_str(region);
         let region_id = region.get_id();
@@ -674,11 +678,25 @@ impl PdRunner {
                             "used",
                             region_id_str,
                             keyspace_id_str,
+                            "standard",
                         ]);
                         let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
                             "tiflash_used",
                             region_id_str,
                             keyspace_id_str,
+                            "standard",
+                        ]);
+                        let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
+                            "used",
+                            region_id_str,
+                            keyspace_id_str,
+                            "ia",
+                        ]);
+                        let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
+                            "tiflash_used",
+                            region_id_str,
+                            keyspace_id_str,
+                            "ia",
                         ]);
                     }
                     Some(size) => {
@@ -689,6 +707,15 @@ impl PdRunner {
                             "kv_size"=>size,
                             "has_tiflash_replicas" => has_tiflash_replicas,
                         );
+                        // Get storage class from shard if present
+                        let storage_class = if let Some(shard) = &shard {
+                            match shard.get_storage_class() {
+                                StorageClass::Ia => "ia",
+                                _ => "standard",
+                            }
+                        } else {
+                            "standard"
+                        };
                         STORE_SIZE_GAUGE_VEC
                             .with_label_values(&[
                                 if has_tiflash_replicas {
@@ -698,6 +725,7 @@ impl PdRunner {
                                 },
                                 region_id_str,
                                 keyspace_id_str,
+                                storage_class,
                             ])
                             .set(size as i64);
                     }
@@ -809,13 +837,13 @@ impl PdRunner {
         self.store_stat.region_keys_read.flush();
 
         STORE_SIZE_GAUGE_VEC
-            .with_label_values(&["capacity", "", ""])
+            .with_label_values(&["capacity", "", "", ""])
             .set(capacity as i64);
         STORE_SIZE_GAUGE_VEC
-            .with_label_values(&["available", "", ""])
+            .with_label_values(&["available", "", "", ""])
             .set(available as i64);
         STORE_SIZE_GAUGE_VEC
-            .with_label_values(&["all_used", "", ""])
+            .with_label_values(&["all_used", "", "", ""])
             .set(used_size as i64);
 
         let kv_all_shard_stats = store_info.kv_engine.get_all_shard_stats();
@@ -1147,7 +1175,11 @@ impl PdRunner {
             while txn_ext.max_ts_sync_status.load(Ordering::SeqCst) == initial_status {
                 match pd_client.get_tso().await {
                     Ok(ts) => {
-                        concurrency_manager.update_max_ts(ts);
+                        if let Err(e) =
+                            concurrency_manager.update_max_ts(ts, "pd_runner_update_max_ts")
+                        {
+                            error!("failed to update max timestamp for region {}: {:?}", tag, e);
+                        }
                         // Set the least significant bit to 1 to mark it as synced.
                         success = txn_ext
                             .max_ts_sync_status
@@ -1198,18 +1230,37 @@ impl PdRunner {
         }
     }
 
-    fn handle_update_safe_ts(&mut self) {
+    fn handle_update_gc_safe_point(&mut self) {
         let pd_client = self.pd_client.clone();
         let kv = self.kv.clone();
         let f = async move {
-            match pd_client.get_gc_safe_point().await {
-                Ok(ts) => {
-                    kv.update_managed_safe_ts(ts);
-                    raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE.set(ts as i64);
-                    info!("update safe ts {}", ts);
+            match pd_client.get_all_keyspaces_gc_states().await {
+                Ok(cluster_gc_states) => {
+                    if let Some(gc_safe_point) = cluster_gc_states
+                        .keyspace_gc_states
+                        .get(&NULL_KEYSPACE_ID)
+                        .map(|s| s.gc_safe_point)
+                    {
+                        // Observe the GC safe point of null keyspace for behavior consistency.
+                        // Other keyspaces are omitted as it might be too verbose.
+                        raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE
+                            .set(gc_safe_point.into_inner() as i64);
+                    }
+                    info!(
+                        "updating gc_safe_point (keyspace, gc_safe_point)";
+                        "keyspace_gc_safe_points" => ?cluster_gc_states
+                            .keyspace_gc_states
+                            .iter()
+                            .map(|(k, v)| (*k, v.gc_safe_point))
+                            .collect::<Vec<_>>(),
+                    );
+                    kv.update_cluster_gc_states_cache(cluster_gc_states);
                 }
                 Err(err) => {
-                    warn!("failed to update safe ts {:?}", err);
+                    warn!(
+                        "failed to update gc_safe_point (null_keyspace)";
+                        "err" => ?err
+                    );
                 }
             }
         };
@@ -1490,7 +1541,7 @@ impl Runnable for PdRunner {
                 initial_status,
                 txn_ext,
             } => self.handle_update_max_timestamp(region_id, initial_status, txn_ext),
-            PdTask::UpdateSafeTs => self.handle_update_safe_ts(),
+            PdTask::UpdateGcSafePoint => self.handle_update_gc_safe_point(),
             PdTask::SyncRegion {
                 start,
                 end,

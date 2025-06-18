@@ -26,16 +26,18 @@ use fslock;
 use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{
-    box_err, mpsc, spawn_anonymous_thread_with, sys::thread::StdThreadBuildWrapper, HandyRwLock,
+    box_err, mpsc, rolling_retriever::RollingRetriever, spawn_anonymous_thread_with,
+    sys::thread::StdThreadBuildWrapper, HandyRwLock,
 };
 use txn_chunk_manager::with_pool_size;
+use txn_types::ClusterGcStates;
 
 use crate::{
     apply::ChangeSet,
     config::PerKeyspaceConfig,
     context::{IaCtx, PrepareType},
     ia::manager::IaManager,
-    limiter::StoreLimiter,
+    limiter::{DfsLoadLimiter, StoreLimiter},
     meta::ShardMeta,
     table::{
         columnar::SchemaFile,
@@ -89,7 +91,6 @@ impl Engine {
         meta_change_listener: Box<dyn MetaChangeListener>,
         rate_limiter: Arc<IoRateLimiter>,
         store_limiter: Arc<StoreLimiter>,
-        ks_gc_sp_map: Option<Arc<DashMap<u32, u64>>>,
         master_key: MasterKey,
         security_mgr: Arc<SecurityManager>,
     ) -> Result<Engine> {
@@ -130,6 +131,7 @@ impl Engine {
         let ia_ctx = create_ia_ctx(opts.clone(), fs.clone());
         let (metas, files_in_blacklist) =
             tikv_util::init_task_local_sync(|| EngineCore::read_meta(meta_iter))?;
+        let dfs_load_limiter = DfsLoadLimiter::new(&config);
         let core = EngineCore {
             engine_id: AtomicU64::new(meta_iter.engine_id()),
             shards: DashMap::new(),
@@ -152,7 +154,6 @@ impl Engine {
                 opts.for_restore,
             ),
             id_allocator,
-            managed_safe_ts: AtomicU64::new(0),
             rate_limiter,
             store_limiter,
             free_tx,
@@ -160,11 +161,17 @@ impl Engine {
             file_locks,
             files_in_blacklist: Arc::new(files_in_blacklist),
             shutting_down: AtomicBool::new(false),
-            ks_safepoint_v2: ks_gc_sp_map,
+            cluster_gc_states: RollingRetriever::new_with(|| {
+                Arc::new(ClusterGcStates::new(
+                    HashMap::default(),
+                    tikv_util::time::Instant::now(),
+                ))
+            }),
             master_key,
             txn_chunk_mgr,
             ia_ctx,
             schema_files: Arc::new(DashMap::new()),
+            dfs_load_limiter,
             available_space_bytes: AtomicU64::new(0),
             worker_handles: Default::default(),
         };
@@ -317,23 +324,23 @@ pub struct EngineCore {
     pub per_keyspace_configs: Arc<HashMap<u32, PerKeyspaceConfig>>,
     pub(crate) flush_tx: mpsc::Sender<FlushMsg>,
     pub(crate) compact_tx: mpsc::Sender<CompactMsg>,
-    pub(crate) fs: Arc<dyn dfs::Dfs>,
+    pub fs: Arc<dyn dfs::Dfs>,
     pub(crate) cache: BlockCache,
     pub comp_client: CompactionClient,
     pub(crate) id_allocator: Arc<dyn IdAllocator>,
-    pub(crate) managed_safe_ts: AtomicU64,
     pub(crate) rate_limiter: Arc<IoRateLimiter>,
     pub(crate) store_limiter: Arc<StoreLimiter>,
     pub(crate) free_tx: mpsc::Sender<FreeMemMsg>,
     pub(crate) loaded: AtomicBool,
     pub(crate) file_locks: Vec<Mutex<()>>,
     pub(crate) shutting_down: AtomicBool,
-    pub(crate) ks_safepoint_v2: Option<Arc<DashMap<u32, u64>>>,
+    pub(crate) cluster_gc_states: RollingRetriever<Arc<ClusterGcStates>>,
     pub(crate) master_key: MasterKey,
     pub(crate) txn_chunk_mgr: TxnChunkManager,
     pub(crate) ia_ctx: IaCtx,
     pub(crate) files_in_blacklist: Arc<HashSet<u64>>,
     pub(crate) schema_files: Arc<DashMap<u64, SchemaFile>>,
+    pub(crate) dfs_load_limiter: DfsLoadLimiter,
     available_space_bytes: AtomicU64, // Set during store heartbeat.
     worker_handles: Mutex<Vec<thread::JoinHandle<()>>>,
 }
@@ -510,6 +517,12 @@ impl EngineCore {
             return Some(ptr.value().clone());
         }
         None
+    }
+
+    /// Iterate over shards.
+    pub fn shards(&self) -> impl Iterator<Item = Arc<Shard>> + '_ {
+        let ids = self.get_all_shard_id_vers();
+        ids.into_iter().filter_map(move |iv| self.get_shard(iv.id))
     }
 
     pub fn get_shard_with_ver(&self, shard_id: u64, shard_ver: u64) -> Result<Arc<Shard>> {

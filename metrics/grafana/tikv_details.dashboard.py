@@ -5237,45 +5237,75 @@ def KvEngine() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Throuputs of DFS",
+                title="DFS Throughput",
                 description="The throughput of DFS operations",
                 yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
                 targets=[
                     target(
                         expr=expr_sum_rate(
                             "kv_engine_dfs_throughput_bytes",
-                            by_labels=[],  # override default by instance.
+                            by_labels=["type"],
+                            # Currently, only S3 is supported.
+                            # LocalFs is unnecessary since it is only used for testing,
+                            # and other types are not supported yet.
+                            label_selectors=['dfs_type="s3"'],
                         ),
                         legend_format="{{type}}",
                         additional_groupby=True,
                     ),
                 ],
-            ),
-            graph_panel_histogram_quantiles(
-                title="DFS duration",
-                description="The duration of DFS operations in ms",
-                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
-                metric="kv_engine_dfs_latency_ms",
-                hide_count=True,
             ),
         ]
     )
     layout.row(
         [
             graph_panel(
-                title="Read/Write Retries of DFS",
-                description="The count of DFS Read/Write retries",
+                title="DFS Request Rate",
+                description="The OPS of DFS operations",
                 yaxes=yaxes(left_format=UNITS.COUNTS_PER_SEC),
                 targets=[
                     target(
                         expr=expr_sum_rate(
-                            "kv_engine_dfs_rw_retry_count",
-                            by_labels=[],  # override default by instance.
+                            "kv_engine_dfs_request_counter",
+                            by_labels=["type"],
                         ),
                         legend_format="{{type}}",
                         additional_groupby=True,
                     ),
                 ],
+            ),
+            graph_panel(
+                title="DFS Request Retry Rate",
+                description="The OPS of DFS request retries",
+                yaxes=yaxes(left_format=UNITS.COUNTS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_dfs_retry_counter",
+                            by_labels=["type"],
+                        ),
+                        legend_format="{{type}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="DFS Request Duration",
+                description="The duration of DFS operations in ms",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                metric="kv_engine_dfs_latency_seconds",
+                hide_count=True,
+            ),
+            graph_panel_histogram_quantiles(
+                title="DFS Request Duration with Retry",
+                description="The duration of DFS operations including retry times in ms",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                metric="kv_engine_dfs_latency_with_retry_seconds",
+                hide_count=True,
             ),
         ]
     )
@@ -5420,6 +5450,26 @@ def KvEngine() -> RowPanel:
             metric="kv_engine_ia_read_segment_duration_seconds",
         )
     )
+    layout.row(
+        [
+            graph_panel(
+                title="Storage Size by Storage Class",
+                description="Storage size used by each storage class (IA and Standard)",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "tikv_store_size_bytes",
+                            label_selectors=['type="used"'],
+                            by_labels=["storage_class"],
+                        ),
+                        legend_format="{{storage_class}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ],
+    )
     return layout.row_panel
 
 
@@ -5450,9 +5500,9 @@ def RaftEngine() -> RowPanel:
                     target(
                         expr=expr_avg(
                             "raft_engine_total_entries_count",
-                            by_labels=[],
+                            by_labels=["type"],
                         ),
-                        legend_format="entries",
+                        legend_format="{{type}} entries",
                         additional_groupby=True,
                     ),
                 ],
@@ -5716,6 +5766,57 @@ def CloudWorkerService() -> RowPanel:
             label_selectors=['instance=~"$worker_instance"'],
             skip_default_instance=True,
         ),
+    )
+    layout.row(
+        heatmap_panel_graph_panel_histogram_quantile_pairs(
+            heatmap_title="Compaction Request Wait duration",
+            heatmap_description="The time consumed to wait for handling remote compaction requests",
+            graph_title="Compaction Request Wait duration",
+            graph_description="The time consumed to wait for handling remote compaction requests",
+            yaxis_format=UNITS.SECONDS,
+            metric="tikv_worker_limiter_request_wait_duration_seconds",
+            label_selectors=['type="compaction"'],
+        ),
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Concurrent Compaction Requests",
+                description="Number of remote compaction requests being processed or waiting",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "tikv_worker_remote_compact_processing_requests_counter",
+                        ),
+                        additional_groupby=True,
+                        legend_format="processing",
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "tikv_worker_limiter_waiting_requests_counter",
+                            label_selectors=['type="compaction"'],
+                        ),
+                        additional_groupby=True,
+                        legend_format="waiting",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Compaction Request Failures",
+                description="The number of compaction requests that failed to acquire permit, by failure reason",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_worker_remote_compact_failed_requests_counter",
+                            by_labels=["type"],
+                        ),
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
     )
     layout.row(
         heatmap_panel_graph_panel_histogram_quantile_pairs(
