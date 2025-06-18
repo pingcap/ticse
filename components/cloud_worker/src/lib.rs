@@ -768,6 +768,7 @@ impl Default for Config {
     fn default() -> Self {
         let mut pd = pd_client::Config::default();
         pd.endpoints.clear();
+        let block_cache_size = SysQuota::memory_limit_in_bytes() * 2 / 10;
         Config {
             addr: String::from("0.0.0.0:19000"),
             pd,
@@ -780,7 +781,7 @@ impl Default for Config {
             register: false,
             native_br: NativeBrConfig::default(),
             cop_addr: String::from("0.0.0.0:9500"),
-            cop_block_cache_size: ReadableSize::gb(1),
+            cop_block_cache_size: ReadableSize(block_cache_size),
             cop_block_size: ReadableSize::kb(32),
             worker_scaler: WorkerScalerConfig::default(),
             report_wru: false,
