@@ -35,8 +35,21 @@ use tidb_query_datatype::{
     EvalType, FieldTypeTp,
 };
 use tikv_util::{buffer_vec::BufferVec, info};
-use tipb::TableScan;
+use tipb::{AnnQueryInfo, TableScan};
 use txn_types::{Key, Lock, TsSet};
+
+fn get_vector_column_id(ann_query: &AnnQueryInfo) -> Result<i64> {
+    if ann_query.has_column() {
+        Ok(ann_query.get_column().get_column_id())
+    } else if ann_query.has_deprecated_column_id() {
+        Ok(ann_query.get_deprecated_column_id())
+    } else {
+        Err(StorageError(anyhow!(
+            "Can't get vector column id from tipb::ANNQueryInfo, please check the version of TiDB."
+        ))
+        .into())
+    }
+}
 
 pub struct ColumnarScanner {
     // The current scan position.
@@ -345,20 +358,30 @@ pub fn build_columnar_scanner(
     if let Err(e) = check_locks(&mut lock_iter, start_ts) {
         return Some(Err(e));
     }
-    let reader = if let Some(columnar_index) = table_scan
-        .get_used_columnar_indexes()
-        .iter()
-        .find(|idx| idx.has_ann_query_info())
-    {
-        let ann_query = columnar_index.get_ann_query_info().clone();
+    // Resolve AnnQueryInfo errors that may be caused by different versions of tidb.
+    let ann_query = if table_scan.has_deprecated_ann_query() {
+        Some(table_scan.get_deprecated_ann_query().clone())
+    } else {
+        table_scan
+            .get_used_columnar_indexes()
+            .iter()
+            .find(|idx| idx.has_ann_query_info())
+            .map(|idx| idx.get_ann_query_info().clone())
+    };
+
+    let reader = if let Some(ann_query) = ann_query {
         let enable_distance_proj = ann_query.get_enable_distance_proj();
         let index_id = ann_query.get_index_id();
+        let col_id = match get_vector_column_id(&ann_query) {
+            Ok(id) => id,
+            Err(e) => return Some(Err(StorageError(anyhow!(e)).into())),
+        };
         let target = ann_query.get_ref_vec_f32().read_vector_float32().ok()?;
 
         match snap.new_vector_index_reader(
             table_id,
             index_id,
-            ann_query.get_column().get_column_id(),
+            col_id,
             target.as_ref().data(),
             ann_query.get_top_k() as usize,
             schema.clone(),
@@ -369,7 +392,7 @@ pub fn build_columnar_scanner(
         ) {
             Ok(Some(reader)) => reader,
             Ok(None) => {
-                let maybe_reader = match snap.new_columnar_mvcc_reader(
+                match snap.new_columnar_mvcc_reader(
                     table_id,
                     table_scan.get_columns(),
                     None,
@@ -383,8 +406,7 @@ pub fn build_columnar_scanner(
                     Ok(Some(r)) => r,
                     Ok(None) => return None,
                     Err(e) => return Some(Err(StorageError(anyhow!(e)).into())),
-                };
-                maybe_reader
+                }
             }
             Err(e) => return Some(Err(StorageError(anyhow!(e)).into())),
         }
@@ -392,7 +414,8 @@ pub fn build_columnar_scanner(
         let mut executor = tipb::Executor::default();
         executor.set_tbl_scan(table_scan.clone());
         let scan_ctx = TableScanCtx::new(executor, vec![]);
-        let maybe_reader = match snap.new_columnar_mvcc_reader(
+
+        match snap.new_columnar_mvcc_reader(
             table_id,
             table_scan.get_columns(),
             Some(&scan_ctx),
@@ -402,8 +425,7 @@ pub fn build_columnar_scanner(
             Ok(Some(r)) => r,
             Ok(None) => return None,
             Err(e) => return Some(Err(StorageError(anyhow!(e)).into())),
-        };
-        maybe_reader
+        }
     };
     Some(Ok(ColumnarScanner::new(
         reader,
