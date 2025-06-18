@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tidb_query_datatype::{
     codec::mysql::{VectorFloat32Decoder, VectorFloat32Ref},
-    FieldTypeTp,
+    FieldTypeFlag, FieldTypeTp,
 };
 use tipb::{AnnQueryInfo, ColumnInfo};
 
@@ -111,6 +111,13 @@ impl VectorDistanceProjector {
         if last_col.get_tp() != FieldTypeTp::Float as i32 {
             return Err(Error::Other(format!(
                 "schema last column type must be float32 for distance proj, but got {}",
+                last_col.get_tp()
+            )));
+        }
+        // distance column must be nullable
+        if last_col.get_flag() as u32 & FieldTypeFlag::NOT_NULL.bits() != 0 {
+            return Err(Error::Other(format!(
+                "schema last column type must be nullable for distance proj, but got {}",
                 last_col.get_tp()
             )));
         }

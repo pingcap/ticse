@@ -569,7 +569,7 @@ fn test_read_distance_from_vector_index_and_table() {
     ann_query.set_enable_distance_proj(true);
     ann_query.set_ref_vec_f32(encoded_query_vector);
 
-    let schema_dis = build_vector_schema_with_distance(t1, &ann_query);
+    let schema_dis = build_vector_schema_with_distance(t1);
     let ann_query_arc = Arc::new(ann_query);
 
     // Read from no index data(range 1000~1500)
@@ -824,7 +824,7 @@ fn test_read_distance_from_vector_index() {
     ann_query.set_enable_distance_proj(true);
     ann_query.set_ref_vec_f32(encoded_query_vector);
 
-    let schema_dis = build_vector_schema_with_distance(t1, &ann_query);
+    let schema_dis = build_vector_schema_with_distance(t1);
     let ann_query_arc = Arc::new(ann_query);
 
     let mut vector_reader = match shard.new_snap_access().new_vector_index_reader(
@@ -875,7 +875,7 @@ fn test_read_distance_from_vector_index() {
 }
 
 // only for L2 distance
-fn build_vector_schema_with_distance(table_id: i64, ann_query: &AnnQueryInfo) -> Schema {
+fn build_vector_schema_with_distance(table_id: i64) -> Schema {
     let pk_col_ids = vec![1];
     let mut handle_column = new_int_handle_column_info();
     handle_column.set_column_id(1);
@@ -884,7 +884,6 @@ fn build_vector_schema_with_distance(table_id: i64, ann_query: &AnnQueryInfo) ->
     let mut distance_column = ColumnInfo::new();
     distance_column.set_column_id(VIRTUAL_DISTANCE_COLUMN_ID);
     distance_column.set_flen(3);
-    distance_column.set_flag(ann_query.get_column().get_flag());
 
     distance_column.set_tp(FieldTypeTp::Float as i32);
     let columns = vec![distance_column];
