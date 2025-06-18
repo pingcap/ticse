@@ -181,7 +181,7 @@ pub fn run_impl<CER: ConfiguredRaftEngine, F: KvFormat>(
         txn_chunk_mgr.clone(),
         &tikv.store_path,
         &proxy_config.ia,
-        tikv.proxy_config.vector_index.clone(),
+        proxy_config.vector_index.clone(),
     );
 
     let proxy_ref = &proxy;
