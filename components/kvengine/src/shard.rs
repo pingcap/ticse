@@ -787,8 +787,7 @@ impl Shard {
         Vec<u64>, // ia_files
     ) {
         let data = self.get_data();
-        let sc_spec = self.get_storage_class_spec();
-        data.get_local_sst_files(Some(sc_spec))
+        data.get_local_sst_files(true)
     }
 
     pub fn get_txn_chunks(&self) -> Vec<u64> {
@@ -1894,16 +1893,16 @@ impl ShardDataCore {
     }
 
     pub(crate) fn get_all_sst_files(&self) -> Vec<u64> {
-        let (files, ia_files) = self.get_local_sst_files(None);
+        let (files, ia_files) = self.get_local_sst_files(false);
         debug_assert!(ia_files.is_empty());
         files
     }
 
-    // Pass `sc_spec` as `None` if no need to distinguish local & ia files.
+    // Set `distinguish_ia` to true when need to distinguish local & ia files.
     // Note: `local_files` & `ia_files` may have duplicated ids.
     pub(crate) fn get_local_sst_files(
         &self,
-        sc_spec: Option<StorageClassSpec>,
+        distinguish_ia: bool,
     ) -> (
         Vec<u64>, // local_files
         Vec<u64>, // ia_files
@@ -1919,27 +1918,16 @@ impl ShardDataCore {
         }
 
         let shard_is_sync = self.is_sync();
-        let sc_spec = sc_spec.unwrap_or_default();
         self.for_each_level(|cf, lh| {
             let cf_is_sync = shard_is_sync || !ShardData::can_use_ia(cf, lh.level);
-            if cf_is_sync || !sc_spec.can_be_ia() {
-                for tbl in lh.tables.iter() {
-                    debug_assert_eq!(tbl.is_sync(), cf_is_sync, "{}", tbl.id());
+            for tbl in lh.tables.iter() {
+                debug_assert_eq!(tbl.is_sync(), cf_is_sync, "{}", tbl.id());
+                if !distinguish_ia || tbl.is_sync() {
                     local_files.push(tbl.id())
-                }
-            } else if sc_spec.must_be_ia() {
-                for tbl in lh.tables.iter() {
-                    debug_assert_eq!(tbl.is_sync(), cf_is_sync, "{}", tbl.id());
-                    ia_files.push(tbl.id())
-                }
-            } else {
-                for tbl in lh.tables.iter() {
-                    debug_assert_eq!(tbl.is_sync(), cf_is_sync, "{}", tbl.id());
+                } else {
                     ia_files.push(tbl.id());
-                    if tbl
-                        .try_get_auto_ia_file()
-                        .is_some_and(|x| x.has_local_file())
-                    {
+                    if !tbl.is_storage_class_ia() {
+                        // Async tables with storage class not IA, must have local file.
                         local_files.push(tbl.id());
                     }
                 }
