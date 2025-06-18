@@ -5,7 +5,7 @@ use std::{collections::HashSet, fs, iter::FromIterator, path::Path};
 use engine_store_ffi::EngineStoreConfig;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use itertools::Itertools;
-use kvengine::ia::util::IaConfig;
+use kvengine::{ia::util::IaConfig, table::vector_index::VectorIndexConfig};
 use online_config::OnlineConfig;
 use raftstore::store::util::Blacklist;
 use serde_derive::{Deserialize, Serialize};
@@ -268,6 +268,9 @@ pub struct ProxyConfig {
     pub engine_store: EngineStoreConfig,
 
     #[online_config(skip)]
+    pub vector_index: VectorIndexConfig,
+
+    #[online_config(skip)]
     pub blacklist_file: String,
 
     #[online_config(skip)]
@@ -315,6 +318,7 @@ impl Default for ProxyConfig {
             readpool: ReadPoolConfig::default(),
             import: ImportConfig::default(),
             engine_store: EngineStoreConfig::default(),
+            vector_index: VectorIndexConfig::default(),
             blacklist_file: "".to_owned(),
             ia,
             init_only: false,

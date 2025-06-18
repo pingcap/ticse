@@ -25,6 +25,7 @@ use kvengine::{
         file::FdCache,
         is_deleted,
         sstable::BlockCache,
+        vector_index::{VectorIndexCache, VectorIndexConfig},
     },
     txn_chunk_manager::TxnChunkManager,
     IdVer, Shard, SnapAccess, GLOBAL_SHARD_END_KEY,
@@ -179,7 +180,7 @@ pub struct CloudHelper {
     shard_map: Arc<DashMap<(IdVer, u64), Arc<Shard>>>,
     txn_chunk_mgr: TxnChunkManager,
     pd_client: Option<Arc<PdClientWithCache>>,
-    // snapshot_cache:
+    vector_index_cache: VectorIndexCache,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     runtime: Arc<tokio::runtime::Runtime>,
     ia_ctx: IaCtx,
@@ -192,6 +193,7 @@ impl CloudHelper {
         pd_client: Option<Arc<dyn PdClient>>,
         data_dir: &PathBuf,
         ia: &IaConfig,
+        vector_index_config: VectorIndexConfig,
     ) -> Self {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
@@ -203,12 +205,15 @@ impl CloudHelper {
         );
         let local_path = Arc::new(data_dir.join("ia"));
         let ia_mgr = build_ia_mgr(dfs.clone(), runtime.clone(), local_path.clone(), ia);
-        let ia_ctx = IaCtx::Enabled(ia_mgr, local_path);
+        let ia_ctx = IaCtx::Enabled(ia_mgr.clone(), local_path);
+        let vector_index_cache =
+            VectorIndexCache::new(vector_index_config, runtime.handle().clone(), ia_mgr);
         Self {
             dfs: dfs.clone(),
             shard_map: Arc::new(DashMap::new()),
             txn_chunk_mgr,
             pd_client: pd_client.map(|c| Arc::new(PdClientWithCache::new(c))),
+            vector_index_cache,
             schema_files: Arc::new(DashMap::new()),
             runtime,
             ia_ctx,
@@ -252,6 +257,7 @@ impl CloudHelper {
                 dfs: self.dfs.clone(),
                 master_key: master_key.clone().unwrap(),
                 block_cache: BlockCache::None,
+                vector_index_cache: None,
                 schema_files: Some(self.schema_files.clone()),
                 txn_chunk_manager: self.txn_chunk_mgr.clone(),
                 ia_ctx: IaCtx::Disabled,
@@ -372,17 +378,19 @@ impl CloudHelper {
         ranges.sort_by(|a, b| a.get_low().cmp(b.get_low()));
 
         info!(
-            "make_columnar_reader, table_scan: {:?}, filter_conditions: {:?}, ranges: {:?}",
-            table_scan, filter_conditions, ranges
+            "make_columnar_reader, start_ts: {:?}, table_scan: {:?}, filter_conditions: {:?}, ranges: {:?}",
+            start_ts, table_scan, filter_conditions, ranges
         );
         let scan_ctx = TableScanCtx::new(table_scan, filter_conditions);
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         let start = Instant::now_coarse();
+        let vector_index_cache = self.vector_index_cache.clone();
         self.runtime.spawn(async move {
             let snap = request_snapshot_from_leader(
                 pd_client,
                 dfs,
                 ia_ctx,
+                vector_index_cache,
                 schema_files,
                 txn_mgr,
                 shard_id,
@@ -395,6 +403,10 @@ impl CloudHelper {
         });
         match rx.recv() {
             Ok(Ok(snap)) => {
+                info!(
+                    "begin to make columnar reader, elapsed: {:?}",
+                    start.saturating_elapsed_secs()
+                );
                 match CloudColumnarReader::new(
                     snap,
                     self.ia_ctx.clone(),
@@ -446,6 +458,7 @@ async fn request_snapshot_from_leader(
     pd_client: Arc<PdClientWithCache>,
     dfs: Arc<dyn dfs::Dfs>,
     ia_ctx: IaCtx,
+    vector_index_cache: VectorIndexCache,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     txn_chunk_manager: TxnChunkManager,
     shard_id: u64,
@@ -457,12 +470,12 @@ async fn request_snapshot_from_leader(
     let mut leader_changed = true;
     let tag = format!("{}:{}", shard_id, shard_ver);
     let mut store = None;
-    info!("{} request_snapshot_from_leader", tag);
     let mut backoff = tikv_util::backoff::ExponentialBackoff::new(
         BACKOFF_INITIAL,
         BACKOFF_MAX,
         BACKOFF_RETRY_COUNT,
     );
+    let start = Instant::now_coarse();
     while let Ok(next_delay) = backoff.next_delay() {
         if leader_changed {
             let store_res = pd_client.get_leader_store_by_region_id(shard_id).await;
@@ -517,11 +530,21 @@ async fn request_snapshot_from_leader(
                     let lock_info = delegate_resp.take_locked();
                     return Err(Error::KeyIsLocked(lock_info));
                 }
+                let elapsed = start.saturating_elapsed_secs();
+                info!(
+                    "{} request_snapshot_from_leader, resp size: {}, memtable size: {}, snapshot size: {}, cost: {:?}",
+                    tag,
+                    resp.len(),
+                    delegate_resp.get_mem_table_data().len(),
+                    delegate_resp.get_snapshot().len(),
+                    elapsed
+                );
 
                 let snap_ctx = SnapCtx {
                     dfs: dfs.clone(),
                     master_key: master_key.clone(),
                     block_cache: BlockCache::None,
+                    vector_index_cache: Some(vector_index_cache),
                     schema_files: Some(schema_files),
                     txn_chunk_manager,
                     ia_ctx,
@@ -815,7 +838,7 @@ impl CloudColumnarReader {
             columns,
             table_schema.pk_col_ids.clone(),
             table_schema.vector_indexes.clone(),
-            table_schema.get_storage_class(),
+            table_schema.get_storage_class_spec().clone(),
             table_schema.partitions.clone(),
         );
         let schema = Schema::new(schema_buf);

@@ -84,6 +84,14 @@ impl TimeStamp {
             .unwrap()
             .as_millis() as u64
     }
+
+    pub fn now() -> Self {
+        Self::compose(Self::physical_now(), 0)
+    }
+
+    pub fn duration_since(self, other: TimeStamp) -> std::time::Duration {
+        std::time::Duration::from_millis(self.0.saturating_sub(other.0) >> TSO_PHYSICAL_SHIFT_BITS)
+    }
 }
 
 impl From<u64> for TimeStamp {
