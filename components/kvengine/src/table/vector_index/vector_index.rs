@@ -394,6 +394,14 @@ impl IndexData {
     pub fn index_size(&self) -> usize {
         self.index.size()
     }
+
+    pub fn is_in_mem(&self) -> bool {
+        match self.file_data {
+            MmapData::Local(_) => false,
+            MmapData::InMem(_) => true,
+            MmapData::AlignedInMem(_) => true,
+        }
+    }
 }
 
 impl VectorIndexFile {

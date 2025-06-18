@@ -16,7 +16,10 @@ use quick_cache::{
 use tikv_util::config::AbsoluteOrPercentSize;
 
 use crate::{
-    ia::{manager::IaManager, types::FileSegmentIdent},
+    ia::{
+        manager::IaManager,
+        types::{FileSegmentIdent, FileSegmentPosition},
+    },
     metrics::{ENGINE_VECTOR_INDEX_CACHE_HIT, ENGINE_VECTOR_INDEX_CACHE_MISS},
     table::vector_index::IndexData,
 };
@@ -64,10 +67,16 @@ impl VectorIndexCache {
         handle: tokio::runtime::Handle,
         ia_mgr: IaManager,
     ) -> Self {
-        info!("create vector index cache using config: {:?}", config);
+        let cache_cap = config
+            .cache_cap
+            .as_disk_size(ia_mgr.main_store_path().unwrap())
+            .unwrap();
+        info!(
+            "create vector index cache using config: {:?}, calcualted cache_cap: {}",
+            config, cache_cap
+        );
         let opts = quick_cache::OptionsBuilder::new()
-            .shards(config.cache_shards)
-            .weight_capacity(config.cache_cap.as_memory_size())
+            .weight_capacity(cache_cap)
             .estimated_items_capacity(config.cache_size)
             .build()
             .unwrap();
@@ -86,7 +95,6 @@ impl VectorIndexCache {
                 handle,
                 stats: Arc::new(VectorIndexCacheStats {
                     expired: AtomicU64::new(0),
-                    evicted: AtomicU64::new(0),
                     cache_hit: AtomicU64::new(0),
                     cache_miss: AtomicU64::new(0),
                 }),
@@ -104,6 +112,12 @@ impl VectorIndexCache {
             debug!("vector index cache hit"; "file_id" => file_id);
             self.stats.cache_hit.fetch_add(1, Ordering::Relaxed);
             ENGINE_VECTOR_INDEX_CACHE_HIT.inc();
+            // If the segment is invalid, we need to remove it from the cache. But we can
+            // return it from cache this time.
+            if !Self::is_file_valid(&cached.segment_ident, &cached, &self.ia_mgr) {
+                self.cache.remove(&file_id);
+                self.stats.expired.fetch_add(1, Ordering::Relaxed);
+            }
             return Some(cached.index_data.clone());
         }
         debug!("vector index cache miss"; "file_id" => file_id);
@@ -126,12 +140,6 @@ impl VectorIndexCache {
         self.cache.insert(file_id, cached);
     }
 
-    pub fn evict(&self, file_id: u64) {
-        if self.cache.remove(&file_id).is_some() {
-            self.stats.evicted.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
     pub fn stats(&self) -> Arc<VectorIndexCacheStats> {
         self.stats.clone()
     }
@@ -145,7 +153,7 @@ impl VectorIndexCache {
             let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(interval));
             loop {
                 interval.tick().await;
-                Self::cleanup_invalid_entries(&cache, &ia_mgr, &stats).await;
+                Self::cleanup_invalid_entries(&cache, &ia_mgr, &stats);
             }
         });
 
@@ -154,7 +162,7 @@ impl VectorIndexCache {
         }
     }
 
-    async fn cleanup_invalid_entries(
+    fn cleanup_invalid_entries(
         cache: &Cache<u64, CachedIndexData, IndexDataWeighter>,
         ia_mgr: &IaManager,
         stats: &VectorIndexCacheStats,
@@ -163,7 +171,7 @@ impl VectorIndexCache {
         let mut expired_count = 0;
 
         for (file_id, cached) in cache.iter() {
-            let should_remove = !Self::is_file_valid(&cached.segment_ident, ia_mgr);
+            let should_remove = !Self::is_file_valid(&cached.segment_ident, &cached, ia_mgr);
             if should_remove {
                 cache.remove(&file_id);
                 stats.expired.fetch_add(1, Ordering::Relaxed);
@@ -183,8 +191,22 @@ impl VectorIndexCache {
         }
     }
 
-    fn is_file_valid(segment_ident: &FileSegmentIdent, ia_mgr: &IaManager) -> bool {
-        ia_mgr.is_segment_cached(segment_ident)
+    fn is_file_valid(
+        segment_ident: &FileSegmentIdent,
+        cached: &CachedIndexData,
+        ia_mgr: &IaManager,
+    ) -> bool {
+        match ia_mgr.segment_cached_position(segment_ident) {
+            FileSegmentPosition::InMem => true,
+            FileSegmentPosition::InStore => {
+                // If the segment is in store but cached as in mem, we can evcit it.
+                if cached.index_data.is_in_mem() {
+                    return false;
+                }
+                true
+            }
+            FileSegmentPosition::NotExist => false,
+        }
     }
 
     pub async fn stop_cleanup_task(&self) {
@@ -208,7 +230,6 @@ impl Drop for VectorIndexCache {
 
 pub struct VectorIndexCacheStats {
     pub expired: AtomicU64,
-    pub evicted: AtomicU64,
     pub cache_hit: AtomicU64,
     pub cache_miss: AtomicU64,
 }
@@ -219,17 +240,15 @@ pub struct VectorIndexCacheStats {
 pub struct VectorIndexConfig {
     pub cache_size: usize,
     pub cache_cap: AbsoluteOrPercentSize,
-    pub cache_shards: usize,
     pub cache_cleanup_interval: u64,
 }
 
 impl Default for VectorIndexConfig {
     fn default() -> Self {
         Self {
-            cache_size: 1024,
+            cache_size: 4096,
             cache_cap: AbsoluteOrPercentSize::Percent(10.0),
-            cache_shards: 4,
-            cache_cleanup_interval: 60,
+            cache_cleanup_interval: 10,
         }
     }
 }

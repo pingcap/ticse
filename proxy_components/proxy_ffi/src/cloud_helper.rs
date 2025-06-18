@@ -838,7 +838,7 @@ impl CloudColumnarReader {
             columns,
             table_schema.pk_col_ids.clone(),
             table_schema.vector_indexes.clone(),
-            table_schema.get_storage_class(),
+            table_schema.get_storage_class_spec().clone(),
             table_schema.partitions.clone(),
         );
         let schema = Schema::new(schema_buf);
