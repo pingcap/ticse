@@ -52,8 +52,7 @@ pub fn get_vector_column_id(ann_query: &AnnQueryInfo) -> Result<i64> {
     } else {
         Err(Error::Other(format!(
             "Can't get vector column id from tipb::ANNQueryInfo, please check the version of TiDB."
-        ))
-        .into())
+        )))
     }
 }
 

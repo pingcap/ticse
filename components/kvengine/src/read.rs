@@ -1405,7 +1405,7 @@ impl SnapAccessCore {
 
         let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
             if enable_distance_proj {
-                return Err(Error::Other(format!("create schema from columns failed when enable_distance_proj is enabled, please check the input columns").into()));
+                return Err(Error::Other(("create schema from columns failed when enable_distance_proj is enabled, please check the input columns".to_string()).into()));
             }
             return Ok(None);
         };
