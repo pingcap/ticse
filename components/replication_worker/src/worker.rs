@@ -392,7 +392,7 @@ impl ReplicationWorker {
         keyspace_id: u32,
         changefeed_id: String,
         body: Bytes,
-        cb: Box<dyn FnOnce(Result<Bytes>) + Send>,
+        cb: Box<dyn FnOnce(Result<(StatusCode, Bytes)>) + Send>,
     ) {
         let body_string = String::from_utf8_lossy(&body).to_string();
         info!("{} handle new task {}", keyspace_id, body_string,);
@@ -1122,13 +1122,13 @@ async fn dispatch_http_post_with_retry(
     uri: &Uri,
     body: Bytes,
     timeout: Duration,
-) -> Result<Bytes> {
+) -> Result<(StatusCode, Bytes)> {
     let mut last_err: Option<Error> = None;
     let start_time = Instant::now_coarse();
     while start_time.saturating_elapsed() < timeout {
         match dispatch_http_post(client, uri, body.clone()).await {
-            Ok(body) => {
-                return Ok(body);
+            Ok(resp) => {
+                return Ok(resp);
             }
             Err(err) => {
                 last_err = Some(err);
@@ -1139,7 +1139,11 @@ async fn dispatch_http_post_with_retry(
     Err(last_err.unwrap())
 }
 
-async fn dispatch_http_post(client: &HttpClient, uri: &Uri, req_body: Bytes) -> Result<Bytes> {
+async fn dispatch_http_post(
+    client: &HttpClient,
+    uri: &Uri,
+    req_body: Bytes,
+) -> Result<(StatusCode, Bytes)> {
     let req = http::Request::builder()
         .uri(uri)
         .method("POST")
@@ -1148,11 +1152,7 @@ async fn dispatch_http_post(client: &HttpClient, uri: &Uri, req_body: Bytes) -> 
     let resp = client.request(req).await?;
     let status = resp.status();
     let body = hyper::body::to_bytes(resp.into_body()).await?;
-    if !status.is_success() {
-        let error = String::from_utf8_lossy(&body).to_string();
-        return Err(Error::OtherError(error));
-    }
-    Ok(body)
+    Ok((status, body))
 }
 
 fn build_request_range(request: &ChangeDataRequest) -> (Vec<u8>, Vec<u8>) {

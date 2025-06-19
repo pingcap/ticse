@@ -282,14 +282,15 @@ impl ReplicationScheduler {
                 let res = fut.await.unwrap();
                 if let Err(err) = res {
                     return Self::error_response(
-                        StatusCode::BAD_REQUEST,
+                        StatusCode::SERVICE_UNAVAILABLE,
                         &err.to_string(),
                         "CDC:ErrCreateChangefeed",
                     );
                 }
+                let (status, body) = res.unwrap();
                 Response::builder()
-                    .status(StatusCode::OK)
-                    .body(Body::from(res.unwrap()))
+                    .status(status)
+                    .body(body.into())
                     .unwrap()
             }
             Err(e) => Self::error_response(

@@ -17,6 +17,7 @@ use cdc::{Conn, ConnId, MemoryQuota};
 pub use error::{Error, Result};
 use futures::{future, SinkExt, TryFutureExt, TryStreamExt};
 use grpcio::{DuplexSink, RequestStream, RpcContext, RpcStatus, RpcStatusCode, UnarySink};
+use http::StatusCode;
 use kvengine::{Shard, WRITE_CF};
 use kvproto::{
     cdcpb,
@@ -135,7 +136,7 @@ pub enum CdcMsg {
         keyspace_id: u32,
         changefeed_id: String,
         body: Bytes,
-        cb: Box<dyn FnOnce(Result<Bytes>) + Send>,
+        cb: Box<dyn FnOnce(Result<(StatusCode, Bytes)>) + Send>,
     },
     RetryReportRegion {
         region_id: u64,
