@@ -2100,6 +2100,7 @@ mod tests {
                 dfs,
                 master_key,
                 block_cache: BlockCache::None,
+                vector_index_cache: None,
                 schema_files: None,
                 txn_chunk_manager,
                 ia_ctx: IaCtx::Disabled,
@@ -2215,7 +2216,7 @@ mod tests {
                     for chunk in is.chunks(3) {
                         next_txn_chunk_id += 1;
                         let mut builder =
-                            TxnChunkBuilder::new(next_txn_chunk_id, 10, enc_key.cloned());
+                            TxnChunkBuilder::new(next_txn_chunk_id, 64, enc_key.cloned());
                         for &i in chunk {
                             let key = kb.i_to_inner_key(i);
                             let val = kb.i_to_val(start_ts as usize + i);
