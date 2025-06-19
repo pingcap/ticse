@@ -361,7 +361,7 @@ pub fn build_columnar_scanner(
 
     let reader = if let Some(ann_query) = ann_query {
         let index_id = ann_query.get_index_id();
-        let col_id = match get_vector_column_id(&ann_query) {
+        let col_id = match get_vector_column_id(ann_query) {
             Ok(id) => id,
             Err(e) => return Some(Err(StorageError(anyhow!(e)).into())),
         };
