@@ -1,7 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod apply_observer;
-mod config;
 mod error;
 mod kube;
 mod provisioned;
@@ -84,7 +83,7 @@ impl ReplicationWorkerConfig {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct KeyspaceStates {
-    pub(crate) feeds: HashMap<String, ChangefeedRequest>,
+    pub(crate) feeds: HashMap<String, String>,
     pub(crate) pd_url: String,
     pub(crate) cdc_addr: String,
 
@@ -134,8 +133,9 @@ pub enum CdcMsg {
     },
     NewTask {
         keyspace_id: u32,
-        request: ChangefeedRequest,
-        cb: Box<dyn FnOnce(Result<()>) + Send>,
+        changefeed_id: String,
+        body: Bytes,
+        cb: Box<dyn FnOnce(Result<Bytes>) + Send>,
     },
     RetryReportRegion {
         region_id: u64,
