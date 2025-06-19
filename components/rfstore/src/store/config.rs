@@ -183,7 +183,7 @@ impl Default for Config {
             ia_kv_size_discount: 0.5,
             idle_worker_tick_slow: true,
             enable_kv_engine_meta_diff: false,
-            kv_engine_meta_diff_rewrite_percent: 50,
+            kv_engine_meta_diff_rewrite_percent: 20,
         }
     }
 }

@@ -6,7 +6,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
 use collections::HashSet;
-use kvengine::{new_change_set, ShardMeta, ENCRYPTION_KEY};
+use kvengine::{ShardMeta, ENCRYPTION_KEY};
 use kvproto::{
     raft_serverpb::{MergeState, PeerState, RaftMessage},
     *,
@@ -722,15 +722,27 @@ pub fn write_engine_meta_diff(
     raft: &rfengine::RfEngine,
     raft_wb: &mut rfengine::WriteBatch,
     peer_id: u64,
-    cs: &kvenginepb::ChangeSet,
+    shard_meta: &ShardMeta,
+    cs: Option<&kvenginepb::ChangeSet>,
     rewrite_percent: usize,
 ) {
-    let shard_id = cs.shard_id;
+    let shard_id = shard_meta.id;
+    let shard_ver = shard_meta.ver;
     let store_id = raft.get_engine_id();
+    let snap_diff_cs = shard_meta.new_snapshot_diff_pb();
     info!(
         "{}:{}:{} write_engine_meta_diff, sequence: {}",
-        store_id, shard_id, cs.shard_ver, cs.sequence
+        store_id, shard_id, shard_ver, shard_meta.seq
     );
+    raft_wb.set_state(
+        peer_id,
+        shard_id,
+        KV_ENGINE_META_SNAP_DIFF_KEY,
+        &snap_diff_cs.write_to_bytes().unwrap(),
+    );
+    let Some(cs) = cs else {
+        return;
+    };
 
     let mut merged_diffs = get_engine_meta_diffs(raft, Some(raft_wb), peer_id, shard_id);
     merged_diffs.change_sets.push(cs.clone());
@@ -741,7 +753,7 @@ pub fn write_engine_meta_diff(
     };
     let shard_meta_size = shard_meta_bin.len();
     let need_rewrite = merged_diffs.compute_size() as usize
-        > shard_meta_size * 100 / rewrite_percent
+        > shard_meta_size * rewrite_percent / 100
         || cs.has_initial_flush();
     if need_rewrite {
         let mut change_set = kvenginepb::ChangeSet::default();
@@ -759,147 +771,6 @@ pub fn write_engine_meta_diff(
             &merged_diffs.write_to_bytes().unwrap(),
         );
     }
-    if cs.has_snapshot_diff()
-        || cs.has_update_schema_meta()
-        || cs.has_flush()
-        || cs.has_initial_flush()
-        || cs.has_restore_shard()
-    {
-        update_snapshot_diff_cs(raft, raft_wb, peer_id, shard_id, cs);
-    }
-}
-
-fn update_snapshot_diff_cs(
-    raft: &rfengine::RfEngine,
-    raft_wb: &mut rfengine::WriteBatch,
-    peer_id: u64,
-    shard_id: u64,
-    cs: &kvenginepb::ChangeSet,
-) {
-    let mut snap_diff_cs = if let Some(snap_diff_data) = get_states_from_wb_or_engine(
-        raft,
-        Some(raft_wb),
-        peer_id,
-        shard_id,
-        KV_ENGINE_META_SNAP_DIFF_KEY,
-    ) {
-        let mut snap_diff = kvenginepb::ChangeSet::default();
-        snap_diff.merge_from_bytes(&snap_diff_data).unwrap();
-        snap_diff
-    } else {
-        new_change_set(shard_id, cs.shard_ver)
-    };
-    let shard_ver = if cs.has_restore_shard() {
-        cs.get_shard_ver() + 1
-    } else {
-        cs.get_shard_ver()
-    };
-    snap_diff_cs.set_shard_ver(shard_ver);
-    snap_diff_cs.set_sequence(cs.get_sequence());
-    let old_prop = snap_diff_cs.get_snapshot_diff().get_properties().clone();
-    if cs.has_snapshot_diff() {
-        if cs.get_snapshot_diff().get_data_sequence() > 0 {
-            snap_diff_cs
-                .mut_snapshot_diff()
-                .set_data_sequence(cs.get_snapshot_diff().get_data_sequence());
-        }
-        if cs.get_snapshot_diff().has_properties() {
-            snap_diff_cs
-                .mut_snapshot_diff()
-                .set_properties(merge_properties(
-                    shard_id,
-                    cs.get_snapshot_diff().get_properties(),
-                    &old_prop,
-                    true,
-                ));
-        }
-    }
-    if cs.has_update_schema_meta() {
-        snap_diff_cs
-            .mut_snapshot_diff()
-            .set_schema_meta(cs.get_update_schema_meta().clone());
-    }
-    if cs.has_flush() {
-        let shard_meta_data = get_states_from_wb_or_engine(
-            raft,
-            Some(raft_wb),
-            peer_id,
-            shard_id,
-            KV_ENGINE_META_KEY,
-        )
-        .unwrap();
-        let mut shard_meta_cs = kvenginepb::ChangeSet::default();
-        shard_meta_cs.merge_from_bytes(&shard_meta_data).unwrap();
-        snap_diff_cs.mut_snapshot_diff().set_data_sequence(
-            cs.get_flush().get_version() - shard_meta_cs.get_snapshot().get_base_version(),
-        );
-        snap_diff_cs
-            .mut_snapshot_diff()
-            .set_properties(merge_properties(
-                shard_id,
-                cs.get_flush().get_properties(),
-                &old_prop,
-                true,
-            ));
-    }
-    if cs.has_initial_flush() {
-        let shard_meta_data = get_states_from_wb_or_engine(
-            raft,
-            Some(raft_wb),
-            peer_id,
-            shard_id,
-            KV_ENGINE_META_KEY,
-        )
-        .unwrap();
-        let mut shard_meta_cs = kvenginepb::ChangeSet::default();
-        shard_meta_cs.merge_from_bytes(&shard_meta_data).unwrap();
-        snap_diff_cs
-            .mut_snapshot_diff()
-            .set_data_sequence(std::cmp::max(
-                cs.get_initial_flush().data_sequence,
-                shard_meta_cs.get_snapshot().get_data_sequence(),
-            ));
-        snap_diff_cs
-            .mut_snapshot_diff()
-            .set_properties(merge_properties(
-                shard_id,
-                cs.get_initial_flush().get_properties(),
-                &old_prop,
-                false,
-            ));
-    }
-    if cs.has_restore_shard() {
-        snap_diff_cs
-            .mut_snapshot_diff()
-            .set_data_sequence(cs.get_sequence());
-        snap_diff_cs
-            .mut_snapshot_diff()
-            .set_properties(cs.get_restore_shard().get_properties().clone());
-    }
-    raft_wb.set_state(
-        peer_id,
-        shard_id,
-        KV_ENGINE_META_SNAP_DIFF_KEY,
-        &snap_diff_cs.write_to_bytes().unwrap(),
-    );
-}
-
-fn merge_properties(
-    shard_id: u64,
-    new_prop: &kvenginepb::Properties,
-    old_prop: &kvenginepb::Properties,
-    replace: bool,
-) -> kvenginepb::Properties {
-    let mut properties = kvengine::Properties::new();
-    properties = properties.apply_pb(old_prop);
-    if replace {
-        properties = properties.apply_pb(new_prop);
-    } else {
-        let mut new_properties = kvengine::Properties::new();
-        new_properties = new_properties.apply_pb(new_prop);
-        properties.complement_merge(new_properties);
-    }
-    properties.to_pb(shard_id)
 }
 
 fn get_states_from_wb_or_engine(

@@ -2052,12 +2052,12 @@ impl<'a> PeerMsgHandler<'a> {
                     shard_meta.data_sequence = to_truncate_idx;
                     shard_meta.set_property(TERM_KEY, &term.to_le_bytes());
                     if self.ctx.cfg.enable_kv_engine_meta_diff {
-                        let cs = shard_meta.new_snapshot_pb_for_tick();
                         write_engine_meta_diff(
                             &self.ctx.global.engines.raft,
                             &mut self.ctx.raft_wb,
                             peer_id,
-                            &cs,
+                            &shard_meta,
+                            None,
                             self.ctx.cfg.kv_engine_meta_diff_rewrite_percent,
                         );
                     } else {

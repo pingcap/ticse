@@ -1967,7 +1967,8 @@ impl<'a> PreprocessRef<'a> {
                 ctx.raft,
                 ctx.raft_wb,
                 peer_id,
-                &cs,
+                shard_meta,
+                Some(&cs),
                 ctx.cfg.kv_engine_meta_diff_rewrite_percent,
             );
         } else {

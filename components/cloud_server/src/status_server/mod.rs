@@ -1074,7 +1074,15 @@ impl StatusServer {
             let raft_log_term = rf
                 .get_term(peer_id, origin_last_index)
                 .unwrap_or(RAFT_INIT_LOG_TERM);
-            let old_cs = load_raft_engine_meta(&rf, peer_id).unwrap();
+            let Some(old_cs) = load_raft_engine_meta(&rf, peer_id) else {
+                return Ok(bad_request_resp(
+                    format!(
+                        "region {} peer {} raft engine meta not exists",
+                        region_id, peer_id
+                    )
+                    .as_str(),
+                ));
+            };
             let snap = old_cs.get_snapshot();
             let inner_key_off = snap.get_inner_key_off();
             let mut properties = kvengine::Properties::new();

@@ -1106,12 +1106,22 @@ impl ShardMeta {
         });
     }
 
-    pub fn new_snapshot_pb_for_tick(&self) -> pb::ChangeSet {
+    pub fn new_snapshot_diff_pb(&self) -> pb::ChangeSet {
         let mut cs = new_change_set(self.id, self.ver);
         cs.set_sequence(self.seq);
         let snap = cs.mut_snapshot_diff();
-        snap.set_properties(self.properties.to_pb(self.id));
+        let props = snap.mut_properties();
+        props.shard_id = self.id;
+        if let Some(term) = self.get_property(TERM_KEY) {
+            props.keys.push(TERM_KEY.to_string());
+            props.values.push(term.to_vec());
+        }
         snap.set_data_sequence(self.data_sequence);
+        let schema_meta = snap.mut_schema_meta();
+        schema_meta.set_file_id(self.schema.file_id());
+        schema_meta.set_version(self.schema.file_ver());
+        schema_meta.set_restore_version(self.schema.restore_ver());
+        schema_meta.set_keyspace_id(self.range.keyspace_id);
         cs
     }
 

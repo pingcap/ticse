@@ -263,7 +263,7 @@ fn test_serde_custom_tikv_config() {
         ia_kv_size_discount: 0.5,
         idle_worker_tick_slow: true,
         enable_kv_engine_meta_diff: false,
-        kv_engine_meta_diff_rewrite_percent: 50,
+        kv_engine_meta_diff_rewrite_percent: 20,
     };
     value.pd = PdConfig::new(vec!["example.com:443".to_owned()]);
     let titan_cf_config = TitanCfConfig {
