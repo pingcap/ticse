@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tidb_query_datatype::{
     codec::mysql::{VectorFloat32Decoder, VectorFloat32Ref},
-    FieldTypeFlag, FieldTypeTp,
+    FieldTypeTp,
 };
 use tipb::{AnnQueryInfo, ColumnInfo};
 
