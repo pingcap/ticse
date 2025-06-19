@@ -1398,17 +1398,14 @@ impl SnapAccessCore {
         read_ts: u64,
         ann_query: Option<Arc<AnnQueryInfo>>,
     ) -> Result<Option<ColumnarMvccReader>> {
+        let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
+            return Ok(None);
+        };
+
         let enable_distance_proj = ann_query
             .as_ref()
             .map(|q| q.get_enable_distance_proj())
             .unwrap_or(false);
-
-        let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
-            if enable_distance_proj {
-                return Err(Error::Other(("create schema from columns failed when enable_distance_proj is enabled, please check the input columns".to_string()).into()));
-            }
-            return Ok(None);
-        };
 
         let filter_op = scan_ctx.map(|ctx| ctx.to_filter_operator());
 
