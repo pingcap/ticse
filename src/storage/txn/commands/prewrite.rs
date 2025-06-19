@@ -25,8 +25,14 @@ use crate::storage::{
     kv::WriteData,
     lock_manager::LockManager,
     mvcc::{
+<<<<<<< HEAD
         Error as MvccError, ErrorInner as MvccErrorInner, MvccTxn, Result as MvccResult,
         SnapshotReader, TxnCommitRecord, has_data_in_range, has_data_in_range_async,
+=======
+        has_data_in_range, has_data_in_range_async, metrics::*, Error as MvccError,
+        ErrorInner as MvccErrorInner, MvccTxn, Result as MvccResult, SnapshotReader,
+        TxnCommitRecord,
+>>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
     },
     txn::{
         Error, ErrorInner, Result,
@@ -460,6 +466,36 @@ impl<K: PrewriteKind> Prewriter<K> {
         snapshot: impl Snapshot,
         mut context: WriteContext<'_, impl LockManager>,
     ) -> Result<WriteResult> {
+        // Handle special cases about retried prewrite requests for pessimistic
+        // transactions.
+        if let TransactionKind::Pessimistic(_) = self.kind.txn_kind() {
+            if let Some(commit_ts) = context.txn_status_cache.get_no_promote(self.start_ts) {
+                fail_point!("before_prewrite_txn_status_cache_hit");
+                if self.ctx.is_retry_request {
+                    MVCC_PREWRITE_REQUEST_AFTER_COMMIT_COUNTER_VEC
+                        .retry_req
+                        .inc();
+                } else {
+                    MVCC_PREWRITE_REQUEST_AFTER_COMMIT_COUNTER_VEC
+                        .non_retry_req
+                        .inc();
+                }
+                warn!("prewrite request received due to transaction is known to be already committed"; "start_ts" => %self.start_ts, "commit_ts" => %commit_ts);
+                // In normal cases if the transaction is committed, then the key should have
+                // been already prewritten successfully. But in order to
+                // simplify code as well as prevent possible corner cases or
+                // special cases in the future, we disallow skipping constraint
+                // check in this case.
+                // We regard this request as a retried request no matter if it really is (the
+                // original request may arrive later than retried request due to
+                // network latency, in which case we'd better handle it like a
+                // retried request).
+                self.ctx.is_retry_request = true;
+            } else {
+                fail_point!("before_prewrite_txn_status_cache_miss");
+            }
+        }
+
         self.kind
             .can_skip_constraint_check(&mut self.mutations, &snapshot, &mut context)
             .await?;
@@ -718,6 +754,11 @@ impl<K: PrewriteKind> Prewriter<K> {
                 released_locks,
                 lock_guards,
                 response_policy: ResponsePolicy::OnApplied,
+                known_txn_status: if !one_pc_commit_ts.is_zero() {
+                    vec![(self.start_ts, one_pc_commit_ts)]
+                } else {
+                    vec![]
+                },
             }
         } else {
             // Skip write stage if some keys are locked.
@@ -737,6 +778,7 @@ impl<K: PrewriteKind> Prewriter<K> {
                 released_locks: ReleasedLocks::new(),
                 lock_guards: vec![],
                 response_policy: ResponsePolicy::OnApplied,
+                known_txn_status: vec![],
             }
         };
 
@@ -943,6 +985,11 @@ mod tests {
                 must_acquire_pessimistic_lock, must_acquire_pessimistic_lock_err, must_commit,
                 must_prewrite_put_err_impl, must_prewrite_put_impl, must_rollback,
             },
+<<<<<<< HEAD
+=======
+            txn_status_cache::TxnStatusCache,
+            Error, ErrorInner,
+>>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
         },
         types::TxnStatus,
     };
@@ -1535,6 +1582,11 @@ mod tests {
                     extra_op: ExtraOp::Noop,
                     statistics: &mut Statistics::default(),
                     async_apply_prewrite: false,
+<<<<<<< HEAD
+=======
+                    raw_ext: None,
+                    txn_status_cache: &TxnStatusCache::new_for_test(),
+>>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
                 }
             };
         }
@@ -1705,6 +1757,11 @@ mod tests {
                 extra_op: ExtraOp::Noop,
                 statistics: &mut statistics,
                 async_apply_prewrite: case.async_apply_prewrite,
+<<<<<<< HEAD
+=======
+                raw_ext: None,
+                txn_status_cache: &TxnStatusCache::new_for_test(),
+>>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
             };
             let mut engine = TestEngineBuilder::new().build().unwrap();
             let snap = engine.snapshot(Default::default()).unwrap();
@@ -1815,6 +1872,11 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
+<<<<<<< HEAD
+=======
+            raw_ext: None,
+            txn_status_cache: &TxnStatusCache::new_for_test(),
+>>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
         };
         let snap = engine.snapshot(Default::default()).unwrap();
         let result = cmd.cmd.process_write(snap, context).unwrap();
@@ -1842,6 +1904,11 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
+<<<<<<< HEAD
+=======
+            raw_ext: None,
+            txn_status_cache: &TxnStatusCache::new_for_test(),
+>>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
         };
         let snap = engine.snapshot(Default::default()).unwrap();
         let result = cmd.cmd.process_write(snap, context).unwrap();
@@ -1923,6 +1990,11 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
+<<<<<<< HEAD
+=======
+            raw_ext: None,
+            txn_status_cache: &TxnStatusCache::new_for_test(),
+>>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
         };
         let snap = engine.snapshot(Default::default()).unwrap();
         let result = cmd.cmd.process_write(snap, context).unwrap();
@@ -1954,6 +2026,11 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
+<<<<<<< HEAD
+=======
+            raw_ext: None,
+            txn_status_cache: &TxnStatusCache::new_for_test(),
+>>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
         };
         let snap = engine.snapshot(Default::default()).unwrap();
         let result = cmd.cmd.process_write(snap, context).unwrap();
@@ -2223,6 +2300,11 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
+<<<<<<< HEAD
+=======
+            raw_ext: None,
+            txn_status_cache: &TxnStatusCache::new_for_test(),
+>>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
         };
         let snap = engine.snapshot(Default::default()).unwrap();
         assert!(prewrite_cmd.cmd.process_write(snap, context).is_err());
@@ -2246,6 +2328,11 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
+<<<<<<< HEAD
+=======
+            raw_ext: None,
+            txn_status_cache: &TxnStatusCache::new_for_test(),
+>>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
         };
         let snap = engine.snapshot(Default::default()).unwrap();
         assert!(prewrite_cmd.cmd.process_write(snap, context).is_err());
@@ -2452,6 +2539,11 @@ mod tests {
             extra_op: ExtraOp::Noop,
             statistics: &mut statistics,
             async_apply_prewrite: false,
+<<<<<<< HEAD
+=======
+            raw_ext: None,
+            txn_status_cache: &TxnStatusCache::new_for_test(),
+>>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
         };
         let snap = engine.snapshot(Default::default()).unwrap();
         let res = prewrite_cmd.cmd.process_write(snap, context).unwrap();

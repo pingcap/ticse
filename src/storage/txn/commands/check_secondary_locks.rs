@@ -147,6 +147,12 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
             }
         }
 
+        let write_result_known_txn_status =
+            if let SecondaryLocksStatus::Committed(commit_ts) = &result {
+                vec![(self.start_ts, *commit_ts)]
+            } else {
+                vec![]
+            };
         let mut rows = 0;
         if let SecondaryLocksStatus::RolledBack = &result {
             // One row is mutated only when a secondary lock is rolled back.
@@ -165,6 +171,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
             released_locks,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
+            known_txn_status: write_result_known_txn_status,
         })
     }
 }
@@ -181,7 +188,15 @@ pub mod tests {
         kv::TestEngineBuilder,
         lock_manager::MockLockManager,
         mvcc::tests::*,
+<<<<<<< HEAD
         txn::{commands::WriteCommand, scheduler::DEFAULT_EXECUTION_DURATION_LIMIT, tests::*},
+=======
+        txn::{
+            commands::WriteCommand, scheduler::DEFAULT_EXECUTION_DURATION_LIMIT, tests::*,
+            txn_status_cache::TxnStatusCache,
+        },
+        Engine,
+>>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
     };
 
     pub fn must_success<E: Engine>(
@@ -209,6 +224,11 @@ pub mod tests {
                     extra_op: Default::default(),
                     statistics: &mut Default::default(),
                     async_apply_prewrite: false,
+<<<<<<< HEAD
+=======
+                    raw_ext: None,
+                    txn_status_cache: &TxnStatusCache::new_for_test(),
+>>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
                 },
             )
             .unwrap();
@@ -246,6 +266,11 @@ pub mod tests {
                         extra_op: Default::default(),
                         statistics: &mut Default::default(),
                         async_apply_prewrite: false,
+<<<<<<< HEAD
+=======
+                        raw_ext: None,
+                        txn_status_cache: &TxnStatusCache::new_for_test(),
+>>>>>>> 3820a4c8d2 (*: cherry pick tikv 15747, 15749, 15658, 16621 related to txn status (#2755))
                     },
                 )
                 .unwrap();
