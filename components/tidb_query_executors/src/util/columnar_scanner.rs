@@ -11,8 +11,11 @@ use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2, KeyMode, KvFormat};
 use bytes::{buf::Buf, Bytes};
 use kvengine::{
     read::Iterator,
-    table::columnar::{
-        filter::TableScanCtx, Block, ColumnarFilterReader, ColumnarMvccReader, HANDLE_COL_ID,
+    table::{
+        columnar::{
+            filter::TableScanCtx, Block, ColumnarFilterReader, ColumnarMvccReader, HANDLE_COL_ID,
+        },
+        vector_index::get_vector_column_id,
     },
     LOCK_CF,
 };
@@ -35,21 +38,8 @@ use tidb_query_datatype::{
     EvalType, FieldTypeTp,
 };
 use tikv_util::{buffer_vec::BufferVec, info};
-use tipb::{AnnQueryInfo, TableScan};
+use tipb::TableScan;
 use txn_types::{Key, Lock, TsSet};
-
-fn get_vector_column_id(ann_query: &AnnQueryInfo) -> Result<i64> {
-    if ann_query.has_deprecated_column_id() {
-        Ok(ann_query.get_deprecated_column_id())
-    } else if ann_query.has_column() {
-        Ok(ann_query.get_column().get_column_id())
-    } else {
-        Err(StorageError(anyhow!(
-            "Can't get vector column id from tipb::ANNQueryInfo, please check the version of TiDB."
-        ))
-        .into())
-    }
-}
 
 pub struct ColumnarScanner {
     // The current scan position.
@@ -360,17 +350,16 @@ pub fn build_columnar_scanner(
     }
     // Resolve AnnQueryInfo errors that may be caused by different versions of tidb.
     let ann_query = if table_scan.has_deprecated_ann_query() {
-        Some(table_scan.get_deprecated_ann_query().clone())
+        Some(table_scan.get_deprecated_ann_query())
     } else {
         table_scan
             .get_used_columnar_indexes()
             .iter()
             .find(|idx| idx.has_ann_query_info())
-            .map(|idx| idx.get_ann_query_info().clone())
+            .map(|idx| idx.get_ann_query_info())
     };
 
     let reader = if let Some(ann_query) = ann_query {
-        let enable_distance_proj = ann_query.get_enable_distance_proj();
         let index_id = ann_query.get_index_id();
         let col_id = match get_vector_column_id(&ann_query) {
             Ok(id) => id,
@@ -397,11 +386,7 @@ pub fn build_columnar_scanner(
                     table_scan.get_columns(),
                     None,
                     start_ts,
-                    if enable_distance_proj {
-                        Some(Arc::new(ann_query))
-                    } else {
-                        None
-                    },
+                    Some(Arc::new(ann_query.clone())),
                 ) {
                     Ok(Some(r)) => r,
                     Ok(None) => return None,

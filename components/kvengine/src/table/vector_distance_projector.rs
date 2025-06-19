@@ -115,7 +115,7 @@ impl VectorDistanceProjector {
             )));
         }
         // distance column must be nullable
-        if last_col.get_flag() as u32 & FieldTypeFlag::NOT_NULL.bits() != 0 {
+        if last_col.get_flag() as u32 != 0 {
             return Err(Error::Other(format!(
                 "schema last column type must be nullable for distance proj, but got {}",
                 last_col.get_tp()
@@ -221,6 +221,9 @@ impl ColumnarReader for VectorDistanceProjector {
                 continue;
             }
 
+            // The distance column is a float32 column. In the tikv columnar path, it is
+            // fixed_sized and is uniformly stored and read using the f64 type(8
+            // byte), so we can just insert f64 type data.
             let mut data = vec_col.get_value(row).unwrap();
             let data_vec = data
                 .read_vector_float32_ref()

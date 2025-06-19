@@ -1398,16 +1398,19 @@ impl SnapAccessCore {
         read_ts: u64,
         ann_query: Option<Arc<AnnQueryInfo>>,
     ) -> Result<Option<ColumnarMvccReader>> {
-        let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
-            return Ok(None);
-        };
-
-        let filter_op = scan_ctx.map(|ctx| ctx.to_filter_operator());
-
         let enable_distance_proj = ann_query
             .as_ref()
             .map(|q| q.get_enable_distance_proj())
             .unwrap_or(false);
+
+        let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
+            if enable_distance_proj {
+                return Err(Error::Other(format!("create schema from columns failed when enable_distance_proj is enabled, please check the input columns").into()));
+            }
+            return Ok(None);
+        };
+
+        let filter_op = scan_ctx.map(|ctx| ctx.to_filter_operator());
 
         // When distance projection is enabled, it means the vector index reader
         // returned None and we fall back to building an MVCC reader instead.
@@ -1422,24 +1425,6 @@ impl SnapAccessCore {
 
         let mut readers = self.collect_column_row_readers(&schema_with_vec);
 
-        // For all readers except for the vector index reader, they will always read
-        // with the vector column. We wrap a distance projection transformation
-        // over these column readers so that they finally produce the expected output.
-        if enable_distance_proj {
-            readers = readers
-                .into_iter()
-                .map(|r| {
-                    VectorDistanceProjector::new(
-                        r,
-                        schema.clone(),
-                        Arc::clone(ann_query.as_ref().unwrap()),
-                    )
-                    .map(|vr| Box::new(vr) as Box<dyn ColumnarReader>)
-                    .map_err(|e| Error::Other(e.into()))
-                })
-                .collect::<Result<Vec<_>>>()?;
-        }
-
         for columnar_level in &self.data.col_levels.levels {
             if columnar_level.level == 2 {
                 let concat_reader = ColumnarConcatReader::new(
@@ -1448,18 +1433,7 @@ impl SnapAccessCore {
                     filter_op.clone(),
                     self.encryption_key.clone(),
                 );
-                // The same as above, in distance projection, we wrap a distance projector over
-                // the reader who reads the vector column.
-                let boxed: Box<dyn ColumnarReader> = if enable_distance_proj {
-                    Box::new(VectorDistanceProjector::new(
-                        Box::new(concat_reader),
-                        schema.clone(),
-                        Arc::clone(ann_query.as_ref().unwrap()),
-                    )?)
-                } else {
-                    Box::new(concat_reader)
-                };
-                readers.push(boxed);
+                readers.push(Box::new(concat_reader) as Box<dyn ColumnarReader>);
             } else {
                 for col_file in &columnar_level.files {
                     if !col_file.has_table(schema_with_vec.table_id) {
@@ -1471,24 +1445,28 @@ impl SnapAccessCore {
                         filter_op.clone(),
                         self.encryption_key.clone(),
                     );
-                    // The same as above, in distance projection, we wrap a distance projector over
-                    // the reader who reads the vector column.
-                    let boxed: Box<dyn ColumnarReader> = if enable_distance_proj {
-                        Box::new(VectorDistanceProjector::new(
-                            Box::new(col_reader),
-                            schema.clone(),
-                            Arc::clone(ann_query.as_ref().unwrap()),
-                        )?)
-                    } else {
-                        Box::new(col_reader)
-                    };
-                    readers.push(boxed);
+                    readers.push(Box::new(col_reader) as Box<dyn ColumnarReader>);
                 }
             }
         }
 
-        let merged_reader = ColumnarMergeReader::new(schema.clone(), readers);
-        let mvcc_reader = ColumnarMvccReader::new(Box::new(merged_reader), &schema, read_ts);
+        let merged_reader = ColumnarMergeReader::new(schema_with_vec.clone(), readers);
+
+        // For all readers in merged_reader except for the vector index reader, they
+        // will always read with the vector column. We wrap a distance
+        // projection transformation over these column readers so that they
+        // finally produce the expected output.
+        let distance_reader: Box<dyn ColumnarReader> = if enable_distance_proj {
+            Box::new(VectorDistanceProjector::new(
+                Box::new(merged_reader),
+                schema.clone(),
+                Arc::clone(ann_query.as_ref().unwrap()),
+            )?)
+        } else {
+            Box::new(merged_reader)
+        };
+
+        let mvcc_reader = ColumnarMvccReader::new(distance_reader, &schema, read_ts);
         Ok(Some(mvcc_reader))
     }
 
