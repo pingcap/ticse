@@ -57,6 +57,7 @@ pub struct ShardMeta {
     pub columnar_table_ids: Vec<i64>,
     pub unconverted_l0s: Vec<u64>,
     pub vector_indexes: Vec<kvenginepb::VectorIndex>,
+    pub l2_snap_version: u64,
 
     /// The following are memory-based field(s).
     ///
@@ -101,6 +102,7 @@ impl ShardMeta {
             max_ts: snap.max_ts,
             columnar_table_ids: snap.columnar_table_ids.clone(),
             unconverted_l0s: snap.unconverted_l0s.clone(),
+            l2_snap_version: snap.l2_snap_version,
             txn_file_locks,
             ..Default::default()
         };
@@ -1006,6 +1008,9 @@ impl ShardMeta {
     }
 
     pub fn apply_columnar_compaction(&mut self, comp: &pb::ColumnarCompaction) {
+        if comp.target_level == 2 {
+            self.l2_snap_version = comp.snap_version;
+        }
         let col_change = comp.get_columnar_change();
         for col_create in col_change.get_columnar_creates() {
             self.files.insert(
@@ -1087,6 +1092,7 @@ impl ShardMeta {
         snap.set_data_sequence(self.data_sequence);
         snap.set_max_ts(self.max_ts);
         snap.set_columnar_table_ids(self.columnar_table_ids.clone());
+        snap.set_l2_snap_version(self.l2_snap_version);
         self.schema.to_snapshot(&mut snap);
         snap.set_unconverted_l0s(self.unconverted_l0s.clone());
         snap.set_vector_indexes(self.vector_indexes.clone().into());
