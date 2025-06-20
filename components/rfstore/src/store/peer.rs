@@ -53,7 +53,7 @@ use raftstore::{
         TxnExt,
     },
 };
-use rfengine::{KV_ENGINE_META_DIFF_KEY, KV_ENGINE_META_KEY};
+use rfengine::KV_ENGINE_META_KEY;
 use tikv_util::{
     box_err,
     codec::bytes::decode_bytes,

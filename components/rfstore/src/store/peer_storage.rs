@@ -748,7 +748,7 @@ pub fn write_engine_meta_diff(
     merged_diffs.change_sets.push(cs.clone());
     let shard_meta_bin =
         get_states_from_wb_or_engine(raft, Some(raft_wb), peer_id, shard_id, KV_ENGINE_META_KEY)
-            .expect(&format!("{} shard meta not exists", shard_meta.tag()));
+            .unwrap_or_else(|| panic!("{} shard meta not exists", shard_meta.tag()));
     let shard_meta_size = shard_meta_bin.len();
     let need_rewrite =
         merged_diffs.compute_size() as usize > shard_meta_size * rewrite_percent / 100;
