@@ -267,7 +267,7 @@ struct SchedulerInner<L: LockManager> {
     worker_pool: ReadPoolHandle,
 
     // background pool, introduced for deadline check tasks
-    background_pool: Arc<tokio::runtime::Runtime>,
+    background_pool: Option<Arc<tokio::runtime::Runtime>>,
 
     // used to control write flow
     running_write_bytes: CachePadded<AtomicUsize>,
@@ -423,11 +423,21 @@ impl<L: LockManager> SchedulerInner<L> {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.background_pool.spawn(async move {
-            SCHED_BACKGROUND_POOL_RUNNING_TASKS_GAUGE.inc();
-            f.await;
-            SCHED_BACKGROUND_POOL_RUNNING_TASKS_GAUGE.dec();
-        });
+        if let Some(pool) = self.background_pool.as_ref() {
+            pool.spawn(async move {
+                SCHED_BACKGROUND_POOL_RUNNING_TASKS_GAUGE.inc();
+                f.await;
+                SCHED_BACKGROUND_POOL_RUNNING_TASKS_GAUGE.dec();
+            });
+        }
+    }
+}
+
+impl<L: LockManager> Drop for SchedulerInner<L> {
+    fn drop(&mut self) {
+        if let Some(bg_pool) = self.background_pool.take() {
+            Arc::into_inner(bg_pool).map(|pool| pool.shutdown_background());
+        }
     }
 }
 
@@ -495,7 +505,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             running_write_bytes: AtomicUsize::new(0).into(),
             sched_pending_write_threshold: config.scheduler_pending_write_threshold.0 as usize,
             worker_pool: read_pool_handle,
-            background_pool,
+            background_pool: Some(background_pool),
             lock_mgr,
             concurrency_manager,
             pipelined_pessimistic_lock: dynamic_configs.pipelined_pessimistic_lock,
