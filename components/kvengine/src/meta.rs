@@ -967,6 +967,7 @@ impl ShardMeta {
                 .copied()
                 .collect();
             meta.columnar_table_ids = columnar_table_ids;
+            meta.columnar_l2_snap_version = old.columnar_l2_snap_version;
             // Although `max_ts` will be updated in initial flush again, still set here to
             // avoid issue in unexpected corner case.
             meta.max_ts = self.max_ts;
@@ -1073,6 +1074,7 @@ impl ShardMeta {
         info!("{} shard_meta apply clear_columnar", self.tag());
         self.schema.clear();
         self.columnar_table_ids.clear();
+        self.columnar_l2_snap_version = 0;
         self.unconverted_l0s.clear();
         self.vector_indexes.clear();
         self.files.retain(|_, fm| {
@@ -1299,6 +1301,10 @@ impl ShardMeta {
             &self.columnar_table_ids,
             source.data_bound(),
             self.data_bound(),
+        );
+        self.columnar_l2_snap_version = max(
+            self.columnar_l2_snap_version,
+            source.columnar_l2_snap_version,
         );
         // Remove columnar and vector if related table is not in the merged
         // columnar_table_ids.
