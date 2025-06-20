@@ -435,10 +435,9 @@ impl<L: LockManager> SchedulerInner<L> {
 
 impl<L: LockManager> Drop for SchedulerInner<L> {
     fn drop(&mut self) {
-        self.background_pool
-            .take()
-            .and_then(Arc::into_inner)
-            .map(|pool| pool.shutdown_background());
+        if let Some(pool) = self.background_pool.take().and_then(Arc::into_inner) {
+            pool.shutdown_background();
+        }
     }
 }
 
