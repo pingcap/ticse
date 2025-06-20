@@ -7,6 +7,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use futures::executor::block_on;
 use pd_client::PdClient;
 use rfenginepb::ClusterBackupMeta;
 use tikv_util::{
@@ -24,7 +25,7 @@ use crate::{
         update_service_safe_point, BackupConfig, BackupType, IncrementalBackupFile, Result,
         SharedResult,
     },
-    error::SharedError,
+    error::{Error, SharedError},
     metrics::{NATIVE_BR_BACKUP_ERROR, NATIVE_BR_BACKUP_SUCCESS},
 };
 
@@ -66,6 +67,9 @@ impl BackupWorker {
         let mut worker = LazyWorker::new("backup-worker");
         let scheduler = worker.scheduler();
         let runner = BackupRunner::new(config, pd_client, backup_interval, scheduler.clone());
+        if let Err(e) = runner.init() {
+            warn!("backup worker: init failed"; "err" => ?e);
+        }
         let ok = if runner.periodic_backup_enabled() {
             worker.start_with_timer(runner)
         } else {
@@ -132,6 +136,26 @@ impl BackupRunner {
             last_backup_meta: None,
             scheduler,
         }
+    }
+
+    fn init(&self) -> Result<()> {
+        if self.periodic_backup_enabled() {
+            let gc_safe_point = block_on(self.pd_client.get_gc_safe_point())?;
+            match update_service_safe_point(self.pd_client.as_ref(), gc_safe_point) {
+                Ok(()) => {
+                    info!("backup worker: initialized service safe point"; "safe_point" => gc_safe_point);
+                }
+                Err(Error::PdError(pd_client::Error::UnsafeServiceGcSafePoint {
+                    requested,
+                    current_minimal,
+                })) => {
+                    debug_assert_eq!(requested, gc_safe_point.into());
+                    info!("backup worker: service safe point has been set"; "current" => ?current_minimal);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
     }
 
     fn handle_periodic_backup(&mut self) {
