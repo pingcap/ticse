@@ -862,7 +862,7 @@ impl TikvServer {
             ))
             .is_some()
         {
-            warn!("failed to register resource metering pubsub service");
+            fatal!("failed to register resource metering pubsub service");
         }
 
         // Backup service.
