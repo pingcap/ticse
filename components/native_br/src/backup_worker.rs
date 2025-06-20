@@ -161,7 +161,7 @@ impl BackupRunner {
                 info!("backup worker: service safe point has been set"; "current" => ?current_minimal);
                 Ok(current_minimal.into_inner())
             }
-            Err(e) => Err(e.into()),
+            Err(e) => Err(e),
         }
     }
 
