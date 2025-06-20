@@ -929,7 +929,7 @@ impl SnapAccessCore {
             snap.set_schema_meta(schema_file.to_schema_meta());
         }
         snap.set_columnar_table_ids(self.data.columnar_table_ids.clone());
-        snap.set_l2_snap_version(self.data.col_levels.l2_snap_version);
+        snap.set_columnar_l2_snap_version(self.data.col_levels.l2_snap_version);
         let vector_indexes = snap.mut_vector_indexes();
         for index in self.data.vector_indexes.get_all() {
             vector_indexes.push(index.to_vector_index_pb());

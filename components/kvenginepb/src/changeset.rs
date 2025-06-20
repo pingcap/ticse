@@ -3603,7 +3603,7 @@ pub struct Snapshot {
     pub unconverted_l0s: ::std::vec::Vec<u64>,
     pub vector_indexes: ::protobuf::RepeatedField<VectorIndex>,
     pub columnar_table_ids: ::std::vec::Vec<i64>,
-    pub l2_snap_version: u64,
+    pub columnar_l2_snap_version: u64,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -3973,19 +3973,19 @@ impl Snapshot {
         ::std::mem::replace(&mut self.columnar_table_ids, ::std::vec::Vec::new())
     }
 
-    // uint64 l2_snap_version = 18;
+    // uint64 columnar_l2_snap_version = 18;
 
 
-    pub fn get_l2_snap_version(&self) -> u64 {
-        self.l2_snap_version
+    pub fn get_columnar_l2_snap_version(&self) -> u64 {
+        self.columnar_l2_snap_version
     }
-    pub fn clear_l2_snap_version(&mut self) {
-        self.l2_snap_version = 0;
+    pub fn clear_columnar_l2_snap_version(&mut self) {
+        self.columnar_l2_snap_version = 0;
     }
 
     // Param is passed by value, moved
-    pub fn set_l2_snap_version(&mut self, v: u64) {
-        self.l2_snap_version = v;
+    pub fn set_columnar_l2_snap_version(&mut self, v: u64) {
+        self.columnar_l2_snap_version = v;
     }
 }
 
@@ -4099,7 +4099,7 @@ impl ::protobuf::Message for Snapshot {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
                     let tmp = is.read_uint64()?;
-                    self.l2_snap_version = tmp;
+                    self.columnar_l2_snap_version = tmp;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -4165,8 +4165,8 @@ impl ::protobuf::Message for Snapshot {
         for value in &self.columnar_table_ids {
             my_size += ::protobuf::rt::value_size(17, *value, ::protobuf::wire_format::WireTypeVarint);
         };
-        if self.l2_snap_version != 0 {
-            my_size += ::protobuf::rt::value_size(18, self.l2_snap_version, ::protobuf::wire_format::WireTypeVarint);
+        if self.columnar_l2_snap_version != 0 {
+            my_size += ::protobuf::rt::value_size(18, self.columnar_l2_snap_version, ::protobuf::wire_format::WireTypeVarint);
         }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
@@ -4233,8 +4233,8 @@ impl ::protobuf::Message for Snapshot {
         for v in &self.columnar_table_ids {
             os.write_int64(17, *v)?;
         };
-        if self.l2_snap_version != 0 {
-            os.write_uint64(18, self.l2_snap_version)?;
+        if self.columnar_l2_snap_version != 0 {
+            os.write_uint64(18, self.columnar_l2_snap_version)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -4354,9 +4354,9 @@ impl ::protobuf::Message for Snapshot {
                     |m: &mut Snapshot| { &mut m.columnar_table_ids },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
-                    "l2_snap_version",
-                    |m: &Snapshot| { &m.l2_snap_version },
-                    |m: &mut Snapshot| { &mut m.l2_snap_version },
+                    "columnar_l2_snap_version",
+                    |m: &Snapshot| { &m.columnar_l2_snap_version },
+                    |m: &mut Snapshot| { &mut m.columnar_l2_snap_version },
                 ));
                 ::protobuf::reflect::MessageDescriptor::new::<Snapshot>(
                     "Snapshot",
@@ -4395,7 +4395,7 @@ impl ::protobuf::Clear for Snapshot {
         self.unconverted_l0s.clear();
         self.vector_indexes.clear();
         self.columnar_table_ids.clear();
-        self.l2_snap_version = 0;
+        self.columnar_l2_snap_version = 0;
         self.unknown_fields.clear();
     }
 }
@@ -4420,7 +4420,7 @@ impl ::protobuf::PbPrint for Snapshot {
         ::protobuf::PbPrint::fmt(&self.unconverted_l0s, "unconverted_l0s", buf);
         ::protobuf::PbPrint::fmt(&self.vector_indexes, "vector_indexes", buf);
         ::protobuf::PbPrint::fmt(&self.columnar_table_ids, "columnar_table_ids", buf);
-        ::protobuf::PbPrint::fmt(&self.l2_snap_version, "l2_snap_version", buf);
+        ::protobuf::PbPrint::fmt(&self.columnar_l2_snap_version, "columnar_l2_snap_version", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -4446,7 +4446,7 @@ impl ::std::fmt::Debug for Snapshot {
         ::protobuf::PbPrint::fmt(&self.unconverted_l0s, "unconverted_l0s", &mut s);
         ::protobuf::PbPrint::fmt(&self.vector_indexes, "vector_indexes", &mut s);
         ::protobuf::PbPrint::fmt(&self.columnar_table_ids, "columnar_table_ids", &mut s);
-        ::protobuf::PbPrint::fmt(&self.l2_snap_version, "l2_snap_version", &mut s);
+        ::protobuf::PbPrint::fmt(&self.columnar_l2_snap_version, "columnar_l2_snap_version", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -9886,7 +9886,7 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     epb.L0CreateB\0\x12*\n\nproperties\x18\x02\x20\x01(\x0b2\x14.enginepb.Pr\
     opertiesB\0\x12\x11\n\x07version\x18\x03\x20\x01(\x04B\0\x12\x10\n\x06ma\
     x_ts\x18\x05\x20\x01(\x04B\0\x12'\n\tl0Creates\x18\x06\x20\x03(\x0b2\x12\
-    .enginepb.L0CreateB\0:\0\"\xab\x04\n\x08Snapshot\x12\x15\n\x0bouter_star\
+    .enginepb.L0CreateB\0:\0\"\xb4\x04\n\x08Snapshot\x12\x15\n\x0bouter_star\
     t\x18\x01\x20\x01(\x0cB\0\x12\x13\n\touter_end\x18\x02\x20\x01(\x0cB\0\
     \x12*\n\nproperties\x18\x03\x20\x01(\x0b2\x14.enginepb.PropertiesB\0\x12\
     '\n\tl0Creates\x18\x05\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x12-\n\x0c\
@@ -9899,10 +9899,10 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x01(\x0b2\x14.enginepb.SchemaMetaB\0\x12\x19\n\x0funconverted_l0s\x18\
     \x0f\x20\x03(\x04B\0\x12/\n\x0evector_indexes\x18\x10\x20\x03(\x0b2\x15.\
     enginepb.VectorIndexB\0\x12\x1c\n\x12columnar_table_ids\x18\x11\x20\x03(\
-    \x03B\0\x12\x19\n\x0fl2_snap_version\x18\x12\x20\x01(\x04B\0:\0\"Q\n\x08\
-    L0Create\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x12\n\x08smallest\
-    \x18\x02\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x03\x20\x01(\x0cB\0\
-    \x12\x0e\n\x04size\x18\x04\x20\x01(\rB\0:\0\"C\n\nBlobCreate\x12\x0c\n\
+    \x03B\0\x12\"\n\x18columnar_l2_snap_version\x18\x12\x20\x01(\x04B\0:\0\"\
+    Q\n\x08L0Create\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x12\n\x08sma\
+    llest\x18\x02\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x03\x20\x01(\x0cB\
+    \0\x12\x0e\n\x04size\x18\x04\x20\x01(\rB\0:\0\"C\n\nBlobCreate\x12\x0c\n\
     \x02ID\x18\x01\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x02\x20\x01(\
     \x0cB\0\x12\x11\n\x07biggest\x18\x03\x20\x01(\x0cB\0:\0\"z\n\x0bTableCre\
     ate\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x0f\n\x05level\x18\x02\
