@@ -1474,7 +1474,7 @@ impl SnapAccessCore {
             Box::new(VectorDistanceProjector::new(
                 Box::new(merged_reader),
                 schema.clone(),
-                Arc::clone(ann_query.as_ref().unwrap()),
+                ann_query.unwrap().clone(),
             )?)
         } else {
             Box::new(merged_reader)
@@ -1592,7 +1592,7 @@ impl SnapAccessCore {
             readers = readers
                 .into_iter()
                 .map(|r| {
-                    VectorDistanceProjector::new(r, schema.clone(), Arc::clone(&ann_query))
+                    VectorDistanceProjector::new(r, schema.clone(), ann_query.clone())
                         .map(|vr| Box::new(vr) as Box<dyn ColumnarReader>)
                         .map_err(|e| Error::Other(e.into()))
                 })
@@ -1624,7 +1624,7 @@ impl SnapAccessCore {
                     let col_reader_distance = VectorDistanceProjector::new(
                         Box::new(col_reader),
                         schema.clone(),
-                        Arc::clone(&ann_query),
+                        ann_query.clone(),
                     )?;
                     readers.push(Box::new(col_reader_distance));
                 } else {
