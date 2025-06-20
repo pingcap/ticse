@@ -25,7 +25,7 @@ use file_system::IoRateLimiter;
 use fslock;
 use security::SecurityManager;
 use slog_global::info;
-use tikv_util::{box_err, mpsc, sys::thread::StdThreadBuildWrapper, time::Instant, HandyRwLock};
+use tikv_util::{box_err, mpsc, sys::thread::StdThreadBuildWrapper, HandyRwLock};
 use txn_chunk_manager::with_pool_size;
 
 use crate::{
@@ -35,10 +35,11 @@ use crate::{
     ia::manager::IaManager,
     limiter::{DfsLoadLimiter, StoreLimiter},
     meta::ShardMeta,
+    metrics::ENGINE_FREE_MEM_BYTES_HISTOGRAM,
     table::{
         columnar::SchemaFile,
         file::FdCache,
-        memtable::CfTable,
+        memtable::{CfTable, CfTableCore},
         sstable::{BlockCache, MAGIC_NUMBER},
         BoundedDataSet, DataBound, InnerKey, ZSTD_COMPRESSION,
     },
@@ -1078,12 +1079,6 @@ pub fn new_vector_index_filename(file_id: u64) -> PathBuf {
 }
 
 const FREE_MEM_RECV_TIMEOUT: Duration = Duration::from_secs(5);
-#[cfg(not(test))]
-const FREE_MEM_TABLE_LIFETIME: Duration = Duration::from_secs(30);
-#[cfg(test)]
-const FREE_MEM_TABLE_LIFETIME: Duration = Duration::from_secs(3);
-#[cfg(test)]
-static FREE_MEM_TABLE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 // pub for testing.
 pub enum FreeMemMsg {
@@ -1095,24 +1090,22 @@ pub enum FreeMemMsg {
 
 // pub for testing.
 pub fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
-    let mut tables: Vec<(CfTable, u64 /* push_time_secs */)> = vec![];
+    let mut tables: collections::HashMap<*const CfTableCore, CfTable> = HashMap::default();
 
     fn free_table(tbl: &CfTable) {
         for txn_file in tbl.get_cf(WRITE_CF).get_txn_files() {
             txn_file.expire_ttl_cache();
         }
 
-        #[cfg(test)]
-        FREE_MEM_TABLE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        ENGINE_FREE_MEM_BYTES_HISTOGRAM.observe(tbl.skip_list_size() as f64);
     }
-    fn check_and_free_mem(tables: &mut Vec<(CfTable, u64)>, now_secs: u64) {
-        tables.retain(|(tbl, push_time_secs)| {
-            if Arc::strong_count(&tbl.core) > 1 {
-                return now_secs.saturating_sub(*push_time_secs)
-                    < FREE_MEM_TABLE_LIFETIME.as_secs();
+    fn check_and_free_mem(tables: &mut collections::HashMap<*const CfTableCore, CfTable>) {
+        tables.retain(|_, tbl| {
+            if Arc::strong_count(&tbl.core) == 1 {
+                free_table(tbl);
+                return false;
             }
-            free_table(tbl);
-            false
+            true
         });
     }
 
@@ -1131,8 +1124,7 @@ pub fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
             match free_rx.recv_timeout(FREE_MEM_RECV_TIMEOUT) {
                 Ok(msg) => msg,
                 Err(RecvTimeoutError::Timeout) => {
-                    let now = Instant::now_coarse().second() as u64;
-                    check_and_free_mem(&mut tables, now);
+                    check_and_free_mem(&mut tables);
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => {
@@ -1147,9 +1139,9 @@ pub fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
                 if Arc::strong_count(&tbl.core) == 1 {
                     free_table(&tbl);
                 } else {
-                    let now = Instant::now_coarse().second() as u64;
-                    check_and_free_mem(&mut tables, now);
-                    tables.push((tbl, now));
+                    check_and_free_mem(&mut tables);
+                    let ptr = Arc::as_ptr(&tbl.core);
+                    tables.insert(ptr, tbl);
                 }
             }
             FreeMemMsg::Stop => {
@@ -1184,6 +1176,7 @@ fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>, meta_fd_cache: FdCac
 
 #[cfg(test)]
 mod tests {
+    use tikv_util::time::Instant;
     use super::*;
 
     #[test]
@@ -1203,7 +1196,9 @@ mod tests {
         // A table with 2 Arc in free mem thread can not be released, until one of them
         // exceeds lifetime.
         let tbl3 = CfTable::new();
-        free_tx.send(FreeMemMsg::FreeMem(tbl3.clone())).unwrap();
+        let tbl3_clone = tbl3.clone();
+        assert_eq!(Arc::as_ptr(&tbl3.core), Arc::as_ptr(&tbl3_clone.core));
+        free_tx.send(FreeMemMsg::FreeMem(tbl3_clone)).unwrap();
         free_tx.send(FreeMemMsg::FreeMem(tbl3)).unwrap();
 
         std::thread::sleep(Duration::from_secs(1));
@@ -1211,7 +1206,7 @@ mod tests {
 
         let start_time = Instant::now_coarse();
         loop {
-            let free_cnt = FREE_MEM_TABLE_COUNTER.load(Ordering::Relaxed);
+            let free_cnt = ENGINE_FREE_MEM_BYTES_HISTOGRAM.get_sample_count();
             if free_cnt == 3 {
                 break;
             }
