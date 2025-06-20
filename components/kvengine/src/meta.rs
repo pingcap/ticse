@@ -1117,11 +1117,13 @@ impl ShardMeta {
             props.values.push(term.to_vec());
         }
         snap.set_data_sequence(self.data_sequence);
-        let schema_meta = snap.mut_schema_meta();
-        schema_meta.set_file_id(self.schema.file_id());
-        schema_meta.set_version(self.schema.file_ver());
-        schema_meta.set_restore_version(self.schema.restore_ver());
-        schema_meta.set_keyspace_id(self.range.keyspace_id);
+        if self.schema.has_value() {
+            let schema_meta = snap.mut_schema_meta();
+            schema_meta.set_file_id(self.schema.file_id());
+            schema_meta.set_version(self.schema.file_ver());
+            schema_meta.set_restore_version(self.schema.restore_ver());
+            schema_meta.set_keyspace_id(self.range.keyspace_id);
+        }
         cs
     }
 
@@ -1712,6 +1714,11 @@ impl SchemaFileMeta {
     #[inline]
     pub fn restore_ver(&self) -> u64 {
         self.schema_restore_ver
+    }
+
+    #[inline]
+    pub fn has_value(&self) -> bool {
+        self.schema_file_id > 0 || self.schema_file_ver > 0 || self.schema_restore_ver > 0
     }
 
     pub fn from_snapshot(snap: &pb::Snapshot) -> Self {

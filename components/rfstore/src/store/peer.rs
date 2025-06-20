@@ -2142,10 +2142,6 @@ impl<'a> PreprocessRef<'a> {
                         .raft_wb
                         .get_state(new_peer_id, new_region.id, KV_ENGINE_META_KEY)
                         .is_some()
-                        || ctx
-                            .raft_wb
-                            .get_state(new_peer_id, new_region.id, KV_ENGINE_META_DIFF_KEY)
-                            .is_some()
                 {
                     info!(
                         "{} avoid write region meta for region {:?}",

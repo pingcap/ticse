@@ -746,15 +746,12 @@ pub fn write_engine_meta_diff(
 
     let mut merged_diffs = get_engine_meta_diffs(raft, Some(raft_wb), peer_id, shard_id);
     merged_diffs.change_sets.push(cs.clone());
-    let Some(shard_meta_bin) =
+    let shard_meta_bin =
         get_states_from_wb_or_engine(raft, Some(raft_wb), peer_id, shard_id, KV_ENGINE_META_KEY)
-    else {
-        return;
-    };
+            .expect(&format!("{} shard meta not exists", shard_meta.tag()));
     let shard_meta_size = shard_meta_bin.len();
-    let need_rewrite = merged_diffs.compute_size() as usize
-        > shard_meta_size * rewrite_percent / 100
-        || cs.has_initial_flush();
+    let need_rewrite =
+        merged_diffs.compute_size() as usize > shard_meta_size * rewrite_percent / 100;
     if need_rewrite {
         let mut change_set = kvenginepb::ChangeSet::default();
         change_set.merge_from_bytes(&shard_meta_bin).unwrap();
