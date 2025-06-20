@@ -366,6 +366,7 @@ pub fn build_columnar_scanner(
             Err(e) => return Some(Err(StorageError(anyhow!(e)).into())),
         };
         let target = ann_query.get_ref_vec_f32().read_vector_float32().ok()?;
+        let arc_ann_query = Arc::new(ann_query.clone());
 
         match snap.new_vector_index_reader(
             table_id,
@@ -377,7 +378,7 @@ pub fn build_columnar_scanner(
             start_ts,
             Some(&start_handle),
             end_handle.as_deref(),
-            Arc::new(ann_query.clone()),
+            arc_ann_query.clone(),
         ) {
             Ok(Some(reader)) => reader,
             Ok(None) => {
@@ -386,7 +387,7 @@ pub fn build_columnar_scanner(
                     table_scan.get_columns(),
                     None,
                     start_ts,
-                    Some(Arc::new(ann_query.clone())),
+                    Some(arc_ann_query.clone()),
                 ) {
                     Ok(Some(r)) => r,
                     Ok(None) => return None,

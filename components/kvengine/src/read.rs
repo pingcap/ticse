@@ -1390,6 +1390,8 @@ impl SnapAccessCore {
         Some(Schema::new(schema_buf))
     }
 
+    // `new_columnar_mvcc_reader` will try to construct a reader in columnar mode.
+    // If None is returned, normal tikv row reading will be used.
     pub fn new_columnar_mvcc_reader(
         &self,
         table_id: i64,
@@ -1398,14 +1400,25 @@ impl SnapAccessCore {
         read_ts: u64,
         ann_query: Option<Arc<AnnQueryInfo>>,
     ) -> Result<Option<ColumnarMvccReader>> {
-        let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
-            return Ok(None);
-        };
-
         let enable_distance_proj = ann_query
             .as_ref()
             .map(|q| q.get_enable_distance_proj())
             .unwrap_or(false);
+
+        let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
+            // NOTE: currently, reading distance from a vector index only supports columnar
+            // reading. Under distance_enable_proj, the schema will remove the vector column
+            // and try to read a non-existent distance column. Under the tikv row reading
+            // path, the column cannot be read normally. Therefore, under
+            // distance_enable_proj, if the constructed mvcc_reader is None, an error needs
+            // to be returned.
+
+            // TODO: normal tikv row read path supports distance_enable_proj.
+            if enable_distance_proj {
+                return Err(Error::Other(("create schema from columns failed when enable_distance_proj is enabled, please check the input columns.".to_string()).into()));
+            }
+            return Ok(None);
+        };
 
         let filter_op = scan_ctx.map(|ctx| ctx.to_filter_operator());
 
