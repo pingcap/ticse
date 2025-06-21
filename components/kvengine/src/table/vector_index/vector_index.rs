@@ -149,6 +149,20 @@ impl VectorIndex {
         self.files[0].snap_version()
     }
 
+    pub fn data_bound(&self) -> DataBound<'_> {
+        let mut smallest = self.files[0].smallest();
+        let mut biggest = self.files[0].biggest();
+        for file in &self.files[1..] {
+            if file.smallest() < smallest {
+                smallest = file.smallest();
+            }
+            if file.biggest() > biggest {
+                biggest = file.biggest();
+            }
+        }
+        DataBound::new(smallest, biggest, true)
+    }
+
     pub async fn search(
         &self,
         target: &[f32],
