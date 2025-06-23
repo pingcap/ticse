@@ -1384,10 +1384,8 @@ impl SnapAccessCore {
                     format!("columnar tables doesn't contains the table {}.", table_id).into(),
                 ));
             }
-        } else {
-            if !self.read_columnar || !self.data.columnar_table_ids.contains(&table_id) {
-                return Ok(None);
-            }
+        } else if !self.read_columnar || !self.data.columnar_table_ids.contains(&table_id) {
+            return Ok(None);
         }
 
         let schema_file = match self.data.schema_file.as_ref() {
