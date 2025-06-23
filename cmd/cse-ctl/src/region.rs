@@ -1,4 +1,7 @@
 use std::{
+    fs,
+    io::BufRead,
+    mem,
     ops::Deref,
     path::{Path, PathBuf},
     sync::Arc,
@@ -29,7 +32,10 @@ pub struct RegionCommand {
 enum Commands {
     /// Merge regions based on keyspace and target size.
     Merge(RegionMergeArgs),
+    /// Split region.
     Split(RegionSplitArgs),
+    /// Batch split region.
+    BatchSplit(RegionBatchSplitArgs),
 }
 
 pub fn execute_region_command(region_cmd: RegionCommand) {
@@ -39,6 +45,9 @@ pub fn execute_region_command(region_cmd: RegionCommand) {
         }
         Commands::Split(args) => {
             execute_region_split(args);
+        }
+        Commands::BatchSplit(args) => {
+            execute_region_batch_split(args);
         }
     }
 }
@@ -261,6 +270,79 @@ pub fn execute_region_split(args: RegionSplitArgs) {
     )
     .expect("split region");
     println!("New regions: {:?}", new_regions_id);
+}
+
+#[derive(Args)]
+pub struct RegionBatchSplitArgs {
+    /// The path of the config file.
+    #[clap(long, default_value = "")]
+    pub config: PathBuf,
+    /// PD endpoints, use `,` to separate multiple PDs
+    #[clap(
+        long,
+        default_value = "http://serverless-cluster-pd.tidb-serverless.svc:2379"
+    )]
+    pub pd: String,
+    /// Keys are encoded or not.
+    #[clap(long)]
+    pub encoded: bool,
+    /// Keys read from file, one key per line.
+    #[clap(long)]
+    pub keys_file: PathBuf,
+    /// Whether to scatter the new regions.
+    #[clap(long, default_value_t = false)]
+    pub scatter: bool,
+    /// Batch size for splitting regions.
+    #[clap(long, default_value_t = 64)]
+    pub batch_size: usize,
+    /// Split timeout.
+    #[clap(long, default_value_t = ReadableDuration::secs(30))]
+    pub timeout: ReadableDuration,
+}
+
+pub fn execute_region_batch_split(args: RegionBatchSplitArgs) {
+    let config = RegionCommandConfig::from_args(&args.config, &args.pd);
+    let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
+
+    let file = fs::File::open(&args.keys_file).expect("failed to open keys file");
+    let reader = std::io::BufReader::new(file);
+
+    let mut keys = Vec::with_capacity(args.batch_size);
+
+    fn split_region(pd: &dyn PdClient, keys: Vec<Vec<u8>>, args: &RegionBatchSplitArgs) {
+        let new_regions = match block_on(pd.split_regions_with_retry(keys, args.timeout.0)) {
+            Ok(regions) => regions,
+            Err(e) => {
+                eprintln!("Failed to split regions: {}", e);
+                return;
+            }
+        };
+        if args.scatter {
+            if let Err(e) = pd.scatter_regions_by_id(new_regions.clone()) {
+                eprintln!("Failed to split regions: {}", e);
+                return;
+            }
+        }
+        println!("New regions: {:?}", new_regions);
+    }
+
+    for line in reader.lines() {
+        let line = line.expect("failed to read line");
+        let split_key = if args.encoded {
+            Key::from_encoded(hex::decode(line).expect("hex decode"))
+        } else {
+            Key::from_raw(&hex::decode(line).expect("hex decode"))
+        };
+        keys.push(split_key.into_encoded());
+
+        if keys.len() >= args.batch_size {
+            split_region(&*pd_client, mem::take(&mut keys), &args);
+        }
+    }
+
+    if !keys.is_empty() {
+        split_region(&*pd_client, mem::take(&mut keys), &args);
+    }
 }
 
 #[cfg(test)]
