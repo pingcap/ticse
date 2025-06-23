@@ -279,7 +279,7 @@ impl Manifest {
 
     /// The epoch of next snapshot.
     pub(crate) fn next_snapshot_epoch(epoch_id: u32) -> u32 {
-        (epoch_id + EPOCH_SNAPSHOT_LEN) / EPOCH_SNAPSHOT_LEN * EPOCH_SNAPSHOT_LEN
+        epoch_id.saturating_add(EPOCH_SNAPSHOT_LEN) / EPOCH_SNAPSHOT_LEN * EPOCH_SNAPSHOT_LEN
     }
 }
 

@@ -154,9 +154,7 @@ impl ObjectStorageWorker {
                 }
             }
 
-            // Use `overwritten_epoch + 2` as `overwritten_epoch + 1` is the cut-off value
-            // and would be overwritten soon.
-            if rebuild_epoch <= 1 || rebuild_epoch <= self.overwritten_epoch() + 2 {
+            if rebuild_epoch <= 1 || rebuild_epoch <= self.near_overwritten_epoch() {
                 need_snapshot = true;
                 break;
             }
@@ -309,6 +307,16 @@ impl ObjectStorageWorker {
 
     fn handle_sync(&mut self, epoch_id: u32, file_off: u64) -> Result<()> {
         let store_id = self.get_engine_id();
+
+        if epoch_id < self.epoch_id {
+            error!("{}: handle_sync for smaller epoch id", store_id;
+                "epoch_id" => epoch_id, "file_off" => "file_off",
+                "self.epoch_id" => self.epoch_id, "start_off" => self.start_off, "sync_off" => self.sync_off,
+            );
+            debug_assert!(false);
+            return Err(Error::Other("handle_sync for smaller epoch id".to_string()));
+        }
+
         if epoch_id != self.epoch_id {
             // If epoch is overwritten, the WAL chunks in DFS must be incomplete.
             // Return error to make unhealthy.
@@ -371,6 +379,15 @@ impl ObjectStorageWorker {
         self.service_worker_epoch
             .load(Ordering::SeqCst)
             .saturating_sub(EPOCH_ROTATE_LEN)
+    }
+
+    // Use `EPOCH_ROTATE_LEN - 2` as `EPOCH_ROTATE_LEN - 1` is the cut-off value
+    // and would be overwritten soon.
+    #[inline]
+    fn near_overwritten_epoch(&self) -> u32 {
+        self.service_worker_epoch
+            .load(Ordering::SeqCst)
+            .saturating_sub(EPOCH_ROTATE_LEN - 2)
     }
 
     fn check_overwritten_epoch(&self, ctx: &str) -> Result<()> {
