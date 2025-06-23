@@ -9,7 +9,7 @@ use tidb_query_datatype::codec::{
     mysql::{VectorFloat32Encoder, VectorFloat32Ref},
     table::{encode_common_handle_row_key, encode_row_key},
 };
-use tipb::{AnnQueryInfo, VectorDistanceMetric};
+use tipb::VectorDistanceMetric;
 use usearch::IndexOptions;
 
 use crate::{
