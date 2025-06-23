@@ -1363,14 +1363,58 @@ impl SnapAccessCore {
         &self.data.limiter
     }
 
-    pub fn new_schema_from_columns(&self, table_id: i64, columns: &[ColumnInfo]) -> Option<Schema> {
-        if !self.read_columnar || !self.data.columnar_table_ids.contains(&table_id) {
-            return None;
+    pub fn new_schema_from_columns(
+        &self,
+        table_id: i64,
+        columns: &[ColumnInfo],
+        distance_proj: bool,
+    ) -> Result<Option<Schema>> {
+        // Failure of the distance_proj check needs to return an error, because this
+        // option is not supported under normal tikv row reading.
+        if distance_proj {
+            if !self.read_columnar {
+                return Err(error::Error::Other(
+                    "distance projection only support columnar mode"
+                        .to_string()
+                        .into(),
+                ));
+            }
+            if !self.data.columnar_table_ids.contains(&table_id) {
+                return Err(error::Error::Other(
+                    format!("columnar tables doesn't contains the table {}.", table_id).into(),
+                ));
+            }
+        } else {
+            if !self.read_columnar || !self.data.columnar_table_ids.contains(&table_id) {
+                return Ok(None);
+            }
         }
-        let schema_file = self.data.schema_file.as_ref()?;
-        let table_schema = schema_file.get_table(table_id)?;
+
+        let schema_file = match self.data.schema_file.as_ref() {
+            Some(file) => file,
+            None if distance_proj => {
+                return Err(error::Error::Other(
+                    "missing schema file".to_string().into(),
+                ));
+            }
+            None => return Ok(None),
+        };
+
+        let table_schema = match schema_file.get_table(table_id) {
+            Some(schema) => schema,
+            None if distance_proj => {
+                return Err(error::Error::Other("get table failed".to_string().into()));
+            }
+            None => return Ok(None),
+        };
+
         if !table_schema.with_columnar() {
-            return None;
+            if distance_proj {
+                return Err(error::Error::Other(
+                    "table is not columnar".to_string().into(),
+                ));
+            }
+            return Ok(None);
         }
         let columns = columns
             .iter()
@@ -1387,7 +1431,7 @@ impl SnapAccessCore {
             table_schema.get_storage_class_spec().clone(),
             None,
         );
-        Some(Schema::new(schema_buf))
+        Ok(Some(Schema::new(schema_buf)))
     }
 
     // `new_columnar_mvcc_reader` will try to construct a reader in columnar mode.
@@ -1405,23 +1449,17 @@ impl SnapAccessCore {
             .map(|q| q.get_enable_distance_proj())
             .unwrap_or(false);
 
-        let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
-            // NOTE: currently, reading distance from a vector index only supports columnar
-            // reading. Under distance_enable_proj, the schema will remove the vector column
-            // and try to read a non-existent distance column. Under the tikv row reading
-            // path, the column cannot be read normally. Therefore, under
-            // distance_enable_proj, if the constructed mvcc_reader is None, an error needs
-            // to be returned.
+        // NOTE: currently, reading distance from a vector index only supports columnar
+        // reading. Under distance_enable_proj, the schema will remove the vector column
+        // and try to read a non-existent distance column. Under the tikv row reading
+        // path, the column cannot be read normally. Therefore, under
+        // distance_enable_proj, if the constructed mvcc_reader is None, an error needs
+        // to be returned.
 
-            // TODO: normal tikv row read path supports distance_enable_proj.
-            if enable_distance_proj {
-                let err_msg = format!(
-                    "create schema from columns failed when enable_distance_proj is enabled, enable_distance_proj only support columnar mode, please check the input columns or if it is columnar mod. columns: {:?}, is_columnar: {}",
-                    columns, self.read_columnar
-                );
-                return Err(Error::Other((err_msg).into()));
-            }
-            return Ok(None);
+        // TODO: normal tikv row read path supports distance_enable_proj.
+        let schema = match self.new_schema_from_columns(table_id, columns, enable_distance_proj)? {
+            Some(schema) => schema,
+            None => return Ok(None),
         };
 
         let filter_op = scan_ctx.map(|ctx| ctx.to_filter_operator());
