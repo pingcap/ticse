@@ -18,7 +18,12 @@ use rfstore::store::RegionIdVer;
 use schema::schema::StorageClassSpec;
 use tidb_query_datatype::{codec::table::TABLE_PREFIX, Collation, FieldTypeTp};
 use tikv::storage::mvcc::Key;
-use tikv_util::{codec::bytes::{decode_bytes, encode_bytes}, info, time::Instant, warn};
+use tikv_util::{
+    codec::bytes::{decode_bytes, encode_bytes},
+    info,
+    time::Instant,
+    warn,
+};
 use tipb::ColumnInfo;
 
 pub(crate) const DEFAULT_INNER_KEY_OFFSET: usize = 4;
