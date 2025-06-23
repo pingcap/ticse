@@ -304,11 +304,7 @@ pub fn build_columnar_scanner(
         return None;
     }
     let table_id = table_scan.get_table_id();
-    let schema = match snap.new_schema_from_columns(table_id, table_scan.get_columns(), false) {
-        Ok(Some(s)) => s,
-        Ok(None) => return None,
-        Err(e) => return Some(Err(StorageError(anyhow!(e)).into())),
-    };
+    let schema = snap.new_schema_from_columns(table_id, table_scan.get_columns())?;
 
     // Decimal encoding in columnar is for TiFlash only. It is not supported TiKV
     // yet.

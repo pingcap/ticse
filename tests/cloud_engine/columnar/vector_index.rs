@@ -22,8 +22,10 @@ use kvengine::{
             ColumnarFilterReader, Schema, SchemaBuf, VectorIndexDef,
         },
         sstable::BlockCache,
-        vector_distance_projector::VIRTUAL_DISTANCE_COLUMN_ID,
-        vector_index::{VectorIndexCache, VectorIndexConfig},
+        vector_index::{
+            vector_distance_projector::VIRTUAL_DISTANCE_COLUMN_ID, VectorIndexCache,
+            VectorIndexConfig,
+        },
     },
     SnapAccess,
 };

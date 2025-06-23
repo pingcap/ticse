@@ -1,6 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod cache;
+pub mod vector_distance_projector;
 mod vector_index;
 
 pub use cache::*;

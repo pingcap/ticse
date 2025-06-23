@@ -22,8 +22,10 @@ use crate::{
         },
         file::{File, MmapData},
         search,
-        vector_distance_projector::{VectorDistanceProjector, VIRTUAL_DISTANCE_COLUMN_ID},
-        vector_index::VectorIndexCache,
+        vector_index::{
+            vector_distance_projector::{VectorDistanceProjector, VIRTUAL_DISTANCE_COLUMN_ID},
+            VectorIndexCache,
+        },
         BoundedDataSet, DataBound, Error,
         Error::Other,
         InnerKey, Result,

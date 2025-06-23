@@ -38,8 +38,7 @@ use crate::{
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         sstable::SsTable,
         table,
-        vector_distance_projector::VectorDistanceProjector,
-        vector_index::VectorItemsReader,
+        vector_index::{vector_distance_projector::VectorDistanceProjector, VectorItemsReader},
         AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey,
         Iterator as TableIterator, SkipOpTxnFileIterator, TxnFile, TxnFileIterator,
     },
@@ -1363,56 +1362,14 @@ impl SnapAccessCore {
         &self.data.limiter
     }
 
-    pub fn new_schema_from_columns(
-        &self,
-        table_id: i64,
-        columns: &[ColumnInfo],
-        distance_proj: bool,
-    ) -> Result<Option<Schema>> {
-        // Failure of the distance_proj check needs to return an error, because this
-        // option is not supported under normal tikv row reading.
-        if distance_proj {
-            if !self.read_columnar {
-                return Err(error::Error::Other(
-                    "distance projection only support columnar mode"
-                        .to_string()
-                        .into(),
-                ));
-            }
-            if !self.data.columnar_table_ids.contains(&table_id) {
-                return Err(error::Error::Other(
-                    format!("columnar tables doesn't contains the table {}.", table_id).into(),
-                ));
-            }
-        } else if !self.read_columnar || !self.data.columnar_table_ids.contains(&table_id) {
-            return Ok(None);
+    pub fn new_schema_from_columns(&self, table_id: i64, columns: &[ColumnInfo]) -> Option<Schema> {
+        if !self.read_columnar || !self.data.columnar_table_ids.contains(&table_id) {
+            return None;
         }
-
-        let schema_file = match self.data.schema_file.as_ref() {
-            Some(file) => file,
-            None if distance_proj => {
-                return Err(error::Error::Other(
-                    "missing schema file".to_string().into(),
-                ));
-            }
-            None => return Ok(None),
-        };
-
-        let table_schema = match schema_file.get_table(table_id) {
-            Some(schema) => schema,
-            None if distance_proj => {
-                return Err(error::Error::Other("get table failed".to_string().into()));
-            }
-            None => return Ok(None),
-        };
-
+        let schema_file = self.data.schema_file.as_ref()?;
+        let table_schema = schema_file.get_table(table_id)?;
         if !table_schema.with_columnar() {
-            if distance_proj {
-                return Err(error::Error::Other(
-                    "table is not columnar".to_string().into(),
-                ));
-            }
-            return Ok(None);
+            return None;
         }
         let columns = columns
             .iter()
@@ -1429,7 +1386,7 @@ impl SnapAccessCore {
             table_schema.get_storage_class_spec().clone(),
             None,
         );
-        Ok(Some(Schema::new(schema_buf)))
+        Some(Schema::new(schema_buf))
     }
 
     // `new_columnar_mvcc_reader` will try to construct a reader in columnar mode.
@@ -1455,9 +1412,13 @@ impl SnapAccessCore {
         // to be returned.
 
         // TODO: normal tikv row read path supports distance_enable_proj.
-        let schema = match self.new_schema_from_columns(table_id, columns, enable_distance_proj)? {
-            Some(schema) => schema,
-            None => return Ok(None),
+        let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
+            if enable_distance_proj {
+                return Err(error::Error::Other(
+                    "new_schema_from_columns failed".to_string().into(),
+                ));
+            }
+            return Ok(None);
         };
 
         let filter_op = scan_ctx.map(|ctx| ctx.to_filter_operator());
@@ -1574,12 +1535,8 @@ impl SnapAccessCore {
         if !self.read_columnar {
             return Ok(None);
         }
-        let vector_index = {
-            let vi = self.data.vector_indexes.get(table_id, index_id, col_id);
-            if vi.is_none() {
-                return Ok(None);
-            }
-            vi.unwrap()
+        let Some(vector_index) = self.data.vector_indexes.get(table_id, index_id, col_id) else {
+            return Ok(None);
         };
         let enable_distance_proj = ann_query.get_enable_distance_proj();
         let metric = ann_query.get_distance_metric();
