@@ -1369,8 +1369,9 @@ mod tests {
     use kvengine::{
         table::{
             columnar::{
-                build_schema_file, new_int_handle_column_info, new_version_column_info, SchemaBuf,
+                new_int_handle_column_info, new_version_column_info,
             },
+            schema_file::{build_schema_file, SchemaBuf},
             file::LocalFile,
         },
         ShardStatsLite,
