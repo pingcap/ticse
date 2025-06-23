@@ -320,5 +320,6 @@ mod tests {
         assert_eq!(Manifest::next_snapshot_epoch(7), 8);
         assert_eq!(Manifest::next_snapshot_epoch(8), 16);
         assert_eq!(Manifest::next_snapshot_epoch(9), 16);
+        assert_eq!(Manifest::next_snapshot_epoch(u32::MAX), 0xffff_fff8);
     }
 }
