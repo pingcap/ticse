@@ -991,10 +991,7 @@ impl BlockCache {
             init.await
         };
         match self {
-            Self::None => {
-                // Moka does not support async.
-                init.await
-            }
+            Self::None => init.await,
             Self::Quick(cache) => cache.get_or_insert_async(&key, init).await,
         }
     }
