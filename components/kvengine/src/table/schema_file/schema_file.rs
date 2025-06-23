@@ -19,10 +19,9 @@ use tikv_util::Either;
 use crate::{
     table::{
         self,
-        columnar::{
-            builder::new_version_column_info, columnar::Schema, SchemaBufBuilder, VectorIndexDef,
-        },
+        columnar::{new_version_column_info, VectorIndexDef},
         file::File,
+        schema_file::{Schema, SchemaBufBuilder},
         ChecksumType, DataBound, InnerKey, OwnedInnerKey, NO_COMPRESSION,
     },
     table_id::{encode_table_prefix_key, get_table_id_from_data_bound},
@@ -525,11 +524,9 @@ mod tests {
 
     use super::*;
     use crate::table::{
-        columnar::{
-            builder::{new_common_handle_column_info, new_int_handle_column_info},
-            SchemaBuf,
-        },
+        columnar::{new_common_handle_column_info, new_int_handle_column_info},
         file::InMemFile,
+        schema_file::SchemaBuf,
     };
 
     fn new_column_info(id: i64, is_int: bool) -> tipb::ColumnInfo {
