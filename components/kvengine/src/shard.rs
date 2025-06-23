@@ -553,7 +553,7 @@ impl Shard {
         self.refresh_compaction_priority();
     }
 
-    fn refresh_estimated_size_and_entries(&self) {
+    pub fn refresh_estimated_size_and_entries(&self) {
         let data = self.get_data();
         let sc_spec = self.get_storage_class_spec();
 
@@ -2450,7 +2450,7 @@ impl LevelHandler {
         key_hash: u64,
         out_val_owner: &mut Vec<u8>,
     ) -> table::Value {
-        if self.max_ts < version {
+        if self.max_ts <= version {
             return table::Value::new();
         }
         if let Some(tbl) = self.get_table(key) {
