@@ -1481,6 +1481,10 @@ impl SnapAccessCore {
         if !self.read_columnar {
             return None;
         }
+        if !self.data.col_levels.levels[2].files.is_empty() {
+            // Make sure the l2_snap_version is set.
+            assert!(self.data.col_levels.l2_snap_version > 0);
+        }
         let vector_index = self.data.vector_indexes.get(table_id, index_id, col_id)?;
         let vector_items_reader = VectorItemsReader::new(
             schema.clone(),
