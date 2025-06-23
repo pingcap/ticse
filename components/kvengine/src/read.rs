@@ -1483,7 +1483,7 @@ impl SnapAccessCore {
         }
         if !self.data.col_levels.levels[2].files.is_empty() {
             // Make sure the l2_snap_version is set.
-            assert!(self.data.col_levels.l2_snap_version > 0);
+            debug_assert!(self.data.col_levels.l2_snap_version > 0);
         }
         let vector_index = self.data.vector_indexes.get(table_id, index_id, col_id)?;
         let vector_items_reader = VectorItemsReader::new(
@@ -1511,13 +1511,10 @@ impl SnapAccessCore {
                 break;
             }
             for file in &columnar_level.files {
-                let snap_version = file.get_l0_version().unwrap_or_default();
                 // NOTE: the snap_version of columnar file maybe smaller than the vector index
                 // and not generated the vector index after region merge. We should also need to
                 // read the columnar file.
-                if snap_version <= vector_index.snap_version()
-                    && file.overlap_bound(vector_index.data_bound())
-                {
+                if !vector_index.contains_extra_columnar_file(file.id()) {
                     continue;
                 }
                 if !file.has_table(schema.table_id) {
