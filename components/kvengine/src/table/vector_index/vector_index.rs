@@ -41,24 +41,6 @@ const EXPANSION_SEARCH: usize = 64;
 
 const QUANTIZATION: usearch::ScalarKind = usearch::ScalarKind::F32;
 
-// Due to the discarding of column_id in the vector index, the value assigned to
-// ann_query_info may be different in different versions of tidb. For
-// compatibility, use this function to get column_id. For field changes, see: https://github.com/pingcap/tipb/pull/358
-pub fn get_vector_column_id(ann_query: &AnnQueryInfo) -> Result<i64> {
-    // Check `has_deprecated_column_id` first, because `column` is marked as
-    // not null in TiDB side so that it will be always populated with some value.
-    if ann_query.has_deprecated_column_id() {
-        Ok(ann_query.get_deprecated_column_id())
-    } else if ann_query.has_column() {
-        Ok(ann_query.get_column().get_column_id())
-    } else {
-        Err(Error::Other(
-            "Can't get vector column id from tipb::ANNQueryInfo, please check the version of TiDB."
-                .to_string(),
-        ))
-    }
-}
-
 #[derive(Default, Clone)]
 pub struct VectorIndexes {
     indexes: Vec<VectorIndex>,
