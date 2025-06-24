@@ -174,6 +174,7 @@ impl ChangeSet {
 
 // `not_all_tables_loaded` means that some tables in `snap` are not loaded to
 // `tables`. Should only happen in "ignore lock" or restoration (`for_restore`).
+// Note: keep consistency with `estimate_tables_size_from_snapshot`.
 pub(crate) fn create_snapshot_tables(
     builder: &mut ShardDataBuilder,
     snap: &kvenginepb::Snapshot,
@@ -289,6 +290,48 @@ pub(crate) fn create_snapshot_tables(
     builder.set_lock_txn_files(tables.lock_txn_files.clone());
     builder.set_columnar_levels(col_levels);
     builder.set_vector_indexes(vector_indexes);
+}
+
+// Note: keep consistency with `create_snapshot_tables`.
+pub(crate) fn estimate_tables_size_from_snapshot(
+    snap: &kvenginepb::Snapshot,
+    prepare_type: PrepareType,
+) -> usize {
+    let mut tables_size: usize = 0;
+
+    let prepare_sst = matches!(prepare_type, PrepareType::SstOnly | PrepareType::All);
+    let prepare_columnar = matches!(prepare_type, PrepareType::ColumnarOnly | PrepareType::All);
+
+    let unconverted_l0s: HashSet<u64> = snap.get_unconverted_l0s().iter().copied().collect();
+    for l0_create in snap.get_l0_creates() {
+        if prepare_columnar && !prepare_sst && !unconverted_l0s.contains(&l0_create.id) {
+            continue;
+        }
+        tables_size += l0_create.size as usize;
+    }
+
+    if prepare_sst {
+        // TODO: handle blob.
+
+        for table_create in &snap.table_creates {
+            tables_size += table_create.meta_offset as usize;
+        }
+    }
+
+    if prepare_columnar {
+        for col_create in snap.get_columnar_creates() {
+            tables_size += col_create.meta_offset as usize;
+        }
+        for vec_idx_pb in snap.get_vector_indexes() {
+            tables_size += vec_idx_pb
+                .get_files()
+                .iter()
+                .map(|f| f.meta_offset as usize)
+                .sum::<usize>();
+        }
+    }
+
+    tables_size
 }
 
 impl EngineCore {

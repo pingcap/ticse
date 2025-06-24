@@ -47,6 +47,7 @@ use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     deadline::Deadline,
     info,
+    memory::MemoryLimiter,
     quota_limiter::QuotaLimiter,
 };
 use tipb::{Chunk, Executor, Expr, ExprType, ScalarFuncSig};
@@ -2367,6 +2368,7 @@ pub(crate) struct DagTest<'a> {
     pub client: ClusterClient,
     pub ctx: DagTestContext,
     snap_ctx: SnapCtx,
+    mem_limiter: MemoryLimiter,
 }
 
 impl<'a> DagTest<'a> {
@@ -2418,6 +2420,7 @@ impl<'a> DagTest<'a> {
             prepare_type: PrepareType::All,
             read_columnar: true,
         };
+        let mem_limiter = MemoryLimiter::new(u64::MAX, None);
 
         Self {
             table,
@@ -2425,6 +2428,7 @@ impl<'a> DagTest<'a> {
             client,
             ctx,
             snap_ctx,
+            mem_limiter,
         }
     }
 
@@ -2615,9 +2619,11 @@ impl<'a> DagTest<'a> {
                 &self.snap_ctx,
                 &snapshot.memtable_rows,
                 &snapshot.cs,
+                self.mem_limiter.clone(),
             )
             .await
-            .unwrap();
+            .unwrap()
+            .0;
 
             if self.snap_ctx.ia_ctx.is_enabled() {
                 tikv::coprocessor::prefetch_ia_remote_segments(
@@ -2658,11 +2664,12 @@ impl<'a> DagTest<'a> {
                 &self.snap_ctx,
                 &snapshot.memtable_rows,
                 &snapshot.cs,
+                self.mem_limiter.clone(),
             )
             .await
             .unwrap()
         };
-        self.ctx.rt.block_on(f)
+        self.ctx.rt.block_on(f).0
     }
 
     pub fn setup_ia(&mut self, enable: bool) {
