@@ -381,8 +381,9 @@ impl ObjectStorageWorker {
             .saturating_sub(EPOCH_ROTATE_LEN)
     }
 
-    // Use `EPOCH_ROTATE_LEN - 2` as `EPOCH_ROTATE_LEN - 1` is the cut-off value
+    // `service_worker_epoch - 3` (`EPOCH_ROTATE_LEN - 1` == 3) is the cut-off value
     // and would be overwritten soon.
+    // So `service_worker_epoch - 2` is used.
     #[inline]
     fn near_overwritten_epoch(&self) -> u32 {
         self.service_worker_epoch
