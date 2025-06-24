@@ -302,27 +302,47 @@ fn get_ann_vec_col_id(ann_query: &AnnQueryInfo) -> Result<i64> {
     }
 }
 
+/// `build_columnar_scanner` will try to build a columnar scanner.
+/// ## NOTE
+/// `build_columnar_scanner` will return `Ok((None, is_enable_distance_proj))`
+/// if it fails to build a columnar scanner. `is_enable_distance_proj` is used
+/// to indicate if we need to fall back in reading by row.
 pub fn build_columnar_scanner(
     snap: Option<&kvengine::SnapAccess>,
     key_ranges: &[KeyRange],
     table_scan: &TableScan,
     start_ts: u64,
-) -> Result<Option<ColumnarScanner>> {
+) -> Result<(Option<ColumnarScanner>, bool)> {
+    // For compatibility: deprecated_ann_query may be assigned from old TiDB
+    // version.
+    let ann_query = if table_scan.has_deprecated_ann_query() {
+        Some(table_scan.get_deprecated_ann_query())
+    } else {
+        table_scan
+            .get_used_columnar_indexes()
+            .iter()
+            .find(|idx| idx.has_ann_query_info())
+            .map(|idx| idx.get_ann_query_info())
+    };
+    let is_enable_distance_proj = ann_query
+        .map(|q| q.get_enable_distance_proj())
+        .unwrap_or(false);
+
     let snap = match snap {
         Some(s) => s,
-        None => return Ok(None),
+        None => return Ok((None, is_enable_distance_proj)),
     };
     if key_ranges.len() != 1 {
-        return Ok(None);
+        return Ok((None, is_enable_distance_proj));
     }
     let key_range = &key_ranges[0];
     if ApiV2::parse_key_mode(&key_range.start) != KeyMode::Txn {
-        return Ok(None);
+        return Ok((None, is_enable_distance_proj));
     }
     let table_id = table_scan.get_table_id();
     let schema = match snap.new_schema_from_columns(table_id, table_scan.get_columns()) {
         Some(s) => s,
-        None => return Ok(None),
+        None => return Ok((None, is_enable_distance_proj)),
     };
 
     // Decimal encoding in columnar is for TiFlash only. It is not supported TiKV
@@ -333,7 +353,7 @@ pub fn build_columnar_scanner(
         .any(|col_info| col_info.get_tp() == FieldTypeTp::NewDecimal.to_u8().unwrap() as i32)
     {
         info!("build_columnar_scanner, decimal is not supported yet");
-        return Ok(None);
+        return Ok((None, is_enable_distance_proj));
     }
 
     let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&key_range.start).unwrap();
@@ -366,26 +386,14 @@ pub fn build_columnar_scanner(
     );
     check_locks(&mut lock_iter, start_ts)?;
 
-    // For compatibility: deprecated_ann_query may be assigned from old TiDB
-    // version.
-    let ann_query = if table_scan.has_deprecated_ann_query() {
-        Some(table_scan.get_deprecated_ann_query())
-    } else {
-        table_scan
-            .get_used_columnar_indexes()
-            .iter()
-            .find(|idx| idx.has_ann_query_info())
-            .map(|idx| idx.get_ann_query_info())
-    };
-
     if ann_query.is_none() {
         // Not a vector search at all
         let mut executor = tipb::Executor::default();
         executor.set_tbl_scan(table_scan.clone());
         let scan_ctx = TableScanCtx::new(executor, vec![]);
 
-        return Ok(snap
-            .new_columnar_mvcc_reader(
+        return Ok((
+            snap.new_columnar_mvcc_reader(
                 table_id,
                 table_scan.get_columns(),
                 Some(&scan_ctx),
@@ -400,7 +408,9 @@ pub fn build_columnar_scanner(
                     key_range.start.clone(),
                     (start_handle, end_handle),
                 )
-            }));
+            }),
+            is_enable_distance_proj,
+        ));
     }
 
     // Below is for vector search.
@@ -422,13 +432,16 @@ pub fn build_columnar_scanner(
         end_handle.as_deref(),
         Arc::clone(&ann_query),
     )? {
-        return Ok(Some(ColumnarScanner::new(
-            r,
-            get_output_offsets(table_scan),
-            keyspace_id,
-            key_range.start.clone(),
-            (start_handle, end_handle),
-        )));
+        return Ok((
+            Some(ColumnarScanner::new(
+                r,
+                get_output_offsets(table_scan),
+                keyspace_id,
+                key_range.start.clone(),
+                (start_handle, end_handle),
+            )),
+            is_enable_distance_proj,
+        ));
     }
 
     // If vector index reader is not available, use columnar MVCC reader.
@@ -439,13 +452,16 @@ pub fn build_columnar_scanner(
         start_ts,
         Some(Arc::clone(&ann_query)),
     )? {
-        Some(r) => Ok(Some(ColumnarScanner::new(
-            r,
-            get_output_offsets(table_scan),
-            keyspace_id,
-            key_range.start.clone(),
-            (start_handle, end_handle),
-        ))),
+        Some(r) => Ok((
+            Some(ColumnarScanner::new(
+                r,
+                get_output_offsets(table_scan),
+                keyspace_id,
+                key_range.start.clone(),
+                (start_handle, end_handle),
+            )),
+            is_enable_distance_proj,
+        )),
         None => {
             // NOTE: currently distance_enable_proj requires columnar reading and cannot
             // be fallbacked to row reading by returning the None.
@@ -455,7 +471,7 @@ pub fn build_columnar_scanner(
                 ))
                 .into());
             }
-            Ok(None)
+            Ok((None, is_enable_distance_proj))
         }
     }
 }

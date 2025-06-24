@@ -281,22 +281,21 @@ fn test_build_vector_index() {
         let mut ann_query = AnnQueryInfo::new();
         ann_query.set_enable_distance_proj(false);
         let ann_query_arc = Arc::new(ann_query);
-        let mut vector_reader = match shard_snap.new_vector_index_reader(
-            t1,
-            1,
-            2,
-            &target,
-            5,
-            schema.clone(),
-            u64::MAX,
-            Some(&decode_int_handle(&start_table_key).unwrap().to_le_bytes()),
-            Some(&decode_int_handle(&end_table_key).unwrap().to_le_bytes()),
-            ann_query_arc,
-        ) {
-            Ok(Some(reader)) => reader,
-            Ok(None) => panic!("get None reader"),
-            Err(e) => panic!("{}", e.to_string()),
-        };
+        let mut vector_reader = shard_snap
+            .new_vector_index_reader(
+                t1,
+                1,
+                2,
+                &target,
+                5,
+                schema.clone(),
+                u64::MAX,
+                Some(&decode_int_handle(&start_table_key).unwrap().to_le_bytes()),
+                Some(&decode_int_handle(&end_table_key).unwrap().to_le_bytes()),
+                ann_query_arc,
+            )
+            .unwrap()
+            .unwrap();
         block_on(vector_reader.set_int_handle_range(0, Some(1000))).unwrap();
         let mut block = Block::new(&schema);
         let cnt = block_on(vector_reader.read_block(&mut block, 5)).unwrap();
@@ -606,22 +605,22 @@ fn test_read_distance_from_vector_index_and_table() {
         );
     }
 
-    let mut vector_reader = match shard.new_snap_access().new_vector_index_reader(
-        t1,
-        1,
-        2,
-        &target,
-        10,
-        schema_dis.clone(),
-        u64::MAX,
-        Some(&decode_int_handle(&start_table_key).unwrap().to_le_bytes()),
-        Some(&decode_int_handle(&end_table_key).unwrap().to_le_bytes()),
-        ann_query_arc,
-    ) {
-        Ok(Some(reader)) => reader,
-        Ok(None) => panic!("get None reader"),
-        Err(e) => panic!("{}", e.to_string()),
-    };
+    let mut vector_reader = shard
+        .new_snap_access()
+        .new_vector_index_reader(
+            t1,
+            1,
+            2,
+            &target,
+            10,
+            schema_dis.clone(),
+            u64::MAX,
+            Some(&decode_int_handle(&start_table_key).unwrap().to_le_bytes()),
+            Some(&decode_int_handle(&end_table_key).unwrap().to_le_bytes()),
+            ann_query_arc,
+        )
+        .unwrap()
+        .unwrap();
     block_on(vector_reader.set_int_handle_range(0, Some(1500))).unwrap();
     let mut block = Block::new(&schema_dis);
     assert_eq!(block.get_columns().len(), 1);
@@ -829,22 +828,22 @@ fn test_read_distance_from_vector_index() {
     let schema_dis = build_vector_schema_with_distance(t1);
     let ann_query_arc = Arc::new(ann_query);
 
-    let mut vector_reader = match shard.new_snap_access().new_vector_index_reader(
-        t1,
-        1,
-        2,
-        &target,
-        5,
-        schema_dis.clone(),
-        u64::MAX,
-        Some(&decode_int_handle(&start_table_key).unwrap().to_le_bytes()),
-        Some(&decode_int_handle(&end_table_key).unwrap().to_le_bytes()),
-        ann_query_arc,
-    ) {
-        Ok(Some(reader)) => reader,
-        Ok(None) => panic!("get None reader"),
-        Err(e) => panic!("{}", e.to_string()),
-    };
+    let mut vector_reader = shard
+        .new_snap_access()
+        .new_vector_index_reader(
+            t1,
+            1,
+            2,
+            &target,
+            5,
+            schema_dis.clone(),
+            u64::MAX,
+            Some(&decode_int_handle(&start_table_key).unwrap().to_le_bytes()),
+            Some(&decode_int_handle(&end_table_key).unwrap().to_le_bytes()),
+            ann_query_arc,
+        )
+        .unwrap()
+        .unwrap();
     block_on(vector_reader.set_int_handle_range(0, Some(1000))).unwrap();
     let mut block = Block::new(&schema_dis);
     assert_eq!(block.get_columns().len(), 1);
@@ -885,7 +884,6 @@ fn build_vector_schema_with_distance(table_id: i64) -> Schema {
     let version_column = new_version_column_info();
     let mut distance_column = ColumnInfo::new();
     distance_column.set_column_id(VIRTUAL_DISTANCE_COLUMN_ID);
-    distance_column.set_flen(3);
 
     distance_column.set_tp(FieldTypeTp::Float as i32);
     let columns = vec![distance_column];

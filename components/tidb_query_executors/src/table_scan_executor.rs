@@ -48,12 +48,23 @@ impl<S: Storage, F: KvFormat> BatchTableScanExecutor<S, F> {
         key_ranges: Vec<KeyRange>,
         snap: Option<SnapAccess>,
     ) -> Result<Self> {
-        let columnar_scanner = build_columnar_scanner(
+        let (columnar_scanner, is_enable_distance_proj) = build_columnar_scanner(
             snap.as_ref(),
             &key_ranges,
             &table_scan,
             storage.get_read_ts(),
         )?;
+        // When `is_enable_distance_proj` is true, this read mode does not support read
+        // by row, so we return error
+        if matches!(
+            (columnar_scanner.as_ref(), is_enable_distance_proj),
+            (None, true)
+        ) {
+            return Err(other_err!(
+                "failed to build columnar scanner while distance projection is enabled"
+            ));
+        }
+
         let columns_info = table_scan.take_columns();
         let primary_column_ids = table_scan.get_primary_column_ids().to_vec();
         let primary_prefix_column_ids = table_scan.get_primary_prefix_column_ids().to_vec();

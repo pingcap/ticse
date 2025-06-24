@@ -1389,8 +1389,8 @@ impl SnapAccessCore {
         Some(Schema::new(schema_buf))
     }
 
-    // `new_columnar_mvcc_reader` will try to construct a reader in columnar mode.
-    // If None is returned, normal tikv row reading will be used.
+    /// `new_columnar_mvcc_reader` will try to construct a reader in columnar
+    /// mode. If `None` is returned, normal tikv row reading will be used.
     pub fn new_columnar_mvcc_reader(
         &self,
         table_id: i64,
@@ -1411,6 +1411,11 @@ impl SnapAccessCore {
             .unwrap_or(false);
 
         let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
+            if has_vector_distance_proj {
+                return Err(error::Error::Other(
+                    "new_schema_from_columns failed.".to_string().into(),
+                ));
+            }
             return Ok(None);
         };
 
