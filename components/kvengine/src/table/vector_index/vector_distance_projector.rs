@@ -12,7 +12,8 @@ use tipb::{AnnQueryInfo, ColumnInfo};
 use crate::{
     ia::types::FileSegmentIdent,
     table::{
-        columnar::{Block, ColumnBuffer, ColumnarReader, Schema, SchemaBuf},
+        columnar::{Block, ColumnBuffer, ColumnarReader},
+        schema_file::{Schema, SchemaBuf},
         Error, Result,
     },
 };
