@@ -21,7 +21,7 @@ use http::StatusCode;
 use hyper::Client;
 use itertools::{Either, Itertools};
 use kvenginepb::{self as pb, ColumnarCreate};
-use pb::{BlobCreate, TableCreate};
+use pb::{BlobCreate, TableCreate, VectorIndexFile};
 use protobuf::Message;
 use security::SecurityManager;
 use slog_global::error;
@@ -57,7 +57,7 @@ use crate::{
         },
         file::{File, InMemFile, LocalFile},
         sstable::{self, builder::TableBuilderOptions, BlockCache, L0Builder, SsTable},
-        vector_index::VectorIndexBuilder,
+        vector_index::{VectorIndexBuildOptions, VectorIndexBuilder},
         BoundedDataSet, ChecksumType, DataBound, InnerKey,
     },
     table_id::{get_table_id_from_data_bound, is_bound_overlap_with_table_ids},
@@ -490,6 +490,7 @@ pub struct VectorIndexUpdate {
     schema_file_id: u64,
     col_file_ids: Vec<(u64, u32)>,
     remove_file_ids: Vec<u64>,
+    vector_index_build_opts: VectorIndexBuildOptions,
 }
 
 impl VectorIndexUpdate {
@@ -2035,6 +2036,7 @@ impl Engine {
             schema_file_id: schema_file.get_file_id(),
             col_file_ids,
             remove_file_ids,
+            vector_index_build_opts: self.opts.vector_index_build_options,
         });
         info!("{} trigger vector index update", tag; "total_size" => total_size);
         Some(self.comp_client.compact(req).await)
@@ -4948,6 +4950,7 @@ async fn update_vector_index(
         return Ok(ret);
     }
 
+    let build_opts = update_vec_idx.vector_index_build_opts;
     let mut vec_builder = VectorIndexBuilder::new(
         dimension,
         metric.as_ref(),
@@ -4960,15 +4963,45 @@ async fn update_vector_index(
     let mut block = Block::new(&vector_col_schema);
     let mut merge_reader = ColumnarMergeReader::new(vector_col_schema, readers);
     merge_reader.seek(&[]).await?;
+    let mut vector_index_files = vec![];
     let mut res = merge_reader.read(&mut block, 1024).await?;
     while res > 0 {
         vec_builder.add_block(&block, 0)?;
         block.reset();
+        let estimated_size = vec_builder.estimated_size();
+        if build_opts.max_file_size > 0 && estimated_size > build_opts.max_file_size {
+            let vec_idx_file =
+                build_vector_index_file(ctx, &mut vec_builder, id_allocator, update_vec_idx, &opts)
+                    .await?;
+            info!(
+                "build vector index file due to {} > {}, snap_version: {}",
+                estimated_size, build_opts.max_file_size, update_vec_idx.snap_version
+            );
+            vector_index_files.push(vec_idx_file);
+        }
         res = merge_reader.read(&mut block, 1024).await?;
     }
+    if vec_builder.estimated_size() > 0 {
+        let vec_idx_file =
+            build_vector_index_file(ctx, &mut vec_builder, id_allocator, update_vec_idx, &opts)
+                .await?;
+        vector_index_files.push(vec_idx_file);
+    }
+    ret.set_added(vector_index_files.into());
+    info!("update vector index result {:?}", ret);
+    Ok(ret)
+}
+
+async fn build_vector_index_file(
+    ctx: &CompactionCtx,
+    vec_builder: &mut VectorIndexBuilder,
+    id_allocator: &mut LocalIdAllocator,
+    update_vec_idx: &VectorIndexUpdate,
+    opts: &dfs::Options,
+) -> Result<VectorIndexFile> {
     let buf = vec_builder.build()?;
     let file_id = id_allocator.alloc_id().await;
-    // Dfs create must be called in the tokio runtime.
+    let fs = &ctx.dfs;
     let _enter = fs.get_runtime().enter();
     fs.create(file_id, buf.into(), opts.with_type(FileType::VectorIndex))
         .await?;
@@ -4979,9 +5012,8 @@ async fn update_vector_index(
         vec_builder.biggest.clone(),
         vec_builder.meta_offset,
     );
-    ret.set_added(vec![vec_idx_file].into());
-    info!("update vector index result {:?}", ret);
-    Ok(ret)
+    vec_builder.reset();
+    Ok(vec_idx_file)
 }
 
 pub(crate) enum CompactMsg {
