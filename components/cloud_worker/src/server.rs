@@ -326,14 +326,9 @@ async fn handle_remote_coprocessor(
     let req_type = cop_req.get_tp();
     let snap_start = Instant::now_coarse();
     let snap_ctx = ctx.get_snap_ctx();
-    let snap_access_res = SnapAccess::construct_snapshot(
-        &tag,
-        &snap_ctx,
-        mem_data,
-        snap_data,
-        ctx.memory_limiter.clone(),
-    )
-    .await;
+    let mem_limiter = ctx.memory_limiter.clone();
+    let snap_access_res =
+        SnapAccess::construct_snapshot(&tag, &snap_ctx, mem_data, snap_data, mem_limiter).await;
     if let Err(err) = snap_access_res.as_ref() {
         let body = hyper::Body::from(format!("{:?}", err));
         return Ok(hyper::Response::builder().status(500).body(body).unwrap());
