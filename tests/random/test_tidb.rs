@@ -17,7 +17,6 @@ use kvengine::{
         ENGINE_IA_SYNC_READ_COUNTER, ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
         ENGINE_STORAGE_CLASS_TRANSITION_COUNTER,
     },
-    table::sstable::BlockCacheType,
 };
 use native_br::metrics::NATIVE_BR_BACKUP_SUCCESS;
 use pd_client::{
@@ -123,6 +122,8 @@ pub(crate) const REMOTE_COP_MIN_BLOCK_SIZE_OPTIONS: [usize; 3] =
 pub(crate) const COP_BLOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(16); // Small size to make eviction more frequent.
 
 pub(crate) const RESTART_TSO_SVC_ENV_KEY: &str = "RESTART_TSO_SVC";
+
+pub(crate) const ENABLE_KV_ENGINE_META_DIFF_ENV_KEY: &str = "ENABLE_KV_ENGINE_META_DIFF";
 
 pub(crate) const MEMORY_CAPACITY_RATIO: f64 = 0.8; // Reserve 20% memory for PD, TiDB, and TiFlash.
 
@@ -298,7 +299,6 @@ fn prepare_cluster(
         TikvWorkerOptions {
             kv_target_file_size: KV_TARGET_FILE_SIZE,
             cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
-            cop_block_cache_type: switches.block_cache_type,
             backup_interval: Duration::from_secs(5),
             backup_delay: Duration::from_secs(3),
             backup_skip_keyspace_meta: false,
@@ -365,6 +365,7 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(500);
         conf.raft_store.local_file_gc_timeout = ReadableDuration::secs(60);
         conf.raft_store.local_file_gc_tick_interval = ReadableDuration::secs(10);
+        conf.raft_store.enable_kv_engine_meta_diff = switches.enable_kv_engine_meta_diff;
 
         conf.rocksdb.writecf.block_size = ReadableSize::kb(2);
         conf.rocksdb.writecf.target_file_size_base = KV_TARGET_FILE_SIZE;
@@ -377,7 +378,6 @@ pub(crate) fn generate_update_conf_fn<'a>(
 
         conf.kvengine.compaction_tombs_count = 100;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
-        conf.kvengine.block_cache_type = switches.block_cache_type;
         conf.kvengine.update_inner_key_offset = true;
 
         conf.kvengine.build_columnar = switches.columnar_switch_on;
@@ -954,7 +954,6 @@ async fn query_table_meta(
 #[derive(Debug)]
 pub(crate) struct Switches {
     pub remote_cop_min_block_size: usize,
-    pub block_cache_type: BlockCacheType,
     pub columnar_switch_on: bool,
     pub tiflash_switch_on: bool,
     pub tpc_switch_on: bool,
@@ -966,6 +965,7 @@ pub(crate) struct Switches {
     pub async_commit_switch_on: bool,
     pub ia_table_ratio: f64,
     pub vector_common_handle: bool,
+    pub enable_kv_engine_meta_diff: bool,
     pub txn_check_backup_ts: bool,
 }
 
@@ -976,11 +976,6 @@ impl Switches {
         // Random min block size to generate more or less workloads for cop workers.
         let remote_cop_min_block_size = env_switch(USE_REMOTE_COP_ENV_KEY) as usize
             * (*REMOTE_COP_MIN_BLOCK_SIZE_OPTIONS.choose(&mut rng).unwrap());
-        let block_cache_type = if rng.gen_ratio(1, 5) {
-            BlockCacheType::Moka
-        } else {
-            BlockCacheType::Quick
-        };
         let columnar_switch_on = env_switch_opt(COLUMNAR_WORKLOAD_SWITCH_ENV_KEY, 0);
         let tiflash_switch_on = env_switch(TIFLASH_SWITCH_ENV_KEY);
         let tpc_switch_on = env_switch(TPC_WORKLOAD_SWITCH_ENV_KEY);
@@ -994,11 +989,11 @@ impl Switches {
         let restart_tso_svc = env_switch(RESTART_TSO_SVC_ENV_KEY);
         let async_commit_switch_on = rng.gen_bool(env_param("ASYNC_COMMIT_RATIO", 0.1));
         let txn_check_backup_ts = env_switch_opt("TXN_CHECK_BACKUP_TS", 0);
+        let enable_kv_engine_meta_diff = env_switch(ENABLE_KV_ENGINE_META_DIFF_ENV_KEY);
         let ia_table_ratio = env_param("IA_TABLE_RATIO", 0.5);
 
         Self {
             remote_cop_min_block_size,
-            block_cache_type,
             columnar_switch_on,
             tiflash_switch_on,
             tpc_switch_on,
@@ -1010,6 +1005,7 @@ impl Switches {
             async_commit_switch_on,
             ia_table_ratio,
             vector_common_handle: rng.gen_bool(0.8),
+            enable_kv_engine_meta_diff,
             txn_check_backup_ts,
         }
     }
