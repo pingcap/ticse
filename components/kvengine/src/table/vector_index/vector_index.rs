@@ -16,8 +16,8 @@ use crate::{
     table::{
         self,
         columnar::{
-            get_fixed_size, Block, ColumnarConcatReader, ColumnarLevels, ColumnarMergeReader,
-            ColumnarReader, ColumnarTableReader, Schema,
+            get_fixed_size, Block, ColumnarConcatReader, ColumnarFile, ColumnarLevels,
+            ColumnarMergeReader, ColumnarReader, ColumnarTableReader, Schema,
         },
         file::{File, MmapData},
         search,
@@ -162,6 +162,9 @@ impl VectorIndex {
                 continue;
             }
             for file in &col_level.files {
+                if !file.has_table(self.table_id) {
+                    continue;
+                }
                 if self.files.iter().any(|vec_idx_file| {
                     vec_idx_file.snap_version() > file.get_l0_version().unwrap_or_default()
                         && !vec_idx_file.overlap_bound(file.data_bound())
@@ -172,8 +175,14 @@ impl VectorIndex {
         }
     }
 
-    pub(crate) fn contains_extra_columnar_file(&self, id: u64) -> bool {
-        self.extra_columnar_files.contains(&id)
+    pub(crate) fn contains_columnar_file(&self, col_file: &ColumnarFile) -> bool {
+        if self.extra_columnar_files.contains(&col_file.id()) {
+            return false;
+        }
+        if col_file.get_l0_version().unwrap_or_default() <= self.snap_version() {
+            return true;
+        }
+        false
     }
 
     pub(crate) fn need_rebuild(&self) -> bool {

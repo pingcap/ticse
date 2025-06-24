@@ -1514,7 +1514,7 @@ impl SnapAccessCore {
                 // NOTE: the snap_version of columnar file maybe smaller than the vector index
                 // and not generated the vector index after region merge. We should also need to
                 // read the columnar file.
-                if !vector_index.contains_extra_columnar_file(file.id()) {
+                if vector_index.contains_columnar_file(file) {
                     continue;
                 }
                 if !file.has_table(schema.table_id) {
