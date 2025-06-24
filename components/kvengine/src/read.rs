@@ -38,7 +38,7 @@ use crate::{
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         sstable::SsTable,
         table,
-        vector_index::{vector_distance_projector::VectorDistanceProjector, VectorItemsReader},
+        vector_index::{VectorDistanceProjector, VectorItemsReader},
         AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey,
         Iterator as TableIterator, SkipOpTxnFileIterator, TxnFile, TxnFileIterator,
     },

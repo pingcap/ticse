@@ -22,10 +22,7 @@ use kvengine::{
             ColumnarFilterReader, Schema, SchemaBuf, VectorIndexDef,
         },
         sstable::BlockCache,
-        vector_index::{
-            vector_distance_projector::VIRTUAL_DISTANCE_COLUMN_ID, VectorIndexCache,
-            VectorIndexConfig,
-        },
+        vector_index::{VectorIndexCache, VectorIndexConfig, VIRTUAL_DISTANCE_COLUMN_ID},
     },
     SnapAccess,
 };
@@ -578,17 +575,17 @@ fn test_read_distance_from_vector_index_and_table() {
     // according to the distance schema when creating a Vector Index Reader and
     // returning None.
     {
-        let mut columnar_reader = match shard.new_snap_access().new_columnar_mvcc_reader(
-            schema.table_id,
-            &schema_dis.columns,
-            None,
-            u64::MAX,
-            Some(ann_query_arc.clone()),
-        ) {
-            Ok(Some(reader)) => reader,
-            Ok(None) => panic!("ColumnarMvccReader is not available"),
-            Err(e) => panic!("Error occurred: {:?}", e),
-        };
+        let mut columnar_reader = shard
+            .new_snap_access()
+            .new_columnar_mvcc_reader(
+                schema.table_id,
+                &schema_dis.columns,
+                None,
+                u64::MAX,
+                Some(ann_query_arc.clone()),
+            )
+            .unwrap()
+            .unwrap();
         block_on(columnar_reader.set_int_handle_range(1000, Some(1500))).unwrap();
         let mut block = Block::new(&schema_dis);
         assert_eq!(block.get_columns().len(), 1);
