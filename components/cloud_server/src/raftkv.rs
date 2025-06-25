@@ -313,6 +313,7 @@ pub fn async_write_callback_dropped_err() -> errorpb::Error {
     err.set_message(ASYNC_WRITE_CALLBACK_DROPPED_ERR_MSG.to_string());
     err
 }
+
 pub fn drop_on_applied_callback() -> WriteResponse {
     let bt = backtrace::Backtrace::new();
     error!("async write on_applied callback is dropped"; "backtrace" => ?bt);
@@ -444,8 +445,7 @@ impl Engine for RaftKv {
 
             // TODO: do we need to support deadline?
             self.router.send_command(cmd, cb);
-        }
-        if res.is_err() {
+        } else {
             // Note that `on_applied` is not called in this case. We send a message to the
             // channel here to notify the caller that the writing ended, like
             // how the `applied_cb` does.
