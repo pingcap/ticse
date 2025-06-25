@@ -1572,18 +1572,6 @@ mod tests {
                 vec_col_buf.push_value(&buf);
             }
             builder.add_block(&block, 0).unwrap();
-            // let vector_size = 1000 * dimension * std::mem::size_of::<f32>();
-            // let index_size = builder.index.serialized_length();
-            // let memory_usage = builder.index.memory_usage();
-            // info!(
-            //     "dimension: {}, vector_size: {}, index_size: {}, memory_usage: {},
-            // factor: {}, memory_usage_factor: {}",     dimension,
-            //     vector_size,
-            //     index_size,
-            //     memory_usage,
-            //     index_size as f64 / vector_size as f64,
-            //     index_size as f64 / memory_usage as f64
-            // );
             let estimated_size = builder.estimated_size();
             let data = builder.build().unwrap();
             let margin_ratio = estimated_size as f64 / data.len() as f64;
