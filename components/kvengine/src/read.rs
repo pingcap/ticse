@@ -19,12 +19,13 @@ use protobuf::Message;
 use tikv_util::{
     box_try,
     codec::number::{U32_SIZE, U64_SIZE},
+    memory::{MemoryLimiter, MemoryLimiterGuard},
 };
 use tipb::ColumnInfo;
 use txn_types::Lock;
 
 use crate::{
-    context::SnapCtx,
+    context::{IaCtx, SnapCtx},
     dfs::FileType,
     ia::types::FileSegmentIdent,
     limiter::RegionLimiter,
@@ -32,10 +33,10 @@ use crate::{
         blobtable::blobtable::BlobPrefetcher,
         columnar::{
             filter::TableScanCtx, ColumnarConcatReader, ColumnarMergeReader, ColumnarMvccReader,
-            ColumnarReader, ColumnarRowTableReader, ColumnarTableReader, Schema, SchemaBuf,
-            SchemaFile, HANDLE_COL_ID,
+            ColumnarReader, ColumnarRowTableReader, ColumnarTableReader, HANDLE_COL_ID,
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch},
+        schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::SsTable,
         table,
         vector_index::VectorItemsReader,
@@ -137,7 +138,8 @@ impl SnapAccess {
         ctx: &SnapCtx,
         mem_table_data: &[u8],
         snapshot: &[u8],
-    ) -> Result<Self> {
+        memory_limiter: MemoryLimiter,
+    ) -> Result<(Self, MemoryLimiterGuard)> {
         let mut change_set = kvenginepb::ChangeSet::default();
         change_set.merge_from_bytes(snapshot).unwrap();
         if !change_set.has_snapshot() {
@@ -146,6 +148,21 @@ impl SnapAccess {
         }
 
         let snap = change_set.get_snapshot();
+
+        let mut tables_size = mem_table_data.len();
+        if matches!(ctx.ia_ctx, IaCtx::Disabled) {
+            tables_size += estimate_tables_size_from_snapshot(snap, ctx.prepare_type);
+        }
+        let mem_limiter_guard = match memory_limiter.acquire(tables_size as u64) {
+            Ok(guard) => guard,
+            Err(exceeded_size) => {
+                warn!("{} memory limit exceeded", tag;
+                    "tables_size" => tables_size, "exceeded" => exceeded_size,
+                    "limiter" => ?memory_limiter);
+                return Err(Error::MemoryLimitExceeded(exceeded_size));
+            }
+        };
+
         let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
             .map(|v| ctx.master_key.decrypt_encryption_key(&v).unwrap());
 
@@ -159,7 +176,8 @@ impl SnapAccess {
             encryption_key,
         )
         .await?;
-        Self::from_change_set_and_memtable_data(tag, ctx, change_set, mem_tbls).await
+        let snap = Self::from_change_set_and_memtable_data(tag, ctx, change_set, mem_tbls).await?;
+        Ok((snap, mem_limiter_guard))
     }
 
     async fn construct_memtables(
@@ -929,6 +947,7 @@ impl SnapAccessCore {
             snap.set_schema_meta(schema_file.to_schema_meta());
         }
         snap.set_columnar_table_ids(self.data.columnar_table_ids.clone());
+        snap.set_columnar_l2_snap_version(self.data.col_levels.l2_snap_version);
         let vector_indexes = snap.mut_vector_indexes();
         for index in self.data.vector_indexes.get_all() {
             vector_indexes.push(index.to_vector_index_pb());
@@ -1480,6 +1499,10 @@ impl SnapAccessCore {
         if !self.read_columnar {
             return None;
         }
+        if !self.data.col_levels.levels[2].files.is_empty() {
+            // Make sure the l2_snap_version is set.
+            debug_assert!(self.data.col_levels.l2_snap_version > 0);
+        }
         let vector_index = self.data.vector_indexes.get(table_id, index_id, col_id)?;
         let vector_items_reader = VectorItemsReader::new(
             schema.clone(),
@@ -1506,8 +1529,10 @@ impl SnapAccessCore {
                 break;
             }
             for file in &columnar_level.files {
-                let snap_version = file.get_l0_version().unwrap_or_default();
-                if snap_version <= vector_index.snap_version() {
+                // NOTE: the snap_version of columnar file maybe smaller than the vector index
+                // and not generated the vector index after region merge. We should also need to
+                // read the columnar file.
+                if vector_index.contains_columnar_file(file) {
                     continue;
                 }
                 if !file.has_table(schema.table_id) {
@@ -1868,6 +1893,7 @@ mod tests {
     use kvenginepb::TableCreate;
     use proptest::prelude::*;
     use protobuf::Message;
+    use tikv_util::memory::MemoryLimiter;
 
     use crate::{
         apply::create_snapshot_tables,
@@ -2119,7 +2145,8 @@ mod tests {
             cs.set_shard_ver(shard_ver);
             cs.set_snapshot(snap_pb);
             let snap_bin = cs.write_to_bytes().unwrap();
-            let remote_snap = block_on(SnapAccess::construct_snapshot("test", &snap_ctx, &mem_bin, &snap_bin)).unwrap();
+            let mem_limiter = MemoryLimiter::new(u64::MAX, None);
+            let remote_snap = block_on(SnapAccess::construct_snapshot("test", &snap_ctx, &mem_bin, &snap_bin, mem_limiter)).unwrap().0;
 
             let inner_ranges = inner_ranges.iter().map(|(start, end)| (start.as_ref(), end.as_ref())).collect::<Vec<_>>();
             let ref_store_in_ranges = ref_store.new_in_ranges(&inner_ranges);
