@@ -1160,15 +1160,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     fn is_undetermined_error(e: &tikv_kv::Error) -> bool {
         // TODO: If there's some cases that `engine.async_write` returns error but it's
         // still possible that the data is successfully written, return true.
-        if let tikv_kv::ErrorInner::Undetermined(err_msg) = &*(e.0) {
-            error!(
-                "undetermined error is encountered, exit the tikv-server msg={:?}",
-                err_msg
-            );
-            true
-        } else {
-            false
-        }
+        matches!(&*(e.0), tikv_kv::ErrorInner::Undetermined(_))
     }
 
     fn early_response(
