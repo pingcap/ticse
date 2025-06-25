@@ -1,4 +1,4 @@
-// Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 //
 // Keyspace mapping management for id <-> name
 // Responsible for fetching from PD, caching locally, and providing lookup APIs
