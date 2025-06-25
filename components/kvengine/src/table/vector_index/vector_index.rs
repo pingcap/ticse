@@ -939,6 +939,7 @@ pub struct VectorIndexBuilder {
     biggest_int_handle: i64,
     smallest_common_handle: Vec<u8>,
     biggest_common_handle: Vec<u8>,
+    handle_size: usize,
     pub(crate) smallest: Vec<u8>,
     pub(crate) biggest: Vec<u8>,
     pub(crate) meta_offset: u32,
@@ -990,6 +991,7 @@ impl VectorIndexBuilder {
             smallest: vec![],
             biggest: vec![],
             meta_offset: 0,
+            handle_size: 0,
         })
     }
 
@@ -999,6 +1001,7 @@ impl VectorIndexBuilder {
         self.common_handles.clear();
         self.versions.clear();
         self.nulls.clear();
+        self.footer = VectorIndexFileFooter::default();
         self.num_rows = 0;
         self.smallest_int_handle = None;
         self.biggest_int_handle = i64::MIN;
@@ -1007,6 +1010,7 @@ impl VectorIndexBuilder {
         self.smallest.clear();
         self.biggest.clear();
         self.meta_offset = 0;
+        self.handle_size = 0;
     }
 
     pub fn add_block(&mut self, block: &Block, vec_col_off: usize) -> table::Result<()> {
@@ -1023,6 +1027,7 @@ impl VectorIndexBuilder {
                 }
                 if vec_val.is_some() {
                     self.common_handles.push(common_handle.to_vec());
+                    self.handle_size += common_handle.len();
                 }
             } else {
                 let handle = block.handles.get_int_handle_value(i);
@@ -1031,6 +1036,7 @@ impl VectorIndexBuilder {
                 }
                 if vec_val.is_some() {
                     self.int_handles.push(handle);
+                    self.handle_size += 8;
                 }
             }
             if let Some(vec_val) = vec_val {
@@ -1079,30 +1085,47 @@ impl VectorIndexBuilder {
         self.footer.format_ver
     }
 
-    /// Estimated the size of the vector index file without the footer.
+    pub fn entry_count(&self) -> usize {
+        self.num_rows as usize
+    }
+
+    /// Estimated the size of the vector index file.
     pub fn estimated_size(&self) -> usize {
         let entry_count = self.num_rows as usize;
         if entry_count == 0 {
             return 0;
         }
         let versions_size = entry_count * 8;
-        let index_size = self.index.serialized_length();
-        let index_size_with_align = (index_size + 7) & !7; // align to 8 bytes
-        let handles_size = if self.is_common_handle {
-            self.common_handles
-                .iter()
-                .map(|h| h.len())
-                .sum::<usize>() /* common handle */
-                + (entry_count + 1) * 4 /* handle offsets */
-        } else {
-            entry_count * 8
-        };
-
-        let mut data_size = index_size_with_align + versions_size + handles_size;
+        let vector_size = entry_count * self.dimension * std::mem::size_of::<f32>();
+        let compensation_size = (vector_size as f64 * self.compensation_factor()) as usize;
+        let mut data_size = compensation_size + versions_size + self.handle_size;
         if self.format_version() == FORMAT_VERSION_V2 {
             data_size += self.nulls.len();
         }
         data_size
+    }
+
+    /// The compensation factor is not accurate, just try to estimate the
+    /// serialized length of the index more accurately.
+    fn compensation_factor(&self) -> f64 {
+        match self.dimension {
+            1 => 40.0,
+            2 => 20.0,
+            3 => 13.0,
+            4 => 10.0,
+            5 => 8.6,
+            6 => 7.4,
+            7 => 6.4,
+            8 => 5.8,
+            9 => 5.2,
+            10..=14 => 4.5,
+            15..=20 => 3.0,
+            21..=30 => 2.5,
+            31..=50 => 1.8,
+            51..=100 => 1.5,
+            101..=500 => 1.2,
+            _ => 1.0,
+        }
     }
 
     pub fn build(&mut self) -> Result<Vec<u8>> {
@@ -1216,6 +1239,7 @@ mod tests {
 
     use bstr::ByteSlice;
     use futures::executor::block_on;
+    use rand::Rng;
     use schema::schema::StorageClassSpec;
     use tidb_query_datatype::{
         codec::{
@@ -1460,6 +1484,75 @@ mod tests {
                 let int_handle = i64::from_le_bytes(handle.try_into().unwrap());
                 assert!(!(150..160).contains(&int_handle));
             }
+        }
+    }
+
+    #[test]
+    fn test_vector_index_estimated_size() {
+        ::test_util::init_log_for_test();
+        let mut rng = rand::thread_rng();
+        let handle_column = new_int_handle_column_info();
+        let version_column = new_version_column_info();
+        for _ in 1..=5 {
+            let dimension = rng.gen_range(1..=600);
+            let rows = rng.gen_range(500..=2000);
+            let mut builder =
+                VectorIndexBuilder::new(dimension, "cosine", 1, 1, 1, 1, false).unwrap();
+            let mut vec_col_info = ColumnInfo::new();
+            vec_col_info.set_column_id(1);
+            vec_col_info.set_tp(FieldTypeTp::TiDbVectorFloat32 as i32);
+            vec_col_info.set_flen(dimension as isize);
+            let columns = vec![vec_col_info];
+            let schema_buf = SchemaBuf::new(
+                1,
+                handle_column.clone(),
+                version_column.clone(),
+                columns,
+                vec![],
+                vec![],
+                StorageClassSpec::default(),
+                None,
+            );
+            let schema = Schema::new(schema_buf);
+            let mut block = Block::new(&schema);
+            let vector_value = (1..=dimension)
+                .map(|_| rand::random::<f32>())
+                .collect::<Vec<_>>();
+            for i in 1..=rows {
+                block.handles.push_value(&i_to_common_handle(i));
+                block.versions.push_version(1, false);
+            }
+            let vec_col_buf = &mut block.columns[0];
+            for _ in 1..=rows {
+                let vec_f32 = VectorFloat32::copy_from_f32(&vector_value);
+                let mut buf = vec![];
+                buf.write_vector_float32(vec_f32.as_ref()).unwrap();
+                vec_col_buf.push_value(&buf);
+            }
+            builder.add_block(&block, 0).unwrap();
+            // let vector_size = 1000 * dimension * std::mem::size_of::<f32>();
+            // let index_size = builder.index.serialized_length();
+            // let memory_usage = builder.index.memory_usage();
+            // info!(
+            //     "dimension: {}, vector_size: {}, index_size: {}, memory_usage: {},
+            // factor: {}, memory_usage_factor: {}",     dimension,
+            //     vector_size,
+            //     index_size,
+            //     memory_usage,
+            //     index_size as f64 / vector_size as f64,
+            //     index_size as f64 / memory_usage as f64
+            // );
+            let estimated_size = builder.estimated_size();
+            let data = builder.build().unwrap();
+            let margin_ratio = estimated_size as f64 / data.len() as f64;
+            info!(
+                "dimension: {}, estimated_size: {}, data_len: {}, margin ratio: {}",
+                dimension,
+                estimated_size,
+                data.len(),
+                margin_ratio
+            );
+            assert!(margin_ratio < 1.2 && margin_ratio > 0.8);
         }
     }
 }

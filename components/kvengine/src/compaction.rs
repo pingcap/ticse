@@ -4968,20 +4968,15 @@ async fn update_vector_index(
     while res > 0 {
         vec_builder.add_block(&block, 0)?;
         block.reset();
-        let estimated_size = vec_builder.estimated_size();
-        if build_opts.max_file_size > 0 && estimated_size > build_opts.max_file_size {
+        if build_opts.max_file_size > 0 && vec_builder.estimated_size() > build_opts.max_file_size {
             let vec_idx_file =
                 build_vector_index_file(ctx, &mut vec_builder, id_allocator, update_vec_idx, &opts)
                     .await?;
-            info!(
-                "build vector index file due to {} > {}, snap_version: {}",
-                estimated_size, build_opts.max_file_size, update_vec_idx.snap_version
-            );
             vector_index_files.push(vec_idx_file);
         }
         res = merge_reader.read(&mut block, 1024).await?;
     }
-    if vec_builder.estimated_size() > 0 {
+    if vec_builder.entry_count() > 0 {
         let vec_idx_file =
             build_vector_index_file(ctx, &mut vec_builder, id_allocator, update_vec_idx, &opts)
                 .await?;
