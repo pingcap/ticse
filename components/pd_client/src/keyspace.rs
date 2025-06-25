@@ -53,7 +53,7 @@ impl KeyspaceManager {
         }
     }
 
-    fn get_keyspace_name(self: Arc<Self>, keyspace_id: u32) -> Result<String> {
+    fn get_keyspace_name(self: &Arc<Self>, keyspace_id: u32) -> Result<String> {
         // First try thread local cache
         if let Some(name) =
             LOCAL_KEYSPACE_CACHE.with(|cache| cache.borrow().get(&keyspace_id).cloned())
@@ -138,7 +138,7 @@ pub fn init_keyspace_manager(pd_client: Arc<dyn PdClient>) -> Result<()> {
 pub fn to_keyspace_name(keyspace_id: u32) -> Result<String> {
     let manager = KEYSPACE_MANAGER.read().unwrap();
     match &*manager {
-        Some(m) => m.clone().get_keyspace_name(keyspace_id),
+        Some(m) => m.get_keyspace_name(keyspace_id),
         None => Err(box_err!("keyspace manager not initialized")),
     }
 }
