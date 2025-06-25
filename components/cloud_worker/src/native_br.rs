@@ -1563,7 +1563,7 @@ mod tests {
         .unwrap();
         assert!(meta.restore_params.is_none());
 
-        for params in vec![
+        for params in [
             RestoreParams::new(
                 &RestoreType::Normal,
                 &RestoreSource::ExistFile(IncrementalBackupFile::from_datetime(Utc::now()), None),
