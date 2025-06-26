@@ -1,13 +1,13 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{fmt, result::Result as StdResult, time::Duration as StdDuration};
+use std::{fmt, result::Result as StdResult, sync::Arc, time::Duration as StdDuration};
 
 use bytes::{Buf, BufMut};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use tidb_query_datatype::{
     codec::{
         datum,
-        mysql::{Decimal, Duration, Json, Time, TimeType, VectorFloat32},
+        mysql::{Decimal, Duration, Enum, Set, Time, TimeType, VectorFloat32},
         Datum,
     },
     expr::EvalContext,
@@ -15,6 +15,7 @@ use tidb_query_datatype::{
 };
 use tikv_util::{
     box_err, box_try,
+    buffer_vec::BufferVec,
     codec::number::{U32_SIZE, U64_SIZE, U8_SIZE},
     warn,
 };
@@ -728,8 +729,8 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Resul
         return Ok(Some(Datum::Null));
     }
 
-    // return None if origin_default is none.
-    let Some(default) = c.origin_default.as_ref() else {
+    // return None if default is none.
+    let Some(default) = c.default.as_ref() else {
         return Ok(None);
     };
 
@@ -839,40 +840,80 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Resul
             .map_err(|_| {
                 tidb_query_datatype::codec::Error::InvalidDataType("Invalid decimal".to_string())
             }),
-        FieldTypeTp::String
-        | FieldTypeTp::VarString
-        | FieldTypeTp::VarChar
-        | FieldTypeTp::TinyBlob
-        | FieldTypeTp::MediumBlob
-        | FieldTypeTp::LongBlob
-        | FieldTypeTp::Blob => Ok(Datum::Bytes(default.as_bytes().to_vec())),
+        FieldTypeTp::String | FieldTypeTp::VarString | FieldTypeTp::VarChar => {
+            Ok(Datum::Bytes(default.as_bytes().to_vec()))
+        }
         FieldTypeTp::Duration => {
             parse_duration(default.as_str(), c.field_type.decimal as i8).map(|v| Datum::Dur(v))
         }
-        FieldTypeTp::Enum | FieldTypeTp::Set => {
-            default.parse::<u64>().map(|v| Datum::U64(v)).map_err(|e| {
-                tidb_query_datatype::codec::Error::InvalidDataType(format!(
-                    "Invalid enum or set value: {:?}",
-                    e
-                ))
-            })
+        FieldTypeTp::Enum => {
+            let offset = c
+                .field_type
+                .elems
+                .as_ref()
+                .map(|elems| {
+                    elems
+                        .iter()
+                        .position(|e| e == default.as_str())
+                        .map(|v| v + 1) // 1-based index
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+            Ok(Datum::Enum(Enum::new(
+                default.as_bytes().to_vec(),
+                offset as u64,
+            )))
+        }
+        FieldTypeTp::Set => {
+            let default_items = default.split(',').map(|s| s.trim()).collect::<Vec<&str>>();
+            let mut buffer_vec = BufferVec::new();
+            for item in &default_items {
+                buffer_vec.push(item);
+            }
+            let mut value_bitmap: u64 = 0;
+            default_items.iter().for_each(|item| {
+                let offset = c
+                    .field_type
+                    .elems
+                    .as_ref()
+                    .map(|elems| elems.iter().position(|e| e == item).unwrap_or_default())
+                    .unwrap_or_default();
+                value_bitmap |= 1 << offset;
+            });
+            Ok(Datum::Set(Set::new(Arc::new(buffer_vec), value_bitmap)))
         }
         FieldTypeTp::Null => Ok(Datum::Null),
-        FieldTypeTp::Json => Ok(Datum::Json(Json::from_str_val(default.as_str()).unwrap())),
         FieldTypeTp::TiDbVectorFloat32 => {
             // TODO: support vector float32 default value
             Ok(Datum::VectorFloat32(VectorFloat32::copy_from_f32(&[])))
         }
-        FieldTypeTp::Bit => default.parse::<u64>().map(|v| Datum::U64(v)).map_err(|e| {
-            tidb_query_datatype::codec::Error::InvalidDataType(format!(
-                "Invalid bit value: {:?}",
-                e
-            ))
-        }),
-        FieldTypeTp::Unspecified => Ok(Datum::Bytes(vec![])),
-        FieldTypeTp::Geometry => {
-            unimplemented!("field type is not supported");
+        FieldTypeTp::Bit => {
+            let Some(value_bit) = c.default_bit.as_ref() else {
+                return Ok(None);
+            };
+            let value = base64::decode(value_bit).map_err(|e| {
+                tidb_query_datatype::codec::Error::InvalidDataType(format!(
+                    "Invalid bit value: {:?}",
+                    e
+                ))
+            })?;
+            assert!(value.len() <= 8);
+            // Padding the value to 8 bytes with prefix 0.
+            let mut padded_value = vec![0u8; 8];
+            padded_value[8 - value.len()..].copy_from_slice(&value);
+            Ok(Datum::U64(u64::from_be_bytes(
+                padded_value.try_into().unwrap(),
+            )))
         }
+        FieldTypeTp::Unspecified
+        | FieldTypeTp::TinyBlob
+        | FieldTypeTp::MediumBlob
+        | FieldTypeTp::LongBlob
+        | FieldTypeTp::Blob
+        | FieldTypeTp::Json => Ok(Datum::Bytes(vec![])),
+        FieldTypeTp::Geometry => Err(tidb_query_datatype::codec::Error::InvalidDataType(
+            "unsupported field type geometry".to_string(),
+        )),
     };
     if let Ok(datum) = result {
         Ok(Some(datum))
