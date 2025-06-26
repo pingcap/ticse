@@ -18,7 +18,7 @@ use std::{
 use lazy_static::lazy_static;
 use tikv_util::warn;
 
-use crate::{PdClient, Result};
+use crate::PdClient;
 
 thread_local! {
     // Thread local cache for all keyspaces
