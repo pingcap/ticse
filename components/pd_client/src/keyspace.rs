@@ -25,6 +25,20 @@ thread_local! {
     static LOCAL_KEYSPACE_CACHE: RefCell<HashMap<u32, Arc<String>>> = RefCell::new(HashMap::new());
 }
 
+/// Manages keyspace ID to name mapping with multi-level caching strategy.
+///
+/// This struct provides efficient keyspace name lookups by maintaining:
+/// 1. A global cache shared across all threads
+/// 2. Thread-local caches for faster access
+/// 3. Background fetching from PD for cache misses
+///
+/// The manager uses a two-level caching approach:
+/// - Thread-local cache: Provides fastest access for frequently accessed
+///   keyspaces
+/// - Global cache: Shared across all threads, populated during initialization
+///
+/// When a keyspace is not found in either cache, a background task is spawned
+/// to fetch it from PD and update the global cache for future requests.
 struct KeyspaceManager {
     global_cache: RwLock<HashMap<u32, Arc<String>>>,
     // This flag prevents duplicate PD requests for the same keyspace ID in the same thread or
@@ -134,8 +148,8 @@ pub fn init_keyspace_manager(pd_client: Arc<dyn PdClient>) {
 ///
 /// Returns `Some(Arc<String>)` if the keyspace name is in the cache.
 /// Returns `None` if the keyspace name is not in the cache. In this case, the
-///     keyspace name will be fetched from PD in the background thread and then
-///     added to the cache.
+///     keyspace name will be fetched from PD asynchronously in the background
+/// thread and then     added to the cache.
 pub fn to_keyspace_name(keyspace_id: u32) -> Option<Arc<String>> {
     let manager_guard = KEYSPACE_MANAGER.read().unwrap();
     let manager = manager_guard.as_ref().unwrap();

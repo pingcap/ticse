@@ -178,7 +178,7 @@ fn start_server(
         dfs_config.s3_bucket,
     ));
 
-    init_keyspace_manager(pd.clone()).unwrap();
+    init_keyspace_manager(pd.clone());
 
     // CacheFs is only used for remote coprocessor.
     let cache_fs = {
