@@ -1430,11 +1430,6 @@ impl SnapAccessCore {
             .unwrap_or(false);
 
         let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
-            if has_vector_distance_proj {
-                return Err(error::Error::Other(
-                    "new_schema_from_columns failed.".to_string().into(),
-                ));
-            }
             return Ok(None);
         };
 

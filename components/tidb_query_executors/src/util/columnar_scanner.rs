@@ -435,17 +435,7 @@ fn build_columnar_scanner_internal(
             key_range.start.clone(),
             (start_handle, end_handle),
         ))),
-        None => {
-            // NOTE: currently distance_enable_proj requires columnar reading and cannot
-            // be fallbacked to row reading by returning the None.
-            if ann_query.get_enable_distance_proj() {
-                return Err(StorageError(anyhow!(
-                    "failed to read for vector distace projection without columnar reader"
-                ))
-                .into());
-            }
-            Ok(None)
-        }
+        None => Ok(None),
     }
 }
 
