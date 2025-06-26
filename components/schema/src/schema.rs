@@ -883,10 +883,6 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Resul
             Ok(Datum::Set(Set::new(Arc::new(buffer_vec), value_bitmap)))
         }
         FieldTypeTp::Null => Ok(Datum::Null),
-        FieldTypeTp::TiDbVectorFloat32 => {
-            // TODO: support vector float32 default value
-            Ok(Datum::VectorFloat32(VectorFloat32::copy_from_f32(&[])))
-        }
         FieldTypeTp::Bit => {
             let Some(value_bit) = c.default_bit.as_ref() else {
                 return Ok(None);
@@ -906,6 +902,7 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Resul
             )))
         }
         FieldTypeTp::Unspecified
+        | FieldTypeTp::TiDbVectorFloat32
         | FieldTypeTp::TinyBlob
         | FieldTypeTp::MediumBlob
         | FieldTypeTp::LongBlob
