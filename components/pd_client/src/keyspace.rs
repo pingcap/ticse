@@ -3,8 +3,8 @@
 // Keyspace mapping management for id <-> name
 // Responsible for fetching from PD, caching locally, and providing lookup APIs
 // Usage:
-// 1. Initialize the keyspace manager with `init_keyspace_manager`
-// 2. Use `to_keyspace_name` to convert keyspace id to keyspace name
+// 1. Initialize the keyspace manager with `init_keyspace_manager`.
+// 2. Use `to_keyspace_name` to convert keyspace id to keyspace name.
 
 use std::{
     cell::RefCell,
@@ -50,12 +50,12 @@ impl KeyspaceManager {
         }
     }
 
-    fn get_keyspace_name(self: &Arc<Self>, keyspace_id: u32) -> Arc<String> {
+    fn get_keyspace_name(self: &Arc<Self>, keyspace_id: u32) -> Option<Arc<String>> {
         // First try thread local cache
         if let Some(name) =
             LOCAL_KEYSPACE_CACHE.with(|cache| cache.borrow().get(&keyspace_id).cloned())
         {
-            return name;
+            return Some(name);
         }
 
         // Check global cache
@@ -65,7 +65,7 @@ impl KeyspaceManager {
                 let mut cache = cache.borrow_mut();
                 cache.insert(keyspace_id, name.clone());
             });
-            return name;
+            return Some(name);
         }
 
         // If not in any cache and no other thread is fetching, spawn a background task
@@ -104,14 +104,14 @@ impl KeyspaceManager {
             });
         }
 
-        // Return empty string for this request
-        Arc::new(String::new())
+        // Return none for this request
+        None
     }
 }
 
 /// Initialize the global keyspace manager.
 /// This should be called once at startup.
-pub fn init_keyspace_manager(pd_client: Arc<dyn PdClient>) -> Result<()> {
+pub fn init_keyspace_manager(pd_client: Arc<dyn PdClient>) {
     // Load all keyspaces from PD in one RPC call to amortize the RPC overhead.
     let mut map = HashMap::new();
     let all_keyspaces = pd_client.get_all_keyspaces(None, None).unwrap_or_default();
@@ -127,19 +127,18 @@ pub fn init_keyspace_manager(pd_client: Arc<dyn PdClient>) -> Result<()> {
 
     let mut manager = KEYSPACE_MANAGER.write().unwrap();
     *manager = Some(keyspace_manager);
-    Ok(())
 }
 
 /// Convert keyspace id to keyspace name.
 /// This is the main public interface for looking up keyspace names.
-pub fn to_keyspace_name(keyspace_id: u32) -> Arc<String> {
+///
+/// Returns `Some(Arc<String>)` if the keyspace name is in the cache.
+/// Returns `None` if the keyspace name is not in the cache. In this case, the
+///     keyspace name will be fetched from PD in the background thread and then
+///     added to the cache.
+pub fn to_keyspace_name(keyspace_id: u32) -> Option<Arc<String>> {
     let manager = KEYSPACE_MANAGER.read().unwrap();
-    match &*manager {
-        Some(m) => m.get_keyspace_name(keyspace_id),
-        None => {
-            panic!("keyspace manager not initialized");
-        }
-    }
+    manager.as_ref().unwrap().get_keyspace_name(keyspace_id)
 }
 
 #[cfg(test)]
@@ -255,11 +254,11 @@ mod tests {
         ];
         let mock_client = Arc::new(MockPdClient::new(keyspaces, false, false));
 
-        init_keyspace_manager(mock_client.clone()).unwrap();
+        init_keyspace_manager(mock_client.clone());
 
         // Test to_keyspace_name
-        assert_eq!(*to_keyspace_name(1), "test1");
-        assert_eq!(*to_keyspace_name(2), "test2");
+        assert_eq!(*to_keyspace_name(1).unwrap(), "test1");
+        assert_eq!(*to_keyspace_name(2).unwrap(), "test2");
 
         // Verify only one call to get_all_keyspaces was made
         assert_eq!(mock_client.get_call_count(), 1);
@@ -276,11 +275,11 @@ mod tests {
         ];
         let mock_client = Arc::new(MockPdClient::new(keyspaces, false, false));
 
-        init_keyspace_manager(mock_client.clone()).unwrap();
+        init_keyspace_manager(mock_client.clone());
 
         // First call should hit cache
-        assert_eq!(*to_keyspace_name(1), "test1");
-        assert_eq!(*to_keyspace_name(1), "test1");
+        assert_eq!(*to_keyspace_name(1).unwrap(), "test1");
+        assert_eq!(*to_keyspace_name(1).unwrap(), "test1");
     }
 
     #[test]
@@ -294,17 +293,17 @@ mod tests {
         ];
         let mock_client = Arc::new(MockPdClient::new(keyspaces, false, false));
 
-        init_keyspace_manager(mock_client.clone()).unwrap();
+        init_keyspace_manager(mock_client.clone());
 
         // Test unknown keyspace
-        assert_eq!(*to_keyspace_name(2), "");
+        assert_eq!(to_keyspace_name(2), None);
         // Wait for background fetch task to complete
         std::thread::sleep(std::time::Duration::from_millis(100));
-        assert_eq!(*to_keyspace_name(2), "");
-        assert_eq!(*to_keyspace_name(4), "");
+        assert_eq!(to_keyspace_name(2), None);
+        assert_eq!(to_keyspace_name(4), None);
         // Wait for background fetch task to complete
         std::thread::sleep(std::time::Duration::from_millis(100));
-        assert_eq!(*to_keyspace_name(4), "");
+        assert_eq!(to_keyspace_name(4), None);
     }
 
     #[test]
@@ -318,16 +317,16 @@ mod tests {
         ];
         let mock_client = Arc::new(MockPdClient::new(keyspaces, true, false));
 
-        init_keyspace_manager(mock_client.clone()).unwrap();
+        init_keyspace_manager(mock_client.clone());
 
-        // First lookup should return ""
-        assert_eq!(*to_keyspace_name(1), "");
+        // First lookup should return None
+        assert_eq!(to_keyspace_name(1), None);
 
         // Wait a bit for background task to complete
         std::thread::sleep(std::time::Duration::from_millis(200));
 
         // Second lookup should return the actual name
-        assert_eq!(*to_keyspace_name(1), "test1");
+        assert_eq!(*to_keyspace_name(1).unwrap(), "test1");
 
         // Verify that get_all_keyspaces was called twice: first for preload, then for
         // fetch specific keyspace
@@ -345,7 +344,7 @@ mod tests {
         ];
         let mock_client = Arc::new(MockPdClient::new(keyspaces, false, true));
 
-        init_keyspace_manager(mock_client.clone()).unwrap();
+        init_keyspace_manager(mock_client.clone());
 
         // Spawn multiple threads to request the same unknown keyspace
         let handles: Vec<_> = (0..10)
@@ -354,7 +353,7 @@ mod tests {
 
         // Wait for all threads to complete
         for handle in handles {
-            assert_eq!(*handle.join().unwrap(), "");
+            assert_eq!(handle.join().unwrap(), None);
         }
 
         std::thread::sleep(std::time::Duration::from_millis(200));
