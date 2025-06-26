@@ -164,6 +164,7 @@ mod tests {
     use security::{GetSecurityManager, SecurityManager};
 
     use super::*;
+    use crate::Result;
 
     // Used to ensure test isolation.
     lazy_static! {
