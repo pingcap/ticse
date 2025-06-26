@@ -1508,12 +1508,12 @@ impl PdClient for RpcClient {
         req.set_start_id(start_id.unwrap_or(0));
         req.set_limit(limit.unwrap_or(u32::MAX));
 
-        let resp = sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, option| {
+        let mut resp = sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, option| {
             let keyspace_client = KeyspaceClient::new(client.client.channel().clone());
             keyspace_client.get_all_keyspaces_opt(&req, option)
         })?;
         check_resp_header(resp.get_header())?;
-        Ok(resp.get_keyspaces().to_vec())
+        Ok(resp.take_keyspaces().into_vec())
     }
 
     /// Get buckets stat by region_id.
