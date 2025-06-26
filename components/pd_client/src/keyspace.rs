@@ -35,7 +35,7 @@ thread_local! {
 /// The manager uses a two-level caching approach:
 /// - Thread-local cache: Provides fastest access for frequently accessed
 ///   keyspaces
-/// - Global cache: Shared across all threads, populated during initialization
+/// - Global cache: Shared across all threads, preloaded during initialization
 ///
 /// When a keyspace is not found in either cache, a background task is spawned
 /// to fetch it from PD and update the global cache for future requests.
