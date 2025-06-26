@@ -725,11 +725,13 @@ fn test_serde_custom_tikv_config() {
         },
         background_error_recovery_window: ReadableDuration::hours(1),
         low_space_threshold: AbsoluteOrPercentSize::Percent(10.),
+        txn_status_cache_capacity: 1000,
         max_ts: MaxTsConfig {
             max_drift: ReadableDuration::secs(333),
             cache_sync_interval: ReadableDuration::secs(44),
             action_on_invalid_update: "error".to_owned(),
         },
+        scheduler_background_worker_pool_size: 1,
     };
     value.coprocessor = CopConfig {
         split_region_on_table: false,

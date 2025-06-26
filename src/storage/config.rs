@@ -38,6 +38,13 @@ const DEFAULT_RESERVED_RAFT_SPACE_GB: u64 = 1;
 pub const SOFT_STORE_MEM_LIMIT_RATE: f64 = 0.1;
 pub const HARD_STORE_MEM_LIMIT_RATE: f64 = 0.15;
 
+// In tests, we've observed 1.2M entries in the TxnStatusCache. We
+// conservatively set the limit to 5M entries in total.
+// As TxnStatusCache have 128 slots by default. We round it to 5.12M.
+// This consumes at most around 300MB memory theoretically, but usually it's
+// much less as it's hard to see the capacity being used up.
+const DEFAULT_TXN_STATUS_CACHE_CAPACITY: usize = 40_000 * 128;
+
 const DEFAULT_ACTION_ON_INVALID_MAX_TS_UPDATE: &str = "panic";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
@@ -57,6 +64,8 @@ pub struct Config {
     #[online_config(skip)]
     pub scheduler_low_priority_worker_pool_size: Option<usize>,
     #[online_config(skip)]
+    pub scheduler_background_worker_pool_size: usize,
+    #[online_config(skip)]
     pub scheduler_pending_write_threshold: ReadableSize,
     #[online_config(skip)]
     // Reserve disk space to make tikv would have enough space to compact when disk is full.
@@ -75,6 +84,8 @@ pub struct Config {
     pub background_error_recovery_window: ReadableDuration,
     /// Interval to check TTL for all SSTs,
     pub ttl_check_poll_interval: ReadableDuration,
+    #[online_config(skip)]
+    pub txn_status_cache_capacity: usize,
     #[online_config(submodule)]
     pub flow_control: FlowControlConfig,
     #[online_config(submodule)]
@@ -95,6 +106,7 @@ impl Default for Config {
             scheduler_concurrency: DEFAULT_SCHED_CONCURRENCY,
             scheduler_worker_pool_size: (cpu_num / 2.).clamp(1., 8.) as usize,
             scheduler_low_priority_worker_pool_size: None,
+            scheduler_background_worker_pool_size: 1,
             scheduler_pending_write_threshold: ReadableSize::mb(DEFAULT_SCHED_PENDING_WRITE_MB),
             reserve_space: ReadableSize::gb(DEFAULT_RESERVED_SPACE_GB),
             reserve_raft_space: ReadableSize::gb(DEFAULT_RESERVED_RAFT_SPACE_GB),
@@ -103,6 +115,7 @@ impl Default for Config {
             api_version: 1,
             enable_ttl: false,
             ttl_check_poll_interval: ReadableDuration::hours(12),
+            txn_status_cache_capacity: DEFAULT_TXN_STATUS_CACHE_CAPACITY,
             flow_control: FlowControlConfig::default(),
             block_cache: BlockCacheConfig::default(),
             io_rate_limit: IoRateLimitConfig::default(),
@@ -152,6 +165,17 @@ impl Config {
         self.io_rate_limit.validate()?;
 
         self.max_ts.validate()?;
+
+        if self.scheduler_background_worker_pool_size == 0
+            || self.scheduler_background_worker_pool_size > max_pool_size
+        {
+            return Err(
+                format!(
+                    "storage.scheduler_background_worker_pool_size should be greater than 0 and less than or equal to {}",
+                    max_pool_size
+                ).into()
+            );
+        }
 
         Ok(())
     }
