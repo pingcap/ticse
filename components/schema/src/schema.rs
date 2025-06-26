@@ -847,18 +847,23 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Resul
             parse_duration(default.as_str(), c.field_type.decimal as i8).map(|v| Datum::Dur(v))
         }
         FieldTypeTp::Enum => {
-            let offset = c
-                .field_type
-                .elems
-                .as_ref()
-                .map(|elems| {
-                    elems
-                        .iter()
-                        .position(|e| e == default.as_str())
-                        .map(|v| v + 1) // 1-based index
-                        .unwrap_or(0)
-                })
-                .unwrap_or(0);
+            let elems = c.field_type.elems.as_ref().ok_or_else(|| {
+                tidb_query_datatype::codec::Error::InvalidDataType(format!(
+                    "Invalid enum value: {} (no enum elements defined)",
+                    default
+                ))
+            })?;
+            let offset = elems
+                .iter()
+                .position(|e| e == default.as_str())
+                .map(|pos| pos + 1)
+                .ok_or_else(|| {
+                    tidb_query_datatype::codec::Error::InvalidDataType(format!(
+                        "Invalid enum value: {} (not found in enum elements: {:?})",
+                        default, elems
+                    ))
+                })?;
+
             Ok(Datum::Enum(Enum::new(
                 default.as_bytes().to_vec(),
                 offset as u64,
@@ -870,16 +875,22 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Resul
             for item in &default_items {
                 buffer_vec.push(item);
             }
+            let elems = c.field_type.elems.as_ref().ok_or_else(|| {
+                tidb_query_datatype::codec::Error::InvalidDataType(format!(
+                    "Invalid set value: {} (no set elements defined)",
+                    default
+                ))
+            })?;
             let mut value_bitmap: u64 = 0;
-            default_items.iter().for_each(|item| {
-                let offset = c
-                    .field_type
-                    .elems
-                    .as_ref()
-                    .map(|elems| elems.iter().position(|e| e == item).unwrap_or_default())
-                    .unwrap_or_default();
+            for item in &default_items {
+                let offset = elems.iter().position(|e| e == item).ok_or_else(|| {
+                    tidb_query_datatype::codec::Error::InvalidDataType(format!(
+                        "Invalid set value: '{}' (not found in set elements: {:?})",
+                        item, elems
+                    ))
+                })?;
                 value_bitmap |= 1 << offset;
-            });
+            }
             Ok(Datum::Set(Set::new(Arc::new(buffer_vec), value_bitmap)))
         }
         FieldTypeTp::Null => Ok(Datum::Null),
