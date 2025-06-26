@@ -853,7 +853,7 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Resul
                     default
                 ))
             })?;
-            let offset = elems
+            let value = elems
                 .iter()
                 .position(|e| e == default.as_str())
                 .map(|pos| pos + 1)
@@ -866,7 +866,7 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Resul
 
             Ok(Datum::Enum(Enum::new(
                 default.as_bytes().to_vec(),
-                offset as u64,
+                value as u64,
             )))
         }
         FieldTypeTp::Set => {
