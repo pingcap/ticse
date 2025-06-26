@@ -7,7 +7,7 @@ use serde_repr::{Deserialize_repr, Serialize_repr};
 use tidb_query_datatype::{
     codec::{
         datum,
-        mysql::{Decimal, Duration, Time, TimeType},
+        mysql::{Decimal, Duration, Json, Time, TimeType, VectorFloat32},
         Datum,
     },
     expr::EvalContext,
@@ -779,7 +779,10 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Resul
                 ))
             })
         }
-        FieldTypeTp::Date | FieldTypeTp::DateTime | FieldTypeTp::Timestamp => {
+        FieldTypeTp::Date
+        | FieldTypeTp::DateTime
+        | FieldTypeTp::Timestamp
+        | FieldTypeTp::NewDate => {
             // TODO: handle timezone
             let x = default.to_lowercase();
             if x == "current_timestamp" || x == "current_data" {
@@ -839,11 +842,37 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Resul
         FieldTypeTp::String
         | FieldTypeTp::VarString
         | FieldTypeTp::VarChar
-        | FieldTypeTp::TinyBlob => Ok(Datum::Bytes(default.as_bytes().to_vec())),
+        | FieldTypeTp::TinyBlob
+        | FieldTypeTp::MediumBlob
+        | FieldTypeTp::LongBlob
+        | FieldTypeTp::Blob => Ok(Datum::Bytes(default.as_bytes().to_vec())),
         FieldTypeTp::Duration => {
             parse_duration(default.as_str(), c.field_type.decimal as i8).map(|v| Datum::Dur(v))
         }
-        _ => Ok(Datum::Bytes(vec![])),
+        FieldTypeTp::Enum | FieldTypeTp::Set => {
+            default.parse::<u64>().map(|v| Datum::U64(v)).map_err(|e| {
+                tidb_query_datatype::codec::Error::InvalidDataType(format!(
+                    "Invalid enum or set value: {:?}",
+                    e
+                ))
+            })
+        }
+        FieldTypeTp::Null => Ok(Datum::Null),
+        FieldTypeTp::Json => Ok(Datum::Json(Json::from_str_val(default.as_str()).unwrap())),
+        FieldTypeTp::TiDbVectorFloat32 => {
+            // TODO: support vector float32 default value
+            Ok(Datum::VectorFloat32(VectorFloat32::copy_from_f32(&[])))
+        }
+        FieldTypeTp::Bit => default.parse::<u64>().map(|v| Datum::U64(v)).map_err(|e| {
+            tidb_query_datatype::codec::Error::InvalidDataType(format!(
+                "Invalid bit value: {:?}",
+                e
+            ))
+        }),
+        FieldTypeTp::Unspecified => Ok(Datum::Bytes(vec![])),
+        FieldTypeTp::Geometry => {
+            unimplemented!("field type is not supported");
+        }
     };
     if let Ok(datum) = result {
         Ok(Some(datum))
