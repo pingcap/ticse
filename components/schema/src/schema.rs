@@ -7,7 +7,7 @@ use serde_repr::{Deserialize_repr, Serialize_repr};
 use tidb_query_datatype::{
     codec::{
         datum,
-        mysql::{Decimal, Duration, Enum, Set, Time, TimeType, VectorFloat32},
+        mysql::{Decimal, Duration, Enum, Set, Time, TimeType},
         Datum,
     },
     expr::EvalContext,
