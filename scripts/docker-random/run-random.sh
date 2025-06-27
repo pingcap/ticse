@@ -170,6 +170,7 @@ for i in $(seq -w 1 100000); do
     LOG="$LOG_PATH"/logs/random_"$TESTNAME"_"$i"_"$DOCKER_ID".log
     CLUSTER_LOGS="$LOG_PATH"/logs/random_"$TESTNAME"_"$i"_"$DOCKER_ID"_tc
     /random/random-bin test_random_"$TESTNAME" --nocapture >"$LOG" 2>&1 || true
+    sync -d "$LOG"
     if grep -q 'TEST SUCCEED' "$LOG"; then
         grep 'TEST SUCCEED' "$LOG"
         rm "$LOG"
@@ -177,6 +178,7 @@ for i in $(seq -w 1 100000); do
     else
         TIKV_LOG="$TMPDIR"/tikv.log
         if [ -f "$TIKV_LOG" ]; then
+            sync -d "$TIKV_LOG"
             grep -E 'CRIT|FATAL|panicked' "$TIKV_LOG" >>"$LOG" || true
             mkdir -p "$CLUSTER_LOGS"
             cp "$TMPDIR"/tikv*.log "$CLUSTER_LOGS" || true
