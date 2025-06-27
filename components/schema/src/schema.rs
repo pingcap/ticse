@@ -17,7 +17,7 @@ use tikv_util::{
     box_err, box_try,
     buffer_vec::BufferVec,
     codec::number::{U32_SIZE, U64_SIZE, U8_SIZE},
-    info, warn,
+    warn,
 };
 
 pub type Error = Box<dyn std::error::Error + Sync + Send>;
