@@ -289,6 +289,7 @@ impl EngineCore {
         let current_ts: Option<u64> = matches!(shard_prepare_type, FilePrepareType::AutoIa(_))
             .then(|| TimeStamp::now().into_inner());
         let available_permits = self.dfs_load_limiter.available_permits();
+        let mut local_abort_handles = vec![];
         let mut join_set = tokio::task::JoinSet::new();
         let mut msg_count = 0;
         for (&id, fm) in ids {
@@ -338,7 +339,7 @@ impl EngineCore {
             let tx = result_tx.clone();
             let fm = fm.clone();
             let dfs_load_limiter = self.dfs_load_limiter.clone();
-            join_set.spawn_on(
+            let abort_handle = join_set.spawn_on(
                 async move {
                     let permit = dfs_load_limiter.acquire_permit().await;
                     let res = match prepare_type {
@@ -375,6 +376,8 @@ impl EngineCore {
                 },
                 runtime,
             );
+            let abort_handle_id = self.add_abort_handle(abort_handle);
+            local_abort_handles.push(abort_handle_id);
             if msg_count < self.opts.dfs_load_concurrency_per_request {
                 msg_count += 1;
             } else {
@@ -383,6 +386,9 @@ impl EngineCore {
         }
         for _ in 0..msg_count {
             self.recv_file_data(cs, use_direct_io, &result_rx, encryption_key.clone())?;
+        }
+        for handle_id in local_abort_handles {
+            self.remove_abort_handle(handle_id);
         }
         info!("{} load tables by ids", tag; "ids" => ids.len(),
             "takes" => ?start_time.saturating_elapsed(), "available_permits" => available_permits);

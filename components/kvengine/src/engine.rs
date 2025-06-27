@@ -26,6 +26,7 @@ use fslock;
 use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{box_err, mpsc, sys::thread::StdThreadBuildWrapper, HandyRwLock};
+use tokio::task::AbortHandle;
 use txn_chunk_manager::with_pool_size;
 
 use crate::{
@@ -174,6 +175,8 @@ impl Engine {
             dfs_load_limiter,
             available_space_bytes: AtomicU64::new(0),
             worker_handles: Default::default(),
+            abort_handles: Arc::new(DashMap::new()),
+            abort_handle_counter: AtomicU64::new(0),
         };
         let en = Engine {
             core: Arc::new(core),
@@ -304,6 +307,7 @@ impl Engine {
         self.free_tx.send(FreeMemMsg::Stop).unwrap();
 
         self.join_workers();
+        self.abort_all_tasks();
     }
 
     pub fn notify_memtables_size(&self, size: u64) {
@@ -341,6 +345,8 @@ pub struct EngineCore {
     pub(crate) dfs_load_limiter: DfsLoadLimiter,
     available_space_bytes: AtomicU64, // Set during store heartbeat.
     worker_handles: Mutex<Vec<thread::JoinHandle<()>>>,
+    abort_handles: Arc<DashMap<u64, AbortHandle>>, // Abort handles spawned by JoinSet.
+    abort_handle_counter: AtomicU64,
 }
 
 impl Drop for EngineCore {
@@ -993,6 +999,23 @@ impl EngineCore {
                 warn!("Failed to join worker thread: {:?}", e);
             }
         }
+    }
+
+    pub(crate) fn add_abort_handle(&self, handle: AbortHandle) -> u64 {
+        let id = self.abort_handle_counter.fetch_add(1, Ordering::Relaxed);
+        self.abort_handles.insert(id, handle);
+        id
+    }
+
+    pub(crate) fn remove_abort_handle(&self, id: u64) {
+        self.abort_handles.remove(&id);
+    }
+
+    fn abort_all_tasks(&self) {
+        for entry in self.abort_handles.iter() {
+            entry.value().abort();
+        }
+        self.abort_handles.clear();
     }
 }
 
