@@ -673,7 +673,7 @@ impl PdRunner {
             Some(keyspace_id_u32) => {
                 let Some(keyspace_name) = to_keyspace_name(keyspace_id_u32) else {
                     return None;
-                }
+                };
                 match kv_size {
                     None => {
                         let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
