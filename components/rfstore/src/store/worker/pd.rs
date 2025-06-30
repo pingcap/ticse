@@ -707,7 +707,7 @@ impl PdRunner {
                         debug!(
                             "update STORE_SIZE_GAUGE_VEC";
                             "region_id_str" => region_id_str,
-                            "keyspace_name" => keyspace_name,
+                            "keyspace_name" => keyspace_name.clone(),
                             "kv_size"=>size,
                             "has_tiflash_replicas" => has_tiflash_replicas,
                         );
