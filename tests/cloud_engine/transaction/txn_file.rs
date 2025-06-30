@@ -1001,7 +1001,6 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
                     false,
                     false,
                     use_txn_file,
-                    true,
                 )
                 .unwrap();
             assert!(resp.has_error());
@@ -1019,7 +1018,6 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
                     false,
                     false,
                     use_txn_file,
-                    true,
                 )
                 .unwrap();
             assert!(!resp.has_error());

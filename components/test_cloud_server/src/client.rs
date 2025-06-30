@@ -989,7 +989,6 @@ impl ClusterClient {
         force_sync_commit: bool,
         resolving_pessimistic_lock: bool,
         is_txn_file: bool,
-        verify_is_primary: bool,
     ) -> Result<kvrpcpb::CheckTxnStatusResponse> {
         let stat_time = Instant::now();
         let mut last_err: Option<Error> = None;
@@ -1009,8 +1008,7 @@ impl ClusterClient {
             req.set_force_sync_commit(force_sync_commit);
             req.set_resolving_pessimistic_lock(resolving_pessimistic_lock);
             req.set_is_txn_file(is_txn_file);
-            req.set_verify_is_primary(verify_is_primary);
-            // TODO: req.set_verify_is_primary
+            req.set_verify_is_primary(true);
             let result = client.kv_check_txn_status(&req);
             if result.is_err() {
                 last_err = Some(box_err!(
@@ -2109,6 +2107,7 @@ impl ClusterClient {
         ))
     }
 
+    // TODO: deduplicate with `kv_pessimistic_lock_ext`.
     pub fn kv_pessimistic_lock(
         &mut self,
         primary_key: Vec<u8>,
@@ -2186,7 +2185,7 @@ impl ClusterClient {
     /// Pessimistically prewrite mutations.
     ///
     /// This method handles grouping mutations by region and retrying on errors.
-    pub fn kv_pessimistic_prewrite_with_retry(
+    pub fn kv_pessimistic_prewrite(
         &mut self,
         pk: Bytes,
         muts: TxnMutations, // Contains all mutations (primary + secondaries)
@@ -2204,7 +2203,7 @@ impl ClusterClient {
             )));
         }
         for (id_ver, group_muts) in groups {
-            self.kv_pessimistic_prewrite_single_region_with_retry(
+            self.kv_pessimistic_prewrite_single_region(
                 id_ver,
                 pk.clone(),
                 group_muts, // TxnMutations for a single region
@@ -2221,7 +2220,7 @@ impl ClusterClient {
         Ok(())
     }
 
-    fn kv_pessimistic_prewrite_single_region_with_retry(
+    fn kv_pessimistic_prewrite_single_region(
         &mut self,
         id_ver: RegionIdVer,
         pk: Bytes,
@@ -2252,7 +2251,7 @@ impl ClusterClient {
                         region_id,
                         id_ver.ver()
                     );
-                    return self.kv_pessimistic_prewrite_with_retry(
+                    return self.kv_pessimistic_prewrite(
                         pk,
                         original_full_muts.clone(),
                         start_ts,
@@ -2367,7 +2366,7 @@ impl ClusterClient {
                         region_id,
                         region_err
                     );
-                    return self.kv_pessimistic_prewrite_with_retry(
+                    return self.kv_pessimistic_prewrite(
                         pk,
                         original_full_muts.clone(),
                         start_ts,

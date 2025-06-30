@@ -40,13 +40,13 @@ fn test_verify_is_primary() {
 
     // Check txn status with verify_is_primary=true should fail with PrimaryMismatch
     let result = client.kv_check_txn_status(
-        &key, start_ts, start_ts, start_ts, true, false, false, false, true,
+        &key, start_ts, start_ts, start_ts, true, false, false, false,
     );
     assert!(result.unwrap().get_error().has_primary_mismatch());
 
     // Convert pessimistic lock to prewrite
     client
-        .kv_pessimistic_prewrite_with_retry(
+        .kv_pessimistic_prewrite(
             primary.to_vec().into(),
             TxnMutations::from_normal(vec![Mutation {
                 key: key.to_vec().into(),
@@ -67,7 +67,7 @@ fn test_verify_is_primary() {
     // Check txn status with verify_is_primary=true should still fail with
     // PrimaryMismatch
     let result = client.kv_check_txn_status(
-        &key, start_ts, start_ts, start_ts, true, false, false, false, true,
+        &key, start_ts, start_ts, start_ts, true, false, false, false,
     );
     assert!(result.unwrap().get_error().has_primary_mismatch());
 
