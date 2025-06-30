@@ -7684,7 +7684,6 @@ dependencies = [
 name = "tidb_query_executors"
 version = "0.0.1"
 dependencies = [
- "anyhow",
  "api_version",
  "async-trait",
  "codec",
@@ -8060,7 +8059,7 @@ dependencies = [
 [[package]]
 name = "tipb"
 version = "0.0.1"
-source = "git+https://github.com/pingcap/tipb.git#07c1d4cf43236a98d6299afbe864b628b52c0eae"
+source = "git+https://github.com/pingcap/tipb.git#775c2379cbc717451d5b9c99ae26c753aeb4e8b0"
 dependencies = [
  "futures 0.3.30",
  "grpcio",
