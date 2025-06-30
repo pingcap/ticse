@@ -30,7 +30,9 @@ use kvproto::{
     raft_serverpb::RaftMessage,
     replication_modepb::RegionReplicationStatus,
 };
-use pd_client::{keyspace::to_keyspace_name, merge_bucket_stats, metrics::*, BucketStat, PdClient, RegionStat};
+use pd_client::{
+    keyspace::to_keyspace_name, merge_bucket_stats, metrics::*, BucketStat, PdClient, RegionStat,
+};
 use prometheus::local::LocalHistogram;
 use raft::{eraftpb::ConfChangeType, StateRole};
 use raftstore::store::{util, util::ConfChangeKind, ReadStats, TxnExt, WriteStats};
