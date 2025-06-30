@@ -674,32 +674,32 @@ impl PdRunner {
             None => {}
             Some(keyspace_id_u32) => {
                 let Some(keyspace_name) = to_keyspace_name(keyspace_id_u32) else {
-                    return None;
+                    return;
                 };
                 match kv_size {
                     None => {
                         let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
                             "used",
                             region_id_str,
-                            keyspace_name,
+                            &keyspace_name,
                             "standard",
                         ]);
                         let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
                             "tiflash_used",
                             region_id_str,
-                            keyspace_name,
+                            &keyspace_name,
                             "standard",
                         ]);
                         let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
                             "used",
                             region_id_str,
-                            keyspace_name,
+                            &keyspace_name,
                             "ia",
                         ]);
                         let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
                             "tiflash_used",
                             region_id_str,
-                            keyspace_name,
+                            &keyspace_name,
                             "ia",
                         ]);
                     }
@@ -728,7 +728,7 @@ impl PdRunner {
                                     "used"
                                 },
                                 region_id_str,
-                                keyspace_name,
+                                &keyspace_name,
                                 storage_class,
                             ])
                             .set(size as i64);
