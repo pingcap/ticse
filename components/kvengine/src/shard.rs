@@ -208,7 +208,10 @@ impl Shard {
     ) -> Self {
         let encryption_key = get_shard_property(ENCRYPTION_KEY, props)
             .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
-        let limiter = RegionLimiter::new((&opt.flow_control).into());
+        let limiter = RegionLimiter::new(
+            opt.flow_control.region_memtable_limiter_options(),
+            opt.flow_control.region_l0table_limiter_options(),
+        );
         let now = Instant::now_coarse();
         let shard = Self {
             engine_id,
@@ -2226,7 +2229,8 @@ impl ShardDataCore {
 
     pub fn refresh_for_limiter(&self, tag: &ShardTag) {
         let mem_table_size = self.get_mem_table_size();
-        self.limiter.update_usage(tag, mem_table_size);
+        let l0_table_size = self.get_l0_total_size();
+        self.limiter.update_usage(tag, mem_table_size, l0_table_size);
     }
 
     pub fn get_unconverted_l0s(&self) -> Vec<u64> {

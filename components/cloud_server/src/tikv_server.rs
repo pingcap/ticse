@@ -1079,6 +1079,16 @@ impl TikvServer {
             conf.storage.flow_control.soft_region_mem_limit.0;
         kv_opts.flow_control.hard_region_mem_limit =
             conf.storage.flow_control.hard_region_mem_limit.0;
+        kv_opts.flow_control.soft_region_l0table_size_limit = conf
+            .storage
+            .flow_control
+            .soft_region_l0table_size_limit
+            .map_or(kv_opts.base_size * 4, |x| x.0);
+        kv_opts.flow_control.hard_region_l0table_size_limit = conf
+            .storage
+            .flow_control
+            .hard_region_l0table_size_limit
+            .map_or(kv_opts.base_size * 16, |x| x.0);
         kv_opts.flow_control.max_region_speed_limit =
             conf.storage.flow_control.max_region_speed_limit.0;
         kv_opts.flow_control.min_region_speed_limit =
@@ -1331,7 +1341,10 @@ impl TikvServer {
             min_speed_limit: CLOUD_MIN_THROTTLE_SPEED,
         };
         info!("init_flow_control"; "options" => ?options);
-        let limiter = Arc::new(StoreLimiter::new(options, SCHED_WRITE_FLOW_GAUGE.clone()));
+        let limiter = Arc::new(StoreLimiter::new_with_metric(
+            options,
+            SCHED_WRITE_FLOW_GAUGE.clone(),
+        ));
         let flow_controller = FlowController::Cloud(limiter.clone());
         (flow_controller, limiter)
     }
