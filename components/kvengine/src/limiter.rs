@@ -54,7 +54,7 @@ struct LimiterMetrics {
     last_record_time: Mutex<Instant>,
 }
 
-// `Ty` makes store & region limiters of different types and avoids misuse.
+// `Ty` makes limiters be different types and avoids misuse.
 #[derive(Clone)]
 pub struct WriteRateLimiter<Ty: LimiterTypeTrait> {
     options: LimiterOptions,
@@ -300,9 +300,10 @@ impl RegionLimiter {
 
 impl RegionLimiter {
     pub fn new(memtable_options: LimiterOptions, l0table_options: LimiterOptions) -> Self {
-        let memtable = WriteRateLimiter::<RegionMemTable>::new(memtable_options);
-        let l0table = WriteRateLimiter::<RegionL0Table>::new(l0table_options);
-        Self { memtable, l0table }
+        Self {
+            memtable: WriteRateLimiter::<RegionMemTable>::new(memtable_options),
+            l0table: WriteRateLimiter::<RegionL0Table>::new(l0table_options),
+        }
     }
 
     pub fn new_from(another: &RegionLimiter) -> Self {
