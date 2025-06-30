@@ -53,7 +53,7 @@ command! {
             resolving_pessimistic_lock: bool,
             /// Used by file based transaction.
             is_txn_file: bool,
-            // Whether it's needed to check wheter the lock on the key (if any) is the primary lock.
+            // Whether it's needed to check the lock on the key (if any) is the primary lock.
             // This is for handling some corner cases when pessimistic transactions changes its primary
             // (see https://github.com/pingcap/tidb/issues/42937 for details).
             // Must be set to true, unless the client is old version that doesn't support this behavior.
