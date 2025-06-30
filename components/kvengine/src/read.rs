@@ -1588,10 +1588,8 @@ impl SnapAccessCore {
                 break;
             }
             for file in &columnar_level.files {
-                // NOTE: the snap_version of columnar file maybe smaller than the vector index
-                // and not generated the vector index after region merge. We should also need to
-                // read the columnar file.
-                if vector_index.contains_columnar_file(file) {
+                let snap_version = file.get_l0_version().unwrap_or_default();
+                if snap_version <= vector_index.snap_version() {
                     continue;
                 }
                 if !file.has_table(schema.table_id) {
