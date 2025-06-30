@@ -338,34 +338,52 @@ impl EngineCore {
             let tx = result_tx.clone();
             let fm = fm.clone();
             let dfs_load_limiter = self.dfs_load_limiter.clone();
+            let shutdown_token = self.shutdown_token.clone();
             join_set.spawn_on(
                 async move {
-                    let permit = dfs_load_limiter.acquire_permit().await;
+                    let permit = tokio::select! {
+                        biased;
+                        _ = shutdown_token.cancelled() => return,
+                        permit = dfs_load_limiter.acquire_permit() => permit,
+                    };
+
                     let res = match prepare_type {
                         FilePrepareType::Local => {
-                            let res =
-                                Self::load_remote_table(id, fm.file_type, opts, fs.as_ref()).await;
-                            res.map(|local_data| PreparedFileResult::Local { local_data })
+                            tokio::select! {
+                                biased;
+                                _ = shutdown_token.cancelled() => return,
+                                res = Self::load_remote_table(id, fm.file_type, opts, fs.as_ref()) => {
+                                    res.map(|local_data| PreparedFileResult::Local { local_data })
+                                }
+                            }
                         }
                         FilePrepareType::Ia => {
-                            let res =
-                                Self::load_remote_table_meta(tag, id, &fm, opts, fs.as_ref()).await;
-                            res.map(|table_meta_data| PreparedFileResult::Ia { table_meta_data })
+                            tokio::select! {
+                                biased;
+                                _ = shutdown_token.cancelled() => return,
+                                res = Self::load_remote_table_meta(tag, id, &fm, opts, fs.as_ref()) => {
+                                    res.map(|table_meta_data| PreparedFileResult::Ia { table_meta_data })
+                                }
+                            }
                         }
                         FilePrepareType::AutoIa(spec) => {
-                            Self::load_remote_auto_ia_file(
-                                tag,
-                                id,
-                                &fm,
-                                opts,
-                                fs.as_ref(),
-                                table_meta_file,
-                                current_ts.unwrap(),
-                                spec,
-                            )
-                            .await
+                            tokio::select! {
+                                biased;
+                                _ = shutdown_token.cancelled() => return,
+                                res = Self::load_remote_auto_ia_file(
+                                    tag,
+                                    id,
+                                    &fm,
+                                    opts,
+                                    fs.as_ref(),
+                                    table_meta_file,
+                                    current_ts.unwrap(),
+                                    spec,
+                                ) => res,
+                            }
                         }
                     };
+
                     let _ = tx.send(res.map(|prepared| LoadRemoteResult {
                         id,
                         fm,
