@@ -588,7 +588,7 @@ fn test_read_distance_from_vector_index_and_table() {
             .collect();
         all_items.sort_by(|a, b| a.distance.partial_cmp(&b.distance).unwrap());
         let topn = all_items.into_iter().take(3).collect::<Vec<_>>();
-        let cases = vec![
+        let cases = [
             (1072, 1097.0419317),
             (1073, 1097.0423875),
             (1071, 1097.0442105),
@@ -625,7 +625,6 @@ fn test_read_distance_from_vector_index_and_table() {
     // will read 510 rows. (10 rows indexed data and 500 rows not-indexed data)
     let cnt = block_on(vector_reader.read_block(&mut block, 1500)).unwrap();
     assert!(cnt >= 3, "cnt: {}", cnt);
-    let handle_buf = block.get_handle_buf();
     let dis_col_buf = &block.get_columns()[0];
     let mut all_items: Vec<DistanceItem> = (0..cnt)
         .filter_map(|i| {
@@ -848,7 +847,7 @@ fn test_read_distance_from_vector_index() {
         .collect();
     all_items.sort_by(|a, b| a.distance.partial_cmp(&b.distance).unwrap());
     let topn = all_items.into_iter().take(5).collect::<Vec<_>>();
-    let cases = vec![
+    let cases = [
         (999, 1104.3703613),
         (998, 1104.5709228),
         (997, 1104.7741699),
