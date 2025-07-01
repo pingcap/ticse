@@ -30,9 +30,6 @@ use kvproto::{
     raft_serverpb::RaftMessage,
     replication_modepb::RegionReplicationStatus,
 };
-//use pd_client::{
-//    keyspace::to_keyspace_name, merge_bucket_stats, metrics::*, BucketStat, PdClient, RegionStat,
-//};
 use pd_client::{merge_bucket_stats, metrics::*, BucketStat, PdClient, RegionStat};
 use prometheus::local::LocalHistogram;
 use raft::{eraftpb::ConfChangeType, StateRole};
@@ -674,9 +671,9 @@ impl PdRunner {
         match keyspace_id {
             None => {}
             Some(keyspace_id_u32) => {
-                //let Some(keyspace_name) = to_keyspace_name(keyspace_id_u32) else {
-                //    return;
-                //};
+                // let Some(keyspace_name) = to_keyspace_name(keyspace_id_u32) else {
+                //     return;
+                // };
                 let keyspace_name = Arc::new(keyspace_id.to_string());
                 match kv_size {
                     None => {
