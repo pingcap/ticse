@@ -674,7 +674,7 @@ impl PdRunner {
                 // let Some(keyspace_name) = to_keyspace_name(keyspace_id_u32) else {
                 //     return;
                 // };
-                let keyspace_name = Arc::new(keyspace_id.to_string());
+                let keyspace_name = Arc::new(keyspace_id_u32.to_string());
                 match kv_size {
                     None => {
                         let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
