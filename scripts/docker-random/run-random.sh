@@ -205,3 +205,5 @@ for i in $(seq -w 1 100000); do
         pkill -9 -f "minio" || true
     fi
 done
+
+##### CI TEST #####
