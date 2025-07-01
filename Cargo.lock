@@ -3923,7 +3923,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/tidbcloud/kvproto.git?branch=release-7.5-serverless#63716e09027ada60979b8f1e418fb76754cb830f"
+source = "git+https://github.com/pingcap/kvproto.git#08fddd37b0f5526219ac9730c51d4689cf3b6d33"
 dependencies = [
  "futures 0.3.28",
  "grpcio",
@@ -6919,6 +6919,7 @@ version = "0.1.0"
 dependencies = [
  "api_version",
  "async-trait",
+ "base64 0.13.0",
  "bytes",
  "chrono",
  "kvenginepb",
@@ -9078,7 +9079,7 @@ dependencies = [
 [[package]]
 name = "tipb"
 version = "0.0.1"
-source = "git+https://github.com/pingcap/tipb.git#0bcddae6783733c016a4877199b732d203f01b84"
+source = "git+https://github.com/pingcap/tipb.git#775c2379cbc717451d5b9c99ae26c753aeb4e8b0"
 dependencies = [
  "futures 0.3.28",
  "grpcio",

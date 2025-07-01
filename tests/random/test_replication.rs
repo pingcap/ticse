@@ -1,14 +1,14 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{fs, path::PathBuf, thread, time::Duration};
+use std::{fs, path::PathBuf, sync::Arc, thread, time::Duration};
 
 use api_version::ApiV2;
 use cloud_worker::CloudWorker;
 use futures::executor::block_on;
 use native_br::backup;
-use pd_client::pd_control::PdScheduleConfig;
+use pd_client::{pd_control::PdScheduleConfig, PdClient, RpcClient};
 use replication_worker::{KeyspacesResp, LocalProvider};
-use security::{HttpClient, SecurityConfig};
+use security::{HttpClient, SecurityConfig, SecurityManager};
 use sqlx::Row;
 use test_cloud_server::{
     must_wait,
@@ -18,9 +18,13 @@ use test_cloud_server::{
 };
 use test_pd_client::PdWrapper;
 use tidb_query_datatype::codec::table::encode_row_key;
-use tikv_util::{codec::bytes::encode_bytes, config::ReadableSize, info};
+use tikv_util::{
+    codec::bytes::encode_bytes,
+    config::{ReadableDuration, ReadableSize},
+    info,
+};
 
-use crate::alloc_node_id_vec;
+use crate::{alloc_node_id_vec, generate_random_string};
 
 #[test]
 fn test_replication_worker() {
@@ -58,7 +62,8 @@ fn test_replication_worker() {
     let mut cluster = ServerClusterBuilder::new(node_ids.clone(), |_, conf| {
         conf.dfs = dfs_conf.clone();
         conf.rfengine.lightweight_backup = true;
-        conf.rfengine.target_file_size = ReadableSize::mb(8);
+        conf.rfengine.target_file_size = ReadableSize::kb(64);
+        conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(16);
     })
     .pd(pd)
     .build();
@@ -117,6 +122,7 @@ fn test_replication_worker() {
     rep_config.enabled = true;
     rep_config.grpc_addr = "127.0.0.1:5999".to_string();
     rep_config.advertise_addr = "127.0.0.1:5999".to_string();
+    rep_config.report_region_interval = ReadableDuration::secs(3);
     rep_config.merged_engine.mem_table_size = ReadableSize::kb(16);
 
     let pd_client = cluster.get_pure_pd_client();
@@ -159,7 +165,7 @@ fn test_replication_worker() {
 
     let table_name = "rep_table";
     let create_table =
-        format!("create table {table_name} (id int primary key, col_i int, col_s varchar(255))");
+        format!("create table {table_name} (id int primary key, col_i int, col_s varchar(1024))");
     block_on(sqlx::query(&create_table).execute(&pool)).unwrap();
 
     let select_table_id = format!(
@@ -167,9 +173,11 @@ fn test_replication_worker() {
     );
     let row = block_on(sqlx::query(&select_table_id).fetch_one(&pool)).unwrap();
     let table_id: i64 = row.get("tidb_table_id");
+    let val_fn = generate_random_string("rep".to_string());
 
     for i in 1..=10 {
-        let sql = format!("insert into `{table_name}` values ({i}, {i}, 'test_{i}')",);
+        let val = String::from_utf8(val_fn(1000)).unwrap();
+        let sql = format!("insert into `{table_name}` values ({i}, {i}, '{val}')");
         block_on(sqlx::query(&sql).execute(&pool)).unwrap();
         thread::sleep(Duration::from_millis(500));
     }
@@ -178,6 +186,19 @@ fn test_replication_worker() {
     let pause_task_url =
         format!("{worker_base_url}/api/v2/changefeeds/{changefeed_id}/pause?keyspace_id=1");
     dispatch_http(&worker_client, pause_task_url, "POST", "".to_string()).unwrap();
+
+    // restart the rep-pd and wait for the rep-pd region has leader.
+    local_provider.restart_local_pd().unwrap();
+    let rep_pd_cli = new_rep_pd_clent(local_provider.pd_client_url());
+    must_wait(
+        || {
+            let region = rep_pd_cli.get_region_info(&[]).unwrap();
+            info!("rep-pd region: {:?}", region);
+            region.leader.is_some()
+        },
+        10,
+        || "wait for rep-pd region leader".into(),
+    );
 
     // resume the changefeed
     let resume_task_url =
@@ -226,7 +247,13 @@ fn test_replication_worker() {
         || "wait for region merge".into(),
     );
     worker.shutdown();
-    thread::sleep(Duration::from_secs(1));
+
+    // write some data to make the wal rotate more than 4 times.
+    let update_count = 20;
+    for _ in 0..update_count {
+        let sql = format!("update `{table_name}` set col_i = col_i + 1");
+        block_on(sqlx::query(&sql).execute(&pool)).unwrap();
+    }
 
     // restart the replication worker.
     worker = CloudWorker::new(worker_conf.clone(), None, 2, pd_client.clone());
@@ -250,7 +277,7 @@ fn test_replication_worker() {
         let id: i32 = row.get("id");
         let col_i: i32 = row.get("col_i");
         info!("id: {}, col_i: {}", id, col_i);
-        assert_eq!(id + 1, col_i);
+        assert_eq!(id + 1 + update_count, col_i);
     }
     assert_eq!(result.len(), 5);
     let remove_task_url = format!(
@@ -285,6 +312,11 @@ fn test_replication_worker() {
     tc.tidb.stop_all();
     cluster.stop();
     tc.pd.stop_all();
+}
+
+fn new_rep_pd_clent(pd_url: String) -> Arc<dyn PdClient> {
+    let sec_mgr = Arc::new(SecurityManager::default());
+    Arc::new(RpcClient::new(&pd_client::Config::new(vec![pd_url]), None, sec_mgr).unwrap())
 }
 
 fn dispatch_http(

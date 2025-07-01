@@ -17,11 +17,12 @@ use cdc::{CdcEvent, Conn, ConnId};
 use futures::executor::block_on;
 use grpcio::{ChannelBuilder, EnvBuilder, ServerBuilder};
 use grpcio_health::{create_health, HealthService, ServingStatus};
-use hyper::{http, StatusCode, Uri};
+use http::Request;
+use hyper::{http, Body, StatusCode, Uri};
 use kvengine::{
     dfs::{Dfs, S3Fs},
     table::InnerKey,
-    SnapAccess, UserMeta, GLOBAL_SHARD_END_KEY, LOCK_CF, WRITE_CF,
+    Engine, SnapAccess, UserMeta, GLOBAL_SHARD_END_KEY, LOCK_CF, WRITE_CF,
 };
 use kvproto::{
     cdcpb,
@@ -36,9 +37,11 @@ use kvproto::{
     tikvpb::create_tikv,
 };
 use merged_engine::{MergedEngine, MergedEngineContext};
-use native_br::common::{get_latest_backup_meta, send_request_to_store};
+use native_br::common::{
+    collect_wal_chunks_with_retry, get_latest_backup_meta, CollectWalChunksContext,
+};
 use pd_client::{PdClient, RegionStat, RpcClient};
-use rfengine::{RfEngine, TRUNCATE_ALL_INDEX};
+use rfengine::{assemble_wal_chunks, RfEngine, TRUNCATE_ALL_INDEX};
 use rfstore::store::ApplyContext;
 use security::{HttpClient, SecurityConfig, SecurityManager};
 use tikv_util::{
@@ -51,7 +54,10 @@ use crate::{
     apply_observer::{is_index_key, CdcApplyObserver, RegionEvents},
     kube::{KeyspaceKubeService, KubeApi},
     provisioned::KeyspaceProvisionedService,
-    CdcMsg, Error, KeyspaceService, KeyspaceStates, ReplicationScheduler, ReplicationService,
+    scheduler::get_cdc_status,
+    CdcMsg, Error,
+    Error::StoreTimeout,
+    KeyspaceService, KeyspaceStates, ReplicationScheduler, ReplicationService,
     ReplicationWorkerConfig, Result,
 };
 
@@ -202,6 +208,15 @@ impl ReplicationWorker {
             .enable_all()
             .build()
             .unwrap();
+        let interval = config.report_region_interval.0;
+        for (&keyspace_id, ks_svc) in &keyspace_services {
+            let raft = merged_engine.get_raft();
+            let kv = merged_engine.get_kv();
+            let rep_pd_cli = ks_svc.get_pd_client();
+            runtime.spawn(async move {
+                Self::report_regions_loop(keyspace_id, raft, kv, rep_pd_cli, interval).await;
+            });
+        }
         let mut apply_ctx =
             ApplyContext::new(merged_engine.get_kv(), Some(merged_engine.get_router()));
         let (tx, rx) = tikv_util::mpsc::unbounded();
@@ -331,9 +346,6 @@ impl ReplicationWorker {
             } => {
                 self.handle_new_task(keyspace_id, changefeed_id, body, cb);
             }
-            CdcMsg::RetryReportRegion { region_id } => {
-                self.handle_retry_report(region_id);
-            }
             CdcMsg::OpenConn(conn) => self.handle_open_conn(conn),
             CdcMsg::Register { request, conn_id } => {
                 let res = self.handle_register(request, conn_id);
@@ -407,7 +419,7 @@ impl ReplicationWorker {
         let keyspace_region_ids = self.merged_engine.get_keyspace_regions(keyspace_id);
         let raft = self.merged_engine.get_raft();
         for region_id in keyspace_region_ids {
-            Self::report_region_to_pd(&raft, &pd_client, region_id, self.tx.clone());
+            Self::report_region_to_rep_pd(&raft, &pd_client, region_id);
         }
         let states = task_svc.get_states_mut();
         states.feeds.insert(changefeed_id, body_string);
@@ -432,19 +444,6 @@ impl ReplicationWorker {
             .await;
             cb(res);
         });
-    }
-
-    fn handle_retry_report(&mut self, region_id: u64) {
-        let Some(keyspace_id) = self.try_get_keyspace_id(region_id) else {
-            return;
-        };
-        let Some(svc) = self.keyspaces.get_mut(&keyspace_id) else {
-            return;
-        };
-        let pd_client = svc.get_pd_client();
-        let raft = self.merged_engine.get_raft();
-        let sender = self.tx.clone();
-        Self::report_region_to_pd(&raft, &pd_client, region_id, sender);
     }
 
     fn handle_open_conn(&mut self, conn: Conn) {
@@ -571,10 +570,6 @@ impl ReplicationWorker {
         })
     }
 
-    fn try_get_keyspace_id(&self, region_id: u64) -> Option<u32> {
-        self.region_to_keyspace.get(&region_id).cloned()
-    }
-
     fn send_resolved_ts(&mut self) -> Result<()> {
         for task in self.keyspaces.values_mut() {
             task.get_resolver().resolve(self.last_update_time);
@@ -613,6 +608,54 @@ impl ReplicationWorker {
         self.apply_ctx.flush_observer();
         self.last_update_time = new_timestamp;
         Ok(())
+    }
+
+    async fn report_regions_loop(
+        keyspace_id: u32,
+        raft: RfEngine,
+        kv: Engine,
+        rep_pd_cli: Arc<dyn PdClient>,
+        interval: Duration,
+    ) {
+        // run a loop to report regions in case that the rep pd is restarted and lost
+        // the region leader.
+        loop {
+            let start = Instant::now();
+            let keyspace_shards = kv.get_keyspace_shards(keyspace_id).unwrap_or_default();
+            if keyspace_shards.is_empty() {
+                // keyspace shards not found means the keyspace is removed.
+                return;
+            }
+            for region_id in keyspace_shards {
+                let Some(mut region_local_state) =
+                    rfstore::store::load_last_peer_state(&raft, region_id)
+                else {
+                    // The region may have been merged.
+                    continue;
+                };
+                let mut region = region_local_state.take_region();
+                region.set_start_key(Self::trim_keyspace_prefix(region.get_start_key()));
+                region.set_end_key(Self::trim_keyspace_prefix(region.get_end_key()));
+                let leader = region.get_peers()[0].clone();
+                let mut stats = RegionStat::default();
+                stats.approximate_kv_size = 100 * 1024 * 1024;
+                stats.approximate_keys = 1000000;
+                stats.approximate_size = 100 * 1024 * 1024;
+                let res = rep_pd_cli
+                    .region_heartbeat(1, region, leader, stats, None)
+                    .await;
+                if let Err(err) = res {
+                    if kv.get_keyspace_shards(keyspace_id).is_none() {
+                        // The keyspace has been removed.
+                        return;
+                    }
+                    warn!("failed to heartbeat region {} {:?}", region_id, err);
+                    continue;
+                }
+            }
+            let elapsed = start.saturating_elapsed();
+            tokio::time::sleep(interval.saturating_sub(elapsed)).await;
+        }
     }
 
     fn update_stores_with_retry(&mut self, timeout: Duration) -> Result<TimeStamp> {
@@ -664,15 +707,25 @@ impl ReplicationWorker {
             let req = http::Request::get(uri.clone())
                 .body(hyper::Body::empty())
                 .unwrap();
-            let (status, data) = block_on(send_request_to_store(
+            let http_client = self.http_client.clone();
+            let (status, data) = block_on(Self::send_request_to_store(
                 req,
-                &store,
-                &security_mgr,
+                &http_client,
                 FETCH_WAL_TIMEOUT,
             ))?;
+            if status == StatusCode::GONE {
+                self.update_store_wal_from_s3(store.get_id(), epoch, start_off)?;
+                epoch += 1;
+                start_off = 0;
+                continue;
+            }
+            if !status.is_success() {
+                let err_str = String::from_utf8_lossy(&data);
+                return Err(Error::OtherError(err_str.to_string()));
+            }
             let data_len = data.len();
             self.merged_engine
-                .update_wal(store_id, epoch, start_off, data)?;
+                .update_wal(store_id, epoch, start_off, data.clone())?;
             if status == StatusCode::PARTIAL_CONTENT {
                 self.merged_engine
                     .rotate_wal(store_id, epoch, start_off + data_len as u64)?;
@@ -682,6 +735,53 @@ impl ReplicationWorker {
             }
             return Ok(());
         }
+    }
+
+    pub async fn send_request_to_store(
+        req: Request<Body>,
+        client: &HttpClient,
+        timeout: Duration,
+    ) -> Result<(StatusCode, Bytes)> {
+        debug_assert!(!timeout.is_zero());
+        let uri_str = format!("{}", req.uri());
+        let resp_res = tokio::time::timeout(timeout, client.request(req))
+            .await
+            .map_err(|_| StoreTimeout(format!("send request to {uri_str}")))?;
+        let resp = resp_res?;
+        let status = resp.status();
+        let body = tokio::time::timeout(timeout, hyper::body::to_bytes(resp.into_body()))
+            .await
+            .map_err(|_| StoreTimeout(format!("read response from {uri_str}")))??;
+        Ok((status, body))
+    }
+
+    fn update_store_wal_from_s3(
+        &mut self,
+        store_id: u64,
+        epoch_id: u32,
+        start_off: u64,
+    ) -> Result<()> {
+        info!("update store wal from s3";
+            "store_id" => store_id, "epoch_id" => epoch_id, "start_off" => start_off);
+        let collect_ctx = CollectWalChunksContext {
+            pd_client: self.ctx.pd.clone(),
+            dfs: self.ctx.fs.clone(),
+            store_id,
+            complete_wal_chunks: true,
+            fetch_wal_timeout: FETCH_WAL_TIMEOUT,
+        };
+        let tag = format!("{}:{}", store_id, epoch_id);
+        // there is no online chunk for this epoch.
+        let (chunks, _) =
+            collect_wal_chunks_with_retry(&tag, &collect_ctx, epoch_id, epoch_id + 1, 0)
+                .map_err(|e| Error::from(e))?;
+        let wal_data = assemble_wal_chunks(chunks)?.freeze();
+        let end_off = wal_data.len() as u64;
+        let remained_wal_data = wal_data.slice((start_off as usize)..);
+        self.merged_engine
+            .update_wal(store_id, epoch_id, start_off, remained_wal_data)?;
+        self.merged_engine.rotate_wal(store_id, epoch_id, end_off)?;
+        Ok(())
     }
 
     fn report_store_to_pd(pd_client: &Arc<dyn PdClient>, store_id: u64) {
@@ -702,12 +802,7 @@ impl ReplicationWorker {
         });
     }
 
-    fn report_region_to_pd(
-        raft: &RfEngine,
-        pd_client: &Arc<dyn PdClient>,
-        region_id: u64,
-        sender: Sender<CdcMsg>,
-    ) {
+    fn report_region_to_rep_pd(raft: &RfEngine, rep_pd_cli: &Arc<dyn PdClient>, region_id: u64) {
         if raft.get_truncated_index(region_id) == Some(TRUNCATE_ALL_INDEX) {
             // region has been merged.
             return;
@@ -722,13 +817,10 @@ impl ReplicationWorker {
         stats.approximate_kv_size = 100 * 1024 * 1024;
         stats.approximate_keys = 1000000;
         stats.approximate_size = 100 * 1024 * 1024;
-        // TODO: retry on heartbeat failed.
-        let resp = pd_client.region_heartbeat(1, region, leader, stats, None);
+        let resp = rep_pd_cli.region_heartbeat(1, region, leader, stats, None);
         tokio::spawn(async move {
             if let Err(err) = resp.await {
                 warn!("region heartbeat failed"; "err" => ?err);
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                let _ = sender.send(CdcMsg::RetryReportRegion { region_id });
             }
         });
     }
@@ -779,10 +871,17 @@ impl ReplicationWorker {
         let merged_engine_ctx = self.merged_engine.ctx.clone();
         let kv = self.merged_engine.kv.clone();
         let recover_handler = self.merged_engine.recover_handler.clone();
+        let http_client = self.http_client.clone();
         tokio::spawn(async move {
             let res = task_service.start().await;
             if res.is_err() {
                 cb(res);
+                return;
+            }
+            let cdc_addr = task_service.get_states().cdc_addr.clone();
+            let res = get_cdc_status(&http_client, &cdc_addr, DISPATCH_CDC_TIMEOUT).await;
+            if res.is_err() {
+                cb(Err(Error::OtherError("cdc_status failed".into())));
                 return;
             }
             // When new keyspace added, loading shards takes long time, we need a dedicated
@@ -809,6 +908,20 @@ impl ReplicationWorker {
     ) -> Result<()> {
         let svc = result?;
         let states = svc.get_states().marshal();
+        let rep_pd_cli = svc.get_pd_client();
+        let raft = self.merged_engine.get_raft();
+        let kv = self.merged_engine.get_kv();
+        let interval = self.config.report_region_interval.0;
+        self.runtime.spawn(async move {
+            Self::report_regions_loop(
+                keyspace_id,
+                raft.clone(),
+                kv.clone(),
+                rep_pd_cli.clone(),
+                interval,
+            )
+            .await
+        });
         self.keyspaces.insert(keyspace_id, svc);
         self.merged_engine
             .set_keyspace_states(keyspace_id, states)?;
@@ -908,16 +1021,11 @@ impl ReplicationWorker {
         let keyspace_id = self.get_keyspace_id(region_id);
         let task_ctx = self.keyspaces.get(&keyspace_id).unwrap();
         let pd_client = task_ctx.get_pd_client();
-        Self::report_region_to_pd(&raft, &pd_client, region_id, self.tx.clone());
+        Self::report_region_to_rep_pd(&raft, &pd_client, region_id);
         if admin.has_splits() {
             let split = admin.get_splits();
             for req in split.get_requests() {
-                Self::report_region_to_pd(
-                    &raft,
-                    &pd_client,
-                    req.get_new_region_id(),
-                    self.tx.clone(),
-                );
+                Self::report_region_to_rep_pd(&raft, &pd_client, req.get_new_region_id());
             }
         }
         if let Some(region_requests) = self.region_requests.get_mut(&region_id) {

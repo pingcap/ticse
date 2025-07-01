@@ -32,9 +32,10 @@ use crate::{
     table::{
         self,
         blobtable::blobtable::BlobTable,
-        columnar::{ColumnarLevel, ColumnarLevels, SchemaFile, VectorIndexDef},
+        columnar::{ColumnarLevel, ColumnarLevels, VectorIndexDef},
         file::InMemFile,
         memtable::{self, CfTable},
+        schema_file::SchemaFile,
         search,
         sstable::{L0Table, SsTable},
         vector_index::VectorIndexes,
@@ -359,7 +360,7 @@ impl Shard {
         ctx: &SnapCtx,
         change_set: pb::ChangeSet,
         mut mem_tbls: Vec<CfTable>,
-        ignore_lock: bool,
+        write_cf_only: bool,
     ) -> Result<Self> {
         let mut cs = ChangeSet::new(change_set);
         let mut ids = HashMap::new();
@@ -370,7 +371,7 @@ impl Shard {
         let encryption_key = if cs.has_snapshot() {
             let snap = cs.get_snapshot();
             ids = Self::collect_ids_from_snapshot(snap, ctx.prepare_type);
-            if !ignore_lock {
+            if !write_cf_only {
                 lock_txn_file_refs = collect_snap_lock_txn_file_refs(snap);
             }
             box_try!(
@@ -392,7 +393,9 @@ impl Shard {
                     continue;
                 }
             }
-
+            if write_cf_only && fm.get_cf() != WRITE_CF as i32 && fm.get_level() != 0 {
+                continue;
+            }
             let fs = ctx.dfs.clone();
             let tx = result_tx.clone();
             let fm = fm.clone();
@@ -469,7 +472,7 @@ impl Shard {
             &mut builder,
             cs.get_snapshot(),
             &cs,
-            ignore_lock,
+            write_cf_only,
             ctx.prepare_type,
         );
         builder.set_schema(cs.get_schema_version(), cs.get_schema_file());
@@ -1172,6 +1175,15 @@ impl Shard {
             let first_l1_columnar = data.col_levels.levels[1].files.first().unwrap();
             let l2_snap_after_compaction = first_l1_columnar.get_l0_version().unwrap();
             for vec_idx in data.vector_indexes.get_all() {
+                if vec_idx.need_rebuild() {
+                    return Some(CompactionPriority::UpdateVectorIndex {
+                        score: 2.0,
+                        table_id: vec_idx.table_id,
+                        index_id: vec_idx.index_id,
+                        col_id: vec_idx.col_id,
+                        rebuild: true,
+                    });
+                }
                 if vec_idx.snap_version() < l2_snap_after_compaction {
                     return Some(CompactionPriority::UpdateVectorIndex {
                         score: 2.0,
@@ -1704,6 +1716,20 @@ impl ShardDataBuilder {
             .schema
             .take()
             .unwrap_or_else(|| (self.old.schema_version, self.old.schema_file.clone()));
+        let col_levels = self
+            .columnar_levels
+            .take()
+            .unwrap_or_else(|| self.old.col_levels.clone());
+        let mut vector_indexes = self
+            .vector_indexes
+            .take()
+            .unwrap_or_else(|| self.old.vector_indexes.clone());
+        // Collect the extra columnar files to read for vector index.
+        // Note: there may have columnar files not transformed to vector index with
+        // smaller version than l2_snap_version after region merge.
+        for vec_idx in vector_indexes.get_mut_all() {
+            vec_idx.update_extra_columnar_files(&col_levels);
+        }
         ShardData::new(
             self.range.take().unwrap_or_else(|| self.old.range.clone()),
             self.inner_key_off
@@ -1729,12 +1755,8 @@ impl ShardDataBuilder {
             self.old.update_counter + 1,
             schema_version,
             schema_file,
-            self.columnar_levels
-                .take()
-                .unwrap_or_else(|| self.old.col_levels.clone()),
-            self.vector_indexes
-                .take()
-                .unwrap_or_else(|| self.old.vector_indexes.clone()),
+            col_levels,
+            vector_indexes,
             self.columnar_table_ids
                 .take()
                 .unwrap_or_else(|| self.old.columnar_table_ids.clone()),
