@@ -314,7 +314,7 @@ fn prepare_cluster(
     for node_id in nodes {
         // Start tikv-servers one by one to work around the conflict on bootstrap
         // cluster.
-        tikv_servers.start_node(node_id, &update_conf_fn_override);
+        tikv_servers.start_node(node_id, update_conf_fn_override);
         block_on(tikv_servers.must_healthy(node_id, WAIT_TIKV_SERVER_HEALTHY_TIMEOUT));
     }
     for (node_id, conf) in tikv_servers.configs() {
