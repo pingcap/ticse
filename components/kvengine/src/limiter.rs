@@ -289,6 +289,7 @@ impl RegionLimiter {
     }
 
     pub fn speed_limit(&self) -> f64 {
+        // Should be the same, get minimum for safety.
         self.memtable.speed_limit().min(self.l0table.speed_limit())
     }
 
