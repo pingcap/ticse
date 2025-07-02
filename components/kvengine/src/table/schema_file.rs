@@ -481,6 +481,7 @@ pub fn build_schema_file(
             .get_storage_class_spec()
             .apply_to_schema_pb(&mut schema_pb);
         schema_pb.table_id = schema.table_id;
+        schema_pb.max_col_id = schema.max_col_id;
         if schema.with_columnar() {
             let mut columns = Vec::with_capacity(schema.columns.len() + 1);
             columns.extend_from_slice(&schema.columns);
@@ -736,8 +737,17 @@ impl SchemaBufBuilder {
         // Note: calculate by columns id is not accurate. e.g. if the column max id is
         // dropped, the calculated max_col_id is smaller than the real max_col_id.
         self.max_col_id = if max_col_id > 0 {
+            debug!(
+                "table_id: {}, max_col_id from pb: {}",
+                self.table_id, max_col_id
+            );
             max_col_id
         } else {
+            debug!(
+                "table_id: {}, max_col_id from columns: {}",
+                self.table_id,
+                columns.iter().map(|c| c.get_column_id()).max().unwrap_or(0)
+            );
             columns.iter().map(|c| c.get_column_id()).max().unwrap_or(0)
         };
         self.handle_column = Some(handle_column);
