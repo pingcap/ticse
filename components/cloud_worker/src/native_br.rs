@@ -529,11 +529,6 @@ impl RestoreState {
     fn is_final(&self) -> bool {
         *self == Self::Succeed || *self == Self::Error
     }
-
-    // Error -> Init
-    fn is_retry(&self, new_state: &Self) -> bool {
-        *self == Self::Error && *new_state == Self::Init
-    }
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq)]
@@ -741,16 +736,12 @@ pub(crate) struct BrContext {
 
 impl BrContext {
     // Return false if the state is falling back.
-    // `restore_params` MUST be `Some` when `new_state` is `RestoreState::Init`.
-    fn change_restore_state(
+    fn init_restore_state(
         &self,
         restore_id: u64,
         keyspace_name: &str,
         restore_type: RestoreType,
-        restore_params: Option<RestoreParams>,
-        new_state: RestoreState,
-        err: Option<Error>,
-        restore_bytes: u64,
+        restore_params: RestoreParams,
     ) -> Result<bool> {
         let new_task =
             |tasks: &mut TasksMap, restore_params: RestoreParams| -> Result<RestoreTaskMeta> {
@@ -767,7 +758,7 @@ impl BrContext {
                     end: None,
                     restore_type,
                     restore_params,
-                    restore_bytes,
+                    restore_bytes: 0,
                     progress_reporter: Arc::new(RestoreProgressReporter::new(
                         restore_id,
                         RestoreStep::Init,
@@ -779,23 +770,40 @@ impl BrContext {
             };
 
         let mut tasks = self.restore_tasks.write().unwrap();
-        match tasks.get_mut(&restore_id) {
+        Ok(match tasks.get_mut(&restore_id) {
             None => {
-                debug_assert_eq!(new_state, RestoreState::Init);
-                debug_assert!(restore_params.is_some());
-                let restore_params = restore_params.unwrap_or_default();
                 let meta = new_task(&mut tasks, restore_params)?;
                 self.persist_task_meta(restore_id, &meta)?;
+                true
             }
-            Some(task) if task.state.is_retry(&new_state) => {
-                debug_assert!(restore_params.is_some());
-                let restore_params = restore_params.unwrap_or_default();
+            Some(task) if task.state == RestoreState::Error => {
+                // Retry (Error -> Init):
                 check_task(task, keyspace_name, Some(&restore_params))?;
                 let meta = new_task(&mut tasks, restore_params)?;
                 self.persist_task_meta(restore_id, &meta)?;
+                true
+            }
+            Some(_) => false,
+        })
+    }
+
+    // Return false if the state is falling back.
+    fn change_restore_state(
+        &self,
+        restore_id: u64,
+        keyspace_name: &str,
+        new_state: RestoreState,
+        err: Option<Error>,
+        restore_bytes: u64,
+    ) -> Result<bool> {
+        let mut tasks = self.restore_tasks.write().unwrap();
+        match tasks.get_mut(&restore_id) {
+            None => {
+                debug_assert!(false);
+                return Ok(false);
             }
             Some(task) => {
-                check_task(task, keyspace_name, restore_params.as_ref())?;
+                check_task(task, keyspace_name, None)?;
                 if task.state >= new_state {
                     return Ok(false);
                 }
@@ -891,8 +899,6 @@ impl BrContext {
         self.change_restore_state(
             restore_id,
             &target_keyspace_name,
-            restore_type,
-            None,
             RestoreState::Running,
             None,
             0,
@@ -920,8 +926,6 @@ impl BrContext {
                 let res = self.change_restore_state(
                     restore_id,
                     &target_keyspace_name,
-                    restore_type,
-                    None,
                     RestoreState::Succeed,
                     None,
                     ret.restore_bytes,
@@ -940,8 +944,6 @@ impl BrContext {
                 self.change_restore_state(
                     restore_id,
                     &target_keyspace_name,
-                    restore_type,
-                    None,
                     RestoreState::Error,
                     Some(err),
                     0,
@@ -1190,14 +1192,11 @@ impl NativeBrManager {
             &target_keyspace_name,
         )?;
 
-        if self.context.change_restore_state(
+        if self.context.init_restore_state(
             restore_id,
             &target_keyspace_name,
             restore_type,
-            Some(restore_params),
-            RestoreState::Init,
-            None,
-            0,
+            restore_params,
         )? {
             let context = self.context.clone();
             let config = self.config.read().unwrap().clone();
@@ -1460,7 +1459,8 @@ mod tests {
 
     #[test]
     fn test_restore_task_state() {
-        let (br_manager, _temp_dir) = new_test_br_manager("2s");
+        let (mgr, _temp_dir) = new_test_br_manager("2s");
+        let ctx = &mgr.context;
 
         // TODO: test for illegal state transition.
         let states_cases = vec![
@@ -1478,60 +1478,53 @@ mod tests {
         };
         for (restore_id, states) in states_cases.into_iter().enumerate() {
             for state in states {
-                assert!(
-                    br_manager
-                        .context
-                        .change_restore_state(
-                            restore_id as u64,
-                            &format!("ks{}", restore_id),
-                            RestoreType::Normal,
-                            Some(restore_params.clone()),
-                            state,
-                            None,
-                            0
-                        )
-                        .unwrap()
-                );
+                let res = if state == Init {
+                    ctx.init_restore_state(
+                        restore_id as u64,
+                        &format!("ks{}", restore_id),
+                        RestoreType::Normal,
+                        restore_params.clone(),
+                    )
+                } else {
+                    ctx.change_restore_state(
+                        restore_id as u64,
+                        &format!("ks{}", restore_id),
+                        state,
+                        None,
+                        0,
+                    )
+                };
+                assert!(res.unwrap());
             }
         }
 
-        assert_eq!(br_manager.get_not_final_task_count(), 3);
-        assert_eq!(br_manager.get_all_restore_task().len(), 5);
+        assert_eq!(mgr.get_not_final_task_count(), 3);
+        assert_eq!(mgr.get_all_restore_task().len(), 5);
 
         thread::sleep(Duration::from_secs(2));
-        br_manager.cleanup_expired_restores();
-        assert_eq!(br_manager.get_not_final_task_count(), 3);
-        assert_eq!(br_manager.get_all_restore_task().len(), 3);
+        mgr.cleanup_expired_restores();
+        assert_eq!(mgr.get_not_final_task_count(), 3);
+        assert_eq!(mgr.get_all_restore_task().len(), 3);
 
         assert!(
-            br_manager
-                .context
-                .change_restore_state(1, "ks1", RestoreType::Normal, None, Succeed, None, 0)
+            ctx.change_restore_state(1, "ks1", Succeed, None, 0)
                 .unwrap()
         );
-        br_manager.cleanup_expired_restores();
-        assert_eq!(br_manager.get_not_final_task_count(), 2);
-        assert_eq!(br_manager.get_all_restore_task().len(), 3);
+        mgr.cleanup_expired_restores();
+        assert_eq!(mgr.get_not_final_task_count(), 2);
+        assert_eq!(mgr.get_all_restore_task().len(), 3);
 
         // Test restore_params checking.
         // Incorrect keyspace name.
-        br_manager
-            .context
-            .change_restore_state(0, "ks1", RestoreType::Normal, None, Running, None, 0)
+        ctx.change_restore_state(0, "ks1", Running, None, 0)
             .unwrap_err();
         // Transit to running.
         assert!(
-            br_manager
-                .context
-                .change_restore_state(
-                    0,
-                    "ks0",
-                    RestoreType::Normal,
-                    Some(restore_params.clone()),
-                    Running,
-                    None,
-                    0
-                )
+            ctx.change_restore_state(0, "ks0", Running, None, 0)
+                .unwrap()
+        );
+        assert!(
+            ctx.change_restore_state(0, "ks0", RestoreState::Error, None, 0)
                 .unwrap()
         );
         // Incorrect backup.
@@ -1540,17 +1533,7 @@ mod tests {
             IncrementalBackupFile::try_from_full_path("cse-local/backup/20230321/112233.meta")
                 .unwrap();
         params1.backup_name = Some(backup1.name().to_string());
-        br_manager
-            .context
-            .change_restore_state(
-                0,
-                "ks0",
-                RestoreType::Normal,
-                Some(params1),
-                Running,
-                None,
-                0,
-            )
+        ctx.init_restore_state(0, "ks0", RestoreType::Normal, params1)
             .unwrap_err();
     }
 
