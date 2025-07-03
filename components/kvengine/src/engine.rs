@@ -564,11 +564,10 @@ impl EngineCore {
         self.shards.insert(shard_id, shard)
     }
 
-    pub fn insert_shard_ext(&self, shard: Arc<Shard>, refresh_states: bool) {
+    pub fn insert_shard_and_refresh(&self, shard: Arc<Shard>) {
         self.insert_shard(shard.clone());
-        if refresh_states {
-            self.refresh_shard_states(&shard);
-        }
+        // Refresh after insert. Otherwise, compaction may fail to get the new shard.
+        self.refresh_shard_states(&shard);
     }
 
     // `insert_keyspace_shard` is used by `insert_shard` and using entry to insert

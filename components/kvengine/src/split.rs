@@ -382,11 +382,7 @@ impl Engine {
         // initial_flushed to true.
         new_shard.initial_flushed.store(true, Ordering::Release);
         info!("{} shard rollback merge", new_shard.tag());
-
-        // Trigger compaction for conditions which may cause the rollback.
-        // See https://github.com/tidbcloud/cloud-storage-engine/issues/3026.
-        let refresh_states = new_shard.has_unconverted_l0s();
-        self.insert_shard_ext(Arc::new(new_shard), refresh_states);
+        self.insert_shard_and_refresh(Arc::new(new_shard));
     }
 
     pub fn commit_merge(
@@ -618,7 +614,7 @@ impl Engine {
             all_files,
             all_col_files,
         );
-        self.insert_shard_ext(Arc::new(new_shard), true);
+        self.insert_shard_and_refresh(Arc::new(new_shard));
         Ok(())
     }
 

@@ -1043,7 +1043,7 @@ impl EngineCore {
                 new_inner_key_off
             );
         }
-        self.insert_shard_ext(Arc::new(new_shard), true);
+        self.insert_shard_and_refresh(Arc::new(new_shard));
 
         Ok(())
     }
