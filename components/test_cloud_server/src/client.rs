@@ -439,16 +439,19 @@ impl ClusterClient {
         }
 
         let first = mutations.first().unwrap().clone();
+        let no_commit = matches!(options.commit_action, CommitAction::NoCommit);
         let put_time = Instant::now();
         let commit_ts = self.prewrite_and_commit(mutations, options, PrewriteExt::default())?;
 
-        self.verify_key_value(
-            first.get_key(),
-            Some(first.get_value()),
-            commit_ts.into_inner(),
-            put_time,
-            &RequestOptions::default(),
-        )?;
+        if !no_commit {
+            self.verify_key_value(
+                first.get_key(),
+                Some(first.get_value()),
+                commit_ts.into_inner(),
+                put_time,
+                &RequestOptions::default(),
+            )?;
+        }
         Ok(commit_ts)
     }
 
