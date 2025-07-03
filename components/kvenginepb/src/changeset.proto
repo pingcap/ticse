@@ -43,7 +43,12 @@ message ChangeSet {
   ColumnarCompaction columnar_compaction = 24;
   UpdateVectorIndex update_vector_index = 25;
   bool clear_columnar = 26;
+  // Used for shard meta persist by diff.
+  Snapshot snapshot_diff = 27;
 }
+
+// A set of small changesets of the same peer.
+message ChangeSets { repeated ChangeSet change_sets = 1; }
 
 message Compaction {
   int32 cf = 1;
@@ -114,6 +119,7 @@ message Snapshot {
   repeated uint64 unconverted_l0s = 15;
   repeated VectorIndex vector_indexes = 16;
   repeated int64 columnar_table_ids = 17;
+  uint64 columnar_l2_snap_version = 18;
 }
 
 message L0Create {
@@ -222,6 +228,7 @@ message Schema {
   repeated string keys = 5;
   repeated bytes values = 6;
   repeated Partition partitions = 7;
+  int64 max_col_id = 8;
 }
 
 message Partition {

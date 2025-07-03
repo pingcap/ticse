@@ -19,11 +19,12 @@ use kvengine::{
     ia::{manager::IaManager, util::IaConfig},
     table::{
         columnar::{
-            filter::TableScanCtx, Block, ColumnarFilterReader, ColumnarMvccReader, Schema,
-            SchemaBuf, SchemaFile, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
+            filter::TableScanCtx, Block, ColumnarFilterReader, ColumnarMvccReader,
+            GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
         },
         file::FdCache,
         is_deleted,
+        schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::BlockCache,
         vector_index::{VectorIndexCache, VectorIndexConfig},
     },
@@ -52,10 +53,11 @@ use tikv_util::{
         number::NumberEncoder,
     },
     error, info,
+    memory::MemoryLimiter,
     time::Instant,
     warn,
 };
-use tipb::ColumnInfo;
+use tipb::{AnnQueryInfo, ColumnInfo};
 use txn_types::{Key, WriteType};
 
 use crate::{
@@ -73,6 +75,24 @@ const CF_LOCK_IDX: usize = 1;
 const BACKOFF_INITIAL: Duration = Duration::from_millis(100);
 const BACKOFF_MAX: Duration = Duration::from_secs(10);
 const BACKOFF_RETRY_COUNT: usize = 5;
+
+// Due to the discarding of column_id in the vector index, the value assigned to
+// ann_query_info may be different in different versions of tidb. For
+// compatibility, use this function to get column_id.
+// For field changes, see: https://github.com/pingcap/tipb/pull/358
+fn get_ann_vec_col_id(ann_query: &AnnQueryInfo) -> Result<i64, crate::Error> {
+    // Check `has_deprecated_column_id` first, because `column` is marked as
+    // not null in TiDB side so that it will be always populated with some value.
+    if ann_query.has_deprecated_column_id() {
+        Ok(ann_query.get_deprecated_column_id())
+    } else if ann_query.has_column() {
+        Ok(ann_query.get_column().get_column_id())
+    } else {
+        Err(crate::Error::Other(
+            "unexpected empty vector column id in ANNQueryInfo".to_string(),
+        ))
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -551,13 +571,16 @@ async fn request_snapshot_from_leader(
                     prepare_type: PrepareType::ColumnarOnly,
                     read_columnar: true,
                 };
-                return Ok(SnapAccess::construct_snapshot(
+                let memory_limiter = MemoryLimiter::new(u64::MAX, None);
+                let (snap, _) = SnapAccess::construct_snapshot(
                     &tag,
                     &snap_ctx,
                     delegate_resp.get_mem_table_data(),
                     delegate_resp.get_snapshot(),
+                    memory_limiter,
                 )
-                .await?);
+                .await?;
+                return Ok(snap);
             }
             Err(err) => {
                 error!(
@@ -781,18 +804,18 @@ impl CloudColumnarReader {
         ann_query_info: tipb::AnnQueryInfo,
         start_ts: u64,
     ) -> Result<Self, crate::Error> {
-        let mvcc_reader = if ann_query_info.get_query_type() != tipb::AnnQueryType::InvalidQueryType
-        {
-            let index_id = ann_query_info.get_index_id();
-            let target = ann_query_info
+        let ann_query = Arc::new(ann_query_info);
+        let mvcc_reader = if ann_query.get_query_type() != tipb::AnnQueryType::InvalidQueryType {
+            let index_id = ann_query.get_index_id();
+            let target = ann_query
                 .get_ref_vec_f32()
                 .read_vector_float32()
                 .ok()
                 .ok_or(crate::Error::Other(
                     "read vector float32 failed".to_string(),
                 ))?;
-            let col_id = ann_query_info.get_column_id();
-            let top_k = ann_query_info.get_top_k();
+            let col_id = get_ann_vec_col_id(&ann_query)?;
+            let top_k = ann_query.get_top_k();
             let schema = snap_access
                 .new_schema_from_columns(table_id, columns)
                 .ok_or(crate::Error::Other(
@@ -809,22 +832,24 @@ impl CloudColumnarReader {
                     start_ts,
                     None, // Pass None to disable filter by handle range.
                     None,
+                    Arc::clone(&ann_query),
                 )
-                .or_else(|| {
+                .or_else(|_| {
                     warn!("no vector index reader available, use columnar reader instead");
                     snap_access.new_columnar_mvcc_reader(
                         table_id,
                         columns,
                         Some(scan_ctx),
                         start_ts,
+                        Some(Arc::clone(&ann_query)),
                     )
-                })
+                })?
                 .ok_or(crate::Error::Other(
                     "no vector index reader available".to_string(),
                 ))?
         } else {
             snap_access
-                .new_columnar_mvcc_reader(table_id, columns, Some(scan_ctx), start_ts)
+                .new_columnar_mvcc_reader(table_id, columns, Some(scan_ctx), start_ts, None)?
                 .ok_or(crate::Error::Other("no columnar available".to_string()))?
         };
         let schema_file = snap_access.get_schema_file().unwrap();
@@ -837,6 +862,7 @@ impl CloudColumnarReader {
             table_schema.version_column.clone(),
             columns,
             table_schema.pk_col_ids.clone(),
+            table_schema.max_col_id,
             table_schema.vector_indexes.clone(),
             table_schema.get_storage_class_spec().clone(),
             table_schema.partitions.clone(),

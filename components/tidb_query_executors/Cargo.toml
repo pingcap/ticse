@@ -29,6 +29,5 @@ tipb = { workspace = true }
 yatp = { workspace = true }
 
 [dev-dependencies]
-anyhow = "1.0"
 tidb_query_codegen = { workspace = true }
 tipb_helper = { workspace = true }
