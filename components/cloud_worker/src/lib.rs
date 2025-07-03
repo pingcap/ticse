@@ -31,7 +31,7 @@ use ::load_data::{
 use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
 use dashmap::DashMap;
 use kvengine::{
-    context::IaCtx,
+    context::{new_meta_file_cache, IaCtx},
     dfs::{DFSConfig, Dfs, S3Fs},
     ia::{manager::IaManager, util::IaConfig},
     table::{
@@ -300,6 +300,8 @@ fn start_server(
     } else {
         None
     };
+    let meta_file_cache_size = config.cop_block_cache_size.0 / 4;
+    let meta_file_cache = new_meta_file_cache(meta_file_cache_size);
     let ctx = Arc::new(server::Context {
         compression_lvl,
         checksum_type,
@@ -319,6 +321,7 @@ fn start_server(
         txn_chunk_manager,
         ia_ctx,
         read_columnar: config.read_columnar,
+        meta_file_cache,
     });
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
