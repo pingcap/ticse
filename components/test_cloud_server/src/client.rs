@@ -2066,7 +2066,7 @@ impl ClusterClient {
         let mut all_key_errors: Vec<kvrpcpb::KeyError> = Vec::new();
 
         for (id_ver, muts_in_region) in grouped_mutations {
-            match self.kv_pessimistic_lock_single_region_with_retry(
+            match self.kv_pessimistic_lock_single_region(
                 id_ver,
                 muts_in_region,
                 &primary_key,
@@ -2092,7 +2092,7 @@ impl ClusterClient {
         Ok((all_results, all_key_errors))
     }
 
-    fn kv_pessimistic_lock_single_region_with_retry(
+    fn kv_pessimistic_lock_single_region(
         &mut self,
         id_ver: RegionIdVer,
         mutations_in_region: Vec<Mutation>,
