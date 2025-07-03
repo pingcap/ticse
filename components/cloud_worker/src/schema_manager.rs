@@ -658,9 +658,11 @@ impl SchemaManager {
                 continue;
             }
 
+            // If the shard has no overlap with the schema file, the restore version is 0.
             let schema_restore_version = keyspace_shard_stats
-                .first()
+                .iter()
                 .map(|s| s.schema_restore_version)
+                .max()
                 .unwrap_or(0);
             info!("{}: sync schema: rebuild schema", keyspace_id;
                 "cur_schema_ver" => ?cur_schema_version,
