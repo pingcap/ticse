@@ -706,10 +706,12 @@ impl SchemaManager {
                 file_id,
                 Bytes::from(new_schema_file_data.clone()),
             ));
-            let latest_schema_file = SchemaFile::open(schema_raw_file).expect(&format!(
-                "{}: open latest schema file failed, file_id: {}",
-                keyspace_id, file_id
-            ));
+            let latest_schema_file = SchemaFile::open(schema_raw_file).unwrap_or_else(|_| {
+                panic!(
+                    "{}: open latest schema file failed, file_id: {}",
+                    keyspace_id, file_id
+                )
+            });
             // Check the restore version in overlapped shards.
             if self.check_if_keyspace_restore_in_progress(
                 keyspace_id,
