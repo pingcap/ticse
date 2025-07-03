@@ -19,12 +19,13 @@ use protobuf::Message;
 use tikv_util::{
     box_try,
     codec::number::{U32_SIZE, U64_SIZE},
+    memory::{MemoryLimiter, MemoryLimiterGuard},
 };
 use tipb::{AnnQueryInfo, ColumnInfo};
 use txn_types::Lock;
 
 use crate::{
-    context::SnapCtx,
+    context::{IaCtx, SnapCtx},
     dfs::FileType,
     ia::types::FileSegmentIdent,
     limiter::RegionLimiter,
@@ -32,10 +33,10 @@ use crate::{
         blobtable::blobtable::BlobPrefetcher,
         columnar::{
             filter::TableScanCtx, ColumnarConcatReader, ColumnarMergeReader, ColumnarMvccReader,
-            ColumnarReader, ColumnarRowTableReader, ColumnarTableReader, Schema, SchemaBuf,
-            SchemaFile, HANDLE_COL_ID,
+            ColumnarReader, ColumnarRowTableReader, ColumnarTableReader, HANDLE_COL_ID,
         },
         memtable::{CfTable, Hint, SkipList, WriteBatch},
+        schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::SsTable,
         table,
         vector_index::{VectorDistanceProjector, VectorItemsReader},
@@ -113,10 +114,10 @@ impl SnapAccess {
         tag: &str,
         ctx: &SnapCtx,
         change_set: pb::ChangeSet,
-        ignore_lock: bool,
+        write_cf_only: bool,
     ) -> Result<Self> {
         let core = Arc::new(
-            SnapAccessCore::from_change_set(tag, ctx, change_set, vec![], ignore_lock).await?,
+            SnapAccessCore::from_change_set(tag, ctx, change_set, vec![], write_cf_only).await?,
         );
         Ok(Self { core })
     }
@@ -137,7 +138,8 @@ impl SnapAccess {
         ctx: &SnapCtx,
         mem_table_data: &[u8],
         snapshot: &[u8],
-    ) -> Result<Self> {
+        memory_limiter: MemoryLimiter,
+    ) -> Result<(Self, MemoryLimiterGuard)> {
         let mut change_set = kvenginepb::ChangeSet::default();
         change_set.merge_from_bytes(snapshot).unwrap();
         if !change_set.has_snapshot() {
@@ -146,6 +148,21 @@ impl SnapAccess {
         }
 
         let snap = change_set.get_snapshot();
+
+        let mut tables_size = mem_table_data.len();
+        if matches!(ctx.ia_ctx, IaCtx::Disabled) {
+            tables_size += estimate_tables_size_from_snapshot(snap, ctx.prepare_type);
+        }
+        let mem_limiter_guard = match memory_limiter.acquire(tables_size as u64) {
+            Ok(guard) => guard,
+            Err(exceeded_size) => {
+                warn!("{} memory limit exceeded", tag;
+                    "tables_size" => tables_size, "exceeded" => exceeded_size,
+                    "limiter" => ?memory_limiter);
+                return Err(Error::MemoryLimitExceeded(exceeded_size));
+            }
+        };
+
         let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
             .map(|v| ctx.master_key.decrypt_encryption_key(&v).unwrap());
 
@@ -159,7 +176,8 @@ impl SnapAccess {
             encryption_key,
         )
         .await?;
-        Self::from_change_set_and_memtable_data(tag, ctx, change_set, mem_tbls).await
+        let snap = Self::from_change_set_and_memtable_data(tag, ctx, change_set, mem_tbls).await?;
+        Ok((snap, mem_limiter_guard))
     }
 
     async fn construct_memtables(
@@ -343,9 +361,9 @@ impl SnapAccessCore {
         ctx: &SnapCtx,
         change_set: pb::ChangeSet,
         mem_tbls: Vec<CfTable>,
-        ignore_lock: bool,
+        write_cf_only: bool,
     ) -> Result<Self> {
-        let shard = Shard::from_change_set(tag, ctx, change_set, mem_tbls, ignore_lock).await?;
+        let shard = Shard::from_change_set(tag, ctx, change_set, mem_tbls, write_cf_only).await?;
         Ok(Self::new(&shard))
     }
 
@@ -825,7 +843,7 @@ impl SnapAccessCore {
 
     /// NOTE: `ChangeSet.snapshot.data_sequence` is not set, as it's not able to
     /// get the accurate data sequence of ShardMeta from Shard.
-    fn to_change_set(&self, outer_ranges: &[(Bytes, Bytes)], ignore_locks: bool) -> pb::ChangeSet {
+    fn to_change_set(&self, outer_ranges: &[(Bytes, Bytes)], write_cf_only: bool) -> pb::ChangeSet {
         let mut cs = new_change_set(self.get_tag().id_ver.id, self.get_tag().id_ver.ver);
         cs.set_sequence(self.meta_seq);
 
@@ -852,7 +870,7 @@ impl SnapAccessCore {
         }
         for v in &self.data.l0_tbls {
             count += 1;
-            if ignore_locks {
+            if write_cf_only {
                 if let Some(cf) = v.get_cf(WRITE_CF) {
                     if cf.size() == 0 {
                         continue;
@@ -875,7 +893,7 @@ impl SnapAccessCore {
             snap.mut_blob_creates().push(v.to_blob_create());
         }
         self.data.for_each_level(|cf, lh| {
-            if ignore_locks && cf == LOCK_CF {
+            if write_cf_only && cf != WRITE_CF {
                 return false;
             }
             let mut overlap_ids = HashSet::new();
@@ -929,6 +947,7 @@ impl SnapAccessCore {
             snap.set_schema_meta(schema_file.to_schema_meta());
         }
         snap.set_columnar_table_ids(self.data.columnar_table_ids.clone());
+        snap.set_columnar_l2_snap_version(self.data.col_levels.l2_snap_version);
         let vector_indexes = snap.mut_vector_indexes();
         for index in self.data.vector_indexes.get_all() {
             vector_indexes.push(index.to_vector_index_pb());
@@ -947,10 +966,10 @@ impl SnapAccessCore {
     pub fn marshal(
         &self,
         ranges: &[(Bytes, Bytes)],
-        ignore_locks: bool,
+        write_cf_only: bool,
         cache_key: bool,
     ) -> (String, Vec<u8>) {
-        let cs = self.to_change_set(ranges, ignore_locks);
+        let cs = self.to_change_set(ranges, write_cf_only);
         let key = if cache_key {
             let mut ranges_bytes = Vec::new();
             for (start, end) in ranges {
@@ -1382,6 +1401,7 @@ impl SnapAccessCore {
             table_schema.version_column.clone(),
             columns,
             table_schema.pk_col_ids.clone(),
+            table_schema.max_col_id,
             table_schema.vector_indexes.clone(),
             table_schema.get_storage_class_spec().clone(),
             None,
@@ -1469,6 +1489,7 @@ impl SnapAccessCore {
 
     fn collect_column_row_readers(&self, schema: &Schema) -> Vec<Box<dyn ColumnarReader>> {
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
+
         for mem in &self.data.mem_tbls {
             let skl = mem.get_cf(WRITE_CF);
             if !skl.is_empty() {
@@ -1588,8 +1609,10 @@ impl SnapAccessCore {
                 break;
             }
             for file in &columnar_level.files {
-                let snap_version = file.get_l0_version().unwrap_or_default();
-                if snap_version <= vector_index.snap_version() {
+                // NOTE: the snap_version of columnar file maybe smaller than the vector index
+                // and not generated the vector index after region merge. We should also need to
+                // read the columnar file.
+                if vector_index.contains_columnar_file(file) {
                     continue;
                 }
                 if !file.has_table(schema.table_id) {
@@ -1961,6 +1984,7 @@ mod tests {
     use kvenginepb::TableCreate;
     use proptest::prelude::*;
     use protobuf::Message;
+    use tikv_util::memory::MemoryLimiter;
 
     use crate::{
         apply::create_snapshot_tables,
@@ -2212,7 +2236,8 @@ mod tests {
             cs.set_shard_ver(shard_ver);
             cs.set_snapshot(snap_pb);
             let snap_bin = cs.write_to_bytes().unwrap();
-            let remote_snap = block_on(SnapAccess::construct_snapshot("test", &snap_ctx, &mem_bin, &snap_bin)).unwrap();
+            let mem_limiter = MemoryLimiter::new(u64::MAX, None);
+            let remote_snap = block_on(SnapAccess::construct_snapshot("test", &snap_ctx, &mem_bin, &snap_bin, mem_limiter)).unwrap().0;
 
             let inner_ranges = inner_ranges.iter().map(|(start, end)| (start.as_ref(), end.as_ref())).collect::<Vec<_>>();
             let ref_store_in_ranges = ref_store.new_in_ranges(&inner_ranges);
@@ -2309,7 +2334,7 @@ mod tests {
                     for chunk in is.chunks(3) {
                         next_txn_chunk_id += 1;
                         let mut builder =
-                            TxnChunkBuilder::new(next_txn_chunk_id, 10, enc_key.cloned());
+                            TxnChunkBuilder::new(next_txn_chunk_id, 64, enc_key.cloned());
                         for &i in chunk {
                             let key = kb.i_to_inner_key(i);
                             let val = kb.i_to_val(start_ts as usize + i);

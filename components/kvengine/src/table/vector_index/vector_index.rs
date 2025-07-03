@@ -14,13 +14,14 @@ use usearch::IndexOptions;
 
 use crate::{
     ia::types::FileSegmentIdent,
-    table,
     table::{
+        self,
         columnar::{
-            get_fixed_size, Block, ColumnarConcatReader, ColumnarLevels, ColumnarMergeReader,
-            ColumnarReader, ColumnarTableReader, Schema,
+            get_fixed_size, Block, ColumnarConcatReader, ColumnarFile, ColumnarLevels,
+            ColumnarMergeReader, ColumnarReader, ColumnarTableReader,
         },
         file::{File, MmapData},
+        schema_file::Schema,
         search,
         vector_index::{
             vector_distance_projector::{VectorDistanceProjector, VIRTUAL_DISTANCE_COLUMN_ID},
@@ -53,6 +54,10 @@ impl VectorIndexes {
 
     pub(crate) fn get_all(&self) -> &[VectorIndex] {
         &self.indexes
+    }
+
+    pub(crate) fn get_mut_all(&mut self) -> &mut [VectorIndex] {
+        &mut self.indexes
     }
 
     pub fn add_index_file(&mut self, vec_idx_file: VectorIndexFile) {
@@ -133,6 +138,7 @@ pub struct VectorIndex {
     pub index_id: i64,
     pub col_id: i64,
     pub(crate) files: Vec<VectorIndexFile>,
+    pub(crate) extra_columnar_files: Vec<u64>,
 }
 
 impl VectorIndex {
@@ -142,6 +148,7 @@ impl VectorIndex {
             index_id,
             col_id,
             files: vec![],
+            extra_columnar_files: vec![],
         }
     }
 
@@ -152,6 +159,40 @@ impl VectorIndex {
 
     pub fn snap_version(&self) -> u64 {
         self.files[0].snap_version()
+    }
+
+    pub(crate) fn update_extra_columnar_files(&mut self, col_levels: &ColumnarLevels) {
+        self.extra_columnar_files.clear();
+        for col_level in &col_levels.levels {
+            if col_level.level == 2 {
+                continue;
+            }
+            for file in &col_level.files {
+                if !file.has_table(self.table_id) {
+                    continue;
+                }
+                if self.files.iter().any(|vec_idx_file| {
+                    vec_idx_file.snap_version() > file.get_l0_version().unwrap_or_default()
+                        && !vec_idx_file.overlap_bound(file.data_bound())
+                }) {
+                    self.extra_columnar_files.push(file.id());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn contains_columnar_file(&self, col_file: &ColumnarFile) -> bool {
+        if self.extra_columnar_files.contains(&col_file.id()) {
+            return false;
+        }
+        if col_file.get_l0_version().unwrap_or_default() <= self.snap_version() {
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn need_rebuild(&self) -> bool {
+        !self.extra_columnar_files.is_empty()
     }
 
     pub async fn search(
@@ -1132,12 +1173,16 @@ impl VectorIndexBuilder {
             .unwrap();
         for i in 0..vec_column.length() {
             let vec_val = vec_column.get_value(i);
+            // NOTE: If the vector column is the new added column with NOT NULL constraint,
+            // the vector value is empty for the existing rows. It's ok to skip these rows.
+            // See `decode_row_columns` in `columnar/reader.rs` for more details.
+            let need_push = vec_val.is_some() && !vec_val.as_ref().unwrap().is_empty();
             if self.is_common_handle {
                 let common_handle = block.handles.get_not_null_value(i);
                 if i == 0 || i == vec_column.length() - 1 {
                     self.update_common_handle(common_handle);
                 }
-                if vec_val.is_some() {
+                if need_push {
                     self.common_handles.push(common_handle.to_vec());
                 }
             } else {
@@ -1145,11 +1190,13 @@ impl VectorIndexBuilder {
                 if i == 0 || i == vec_column.length() - 1 {
                     self.update_int_handle(handle);
                 }
-                if vec_val.is_some() {
+                if need_push {
                     self.int_handles.push(handle);
                 }
             }
-            if let Some(vec_val) = vec_val {
+
+            if need_push {
+                let vec_val = vec_val.as_ref().unwrap();
                 let version = block.versions.get_version(i);
                 let is_deleted = block.versions.is_null(i);
                 if is_deleted {
@@ -1320,9 +1367,10 @@ mod tests {
     use crate::table::{
         columnar::{
             new_common_handle_column_info, new_int_handle_column_info, new_version_column_info,
-            Block, Schema, SchemaBuf,
+            Block,
         },
         file::LocalFile,
+        schema_file::{Schema, SchemaBuf},
         vector_index::{VectorIndex, VectorIndexBuilder, VectorIndexFile},
     };
 
@@ -1454,6 +1502,7 @@ mod tests {
             version_column,
             columns,
             vec![],
+            0,
             vec![],
             StorageClassSpec::default(),
             None,

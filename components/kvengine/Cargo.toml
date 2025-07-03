@@ -64,7 +64,6 @@ log_wrappers = { path = "../log_wrappers" }
 lz4 = "1.24"
 maybe-async = { workspace = true }
 memmap2 = "0.9"
-moka = { workspace = true }
 nix = "0.24"
 num_cpus = "1"
 parking_lot = "0.12"
@@ -100,6 +99,7 @@ tikv_util = { path = "../tikv_util", default-features = false }
 time = "0.1"
 tipb = { workspace = true }
 tokio = { version = "1.5", features = ["full"] }
+tokio-util = "0.7"
 tracker = { path = "../tracker" }
 txn_types = { path = "../txn_types", default-features = false }
 url = "2"
@@ -117,8 +117,15 @@ features = ["encryption"]
 
 [dev-dependencies]
 anyhow = "1.0.26"
+criterion = "0.3"
 proptest = "1.4"
 rstest = "0.18"
 tempfile = "3"
 test_util = { workspace = true }
+tikv_alloc = { workspace = true, features = ["jemalloc"] }
 zipf = "7.0"
+
+[[bench]]
+name = "free_mem"
+path = "benches/free_mem.rs"
+harness = false

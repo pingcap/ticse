@@ -19,11 +19,12 @@ use kvengine::{
     ia::{manager::IaManager, util::IaConfig},
     table::{
         columnar::{
-            filter::TableScanCtx, Block, ColumnarFilterReader, ColumnarMvccReader, Schema,
-            SchemaBuf, SchemaFile, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
+            filter::TableScanCtx, Block, ColumnarFilterReader, ColumnarMvccReader,
+            GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
         },
         file::FdCache,
         is_deleted,
+        schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::BlockCache,
         vector_index::{VectorIndexCache, VectorIndexConfig},
     },
@@ -52,10 +53,11 @@ use tikv_util::{
         number::NumberEncoder,
     },
     error, info,
+    memory::MemoryLimiter,
     time::Instant,
     warn,
 };
-use tipb::{AnnQueryInfo,ColumnInfo};
+use tipb::{AnnQueryInfo, ColumnInfo};
 use txn_types::{Key, WriteType};
 
 use crate::{
@@ -86,7 +88,9 @@ fn get_ann_vec_col_id(ann_query: &AnnQueryInfo) -> Result<i64, crate::Error> {
     } else if ann_query.has_column() {
         Ok(ann_query.get_column().get_column_id())
     } else {
-        Err(crate::Error::Other("unexpected empty vector column id in ANNQueryInfo".to_string()))
+        Err(crate::Error::Other(
+            "unexpected empty vector column id in ANNQueryInfo".to_string(),
+        ))
     }
 }
 
@@ -567,13 +571,16 @@ async fn request_snapshot_from_leader(
                     prepare_type: PrepareType::ColumnarOnly,
                     read_columnar: true,
                 };
-                return Ok(SnapAccess::construct_snapshot(
+                let memory_limiter = MemoryLimiter::new(u64::MAX, None);
+                let (snap, _) = SnapAccess::construct_snapshot(
                     &tag,
                     &snap_ctx,
                     delegate_resp.get_mem_table_data(),
                     delegate_resp.get_snapshot(),
+                    memory_limiter,
                 )
-                .await?);
+                .await?;
+                return Ok(snap);
             }
             Err(err) => {
                 error!(
@@ -798,8 +805,7 @@ impl CloudColumnarReader {
         start_ts: u64,
     ) -> Result<Self, crate::Error> {
         let ann_query = Arc::new(ann_query_info);
-        let mvcc_reader = if ann_query.get_query_type() != tipb::AnnQueryType::InvalidQueryType
-        {
+        let mvcc_reader = if ann_query.get_query_type() != tipb::AnnQueryType::InvalidQueryType {
             let index_id = ann_query.get_index_id();
             let target = ann_query
                 .get_ref_vec_f32()
@@ -856,6 +862,7 @@ impl CloudColumnarReader {
             table_schema.version_column.clone(),
             columns,
             table_schema.pk_col_ids.clone(),
+            table_schema.max_col_id,
             table_schema.vector_indexes.clone(),
             table_schema.get_storage_class_spec().clone(),
             table_schema.partitions.clone(),

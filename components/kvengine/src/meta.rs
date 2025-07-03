@@ -57,6 +57,7 @@ pub struct ShardMeta {
     pub columnar_table_ids: Vec<i64>,
     pub unconverted_l0s: Vec<u64>,
     pub vector_indexes: Vec<kvenginepb::VectorIndex>,
+    pub columnar_l2_snap_version: u64,
 
     /// The following are memory-based field(s).
     ///
@@ -101,6 +102,7 @@ impl ShardMeta {
             max_ts: snap.max_ts,
             columnar_table_ids: snap.columnar_table_ids.clone(),
             unconverted_l0s: snap.unconverted_l0s.clone(),
+            columnar_l2_snap_version: snap.columnar_l2_snap_version,
             txn_file_locks,
             ..Default::default()
         };
@@ -227,13 +229,19 @@ impl ShardMeta {
     }
 
     fn move_down_file(&mut self, id: u64, cf: i32, level: u32, meta_offset: u32) {
-        let fm = self.files.get_mut(&id).unwrap();
+        let tag = self.tag();
+        let fm = self
+            .files
+            .get_mut(&id)
+            .unwrap_or_else(|| panic!("{} move_down_file, file {} not found", tag, id));
         assert_eq!(
             fm.get_level() + 1,
             level,
-            "fm.level {} level {}",
+            "{} fm.level {} level {} id: {}",
+            tag,
             fm.get_level(),
-            level
+            level,
+            id
         );
         if fm.cf == -1 {
             fm.cf = cf as i8;
@@ -350,6 +358,11 @@ impl ShardMeta {
         }
         if cs.get_clear_columnar() {
             self.clear_columnar();
+            return;
+        }
+        // NOTE: Used for shard meta persist by diff.
+        if cs.has_snapshot_diff() {
+            self.apply_snapshot_diff(cs);
             return;
         }
         if !cs.get_property_key().is_empty() {
@@ -965,6 +978,7 @@ impl ShardMeta {
                 .copied()
                 .collect();
             meta.columnar_table_ids = columnar_table_ids;
+            meta.columnar_l2_snap_version = old.columnar_l2_snap_version;
             // Although `max_ts` will be updated in initial flush again, still set here to
             // avoid issue in unexpected corner case.
             meta.max_ts = self.max_ts;
@@ -1006,6 +1020,9 @@ impl ShardMeta {
     }
 
     pub fn apply_columnar_compaction(&mut self, comp: &pb::ColumnarCompaction) {
+        if comp.target_level == 2 {
+            self.columnar_l2_snap_version = comp.snap_version;
+        }
         let col_change = comp.get_columnar_change();
         for col_create in col_change.get_columnar_creates() {
             self.files.insert(
@@ -1064,10 +1081,29 @@ impl ShardMeta {
         self.vector_indexes.push(vec_idx)
     }
 
+    pub fn apply_snapshot_diff(&mut self, cs: &pb::ChangeSet) {
+        self.ver = cs.get_shard_ver();
+        let snap = cs.get_snapshot_diff();
+        if snap.has_properties() {
+            let properties = std::mem::take(&mut self.properties);
+            self.properties = properties.apply_pb(snap.get_properties());
+        }
+        if snap.get_data_sequence() > 0 {
+            self.data_sequence = snap.get_data_sequence();
+        }
+        if snap.has_schema_meta() {
+            let schema_meta = snap.get_schema_meta();
+            self.schema.schema_file_id = schema_meta.get_file_id();
+            self.schema.schema_file_ver = schema_meta.get_version();
+            self.schema.schema_restore_ver = schema_meta.get_restore_version();
+        }
+    }
+
     pub fn clear_columnar(&mut self) {
         info!("{} shard_meta apply clear_columnar", self.tag());
         self.schema.clear();
         self.columnar_table_ids.clear();
+        self.columnar_l2_snap_version = 0;
         self.unconverted_l0s.clear();
         self.vector_indexes.clear();
         self.files.retain(|_, fm| {
@@ -1075,6 +1111,27 @@ impl ShardMeta {
                 && fm.file_type != FileType::Schema
                 && fm.file_type != FileType::VectorIndex
         });
+    }
+
+    pub fn new_snapshot_diff_pb(&self) -> pb::ChangeSet {
+        let mut cs = new_change_set(self.id, self.ver);
+        cs.set_sequence(self.seq);
+        let snap = cs.mut_snapshot_diff();
+        let props = snap.mut_properties();
+        props.shard_id = self.id;
+        if let Some(term) = self.get_property(TERM_KEY) {
+            props.keys.push(TERM_KEY.to_string());
+            props.values.push(term.to_vec());
+        }
+        snap.set_data_sequence(self.data_sequence);
+        if self.schema.has_value() {
+            let schema_meta = snap.mut_schema_meta();
+            schema_meta.set_file_id(self.schema.file_id());
+            schema_meta.set_version(self.schema.file_ver());
+            schema_meta.set_restore_version(self.schema.restore_ver());
+            schema_meta.set_keyspace_id(self.range.keyspace_id);
+        }
+        cs
     }
 
     fn new_snapshop_pb(&self) -> pb::Snapshot {
@@ -1087,6 +1144,7 @@ impl ShardMeta {
         snap.set_data_sequence(self.data_sequence);
         snap.set_max_ts(self.max_ts);
         snap.set_columnar_table_ids(self.columnar_table_ids.clone());
+        snap.set_columnar_l2_snap_version(self.columnar_l2_snap_version);
         self.schema.to_snapshot(&mut snap);
         snap.set_unconverted_l0s(self.unconverted_l0s.clone());
         snap.set_vector_indexes(self.vector_indexes.clone().into());
@@ -1293,6 +1351,10 @@ impl ShardMeta {
             &self.columnar_table_ids,
             source.data_bound(),
             self.data_bound(),
+        );
+        self.columnar_l2_snap_version = max(
+            self.columnar_l2_snap_version,
+            source.columnar_l2_snap_version,
         );
         // Remove columnar and vector if related table is not in the merged
         // columnar_table_ids.
@@ -1664,6 +1726,11 @@ impl SchemaFileMeta {
     #[inline]
     pub fn restore_ver(&self) -> u64 {
         self.schema_restore_ver
+    }
+
+    #[inline]
+    pub fn has_value(&self) -> bool {
+        self.schema_file_id > 0 || self.schema_file_ver > 0 || self.schema_restore_ver > 0
     }
 
     pub fn from_snapshot(snap: &pb::Snapshot) -> Self {
