@@ -1629,6 +1629,7 @@ pub(crate) struct ShardDataBuilder {
     l0_tbls: Option<Vec<L0Table>>,
     cfs: Option<[ShardCf; 3]>,
     unloaded_tbls: Option<HashMap<u64, FileMeta>>,
+    limiter: Option<RegionLimiter>,
     blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
     lock_txn_files: Option<Vec<TxnFile>>,
     schema: Option<(i64 /* schema_version */, Option<SchemaFile>)>,
@@ -1647,6 +1648,7 @@ impl ShardDataBuilder {
             l0_tbls: None,
             cfs: None,
             unloaded_tbls: None,
+            limiter: None,
             blob_tbls: None,
             lock_txn_files: None,
             schema: None,
@@ -1678,6 +1680,10 @@ impl ShardDataBuilder {
 
     pub(crate) fn set_unloaded_tbls(&mut self, unloaded_tbls: HashMap<u64, FileMeta>) {
         self.unloaded_tbls = Some(unloaded_tbls);
+    }
+
+    pub(crate) fn with_new_limiter(&mut self) {
+        self.limiter = Some(RegionLimiter::new_from(&self.old.limiter))
     }
 
     pub(crate) fn set_blob_tbls(&mut self, blob_tbls: HashMap<u64, BlobTable>) {
@@ -1754,7 +1760,9 @@ impl ShardDataBuilder {
             self.lock_txn_files
                 .take()
                 .unwrap_or_else(|| self.old.lock_txn_files.clone()),
-            self.old.limiter.clone(),
+            self.limiter
+                .take()
+                .unwrap_or_else(|| self.old.limiter.clone()),
             self.old.update_counter + 1,
             schema_version,
             schema_file,

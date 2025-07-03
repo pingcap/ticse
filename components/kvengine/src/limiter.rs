@@ -245,21 +245,7 @@ pub struct RegionLimiter {
     l0table: WriteRateLimiter<RegionL0Table>,
 }
 
-/// Implement interfaces for `storage::txn::flow_controller::FlowController`.
 impl RegionLimiter {
-    pub fn should_drop(&self, _region_id: u64) -> bool {
-        // TODO: early drop ?
-        false
-    }
-
-    pub fn discard_ratio(&self, _region_id: u64) -> f64 {
-        0.0
-    }
-
-    pub fn enable(&self, _enable: bool) {
-        // TODO: support online enable/disable
-    }
-
     pub fn enabled(&self) -> bool {
         self.memtable.options.enable || self.l0table.options.enable
     }
@@ -280,26 +266,6 @@ impl RegionLimiter {
         self.memtable.is_unlimited(region_id) && self.l0table.is_unlimited(region_id)
     }
 
-    pub fn total_bytes_consumed(&self, region_id: u64) -> usize {
-        // Should be the same, get maximum for safety.
-        std::cmp::max(
-            self.memtable.total_bytes_consumed(region_id),
-            self.l0table.total_bytes_consumed(region_id),
-        )
-    }
-
-    pub fn speed_limit(&self) -> f64 {
-        // Should be the same, get minimum for safety.
-        self.memtable.speed_limit().min(self.l0table.speed_limit())
-    }
-
-    pub fn set_speed_limit(&self, region_id: u64, speed_limit: f64) {
-        self.memtable.set_speed_limit(region_id, speed_limit);
-        self.l0table.set_speed_limit(region_id, speed_limit);
-    }
-}
-
-impl RegionLimiter {
     pub fn new(memtable_options: LimiterOptions, l0table_options: LimiterOptions) -> Self {
         Self {
             memtable: WriteRateLimiter::<RegionMemTable>::new(memtable_options),
