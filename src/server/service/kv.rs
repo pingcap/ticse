@@ -1022,7 +1022,7 @@ fn response_batch_commands_request<F, T>(
                 begin,
                 label,
                 source,
-                keyspace_name: String::new(),
+                keyspace_name: String::default(),
             };
             let task = MeasuredSingleResponse::new(id, resp, measure);
             if let Err(e) = tx.send_with(task, WakePolicy::Immediately) {

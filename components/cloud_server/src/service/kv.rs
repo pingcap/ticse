@@ -799,7 +799,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                     source: _,
                     keyspace_name,
                 } = measure;
-                GRPC_MSG_HISTOGRAM_VEC.with_label_values(&[label.get_str(), &keyspace_name])
+                GRPC_MSG_HISTOGRAM_VEC.with_label_values(&[label.get_str(), keyspace_name.as_str()])
                     .observe(begin.saturating_elapsed_secs());
             }
 
