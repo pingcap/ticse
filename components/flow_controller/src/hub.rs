@@ -1,42 +1,89 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use tokio::sync::{mpsc, RwLock};
 
 use crate::{
+    event::ResourceType,
+    stats::{GlobalStats, RegionStats, UsageStats},
     Event, EventPublisher, Publisher, ReadLimiterSubscriber, Resource, Scope, Severity, Subscriber,
 };
 
 #[async_trait::async_trait]
 pub trait Hub: Send + Sync {
     fn publisher(&self) -> Arc<dyn Publisher>;
-    async fn add_subscriber(&self, subscriber: Arc<dyn Subscriber>);
-    async fn get_subscriber(&self, name: String) -> Arc<dyn Subscriber>;
+    async fn add_subscriber(&self, resource_type: ResourceType, subscriber: Arc<dyn Subscriber>);
     async fn dispatch(&self, event: &Event);
 }
 
+#[derive(Clone)]
 pub struct EventHub {
     publisher: Arc<dyn Publisher>,
-    rx: mpsc::Receiver<Event>,
-    subscribers: RwLock<HashMap<String, Arc<dyn Subscriber>>>,
+    stats: Arc<Mutex<GlobalStats>>,
+    subscribers: Arc<RwLock<HashMap<ResourceType, Vec<Arc<dyn Subscriber>>>>>,
 }
 
 impl EventHub {
-    pub fn new(buffer: usize) -> Self {
-        let (tx, rx) = mpsc::channel(buffer);
-        let publisher = EventPublisher::new(tx);
+    pub fn new(
+        publisher: Arc<dyn Publisher>,
+        total_quota: UsageStats,
+        window_size: Duration,
+    ) -> Self {
         Self {
-            publisher: Arc::new(publisher),
-            rx,
-            subscribers: RwLock::new(HashMap::new()),
+            publisher,
+            stats: Arc::new(Mutex::new(GlobalStats::new(total_quota, window_size))),
+            subscribers: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
-    pub async fn run(mut self) {
-        while let Some(event) = self.rx.recv().await {
+    pub fn get(&self, keyspace_id: u32) -> UsageStats {
+        let mut stats = self.stats.lock().unwrap();
+        stats.keyspaces.entry(keyspace_id).or_default().usage
+    }
+
+    pub async fn run(mut self, mut receiver: mpsc::UnboundedReceiver<Event>) {
+        while let Some(event) = receiver.recv().await {
             println!("Received metric: {:?}", event);
-            self.dispatch(&event).await;
+
+            let mut active_events = None;
+            if let Scope::Region {
+                keyspace_id,
+                region_id,
+            } = event.scope
+            {
+                let mut usage_stats = UsageStats::default();
+                match event.resource {
+                    Resource::CPU { cpu_time_ms } => {
+                        usage_stats.cpu_time_ms = cpu_time_ms;
+                    }
+                    Resource::Read { bytes, cpu_time_ms } => {
+                        usage_stats.cpu_time_ms = cpu_time_ms;
+                        usage_stats.read_bytes = bytes;
+                    }
+                    Resource::Write { bytes } => {
+                        usage_stats.write_bytes = bytes;
+                    }
+                    Resource::MemTable { bytes } => {
+                        usage_stats.mem_table_bytes = bytes;
+                    }
+                    Resource::L0Table { bytes } => {
+                        usage_stats.l0_table_bytes = bytes;
+                    }
+                    _ => {}
+                }
+                let mut stats = self.stats.lock().unwrap();
+                active_events = stats.on_region_metric(keyspace_id, region_id, usage_stats);
+            }
+            if let Some(active_events) = active_events {
+                for active_event in active_events {
+                    self.dispatch(&active_event).await;
+                }
+            }
         }
     }
 }
@@ -47,20 +94,19 @@ impl Hub for EventHub {
         self.publisher.clone()
     }
 
-    async fn add_subscriber(&self, subscriber: Arc<dyn Subscriber>) {
+    async fn add_subscriber(&self, resource_type: ResourceType, subscriber: Arc<dyn Subscriber>) {
         let mut subs = self.subscribers.write().await;
-        subs.entry(subscriber.name()).or_insert(subscriber.into());
-    }
-
-    async fn get_subscriber(&self, name: String) -> Arc<dyn Subscriber> {
-        let subs = self.subscribers.read().await;
-        subs.get(&name).unwrap().clone()
+        subs.entry(resource_type)
+            .or_default()
+            .push(subscriber.into());
     }
 
     async fn dispatch(&self, event: &Event) {
         let subs = self.subscribers.read().await;
-        for sub in subs.values() {
-            sub.on_event(event).await;
+        if let Some(subscribers) = subs.get(&event.resource.resource_type()) {
+            for sub in subscribers {
+                sub.on_event(event).await;
+            }
         }
     }
 }
@@ -72,54 +118,103 @@ mod tests {
 
     #[tokio::test]
     async fn test_event_hub() {
-        let event_hub = EventHub::new(100);
-        let write_sub = Arc::new(WriteLimiterSubscriber::new(Duration::from_secs(1)));
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let event_hub = EventHub::new(
+            Arc::new(EventPublisher::new(sender)),
+            UsageStats::default(),
+            Duration::from_millis(5),
+        );
+        let write_sub = Arc::new(WriteLimiterSubscriber::new());
         let read_sub = Arc::new(ReadLimiterSubscriber::new());
 
-        event_hub.add_subscriber(write_sub).await;
-        event_hub.add_subscriber(read_sub).await;
+        event_hub
+            .add_subscriber(ResourceType::Write, write_sub.clone())
+            .await;
+        event_hub
+            .add_subscriber(ResourceType::MemTable, write_sub.clone())
+            .await;
+        event_hub
+            .add_subscriber(ResourceType::Read, read_sub.clone())
+            .await;
+
+        tokio::spawn(event_hub.clone().run(receiver));
         let publisher = event_hub.publisher();
-        tokio::spawn(event_hub.run());
+
         publisher
             .publish(Event {
-                resource: Resource::CPU { usage: 0.8 },
-                scope: Scope::Keyspace { keyspace_id: 42 },
+                resource: Resource::CPU { cpu_time_ms: 1000 },
+                scope: Scope::Region {
+                    keyspace_id: 42,
+                    region_id: 142,
+                },
                 severity: Severity::Normal,
             })
             .await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
         publisher
             .publish(Event {
                 resource: Resource::Disk {
                     used_bytes: 2_000_000_000,
                 },
-                scope: Scope::Keyspace { keyspace_id: 42 },
+                scope: Scope::Region {
+                    keyspace_id: 42,
+                    region_id: 142,
+                },
                 severity: Severity::Normal,
             })
             .await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
         publisher
             .publish(Event {
                 resource: Resource::Read {
                     bytes: 6000,
                     cpu_time_ms: 100,
                 },
-                scope: Scope::Keyspace { keyspace_id: 42 },
+                scope: Scope::Region {
+                    keyspace_id: 42,
+                    region_id: 142,
+                },
                 severity: Severity::Normal,
             })
             .await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        publisher
+            .publish(Event {
+                resource: Resource::Write { bytes: 2000 },
+                scope: Scope::Region {
+                    keyspace_id: 42,
+                    region_id: 142,
+                },
+                severity: Severity::Normal,
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
         publisher
             .publish(Event {
                 resource: Resource::MemTable { bytes: 600_000_000 },
-                scope: Scope::Keyspace { keyspace_id: 42 },
+                scope: Scope::Region {
+                    keyspace_id: 42,
+                    region_id: 142,
+                },
                 severity: Severity::Normal,
             })
             .await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
         publisher
             .publish(Event {
                 resource: Resource::L0Table { bytes: 600_000_000 },
-                scope: Scope::Keyspace { keyspace_id: 42 },
+                scope: Scope::Region {
+                    keyspace_id: 42,
+                    region_id: 142,
+                },
                 severity: Severity::Normal,
             })
             .await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let stats = event_hub.get(42);
+        println!("{:?}", stats);
+        let stats = write_sub.get(42);
+        println!("{:?}", stats);
     }
 }

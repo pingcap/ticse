@@ -11,18 +11,18 @@ pub trait Publisher: Send + Sync {
 
 #[derive(Debug, Clone)]
 pub struct EventPublisher {
-    tx: mpsc::Sender<Event>,
+    sender: mpsc::UnboundedSender<Event>,
 }
 
 impl EventPublisher {
-    pub fn new(tx: mpsc::Sender<Event>) -> Self {
-        Self { tx }
+    pub fn new(sender: mpsc::UnboundedSender<Event>) -> Self {
+        Self { sender }
     }
 }
 
 #[async_trait::async_trait]
 impl Publisher for EventPublisher {
     async fn publish(&self, event: Event) {
-        let _ = self.tx.send(event).await;
+        let _ = self.sender.send(event);
     }
 }
