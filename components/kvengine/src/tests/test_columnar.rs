@@ -1,7 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    path::PathBuf,
     rc::Rc,
     sync::{atomic::Ordering, Arc, Mutex},
     thread,
@@ -30,7 +29,7 @@ use crate::{
             Block, ColumnarFile, ColumnarFilterReader, ColumnarLevels, ColumnarReader,
             ColumnarRowTableReader, MinMaxIndex,
         },
-        file::{File, InMemFile, LocalFile},
+        file::{File, InMemFile},
         schema_file::{build_schema_file, SchemaFile},
         sstable::{BlockCache, SsTable},
         ChecksumType,
