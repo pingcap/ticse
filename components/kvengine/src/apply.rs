@@ -995,6 +995,7 @@ impl EngineCore {
 
     fn apply_restore_shard(&self, old_shard: &Shard, cs: &ChangeSet) -> Result<()> {
         debug_assert!(cs.has_restore_shard());
+        debug_assert!(cs.get_restore_version() > 0);
         // TODO: skip duplicated.
 
         let snap = cs.get_restore_shard();
@@ -1023,13 +1024,7 @@ impl EngineCore {
         } else {
             PrepareType::All
         };
-        create_snapshot_tables(
-            &mut builder,
-            cs.get_restore_shard(),
-            cs,
-            self.opts.for_restore,
-            prepare_type,
-        );
+        create_snapshot_tables(&mut builder, snap, cs, self.opts.for_restore, prepare_type);
         builder.set_schema(
             cs.get_schema_version(),
             cs.get_restore_version(),
