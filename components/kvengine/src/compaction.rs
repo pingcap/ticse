@@ -80,6 +80,8 @@ const MAJOR_COMPACTION_MIN_REQUEST_VERSION: u32 = 3;
 // Do not skip L1 tables if there are too many small L1 tables.
 const MAX_SKIP_L1_TABLES: usize = 16;
 
+const MAX_DELTA_VECTOR_SIZE: usize = 100 * 1024 * 1024; // 100MB
+
 static RETRY_INTERVAL: Duration = Duration::from_secs(600);
 
 #[derive(Default, Eq, PartialEq, Hash, Clone)]
@@ -4969,14 +4971,17 @@ async fn update_vector_index(
     merge_reader.seek(&[]).await?;
     let mut vector_index_files = vec![];
     let mut res = merge_reader.read(&mut block, 1024).await?;
+    let mut delta_vector_size = 0;
     while res > 0 {
         vec_builder.add_block(&block, 0)?;
+        delta_vector_size += block.length() * dimension * std::mem::size_of::<f32>();
         block.reset();
-        if build_opts.max_file_size > 0 && vec_builder.estimated_size() > build_opts.max_file_size {
+        if should_build_vector_index(&vec_builder, &build_opts, delta_vector_size) {
             let vec_idx_file =
                 build_vector_index_file(ctx, &mut vec_builder, id_allocator, update_vec_idx, &opts)
                     .await?;
             vector_index_files.push(vec_idx_file);
+            delta_vector_size = 0;
         }
         res = merge_reader.read(&mut block, 1024).await?;
     }
@@ -4989,6 +4994,30 @@ async fn update_vector_index(
     ret.set_added(vector_index_files.into());
     info!("update vector index result {:?}", ret);
     Ok(ret)
+}
+
+// NOTE: Call `estimated_size` to avoid expensive calculation of the vector
+// index size.
+fn should_build_vector_index(
+    builder: &VectorIndexBuilder,
+    build_opts: &VectorIndexBuildOptions,
+    delta_vector_size: usize,
+) -> bool {
+    // Split vector index feature is disabled.
+    if build_opts.max_file_size == 0 {
+        return false;
+    }
+
+    // If the max_file_size is set to a small value (for tests), we do not check the
+    // delta_vector_size. For normal case, we check the delta_vector_size to avoid
+    // frequent calculation of the vector index size.
+    if build_opts.max_file_size >= MAX_DELTA_VECTOR_SIZE
+        && delta_vector_size < MAX_DELTA_VECTOR_SIZE
+    {
+        return false;
+    }
+
+    builder.estimated_size() >= build_opts.max_file_size
 }
 
 async fn build_vector_index_file(
