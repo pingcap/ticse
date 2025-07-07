@@ -308,7 +308,7 @@ fn future_batch_raw_get_command<E: Engine, L: LockManager, F: KvFormat>(
                 *id,
                 req.get_context().get_request_source().to_string(),
                 req.get_context().get_keyspace_name().to_string(),
-                )
+            )
         })
         .collect();
     let res = storage.raw_batch_get_command(
