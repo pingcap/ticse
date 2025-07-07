@@ -15,7 +15,7 @@ use dashmap::DashMap;
 use futures::{executor::block_on, future::ok, TryStreamExt};
 use hyper::Body;
 use kvengine::{
-    context::{IaCtx, PrepareType, SnapCtx},
+    context::{new_meta_file_cache, IaCtx, PrepareType, SnapCtx},
     dfs,
     dfs::{FileType, S3Fs},
     ia::{
@@ -312,7 +312,8 @@ fn test_covert_row_to_columnar_with_ia() {
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts)
+        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts, None)
+        .unwrap()
         .unwrap();
     block_on(columnar_reader.set_int_handle_range(0, Some(190))).unwrap();
     let mut block = columnar::Block::new(&schema);
@@ -459,7 +460,8 @@ fn test_sst_and_columnar_with_ia() {
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts)
+        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts, None)
+        .unwrap()
         .unwrap();
     block_on(columnar_reader.set_int_handle_range(0, Some(190))).unwrap();
     let mut block = columnar::Block::new(&schema);
@@ -642,6 +644,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
         ia_ctx: IaCtx::Disabled,
         prepare_type: PrepareType::All,
         read_columnar: true,
+        meta_file_cache: new_meta_file_cache(1024 * 1024),
     };
     let mem_limiter = MemoryLimiter::new(u64::MAX, None);
     let snap_access = dfs
@@ -822,7 +825,8 @@ fn test_region_merge_with_columnar() {
     let snap_access = shard.new_snap_access();
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts)
+        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts, None)
+        .unwrap()
         .unwrap();
     block_on(columnar_reader.set_int_handle_range(0, Some(190))).unwrap();
     let mut block = columnar::Block::new(&schema);
@@ -963,6 +967,7 @@ fn test_columnar_ia_file() {
         ia_ctx,
         prepare_type: PrepareType::All,
         read_columnar: true,
+        meta_file_cache: new_meta_file_cache(1024 * 1024),
     };
     let mem_limiter = MemoryLimiter::new(u64::MAX, None);
     let snap_access = runtime
@@ -979,7 +984,8 @@ fn test_columnar_ia_file() {
     assert!(schema_files.contains_key(&schema_file_id));
     let ts = client.get_ts().into_inner();
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts)
+        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, None, ts, None)
+        .unwrap()
         .unwrap();
     block_on(columnar_reader.set_unbounded_handle_range()).unwrap();
     let mut block = columnar::Block::new(&schema);
@@ -1085,7 +1091,8 @@ fn test_columnar_scan_with_filter() {
         .set_columns(schema.columns.clone().into());
     let scan_ctx = TableScanCtx::new(table_scan, vec![expr]);
     let mut columnar_reader = snap_access
-        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, Some(&scan_ctx), ts)
+        .new_columnar_mvcc_reader(schema.table_id, &schema.columns, Some(&scan_ctx), ts, None)
+        .unwrap()
         .unwrap();
     block_on(columnar_reader.set_unbounded_handle_range()).unwrap();
     let mut block = columnar::Block::new(&schema);
@@ -1179,6 +1186,7 @@ fn build_columnar_schema_buf(table_id: i64) -> SchemaBuf {
         new_version_column_info(),
         vec![c1, c2],
         vec![],
+        0,
         vec![],
         StorageClassSpec::default(),
         None,

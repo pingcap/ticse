@@ -7,10 +7,9 @@ use bytes::{Buf, BufMut, Bytes};
 use codec::number::NumberDecoder;
 use http::{header, StatusCode};
 use kvengine::{SnapAccess, LOCK_CF};
-use kvproto::{coprocessor::Response, kvrpcpb::ExecDetailsV2};
+use kvproto::coprocessor::Response;
 use protobuf::Message;
 use security::SecurityManager;
-use tidb_query_common::execute_stats::ExecSummary;
 use tikv_alloc::MemoryTraceGuard;
 use tikv_kv::Statistics;
 use tikv_util::{
@@ -30,7 +29,9 @@ use crate::{
     storage::txn::check_locks,
 };
 
+// The maximum memory usage of remote request cache is 64 x 16MiB = 1GiB.
 const REMOTE_REQUEST_CACHE_CAPACITY: u64 = 64;
+const REMOTE_REQUEST_CACHE_MAX_RESPONSE_SIZE: u32 = 16 << 20; // 16 MiB
 
 pub const REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(60 * 5);
 
@@ -103,9 +104,13 @@ pub async fn remote_handle_request(
     info!("handle {} request, {}", req_type, tag);
     let key = remote_req.key.clone();
     let req_body = remote_req.req_body.clone();
-    let resp = remote_ctx
+    let resp = match remote_ctx
         .remote_request_cache
-        .get_or_insert_async(&key, async move {
+        .get_value_or_guard_async(&key)
+        .await
+    {
+        Ok(resp) => resp,
+        Err(g) => {
             let resp_body = remote_request(
                 remote_ctx,
                 &remote_ctx.remote_worker_url,
@@ -117,10 +122,12 @@ pub async fn remote_handle_request(
             let mut resp = Response::default();
             resp.merge_from_bytes(&resp_body)
                 .map_err(|err| Error::Other(format!("{tag}: decode response failed: {err:?}")))?;
-            Ok(resp)
-        })
-        .await
-        .map_err(|err: Arc<Error>| err.as_ref().clone())?;
+            if resp.compute_size() <= REMOTE_REQUEST_CACHE_MAX_RESPONSE_SIZE {
+                let _ = g.insert(resp.clone());
+            }
+            resp
+        }
+    };
 
     debug_assert!(
         !resp.has_region_error() && !resp.has_locked(),
@@ -343,7 +350,6 @@ pub struct RemoteDagDispatcher {
     remote_ctx: RemoteContext,
     worker_addr: String,
     tag: String,
-    exec_details: Option<ExecDetailsV2>,
     deadline: Deadline,
 }
 
@@ -366,7 +372,6 @@ impl RemoteDagDispatcher {
             remote_ctx,
             worker_addr,
             tag,
-            exec_details: None,
             deadline,
         }
     }
@@ -449,7 +454,6 @@ impl RequestHandler for RemoteDagDispatcher {
                     .get_scan_detail_v2()
                     .get_processed_versions_size();
                 COPR_REMOTE_PROCESSED_SIZE.inc_by(processed_size);
-                self.exec_details = resp.exec_details_v2.take();
                 Ok(MEMTRACE_ROOT.trace_guard(resp, memory_size))
             }
             Err(Error::Other(e)) => {
@@ -469,23 +473,6 @@ impl RequestHandler for RemoteDagDispatcher {
         &mut self,
     ) -> Result<(Option<kvproto::coprocessor::Response>, bool)> {
         unimplemented!()
-    }
-
-    fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
-        if let Some(exec_details_v2) = self.exec_details.as_ref() {
-            if let Some(scan_detail_v2) = exec_details_v2.scan_detail_v2.as_ref() {
-                dest.processed_size = scan_detail_v2.processed_versions_size as usize;
-                dest.write.processed_keys = scan_detail_v2.processed_versions as usize;
-            }
-        }
-    }
-
-    fn collect_scan_summary(&mut self, dest: &mut ExecSummary) {
-        if let Some(exec_details_v2) = self.exec_details.as_ref() {
-            if let Some(time_details) = exec_details_v2.time_detail.as_ref() {
-                dest.time_processed_ns = time_details.process_wall_time_ms as usize * 1000000;
-            }
-        }
     }
 }
 

@@ -19,6 +19,7 @@ debug-trace-mem-table = []
 [dependencies]
 aligned-vec = "0.6.1"
 aliyun = { workspace = true }
+anyhow = "1.0"
 api_version = { path = "../api_version" }
 arrow-buffer = "53.1.0"
 async-recursion = "1.1"
@@ -98,6 +99,7 @@ tikv_util = { path = "../tikv_util", default-features = false }
 time = "0.1"
 tipb = { workspace = true }
 tokio = { version = "1.5", features = ["full"] }
+tokio-util = "0.7"
 tracker = { path = "../tracker" }
 txn_types = { path = "../txn_types", default-features = false }
 url = "2"
