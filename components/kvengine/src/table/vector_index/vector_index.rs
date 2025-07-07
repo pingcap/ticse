@@ -1181,24 +1181,6 @@ impl VectorIndexBuilder {
         })
     }
 
-    pub fn reset(&mut self) {
-        self.index.reset().unwrap();
-        self.int_handles.clear();
-        self.common_handles.clear();
-        self.versions.clear();
-        self.nulls.clear();
-        self.footer = VectorIndexFileFooter::default();
-        self.num_rows = 0;
-        self.smallest_int_handle = None;
-        self.biggest_int_handle = i64::MIN;
-        self.smallest_common_handle.clear();
-        self.biggest_common_handle.clear();
-        self.smallest.clear();
-        self.biggest.clear();
-        self.meta_offset = 0;
-        self.handle_size = 0;
-    }
-
     pub fn add_block(&mut self, block: &Block, vec_col_off: usize) -> table::Result<()> {
         let vec_column = &block.get_columns()[vec_col_off];
         self.index
