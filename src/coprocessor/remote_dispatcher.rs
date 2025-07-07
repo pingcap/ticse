@@ -243,7 +243,7 @@ impl RemoteContext {
         })
     }
 
-    pub fn report_lazy_remote_pattern(&self, pattern: String, processed_size: usize) {
+    pub fn report_lazy_remote_pattern(&self, pattern: String, processed_size: usize, processed_duration: Duration) {
         let mut stats = self.lazy_remote_patterns.entry(pattern).or_default();
         stats.push(processed_size);
     }
@@ -565,24 +565,34 @@ impl LazyRemotePattern {
 
 #[derive(Default)]
 struct RemotePatternStats {
-    processed_size: VecDeque<usize>,
+    process_stats: VecDeque<ProcessStat>,
+}
+
+#[derive(Default, Copy, Clone)]
+struct ProcessStat {
+    size: usize,
+    duration: Duration,
 }
 
 impl RemotePatternStats {
-    fn push(&mut self, processed_size: usize) {
-        self.processed_size.push_back(processed_size);
-        if self.processed_size.len() > 5 {
-            self.processed_size.pop_front();
+    fn push(&mut self, processed_size: usize, process_duration: Duration) {
+        self.process_stats.push_back( ProcessStat {
+            size: processed_size,
+            duration: process_duration,
+        });
+        if self.process_stats.len() > 5 {
+            self.process_stats.pop_front();
         }
     }
 
-    fn should_offload(&self, threshold: usize) -> bool {
-        if self.processed_size.len() < 2 {
+    fn should_offload(&self, threshold_size: usize, threshhold_dur: Duration) -> bool {
+        if self.process_stats.len() < 2 {
             return false;
         }
-        let sum: usize = self.processed_size.iter().sum();
-        let avg = sum / self.processed_size.len();
-        avg > threshold
+        let sum_size: usize = self.process_stats.iter().map(|x| x.size).sum();
+        let avg_size = sum_size / self.process_stats.len();
+        let max_dur: Duration = self.process_stats.iter().map(|stat| stat.duration).max().unwrap_or_default();
+        avg_size > threshold_size || max_dur > threshhold_dur
     }
 }
 
