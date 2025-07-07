@@ -576,7 +576,8 @@ impl EngineCore {
         use_direct_io: bool,
         file_path: &Path,
     ) -> Result<()> {
-        let start = Instant::now();
+        let start = Instant::now_coarse();
+        let mut sync_time = start;
         let tmp_file_name = self.tmp_file_path(id);
         if use_direct_io {
             let mut writer =
@@ -597,16 +598,23 @@ impl EngineCore {
                     .table_ctx(id, "write_local_file.write_tmp")?;
                 start_off = end_off;
             }
+            sync_time = Instant::now_coarse();
             file.sync_data()
                 .table_ctx(id, "write_local_file.sync_tmp")?;
         }
+        let rename_time = Instant::now_coarse();
         std::fs::rename(tmp_file_name, file_path).table_ctx(id, "write_local_file.rename")?;
+        let finish = Instant::now_coarse();
         info!(
             "{}: write local file {} size: {} takes {:?}",
             self.get_engine_id(),
             id,
             data.len(),
-            start.saturating_elapsed()
+            finish.saturating_duration_since(start);
+            "path" => ?file_path.file_name(),
+            "write" => ?sync_time.saturating_duration_since(start),
+            "sync" => ?rename_time.saturating_duration_since(sync_time),
+            "rename" => ?finish.saturating_duration_since(rename_time),
         );
         Ok(())
     }
