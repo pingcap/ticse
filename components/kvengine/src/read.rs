@@ -1401,6 +1401,7 @@ impl SnapAccessCore {
             table_schema.version_column.clone(),
             columns,
             table_schema.pk_col_ids.clone(),
+            table_schema.max_col_id,
             table_schema.vector_indexes.clone(),
             table_schema.get_storage_class_spec().clone(),
             None,
@@ -1987,7 +1988,7 @@ mod tests {
 
     use crate::{
         apply::create_snapshot_tables,
-        context::{IaCtx, PrepareType, SnapCtx},
+        context::{new_meta_file_cache, IaCtx, PrepareType, SnapCtx},
         dfs::{self, Dfs, InMemFs},
         read::MEM_DATA_FORMAT_V1,
         shard::ShardDataBuilder,
@@ -2056,7 +2057,11 @@ mod tests {
             false,
             PrepareType::All,
         );
-        builder.set_schema(cs.get_schema_version(), cs.get_schema_file());
+        builder.set_schema(
+            cs.get_schema_version(),
+            cs.get_restore_version(),
+            cs.get_schema_file(),
+        );
         shard.set_data(builder.build());
         let snap = shard.new_snap_access();
 
@@ -2222,6 +2227,7 @@ mod tests {
                 ia_ctx: IaCtx::Disabled,
                 prepare_type: PrepareType::All,
                 read_columnar: true,
+                meta_file_cache: new_meta_file_cache(1024),
             };
             let mut snap_pb = kvenginepb::Snapshot::default();
             snap_pb.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32 * enable_inner_key_off as u32);

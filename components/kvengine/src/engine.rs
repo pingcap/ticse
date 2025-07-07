@@ -174,6 +174,7 @@ impl Engine {
             dfs_load_limiter,
             available_space_bytes: AtomicU64::new(0),
             worker_handles: Default::default(),
+            shutdown_token: tokio_util::sync::CancellationToken::new(),
         };
         let en = Engine {
             core: Arc::new(core),
@@ -304,6 +305,7 @@ impl Engine {
         self.free_tx.send(FreeMemMsg::Stop).unwrap();
 
         self.join_workers();
+        self.shutdown_token.cancel();
     }
 
     pub fn notify_memtables_size(&self, size: u64) {
@@ -341,6 +343,7 @@ pub struct EngineCore {
     pub(crate) dfs_load_limiter: DfsLoadLimiter,
     available_space_bytes: AtomicU64, // Set during store heartbeat.
     worker_handles: Mutex<Vec<thread::JoinHandle<()>>>,
+    pub(crate) shutdown_token: tokio_util::sync::CancellationToken,
 }
 
 impl Drop for EngineCore {
@@ -461,16 +464,19 @@ impl EngineCore {
                     .block_on(self.load_schema_file(schema_file_id))
                     .unwrap()
             });
-        builder.set_schema(cs.get_schema_version(), schema_file);
+        builder.set_schema(
+            cs.get_schema_version(),
+            cs.get_restore_version(),
+            schema_file,
+        );
         builder.set_unloaded_tbls(cs.unloaded_tables);
         shard.set_data(builder.build());
         shard
     }
 
     pub fn ingest(&self, cs: ChangeSet, active: bool) -> Result<()> {
-        let shard = self.new_shard_from_change_set(cs);
+        let shard = Arc::new(self.new_shard_from_change_set(cs));
         shard.set_active(active);
-        self.refresh_shard_states(&shard);
         self.insert_keyspace_shard(shard.keyspace_id, shard.id);
         match self.shards.entry(shard.id) {
             Entry::Occupied(entry) => {
@@ -481,7 +487,7 @@ impl EngineCore {
                 // It's possible that the new version shard has the same write_sequence and meta
                 // sequence, so we need to compare shard version first.
                 if shard.ver > old.ver || new_total_seq > old_total_seq {
-                    entry.replace_entry(Arc::new(shard));
+                    entry.replace_entry(shard.clone());
                     for mem_tbl in old_mem_tbls.drain(..) {
                         self.send_free_mem_msg(FreeMemMsg::FreeMem(mem_tbl));
                     }
@@ -498,9 +504,10 @@ impl EngineCore {
                 }
             }
             Entry::Vacant(entry) => {
-                entry.insert(Arc::new(shard));
+                entry.insert(shard.clone());
             }
         }
+        self.refresh_shard_states(&shard);
         Ok(())
     }
 
@@ -559,6 +566,12 @@ impl EngineCore {
         let keyspace_id = shard.keyspace_id;
         self.insert_keyspace_shard(keyspace_id, shard_id);
         self.shards.insert(shard_id, shard)
+    }
+
+    pub fn insert_shard_and_refresh(&self, shard: Arc<Shard>) {
+        self.insert_shard(shard.clone());
+        // Refresh after insert. Otherwise, compaction may fail to get the new shard.
+        self.refresh_shard_states(&shard);
     }
 
     // `insert_keyspace_shard` is used by `insert_shard` and using entry to insert
