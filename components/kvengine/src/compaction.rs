@@ -80,7 +80,7 @@ const MAJOR_COMPACTION_MIN_REQUEST_VERSION: u32 = 3;
 // Do not skip L1 tables if there are too many small L1 tables.
 const MAX_SKIP_L1_TABLES: usize = 16;
 
-const MAX_DELTA_VECTOR_SIZE: usize = 100 * 1024 * 1024; // 100MB
+const MAX_DELTA_VECTOR_SIZE_PERCENT: usize = 10; // 10% of the max_file_size
 
 static RETRY_INTERVAL: Duration = Duration::from_secs(600);
 
@@ -5007,13 +5007,7 @@ fn should_build_vector_index(
     if build_opts.max_file_size == 0 {
         return false;
     }
-
-    // If the max_file_size is set to a small value (for tests), we do not check the
-    // delta_vector_size. For normal case, we check the delta_vector_size to avoid
-    // frequent calculation of the vector index size.
-    if build_opts.max_file_size >= MAX_DELTA_VECTOR_SIZE
-        && delta_vector_size < MAX_DELTA_VECTOR_SIZE
-    {
+    if delta_vector_size < build_opts.max_file_size / 100 * MAX_DELTA_VECTOR_SIZE_PERCENT {
         return false;
     }
 
