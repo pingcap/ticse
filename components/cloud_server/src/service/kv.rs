@@ -314,7 +314,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         sink: UnarySink<UnsafeDestroyRangeResponse>,
     ) {
         let begin_instant = Instant::now_coarse();
-        let keyspace_name = req.get_context().get_keyspace_name().to_string();        
+        let keyspace_name = req.get_context().get_keyspace_name().to_string();
         let start = req.take_start_key();
         let end = req.take_end_key();
         // DestroyRange is a very dangerous operation. We don't allow passing MIN_KEY as
@@ -799,7 +799,8 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                     source: _,
                     keyspace_name,
                 } = measure;
-                GRPC_MSG_HISTOGRAM_VEC.with_label_values(&[label.get_str(), keyspace_name.as_str()])
+                GRPC_MSG_HISTOGRAM_VEC
+                    .with_label_values(&[label.get_str(), keyspace_name.as_str()])
                     .observe(begin.saturating_elapsed_secs());
             }
 

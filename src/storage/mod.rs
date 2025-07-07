@@ -825,7 +825,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             snap_ctx
                         }
                         Err(e) => {
-                            consumer.consume(id, Err(e), begin_instant, source, keyspace_name.clone());
+                            consumer.consume(
+                                id,
+                                Err(e),
+                                begin_instant,
+                                source,
+                                keyspace_name.clone(),
+                            );
                             continue;
                         }
                     };
@@ -927,7 +933,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             }
                         }
                         Err(e) => {
-                            consumer.consume(id, Err(e), begin_instant, source, keyspace_name.clone());
+                            consumer.consume(
+                                id,
+                                Err(e),
+                                begin_instant,
+                                source,
+                                keyspace_name.clone(),
+                            );
                         }
                     }
                 }
@@ -1818,7 +1830,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             }
                         }
                         Err(e) => {
-                            consumer.consume(id, Err(e), begin_instant, ctx.take_request_source(), ctx.take_keyspace_name());
+                            consumer.consume(
+                                id,
+                                Err(e),
+                                begin_instant,
+                                ctx.take_request_source(),
+                                ctx.take_keyspace_name(),
+                            );
                         }
                     }
                 }
@@ -3590,7 +3608,14 @@ pub mod test_util {
     }
 
     impl ResponseBatchConsumer<Option<Vec<u8>>> for GetConsumer {
-        fn consume(&self, id: u64, res: Result<Option<Vec<u8>>>, _: Instant, _source: String, _keyspace_name: String) {
+        fn consume(
+            &self,
+            id: u64,
+            res: Result<Option<Vec<u8>>>,
+            _: Instant,
+            _source: String,
+            _keyspace_name: String,
+        ) {
             self.data.lock().unwrap().push(GetResult { id, res });
         }
     }

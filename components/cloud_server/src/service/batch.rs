@@ -185,8 +185,12 @@ impl ResponseBatchConsumer<(Option<Vec<u8>>, Statistics)> for GetCommandResponse
             cmd: Some(batch_commands_response::response::Cmd::Get(resp)),
             ..Default::default()
         };
-        let mesure =
-            GrpcRequestDuration::new(begin, GrpcTypeKind::kv_batch_get_command, request_source, keyspace_name);
+        let mesure = GrpcRequestDuration::new(
+            begin,
+            GrpcTypeKind::kv_batch_get_command,
+            request_source,
+            keyspace_name,
+        );
         let task = MeasuredSingleResponse::new(id, res, mesure);
         if self.tx.send_with(task, WakePolicy::Immediately).is_err() {
             error!("KvService response batch commands fail");
@@ -217,8 +221,12 @@ impl ResponseBatchConsumer<Option<Vec<u8>>> for GetCommandResponseConsumer {
             cmd: Some(batch_commands_response::response::Cmd::RawGet(resp)),
             ..Default::default()
         };
-        let mesure =
-            GrpcRequestDuration::new(begin, GrpcTypeKind::raw_batch_get_command, request_source, keyspace_name);
+        let mesure = GrpcRequestDuration::new(
+            begin,
+            GrpcTypeKind::raw_batch_get_command,
+            request_source,
+            keyspace_name,
+        );
         let task = MeasuredSingleResponse::new(id, res, mesure);
         if self.tx.send_with(task, WakePolicy::Immediately).is_err() {
             error!("KvService response batch commands fail");
@@ -240,7 +248,13 @@ fn future_batch_get_command<E: Engine, L: LockManager, F: KvFormat>(
     let id_sources_keyspaces: Vec<_> = requests
         .iter()
         .zip(gets.iter())
-        .map(|(id, req)| (*id, req.get_context().get_request_source().to_string(), req.get_context().get_keyspace_name().to_string()))
+        .map(|(id, req)| {
+            (
+                *id,
+                req.get_context().get_request_source().to_string(),
+                req.get_context().get_keyspace_name().to_string(),
+                )
+        })
         .collect();
     let res = storage.batch_get_command(
         gets,
@@ -289,7 +303,13 @@ fn future_batch_raw_get_command<E: Engine, L: LockManager, F: KvFormat>(
     let id_sources_keyspaces: Vec<_> = requests
         .iter()
         .zip(gets.iter())
-        .map(|(id, req)| (*id, req.get_context().get_request_source().to_string(), req.get_context().get_keyspace_name().to_string()))
+        .map(|(id, req)| {
+            (
+                *id,
+                req.get_context().get_request_source().to_string(),
+                req.get_context().get_keyspace_name().to_string(),
+                )
+        })
         .collect();
     let res = storage.raw_batch_get_command(
         gets,
