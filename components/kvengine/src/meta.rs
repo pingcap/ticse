@@ -762,19 +762,6 @@ impl ShardMeta {
             self.add_file(create.get_id(), FileMeta::from_blob_table(create));
         }
         self.del_property(MANUAL_MAJOR_COMPACTION);
-
-        if comp.update_inner_key_offset && self.range.keyspace_id > 0 && self.inner_key_off == 0 {
-            self.inner_key_off = KEYSPACE_PREFIX_LEN;
-            debug_assert!(
-                self.properties.get_inner_key_off_update_seq().is_none(),
-                "{} meta {:?} cs {:?}",
-                self.tag(),
-                self,
-                cs
-            );
-            self.properties.set_inner_key_off_update_seq(cs.sequence);
-            info!("{} update inner key offset", self.tag(); "seq" => cs.sequence);
-        }
     }
 
     fn is_duplicated_table_change(&self, tc: &pb::TableChange) -> bool {
