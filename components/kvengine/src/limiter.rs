@@ -204,10 +204,12 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
             self.options.max_speed_limit,
             self.options.min_speed_limit,
         );
-        debug!("{} ShardLimiter::update_usage", tag;
-            "usage" => usage,
-            "throttle" => throttle,
-        );
+        if !throttle.is_infinite() {
+            info!("{} ShardLimiter::update_usage", tag;
+                "usage" => usage,
+                "throttle" => throttle,
+            );
+        }
         self.update_speed_limit(tag, throttle);
     }
 

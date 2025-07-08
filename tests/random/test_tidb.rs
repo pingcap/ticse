@@ -403,7 +403,7 @@ pub(crate) fn generate_update_conf_fn<'a>(
         }
 
         conf.storage.flow_control.enable = true;
-        conf.storage.flow_control.min_region_speed_limit = ReadableSize::kb(1);
+        conf.storage.flow_control.min_region_speed_limit = ReadableSize(16);
         conf.storage.flow_control.max_region_speed_limit = ReadableSize::kb(50);
         conf.storage.scheduler_worker_pool_size = cpu_cores as usize;
         conf.storage.check_backup_ts = switches.txn_check_backup_ts;
