@@ -904,6 +904,8 @@ fn block_weight(_k: &BlockCacheKey, v: &Bytes) -> usize {
 #[serde(rename_all = "kebab-case")]
 pub enum BlockCacheType {
     #[default]
+    // TODO: clean up this after config migration.
+    #[serde(alias = "moka")]
     Quick = 1,
     None = 2,
 }
