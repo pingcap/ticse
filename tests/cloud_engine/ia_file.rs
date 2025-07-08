@@ -529,7 +529,7 @@ fn test_local_gc() {
             {
                 let config = IaGcConfig {
                     segment_interval: ReadableDuration::ZERO,
-                    segment_tmp_lifetime: ReadableDuration::ZERO,
+                    tmp_lifetime: ReadableDuration::ZERO,
                     ..Default::default()
                 };
                 let mut gc_runner = IaGcRunner::new(config, mgr, meta_path.clone());

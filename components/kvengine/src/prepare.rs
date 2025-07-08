@@ -578,7 +578,7 @@ impl EngineCore {
     ) -> Result<()> {
         let start = Instant::now_coarse();
         let mut sync_time = start;
-        let tmp_file_name = self.tmp_file_path(id);
+        let tmp_file_name = Self::tmp_file_path(file_path);
         if use_direct_io {
             let mut writer =
                 file_system::DirectWriter::new(self.rate_limiter.clone(), IoType::Compaction);
@@ -943,9 +943,9 @@ impl EngineCore {
             }
         }
         // Only the first one will write the file to disk.
-        let tmp_file_name = self.tmp_file_path(id);
+        let tmp_file_name = Self::tmp_file_path(&local_schema_file_path);
         fs::write(&tmp_file_name, data.chunk()).table_ctx(id, "load_schema_file.write_tmp")?;
-        fs::rename(&tmp_file_name, local_schema_file_path.as_path())
+        fs::rename(&tmp_file_name, local_schema_file_path)
             .table_ctx(id, "load_schema_file.rename")?;
         Ok(schema_file)
     }
@@ -981,12 +981,12 @@ impl EngineCore {
         self.opts.local_dir.join(new_vector_index_filename(file_id))
     }
 
-    fn tmp_file_path(&self, file_id: u64) -> PathBuf {
+    fn tmp_file_path(file_path: &Path) -> PathBuf {
         lazy_static::lazy_static! {
             static ref TMP_FILE_ID: AtomicU64 = AtomicU64::default();
         }
         let tmp_id = TMP_FILE_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.opts.local_dir.join(new_tmp_filename(file_id, tmp_id))
+        file_path.with_extension(format!("{tmp_id}.tmp"))
     }
 }
 
@@ -1105,4 +1105,26 @@ struct LoadRemoteResult {
     fm: FileMeta,
     prepared: PreparedFileResult,
     permit: DfsLoadLimiterPermit,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use super::*;
+
+    #[test]
+    fn test_tmp_file_path() {
+        for p in ["/var/lib/tikv/db/100.sst", "/var/lib/tikv/db/100"] {
+            let file_path = PathBuf::from(p);
+            let tmp_file_path = EngineCore::tmp_file_path(&file_path);
+            let path_str = tmp_file_path.to_str().unwrap();
+
+            let segs = path_str.split('.').collect::<Vec<_>>();
+            assert_eq!(segs.len(), 3);
+            assert_eq!(segs[0], "/var/lib/tikv/db/100");
+            u64::from_str(segs[1]).unwrap();
+            assert_eq!(segs[2], "tmp");
+        }
+    }
 }
