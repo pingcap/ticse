@@ -349,7 +349,6 @@ pub(crate) fn generate_update_conf_fn<'a>(
         let mut rng = thread_rng();
         conf.dfs = dfs_config.clone();
         conf.dfs.allow_fallback_local = false;
-        conf.enable_inner_key_offset = true;
         conf.server.grpc_compression_type = GrpcCompressionType::Gzip;
         conf.security = security_conf.clone();
 
@@ -378,7 +377,6 @@ pub(crate) fn generate_update_conf_fn<'a>(
 
         conf.kvengine.compaction_tombs_count = 100;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
-        conf.kvengine.update_inner_key_offset = true;
 
         conf.kvengine.build_columnar = switches.columnar_switch_on;
         conf.kvengine

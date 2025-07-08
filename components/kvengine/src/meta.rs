@@ -202,21 +202,19 @@ impl ShardMeta {
         end: &[u8],
         props: &pb::Properties,
         parent: Box<ShardMeta>,
-        enable_inner_key_offset: bool,
     ) -> Self {
-        let (range, inner_key_off) =
-            if enable_inner_key_offset && is_whole_keyspace_range(start, end) {
-                (ShardRange::new(start, end), KEYSPACE_PREFIX_LEN)
-            } else {
-                debug!(
-                    "engine new_split";
-                    "shard_id" => id,
-                    "start_key" => format!("{:?}", start),
-                    "end_key" => format!("{:?}", end),
-                    "inner_key_off" => parent.inner_key_off
-                );
-                (ShardRange::new(start, end), parent.inner_key_off)
-            };
+        let (range, inner_key_off) = if is_whole_keyspace_range(start, end) {
+            (ShardRange::new(start, end), KEYSPACE_PREFIX_LEN)
+        } else {
+            debug!(
+                "engine new_split";
+                "shard_id" => id,
+                "start_key" => format!("{:?}", start),
+                "end_key" => format!("{:?}", end),
+                "inner_key_off" => parent.inner_key_off
+            );
+            (ShardRange::new(start, end), parent.inner_key_off)
+        };
         Self {
             id,
             ver,
@@ -679,14 +677,6 @@ impl ShardMeta {
             self.data_sequence = new_data_seq;
         }
         self.max_ts = std::cmp::max(self.max_ts, flush.max_ts);
-
-        if self
-            .properties
-            .get_inner_key_off_update_seq()
-            .is_some_and(|update_seq| update_seq <= self.data_sequence)
-        {
-            self.remove_inner_key_off_update_seq_property();
-        }
     }
 
     pub fn apply_initial_flush(&mut self, cs: &pb::ChangeSet) {
@@ -699,33 +689,12 @@ impl ShardMeta {
         new_meta.data_sequence = std::cmp::max(new_meta.data_sequence, self.data_sequence);
         new_meta.max_ts = std::cmp::max(new_meta.max_ts, self.max_ts);
 
-        if let Some(update_seq) = new_meta.properties.get_inner_key_off_update_seq() {
-            debug_assert!(
-                update_seq <= new_meta.data_sequence,
-                "{} meta {:?} cs {:?}",
-                self.tag(),
-                self,
-                cs
-            );
-            self.remove_inner_key_off_update_seq_property();
-        }
-
         info!("{} apply_initial_flush", self.tag();
             "prop" => ?new_meta.properties,
             "data_seq" => new_meta.data_sequence,
             "columnar_table_ids" => ?new_meta.columnar_table_ids,
             "max_ts" => new_meta.max_ts);
         *self = new_meta;
-    }
-
-    fn remove_inner_key_off_update_seq_property(&mut self) {
-        let prev = self.del_property(INNER_KEY_OFFSET_UPDATE_SEQ_KEY);
-        let update_seq = prev.map(|mut x| x.get_u64_le()).unwrap_or_default();
-        info!(
-            "{} remove inner key offset update seq property: {}",
-            self.tag(),
-            update_seq
-        );
     }
 
     fn apply_compaction(&mut self, comp: &pb::Compaction) {
@@ -764,19 +733,6 @@ impl ShardMeta {
             self.add_file(create.get_id(), FileMeta::from_blob_table(create));
         }
         self.del_property(MANUAL_MAJOR_COMPACTION);
-
-        if comp.update_inner_key_offset && self.range.keyspace_id > 0 && self.inner_key_off == 0 {
-            self.inner_key_off = KEYSPACE_PREFIX_LEN;
-            debug_assert!(
-                self.properties.get_inner_key_off_update_seq().is_none(),
-                "{} meta {:?} cs {:?}",
-                self.tag(),
-                self,
-                cs
-            );
-            self.properties.set_inner_key_off_update_seq(cs.sequence);
-            info!("{} update inner key offset", self.tag(); "seq" => cs.sequence);
-        }
     }
 
     fn is_duplicated_table_change(&self, tc: &pb::TableChange) -> bool {
@@ -925,7 +881,6 @@ impl ShardMeta {
         split: &kvenginepb::Split,
         sequence: u64,
         initial_seq: u64,
-        enable_inner_key_offset: bool,
     ) -> Vec<ShardMeta> {
         let old = self;
         let old_storage_class = old.get_property(STORAGE_CLASS_KEY);
@@ -948,7 +903,6 @@ impl ShardMeta {
                 end_key,
                 new_shard,
                 Box::new(old.clone()),
-                enable_inner_key_offset,
             );
             meta.engine_id = self.engine_id;
             if id == old.id {
@@ -1991,22 +1945,10 @@ mod tests {
 
     #[test]
     fn test_table_overlap() {
-        test_table_overlap_helper(false);
-        test_table_overlap_helper(true);
-    }
-
-    fn test_table_overlap_helper(enable_inner_key_off: bool) {
-        let (range, inner_key_off) = if enable_inner_key_off {
-            (
-                ShardRange::new(&[b'x', 2, 3, 4, 10], &[b'x', 2, 3, 4, 20]),
-                4,
-            )
-        } else {
-            (
-                ShardRange::new(&[b'x', 2, 3, 4, 10], &[b'x', 2, 3, 4, 20]),
-                0,
-            )
-        };
+        let (range, inner_key_off) = (
+            ShardRange::new(&[b'x', 2, 3, 4, 10], &[b'x', 2, 3, 4, 20]),
+            4,
+        );
         let meta = ShardMeta {
             range,
             inner_key_off,
