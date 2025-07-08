@@ -392,7 +392,13 @@ impl Shard {
             let mut added_files = HashSet::new();
             // For cached files, we prepare with the meta data directly to reduce latency.
             for (id, fm) in &ids {
-                let file = if fm.is_l0_sst_with_size() {
+                let file = if fm.can_use_ia() {
+                    if let Some(data) = ctx.meta_file_cache.get(id) {
+                        Some(Self::prepare_ia_file_with_meta_data(*id, fm, data, ia_mgr)?)
+                    } else {
+                        None
+                    }
+                } else if fm.is_l0_sst_with_size() {
                     // Cache the whole file as a segment.
                     let ident = FileSegmentIdent::new(*id, 0, fm.l0_size as u64);
                     ia_mgr.is_segment_cached(&ident).then_some(
@@ -401,8 +407,6 @@ impl Shard {
                             .await?
                             .into_inner(),
                     )
-                } else if let Some(data) = ctx.meta_file_cache.get(id) {
-                    Some(Self::prepare_ia_file_with_meta_data(*id, fm, data, ia_mgr)?)
                 } else {
                     None
                 };
