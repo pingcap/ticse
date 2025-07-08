@@ -338,6 +338,7 @@ impl<'a> PeerMsgHandler<'a> {
                 callback,
             } => self.on_check_leader(shard_ver, callback),
             CasualMessage::ClearColumnar => self.on_clear_columnar(),
+            CasualMessage::TriggerRefreshShardStates => self.on_trigger_refresh_shard_states(),
         }
     }
 
@@ -1774,6 +1775,29 @@ impl<'a> PeerMsgHandler<'a> {
                     "{} trigger trim_over_bound successfully: {:?}",
                     tag, parameter
                 );
+            }
+        }));
+        self.propose_raft_command(cmd, cb, None);
+    }
+
+    fn on_trigger_refresh_shard_states(&mut self) {
+        if !self.peer.is_leader() {
+            return;
+        }
+        let tag = self.peer.tag();
+        let mut cmd = self.new_raft_cmd_request();
+        let mut custom_builder = CustomBuilder::new();
+        custom_builder.set_trigger_refresh_shard_states();
+        cmd.set_custom_request(custom_builder.build());
+        let cb = Callback::write(Box::new(move |resp| {
+            if resp.response.get_header().has_error() {
+                let err_msg = resp.response.get_header().get_error().get_message();
+                warn!(
+                    "{} failed to trigger refresh shard states: {:?}",
+                    tag, err_msg
+                );
+            } else {
+                info!("{} trigger refresh shard states successfully", tag);
             }
         }));
         self.propose_raft_command(cmd, cb, None);

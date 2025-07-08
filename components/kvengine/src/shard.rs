@@ -962,10 +962,6 @@ impl Shard {
         })
     }
 
-    pub fn set_destroy_range_compaction_priority(&self) {
-        *self.compaction_priority.write().unwrap() = Some(CompactionPriority::DestroyRange);
-    }
-
     fn ready_to_truncate_ts(truncate_ts: &Option<u64>, shard_data: &ShardData) -> bool {
         truncate_ts.is_some()
         // No memtable contains data with version > truncate_ts.

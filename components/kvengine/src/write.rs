@@ -22,6 +22,7 @@ pub struct WriteBatch {
     sequence: u64,
     switch_mem_table: bool,
     update_inner_key_offset: bool,
+    trigger_refresh_shard_states: bool,
 }
 
 impl Default for WriteBatch {
@@ -38,6 +39,7 @@ impl Default for WriteBatch {
             sequence: 0,
             switch_mem_table: false,
             update_inner_key_offset: false,
+            trigger_refresh_shard_states: false,
         }
     }
 }
@@ -52,6 +54,7 @@ impl WriteBatch {
         self.sequence = 0;
         self.switch_mem_table = false;
         self.update_inner_key_offset = false;
+        self.trigger_refresh_shard_states = false;
     }
 
     #[cfg(test)]
@@ -111,6 +114,10 @@ impl WriteBatch {
 
     pub fn set_update_inner_key_offset(&mut self) {
         self.update_inner_key_offset = true;
+    }
+
+    pub fn set_trigger_refresh_shard_states(&mut self) {
+        self.trigger_refresh_shard_states = true;
     }
 
     pub fn num_entries(&self) -> usize {
@@ -276,6 +283,11 @@ impl Engine {
                 mem_tbl.add_unpersisted_props_size(k.len() + v.len());
             }
         }
+        // Trigger refresh shard states for active shard.
+        if wb.trigger_refresh_shard_states && shard.is_active() {
+            need_refresh_shard_states = true;
+        }
+
         if need_refresh_shard_states {
             self.refresh_shard_states(&shard);
         }

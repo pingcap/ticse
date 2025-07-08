@@ -842,10 +842,11 @@ impl PdRunner {
                 if !shard.is_active() {
                     continue;
                 }
-                // Set the shard compaction priority to destroy range in case there is no chance
-                // for shard compaction priority refreshed.
-                shard.set_destroy_range_compaction_priority();
-                store_info.kv_engine.trigger_compact(id_ver);
+                // Send trigger refresh states to peer.
+                self.router.send(
+                    shard.id,
+                    PeerMsg::CasualMessage(CasualMessage::TriggerRefreshShardStates),
+                );
             }
         }
 

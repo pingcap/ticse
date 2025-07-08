@@ -499,6 +499,7 @@ pub enum CasualMessage {
         callback: Callback,
     },
     ClearColumnar,
+    TriggerRefreshShardStates,
 }
 
 impl fmt::Debug for CasualMessage {
@@ -545,6 +546,9 @@ impl fmt::Debug for CasualMessage {
             }
             CasualMessage::ClearColumnar => {
                 write!(fmt, "clear columnar",)
+            }
+            CasualMessage::TriggerRefreshShardStates => {
+                write!(fmt, "trigger refresh shard states")
             }
         }
     }
