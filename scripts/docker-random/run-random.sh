@@ -195,7 +195,7 @@ for i in $(seq -w 1 100000); do
         rm -rf "$CLUSTER_LOGS" || true
         rm -rf "$TMPDIR" || true
     else
-        sync -d "$TIKV_LOG"
+        sync -d "$LOG_FILE"
         grep -E 'CRIT|FATAL|panicked' "$LOG_FILE" >>"$LOG" || true
 
         # For logs of TiDB cluster components
