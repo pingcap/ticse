@@ -3682,12 +3682,7 @@ async fn compact_for_cf(
                     let um = UserMeta::from_slice(user_meta);
                     if cf == WRITE_CF && um.commit_ts < safe_ts && val.is_value_empty() {
                         if keep_latest_obsolete_tombstone {
-                            let empty_buf = vec![];
-                            sst_builder.add(
-                                key,
-                                &table::Value::new_tombstone(val.version, &empty_buf),
-                                None,
-                            );
+                            sst_builder.add(key, &table::Value::new_tombstone(val.version), None);
                         }
                         iter.next_all_version();
                         continue;
