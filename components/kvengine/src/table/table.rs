@@ -356,9 +356,9 @@ impl Value {
         }
     }
 
-    pub(crate) fn new_tombstone(version: u64) -> Self {
+    pub(crate) fn new_tombstone(version: u64, buf: &[u8]) -> Self {
         Self {
-            ptr: ptr::null(),
+            ptr: buf.as_ptr(),
             meta: BIT_DELETE,
             user_meta_len: 0,
             len: 0,
