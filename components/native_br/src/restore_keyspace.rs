@@ -59,9 +59,9 @@ use crate::{
         ArchiveReader, StoreMeta,
     },
     common::{
-        collect_snapshot_meta_rlog_files, load_peer_raft_state, load_rf_engine_meta, now,
-        replay_wal_logs, retain_sst_files, send_request_to_store, RawRegion, RegionMetaGetter,
-        ReplayWalLogsContext, StorePeer, TableFile,
+        collect_snapshot_meta_rlog_files, get_all_stores_except_tiflash, load_peer_raft_state,
+        load_rf_engine_meta, now, replay_wal_logs, retain_sst_files, send_request_to_store,
+        RawRegion, RegionMetaGetter, ReplayWalLogsContext, StorePeer, TableFile,
     },
     error::{
         Error,
@@ -425,7 +425,7 @@ pub fn restore_keyspace(
             snapshots,
             &mut success_ranges,
             config.timeout_restore_snapshot.0,
-            config.concurrency_limit,
+            config.restore_concurrency_factor,
             &mut bo,
         )?;
         restore_bytes += ret.restore_bytes;
@@ -2569,11 +2569,13 @@ fn restore_snapshots(
     snapshots: Vec<pb::ChangeSet>,
     success_ranges: &mut MergeRanges,
     timeout: Duration,
-    concurrency_limit: usize,
+    concurrency_factor: usize,
     bo: &mut Backoff,
 ) -> Result<RestoredSnapshots> {
-    // Use concurrency limit to control the number of concurrent requests
-    let semaphore = Arc::new(Semaphore::new(concurrency_limit));
+    let store_count = get_all_stores_except_tiflash(pd_client.as_ref())?.len();
+    let semaphore = Arc::new(Semaphore::new(concurrency_factor * store_count));
+    info!("using restore concurrency."; "concurrency_factor" => concurrency_factor, 
+        "store_count" => store_count, "semaphore" => ?semaphore);
 
     let mut handles = Vec::with_capacity(snapshots.len());
     for snap in snapshots {
