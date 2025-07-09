@@ -120,7 +120,9 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
 
     /// New from another one.
     pub fn new_from(another: &WriteRateLimiter<Ty>) -> Self {
-        Self::new_impl(another.options.clone(), None)
+        let limiter = Self::new_impl(another.options.clone(), None);
+        limiter.set_speed_limit(0, another.speed_limit());
+        limiter
     }
 
     fn new_impl(options: LimiterOptions, speed_metric: Option<IntGauge>) -> Self {
