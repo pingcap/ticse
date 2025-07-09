@@ -576,8 +576,8 @@ impl EngineCore {
         use_direct_io: bool,
         file_path: &Path,
     ) -> Result<()> {
-        let start = Instant::now_coarse();
-        let mut sync_time = start;
+        let start_time = Instant::now_coarse();
+        let mut sync_time = start_time;
         let tmp_file_name = Self::tmp_file_path(file_path);
         if use_direct_io {
             let mut writer =
@@ -604,17 +604,19 @@ impl EngineCore {
         }
         let rename_time = Instant::now_coarse();
         std::fs::rename(tmp_file_name, file_path).table_ctx(id, "write_local_file.rename")?;
-        let finish = Instant::now_coarse();
+        let end_time = Instant::now_coarse();
+        let takes_msg = format!(
+            "{:?}(w:{:?},s:{:?},r:{:?})", // total(write,sync,rename)
+            end_time.saturating_duration_since(start_time),
+            sync_time.saturating_duration_since(start_time),
+            rename_time.saturating_duration_since(sync_time),
+            end_time.saturating_duration_since(rename_time)
+        );
         info!(
-            "{}: write local file {} size: {} takes {:?}",
-            self.get_engine_id(),
-            id,
-            data.len(),
-            finish.saturating_duration_since(start);
-            "path" => ?file_path.file_name(),
-            "write" => ?sync_time.saturating_duration_since(start),
-            "sync" => ?rename_time.saturating_duration_since(sync_time),
-            "rename" => ?finish.saturating_duration_since(rename_time),
+            "{}: write local file {}", self.get_engine_id(), id;
+            "size" => data.len(),
+            "takes" => takes_msg,
+            "path" => ?file_path.file_name().unwrap_or_default(),
         );
         Ok(())
     }

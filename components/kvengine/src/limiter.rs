@@ -158,12 +158,12 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
         self.limiter.set_speed_limit(throttle);
 
         if pre.is_infinite() && throttle.is_finite() {
-            info!("{} WriteRateLimiter::start_throttle", tag; "throttle" => throttle);
+            info!("{} {}: start_throttle", tag, Ty::TAG; "throttle" => throttle);
             ENGINE_THROTTLE_ACTION_COUNTER
                 .with_label_values(&[Ty::TAG, "start_throttle"])
                 .inc();
         } else if pre.is_finite() && throttle.is_infinite() {
-            info!("{} WriteRateLimiter::stop_throttle", tag; "pre_throttle" => pre);
+            info!("{} {}: stop_throttle", tag, Ty::TAG; "pre_throttle" => pre);
             ENGINE_THROTTLE_ACTION_COUNTER
                 .with_label_values(&[Ty::TAG, "stop_throttle"])
                 .inc();
@@ -185,7 +185,7 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
             drop(last_record_time);
 
             let rate = total as f64 / dur;
-            debug!("WriteRateLimiter::update_statistics";
+            debug!("{}: update_statistics", Ty::TAG;
                 "rate" => rate,
                 "total" => total,
                 "dur" => ?dur,
@@ -207,7 +207,7 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
             self.options.min_speed_limit,
         );
         if !throttle.is_infinite() {
-            info!("{} ShardLimiter::update_usage", tag;
+            info!("{} {}: update_usage", tag, Ty::TAG;
                 "usage" => usage,
                 "throttle" => throttle,
             );
