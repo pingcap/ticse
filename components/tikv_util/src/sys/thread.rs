@@ -490,11 +490,7 @@ macro_rules! spawn_anonymous_thread_with {
     ($body:expr) => {{
         const THREAD_PREFIX: &'static str = "tmp";
 
-        let thread_name = format!(
-            "{}-{}",
-            env!("CARGO_PKG_NAME"),
-            THREAD_PREFIX
-        );
+        let thread_name = format!("{}-{}", env!("CARGO_PKG_NAME"), THREAD_PREFIX);
         std::thread::Builder::new()
             .name(thread_name.into())
             .spawn_wrapper_ext(true, $body)
