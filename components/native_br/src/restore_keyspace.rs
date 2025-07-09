@@ -50,7 +50,7 @@ use tikv_util::{
     merge_range::MergeRanges, mpsc, retry::try_wait_result_async,
     sys::thread::StdThreadBuildWrapper, time::Instant, HandyRwLock,
 };
-use tokio::runtime::Runtime;
+use tokio::{runtime::Runtime, sync::Semaphore};
 use txn_types::TimeStamp;
 
 use crate::{
@@ -425,6 +425,7 @@ pub fn restore_keyspace(
             snapshots,
             &mut success_ranges,
             config.timeout_restore_snapshot.0,
+            config.concurrency_limit,
             &mut bo,
         )?;
         restore_bytes += ret.restore_bytes;
@@ -2568,15 +2569,24 @@ fn restore_snapshots(
     snapshots: Vec<pb::ChangeSet>,
     success_ranges: &mut MergeRanges,
     timeout: Duration,
+    concurrency_limit: usize,
     bo: &mut Backoff,
 ) -> Result<RestoredSnapshots> {
+    // Use concurrency limit to control the number of concurrent requests
+    let semaphore = Arc::new(Semaphore::new(concurrency_limit));
+
     let mut handles = Vec::with_capacity(snapshots.len());
     for snap in snapshots {
         let pd_client = pd_client.clone();
+        let semaphore = semaphore.clone();
         let shard_id = snap.shard_id;
         let start = snap.get_restore_shard().get_outer_start().to_vec();
         let end = snap.get_restore_shard().get_outer_end().to_vec();
-        let task = async move { request_restore_snapshot(pd_client, &snap, timeout).await };
+
+        let task = async move {
+            let _permit = semaphore.acquire().await.unwrap();
+            request_restore_snapshot(pd_client, &snap, timeout).await
+        };
         handles.push((shard_id, runtime.spawn(task), start, end));
     }
 
