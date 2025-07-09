@@ -38,6 +38,7 @@ UPGRADE_TEST_DURATION="60s"
 DISABLE_IA_FOR_OLD_VERSION=0
 
 ENABLE_KV_ENGINE_META_DIFF=0
+ENABLE_TIFLASH_WRITE_NODE=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -115,6 +116,9 @@ while [ $# -gt 0 ]; do
     --enable-kv-engine-meta-diff)
         ENABLE_KV_ENGINE_META_DIFF=1
         ;;
+    --enable-tiflash-write-node)
+        ENABLE_TIFLASH_WRITE_NODE=1
+        ;;
     *)
         echo "Usage: $0 DOCKER_ID TESTNAME [--keep-tmp-on-error] [--log-path LOG_PATH] [--memory-profile]"
         exit 1
@@ -157,6 +161,7 @@ export TEST_DUR_AFTER_UPGRADE="$UPGRADE_TEST_DURATION"
 export TEST_DUR_AFTER_DOWNGRADE="$UPGRADE_TEST_DURATION"
 export DISABLE_IA_FOR_OLD_VERSION
 export ENABLE_KV_ENGINE_META_DIFF
+export ENABLE_TIFLASH_WRITE_NODE
 
 mkdir -p "$LOG_PATH"/logs "$LOG_PATH"/error-logs
 for i in $(seq -w 1 100000); do
@@ -169,31 +174,10 @@ for i in $(seq -w 1 100000); do
 
     LOG="$LOG_PATH"/logs/random_"$TESTNAME"_"$i"_"$DOCKER_ID".log
     CLUSTER_LOGS="$LOG_PATH"/logs/random_"$TESTNAME"_"$i"_"$DOCKER_ID"_tc
+    mkdir -p "$CLUSTER_LOGS"
+    # Random test get logs file path from env variable "LOG_FILE"
+    export LOG_FILE="$CLUSTER_LOGS"/tikv.log
     /random/random-bin test_random_"$TESTNAME" --nocapture >"$LOG" 2>&1 || true
-    if grep -q 'TEST SUCCEED' "$LOG"; then
-        grep 'TEST SUCCEED' "$LOG"
-        rm "$LOG"
-        rm -rf "$TMPDIR" || true
-    else
-        TIKV_LOG="$TMPDIR"/tikv.log
-        if [ -f "$TIKV_LOG" ]; then
-            grep -E 'CRIT|FATAL|panicked' "$TIKV_LOG" >>"$LOG" || true
-            mkdir -p "$CLUSTER_LOGS"
-            cp "$TMPDIR"/tikv*.log "$CLUSTER_LOGS" || true
-        fi
-
-        # For logs of TiDB cluster components
-        if compgen -G "$TMPDIR/tc*" >/dev/null; then
-            chmod +r "$TMPDIR"/tc*/*.log
-            mkdir -p "$CLUSTER_LOGS"
-            cp "$TMPDIR"/tc*/*.log "$TMPDIR"/tc*/*.toml "$CLUSTER_LOGS" || true
-        fi
-
-        mv "$LOG" "$LOG_PATH"/error-logs/
-        if [ "$KEEP_TMP_ON_ERROR" -ne 1 ]; then
-            rm -rf "$TMPDIR" || true
-        fi
-    fi
 
     if [ "$TESTNAME" = "with_tidb" ] || [ "$TESTNAME" = "upgrade" ]; then
         pkill -9 -f "/tidb-server" || true
@@ -203,5 +187,27 @@ for i in $(seq -w 1 100000); do
         pkill -9 -f "/tiflash/tiflash" || true
         pkill -9 -f "/go-tpc" || true
         pkill -9 -f "minio" || true
+    fi
+
+    sync -d "$LOG"
+    if grep -q 'TEST SUCCEED' "$LOG"; then
+        grep 'TEST SUCCEED' "$LOG"
+        rm "$LOG"
+        rm -rf "$CLUSTER_LOGS" || true
+        rm -rf "$TMPDIR" || true
+    else
+        sync -d "$LOG_FILE"
+        grep -E 'CRIT|FATAL|panicked' "$LOG_FILE" >>"$LOG" || true
+
+        # For logs of TiDB cluster components
+        if compgen -G "$TMPDIR/tc*" >/dev/null; then
+            chmod +r "$TMPDIR"/tc*/*.log
+            cp "$TMPDIR"/tc*/*.log "$TMPDIR"/tc*/*.toml "$CLUSTER_LOGS" || true
+        fi
+
+        mv "$LOG" "$LOG_PATH"/error-logs/
+        if [ "$KEEP_TMP_ON_ERROR" -ne 1 ]; then
+            rm -rf "$TMPDIR" || true
+        fi
     fi
 done
