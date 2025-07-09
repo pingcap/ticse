@@ -652,7 +652,7 @@ impl TidbClusterCore {
         enable_tiflash_write_node: bool,
     ) {
         let start_time = Instant::now_coarse();
-        if tiflash_disaggregated_mode {
+        if tiflash_disaggregated_mode && enable_tiflash_write_node {
             self.tiflash.start_minio().await;
         }
         let pd_endpoints = self.pd.endpoints();
