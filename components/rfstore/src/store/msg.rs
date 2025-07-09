@@ -133,6 +133,7 @@ pub(crate) enum ApplyMsg {
         encryption_key: Option<EncryptionKey>,
     },
     ResumeTxnFile(u64 /* commit index */),
+    TriggerRefreshShardStates,
 }
 
 pub enum StoreMsg {

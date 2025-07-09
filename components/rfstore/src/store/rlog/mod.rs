@@ -31,7 +31,6 @@ pub const TYPE_RESOLVE_LOCK: CustomRaftlogType = 8;
 pub const TYPE_SWITCH_MEM_TABLE: CustomRaftlogType = 9;
 pub const TYPE_TRIGGER_TRIM_OVER_BOUND: CustomRaftlogType = 10;
 pub const TYPE_TXN_FILE_REF: CustomRaftlogType = 12;
-pub const TYPE_TRIGGER_REFRESH_SHARD_STATES: CustomRaftlogType = 13;
 
 const HEADER_SIZE: usize = 2;
 
@@ -300,11 +299,6 @@ impl CustomBuilder {
         let data = txn_file_ref.write_to_bytes().unwrap();
         self.buf.extend_from_slice(&data);
         self.set_type(TYPE_TXN_FILE_REF);
-    }
-
-    pub fn set_trigger_refresh_shard_states(&mut self) {
-        assert_eq!(self.buf.len(), HEADER_SIZE);
-        self.set_type(TYPE_TRIGGER_REFRESH_SHARD_STATES)
     }
 
     pub fn set_type(&mut self, tp: CustomRaftlogType) {

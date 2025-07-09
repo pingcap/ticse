@@ -1784,23 +1784,10 @@ impl<'a> PeerMsgHandler<'a> {
         if !self.peer.is_leader() {
             return;
         }
-        let tag = self.peer.tag();
-        let mut cmd = self.new_raft_cmd_request();
-        let mut custom_builder = CustomBuilder::new();
-        custom_builder.set_trigger_refresh_shard_states();
-        cmd.set_custom_request(custom_builder.build());
-        let cb = Callback::write(Box::new(move |resp| {
-            if resp.response.get_header().has_error() {
-                let err_msg = resp.response.get_header().get_error().get_message();
-                warn!(
-                    "{} failed to trigger refresh shard states: {:?}",
-                    tag, err_msg
-                );
-            } else {
-                info!("{} trigger refresh shard states successfully", tag);
-            }
-        }));
-        self.propose_raft_command(cmd, cb, None);
+        self.ctx
+            .apply_msgs
+            .msgs
+            .push(ApplyMsg::TriggerRefreshShardStates);
     }
 
     fn on_pd_heartbeat_tick(&mut self) {

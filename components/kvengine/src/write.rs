@@ -21,7 +21,6 @@ pub struct WriteBatch {
     properties: HashMap<String, BytesMut>,
     sequence: u64,
     switch_mem_table: bool,
-    trigger_refresh_shard_states: bool,
 }
 
 impl Default for WriteBatch {
@@ -37,7 +36,6 @@ impl Default for WriteBatch {
             properties: HashMap::new(),
             sequence: 0,
             switch_mem_table: false,
-            trigger_refresh_shard_states: false,
         }
     }
 }
@@ -51,7 +49,6 @@ impl WriteBatch {
         self.properties.clear();
         self.sequence = 0;
         self.switch_mem_table = false;
-        self.trigger_refresh_shard_states = false;
     }
 
     #[cfg(test)]
@@ -107,10 +104,6 @@ impl WriteBatch {
 
     pub fn set_switch_mem_table(&mut self) {
         self.switch_mem_table = true;
-    }
-
-    pub fn set_trigger_refresh_shard_states(&mut self) {
-        self.trigger_refresh_shard_states = true;
     }
 
     pub fn num_entries(&self) -> usize {
@@ -270,11 +263,6 @@ impl Engine {
                 mem_tbl.add_unpersisted_props_size(k.len() + v.len());
             }
         }
-        // Trigger refresh shard states for active shard.
-        if wb.trigger_refresh_shard_states && shard.is_active() {
-            need_refresh_shard_states = true;
-        }
-
         if need_refresh_shard_states {
             self.refresh_shard_states(&shard);
         }

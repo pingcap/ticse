@@ -770,9 +770,6 @@ impl Applier {
                 let txn_file_ref = cl.get_txn_file_ref().unwrap();
                 self.exec_txn_file_ref(engine, wb, txn_file_ref);
             }
-            TYPE_TRIGGER_REFRESH_SHARD_STATES => {
-                self.trigger_refresh_shard_states(wb);
-            }
             _ => panic!("unknown custom log type"),
         }
         let writable_mem_tbl_state = ctx.engine.write(wb, cl.get_raw());
@@ -1853,6 +1850,9 @@ impl Applier {
             ApplyMsg::ResumeTxnFile(commit_index) => {
                 self.handle_resume_txn_file(ctx, commit_index);
             }
+            ApplyMsg::TriggerRefreshShardStates => {
+                self.trigger_refresh_shard_states(ctx);
+            }
         }
     }
 
@@ -1897,9 +1897,13 @@ impl Applier {
         }
     }
 
-    fn trigger_refresh_shard_states(&self, wb: &mut kvengine::WriteBatch) {
+    fn trigger_refresh_shard_states(&self, ctx: &mut ApplyContext) {
         info!("{} apply trigger_refresh_shard_states", self.tag());
-        wb.set_trigger_refresh_shard_states();
+        let engine = &ctx.engine;
+        let Some(shard) = engine.get_shard(self.region_id()) else {
+            return;
+        };
+        engine.refresh_shard_states(&shard);
     }
 
     /// Sequence of applying:
