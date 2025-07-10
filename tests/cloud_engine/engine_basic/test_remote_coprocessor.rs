@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use codec::prelude::NumberEncoder;
 use futures::executor::block_on;
 use kvengine::{
-    context::{IaCtx, PrepareType, SnapCtx},
+    context::{new_meta_file_cache, IaCtx, PrepareType, SnapCtx},
     dfs::S3Fs,
     ia::{
         manager::IaManager,
@@ -2419,7 +2419,6 @@ impl<'a> DagTest<'a> {
         let pd = PdWrapper::new_test(1, &security_conf, None);
         let mut cluster = ServerClusterBuilder::new(vec![node_id], |_, conf| {
             conf.dfs = dfs_cfg.clone();
-            conf.enable_inner_key_offset = true;
             conf.security = security_conf.clone();
             conf.rocksdb.writecf.write_buffer_size = ReadableSize(MEM_TABLE_SIZE as u64);
             conf.rocksdb.writecf.block_size = ReadableSize(BLOCK_SIZE as u64);
@@ -2457,6 +2456,7 @@ impl<'a> DagTest<'a> {
             ia_ctx: IaCtx::Disabled,
             prepare_type: PrepareType::All,
             read_columnar: true,
+            meta_file_cache: new_meta_file_cache(1024 * 1024),
         };
         let mem_limiter = MemoryLimiter::new(u64::MAX, None);
 

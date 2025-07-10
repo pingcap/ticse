@@ -37,7 +37,6 @@ use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
 };
 use test_pd_client::PdWrapper;
-use tikv::config::TikvConfig;
 use tikv_util::{info, time::Instant, warn};
 
 use crate::{alloc_node_id_vec, generate_keyspace_key, i_to_tidb_key, i_to_val, i_to_val_opt};
@@ -48,9 +47,7 @@ const KEYSPACE_ID: u32 = 10;
 #[test]
 fn test_txn_file_commands() {
     test_util::init_log_for_test();
-    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, conf: &mut TikvConfig| {
-        conf.enable_inner_key_offset = true;
-    });
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
     let dfs = cluster.get_dfs().unwrap();
 
@@ -320,7 +317,6 @@ fn test_txn_file_basic_impl(
         "cluster_id" => cluster_id);
     let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
         conf.dfs = dfs_config.clone();
-        conf.enable_inner_key_offset = true;
     })
     .pd(pd_wrapper)
     .build();
@@ -460,7 +456,6 @@ fn test_txn_file_split_merge() {
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
         conf.dfs = dfs_config.clone();
-        conf.enable_inner_key_offset = true;
     })
     .pd(pd_wrapper)
     .build();
@@ -678,7 +673,6 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
     info!("test_txn_file_abnormal_process"; "data_count" => data_count, "write_method" => ?write_method, "cluster_id" => cluster_id);
     let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
         conf.dfs = dfs_config.clone();
-        conf.enable_inner_key_offset = true;
     })
     .pd(pd_wrapper)
     .build();
@@ -980,6 +974,56 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
         client.verify_data_with_ref_store();
     }
 
+    // Check txn status
+    {
+        let (muts, txn_muts) = make_mutations("check_txn_status");
+        let start_ts = client.get_ts();
+        client
+            .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
+            .unwrap();
+        let start_ts = start_ts.into_inner();
+        {
+            // primary mismatch.
+            let second_key = muts[1].key.clone();
+            let resp = client
+                .kv_check_txn_status(
+                    &second_key,
+                    start_ts,
+                    start_ts,
+                    start_ts,
+                    false,
+                    false,
+                    false,
+                    use_txn_file,
+                )
+                .unwrap();
+            assert!(resp.has_error());
+            assert!(resp.get_error().has_primary_mismatch());
+        }
+
+        {
+            let resp = client
+                .kv_check_txn_status(
+                    &txn_muts.primary(),
+                    start_ts,
+                    start_ts,
+                    start_ts,
+                    false,
+                    false,
+                    false,
+                    use_txn_file,
+                )
+                .unwrap();
+            assert!(!resp.has_error());
+            assert_eq!(resp.commit_version, 0);
+            assert_eq!(resp.get_lock_info().lock_version, start_ts);
+            assert_eq!(
+                resp.get_lock_info().get_primary_lock(),
+                txn_muts.primary().as_ref()
+            );
+        }
+    }
+
     client.verify_data_with_ref_store();
     cluster.stop();
     oss.shutdown();
@@ -996,7 +1040,6 @@ fn test_txn_file_move_down() {
     info!("test_txn_file_move_down"; "cluster_id" => cluster_id);
     let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
         conf.dfs = dfs_config.clone();
-        conf.enable_inner_key_offset = true;
         conf.kvengine.flush_split_l0 = true;
     })
     .pd(pd_wrapper)
@@ -1065,7 +1108,6 @@ fn test_txn_file_merge() {
 
 fn test_txn_file_merge_impl(ranges: Vec<Range<usize>>) {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, conf| {
-        conf.enable_inner_key_offset = true;
         conf.storage.scheduler_worker_pool_size = 8;
         conf.kvengine.txn_file_worker_pool_size = Some(16);
     });
@@ -1160,7 +1202,6 @@ fn test_commit_primary_region() {
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
         conf.dfs = dfs_config.clone();
-        conf.enable_inner_key_offset = true;
     })
     .pd(pd_wrapper)
     .build();

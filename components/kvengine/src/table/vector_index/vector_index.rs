@@ -5,6 +5,7 @@ use std::{collections::HashSet, ops::Deref, sync::Arc};
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::EncryptionKey;
+use itertools::Itertools;
 use tidb_query_datatype::codec::{
     mysql::{VectorFloat32Encoder, VectorFloat32Ref},
     table::{encode_common_handle_row_key, encode_row_key},
@@ -159,6 +160,14 @@ impl VectorIndex {
 
     pub fn snap_version(&self) -> u64 {
         self.files[0].snap_version()
+    }
+
+    /// The number of vector index files with different snap version.
+    /// The vector index file maybe split into multiple files if the size exceed
+    /// the max file size. We count the number of files with different snap
+    /// version.
+    pub fn files_count(&self) -> usize {
+        self.files.iter().map(|f| f.snap_version()).unique().count()
     }
 
     pub(crate) fn update_extra_columnar_files(&mut self, col_levels: &ColumnarLevels) {
@@ -692,7 +701,12 @@ impl VectorIndexFile {
                     let prev_handle = self.get_handle(prev_key);
                     if prev_handle == handle {
                         let prev_version = versions[prev_key as usize];
-                        debug_assert!(prev_version > version);
+                        debug_assert!(
+                            prev_version > version,
+                            "prev_version: {}, version: {}",
+                            prev_version,
+                            version
+                        );
                         // If there is a newer version need to be read, skip the older version.
                         if prev_version <= start_ts {
                             return false;
@@ -1082,6 +1096,9 @@ pub struct VectorIndexBuildOptions {
     // When the file count of a vector index exceed this value, a new vector index is rebuild to
     // replace the old vector index files.
     pub rebuild_file_count: usize,
+
+    // When the vector index file size exceed this value, a new vector index file will be built.
+    pub max_file_size: usize,
 }
 
 impl Default for VectorIndexBuildOptions {
@@ -1089,6 +1106,7 @@ impl Default for VectorIndexBuildOptions {
         VectorIndexBuildOptions {
             delta_size: 16 * 1024 * 1024,
             rebuild_file_count: 4,
+            max_file_size: 2 * 1024 * 1024 * 1024, // 2GB
         }
     }
 }
@@ -1112,6 +1130,7 @@ pub struct VectorIndexBuilder {
     biggest_int_handle: i64,
     smallest_common_handle: Vec<u8>,
     biggest_common_handle: Vec<u8>,
+    handle_size: usize,
     pub(crate) smallest: Vec<u8>,
     pub(crate) biggest: Vec<u8>,
     pub(crate) meta_offset: u32,
@@ -1138,8 +1157,8 @@ impl VectorIndexBuilder {
             }
             _ => usearch::MetricKind::Cos,
         };
-        let mut header = VectorIndexFileFooter::default();
-        header.magic_number = MAGIC_NUMBER;
+        let mut footer = VectorIndexFileFooter::default();
+        footer.magic_number = MAGIC_NUMBER;
         let index = usearch::Index::new(&opts).map_err(|e| Other(e.to_string()))?;
         Ok(VectorIndexBuilder {
             index,
@@ -1147,7 +1166,7 @@ impl VectorIndexBuilder {
             common_handles: vec![],
             versions: vec![],
             nulls: vec![],
-            footer: header,
+            footer,
             snap_version,
             table_id,
             index_id: index_id as i32,
@@ -1163,6 +1182,7 @@ impl VectorIndexBuilder {
             smallest: vec![],
             biggest: vec![],
             meta_offset: 0,
+            handle_size: 0,
         })
     }
 
@@ -1173,24 +1193,32 @@ impl VectorIndexBuilder {
             .unwrap();
         for i in 0..vec_column.length() {
             let vec_val = vec_column.get_value(i);
+            // NOTE: If the vector column is the new added column with NOT NULL constraint,
+            // the vector value is empty for the existing rows. It's ok to skip these rows.
+            // See `decode_row_columns` in `columnar/reader.rs` for more details.
+            let need_push = vec_val.is_some() && !vec_val.as_ref().unwrap().is_empty();
             if self.is_common_handle {
                 let common_handle = block.handles.get_not_null_value(i);
                 if i == 0 || i == vec_column.length() - 1 {
                     self.update_common_handle(common_handle);
                 }
-                if vec_val.is_some() {
+                if need_push {
                     self.common_handles.push(common_handle.to_vec());
+                    self.handle_size += common_handle.len();
                 }
             } else {
                 let handle = block.handles.get_int_handle_value(i);
                 if i == 0 || i == vec_column.length() - 1 {
                     self.update_int_handle(handle);
                 }
-                if vec_val.is_some() {
+                if need_push {
                     self.int_handles.push(handle);
+                    self.handle_size += 8;
                 }
             }
-            if let Some(vec_val) = vec_val {
+
+            if need_push {
+                let vec_val = vec_val.as_ref().unwrap();
                 let version = block.versions.get_version(i);
                 let is_deleted = block.versions.is_null(i);
                 if is_deleted {
@@ -1234,6 +1262,26 @@ impl VectorIndexBuilder {
 
     fn format_version(&self) -> u32 {
         self.footer.format_ver
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.num_rows as usize
+    }
+
+    /// Estimated the size of the vector index file.
+    pub fn estimated_size(&self) -> usize {
+        let entry_count = self.num_rows as usize;
+        if entry_count == 0 {
+            return 0;
+        }
+        let versions_size = entry_count * 8;
+        // NOTE: `serialized_length` will scan all the items in the index, we should not
+        // call it too frequently.
+        let mut data_size = self.index.serialized_length() + versions_size + self.handle_size;
+        if self.format_version() == FORMAT_VERSION_V2 {
+            data_size += self.nulls.len();
+        }
+        data_size
     }
 
     pub fn build(&mut self) -> Result<Vec<u8>> {
@@ -1496,6 +1544,7 @@ mod tests {
             version_column,
             columns,
             vec![],
+            0,
             vec![],
             StorageClassSpec::default(),
             None,

@@ -521,7 +521,6 @@ fn prepare_cluster(
     init_log_for_test();
     let node_ids = alloc_node_id_vec(3);
     let cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
-        conf.enable_inner_key_offset = true;
         conf.rocksdb.writecf.write_buffer_size = ReadableSize(1024);
         conf.rocksdb.writecf.block_size = ReadableSize(256);
         conf.rocksdb.writecf.target_file_size_base = ReadableSize(2048);
@@ -580,7 +579,7 @@ fn prepare_cluster(
         .interval_dur(Duration::from_millis(500))
         .must_wait(
             || {
-                let Some(shard) = cluster.get_active_shard_by_key(&table_key) else {
+                let Some(shard) = cluster.get_latest_shard_by_key(&table_key) else {
                     return false;
                 };
                 let stats = shard.get_stats();
@@ -601,7 +600,7 @@ fn prepare_cluster(
             },
             || {
                 let stats = cluster
-                    .get_active_shard_by_key(&table_key)
+                    .get_latest_shard_by_key(&table_key)
                     .map(|x| x.get_stats());
                 format!("wait for compacted & async timeout: {:?}", stats)
             },
@@ -620,7 +619,7 @@ fn prepare_cluster(
     info!(
         "shard: {:?}",
         cluster
-            .get_active_shard_by_key(&table_key)
+            .get_latest_shard_by_key(&table_key)
             .map(|x| x.get_stats())
     );
     (cluster, keyspace_id, table_id)

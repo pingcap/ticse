@@ -15,7 +15,7 @@ use dashmap::DashMap;
 use futures::{executor::block_on, future::ok, TryStreamExt};
 use hyper::Body;
 use kvengine::{
-    context::{IaCtx, PrepareType, SnapCtx},
+    context::{new_meta_file_cache, IaCtx, PrepareType, SnapCtx},
     dfs,
     dfs::{FileType, S3Fs},
     ia::{
@@ -72,7 +72,6 @@ fn test_schema_file() {
     test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
-        conf.enable_inner_key_offset = true;
         conf.kvengine
             .columnar_table_build_options
             .max_columnar_table_size = 1024;
@@ -212,7 +211,6 @@ fn test_covert_row_to_columnar_with_ia() {
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_covert_row_to_columnar_with_ia");
 
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
-        conf.enable_inner_key_offset = true;
         conf.kvengine
             .columnar_table_build_options
             .max_columnar_table_size = 1024;
@@ -339,7 +337,6 @@ fn test_sst_and_columnar_with_ia() {
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_sst_and_columnar_with_ia");
 
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
-        conf.enable_inner_key_offset = true;
         conf.kvengine
             .columnar_table_build_options
             .max_columnar_table_size = 1024;
@@ -525,7 +522,6 @@ fn test_get_snapshot_from_leader_by_status_api() {
     let (_temp_dir, mut oss, dfs_config) =
         prepare_dfs("test_get_snapshot_from_leader_by_status_api");
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
-        conf.enable_inner_key_offset = true;
         conf.kvengine
             .columnar_table_build_options
             .max_columnar_table_size = 1024;
@@ -644,6 +640,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
         ia_ctx: IaCtx::Disabled,
         prepare_type: PrepareType::All,
         read_columnar: true,
+        meta_file_cache: new_meta_file_cache(1024 * 1024),
     };
     let mem_limiter = MemoryLimiter::new(u64::MAX, None);
     let snap_access = dfs
@@ -716,7 +713,6 @@ fn test_region_merge_with_columnar() {
     test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
-        conf.enable_inner_key_offset = true;
         conf.kvengine
             .columnar_table_build_options
             .max_columnar_table_size = 1024;
@@ -848,7 +844,6 @@ fn test_columnar_ia_file() {
     // prepare dfs
     let (temp_dir, mut oss, dfs_config) = prepare_dfs("test_columnar_ia_file");
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
-        conf.enable_inner_key_offset = true;
         conf.kvengine
             .columnar_table_build_options
             .max_columnar_table_size = 1024;
@@ -966,6 +961,7 @@ fn test_columnar_ia_file() {
         ia_ctx,
         prepare_type: PrepareType::All,
         read_columnar: true,
+        meta_file_cache: new_meta_file_cache(1024 * 1024),
     };
     let mem_limiter = MemoryLimiter::new(u64::MAX, None);
     let snap_access = runtime
@@ -1007,7 +1003,6 @@ fn test_columnar_scan_with_filter() {
     test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
-        conf.enable_inner_key_offset = true;
         conf.kvengine
             .columnar_table_build_options
             .max_columnar_table_size = 1024;
@@ -1184,6 +1179,7 @@ fn build_columnar_schema_buf(table_id: i64) -> SchemaBuf {
         new_version_column_info(),
         vec![c1, c2],
         vec![],
+        0,
         vec![],
         StorageClassSpec::default(),
         None,

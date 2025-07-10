@@ -87,7 +87,7 @@ pub struct PeerFsm {
     // applying_cnt is increased by raft worker and decreased by apply worker.
     // When we need to change the worker idx, we need to make sure the applying_cnt is zero.
     pub(crate) applying_cnt: Arc<AtomicU64>,
-    ticker: Ticker,
+    pub(crate) ticker: Ticker,
 }
 
 impl PeerFsm {
@@ -338,6 +338,7 @@ impl<'a> PeerMsgHandler<'a> {
                 callback,
             } => self.on_check_leader(shard_ver, callback),
             CasualMessage::ClearColumnar => self.on_clear_columnar(),
+            CasualMessage::TriggerRefreshShardStates => self.on_trigger_refresh_shard_states(),
         }
     }
 
@@ -1777,6 +1778,16 @@ impl<'a> PeerMsgHandler<'a> {
             }
         }));
         self.propose_raft_command(cmd, cb, None);
+    }
+
+    fn on_trigger_refresh_shard_states(&mut self) {
+        if !self.peer.is_leader() {
+            return;
+        }
+        self.ctx
+            .apply_msgs
+            .msgs
+            .push(ApplyMsg::TriggerRefreshShardStates);
     }
 
     fn on_pd_heartbeat_tick(&mut self) {

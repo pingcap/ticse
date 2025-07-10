@@ -110,6 +110,7 @@ pub(crate) const UNIQUE_WORKLOAD_KEYSPACE: u32 = 1; // Keyspace starts from 1.
 
 pub(crate) const COLUMNAR_WORKLOAD_SWITCH_ENV_KEY: &str = "COLUMNAR_WORKLOAD";
 pub(crate) const COLUMNAR_WORKLOAD_KEYSPACE: u32 = 1;
+pub(crate) const ENABLE_TIFLASH_WRITE_NODE_ENV_KEY: &str = "ENABLE_TIFLASH_WRITE_NODE";
 
 pub(crate) const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -349,13 +350,15 @@ pub(crate) fn generate_update_conf_fn<'a>(
         let mut rng = thread_rng();
         conf.dfs = dfs_config.clone();
         conf.dfs.allow_fallback_local = false;
-        conf.enable_inner_key_offset = true;
         conf.server.grpc_compression_type = GrpcCompressionType::Gzip;
         conf.security = security_conf.clone();
 
         conf.coprocessor.region_split_size = REGION_SIZE;
         conf.coprocessor.region_bucket_size = REGION_BUCKET_SIZE;
 
+        // conf.raft_store.raft_base_tick_interval is `50ms`, see `new_test_config`.
+        conf.raft_store.raft_election_timeout_ticks = 20;
+        conf.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(800);
         conf.raft_store.peer_stale_state_check_interval = ReadableDuration::secs(5);
         conf.raft_store.abnormal_leader_missing_duration = ReadableDuration::secs(15);
         conf.raft_store.max_leader_missing_duration = ReadableDuration::secs(25);
@@ -378,12 +381,12 @@ pub(crate) fn generate_update_conf_fn<'a>(
 
         conf.kvengine.compaction_tombs_count = 100;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
-        conf.kvengine.update_inner_key_offset = true;
 
         conf.kvengine.build_columnar = switches.columnar_switch_on;
         conf.kvengine
             .columnar_table_build_options
             .pack_max_row_count = 32;
+        conf.kvengine.vector_index_build_options.max_file_size = 32 * 1024;
         conf.kvengine.columnar_table_build_options.pack_max_size = 32 * 128;
         conf.kvengine.vector_index_build_options.delta_size = 128;
         conf.kvengine.vector_index_build_options.rebuild_file_count = 2;
@@ -446,6 +449,7 @@ pub(crate) fn start_components(
     let start_tidb = {
         let tc = tc.clone();
         let columnar_switch_on = switches.columnar_switch_on;
+        let enable_tiflash_write_node = switches.enable_tiflash_write_node;
         runtime.spawn(async move {
             tc.start_tidb(
                 INITIAL_KEYSPACE_COUNT as u16,
@@ -457,7 +461,8 @@ pub(crate) fn start_components(
                     txn_file_min_mutation_size: Some(TXN_FILE_MIN_SIZE as u64),
                     gc_interval: TIDB_GC_INTERVAL.to_owned(),
                     gc_lifetime: TIDB_GC_LIFETIME.to_owned(),
-                    tiflash_compute_mode: columnar_switch_on,
+                    tiflash_disaggregated_mode: columnar_switch_on,
+                    enable_tiflash_write_node,
                 },
             )
             .await
@@ -466,6 +471,7 @@ pub(crate) fn start_components(
     let start_tiflash = {
         let tc = tc.clone();
         let columnar_switch_on = switches.columnar_switch_on;
+        let enable_tiflash_write_node = switches.enable_tiflash_write_node;
         let dfs_config = dfs_config.clone();
         runtime.spawn(async move {
             tc.start_tiflash(
@@ -473,6 +479,7 @@ pub(crate) fn start_components(
                 &dfs_config,
                 TIFLASH_HEALTHY_TIMEOUT,
                 columnar_switch_on,
+                enable_tiflash_write_node,
             )
             .await
         })
@@ -968,6 +975,7 @@ pub(crate) struct Switches {
     pub vector_common_handle: bool,
     pub enable_kv_engine_meta_diff: bool,
     pub txn_check_backup_ts: bool,
+    pub enable_tiflash_write_node: bool,
 }
 
 impl Switches {
@@ -992,6 +1000,7 @@ impl Switches {
         let txn_check_backup_ts = env_switch_opt("TXN_CHECK_BACKUP_TS", 0);
         let enable_kv_engine_meta_diff = env_switch(ENABLE_KV_ENGINE_META_DIFF_ENV_KEY);
         let ia_table_ratio = env_param("IA_TABLE_RATIO", 0.5);
+        let enable_tiflash_write_node = env_switch(ENABLE_TIFLASH_WRITE_NODE_ENV_KEY);
 
         Self {
             remote_cop_min_block_size,
@@ -1008,6 +1017,7 @@ impl Switches {
             vector_common_handle: rng.gen_bool(0.8),
             enable_kv_engine_meta_diff,
             txn_check_backup_ts,
+            enable_tiflash_write_node,
         }
     }
 }

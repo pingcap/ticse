@@ -114,10 +114,10 @@ impl SnapAccess {
         tag: &str,
         ctx: &SnapCtx,
         change_set: pb::ChangeSet,
-        ignore_lock: bool,
+        write_cf_only: bool,
     ) -> Result<Self> {
         let core = Arc::new(
-            SnapAccessCore::from_change_set(tag, ctx, change_set, vec![], ignore_lock).await?,
+            SnapAccessCore::from_change_set(tag, ctx, change_set, vec![], write_cf_only).await?,
         );
         Ok(Self { core })
     }
@@ -361,9 +361,9 @@ impl SnapAccessCore {
         ctx: &SnapCtx,
         change_set: pb::ChangeSet,
         mem_tbls: Vec<CfTable>,
-        ignore_lock: bool,
+        write_cf_only: bool,
     ) -> Result<Self> {
-        let shard = Shard::from_change_set(tag, ctx, change_set, mem_tbls, ignore_lock).await?;
+        let shard = Shard::from_change_set(tag, ctx, change_set, mem_tbls, write_cf_only).await?;
         Ok(Self::new(&shard))
     }
 
@@ -843,7 +843,7 @@ impl SnapAccessCore {
 
     /// NOTE: `ChangeSet.snapshot.data_sequence` is not set, as it's not able to
     /// get the accurate data sequence of ShardMeta from Shard.
-    fn to_change_set(&self, outer_ranges: &[(Bytes, Bytes)], ignore_locks: bool) -> pb::ChangeSet {
+    fn to_change_set(&self, outer_ranges: &[(Bytes, Bytes)], write_cf_only: bool) -> pb::ChangeSet {
         let mut cs = new_change_set(self.get_tag().id_ver.id, self.get_tag().id_ver.ver);
         cs.set_sequence(self.meta_seq);
 
@@ -870,7 +870,7 @@ impl SnapAccessCore {
         }
         for v in &self.data.l0_tbls {
             count += 1;
-            if ignore_locks {
+            if write_cf_only {
                 if let Some(cf) = v.get_cf(WRITE_CF) {
                     if cf.size() == 0 {
                         continue;
@@ -893,7 +893,7 @@ impl SnapAccessCore {
             snap.mut_blob_creates().push(v.to_blob_create());
         }
         self.data.for_each_level(|cf, lh| {
-            if ignore_locks && cf == LOCK_CF {
+            if write_cf_only && cf != WRITE_CF {
                 return false;
             }
             let mut overlap_ids = HashSet::new();
@@ -966,10 +966,10 @@ impl SnapAccessCore {
     pub fn marshal(
         &self,
         ranges: &[(Bytes, Bytes)],
-        ignore_locks: bool,
+        write_cf_only: bool,
         cache_key: bool,
     ) -> (String, Vec<u8>) {
-        let cs = self.to_change_set(ranges, ignore_locks);
+        let cs = self.to_change_set(ranges, write_cf_only);
         let key = if cache_key {
             let mut ranges_bytes = Vec::new();
             for (start, end) in ranges {
@@ -1401,6 +1401,7 @@ impl SnapAccessCore {
             table_schema.version_column.clone(),
             columns,
             table_schema.pk_col_ids.clone(),
+            table_schema.max_col_id,
             table_schema.vector_indexes.clone(),
             table_schema.get_storage_class_spec().clone(),
             None,
@@ -1987,7 +1988,7 @@ mod tests {
 
     use crate::{
         apply::create_snapshot_tables,
-        context::{IaCtx, PrepareType, SnapCtx},
+        context::{new_meta_file_cache, IaCtx, PrepareType, SnapCtx},
         dfs::{self, Dfs, InMemFs},
         read::MEM_DATA_FORMAT_V1,
         shard::ShardDataBuilder,
@@ -2056,7 +2057,11 @@ mod tests {
             false,
             PrepareType::All,
         );
-        builder.set_schema(cs.get_schema_version(), cs.get_schema_file());
+        builder.set_schema(
+            cs.get_schema_version(),
+            cs.get_restore_version(),
+            cs.get_schema_file(),
+        );
         shard.set_data(builder.build());
         let snap = shard.new_snap_access();
 
@@ -2148,7 +2153,6 @@ mod tests {
             ops in arb_mem_table_ops(10),
             ranges in query_ranges(),
             enable_enc in any::<bool>(),
-            enable_inner_key_off in any::<bool>(),
         ) {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let _enter = runtime.enter();
@@ -2170,7 +2174,7 @@ mod tests {
 
             let (outer_start, outer_end) = ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
             let range = ShardRange::new(&outer_start, &outer_end);
-            let inner_key_off = KEYSPACE_PREFIX_LEN * enable_inner_key_off as usize;
+            let inner_key_off = KEYSPACE_PREFIX_LEN;
             let opt = Arc::new(crate::options::Options::default());
 
             let inner_ranges = ranges.iter().map(|&(start, end)| {
@@ -2222,9 +2226,10 @@ mod tests {
                 ia_ctx: IaCtx::Disabled,
                 prepare_type: PrepareType::All,
                 read_columnar: true,
+                meta_file_cache: new_meta_file_cache(1024),
             };
             let mut snap_pb = kvenginepb::Snapshot::default();
-            snap_pb.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32 * enable_inner_key_off as u32);
+            snap_pb.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);
             let props = snap_pb.mut_properties();
             if let Some(enc_key) = &enc_key {
                 props.mut_keys().push(ENCRYPTION_KEY.to_string());
