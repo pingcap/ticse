@@ -469,7 +469,7 @@ pub const DEFAULT_TIMEOUT_FETCH_WAL: ReadableDuration = ReadableDuration::minute
 pub const DEFAULT_TIMEOUT_SPLIT_REGIONS: ReadableDuration = ReadableDuration::secs(30);
 pub const DEFAULT_TIMEOUT_PD_CONTROL: ReadableDuration = ReadableDuration::secs(10);
 pub const DEFAULT_RESTORE_MAX_RETRY: usize = 30;
-pub const DEFAULT_RESTORE_CONCURRENCY_FACTOR: usize = 32;
+pub const DEFAULT_RESTORE_CONCURRENCY_FACTOR: usize = 8;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
