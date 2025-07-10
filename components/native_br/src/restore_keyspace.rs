@@ -35,6 +35,7 @@ use kvproto::{metapb, metapb::PeerRole, raft_serverpb::MergeState};
 use pd_client::{pd_control::PdControl, PdClient};
 use protobuf::Message;
 use raft::eraftpb;
+use rand::seq::SliceRandom;
 use rfengine::RfEngine;
 use rfenginepb::ClusterBackupMeta;
 use rfstore::store::{
