@@ -282,7 +282,6 @@ impl RaftBatchSystem {
     fn load_peers(&self, ctx: &GlobalContext, store_meta: &mut StoreMeta) -> Result<Vec<PeerFsm>> {
         // Scan region meta to get saved regions.
         let mut local_states = vec![];
-        let mut last_peer_id: u64 = 0;
         let rfengine = &ctx.engines.raft;
         let mut regions_to_peers = rfengine.get_region_peer_map();
         if let Some(black_list) = store_meta.black_list.as_ref() {
@@ -294,7 +293,6 @@ impl RaftBatchSystem {
                 if key[0] != REGION_META_KEY_BYTE {
                     return true;
                 }
-                last_peer_id = peer_id;
                 let mut local_state = RegionLocalState::default();
                 local_state.merge_from_bytes(val).unwrap();
                 if local_state.state != PeerState::Tombstone {
