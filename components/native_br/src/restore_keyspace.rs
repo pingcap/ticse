@@ -367,6 +367,7 @@ pub fn restore_keyspace(
         config.max_retry,
     ));
     let mut restore_bytes = 0;
+    let mut rng = rand::thread_rng();
     // NOTE: must call `bo::on_error` before every "continue".
     loop {
         let mut target_regions = match runtime.block_on(get_target_regions(
@@ -416,8 +417,13 @@ pub fn restore_keyspace(
         );
 
         reporter.report_step(RestoreStep::RestoreSnapshotsToServers);
-        let snapshots = cluster.generate_snapshots(target_shards);
+        let mut snapshots = cluster.generate_snapshots(target_shards);
         let snapshots_count = snapshots.len();
+        // Because we scatter regions then split it to finer region, continous regions
+        // are probably placed to the same store.
+        // So shuffle the sorted snapshots hence our requests can be scattered to
+        // stores.
+        snapshots.shuffle(&mut rng);
         let ret = restore_snapshots(
             &keyspace_tag,
             runtime,
