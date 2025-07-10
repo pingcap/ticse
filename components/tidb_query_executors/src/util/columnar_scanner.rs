@@ -35,7 +35,7 @@ use tidb_query_datatype::{
     EvalType, FieldTypeTp,
 };
 use tikv_util::{buffer_vec::BufferVec, info};
-use tipb::{AnnQueryInfo, TableScan};
+use tipb::{AnnQueryInfo, FtsQueryInfo, TableScan};
 use txn_types::{Key, Lock, TsSet};
 
 pub struct ColumnarScanner {
@@ -308,6 +308,7 @@ fn build_columnar_scanner_internal(
     table_scan: &TableScan,
     start_ts: u64,
     ann_query: Option<&AnnQueryInfo>,
+    fts_query: Option<&FtsQueryInfo>,
 ) -> Result<Option<ColumnarScanner>> {
     let snap = match snap {
         Some(s) => s,
@@ -367,6 +368,12 @@ fn build_columnar_scanner_internal(
     );
     check_locks(&mut lock_iter, start_ts)?;
 
+    let fts_query_info = if fts_query.is_none() {
+        None
+    } else {
+        Some(Arc::new(fts_query.unwrap().clone()))
+    };
+
     if ann_query.is_none() {
         // Not a vector search at all
         let mut executor = tipb::Executor::default();
@@ -380,6 +387,7 @@ fn build_columnar_scanner_internal(
                 Some(&scan_ctx),
                 start_ts,
                 None,
+                fts_query_info,
             )?
             .map(|r| {
                 ColumnarScanner::new(
@@ -427,6 +435,7 @@ fn build_columnar_scanner_internal(
         None,
         start_ts,
         Some(Arc::clone(&ann_query)),
+        fts_query_info,
     )? {
         Some(r) => Ok(Some(ColumnarScanner::new(
             r,
@@ -461,8 +470,15 @@ pub fn build_columnar_scanner(
         .map(|q| q.get_enable_distance_proj())
         .unwrap_or(false);
 
-    let scanner =
-        build_columnar_scanner_internal(snap, key_ranges, table_scan, start_ts, ann_query)?;
+    let fts_query = table_scan
+        .get_used_columnar_indexes()
+        .iter()
+        .find(|idx| idx.has_fts_query_info())
+        .map(|idx| idx.get_fts_query_info());
+
+    let scanner = build_columnar_scanner_internal(
+        snap, key_ranges, table_scan, start_ts, ann_query, fts_query,
+    )?;
 
     // under `distance proj`, an error will be returned if build columnar reader
     // fails, since reading distance does not yet support normal read by rows.

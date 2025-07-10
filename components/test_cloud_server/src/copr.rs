@@ -23,6 +23,30 @@ use tipb::{ColumnInfo, ExecType, Executor, TableScan};
 
 use crate::client::ClusterClient;
 
+// used by full text search test.
+pub const SCORE_SAMPLE_DOCS: &[&str] = &[
+    // 0
+    "machine learning machine learning machine learning",
+    // 1
+    "machine learning algorithms. Machine learning models. Machine learning optimization.",
+    // 2
+    "Machine learning (Machine learning (Machine learning (Machine learning (Machine learning (is used in AI. Machine learning (Machine learning (Machine learning (Machine learning (Machine learning (is used in AI. Machine learning (Machine learning (Machine learning (Machine learning (Machine learning (is used in AI. Machine learning ends.",
+    // 3
+    "Understanding machine learning: basics of learning from machines. Machine learning requires data.",
+    // 4
+    "machine learning",
+    // 5
+    "This 50-word document briefly mentions machine learning once. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. ",
+    // 6
+    "Learning machine learning machine. Learning machine applications.",
+    // 7
+    "Space Tourism: Risks and Opportunities - Private companies like SpaceX and Blue Origin are making suborbital flights accessible, but safety protocols remain a critical concern.",
+    // 8
+    "Sustainable Fashion Trends - Eco-friendly materials like mushroom leather and recycled polyester are reshaping the fashion industry’s environmental impact.",
+    // 9
+    "AI-powered tools are transforming medical imaging analysis. Deep learning algorithms now detect early-stage tumors with 95% accuracy.", /* TODO: Add lines with > 100 words */
+];
+
 impl ClusterClient {
     pub fn simple_cop_request(
         &mut self,
@@ -180,6 +204,10 @@ fn col_val_column(col_info: &ColumnInfo, i: usize) -> Column {
                 }
                 let vec_f32 = VectorFloat32::copy_from_f32(&f32_vals);
                 Column::new(col_info.get_column_id(), Some(vec_f32))
+            }
+            FieldTypeTp::String => {
+                let str_val = SCORE_SAMPLE_DOCS[i].to_string();
+                Column::new(col_info.get_column_id(), Some(str_val.into_bytes()))
             }
             _ => unimplemented!(),
         }

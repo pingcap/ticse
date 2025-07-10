@@ -992,6 +992,33 @@ impl ColumnBuffer {
         }
     }
 
+    /// Remove element at specific index
+    pub(crate) fn remove_idx(&mut self, idx: usize) {
+        debug_assert!(idx < self.length(), "Index {} out of bounds", idx);
+
+        if self.fixed_size > 0 {
+            let start = idx * self.fixed_size;
+            let end = start + self.fixed_size;
+            self.data_buf.drain(start..end);
+        } else {
+            let data_start = self.offsets[idx] as usize;
+            let data_end = self.offsets[idx + 1] as usize;
+            let removed_size = data_end - data_start;
+
+            self.data_buf.drain(data_start..data_end);
+
+            self.offsets.remove(idx + 1);
+            for offset in &mut self.offsets[idx + 1..] {
+                *offset -= removed_size as u32;
+            }
+        }
+
+        // Remove null marker if nullable
+        if self.nullable {
+            self.nulls.remove(idx);
+        }
+    }
+
     pub(crate) fn parse<'a>(&mut self, mut uncompressed_pack: &'a [u8]) -> &'a [u8] {
         let _pack_format = uncompressed_pack.get_u16();
         let _encoding_type = uncompressed_pack.get_u16();
@@ -1317,6 +1344,17 @@ impl Block {
         self.versions.truncate(length);
         for col in &mut self.columns {
             col.truncate(length);
+        }
+    }
+
+    /// Remove element at specific index from all columns
+    pub(crate) fn remove_idx(&mut self, idx: usize) {
+        debug_assert!(idx < self.length(), "Index {} out of bounds", idx);
+
+        self.handles.remove_idx(idx);
+        self.versions.remove_idx(idx);
+        for col in &mut self.columns {
+            col.remove_idx(idx);
         }
     }
 

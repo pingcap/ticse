@@ -21,7 +21,7 @@ use tikv_util::{
     codec::number::{U32_SIZE, U64_SIZE},
     memory::{MemoryLimiter, MemoryLimiterGuard},
 };
-use tipb::{AnnQueryInfo, ColumnInfo};
+use tipb::{AnnQueryInfo, ColumnInfo, FtsQueryInfo};
 use txn_types::Lock;
 
 use crate::{
@@ -35,6 +35,7 @@ use crate::{
             filter::TableScanCtx, ColumnarConcatReader, ColumnarMergeReader, ColumnarMvccReader,
             ColumnarReader, ColumnarRowTableReader, ColumnarTableReader, HANDLE_COL_ID,
         },
+        fts_index::FtsItemsReader,
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::SsTable,
@@ -1418,6 +1419,7 @@ impl SnapAccessCore {
         scan_ctx: Option<&TableScanCtx>,
         read_ts: u64,
         ann_query: Option<Arc<AnnQueryInfo>>,
+        fts_query: Option<Arc<FtsQueryInfo>>,
     ) -> Result<Option<ColumnarMvccReader>> {
         // If vector distance projection is enabled, a virtual distance column is
         // included in the schema (which is what TiDB expects the storage layer to
@@ -1430,6 +1432,33 @@ impl SnapAccessCore {
             .map(|q| q.get_enable_distance_proj())
             .unwrap_or(false);
 
+        // According to the type of fts_query_type, we will decide whether to add fts
+        // column to the schema. For example, When fts_query_type =
+        // FtsQueryTypeWithScore:
+        // 1. schema=[..., fts_col, score_col];
+        // 2. schema=[..., score_col];
+        // In the first case, we do not need to modify the schema; in the second case,
+        // since fts_index is not supported yet, score_col needs to be read to calculate
+        // the score column. When fts_query_type = FtsQueryTypeNoScore, the
+        // schema will contain the fts_col column, so no additional processing is
+        // required in this case.
+        let fts_query_type = fts_query
+            .as_ref()
+            .map(|q| q.get_query_type())
+            .unwrap_or(tipb::FtsQueryType::FtsQueryTypeInvalid);
+
+        let mut add_fts_col = true;
+        if fts_query_type == tipb::FtsQueryType::FtsQueryTypeWithScore {
+            for col_info in columns {
+                if col_info.get_column_id()
+                    == fts_query.as_ref().unwrap().get_columns()[0].get_column_id()
+                {
+                    add_fts_col = false;
+                    break;
+                }
+            }
+        }
+
         let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
             return Ok(None);
         };
@@ -1438,6 +1467,9 @@ impl SnapAccessCore {
 
         let schema_to_read = if has_vector_distance_proj {
             VectorDistanceProjector::generate_inner_schema(&schema, ann_query.as_ref().unwrap())?
+        } else if (fts_query_type == tipb::FtsQueryType::FtsQueryTypeWithScore) && add_fts_col {
+            // add a fts_col to schema
+            FtsItemsReader::generate_inner_schema(&schema, fts_query.as_ref().unwrap())?
         } else {
             schema.clone()
         };
@@ -1480,6 +1512,17 @@ impl SnapAccessCore {
                 merged_reader,
                 schema.clone(),
                 ann_query.unwrap().clone(),
+            )?);
+        }
+
+        // Full text search may or may not require fts_col and score_col,
+        // so these cases will be handled in FtsItemsReader.
+        // TODO: support read by fts index.
+        if fts_query.is_some() {
+            merged_reader = Box::new(FtsItemsReader::new(
+                merged_reader,
+                schema.clone(),
+                fts_query.unwrap().clone(),
             )?);
         }
 
