@@ -282,8 +282,8 @@ pub(crate) fn try_remote_dag_handler(
         .get(snap.get_keyspace_id(), start_ts)?;
     let keyspace_id = snap.get_keyspace_id();
     let lazy_remote_pattern = if let Some(lazy_remote_pattern) = &req_ctx.lazy_remote_pattern {
-        // Dag that extracts lazy remote parttern should be offloaded to remote coprocessor 
-        // based on actual execution cost.
+        // Dag that extracts lazy remote parttern should be offloaded to remote
+        // coprocessor based on actual execution cost.
         if !remote_ctx.should_offload(lazy_remote_pattern) {
             return None;
         }
