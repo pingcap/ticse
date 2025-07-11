@@ -6,11 +6,12 @@
 #![feature(vec_into_raw_parts)]
 #![feature(let_chains)]
 
+#![feature(alloc_error_hook)]
 #[cfg(test)]
 extern crate test;
 
 use std::{
-    cmp,
+    alloc, cmp,
     collections::{
         hash_map::Entry,
         vec_deque::{Iter, VecDeque},
@@ -40,20 +41,23 @@ use crate::sys::thread::StdThreadBuildWrapper;
 
 #[macro_use]
 pub mod log;
-pub mod backoff;
 pub mod buffer_vec;
 pub mod codec;
 pub mod config;
 pub mod future;
 #[macro_use]
 pub mod macros;
+pub mod backoff;
 pub mod callback;
 pub mod deadline;
+pub mod errors;
+pub mod http;
 pub mod keybuilder;
 pub mod logger;
 pub mod lru;
 pub mod math;
 pub mod memory;
+pub mod merge_range;
 pub mod metrics;
 pub mod mpsc;
 pub mod quota_limiter;
@@ -80,10 +84,49 @@ pub fn set_panic_when_unexpected_key_or_data(flag: bool) {
     PANIC_WHEN_UNEXPECTED_KEY_OR_DATA.store(flag, Ordering::SeqCst);
 }
 
+const PANIC_MARK_DFS_WORKER_FILE: &str = "panic_mark_dfs_worker_file";
+
+static SKIP_DFS_WORKER_ON_PANIC: AtomicBool = AtomicBool::new(true);
+
+pub fn set_skip_dfs_worker_on_panic() {
+    SKIP_DFS_WORKER_ON_PANIC.store(true, Ordering::SeqCst);
+}
+
+pub fn unset_skip_dfs_worker_on_panic() {
+    SKIP_DFS_WORKER_ON_PANIC.store(false, Ordering::SeqCst);
+}
+
+fn skip_dfs_worker_on_panic() -> bool {
+    SKIP_DFS_WORKER_ON_PANIC.load(Ordering::SeqCst)
+}
+
+pub const DFS_WORKER_THREAD_NAME: &str = "dfs_worker";
+fn is_dfs_worker_thread(name: &str) -> bool {
+    name == DFS_WORKER_THREAD_NAME
+}
+
+fn panic_mark_dfs_worker_file_path<P: AsRef<Path>>(data_dir: P) -> PathBuf {
+    data_dir.as_ref().join(PANIC_MARK_DFS_WORKER_FILE)
+}
+
+pub fn create_panic_mark_dfs_worker_file<P: AsRef<Path>>(data_dir: P) {
+    let file = panic_mark_dfs_worker_file_path(data_dir);
+    File::create(file).unwrap();
+}
+
+pub fn panic_mark_dfs_worker_file_exists<P: AsRef<Path>>(data_dir: P) -> bool {
+    let path = panic_mark_dfs_worker_file_path(data_dir);
+    file_exists(path)
+}
+
 static PANIC_MARK: AtomicBool = AtomicBool::new(false);
 
 pub fn set_panic_mark() {
     PANIC_MARK.store(true, Ordering::SeqCst);
+}
+
+pub fn unset_panic_mark() {
+    PANIC_MARK.store(false, Ordering::SeqCst);
 }
 
 pub fn panic_mark_is_on() -> bool {
@@ -116,12 +159,44 @@ thread_local! {
     static CURRENT_REGION: std::cell::Cell<u64> = std::cell::Cell::new(0);
 }
 
+task_local! {
+    static TASK_CURRENT_REGION: std::cell::Cell<u64>;
+}
+
 pub fn set_current_region(region_id: u64) {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let try_ok = TASK_CURRENT_REGION.try_with(|c| c.set(region_id)).is_ok();
+        debug_assert!(try_ok);
+    } else {
+        CURRENT_REGION.with(|c| c.set(region_id))
+    }
+}
+
+pub fn set_current_region_thread_local(region_id: u64) {
     CURRENT_REGION.with(|c| c.set(region_id))
 }
 
+pub async fn init_task_local<F: Future>(f: F) -> F::Output {
+    TASK_CURRENT_REGION
+        .scope(std::cell::Cell::<u64>::new(0), f)
+        .await
+}
+
+pub fn init_task_local_sync<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    TASK_CURRENT_REGION.sync_scope(std::cell::Cell::<u64>::new(0), f)
+}
+
 pub fn get_current_region() -> u64 {
-    CURRENT_REGION.with(|c| c.get())
+    if tokio::runtime::Handle::try_current().is_ok() {
+        TASK_CURRENT_REGION
+            .try_with(|c| c.get())
+            .unwrap_or_default()
+    } else {
+        CURRENT_REGION.with(|c| c.get())
+    }
 }
 
 pub const PANIC_REGION_FILE_PREFIX: &str = "panic_region_";
@@ -147,24 +222,8 @@ pub fn create_panic_region_file<P: AsRef<Path>>(data_dir: P, region_id: u64) {
 pub fn get_panic_region_count<P: AsRef<Path>>(file_path: P) -> u64 {
     let data = fs::read(file_path).unwrap_or_default();
     let str = String::from_utf8_lossy(&data);
+    let str = str.trim_end_matches('\n');
     str.parse::<u64>().unwrap_or_default()
-}
-
-task_local! {
-    static TASK_CURRENT_REGION: std::cell::Cell<u64>;
-}
-
-pub async fn init_task_local<F: Future>(f: F) -> F::Output {
-    TASK_CURRENT_REGION
-        .scope(std::cell::Cell::<u64>::new(0), f)
-        .await
-}
-
-pub fn init_task_local_sync<F, R>(f: F) -> R
-where
-    F: FnOnce() -> R,
-{
-    TASK_CURRENT_REGION.sync_scope(std::cell::Cell::<u64>::new(0), f)
 }
 
 pub const NO_LIMIT: u64 = u64::MAX;
@@ -421,6 +480,20 @@ where
     }
 }
 
+impl<L, R> PartialEq for Either<L, R>
+where
+    L: PartialEq,
+    R: PartialEq,
+{
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Either::Left(l), Either::Left(r)) => l == r,
+            (Either::Right(l), Either::Right(r)) => l == r,
+            _ => false,
+        }
+    }
+}
+
 /// A simple ring queue with fixed capacity.
 pub struct RingQueue<T> {
     buf: VecDeque<T>,
@@ -547,7 +620,7 @@ pub fn set_panic_hook(panic_abort: bool, data_dir: &str) {
                 None => "Box<Any>",
             },
         };
-
+        let current_region = get_current_region();
         let thread = thread::current();
         let name = thread.name().unwrap_or("<unnamed>");
         let loc = info
@@ -556,6 +629,7 @@ pub fn set_panic_hook(panic_abort: bool, data_dir: &str) {
         let bt = backtrace::Backtrace::new();
         crit!("{}", msg;
             "thread_name" => name,
+            "current_region" => current_region,
             "location" => loc.unwrap_or_else(|| "<unknown>".to_owned()),
             "backtrace" => format_args!("{:?}", bt),
         );
@@ -582,6 +656,13 @@ pub fn set_panic_hook(panic_abort: bool, data_dir: &str) {
         if panic_mark_is_on() {
             create_panic_mark_file(data_dir.clone());
         }
+        if current_region > 0 {
+            create_panic_region_file(data_dir.as_str(), current_region);
+        }
+        if is_dfs_worker_thread(name) && skip_dfs_worker_on_panic() {
+            // If the panic is caused by dfs_worker, create panic file.
+            create_panic_mark_dfs_worker_file(data_dir.as_str());
+        }
 
         if panic_abort {
             process::abort();
@@ -594,7 +675,10 @@ pub fn set_panic_hook(panic_abort: bool, data_dir: &str) {
                 libc::_exit(1);
             }
         }
-    }))
+    }));
+    alloc::set_alloc_error_hook(|layout| {
+        panic!("memory allocation of {} bytes failed", layout.size());
+    })
 }
 
 /// Checks environment variables that affect TiKV.
@@ -745,6 +829,29 @@ mod tests {
             .unwrap();
         create_panic_mark_file(dir.path());
         assert!(panic_mark_file_exists(dir.path()));
+    }
+
+    #[test]
+    fn test_panic_mark_dfs_worker_file_path() {
+        let dir = Builder::new()
+            .prefix("test_panic_mark_dfs_worker_file_path")
+            .tempdir()
+            .unwrap();
+        let panic_mark_dfs_worker_file = panic_mark_dfs_worker_file_path(dir.path());
+        assert_eq!(
+            panic_mark_dfs_worker_file,
+            dir.path().join(PANIC_MARK_DFS_WORKER_FILE)
+        )
+    }
+
+    #[test]
+    fn test_panic_mark_dfs_worker_file_exists() {
+        let dir = Builder::new()
+            .prefix("test_panic_mark_dfs_worker_file_exists")
+            .tempdir()
+            .unwrap();
+        create_panic_mark_dfs_worker_file(dir.path());
+        assert!(panic_mark_dfs_worker_file_exists(dir.path()));
     }
 
     #[test]
