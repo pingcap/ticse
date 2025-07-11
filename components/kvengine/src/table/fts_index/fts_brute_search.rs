@@ -108,7 +108,7 @@ impl FtsItemsReader {
         fts_query_info: Arc<FtsQueryInfo>,
     ) -> Result<Self> {
         if fts_query_info.get_query_type() == tipb::FtsQueryType::FtsQueryTypeInvalid {
-            return Err(Error::Other(format!("unsupport full text search type.")));
+            return Err(Error::Other("unsupport full text search type.".to_string()));
         }
 
         let col_id = fts_query_info.get_columns()[0].get_column_id();
@@ -120,9 +120,8 @@ impl FtsItemsReader {
         if (fts_query_info.get_query_type() == tipb::FtsQueryType::FtsQueryTypeNoScore)
             && fts_col_idx.is_none()
         {
-            return Err(Error::Other(format!(
-                "the type of full text search is FtsQueryTypeNoScore but the schema does not contain the fts column."
-            )));
+            return Err(Error::Other(
+                "the type of full text search is FtsQueryTypeNoScore but the schema does not contain the fts column.".to_string()));
         }
 
         Ok(Self {
@@ -155,15 +154,15 @@ impl FtsItemsReader {
         };
 
         let mut brute_searcher = BruteScoredSearcher::new(
-            &self.fts_query_info.get_query_tokenizer().to_string(),
-            &self.fts_query_info.get_query_text().to_string(),
+            self.fts_query_info.get_query_tokenizer(),
+            self.fts_query_info.get_query_text(),
         )
         .map_err(|e| Error::Other(e.to_string()))?;
 
         // add the fts data to brute_searcher.
         for row in 0..total_read_row {
             if let Some(fts_data) = fts_col.get_value(row) {
-                let fts_text = String::from_utf8_lossy(&fts_data);
+                let fts_text = String::from_utf8_lossy(fts_data);
                 brute_searcher.add_document(&fts_text);
             } else {
                 brute_searcher.add_null();
@@ -217,14 +216,14 @@ impl FtsItemsReader {
         let fts_col = &block.columns[self.fts_col_idx.unwrap()];
 
         let mut brute_searcher = BruteScoredSearcher::new(
-            &self.fts_query_info.get_query_tokenizer().to_string(),
-            &self.fts_query_info.get_query_text().to_string(),
+            self.fts_query_info.get_query_tokenizer(),
+            self.fts_query_info.get_query_text(),
         )
         .map_err(|e| Error::Other(e.to_string()))?;
 
         for row in 0..total_read_row {
             if let Some(fts_data) = fts_col.get_value(row) {
-                let fts_text = String::from_utf8_lossy(&fts_data);
+                let fts_text = String::from_utf8_lossy(fts_data);
                 brute_searcher.add_document(&fts_text);
             } else {
                 brute_searcher.add_null();

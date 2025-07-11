@@ -368,11 +368,7 @@ fn build_columnar_scanner_internal(
     );
     check_locks(&mut lock_iter, start_ts)?;
 
-    let fts_query_info = if fts_query.is_none() {
-        None
-    } else {
-        Some(Arc::new(fts_query.unwrap().clone()))
-    };
+    let fts_query_info = fts_query.map(|q| Arc::new(q.clone()));
 
     if ann_query.is_none() {
         // Not a vector search at all
