@@ -6,7 +6,7 @@ use crate::Event;
 
 #[async_trait::async_trait]
 pub trait Publisher: Send + Sync {
-    async fn publish(&self, event: Event);
+    fn publish(&self, event: Event);
 }
 
 #[derive(Debug, Clone)]
@@ -22,7 +22,7 @@ impl EventPublisher {
 
 #[async_trait::async_trait]
 impl Publisher for EventPublisher {
-    async fn publish(&self, event: Event) {
+    fn publish(&self, event: Event) {
         let _ = self.sender.send(event);
     }
 }

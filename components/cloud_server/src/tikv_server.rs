@@ -32,6 +32,7 @@ use engine_traits::{KvEngine, RaftEngine, CF_DEFAULT, CF_WRITE};
 use file_system::{
     BytesFetcher, IoRateLimitMode, IoRateLimiter, MetricsManager as IoMetricsManager,
 };
+use flow_controller::{EventHub, EventPublisher, ReadLimiter, ReadSubscriber, UsageStats};
 use fs2::FileExt;
 use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
@@ -142,6 +143,7 @@ pub struct TikvServer {
     io_rate_limiter: Arc<IoRateLimiter>,
     overload_protector: OverloadProtector,
     flow_controller: Arc<FlowController>,
+    event_hub: EventHub,
 }
 
 struct TikvEngines {
@@ -307,6 +309,7 @@ impl TikvServer {
             config.quota.max_delay_duration,
             config.quota.enable_auto_tune,
         ));
+        let event_hub = Self::init_event_hub(&config);
         let mut overload_protector_worker = OverloadProtectorWorker::new(config.overload.clone());
         let overload_protector = overload_protector_worker.get_protector();
         std::thread::spawn(move || {
@@ -336,6 +339,7 @@ impl TikvServer {
             io_rate_limiter,
             overload_protector,
             flow_controller: Arc::new(flow_controller),
+            event_hub,
         }
     }
 
@@ -719,6 +723,7 @@ impl TikvServer {
             self.config.kvengine.remote_coprocessor_min_blocks_size,
             self.config.kvengine.remote_coprocessor_num_ranges,
         );
+        copr.set_event_hub(self.event_hub.clone());
         // Create server
         let server = Server::new(
             node.id(),
@@ -1336,6 +1341,28 @@ impl TikvServer {
         ));
         let flow_controller = FlowController::Cloud(limiter.clone());
         (flow_controller, limiter)
+    }
+
+    fn init_event_hub(_config: &TikvConfig) -> EventHub {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut total_quota = UsageStats::default();
+        let window_secs = 60u64;
+        total_quota.cpu_time_ms =
+            (SysQuota::cpu_cores_quota().max(1.0) * 300.0) as u32 * window_secs as u32;
+        total_quota.read_bytes = 100 * 1024 * 1024 * window_secs;
+        let mut event_hub = EventHub::new(
+            Arc::new(EventPublisher::new(sender)),
+            total_quota,
+            Duration::from_secs(window_secs),
+        );
+        let read_subscriber = Arc::new(ReadSubscriber::new());
+        let read_limiter = ReadLimiter::new(
+            read_subscriber.clone(),
+            Duration::from_secs(window_secs * 3),
+        );
+        event_hub.set_read_limiter(read_limiter);
+        tokio::spawn(event_hub.clone().run(receiver));
+        event_hub
     }
 }
 

@@ -2,13 +2,13 @@
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResourceType {
-    CPU,
+    Cpu,
     Memory,
     Disk,
     Network,
     Read,
     Write,
-    PendingCompactionWAL,
+    PendingCompactionWal,
     MemTable,
     L0Table,
 }
@@ -16,14 +16,14 @@ pub enum ResourceType {
 #[derive(Debug, Clone, Copy)]
 pub enum Resource {
     // Physical
-    CPU { cpu_time_ms: u64 },
+    Cpu { cpu_time_ms: u32 },
     Memory { used_bytes: u64 },
     Disk { used_bytes: u64 },
     Network { used_bytes: u64 },
     // Logical
-    Read { bytes: u64, cpu_time_ms: u64 },
+    Read { bytes: u64, cpu_time_ms: u32 },
     Write { bytes: u64 },
-    PendingCompactionWAL { count: u64 },
+    PendingCompactionWal { count: u64 },
     MemTable { bytes: u64 },
     L0Table { bytes: u64 },
 }
@@ -31,13 +31,13 @@ pub enum Resource {
 impl Resource {
     pub(crate) fn resource_type(&self) -> ResourceType {
         match self {
-            Resource::CPU { .. } => ResourceType::CPU,
+            Resource::Cpu { .. } => ResourceType::Cpu,
             Resource::Memory { .. } => ResourceType::Memory,
             Resource::Disk { .. } => ResourceType::Disk,
             Resource::Network { .. } => ResourceType::Network,
             Resource::Read { .. } => ResourceType::Read,
             Resource::Write { .. } => ResourceType::Write,
-            Resource::PendingCompactionWAL { .. } => ResourceType::PendingCompactionWAL,
+            Resource::PendingCompactionWal { .. } => ResourceType::PendingCompactionWal,
             Resource::MemTable { .. } => ResourceType::MemTable,
             Resource::L0Table { .. } => ResourceType::L0Table,
         }

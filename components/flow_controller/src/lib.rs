@@ -7,8 +7,9 @@ mod publisher;
 mod stats;
 mod subscriber;
 
-use event::{Event, Resource, ResourceType, Scope, Severity};
-use hub::{EventHub, Hub};
-use publisher::{EventPublisher, Publisher};
-use stats::{GlobalLiteStats, GlobalStats, KeyspaceStats, RegionStats, UsageStats};
-use subscriber::{ReadLimiterSubscriber, Subscriber, WriteLimiterSubscriber};
+pub use event::{Event, Resource, ResourceType, Scope, Severity};
+pub use hub::{EventHub, Hub};
+pub use limiter::{KeyspaceReadLimiter, ReadLimiter};
+pub use publisher::{EventPublisher, Publisher};
+pub use stats::{GlobalStats, KeyspaceStats, RegionStats, UsageStats};
+pub use subscriber::{ReadSubscriber, Subscriber, WriteSubscriber};

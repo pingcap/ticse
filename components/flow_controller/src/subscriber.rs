@@ -1,120 +1,85 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
 };
 
-use crate::{
-    limiter::{LeakyBucket, Limiter, SlidingWindow, TokenBucket},
-    stats::{GlobalLiteStats, GlobalStats, RegionStats, UsageStats},
-    Event, Resource, Scope,
-};
+use tokio::sync::RwLock;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Action {
-    None,
-    ScaleOut,
-    Throttle,
-    Reject,
-}
+use crate::{Event, Resource, Scope, UsageStats};
 
 #[async_trait::async_trait]
 pub trait Subscriber: Send + Sync {
-    fn name(&self) -> String;
     async fn on_event(&self, event: &Event);
 }
 
-pub const WRITE: &'static str = "write";
-
-pub struct WriteLimiterSubscriber {
-    pub name: String,
-    pub stats: Arc<Mutex<GlobalLiteStats>>,
-    pub global_limiter: Arc<Mutex<dyn Limiter>>,
-    pub keyspace_limiters: Mutex<HashMap<u32, Box<dyn Limiter>>>,
-    pub region_limiters: Mutex<HashMap<u64, Box<dyn Limiter>>>,
+#[derive(Clone)]
+pub struct WriteSubscriber {
+    pub keyspace_quotas: Arc<RwLock<HashMap<u32, UsageStats>>>,
 }
 
-impl WriteLimiterSubscriber {
+impl WriteSubscriber {
     pub fn new() -> Self {
         Self {
-            stats: Arc::new(Mutex::new(GlobalLiteStats::default())),
-            name: WRITE.to_string(),
-            global_limiter: Arc::new(Mutex::new(LeakyBucket::new(5000, 1000.0))),
-            keyspace_limiters: Mutex::new(HashMap::new()),
-            region_limiters: Mutex::new(HashMap::new()),
+            keyspace_quotas: Arc::new(RwLock::new(HashMap::new())),
         }
     }
+}
 
-    pub fn get(&self, keyspace_id: u32) -> UsageStats {
-        let mut stats = self.stats.lock().unwrap();
-        stats.keyspaces.entry(keyspace_id).or_default().usage
+impl Default for WriteSubscriber {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 #[async_trait::async_trait]
-impl Subscriber for WriteLimiterSubscriber {
-    fn name(&self) -> String {
-        self.name.clone()
-    }
-    async fn on_event(&self, event: &Event) {
-        if let Scope::Region {
-            keyspace_id,
-            region_id,
-        } = event.scope
-        {
-            let mut usage_stats = UsageStats::default();
-            match event.resource {
-                Resource::Write { bytes } => {}
-                Resource::MemTable { bytes } => {
-                    usage_stats.mem_table_bytes = bytes;
-                }
-                Resource::L0Table { bytes } => {
-                    usage_stats.l0_table_bytes = bytes;
-                }
-                _ => {}
-            }
+impl Subscriber for WriteSubscriber {
+    async fn on_event(&self, _event: &Event) {}
+}
 
-            let mut stats = self.stats.lock().unwrap();
-        }
+#[derive(Clone)]
+pub struct ReadSubscriber {
+    pub keyspace_quotas: Arc<Mutex<HashMap<u32, UsageStats>>>,
+}
+
+impl Default for ReadSubscriber {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-const READ: &'static str = "read";
-
-pub struct ReadLimiterSubscriber {
-    pub name: String,
-    pub global_limiter: Arc<Mutex<dyn Limiter>>,
-    pub keyspace_limiters: Mutex<HashMap<u32, Box<dyn Limiter>>>,
-    pub region_limiters: Mutex<HashMap<u64, Box<dyn Limiter>>>,
-}
-
-impl ReadLimiterSubscriber {
+impl ReadSubscriber {
     pub fn new() -> Self {
         Self {
-            name: READ.to_string(),
-            global_limiter: Arc::new(Mutex::new(LeakyBucket::new(5000, 1000.0))),
-            keyspace_limiters: Mutex::new(HashMap::new()),
-            region_limiters: Mutex::new(HashMap::new()),
+            keyspace_quotas: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn take(&self, keyspace_id: u32) -> Option<UsageStats> {
+        let mut keyspace_quotas = self.keyspace_quotas.lock().unwrap();
+        keyspace_quotas.remove(&keyspace_id)
     }
 }
 
 #[async_trait::async_trait]
-impl Subscriber for ReadLimiterSubscriber {
-    fn name(&self) -> String {
-        self.name.clone()
-    }
+impl Subscriber for ReadSubscriber {
     async fn on_event(&self, event: &Event) {
-        if let Scope::Region {
-            keyspace_id,
-            region_id,
-        } = event.scope
-        {
-            match event.resource {
-                Resource::Read { bytes, .. } => {}
-                _ => {}
+        if let Scope::Keyspace { keyspace_id } = event.scope {
+            if let Resource::Read { bytes, cpu_time_ms } = event.resource {
+                let mut keyspace_quotas = self.keyspace_quotas.lock().unwrap();
+                keyspace_quotas
+                    .entry(keyspace_id)
+                    .and_modify(|usage_stats| {
+                        usage_stats.read_cpu_time_ms = cpu_time_ms;
+                        usage_stats.read_bytes = bytes;
+                    })
+                    .or_insert_with(|| {
+                        let mut usage_stats = UsageStats::default();
+                        usage_stats.read_cpu_time_ms = cpu_time_ms;
+                        usage_stats.read_bytes = bytes;
+                        usage_stats
+                    });
             }
         }
     }

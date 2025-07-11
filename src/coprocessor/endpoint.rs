@@ -19,6 +19,9 @@ use api_version::{dispatch_api_version, KvFormat};
 use async_stream::try_stream;
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::PerfLevel;
+use flow_controller::{
+    Event, EventHub, Hub, KeyspaceReadLimiter, Publisher, ReadLimiter, Resource, Scope, Severity,
+};
 use futures::{channel::mpsc, prelude::*};
 use futures_util::future::try_join_all;
 use kvengine::{
@@ -115,6 +118,10 @@ pub struct Endpoint<E: Engine> {
     pub overload_protector: Option<OverloadProtector>,
 
     security_mgr: Arc<SecurityManager>,
+
+    pub event_publisher: Option<Arc<dyn Publisher>>,
+    pub event_hub: Option<EventHub>,
+    pub read_limiter: Option<ReadLimiter>,
 }
 
 impl<E: Engine> tikv_util::AssertSend for Endpoint<E> {}
@@ -157,6 +164,9 @@ impl<E: Engine> Endpoint<E> {
             remote_pool: None,
             overload_protector,
             security_mgr,
+            event_publisher: None,
+            event_hub: None,
+            read_limiter: None,
         }
     }
 
@@ -189,6 +199,12 @@ impl<E: Engine> Endpoint<E> {
             pool.handle().clone(),
         );
         self.remote_pool = Some(pool);
+    }
+
+    pub fn set_event_hub(&mut self, mut event_hub: EventHub) {
+        self.event_publisher = Some(event_hub.publisher());
+        self.read_limiter = event_hub.get_read_limiter();
+        self.event_hub = Some(event_hub);
     }
 
     fn check_memory_locks(
@@ -327,6 +343,9 @@ impl<E: Engine> Endpoint<E> {
                     if let Some(handler) =
                         try_remote_dag_handler(snap.get_kvengine_snap(), &dag, req_ctx, remote_ctx)
                     {
+                        with_tls_tracker(|tracker| {
+                            tracker.req_info.is_remote = true;
+                        });
                         return Ok(handler);
                     }
                     let data_version = snap.ext().get_data_version();
@@ -511,6 +530,8 @@ impl<E: Engine> Endpoint<E> {
         mut tracker: Box<Tracker<E>>,
         handler_builder: RequestHandlerBuilder<E::Snap>,
         remote_ctx: Option<RemoteContext>,
+        event_publisher: Option<Arc<dyn Publisher>>,
+        keyspace_read_limiter: Option<KeyspaceReadLimiter>,
     ) -> Result<MemoryTraceGuard<coppb::Response>> {
         // When this function is being executed, it may be queued for a long time, so
         // that deadline may exceed.
@@ -555,6 +576,20 @@ impl<E: Engine> Endpoint<E> {
         } else {
             handler_builder(snapshot, &tracker.req_ctx)?
         };
+        let (mut request_type, mut is_remote) = (RequestType::Unknown, false);
+        with_tls_tracker(|tracker| {
+            request_type = tracker.req_info.request_type;
+            is_remote = tracker.req_info.is_remote;
+        });
+        if let Some(keyspace_read_limiter) = &keyspace_read_limiter
+            && !is_remote
+            && matches!(request_type, RequestType::CoprocessorDag)
+        {
+            let dur = keyspace_read_limiter.wait_time();
+            if !dur.is_zero() {
+                tokio::time::sleep(dur).await;
+            }
+        }
 
         tracker.on_begin_all_items();
 
@@ -598,6 +633,28 @@ impl<E: Engine> Endpoint<E> {
             resp.set_exec_details_v2(exec_details_v2);
         }
         resp.set_latest_buckets_version(buckets_version);
+        if let Some(event_publisher) = &event_publisher
+            && !is_remote
+            && matches!(request_type, RequestType::CoprocessorDag)
+        {
+            let exec_details = resp.get_exec_details_v2();
+            let process_wall_time_ms =
+                exec_details.get_time_detail().get_process_wall_time_ms() as u32;
+            event_publisher.publish(Event {
+                resource: Resource::Read {
+                    bytes: processed_size as u64,
+                    cpu_time_ms: process_wall_time_ms,
+                },
+                scope: Scope::Region {
+                    keyspace_id: tracker.req_ctx.context.keyspace_id,
+                    region_id: tracker.req_ctx.context.region_id,
+                },
+                severity: Severity::Normal,
+            });
+            if let Some(keyspace_read_limiter) = &keyspace_read_limiter {
+                keyspace_read_limiter.consume(process_wall_time_ms as usize, processed_size)
+            }
+        }
         Ok(resp)
     }
 
@@ -611,6 +668,7 @@ impl<E: Engine> Endpoint<E> {
         handler_builder: RequestHandlerBuilder<E::Snap>,
     ) -> impl Future<Output = Result<MemoryTraceGuard<coppb::Response>>> {
         let priority = req_ctx.context.get_priority();
+        let keyspace_id = req_ctx.context.keyspace_id;
         let task_id = req_ctx.build_task_id();
         let key_ranges = req_ctx
             .ranges
@@ -624,6 +682,12 @@ impl<E: Engine> Endpoint<E> {
         let tracker = Box::new(Tracker::new(req_ctx, self.slow_log_threshold));
 
         let remote_ctx = self.remote_ctx.clone();
+        let event_publisher = self.event_publisher.clone();
+        let keyspace_read_limiter = if let Some(read_limiter) = &self.read_limiter {
+            read_limiter.get_limiter(keyspace_id)
+        } else {
+            None
+        };
         let res = self
             .read_pool
             .spawn_handle(
@@ -632,6 +696,8 @@ impl<E: Engine> Endpoint<E> {
                     tracker,
                     handler_builder,
                     remote_ctx,
+                    event_publisher,
+                    keyspace_read_limiter,
                 )
                 .in_resource_metering_tag(resource_tag),
                 priority,
