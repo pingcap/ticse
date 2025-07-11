@@ -821,32 +821,35 @@ impl CloudColumnarReader {
                 .ok_or(crate::Error::Other(
                     "construct schema from columns failed".to_string(),
                 ))?;
-            snap_access
-                .new_vector_index_reader(
-                    table_id,
-                    index_id,
-                    col_id,
-                    target.as_ref().data(),
-                    top_k as usize,
-                    schema,
-                    start_ts,
-                    None, // Pass None to disable filter by handle range.
-                    None,
-                    Arc::clone(&ann_query),
-                )
-                .or_else(|_| {
-                    warn!("no vector index reader available, use columnar reader instead");
-                    snap_access.new_columnar_mvcc_reader(
+
+            let vector_reader_result = snap_access.new_vector_index_reader(
+                table_id,
+                index_id,
+                col_id,
+                target.as_ref().data(),
+                top_k as usize,
+                schema,
+                start_ts,
+                None, // Pass None to disable filter by handle range.
+                None,
+                Arc::clone(&ann_query),
+            )?;
+            if let Some(reader) = vector_reader_result {
+                reader
+            } else {
+                warn!("no vector index reader available, use columnar reader instead");
+                snap_access
+                    .new_columnar_mvcc_reader(
                         table_id,
                         columns,
                         Some(scan_ctx),
                         start_ts,
                         Some(Arc::clone(&ann_query)),
-                    )
-                })?
-                .ok_or(crate::Error::Other(
-                    "no vector index reader available".to_string(),
-                ))?
+                    )?
+                    .ok_or(crate::Error::Other(
+                        "no vector index reader available after fallback".to_string(),
+                    ))?
+            }
         } else {
             snap_access
                 .new_columnar_mvcc_reader(table_id, columns, Some(scan_ctx), start_ts, None)?
