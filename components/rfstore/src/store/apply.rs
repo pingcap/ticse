@@ -2411,6 +2411,12 @@ impl ApplyContext {
         self.observer.take()
     }
 
+    pub fn flush_observer(&mut self) {
+        if let Some(observer) = &mut self.observer {
+            observer.flush();
+        }
+    }
+
     pub(crate) fn get_engine_wb(&self, region_id: u64) -> RefMut<'_, WriteBatch> {
         let mut wb = self.wb.borrow_mut();
         wb.reset(region_id);
