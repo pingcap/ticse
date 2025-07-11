@@ -5865,6 +5865,7 @@ dependencies = [
  "pd_client",
  "prometheus",
  "protobuf",
+ "quick_cache",
  "raftstore",
  "security",
  "slog",

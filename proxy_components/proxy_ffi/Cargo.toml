@@ -59,6 +59,7 @@ parking_lot = "0.12"
 pd_client = { workspace = true, default-features = false }
 prometheus = { workspace = true, default-features = false }
 protobuf = { version = "2.8", features = ["bytes"] }
+quick_cache = "0.6.14"
 raftstore = { workspace = true, default-features = false }
 security = { workspace = true }
 slog = { version = "2.3", features = ["max_level_trace", "release_max_level_debug"] }

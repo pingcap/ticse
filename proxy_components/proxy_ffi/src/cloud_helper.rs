@@ -1,6 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    ops::Deref,
     path::PathBuf,
     sync::{Arc, RwLock},
     time::Duration,
@@ -38,6 +39,10 @@ use kvproto::{
 };
 use pd_client::PdClient;
 use protobuf::Message;
+use quick_cache::{
+    sync::{Cache, DefaultLifecycle},
+    DefaultHashBuilder,
+};
 use security::SecurityManager;
 use thiserror::Error;
 use tidb_query_datatype::{
@@ -519,6 +524,9 @@ async fn request_snapshot_from_leader(
                 }
             }
         }
+
+        // Try to get snapshot from cache first.
+        // let snap_cache =
 
         let security_mgr = pd_client.get_security_mgr();
         let uri = security_mgr
@@ -1057,5 +1065,64 @@ impl UserMeta {
             start_ts: LittleEndian::read_u64(&buf[1..]),
             commit_ts: LittleEndian::read_u64(&buf[9..]),
         }
+    }
+}
+
+pub struct SnapCache {
+    core: Arc<SnapCacheCore>,
+}
+
+impl Deref for SnapCache {
+    type Target = SnapCacheCore;
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+pub struct SnapCacheCore {
+    cache: Arc<Cache<IdVer, SnapCacheEntry, SnapWeighter, DefaultHashBuilder>>,
+}
+
+impl SnapCacheCore {
+    pub fn new(size: usize, cap: u64) -> Self {
+        let opts = quick_cache::OptionsBuilder::new()
+            .weight_capacity(cap)
+            .estimated_items_capacity(size)
+            .build()
+            .unwrap();
+
+        let cache = Arc::new(Cache::with_options(
+            opts,
+            SnapWeighter,
+            DefaultHashBuilder::default(),
+            DefaultLifecycle::default(),
+        ));
+        Self { cache }
+    }
+}
+
+#[derive(Clone)]
+pub struct SnapCacheEntry {
+    pub snap: Bytes,
+    pub meta_seq: u64,
+    pub write_seq: u64,
+}
+
+impl SnapCacheEntry {
+    pub fn new(meta_seq: u64, write_seq: u64, snap: Bytes) -> Self {
+        Self {
+            snap,
+            meta_seq,
+            write_seq,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SnapWeighter;
+
+impl quick_cache::Weighter<IdVer, SnapCacheEntry> for SnapWeighter {
+    fn weight(&self, _key: &IdVer, val: &SnapCacheEntry) -> u64 {
+        val.snap.len() as u64
     }
 }
