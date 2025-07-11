@@ -3937,7 +3937,7 @@ impl ReadyStats {
         let entries = ready.entries().len();
         let has_ss = ready.ss().is_some();
         let has_hs = ready.hs().is_some();
-        let has_snapshot = ready.snapshot().is_empty();
+        let has_snapshot = !ready.snapshot().is_empty();
         ReadyStats {
             committed_entries,
             messages,
