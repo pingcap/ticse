@@ -1,10 +1,13 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::{
+    io,
+    path::Path,
+    sync::atomic::{AtomicI32, AtomicU64, Ordering},
+};
 
 use fail::fail_point;
 pub use kvproto::disk_usage::DiskUsage;
 
-use crate::Path;
 // DISK_RESERVED_SPACE means if left space is less than this, tikv will
 // turn to maintenance mode. There are another 2 value derived from this,
 // 50% for a migration only mode and 20% for disk space holder size.
@@ -80,28 +83,6 @@ pub fn get_disk_status(_store_id: u64) -> DiskUsage {
     }
 }
 
-pub fn get_disk_capacity(dir: &Path) -> std::io::Result<u64> {
-    use nix::NixPath;
-    use sysinfo::{DiskExt, RefreshKind, System, SystemExt};
-
-    lazy_static::lazy_static! {
-        static ref SYS_INFO: System = System::new_with_specifics(RefreshKind::new().with_disks_list());
-    }
-
-    // find the mounted disk of the data dir.
-    let mut data_disk = None;
-    let mut mount_point_len = 0;
-    for disk in SYS_INFO.disks() {
-        let mp = disk.mount_point();
-        if dir.starts_with(mp) && mp.len() > mount_point_len {
-            data_disk = Some(disk);
-            mount_point_len = mp.len();
-        }
-    }
-    data_disk.map(|disk| disk.total_space()).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("Unable to find disk for dir: {dir:?}"),
-        )
-    })
+pub fn get_disk_capacity(dir: impl AsRef<Path>) -> io::Result<u64> {
+    fs2::total_space(dir)
 }
