@@ -992,30 +992,91 @@ impl ColumnBuffer {
         }
     }
 
-    /// Remove element at specific index
-    pub(crate) fn remove_idx(&mut self, idx: usize) {
-        debug_assert!(idx < self.length(), "Index {} out of bounds", idx);
+    /// Retains only the elements specified by the predicate.
+    ///
+    /// In other words, remove all elements e for which f(&e) returns false.
+    /// This method operates in place, visiting each element exactly once in the
+    /// original order, and preserves the order of the retained elements.
+    pub(crate) fn retain<F>(&mut self, mut f: F)
+    where
+        F: FnMut(Option<&[u8]>) -> bool,
+    {
+        let original_length = self.length();
+        if original_length == 0 {
+            return;
+        }
 
         if self.fixed_size > 0 {
-            let start = idx * self.fixed_size;
-            let end = start + self.fixed_size;
-            self.data_buf.drain(start..end);
+            self.retain_fixed_size(&mut f);
         } else {
-            let data_start = self.offsets[idx] as usize;
-            let data_end = self.offsets[idx + 1] as usize;
-            let removed_size = data_end - data_start;
+            self.retain_unfixed_size(&mut f);
+        }
+    }
 
-            self.data_buf.drain(data_start..data_end);
+    /// Retain implementation for fixed-size columns
+    fn retain_fixed_size<F>(&mut self, f: &mut F)
+    where
+        F: FnMut(Option<&[u8]>) -> bool,
+    {
+        let mut write_idx = 0;
+        for read_idx in 0..self.length() {
+            let value = self.get_value(read_idx);
+            if f(value) {
+                if write_idx != read_idx {
+                    let src_start = read_idx * self.fixed_size;
+                    let src_end = src_start + self.fixed_size;
+                    let dst_start = write_idx * self.fixed_size;
+                    self.data_buf.copy_within(src_start..src_end, dst_start);
 
-            self.offsets.remove(idx + 1);
-            for offset in &mut self.offsets[idx + 1..] {
-                *offset -= removed_size as u32;
+                    if self.nullable {
+                        self.nulls[write_idx] = self.nulls[read_idx];
+                    }
+                }
+                write_idx += 1;
             }
         }
 
-        // Remove null marker if nullable
+        self.data_buf.truncate(write_idx * self.fixed_size);
         if self.nullable {
-            self.nulls.remove(idx);
+            self.nulls.truncate(write_idx);
+        }
+    }
+
+    /// Retain implementation for un-fixed-size columns
+    fn retain_unfixed_size<F>(&mut self, f: &mut F)
+    where
+        F: FnMut(Option<&[u8]>) -> bool,
+    {
+        let mut write_idx = 0;
+        let mut write_data_pos = 0;
+
+        self.offsets[0] = 0; // always starts from 0
+
+        for read_idx in 0..self.length() {
+            let value = self.get_value(read_idx);
+            if f(value) {
+                let start = self.offsets[read_idx] as usize;
+                let end = self.offsets[read_idx + 1] as usize;
+                let len = end - start;
+
+                if write_data_pos != start {
+                    self.data_buf.copy_within(start..end, write_data_pos);
+                }
+
+                write_data_pos += len;
+                write_idx += 1;
+                self.offsets[write_idx] = write_data_pos as u32;
+
+                if self.nullable {
+                    self.nulls[write_idx - 1] = self.nulls[read_idx];
+                }
+            }
+        }
+
+        self.data_buf.truncate(write_data_pos);
+        self.offsets.truncate(write_idx + 1);
+        if self.nullable {
+            self.nulls.truncate(write_idx);
         }
     }
 
@@ -1347,14 +1408,39 @@ impl Block {
         }
     }
 
-    /// Remove element at specific index from all columns
-    pub(crate) fn remove_idx(&mut self, idx: usize) {
-        debug_assert!(idx < self.length(), "Index {} out of bounds", idx);
+    /// Retains only the rows specified by the predicate.
+    ///
+    /// The predicate function receives the row index and should return true for
+    /// rows to keep. This method operates in place and preserves the order
+    /// of the retained rows.
+    pub(crate) fn retain<F>(&mut self, mut f: F)
+    where
+        F: FnMut(usize) -> bool,
+    {
+        let original_length = self.length();
+        if original_length == 0 {
+            return;
+        }
 
-        self.handles.remove_idx(idx);
-        self.versions.remove_idx(idx);
+        let retain_mask: Vec<bool> = (0..original_length).map(|i| f(i)).collect();
+        self.retain_with_mask(&retain_mask);
+    }
+
+    /// Helper method to retain rows based on a boolean mask
+    fn retain_with_mask(&mut self, mask: &[bool]) {
+        // Apply retain to handles
+        let mut mask_iter = mask.iter();
+        self.handles.retain(|_| *mask_iter.next().unwrap_or(&false));
+
+        // Apply retain to versions
+        let mut mask_iter = mask.iter();
+        self.versions
+            .retain(|_| *mask_iter.next().unwrap_or(&false));
+
+        // Apply retain to all columns
         for col in &mut self.columns {
-            col.remove_idx(idx);
+            let mut mask_iter = mask.iter();
+            col.retain(|_| *mask_iter.next().unwrap_or(&false));
         }
     }
 

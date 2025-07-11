@@ -1421,39 +1421,46 @@ impl SnapAccessCore {
         ann_query: Option<Arc<AnnQueryInfo>>,
         fts_query: Option<Arc<FtsQueryInfo>>,
     ) -> Result<Option<ColumnarMvccReader>> {
-        // If vector distance projection is enabled, a virtual distance column is
-        // included in the schema (which is what TiDB expects the storage layer to
-        // return) and there is no vector column in the schema. In this case, we
-        // will first read using a new schema with the vector column included, then
-        // return the data (what TiDB wants) with a distance column calculated from the
-        // vector column.
-        let has_vector_distance_proj = ann_query
-            .as_ref()
-            .map(|q| q.get_enable_distance_proj())
-            .unwrap_or(false);
+        let (has_vector_distance_proj, fts_query_type) = if let Some(ann) = ann_query.as_ref() {
+            // If vector distance projection is enabled, a virtual distance column is
+            // included in the schema (which is what TiDB expects the storage layer to
+            // return) and there is no vector column in the schema. In this case, we
+            // will first read using a new schema with the vector column included, then
+            // return the data (what TiDB wants) with a distance column calculated from the
+            // vector column.
+            (ann.get_enable_distance_proj(), None)
+        } else if let Some(fts) = fts_query.as_ref() {
+            // According to the fts_col of schema, we will decide whether to add fts
+            // column to the schema. For example, When fts_query_type =
+            //
+            // FtsQueryTypeWithScore:
+            // 1. schema=[..., fts_col, score_col];
+            // 2. schema=[..., score_col];
+            // In the first case, we do not need to modify the schema; in the second case,
+            // since fts_index is not supported yet, score_col needs to be read to calculate
+            // the score column.
+            //
+            // fts_query_type = FtsQueryTypeNoScore:
+            // 1. schema=[..., fts_col];
+            // 2. schema=[...];
+            // In the first case, we do not need to modify the schema; in the second case,
+            // we do not need to modify the schema. since fts_index is not supported yet,
+            // score_col needs to be read to calculate the score column.
+            let fts_query_type = fts.get_query_type();
 
-        // According to the type of fts_query_type, we will decide whether to add fts
-        // column to the schema. For example, When fts_query_type =
-        // FtsQueryTypeWithScore:
-        // 1. schema=[..., fts_col, score_col];
-        // 2. schema=[..., score_col];
-        // In the first case, we do not need to modify the schema; in the second case,
-        // since fts_index is not supported yet, score_col needs to be read to calculate
-        // the score column. When fts_query_type = FtsQueryTypeNoScore, the
-        // schema will contain the fts_col column, so no additional processing is
-        // required in this case.
-        let fts_query_type = fts_query
-            .as_ref()
-            .map(|q| q.get_query_type())
-            .unwrap_or(tipb::FtsQueryType::FtsQueryTypeInvalid);
+            (false, Some(fts_query_type))
+        } else {
+            (false, None)
+        };
 
-        let mut add_fts_col = true;
-        if fts_query_type == tipb::FtsQueryType::FtsQueryTypeWithScore {
+        let mut has_fts_col = false;
+        if fts_query.is_some() && fts_query_type.unwrap() != tipb::FtsQueryType::FtsQueryTypeInvalid
+        {
             for col_info in columns {
                 if col_info.get_column_id()
                     == fts_query.as_ref().unwrap().get_columns()[0].get_column_id()
                 {
-                    add_fts_col = false;
+                    has_fts_col = true;
                     break;
                 }
             }
@@ -1467,8 +1474,11 @@ impl SnapAccessCore {
 
         let schema_to_read = if has_vector_distance_proj {
             VectorDistanceProjector::generate_inner_schema(&schema, ann_query.as_ref().unwrap())?
-        } else if (fts_query_type == tipb::FtsQueryType::FtsQueryTypeWithScore) && add_fts_col {
-            // add a fts_col to schema
+        } else if fts_query.is_some() && !has_fts_col {
+            // Fts index is not supported yet, so no matter for FtsQueryTypeNoScore or
+            // FtsQueryTypeWithScore, we need to read the fts_col column to
+            // perform fts matching or calculate scores. Therefore, we need to
+            // insert fts_col at the end of the schema.
             FtsItemsReader::generate_inner_schema(&schema, fts_query.as_ref().unwrap())?
         } else {
             schema.clone()
