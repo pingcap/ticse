@@ -1401,6 +1401,7 @@ dependencies = [
  "fail 0.5.0",
  "file_system",
  "flate2",
+ "flow_controller",
  "fs2",
  "futures 0.3.28",
  "futures-timer",
@@ -3011,6 +3012,27 @@ dependencies = [
  "crc32fast",
  "libz-sys",
  "miniz_oxide 0.8.9",
+]
+
+[[package]]
+name = "flow_controller"
+version = "0.1.0"
+dependencies = [
+ "api_version",
+ "async-trait",
+ "bytes",
+ "http",
+ "hyper",
+ "kvengine",
+ "kvproto",
+ "pd_client",
+ "rand 0.8.5",
+ "slog",
+ "slog-global",
+ "test_util",
+ "tikv-client",
+ "tikv_util",
+ "tokio",
 ]
 
 [[package]]
@@ -9708,6 +9730,7 @@ dependencies = [
  "farmhash",
  "file_system",
  "flate2",
+ "flow_controller",
  "futures 0.3.28",
  "futures-executor",
  "futures-timer",
