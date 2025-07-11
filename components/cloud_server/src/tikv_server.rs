@@ -1361,7 +1361,8 @@ impl TikvServer {
             Duration::from_secs(window_secs * 3),
         );
         event_hub.set_read_limiter(read_limiter);
-        tokio::spawn(event_hub.clone().run(receiver));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.spawn(event_hub.clone().run(receiver));
         event_hub
     }
 }
