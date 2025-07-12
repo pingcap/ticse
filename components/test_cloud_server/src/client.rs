@@ -578,7 +578,7 @@ impl ClusterClient {
                 if self.handle_region_epoch_not_match_or_not_found(&region_err) {
                     return self.kv_pessimistic_lock_ext(pk, muts, ext);
                 }
-                error!("{} unexpected error {:?}", tag, region_err);
+                error!("{} unexpected error {:?}", tag, region_err; "resp" => ?resp);
                 return Err(Error::RegionError(region_err));
             }
             let mut key_errors = resp.take_errors().into_vec();
@@ -710,7 +710,7 @@ impl ClusterClient {
                 if self.handle_region_epoch_not_match_or_not_found(&region_err) {
                     return self.kv_prewrite_ext(pk, secondary_keys, muts, txn, ext);
                 }
-                error!("{} unexpected error {:?}", tag, region_err);
+                error!("{} unexpected error {:?}", tag, region_err; "resp" => ?resp);
                 return Err(Error::RegionError(region_err));
             }
             let key_errors = resp.take_errors();
@@ -894,7 +894,7 @@ impl ClusterClient {
                 if self.handle_region_epoch_not_match_or_not_found(&region_err) {
                     return self.kv_commit(muts, start_ts, commit_ts);
                 }
-                error!("{} unexpected error {:?}", tag, region_err);
+                error!("{} unexpected error {:?}", tag, region_err; "resp" => ?commit_resp);
                 return Err(Error::RegionError(region_err));
             }
             if commit_resp.has_error() {
@@ -964,7 +964,7 @@ impl ClusterClient {
                 if self.handle_region_epoch_not_match_or_not_found(&region_err) {
                     return self.kv_rollback(muts, start_ts);
                 }
-                error!("{} unexpected error {:?}", tag, region_err);
+                error!("{} unexpected error {:?}", tag, region_err; "resp" => ?rollback_resp);
                 return Err(Error::RegionError(region_err));
             }
             if rollback_resp.has_error() {
@@ -1037,7 +1037,7 @@ impl ClusterClient {
                 if self.handle_region_epoch_not_match_or_not_found(region_err) {
                     continue;
                 }
-                panic!("{:?}", last_err);
+                panic!("unexpected error: {:?}, resp: {:?}", last_err, resp);
             }
 
             return Ok(resp);
@@ -1108,7 +1108,8 @@ impl ClusterClient {
                 }
                 error!(
                     "{} kv_resolve_lock failed, start_version {}, error {:?}",
-                    tag, start_version, region_err
+                    tag, start_version, region_err;
+                    "resp" => ?resp
                 );
                 return Err(Error::RegionError(region_err));
             }
@@ -1607,9 +1608,10 @@ impl ClusterClient {
                     continue;
                 }
                 return Err(box_err!(
-                    "failed to split key {:?} error {:?}",
+                    "failed to split key {:?} error {:?} resp {:?}",
                     key,
-                    region_err
+                    region_err,
+                    resp
                 ));
             }
             for region in resp.take_regions().into_iter() {
@@ -1856,7 +1858,7 @@ impl ClusterClient {
                 if self.handle_region_epoch_not_match_or_not_found(region_err) {
                     continue;
                 }
-                panic!("unexpected error {:?}", region_err);
+                panic!("unexpected error {:?}, resp: {:?}", region_err, resp);
             }
 
             return Ok((resp.take_mem_table_data(), resp.take_snapshot(), ctx));
@@ -1922,7 +1924,12 @@ impl ClusterClient {
                 {
                     continue;
                 }
-                return Err(box_err!("{} unexpected error {:?}", tag, region_err));
+                return Err(box_err!(
+                    "{} unexpected error {:?} resp {:?}",
+                    tag,
+                    region_err,
+                    resp
+                ));
             }
             if resp.has_error() {
                 let key_err = resp.take_error();
@@ -2089,7 +2096,12 @@ impl ClusterClient {
                 {
                     continue;
                 }
-                return Err(box_err!("{} unexpected error {:?}", tag, region_err));
+                return Err(box_err!(
+                    "{} unexpected error {:?}, resp: {:?}",
+                    tag,
+                    region_err,
+                    resp
+                ));
             }
 
             if !resp.has_info() {
@@ -2378,7 +2390,8 @@ impl ClusterClient {
                 }
                 error!(
                     "tag: {} pessimistic prewrite unexpected region error {:?}",
-                    tag, region_err
+                    tag, region_err;
+                    "resp" => ?resp,
                 );
                 return Err(Error::RegionError(region_err));
             }
