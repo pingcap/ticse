@@ -11,8 +11,8 @@ FROM hub-new.pingcap.net/kvaas/go-tpc:small-size as go-tpc
 #   1. brew install skopeo (macOS)
 #   2. skopeo copy --all docker://minio/minio:latest docker://hub-new.pingcap.net/kvaas/minio:latest
 #   3. skopeo copy --all docker://minio/mc:latest docker://hub-new.pingcap.net/kvaas/mc:latest
-FROM hub-new.pingcap.net/kvaas/minio/minio:latest as minio
-FROM hub-new.pingcap.net/kvaas/minio/mc:latest as mc
+FROM hub-new.pingcap.net/kvaas/minio:latest as minio
+FROM hub-new.pingcap.net/kvaas/mc:latest as mc
 
 FROM amazonlinux:2023.5.20241001.1
 RUN dnf update -y && dnf install -y \
