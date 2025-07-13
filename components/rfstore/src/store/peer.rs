@@ -2657,6 +2657,9 @@ impl Peer {
     }
 
     fn apply_reads(&mut self, ctx: &mut RaftContext, ready: &Ready) {
+        let start_read = tikv_util::time::Instant::now_coarse();
+        let mut read_cmds = 0;
+        let states_len = ready.read_states().len();
         let mut propose_time = None;
         let states = ready.read_states().iter().map(|state| {
             let read_index_ctx = ReadIndexContext::parse(state.request_ctx.as_slice()).unwrap();
@@ -2677,9 +2680,20 @@ impl Peer {
             propose_time = self.pending_reads.last_ready().map(|r| r.propose_time);
             if self.ready_to_handle_read() {
                 while let Some(mut read) = self.pending_reads.pop_front() {
+                    read_cmds += read.cmds().len();
                     self.response_read(&mut read, ctx, false);
                 }
             }
+        }
+        let read_duration = start_read.saturating_elapsed();
+        if read_duration > Duration::from_millis(30) {
+            info!(
+                "{} handle reads takes too long {:?}, states {}, read_cmds {}",
+                self.tag(),
+                read_duration,
+                states_len,
+                read_cmds
+            );
         }
 
         // Note that only after handle read_states can we identify what requests are
@@ -3925,6 +3939,7 @@ pub struct ReadyStats {
     pub messages: usize,
     pub committed_entries: usize,
     pub entries: usize,
+    pub read_states: usize,
     pub has_ss: bool,
     pub has_hs: bool,
     pub has_snapshot: bool,
@@ -3935,6 +3950,7 @@ impl ReadyStats {
         let messages = ready.messages().len();
         let committed_entries = ready.committed_entries().len();
         let entries = ready.entries().len();
+        let read_states = ready.read_states().len();
         let has_ss = ready.ss().is_some();
         let has_hs = ready.hs().is_some();
         let has_snapshot = !ready.snapshot().is_empty();
@@ -3942,6 +3958,7 @@ impl ReadyStats {
             committed_entries,
             messages,
             entries,
+            read_states,
             has_ss,
             has_hs,
             has_snapshot,
