@@ -1419,37 +1419,103 @@ impl SnapAccessCore {
         scan_ctx: Option<&TableScanCtx>,
         read_ts: u64,
         ann_query: Option<Arc<AnnQueryInfo>>,
-        fts_query: Option<Arc<FtsQueryInfo>>,
     ) -> Result<Option<ColumnarMvccReader>> {
-        let mut has_vector_distance_proj = false;
-        let mut fts_query_type = None;
-        if ann_query.is_some() {
-            // If vector distance projection is enabled, a virtual distance column is
-            // included in the schema (which is what TiDB expects the storage layer to
-            // return) and there is no vector column in the schema. In this case, we
-            // will first read using a new schema with the vector column included, then
-            // return the data (what TiDB wants) with a distance column calculated from the
-            // vector column.
-            has_vector_distance_proj = ann_query.as_ref().unwrap().get_enable_distance_proj();
-        } else if fts_query.is_some() {
-            // According to the fts_col of schema, we will decide whether to add fts
-            // column to the schema. For example, When fts_query_type =
-            //
-            // FtsQueryTypeWithScore:
-            // 1. schema=[..., fts_col, score_col];
-            // 2. schema=[..., score_col];
-            // In the first case, we do not need to modify the schema; in the second case,
-            // since fts_index is not supported yet, score_col needs to be read to calculate
-            // the score column.
-            //
-            // fts_query_type = FtsQueryTypeNoScore:
-            // 1. schema=[..., fts_col];
-            // 2. schema=[...];
-            // In the first case, we do not need to modify the schema; in the second case,
-            // we do not need to modify the schema. since fts_index is not supported yet,
-            // score_col needs to be read to calculate the score column.
-            fts_query_type = Some(fts_query.as_ref().unwrap().get_query_type());
+        // If vector distance projection is enabled, a virtual distance column is
+        // included in the schema (which is what TiDB expects the storage layer to
+        // return) and there is no vector column in the schema. In this case, we
+        // will first read using a new schema with the vector column included, then
+        // return the data (what TiDB wants) with a distance column calculated from the
+        // vector column.
+        let has_vector_distance_proj = ann_query
+            .as_ref()
+            .map(|q| q.get_enable_distance_proj())
+            .unwrap_or(false);
+
+        let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
+            return Ok(None);
+        };
+        let filter_op = scan_ctx.map(|ctx| ctx.to_filter_operator());
+
+        let schema_to_read = if has_vector_distance_proj {
+            VectorDistanceProjector::generate_inner_schema(&schema, ann_query.as_ref().unwrap())?
+        } else {
+            schema.clone()
+        };
+        let mut readers = self.collect_column_row_readers(&schema_to_read);
+        for columnar_level in &self.data.col_levels.levels {
+            if columnar_level.level == 2 {
+                let concat_reader = ColumnarConcatReader::new(
+                    &columnar_level.files,
+                    schema_to_read.clone(),
+                    filter_op.clone(),
+                    self.encryption_key.clone(),
+                );
+                readers.push(Box::new(concat_reader));
+            } else {
+                for col_file in &columnar_level.files {
+                    if !col_file.has_table(schema_to_read.table_id) {
+                        continue;
+                    }
+                    let col_reader = ColumnarTableReader::new(
+                        col_file,
+                        schema_to_read.clone(),
+                        filter_op.clone(),
+                        self.encryption_key.clone(),
+                    );
+                    readers.push(Box::new(col_reader));
+                }
+            }
         }
+        let mut merged_reader: Box<dyn ColumnarReader> =
+            Box::new(ColumnarMergeReader::new(schema_to_read.clone(), readers));
+        // As commented above, if vector distance projection is enabled,
+        // we will wrap a VectorDistanceProjector as the outside layer
+        // to produce a distance column from the vector column.
+        if has_vector_distance_proj {
+            merged_reader = Box::new(VectorDistanceProjector::new(
+                merged_reader,
+                schema.clone(),
+                ann_query.unwrap().clone(),
+            )?);
+        }
+
+        let mvcc_reader = ColumnarMvccReader::new(merged_reader, &schema, read_ts);
+        Ok(Some(mvcc_reader))
+    }
+
+    /// `new_fts_columnar_mvcc_reader` will try to construct a reader in
+    /// columnar mode. If `None` is returned, normal tikv row reading will
+    /// be used.
+    /// In `FtsBruteForceReader`, the matching fts_col may be filtered to return
+    /// only the matching rows.
+    pub fn new_fts_columnar_mvcc_reader(
+        &self,
+        table_id: i64,
+        columns: &[ColumnInfo],
+        scan_ctx: Option<&TableScanCtx>,
+        read_ts: u64,
+        fts_query: Option<Arc<FtsQueryInfo>>,
+    ) -> Result<Option<FtsBruteForceReader>> {
+        if fts_query.is_none() {
+            return Err(Error::Other("fts_query is None".into()));
+        }
+        // According to the fts_col of schema, we will decide whether to add fts
+        // column to the schema. For example, When fts_query_type =
+        //
+        // FtsQueryTypeWithScore:
+        // 1. schema=[..., fts_col, score_col];
+        // 2. schema=[..., score_col];
+        // In the first case, we do not need to modify the schema; in the second case,
+        // since fts_index is not supported yet, score_col needs to be read to calculate
+        // the score column.
+        //
+        // fts_query_type = FtsQueryTypeNoScore:
+        // 1. schema=[..., fts_col];
+        // 2. schema=[...];
+        // In the first case, we do not need to modify the schema; in the second case,
+        // we do not need to modify the schema. since fts_index is not supported yet,
+        // score_col needs to be read to calculate the score column.
+        let fts_query_type = Some(fts_query.as_ref().unwrap().get_query_type());
 
         let mut has_fts_col = false;
         if fts_query.is_some() && fts_query_type.unwrap() != tipb::FtsQueryType::FtsQueryTypeInvalid
@@ -1470,9 +1536,7 @@ impl SnapAccessCore {
 
         let filter_op = scan_ctx.map(|ctx| ctx.to_filter_operator());
 
-        let schema_to_read = if has_vector_distance_proj {
-            VectorDistanceProjector::generate_inner_schema(&schema, ann_query.as_ref().unwrap())?
-        } else if fts_query.is_some() && !has_fts_col {
+        let schema_to_read = if fts_query.is_some() && !has_fts_col {
             // Fts index is not supported yet, so no matter for FtsQueryTypeNoScore or
             // FtsQueryTypeWithScore, we need to read the fts_col column to
             // perform fts matching or calculate scores. Therefore, we need to
@@ -1509,33 +1573,16 @@ impl SnapAccessCore {
             }
         }
 
-        let mut merged_reader: Box<dyn ColumnarReader> =
+        let merged_reader: Box<dyn ColumnarReader> =
             Box::new(ColumnarMergeReader::new(schema_to_read.clone(), readers));
 
-        // As commented above, if vector distance projection is enabled,
-        // we will wrap a VectorDistanceProjector as the outside layer
-        // to produce a distance column from the vector column.
-        if has_vector_distance_proj {
-            merged_reader = Box::new(VectorDistanceProjector::new(
-                merged_reader,
-                schema.clone(),
-                ann_query.unwrap().clone(),
-            )?);
-        }
-
-        // Full text search may or may not require fts_col and score_col,
-        // so these cases will be handled in FtsBruteForceReader.
-        // TODO: support read by fts index.
-        if fts_query.is_some() {
-            merged_reader = Box::new(FtsBruteForceReader::new(
-                merged_reader,
-                schema.clone(),
-                fts_query.unwrap().clone(),
-            )?);
-        }
-
-        let mvcc_reader = ColumnarMvccReader::new(merged_reader, &schema, read_ts);
-        Ok(Some(mvcc_reader))
+        let inner_mvcc_reader = ColumnarMvccReader::new(merged_reader, &schema, read_ts);
+        let fts_mvcc_reader = FtsBruteForceReader::new(
+            Box::new(inner_mvcc_reader),
+            schema.clone(),
+            fts_query.unwrap().clone(),
+        )?;
+        Ok(Some(fts_mvcc_reader))
     }
 
     fn collect_column_row_readers(&self, schema: &Schema) -> Vec<Box<dyn ColumnarReader>> {

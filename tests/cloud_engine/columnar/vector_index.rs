@@ -567,7 +567,6 @@ fn test_read_distance_from_vector_index_and_table() {
                 None,
                 u64::MAX,
                 Some(ann_query_arc.clone()),
-                None,
             )
             .unwrap()
             .unwrap();

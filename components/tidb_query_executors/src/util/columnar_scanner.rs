@@ -11,9 +11,7 @@ use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2, KeyMode, KvFormat};
 use bytes::{buf::Buf, Bytes};
 use kvengine::{
     read::Iterator,
-    table::columnar::{
-        filter::TableScanCtx, Block, ColumnarFilterReader, ColumnarMvccReader, HANDLE_COL_ID,
-    },
+    table::columnar::{filter::TableScanCtx, Block, ColumnarFilterReader, HANDLE_COL_ID},
     LOCK_CF,
 };
 use kvproto::{coprocessor::KeyRange, kvrpcpb::IsolationLevel};
@@ -40,7 +38,7 @@ use txn_types::{Key, Lock, TsSet};
 
 pub struct ColumnarScanner {
     // The current scan position.
-    reader: ColumnarMvccReader,
+    reader: Box<dyn ColumnarFilterReader>,
     keyspace_id: u32,
     output_offsets: Vec<i32>,
     eval_types: Vec<EvalType>,
@@ -54,7 +52,7 @@ pub struct ColumnarScanner {
 
 impl ColumnarScanner {
     pub fn new(
-        reader: ColumnarMvccReader,
+        reader: Box<dyn ColumnarFilterReader>,
         output_offsets: Vec<i32>,
         keyspace_id: u32,
         start_range: Vec<u8>,
@@ -369,6 +367,24 @@ fn build_columnar_scanner_internal(
     check_locks(&mut lock_iter, start_ts)?;
 
     let fts_query_info = fts_query.map(|q| Arc::new(q.clone()));
+    if fts_query_info.is_some() {
+        return match snap.new_fts_columnar_mvcc_reader(
+            table_id,
+            table_scan.get_columns(),
+            None,
+            start_ts,
+            fts_query_info,
+        )? {
+            Some(r) => Ok(Some(ColumnarScanner::new(
+                Box::new(r),
+                get_output_offsets(table_scan),
+                keyspace_id,
+                key_range.start.clone(),
+                (start_handle, end_handle),
+            ))),
+            None => Ok(None),
+        };
+    }
 
     if ann_query.is_none() {
         // Not a vector search at all
@@ -383,11 +399,10 @@ fn build_columnar_scanner_internal(
                 Some(&scan_ctx),
                 start_ts,
                 None,
-                fts_query_info,
             )?
             .map(|r| {
                 ColumnarScanner::new(
-                    r,
+                    Box::new(r),
                     get_output_offsets(table_scan),
                     keyspace_id,
                     key_range.start.clone(),
@@ -416,7 +431,7 @@ fn build_columnar_scanner_internal(
         Arc::clone(&ann_query),
     )? {
         return Ok(Some(ColumnarScanner::new(
-            r,
+            Box::new(r),
             get_output_offsets(table_scan),
             keyspace_id,
             key_range.start.clone(),
@@ -431,10 +446,9 @@ fn build_columnar_scanner_internal(
         None,
         start_ts,
         Some(Arc::clone(&ann_query)),
-        fts_query_info,
     )? {
         Some(r) => Ok(Some(ColumnarScanner::new(
-            r,
+            Box::new(r),
             get_output_offsets(table_scan),
             keyspace_id,
             key_range.start.clone(),

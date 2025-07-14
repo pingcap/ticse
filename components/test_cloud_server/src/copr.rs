@@ -177,6 +177,20 @@ pub fn build_row_val(schema: &Schema, ctx: &mut EvalContext, i: usize) -> Vec<u8
     val
 }
 
+pub fn build_row_val_for_fts(schema: &Schema, ctx: &mut EvalContext, i: usize) -> Vec<u8> {
+    let mut cols = vec![];
+    for col_info in schema
+        .columns
+        .iter()
+        .filter(|ci| !ci.flag().contains(FieldTypeFlag::PRIMARY_KEY))
+    {
+        cols.push(col_val_column_for_fts(col_info, i));
+    }
+    let mut val = vec![];
+    val.write_row(ctx, cols).unwrap();
+    val
+}
+
 pub fn col_val_datum(col_info: &ColumnInfo, i: usize) -> Datum {
     match col_info.tp() {
         FieldTypeTp::LongLong => Datum::I64(i as i64),
@@ -205,6 +219,17 @@ fn col_val_column(col_info: &ColumnInfo, i: usize) -> Column {
                 let vec_f32 = VectorFloat32::copy_from_f32(&f32_vals);
                 Column::new(col_info.get_column_id(), Some(vec_f32))
             }
+            _ => unimplemented!(),
+        }
+    }
+}
+
+fn col_val_column_for_fts(col_info: &ColumnInfo, i: usize) -> Column {
+    if !col_info.flag().contains(FieldTypeFlag::NOT_NULL) && i % 5 == 0 {
+        Column::new(col_info.get_column_id(), None::<i64>)
+    } else {
+        match col_info.tp() {
+            FieldTypeTp::Float => Column::new(col_info.get_column_id(), Some(i as f64)),
             FieldTypeTp::String => {
                 let str_val = SCORE_SAMPLE_DOCS[i].to_string();
                 Column::new(col_info.get_column_id(), Some(str_val.into_bytes()))

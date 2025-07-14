@@ -2636,4 +2636,115 @@ pub mod tests {
         let merged_refs = merge_refs(ref_rows.clone(), 2, None, Some(250), None);
         verify_with_ref_rows(&block, &merged_refs);
     }
+
+    #[test]
+    fn test_retain_column() {
+        use std::convert::TryInto;
+        // unfixed-size, not nullable
+        {
+            let mut col = ColumnBuffer::new(1, 0, false);
+            col.push_value(b"hello");
+            col.push_value(b"bar");
+            col.push_value(b"world");
+            col.push_value(b"foo");
+            col.push_value(b"fish");
+
+            assert_eq!(col.length(), 5);
+
+            // retain values that contain 'o'
+            col.retain(|opt| match opt {
+                Some(data) => std::str::from_utf8(data).unwrap().contains('o'),
+                None => false,
+            });
+
+            assert_eq!(col.length(), 3);
+
+            let values: Vec<&[u8]> = (0..col.length())
+                .map(|i| col.get_value(i).unwrap())
+                .collect();
+            let result = vec!["hello", "world", "foo"];
+
+            for i in 0..3 {
+                assert_eq!(std::str::from_utf8(values[i]).unwrap(), result[i]);
+            }
+        }
+
+        // fixed-size, , not nullable
+        {
+            let mut col = ColumnBuffer::new(1, 8, false);
+            col.push_value(&1u64.to_le_bytes());
+            col.push_value(&2u64.to_le_bytes());
+            col.push_value(&3u64.to_le_bytes());
+            col.push_value(&4u64.to_le_bytes());
+            col.push_value(&5u64.to_le_bytes());
+
+            assert_eq!(col.length(), 5);
+
+            col.retain(|opt| match opt {
+                Some(bytes) => u64::from_le_bytes(bytes.try_into().unwrap()) % 2 == 1,
+                None => false,
+            });
+
+            assert_eq!(col.length(), 3);
+
+            let expected: Vec<u64> = vec![1, 3, 5];
+            for i in 0..col.length() {
+                let bytes = col.get_value(i).unwrap();
+                let val = u64::from_le_bytes(bytes.try_into().unwrap());
+                assert_eq!(val, expected[i]);
+            }
+        }
+
+        // unfixed-size, nullable
+        {
+            let mut col = ColumnBuffer::new(1, 0, true);
+            col.push_value(b"hello");
+            col.push_null();
+            col.push_value(b"world");
+            col.push_value(b"foo");
+            col.push_null();
+
+            assert_eq!(col.length(), 5);
+
+            // retain values that contain 'o'
+            col.retain(|opt| match opt {
+                Some(data) => std::str::from_utf8(data).unwrap().contains('o'),
+                None => false,
+            });
+
+            assert_eq!(col.length(), 3);
+            let expected = vec!["hello", "world", "foo"];
+
+            for i in 0..col.length() {
+                let value = col.get_value(i).unwrap();
+                assert_eq!(std::str::from_utf8(value).unwrap(), expected[i]);
+            }
+        }
+
+        // fixed-size, nullable
+        {
+            let mut col = ColumnBuffer::new(1, 8, true);
+            col.push_value(&10u64.to_le_bytes());
+            col.push_null();
+            col.push_value(&15u64.to_le_bytes());
+            col.push_value(&8u64.to_le_bytes());
+            col.push_null();
+
+            assert_eq!(col.length(), 5);
+
+            // keep values >= 10
+            col.retain(|opt| match opt {
+                Some(bytes) => u64::from_le_bytes(bytes.try_into().unwrap()) >= 10,
+                None => false,
+            });
+
+            assert_eq!(col.length(), 2);
+            let expected = vec![10, 15];
+
+            for i in 0..col.length() {
+                let value = col.get_value(i).unwrap();
+                assert_eq!(u64::from_le_bytes(value.try_into().unwrap()), expected[i]);
+            }
+        }
+    }
 }

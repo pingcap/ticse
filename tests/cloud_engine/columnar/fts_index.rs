@@ -18,7 +18,7 @@ use kvengine::{
 };
 use schema::schema::StorageClassSpec;
 use test_cloud_server::{
-    copr::{build_row_key, build_row_val, SCORE_SAMPLE_DOCS},
+    copr::{build_row_key, build_row_val_for_fts, SCORE_SAMPLE_DOCS},
     must_wait, ServerCluster,
 };
 use tidb_query_datatype::{expr::EvalContext, FieldTypeTp};
@@ -106,7 +106,7 @@ fn test_fts_brute_read() {
             },
             |i| {
                 let mut guard = ctx.lock().unwrap();
-                build_row_val(&schema, &mut guard, i)
+                build_row_val_for_fts(&schema, &mut guard, i)
             },
         );
     }
@@ -156,12 +156,11 @@ fn test_fts_brute_read() {
         let fts_query_arc = Arc::new(fts_query);
 
         let mut fts_reader = snap_access
-            .new_columnar_mvcc_reader(
+            .new_fts_columnar_mvcc_reader(
                 schema.table_id,
                 &schema.columns,
                 Some(&scan_ctx),
                 ts,
-                None,
                 Some(fts_query_arc),
             )
             .unwrap()
@@ -235,12 +234,11 @@ fn test_fts_brute_read() {
         let fts_query_arc = Arc::new(fts_query);
 
         let mut fts_reader = snap_access
-            .new_columnar_mvcc_reader(
+            .new_fts_columnar_mvcc_reader(
                 schema_no_fts_col.table_id,
                 &schema_no_fts_col.columns,
                 Some(&scan_ctx),
                 ts,
-                None,
                 Some(fts_query_arc),
             )
             .unwrap()
@@ -310,12 +308,11 @@ fn test_fts_brute_read() {
         let fts_query_arc = Arc::new(fts_query);
 
         let mut fts_reader = snap_access
-            .new_columnar_mvcc_reader(
+            .new_fts_columnar_mvcc_reader(
                 schema_no_fts_col.table_id,
                 &schema_no_fts_col.columns,
                 Some(&scan_ctx),
                 ts,
-                None,
                 Some(fts_query_arc),
             )
             .unwrap()
