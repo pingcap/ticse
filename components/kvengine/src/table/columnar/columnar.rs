@@ -1001,8 +1001,7 @@ impl ColumnBuffer {
     where
         F: FnMut(Option<&[u8]>) -> bool,
     {
-        let original_length = self.length();
-        if original_length == 0 {
+        if self.length() == 0 {
             return;
         }
 
@@ -1423,23 +1422,19 @@ impl Block {
         }
 
         let retain_mask: Vec<bool> = (0..original_length).map(|i| f(i)).collect();
-        self.retain_with_mask(&retain_mask);
-    }
 
-    /// Helper method to retain rows based on a boolean mask
-    fn retain_with_mask(&mut self, mask: &[bool]) {
         // Apply retain to handles
-        let mut mask_iter = mask.iter();
+        let mut mask_iter = retain_mask.iter();
         self.handles.retain(|_| *mask_iter.next().unwrap_or(&false));
 
         // Apply retain to versions
-        let mut mask_iter = mask.iter();
+        let mut mask_iter = retain_mask.iter();
         self.versions
             .retain(|_| *mask_iter.next().unwrap_or(&false));
 
         // Apply retain to all columns
         for col in &mut self.columns {
-            let mut mask_iter = mask.iter();
+            let mut mask_iter = retain_mask.iter();
             col.retain(|_| *mask_iter.next().unwrap_or(&false));
         }
     }

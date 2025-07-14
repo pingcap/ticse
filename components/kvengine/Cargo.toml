@@ -41,7 +41,6 @@ crc32fast = "1.4.0"
 crossbeam = "0.8"
 dashmap = "4.0"
 dyn-clone = "1.0"
-encoding = "0.2.33"
 engine_panic = { path = "../engine_panic" }
 engine_rocks = { workspace = true }
 engine_traits = { path = "../engine_traits", default-features = false }

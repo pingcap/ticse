@@ -4,11 +4,10 @@ use std::{borrow::Cow, sync::Arc};
 
 use async_trait::async_trait;
 use clara_fts::BruteScoredSearcher;
-use encoding::{
-    all::{GB18030, GBK, ISO_8859_1},
-    DecoderTrap, Encoding,
+use tidb_query_datatype::{
+    codec::collation::{encoding::*, Encoding},
+    Collation, FieldTypeAccessor, FieldTypeTp,
 };
-use tidb_query_datatype::{Collation, FieldTypeAccessor, FieldTypeTp};
 use tipb::{ColumnInfo, FtsQueryInfo};
 
 use crate::{
@@ -22,9 +21,20 @@ use crate::{
 
 pub const VIRTUAL_SCORE_COLUMN_ID: i64 = -2050;
 
-type StringifyFn = Box<dyn Fn(&[u8]) -> Cow<str> + Send>;
+type StringifyFn = Box<dyn for<'a> Fn(&'a [u8]) -> Result<Cow<'a, str>> + Send>;
 
-pub(crate) struct FtsItemsReader {
+const SUPPORTED_FTS_TYPES: &[tipb::FtsQueryType] = &[
+    tipb::FtsQueryType::FtsQueryTypeNoScore,
+    tipb::FtsQueryType::FtsQueryTypeWithScore,
+];
+
+fn decode_lossy<E: Encoding>(input: &[u8]) -> Result<Cow<str>> {
+    let bytes = E::decode(input).map_err(|e| Error::Other(e.to_string()))?;
+    let s = String::from_utf8_lossy(&bytes).into_owned();
+    Ok(Cow::Owned(s))
+}
+
+pub(crate) struct FtsBruteForceReader {
     // `schema` is the columns that tablescan will eventually need, which may or may not include
     // fts_col and score_col. fts_col always exists in the schema of inner_reader.
     schema: Schema,
@@ -32,17 +42,31 @@ pub(crate) struct FtsItemsReader {
     // it may be `None` if schema does not contain fts_col.
     fts_col_idx: Option<usize>,
     // `inner_reader` is the reader that actually reads fts_col,
-    // it always reads the fts_col column and then gets score_col in FtsItemsReader.read
+    // it always reads the fts_col column and then score_col is calculated based on the result.
     inner_reader: Box<dyn ColumnarReader>,
     string_fn: StringifyFn,
+    brute_searcher: BruteScoredSearcher,
     fts_query_info: Arc<FtsQueryInfo>,
 }
 
-impl FtsItemsReader {
+impl FtsBruteForceReader {
     /// Checks whether this schema is a valid schema for fts reading.
     /// The score column and fts_col may not exist in the schema,
     /// need to check the validity of the schema.
     pub fn validate_schema(schema: &Schema, fts_query: &Arc<FtsQueryInfo>) -> Result<()> {
+        if fts_query.get_query_type() == tipb::FtsQueryType::FtsQueryTypeNoScore {
+            // Schema of type FtsQueryTypeNoScore does not contain score_col.
+            schema
+                .columns
+                .iter()
+                .find(|c| c.get_column_id() == VIRTUAL_SCORE_COLUMN_ID)
+                .ok_or_else(|| {
+                    Error::Other(format!(
+                        "schema must not contains score_col with id {}.",
+                        VIRTUAL_SCORE_COLUMN_ID
+                    ))
+                })?;
+        }
         if fts_query.get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore {
             let last_col = schema
                 .columns
@@ -51,7 +75,8 @@ impl FtsItemsReader {
 
             if last_col.get_column_id() != VIRTUAL_SCORE_COLUMN_ID {
                 return Err(Error::Other(format!(
-                    "schema last column id must be -2050 for score column, but got {}",
+                    "schema last column id must be {} for score column, but got {}",
+                    VIRTUAL_SCORE_COLUMN_ID,
                     last_col.get_column_id()
                 )));
             }
@@ -68,26 +93,33 @@ impl FtsItemsReader {
                 )));
             }
         }
-        // For FtsQueryTypeNoScore, we don't need to check score_col or fts_col, because
-        // if fts_col exists in the schema, the code will not go here; and if
-        // fts_col does not exist in the schema, we will add fts_col to the schema
-        // later.
 
         Ok(())
     }
 
-    /// When the fts type is FtsQueryTypeWithScore and there is no fts_col in
-    /// the schema, there is always a score_col at the end of the TableScan
-    /// schema. However, when we search, we need to get the required
-    /// score_col based on fts_col. This function will add a fts_col at the end
-    /// of the schema.
-    /// When the fts type is FtsQueryTypeNoScore and there is no fts_col in
-    /// the schema, add a fts_col at the end of the schema to do the matching.
+    /// Generates a inner schema which is used for reading necessary data
+    /// without an index. More specifically, the differences are:
+    /// - In FtsQueryTypeWithScore, an additional **score** column is expected
+    ///   in the TableScan schema. However it is not what we could read directly
+    ///   from data, so it will be removed in inner schema.
+    /// - In both FtsQueryTypeWithScore and FtsQueryTypeWithNoScore, fts column
+    ///   may be not included in the TableScan schema (if user query does not
+    ///   actually need its value). However as we are doing FTS without an index
+    ///   we still need the data of fts column. So **fts column** will be added
+    ///   back in inner schema.
     pub fn generate_inner_schema(schema: &Schema, fts_query: &Arc<FtsQueryInfo>) -> Result<Schema> {
         Self::validate_schema(schema, fts_query)?;
 
         // Also verify whether fts_query.column is valid. We will use fts_query.column
         // to reconstruct the fts_col for reading.
+        let query_type = fts_query.get_query_type();
+        if !SUPPORTED_FTS_TYPES.contains(&query_type) {
+            return Err(Error::Other(format!(
+                "unsupported FTS query type: {:?}",
+                query_type
+            )));
+        }
+
         if !fts_query.get_columns()[0].has_column_id() {
             return Err(Error::Other(
                 "missing fts_query.column.column_id for distance proj".into(),
@@ -125,8 +157,16 @@ impl FtsItemsReader {
         schema: Schema,
         fts_query_info: Arc<FtsQueryInfo>,
     ) -> Result<Self> {
-        if fts_query_info.get_query_type() == tipb::FtsQueryType::FtsQueryTypeInvalid {
-            return Err(Error::Other("unsupport full text search type.".to_string()));
+        let query_type = fts_query_info.get_query_type();
+        if !SUPPORTED_FTS_TYPES.contains(&query_type) {
+            return Err(Error::Other(format!(
+                "unsupported FTS query type: {:?}",
+                query_type
+            )));
+        }
+
+        if fts_query_info.get_columns().len() == 0 {
+            return Err(Error::Other("fts_query_info.columns is empty.".into()));
         }
 
         let col_id = fts_query_info.get_columns()[0].get_column_id();
@@ -157,34 +197,33 @@ impl FtsItemsReader {
             | Collation::Utf8Mb4GeneralCi
             | Collation::Utf8Mb4UnicodeCi
             | Collation::Utf8Mb40900AiCi
-            | Collation::Utf8Mb40900Bin => Box::new(|a| String::from_utf8_lossy(a)),
+            | Collation::Utf8Mb40900Bin => Box::new(|a| decode_lossy::<EncodingUtf8Mb4>(a)),
 
-            Collation::Binary | Collation::Latin1Bin => Box::new(|a| {
-                ISO_8859_1
-                    .decode(a, DecoderTrap::Replace)
-                    .unwrap_or_else(|e| e.into_owned())
-                    .into()
-            }),
+            Collation::Latin1Bin => Box::new(|a| decode_lossy::<EncodingLatin1>(a)),
 
-            Collation::GbkBin | Collation::GbkChineseCi => Box::new(|a| {
-                GBK.decode(a, DecoderTrap::Replace)
-                    .unwrap_or_else(|e| e.into_owned())
-                    .into()
-            }),
+            Collation::Binary => Box::new(|a| decode_lossy::<EncodingBinary>(a)),
 
-            Collation::Gb18030Bin | Collation::Gb18030ChineseCi => Box::new(|a| {
-                GB18030
-                    .decode(a, DecoderTrap::Replace)
-                    .unwrap_or_else(|e| e.into_owned())
-                    .into()
-            }),
+            Collation::GbkBin | Collation::GbkChineseCi => {
+                Box::new(|a| decode_lossy::<EncodingGbk>(a))
+            }
+
+            Collation::Gb18030Bin | Collation::Gb18030ChineseCi => {
+                Box::new(|a| decode_lossy::<EncodingGb18030>(a))
+            }
         };
+
+        let brute_searcher = BruteScoredSearcher::new(
+            fts_query_info.get_query_tokenizer(),
+            fts_query_info.get_query_text(),
+        )
+        .map_err(|e| Error::Other(e.to_string()))?;
 
         Ok(Self {
             schema,
             fts_col_idx,
             inner_reader,
             string_fn,
+            brute_searcher,
             fts_query_info,
         })
     }
@@ -209,26 +248,21 @@ impl FtsItemsReader {
             &block.columns[self.fts_col_idx.unwrap()]
         };
 
-        let mut brute_searcher = BruteScoredSearcher::new(
-            self.fts_query_info.get_query_tokenizer(),
-            self.fts_query_info.get_query_text(),
-        )
-        .map_err(|e| Error::Other(e.to_string()))?;
-
+        self.brute_searcher.clear();
         // add the fts data to brute_searcher.
         for row in 0..total_read_row {
             if let Some(fts_data) = fts_col.get_value(row) {
-                let fts_text = self.string_fn.as_ref()(fts_data).to_string();
-                brute_searcher.add_document(&fts_text);
+                let fts_text = self.string_fn.as_ref()(fts_data)?;
+                self.brute_searcher.add_document(&fts_text);
             } else {
-                brute_searcher.add_null();
+                self.brute_searcher.add_null();
             }
         }
 
         // get score results.
         let filter = clara_fts::BitmapFilter::all_match();
         let mut results: Vec<clara_fts::ScoredResult> = Vec::new();
-        brute_searcher
+        self.brute_searcher
             .search(&filter, &mut results)
             .map_err(|e| Error::Other(e.to_string()))?;
 
@@ -266,30 +300,25 @@ impl FtsItemsReader {
     /// `read_no_score` handles the case where fts_type is
     /// `FtsQueryTypeNoScore`.
     /// We need to match the read fts_col column and
-    /// return only the matching fts_col column.
+    /// return only the matching rows.
     async fn read_no_score(&mut self, block: &mut Block, limit: usize) -> Result<usize> {
         let total_read_row = self.inner_reader.read(block, limit).await?;
 
         let fts_col = &block.columns[self.fts_col_idx.unwrap()];
 
-        let mut brute_searcher = BruteScoredSearcher::new(
-            self.fts_query_info.get_query_tokenizer(),
-            self.fts_query_info.get_query_text(),
-        )
-        .map_err(|e| Error::Other(e.to_string()))?;
-
+        self.brute_searcher.clear();
         for row in 0..total_read_row {
             if let Some(fts_data) = fts_col.get_value(row) {
-                let fts_text = self.string_fn.as_ref()(fts_data).to_string();
-                brute_searcher.add_document(&fts_text);
+                let fts_text = self.string_fn.as_ref()(fts_data)?;
+                self.brute_searcher.add_document(&fts_text);
             } else {
-                brute_searcher.add_null();
+                self.brute_searcher.add_null();
             }
         }
 
         let filter = clara_fts::BitmapFilter::all_match();
         let mut results: Vec<clara_fts::ScoredResult> = Vec::new();
-        brute_searcher
+        self.brute_searcher
             .search(&filter, &mut results)
             .map_err(|e| Error::Other(e.to_string()))?;
 
@@ -306,7 +335,7 @@ impl FtsItemsReader {
 }
 
 #[async_trait]
-impl ColumnarReader for FtsItemsReader {
+impl ColumnarReader for FtsBruteForceReader {
     fn schema(&self) -> &Schema {
         &self.schema
     }

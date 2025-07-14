@@ -4272,7 +4272,6 @@ dependencies = [
  "crossbeam",
  "dashmap 4.0.2",
  "dyn-clone",
- "encoding",
  "engine_panic",
  "engine_rocks",
  "engine_traits",
