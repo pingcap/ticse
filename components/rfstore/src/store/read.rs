@@ -293,14 +293,16 @@ impl LocalReader {
                     .store_readers
                     .get(&region_id)
                     .map(|reader| Arc::new(reader.value().clone()));
-                // Remove the stale delegate
-                self.delegates.remove(&region_id);
                 match meta_reader {
                     Some(reader) => {
                         self.delegates.insert(region_id, Arc::clone(&reader));
                         Some(reader)
                     }
-                    None => None,
+                    None => {
+                        // Remove the stale delegate
+                        self.delegates.remove(&region_id);
+                        None
+                    }
                 }
             }
         }
