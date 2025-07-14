@@ -30,7 +30,6 @@ use crate::{
 
 #[derive(Debug)]
 pub enum ReadProgress {
-    Region(metapb::Region),
     Term(u64),
     AppliedIndexTerm(u64),
     LeaderLease(RemoteLease),
@@ -38,9 +37,6 @@ pub enum ReadProgress {
 }
 
 impl ReadProgress {
-    pub fn region(region: metapb::Region) -> ReadProgress {
-        ReadProgress::Region(region)
-    }
 
     pub fn term(term: u64) -> ReadProgress {
         ReadProgress::Term(term)
@@ -189,9 +185,6 @@ impl ReadDelegate {
     pub fn update(&mut self, progress: ReadProgress) {
         self.fresh_valid_ts();
         match progress {
-            ReadProgress::Region(region) => {
-                self.region = Arc::new(region);
-            }
             ReadProgress::Term(term) => {
                 self.term = term;
             }
