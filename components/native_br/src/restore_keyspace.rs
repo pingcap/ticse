@@ -432,7 +432,7 @@ pub fn restore_keyspace(
             snapshots,
             &mut success_ranges,
             config.timeout_restore_snapshot.0,
-            config.restore_concurrency_factor,
+            config.restore_snapshot_concurrency_factor,
             &mut bo,
         )?;
         restore_bytes += ret.restore_bytes;
