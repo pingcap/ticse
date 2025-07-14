@@ -2703,8 +2703,8 @@ impl Peer {
             self.maybe_renew_leader_lease(propose_time, ctx, None);
         }
         let end_read = tikv_util::time::Instant::now_coarse();
-        let read_duration = start_read.saturating_duration_since(end_read);
-        let renew_duration = start_renew.saturating_duration_since(end_read);
+        let read_duration = end_read.saturating_duration_since(start_read);
+        let renew_duration = end_read.saturating_duration_since(start_renew);
         if read_duration > Duration::from_millis(30) {
             info!(
                 "{} handle reads takes too long {:?}, states {}, read_cmds {}, renew {:?}",
