@@ -1129,8 +1129,16 @@ impl<'a> PeerMsgHandler<'a> {
         let router = self.ctx.global.router.clone();
         let kv = self.ctx.global.engines.kv.clone();
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap().clone();
+        let sem = self.ctx.global.ingest_concurrency.clone();
         spawn_anonymous_thread_with!(move || {
             tikv_util::set_current_region(shard_meta.id);
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let Ok(_sem) = rt.block_on(sem.acquire()) else {
+                // We are shutting down; don't try to do anything.
+                return;
+            };
             match convert_sst(kv, importer, &msg, shard_meta) {
                 Ok(cs) => {
                     // Make ingest command.

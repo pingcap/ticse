@@ -53,6 +53,7 @@ use tikv_util::{
     RingQueue,
 };
 use time::Timespec;
+use tokio::sync::Semaphore;
 
 use super::{Config, *};
 use crate::{store::peer_worker::ApplyWorker, RaftRouter, RaftStoreRouter, Result};
@@ -162,6 +163,7 @@ impl RaftBatchSystem {
             destroying: HashSet::default(),
             engine_total_bytes_written: Arc::new(AtomicU64::new(0)),
             engine_total_keys_written: Arc::new(AtomicU64::new(0)),
+            ingest_concurrency: Arc::new(Semaphore::const_new(32)),
         };
         let mut region_peers = self.load_peers(&ctx, &mut store_meta)?;
         for peer_fsm in &region_peers {
@@ -572,6 +574,7 @@ pub(crate) struct GlobalContext {
     pub(crate) destroying: HashSet<u64>,
     pub(crate) engine_total_bytes_written: Arc<AtomicU64>,
     pub(crate) engine_total_keys_written: Arc<AtomicU64>,
+    pub(crate) ingest_concurrency: Arc<Semaphore>,
 }
 
 pub(crate) struct RaftContext {
