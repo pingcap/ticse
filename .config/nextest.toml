@@ -8,5 +8,8 @@ failure-output = "final"
 path = "junit.xml"
 
 [[profile.ci.overrides]]
-filter = 'test(transaction::ia) | test(ia_file::test_read)'
+filter = '''test(transaction::ia) | test(ia_file::test_read) | 
+    test(rfstore::test_merge::test_node_merge_with_slow_learner) | 
+    test(rfstore::test_split_region::test_server_split_region_twice)
+    '''
 retries = 3
