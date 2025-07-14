@@ -120,6 +120,10 @@ impl FtsBruteForceReader {
             )));
         }
 
+        if fts_query.get_columns().len() == 0 {
+            return Err(Error::Other("fts_query.columns is empty.".into()));
+        }
+
         if !fts_query.get_columns()[0].has_column_id() {
             return Err(Error::Other(
                 "missing fts_query.column.column_id for distance proj".into(),
