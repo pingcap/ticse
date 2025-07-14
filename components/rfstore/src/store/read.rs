@@ -156,7 +156,6 @@ pub struct ReadDelegate {
     pub leader_lease: Option<RemoteLease>,
     pub last_valid_ts: Timespec,
 
-    pub tag: String,
     pub txn_ext: Arc<TxnExt>,
     pub bucket_meta: Option<Arc<BucketMeta>>,
 }
@@ -164,7 +163,6 @@ pub struct ReadDelegate {
 impl ReadDelegate {
     pub(crate) fn from_peer(peer: &Peer) -> Arc<ReadDelegate> {
         let region = peer.region().clone();
-        let region_id = region.get_id();
         let peer_id = peer.peer.get_id();
         let store_id = peer.peer.get_store_id();
         Arc::new(ReadDelegate {
@@ -175,7 +173,6 @@ impl ReadDelegate {
             applied_index_term: peer.get_store().applied_index_term(),
             leader_lease: None,
             last_valid_ts: Timespec::new(0, 0),
-            tag: format!("[region {}] {}", region_id, peer_id),
             txn_ext: peer.txn_ext.clone(),
             bucket_meta: peer.buckets.as_ref().map(|b| b.meta.clone()),
         })
@@ -219,11 +216,9 @@ impl ReadDelegate {
                 } else {
                     TLS_LOCAL_READ_METRICS
                         .with(|m| m.borrow_mut().reject_reason.lease_expire.inc());
-                    debug!("rejected by lease expire"; "tag" => &self.tag);
                 }
             } else {
                 TLS_LOCAL_READ_METRICS.with(|m| m.borrow_mut().reject_reason.term_mismatch.inc());
-                debug!("rejected by term mismatch"; "tag" => &self.tag);
             }
         }
         false
@@ -424,13 +419,6 @@ impl<'r> RequestInspector for Inspector<'r> {
         if self.delegate.applied_index_term == self.delegate.term {
             true
         } else {
-            debug!(
-                "rejected by term check";
-                "tag" => &self.delegate.tag,
-                "applied_index_term" => self.delegate.applied_index_term,
-                "delegate_term" => ?self.delegate.term,
-            );
-
             // only for metric.
             TLS_LOCAL_READ_METRICS.with(|m| m.borrow_mut().reject_reason.applied_term.inc());
             false
@@ -443,7 +431,6 @@ impl<'r> RequestInspector for Inspector<'r> {
             // We skip lease check, because it is postponed until `handle_read`.
             LeaseState::Valid
         } else {
-            debug!("rejected by leader lease"; "tag" => &self.delegate.tag);
             TLS_LOCAL_READ_METRICS.with(|m| m.borrow_mut().reject_reason.no_lease.inc());
             LeaseState::Expired
         }
