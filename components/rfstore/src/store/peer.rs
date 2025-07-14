@@ -1587,7 +1587,6 @@ impl Peer {
             }
         }
         let mut ready = self.raft_group.ready();
-        let after_ready = tikv_util::time::Instant::now_coarse();
         let ready_stats = ReadyStats::new(&ready);
         self.on_role_changed(ctx, &ready);
         self.add_ready_metric(&ready, &mut ctx.raft_metrics);
@@ -1601,6 +1600,7 @@ impl Peer {
         }
 
         self.apply_reads(ctx, &ready);
+        let after_ready = tikv_util::time::Instant::now_coarse();
 
         let new_role = ready.ss().map(|ss| ss.raft_state);
         self.handle_raft_committed_entries(ctx, ready.take_committed_entries(), new_role);
@@ -2685,16 +2685,6 @@ impl Peer {
                 }
             }
         }
-        let read_duration = start_read.saturating_elapsed();
-        if read_duration > Duration::from_millis(30) {
-            info!(
-                "{} handle reads takes too long {:?}, states {}, read_cmds {}",
-                self.tag(),
-                read_duration,
-                states_len,
-                read_cmds
-            );
-        }
 
         // Note that only after handle read_states can we identify what requests are
         // actually stale.
@@ -2703,7 +2693,7 @@ impl Peer {
             // all uncommitted reads will be dropped silently in raft.
             self.pending_reads.clear_uncommitted_on_role_change(term);
         }
-
+        let start_renew = tikv_util::time::Instant::now_coarse();
         if let Some(propose_time) = propose_time {
             // `propose_time` is a placeholder, here cares about `Suspect` only,
             // and if it is in `Suspect` phase, the actual timestamp is useless.
@@ -2711,6 +2701,19 @@ impl Peer {
                 return;
             }
             self.maybe_renew_leader_lease(propose_time, ctx, None);
+        }
+        let end_read = tikv_util::time::Instant::now_coarse();
+        let read_duration = start_read.saturating_duration_since(end_read);
+        let renew_duration = start_renew.saturating_duration_since(end_read);
+        if read_duration > Duration::from_millis(30) {
+            info!(
+                "{} handle reads takes too long {:?}, states {}, read_cmds {}, renew {:?}",
+                self.tag(),
+                read_duration,
+                states_len,
+                read_cmds,
+                renew_duration,
+            );
         }
     }
 
