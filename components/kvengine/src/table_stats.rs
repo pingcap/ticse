@@ -23,7 +23,7 @@ pub struct ColumnarIndexStats {
 }
 
 impl ColumnarIndexStats {
-    pub fn merge(&mut self, other: ColumnarIndexStats) {
+    pub fn merge_from(&mut self, other: ColumnarIndexStats) {
         self.total_columnar_rows += other.total_columnar_rows;
         self.unindexed_columnar_rows += other.unindexed_columnar_rows;
         self.indexed_columnar_rows += other.indexed_columnar_rows;
@@ -36,7 +36,7 @@ pub struct ColumnarIndexStatsByTableIndex(
 );
 
 impl ColumnarIndexStatsByTableIndex {
-    pub fn merge(&mut self, other: ColumnarIndexStatsByTableIndex) {
+    pub fn merge_from(&mut self, other: ColumnarIndexStatsByTableIndex) {
         for (key, stats) in other.0 {
             let entry = self.0.entry(key);
             entry
@@ -48,7 +48,7 @@ impl ColumnarIndexStatsByTableIndex {
                     unindexed_columnar_rows: 0,
                     indexed_columnar_rows: 0,
                 })
-                .merge(stats);
+                .merge_from(stats);
         }
     }
 }

@@ -275,24 +275,26 @@ impl super::Engine {
         }
     }
 
-    /// Returns the stats about columnar indexes for all shards.
+    /// Returns the aggregated stats about columnar indexes for all shards.
     pub fn collect_columnar_index_stats(&self, keyspace_id: u32) -> Vec<super::ColumnarIndexStats> {
-        let mut results_by_table_index = super::ColumnarIndexStatsByTableIndex::default();
-        if let Some(keyspace_shard_ids) = self.get_keyspace_shards(keyspace_id) {
-            keyspace_shard_ids.iter().for_each(|shard_id| {
+        let mut res_map = super::ColumnarIndexStatsByTableIndex::default();
+        if let Some(shard_ids) = self.get_keyspace_shards(keyspace_id) {
+            shard_ids.iter().for_each(|shard_id| {
                 if let Some(shard) = self.get_shard(*shard_id) {
-                    results_by_table_index.merge(shard.collect_columnar_index_stats());
+                    res_map.merge_from(shard.collect_columnar_index_stats());
                 }
             });
         }
-        let mut r: Vec<super::ColumnarIndexStats> =
-            results_by_table_index.0.into_values().collect();
-        r.sort_by(|a, b| {
+        // Just take out map values as a vector and return the vector.
+        // We cannot return the map directly because map key is a tuple and cannot be
+        // serialized.
+        let mut res_vec: Vec<super::ColumnarIndexStats> = res_map.0.into_values().collect();
+        res_vec.sort_by(|a, b| {
             a.table_id
                 .cmp(&b.table_id)
                 .then(a.index_id.cmp(&b.index_id))
         });
-        r
+        res_vec
     }
 }
 
