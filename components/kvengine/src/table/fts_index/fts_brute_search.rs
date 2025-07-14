@@ -25,7 +25,7 @@ const SUPPORTED_FTS_TYPES: &[tipb::FtsQueryType] = &[
     tipb::FtsQueryType::FtsQueryTypeWithScore,
 ];
 
-fn decode_lossy<E: Encoding>(input: &[u8]) -> Result<Cow<str>> {
+fn decode_lossy<E: Encoding>(input: &[u8]) -> Result<Cow<'_, str>> {
     let bytes = E::decode(input).map_err(|e| Error::Other(e.to_string()))?;
     let s = String::from_utf8_lossy(&bytes).into_owned();
     Ok(Cow::Owned(s))
@@ -99,7 +99,7 @@ impl FtsBruteForceReader {
     ///   we still need the data of fts column. So **fts column** will be added
     ///   back in inner schema.
     pub fn generate_inner_schema(schema: &Schema, fts_query: &Arc<FtsQueryInfo>) -> Result<Schema> {
-        if schema.columns.len() == 0 {
+        if schema.columns.is_empty() {
             return Err(Error::Other("schema must not be empty".into()));
         }
 
@@ -115,7 +115,7 @@ impl FtsBruteForceReader {
             )));
         }
 
-        if fts_query.get_columns().len() == 0 {
+        if fts_query.get_columns().is_empty() {
             return Err(Error::Other("fts_query.columns is empty.".into()));
         }
 
@@ -171,7 +171,7 @@ impl FtsBruteForceReader {
             )));
         }
 
-        if fts_query_info.get_columns().len() == 0 {
+        if fts_query_info.get_columns().is_empty() {
             return Err(Error::Other("fts_query_info.columns is empty.".into()));
         }
 

@@ -2662,7 +2662,7 @@ pub mod tests {
             let values: Vec<&[u8]> = (0..col.length())
                 .map(|i| col.get_value(i).unwrap())
                 .collect();
-            let result = vec!["hello", "world", "foo"];
+            let result = ["hello", "world", "foo"];
 
             for i in 0..3 {
                 assert_eq!(std::str::from_utf8(values[i]).unwrap(), result[i]);
@@ -2713,7 +2713,7 @@ pub mod tests {
             });
 
             assert_eq!(col.length(), 3);
-            let expected = vec!["hello", "world", "foo"];
+            let expected = ["hello", "world", "foo"];
 
             for i in 0..col.length() {
                 let value = col.get_value(i).unwrap();
@@ -2739,7 +2739,7 @@ pub mod tests {
             });
 
             assert_eq!(col.length(), 2);
-            let expected = vec![10, 15];
+            let expected = [10, 15];
 
             for i in 0..col.length() {
                 let value = col.get_value(i).unwrap();

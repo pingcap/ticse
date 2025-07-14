@@ -58,7 +58,7 @@ fn test_fts_brute_read() {
     let schema = build_fts_schema(
         table_id,
         FtsOpts {
-            with_score: true,
+            with_score: false,
             with_fts_col: true,
         },
     );
@@ -141,6 +141,14 @@ fn test_fts_brute_read() {
 
     // fts_type=FtsQueryTypeWithScore, read schema: [fts_col, score_col]
     {
+        let schema_to_read = build_fts_schema(
+            table_id,
+            FtsOpts {
+                with_score: true,
+                with_fts_col: true,
+            },
+        );
+
         let mut fts_query = FtsQueryInfo::new();
         let src = "machine learning machine learning";
         fts_query.set_query_text(src.to_string());
@@ -150,15 +158,15 @@ fn test_fts_brute_read() {
         let mut fts_column = ColumnInfo::new();
         fts_column.set_column_id(2);
         fts_column.set_tp(FieldTypeTp::String as i32);
-        fts_column.set_flag(schema.columns[0].get_flag());
+        fts_column.set_flag(schema_to_read.columns[0].get_flag());
         fts_query.set_columns(vec![fts_column].into());
 
         let fts_query_arc = Arc::new(fts_query);
 
         let mut fts_reader = snap_access
             .new_fts_columnar_mvcc_reader(
-                schema.table_id,
-                &schema.columns,
+                schema_to_read.table_id,
+                &schema_to_read.columns,
                 Some(&scan_ctx),
                 ts,
                 Some(fts_query_arc),
@@ -166,7 +174,7 @@ fn test_fts_brute_read() {
             .unwrap()
             .unwrap();
         block_on(fts_reader.set_unbounded_handle_range()).unwrap();
-        let mut block = Block::new(&schema);
+        let mut block = Block::new(&schema_to_read);
         let read_rows = block_on(fts_reader.read_block(&mut block, 10)).unwrap();
         (100..110).contains(&read_rows);
         let score_result: Vec<f64> = vec![
