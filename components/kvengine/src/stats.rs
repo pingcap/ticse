@@ -230,7 +230,8 @@ impl super::Engine {
         &self,
         keyspace_id: u32,
         table_id: i64,
-        index_id: Option<i64>, // used for vector index
+        index_id: Option<i64>, /* used for vector index, to be removed (use
+                                * collect_columnar_index_stats instead) */
     ) -> ColumnarStatusResp {
         let mut ready = 0;
         let mut vector_index_ready = 0;
@@ -272,6 +273,26 @@ impl super::Engine {
             vector_index_ready,
             total,
         }
+    }
+
+    /// Returns the stats about columnar indexes for all shards.
+    pub fn collect_columnar_index_stats(&self, keyspace_id: u32) -> Vec<super::ColumnarIndexStats> {
+        let mut results_by_table_index = super::ColumnarIndexStatsByTableIndex::default();
+        if let Some(keyspace_shard_ids) = self.get_keyspace_shards(keyspace_id) {
+            keyspace_shard_ids.iter().for_each(|shard_id| {
+                if let Some(shard) = self.get_shard(*shard_id) {
+                    results_by_table_index.merge(shard.collect_columnar_index_stats());
+                }
+            });
+        }
+        let mut r: Vec<super::ColumnarIndexStats> =
+            results_by_table_index.0.into_values().collect();
+        r.sort_by(|a, b| {
+            a.table_id
+                .cmp(&b.table_id)
+                .then(a.index_id.cmp(&b.index_id))
+        });
+        r
     }
 }
 
