@@ -50,16 +50,16 @@ impl FtsBruteForceReader {
     pub fn validate_schema(schema: &Schema, fts_query: &Arc<FtsQueryInfo>) -> Result<()> {
         if fts_query.get_query_type() == tipb::FtsQueryType::FtsQueryTypeNoScore {
             // Schema of type FtsQueryTypeNoScore does not contain score_col.
-            schema
+            if schema
                 .columns
                 .iter()
-                .find(|c| c.get_column_id() == VIRTUAL_SCORE_COLUMN_ID)
-                .ok_or_else(|| {
-                    Error::Other(format!(
-                        "schema must not contains score_col with id {}.",
-                        VIRTUAL_SCORE_COLUMN_ID
-                    ))
-                })?;
+                .any(|c| c.get_column_id() == VIRTUAL_SCORE_COLUMN_ID)
+            {
+                return Err(Error::Other(format!(
+                    "schema must not contain score_col with id {}.",
+                    VIRTUAL_SCORE_COLUMN_ID
+                )));
+            }
         }
         if fts_query.get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore {
             let last_col = schema
@@ -99,6 +99,10 @@ impl FtsBruteForceReader {
     ///   we still need the data of fts column. So **fts column** will be added
     ///   back in inner schema.
     pub fn generate_inner_schema(schema: &Schema, fts_query: &Arc<FtsQueryInfo>) -> Result<Schema> {
+        if schema.columns.len() == 0 {
+            return Err(Error::Other("schema must not be empty".into()));
+        }
+
         Self::validate_schema(schema, fts_query)?;
 
         // Also verify whether fts_query.column is valid. We will use fts_query.column
@@ -113,6 +117,13 @@ impl FtsBruteForceReader {
 
         if fts_query.get_columns().len() == 0 {
             return Err(Error::Other("fts_query.columns is empty.".into()));
+        }
+
+        // if fts_col has existed, do not need to add fts_col again.
+        for col_info in &schema.columns {
+            if col_info.get_column_id() == fts_query.get_columns()[0].get_column_id() {
+                return Ok(schema.clone());
+            }
         }
 
         if !fts_query.get_columns()[0].has_column_id() {
@@ -332,7 +343,7 @@ impl FtsBruteForceReader {
         }
 
         // Use retain to keep only rows that have matching scores
-        block.retain(|row_idx| score_map.contains_key(&row_idx));
+        block.retain_rows(|row_idx| score_map.contains_key(&row_idx));
 
         Ok((block.length(), drained))
     }

@@ -2652,7 +2652,7 @@ pub mod tests {
             assert_eq!(col.length(), 5);
 
             // retain values that contain 'o'
-            col.retain(|opt| match opt {
+            col.retain_rows(|opt| match opt {
                 Some(data) => std::str::from_utf8(data).unwrap().contains('o'),
                 None => false,
             });
@@ -2680,7 +2680,7 @@ pub mod tests {
 
             assert_eq!(col.length(), 5);
 
-            col.retain(|opt| match opt {
+            col.retain_rows(|opt| match opt {
                 Some(bytes) => u64::from_le_bytes(bytes.try_into().unwrap()) % 2 == 1,
                 None => false,
             });
@@ -2707,7 +2707,7 @@ pub mod tests {
             assert_eq!(col.length(), 5);
 
             // retain values that contain 'o'
-            col.retain(|opt| match opt {
+            col.retain_rows(|opt| match opt {
                 Some(data) => std::str::from_utf8(data).unwrap().contains('o'),
                 None => false,
             });
@@ -2733,7 +2733,7 @@ pub mod tests {
             assert_eq!(col.length(), 5);
 
             // keep values >= 10
-            col.retain(|opt| match opt {
+            col.retain_rows(|opt| match opt {
                 Some(bytes) => u64::from_le_bytes(bytes.try_into().unwrap()) >= 10,
                 None => false,
             });

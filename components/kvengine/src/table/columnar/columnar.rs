@@ -997,7 +997,7 @@ impl ColumnBuffer {
     /// In other words, remove all elements e for which f(&e) returns false.
     /// This method operates in place, visiting each element exactly once in the
     /// original order, and preserves the order of the retained elements.
-    pub(crate) fn retain<F>(&mut self, mut f: F)
+    pub(crate) fn retain_rows<F>(&mut self, mut f: F)
     where
         F: FnMut(Option<&[u8]>) -> bool,
     {
@@ -1006,14 +1006,14 @@ impl ColumnBuffer {
         }
 
         if self.fixed_size > 0 {
-            self.retain_fixed_size(&mut f);
+            self.retain_rows_fixed_size(&mut f);
         } else {
-            self.retain_unfixed_size(&mut f);
+            self.retain_rows_unfixed_size(&mut f);
         }
     }
 
     /// Retain implementation for fixed-size columns
-    fn retain_fixed_size<F>(&mut self, f: &mut F)
+    fn retain_rows_fixed_size<F>(&mut self, f: &mut F)
     where
         F: FnMut(Option<&[u8]>) -> bool,
     {
@@ -1042,7 +1042,7 @@ impl ColumnBuffer {
     }
 
     /// Retain implementation for un-fixed-size columns
-    fn retain_unfixed_size<F>(&mut self, f: &mut F)
+    fn retain_rows_unfixed_size<F>(&mut self, f: &mut F)
     where
         F: FnMut(Option<&[u8]>) -> bool,
     {
@@ -1412,7 +1412,7 @@ impl Block {
     /// The predicate function receives the row index and should return true for
     /// rows to keep. This method operates in place and preserves the order
     /// of the retained rows.
-    pub(crate) fn retain<F>(&mut self, mut f: F)
+    pub(crate) fn retain_rows<F>(&mut self, mut f: F)
     where
         F: FnMut(usize) -> bool,
     {
@@ -1421,21 +1421,30 @@ impl Block {
             return;
         }
 
-        let retain_mask: Vec<bool> = (0..original_length).map(|i| f(i)).collect();
-
         // Apply retain to handles
-        let mut mask_iter = retain_mask.iter();
-        self.handles.retain(|_| *mask_iter.next().unwrap_or(&false));
+        let mut i = 0;
+        self.handles.retain_rows(|_| {
+            let keep = f(i);
+            i += 1;
+            keep
+        });
 
         // Apply retain to versions
-        let mut mask_iter = retain_mask.iter();
-        self.versions
-            .retain(|_| *mask_iter.next().unwrap_or(&false));
+        let mut i = 0;
+        self.versions.retain_rows(|_| {
+            let keep = f(i);
+            i += 1;
+            keep
+        });
 
         // Apply retain to all columns
         for col in &mut self.columns {
-            let mut mask_iter = retain_mask.iter();
-            col.retain(|_| *mask_iter.next().unwrap_or(&false));
+            let mut i = 0;
+            col.retain_rows(|_| {
+                let keep = f(i);
+                i += 1;
+                keep
+            });
         }
     }
 

@@ -211,7 +211,7 @@ fn test_fts_brute_read() {
 
     // fts_type=FtsQueryTypeWithScore, read schema: [score_col]
     {
-        let schema_no_fts_col = build_fts_schema(
+        let schema_to_read = build_fts_schema(
             table_id,
             FtsOpts {
                 with_score: true,
@@ -235,8 +235,8 @@ fn test_fts_brute_read() {
 
         let mut fts_reader = snap_access
             .new_fts_columnar_mvcc_reader(
-                schema_no_fts_col.table_id,
-                &schema_no_fts_col.columns,
+                schema_to_read.table_id,
+                &schema_to_read.columns,
                 Some(&scan_ctx),
                 ts,
                 Some(fts_query_arc),
@@ -244,7 +244,7 @@ fn test_fts_brute_read() {
             .unwrap()
             .unwrap();
         block_on(fts_reader.set_unbounded_handle_range()).unwrap();
-        let mut block = Block::new(&schema_no_fts_col);
+        let mut block = Block::new(&schema_to_read);
         let read_rows = block_on(fts_reader.read_block(&mut block, 10)).unwrap();
         (100..110).contains(&read_rows);
         let score_result: Vec<f64> = vec![
@@ -285,7 +285,7 @@ fn test_fts_brute_read() {
 
     // fts_type=FtsQueryTypeNoScore, read schema: [fts_col]
     {
-        let schema_no_fts_col = build_fts_schema(
+        let schema_to_read = build_fts_schema(
             table_id,
             FtsOpts {
                 with_score: false,
@@ -309,8 +309,8 @@ fn test_fts_brute_read() {
 
         let mut fts_reader = snap_access
             .new_fts_columnar_mvcc_reader(
-                schema_no_fts_col.table_id,
-                &schema_no_fts_col.columns,
+                schema_to_read.table_id,
+                &schema_to_read.columns,
                 Some(&scan_ctx),
                 ts,
                 Some(fts_query_arc),
@@ -318,7 +318,7 @@ fn test_fts_brute_read() {
             .unwrap()
             .unwrap();
         block_on(fts_reader.set_unbounded_handle_range()).unwrap();
-        let mut block = Block::new(&schema_no_fts_col);
+        let mut block = Block::new(&schema_to_read);
         let read_rows = block_on(fts_reader.read_block(&mut block, 10)).unwrap();
         (100..110).contains(&read_rows);
         let handle_result: Vec<i64> = vec![1, 2, 3, 4, 6, 7];

@@ -1499,36 +1499,6 @@ impl SnapAccessCore {
         if fts_query.is_none() {
             return Err(Error::Other("fts_query is None".into()));
         }
-        // According to the fts_col of schema, we will decide whether to add fts
-        // column to the schema. For example, When fts_query_type =
-        //
-        // FtsQueryTypeWithScore:
-        // 1. schema=[..., fts_col, score_col];
-        // 2. schema=[..., score_col];
-        // In the first case, we do not need to modify the schema; in the second case,
-        // since fts_index is not supported yet, score_col needs to be read to calculate
-        // the score column.
-        //
-        // fts_query_type = FtsQueryTypeNoScore:
-        // 1. schema=[..., fts_col];
-        // 2. schema=[...];
-        // In the first case, we do not need to modify the schema; in the second case,
-        // we do not need to modify the schema. since fts_index is not supported yet,
-        // score_col needs to be read to calculate the score column.
-        let fts_query_type = Some(fts_query.as_ref().unwrap().get_query_type());
-
-        let mut has_fts_col = false;
-        if fts_query.is_some() && fts_query_type.unwrap() != tipb::FtsQueryType::FtsQueryTypeInvalid
-        {
-            for col_info in columns {
-                if col_info.get_column_id()
-                    == fts_query.as_ref().unwrap().get_columns()[0].get_column_id()
-                {
-                    has_fts_col = true;
-                    break;
-                }
-            }
-        }
 
         let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
             return Ok(None);
@@ -1536,15 +1506,12 @@ impl SnapAccessCore {
 
         let filter_op = scan_ctx.map(|ctx| ctx.to_filter_operator());
 
-        let schema_to_read = if fts_query.is_some() && !has_fts_col {
-            // Fts index is not supported yet, so no matter for FtsQueryTypeNoScore or
-            // FtsQueryTypeWithScore, we need to read the fts_col column to
-            // perform fts matching or calculate scores. Therefore, we need to
-            // insert fts_col at the end of the schema.
-            FtsBruteForceReader::generate_inner_schema(&schema, fts_query.as_ref().unwrap())?
-        } else {
-            schema.clone()
-        };
+        // Fts index is not supported yet, so no matter for FtsQueryTypeNoScore or
+        // FtsQueryTypeWithScore, we need to read the fts_col column to
+        // perform fts matching or calculate scores. Therefore, we need to
+        // insert fts_col at the end of the schema.
+        let schema_to_read =
+            FtsBruteForceReader::generate_inner_schema(&schema, fts_query.as_ref().unwrap())?;
 
         let mut readers = self.collect_column_row_readers(&schema_to_read);
 
