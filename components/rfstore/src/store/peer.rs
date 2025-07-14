@@ -1660,7 +1660,7 @@ impl Peer {
         self.raft_group.advance_append_async(ready);
         let handle_end = tikv_util::time::Instant::now_coarse();
         let handle_duration = handle_end.saturating_duration_since(handle_start);
-        if handle_duration > Duration::from_millis(30) {
+        if handle_duration > Duration::from_millis(20) {
             warn!(
                 "{} raft ready takes too long, ready:{:?}, handle_takes:{:?}",
                 self.tag(),
@@ -2654,6 +2654,7 @@ impl Peer {
     }
 
     fn apply_reads(&mut self, ctx: &mut RaftContext, ready: &Ready) {
+        let read_start = tikv_util::time::Instant::now_coarse();
         let mut propose_time = None;
         let states = ready.read_states().iter().map(|state| {
             let read_index_ctx = ReadIndexContext::parse(state.request_ctx.as_slice()).unwrap();
@@ -2693,6 +2694,14 @@ impl Peer {
                 return;
             }
             self.maybe_renew_leader_lease(propose_time, ctx, None);
+        }
+        let read_duration = read_start.saturating_elapsed();
+        if read_duration > Duration::from_millis(20) {
+            warn!(
+                "{} apply_reads takes too long {:?}",
+                self.tag(),
+                read_duration
+            );
         }
     }
 
