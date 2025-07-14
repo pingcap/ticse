@@ -1039,7 +1039,6 @@ fn test_txn_file_move_down() {
     info!("test_txn_file_move_down"; "cluster_id" => cluster_id);
     let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
         conf.dfs = dfs_config.clone();
-        conf.kvengine.flush_split_l0 = true;
     })
     .pd(pd_wrapper)
     .build();

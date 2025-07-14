@@ -181,11 +181,7 @@ impl Engine {
         for _ in 0..num_l0s {
             match rx.recv().await.unwrap() {
                 Ok(l0_create) => {
-                    if self.opts.table_builder_options.flush_split_l0 {
-                        flush.mut_l0_creates().push(l0_create);
-                    } else {
-                        flush.set_l0_create(l0_create);
-                    }
+                    flush.mut_l0_creates().push(l0_create);
                 }
                 Err(err) => {
                     errs.push(err);
@@ -364,12 +360,11 @@ impl Engine {
         let opts = &self.opts.table_builder_options;
         let split_l0_size = opts.max_table_size as u64 * 3 / 2; // use fixed ratio for split l0 size.
         let write_cf_size = m.get_cf(WRITE_CF).size() as u64;
-        let (fid_count, l0_builder_start_cf) =
-            if opts.flush_split_l0 && write_cf_size > split_l0_size {
-                ((write_cf_size / split_l0_size) + 2, LOCK_CF)
-            } else {
-                (1, WRITE_CF)
-            };
+        let (fid_count, l0_builder_start_cf) = if write_cf_size > split_l0_size {
+            ((write_cf_size / split_l0_size) + 2, LOCK_CF)
+        } else {
+            (1, WRITE_CF)
+        };
         let checksum_type = self.comp_client.checksum_type;
         let mut l0s = vec![];
         let mut fids = self

@@ -1420,7 +1420,6 @@ fn new_test_options(
     opts.base_size = 64 << 10;
     opts.table_builder_options.block_size = block_size;
     opts.table_builder_options.max_table_size = 8 << 10;
-    opts.table_builder_options.flush_split_l0 = true;
     opts.columnar_build_options.max_columnar_table_size = 1024;
     opts.columnar_build_options.pack_max_row_count = 9;
     opts.max_mem_table_size = 32 << 10; // mem-table size should be much larger than max_table_size.

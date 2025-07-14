@@ -37,7 +37,6 @@ pub struct TableBuilderOptions {
     pub max_table_size: usize,
     pub compression_tps: [u8; 3],
     pub compression_lvl: i32,
-    pub flush_split_l0: bool,
 }
 
 impl Default for TableBuilderOptions {
@@ -47,7 +46,6 @@ impl Default for TableBuilderOptions {
             max_table_size: 16 * 1024 * 1024,
             compression_tps: [LZ4_COMPRESSION, ZSTD_COMPRESSION, ZSTD_COMPRESSION],
             compression_lvl: 3,
-            flush_split_l0: false,
         }
     }
 }

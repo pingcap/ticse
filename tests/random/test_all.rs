@@ -403,7 +403,6 @@ fn prepare_cluster(
 
         conf.kvengine.compaction_tombs_count = 100;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
-        conf.kvengine.flush_split_l0 = true;
         conf.kvengine.per_keyspace_configs = per_keyspace_configs.clone();
         if enable_ia {
             conf.kvengine.ia = IaConfig {
