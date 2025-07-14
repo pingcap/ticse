@@ -1600,7 +1600,6 @@ impl Peer {
         }
 
         self.apply_reads(ctx, &ready);
-        let after_ready = tikv_util::time::Instant::now_coarse();
 
         let new_role = ready.ss().map(|ss| ss.raft_state);
         self.handle_raft_committed_entries(ctx, ready.take_committed_entries(), new_role);
@@ -1662,13 +1661,11 @@ impl Peer {
         let handle_end = tikv_util::time::Instant::now_coarse();
         let handle_duration = handle_end.saturating_duration_since(handle_start);
         if handle_duration > Duration::from_millis(30) {
-            let ready_duration = after_ready.saturating_duration_since(handle_start);
             warn!(
-                "{} raft ready takes too long, ready:{:?}, handle_takes:{:?} ready_takes:{:?}",
+                "{} raft ready takes too long, ready:{:?}, handle_takes:{:?}",
                 self.tag(),
                 ready_stats,
                 handle_duration,
-                ready_duration,
             );
         }
     }
@@ -2657,9 +2654,6 @@ impl Peer {
     }
 
     fn apply_reads(&mut self, ctx: &mut RaftContext, ready: &Ready) {
-        let start_read = tikv_util::time::Instant::now_coarse();
-        let mut read_cmds = 0;
-        let states_len = ready.read_states().len();
         let mut propose_time = None;
         let states = ready.read_states().iter().map(|state| {
             let read_index_ctx = ReadIndexContext::parse(state.request_ctx.as_slice()).unwrap();
@@ -2680,7 +2674,6 @@ impl Peer {
             propose_time = self.pending_reads.last_ready().map(|r| r.propose_time);
             if self.ready_to_handle_read() {
                 while let Some(mut read) = self.pending_reads.pop_front() {
-                    read_cmds += read.cmds().len();
                     self.response_read(&mut read, ctx, false);
                 }
             }
@@ -2693,7 +2686,6 @@ impl Peer {
             // all uncommitted reads will be dropped silently in raft.
             self.pending_reads.clear_uncommitted_on_role_change(term);
         }
-        let start_renew = tikv_util::time::Instant::now_coarse();
         if let Some(propose_time) = propose_time {
             // `propose_time` is a placeholder, here cares about `Suspect` only,
             // and if it is in `Suspect` phase, the actual timestamp is useless.
@@ -2701,19 +2693,6 @@ impl Peer {
                 return;
             }
             self.maybe_renew_leader_lease(propose_time, ctx, None);
-        }
-        let end_read = tikv_util::time::Instant::now_coarse();
-        let read_duration = end_read.saturating_duration_since(start_read);
-        let renew_duration = end_read.saturating_duration_since(start_renew);
-        if read_duration > Duration::from_millis(30) {
-            info!(
-                "{} handle reads takes too long {:?}, states {}, read_cmds {}, renew {:?}",
-                self.tag(),
-                read_duration,
-                states_len,
-                read_cmds,
-                renew_duration,
-            );
         }
     }
 
