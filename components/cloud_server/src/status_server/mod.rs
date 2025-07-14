@@ -567,15 +567,15 @@ impl StatusServer {
             .unwrap())
     }
 
-    // URI: /kvengine/columnar_index_stats?keyspace_id=xxx&table_id=xxx&index_id=xxx
-    // Returns the columnar index coverage statistics for a specific table and index
+    /// URI: /kvengine/columnar_index_stats?keyspace_id=xxx
+    /// Returns the columnar index coverage statistics for all tables and
+    /// indexes in the keyspace
     async fn collect_columnar_index_stats(
         req: Request<Body>,
         engine: kvengine::Engine,
     ) -> hyper::Result<Response<Body>> {
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
-
         if !query_pairs.contains_key("keyspace_id") {
             return Ok(make_response(
                 StatusCode::BAD_REQUEST,
