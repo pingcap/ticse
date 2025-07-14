@@ -160,7 +160,7 @@ impl S3FsCore {
             }
         };
         let endpoint = if endpoint.is_empty() {
-            format!("http://s3.{}.amazonaws.com", region.as_str())
+            format!("https://s3.{}.amazonaws.com", region.as_str())
         } else {
             endpoint
         };
