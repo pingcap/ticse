@@ -180,7 +180,7 @@ impl VectorIndex {
     pub fn snap_version(&self) -> u64 {
         // For backward compatibility, if the snap version is 0, we use the snap version
         // of the first file.
-        if self.snap_version == 0 {
+        if self.snap_version == 0 && !self.files.is_empty() {
             return self.files[0].snap_version();
         }
         self.snap_version
