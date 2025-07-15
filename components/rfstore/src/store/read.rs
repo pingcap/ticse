@@ -37,7 +37,6 @@ pub enum ReadProgress {
 }
 
 impl ReadProgress {
-
     pub fn term(term: u64) -> ReadProgress {
         ReadProgress::Term(term)
     }
