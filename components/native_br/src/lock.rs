@@ -36,6 +36,7 @@ pub struct LockResolver {
     en: kvengine::Engine,
     shards: Arc<Vec<RawRegion>>,
     shard_meta_getter: RegionMetaGetter,
+    truncate_ts: u64,
     batch_size: usize,
     txn_status: TxnStatus,
     // `cm` is actually not used but meet the requirement of `MvccTxn`.
@@ -72,6 +73,7 @@ impl LockResolver {
     pub fn new(
         tag: &str,
         en: kvengine::Engine,
+        truncate_ts: u64,
         batch_size: usize,
         shard_meta_getter: RegionMetaGetter,
     ) -> Self {
@@ -90,6 +92,7 @@ impl LockResolver {
             en,
             shards,
             shard_meta_getter,
+            truncate_ts,
             batch_size,
             txn_status,
             cm: concurrency_manager::ConcurrencyManager::new(1.into()),
@@ -222,8 +225,12 @@ impl LockResolver {
             }
 
             for (key, lock) in kv_pairs {
-                let commit_ts = self.txn_status.check_txn_status(&self.tag, &lock).await?;
-                if commit_ts > 0 {
+                let commit_ts = if lock.ts.into_inner() < self.truncate_ts {
+                    self.txn_status.check_txn_status(&self.tag, &lock).await?
+                } else {
+                    0
+                };
+                if commit_ts > 0 && commit_ts <= self.truncate_ts {
                     Self::commit_lock(&self.tag, &mut mvcc_txn, key, &lock, commit_ts.into())?;
                     resolved.total_resolved_locks += 1;
                 } else {
@@ -265,7 +272,7 @@ impl LockResolver {
     ) -> Result<()> {
         info!("{} commit_lock", tag; "key" => ?key, "lock" => ?lock, "commit_ts" => ?commit_ts);
         Self::validate_restore_commit_ts(tag, key.as_encoded(), lock, commit_ts)?;
-        let write = Self::build_write_for_restore_commit(tag, &key, lock, commit_ts);
+        let write = Self::build_write_for_restore_commit(tag, &key, lock, commit_ts)?;
 
         txn.put_write(key.clone(), commit_ts, write.as_ref().to_bytes());
         // `unlock_key` only used to build resolve locks requests, and then will be
@@ -358,8 +365,12 @@ impl LockResolver {
                         err
                     )
                 })?;
-            let commit_ts = self.txn_status.check_txn_status(&self.tag, &lock).await?;
-            let txn_file_ref = if commit_ts > 0 {
+            let commit_ts = if lock.ts.into_inner() < self.truncate_ts {
+                self.txn_status.check_txn_status(&self.tag, &lock).await?
+            } else {
+                0
+            };
+            let txn_file_ref = if commit_ts > 0 && commit_ts <= self.truncate_ts {
                 self.commit_txn_file_lock(&snap, lock_txn_file, &lock, commit_ts.into())?
             } else {
                 let ts = lock.ts.into_inner();
@@ -451,7 +462,7 @@ impl LockResolver {
         key: &Key,
         lock: &Lock,
         commit_ts: TimeStamp,
-    ) -> txn_types::Write {
+    ) -> Result<txn_types::Write> {
         let mut lock_type = lock.lock_type;
         if lock_type == LockType::Pessimistic {
             warn!(
@@ -465,10 +476,15 @@ impl LockResolver {
             lock_type = LockType::Lock;
         }
 
-        let mut write =
-            txn_types::Write::new(WriteType::from_lock_type(lock_type).unwrap(), lock.ts, None)
-                .set_last_change(lock.last_change_ts, lock.versions_to_last_change)
-                .set_txn_source(lock.txn_source);
+        let mut write = txn_types::Write::new(
+            WriteType::from_lock_type(lock_type).ok_or_else(|| -> Error {
+                box_err!("{} commit_lock: invalid lock: {:?}", tag, lock)
+            })?,
+            lock.ts,
+            None,
+        )
+        .set_last_change(lock.last_change_ts, lock.versions_to_last_change)
+        .set_txn_source(lock.txn_source);
 
         for ts in &lock.rollback_ts {
             if *ts == commit_ts {
@@ -477,7 +493,7 @@ impl LockResolver {
             }
         }
 
-        write
+        Ok(write)
     }
 }
 
@@ -664,7 +680,8 @@ mod tests {
             &Key::from_raw(b"k"),
             &lock,
             commit_ts,
-        );
+        )
+        .unwrap();
 
         assert_eq!(write.write_type, WriteType::Lock);
         assert_eq!(write.start_ts, start_ts);
@@ -701,7 +718,8 @@ mod tests {
                 &Key::from_raw(b"k"),
                 &lock,
                 commit_ts,
-            );
+            )
+            .unwrap();
             assert_eq!(write.write_type, expected, "lock_type {:?}", lock_type);
         }
     }

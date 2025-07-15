@@ -1083,8 +1083,10 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
     )
     .unwrap();
 
-    // Import data by txn file
-    // Note that txn file does not support async commit.
+    let truncate_ts_a = client.get_ts().into_inner();
+    let ref_store_a = client.dump_ref_store();
+
+    // Import data by async commit / txn file
     {
         for i in [125, 150, 220] {
             // Split region to make secondary batches of txn chunks.
@@ -1230,6 +1232,32 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
             .verify_data_with_given_ref_store(&origin_ref_store, None, &RequestOptions::default())
             .unwrap();
         assert_eq!(verified_cnt, (0, 200));
+    }
+
+    // Restore keyspace with truncate ts (truncate_ts_a).
+    // To test for resolving locks after truncate ts.
+    {
+        restore_keyspace::restore_keyspace(
+            keyspace_id,
+            keyspace_id,
+            &snapshot_backup_name,
+            None,
+            s3fs,
+            restore_config,
+            cluster.get_pd_client(),
+            None,
+            &runtime,
+            Some(truncate_ts_a),
+            reporter,
+            limiter,
+        )
+        .unwrap();
+
+        // Verify restored data.
+        let verified_cnt = client
+            .verify_data_with_given_ref_store(&ref_store_a, None, &RequestOptions::default())
+            .unwrap();
+        assert_eq!(verified_cnt, (100, 100));
     }
 
     cluster.stop();
