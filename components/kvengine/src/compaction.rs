@@ -4971,6 +4971,7 @@ async fn update_vector_index(
         vector_index_files.push(vec_idx_file);
     }
     ret.set_added(vector_index_files.into());
+    ret.set_snap_version(update_vec_idx.snap_version);
     info!("update vector index result {:?}", ret);
     Ok(ret)
 }
