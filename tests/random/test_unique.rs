@@ -7,7 +7,7 @@ use std::{fmt, sync::atomic::Ordering::Relaxed, time::Duration};
 use anyhow::{Context, Result};
 use futures::future::join_all;
 use rand::prelude::*;
-use sqlx::{MySql, MySqlPool, Row};
+use sqlx::{Executor, MySql, MySqlPool, Row};
 use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster};
 use tikv_util::{debug, error, info, time::Instant, warn};
 
@@ -211,11 +211,25 @@ pub(crate) async fn run_unique_workload(
         handles.push(handle);
     }
 
+    {
+        let pool = pool.clone();
+        let running = running.clone();
+        handles.push(tokio::spawn(async move {
+            let start_time = Instant::now();
+            while running.get() {
+                retry_or_panic!(run_modify_column(&pool).await.context("run_modify_column"));
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            info!("modify column thread exit"; "dur" => ?start_time.saturating_elapsed());
+        }));
+    }
+
     let pool_copy = pool.clone();
     handles.push(tokio::spawn(async move {
         let start_time = Instant::now();
         while running.get() {
             retry_or_panic!(verify_unique(&pool_copy).await.context("verify_unique"));
+            retry_or_panic!(check_table(&pool_copy).await.context("check_table"));
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         info!("verify unique thread exit"; "dur" => ?start_time.saturating_elapsed());
@@ -228,6 +242,7 @@ pub(crate) async fn run_unique_workload(
         retry += 1;
         let check = async {
             verify_unique(&pool).await.context("verify")?;
+            check_table(&pool).await.context("check_table")?;
             let mut conn = pool.acquire().await.unwrap();
             let (rows, _) = list_rows(&mut conn).await.context("list")?;
             info!("unique rows: {:?}", rows);
@@ -237,6 +252,36 @@ pub(crate) async fn run_unique_workload(
         return;
     }
     panic!("unique: final check retry limit exceeded");
+}
+
+async fn run_modify_column(pool: &MySqlPool) -> Result<()> {
+    let column = if thread_rng().gen_bool(0.5) {
+        "val0"
+    } else {
+        "val1"
+    };
+
+    // int -> bigint.
+    let sql = format!(
+        "alter table `{UNIQUE_DB_NAME}`.`{UNIQUE_TABLE_NAME}` \
+         modify column `{column}` bigint not null"
+    );
+    info!("run_modify_column"; "sql" => &sql);
+    pool.execute(sql.as_str())
+        .await
+        .context("run_modify_column")?;
+
+    // bigint -> int, need reorg.
+    let sql = format!(
+        "alter table `{UNIQUE_DB_NAME}`.`{UNIQUE_TABLE_NAME}` \
+         modify column `{column}` int not null"
+    );
+    info!("run_modify_column (reorg)"; "sql" => &sql);
+    pool.execute(sql.as_str())
+        .await
+        .context("run_modify_column")?;
+
+    Ok(())
 }
 
 async fn do_sql(tag: &str, pool: &MySqlPool, sql: &str, optimistic_txn: bool) -> Result<()> {
@@ -279,6 +324,21 @@ async fn verify_unique(pool: &MySqlPool) -> Result<()> {
         error!("duplicated unique rows"; "rows" => ?rows, "tso" => tso);
 
         panic!("unique value duplicated rows");
+    }
+    Ok(())
+}
+
+async fn check_table(pool: &MySqlPool) -> Result<()> {
+    let check_table = format!("admin check table `{UNIQUE_DB_NAME}`.`{UNIQUE_TABLE_NAME}`");
+    let rows = pool
+        .fetch_all(check_table.as_str())
+        .await
+        .context("check_table")?;
+    if !rows.is_empty() {
+        for row in rows {
+            warn!("check table result: {:?}", row);
+        }
+        panic!("unique check table error");
     }
     Ok(())
 }
