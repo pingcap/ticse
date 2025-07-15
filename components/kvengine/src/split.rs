@@ -214,15 +214,9 @@ impl Engine {
             if id != old_shard.id {
                 self.insert_keyspace_shard(shard.keyspace_id, id);
                 let shards = self.shards.pin();
-                shards.update_or_insert(
-                    id,
-                    |old| {
-                        // The shard already exists, it must be created by ingest, and it maybe
-                        // newer than this one, we avoid insert it.
-                        old.clone()
-                    },
-                    shard.clone(),
-                );
+                // If the shard already exists, it must be created by ingest, and it maybe
+                // newer than this one, we avoid insert it.
+                let _ = shards.try_insert(id, shard.clone());
             } else {
                 let shards = self.shards.pin();
                 shards.insert(id, shard.clone());
