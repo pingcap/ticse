@@ -507,6 +507,7 @@ impl VectorIndexUpdate {
         update.set_index_id(self.index_id);
         update.set_col_id(self.col_id);
         update.set_removed(self.remove_file_ids.clone());
+        update.set_snap_version(self.snap_version);
         update
     }
 }
@@ -4971,7 +4972,6 @@ async fn update_vector_index(
         vector_index_files.push(vec_idx_file);
     }
     ret.set_added(vector_index_files.into());
-    ret.set_snap_version(update_vec_idx.snap_version);
     info!("update vector index result {:?}", ret);
     Ok(ret)
 }

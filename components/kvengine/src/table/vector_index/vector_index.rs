@@ -130,7 +130,12 @@ impl VectorIndexes {
         snap_version: u64,
     ) {
         if let Some(index) = self.get_mut(table_id, index_id, col_id) {
-            debug_assert!(index.snap_version <= snap_version);
+            debug_assert!(
+                index.snap_version <= snap_version,
+                "old snap_version: {}, new snap_version: {}",
+                index.snap_version,
+                snap_version
+            );
             index.set_snap_version(snap_version);
         }
     }
