@@ -255,7 +255,9 @@ impl LockResolver {
         }
 
         let write = txn_types::Write::new(
-            WriteType::from_lock_type(lock.lock_type).unwrap(),
+            WriteType::from_lock_type(lock.lock_type).ok_or_else(|| -> Error {
+                box_err!("{} commit_lock: invalid lock: {:?}", tag, lock)
+            })?,
             lock.ts,
             None,
         )
