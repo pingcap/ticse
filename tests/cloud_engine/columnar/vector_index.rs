@@ -899,7 +899,7 @@ fn build_vector_schema_with_distance(table_id: i64) -> Schema {
     .into()
 }
 
-pub fn decode_f64_vec_from_bytes(bytes: &[u8]) -> Vec<f64> {
+fn decode_f64_vec_from_bytes(bytes: &[u8]) -> Vec<f64> {
     bytes
         .chunks_exact(8)
         .map(|chunk| {

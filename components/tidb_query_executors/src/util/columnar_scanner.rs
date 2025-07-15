@@ -373,7 +373,7 @@ fn build_columnar_scanner_internal(
             table_scan.get_columns(),
             None,
             start_ts,
-            fts_query_info,
+            fts_query_info.unwrap(),
         )? {
             Some(r) => Ok(Some(ColumnarScanner::new(
                 Box::new(r),

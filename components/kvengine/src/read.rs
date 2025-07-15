@@ -1494,12 +1494,8 @@ impl SnapAccessCore {
         columns: &[ColumnInfo],
         scan_ctx: Option<&TableScanCtx>,
         read_ts: u64,
-        fts_query: Option<Arc<FtsQueryInfo>>,
+        fts_query: Arc<FtsQueryInfo>,
     ) -> Result<Option<FtsBruteForceReader>> {
-        if fts_query.is_none() {
-            return Err(Error::Other("fts_query is None".into()));
-        }
-
         let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
             return Ok(None);
         };
@@ -1509,9 +1505,8 @@ impl SnapAccessCore {
         // Fts index is not supported yet, so no matter for FtsQueryTypeNoScore or
         // FtsQueryTypeWithScore, we need to read the fts_col column to
         // perform fts matching or calculate scores. Therefore, we need to
-        // insert fts_col at the end of the schema.
-        let schema_to_read =
-            FtsBruteForceReader::generate_inner_schema(&schema, fts_query.as_ref().unwrap())?;
+        // insert fts_col at the end of the schema if fts_col does not exist.
+        let schema_to_read = FtsBruteForceReader::generate_inner_schema(&schema, &fts_query)?;
 
         let mut readers = self.collect_column_row_readers(&schema_to_read);
 
@@ -1547,7 +1542,7 @@ impl SnapAccessCore {
         let fts_mvcc_reader = FtsBruteForceReader::new(
             Box::new(inner_mvcc_reader),
             schema.clone(),
-            fts_query.unwrap().clone(),
+            fts_query.clone(),
         )?;
         Ok(Some(fts_mvcc_reader))
     }

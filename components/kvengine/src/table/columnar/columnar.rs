@@ -997,7 +997,7 @@ impl ColumnBuffer {
     /// In other words, remove all elements e for which f(&e) returns false.
     /// This method operates in place, visiting each element exactly once in the
     /// original order, and preserves the order of the retained elements.
-    pub(crate) fn retain_rows<F>(&mut self, mut f: F)
+    pub(crate) fn retain<F>(&mut self, mut f: F)
     where
         F: FnMut(Option<&[u8]>) -> bool,
     {
@@ -1008,7 +1008,7 @@ impl ColumnBuffer {
         if self.fixed_size > 0 {
             self.retain_rows_fixed_size(&mut f);
         } else {
-            self.retain_rows_unfixed_size(&mut f);
+            self.retain_rows_dynamic_size(&mut f);
         }
     }
 
@@ -1041,8 +1041,8 @@ impl ColumnBuffer {
         }
     }
 
-    /// Retain implementation for un-fixed-size columns
-    fn retain_rows_unfixed_size<F>(&mut self, f: &mut F)
+    /// Retain implementation for dynamic-size columns
+    fn retain_rows_dynamic_size<F>(&mut self, f: &mut F)
     where
         F: FnMut(Option<&[u8]>) -> bool,
     {
@@ -1423,7 +1423,7 @@ impl Block {
 
         // Apply retain to handles
         let mut i = 0;
-        self.handles.retain_rows(|_| {
+        self.handles.retain(|_| {
             let keep = f(i);
             i += 1;
             keep
@@ -1431,7 +1431,7 @@ impl Block {
 
         // Apply retain to versions
         let mut i = 0;
-        self.versions.retain_rows(|_| {
+        self.versions.retain(|_| {
             let keep = f(i);
             i += 1;
             keep
@@ -1440,7 +1440,7 @@ impl Block {
         // Apply retain to all columns
         for col in &mut self.columns {
             let mut i = 0;
-            col.retain_rows(|_| {
+            col.retain(|_| {
                 let keep = f(i);
                 i += 1;
                 keep

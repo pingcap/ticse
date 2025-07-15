@@ -1,6 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{borrow::Cow, sync::Arc};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use clara_fts::BruteScoredSearcher;
@@ -18,17 +18,15 @@ use crate::table::{
 
 pub const VIRTUAL_SCORE_COLUMN_ID: i64 = -2050;
 
-type StringifyFn = Box<dyn for<'a> Fn(&'a [u8]) -> Result<Cow<'a, str>> + Send>;
+type StringifyFn = Box<dyn for<'a> Fn(&[u8], &'a mut Vec<u8>) -> Result<&'a [u8]> + Send>;
 
 const SUPPORTED_FTS_TYPES: &[tipb::FtsQueryType] = &[
     tipb::FtsQueryType::FtsQueryTypeNoScore,
     tipb::FtsQueryType::FtsQueryTypeWithScore,
 ];
 
-fn decode_lossy<E: Encoding>(input: &[u8]) -> Result<Cow<'_, str>> {
-    let bytes = E::decode(input).map_err(|e| Error::Other(e.to_string()))?;
-    let s = String::from_utf8_lossy(&bytes).into_owned();
-    Ok(Cow::Owned(s))
+fn decode_lossy<E: Encoding>(input: &[u8]) -> Result<Vec<u8>> {
+    E::decode(input).map_err(|e| Error::Other(e.to_string()))
 }
 
 pub struct FtsBruteForceReader {
@@ -38,9 +36,15 @@ pub struct FtsBruteForceReader {
     // `inner_reader` is the reader that actually reads fts_col,
     // it always reads the fts_col column and then score_col is calculated based on the result.
     inner_reader: Box<dyn ColumnarFilterReader>,
+    // `string_fn` is used to convert the fts_col data to string.
     string_fn: StringifyFn,
+    // `brute_searcher` is used to calculate the score for each row.
     brute_searcher: BruteScoredSearcher,
     fts_query_info: Arc<FtsQueryInfo>,
+    // `score_results` is used to store the score results for each row.
+    score_results: Vec<clara_fts::ScoredResult>,
+    // `decode_buffer` is used to cache data in fts_col.
+    decode_buffer: Vec<u8>,
 }
 
 impl FtsBruteForceReader {
@@ -49,7 +53,7 @@ impl FtsBruteForceReader {
     /// need to check the validity of the schema.
     pub fn validate_schema(schema: &Schema, fts_query: &Arc<FtsQueryInfo>) -> Result<()> {
         if fts_query.get_query_type() == tipb::FtsQueryType::FtsQueryTypeNoScore {
-            // Schema of type FtsQueryTypeNoScore does not contain score_col.
+            // Schema of type FtsQueryTypeNoScore should not contain score_col.
             if schema
                 .columns
                 .iter()
@@ -93,6 +97,8 @@ impl FtsBruteForceReader {
 
     /// Generates a inner schema which is used for reading necessary data
     /// without an index. More specifically, the differences are:
+    /// - In FtsQueryTypeWithScore, the last column of schema is score_col,
+    ///   which is not need to read. So we need to remove the last column.
     /// - In both FtsQueryTypeWithScore and FtsQueryTypeWithNoScore, fts column
     ///   may be not included in the TableScan schema (if user query does not
     ///   actually need its value). However as we are doing FTS without an index
@@ -146,6 +152,12 @@ impl FtsBruteForceReader {
         new_col.set_default_val(fts_query.get_columns()[0].get_default_val().into());
 
         let mut new_inner = (*schema.inner).clone();
+        // when type is FtsQueryTypeWithScore, the last column is score_col,
+        if (fts_query.get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore)
+            && (new_inner.columns.last().unwrap().get_column_id() == VIRTUAL_SCORE_COLUMN_ID)
+        {
+            new_inner.columns.pop();
+        }
         new_inner.columns.push(new_col);
 
         let buf = SchemaBuf {
@@ -203,19 +215,35 @@ impl FtsBruteForceReader {
             | Collation::Utf8Mb4GeneralCi
             | Collation::Utf8Mb4UnicodeCi
             | Collation::Utf8Mb40900AiCi
-            | Collation::Utf8Mb40900Bin => Box::new(|a| decode_lossy::<EncodingUtf8Mb4>(a)),
+            | Collation::Utf8Mb40900Bin => Box::new(|a, buf| {
+                buf.clear();
+                buf.extend(decode_lossy::<EncodingUtf8Mb4>(a)?);
+                Ok(buf.as_slice())
+            }),
 
-            Collation::Latin1Bin => Box::new(|a| decode_lossy::<EncodingLatin1>(a)),
+            Collation::Latin1Bin => Box::new(|a, buf| {
+                buf.clear();
+                buf.extend(decode_lossy::<EncodingLatin1>(a)?);
+                Ok(buf.as_slice())
+            }),
 
-            Collation::Binary => Box::new(|a| decode_lossy::<EncodingBinary>(a)),
+            Collation::Binary => Box::new(|a, buf| {
+                buf.clear();
+                buf.extend(decode_lossy::<EncodingBinary>(a)?);
+                Ok(buf.as_slice())
+            }),
 
-            Collation::GbkBin | Collation::GbkChineseCi => {
-                Box::new(|a| decode_lossy::<EncodingGbk>(a))
-            }
+            Collation::GbkBin | Collation::GbkChineseCi => Box::new(|a, buf| {
+                buf.clear();
+                buf.extend(decode_lossy::<EncodingGbk>(a)?);
+                Ok(buf.as_slice())
+            }),
 
-            Collation::Gb18030Bin | Collation::Gb18030ChineseCi => {
-                Box::new(|a| decode_lossy::<EncodingGb18030>(a))
-            }
+            Collation::Gb18030Bin | Collation::Gb18030ChineseCi => Box::new(|a, buf| {
+                buf.clear();
+                buf.extend(decode_lossy::<EncodingGb18030>(a)?);
+                Ok(buf.as_slice())
+            }),
         };
 
         let brute_searcher = BruteScoredSearcher::new(
@@ -230,6 +258,8 @@ impl FtsBruteForceReader {
             string_fn,
             brute_searcher,
             fts_query_info,
+            score_results: Vec::new(),
+            decode_buffer: Vec::new(),
         })
     }
 
@@ -240,6 +270,11 @@ impl FtsBruteForceReader {
         block: &mut Block,
         limit: usize,
     ) -> crate::table::Result<(usize /* read_row */, bool /* drained */)> {
+        // don't need to read score column. we will fill back the score column later.
+        if block.columns.last().unwrap().col_id() as i64 == VIRTUAL_SCORE_COLUMN_ID {
+            block.columns.pop();
+        }
+
         // If fts_col_idx is None, it means that there is no fts column in the schema,
         // so need to add a column in block to read the original data. When adding the
         // fts column, it will be added to the last column.
@@ -262,7 +297,8 @@ impl FtsBruteForceReader {
         // add the fts data to brute_searcher.
         for row in 0..total_read_row {
             if let Some(fts_data) = fts_col.get_value(row) {
-                let fts_text = self.string_fn.as_ref()(fts_data)?;
+                let decoded = (self.string_fn)(fts_data, &mut self.decode_buffer)?;
+                let fts_text = String::from_utf8_lossy(decoded);
                 self.brute_searcher.add_document(&fts_text);
             } else {
                 self.brute_searcher.add_null();
@@ -271,14 +307,16 @@ impl FtsBruteForceReader {
 
         // get score results.
         let filter = clara_fts::BitmapFilter::all_match();
-        let mut results: Vec<clara_fts::ScoredResult> = Vec::new();
+        self.score_results.clear();
         self.brute_searcher
-            .search(&filter, &mut results)
+            .search(&filter, &mut self.score_results)
             .map_err(|e| Error::Other(e.to_string()))?;
 
-        let mut score_map = std::collections::HashMap::new();
-        for result in &results {
-            score_map.insert(result.doc_id as usize, result.score);
+        let mut score_vec = vec![None; total_read_row];
+        for result in &self.score_results {
+            if (result.doc_id as usize) < score_vec.len() {
+                score_vec[result.doc_id as usize] = Some(result.score);
+            }
         }
 
         // create a new score column to save search results.
@@ -287,25 +325,18 @@ impl FtsBruteForceReader {
 
         // fill in score_col.
         for row in 0..total_read_row {
-            let score_f64 = score_map.get(&row).map(|&s| s as f64).unwrap_or(0.0);
+            let score_f64 = score_vec[row].unwrap_or(0.0) as f64;
             score_col.push_value(&score_f64.to_le_bytes());
         }
 
-        // When fts_col_idx is None, the last column of block.clumns is the newly added
-        // fts_col, which needs to be removed. At the same time, the
-        // second-to-last column of block.columns is the score column, which needs to be
-        // replaced with the score column we calculated. When fts_col_idx is not
-        // None, we only need to remove the last score column and replace it with the
-        // score column we calculated.
+        // When fts_col_idx is None, the last column of block.columns is the fts_col
+        // which we added, and needs to be removed.
         if self.fts_col_idx.is_none() {
-            block.columns.pop().unwrap();
-            block.columns.pop().unwrap();
-        } else {
             block.columns.pop().unwrap();
         }
         block.columns.push(score_col);
 
-        Ok((total_read_row, drained))
+        Ok((block.length(), drained))
     }
 
     /// `read_no_score` handles the case where fts_type is
@@ -324,7 +355,8 @@ impl FtsBruteForceReader {
         self.brute_searcher.clear();
         for row in 0..total_read_row {
             if let Some(fts_data) = fts_col.get_value(row) {
-                let fts_text = self.string_fn.as_ref()(fts_data)?;
+                let decoded = (self.string_fn)(fts_data, &mut self.decode_buffer)?;
+                let fts_text = String::from_utf8_lossy(decoded);
                 self.brute_searcher.add_document(&fts_text);
             } else {
                 self.brute_searcher.add_null();
@@ -332,18 +364,20 @@ impl FtsBruteForceReader {
         }
 
         let filter = clara_fts::BitmapFilter::all_match();
-        let mut results: Vec<clara_fts::ScoredResult> = Vec::new();
+        self.score_results.clear();
         self.brute_searcher
-            .search(&filter, &mut results)
+            .search(&filter, &mut self.score_results)
             .map_err(|e| Error::Other(e.to_string()))?;
 
-        let mut score_map = std::collections::HashMap::new();
-        for result in &results {
-            score_map.insert(result.doc_id as usize, result.score);
+        let mut matched = vec![false; total_read_row];
+        for result in &self.score_results {
+            if (result.doc_id as usize) < matched.len() {
+                matched[result.doc_id as usize] = true;
+            }
         }
 
         // Use retain to keep only rows that have matching scores
-        block.retain_rows(|row_idx| score_map.contains_key(&row_idx));
+        block.retain_rows(|row_idx| matched[row_idx]);
 
         Ok((block.length(), drained))
     }

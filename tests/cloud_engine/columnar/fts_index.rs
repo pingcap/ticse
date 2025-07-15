@@ -169,7 +169,7 @@ fn test_fts_brute_read() {
                 &schema_to_read.columns,
                 Some(&scan_ctx),
                 ts,
-                Some(fts_query_arc),
+                fts_query_arc,
             )
             .unwrap()
             .unwrap();
@@ -247,7 +247,7 @@ fn test_fts_brute_read() {
                 &schema_to_read.columns,
                 Some(&scan_ctx),
                 ts,
-                Some(fts_query_arc),
+                fts_query_arc,
             )
             .unwrap()
             .unwrap();
@@ -321,7 +321,7 @@ fn test_fts_brute_read() {
                 &schema_to_read.columns,
                 Some(&scan_ctx),
                 ts,
-                Some(fts_query_arc),
+                fts_query_arc,
             )
             .unwrap()
             .unwrap();
