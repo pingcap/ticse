@@ -276,9 +276,7 @@ impl BackupRunner {
             // Update the service safe point only for the earliest backup task.
             // Otherwise, the backup ts of earlier tasks will be behind the service safe
             // point.
-            if let Err(err) =
-                update_service_safe_point(self.pd_client.as_ref(), self.last_backup_ts)
-            {
+            if let Err(err) = update_service_safe_point(self.pd_client.as_ref(), backup_ts) {
                 error!("backup worker: update safepoint failed"; "err" => ?err);
                 NATIVE_BR_BACKUP_ERROR.inc();
             }
