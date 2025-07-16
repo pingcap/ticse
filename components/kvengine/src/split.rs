@@ -16,7 +16,6 @@ use api_version::{
 };
 use bytes::{Buf, Bytes};
 use collections::HashSet;
-use dashmap::mapref::entry::Entry;
 use kvenginepb as pb;
 use schema::schema::StorageClassSpec;
 use slog_global::info;
@@ -196,6 +195,12 @@ impl Engine {
                         new_vec_indexes.add_index_file(file.clone());
                     }
                 }
+                new_vec_indexes.update_snap_version(
+                    vec_index.table_id,
+                    vec_index.index_id,
+                    vec_index.col_id,
+                    vec_index.snap_version,
+                );
             }
             let mut builder = ShardDataBuilder::new(new_shard.get_data());
             builder.set_mem_tbls(new_mem_tbls);
@@ -214,18 +219,13 @@ impl Engine {
             let id = shard.id;
             if id != old_shard.id {
                 self.insert_keyspace_shard(shard.keyspace_id, id);
-                match self.shards.entry(id) {
-                    Entry::Occupied(_) => {
-                        // The shard already exists, it must be created by ingest, and it maybe
-                        // newer than this one, we avoid insert it.
-                        continue;
-                    }
-                    Entry::Vacant(entry) => {
-                        entry.insert(shard.clone());
-                    }
-                }
+                let shards = self.shards.pin();
+                // If the shard already exists, it must be created by ingest, and it maybe
+                // newer than this one, we avoid insert it.
+                let _ = shards.try_insert(id, shard.clone());
             } else {
-                self.shards.insert(id, shard.clone());
+                let shards = self.shards.pin();
+                shards.insert(id, shard.clone());
             }
             self.refresh_shard_states(&shard);
             let all_files = shard.get_all_files();
@@ -548,6 +548,20 @@ impl Engine {
                         .clone();
                     vector_indexes.add_index_file(vec_idx_file);
                 }
+                let old_snap_version = vector_indexes
+                    .get(
+                        source_vec_index.table_id,
+                        source_vec_index.index_id,
+                        source_vec_index.col_id,
+                    )
+                    .map(|v| v.snap_version)
+                    .unwrap_or(0);
+                vector_indexes.update_snap_version(
+                    source_vec_index.table_id,
+                    source_vec_index.index_id,
+                    source_vec_index.col_id,
+                    std::cmp::max(old_snap_version, source_vec_index.snap_version),
+                );
             }
             let mut schema_version = old_data.schema_version;
             let mut restore_version = old_data.restore_version;
