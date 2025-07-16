@@ -10,6 +10,7 @@ use rand::prelude::*;
 use sqlx::{Executor, MySql, MySqlPool, Row};
 use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster};
 use tikv_util::{debug, error, info, time::Instant, warn};
+use tokio::sync::RwLock;
 
 use crate::{
     sql_util::{
@@ -99,10 +100,15 @@ pub(crate) async fn run_unique_workload(
 ) {
     info!("run_unique_workload"; "use_txn_file" => use_txn_file);
     let pool = connect_tidb(&tc, &keyspace_manager, keyspace_id).await;
+    let rw_lock = keyspace_manager
+        .get_keyspace_meta(keyspace_id)
+        .unwrap()
+        .get_unique_table_ddl_lock();
 
     let mut handles = Vec::with_capacity(UNIQUE_WORKLOAD_CONCURRENCY);
     for tid in 0..UNIQUE_WORKLOAD_CONCURRENCY {
         let pool = pool.clone();
+        let rw_lock = rw_lock.clone();
         let running = running.clone();
         let handle = tokio::spawn(async move {
             let tag = format!("unique-{}-{}", keyspace_id, tid);
@@ -158,11 +164,11 @@ pub(crate) async fn run_unique_workload(
                 };
 
                 let expect_conflict = delete_sql.is_none();
-                match do_sql(&tag, &pool, &insert_sql, use_txn_file).await {
+                match do_sql(&tag, &pool, &insert_sql, use_txn_file, rw_lock.as_ref()).await {
                     Ok(()) => {
                         if expect_conflict {
                             let mut conn = pool.acquire().await.unwrap();
-                            match list_rows(&mut conn).await {
+                            match list_rows(&mut conn, rw_lock.as_ref()).await {
                                 Ok((rows, _)) => {
                                     info!("{} unique workload list rows", tag; "rows" => ?rows);
                                 }
@@ -191,7 +197,7 @@ pub(crate) async fn run_unique_workload(
                 }
 
                 if let Some(delete_sql) = delete_sql {
-                    match do_sql(&tag, &pool, &delete_sql, use_txn_file).await {
+                    match do_sql(&tag, &pool, &delete_sql, use_txn_file, rw_lock.as_ref()).await {
                         Ok(()) => {}
                         Err(err) if is_error_retryable(&err) => {
                             warn!("{} unique workload perform delete failed, retry", tag; "err" => ?err);
@@ -213,27 +219,43 @@ pub(crate) async fn run_unique_workload(
 
     {
         let pool = pool.clone();
+        let rw_lock = rw_lock.clone();
         let running = running.clone();
         handles.push(tokio::spawn(async move {
             let start_time = Instant::now();
             while running.get() {
-                retry_or_panic!(run_modify_column(&pool).await.context("run_modify_column"));
+                retry_or_panic!(
+                    run_modify_column(&pool, rw_lock.as_ref())
+                        .await
+                        .context("run_modify_column")
+                );
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }
             info!("modify column thread exit"; "dur" => ?start_time.saturating_elapsed());
         }));
     }
 
-    let pool_copy = pool.clone();
-    handles.push(tokio::spawn(async move {
-        let start_time = Instant::now();
-        while running.get() {
-            retry_or_panic!(verify_unique(&pool_copy).await.context("verify_unique"));
-            retry_or_panic!(check_table(&pool_copy).await.context("check_table"));
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-        info!("verify unique thread exit"; "dur" => ?start_time.saturating_elapsed());
-    }));
+    {
+        let pool = pool.clone();
+        let rw_lock = rw_lock.clone();
+        handles.push(tokio::spawn(async move {
+            let start_time = Instant::now();
+            while running.get() {
+                retry_or_panic!(
+                    verify_unique(&pool, rw_lock.as_ref())
+                        .await
+                        .context("verify_unique")
+                );
+                retry_or_panic!(
+                    check_table(&pool, rw_lock.as_ref())
+                        .await
+                        .context("check_table")
+                );
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            info!("verify unique thread exit"; "dur" => ?start_time.saturating_elapsed());
+        }));
+    }
 
     join_all(handles).await;
 
@@ -241,10 +263,16 @@ pub(crate) async fn run_unique_workload(
     while retry <= 30 {
         retry += 1;
         let check = async {
-            verify_unique(&pool).await.context("verify")?;
-            check_table(&pool).await.context("check_table")?;
+            verify_unique(&pool, rw_lock.as_ref())
+                .await
+                .context("verify")?;
+            check_table(&pool, rw_lock.as_ref())
+                .await
+                .context("check_table")?;
             let mut conn = pool.acquire().await.unwrap();
-            let (rows, _) = list_rows(&mut conn).await.context("list")?;
+            let (rows, _) = list_rows(&mut conn, rw_lock.as_ref())
+                .await
+                .context("list")?;
             info!("unique rows: {:?}", rows);
             Ok(())
         };
@@ -254,7 +282,7 @@ pub(crate) async fn run_unique_workload(
     panic!("unique: final check retry limit exceeded");
 }
 
-async fn run_modify_column(pool: &MySqlPool) -> Result<()> {
+async fn run_modify_column(pool: &MySqlPool, rw_lock: &RwLock<()>) -> Result<()> {
     let column = if thread_rng().gen_bool(0.5) {
         "val0"
     } else {
@@ -267,9 +295,12 @@ async fn run_modify_column(pool: &MySqlPool) -> Result<()> {
          modify column `{column}` bigint not null"
     );
     info!("run_modify_column"; "sql" => &sql);
-    pool.execute(sql.as_str())
-        .await
-        .context("run_modify_column")?;
+    {
+        let _guard = rw_lock.write().await;
+        pool.execute(sql.as_str())
+            .await
+            .context("run_modify_column")?;
+    }
 
     // bigint -> int, need reorg.
     let sql = format!(
@@ -277,14 +308,24 @@ async fn run_modify_column(pool: &MySqlPool) -> Result<()> {
          modify column `{column}` int not null"
     );
     info!("run_modify_column (reorg)"; "sql" => &sql);
-    pool.execute(sql.as_str())
-        .await
-        .context("run_modify_column")?;
+    {
+        let _guard = rw_lock.write().await;
+        pool.execute(sql.as_str())
+            .await
+            .context("run_modify_column")?;
+    }
 
     Ok(())
 }
 
-async fn do_sql(tag: &str, pool: &MySqlPool, sql: &str, optimistic_txn: bool) -> Result<()> {
+async fn do_sql(
+    tag: &str,
+    pool: &MySqlPool,
+    sql: &str,
+    optimistic_txn: bool,
+    rw_lock: &RwLock<()>,
+) -> Result<()> {
+    let _guard = rw_lock.read().await;
     let mut txn = Transaction::begin(tag, pool, optimistic_txn)
         .await
         .context("begin")?;
@@ -296,22 +337,25 @@ async fn do_sql(tag: &str, pool: &MySqlPool, sql: &str, optimistic_txn: bool) ->
     txn.commit().await.context("do_sql_commit")
 }
 
-async fn verify_unique(pool: &MySqlPool) -> Result<()> {
+async fn verify_unique(pool: &MySqlPool, rw_lock: &RwLock<()>) -> Result<()> {
     let mut conn = pool.acquire().await.context("acquire")?;
-    sqlx::query("begin")
-        .execute(&mut conn)
-        .await
-        .context("verify_begin")?;
     let sql = format!(
         "select val0, count(*) as cnt, \
          TIDB_CURRENT_TSO() as tso \
          from `{UNIQUE_DB_NAME}`.`{UNIQUE_TABLE_NAME}` \
          group by val0 having cnt > 1 "
     );
-    let rows = sqlx::query(&sql)
-        .fetch_all(&mut conn)
-        .await
-        .context("select sum")?;
+    let rows = {
+        let _guard = rw_lock.read().await;
+        sqlx::query("begin")
+            .execute(&mut conn)
+            .await
+            .context("verify_begin")?;
+        sqlx::query(&sql)
+            .fetch_all(&mut conn)
+            .await
+            .context("select sum")?
+    };
     if !rows.is_empty() {
         for row in rows {
             let val0: i32 = row.get("val0");
@@ -320,7 +364,7 @@ async fn verify_unique(pool: &MySqlPool) -> Result<()> {
             error!("unique value has duplicated rows"; "val0" => val0, "cnt" => cnt, "tso" => tso);
         }
 
-        let (rows, tso) = list_rows(&mut conn).await?;
+        let (rows, tso) = list_rows(&mut conn, rw_lock).await?;
         error!("duplicated unique rows"; "rows" => ?rows, "tso" => tso);
 
         panic!("unique value duplicated rows");
@@ -328,12 +372,14 @@ async fn verify_unique(pool: &MySqlPool) -> Result<()> {
     Ok(())
 }
 
-async fn check_table(pool: &MySqlPool) -> Result<()> {
+async fn check_table(pool: &MySqlPool, rw_lock: &RwLock<()>) -> Result<()> {
     let check_table = format!("admin check table `{UNIQUE_DB_NAME}`.`{UNIQUE_TABLE_NAME}`");
-    let rows = pool
-        .fetch_all(check_table.as_str())
-        .await
-        .context("check_table")?;
+    let rows = {
+        let _guard = rw_lock.read().await;
+        pool.fetch_all(check_table.as_str())
+            .await
+            .context("check_table")?
+    };
     if !rows.is_empty() {
         for row in rows {
             warn!("check table result: {:?}", row);
@@ -343,7 +389,10 @@ async fn check_table(pool: &MySqlPool) -> Result<()> {
     Ok(())
 }
 
-async fn list_rows<'a, E>(executor: E) -> Result<(Vec<UniqueRow>, i64 /* tso */)>
+async fn list_rows<'a, E>(
+    executor: E,
+    rw_lock: &RwLock<()>,
+) -> Result<(Vec<UniqueRow>, i64 /* tso */)>
 where
     E: sqlx::Executor<'a, Database = MySql>,
 {
@@ -351,10 +400,13 @@ where
         "select id, val0, val1, padding, TIDB_CURRENT_TSO() as tso from `{UNIQUE_DB_NAME}`.`{UNIQUE_TABLE_NAME}` order by id"
     );
     let mut tso: Option<i64> = None;
-    let rows = sqlx::query(&sql)
-        .fetch_all(executor)
-        .await
-        .context("select all")?;
+    let rows = {
+        let _guard = rw_lock.read().await;
+        sqlx::query(&sql)
+            .fetch_all(executor)
+            .await
+            .context("select all")?
+    };
     let unique_rows = rows
         .into_iter()
         .map(|row| {

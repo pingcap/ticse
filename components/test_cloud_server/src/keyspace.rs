@@ -285,6 +285,7 @@ pub struct KeyspaceMeta {
     core: KeyspaceMetaCore,
     inner_lock: Arc<RwLock<()>>,
     extra_lock: Arc<Mutex<()>>,
+    unique_table_ddl_lock: Arc<RwLock<()>>,
 }
 
 impl ops::Deref for KeyspaceMeta {
@@ -383,6 +384,7 @@ impl KeyspaceMeta {
             },
             inner_lock: Default::default(),
             extra_lock: Default::default(),
+            unique_table_ddl_lock: Default::default(),
         }
     }
 
@@ -391,6 +393,10 @@ impl KeyspaceMeta {
             inner: self.inner_lock.clone(),
             extra: self.extra_lock.clone(),
         }
+    }
+
+    pub fn get_unique_table_ddl_lock(&self) -> Arc<RwLock<()>> {
+        self.unique_table_ddl_lock.clone()
     }
 
     pub fn get_random_available_table(
