@@ -90,7 +90,8 @@ impl super::Shard {
                     ColumnarIndexStats {
                         table_id: *table_id,
                         index_id: idx.index_id,
-                        index_kind: "vector".to_string(),
+                        index_kind: "Vector".to_string(), /* Must be Vector or FullText to
+                                                           * aligned with the ecosystem */
                         total_columnar_rows: 0,
                         unindexed_columnar_rows: 0,
                         indexed_columnar_rows: 0,
