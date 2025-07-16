@@ -2809,4 +2809,68 @@ pub mod tests {
             assert_eq!(col.length(), 0);
         }
     }
+
+    #[test]
+    fn test_retain_block() {
+        init_log_for_test();
+        let handles: Vec<i64> = vec![0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let nulls = vec![false, true, false, true, false, true, false, true, false];
+        let schema = new_schema(1, false);
+        let mut block = Block::new(&schema);
+        // 1 column is enough.
+        block.columns.pop();
+        for handle in handles {
+            block.handles.push_value(&handle.to_le_bytes());
+            block.versions.push_version(100, nulls[handle as usize]);
+            block.columns[0].push_value(&666_u64.to_le_bytes());
+        }
+
+        let length = block.length() as i64;
+        for i in 0..block.length() {
+            assert_eq!(block.get_handle_buf().get_int_handle_value(i), i as i64);
+            assert_eq!(
+                block.columns[0].get_value(i).unwrap(),
+                666_u64.to_le_bytes()
+            );
+            if i % 2 == 0 {
+                assert_eq!(block.versions.get_value(i).unwrap(), 100_u64.to_le_bytes());
+            } else {
+                assert!(block.versions.get_value(i).is_none());
+            }
+        }
+
+        let handles: Vec<_> = (0..block.handles.length())
+            .map(|i| block.get_handle_buf().get_int_handle_value(i))
+            .collect();
+
+        // retain the rows which handles < length/2
+        block.retain_rows(|row_idx| handles[row_idx] < length / 2);
+
+        // check if the length is halved
+        assert_eq!(block.handles.length() as i64, length / 2);
+        assert_eq!(block.versions.length() as i64, length / 2);
+        assert_eq!(block.columns[0].length() as i64, length / 2);
+
+        // check if the value of handles is less than half of the length
+        for i in 0..block.length() {
+            let handle = block.get_handle_buf().get_int_handle_value(i);
+            assert!(
+                handle < length / 2,
+                "handle value {} at index {} is not < {}",
+                handle,
+                i,
+                length / 2
+            );
+
+            assert_eq!(
+                block.columns[0].get_value(i).unwrap(),
+                666_u64.to_le_bytes()
+            );
+            if i % 2 == 0 {
+                assert_eq!(block.versions.get_value(i).unwrap(), 100_u64.to_le_bytes());
+            } else {
+                assert!(block.versions.get_value(i).is_none());
+            }
+        }
+    }
 }
