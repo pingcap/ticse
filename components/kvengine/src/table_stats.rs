@@ -83,7 +83,7 @@ impl super::Shard {
         let mut table_indexes =
             HashMap::</* table_id */ i64, HashMap</* index_id */ i64, &VectorIndexDef>>::new();
         for (table_id, schema) in schema_file.iter_tables() {
-            let entry = table_indexes.entry(*table_id).or_insert_with(HashMap::new);
+            let entry = table_indexes.entry(*table_id).or_default();
             for idx in schema.vector_indexes.iter() {
                 result.0.insert(
                     (*table_id, idx.index_id),
