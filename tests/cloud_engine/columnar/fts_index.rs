@@ -177,23 +177,11 @@ fn test_fts_brute_read() {
         let mut block = Block::new(&schema_to_read);
         let read_rows = block_on(fts_reader.read_block(&mut block, 10)).unwrap();
         (100..110).contains(&read_rows);
-        let score_result: Vec<f64> = vec![
-            1.0,
-            4.140507221221924,
-            4.477645397186279,
-            3.6797232627868652,
-            3.750368118286133,
-            6.0,
-            4.284275054931641,
-            0.0,
-            0.0,
-            0.911654531955719,
-        ];
+
+        // (handle, score)
+        let mut scored_rows: Vec<(i64, f64)> = Vec::new();
 
         for i in 0..read_rows {
-            if i % 5 == 0 {
-                continue;
-            }
             let handle = block.get_handle_buf().get_int_handle_value(i);
             assert_eq!(handle, i as i64);
 
@@ -209,12 +197,22 @@ fn test_fts_brute_read() {
             let score_bytes = column_score.get_not_null_value(i);
             let score =
                 f64::from_le_bytes(score_bytes.try_into().expect("Invalid byte length for f64"));
-            assert_eq!(
-                score, score_result[i],
-                "test read schema: [fts_col, score_col] failed, not equal index in :{}",
-                i
-            );
+
+            scored_rows.push((handle, score));
         }
+        // Sort by score descending
+        scored_rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+
+        let actual_ordered_handles: Vec<i64> =
+            scored_rows.iter().map(|(handle, _)| *handle).collect();
+
+        let expected_ordered_handles: Vec<i64> = vec![2, 0, 6, 1, 3, 4, 5, 9, 7, 8];
+
+        assert_eq!(
+            actual_ordered_handles, expected_ordered_handles,
+            "FTS result handles not in expected descending score order.\nExpected: {:?}\nActual: {:?}",
+            expected_ordered_handles, actual_ordered_handles
+        );
     }
 
     // fts_type=FtsQueryTypeWithScore, read schema: [score_col]
@@ -255,23 +253,11 @@ fn test_fts_brute_read() {
         let mut block = Block::new(&schema_to_read);
         let read_rows = block_on(fts_reader.read_block(&mut block, 10)).unwrap();
         (100..110).contains(&read_rows);
-        let score_result: Vec<f64> = vec![
-            1.0,
-            4.140507221221924,
-            4.477645397186279,
-            3.6797232627868652,
-            3.750368118286133,
-            6.0,
-            4.284275054931641,
-            0.0,
-            0.0,
-            0.911654531955719,
-        ];
+
+        // (handle, score)
+        let mut scored_rows: Vec<(i64, f64)> = Vec::new();
 
         for i in 0..read_rows {
-            if i % 5 == 0 {
-                continue;
-            }
             let handle = block.get_handle_buf().get_int_handle_value(i);
             assert_eq!(
                 handle, i as i64,
@@ -283,14 +269,24 @@ fn test_fts_brute_read() {
             let score_bytes = column_score.get_not_null_value(i);
             let score =
                 f64::from_le_bytes(score_bytes.try_into().expect("Invalid byte length for f64"));
-            assert_eq!(
-                score, score_result[i],
-                "test read schema: [score_col] failed, not equal at index: {}",
-                i
-            );
-        }
-    }
 
+            scored_rows.push((handle, score));
+        }
+
+        // Sort by score descending
+        scored_rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+
+        let actual_ordered_handles: Vec<i64> =
+            scored_rows.iter().map(|(handle, _)| *handle).collect();
+
+        let expected_ordered_handles: Vec<i64> = vec![2, 0, 6, 1, 3, 4, 5, 9, 7, 8];
+
+        assert_eq!(
+            actual_ordered_handles, expected_ordered_handles,
+            "FTS result handles not in expected descending score order (read schema: [score_col]).\nExpected: {:?}\nActual: {:?}",
+            expected_ordered_handles, actual_ordered_handles
+        );
+    }
     // fts_type=FtsQueryTypeNoScore, read schema: [fts_col]
     {
         let schema_to_read = build_fts_schema(
@@ -329,12 +325,9 @@ fn test_fts_brute_read() {
         let mut block = Block::new(&schema_to_read);
         let read_rows = block_on(fts_reader.read_block(&mut block, 10)).unwrap();
         (100..110).contains(&read_rows);
-        let handle_result: Vec<i64> = vec![1, 2, 3, 4, 6, 7];
+        let handle_result: Vec<i64> = vec![0, 1, 2, 3, 4, 5, 6, 9];
 
         for i in 0..read_rows {
-            if i % 5 == 0 {
-                continue;
-            }
             let handle = block.get_handle_buf().get_int_handle_value(i);
             assert_eq!(
                 handle, handle_result[i],

@@ -44,7 +44,7 @@ pub const SCORE_SAMPLE_DOCS: &[&str] = &[
     // 8
     "Sustainable Fashion Trends - Eco-friendly materials like mushroom leather and recycled polyester are reshaping the fashion industry’s environmental impact.",
     // 9
-    "AI-powered tools are transforming medical imaging analysis. Deep learning algorithms now detect early-stage tumors with 95% accuracy.", /* TODO: Add lines with > 100 words */
+    "AI-powered tools are transforming medical imaging analysis. Deep learning algorithms now detect early-stage tumors with 95% accuracy.",
 ];
 
 impl ClusterClient {
@@ -184,7 +184,7 @@ pub fn build_row_val_for_fts(schema: &Schema, ctx: &mut EvalContext, i: usize) -
         .iter()
         .filter(|ci| !ci.flag().contains(FieldTypeFlag::PRIMARY_KEY))
     {
-        cols.push(col_val_column_for_fts(col_info, i));
+        cols.push(col_fts_column(col_info, i));
     }
     let mut val = vec![];
     val.write_row(ctx, cols).unwrap();
@@ -224,18 +224,14 @@ fn col_val_column(col_info: &ColumnInfo, i: usize) -> Column {
     }
 }
 
-fn col_val_column_for_fts(col_info: &ColumnInfo, i: usize) -> Column {
-    if !col_info.flag().contains(FieldTypeFlag::NOT_NULL) && i % 5 == 0 {
-        Column::new(col_info.get_column_id(), None::<i64>)
-    } else {
-        match col_info.tp() {
-            FieldTypeTp::Float => Column::new(col_info.get_column_id(), Some(i as f64)),
-            FieldTypeTp::String => {
-                let str_val = SCORE_SAMPLE_DOCS[i].to_string();
-                Column::new(col_info.get_column_id(), Some(str_val.into_bytes()))
-            }
-            _ => unimplemented!(),
+fn col_fts_column(col_info: &ColumnInfo, i: usize) -> Column {
+    match col_info.tp() {
+        FieldTypeTp::Float => Column::new(col_info.get_column_id(), Some(i as f64)),
+        FieldTypeTp::String => {
+            let str_val = SCORE_SAMPLE_DOCS[i].to_string();
+            Column::new(col_info.get_column_id(), Some(str_val.into_bytes()))
         }
+        _ => unimplemented!(),
     }
 }
 

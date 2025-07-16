@@ -1,6 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use async_trait::async_trait;
 use clara_fts::BruteScoredSearcher;
@@ -18,15 +18,17 @@ use crate::table::{
 
 pub const VIRTUAL_SCORE_COLUMN_ID: i64 = -2050;
 
-type StringifyFn = Box<dyn for<'a> Fn(&[u8], &'a mut Vec<u8>) -> Result<&'a [u8]> + Send>;
+type StringifyFn = Box<dyn Fn(&[u8]) -> Result<Cow<'_, str>> + Send>;
 
 const SUPPORTED_FTS_TYPES: &[tipb::FtsQueryType] = &[
     tipb::FtsQueryType::FtsQueryTypeNoScore,
     tipb::FtsQueryType::FtsQueryTypeWithScore,
 ];
 
-fn decode_lossy<E: Encoding>(input: &[u8]) -> Result<Vec<u8>> {
-    E::decode(input).map_err(|e| Error::Other(e.to_string()))
+fn decode_lossy<E: Encoding>(input: &[u8]) -> Result<Cow<'_, str>> {
+    let decoded = E::decode(input).map_err(|e| Error::Other(e.to_string()))?;
+    // decoded is utf-8 encoding
+    Ok(Cow::Owned(unsafe { String::from_utf8_unchecked(decoded) }))
 }
 
 pub struct FtsBruteForceReader {
@@ -43,8 +45,6 @@ pub struct FtsBruteForceReader {
     fts_query_info: Arc<FtsQueryInfo>,
     // `score_results` is used to store the score results for each row.
     score_results: Vec<clara_fts::ScoredResult>,
-    // `decode_buffer` is used to cache data in fts_col.
-    decode_buffer: Vec<u8>,
 }
 
 impl FtsBruteForceReader {
@@ -215,35 +215,19 @@ impl FtsBruteForceReader {
             | Collation::Utf8Mb4GeneralCi
             | Collation::Utf8Mb4UnicodeCi
             | Collation::Utf8Mb40900AiCi
-            | Collation::Utf8Mb40900Bin => Box::new(|a, buf| {
-                buf.clear();
-                buf.extend(decode_lossy::<EncodingUtf8Mb4>(a)?);
-                Ok(buf.as_slice())
-            }),
+            | Collation::Utf8Mb40900Bin => Box::new(|a| decode_lossy::<EncodingUtf8Mb4>(a)),
 
-            Collation::Latin1Bin => Box::new(|a, buf| {
-                buf.clear();
-                buf.extend(decode_lossy::<EncodingLatin1>(a)?);
-                Ok(buf.as_slice())
-            }),
+            Collation::Latin1Bin => Box::new(|a| decode_lossy::<EncodingLatin1>(a)),
 
-            Collation::Binary => Box::new(|a, buf| {
-                buf.clear();
-                buf.extend(decode_lossy::<EncodingBinary>(a)?);
-                Ok(buf.as_slice())
-            }),
+            Collation::Binary => Box::new(|a| decode_lossy::<EncodingBinary>(a)),
 
-            Collation::GbkBin | Collation::GbkChineseCi => Box::new(|a, buf| {
-                buf.clear();
-                buf.extend(decode_lossy::<EncodingGbk>(a)?);
-                Ok(buf.as_slice())
-            }),
+            Collation::GbkBin | Collation::GbkChineseCi => {
+                Box::new(|a| decode_lossy::<EncodingGbk>(a))
+            }
 
-            Collation::Gb18030Bin | Collation::Gb18030ChineseCi => Box::new(|a, buf| {
-                buf.clear();
-                buf.extend(decode_lossy::<EncodingGb18030>(a)?);
-                Ok(buf.as_slice())
-            }),
+            Collation::Gb18030Bin | Collation::Gb18030ChineseCi => {
+                Box::new(|a| decode_lossy::<EncodingGb18030>(a))
+            }
         };
 
         let brute_searcher = BruteScoredSearcher::new(
@@ -259,7 +243,6 @@ impl FtsBruteForceReader {
             brute_searcher,
             fts_query_info,
             score_results: Vec::new(),
-            decode_buffer: Vec::new(),
         })
     }
 
@@ -297,8 +280,7 @@ impl FtsBruteForceReader {
         // add the fts data to brute_searcher.
         for row in 0..total_read_row {
             if let Some(fts_data) = fts_col.get_value(row) {
-                let decoded = (self.string_fn)(fts_data, &mut self.decode_buffer)?;
-                let fts_text = String::from_utf8_lossy(decoded);
+                let fts_text = (self.string_fn)(fts_data)?;
                 self.brute_searcher.add_document(&fts_text);
             } else {
                 self.brute_searcher.add_null();
@@ -355,8 +337,7 @@ impl FtsBruteForceReader {
         self.brute_searcher.clear();
         for row in 0..total_read_row {
             if let Some(fts_data) = fts_col.get_value(row) {
-                let decoded = (self.string_fn)(fts_data, &mut self.decode_buffer)?;
-                let fts_text = String::from_utf8_lossy(decoded);
+                let fts_text = (self.string_fn)(fts_data)?;
                 self.brute_searcher.add_document(&fts_text);
             } else {
                 self.brute_searcher.add_null();

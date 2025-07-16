@@ -2659,14 +2659,11 @@ pub mod tests {
 
             assert_eq!(col.length(), 3);
 
-            let values: Vec<&[u8]> = (0..col.length())
-                .map(|i| col.get_value(i).unwrap())
+            let values: Vec<&str> = (0..col.length())
+                .map(|i| std::str::from_utf8(col.get_value(i).unwrap()).unwrap())
                 .collect();
-            let result = ["hello", "world", "foo"];
 
-            for i in 0..3 {
-                assert_eq!(std::str::from_utf8(values[i]).unwrap(), result[i]);
-            }
+            assert_eq!(values, vec!["hello", "world", "foo"]);
         }
 
         // fixed-size, , not nullable
@@ -2721,6 +2718,41 @@ pub mod tests {
             }
         }
 
+        // unfixed-size, nullable, retain some values and some nulls
+        {
+            let mut col = ColumnBuffer::new(1, 0, true);
+            col.push_value(b"hello");
+            col.push_null();
+            col.push_value(b"world");
+            col.push_value(b"foo");
+            col.push_null();
+
+            assert_eq!(col.length(), 5);
+
+            // retain values that contain 'o' OR retain nulls
+            col.retain(|opt| match opt {
+                Some(data) => std::str::from_utf8(data).unwrap().contains('o'),
+                None => true, // keep null value
+            });
+
+            assert_eq!(col.length(), 5);
+
+            assert_eq!(
+                col.get_value(0).map(|v| std::str::from_utf8(v).unwrap()),
+                Some("hello")
+            );
+            assert!(col.get_value(1).is_none()); // null
+            assert_eq!(
+                col.get_value(2).map(|v| std::str::from_utf8(v).unwrap()),
+                Some("world")
+            );
+            assert_eq!(
+                col.get_value(3).map(|v| std::str::from_utf8(v).unwrap()),
+                Some("foo")
+            );
+            assert!(col.get_value(4).is_none()); // null
+        }
+
         // fixed-size, nullable
         {
             let mut col = ColumnBuffer::new(1, 8, true);
@@ -2745,6 +2777,36 @@ pub mod tests {
                 let value = col.get_value(i).unwrap();
                 assert_eq!(u64::from_le_bytes(value.try_into().unwrap()), expected[i]);
             }
+        }
+
+        // fixed-size, not nullable, remove all values by retain
+        {
+            let mut col = ColumnBuffer::new(1, 8, false);
+            col.push_value(&1u64.to_le_bytes());
+            col.push_value(&2u64.to_le_bytes());
+            col.push_value(&3u64.to_le_bytes());
+
+            assert_eq!(col.length(), 3);
+
+            // remove all rows
+            col.retain(|_| false);
+
+            assert_eq!(col.length(), 0);
+        }
+
+        // unfixed-size, nullable, remove all values by retain
+        {
+            let mut col = ColumnBuffer::new(1, 0, true);
+            col.push_value(b"hello");
+            col.push_null();
+            col.push_value(b"world");
+
+            assert_eq!(col.length(), 3);
+
+            // remove all rows
+            col.retain(|_| false);
+
+            assert_eq!(col.length(), 0);
         }
     }
 }
