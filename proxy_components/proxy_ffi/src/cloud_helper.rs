@@ -467,6 +467,10 @@ fn build_ia_mgr(
     data_dir: Arc<PathBuf>,
     ia: &IaConfig,
 ) -> IaManager {
+    // Create the data directory if it doesn't exist.
+    if !data_dir.exists() {
+        std::fs::create_dir_all(data_dir.as_path()).unwrap();
+    }
     let options = ia.to_manager_options(data_dir.to_path_buf()).unwrap();
     let handle = runtime.handle().clone();
     let fd_cache = FdCache::new(ia.fd_cache_capacity);
