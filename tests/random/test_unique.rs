@@ -18,7 +18,8 @@ use crate::{
         MAX_PADDING_SIZE,
     },
     test_tidb::connect_tidb,
-    Running, UNIQUE_WORKLOAD_CONFLICT_COUNTER, UNIQUE_WORKLOAD_TXN_COUNTER,
+    Running, UNIQUE_TABLE_DDL_COUNTER, UNIQUE_WORKLOAD_CONFLICT_COUNTER,
+    UNIQUE_WORKLOAD_TXN_COUNTER,
 };
 
 const UNIQUE_WORKLOAD_CONCURRENCY: usize = 4;
@@ -100,7 +101,7 @@ pub(crate) async fn run_unique_workload(
 ) {
     info!("run_unique_workload"; "use_txn_file" => use_txn_file);
     let pool = connect_tidb(&tc, &keyspace_manager, keyspace_id).await;
-    let rw_lock = keyspace_manager
+    let ddl_lock = keyspace_manager
         .get_keyspace_meta(keyspace_id)
         .unwrap()
         .get_unique_table_ddl_lock();
@@ -108,7 +109,7 @@ pub(crate) async fn run_unique_workload(
     let mut handles = Vec::with_capacity(UNIQUE_WORKLOAD_CONCURRENCY);
     for tid in 0..UNIQUE_WORKLOAD_CONCURRENCY {
         let pool = pool.clone();
-        let rw_lock = rw_lock.clone();
+        let ddl_lock = ddl_lock.clone();
         let running = running.clone();
         let handle = tokio::spawn(async move {
             let tag = format!("unique-{}-{}", keyspace_id, tid);
@@ -164,11 +165,11 @@ pub(crate) async fn run_unique_workload(
                 };
 
                 let expect_conflict = delete_sql.is_none();
-                match do_sql(&tag, &pool, &insert_sql, use_txn_file, rw_lock.as_ref()).await {
+                match do_sql(&tag, &pool, &insert_sql, use_txn_file, ddl_lock.as_ref()).await {
                     Ok(()) => {
                         if expect_conflict {
                             let mut conn = pool.acquire().await.unwrap();
-                            match list_rows(&mut conn, rw_lock.as_ref()).await {
+                            match list_rows(&mut conn, ddl_lock.as_ref()).await {
                                 Ok((rows, _)) => {
                                     info!("{} unique workload list rows", tag; "rows" => ?rows);
                                 }
@@ -197,7 +198,7 @@ pub(crate) async fn run_unique_workload(
                 }
 
                 if let Some(delete_sql) = delete_sql {
-                    match do_sql(&tag, &pool, &delete_sql, use_txn_file, rw_lock.as_ref()).await {
+                    match do_sql(&tag, &pool, &delete_sql, use_txn_file, ddl_lock.as_ref()).await {
                         Ok(()) => {}
                         Err(err) if is_error_retryable(&err) => {
                             warn!("{} unique workload perform delete failed, retry", tag; "err" => ?err);
@@ -219,16 +220,17 @@ pub(crate) async fn run_unique_workload(
 
     {
         let pool = pool.clone();
-        let rw_lock = rw_lock.clone();
+        let ddl_lock = ddl_lock.clone();
         let running = running.clone();
         handles.push(tokio::spawn(async move {
             let start_time = Instant::now();
             while running.get() {
                 retry_or_panic!(
-                    run_modify_column(&pool, rw_lock.as_ref())
+                    run_modify_column(&pool, ddl_lock.as_ref())
                         .await
                         .context("run_modify_column")
                 );
+                UNIQUE_TABLE_DDL_COUNTER.fetch_add(1, Relaxed);
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }
             info!("modify column thread exit"; "dur" => ?start_time.saturating_elapsed());
@@ -237,17 +239,17 @@ pub(crate) async fn run_unique_workload(
 
     {
         let pool = pool.clone();
-        let rw_lock = rw_lock.clone();
+        let ddl_lock = ddl_lock.clone();
         handles.push(tokio::spawn(async move {
             let start_time = Instant::now();
             while running.get() {
                 retry_or_panic!(
-                    verify_unique(&pool, rw_lock.as_ref())
+                    verify_unique(&pool, ddl_lock.as_ref())
                         .await
                         .context("verify_unique")
                 );
                 retry_or_panic!(
-                    check_table(&pool, rw_lock.as_ref())
+                    check_table(&pool, ddl_lock.as_ref())
                         .await
                         .context("check_table")
                 );
@@ -263,14 +265,14 @@ pub(crate) async fn run_unique_workload(
     while retry <= 30 {
         retry += 1;
         let check = async {
-            verify_unique(&pool, rw_lock.as_ref())
+            verify_unique(&pool, ddl_lock.as_ref())
                 .await
                 .context("verify")?;
-            check_table(&pool, rw_lock.as_ref())
+            check_table(&pool, ddl_lock.as_ref())
                 .await
                 .context("check_table")?;
             let mut conn = pool.acquire().await.unwrap();
-            let (rows, _) = list_rows(&mut conn, rw_lock.as_ref())
+            let (rows, _) = list_rows(&mut conn, ddl_lock.as_ref())
                 .await
                 .context("list")?;
             info!("unique rows: {:?}", rows);
@@ -282,7 +284,7 @@ pub(crate) async fn run_unique_workload(
     panic!("unique: final check retry limit exceeded");
 }
 
-async fn run_modify_column(pool: &MySqlPool, rw_lock: &RwLock<()>) -> Result<()> {
+async fn run_modify_column(pool: &MySqlPool, ddl_lock: &RwLock<()>) -> Result<()> {
     let column = if thread_rng().gen_bool(0.5) {
         "val0"
     } else {
@@ -296,7 +298,7 @@ async fn run_modify_column(pool: &MySqlPool, rw_lock: &RwLock<()>) -> Result<()>
     );
     info!("run_modify_column"; "sql" => &sql);
     {
-        let _guard = rw_lock.write().await;
+        let _guard = ddl_lock.write().await;
         pool.execute(sql.as_str())
             .await
             .context("run_modify_column")?;
@@ -309,7 +311,7 @@ async fn run_modify_column(pool: &MySqlPool, rw_lock: &RwLock<()>) -> Result<()>
     );
     info!("run_modify_column (reorg)"; "sql" => &sql);
     {
-        let _guard = rw_lock.write().await;
+        let _guard = ddl_lock.write().await;
         pool.execute(sql.as_str())
             .await
             .context("run_modify_column")?;
@@ -323,9 +325,9 @@ async fn do_sql(
     pool: &MySqlPool,
     sql: &str,
     optimistic_txn: bool,
-    rw_lock: &RwLock<()>,
+    ddl_lock: &RwLock<()>,
 ) -> Result<()> {
-    let _guard = rw_lock.read().await;
+    let _guard = ddl_lock.read().await;
     let mut txn = Transaction::begin(tag, pool, optimistic_txn)
         .await
         .context("begin")?;
@@ -337,7 +339,7 @@ async fn do_sql(
     txn.commit().await.context("do_sql_commit")
 }
 
-async fn verify_unique(pool: &MySqlPool, rw_lock: &RwLock<()>) -> Result<()> {
+async fn verify_unique(pool: &MySqlPool, ddl_lock: &RwLock<()>) -> Result<()> {
     let mut conn = pool.acquire().await.context("acquire")?;
     let sql = format!(
         "select val0, count(*) as cnt, \
@@ -346,7 +348,7 @@ async fn verify_unique(pool: &MySqlPool, rw_lock: &RwLock<()>) -> Result<()> {
          group by val0 having cnt > 1 "
     );
     let rows = {
-        let _guard = rw_lock.read().await;
+        let _guard = ddl_lock.read().await;
         sqlx::query("begin")
             .execute(&mut conn)
             .await
@@ -364,7 +366,7 @@ async fn verify_unique(pool: &MySqlPool, rw_lock: &RwLock<()>) -> Result<()> {
             error!("unique value has duplicated rows"; "val0" => val0, "cnt" => cnt, "tso" => tso);
         }
 
-        let (rows, tso) = list_rows(&mut conn, rw_lock).await?;
+        let (rows, tso) = list_rows(&mut conn, ddl_lock).await?;
         error!("duplicated unique rows"; "rows" => ?rows, "tso" => tso);
 
         panic!("unique value duplicated rows");
@@ -372,10 +374,10 @@ async fn verify_unique(pool: &MySqlPool, rw_lock: &RwLock<()>) -> Result<()> {
     Ok(())
 }
 
-async fn check_table(pool: &MySqlPool, rw_lock: &RwLock<()>) -> Result<()> {
+async fn check_table(pool: &MySqlPool, ddl_lock: &RwLock<()>) -> Result<()> {
     let check_table = format!("admin check table `{UNIQUE_DB_NAME}`.`{UNIQUE_TABLE_NAME}`");
     let rows = {
-        let _guard = rw_lock.read().await;
+        let _guard = ddl_lock.read().await;
         pool.fetch_all(check_table.as_str())
             .await
             .context("check_table")?
@@ -391,7 +393,7 @@ async fn check_table(pool: &MySqlPool, rw_lock: &RwLock<()>) -> Result<()> {
 
 async fn list_rows<'a, E>(
     executor: E,
-    rw_lock: &RwLock<()>,
+    ddl_lock: &RwLock<()>,
 ) -> Result<(Vec<UniqueRow>, i64 /* tso */)>
 where
     E: sqlx::Executor<'a, Database = MySql>,
@@ -401,7 +403,7 @@ where
     );
     let mut tso: Option<i64> = None;
     let rows = {
-        let _guard = rw_lock.read().await;
+        let _guard = ddl_lock.read().await;
         sqlx::query(&sql)
             .fetch_all(executor)
             .await

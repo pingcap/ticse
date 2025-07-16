@@ -285,6 +285,9 @@ pub struct KeyspaceMeta {
     core: KeyspaceMetaCore,
     inner_lock: Arc<RwLock<()>>,
     extra_lock: Arc<Mutex<()>>,
+
+    // Used to make modify column DDLs mutual-exclusive with workloads.
+    // As the backfill & add index of modify column DDL is not atomic.
     unique_table_ddl_lock: Arc<RwLock<()>>,
 }
 

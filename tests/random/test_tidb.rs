@@ -1034,6 +1034,7 @@ pub(crate) struct WorkloadStats {
     pub jepsen_bank_retry: usize,
     pub unique_workload: usize,
     pub unique_conflict: usize,
+    pub unique_ddl: usize,
     pub async_shards: usize,
     pub remote_compact_exceed_memory_limit: u64,
     pub backup_count: u64,
@@ -1050,6 +1051,7 @@ impl WorkloadStats {
         let jepsen_bank_retry = JEPSEN_BANK_TXN_RETRY_COUNTER.load(Ordering::SeqCst);
         let unique_workload = UNIQUE_WORKLOAD_TXN_COUNTER.load(Ordering::SeqCst);
         let unique_conflict = UNIQUE_WORKLOAD_CONFLICT_COUNTER.load(Ordering::SeqCst);
+        let unique_ddl = UNIQUE_TABLE_DDL_COUNTER.load(Ordering::SeqCst);
         let async_shards = ASYNC_SHARD_COUNTER.load(Ordering::SeqCst);
         let remote_compact_exceed_memory_limit =
             ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER.get();
@@ -1070,6 +1072,7 @@ impl WorkloadStats {
             jepsen_bank_retry,
             unique_workload,
             unique_conflict,
+            unique_ddl,
             async_shards,
             remote_compact_exceed_memory_limit,
             backup_count,
