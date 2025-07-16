@@ -281,7 +281,9 @@ impl super::Engine {
         if let Some(shard_ids) = self.get_keyspace_shards(keyspace_id) {
             shard_ids.iter().for_each(|shard_id| {
                 if let Some(shard) = self.get_shard(*shard_id) {
-                    res_map.merge_from(shard.collect_columnar_index_stats());
+                    if shard.is_active() {
+                        res_map.merge_from(shard.collect_columnar_index_stats());
+                    }
                 }
             });
         }
