@@ -405,6 +405,7 @@ impl CloudHelper {
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         let start = Instant::now_coarse();
         let vector_index_cache = self.vector_index_cache.clone();
+        let ranges_clone = ranges.clone();
         self.runtime.spawn(async move {
             let snap = request_snapshot_from_leader(
                 pd_client,
@@ -416,6 +417,7 @@ impl CloudHelper {
                 shard_id,
                 shard_ver,
                 start_ts,
+                &ranges_clone,
                 &master_key_clone.unwrap(),
             )
             .await;
@@ -488,6 +490,7 @@ async fn request_snapshot_from_leader(
     shard_id: u64,
     shard_ver: u64,
     start_ts: u64,
+    key_ranges: &[tipb::KeyRange],
     master_key: &MasterKey,
 ) -> Result<SnapAccess, Error> {
     let mut last_err = None;
@@ -500,6 +503,8 @@ async fn request_snapshot_from_leader(
         BACKOFF_RETRY_COUNT,
     );
     let start = Instant::now_coarse();
+    let start_key = hex::encode_upper(key_ranges[0].get_low());
+    let end_key = hex::encode_upper(key_ranges[key_ranges.len() - 1].get_high());
     while let Ok(next_delay) = backoff.next_delay() {
         if leader_changed {
             let store_res = pd_client.get_leader_store_by_region_id(shard_id).await;
@@ -526,7 +531,7 @@ async fn request_snapshot_from_leader(
 
         let security_mgr = pd_client.get_security_mgr();
         let uri = security_mgr
-        .build_uri(format! {"{}/kvengine/snapshot/{}?start_ts={}&shard_ver={}", store.as_ref().unwrap().status_address, shard_id, start_ts, shard_ver}).unwrap();
+        .build_uri(format! {"{}/kvengine/snapshot/{}?start_ts={}&shard_ver={}&start_key={}&end_key={}", store.as_ref().unwrap().status_address, shard_id, start_ts, shard_ver, start_key, end_key}).unwrap();
         let req = Request::get(uri.clone()).body(Body::empty()).unwrap();
         match send_req_to_store(req, security_mgr.clone()).await {
             Ok(resp) => {
