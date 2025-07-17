@@ -459,7 +459,7 @@ impl VectorIndexFile {
                 self.get_handle(i as u64).get_i64_le() >= int_handle
             })
         };
-        self.get_handle(idx as u64) == handle
+        idx < len && self.get_handle(idx as u64) == handle
     }
 }
 
