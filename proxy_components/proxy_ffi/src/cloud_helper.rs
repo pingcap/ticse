@@ -403,8 +403,8 @@ impl CloudHelper {
         ranges.sort_by(|a, b| a.get_low().cmp(b.get_low()));
 
         info!(
-            "make_columnar_reader, start_ts: {:?}, table_scan: {:?}, filter_conditions: {:?}, ranges: {:?}",
-            start_ts, table_scan, filter_conditions, ranges
+            "make_columnar_reader, start_ts: {:?}, filter_conditions: {:?}, ranges: {:?}",
+            start_ts, filter_conditions, ranges
         );
         let scan_ctx = TableScanCtx::new(table_scan, filter_conditions);
         let (tx, rx) = tikv_util::mpsc::bounded(1);
@@ -568,13 +568,17 @@ async fn request_snapshot_from_leader(
                     return Err(Error::KeyIsLocked(lock_info));
                 }
                 let elapsed = start.saturating_elapsed_secs();
+                let snap_bytes = delegate_resp.get_snapshot();
+                let mut cs = kvenginepb::ChangeSet::default();
+                cs.merge_from_bytes(&snap_bytes).unwrap();
                 info!(
-                    "{} request_snapshot_from_leader, resp size: {}, memtable size: {}, snapshot size: {}, cost: {:?}",
+                    "{} request_snapshot_from_leader, resp size: {}, memtable size: {}, snapshot size: {}, cost: {:?}, snapshot: {:?}",
                     tag,
                     resp.len(),
                     delegate_resp.get_mem_table_data().len(),
-                    delegate_resp.get_snapshot().len(),
-                    elapsed
+                    snap_bytes.len(),
+                    elapsed,
+                    cs.get_snapshot(),
                 );
 
                 let snap_ctx = SnapCtx {
@@ -593,7 +597,7 @@ async fn request_snapshot_from_leader(
                     &tag,
                     &snap_ctx,
                     delegate_resp.get_mem_table_data(),
-                    delegate_resp.get_snapshot(),
+                    &snap_bytes,
                     memory_limiter,
                 )
                 .await?;
@@ -1091,6 +1095,13 @@ impl Deref for SnapCache {
     }
 }
 
+impl SnapCache {
+    pub fn new(size: usize, cap: u64) -> Self {
+        Self {
+            core: Arc::new(SnapCacheCore::new(size, cap)),
+        }
+    }
+}
 pub struct SnapCacheCore {
     cache: Arc<Cache<IdVer, SnapCacheEntry, SnapWeighter, DefaultHashBuilder>>,
 }
@@ -1110,6 +1121,14 @@ impl SnapCacheCore {
             DefaultLifecycle::default(),
         ));
         Self { cache }
+    }
+
+    pub fn get(&self, id_ver: IdVer) -> Option<SnapCacheEntry> {
+        self.cache.get(&id_ver)
+    }
+
+    pub fn insert(&self, id_ver: IdVer, entry: SnapCacheEntry) {
+        self.cache.insert(id_ver, entry);
     }
 }
 
