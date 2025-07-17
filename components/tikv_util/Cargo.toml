@@ -7,6 +7,7 @@ publish = false
 [features]
 failpoints = ["fail/failpoints"]
 test-cgroup = []
+testexport = []
 
 [dependencies]
 async-speed-limit = "0.4.0"
@@ -23,6 +24,7 @@ crossbeam-skiplist = "0.1"
 derive_more = "0.99.3"
 error_code = { workspace = true }
 fail = "0.5"
+fs2 = "0.4"
 futures = { version = "0.3", features = ["compat", "thread-pool"] }
 futures-util = { version = "0.3", default-features = false, features = ["io"] }
 grpcio = { workspace = true }
@@ -72,7 +74,7 @@ procfs = { version = "0.12", default-features = false }
 gag = "1.0"
 panic_hook = { workspace = true }
 protobuf = "2"
-regex = "1.0"
+regex = "1.5"
 tempfile = "3.0"
 toml = "0.5"
 utime = "0.2"

@@ -1,6 +1,7 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
 use fail::fail_point;
+use kvproto::errorpb;
 
 use super::time::{Duration, Instant};
 
@@ -43,14 +44,14 @@ impl Deadline {
     }
 
     /// Returns error if the deadline is exceeded.
-    pub fn check(&self) -> std::result::Result<(), DeadlineError> {
+    pub fn check(&self) -> std::result::Result<Duration, DeadlineError> {
         fail_point!("deadline_check_fail", |_| Err(DeadlineError));
 
         let now = Instant::now_coarse();
         if self.deadline <= now {
             return Err(DeadlineError);
         }
-        Ok(())
+        Ok(self.deadline - now)
     }
 
     // Returns the deadline instant of the std library.
@@ -62,4 +63,12 @@ impl Deadline {
     pub fn to_tokio_instant(&self) -> tokio::time::Instant {
         tokio::time::Instant::from_std(self.to_std_instant())
     }
+}
+
+const DEADLINE_EXCEEDED: &str = "deadline is exceeded";
+
+pub fn set_deadline_exceeded_busy_error(e: &mut errorpb::Error) {
+    let mut server_is_busy_err = errorpb::ServerIsBusy::default();
+    server_is_busy_err.set_reason(DEADLINE_EXCEEDED.to_owned());
+    e.set_server_is_busy(server_is_busy_err);
 }

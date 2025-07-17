@@ -15,7 +15,6 @@ use std::{
     time::Duration,
 };
 
-use num_traits::Zero;
 use online_config::ConfigValue;
 use serde::{
     de::{self, Unexpected, Visitor},
@@ -24,10 +23,7 @@ use serde::{
 use thiserror::Error;
 
 use super::time::Instant;
-use crate::{
-    slow_log,
-    sys::{disk::get_disk_capacity, SysQuota},
-};
+use crate::{slow_log, sys::SysQuota};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -1317,6 +1313,10 @@ impl<T> Tracker<T> {
 
 use std::collections::HashMap;
 
+use num_traits::Zero;
+
+use crate::sys::disk::get_disk_capacity;
+
 /// TomlLine use to parse one line content of a toml file
 #[derive(Debug)]
 enum TomlLine {
@@ -1722,6 +1722,12 @@ impl RaftDataStateMachine {
     }
 }
 
+pub fn env_or_default<T: FromStr>(name: &str, val: &mut T) {
+    if let Some(v) = std::env::var(name).ok().and_then(|v| v.parse::<T>().ok()) {
+        *val = v;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{fs::File, io::Write, path::Path};
@@ -1829,6 +1835,51 @@ mod tests {
         for src in illegal_cases {
             let src_str = format!("s = {:?}", src);
             assert!(toml::from_str::<SizeHolder>(&src_str).is_err(), "{}", src);
+        }
+    }
+
+    #[test]
+    fn test_readable_size_or_percent() {
+        #[derive(Serialize, Deserialize)]
+        struct Holder {
+            s: AbsoluteOrPercentSize,
+        }
+
+        {
+            let size_cases = vec![(0, "0KiB"), (2 * KIB, "2KiB"), (4 * MIB, "4MiB")];
+            for (size, exp) in size_cases {
+                let size = ReadableSize(size);
+                let c = Holder {
+                    s: AbsoluteOrPercentSize::Abs(size),
+                };
+                let res_str = toml::to_string(&c).unwrap();
+                let exp_str = format!("s = {:?}\n", exp);
+                assert_eq!(res_str, exp_str);
+                let res_size: Holder = toml::from_str(&exp_str).unwrap();
+                assert_eq!(res_size.s, AbsoluteOrPercentSize::Abs(size));
+            }
+        }
+
+        {
+            let percent_cases = vec![(0.0, "0%"), (99.5, "99.5%"), (50.25, "50.25%")];
+            for (percent, exp) in percent_cases {
+                let c = Holder {
+                    s: AbsoluteOrPercentSize::Percent(percent),
+                };
+                let res_str = toml::to_string(&c).unwrap();
+                let exp_str = format!("s = {:?}\n", exp);
+                assert_eq!(res_str, exp_str);
+                let res_size: Holder = toml::from_str(&exp_str).unwrap();
+                assert_eq!(res_size.s, AbsoluteOrPercentSize::Percent(percent));
+            }
+        }
+
+        {
+            let percent = AbsoluteOrPercentSize::Percent(10.0);
+            assert_eq!(percent.absolute(1000), 100);
+
+            let abs = AbsoluteOrPercentSize::Abs(ReadableSize(10));
+            assert_eq!(abs.absolute(1000), 10);
         }
     }
 

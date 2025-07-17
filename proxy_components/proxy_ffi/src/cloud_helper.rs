@@ -410,6 +410,7 @@ impl CloudHelper {
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         let start = Instant::now_coarse();
         let vector_index_cache = self.vector_index_cache.clone();
+        let ranges_clone = ranges.clone();
         self.runtime.spawn(async move {
             let snap = request_snapshot_from_leader(
                 pd_client,
@@ -421,6 +422,7 @@ impl CloudHelper {
                 shard_id,
                 shard_ver,
                 start_ts,
+                &ranges_clone,
                 &master_key_clone.unwrap(),
             )
             .await;
@@ -472,6 +474,10 @@ fn build_ia_mgr(
     data_dir: Arc<PathBuf>,
     ia: &IaConfig,
 ) -> IaManager {
+    // Create the data directory if it doesn't exist.
+    if !data_dir.exists() {
+        std::fs::create_dir_all(data_dir.as_path()).unwrap();
+    }
     let options = ia.to_manager_options(data_dir.to_path_buf()).unwrap();
     let handle = runtime.handle().clone();
     let fd_cache = FdCache::new(ia.fd_cache_capacity);
@@ -489,6 +495,7 @@ async fn request_snapshot_from_leader(
     shard_id: u64,
     shard_ver: u64,
     start_ts: u64,
+    key_ranges: &[tipb::KeyRange],
     master_key: &MasterKey,
 ) -> Result<SnapAccess, Error> {
     let mut last_err = None;
@@ -501,6 +508,8 @@ async fn request_snapshot_from_leader(
         BACKOFF_RETRY_COUNT,
     );
     let start = Instant::now_coarse();
+    let start_key = hex::encode_upper(key_ranges[0].get_low());
+    let end_key = hex::encode_upper(key_ranges[key_ranges.len() - 1].get_high());
     while let Ok(next_delay) = backoff.next_delay() {
         if leader_changed {
             let store_res = pd_client.get_leader_store_by_region_id(shard_id).await;
@@ -530,7 +539,7 @@ async fn request_snapshot_from_leader(
 
         let security_mgr = pd_client.get_security_mgr();
         let uri = security_mgr
-        .build_uri(format! {"{}/kvengine/snapshot/{}?start_ts={}&shard_ver={}", store.as_ref().unwrap().status_address, shard_id, start_ts, shard_ver}).unwrap();
+        .build_uri(format! {"{}/kvengine/snapshot/{}?start_ts={}&shard_ver={}&start_key={}&end_key={}", store.as_ref().unwrap().status_address, shard_id, start_ts, shard_ver, start_key, end_key}).unwrap();
         let req = Request::get(uri.clone()).body(Body::empty()).unwrap();
         match send_req_to_store(req, security_mgr.clone()).await {
             Ok(resp) => {
@@ -829,32 +838,35 @@ impl CloudColumnarReader {
                 .ok_or(crate::Error::Other(
                     "construct schema from columns failed".to_string(),
                 ))?;
-            snap_access
-                .new_vector_index_reader(
-                    table_id,
-                    index_id,
-                    col_id,
-                    target.as_ref().data(),
-                    top_k as usize,
-                    schema,
-                    start_ts,
-                    None, // Pass None to disable filter by handle range.
-                    None,
-                    Arc::clone(&ann_query),
-                )
-                .or_else(|_| {
-                    warn!("no vector index reader available, use columnar reader instead");
-                    snap_access.new_columnar_mvcc_reader(
+
+            let vector_reader_result = snap_access.new_vector_index_reader(
+                table_id,
+                index_id,
+                col_id,
+                target.as_ref().data(),
+                top_k as usize,
+                schema,
+                start_ts,
+                None, // Pass None to disable filter by handle range.
+                None,
+                Arc::clone(&ann_query),
+            )?;
+            if let Some(reader) = vector_reader_result {
+                reader
+            } else {
+                warn!("no vector index reader available, use columnar reader instead");
+                snap_access
+                    .new_columnar_mvcc_reader(
                         table_id,
                         columns,
                         Some(scan_ctx),
                         start_ts,
                         Some(Arc::clone(&ann_query)),
-                    )
-                })?
-                .ok_or(crate::Error::Other(
-                    "no vector index reader available".to_string(),
-                ))?
+                    )?
+                    .ok_or(crate::Error::Other(
+                        "no vector index reader available after fallback".to_string(),
+                    ))?
+            }
         } else {
             snap_access
                 .new_columnar_mvcc_reader(table_id, columns, Some(scan_ctx), start_ts, None)?
