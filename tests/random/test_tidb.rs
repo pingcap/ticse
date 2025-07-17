@@ -686,6 +686,7 @@ pub(crate) fn start_workloads(
             keyspace_manager.clone(),
             UNIQUE_WORKLOAD_KEYSPACE,
             switches.global_use_txn_file,
+            switches.unique_ddl_with_index_ratio,
             running.clone(),
         )));
     }
@@ -970,6 +971,7 @@ pub(crate) struct Switches {
     pub jepsen_switch_on: bool,
     pub jepsen_use_txn_file: bool,
     pub unique_workload_switch_on: bool,
+    pub unique_ddl_with_index_ratio: f64,
     pub global_use_txn_file: bool,
     pub restart_tso_svc: bool,
     pub async_commit_switch_on: bool,
@@ -993,6 +995,7 @@ impl Switches {
         let jepsen_switch_on = env_switch(JEPSEN_WORKLOAD_SWITCH_ENV_KEY);
         let jepsen_use_txn_file = env_switch(JEPSEN_WORKLOAD_USE_TXN_FILE_ENV_KEY);
         let unique_workload_switch_on = env_switch_opt(UNIQUE_WORKLOAD_SWITCH_ENV_KEY, 0);
+        let unique_ddl_with_index_ratio = env_param("UNIQUE_DDL_WITH_INDEX_RATIO", 0.0);
 
         let global_use_txn_file = env_switch(ENABLE_GLOBAL_TXN_FILE_ENV_KEY);
         let global_use_txn_file = global_use_txn_file && rng.gen_bool(ENABLE_GLOBAL_TXN_FILE_RATIO);
@@ -1012,6 +1015,7 @@ impl Switches {
             jepsen_switch_on,
             jepsen_use_txn_file,
             unique_workload_switch_on,
+            unique_ddl_with_index_ratio,
             global_use_txn_file,
             restart_tso_svc,
             async_commit_switch_on,
