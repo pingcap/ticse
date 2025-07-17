@@ -416,13 +416,11 @@ async fn check_table(pool: &MySqlPool, ddl_lock: &RwLock<()>) -> Result<()> {
 }
 
 async fn verify(pool: &MySqlPool, ddl_lock: &RwLock<()>) -> Result<()> {
-    verify_unique(&pool, ddl_lock)
+    verify_unique(pool, ddl_lock)
         .await
         .context("verify_unique")?;
-    verify_value(&pool, ddl_lock)
-        .await
-        .context("verify_value")?;
-    check_table(&pool, ddl_lock).await.context("check_table")
+    verify_value(pool, ddl_lock).await.context("verify_value")?;
+    check_table(pool, ddl_lock).await.context("check_table")
 }
 
 async fn list_rows<'a, E>(executor: E, ddl_lock: &RwLock<()>) -> Result<Vec<UniqueRow>>
