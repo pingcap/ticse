@@ -68,6 +68,7 @@ use crate::{
     },
     RaftStoreProxyEngineTrait,
 };
+use kvengine::table::fts_index::FtsBruteForceReader;
 
 const CF_WRITE_IDX: usize = 0;
 const CF_LOCK_IDX: usize = 1;
@@ -385,6 +386,7 @@ impl CloudHelper {
         table_scan: tipb::Executor,
         filter_conditions: Vec<tipb::Expr>,
         ann_query_info: tipb::AnnQueryInfo,
+        fts_query_info: tipb::FtsQueryInfo,
         master_key: Option<MasterKey>,
     ) -> Result<CloudColumnarReader, Error> {
         let dfs = self.dfs.clone();
@@ -437,6 +439,7 @@ impl CloudHelper {
                     columns,
                     &scan_ctx,
                     ann_query_info,
+                    fts_query_info,
                     start_ts,
                 ) {
                     Ok(reader) => {
@@ -790,7 +793,7 @@ impl Drop for CloudSstReader {
 
 pub struct CloudColumnarReader {
     tag: String,
-    reader: Box<ColumnarMvccReader>,
+    reader: Box<dyn ColumnarFilterReader>,
     ranges: Vec<tipb::KeyRange>,
     block: Block,
     schema: Schema,
@@ -811,8 +814,25 @@ impl CloudColumnarReader {
         columns: &[ColumnInfo],
         scan_ctx: &TableScanCtx,
         ann_query_info: tipb::AnnQueryInfo,
+        fts_query_info: tipb::FtsQueryInfo,
         start_ts: u64,
     ) -> Result<Self, crate::Error> {
+        let fts_query = Arc::new(fts_query_info);
+        let fts_mvcc_reader = if fts_query.get_query_type() != tipb::FtsQueryType::FtsQueryTypeInvalid{
+            Some(snap_access
+                .new_fts_columnar_mvcc_reader(
+                    table_id,
+                    columns,
+                    Some(scan_ctx),
+                    start_ts,
+                    fts_query,
+                )?
+                .ok_or(crate::Error::Other(
+                    "no vector index reader available after fallback".to_string(),
+                ))?)
+        } else{
+            None
+        };
         let ann_query = Arc::new(ann_query_info);
         let mvcc_reader = if ann_query.get_query_type() != tipb::AnnQueryType::InvalidQueryType {
             let index_id = ann_query.get_index_id();
@@ -882,17 +902,32 @@ impl CloudColumnarReader {
         let schema = Schema::new(schema_buf);
         let block = Block::new(&schema);
 
-        let reader = Self {
-            tag: snap_access.get_tag().to_string(),
-            reader: Box::new(mvcc_reader),
-            ranges,
-            block,
-            schema: schema.clone(),
-            keyspace_id: snap_access.get_keyspace_id(),
-            read_block_cost: 0.0,
-            serialize_cost: 0.0,
-            ia_ctx,
-            inited: false,
+        let reader = if fts_mvcc_reader.is_some() {
+            Self {
+                tag: snap_access.get_tag().to_string(),
+                reader: Box::new(fts_mvcc_reader.unwrap()),
+                ranges,
+                block,
+                schema: schema.clone(),
+                keyspace_id: snap_access.get_keyspace_id(),
+                read_block_cost: 0.0,
+                serialize_cost: 0.0,
+                ia_ctx,
+                inited: false,
+            }
+        } else {
+            Self {
+                tag: snap_access.get_tag().to_string(),
+                reader: Box::new(mvcc_reader),
+                ranges,
+                block,
+                schema: schema.clone(),
+                keyspace_id: snap_access.get_keyspace_id(),
+                read_block_cost: 0.0,
+                serialize_cost: 0.0,
+                ia_ctx,
+                inited: false,
+            }
         };
         // Do not call init here to avoid blocking the dispatch thread.
         Ok(reader)

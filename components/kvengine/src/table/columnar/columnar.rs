@@ -992,6 +992,93 @@ impl ColumnBuffer {
         }
     }
 
+    /// Retains only the elements specified by the predicate.
+    ///
+    /// In other words, remove all elements e for which f(&e) returns false.
+    /// This method operates in place, visiting each element exactly once in the
+    /// original order, and preserves the order of the retained elements.
+    pub(crate) fn retain<F>(&mut self, mut f: F)
+    where
+        F: FnMut(Option<&[u8]>) -> bool,
+    {
+        if self.length() == 0 {
+            return;
+        }
+
+        if self.fixed_size > 0 {
+            self.retain_rows_fixed_size(&mut f);
+        } else {
+            self.retain_rows_dynamic_size(&mut f);
+        }
+    }
+
+    /// Retain implementation for fixed-size columns
+    fn retain_rows_fixed_size<F>(&mut self, f: &mut F)
+    where
+        F: FnMut(Option<&[u8]>) -> bool,
+    {
+        let mut write_idx = 0;
+        for read_idx in 0..self.length() {
+            let value = self.get_value(read_idx);
+            if f(value) {
+                if write_idx != read_idx {
+                    let src_start = read_idx * self.fixed_size;
+                    let src_end = src_start + self.fixed_size;
+                    let dst_start = write_idx * self.fixed_size;
+                    self.data_buf.copy_within(src_start..src_end, dst_start);
+
+                    if self.nullable {
+                        self.nulls[write_idx] = self.nulls[read_idx];
+                    }
+                }
+                write_idx += 1;
+            }
+        }
+
+        self.data_buf.truncate(write_idx * self.fixed_size);
+        if self.nullable {
+            self.nulls.truncate(write_idx);
+        }
+    }
+
+    /// Retain implementation for dynamic-size columns
+    fn retain_rows_dynamic_size<F>(&mut self, f: &mut F)
+    where
+        F: FnMut(Option<&[u8]>) -> bool,
+    {
+        let mut write_idx = 0;
+        let mut write_data_pos = 0;
+
+        self.offsets[0] = 0; // always starts from 0
+
+        for read_idx in 0..self.length() {
+            let value = self.get_value(read_idx);
+            if f(value) {
+                let start = self.offsets[read_idx] as usize;
+                let end = self.offsets[read_idx + 1] as usize;
+                let len = end - start;
+
+                if write_data_pos != start {
+                    self.data_buf.copy_within(start..end, write_data_pos);
+                }
+
+                write_data_pos += len;
+                write_idx += 1;
+                self.offsets[write_idx] = write_data_pos as u32;
+
+                if self.nullable {
+                    self.nulls[write_idx - 1] = self.nulls[read_idx];
+                }
+            }
+        }
+
+        self.data_buf.truncate(write_data_pos);
+        self.offsets.truncate(write_idx + 1);
+        if self.nullable {
+            self.nulls.truncate(write_idx);
+        }
+    }
+
     pub(crate) fn parse<'a>(&mut self, mut uncompressed_pack: &'a [u8]) -> &'a [u8] {
         let _pack_format = uncompressed_pack.get_u16();
         let _encoding_type = uncompressed_pack.get_u16();
@@ -1317,6 +1404,47 @@ impl Block {
         self.versions.truncate(length);
         for col in &mut self.columns {
             col.truncate(length);
+        }
+    }
+
+    /// Retains only the rows specified by the predicate.
+    ///
+    /// The predicate function receives the row index and should return true for
+    /// rows to keep. This method operates in place and preserves the order
+    /// of the retained rows.
+    pub(crate) fn retain_rows<F>(&mut self, mut f: F)
+    where
+        F: FnMut(usize) -> bool,
+    {
+        let original_length = self.length();
+        if original_length == 0 {
+            return;
+        }
+
+        // Apply retain to handles
+        let mut i = 0;
+        self.handles.retain(|_| {
+            let keep = f(i);
+            i += 1;
+            keep
+        });
+
+        // Apply retain to versions
+        let mut i = 0;
+        self.versions.retain(|_| {
+            let keep = f(i);
+            i += 1;
+            keep
+        });
+
+        // Apply retain to all columns
+        for col in &mut self.columns {
+            let mut i = 0;
+            col.retain(|_| {
+                let keep = f(i);
+                i += 1;
+                keep
+            });
         }
     }
 
