@@ -81,6 +81,9 @@ const BACKOFF_INITIAL: Duration = Duration::from_millis(100);
 const BACKOFF_MAX: Duration = Duration::from_secs(10);
 const BACKOFF_RETRY_COUNT: usize = 5;
 
+const SNAPSHOT_CACHE_SIZE: usize = 10240; // 10k shards
+const SNAPSHOT_CACHE_CAP: u64 = 1024 * 1024 * 1024; // 1GB snapshot size with memtable
+
 // Due to the discarding of column_id in the vector index, the value assigned to
 // ann_query_info may be different in different versions of tidb. For
 // compatibility, use this function to get column_id.
@@ -206,6 +209,7 @@ pub struct CloudHelper {
     txn_chunk_mgr: TxnChunkManager,
     pd_client: Option<Arc<PdClientWithCache>>,
     vector_index_cache: VectorIndexCache,
+    snapshot_cache: SnapCache,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     runtime: Arc<tokio::runtime::Runtime>,
     ia_ctx: IaCtx,
@@ -233,12 +237,14 @@ impl CloudHelper {
         let ia_ctx = IaCtx::Enabled(ia_mgr.clone(), local_path);
         let vector_index_cache =
             VectorIndexCache::new(vector_index_config, runtime.handle().clone(), ia_mgr);
+        let snapshot_cache = SnapCache::new(SNAPSHOT_CACHE_SIZE, SNAPSHOT_CACHE_CAP);
         Self {
             dfs: dfs.clone(),
             shard_map: Arc::new(DashMap::new()),
             txn_chunk_mgr,
             pd_client: pd_client.map(|c| Arc::new(PdClientWithCache::new(c))),
             vector_index_cache,
+            snapshot_cache,
             schema_files: Arc::new(DashMap::new()),
             runtime,
             ia_ctx,
@@ -410,6 +416,7 @@ impl CloudHelper {
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         let start = Instant::now_coarse();
         let vector_index_cache = self.vector_index_cache.clone();
+        let snap_cache = self.snapshot_cache.clone();
         let ranges_clone = ranges.clone();
         self.runtime.spawn(async move {
             let snap = request_snapshot_from_leader(
@@ -417,6 +424,7 @@ impl CloudHelper {
                 dfs,
                 ia_ctx,
                 vector_index_cache,
+                snap_cache,
                 schema_files,
                 txn_mgr,
                 shard_id,
@@ -490,6 +498,7 @@ async fn request_snapshot_from_leader(
     dfs: Arc<dyn dfs::Dfs>,
     ia_ctx: IaCtx,
     vector_index_cache: VectorIndexCache,
+    snap_cache: SnapCache,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     txn_chunk_manager: TxnChunkManager,
     shard_id: u64,
@@ -534,17 +543,38 @@ async fn request_snapshot_from_leader(
             }
         }
 
-        // Try to get snapshot from cache first.
-        // let snap_cache =
+        // Try to get snapshot from local cache first.
+        let id_ver = IdVer::new(shard_id, shard_ver);
+        let snap_entry = snap_cache.get(&id_ver);
+        let mut uri_str = format!(
+            "{}/kvengine/snapshot/{}?start_ts={}&shard_ver={}&start_key={}&end_key={}",
+            store.as_ref().unwrap().status_address,
+            shard_id,
+            start_ts,
+            shard_ver,
+            start_key,
+            end_key
+        );
+        let cache_resp = if let Some(SnapCacheEntry {
+            snap,
+            meta_seq,
+            write_seq,
+        }) = snap_entry
+        {
+            uri_str = format!("{}&meta_seq={}&write_seq={}", uri_str, meta_seq, write_seq);
+            snap
+        } else {
+            Bytes::new()
+        };
 
         let security_mgr = pd_client.get_security_mgr();
-        let uri = security_mgr
-        .build_uri(format! {"{}/kvengine/snapshot/{}?start_ts={}&shard_ver={}&start_key={}&end_key={}", store.as_ref().unwrap().status_address, shard_id, start_ts, shard_ver, start_key, end_key}).unwrap();
+        let uri = security_mgr.build_uri(&uri_str).unwrap();
         let req = Request::get(uri.clone()).body(Body::empty()).unwrap();
         match send_req_to_store(req, security_mgr.clone()).await {
-            Ok(resp) => {
+            Ok((resp, cache_valid)) => {
+                let snap_data = if cache_valid { cache_resp } else { resp };
                 let mut delegate_resp = DelegateResponse::default();
-                delegate_resp.merge_from_bytes(&resp).unwrap();
+                delegate_resp.merge_from_bytes(&snap_data).unwrap();
                 if delegate_resp.get_region_error().has_not_leader() {
                     error!("{} request_snapshot_from_leader failed, not leader", tag);
                     pd_client.evict_region_cache(shard_id);
@@ -572,9 +602,11 @@ async fn request_snapshot_from_leader(
                 let mut cs = kvenginepb::ChangeSet::default();
                 cs.merge_from_bytes(&snap_bytes).unwrap();
                 info!(
-                    "{} request_snapshot_from_leader, resp size: {}, memtable size: {}, snapshot size: {}, cost: {:?}, snapshot: {:?}",
+                    "{} request_snapshot_from_leader, uri: {}, cache_hit: {}, resp size: {}, memtable size: {}, snapshot size: {}, cost: {:?}, snapshot: {:?}",
                     tag,
-                    resp.len(),
+                    uri_str,
+                    cache_valid,
+                    snap_data.len(),
                     delegate_resp.get_mem_table_data().len(),
                     snap_bytes.len(),
                     elapsed,
@@ -601,6 +633,17 @@ async fn request_snapshot_from_leader(
                     memory_limiter,
                 )
                 .await?;
+                // Fill cache if not hit.
+                if !cache_valid {
+                    snap_cache.insert(
+                        id_ver,
+                        SnapCacheEntry {
+                            snap: snap_data,
+                            meta_seq: cs.get_sequence(),
+                            write_seq: cs.get_snapshot().get_data_sequence(),
+                        },
+                    );
+                }
                 return Ok(snap);
             }
             Err(err) => {
@@ -624,17 +667,20 @@ async fn request_snapshot_from_leader(
 async fn send_req_to_store(
     req: Request<Body>,
     security_mgr: Arc<SecurityManager>,
-) -> Result<Bytes, Error> {
+) -> Result<(Bytes, bool /* cache valid */), Error> {
     let client = security_mgr.http_client(hyper::Client::builder()).unwrap();
     let uri = req.uri().clone();
     let resp = client.request(req).await?;
+    if resp.status() == hyper::StatusCode::NOT_MODIFIED {
+        return Ok((Bytes::new(), true));
+    }
     if !resp.status().is_success() {
         let status = resp.status();
         let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
         return Err(Error::Other(format!("{:?} {:?}: {:?}", uri, status, body)));
     }
     match hyper::body::to_bytes(resp.into_body()).await {
-        Ok(body) => Ok(body),
+        Ok(body) => Ok((body, false)),
         Err(e) => Err(Error::Other(format!("{:?}", e))),
     }
 }
@@ -1084,6 +1130,7 @@ impl UserMeta {
     }
 }
 
+#[derive(Clone)]
 pub struct SnapCache {
     core: Arc<SnapCacheCore>,
 }
@@ -1102,6 +1149,8 @@ impl SnapCache {
         }
     }
 }
+
+#[derive(Clone)]
 pub struct SnapCacheCore {
     cache: Arc<Cache<IdVer, SnapCacheEntry, SnapWeighter, DefaultHashBuilder>>,
 }
@@ -1123,8 +1172,8 @@ impl SnapCacheCore {
         Self { cache }
     }
 
-    pub fn get(&self, id_ver: IdVer) -> Option<SnapCacheEntry> {
-        self.cache.get(&id_ver)
+    pub fn get(&self, id_ver: &IdVer) -> Option<SnapCacheEntry> {
+        self.cache.get(id_ver)
     }
 
     pub fn insert(&self, id_ver: IdVer, entry: SnapCacheEntry) {
