@@ -114,7 +114,7 @@ pub(crate) const ENABLE_TIFLASH_WRITE_NODE_ENV_KEY: &str = "ENABLE_TIFLASH_WRITE
 
 pub(crate) const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 
-pub(crate) const ENABLE_GLOBAL_TXN_FILE_RATIO: f64 = 0.8; // 80% chance enable txn file globally.
+pub(crate) const ENABLE_GLOBAL_TXN_FILE_RATIO: f64 = 0.5; // 50% chance enable txn file globally.
 pub(crate) const ENABLE_GLOBAL_TXN_FILE_ENV_KEY: &str = "GLOBAL_TXN_FILE";
 
 pub(crate) const USE_REMOTE_COP_ENV_KEY: &str = "USE_REMOTE_COP";
@@ -461,10 +461,11 @@ pub(crate) fn start_components(
                     tikv_worker_addr,
                     txn_chunk_max_size: TXN_CHUNK_MAX_SIZE as u64,
                     txn_file_min_mutation_size: Some(TXN_FILE_MIN_SIZE as u64),
-                    gc_interval: TIDB_GC_INTERVAL.to_owned(),
-                    gc_lifetime: TIDB_GC_LIFETIME.to_owned(),
+                    // gc_interval: TIDB_GC_INTERVAL.to_owned(),
+                    // gc_lifetime: TIDB_GC_LIFETIME.to_owned(),
                     tiflash_disaggregated_mode: columnar_switch_on,
                     enable_tiflash_write_node,
+                    ..Default::default()
                 },
             )
             .await
