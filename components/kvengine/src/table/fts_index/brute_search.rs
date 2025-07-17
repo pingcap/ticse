@@ -86,9 +86,9 @@ impl FtsBruteForceReader {
                     last_col.get_tp()
                 )));
             }
-            if last_col.get_flag() as u32 != 0 {
+            if last_col.get_flag() as u32 == 0 {
                 return Err(Error::Other(format!(
-                    "schema last column type must be nullable for score column, but got {}",
+                    "schema last column type must be not nullable for score column, but got {}",
                     last_col.get_flag()
                 )));
             }
