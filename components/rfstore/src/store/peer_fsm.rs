@@ -339,6 +339,9 @@ impl<'a> PeerMsgHandler<'a> {
             } => self.on_check_leader(shard_ver, callback),
             CasualMessage::ClearColumnar => self.on_clear_columnar(),
             CasualMessage::TriggerRefreshShardStates => self.on_trigger_refresh_shard_states(),
+            CasualMessage::ForceSwitchMemTable { callback } => {
+                self.on_force_switch_mem_table(callback)
+            }
         }
     }
 
@@ -1562,6 +1565,19 @@ impl<'a> PeerMsgHandler<'a> {
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
         self.propose_raft_command(cmd, callback, None);
+    }
+
+    fn on_force_switch_mem_table(&mut self, callback: Callback) {
+        if !self.peer.is_leader() {
+            callback.invoke_with_response(RaftCmdResponse::default());
+            return;
+        }
+        // Propose a command with TYPE_FORCE_SWITCH_MEM_TABLE
+        let mut req = self.new_raft_cmd_request();
+        let mut builder = CustomBuilder::new();
+        builder.set_force_switch_mem_table();
+        req.set_custom_request(builder.build());
+        self.propose_raft_command(req, callback, None);
     }
 
     fn on_update_schema_file(&mut self, schema_file: SchemaFile) {

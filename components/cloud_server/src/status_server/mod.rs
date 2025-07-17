@@ -1312,6 +1312,123 @@ impl StatusServer {
         ))
     }
 
+    // URI: /flush?keyspace_id=xxx&table_id=xxx
+    // Flush all regions of the specified table for regions whose leader is the
+    // current TiKV. Returns 404 if no regions are flushed.
+    async fn flush(
+        req: Request<Body>,
+        rf: rfengine::RfEngine,
+        router: RaftRouter,
+        kvengine: kvengine::Engine,
+    ) -> hyper::Result<Response<Body>> {
+        let query = req.uri().query().unwrap_or("");
+        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        if !query_pairs.contains_key("keyspace_id") || !query_pairs.contains_key("table_id") {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "keyspace_id and table_id are required".to_string(),
+            ));
+        }
+        let keyspace_id = match u32::from_str(query_pairs.get("keyspace_id").unwrap()) {
+            Ok(keyspace_id) => keyspace_id,
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
+        };
+        let table_id = match i64::from_str(query_pairs.get("table_id").unwrap()) {
+            Ok(table_id) => table_id,
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
+        };
+
+        let mut prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        prefix.put_u8(b't');
+        prefix.encode_i64(table_id).unwrap();
+
+        let target_regions = if let Some(regions) = collect_prefix_regions(&rf, &prefix) {
+            regions
+                .into_iter()
+                .map(|(_, region_id, _)| region_id)
+                .filter(|region_id| {
+                    // Check if the leader of the region is the current TiKV by just looking
+                    // at the Shard. We only send the SWITCH_MEM_TABLE request to active shards
+                    // because later we can only flush these shards.
+                    let Some(shard) = kvengine.get_shard(*region_id) else {
+                        return false;
+                    };
+                    shard.is_active()
+                })
+                .collect::<Vec<_>>()
+        } else {
+            return Ok(make_response(StatusCode::NOT_FOUND, "No regions found"));
+        };
+        if target_regions.is_empty() {
+            return Ok(make_response(StatusCode::NOT_FOUND, "No regions found"));
+        }
+
+        // 1. send FORCE_SWITCH_MEM_TABLE messages for these regions
+        let mut region_futures = Vec::with_capacity(target_regions.len());
+        for region_id in target_regions.iter() {
+            let (cb, fu) = paired_future_callback();
+            let callback = Callback::write(Box::new(move |_| {
+                cb(());
+            }));
+            region_futures.push(fu);
+            router.send_casual_msg(*region_id, CasualMessage::ForceSwitchMemTable { callback });
+        }
+        let _ = futures::future::join_all(region_futures).await;
+
+        // 2. Trigger flush
+        let mut wait_versions_by_regions = HashMap::default();
+        for region_id in target_regions.iter() {
+            let Some(shard) = kvengine.get_shard(*region_id) else {
+                continue;
+            };
+            if let Ok(version) = kvengine.trigger_flush(shard.as_ref()) {
+                if version > 0 {
+                    wait_versions_by_regions.insert(*region_id, version);
+                }
+            }
+        }
+
+        // 3. Flush will be doing in background, after flush the changeset will be
+        // applied, so here we wait for changeset to take effect.
+        loop {
+            let timer =
+                GLOBAL_TIMER_HANDLE.delay(std::time::Instant::now() + Duration::from_secs(1));
+            let end = async move {
+                Compat01As03::new(timer)
+                    .await
+                    .map_err(|_| TIMER_CANCELED.to_owned())
+            };
+            let _ = end.await;
+            let mut all_flushed = true;
+            let mut exclude_ids = Vec::new();
+            for (region_id, version) in wait_versions_by_regions.iter() {
+                let Some(shard) = kvengine.get_shard(*region_id) else {
+                    exclude_ids.push(*region_id);
+                    continue;
+                };
+                if !shard.is_active() {
+                    exclude_ids.push(*region_id);
+                    continue;
+                }
+                if shard.get_snap_version() < *version {
+                    all_flushed = false;
+                    break;
+                }
+            }
+            for region_id in exclude_ids {
+                wait_versions_by_regions.remove(&region_id);
+            }
+            if all_flushed {
+                break;
+            }
+        }
+
+        Ok(make_response(
+            StatusCode::OK,
+            format!("flush on region(s) {:?} success", target_regions),
+        ))
+    }
+
     fn get_dfs_file_id(req: &Request<Body>) -> Option<u64> {
         let path = req.uri().path();
         let last = get_last_path_segment(path);
@@ -2161,6 +2278,9 @@ impl StatusServer {
                             }
                             (Method::POST, path) if path.starts_with("/major-compact") => {
                                 Self::major_compact(req, rfengine, router).await
+                            }
+                            (Method::POST, path) if path.starts_with("/flush") => {
+                                Self::flush(req, rfengine, router, engine).await
                             }
                             (Method::POST, path) if path.starts_with("/schema_file") => {
                                 let res = Self::handle_schema_file(req, router, engine).await;

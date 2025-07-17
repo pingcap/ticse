@@ -522,6 +522,9 @@ pub enum CasualMessage {
     },
     ClearColumnar,
     TriggerRefreshShardStates,
+    ForceSwitchMemTable {
+        callback: Callback,
+    },
 }
 
 impl fmt::Debug for CasualMessage {
@@ -571,6 +574,9 @@ impl fmt::Debug for CasualMessage {
             }
             CasualMessage::TriggerRefreshShardStates => {
                 write!(fmt, "trigger refresh shard states")
+            }
+            CasualMessage::ForceSwitchMemTable { .. } => {
+                write!(fmt, "manual flush")
             }
         }
     }

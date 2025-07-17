@@ -391,6 +391,7 @@ impl Engine {
         }
         self.switch_mem_table(shard, ver, false, write_seq);
         self.set_shard_active(shard.id, true);
-        self.trigger_flush(shard)
+        self.trigger_flush(shard)?;
+        Ok(())
     }
 }
