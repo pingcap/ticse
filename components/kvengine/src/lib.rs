@@ -59,6 +59,7 @@ mod tests;
 
 #[cfg(feature = "debug-trace-mem-table")]
 pub mod debug;
+mod lock_set;
 
 pub use apply::*;
 pub use compaction::*;

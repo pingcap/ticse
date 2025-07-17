@@ -17,10 +17,12 @@ use api_version::{
 use bytes::{Buf, Bytes};
 use collections::HashSet;
 use kvenginepb as pb;
+use kvenginepb::Split;
 use schema::schema::StorageClassSpec;
 use slog_global::info;
 
 use crate::{
+    lock_set::LockSet,
     table::{
         columnar::ColumnarLevels, vector_index::VectorIndexes, BoundedDataSet, DataBound, InnerKey,
     },
@@ -61,6 +63,7 @@ impl Engine {
             old_shard.tag(),
             old_data.lock_txn_files
         );
+        let new_lock_sets = self.split_lock_set(&old_data, &split);
         let old_del_prefixes = old_shard.pending_ops.read().unwrap().del_prefixes.clone();
         let sc_spec = old_shard.get_property(STORAGE_CLASS_KEY);
         for i in 0..=split.keys.len() {
@@ -125,7 +128,7 @@ impl Engine {
             .iter()
             .map(|l0| l0.id())
             .collect();
-        for new_shard in &new_shards {
+        for (i, new_shard) in new_shards.iter().enumerate() {
             if is_whole_keyspace_range(
                 new_shard.range.outer_start.chunk(),
                 new_shard.range.outer_end.chunk(),
@@ -204,6 +207,7 @@ impl Engine {
             }
             let mut builder = ShardDataBuilder::new(new_shard.get_data());
             builder.set_mem_tbls(new_mem_tbls);
+            builder.set_lock_set(new_lock_sets[i].clone());
             builder.set_l0_tbls(new_l0s);
             builder.set_blob_tbls(new_blob_tbl_map);
             builder.set_cfs(new_cfs);
@@ -240,6 +244,21 @@ impl Engine {
             );
         }
         Ok(())
+    }
+
+    fn split_lock_set(&self, old_data: &ShardData, split: &Split) -> Vec<LockSet> {
+        let mut inner_ends = vec![];
+        for i in 0..=split.keys.len() {
+            let (_, end_key) = get_splitting_start_end(
+                old_data.outer_start.chunk(),
+                old_data.outer_end.chunk(),
+                split.get_keys(),
+                i,
+            );
+            let inner_end = InnerKey::from_outer_key(end_key);
+            inner_ends.push(inner_end);
+        }
+        old_data.lock_set.split(&inner_ends)
     }
 
     // `force_switch_mem_table` must be set `true` when & only when the shard need
@@ -619,8 +638,14 @@ impl Engine {
             builder.set_range(new_shard.range.clone());
             builder.build()
         };
+        let lock_set = data.lock_set.clone();
         new_shard.set_data(data);
         debug_assert_eq!(new_shard.range, new_shard.get_data().range);
+        let snap = new_shard.new_snap_access();
+        let lock_iter = snap.new_table_iterator(LOCK_CF, false, false, Some(0));
+        let source_inner_start = InnerKey::from_outer_key(&source_snap.outer_start);
+        let source_inner_end = InnerKey::from_outer_end_key(&source_snap.outer_end);
+        lock_set.load(lock_iter, source_inner_start, source_inner_end);
 
         new_shard.parent_id = shard_id;
         let all_files = new_shard.get_all_files();

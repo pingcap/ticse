@@ -192,6 +192,7 @@ impl Engine {
                 .get_cf(cf)
                 .put_batch(wb.get_cf_mut(cf), Some(&snap), cf);
         }
+        data.lock_set.put_write_batch(wb);
         let mut need_refresh_shard_states = false;
 
         // Property may be duplicated when `Shard.properties` is restored from
@@ -281,6 +282,7 @@ impl Engine {
 
         if wb.switch_mem_table || size > self.opts.max_mem_table_size {
             self.switch_mem_table(&shard, version, false, wb.sequence);
+            data.lock_set.on_switch_mem_table(version);
             if let Err(err) = self.trigger_flush(&shard) {
                 warn!("{} trigger_flush error: {:?}", shard.tag(), err);
             }

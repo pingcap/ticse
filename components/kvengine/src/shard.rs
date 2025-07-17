@@ -31,6 +31,7 @@ use crate::{
         ia_auto_file::TransitResult, ia_file::IaFile, manager::IaManager, types::FileSegmentIdent,
     },
     limiter::RegionLimiter,
+    lock_set::LockSet,
     metrics::ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S,
     table::{
         self,
@@ -1687,6 +1688,7 @@ pub(crate) struct ShardDataBuilder {
     range: Option<ShardRange>,
     inner_key_off: Option<usize>,
     mem_tbls: Option<Vec<CfTable>>,
+    lock_set: Option<LockSet>,
     l0_tbls: Option<Vec<L0Table>>,
     cfs: Option<[ShardCf; 3]>,
     unloaded_tbls: Option<HashMap<u64, FileMeta>>,
@@ -1710,6 +1712,7 @@ impl ShardDataBuilder {
             range: None,
             inner_key_off: None,
             mem_tbls: None,
+            lock_set: None,
             l0_tbls: None,
             cfs: None,
             unloaded_tbls: None,
@@ -1733,6 +1736,10 @@ impl ShardDataBuilder {
 
     pub(crate) fn set_mem_tbls(&mut self, mem_tbls: Vec<CfTable>) {
         self.mem_tbls = Some(mem_tbls);
+    }
+
+    pub(crate) fn set_lock_set(&mut self, lock_set: LockSet) {
+        self.lock_set = Some(lock_set);
     }
 
     pub(crate) fn set_l0_tbls(&mut self, l0_tbls: Vec<L0Table>) {
@@ -1821,6 +1828,9 @@ impl ShardDataBuilder {
             self.mem_tbls
                 .take()
                 .unwrap_or_else(|| self.old.mem_tbls.clone()),
+            self.lock_set
+                .take()
+                .unwrap_or_else(|| self.old.lock_set.clone()),
             self.l0_tbls
                 .take()
                 .unwrap_or_else(|| self.old.l0_tbls.clone()),
@@ -1901,6 +1911,7 @@ impl ShardData {
             shard_range,
             inner_key_offset,
             vec![CfTable::new()],
+            LockSet::default(),
             vec![],
             Arc::new(HashMap::new()),
             [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)],
@@ -1921,6 +1932,7 @@ impl ShardData {
         range: ShardRange,
         inner_key_off: usize,
         mem_tbls: Vec<memtable::CfTable>,
+        lock_set: LockSet,
         l0_tbls: Vec<L0Table>,
         blob_tbl_map: Arc<HashMap<u64, BlobTable>>,
         cfs: [ShardCf; 3],
@@ -1942,6 +1954,7 @@ impl ShardData {
                 range,
                 inner_key_off,
                 mem_tbls,
+                lock_set,
                 lock_txn_files,
                 l0_tbls,
                 blob_tbl_map,
@@ -1969,6 +1982,7 @@ pub(crate) struct ShardDataCore {
     pub(crate) range: ShardRange,
     pub(crate) inner_key_off: usize,
     pub(crate) mem_tbls: Vec<memtable::CfTable>,
+    pub(crate) lock_set: LockSet,
     pub(crate) lock_txn_files: Vec<TxnFile>,
     pub(crate) l0_tbls: Vec<L0Table>,
     pub(crate) blob_tbl_map: Arc<HashMap<u64, BlobTable>>,

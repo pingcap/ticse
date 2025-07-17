@@ -401,6 +401,15 @@ impl SnapAccessCore {
         }
     }
 
+    pub fn lock_empty_in_range(&self, lower_bound: &[u8], upper_bound: &[u8]) -> bool {
+        let snap_version = self.write_sequence + self.base_version;
+        let inner_lower_bound = InnerKey::from_outer_key(lower_bound);
+        let inner_upper_bound = InnerKey::from_outer_end_key(upper_bound);
+        self.data
+            .lock_set
+            .lock_empty_in_range(inner_lower_bound, inner_upper_bound, snap_version)
+    }
+
     #[maybe_async::both]
     pub async fn new_iterator(
         &self,
@@ -500,6 +509,15 @@ impl SnapAccessCore {
 
         let inner_key = InnerKey::from_outer_key(key);
         let mut item = Item::new();
+        if cf == LOCK_CF {
+            let snap_version = self.write_sequence + self.base_version;
+            if self.data.get_lock_txn_files().is_empty()
+                && self.data.lock_set.contains(inner_key, snap_version) == Some(false)
+            {
+                // If the lock is not found, return an empty item.
+                return item;
+            }
+        }
         item.owned_val = Some(vec![]);
         item.val = self
             .get_value(
@@ -612,20 +630,20 @@ impl SnapAccessCore {
         self.managed_ts = managed_ts;
     }
 
-    fn new_table_iterator(
+    pub(crate) fn new_table_iterator(
         &self,
         cf: usize,
         reversed: bool,
         fill_cache: bool,
-        skip_txn_file_with_start_ts: Option<u64>,
+        skip_txn_file_with_start_ts: Option<u64>, // Some(0) means skip all txn files.
     ) -> Box<dyn table::Iterator> {
         self.check_sync(cf);
         let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
         if cf == LOCK_CF && !self.data.lock_txn_files.is_empty() {
             for txn_file in &self.data.lock_txn_files {
-                if skip_txn_file_with_start_ts
-                    .map_or(false, |start_ts| txn_file.start_ts() == start_ts)
-                {
+                if skip_txn_file_with_start_ts.map_or(false, |start_ts| {
+                    txn_file.start_ts() == start_ts || start_ts == 0
+                }) {
                     continue;
                 }
                 let txn_file_iter = TxnFileIterator::new(txn_file.clone(), reversed);

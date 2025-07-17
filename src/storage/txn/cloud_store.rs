@@ -175,6 +175,11 @@ impl<S: Snapshot> CloudStore<S> {
     }
 
     pub fn check_locks_in_range(&self, lower_bound: &[u8], upper_bound: &[u8]) -> Result<()> {
+        if self.snapshot.get_lock_txn_files().is_empty()
+            && self.snapshot.lock_empty_in_range(lower_bound, upper_bound)
+        {
+            return Ok(());
+        }
         let lower_bound = Some(Key::from_raw(lower_bound));
         let upper_bound = Some(Key::from_raw(upper_bound));
         let (lower_bound, upper_bound) = verify_range(&self.snapshot, lower_bound, upper_bound)?;
@@ -291,7 +296,9 @@ fn range_error(
 
 pub struct CloudStoreScanner {
     snap: SnapAccess,
-    lock_iter: kvengine::read::Iterator,
+    lock_iter: Option<kvengine::read::Iterator>,
+    desc: bool,
+    fill_cache: bool,
     bypass_locks: TsSet,
     start_ts: u64,
     iter: kvengine::read::Iterator,
@@ -315,14 +322,15 @@ impl CloudStoreScanner {
         output_delete: bool,
     ) -> Result<Self> {
         let stats = Statistics::default();
-        let lock_iter = snap.new_iterator(LOCK_CF, desc, false, None, fill_cache);
         let iter = snap
             .new_iterator(WRITE_CF, desc, false, Some(start_ts), fill_cache)
             .await;
         let (lower_bound, upper_bound) = verify_range(&snap, lower_bound, upper_bound)?;
         Ok(Self {
             snap,
-            lock_iter,
+            lock_iter: None,
+            desc,
+            fill_cache,
             bypass_locks,
             start_ts,
             iter,
@@ -336,18 +344,29 @@ impl CloudStoreScanner {
 
     #[maybe_async::both]
     async fn init(&mut self) -> Result<()> {
-        if self
-            .lock_iter
-            .set_range(self.lower_bound.clone(), self.upper_bound.clone())
-        {
-            self.stats.lock.seek += 1;
-        };
-        check_locks(
-            &mut self.lock_iter,
-            &self.bypass_locks,
-            self.start_ts,
-            &mut self.stats,
-        )?;
+        let lock_empty = self.snap.get_lock_txn_files().is_empty()
+            && self
+                .snap
+                .lock_empty_in_range(&self.lower_bound, &self.upper_bound);
+        if !lock_empty {
+            if self.lock_iter.is_none() {
+                self.lock_iter =
+                    Some(
+                        self.snap
+                            .new_iterator(LOCK_CF, self.desc, false, None, self.fill_cache),
+                    );
+            }
+            let lock_iter = self.lock_iter.as_mut().unwrap();
+            if lock_iter.set_range(self.lower_bound.clone(), self.upper_bound.clone()) {
+                self.stats.lock.seek += 1;
+            }
+            check_locks(
+                lock_iter,
+                &self.bypass_locks,
+                self.start_ts,
+                &mut self.stats,
+            )?;
+        }
         if self
             .iter
             .set_range(self.lower_bound.clone(), self.upper_bound.clone())

@@ -470,7 +470,15 @@ impl EngineCore {
             schema_file,
         );
         builder.set_unloaded_tbls(cs.unloaded_tables);
-        shard.set_data(builder.build());
+        let shard_data = builder.build();
+        shard.set_data(shard_data.clone());
+        let snap_access = shard.new_snap_access();
+        let lock_iter = snap_access.new_table_iterator(LOCK_CF, false, false, Some(0));
+        shard_data.lock_set.load(
+            lock_iter,
+            snap_access.get_inner_start(),
+            snap_access.get_inner_end(),
+        );
         shard
     }
 
