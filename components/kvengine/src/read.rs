@@ -859,6 +859,7 @@ impl SnapAccessCore {
         snap.set_outer_end(self.get_end_key().to_vec());
         snap.set_inner_key_off(self.data.inner_key_off as u32);
         snap.set_properties(properties);
+        snap.set_data_sequence(self.get_write_sequence());
         let mut count = 0;
         let mut overlapped_count = 0;
         let mut l0_ids = HashSet::new();
