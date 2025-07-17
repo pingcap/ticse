@@ -1588,9 +1588,8 @@ impl SnapAccessCore {
         // with the vector column. We wrap a distance projection transformation
         // over these column readers so that they finally produce the expected output.
         // For vector index reader, it produces the vector distance column directly.
-
         let mut readers = self.collect_column_row_readers(&schema_with_vec);
-        let mem_l0_reader_count = readers.len();
+        let mem_l0_readers_count = readers.len();
         if enable_distance_proj {
             readers = readers
                 .into_iter()
@@ -1602,7 +1601,7 @@ impl SnapAccessCore {
                 .collect::<Result<Vec<_>>>()?;
         }
 
-        let mut columnar_reader_count = 0;
+        let mut columnar_readers_count = 0;
         for columnar_level in &self.data.col_levels.levels {
             if columnar_level.level == 2 {
                 // level 2 columnar files are all included in the vector index.
@@ -1636,17 +1635,16 @@ impl SnapAccessCore {
                 } else {
                     readers.push(Box::new(col_reader));
                 }
-                columnar_reader_count += 1;
+                columnar_readers_count += 1;
             }
         }
         readers.push(Box::new(vector_items_reader));
-
         info!(
-            "{} use vector index reader, vector_index_file_count: {}, mem_l0_reader_count: {}, columnar_reader_count: {}",
+            "{} use vector index reader, vector_index_file_count: {}, mem_l0_readers_count: {}, columnar_readers_count: {}",
             self.tag,
             vector_index.files.len(),
-            mem_l0_reader_count,
-            columnar_reader_count
+            mem_l0_readers_count,
+            columnar_readers_count
         );
         let merged_reader = ColumnarMergeReader::new(schema.clone(), readers);
         let mvcc_reader = ColumnarMvccReader::new(Box::new(merged_reader), &schema, read_ts);
@@ -1997,7 +1995,7 @@ mod tests {
 
     use crate::{
         apply::create_snapshot_tables,
-        context::{IaCtx, PrepareType, SnapCtx},
+        context::{new_meta_file_cache, IaCtx, PrepareType, SnapCtx},
         dfs::{self, Dfs, InMemFs},
         read::MEM_DATA_FORMAT_V1,
         shard::ShardDataBuilder,
@@ -2066,7 +2064,11 @@ mod tests {
             false,
             PrepareType::All,
         );
-        builder.set_schema(cs.get_schema_version(), cs.get_schema_file());
+        builder.set_schema(
+            cs.get_schema_version(),
+            cs.get_restore_version(),
+            cs.get_schema_file(),
+        );
         shard.set_data(builder.build());
         let snap = shard.new_snap_access();
 
@@ -2158,7 +2160,6 @@ mod tests {
             ops in arb_mem_table_ops(10),
             ranges in query_ranges(),
             enable_enc in any::<bool>(),
-            enable_inner_key_off in any::<bool>(),
         ) {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let _enter = runtime.enter();
@@ -2180,7 +2181,7 @@ mod tests {
 
             let (outer_start, outer_end) = ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
             let range = ShardRange::new(&outer_start, &outer_end);
-            let inner_key_off = KEYSPACE_PREFIX_LEN * enable_inner_key_off as usize;
+            let inner_key_off = KEYSPACE_PREFIX_LEN;
             let opt = Arc::new(crate::options::Options::default());
 
             let inner_ranges = ranges.iter().map(|&(start, end)| {
@@ -2232,9 +2233,10 @@ mod tests {
                 ia_ctx: IaCtx::Disabled,
                 prepare_type: PrepareType::All,
                 read_columnar: true,
+                meta_file_cache: new_meta_file_cache(1024),
             };
             let mut snap_pb = kvenginepb::Snapshot::default();
-            snap_pb.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32 * enable_inner_key_off as u32);
+            snap_pb.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);
             let props = snap_pb.mut_properties();
             if let Some(enc_key) = &enc_key {
                 props.mut_keys().push(ENCRYPTION_KEY.to_string());

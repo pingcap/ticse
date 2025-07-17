@@ -317,6 +317,7 @@ impl VectorIndex {
         vec_idx_pb.set_table_id(self.table_id);
         vec_idx_pb.set_index_id(self.index_id);
         vec_idx_pb.set_col_id(self.col_id);
+        vec_idx_pb.set_snap_version(self.snap_version);
         for vec_idx_file in &self.files {
             vec_idx_pb
                 .mut_files()
