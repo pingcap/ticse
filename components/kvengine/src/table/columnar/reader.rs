@@ -2814,7 +2814,7 @@ pub mod tests {
     fn test_retain_block() {
         init_log_for_test();
         let handles: Vec<i64> = vec![0, 1, 2, 3, 4, 5, 6, 7, 8];
-        let nulls = vec![false, true, false, true, false, true, false, true, false];
+        let nulls = [false, true, false, true, false, true, false, true, false];
         let schema = new_schema(1, false);
         let mut block = Block::new(&schema);
         // 1 column is enough.
