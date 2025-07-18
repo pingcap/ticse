@@ -640,7 +640,7 @@ impl EngineCore {
         &self,
         shard_id: u64,
         shard_ver: u64,
-        mut iter: Box<dyn table::Iterator>,
+        mut iter: Box<dyn table::Iterator + '_>,
         ingest_id: Vec<u8>,
         meta: ShardMeta,
     ) -> Result<kvenginepb::ChangeSet> {
