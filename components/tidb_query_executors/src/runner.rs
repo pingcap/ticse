@@ -163,15 +163,6 @@ impl BatchExecutorsRunner<()> {
                 ExecType::TypeExpand2 => {
                     other_err!("Expand executor not implemented");
                 }
-                ExecType::TypeBroadcastQuery => {
-                    return Err(other_err!("BroadcastQuery executor not implemented"));
-                }
-                ExecType::TypeCteSink => {
-                    return Err(other_err!("CteSink executor not implemented"));
-                }
-                ExecType::TypeCteSource => {
-                    return Err(other_err!("CteSource executor not implemented"));
-                }
             }
         }
 

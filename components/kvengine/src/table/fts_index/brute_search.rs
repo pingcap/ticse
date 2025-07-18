@@ -314,6 +314,9 @@ impl FtsBruteForceReader {
         }
         block.columns.push(score_col);
 
+        // Use retain to keep only rows that have matching scores
+        block.retain_rows(|row_idx| score_vec[row_idx].is_some());
+
         Ok((block.length(), drained))
     }
 
