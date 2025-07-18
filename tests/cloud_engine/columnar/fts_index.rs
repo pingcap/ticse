@@ -2,6 +2,7 @@
 
 use std::{
     convert::TryInto,
+    str::from_utf8,
     sync::{Arc, Mutex},
 };
 
@@ -21,7 +22,7 @@ use test_cloud_server::{
     copr::{build_row_key, build_row_val_for_fts, SCORE_SAMPLE_DOCS},
     must_wait, ServerCluster,
 };
-use tidb_query_datatype::{expr::EvalContext, FieldTypeTp};
+use tidb_query_datatype::{expr::EvalContext, FieldTypeFlag, FieldTypeTp};
 use tipb::{ColumnInfo, FtsQueryInfo};
 
 use crate::{
@@ -183,12 +184,11 @@ fn test_fts_brute_read() {
 
         for i in 0..read_rows {
             let handle = block.get_handle_buf().get_int_handle_value(i);
-            assert_eq!(handle, i as i64);
 
             let column_text = &block.get_columns()[0];
             assert_eq!(
-                column_text.get_not_null_value(i),
-                SCORE_SAMPLE_DOCS[i].as_bytes(),
+                std::str::from_utf8(column_text.get_not_null_value(i)).unwrap(),
+                SCORE_SAMPLE_DOCS[handle as usize],
                 "test read schema: [fts_col, score_col] failed, not equal index in :{}",
                 i,
             );
@@ -206,7 +206,7 @@ fn test_fts_brute_read() {
         let actual_ordered_handles: Vec<i64> =
             scored_rows.iter().map(|(handle, _)| *handle).collect();
 
-        let expected_ordered_handles: Vec<i64> = vec![2, 0, 6, 1, 3, 4, 5, 9, 7, 8];
+        let expected_ordered_handles: Vec<i64> = vec![2, 0, 6, 1, 3, 4, 5, 9];
 
         assert_eq!(
             actual_ordered_handles, expected_ordered_handles,
@@ -259,11 +259,6 @@ fn test_fts_brute_read() {
 
         for i in 0..read_rows {
             let handle = block.get_handle_buf().get_int_handle_value(i);
-            assert_eq!(
-                handle, i as i64,
-                "test read schema: [score_col] failed, not equal at index: {}",
-                i
-            );
 
             let column_score = &block.get_columns()[0];
             let score_bytes = column_score.get_not_null_value(i);
@@ -279,7 +274,7 @@ fn test_fts_brute_read() {
         let actual_ordered_handles: Vec<i64> =
             scored_rows.iter().map(|(handle, _)| *handle).collect();
 
-        let expected_ordered_handles: Vec<i64> = vec![2, 0, 6, 1, 3, 4, 5, 9, 7, 8];
+        let expected_ordered_handles: Vec<i64> = vec![2, 0, 6, 1, 3, 4, 5, 9];
 
         assert_eq!(
             actual_ordered_handles, expected_ordered_handles,
@@ -360,6 +355,7 @@ fn build_fts_schema(table_id: i64, opts: FtsOpts) -> Schema {
     let mut score_col = ColumnInfo::new();
     score_col.set_column_id(-2050);
     score_col.set_tp(FieldTypeTp::Float as i32);
+    score_col.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
 
     let mut columns: Vec<ColumnInfo> = vec![];
     if opts.with_fts_col {

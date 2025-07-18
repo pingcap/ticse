@@ -20,6 +20,24 @@ pub const VIRTUAL_SCORE_COLUMN_ID: i64 = -2050;
 
 type StringifyFn = Box<dyn Fn(&[u8]) -> Result<Cow<'_, str>> + Send>;
 
+/// Supported FTS query types in TiDB-CSE:
+///
+/// - In the current TiDB-CSE implementation, only the legacy FTS type
+///   `FtsQueryTypeTopK` (value = 2) is required, and this type always expects a
+///   score column.
+///
+/// - The newer version of `tipb::FtsQueryType` defines:
+///     - `FtsQueryTypeInvalid = 0`
+///     - `FtsQueryTypeNoScore  = 1`
+///     - `FtsQueryTypeWithScore = 2`
+///
+/// - To maintain forward compatibility with future FTS changes in TiDB-CSE,
+///   both `FtsQueryTypeNoScore` and `FtsQueryTypeWithScore` are treated as
+///   compatible with the legacy `FtsQueryTypeTopK` behavior.
+///
+/// - Therefore, the currently supported FTS types are:
+///     - `FtsQueryTypeNoScore`
+///     - `FtsQueryTypeWithScore`
 const SUPPORTED_FTS_TYPES: &[tipb::FtsQueryType] = &[
     tipb::FtsQueryType::FtsQueryTypeNoScore,
     tipb::FtsQueryType::FtsQueryTypeWithScore,
@@ -317,6 +335,9 @@ impl FtsBruteForceReader {
             block.columns.pop().unwrap();
         }
         block.columns.push(score_col);
+
+        // Use retain to keep only rows that have matching scores
+        block.retain_rows(|row_idx| score_vec[row_idx].is_some());
 
         Ok((block.length(), drained))
     }
