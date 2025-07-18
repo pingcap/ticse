@@ -20,7 +20,8 @@ use async_stream::try_stream;
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::PerfLevel;
 use flow_controller::{
-    Event, EventHub, Hub, KeyspaceReadLimiter, Publisher, ReadLimiter, Resource, Scope, Severity,
+    Event, EventHub, Hub, KeyspaceReadLimiter, Metric, Publisher, ReadLimiter, Resource, Scope,
+    Severity,
 };
 use futures::{channel::mpsc, prelude::*};
 use futures_util::future::try_join_all;
@@ -532,6 +533,7 @@ impl<E: Engine> Endpoint<E> {
         remote_ctx: Option<RemoteContext>,
         event_publisher: Option<Arc<dyn Publisher>>,
         keyspace_read_limiter: Option<KeyspaceReadLimiter>,
+        event_dry_run: Option<bool>,
     ) -> Result<MemoryTraceGuard<coppb::Response>> {
         // When this function is being executed, it may be queued for a long time, so
         // that deadline may exceed.
@@ -587,7 +589,17 @@ impl<E: Engine> Endpoint<E> {
         {
             let dur = keyspace_read_limiter.wait_time();
             if !dur.is_zero() {
-                tokio::time::sleep(dur).await;
+                if event_dry_run.unwrap() {
+                    let keyspace_id = tracker.req_ctx.context.keyspace_id;
+                    let region_id = tracker.req_ctx.context.region_id;
+                    let task_id = tracker.req_ctx.context.task_id;
+                    info!(
+                        "keyspace {}, region {}, task {}, mock sleep {:?} for Dag request",
+                        keyspace_id, region_id, task_id, dur
+                    );
+                } else {
+                    tokio::time::sleep(dur).await;
+                }
             }
         }
 
@@ -640,7 +652,7 @@ impl<E: Engine> Endpoint<E> {
             let exec_details = resp.get_exec_details_v2();
             let process_wall_time_ms =
                 exec_details.get_time_detail().get_process_wall_time_ms() as u32;
-            event_publisher.publish(Event {
+            event_publisher.publish(Event::CollectMetric(Metric {
                 resource: Resource::Read {
                     bytes: processed_size as u64,
                     cpu_time_ms: process_wall_time_ms,
@@ -650,7 +662,7 @@ impl<E: Engine> Endpoint<E> {
                     region_id: tracker.req_ctx.context.region_id,
                 },
                 severity: Severity::Normal,
-            });
+            }));
             if let Some(keyspace_read_limiter) = &keyspace_read_limiter {
                 keyspace_read_limiter.consume(process_wall_time_ms as usize, processed_size)
             }
@@ -683,11 +695,14 @@ impl<E: Engine> Endpoint<E> {
 
         let remote_ctx = self.remote_ctx.clone();
         let event_publisher = self.event_publisher.clone();
-        let keyspace_read_limiter = if let Some(read_limiter) = &self.read_limiter {
-            read_limiter.get_limiter(keyspace_id)
-        } else {
-            None
-        };
+        let event_dry_run = self
+            .event_hub
+            .as_ref()
+            .map(|event_hub| event_hub.get_dry_run());
+        let keyspace_read_limiter = self
+            .read_limiter
+            .as_ref()
+            .and_then(|read_limiter| read_limiter.get_limiter(keyspace_id));
         let res = self
             .read_pool
             .spawn_handle(
@@ -698,6 +713,7 @@ impl<E: Engine> Endpoint<E> {
                     remote_ctx,
                     event_publisher,
                     keyspace_read_limiter,
+                    event_dry_run,
                 )
                 .in_resource_metering_tag(resource_tag),
                 priority,

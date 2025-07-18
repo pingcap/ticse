@@ -3050,6 +3050,9 @@ pub struct TikvConfig {
     #[online_config(submodule)]
     pub overload: OverloadConfig,
 
+    #[online_config(submodule)]
+    pub flow_control: flow_controller::Config,
+
     #[online_config(skip)]
     pub causal_ts: CausalTsConfig,
 }
@@ -3100,6 +3103,7 @@ impl Default for TikvConfig {
             backup_stream: BackupStreamConfig::default(),
             dfs: DFSConfig::default(),
             overload: OverloadConfig::default(),
+            flow_control: flow_controller::Config::default(),
             causal_ts: CausalTsConfig::default(),
         }
     }
@@ -4024,6 +4028,7 @@ pub enum Module {
     ResolvedTs,
     ResourceMetering,
     Overload,
+    FlowControl,
     BackupStream,
     Quota,
     Log,
@@ -4055,6 +4060,7 @@ impl From<&str> for Module {
             "resolved_ts" => Module::ResolvedTs,
             "resource_metering" => Module::ResourceMetering,
             "overload" => Module::Overload,
+            "flow_control" => Module::FlowControl,
             "quota" => Module::Quota,
             "log" => Module::Log,
             "memory" => Module::Memory,

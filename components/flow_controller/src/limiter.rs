@@ -3,11 +3,14 @@
 use std::{
     collections::{HashMap, VecDeque},
     ops::Add,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering::Relaxed},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
-use crate::ReadSubscriber;
+use crate::{ReadSubscriber, BUCKETS, REQUEST_WAIT_HISTOGRAM_VEC};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(dead_code)]
@@ -177,21 +180,36 @@ impl Default for WriteLimiter {
 
 #[derive(Clone)]
 pub struct ReadLimiter {
-    pub timeout: Duration,
+    pub timeout_secs: Arc<AtomicUsize>,
     pub subscriber: Arc<ReadSubscriber>,
-    pub keyspace_limiters: Arc<Mutex<HashMap<u32, (Instant, KeyspaceReadLimiter)>>>,
+    pub keyspace_limiters: Vec<Arc<Mutex<HashMap<u32, (Instant, KeyspaceReadLimiter)>>>>,
 }
 
 impl ReadLimiter {
-    pub fn new(subscriber: Arc<ReadSubscriber>, timeout: Duration) -> Self {
+    pub fn new(subscriber: Arc<ReadSubscriber>, timeout_secs: usize) -> Self {
+        let mut buckets = Vec::with_capacity(BUCKETS);
+        for _ in 0..BUCKETS {
+            buckets.push(Arc::new(Mutex::new(HashMap::new())));
+        }
         Self {
-            timeout,
+            timeout_secs: Arc::new(AtomicUsize::new(timeout_secs)),
             subscriber,
-            keyspace_limiters: Arc::new(Mutex::new(HashMap::new())),
+            keyspace_limiters: buckets,
         }
     }
+
+    fn bucket_index(&self, keyspace_id: u32) -> usize {
+        keyspace_id as usize % BUCKETS
+    }
+
+    pub fn update_timeout_secs(&self, timeout_secs: usize) {
+        self.timeout_secs.store(timeout_secs, Relaxed);
+    }
+
     pub fn get_limiter(&self, keyspace_id: u32) -> Option<KeyspaceReadLimiter> {
-        let mut keyspace_limiters = self.keyspace_limiters.lock().unwrap();
+        let mut keyspace_limiters = self.keyspace_limiters[self.bucket_index(keyspace_id)]
+            .lock()
+            .unwrap();
         if let Some(stats) = self.subscriber.take(keyspace_id) {
             let cpu_speed_limit = stats.read_cpu_time_ms as f64;
             let bytes_speed_limit = stats.read_bytes as f64;
@@ -199,7 +217,7 @@ impl ReadLimiter {
                 .entry(keyspace_id)
                 .and_modify(|(ts, keyspace_read_limiter)| {
                     *ts = Instant::now();
-                    keyspace_read_limiter.set_speed_limit(cpu_speed_limit, bytes_speed_limit)
+                    keyspace_read_limiter.set_speed_limit(cpu_speed_limit, bytes_speed_limit);
                 })
                 .or_insert_with(|| {
                     let keyspace_read_limiter = KeyspaceReadLimiter::new();
@@ -208,7 +226,7 @@ impl ReadLimiter {
                 });
         }
         if let Some((ts, keyspace_read_limiter)) = keyspace_limiters.get(&keyspace_id) {
-            if ts.elapsed() < self.timeout {
+            if ts.elapsed().as_secs() < self.timeout_secs.load(Relaxed) as u64 {
                 Some(keyspace_read_limiter.clone())
             } else {
                 keyspace_limiters.remove(&keyspace_id);
@@ -249,6 +267,9 @@ impl KeyspaceReadLimiter {
         let now = Instant::now();
         let dur = allowed_time.duration_since(now);
         *allowed_time = now;
+        REQUEST_WAIT_HISTOGRAM_VEC
+            .with_label_values(&["read"])
+            .observe(dur.as_secs_f64());
         dur
     }
 

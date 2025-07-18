@@ -7,7 +7,7 @@ use std::{
 
 use tokio::sync::RwLock;
 
-use crate::{Event, Resource, Scope, UsageStats};
+use crate::{Event, Resource, Scope, Usage, BUCKETS};
 
 #[async_trait::async_trait]
 pub trait Subscriber: Send + Sync {
@@ -16,7 +16,7 @@ pub trait Subscriber: Send + Sync {
 
 #[derive(Clone)]
 pub struct WriteSubscriber {
-    pub keyspace_quotas: Arc<RwLock<HashMap<u32, UsageStats>>>,
+    pub keyspace_quotas: Arc<RwLock<HashMap<u32, Usage>>>,
 }
 
 impl WriteSubscriber {
@@ -40,7 +40,7 @@ impl Subscriber for WriteSubscriber {
 
 #[derive(Clone)]
 pub struct ReadSubscriber {
-    pub keyspace_quotas: Arc<Mutex<HashMap<u32, UsageStats>>>,
+    pub keyspace_quotas: Vec<Arc<Mutex<HashMap<u32, Usage>>>>,
 }
 
 impl Default for ReadSubscriber {
@@ -51,13 +51,23 @@ impl Default for ReadSubscriber {
 
 impl ReadSubscriber {
     pub fn new() -> Self {
+        let mut buckets = Vec::with_capacity(BUCKETS);
+        for _ in 0..BUCKETS {
+            buckets.push(Arc::new(Mutex::new(HashMap::new())));
+        }
         Self {
-            keyspace_quotas: Arc::new(Mutex::new(HashMap::new())),
+            keyspace_quotas: buckets,
         }
     }
 
-    pub fn take(&self, keyspace_id: u32) -> Option<UsageStats> {
-        let mut keyspace_quotas = self.keyspace_quotas.lock().unwrap();
+    fn bucket_index(&self, keyspace_id: u32) -> usize {
+        keyspace_id as usize % BUCKETS
+    }
+
+    pub fn take(&self, keyspace_id: u32) -> Option<Usage> {
+        let mut keyspace_quotas = self.keyspace_quotas[self.bucket_index(keyspace_id)]
+            .lock()
+            .unwrap();
         keyspace_quotas.remove(&keyspace_id)
     }
 }
@@ -65,9 +75,14 @@ impl ReadSubscriber {
 #[async_trait::async_trait]
 impl Subscriber for ReadSubscriber {
     async fn on_event(&self, event: &Event) {
-        if let Scope::Keyspace { keyspace_id } = event.scope {
-            if let Resource::Read { bytes, cpu_time_ms } = event.resource {
-                let mut keyspace_quotas = self.keyspace_quotas.lock().unwrap();
+        let Event::CollectMetric(metric) = event else {
+            return;
+        };
+        if let Scope::Keyspace { keyspace_id } = metric.scope {
+            if let Resource::Read { bytes, cpu_time_ms } = metric.resource {
+                let mut keyspace_quotas = self.keyspace_quotas[self.bucket_index(keyspace_id)]
+                    .lock()
+                    .unwrap();
                 keyspace_quotas
                     .entry(keyspace_id)
                     .and_modify(|usage_stats| {
@@ -75,7 +90,7 @@ impl Subscriber for ReadSubscriber {
                         usage_stats.read_bytes = bytes;
                     })
                     .or_insert_with(|| {
-                        let mut usage_stats = UsageStats::default();
+                        let mut usage_stats = Usage::default();
                         usage_stats.read_cpu_time_ms = cpu_time_ms;
                         usage_stats.read_bytes = bytes;
                         usage_stats

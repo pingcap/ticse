@@ -32,7 +32,7 @@ use engine_traits::{KvEngine, RaftEngine, CF_DEFAULT, CF_WRITE};
 use file_system::{
     BytesFetcher, IoRateLimitMode, IoRateLimiter, MetricsManager as IoMetricsManager,
 };
-use flow_controller::{EventHub, EventPublisher, ReadLimiter, ReadSubscriber, UsageStats};
+use flow_controller::{EventHub, EventPublisher, Hub, ReadLimiter, ReadSubscriber, Usage};
 use fs2::FileExt;
 use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
@@ -659,6 +659,15 @@ impl TikvServer {
             Box::new(overload_cfg_manager),
         );
 
+        let flow_control_cfg_manager = flow_controller::ConfigManager::new(
+            self.event_hub.publisher(),
+            self.config.flow_control.clone(),
+        );
+        cfg_controller.register(
+            tikv::config::Module::FlowControl,
+            Box::new(flow_control_cfg_manager),
+        );
+
         let storage_read_pool_handle = unified_read_pool.handle();
         let reporter = rfstore::store::FlowStatsReporter::new(pd_sender);
         let storage = create_raft_storage::<_, F>(
@@ -971,6 +980,7 @@ impl TikvServer {
         self.to_stop.into_iter().for_each(|s| s.stop());
         self.raw_engines.raft.stop_worker(force);
         self.overload_protector.stop();
+        self.event_hub.stop();
         self.background_worker.stop();
         self.raw_engines.kv.close();
     }
@@ -1343,23 +1353,23 @@ impl TikvServer {
         (flow_controller, limiter)
     }
 
-    fn init_event_hub(_config: &TikvConfig) -> EventHub {
+    fn init_event_hub(config: &TikvConfig) -> EventHub {
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-        let mut total_quota = UsageStats::default();
-        let window_secs = 60u64;
-        total_quota.cpu_time_ms =
-            (SysQuota::cpu_cores_quota().max(1.0) * 300.0) as u32 * window_secs as u32;
-        total_quota.read_bytes = 100 * 1024 * 1024 * window_secs;
+        let window_secs = config.flow_control.window_secs;
+        let limiter_timeout_secs = config.flow_control.limiter_timeout_secs;
+        let mut total_quota = Usage::default();
+        total_quota.read_cpu_time_ms = (SysQuota::cpu_cores_quota().max(1.0)
+            * 1000.0
+            * config.flow_control.max_read_cpu_ratio) as u32
+            * window_secs as u32;
+        total_quota.read_bytes = config.flow_control.max_read_bytes_per_second * window_secs;
         let mut event_hub = EventHub::new(
             Arc::new(EventPublisher::new(sender)),
+            config.flow_control.clone(),
             total_quota,
-            Duration::from_secs(window_secs),
         );
         let read_subscriber = Arc::new(ReadSubscriber::new());
-        let read_limiter = ReadLimiter::new(
-            read_subscriber.clone(),
-            Duration::from_secs(window_secs * 3),
-        );
+        let read_limiter = ReadLimiter::new(read_subscriber.clone(), limiter_timeout_secs as usize);
         event_hub.set_read_limiter(read_limiter);
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.spawn(event_hub.clone().run(receiver));

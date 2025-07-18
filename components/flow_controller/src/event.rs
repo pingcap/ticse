@@ -1,5 +1,12 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::{
+    fmt,
+    fmt::{Display, Formatter},
+};
+
+use crate::Config;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResourceType {
     Cpu,
@@ -78,8 +85,31 @@ impl Severity {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct Event {
+pub struct Metric {
     pub resource: Resource,
     pub scope: Scope,
     pub severity: Severity,
+}
+
+pub enum Event {
+    CollectMetric(Metric),
+    UpdateConfig(Config),
+    Stop,
+}
+
+impl Display for Event {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Event::CollectMetric { .. } => {
+                write!(f, "CollectMetric")?;
+            }
+            Event::UpdateConfig(_) => {
+                write!(f, "UpdateConfig")?;
+            }
+            Event::Stop => {
+                write!(f, "Stop")?;
+            }
+        }
+        Ok(())
+    }
 }
