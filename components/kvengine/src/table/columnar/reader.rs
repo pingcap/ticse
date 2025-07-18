@@ -2659,14 +2659,11 @@ pub mod tests {
 
             assert_eq!(col.length(), 3);
 
-            let values: Vec<&[u8]> = (0..col.length())
-                .map(|i| col.get_value(i).unwrap())
+            let values: Vec<&str> = (0..col.length())
+                .map(|i| std::str::from_utf8(col.get_value(i).unwrap()).unwrap())
                 .collect();
-            let result = ["hello", "world", "foo"];
 
-            for i in 0..3 {
-                assert_eq!(std::str::from_utf8(values[i]).unwrap(), result[i]);
-            }
+            assert_eq!(values, vec!["hello", "world", "foo"]);
         }
 
         // fixed-size, , not nullable
@@ -2721,6 +2718,41 @@ pub mod tests {
             }
         }
 
+        // unfixed-size, nullable, retain some values and some nulls
+        {
+            let mut col = ColumnBuffer::new(1, 0, true);
+            col.push_value(b"hello");
+            col.push_null();
+            col.push_value(b"world");
+            col.push_value(b"foo");
+            col.push_null();
+
+            assert_eq!(col.length(), 5);
+
+            // retain values that contain 'o' OR retain nulls
+            col.retain(|opt| match opt {
+                Some(data) => std::str::from_utf8(data).unwrap().contains('o'),
+                None => true, // keep null value
+            });
+
+            assert_eq!(col.length(), 5);
+
+            assert_eq!(
+                col.get_value(0).map(|v| std::str::from_utf8(v).unwrap()),
+                Some("hello")
+            );
+            assert!(col.get_value(1).is_none()); // null
+            assert_eq!(
+                col.get_value(2).map(|v| std::str::from_utf8(v).unwrap()),
+                Some("world")
+            );
+            assert_eq!(
+                col.get_value(3).map(|v| std::str::from_utf8(v).unwrap()),
+                Some("foo")
+            );
+            assert!(col.get_value(4).is_none()); // null
+        }
+
         // fixed-size, nullable
         {
             let mut col = ColumnBuffer::new(1, 8, true);
@@ -2744,6 +2776,100 @@ pub mod tests {
             for i in 0..col.length() {
                 let value = col.get_value(i).unwrap();
                 assert_eq!(u64::from_le_bytes(value.try_into().unwrap()), expected[i]);
+            }
+        }
+
+        // fixed-size, not nullable, remove all values by retain
+        {
+            let mut col = ColumnBuffer::new(1, 8, false);
+            col.push_value(&1u64.to_le_bytes());
+            col.push_value(&2u64.to_le_bytes());
+            col.push_value(&3u64.to_le_bytes());
+
+            assert_eq!(col.length(), 3);
+
+            // remove all rows
+            col.retain(|_| false);
+
+            assert_eq!(col.length(), 0);
+        }
+
+        // unfixed-size, nullable, remove all values by retain
+        {
+            let mut col = ColumnBuffer::new(1, 0, true);
+            col.push_value(b"hello");
+            col.push_null();
+            col.push_value(b"world");
+
+            assert_eq!(col.length(), 3);
+
+            // remove all rows
+            col.retain(|_| false);
+
+            assert_eq!(col.length(), 0);
+        }
+    }
+
+    #[test]
+    fn test_retain_block() {
+        init_log_for_test();
+        let handles: Vec<i64> = vec![0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let nulls = [false, true, false, true, false, true, false, true, false];
+        let schema = new_schema(1, false);
+        let mut block = Block::new(&schema);
+        // 1 column is enough.
+        block.columns.pop();
+        for handle in handles {
+            block.handles.push_value(&handle.to_le_bytes());
+            block.versions.push_version(100, nulls[handle as usize]);
+            block.columns[0].push_value(&666_u64.to_le_bytes());
+        }
+
+        let length = block.length() as i64;
+        for i in 0..block.length() {
+            assert_eq!(block.get_handle_buf().get_int_handle_value(i), i as i64);
+            assert_eq!(
+                block.columns[0].get_value(i).unwrap(),
+                666_u64.to_le_bytes()
+            );
+            if i % 2 == 0 {
+                assert_eq!(block.versions.get_value(i).unwrap(), 100_u64.to_le_bytes());
+            } else {
+                assert!(block.versions.get_value(i).is_none());
+            }
+        }
+
+        let handles: Vec<_> = (0..block.handles.length())
+            .map(|i| block.get_handle_buf().get_int_handle_value(i))
+            .collect();
+
+        // retain the rows which handles < length/2
+        block.retain_rows(|row_idx| handles[row_idx] < length / 2);
+
+        // check if the length is halved
+        assert_eq!(block.handles.length() as i64, length / 2);
+        assert_eq!(block.versions.length() as i64, length / 2);
+        assert_eq!(block.columns[0].length() as i64, length / 2);
+
+        // check if the value of handles is less than half of the length
+        for i in 0..block.length() {
+            let handle = block.get_handle_buf().get_int_handle_value(i);
+            assert!(
+                handle < length / 2,
+                "handle value {} at index {} is not < {}",
+                handle,
+                i,
+                length / 2
+            );
+
+            assert_eq!(
+                block.columns[0].get_value(i).unwrap(),
+                666_u64.to_le_bytes()
+            );
+            if i % 2 == 0 {
+                assert_eq!(block.versions.get_value(i).unwrap(), 100_u64.to_le_bytes());
+            } else {
+                assert!(block.versions.get_value(i).is_none());
             }
         }
     }
