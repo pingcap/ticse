@@ -16,7 +16,6 @@ use api_version::{
 };
 use bytes::{Buf, Bytes};
 use collections::HashSet;
-use dashmap::mapref::entry::Entry;
 use kvenginepb as pb;
 use schema::schema::StorageClassSpec;
 use slog_global::info;
@@ -71,9 +70,7 @@ impl Engine {
                 split.get_keys(),
                 i,
             );
-            let (range, inner_key_off) = if self.core.opts.enable_inner_key_offset
-                && is_whole_keyspace_range(start_key, end_key)
-            {
+            let (range, inner_key_off) = if is_whole_keyspace_range(start_key, end_key) {
                 (ShardRange::new(start_key, end_key), KEYSPACE_PREFIX_LEN)
             } else {
                 debug!(
@@ -168,6 +165,7 @@ impl Engine {
                 }
             }
             let schema_version = old_data.schema_version;
+            let restore_version = old_data.restore_version;
             let schema_file = old_data.schema_file.clone();
             let mut new_col_levels = ColumnarLevels::new();
             new_col_levels.unconverted_l0s = new_unconverted_l0s;
@@ -180,14 +178,6 @@ impl Engine {
                 }
             }
             new_col_levels.l2_snap_version = old_data.col_levels.l2_snap_version;
-            let mut new_vec_indexes = VectorIndexes::default();
-            for vec_index in old_data.vector_indexes.get_all() {
-                for file in &vec_index.files {
-                    if new_shard.overlap_bound(file.data_bound()) {
-                        new_vec_indexes.add_index_file(file.clone());
-                    }
-                }
-            }
             let (min_table_id, max_table_id) = get_table_id_from_data_bound(new_shard.data_bound());
             let columnar_table_ids: Vec<_> = old_data
                 .columnar_table_ids
@@ -195,36 +185,49 @@ impl Engine {
                 .filter(|&&table_id| table_id >= min_table_id && table_id <= max_table_id)
                 .copied()
                 .collect();
+            let mut new_vec_indexes = VectorIndexes::default();
+            for vec_index in old_data.vector_indexes.get_all() {
+                if !columnar_table_ids.contains(&vec_index.table_id) {
+                    continue;
+                }
+                for file in &vec_index.files {
+                    if new_shard.overlap_bound(file.data_bound()) {
+                        new_vec_indexes.add_index_file(file.clone());
+                    }
+                }
+                new_vec_indexes.update_snap_version(
+                    vec_index.table_id,
+                    vec_index.index_id,
+                    vec_index.col_id,
+                    vec_index.snap_version,
+                );
+            }
             let mut builder = ShardDataBuilder::new(new_shard.get_data());
             builder.set_mem_tbls(new_mem_tbls);
             builder.set_l0_tbls(new_l0s);
             builder.set_blob_tbls(new_blob_tbl_map);
             builder.set_cfs(new_cfs);
             builder.set_unloaded_tbls(old_data.unloaded_tbls.clone());
-            builder.set_schema(schema_version, schema_file);
+            builder.with_new_limiter();
+            builder.set_schema(schema_version, restore_version, schema_file);
             builder.set_columnar_levels(new_col_levels);
             builder.set_vector_indexes(new_vec_indexes);
             builder.set_columnar_table_ids(columnar_table_ids);
             new_shard.set_data(builder.build());
         }
         for shard in new_shards.drain(..) {
-            self.refresh_shard_states(&shard);
             let id = shard.id;
             if id != old_shard.id {
                 self.insert_keyspace_shard(shard.keyspace_id, id);
-                match self.shards.entry(id) {
-                    Entry::Occupied(_) => {
-                        // The shard already exists, it must be created by ingest, and it maybe
-                        // newer than this one, we avoid insert it.
-                        continue;
-                    }
-                    Entry::Vacant(entry) => {
-                        entry.insert(shard.clone());
-                    }
-                }
+                let shards = self.shards.pin();
+                // If the shard already exists, it must be created by ingest, and it maybe
+                // newer than this one, we avoid insert it.
+                let _ = shards.try_insert(id, shard.clone());
             } else {
-                self.shards.insert(id, shard.clone());
+                let shards = self.shards.pin();
+                shards.insert(id, shard.clone());
             }
+            self.refresh_shard_states(&shard);
             let all_files = shard.get_all_files();
             let all_col_files = shard.get_all_col_files();
             info!(
@@ -382,7 +385,7 @@ impl Engine {
         // initial_flushed to true.
         new_shard.initial_flushed.store(true, Ordering::Release);
         info!("{} shard rollback merge", new_shard.tag());
-        self.insert_shard(Arc::new(new_shard));
+        self.insert_shard_and_refresh(Arc::new(new_shard));
     }
 
     pub fn commit_merge(
@@ -545,13 +548,29 @@ impl Engine {
                         .clone();
                     vector_indexes.add_index_file(vec_idx_file);
                 }
+                let old_snap_version = vector_indexes
+                    .get(
+                        source_vec_index.table_id,
+                        source_vec_index.index_id,
+                        source_vec_index.col_id,
+                    )
+                    .map(|v| v.snap_version)
+                    .unwrap_or(0);
+                vector_indexes.update_snap_version(
+                    source_vec_index.table_id,
+                    source_vec_index.index_id,
+                    source_vec_index.col_id,
+                    std::cmp::max(old_snap_version, source_vec_index.snap_version),
+                );
             }
             let mut schema_version = old_data.schema_version;
+            let mut restore_version = old_data.restore_version;
             let mut schema_file = old_data.schema_file.clone();
             // If the target shard has no schema file and the source has schema file, we
             // should merge the schema file to target.
             if schema_file.is_none() && source.schema_file.is_some() {
                 schema_version = source.schema_file.as_ref().unwrap().get_version();
+                restore_version = source.schema_file.as_ref().unwrap().get_restore_version();
                 schema_file = source.schema_file.clone();
             }
             let source_data_bound = DataBound::new(
@@ -583,7 +602,7 @@ impl Engine {
             builder.set_unloaded_tbls(unloaded_tbls);
             builder.set_lock_txn_files(lock_txn_files);
             builder.set_columnar_levels(columnar_levels);
-            builder.set_schema(schema_version, schema_file);
+            builder.set_schema(schema_version, restore_version, schema_file);
             builder.set_vector_indexes(vector_indexes);
             builder.set_columnar_table_ids(columnar_table_ids);
             builder.build()
@@ -614,8 +633,7 @@ impl Engine {
             all_files,
             all_col_files,
         );
-        self.refresh_shard_states(&new_shard);
-        self.insert_shard(Arc::new(new_shard));
+        self.insert_shard_and_refresh(Arc::new(new_shard));
         Ok(())
     }
 

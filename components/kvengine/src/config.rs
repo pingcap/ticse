@@ -24,6 +24,8 @@ pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
 /// See `kvengine::table::memtable::arena::block_cap`.
 pub const MEM_TABLE_MAX_SIZE: u64 = 128 * 1024 * 1024;
 
+pub const DEFAULT_BASE_SIZE: u64 = 16 << 20; // 16MB
+
 pub const DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB: u64 = 256;
 pub const DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB: u64 = 512;
 pub const DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 50;
@@ -88,10 +90,13 @@ pub struct Config {
     /// value.
     pub remote_coprocessor_num_ranges: usize,
 
+    /// The minimum duration for a coprocessor request to be run on remote.
+    /// Currently, it is used by DAG that matches lazy remote pattern and
+    /// dynamically determines whether to run on remote or local.
+    pub remote_coprocessor_min_process_duration: ReadableDuration,
+
     /// If enabled, flush large L0 file will split into multiple files.
     pub flush_split_l0: bool,
-    /// If enabled, major compaction will update inner key offset from 0 to 4.
-    pub update_inner_key_offset: bool,
 
     /// If enabled, columnar table will not be loaded. Used for troubleshooting.
     pub ignore_columnar_table_load: bool,
@@ -148,8 +153,8 @@ impl Default for Config {
             remote_coprocessor_addr: "".to_string(),
             remote_coprocessor_min_blocks_size: 32 * 1024 * 1024,
             remote_coprocessor_num_ranges: 2048,
+            remote_coprocessor_min_process_duration: ReadableDuration::millis(30),
             flush_split_l0: true,
-            update_inner_key_offset: false,
             txn_file_worker_pool_size: None,
             // 8GB memory per core, 64 * 16MB files consumes 1GB at max.
             dfs_load_concurrency_per_core: 64,
