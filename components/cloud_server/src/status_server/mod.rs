@@ -1314,7 +1314,7 @@ impl StatusServer {
 
     // curl -X POST "http://127.0.0.1:20180/flush?keyspace_id=xxx&table_id=xxx"
     // Flush all regions of the specified table for regions whose leader is the
-    // current TiKV. Returns 404 if no regions are flushed.
+    // current TiKV, and wait until flush finished. Maximum wait time is 60s.
     async fn flush(
         req: Request<Body>,
         rf: rfengine::RfEngine,
@@ -1357,10 +1357,16 @@ impl StatusServer {
                 })
                 .collect::<Vec<_>>()
         } else {
-            return Ok(make_response(StatusCode::NOT_FOUND, "No regions found"));
+            return Ok(make_response(
+                StatusCode::OK,
+                "Flush skipped, no regions found",
+            ));
         };
         if target_regions.is_empty() {
-            return Ok(make_response(StatusCode::NOT_FOUND, "No regions found"));
+            return Ok(make_response(
+                StatusCode::OK,
+                "Flush skipped, no regions found",
+            ));
         }
 
         // 1. send FORCE_SWITCH_MEM_TABLE messages for these regions
@@ -1376,6 +1382,7 @@ impl StatusServer {
         let _ = futures::future::join_all(region_futures).await;
 
         // 2. Trigger flush
+        let mut max_version = 0;
         let mut wait_versions_by_regions = HashMap::default();
         for region_id in target_regions.iter() {
             let Some(shard) = kvengine.get_shard(*region_id) else {
@@ -1384,13 +1391,34 @@ impl StatusServer {
             if let Ok(version) = kvengine.trigger_flush(shard.as_ref()) {
                 if version > 0 {
                     wait_versions_by_regions.insert(*region_id, version);
+                    max_version = std::cmp::max(max_version, version);
                 }
             }
+        }
+        if max_version == 0 {
+            return Ok(make_response(
+                StatusCode::OK,
+                format!(
+                    "Flush skipped, no memtable to flush on regions: {:?}",
+                    target_regions
+                ),
+            ));
         }
 
         // 3. Flush will be doing in background, after flush the changeset will be
         // applied, so here we wait for changeset to take effect.
+        let now = Instant::now();
         loop {
+            if now.saturating_elapsed_secs() > 60.0 {
+                return Ok(make_response(
+                    StatusCode::REQUEST_TIMEOUT,
+                    format!(
+                        "Timedout waiting flush to finish on regions: {:?}, all flush regions: {:?}",
+                        wait_versions_by_regions.keys(),
+                        target_regions
+                    ),
+                ));
+            }
             let timer =
                 GLOBAL_TIMER_HANDLE.delay(std::time::Instant::now() + Duration::from_secs(1));
             let end = async move {
@@ -1400,7 +1428,7 @@ impl StatusServer {
             };
             let _ = end.await;
             let mut all_flushed = true;
-            let mut exclude_ids = Vec::new();
+            let mut exclude_ids = Vec::new(); // Remove ready regions
             for (region_id, version) in wait_versions_by_regions.iter() {
                 let Some(shard) = kvengine.get_shard(*region_id) else {
                     exclude_ids.push(*region_id);
@@ -1425,7 +1453,7 @@ impl StatusServer {
 
         Ok(make_response(
             StatusCode::OK,
-            format!("flush on region(s) {:?} success", target_regions),
+            format!("Flush memtable succeeded on regions: {:?}", target_regions),
         ))
     }
 
