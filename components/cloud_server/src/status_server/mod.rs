@@ -1361,6 +1361,10 @@ impl StatusServer {
                 "table_id cannot be empty".to_string(),
             ));
         }
+        info!(
+            "ManualFlush: Received flush request for keyspace_id={} table_ids={:?}",
+            keyspace_id, table_ids
+        );
 
         // Collect regions from table ids
         let mut all_region_ids = std::collections::HashSet::new();
@@ -1387,15 +1391,22 @@ impl StatusServer {
                 shard.is_active()
             })
             .collect();
+
+        target_regions.sort();
+        info!(
+            "ManualFlush: will flush these local regions: {:?}",
+            target_regions
+        );
         if target_regions.is_empty() {
+            info!("ManualFlush: skipped, no regions found");
             return Ok(make_response(
                 StatusCode::OK,
                 "Flush skipped, no regions found",
             ));
         }
-        target_regions.sort();
 
         // 1. send FORCE_SWITCH_MEM_TABLE messages for these regions
+        info!("ManualFlush: calling FORCE_SWITCH_MEM_TABLE");
         let mut region_futures = Vec::with_capacity(target_regions.len());
         for region_id in target_regions.iter() {
             let (cb, fu) = paired_future_callback();
@@ -1415,13 +1426,25 @@ impl StatusServer {
                 continue;
             };
             if let Ok(version) = kvengine.trigger_flush(shard.as_ref()) {
+                info!("ManualFlush: triggered flush for region {}", region_id;
+                    "wait_version" => version,
+                );
                 if version > 0 {
                     wait_versions_by_regions.insert(*region_id, version);
                     max_version = std::cmp::max(max_version, version);
                 }
+            } else {
+                info!(
+                    "ManualFlush: failed to trigger flush for region {}",
+                    region_id
+                );
             }
         }
         if max_version == 0 {
+            info!(
+                "ManualFlush: skipped, no memtable to flush on regions: {:?}",
+                target_regions
+            );
             return Ok(make_response(
                 StatusCode::OK,
                 format!(
@@ -1433,9 +1456,17 @@ impl StatusServer {
 
         // 3. Flush will be doing in background, after flush the changeset will be
         // applied, so here we wait for changeset to take effect.
+        info!(
+            "ManualFlush: waiting for flush to finish on regions: {:?}",
+            wait_versions_by_regions.keys()
+        );
         let now = Instant::now();
         loop {
             if now.saturating_elapsed_secs() > 60.0 {
+                info!(
+                    "ManualFlush: timed out waiting for flush to finish on regions: {:?}, will not wait any more",
+                    wait_versions_by_regions.keys()
+                );
                 return Ok(make_response(
                     StatusCode::REQUEST_TIMEOUT,
                     format!(
@@ -1477,6 +1508,7 @@ impl StatusServer {
             }
         }
 
+        info!("ManualFlush: all finished");
         Ok(make_response(
             StatusCode::OK,
             format!("Flush memtable succeeded on regions: {:?}", target_regions),
