@@ -1312,9 +1312,10 @@ impl StatusServer {
         ))
     }
 
-    // curl -X POST "http://127.0.0.1:20180/flush?keyspace_id=xxx&table_id=xxx"
-    // Flush all regions of the specified table for regions whose leader is the
+    // curl -X POST "http://127.0.0.1:20180/flush?keyspace_id=xxx&table_id=1,2,3"
+    // Flush all regions of the specified table(s) for regions whose leader is the
     // current TiKV, and wait until flush finished. Maximum wait time is 60s.
+    // table_id can be a single table ID or comma-separated list of table IDs.
     async fn flush(
         req: Request<Body>,
         rf: rfengine::RfEngine,
@@ -1333,41 +1334,66 @@ impl StatusServer {
             Ok(keyspace_id) => keyspace_id,
             Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
         };
-        let table_id = match i64::from_str(query_pairs.get("table_id").unwrap()) {
-            Ok(table_id) => table_id,
-            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
-        };
 
-        let mut prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
-        prefix.put_u8(b't');
-        prefix.encode_i64(table_id).unwrap();
-
-        let target_regions = if let Some(regions) = collect_prefix_regions(&rf, &prefix) {
-            regions
-                .into_iter()
-                .map(|(_, region_id, _)| region_id)
-                .filter(|region_id| {
-                    // Check if the leader of the region is the current TiKV by just looking
-                    // at the Shard. We only send the SWITCH_MEM_TABLE request to active shards
-                    // because later we can only flush these shards.
-                    let Some(shard) = kvengine.get_shard(*region_id) else {
-                        return false;
-                    };
-                    shard.is_active()
-                })
-                .collect::<Vec<_>>()
-        } else {
+        // Parse table_id parameter which can be a single ID or comma-separated list
+        let table_id_str = query_pairs.get("table_id").unwrap();
+        let mut table_ids = std::collections::HashSet::new();
+        for id_str in table_id_str.split(',') {
+            let id_str = id_str.trim();
+            if id_str.is_empty() {
+                continue;
+            }
+            match i64::from_str(id_str) {
+                Ok(id) => {
+                    table_ids.insert(id);
+                }
+                Err(err) => {
+                    return Ok(make_response(
+                        StatusCode::BAD_REQUEST,
+                        format!("Invalid table_id format: {}", err),
+                    ));
+                }
+            }
+        }
+        if table_ids.is_empty() {
             return Ok(make_response(
-                StatusCode::OK,
-                "Flush skipped, no regions found",
+                StatusCode::BAD_REQUEST,
+                "table_id cannot be empty".to_string(),
             ));
-        };
+        }
+
+        // Collect regions from table ids
+        let mut all_region_ids = std::collections::HashSet::new();
+        for table_id in table_ids.iter() {
+            let mut prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+            prefix.put_u8(b't');
+            prefix.encode_i64(*table_id).unwrap();
+            if let Some(regions) = collect_prefix_regions(&rf, &prefix) {
+                for (_, region_id, _) in regions {
+                    all_region_ids.insert(region_id);
+                }
+            }
+        }
+
+        // Check if the leader of the region is the current TiKV by just looking
+        // at the Shard. We only send the SWITCH_MEM_TABLE request to active shards
+        // because later we can only flush these shards.
+        let mut target_regions: Vec<u64> = all_region_ids
+            .into_iter()
+            .filter(|region_id| {
+                let Some(shard) = kvengine.get_shard(*region_id) else {
+                    return false;
+                };
+                shard.is_active()
+            })
+            .collect();
         if target_regions.is_empty() {
             return Ok(make_response(
                 StatusCode::OK,
                 "Flush skipped, no regions found",
             ));
         }
+        target_regions.sort();
 
         // 1. send FORCE_SWITCH_MEM_TABLE messages for these regions
         let mut region_futures = Vec::with_capacity(target_regions.len());
