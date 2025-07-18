@@ -299,6 +299,12 @@ pub(crate) fn create_snapshot_tables(
                     .clone();
                 vector_indexes.add_index_file(vec_idx_file);
             }
+            vector_indexes.update_snap_version(
+                vec_idx_pb.get_table_id(),
+                vec_idx_pb.get_index_id(),
+                vec_idx_pb.get_col_id(),
+                vec_idx_pb.get_snap_version(),
+            );
         }
         vector_indexes.sort();
         builder.set_columnar_table_ids(snap.get_columnar_table_ids().to_vec());
@@ -1186,12 +1192,15 @@ impl EngineCore {
             columnar_table_ids
                 .retain(|id| !col_comp.get_columnar_table_ids_to_clear().contains(id));
         };
+        let mut vector_indexes = old_data.vector_indexes.clone();
+        vector_indexes.retain(|vec_idx| columnar_table_ids.contains(&vec_idx.table_id));
         let mut builder = ShardDataBuilder::new(old_data);
         if clear_schema {
             builder.clear_schema();
         }
         builder.set_columnar_levels(new_col_levels);
         builder.set_columnar_table_ids(columnar_table_ids);
+        builder.set_vector_indexes(vector_indexes);
         shard.set_data(builder.build());
     }
 
@@ -1210,6 +1219,12 @@ impl EngineCore {
             update_vector_index.index_id,
             update_vector_index.col_id,
             &update_vector_index.removed,
+        );
+        vector_indexes.update_snap_version(
+            update_vector_index.table_id,
+            update_vector_index.index_id,
+            update_vector_index.col_id,
+            update_vector_index.snap_version,
         );
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_vector_indexes(vector_indexes);

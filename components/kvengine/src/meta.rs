@@ -957,6 +957,9 @@ impl ShardMeta {
                 }
             }
             for vec_idx in &old.vector_indexes {
+                if !new_shard.columnar_table_ids.contains(&vec_idx.table_id) {
+                    continue;
+                }
                 let mut files = vec![];
                 for vec_file in vec_idx.get_files() {
                     if new_shard_bound.overlap_bound(vec_file.data_bound()) {
@@ -1003,6 +1006,7 @@ impl ShardMeta {
         if comp.snap_version == 0 {
             self.columnar_table_ids.clear();
             self.unconverted_l0s.clear();
+            self.vector_indexes.clear();
         } else {
             self.columnar_table_ids
                 .extend_from_slice(comp.get_columnar_table_ids());
@@ -1010,6 +1014,9 @@ impl ShardMeta {
             self.columnar_table_ids.dedup();
             self.columnar_table_ids
                 .retain(|id| !comp.get_columnar_table_ids_to_clear().contains(id));
+            let columnar_table_ids = self.columnar_table_ids.clone();
+            self.vector_indexes
+                .retain(|vec_idx| columnar_table_ids.contains(&vec_idx.table_id));
         }
     }
 
@@ -1023,12 +1030,14 @@ impl ShardMeta {
             old_files.retain(|f| !update_vec_idx.removed.contains(&f.id));
             old_files.extend_from_slice(update_vec_idx.get_added());
             old_idx.set_files(old_files.into());
+            old_idx.set_snap_version(update_vec_idx.snap_version);
             return;
         }
         let mut vec_idx = kvenginepb::VectorIndex::new();
         vec_idx.table_id = update_vec_idx.table_id;
         vec_idx.index_id = update_vec_idx.index_id;
         vec_idx.col_id = update_vec_idx.col_id;
+        vec_idx.set_snap_version(update_vec_idx.snap_version);
         for file in update_vec_idx.get_added() {
             vec_idx.mut_files().push(file.clone());
         }

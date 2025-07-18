@@ -16,7 +16,6 @@ use api_version::{
 };
 use bytes::{Buf, Bytes};
 use collections::HashSet;
-use dashmap::mapref::entry::Entry;
 use kvenginepb as pb;
 use schema::schema::StorageClassSpec;
 use slog_global::info;
@@ -179,14 +178,6 @@ impl Engine {
                 }
             }
             new_col_levels.l2_snap_version = old_data.col_levels.l2_snap_version;
-            let mut new_vec_indexes = VectorIndexes::default();
-            for vec_index in old_data.vector_indexes.get_all() {
-                for file in &vec_index.files {
-                    if new_shard.overlap_bound(file.data_bound()) {
-                        new_vec_indexes.add_index_file(file.clone());
-                    }
-                }
-            }
             let (min_table_id, max_table_id) = get_table_id_from_data_bound(new_shard.data_bound());
             let columnar_table_ids: Vec<_> = old_data
                 .columnar_table_ids
@@ -194,6 +185,23 @@ impl Engine {
                 .filter(|&&table_id| table_id >= min_table_id && table_id <= max_table_id)
                 .copied()
                 .collect();
+            let mut new_vec_indexes = VectorIndexes::default();
+            for vec_index in old_data.vector_indexes.get_all() {
+                if !columnar_table_ids.contains(&vec_index.table_id) {
+                    continue;
+                }
+                for file in &vec_index.files {
+                    if new_shard.overlap_bound(file.data_bound()) {
+                        new_vec_indexes.add_index_file(file.clone());
+                    }
+                }
+                new_vec_indexes.update_snap_version(
+                    vec_index.table_id,
+                    vec_index.index_id,
+                    vec_index.col_id,
+                    vec_index.snap_version,
+                );
+            }
             let mut builder = ShardDataBuilder::new(new_shard.get_data());
             builder.set_mem_tbls(new_mem_tbls);
             builder.set_l0_tbls(new_l0s);
@@ -211,18 +219,13 @@ impl Engine {
             let id = shard.id;
             if id != old_shard.id {
                 self.insert_keyspace_shard(shard.keyspace_id, id);
-                match self.shards.entry(id) {
-                    Entry::Occupied(_) => {
-                        // The shard already exists, it must be created by ingest, and it maybe
-                        // newer than this one, we avoid insert it.
-                        continue;
-                    }
-                    Entry::Vacant(entry) => {
-                        entry.insert(shard.clone());
-                    }
-                }
+                let shards = self.shards.pin();
+                // If the shard already exists, it must be created by ingest, and it maybe
+                // newer than this one, we avoid insert it.
+                let _ = shards.try_insert(id, shard.clone());
             } else {
-                self.shards.insert(id, shard.clone());
+                let shards = self.shards.pin();
+                shards.insert(id, shard.clone());
             }
             self.refresh_shard_states(&shard);
             let all_files = shard.get_all_files();
@@ -545,6 +548,20 @@ impl Engine {
                         .clone();
                     vector_indexes.add_index_file(vec_idx_file);
                 }
+                let old_snap_version = vector_indexes
+                    .get(
+                        source_vec_index.table_id,
+                        source_vec_index.index_id,
+                        source_vec_index.col_id,
+                    )
+                    .map(|v| v.snap_version)
+                    .unwrap_or(0);
+                vector_indexes.update_snap_version(
+                    source_vec_index.table_id,
+                    source_vec_index.index_id,
+                    source_vec_index.col_id,
+                    std::cmp::max(old_snap_version, source_vec_index.snap_version),
+                );
             }
             let mut schema_version = old_data.schema_version;
             let mut restore_version = old_data.restore_version;

@@ -75,6 +75,8 @@ const MAX_COMMITTED_SIZE_PER_READY: u64 = 16 * 1024 * 1024;
 pub(crate) const SPLIT_FLAG_ENCRYPTION_KEYS: u64 = 0x01;
 pub(crate) const PENDING_CONF_CHANGE_ERR_MSG: &str = "pending conf change";
 
+pub(crate) const SLOW_LOG_DURATION: Duration = Duration::from_millis(30);
+
 /// The returned states of the peer after checking whether it is stale
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum StaleState {
@@ -883,6 +885,7 @@ impl Peer {
 
     #[inline]
     pub fn send_raft_messages(&mut self, ctx: &mut RaftContext, msgs: Vec<RaftMessage>) {
+        let start = tikv_util::time::Instant::now_coarse();
         let trans = if ctx.worker_type == WorkerType::Idle {
             &mut ctx.global.trans_idle
         } else {
@@ -973,6 +976,14 @@ impl Peer {
                 }
                 ctx.raft_metrics.send_message.add(msg_type, true);
             }
+        }
+        let duration = start.saturating_elapsed();
+        if duration > SLOW_LOG_DURATION {
+            warn!(
+                "{} send raft messages takes too long {:?}",
+                self.tag(),
+                duration,
+            );
         }
     }
 
@@ -1315,6 +1326,7 @@ impl Peer {
     }
 
     pub(crate) fn on_role_changed(&mut self, ctx: &mut RaftContext, ready: &Ready) {
+        let start = tikv_util::time::Instant::now_coarse();
         // Update leader lease when the Raft state changes.
         if let Some(ss) = ready.ss() {
             match ss.raft_state {
@@ -1378,6 +1390,14 @@ impl Peer {
                 .clear();
         }
         self.lead_transferee = self.raft_group.raft.lead_transferee.unwrap_or_default();
+        let duration = start.saturating_elapsed();
+        if duration > SLOW_LOG_DURATION {
+            warn!(
+                "{} on_role_changed takes too long {:?}",
+                self.tag(),
+                duration,
+            );
+        }
     }
 
     pub fn insert_peer_cache(&mut self, peer: metapb::Peer) {
@@ -1468,11 +1488,14 @@ impl Peer {
             let bucket_stat = BucketStat::new(Arc::new(bucket_meta), stats);
             self.bucket_version = bucket_stat.meta.version;
             self.buckets = Some(bucket_stat);
-            if let Some(mut reader) = ctx.global.readers.get_mut(&self.region_id) {
-                reader.update(ReadProgress::RegionBuckets(
+            let readers = ctx.global.readers.pin();
+            readers.update(self.region_id, |old| {
+                let mut new_reader = old.clone_for_update();
+                new_reader.update(ReadProgress::RegionBuckets(
                     self.buckets.as_ref().unwrap().meta.clone(),
                 ));
-            }
+                Arc::new(new_reader)
+            });
         }
     }
 
@@ -1563,6 +1586,7 @@ impl Peer {
             // follower, which can lead to full message queue under high load.
             return;
         }
+        let handle_start = tikv_util::time::Instant::now_coarse();
         if !self.raft_group.has_ready() {
             return;
         }
@@ -1586,16 +1610,13 @@ impl Peer {
             }
         }
         let mut ready = self.raft_group.ready();
-        if ready.entries().len() + ready.committed_entries().len() > 0 {
-            let ready_debug = ReadyDebug(&ready);
-            debug!("{} handle ready {}", self.tag(), ready_debug);
-        }
+        let ready_stats = ReadyStats::new(&ready);
         self.on_role_changed(ctx, &ready);
         self.add_ready_metric(&ready, &mut ctx.raft_metrics);
 
         // TODO(x) on leader commit index change.
 
-        if !ready.messages().is_empty() {
+        if ready_stats.messages > 0 {
             assert!(self.is_leader());
             let raft_msgs = self.build_raft_messages(ctx, ready.take_messages());
             self.send_raft_messages(ctx, raft_msgs);
@@ -1659,7 +1680,17 @@ impl Peer {
             _commit_idx: self.get_store().commit_index(),
             raft_messages: persist_messages,
         });
-        self.raft_group.advance_append_async(ready)
+        self.raft_group.advance_append_async(ready);
+        let handle_end = tikv_util::time::Instant::now_coarse();
+        let handle_duration = handle_end.saturating_duration_since(handle_start);
+        if handle_duration > SLOW_LOG_DURATION {
+            warn!(
+                "{} raft ready takes too long, ready:{:?}, handle_takes:{:?}",
+                self.tag(),
+                ready_stats,
+                handle_duration,
+            );
+        }
     }
 
     pub(crate) fn on_persist_ready(&mut self, ctx: &mut RaftContext, ready_number: u64) {
@@ -1708,6 +1739,7 @@ impl Peer {
             "{} is applying snapshot when it is ready to handle committed entries",
             tag
         );
+        let start = tikv_util::time::Instant::now_coarse();
         // Leader needs to update lease.
         let mut lease_to_be_updated = self.is_leader();
         for entry in committed_entries.iter().rev() {
@@ -1741,6 +1773,13 @@ impl Peer {
             }
         }
         self.build_apply_msg(ctx, committed_entries, new_role, preprocess_errors);
+        let duration = start.saturating_elapsed();
+        if duration > SLOW_LOG_DURATION {
+            warn!(
+                "{} handle committed entries takes too long {:?}",
+                tag, duration
+            );
+        }
     }
 
     fn build_apply_msg(
@@ -2536,9 +2575,15 @@ impl Peer {
                     .coprocessor_host
                     .on_applied_current_term(StateRole::Leader, self.region());
             }
-            let progress = ReadProgress::applied_index_term(applied_index_term);
-            let mut reader = ctx.global.readers.get_mut(&self.region_id).unwrap();
-            self.maybe_update_read_progress(reader.value_mut(), progress);
+            if !self.pending_remove {
+                let readers = ctx.global.readers.pin();
+                readers.update(self.region_id, move |old| {
+                    let mut new_reader = old.clone_for_update();
+                    let progress = ReadProgress::applied_index_term(applied_index_term);
+                    new_reader.update(progress);
+                    Arc::new(new_reader)
+                });
+            }
         }
     }
 
@@ -2646,6 +2691,7 @@ impl Peer {
     }
 
     fn apply_reads(&mut self, ctx: &mut RaftContext, ready: &Ready) {
+        let read_start = tikv_util::time::Instant::now_coarse();
         let mut propose_time = None;
         let states = ready.read_states().iter().map(|state| {
             let read_index_ctx = ReadIndexContext::parse(state.request_ctx.as_slice()).unwrap();
@@ -2678,7 +2724,6 @@ impl Peer {
             // all uncommitted reads will be dropped silently in raft.
             self.pending_reads.clear_uncommitted_on_role_change(term);
         }
-
         if let Some(propose_time) = propose_time {
             // `propose_time` is a placeholder, here cares about `Suspect` only,
             // and if it is in `Suspect` phase, the actual timestamp is useless.
@@ -2686,6 +2731,14 @@ impl Peer {
                 return;
             }
             self.maybe_renew_leader_lease(propose_time, ctx, None);
+        }
+        let read_duration = read_start.saturating_elapsed();
+        if read_duration > SLOW_LOG_DURATION {
+            warn!(
+                "{} apply_reads takes too long {:?}",
+                self.tag(),
+                read_duration
+            );
         }
     }
 
@@ -2764,14 +2817,21 @@ impl Peer {
                 .maybe_new_remote_lease(term)
                 .map(ReadProgress::leader_lease)
         };
-        if progress.is_some() || read_progress.is_some() {
-            let mut reader = ctx.global.readers.get_mut(&self.region_id).unwrap();
+        if (progress.is_some() || read_progress.is_some()) && !self.pending_remove {
+            let readers = ctx.global.readers.pin();
+            let mut new_reader = readers
+                .get(&self.region_id)
+                .cloned()
+                .unwrap()
+                .clone_for_update();
             if let Some(progress) = progress {
-                self.maybe_update_read_progress(reader.value_mut(), progress);
+                new_reader.update(progress);
             }
             if let Some(read_progress) = read_progress {
-                self.maybe_update_read_progress(reader.value_mut(), read_progress);
+                new_reader.update(read_progress);
             }
+            let arc_new_reader = Arc::new(new_reader);
+            readers.update(self.region_id, |_| arc_new_reader.clone());
         }
     }
 
@@ -2790,22 +2850,9 @@ impl Peer {
 
         // TODO(x) update commit group
         meta.region_map.put(region);
-        meta.readers
-            .insert(self.region_id, ReadDelegate::from_peer(self));
+        let readers = meta.readers.pin();
+        readers.insert(self.region_id, ReadDelegate::from_peer(self));
         true
-    }
-
-    fn maybe_update_read_progress(&self, reader: &mut ReadDelegate, progress: ReadProgress) {
-        if self.pending_remove {
-            return;
-        }
-        debug!(
-            "update read progress";
-            "tag" => self.tag(),
-            "peer_id" => self.peer.get_id(),
-            "progress" => ?progress,
-        );
-        reader.update(progress);
     }
 
     /// Propose a request.
@@ -3909,22 +3956,35 @@ pub fn get_preprocess_cmd(entry: &eraftpb::Entry) -> Option<RaftCmdRequest> {
     Some(cmd)
 }
 
-pub struct ReadyDebug<'a>(pub &'a Ready);
+#[derive(Clone, Copy, Debug)]
+pub struct ReadyStats {
+    pub messages: usize,
+    pub committed_entries: usize,
+    pub entries: usize,
+    pub read_states: usize,
+    pub has_ss: bool,
+    pub has_hs: bool,
+    pub has_snapshot: bool,
+}
 
-impl std::fmt::Display for ReadyDebug<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let ready = self.0;
-        let committed: Vec<u64> = ready.committed_entries().iter().map(|e| e.index).collect();
-        let entries: Vec<u64> = ready.entries().iter().map(|e| e.index).collect();
-        write!(
-            f,
-            "ready {}, ss: {:?}, hs: {:?}, committed: {:?}, entries: {:?}",
-            ready.number(),
-            ready.ss(),
-            ready.hs(),
-            committed,
+impl ReadyStats {
+    pub fn new(ready: &Ready) -> Self {
+        let messages = ready.messages().len();
+        let committed_entries = ready.committed_entries().len();
+        let entries = ready.entries().len();
+        let read_states = ready.read_states().len();
+        let has_ss = ready.ss().is_some();
+        let has_hs = ready.hs().is_some();
+        let has_snapshot = !ready.snapshot().is_empty();
+        ReadyStats {
+            committed_entries,
+            messages,
             entries,
-        )
+            read_states,
+            has_ss,
+            has_hs,
+            has_snapshot,
+        }
     }
 }
 

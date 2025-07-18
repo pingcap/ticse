@@ -314,6 +314,7 @@ pub fn restore_keyspace(
     let lock_resolver = LockResolver::new(
         &keyspace_tag,
         cluster.get_kvengine(),
+        truncate_ts,
         RESOLVE_LOCKS_BATCH_SIZE,
         cluster.get_shard_meta_getter(),
     );
@@ -1178,6 +1179,7 @@ impl BackupCluster {
             let mut states = vec![];
             rf.iterate_peer_states(peer_id, false, |k, v| {
                 states.push((k.to_vec(), v.to_vec()));
+                true
             });
             error!(
                 "failed to load peer raft state, store_id: {}, region_id: {}, peer_id: {}, state: {:?}",
@@ -2594,7 +2596,9 @@ fn restore_snapshots(
     let is_error_retryable = |err: &Error| {
         matches!(
             err,
-            Error::RegionVerNotMatch { .. } | Error::RegionNotFoundOrNoLeader(_)
+            Error::RegionVerNotMatch { .. }
+                | Error::RegionNotFoundOrNoLeader(_)
+                | Error::PdError(_)
         )
     };
 
