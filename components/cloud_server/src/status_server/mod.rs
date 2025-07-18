@@ -1312,7 +1312,7 @@ impl StatusServer {
         ))
     }
 
-    // URI: /flush?keyspace_id=xxx&table_id=xxx
+    // curl -X POST "http://127.0.0.1:20180/flush?keyspace_id=xxx&table_id=xxx"
     // Flush all regions of the specified table for regions whose leader is the
     // current TiKV. Returns 404 if no regions are flushed.
     async fn flush(
