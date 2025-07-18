@@ -2,7 +2,6 @@
 
 use std::{
     convert::TryInto,
-    str::from_utf8,
     sync::{Arc, Mutex},
 };
 
