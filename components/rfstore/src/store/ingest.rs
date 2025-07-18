@@ -1,6 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cell::UnsafeCell, marker::PhantomPinned, mem::ManuallyDrop, sync::Arc};
+use std::{cell::UnsafeCell, marker::PhantomPinned, mem::ManuallyDrop, pin::Pin, sync::Arc};
 
 use engine_rocks::{RocksSstIterator, RocksSstReader};
 use engine_traits::{IterOptions, Iterator as TraitIterator, RefIterable, CF_DEFAULT, CF_WRITE};
@@ -133,15 +133,15 @@ impl RocksEntriesIterator {
         while self.default.key_without_ts() != self.write.key_without_ts() {
             if self.default.key_without_ts() > self.write.key_without_ts() {
                 return Err(crate::Error::Other(box_err!(
-                    "default not found for key {:?}",
-                    self.write.key_without_ts()
+                    "default not found for key {}",
+                    log_wrappers::hex_encode(self.write.key_without_ts())
                 )));
             }
             self.default.next_impl()?;
             if !self.default.valid_impl()? {
                 return Err(crate::Error::Other(box_err!(
-                    "default not found for key {:?}",
-                    self.write.key_without_ts()
+                    "default not found for key {}",
+                    log_wrappers::hex_encode(self.write.key_without_ts())
                 )));
             }
         }
@@ -187,11 +187,10 @@ struct RocksMultiFileIterator {
 // An iterator that yields kv pairs from multiple rocksdb files.
 struct RocksMultiFileIterState {
     idx: usize,
-    _reader: UnsafeCell<RocksSstReader>,
+    _reader: Pin<Box<RocksSstReader>>,
     // references `reader`.
     // shouldn't outlives `self`.
     iter: ManuallyDrop<RocksSstIterator<'static>>,
-    _pin: PhantomPinned,
 }
 
 impl Drop for RocksMultiFileIterState {
@@ -205,6 +204,7 @@ impl Drop for RocksMultiFileIterState {
 
 impl RocksMultiFileIterator {
     fn new(importer: Arc<SstImporter>, mut sst_metas: Vec<SstMeta>) -> Self {
+        // NOTE: maybe make sure there isn't range overlapping?
         sst_metas.sort_by(|a, b| a.get_range().get_start().cmp(b.get_range().get_start()));
         Self {
             importer,
@@ -243,23 +243,18 @@ impl RocksMultiFileIterator {
     }
 
     fn next_impl(&mut self) -> crate::Result<()> {
-        let Some(mut state) = self.state.take() else {
+        if self.state.is_none() {
             return Ok(());
-        };
+        }
 
-        let res = (|| {
-            if !state.iter.valid()? {
-                if !self.move_to_next_file()? {
-                    return Ok(());
-                }
+        if !self.state.as_ref().unwrap().iter.valid()? {
+            if !self.move_to_next_file()? {
+                return Ok(());
             }
+        }
 
-            state.iter.next()?;
-            Ok(())
-        })();
-
-        self.state = Some(state);
-        res
+        self.state.as_mut().unwrap().iter.next()?;
+        Ok(())
     }
 
     /// Move cursor to next SST Meta.
@@ -288,17 +283,17 @@ impl RocksMultiFileIterator {
     }
 
     fn open_reader_at(&mut self, idx: usize) -> crate::Result<()> {
-        let reader = UnsafeCell::new(self.importer.get_reader(&self.sst_metas[idx])?);
+        let reader = Box::pin(self.importer.get_reader(&self.sst_metas[idx])?);
         // SAFETY: `reader` lives as long as `iter` lives.
         // and there isn't public API that allows the caller to extend `iter`'s
         // lifetime.
-        let mut iter = unsafe { (*reader.get()).iter(IterOptions::default())? };
+        let mut iter =
+            unsafe { (*(&*reader as *const RocksSstReader)).iter(IterOptions::default()) }?;
         iter.seek_to_first()?;
         self.state = Some(RocksMultiFileIterState {
             idx,
             _reader: reader,
             iter: ManuallyDrop::new(iter),
-            _pin: PhantomPinned,
         });
         Ok(())
     }
@@ -341,45 +336,4 @@ fn parse_rocksdb_key(data_key: &[u8]) -> codec::Result<(Vec<u8>, u64)> {
 
 fn encode_table_value(user_meta: UserMeta, val: &[u8]) -> Vec<u8> {
     Value::encode_buf(0, &user_meta.to_array(), user_meta.commit_ts, val)
-}
-
-struct EntriesIterator {
-    entries: Vec<Entry>,
-    idx: usize,
-}
-
-impl EntriesIterator {
-    fn new(entries: Vec<Entry>) -> Self {
-        Self { entries, idx: 0 }
-    }
-}
-
-impl table::Iterator for EntriesIterator {
-    fn next(&mut self) {
-        self.idx += 1;
-    }
-
-    fn next_version(&mut self) -> bool {
-        unreachable!()
-    }
-
-    fn rewind(&mut self) {
-        self.idx = 0;
-    }
-
-    fn seek(&mut self, _key: InnerKey<'_>) {
-        unreachable!()
-    }
-
-    fn key(&self) -> InnerKey<'_> {
-        InnerKey::from_outer_key(&self.entries[self.idx].key)
-    }
-
-    fn value(&self) -> Value {
-        Value::decode(&self.entries[self.idx].val)
-    }
-
-    fn valid(&self) -> bool {
-        self.idx < self.entries.len()
-    }
 }
