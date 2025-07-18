@@ -230,7 +230,10 @@ impl CloudHelper {
         let ia_ctx = IaCtx::Enabled(ia_mgr.clone(), local_path);
         let vector_index_cache =
             VectorIndexCache::new(vector_index_config, runtime.handle().clone(), ia_mgr);
-        let meta_file_cache = new_meta_file_cache(1024 * 1024);
+        // NOTE: mem_cap is set to 20% of total memory by default, we use 1/8 of it for
+        // meta file cache.
+        let meta_file_cache_size = ia.mem_cap.as_memory_size() / 8;
+        let meta_file_cache = new_meta_file_cache(meta_file_cache_size);
         Self {
             dfs: dfs.clone(),
             shard_map: Arc::new(DashMap::new()),
