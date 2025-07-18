@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use clara_fts::BruteScoredSearcher;
 use tidb_query_datatype::{
     codec::collation::{encoding::*, Encoding},
-    Collation, FieldTypeAccessor, FieldTypeTp,
+    Collation, FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
 };
 use tipb::{ColumnInfo, FtsQueryInfo};
 
@@ -22,31 +22,16 @@ type StringifyFn = Box<dyn Fn(&[u8]) -> Result<Cow<'_, str>> + Send>;
 
 /// Supported FTS query types in TiDB-CSE:
 ///
-/// - In the current TiDB-CSE implementation, only the legacy FTS type
-///   `FtsQueryTypeTopK` (value = 2) is required, and this type always expects a
-///   score column.
-///
-/// - The newer version of `tipb::FtsQueryType` defines:
-///     - `FtsQueryTypeInvalid = 0`
-///     - `FtsQueryTypeNoScore  = 1`
-///     - `FtsQueryTypeWithScore = 2`
-///
-/// - To maintain forward compatibility with future FTS changes in TiDB-CSE,
-///   both `FtsQueryTypeNoScore` and `FtsQueryTypeWithScore` are treated as
-///   compatible with the legacy `FtsQueryTypeTopK` behavior.
-///
-/// - Therefore, the currently supported FTS types are:
-///     - `FtsQueryTypeNoScore`
-///     - `FtsQueryTypeWithScore`
+/// - TiDB-CSE currently supports two FTS query types from `tipb::FtsQueryType`:
+///     - `FtsQueryTypeNoScore` (value = 1): Does not require a score column.
+///     - `FtsQueryTypeWithScore` (value = 2): Requires a score column.
 const SUPPORTED_FTS_TYPES: &[tipb::FtsQueryType] = &[
     tipb::FtsQueryType::FtsQueryTypeNoScore,
     tipb::FtsQueryType::FtsQueryTypeWithScore,
 ];
 
-fn decode_lossy<E: Encoding>(input: &[u8]) -> Result<Cow<'_, str>> {
-    let decoded = E::decode(input).map_err(|e| Error::Other(e.to_string()))?;
-    // decoded is utf-8 encoding
-    Ok(Cow::Owned(unsafe { String::from_utf8_unchecked(decoded) }))
+fn decode<E: Encoding>(input: &[u8]) -> Result<Vec<u8>> {
+    E::decode(input).map_err(|e| Error::Other(e.to_string()))
 }
 
 pub struct FtsBruteForceReader {
@@ -102,7 +87,7 @@ impl FtsBruteForceReader {
                     last_col.get_tp()
                 )));
             }
-            if last_col.get_flag() as u32 == 0 {
+            if !last_col.flag().contains(FieldTypeFlag::NOT_NULL) {
                 return Err(Error::Other(format!(
                     "schema last column type must be not nullable for score column, but got {}",
                     last_col.get_flag()
@@ -143,13 +128,6 @@ impl FtsBruteForceReader {
             return Err(Error::Other("fts_query.columns is empty.".into()));
         }
 
-        // if fts_col has existed, do not need to add fts_col again.
-        for col_info in &schema.columns {
-            if col_info.get_column_id() == fts_query.get_columns()[0].get_column_id() {
-                return Ok(schema.clone());
-            }
-        }
-
         if !fts_query.get_columns()[0].has_column_id() {
             return Err(Error::Other(
                 "missing fts_query.column.column_id for distance proj".into(),
@@ -162,6 +140,14 @@ impl FtsBruteForceReader {
             )));
         }
 
+        let mut add_fts_col = true;
+        for col_info in &schema.columns {
+            if col_info.get_column_id() == fts_query.get_columns()[0].get_column_id() {
+                add_fts_col = false;
+                break;
+            }
+        }
+
         let mut new_col = ColumnInfo::new();
         new_col.set_column_id(fts_query.get_columns()[0].get_column_id());
         new_col.set_tp(fts_query.get_columns()[0].get_tp());
@@ -171,12 +157,14 @@ impl FtsBruteForceReader {
 
         let mut new_inner = (*schema.inner).clone();
         // when type is FtsQueryTypeWithScore, the last column is score_col,
-        if (fts_query.get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore)
-            && (new_inner.columns.last().unwrap().get_column_id() == VIRTUAL_SCORE_COLUMN_ID)
-        {
+        if fts_query.get_query_type() == tipb::FtsQueryType::FtsQueryTypeWithScore {
             new_inner.columns.pop();
         }
-        new_inner.columns.push(new_col);
+
+        // fts_col has existed, do not need to add fts_col again.
+        if add_fts_col {
+            new_inner.columns.push(new_col);
+        }
 
         let buf = SchemaBuf {
             inner: Arc::new(new_inner),
@@ -233,19 +221,36 @@ impl FtsBruteForceReader {
             | Collation::Utf8Mb4GeneralCi
             | Collation::Utf8Mb4UnicodeCi
             | Collation::Utf8Mb40900AiCi
-            | Collation::Utf8Mb40900Bin => Box::new(|a| decode_lossy::<EncodingUtf8Mb4>(a)),
+            | Collation::Utf8Mb40900Bin
+            | Collation::Latin1Bin => Box::new(|a| {
+                std::str::from_utf8(a)
+                    .map(|s| Cow::Borrowed(s))
+                    .map_err(|e| Error::Other(e.to_string()))
+            }),
 
-            Collation::Latin1Bin => Box::new(|a| decode_lossy::<EncodingLatin1>(a)),
+            Collation::Binary => Box::new(|a| {
+                decode::<EncodingBinary>(a).and_then(|decoded_bytes| {
+                    String::from_utf8(decoded_bytes)
+                        .map(Cow::Owned)
+                        .map_err(|e| Error::Other(e.to_string()))
+                })
+            }),
 
-            Collation::Binary => Box::new(|a| decode_lossy::<EncodingBinary>(a)),
+            Collation::GbkBin | Collation::GbkChineseCi => Box::new(|a| {
+                decode::<EncodingGbk>(a).and_then(|decoded_bytes| {
+                    String::from_utf8(decoded_bytes)
+                        .map(Cow::Owned)
+                        .map_err(|e| Error::Other(e.to_string()))
+                })
+            }),
 
-            Collation::GbkBin | Collation::GbkChineseCi => {
-                Box::new(|a| decode_lossy::<EncodingGbk>(a))
-            }
-
-            Collation::Gb18030Bin | Collation::Gb18030ChineseCi => {
-                Box::new(|a| decode_lossy::<EncodingGb18030>(a))
-            }
+            Collation::Gb18030Bin | Collation::Gb18030ChineseCi => Box::new(|a| {
+                decode::<EncodingGb18030>(a).and_then(|decoded_bytes| {
+                    String::from_utf8(decoded_bytes)
+                        .map(Cow::Owned)
+                        .map_err(|e| Error::Other(e.to_string()))
+                })
+            }),
         };
 
         let brute_searcher = BruteScoredSearcher::new(

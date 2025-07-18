@@ -382,7 +382,7 @@ fn build_columnar_scanner_internal(
                 key_range.start.clone(),
                 (start_handle, end_handle),
             ))),
-            None => Ok(None),
+            None => Err(StorageError(anyhow!("failed to build fts scanner")).into()),
         };
     }
 
