@@ -15,7 +15,7 @@ use dashmap::DashMap;
 use engine_traits::CF_RAFT;
 use hyper::{Body, Request};
 use kvengine::{
-    context::{IaCtx, PrepareType, SnapCtx},
+    context::{new_meta_file_cache, IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs::{self, Dfs},
     ia::{manager::IaManager, util::IaConfig},
     table::{
@@ -210,6 +210,7 @@ pub struct CloudHelper {
     pd_client: Option<Arc<PdClientWithCache>>,
     vector_index_cache: VectorIndexCache,
     snapshot_cache: SnapCache,
+    meta_file_cache: Arc<Cache<u64, Bytes, MetaFileCacheWeighter>>,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     runtime: Arc<tokio::runtime::Runtime>,
     ia_ctx: IaCtx,
@@ -238,6 +239,10 @@ impl CloudHelper {
         let vector_index_cache =
             VectorIndexCache::new(vector_index_config, runtime.handle().clone(), ia_mgr);
         let snapshot_cache = SnapCache::new(SNAPSHOT_CACHE_SIZE, SNAPSHOT_CACHE_CAP);
+        // NOTE: mem_cap is set to 20% of total memory by default, we use 1/8 of it for
+        // meta file cache.
+        let meta_file_cache_size = ia.mem_cap.as_memory_size() / 8;
+        let meta_file_cache = new_meta_file_cache(meta_file_cache_size);
         Self {
             dfs: dfs.clone(),
             shard_map: Arc::new(DashMap::new()),
@@ -245,6 +250,7 @@ impl CloudHelper {
             pd_client: pd_client.map(|c| Arc::new(PdClientWithCache::new(c))),
             vector_index_cache,
             snapshot_cache,
+            meta_file_cache,
             schema_files: Arc::new(DashMap::new()),
             runtime,
             ia_ctx,
@@ -289,6 +295,7 @@ impl CloudHelper {
                 master_key: master_key.clone().unwrap(),
                 block_cache: BlockCache::None,
                 vector_index_cache: None,
+                meta_file_cache: self.meta_file_cache.clone(),
                 schema_files: Some(self.schema_files.clone()),
                 txn_chunk_manager: self.txn_chunk_mgr.clone(),
                 ia_ctx: IaCtx::Disabled,
@@ -417,6 +424,7 @@ impl CloudHelper {
         let start = Instant::now_coarse();
         let vector_index_cache = self.vector_index_cache.clone();
         let snap_cache = self.snapshot_cache.clone();
+        let meta_file_cache = self.meta_file_cache.clone();
         let ranges_clone = ranges.clone();
         self.runtime.spawn(async move {
             let snap = request_snapshot_from_leader(
@@ -425,6 +433,7 @@ impl CloudHelper {
                 ia_ctx,
                 vector_index_cache,
                 snap_cache,
+                meta_file_cache,
                 schema_files,
                 txn_mgr,
                 shard_id,
@@ -499,6 +508,7 @@ async fn request_snapshot_from_leader(
     ia_ctx: IaCtx,
     vector_index_cache: VectorIndexCache,
     snap_cache: SnapCache,
+    meta_file_cache: Arc<Cache<u64, Bytes, MetaFileCacheWeighter>>,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     txn_chunk_manager: TxnChunkManager,
     shard_id: u64,
@@ -618,6 +628,7 @@ async fn request_snapshot_from_leader(
                     master_key: master_key.clone(),
                     block_cache: BlockCache::None,
                     vector_index_cache: Some(vector_index_cache),
+                    meta_file_cache,
                     schema_files: Some(schema_files),
                     txn_chunk_manager,
                     ia_ctx,

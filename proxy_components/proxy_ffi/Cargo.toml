@@ -56,6 +56,7 @@ kvenginepb = { path = "../../components/kvenginepb" }
 kvproto = { workspace = true }
 lazy_static = "1.3"
 openssl = "0.10" # TODO only for feature
+quick_cache = "0.6.14"
 parking_lot = "0.12"
 pd_client = { workspace = true, default-features = false }
 prometheus = { workspace = true, default-features = false }
