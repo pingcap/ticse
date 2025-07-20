@@ -14,7 +14,7 @@ use dashmap::DashMap;
 use engine_traits::CF_RAFT;
 use hyper::{Body, Request};
 use kvengine::{
-    context::{IaCtx, PrepareType, SnapCtx},
+    context::{new_meta_file_cache, IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs::{self, Dfs},
     ia::{manager::IaManager, util::IaConfig},
     table::{
@@ -38,6 +38,7 @@ use kvproto::{
 };
 use pd_client::PdClient;
 use protobuf::Message;
+use quick_cache::sync::Cache;
 use security::SecurityManager;
 use thiserror::Error;
 use tidb_query_datatype::{
@@ -201,6 +202,7 @@ pub struct CloudHelper {
     txn_chunk_mgr: TxnChunkManager,
     pd_client: Option<Arc<PdClientWithCache>>,
     vector_index_cache: VectorIndexCache,
+    meta_file_cache: Arc<Cache<u64, Bytes, MetaFileCacheWeighter>>,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     runtime: Arc<tokio::runtime::Runtime>,
     ia_ctx: IaCtx,
@@ -236,12 +238,18 @@ impl CloudHelper {
             security_mgr.http_client(hyper::Client::builder()).unwrap()
         };
 
+        // NOTE: mem_cap is set to 20% of total memory by default, we use 1/8 of it for
+        // meta file cache.
+        let meta_file_cache_size = ia.mem_cap.as_memory_size() / 8;
+        let meta_file_cache = new_meta_file_cache(meta_file_cache_size);
+
         Self {
             dfs: dfs.clone(),
             shard_map: Arc::new(DashMap::new()),
             txn_chunk_mgr,
             pd_client: pd_client.map(|c| Arc::new(PdClientWithCache::new(c))),
             vector_index_cache,
+            meta_file_cache,
             schema_files: Arc::new(DashMap::new()),
             runtime,
             ia_ctx,
@@ -287,6 +295,7 @@ impl CloudHelper {
                 master_key: master_key.clone().unwrap(),
                 block_cache: BlockCache::None,
                 vector_index_cache: None,
+                meta_file_cache: self.meta_file_cache.clone(),
                 schema_files: Some(self.schema_files.clone()),
                 txn_chunk_manager: self.txn_chunk_mgr.clone(),
                 ia_ctx: IaCtx::Disabled,
@@ -415,6 +424,8 @@ impl CloudHelper {
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         let start = Instant::now_coarse();
         let vector_index_cache = self.vector_index_cache.clone();
+        let meta_file_cache = self.meta_file_cache.clone();
+        let ranges_clone = ranges.clone();
         self.runtime.spawn(async move {
             let snap = request_snapshot_from_leader(
                 pd_client,
@@ -422,11 +433,13 @@ impl CloudHelper {
                 dfs,
                 ia_ctx,
                 vector_index_cache,
+                meta_file_cache,
                 schema_files,
                 txn_mgr,
                 shard_id,
                 shard_ver,
                 start_ts,
+                &ranges_clone,
                 &master_key_clone.unwrap(),
             )
             .await;
@@ -495,11 +508,13 @@ async fn request_snapshot_from_leader(
     dfs: Arc<dyn dfs::Dfs>,
     ia_ctx: IaCtx,
     vector_index_cache: VectorIndexCache,
+    meta_file_cache: Arc<Cache<u64, Bytes, MetaFileCacheWeighter>>,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     txn_chunk_manager: TxnChunkManager,
     shard_id: u64,
     shard_ver: u64,
     start_ts: u64,
+    key_ranges: &[tipb::KeyRange],
     master_key: &MasterKey,
 ) -> Result<SnapAccess, Error> {
     let mut last_err = None;
@@ -512,6 +527,8 @@ async fn request_snapshot_from_leader(
         BACKOFF_RETRY_COUNT,
     );
     let start = Instant::now_coarse();
+    let start_key = hex::encode_upper(key_ranges[0].get_low());
+    let end_key = hex::encode_upper(key_ranges[key_ranges.len() - 1].get_high());
     while let Ok(next_delay) = backoff.next_delay() {
         if leader_changed {
             let store_res = pd_client.get_leader_store_by_region_id(shard_id).await;
@@ -538,7 +555,7 @@ async fn request_snapshot_from_leader(
 
         let security_mgr = pd_client.get_security_mgr();
         let uri = security_mgr
-        .build_uri(format! {"{}/kvengine/snapshot/{}?start_ts={}&shard_ver={}", store.as_ref().unwrap().status_address, shard_id, start_ts, shard_ver}).unwrap();
+        .build_uri(format! {"{}/kvengine/snapshot/{}?start_ts={}&shard_ver={}&start_key={}&end_key={}", store.as_ref().unwrap().status_address, shard_id, start_ts, shard_ver, start_key, end_key}).unwrap();
         let req = Request::get(uri.clone()).body(Body::empty()).unwrap();
         match send_req_to_store(&http_client, req).await {
             Ok(resp) => {
@@ -581,6 +598,7 @@ async fn request_snapshot_from_leader(
                     master_key: master_key.clone(),
                     block_cache: BlockCache::None,
                     vector_index_cache: Some(vector_index_cache),
+                    meta_file_cache,
                     schema_files: Some(schema_files),
                     txn_chunk_manager,
                     ia_ctx,

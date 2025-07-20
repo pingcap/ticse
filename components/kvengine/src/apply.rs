@@ -168,6 +168,23 @@ impl ChangeSet {
         }
     }
 
+    pub fn get_restore_version(&self) -> u64 {
+        if let Some(schema_file) = &self.schema_file {
+            schema_file.get_restore_version()
+        } else if self.has_update_schema_meta() {
+            self.get_update_schema_meta().get_restore_version()
+        } else if let Some(snap) = kvenginepb::get_any_snap_from_changeset(&self.change_set) {
+            if snap.has_schema_meta() {
+                snap.get_schema_meta().get_restore_version()
+            } else {
+                0
+            }
+        } else {
+            debug_assert!(false, "changeset has no schema: {:?}", self);
+            0
+        }
+    }
+
     pub fn into_inner(self) -> kvenginepb::ChangeSet {
         self.change_set
     }
@@ -282,6 +299,12 @@ pub(crate) fn create_snapshot_tables(
                     .clone();
                 vector_indexes.add_index_file(vec_idx_file);
             }
+            vector_indexes.update_snap_version(
+                vec_idx_pb.get_table_id(),
+                vec_idx_pb.get_index_id(),
+                vec_idx_pb.get_col_id(),
+                vec_idx_pb.get_snap_version(),
+            );
         }
         vector_indexes.sort();
         builder.set_columnar_table_ids(snap.get_columnar_table_ids().to_vec());
@@ -528,7 +551,11 @@ impl EngineCore {
         // here to ensure the schema file and col_snap_version consistency between
         // peers in some corner cases. e.g. the parent shard has inconsistency schema
         // file or col_snap_version.
-        builder.set_schema(cs.get_schema_version(), cs.get_schema_file());
+        builder.set_schema(
+            cs.get_schema_version(),
+            cs.get_restore_version(),
+            cs.get_schema_file(),
+        );
         let new_data = builder.build();
         info!("{} apply_initial_flush", shard.tag(); "seq" => cs.sequence);
         shard.set_data(new_data);
@@ -974,6 +1001,7 @@ impl EngineCore {
 
     fn apply_restore_shard(&self, old_shard: &Shard, cs: &ChangeSet) -> Result<()> {
         debug_assert!(cs.has_restore_shard());
+        debug_assert!(cs.get_restore_version() > 0);
         // TODO: skip duplicated.
 
         let snap = cs.get_restore_shard();
@@ -1002,14 +1030,12 @@ impl EngineCore {
         } else {
             PrepareType::All
         };
-        create_snapshot_tables(
-            &mut builder,
-            cs.get_restore_shard(),
-            cs,
-            self.opts.for_restore,
-            prepare_type,
+        create_snapshot_tables(&mut builder, snap, cs, self.opts.for_restore, prepare_type);
+        builder.set_schema(
+            cs.get_schema_version(),
+            cs.get_restore_version(),
+            cs.get_schema_file(),
         );
-        builder.set_schema(cs.get_schema_version(), cs.get_schema_file());
         let new_data = builder.build();
         let new_inner_key_off = new_data.inner_key_off;
         new_shard.set_data(new_data);
@@ -1029,7 +1055,6 @@ impl EngineCore {
             self.send_free_mem_msg(FreeMemMsg::FreeMem(mem_tbl));
         }
 
-        self.refresh_shard_states(&new_shard);
         info!(
             "{} restore shard: mem_table_version {}, change {:?}",
             new_shard.tag(),
@@ -1044,7 +1069,7 @@ impl EngineCore {
                 new_inner_key_off
             );
         }
-        self.insert_shard(Arc::new(new_shard));
+        self.insert_shard_and_refresh(Arc::new(new_shard));
 
         Ok(())
     }
@@ -1053,7 +1078,11 @@ impl EngineCore {
         info!("{} apply update schema meta", shard.tag(); "schema_file" => ?cs.get_schema_file_id());
         let old_data = shard.get_data();
         let mut builder = ShardDataBuilder::new(old_data);
-        builder.set_schema(cs.get_schema_version(), cs.get_schema_file());
+        builder.set_schema(
+            cs.get_schema_version(),
+            cs.get_restore_version(),
+            cs.get_schema_file(),
+        );
         shard.set_data(builder.build());
     }
 
@@ -1163,12 +1192,15 @@ impl EngineCore {
             columnar_table_ids
                 .retain(|id| !col_comp.get_columnar_table_ids_to_clear().contains(id));
         };
+        let mut vector_indexes = old_data.vector_indexes.clone();
+        vector_indexes.retain(|vec_idx| columnar_table_ids.contains(&vec_idx.table_id));
         let mut builder = ShardDataBuilder::new(old_data);
         if clear_schema {
             builder.clear_schema();
         }
         builder.set_columnar_levels(new_col_levels);
         builder.set_columnar_table_ids(columnar_table_ids);
+        builder.set_vector_indexes(vector_indexes);
         shard.set_data(builder.build());
     }
 
@@ -1187,6 +1219,12 @@ impl EngineCore {
             update_vector_index.index_id,
             update_vector_index.col_id,
             &update_vector_index.removed,
+        );
+        vector_indexes.update_snap_version(
+            update_vector_index.table_id,
+            update_vector_index.index_id,
+            update_vector_index.col_id,
+            update_vector_index.snap_version,
         );
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_vector_indexes(vector_indexes);
