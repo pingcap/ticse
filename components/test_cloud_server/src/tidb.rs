@@ -368,7 +368,8 @@ impl TidbServers {
     }
 
     pub fn root(&self, idx: u16) -> String {
-        format!("{}.root", keyspace_name_by_idx(idx))
+        // format!("{}.root", keyspace_name_by_idx(idx))
+        "root".to_string()
     }
 
     pub fn port(&self, idx: u16) -> u16 {
@@ -483,7 +484,7 @@ impl TidbServers {
             || {
                 let tidb_ctl = tidb_ctl.clone();
                 Box::pin(async move {
-                    match tidb_ctl.health().await {
+                    match tidb_ctl.status().await {
                         Ok(_) => Ok(()),
                         Err(e) => {
                             let err = Err(format!("check TiDB healthy failed: {:?}", e));
@@ -836,6 +837,7 @@ struct TikvClientConfig {
 }
 
 const TIDB_HEALTH_PATH: &str = "health";
+const TIDB_STATUS_PATH: &str = "status";
 
 // Ref: https://github.com/tidbcloud/tidb-cse/blob/release-7.1-keyspace/server/health_handler.go
 // {"status":"up","token":"keyspace_a"}
@@ -844,6 +846,19 @@ const TIDB_HEALTH_PATH: &str = "health";
 struct TidbHealth {
     status: String, // "up" or "down"
     token: String,  // keyspace name
+}
+
+#[derive(Default, Deserialize, Debug)]
+#[serde(default)]
+struct TidbStatus {
+    version: String,
+    status: TidbStatusDetail,
+}
+
+#[derive(Default, Deserialize, Debug)]
+#[serde(default)]
+struct TidbStatusDetail {
+    init_stats_percentage: f64,
 }
 
 /// TidbControl provides access to HTTP APIs of TiDB, which are not included in
@@ -868,6 +883,18 @@ impl TidbControl {
             }
             Ok(health) => Err(box_err!("tidb-ctl: unhealthy: {:?}", health)),
             Err(e) => Err(box_err!("tidb-ctl: check healthy failed: {:?}", e)),
+        }
+    }
+
+    pub async fn status(&self) -> Result<()> {
+        let resp = self.client.get::<TidbStatus>(TIDB_STATUS_PATH).await;
+        match resp {
+            Ok(status) if status.status.init_stats_percentage >= 90.0 => {
+                info!("tidb-ctl: status: {:?}", status);
+                Ok(())
+            }
+            Ok(status) => Err(box_err!("tidb-ctl: not ready: {:?}", status)),
+            Err(e) => Err(box_err!("tidb-ctl: check status failed: {:?}", e)),
         }
     }
 }

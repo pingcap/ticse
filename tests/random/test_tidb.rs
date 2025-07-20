@@ -551,16 +551,22 @@ async fn prepare_tidb_variables(
     switches: &Switches,
 ) {
     let mut switch_sqls = vec![];
-    if !switches.global_use_txn_file {
-        switch_sqls.push("SET GLOBAL tidb_disable_txn_file = 'ON'");
-    }
+    // if !switches.global_use_txn_file {
+    //     switch_sqls.push("SET GLOBAL tidb_disable_txn_file = 'ON'");
+    // }
     if switches.async_commit_switch_on {
         switch_sqls.push("SET GLOBAL tidb_enable_async_commit = 'ON'");
         switch_sqls.push("SET GLOBAL tidb_enable_1pc = 'ON'");
+    } else {
+        switch_sqls.push("SET GLOBAL tidb_enable_async_commit = 'OFF'");
+        switch_sqls.push("SET GLOBAL tidb_enable_1pc = 'OFF'");
     }
 
+    // For next gen:
+    switch_sqls.push("SET GLOBAL tidb_pessimistic_txn_fair_locking = 'OFF'");
+
     let variables = vec![
-        ("tidb_disable_txn_file", !switches.global_use_txn_file),
+        // ("tidb_disable_txn_file", !switches.global_use_txn_file),
         ("tidb_enable_async_commit", switches.async_commit_switch_on),
         ("tidb_enable_1pc", switches.async_commit_switch_on),
     ];
@@ -596,6 +602,9 @@ pub(crate) async fn collect_tables(
     keyspace_manager: &KeyspaceManager,
     switches: &Switches,
 ) -> Vec<Arc<TableMeta>> {
+    if switches.ia_table_ratio <= 0.0 {
+        return vec![];
+    }
     let mut tables = vec![];
     let all_keyspaces = keyspace_manager.get_all_keyspaces();
 
