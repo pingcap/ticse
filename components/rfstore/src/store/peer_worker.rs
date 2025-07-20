@@ -330,7 +330,7 @@ impl RaftWorker {
                 self.ctx.idle_regions.insert(idle_region);
             }
             let process_inbox_duration = loop_start.saturating_elapsed();
-            if process_inbox_duration > Duration::from_millis(30) {
+            if process_inbox_duration > SLOW_LOG_DURATION {
                 inbox_peer_stats.sort_by(|a, b| b.elapsed.cmp(&a.elapsed));
                 warn!(
                     "store_id: {} raft worker batch loop takes too long, process_inbox_elapsed: {:?}, top_{} peers: {:?}",
@@ -1008,7 +1008,14 @@ impl RaftIdleWorker {
                 IDLE_PEER_COUNT.set(self.idle_peers.len() as i64);
             } else {
                 // The peer has been waked up, resend the message to main thread.
-                self.ctx.global.router.send(region_id, *message);
+                match *message {
+                    PeerMsg::StoreMsgForWakeUp(store_msg) => {
+                        self.ctx.global.router.send_store(store_msg);
+                    }
+                    msg => {
+                        self.ctx.global.router.send(region_id, msg);
+                    }
+                }
             }
         }
         Ok(receive_time)
