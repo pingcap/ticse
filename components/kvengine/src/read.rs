@@ -1538,7 +1538,7 @@ impl SnapAccessCore {
         let merged_reader: Box<dyn ColumnarReader> =
             Box::new(ColumnarMergeReader::new(schema_to_read.clone(), readers));
 
-        let inner_mvcc_reader = ColumnarMvccReader::new(merged_reader, &schema, read_ts);
+        let inner_mvcc_reader = ColumnarMvccReader::new(merged_reader, &schema_to_read, read_ts);
         let fts_mvcc_reader = FtsBruteForceReader::new(
             Box::new(inner_mvcc_reader),
             schema.clone(),

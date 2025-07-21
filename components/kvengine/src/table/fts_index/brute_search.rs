@@ -269,9 +269,16 @@ impl FtsBruteForceReader {
         limit: usize,
     ) -> crate::table::Result<(usize /* read_row */, bool /* drained */)> {
         // don't need to read score column. we will fill back the score column later.
-        if block.columns.last().unwrap().col_id() as i64 == VIRTUAL_SCORE_COLUMN_ID {
-            block.columns.pop();
-        }
+        let mut score_col =
+            if block.columns.last().unwrap().col_id() as i64 == VIRTUAL_SCORE_COLUMN_ID {
+                block.columns.pop().unwrap()
+            } else {
+                let mut col = ColumnInfo::new();
+                col.set_column_id(VIRTUAL_SCORE_COLUMN_ID);
+                col.set_tp(FieldTypeTp::Float as i32);
+                col.set_flag(FieldTypeFlag::NOT_NULL.bits() as i32);
+                ColumnBuffer::new_from_col_info(&col)
+            };
 
         // If fts_col_idx is None, it means that there is no fts column in the schema,
         // so need to add a column in block to read the original data. When adding the
