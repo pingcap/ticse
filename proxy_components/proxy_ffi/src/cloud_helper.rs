@@ -670,7 +670,7 @@ async fn request_snapshot_from_leader(
                         SnapCacheEntry {
                             snap: snap_data,
                             meta_seq: cs.get_sequence(),
-                            write_seq: cs.get_snapshot().get_data_sequence(),
+                            write_seq: delegate_resp.get_mem_table_sequence(),
                         },
                     );
                 }
