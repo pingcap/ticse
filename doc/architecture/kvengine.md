@@ -9,26 +9,39 @@
 
 ## 2. Architecture Overview
 
-The engine is built around a sharded, multi-level LSM-Tree. Each shard is an independent LSM-Tree responsible for a contiguous key range, enabling high concurrency.
+The engine is built around a sharded, multi-level LSM-Tree. Each shard is an independent LSM-Tree responsible for a contiguous key range, enabling high concurrency. `kvengine` is used as the underlying storage engine (for storing user data) for `rfstore`, which is the Raft layer responsible for replication and consensus.
 
 ### Core Components
 
-- **Engine/EngineCore**: Manages shards, background workers (flush, compaction), and provides the main API.
-- **Shard**: An independent LSM-Tree for a key range. It's the unit of concurrency and data partitioning.
+- **rfstore**: The Raft layer that manages Raft groups (peers). It handles Raft messages, proposes commands, and ensures data consistency across replicas. It calls `kvengine` for storing actual user data.
+- **Engine/EngineCore**: Manages shards within `kvengine`, background workers (flush, compaction), and provides the main storage API to `rfstore`.
+- **Shard**: An independent LSM-Tree for a key range. It's the unit of concurrency and data partitioning within `kvengine`. Each Raft group in `rfstore` corresponds to a shard in `kvengine`.
 - **DFS (Distributed File System)**: An abstraction for storage backends, with `S3Fs` as the primary implementation.
 
 ```ascii
-+---------------------------------------------+
-|                   Engine                    |
-|                                             |
++----------------------------------------------+
+|                   rfstore                    |
+|       (Raft Consensus and Replication)       |
+|                                              |
+|  +-----------+   +-----------+   +-----------+
+|  | Region 1  |   | Region 2  |   | Region N  |
+|  +-----------+   +-----------+   +-----------+
+|        |               |               |     |
++--------|---------------|---------------|-----+
+         |               |               |
+         v               v               v
++----------------------------------------------+
+|                   kvengine                   |
+|              (Storage Engine)                |
+|                                              |
 |  +-----------+   +-----------+   +-----------+
 |  |  Shard 1  |   |  Shard 2  |   |  Shard N  |
 |  | [A -> D)  |   | [D -> G)  |   | [X -> Z)  |
 |  +-----------+   +-----------+   +-----------+
-|        |               |               |
-|  LSM-Tree      LSM-Tree      LSM-Tree   |
-|                                             |
-+---------------------------------------------+
+|        |               |              |      |
+|    LSM-Tree        LSM-Tree       LSM-Tree   |
+|                                              |
++----------------------------------------------+
 ```
 
 ### Overview of Row, Columnar, and Vector Storage Layers
@@ -84,25 +97,34 @@ KvEngine supports multiple storage formats optimized for different workloads:
 
 ### Write Path
 
-The write path is designed to be fast, buffering writes in memory before flushing them to persistent storage.
+The write path is designed to be fast, buffering writes in memory before flushing them to persistent storage. All writes must go through the Raft consensus protocol to ensure consistency.
 
-#### Request Handling in Engine and Shard
+#### Request Handling in rfstore and kvengine
 
-1.  A write request (Put/Delete) arrives at the `Engine`.
-2.  The `Engine` identifies the correct `Shard` based on the key.
-3.  The request is encapsulated in a `WriteBatch` and forwarded to the target `Shard`.
+1.  A write request (Put/Delete) arrives at the `rfstore` layer for the leader peer of a Raft group.
+2.  `rfstore` proposes the command to the Raft group.
+3.  Once the command is committed by the Raft group, `rfstore` applies the command.
+4.  During application, `rfstore` calls `kvengine`'s `write` method, passing a `WriteBatch`.
+5.  The `Engine` in `kvengine` identifies the correct `Shard` based on the key.
+6.  The `WriteBatch` is applied to the `Shard`'s active **MemTable**.
+
+```ascii
+Write Request -> rfstore (Leader Peer) -> Propose to Raft Group
+                                             | (Committed)
+                                             v
+                                    rfstore Apply -> kvengine::write()
+                                             |
+                                             v
+                                    Shard -> Active MemTable (SkipList)
+                                             |
+                                             +-- (MemTable full) --> Immutable MemTable -> Flush Queue
+```
 
 #### In-Memory Buffering: The MemTable (SkipList Implementation)
 
 - The `Shard` writes the data into its active **MemTable**.
 - The MemTable is implemented as a **SkipList**, which provides efficient in-memory insertion and sorted iteration.
 - When the active MemTable becomes full, it is made immutable and a new one is created to handle subsequent writes. The immutable MemTable is then queued for flushing.
-
-```ascii
-Write Request -> Engine -> Shard -> Active MemTable (SkipList)
-                                      |
-                                      +-- (MemTable full) --> Immutable MemTable -> Flush Queue
-```
 
 #### Transaction Handling and MVCC
 
@@ -113,13 +135,15 @@ KvEngine supports Multi-Version Concurrency Control (MVCC). Each key-value pair 
 
 A write operation doesn't overwrite the old value but instead inserts a new version with its corresponding timestamps. This allows for snapshot isolation and consistent reads. The actual value stored in the `Write` CF includes the `commit_ts`, while the `start_ts` is part of the user-facing key encoding.
 
-1.  A write operation (e.g., a prewrite in a 2PC transaction) is associated with a `start_ts`.
-2.  The key is written to the `LOCK` column family (CF) with the `start_ts` and other transaction metadata.
-3.  Upon commit, the `start_ts` is looked up, and the data is written to the `WRITE` CF with a `commit_ts`. The `UserMeta` field in the value stores both `start_ts` and `commit_ts`.
-4.  The lock in the `LOCK` CF is removed.
+1.  A write operation (e.g., a prewrite in a 2PC transaction) is proposed through `rfstore` and associated with a `start_ts`.
+2.  Once committed, the key is written to the `LOCK` column family (CF) in the `kvengine` shard with the `start_ts` and other transaction metadata.
+3.  Upon commit, another proposal is made. Once committed, `rfstore` instructs `kvengine` to look up the `start_ts`, write the data to the `WRITE` CF with a `commit_ts`, and remove the lock from the `LOCK` CF. The `UserMeta` field in the value stores both `start_ts` and `commit_ts`.
 
 ```ascii
       Prewrite (start_ts)                Commit (commit_ts)
+           |                                    |
+           v                                    v
+ rfstore Propose & Commit             rfstore Propose & Commit
            |                                    |
            v                                    v
 +-----------------------+           +-----------------------+
@@ -203,7 +227,7 @@ For large values stored in `BlobTable`s, the main LSM-Tree only contains a refer
 
 ### Flush Process
 
-The flush process moves data from the in-memory `MemTable` to persistent L0 `SSTables` on the DFS.
+The flush process moves data from the in-memory `MemTable` to persistent L0 `SSTables` on the DFS. This process is managed by `kvengine` but coordinated through `rfstore` to maintain consistency.
 
 ```ascii
            Write
@@ -217,8 +241,7 @@ The flush process moves data from the in-memory `MemTable` to persistent L0 `SST
                                                  v
                                         +----------------+
                                         | Flush Worker   |
-                                        | (background    |
-                                        |  thread)       |
+                                        | (in kvengine)  |
                                         +----------------+
                                                  |
                                                  v
@@ -231,6 +254,17 @@ The flush process moves data from the in-memory `MemTable` to persistent L0 `SST
                                       +--------------------+
                                       | L0 SSTable on DFS  |
                                       +--------------------+
+                                                 |
+                                                 v
+                                      +--------------------+
+                                      |   ChangeSet        |
+                                      +--------------------+
+                                                 |
+                                                 v
+                                      rfstore Propose & Commit
+                                                 |
+                                                 v
+                                      kvengine Apply ChangeSet
 ```
 
 #### Triggering Conditions for a Flush
@@ -245,16 +279,18 @@ A flush is triggered when:
 
 1.  The active `MemTable` is marked as immutable.
 2.  A new `MemTable` is created for new writes.
-3.  The immutable `MemTable` is added to a flush queue.
-4.  A background **flush worker** picks up the task.
+3.  The immutable `MemTable` is added to a flush queue within `kvengine`.
+4.  A background **flush worker** in `kvengine` picks up the task.
 5.  The worker iterates over the `MemTable`'s contents and builds one or more **L0Tables**.
 6.  The newly created L0Table files are written to the DFS.
-7.  A `ChangeSet` containing metadata about the new L0Table(s) is generated and applied to the `Shard`'s state.
-8.  The old MemTable is freed from memory.
+7.  A `ChangeSet` containing metadata about the new L0Table(s) is generated.
+8.  This `ChangeSet` is sent to `rfstore`, which proposes it to the Raft group.
+9.  Once the `ChangeSet` is committed, `rfstore` instructs all replicas' `kvengine` instances to apply it, updating their shard metadata.
+10. The old MemTable is freed from memory.
 
 ### Compaction Workflows
 
-Compaction is essential for LSM-Trees to reduce read amplification, remove deleted or obsolete data, and maintain the tree structure.
+Compaction is essential for LSM-Trees to reduce read amplification, remove deleted or obsolete data, and maintain the tree structure. Like flushing, compaction is managed by `kvengine` and coordinated through `rfstore`.
 
 #### LSM-Tree Compaction (Row-oriented)
 
@@ -263,6 +299,14 @@ This is the standard compaction process for row-oriented data.
 - **L0 to L1 Compaction**: Merges one or more L0Tables with overlapping L1 SSTables to produce new L1 SSTables. Since L0Tables can have overlapping key ranges, this process is crucial.
 - **Ln to Ln+1 Compaction**: Merges one or more SSTables from level `n` with overlapping SSTables from level `n+1`. The key ranges within Ln (for n > 0) are non-overlapping.
 - **Major Compaction**: A special compaction that merges all files in the LSM-Tree into a single level, reclaiming the maximum amount of space.
+
+The general workflow for compaction is:
+
+1. A background **compaction worker** in `kvengine` selects files for compaction.
+2. It performs the compaction, reading input files from DFS and writing new files to DFS.
+3. It generates a `ChangeSet` describing the changes (files created and deleted).
+4. The `ChangeSet` is proposed through `rfstore` to the Raft group.
+5. Once committed, all replicas apply the `ChangeSet` to their `kvengine` shard metadata.
 
 #### Columnar File Generation & Compaction
 
@@ -276,7 +320,7 @@ This is the standard compaction process for row-oriented data.
 
 #### Remote Compaction
 
-To offload resource-intensive compaction work, `kvengine` can delegate compaction tasks to a remote service.
+To offload resource-intensive compaction work, `kvengine` can delegate compaction tasks to a remote service. The process is similar to local compaction, but the actual file merging happens on a separate service.
 
 ```ascii
 +-----------------------------+                              +----------------------------+
@@ -294,7 +338,8 @@ To offload resource-intensive compaction work, `kvengine` can delegate compactio
               |                                                              | 7. Return ChangeSet (Protobuf)
               | <---------------------- 200 OK ------------------------------|
               |                                                              |
-              | 8. Apply ChangeSet to update shard metadata                  |
+              | 8. Propose ChangeSet via rfstore                             |
+              | 9. Apply ChangeSet to update shard metadata                  |
               |                                                              |
 
 (If the remote call fails, kvengine can fall back to performing the compaction locally.)
@@ -401,6 +446,8 @@ For analytical workloads, `kvengine` can store data in a columnar format. A sing
 
 ## 6. Shard Management
 
+Shard management operations like split and merge are critical for load balancing and scalability. These operations are coordinated by `rfstore` and executed by `kvengine`.
+
 ### Shard Split
 
 When a shard grows too large, it can be split into two or more smaller shards.
@@ -419,12 +466,14 @@ After Split (on split_key):
 
 Process:
 
-1.  A `split` command is received with one or more `split_keys`.
-2.  The parent shard (`A`) is updated to a new version, and its MemTable is switched.
-3.  New child shards (`B`, `C`) are created with the new key ranges.
-4.  The child shards initially share the parent shard's SSTables. They do not have their own files yet.
-5.  An **Initial Flush** is triggered for each new shard. This process reads the data for the shard's key range from the shared parent files and its own MemTables, and writes a new set of L0 SSTables for the shard.
-6.  Once the initial flush is complete, the shard is independent and no longer relies on the parent's files.
+1.  `rfstore` initiates a split, typically triggered by statistics reported by `kvengine` (e.g., size or key count).
+2.  `rfstore` proposes a `split` command to the Raft group.
+3.  Once committed, `rfstore` instructs `kvengine` to perform the split.
+4.  In `kvengine`, the parent shard (`A`) is updated to a new version, and its MemTable is switched.
+5.  New child shards (`B`, `C`) are created with the new key ranges.
+6.  The child shards initially share the parent shard's SSTables. They do not have their own files yet.
+7.  An **Initial Flush** is triggered for each new shard. This process reads the data for the shard's key range from the shared parent files and its own MemTables, and writes a new set of L0 SSTables for the shard. This operation's result (`ChangeSet`) is also replicated via Raft.
+8.  Once the initial flush is complete, the shard is independent and no longer relies on the parent's files.
 
 ### Shard Merge
 
@@ -444,12 +493,13 @@ After Merge:
 
 Process:
 
-1.  A `merge` command is received.
-2.  Both source shards (`X`, `Y`) are prepared for merging, which involves flushing their MemTables.
-3.  A new shard (`Z`) is created with the combined key range.
-4.  The metadata of the two source shards are merged. This includes combining their lists of SSTables, columnar files, etc.
-5.  The new shard `Z` takes ownership of all files from both source shards.
-6.  The source shards are removed.
+1.  `rfstore` initiates a merge, typically triggered by PD.
+2.  A `PrepareMerge` command is proposed and committed. `rfstore` then instructs both source shards (`X`, `Y`) in `kvengine` to prepare for merging, which involves flushing their MemTables.
+3.  `rfstore` then proposes a `CommitMerge` command.
+4.  Once committed, `rfstore` instructs `kvengine` to create a new shard (`Z`) with the combined key range.
+5.  The metadata of the two source shards are merged. This includes combining their lists of SSTables, columnar files, etc.
+6.  The new shard `Z` takes ownership of all files from both source shards.
+7.  The source shards are removed.
 
 ## 7. Advanced Features
 
@@ -463,12 +513,3 @@ Process:
 - As described in the Write Path, MVCC is implemented by storing multiple versions of a key, each with a `commit_ts`.
 - Reads use a timestamp to select the correct visible version.
 - Garbage collection is performed during compaction, where versions older than a specified safe point (GC safe point) are discarded.
-
-## 7. Configuration, Metrics, and Debugging
-
-### Key Configuration Parameters
-
-- `base_size`: Controls the size of LSM-Tree levels and triggers compactions.
-- `max_mem_table_size`: The size threshold for flushing a MemTable.
-- `remote_compactor_addr`: The address of the remote compaction service.
-- `ia.*`: Configuration for the Infrequent Access storage tier.
