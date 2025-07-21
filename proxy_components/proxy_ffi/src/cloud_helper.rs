@@ -215,6 +215,7 @@ pub struct CloudHelper {
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     runtime: Arc<tokio::runtime::Runtime>,
     ia_ctx: IaCtx,
+    http_client: security::HttpClient,
 }
 
 impl CloudHelper {
@@ -240,10 +241,18 @@ impl CloudHelper {
         let vector_index_cache =
             VectorIndexCache::new(vector_index_config, runtime.handle().clone(), ia_mgr);
         let snapshot_cache = SnapCache::new(SNAPSHOT_CACHE_SIZE, SNAPSHOT_CACHE_CAP);
+
+        // Create a long-lived HTTP client for connection reuse
+        let http_client = {
+            let security_mgr = pd_client.as_ref().unwrap().get_security_mgr();
+            security_mgr.http_client(hyper::Client::builder()).unwrap()
+        };
+
         // NOTE: mem_cap is set to 20% of total memory by default, we use 1/8 of it for
         // meta file cache.
         let meta_file_cache_size = ia.mem_cap.as_memory_size() / 8;
         let meta_file_cache = new_meta_file_cache(meta_file_cache_size);
+
         Self {
             dfs: dfs.clone(),
             shard_map: Arc::new(DashMap::new()),
@@ -255,6 +264,7 @@ impl CloudHelper {
             schema_files: Arc::new(DashMap::new()),
             runtime,
             ia_ctx,
+            http_client,
         }
     }
 }
@@ -412,6 +422,7 @@ impl CloudHelper {
         let txn_mgr = self.txn_chunk_mgr.clone();
         let master_key_clone = master_key.clone();
         let ia_ctx = self.ia_ctx.clone();
+        let http_client = self.http_client.clone();
         // Make sure the ranges are monotonically increasing to support merge reader
         // seek multiple times.
         ranges.sort_by(|a, b| a.get_low().cmp(b.get_low()));
@@ -430,6 +441,7 @@ impl CloudHelper {
         self.runtime.spawn(async move {
             let snap = request_snapshot_from_leader(
                 pd_client,
+                http_client,
                 dfs,
                 ia_ctx,
                 vector_index_cache,
@@ -506,6 +518,7 @@ fn build_ia_mgr(
 
 async fn request_snapshot_from_leader(
     pd_client: Arc<PdClientWithCache>,
+    http_client: security::HttpClient,
     dfs: Arc<dyn dfs::Dfs>,
     ia_ctx: IaCtx,
     vector_index_cache: VectorIndexCache,
@@ -586,7 +599,7 @@ async fn request_snapshot_from_leader(
         let security_mgr = pd_client.get_security_mgr();
         let uri = security_mgr.build_uri(&uri_str).unwrap();
         let req = Request::get(uri.clone()).body(Body::empty()).unwrap();
-        match send_req_to_store(req, security_mgr.clone()).await {
+        match send_req_to_store(&http_client, req).await {
             Ok((resp, cache_valid)) => {
                 let snap_data = if cache_valid { cache_resp } else { resp };
                 let mut delegate_resp = DelegateResponse::default();
@@ -682,12 +695,11 @@ async fn request_snapshot_from_leader(
 }
 
 async fn send_req_to_store(
+    http_client: &security::HttpClient,
     req: Request<Body>,
-    security_mgr: Arc<SecurityManager>,
 ) -> Result<(Bytes, bool /* cache valid */), Error> {
-    let client = security_mgr.http_client(hyper::Client::builder()).unwrap();
     let uri = req.uri().clone();
-    let resp = client.request(req).await?;
+    let resp = http_client.request(req).await?;
     if resp.status() == hyper::StatusCode::NOT_MODIFIED {
         return Ok((Bytes::new(), true));
     }
