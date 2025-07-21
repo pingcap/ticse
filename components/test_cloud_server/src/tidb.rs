@@ -347,6 +347,8 @@ pub struct TidbServers {
     security_mgr: Arc<SecurityManager>,
 
     children: DashMap<u16 /* idx */, process::Child>,
+
+    next_gen: bool,
 }
 
 impl TidbServers {
@@ -356,6 +358,7 @@ impl TidbServers {
         port_base: u16,
         status_port_base: u16,
         security_mgr: Arc<SecurityManager>,
+        next_gen: bool,
     ) -> Self {
         Self {
             bin_path,
@@ -364,12 +367,16 @@ impl TidbServers {
             status_port_base,
             security_mgr,
             children: DashMap::new(),
+            next_gen,
         }
     }
 
     pub fn root(&self, idx: u16) -> String {
-        // format!("{}.root", keyspace_name_by_idx(idx))
-        "root".to_string()
+        if !self.next_gen {
+            format!("{}.root", keyspace_name_by_idx(idx))
+        } else {
+            "root".to_string()
+        }
     }
 
     pub fn port(&self, idx: u16) -> u16 {
@@ -475,7 +482,7 @@ impl TidbServers {
 
     pub fn get_tidb_control(&self, idx: u16) -> TidbControl {
         let endpoint = format!("127.0.0.1:{}", self.status_port(idx));
-        TidbControl::new(endpoint, self.security_mgr.clone())
+        TidbControl::new(endpoint, self.security_mgr.clone(), self.next_gen)
     }
 
     pub async fn must_healthy(&self, idx: u16, timeout: Duration) {
@@ -484,7 +491,7 @@ impl TidbServers {
             || {
                 let tidb_ctl = tidb_ctl.clone();
                 Box::pin(async move {
-                    match tidb_ctl.status().await {
+                    match tidb_ctl.health().await {
                         Ok(_) => Ok(()),
                         Err(e) => {
                             let err = Err(format!("check TiDB healthy failed: {:?}", e));
@@ -553,6 +560,7 @@ impl TidbCluster {
         tiflash_bin: PathBuf,
         pre_alloc_keyspaces: u16,
         security_conf: &SecurityConfig,
+        next_gen: bool,
     ) -> Self {
         check_binary("pd_server", &pd_bin);
         check_binary("tidb-server", &tidb_bin);
@@ -576,6 +584,7 @@ impl TidbCluster {
             tidb_port_base,
             tidb_status_port_base,
             security_mgr.clone(),
+            next_gen,
         );
         let tiflash = TiFlashServers::new(tiflash_bin, base_path.path().to_owned(), security_mgr);
 
@@ -866,15 +875,24 @@ struct TidbStatusDetail {
 #[derive(Clone)]
 pub struct TidbControl {
     client: RestfulClient,
+    next_gen: bool,
 }
 
 impl TidbControl {
-    pub fn new(endpoint: String, security_mgr: Arc<SecurityManager>) -> Self {
+    pub fn new(endpoint: String, security_mgr: Arc<SecurityManager>, next_gen: bool) -> Self {
         let client = RestfulClient::new("tidb-ctl", vec![endpoint], security_mgr).unwrap();
-        Self { client }
+        Self { client, next_gen }
     }
 
     pub async fn health(&self) -> Result<()> {
+        if !self.next_gen {
+            self.query_health().await
+        } else {
+            self.query_status().await
+        }
+    }
+
+    async fn query_health(&self) -> Result<()> {
         let resp = self.client.get::<TidbHealth>(TIDB_HEALTH_PATH).await;
         match resp {
             Ok(health) if health.status == "up" => {
@@ -886,7 +904,7 @@ impl TidbControl {
         }
     }
 
-    pub async fn status(&self) -> Result<()> {
+    async fn query_status(&self) -> Result<()> {
         let resp = self.client.get::<TidbStatus>(TIDB_STATUS_PATH).await;
         match resp {
             Ok(status) if status.status.init_stats_percentage >= 90.0 => {

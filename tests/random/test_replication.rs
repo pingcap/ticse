@@ -54,6 +54,7 @@ fn test_replication_worker() {
         pd_bin_path.clone(), // use pd bin path to bypass tiflash binary check.
         1,
         &Default::default(),
+        false,
     );
     block_on(tc.start_pd(1, Duration::from_secs(5)));
     let security_conf = SecurityConfig::default();

@@ -61,7 +61,7 @@ fn test_random_upgrade() {
     // Prepare.
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("oss_");
     let security_conf = new_security_config();
-    let tc = prepare_tidb_cluster(&security_conf);
+    let tc = prepare_tidb_cluster(&security_conf, switches.tidb_next_gen);
     let (cluster, tikv_servers, tikv_workers) = prepare_cluster(
         &dfs_config,
         &security_conf,

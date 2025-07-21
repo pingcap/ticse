@@ -114,7 +114,7 @@ pub(crate) const ENABLE_TIFLASH_WRITE_NODE_ENV_KEY: &str = "ENABLE_TIFLASH_WRITE
 
 pub(crate) const VERIFY_HEALTHY_TIMEOUT: Duration = Duration::from_secs(120);
 
-pub(crate) const ENABLE_GLOBAL_TXN_FILE_RATIO: f64 = 0.5; // 50% chance enable txn file globally.
+pub(crate) const ENABLE_GLOBAL_TXN_FILE_RATIO: f64 = 0.8; // 80% chance enable txn file globally.
 pub(crate) const ENABLE_GLOBAL_TXN_FILE_ENV_KEY: &str = "GLOBAL_TXN_FILE";
 
 pub(crate) const USE_REMOTE_COP_ENV_KEY: &str = "USE_REMOTE_COP";
@@ -148,7 +148,7 @@ fn test_random_with_tidb() {
     // Prepare.
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("oss_");
     let security_conf = new_security_config();
-    let tc = prepare_tidb_cluster(&security_conf);
+    let tc = prepare_tidb_cluster(&security_conf, switches.tidb_next_gen);
     let mut cluster = prepare_cluster(
         &dfs_config,
         &security_conf,
@@ -222,7 +222,10 @@ fn test_random_with_tidb() {
     stdout.lock().flush().unwrap();
 }
 
-pub(crate) fn prepare_tidb_cluster(security_config: &SecurityConfig) -> TidbCluster {
+pub(crate) fn prepare_tidb_cluster(
+    security_config: &SecurityConfig,
+    next_gen: bool,
+) -> TidbCluster {
     let pd_bin = std::env::var(PD_BIN_ENV_KEY).expect("env PD_BIN is not set");
     let pd_port_base = std::env::var(PD_PORT_ENV_KEY)
         .map(|s| s.parse().unwrap())
@@ -266,6 +269,7 @@ pub(crate) fn prepare_tidb_cluster(security_config: &SecurityConfig) -> TidbClus
         PathBuf::from(tiflash_bin),
         INITIAL_KEYSPACE_COUNT as u16,
         security_config,
+        next_gen,
     );
     block_on(tc.start_pd(PD_COUNT as u16, PD_HEALTHY_TIMEOUT));
     tc
@@ -461,11 +465,10 @@ pub(crate) fn start_components(
                     tikv_worker_addr,
                     txn_chunk_max_size: TXN_CHUNK_MAX_SIZE as u64,
                     txn_file_min_mutation_size: Some(TXN_FILE_MIN_SIZE as u64),
-                    // gc_interval: TIDB_GC_INTERVAL.to_owned(),
-                    // gc_lifetime: TIDB_GC_LIFETIME.to_owned(),
+                    gc_interval: TIDB_GC_INTERVAL.to_owned(),
+                    gc_lifetime: TIDB_GC_LIFETIME.to_owned(),
                     tiflash_disaggregated_mode: columnar_switch_on,
                     enable_tiflash_write_node,
-                    ..Default::default()
                 },
             )
             .await
@@ -550,38 +553,26 @@ async fn prepare_tidb_variables(
     keyspace_manager: &KeyspaceManager,
     switches: &Switches,
 ) {
-    let mut switch_sqls = vec![];
-    // if !switches.global_use_txn_file {
-    //     switch_sqls.push("SET GLOBAL tidb_disable_txn_file = 'ON'");
-    // }
-    if switches.async_commit_switch_on {
-        switch_sqls.push("SET GLOBAL tidb_enable_async_commit = 'ON'");
-        switch_sqls.push("SET GLOBAL tidb_enable_1pc = 'ON'");
-    } else {
-        switch_sqls.push("SET GLOBAL tidb_enable_async_commit = 'OFF'");
-        switch_sqls.push("SET GLOBAL tidb_enable_1pc = 'OFF'");
-    }
-
-    // For next gen:
-    switch_sqls.push("SET GLOBAL tidb_pessimistic_txn_fair_locking = 'OFF'");
-
-    let variables = vec![
-        // ("tidb_disable_txn_file", !switches.global_use_txn_file),
+    let mut variables = vec![
         ("tidb_enable_async_commit", switches.async_commit_switch_on),
         ("tidb_enable_1pc", switches.async_commit_switch_on),
     ];
+    if !switches.tidb_next_gen {
+        variables.push(("tidb_disable_txn_file", !switches.global_use_txn_file));
+    } else {
+        variables.push(("tidb_pessimistic_txn_fair_locking", false));
+    }
 
-    if !switch_sqls.is_empty() {
-        for keyspace_id in keyspace_manager.get_all_keyspaces() {
-            let pool = connect_tidb(tc, keyspace_manager, keyspace_id).await;
+    for keyspace_id in keyspace_manager.get_all_keyspaces() {
+        let pool = connect_tidb(tc, keyspace_manager, keyspace_id).await;
 
-            let mut conn = pool.acquire().await.unwrap();
-            for &sql in &switch_sqls {
-                info!("{}: TiDB var: {}", keyspace_id, sql);
-                conn.execute(sql).await.unwrap();
-            }
-            conn.detach(); // Drop the connection, as we set global variables only.
+        let mut conn = pool.acquire().await.unwrap();
+        for &(var, value) in &variables {
+            let sql = format!("SET GLOBAL {} = {}", var, value as i64);
+            info!("{}: TiDB var: {}", keyspace_id, sql);
+            conn.execute(sql.as_str()).await.unwrap();
         }
+        conn.detach(); // Drop the connection, as we set global variables only.
     }
 
     // Verify variables.
@@ -990,6 +981,7 @@ pub(crate) struct Switches {
     pub enable_kv_engine_meta_diff: bool,
     pub txn_check_backup_ts: bool,
     pub enable_tiflash_write_node: bool,
+    pub tidb_next_gen: bool,
 }
 
 impl Switches {
@@ -1017,6 +1009,7 @@ impl Switches {
         let enable_kv_engine_meta_diff = env_switch(ENABLE_KV_ENGINE_META_DIFF_ENV_KEY);
         let ia_table_ratio = env_param("IA_TABLE_RATIO", 0.5);
         let enable_tiflash_write_node = env_switch(ENABLE_TIFLASH_WRITE_NODE_ENV_KEY);
+        let tidb_next_gen = env_switch_opt("TIDB_NEXT_GEN", 0);
 
         Self {
             remote_cop_min_block_size,
@@ -1035,6 +1028,7 @@ impl Switches {
             enable_kv_engine_meta_diff,
             txn_check_backup_ts,
             enable_tiflash_write_node,
+            tidb_next_gen,
         }
     }
 }

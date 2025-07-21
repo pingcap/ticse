@@ -59,8 +59,7 @@ pub(crate) async fn prepare_unique_workload(
             val1 int not null, \
             padding varbinary({MAX_PADDING_SIZE}) not null default 0x0, \
             primary key (id), \
-            unique key `val0_unique_idx` (val0), \
-            key `val1_idx` (val1))"
+            unique key `val0_unique_idx` (val0))"
         ),
     ];
 
