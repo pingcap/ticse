@@ -14,6 +14,7 @@ use cloud_encryption::MasterKey;
 use dashmap::DashMap;
 use engine_traits::CF_RAFT;
 use hyper::{Body, Request};
+use keys::next_key;
 use kvengine::{
     context::{new_meta_file_cache, IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs::{self, Dfs},
@@ -48,7 +49,7 @@ use thiserror::Error;
 use tidb_query_datatype::{
     codec::{
         mysql::VectorFloat32Decoder,
-        table::{decode_common_handle, decode_int_handle},
+        table::{decode_common_handle, decode_int_handle, PREFIX_LEN},
     },
     FieldTypeFlag,
 };
@@ -438,6 +439,7 @@ impl CloudHelper {
                 txn_mgr,
                 shard_id,
                 shard_ver,
+                table_id,
                 start_ts,
                 &ranges_clone,
                 &master_key_clone.unwrap(),
@@ -513,6 +515,7 @@ async fn request_snapshot_from_leader(
     txn_chunk_manager: TxnChunkManager,
     shard_id: u64,
     shard_ver: u64,
+    table_id: i64,
     start_ts: u64,
     key_ranges: &[tipb::KeyRange],
     master_key: &MasterKey,
@@ -527,8 +530,11 @@ async fn request_snapshot_from_leader(
         BACKOFF_RETRY_COUNT,
     );
     let start = Instant::now_coarse();
-    let start_key = hex::encode_upper(key_ranges[0].get_low());
-    let end_key = hex::encode_upper(key_ranges[key_ranges.len() - 1].get_high());
+    // To make the cache friendly, we request the snapshot of the whole table.
+    debug_assert!(key_ranges[0].get_low().len() > KEYSPACE_PREFIX_LEN + PREFIX_LEN);
+    let table_prefix = &key_ranges[0].get_low()[..KEYSPACE_PREFIX_LEN + PREFIX_LEN];
+    let start_key = hex::encode_upper(table_prefix);
+    let end_key = hex::encode_upper(next_key(table_prefix));
     while let Ok(next_delay) = backoff.next_delay() {
         if leader_changed {
             let store_res = pd_client.get_leader_store_by_region_id(shard_id).await;
@@ -554,8 +560,8 @@ async fn request_snapshot_from_leader(
         }
 
         // Try to get snapshot from local cache first.
-        let id_ver = IdVer::new(shard_id, shard_ver);
-        let snap_entry = snap_cache.get(&id_ver);
+        let snap_cache_key = SnapCacheKey::new(shard_id, shard_ver, table_id);
+        let snap_entry = snap_cache.get(&snap_cache_key);
         let mut uri_str = format!(
             "{}/kvengine/snapshot/{}?start_ts={}&shard_ver={}&start_key={}&end_key={}",
             store.as_ref().unwrap().status_address,
@@ -647,7 +653,7 @@ async fn request_snapshot_from_leader(
                 // Fill cache if not hit.
                 if !cache_valid {
                     snap_cache.insert(
-                        id_ver,
+                        SnapCacheKey::new(shard_id, shard_ver, table_id),
                         SnapCacheEntry {
                             snap: snap_data,
                             meta_seq: cs.get_sequence(),
@@ -1163,7 +1169,7 @@ impl SnapCache {
 
 #[derive(Clone)]
 pub struct SnapCacheCore {
-    cache: Arc<Cache<IdVer, SnapCacheEntry, SnapWeighter, DefaultHashBuilder>>,
+    cache: Arc<Cache<SnapCacheKey, SnapCacheEntry, SnapWeighter, DefaultHashBuilder>>,
 }
 
 impl SnapCacheCore {
@@ -1183,12 +1189,29 @@ impl SnapCacheCore {
         Self { cache }
     }
 
-    pub fn get(&self, id_ver: &IdVer) -> Option<SnapCacheEntry> {
-        self.cache.get(id_ver)
+    pub fn get(&self, key: &SnapCacheKey) -> Option<SnapCacheEntry> {
+        self.cache.get(key)
     }
 
-    pub fn insert(&self, id_ver: IdVer, entry: SnapCacheEntry) {
-        self.cache.insert(id_ver, entry);
+    pub fn insert(&self, key: SnapCacheKey, entry: SnapCacheEntry) {
+        self.cache.insert(key, entry);
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Hash)]
+pub struct SnapCacheKey {
+    pub shard_id: u64,
+    pub shard_ver: u64,
+    pub table_id: i64,
+}
+
+impl SnapCacheKey {
+    pub fn new(shard_id: u64, shard_ver: u64, table_id: i64) -> Self {
+        Self {
+            shard_id,
+            shard_ver,
+            table_id,
+        }
     }
 }
 
@@ -1212,8 +1235,8 @@ impl SnapCacheEntry {
 #[derive(Clone)]
 pub struct SnapWeighter;
 
-impl quick_cache::Weighter<IdVer, SnapCacheEntry> for SnapWeighter {
-    fn weight(&self, _key: &IdVer, val: &SnapCacheEntry) -> u64 {
+impl quick_cache::Weighter<SnapCacheKey, SnapCacheEntry> for SnapWeighter {
+    fn weight(&self, _key: &SnapCacheKey, val: &SnapCacheEntry) -> u64 {
         val.snap.len() as u64
     }
 }
