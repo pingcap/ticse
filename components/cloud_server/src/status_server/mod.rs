@@ -711,7 +711,7 @@ impl StatusServer {
                 let snap_access = shard.new_snap_access();
                 let outer_start = if query_pairs.contains_key("start_key") {
                     match hex::decode(query_pairs.get("start_key").unwrap().to_string()) {
-                        Ok(v) => v.into(),
+                        Ok(v) => std::cmp::max(v.into(), shard.outer_start.clone()),
                         Err(_) => {
                             return Ok(make_response(
                                 StatusCode::BAD_REQUEST,
@@ -724,7 +724,7 @@ impl StatusServer {
                 };
                 let outer_end = if query_pairs.contains_key("end_key") {
                     match hex::decode(query_pairs.get("end_key").unwrap().to_string()) {
-                        Ok(v) => v.into(),
+                        Ok(v) => std::cmp::min(v.into(), shard.outer_end.clone()),
                         Err(_) => {
                             return Ok(make_response(
                                 StatusCode::BAD_REQUEST,
