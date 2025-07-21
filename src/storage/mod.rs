@@ -615,6 +615,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             .get(priority_tag)
             .inc();
         let mut engine = self.engine.clone();
+        let read_pool = self.read_pool.clone();
+        let task_id = thread_rng().next_u64();
         async move {
             Self::check_api_version(api_version, ctx.api_version, CMD, [key.as_encoded()])?;
 
@@ -633,8 +635,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 CMD,
             )?;
             let snapshot = Self::snapshot(&mut engine, snap_ctx).await?;
-
-            {
+            let is_sync = snapshot.is_sync();
+            let task = async move {
                 let begin_instant = Instant::now();
                 let stage_snap_recv_ts = begin_instant;
                 let buckets = snapshot.ext().get_buckets();
@@ -713,6 +715,14 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         latency_stats,
                     },
                 ))
+            };
+            if is_sync {
+                task.await
+            } else {
+                read_pool
+                    .spawn_handle(task, priority, task_id)
+                    .map_err(|_| Error::from(ErrorInner::SchedTooBusy))
+                    .await?
             }
         }
     }
