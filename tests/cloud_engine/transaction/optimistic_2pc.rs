@@ -3,7 +3,7 @@
 use std::{thread, time::Duration};
 
 use test_cloud_server::{
-    client::{ClusterClient, Error, TxnMutations},
+    client::{ClusterClient, Error, MutateOptions, PrewriteExt, TxnMutations},
     ServerCluster,
 };
 use txn_types::{LockType, TimeStamp, WriteType};
@@ -20,7 +20,11 @@ fn setup_initial_value(
     let start_ts_init = client.get_ts();
     let init_mutations_vec = vec![new_put_mutation(key.to_vec(), value)];
     let commit_ts_init = client
-        .prewrite_and_commit(start_ts_init, &init_mutations_vec, TimeStamp::zero())
+        .prewrite_and_commit(
+            init_mutations_vec,
+            MutateOptions::start_ts(start_ts_init),
+            PrewriteExt::default(),
+        )
         .expect("Initial prewrite_and_commit failed");
     must_written_with_properties(client, key, start_ts_init, commit_ts_init, WriteType::Put);
     (start_ts_init, commit_ts_init)
@@ -42,7 +46,7 @@ fn test_opt_commit_single_new_key() {
     // Act
     let start_ts = client.get_ts();
     client
-        .kv_prewrite_with_retry(txn_muts.primary(), None, txn_muts.clone(), start_ts)
+        .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
         .expect("Prewrite failed for T1");
 
     let commit_ts = client.get_ts();
@@ -78,7 +82,11 @@ fn test_opt_commit_single_existing_key_overwrite() {
     let start_ts_init = client.get_ts();
     let init_mutations_vec = vec![new_put_mutation(k1.clone(), v_old.clone())];
     let commit_ts_init = client
-        .prewrite_and_commit(start_ts_init, &init_mutations_vec, TimeStamp::zero())
+        .prewrite_and_commit(
+            init_mutations_vec,
+            MutateOptions::start_ts(start_ts_init),
+            PrewriteExt::default(),
+        )
         .expect("Initial prewrite_and_commit failed");
     must_written_with_properties(
         &mut client,
@@ -96,7 +104,7 @@ fn test_opt_commit_single_existing_key_overwrite() {
     // Act: T1 prewrites and commits
     let t1_start_ts = client.get_ts();
     client
-        .kv_prewrite_with_retry(
+        .kv_prewrite(
             t1_txn_muts.primary(),
             None,
             t1_txn_muts.clone(),
@@ -150,7 +158,7 @@ fn test_opt_commit_multi_key_same_region() {
     // Act
     let start_ts = client.get_ts();
     client
-        .kv_prewrite_with_retry(
+        .kv_prewrite(
             txn_muts.primary(),
             Some(&secondaries_keys),
             txn_muts.clone(),
@@ -196,7 +204,7 @@ fn test_opt_write_conflict_key_locked_by_uncommitted_opt_txn() {
     let start_ts_other = client.get_ts();
     let muts_other = TxnMutations::from_normal(vec![new_put_mutation(k1.clone(), v_other.clone())]);
     client
-        .kv_prewrite_with_retry(
+        .kv_prewrite(
             muts_other.primary(),
             None,
             muts_other.clone(),
@@ -212,16 +220,14 @@ fn test_opt_write_conflict_key_locked_by_uncommitted_opt_txn() {
         "T1 start_ts should be greater than T_other start_ts"
     );
     let muts1 = TxnMutations::from_normal(vec![new_put_mutation(k1.clone(), v1.clone())]);
-
+    let mut txn1 = client.begin_transaction(Some(start_ts1));
     // Act: T1 prewrites
-    let res = client.kv_prewrite_with_retry_opt(
+    let res = client.kv_prewrite_ext(
         muts1.primary(),
         None,
         muts1.clone(),
-        start_ts1,
-        false,
-        3000,
-        TimeStamp::zero(),
+        &mut txn1,
+        PrewriteExt::no_resolve_lock(),
     );
 
     // Assert
@@ -261,7 +267,11 @@ fn test_opt_write_conflict_during_prewrite_check() {
     let start_ts_init = client.get_ts();
     let init_mutations_vec = vec![new_put_mutation(k1.clone(), v_old.clone())];
     let commit_ts_init = client
-        .prewrite_and_commit(start_ts_init, &init_mutations_vec, TimeStamp::zero())
+        .prewrite_and_commit(
+            init_mutations_vec,
+            MutateOptions::start_ts(start_ts_init),
+            PrewriteExt::default(),
+        )
         .expect("Initial prewrite_and_commit failed");
     must_written_with_properties(
         &mut client,
@@ -283,7 +293,11 @@ fn test_opt_write_conflict_during_prewrite_check() {
     );
     let muts_other_vec = vec![new_put_mutation(k1.clone(), v_t_other.clone())];
     let commit_ts_other = client
-        .prewrite_and_commit(start_ts_other, &muts_other_vec, TimeStamp::zero())
+        .prewrite_and_commit(
+            muts_other_vec,
+            MutateOptions::start_ts(start_ts_other),
+            PrewriteExt::default(),
+        )
         .expect("T_other prewrite_and_commit failed");
     must_written_with_properties(
         &mut client,
@@ -296,7 +310,7 @@ fn test_opt_write_conflict_during_prewrite_check() {
     // Act: T1 attempts to modify K1 to V_T1 and commit
     let v_t1 = i_to_val(511);
     let muts1 = TxnMutations::from_normal(vec![new_put_mutation(k1.clone(), v_t1.clone())]);
-    let res = client.kv_prewrite_with_retry(muts1.primary(), None, muts1.clone(), start_ts1);
+    let res = client.kv_prewrite(muts1.primary(), None, muts1.clone(), start_ts1);
 
     // Assert: T1 prewrite should fail with WriteConflict error
     assert!(res.is_err(), "T1 prewrite should fail");
@@ -333,7 +347,7 @@ fn test_opt_rollback_explicitly_after_prewrite() {
     let start_ts_t1 = client.get_ts();
     let muts_t1 = TxnMutations::from_normal(vec![new_put_mutation(k1.clone(), v1_t1.clone())]);
     client
-        .kv_prewrite_with_retry(muts_t1.primary(), None, muts_t1.clone(), start_ts_t1)
+        .kv_prewrite(muts_t1.primary(), None, muts_t1.clone(), start_ts_t1)
         .expect("T1 prewrite failed");
 
     // Verify K1 is locked by T1
@@ -378,15 +392,18 @@ fn test_opt_rollback_lock_cleaned_by_other_txn_access() {
     let v1_t1 = i_to_val(711);
     let start_ts_t1 = client.get_ts();
     let muts_t1 = TxnMutations::from_normal(vec![new_put_mutation(k1.clone(), v1_t1.clone())]);
+    let mut txn_t1 = client.begin_transaction(Some(start_ts_t1));
     client
-        .kv_prewrite_with_retry_opt(
+        .kv_prewrite_ext(
             muts_t1.primary(),
             None,
             muts_t1.clone(),
-            start_ts_t1,
-            false,
-            1, // 1ms TTL
-            TimeStamp::zero(),
+            &mut txn_t1,
+            PrewriteExt {
+                resolve_lock: false,
+                lock_ttl: Duration::from_millis(1), // 1ms TTL
+                ..Default::default()
+            },
         )
         .expect("T1 prewrite failed");
 

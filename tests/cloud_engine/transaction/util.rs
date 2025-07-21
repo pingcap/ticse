@@ -3,10 +3,10 @@
 use std::{sync::mpsc, thread, time::Duration};
 
 use test_cloud_server::{
-    client::{ClusterClient, TxnMutations},
+    client::{ClusterClient, PrewriteExt, RequestOptions, TxnMutations},
     ServerCluster,
 };
-use tikv_util::info;
+use tikv_util::{info, time::Instant};
 use txn_types::TimeStamp;
 
 use super::helper::*;
@@ -417,8 +417,13 @@ fn execute_single_operation(
             let target_key = key.as_deref().unwrap_or(default_key);
             // merge empty value and None
             let v_read = client
-                .kv_get(target_key, ts.into_inner())
-                .map(|v| v.and_then(|v| if v.is_empty() { None } else { Some(v) }));
+                .get_key_version_opt(
+                    target_key,
+                    ts.into_inner(),
+                    Instant::now_coarse(),
+                    &RequestOptions::no_resolve_lock(),
+                )
+                .map(|(v, _)| v.and_then(|v| if v.is_empty() { None } else { Some(v) }));
             let expected_value = expected_value
                 .clone()
                 .and_then(|v| if v.is_empty() { None } else { Some(v) });
@@ -494,6 +499,7 @@ fn execute_single_operation(
                         } else if key_errors[0].has_deadlock() {
                             ExpectedResult::Deadlock
                         } else {
+                            info!("Async pessimistic lock failed: {:?}", key_errors);
                             ExpectedResult::Fail
                         }
                     }
@@ -526,14 +532,17 @@ fn execute_single_operation(
             let mutations = vec![new_put_mutation(target_key.to_vec(), val.to_vec())];
             let txn_muts = TxnMutations::from_normal(mutations);
             let ttl = if *expired { 1 } else { 20000 };
-            match client.kv_prewrite_with_retry_opt(
+            let mut txn = client.begin_transaction(Some(*start_ts));
+            match client.kv_prewrite_ext(
                 target_key.to_vec().into(),
                 None,
                 txn_muts,
-                *start_ts,
-                false,
-                ttl,
-                for_update_ts.unwrap_or(TimeStamp::zero()),
+                &mut txn,
+                PrewriteExt {
+                    resolve_lock: false,
+                    lock_ttl: Duration::from_millis(ttl),
+                    for_update_ts: for_update_ts.unwrap_or(TimeStamp::zero()),
+                },
             ) {
                 Ok(_) => ExpectedResult::Success,
                 Err(e) => {
@@ -580,7 +589,6 @@ fn execute_single_operation(
                 false,
                 true,
                 false,
-                true,
             );
             info!("check_txn_status resp: {:?}", resp);
             match resp {
@@ -594,7 +602,11 @@ fn execute_single_operation(
 
 pub(crate) fn run_test_cases(cases: Vec<TestCase>) {
     test_util::init_log_for_test();
-    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, conf| {
+        // Disable `check_backup_ts`. Otherwise, hard code timestamps in test cases will
+        // be rejected.
+        conf.storage.check_backup_ts = false;
+    });
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
 

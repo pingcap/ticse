@@ -3,7 +3,11 @@
 use std::{thread, time::Duration};
 
 use kvproto::kvrpcpb::Op;
-use test_cloud_server::{client::TxnMutations, util::Mutation, ServerCluster};
+use test_cloud_server::{
+    client::{MutateOptions, PrewriteExt, TxnMutations},
+    util::Mutation,
+    ServerCluster,
+};
 use txn_types::{LockType, WriteType};
 
 use super::{helper::*, util::*};
@@ -51,7 +55,11 @@ fn test_pes_acquire_lock_single_new_key_then_commit() {
         // prewrite the value and commit the transaction
         let commit_mutations = vec![new_put_mutation(k1.clone(), v1.clone())];
         let commit_ts = client
-            .prewrite_and_commit(start_ts, &commit_mutations, start_ts)
+            .prewrite_and_commit(
+                commit_mutations,
+                MutateOptions::start_ts(start_ts),
+                PrewriteExt::with_for_update_ts(start_ts),
+            )
             .expect("T1 commit failed");
 
         // Assert: K1 is unlocked after commit
@@ -298,15 +306,18 @@ fn test_pes_rollback_after_lock_and_prewrite() {
 
         // T1 prewrites the value
         let prewrite_mutations = vec![new_put_mutation(k1.clone(), v1.clone())];
+        let mut prewrite_txn = client.begin_transaction(Some(t1_start_ts));
         client
-            .kv_prewrite_with_retry_opt(
+            .kv_prewrite_ext(
                 k1.clone().into(),
                 None,
                 TxnMutations::from_normal(prewrite_mutations),
-                t1_start_ts,
-                false,
-                3000,
-                t1_start_ts,
+                &mut prewrite_txn,
+                PrewriteExt {
+                    resolve_lock: false,
+                    for_update_ts: t1_start_ts,
+                    ..Default::default()
+                },
             )
             .expect("T1 prewrite failed");
 
