@@ -21,12 +21,13 @@ struct RocksEntriesIterator {
     result: crate::Result<()>,
 }
 
-impl table::Iterator for &mut RocksEntriesIterator {
+impl table::Iterator for RocksEntriesIterator {
     fn next(&mut self) {
         let res = self.move_to_next_entry().and_then(|has_next| {
             if has_next {
                 self.fill_cur_entry()
             } else {
+                self.cur_entry = None;
                 Ok(())
             }
         });

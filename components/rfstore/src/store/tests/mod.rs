@@ -22,7 +22,6 @@ use sst_importer::SstImporter;
 use tempfile::TempDir;
 use test_pd_client::TestPdClient;
 use tikv_util::{config::VersionTrack, store::new_peer, worker::LazyWorker};
-use tokio::sync::Semaphore;
 
 use crate::{
     store::{initial_region, prepare_bootstrap_cluster, Config, *},
@@ -163,7 +162,6 @@ fn new_test_raft_ctx(
         destroying: HashSet::default(),
         engine_total_bytes_written: Arc::new(AtomicU64::new(0)),
         engine_total_keys_written: Arc::new(AtomicU64::new(0)),
-        ingest_concurrency: Arc::new(Semaphore::const_new(32)),
     };
     RaftContext::new(global_ctx)
 }
