@@ -1429,14 +1429,14 @@ impl Block {
         }
 
         // Apply retain to handles
-        self.handles.retain(|i| f(i));
+        self.handles.retain(&mut f);
 
         // Apply retain to versions
-        self.versions.retain(|i| f(i));
+        self.versions.retain(&mut f);
 
         // Apply retain to all columns
         for col in &mut self.columns {
-            col.retain(|i| f(i));
+            col.retain(&mut f);
         }
     }
 
