@@ -331,10 +331,6 @@ impl FtsBruteForceReader {
             }
         }
 
-        // create a new score column to save search results.
-        let mut score_col =
-            ColumnBuffer::new_from_col_info(self.get_schema().columns.last().unwrap());
-
         // fill in score_col.
         for row in 0..total_read_row {
             let score_f64 = score_vec[row].unwrap_or(0.0) as f64;
