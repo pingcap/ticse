@@ -756,6 +756,7 @@ impl StatusServer {
                 let snap_data_len = snap_data.len();
                 delegate_resp.set_mem_table_data(mem_data);
                 delegate_resp.set_snapshot(snap_data);
+                delegate_resp.set_mem_table_sequence(snap_access.get_write_sequence());
                 let body = delegate_resp.write_to_bytes().unwrap();
                 debug!(
                     "dump_kvengine_snapshot time: {:?}, mem_data_size: {:?}, snap_data_size: {:?}, total_size: {:?}",
