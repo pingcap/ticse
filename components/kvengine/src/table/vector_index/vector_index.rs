@@ -5,6 +5,7 @@ use std::{collections::HashSet, ops::Deref, sync::Arc};
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::EncryptionKey;
+use itertools::Itertools;
 use tidb_query_datatype::codec::{
     mysql::{VectorFloat32Encoder, VectorFloat32Ref},
     table::{encode_common_handle_row_key, encode_row_key},
@@ -104,6 +105,10 @@ impl VectorIndexes {
         self.indexes.retain(|index| !index.files.is_empty());
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = &VectorIndex> {
+        self.indexes.iter()
+    }
+
     pub fn get(&self, table_id: i64, index_id: i64, col_id: i64) -> Option<&VectorIndex> {
         self.indexes.iter().find(|vec_idx| {
             vec_idx.table_id == table_id && vec_idx.index_id == index_id && vec_idx.col_id == col_id
@@ -119,6 +124,24 @@ impl VectorIndexes {
         self.indexes
             .iter_mut()
             .find(|i| i.table_id == table_id && i.index_id == index_id && i.col_id == col_id)
+    }
+
+    pub fn update_snap_version(
+        &mut self,
+        table_id: i64,
+        index_id: i64,
+        col_id: i64,
+        snap_version: u64,
+    ) {
+        if let Some(index) = self.get_mut(table_id, index_id, col_id) {
+            debug_assert!(
+                index.snap_version <= snap_version,
+                "old snap_version: {}, new snap_version: {}",
+                index.snap_version,
+                snap_version
+            );
+            index.set_snap_version(snap_version);
+        }
     }
 
     pub fn sort(&mut self) {
@@ -137,6 +160,7 @@ pub struct VectorIndex {
     pub table_id: i64,
     pub index_id: i64,
     pub col_id: i64,
+    pub snap_version: u64,
     pub(crate) files: Vec<VectorIndexFile>,
     pub(crate) extra_columnar_files: Vec<u64>,
 }
@@ -147,6 +171,7 @@ impl VectorIndex {
             table_id,
             index_id,
             col_id,
+            snap_version: 0,
             files: vec![],
             extra_columnar_files: vec![],
         }
@@ -157,8 +182,25 @@ impl VectorIndex {
             .sort_by(|a, b| b.snap_version().cmp(&a.snap_version()));
     }
 
+    pub fn set_snap_version(&mut self, snap_version: u64) {
+        self.snap_version = snap_version;
+    }
+
     pub fn snap_version(&self) -> u64 {
-        self.files[0].snap_version()
+        // For backward compatibility, if the snap version is 0, we use the snap version
+        // of the first file.
+        if self.snap_version == 0 && !self.files.is_empty() {
+            return self.files[0].snap_version();
+        }
+        self.snap_version
+    }
+
+    /// The number of vector index files with different snap version.
+    /// The vector index file maybe split into multiple files if the size exceed
+    /// the max file size. We count the number of files with different snap
+    /// version.
+    pub fn files_count(&self) -> usize {
+        self.files.iter().map(|f| f.snap_version()).unique().count()
     }
 
     pub(crate) fn update_extra_columnar_files(&mut self, col_levels: &ColumnarLevels) {
@@ -207,9 +249,16 @@ impl VectorIndex {
     ) -> Result<Vec<VectorItem>> {
         let mut results = vec![];
         let mut handles_dedup = HashSet::new();
+        let mut newer_index_files = vec![];
         for file in &self.files {
             let (items, deleted_handles) = file
-                .search(target, count, start_ts, enable_distance_proj)
+                .search(
+                    target,
+                    count,
+                    start_ts,
+                    enable_distance_proj,
+                    &newer_index_files,
+                )
                 .await?;
             // Add the deleted handles to the dedup set to avoid read the same handle in
             // next VectorIndexFile.
@@ -222,6 +271,7 @@ impl VectorIndex {
                 handles_dedup.insert(item.handle.clone());
                 results.push(item);
             }
+            newer_index_files.push(file.clone());
         }
 
         // Filter the results by the start_handle and end_handle.
@@ -267,6 +317,7 @@ impl VectorIndex {
         vec_idx_pb.set_table_id(self.table_id);
         vec_idx_pb.set_index_id(self.index_id);
         vec_idx_pb.set_col_id(self.col_id);
+        vec_idx_pb.set_snap_version(self.snap_version);
         for vec_idx_file in &self.files {
             vec_idx_pb
                 .mut_files()
@@ -395,6 +446,20 @@ impl VectorIndexFile {
 
     pub fn is_legacy_format(&self) -> bool {
         self.footer.format_version() == FORMAT_VERSION || self.meta_offset() == 0
+    }
+
+    pub fn contains_handle(&self, handle: &[u8]) -> bool {
+        let len = self.get_versions().len();
+        let idx = if self.is_common_handle {
+            search(len, |i| self.get_handle(i as u64) >= handle)
+        } else {
+            let mut handle = handle;
+            let int_handle = handle.get_i64_le();
+            search(len, |i| {
+                self.get_handle(i as u64).get_i64_le() >= int_handle
+            })
+        };
+        idx < len && self.get_handle(idx as u64) == handle
     }
 }
 
@@ -664,12 +729,46 @@ impl VectorIndexFile {
         }
     }
 
+    fn has_newer_version(
+        &self,
+        key: u64,
+        start_ts: u64,
+        newer_index_files: &[VectorIndexFile],
+    ) -> bool {
+        let handle = self.get_handle(key);
+        // Check if there is a newer version in this index.
+        if key > 0 {
+            let versions = self.get_versions();
+            let version = versions[key as usize];
+            let prev_key = key - 1;
+            let prev_handle = self.get_handle(prev_key);
+            if prev_handle == handle {
+                let prev_version = versions[prev_key as usize];
+                debug_assert!(
+                    prev_version > version,
+                    "prev_version: {}, version: {}",
+                    prev_version,
+                    version
+                );
+                if prev_version <= start_ts {
+                    return true;
+                }
+            }
+        }
+        // Check if there is a newer version in newer indexes.
+        newer_index_files.iter().any(|file| {
+            // Get the key of the same handle in the newer index.
+            file.contains_handle(handle)
+        })
+    }
+
     pub async fn search(
         &self,
         target: &[f32],
         count: usize,
         start_ts: u64,
         enable_distance_proj: bool,
+        newer_index_files: &[VectorIndexFile],
     ) -> Result<(Vec<VectorItem>, Vec<Vec<u8>>)> {
         if !self.is_loaded() {
             self.load_data().await?;
@@ -687,17 +786,9 @@ impl VectorIndexFile {
                 if version > start_ts {
                     return false;
                 }
-                if key > 0 {
-                    let prev_key = key - 1;
-                    let prev_handle = self.get_handle(prev_key);
-                    if prev_handle == handle {
-                        let prev_version = versions[prev_key as usize];
-                        debug_assert!(prev_version > version);
-                        // If there is a newer version need to be read, skip the older version.
-                        if prev_version <= start_ts {
-                            return false;
-                        }
-                    }
+                // Skip if there is a newer version in this index or newer indexes.
+                if self.has_newer_version(key, start_ts, newer_index_files) {
+                    return false;
                 }
                 // This is the latest version to read, if it is mvcc deleted, skip it.
                 if self.is_null(key as usize) {
@@ -1082,6 +1173,9 @@ pub struct VectorIndexBuildOptions {
     // When the file count of a vector index exceed this value, a new vector index is rebuild to
     // replace the old vector index files.
     pub rebuild_file_count: usize,
+
+    // When the vector index file size exceed this value, a new vector index file will be built.
+    pub max_file_size: usize,
 }
 
 impl Default for VectorIndexBuildOptions {
@@ -1089,6 +1183,7 @@ impl Default for VectorIndexBuildOptions {
         VectorIndexBuildOptions {
             delta_size: 16 * 1024 * 1024,
             rebuild_file_count: 4,
+            max_file_size: 2 * 1024 * 1024 * 1024, // 2GB
         }
     }
 }
@@ -1112,6 +1207,7 @@ pub struct VectorIndexBuilder {
     biggest_int_handle: i64,
     smallest_common_handle: Vec<u8>,
     biggest_common_handle: Vec<u8>,
+    handle_size: usize,
     pub(crate) smallest: Vec<u8>,
     pub(crate) biggest: Vec<u8>,
     pub(crate) meta_offset: u32,
@@ -1138,8 +1234,8 @@ impl VectorIndexBuilder {
             }
             _ => usearch::MetricKind::Cos,
         };
-        let mut header = VectorIndexFileFooter::default();
-        header.magic_number = MAGIC_NUMBER;
+        let mut footer = VectorIndexFileFooter::default();
+        footer.magic_number = MAGIC_NUMBER;
         let index = usearch::Index::new(&opts).map_err(|e| Other(e.to_string()))?;
         Ok(VectorIndexBuilder {
             index,
@@ -1147,7 +1243,7 @@ impl VectorIndexBuilder {
             common_handles: vec![],
             versions: vec![],
             nulls: vec![],
-            footer: header,
+            footer,
             snap_version,
             table_id,
             index_id: index_id as i32,
@@ -1163,6 +1259,7 @@ impl VectorIndexBuilder {
             smallest: vec![],
             biggest: vec![],
             meta_offset: 0,
+            handle_size: 0,
         })
     }
 
@@ -1184,6 +1281,7 @@ impl VectorIndexBuilder {
                 }
                 if need_push {
                     self.common_handles.push(common_handle.to_vec());
+                    self.handle_size += common_handle.len();
                 }
             } else {
                 let handle = block.handles.get_int_handle_value(i);
@@ -1192,6 +1290,7 @@ impl VectorIndexBuilder {
                 }
                 if need_push {
                     self.int_handles.push(handle);
+                    self.handle_size += 8;
                 }
             }
 
@@ -1240,6 +1339,26 @@ impl VectorIndexBuilder {
 
     fn format_version(&self) -> u32 {
         self.footer.format_ver
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.num_rows as usize
+    }
+
+    /// Estimated the size of the vector index file.
+    pub fn estimated_size(&self) -> usize {
+        let entry_count = self.num_rows as usize;
+        if entry_count == 0 {
+            return 0;
+        }
+        let versions_size = entry_count * 8;
+        // NOTE: `serialized_length` will scan all the items in the index, we should not
+        // call it too frequently.
+        let mut data_size = self.index.serialized_length() + versions_size + self.handle_size;
+        if self.format_version() == FORMAT_VERSION_V2 {
+            data_size += self.nulls.len();
+        }
+        data_size
     }
 
     pub fn build(&mut self) -> Result<Vec<u8>> {
@@ -1421,7 +1540,7 @@ mod tests {
                 }
             }
             let (items, _) =
-                block_on(vec_idx.search(&[50.0f32, 150.0f32, 250.0f32], 3, u64::MAX, false))
+                block_on(vec_idx.search(&[50.0f32, 150.0f32, 250.0f32], 3, u64::MAX, false, &[]))
                     .unwrap();
             assert_eq!(items.len(), 3);
             assert_eq!(items[0].value, vec![50.0f32, 150.0f32, 250.0f32]);
