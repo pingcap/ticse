@@ -131,9 +131,9 @@ pub struct RfEngineCore {
 
     pub(crate) writer: Mutex<WalWriter>,
 
-    pub(crate) peers: papaya::HashMap<u64, Arc<RwLock<PeerData>>>,
+    pub(crate) peers: papaya::HashMap<u64, RwLock<PeerData>>,
 
-    pub(crate) dependants: papaya::HashMap<u64, Arc<RwLock<HashSet<u64>>>>,
+    pub(crate) dependants: papaya::HashMap<u64, RwLock<HashSet<u64>>>,
 
     pub(crate) task_sender: Sender<ServiceTask>,
 
@@ -277,17 +277,17 @@ impl RfEngineCore {
         self.wal_sync_dir.as_ref().unwrap_or(&self.dir)
     }
 
-    pub(crate) fn get_or_init_peer_data(
+    pub(crate) fn get_or_init_peer_data<'a>(
         &self,
         peer_id: u64,
         region_id: u64,
-    ) -> Arc<RwLock<PeerData>> {
-        let peers = self.peers.pin();
-        peers
-            .get_or_insert_with(peer_id, || {
-                Arc::new(RwLock::new(PeerData::new(peer_id, region_id)))
-            })
-            .clone()
+        guard: &'a papaya::LocalGuard<'a>,
+    ) -> &'a RwLock<PeerData> {
+        self.peers.get_or_insert_with(
+            peer_id,
+            || RwLock::new(PeerData::new(peer_id, region_id)),
+            guard,
+        )
     }
 
     /// Applies and persists the write batch.
@@ -303,7 +303,8 @@ impl RfEngineCore {
         for (&peer_id, batch_data) in &wb.peers {
             let region_id = batch_data.meta.region_id;
             tikv_util::set_current_region_thread_local(region_id);
-            let peer_data = self.get_or_init_peer_data(peer_id, region_id);
+            let guard = self.peers.guard();
+            let peer_data = self.get_or_init_peer_data(peer_id, region_id, &guard);
             let mut peer_data = peer_data.write().unwrap();
             let truncated = peer_data.apply(batch_data);
             drop(peer_data);
@@ -471,8 +472,7 @@ impl RfEngineCore {
     /// resume truncating the raft log.
     pub fn add_dependent(&self, region_id: u64, dependent_id: u64) {
         let dependants = self.dependants.pin();
-        let hs_ref =
-            dependants.get_or_insert_with(region_id, || Arc::new(RwLock::new(HashSet::new())));
+        let hs_ref = dependants.get_or_insert_with(region_id, || RwLock::new(HashSet::new()));
         let mut hs = hs_ref.write().unwrap();
         let newly_inserted = hs.insert(dependent_id);
         if !newly_inserted {
