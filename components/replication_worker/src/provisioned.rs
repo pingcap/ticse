@@ -123,7 +123,7 @@ impl LocalProvider {
     }
 
     pub fn start_local_pd(&mut self) {
-        let name = format!("pd-{}", self.keyspace_id);
+        let name = format!("rep-pd-{}", self.keyspace_id);
         let data_dir = self.data_dir.join(&name);
         fs::create_dir_all(&data_dir).unwrap();
         let log_file = self.data_dir.join(format!("{}.log", name));
@@ -161,7 +161,7 @@ impl LocalProvider {
         let mut cmd = Command::new(&self.tidb_bin_path);
         let keyspace_id = self.keyspace_id;
         let data_dir = self.data_dir.join(format!("tidb-{keyspace_id}"));
-        let log_file = self.data_dir.join(format!("tidb-{keyspace_id}.log"));
+        let log_file = self.data_dir.join(format!("rep-tidb-{keyspace_id}.log"));
         cmd.arg(format!("--P={}", self.local_tidb_port()))
             .arg(format!("--log-file={}", log_file.display()))
             .arg("--store=unistore")
