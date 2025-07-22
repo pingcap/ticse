@@ -39,6 +39,7 @@ use hyper::{
 };
 use kvengine::{
     dfs::{DFSConfig, FileType},
+    table::{BoundedDataSet, InnerKey},
     IdVer, Shard, ShardStats, ShardTag, GLOBAL_SHARD_END_KEY,
 };
 use kvproto::{coprocessor::DelegateResponse, raft_serverpb::StoreIdent};
@@ -1318,7 +1319,6 @@ impl StatusServer {
     // table_id can be a single table ID or comma-separated list of table IDs.
     async fn flush(
         req: Request<Body>,
-        rf: rfengine::RfEngine,
         router: RaftRouter,
         kvengine: kvengine::Engine,
     ) -> hyper::Result<Response<Body>> {
@@ -1366,31 +1366,38 @@ impl StatusServer {
             keyspace_id, table_ids
         );
 
-        // Collect regions from table ids
-        let mut all_region_ids = std::collections::HashSet::new();
-        for table_id in table_ids.iter() {
-            let mut prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
-            prefix.put_u8(b't');
-            prefix.encode_i64(*table_id).unwrap();
-            if let Some(regions) = collect_prefix_regions(&rf, &prefix) {
-                for (_, region_id, _) in regions {
-                    all_region_ids.insert(region_id);
+        // Collect regions from keyspace id and table ids.
+        // We will skip regions that are not leader on this TiKV, because this manual
+        // flush is supposed to be run locally.
+        let mut target_regions = Vec::new();
+        let Some(ks_shards) = kvengine.get_keyspace_shards(keyspace_id) else {
+            info!("ManualFlush: Keyspace {} not found", keyspace_id);
+            return Ok(make_response(
+                StatusCode::NOT_FOUND,
+                format!("Keyspace {} not found", keyspace_id),
+            ));
+        };
+        let mut table_key = Vec::new();
+        for &shard_id in ks_shards.iter() {
+            let Some(shard) = kvengine.get_shard(shard_id) else {
+                continue;
+            };
+            if !shard.is_active() {
+                continue;
+            }
+            for table_id in table_ids.iter() {
+                table_key.clear();
+                table_key.put_u8(b't');
+                table_key.encode_i64(*table_id).unwrap();
+                if shard
+                    .data_bound()
+                    .overlap_key(InnerKey::from_inner_buf(&table_key))
+                {
+                    target_regions.push(shard_id);
+                    break;
                 }
             }
         }
-
-        // Check if the leader of the region is the current TiKV by just looking
-        // at the Shard. We only send the SWITCH_MEM_TABLE request to active shards
-        // because later we can only flush these shards.
-        let mut target_regions: Vec<u64> = all_region_ids
-            .into_iter()
-            .filter(|region_id| {
-                let Some(shard) = kvengine.get_shard(*region_id) else {
-                    return false;
-                };
-                shard.is_active()
-            })
-            .collect();
 
         target_regions.sort();
         info!(
@@ -1405,56 +1412,96 @@ impl StatusServer {
             ));
         }
 
-        // 1. send FORCE_SWITCH_MEM_TABLE messages for these regions
-        info!("ManualFlush: calling FORCE_SWITCH_MEM_TABLE");
-        let mut region_futures = Vec::with_capacity(target_regions.len());
-        for region_id in target_regions.iter() {
-            let (cb, fu) = paired_future_callback();
-            let callback = Callback::write(Box::new(move |_| {
-                cb(());
-            }));
-            region_futures.push(fu);
-            router.send_casual_msg(*region_id, CasualMessage::ForceSwitchMemTable { callback });
-        }
-        let _ = futures::future::join_all(region_futures).await;
+        // For each shard, we need to wait for a version that signifies that the
+        // memtable has been flushed.
+        // Case 1. Writable memtable is not empty -- We don't know which version to wait
+        // until we switched it. In this case, the memtable ref will be kept so that we
+        // can know a version to wait after switch.
+        // Case 2. Writable memtable is empty -- We can simply wait existing memtable
+        // flush to complete. In this case we record which version to wait and do not
+        // need to switch the memtable.
 
-        // 2. Trigger flush
-        let mut max_version = 0;
+        // 1. Get the writable memtable for each shard, or fill the version to wait
+        // if writable memtable is empty.
         let mut wait_versions_by_regions = HashMap::default();
-        for region_id in target_regions.iter() {
+        let mut writable_memtables = HashMap::default();
+        target_regions.retain(|region_id| {
             let Some(shard) = kvengine.get_shard(*region_id) else {
-                continue;
+                // Region changed
+                return false;
             };
-            if let Ok(version) = kvengine.trigger_flush(shard.as_ref()) {
-                info!("ManualFlush: triggered flush for region {}", region_id;
-                    "wait_version" => version,
-                );
-                if version > 0 {
-                    wait_versions_by_regions.insert(*region_id, version);
-                    max_version = std::cmp::max(max_version, version);
-                }
-            } else {
+            let memtable = shard.get_writable_mem_table();
+            if memtable.size() == 0 {
+                let v = shard.get_mem_table_max_version();
+                // Note, it is possible that v == 0, if there is only one writable memtable
+                // and no sealed memtables (e.g. already flushed).
                 info!(
-                    "ManualFlush: failed to trigger flush for region {}",
+                    "ManualFlush: region {} writable memtable is empty, will wait for version {}",
+                    region_id, v
+                );
+                wait_versions_by_regions.insert(*region_id, v);
+            } else {
+                // which version to wait is only known after switch.
+                // we keep a reference.
+                info!(
+                    "ManualFlush: region {} writable memtable is not empty, will switch",
                     region_id
                 );
+                writable_memtables.insert(*region_id, memtable);
+            }
+            true
+        });
+
+        if !writable_memtables.is_empty() {
+            // 2. send FORCE_SWITCH_MEM_TABLE messages
+            // Only shards with non-empty writable memtable need to switch.
+            info!(
+                "ManualFlush: calling FORCE_SWITCH_MEM_TABLE for regions: {:?}",
+                writable_memtables.keys()
+            );
+            let mut region_futures = Vec::with_capacity(writable_memtables.len());
+            for region_id in writable_memtables.keys() {
+                let (cb, fu) = paired_future_callback();
+                let callback = Callback::write(Box::new(move |_| {
+                    cb(());
+                }));
+                region_futures.push(fu);
+                router.send_casual_msg(*region_id, CasualMessage::ForceSwitchMemTable { callback });
+            }
+            let _ = futures::future::join_all(region_futures).await;
+
+            // 3. At this moment, we should be able to know all versions to wait, including
+            // those writable memtables (they have a version after switch).
+            for (region_id, memtable) in writable_memtables {
+                let v = memtable.get_version();
+                info!(
+                    "ManualFlush: region {} writable memtable is switched, will wait for version {}",
+                    region_id, v
+                );
+                wait_versions_by_regions.insert(region_id, v);
             }
         }
-        if max_version == 0 {
+
+        let max_version_to_wait = wait_versions_by_regions
+            .values()
+            .max()
+            .copied()
+            .unwrap_or(0);
+        if max_version_to_wait == 0 {
             info!(
-                "ManualFlush: skipped, no memtable to flush on regions: {:?}",
+                "ManualFlush: skipped, no memtable to wait on regions: {:?}",
                 target_regions
             );
             return Ok(make_response(
                 StatusCode::OK,
                 format!(
-                    "Flush skipped, no memtable to flush on regions: {:?}",
+                    "Flush skipped, no memtable to wait on regions: {:?}",
                     target_regions
                 ),
             ));
         }
 
-        // 3. Flush will be doing in background, after flush the changeset will be
+        // 4. Flush will be doing in background, after flush the changeset will be
         // applied, so here we wait for changeset to take effect.
         info!(
             "ManualFlush: waiting for flush to finish on regions: {:?}",
@@ -1484,26 +1531,18 @@ impl StatusServer {
                     .map_err(|_| TIMER_CANCELED.to_owned())
             };
             let _ = end.await;
-            let mut all_flushed = true;
-            let mut exclude_ids = Vec::new(); // Remove ready regions
-            for (region_id, version) in wait_versions_by_regions.iter() {
+            wait_versions_by_regions.retain(|region_id, version| {
                 let Some(shard) = kvengine.get_shard(*region_id) else {
-                    exclude_ids.push(*region_id);
-                    continue;
+                    return false;
                 };
                 if !shard.is_active() {
-                    exclude_ids.push(*region_id);
-                    continue;
+                    return false;
                 }
-                if shard.get_snap_version() < *version {
-                    all_flushed = false;
-                    break;
-                }
-            }
-            for region_id in exclude_ids {
-                wait_versions_by_regions.remove(&region_id);
-            }
-            if all_flushed {
+                // Keep this region only if it's flushed version has not reached
+                // what we want.
+                shard.get_snap_version() < *version
+            });
+            if wait_versions_by_regions.is_empty() {
                 break;
             }
         }
@@ -2366,7 +2405,7 @@ impl StatusServer {
                                 Self::major_compact(req, rfengine, router).await
                             }
                             (Method::POST, path) if path.starts_with("/flush") => {
-                                Self::flush(req, rfengine, router, engine).await
+                                Self::flush(req, router, engine).await
                             }
                             (Method::POST, path) if path.starts_with("/schema_file") => {
                                 let res = Self::handle_schema_file(req, router, engine).await;
