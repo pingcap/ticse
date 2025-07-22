@@ -857,6 +857,7 @@ struct TidbHealth {
     token: String,  // keyspace name
 }
 
+// Ref: https://github.com/pingcap/tidb/blob/v8.5.2/pkg/server/http_status.go#L563
 #[derive(Default, Deserialize, Debug)]
 #[serde(default)]
 struct TidbStatus {

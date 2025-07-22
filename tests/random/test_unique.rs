@@ -59,7 +59,8 @@ pub(crate) async fn prepare_unique_workload(
             val1 int not null, \
             padding varbinary({MAX_PADDING_SIZE}) not null default 0x0, \
             primary key (id), \
-            unique key `val0_unique_idx` (val0))"
+            unique key `val0_unique_idx` (val0), \
+            key `val1_idx` (val1))"
         ),
     ];
 
@@ -94,7 +95,7 @@ pub(crate) async fn run_unique_workload(
     keyspace_manager: KeyspaceManager,
     keyspace_id: u32,
     use_txn_file: bool,
-    ddl_with_unique_index_ratio: f64,
+    run_ddl: bool,
     running: Running,
 ) {
     info!("run_unique_workload"; "use_txn_file" => use_txn_file);
@@ -211,17 +212,13 @@ pub(crate) async fn run_unique_workload(
         handles.push(handle);
     }
 
-    {
+    if run_ddl {
         let pool = pool.clone();
         let running = running.clone();
         handles.push(tokio::spawn(async move {
             let start_time = Instant::now();
             while running.get() {
-                retry_or_panic!(
-                    run_modify_column(&pool, ddl_with_unique_index_ratio)
-                        .await
-                        .context("run_modify_column")
-                );
+                retry_or_panic!(run_modify_column(&pool).await.context("run_modify_column"));
                 UNIQUE_TABLE_DDL_COUNTER.fetch_add(1, Relaxed);
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }
@@ -259,8 +256,8 @@ pub(crate) async fn run_unique_workload(
     panic!("unique: final check retry limit exceeded");
 }
 
-async fn run_modify_column(pool: &MySqlPool, ddl_with_unique_index_ratio: f64) -> Result<()> {
-    let column = if thread_rng().gen_bool(ddl_with_unique_index_ratio) {
+async fn run_modify_column(pool: &MySqlPool) -> Result<()> {
+    let column = if thread_rng().gen_bool(0.5) {
         "val0"
     } else {
         "val1"

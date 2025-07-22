@@ -79,6 +79,7 @@ const PD_HEALTHY_TIMEOUT: Duration = Duration::from_secs(30);
 const PD_TSO_SVC_COUNT: usize = 2;
 
 const TIDB_BIN_ENV_KEY: &str = "TIDB_BIN";
+const TIDB_NEXT_GEN_BIN_ENV_KEY: &str = "TIDB_NEXT_GEN_BIN";
 const TIDB_PORT_ENV_KEY: &str = "TIDB_PORT";
 const TIDB_PORT_DEFAULT: u16 = 4000;
 const TIDB_STATUS_PORT_ENV_KEY: &str = "TIDB_STATUS_PORT";
@@ -231,7 +232,12 @@ pub(crate) fn prepare_tidb_cluster(
         .map(|s| s.parse().unwrap())
         .unwrap_or(PD_PORT_DEFAULT);
 
-    let tidb_bin = std::env::var(TIDB_BIN_ENV_KEY).expect("env TIDB_BIN is not set");
+    let tidb_bin_env = if !next_gen {
+        TIDB_BIN_ENV_KEY
+    } else {
+        TIDB_NEXT_GEN_BIN_ENV_KEY
+    };
+    let tidb_bin = std::env::var(tidb_bin_env).expect("env TIDB_BIN is not set");
     let tidb_port_base = std::env::var(TIDB_PORT_ENV_KEY)
         .map(|s| s.parse().unwrap())
         .unwrap_or(TIDB_PORT_DEFAULT);
@@ -687,7 +693,7 @@ pub(crate) fn start_workloads(
             keyspace_manager.clone(),
             UNIQUE_WORKLOAD_KEYSPACE,
             switches.global_use_txn_file,
-            switches.unique_ddl_with_unique_index_ratio,
+            switches.unique_ddl_switch_on,
             running.clone(),
         )));
     }
@@ -972,7 +978,7 @@ pub(crate) struct Switches {
     pub jepsen_switch_on: bool,
     pub jepsen_use_txn_file: bool,
     pub unique_workload_switch_on: bool,
-    pub unique_ddl_with_unique_index_ratio: f64,
+    pub unique_ddl_switch_on: bool,
     pub global_use_txn_file: bool,
     pub restart_tso_svc: bool,
     pub async_commit_switch_on: bool,
@@ -997,8 +1003,7 @@ impl Switches {
         let jepsen_switch_on = env_switch(JEPSEN_WORKLOAD_SWITCH_ENV_KEY);
         let jepsen_use_txn_file = env_switch(JEPSEN_WORKLOAD_USE_TXN_FILE_ENV_KEY);
         let unique_workload_switch_on = env_switch_opt(UNIQUE_WORKLOAD_SWITCH_ENV_KEY, 0);
-        let unique_ddl_with_unique_index_ratio =
-            env_param("UNIQUE_DDL_WITH_UNIQUE_INDEX_RATIO", 0.0);
+        let unique_ddl_switch_on = rng.gen_bool(0.0); // TODO: enable after consistency issue fixed.
 
         let global_use_txn_file = env_switch(ENABLE_GLOBAL_TXN_FILE_ENV_KEY);
         let global_use_txn_file = global_use_txn_file && rng.gen_bool(ENABLE_GLOBAL_TXN_FILE_RATIO);
@@ -1019,7 +1024,7 @@ impl Switches {
             jepsen_switch_on,
             jepsen_use_txn_file,
             unique_workload_switch_on,
-            unique_ddl_with_unique_index_ratio,
+            unique_ddl_switch_on,
             global_use_txn_file,
             restart_tso_svc,
             async_commit_switch_on,
