@@ -762,11 +762,6 @@ impl Applier {
                     wb.set_switch_mem_table();
                 }
             }
-            TYPE_FORCE_SWITCH_MEM_TABLE => {
-                if self.mut_mem_table_state(engine).mem_table_size > 0 {
-                    wb.set_switch_mem_table();
-                }
-            }
             TYPE_TRIGGER_TRIM_OVER_BOUND => {
                 let parameter = cl.get_trigger_trim_over_bound();
                 self.trigger_trim_over_bound(parameter, wb, engine, ctx.router.as_ref());

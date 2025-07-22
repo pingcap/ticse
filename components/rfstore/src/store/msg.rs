@@ -523,6 +523,7 @@ pub enum CasualMessage {
     ClearColumnar,
     TriggerRefreshShardStates,
     ForceSwitchMemTable {
+        current_size: u64,
         callback: Callback,
     },
 }

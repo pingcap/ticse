@@ -1493,13 +1493,19 @@ impl StatusServer {
                 writable_memtables.keys()
             );
             let mut region_futures = Vec::with_capacity(writable_memtables.len());
-            for region_id in writable_memtables.keys() {
+            for (&region_id, memtable) in writable_memtables.iter() {
                 let (cb, fu) = paired_future_callback();
                 let callback = Callback::write(Box::new(move |_| {
                     cb(());
                 }));
                 region_futures.push(fu);
-                router.send_casual_msg(*region_id, CasualMessage::ForceSwitchMemTable { callback });
+                router.send_casual_msg(
+                    region_id,
+                    CasualMessage::ForceSwitchMemTable {
+                        current_size: memtable.size(),
+                        callback,
+                    },
+                );
             }
             let _ = futures::future::join_all(region_futures).await;
 
