@@ -592,7 +592,7 @@ impl EngineCore {
             .unwrap_or(0)
     }
 
-    pub fn trigger_flush(&self, shard: &Shard) -> Result<()> {
+    pub(crate) fn trigger_flush(&self, shard: &Shard) -> Result<()> {
         if !shard.is_active() {
             return Ok(());
         }
