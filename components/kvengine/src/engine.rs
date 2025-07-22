@@ -595,25 +595,19 @@ impl EngineCore {
             .unwrap_or(0)
     }
 
-    /// Trigger flush for the current memtable (writeable memtable is not
-    /// included). The max version of the memtables that will be
-    /// flushed will be returned. 0 will be returned if there is nothing to
-    /// flush or the shard is not active.
-    pub fn trigger_flush(&self, shard: &Shard) -> Result<u64> {
+    pub fn trigger_flush(&self, shard: &Shard) -> Result<()> {
         if !shard.is_active() {
-            return Ok(0);
+            return Ok(());
         }
         if !shard.get_initial_flushed() {
             return self.trigger_initial_flush(shard);
         }
-        let mut max_version = 0;
         let data = shard.get_data();
         let mut mem_tbls = data.mem_tbls.clone();
         let mut tasks = Vec::with_capacity(mem_tbls.len() - 1);
         while let Some(mem_tbl) = mem_tbls.pop() {
             // writable mem-table's version is 0.
             if mem_tbl.get_version() != 0 {
-                max_version = std::cmp::max(max_version, mem_tbl.get_version());
                 tasks.push(FlushTask::new_normal(shard, mem_tbl));
             }
         }
@@ -622,11 +616,10 @@ impl EngineCore {
             // See https://github.com/tidbcloud/cloud-storage-engine/issues/1764.
             self.send_flush_msg(FlushMsg::Tasks(tasks));
         }
-        Ok(max_version)
+        Ok(())
     }
 
-    fn trigger_initial_flush(&self, shard: &Shard) -> Result<u64> {
-        let mut max_version = 0;
+    fn trigger_initial_flush(&self, shard: &Shard) -> Result<()> {
         let mut mem_tbls = vec![];
         let data = shard.get_data();
         if !data.unloaded_tbls.is_empty() {
@@ -659,7 +652,6 @@ impl EngineCore {
                 }
                 if mem_tbl.has_data_in_bound(shard.data_bound()) {
                     max_ts = std::cmp::max(max_ts, mem_tbl.data_max_ts());
-                    max_version = std::cmp::max(max_version, mem_tbl.get_version());
                     mem_tbls.push(mem_tbl.clone());
                 }
             }
@@ -677,7 +669,7 @@ impl EngineCore {
                 properties,
             },
         )]));
-        Ok(max_version)
+        Ok(())
     }
 
     pub fn build_ingest_files(
