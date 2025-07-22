@@ -1008,7 +1008,7 @@ impl ColumnBuffer {
     /// original order, and preserves the order of the retained elements.
     pub(crate) fn retain<F>(&mut self, mut f: F)
     where
-        F: FnMut(Option<&[u8]>) -> bool,
+        F: FnMut(usize) -> bool,
     {
         if self.length() == 0 {
             return;
@@ -1024,12 +1024,11 @@ impl ColumnBuffer {
     /// Retain implementation for fixed-size columns
     fn retain_rows_fixed_size<F>(&mut self, f: &mut F)
     where
-        F: FnMut(Option<&[u8]>) -> bool,
+        F: FnMut(usize) -> bool,
     {
         let mut write_idx = 0;
         for read_idx in 0..self.length() {
-            let value = self.get_value(read_idx);
-            if f(value) {
+            if f(read_idx) {
                 if write_idx != read_idx {
                     let src_start = read_idx * self.fixed_size;
                     let src_end = src_start + self.fixed_size;
@@ -1053,7 +1052,7 @@ impl ColumnBuffer {
     /// Retain implementation for dynamic-size columns
     fn retain_rows_dynamic_size<F>(&mut self, f: &mut F)
     where
-        F: FnMut(Option<&[u8]>) -> bool,
+        F: FnMut(usize) -> bool,
     {
         let mut write_idx = 0;
         let mut write_data_pos = 0;
@@ -1061,8 +1060,7 @@ impl ColumnBuffer {
         self.offsets[0] = 0; // always starts from 0
 
         for read_idx in 0..self.length() {
-            let value = self.get_value(read_idx);
-            if f(value) {
+            if f(read_idx) {
                 let start = self.offsets[read_idx] as usize;
                 let end = self.offsets[read_idx + 1] as usize;
                 let len = end - start;
@@ -1431,29 +1429,14 @@ impl Block {
         }
 
         // Apply retain to handles
-        let mut i = 0;
-        self.handles.retain(|_| {
-            let keep = f(i);
-            i += 1;
-            keep
-        });
+        self.handles.retain(&mut f);
 
         // Apply retain to versions
-        let mut i = 0;
-        self.versions.retain(|_| {
-            let keep = f(i);
-            i += 1;
-            keep
-        });
+        self.versions.retain(&mut f);
 
         // Apply retain to all columns
         for col in &mut self.columns {
-            let mut i = 0;
-            col.retain(|_| {
-                let keep = f(i);
-                i += 1;
-                keep
-            });
+            col.retain(&mut f);
         }
     }
 
