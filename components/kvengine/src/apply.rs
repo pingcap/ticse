@@ -1165,10 +1165,11 @@ impl EngineCore {
             .unconverted_l0s
             .retain(|l0| !col_comp.row_l0s.contains(&l0.id()));
         if old_data.columnar_table_ids.is_empty() {
+            // We only need to check the new flushed l0s.
             let new_flushed_l0_tbls: Vec<L0Table> = old_data
                 .l0_tbls
                 .iter()
-                .filter(|tbl| !col_comp.get_row_l0s().contains(&tbl.id()))
+                .take_while(|tbl| !col_comp.get_row_l0s().contains(&tbl.id()))
                 .cloned()
                 .collect();
             new_col_levels.unconverted_l0s.extend(new_flushed_l0_tbls);

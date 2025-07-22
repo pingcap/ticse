@@ -450,6 +450,7 @@ pub struct ColumnarCompaction {
     source_row_files: Vec<(u32, u64)>,      // (level, id)
     source_columnar_files: Vec<(u32, u64)>, // (level, id)
     schema_file_id: u64,
+    columnar_table_ids: Vec<i64>,
     columnar_config: ColumnarTableBuildOptions,
 }
 
@@ -1649,7 +1650,7 @@ impl Engine {
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
-        if data.col_levels.unconverted_l0s.is_empty() {
+        if data.col_levels.unconverted_l0s.is_empty() || data.columnar_table_ids.is_empty() {
             info!("{} no unconverted l0s to convert to columnar", tag);
             return None;
         }
@@ -1671,6 +1672,7 @@ impl Engine {
             source_row_files: source_row_tables,
             source_columnar_files: vec![],
             schema_file_id: schema_file.get_file_id(),
+            columnar_table_ids: data.columnar_table_ids.clone(),
             columnar_config: self.opts.columnar_build_options,
         };
         req.input_size = total_size;
@@ -1880,6 +1882,7 @@ impl Engine {
             source_row_files: vec![],
             source_columnar_files: l0_tbl_ids,
             schema_file_id,
+            columnar_table_ids: data.columnar_table_ids.clone(),
             columnar_config,
         };
         req.input_size = total_size;
@@ -1968,6 +1971,7 @@ impl Engine {
             source_row_files: vec![],
             source_columnar_files: [l1_tbl_ids, l2_tbl_ids].concat(),
             schema_file_id,
+            columnar_table_ids: data.columnar_table_ids.clone(),
             columnar_config,
         };
         req.input_size = total_size;
@@ -4466,6 +4470,7 @@ async fn convert_row_file_to_columnar_file(
         .map(|(_, id)| *id)
         .collect();
     ret.set_row_l0s(row_l0s);
+
     let opts = dfs::Options::default()
         .with_type(FileType::Schema)
         .with_shard(ctx.req.shard_id, ctx.req.shard_ver);
@@ -4497,7 +4502,8 @@ async fn convert_row_file_to_columnar_file(
     let smallest = l0_tbls.iter().map(|l0| l0.smallest()).min().unwrap();
     let biggest = l0_tbls.iter().map(|l0| l0.biggest()).max().unwrap();
     let overlap_tables = schema_file.overlap_columnar_tables(smallest, biggest);
-    if overlap_tables.is_empty() {
+    let columnar_table_ids = columnar_compaction.columnar_table_ids.as_slice();
+    if overlap_tables.is_empty() || columnar_table_ids.is_empty() {
         return Ok(ret);
     }
     let mut file_builder = ColumnarFileBuilder::new(
@@ -4508,6 +4514,9 @@ async fn convert_row_file_to_columnar_file(
     let mut cnt = 0;
     let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
     for overlap_table in overlap_tables {
+        if !columnar_table_ids.contains(&overlap_table) {
+            continue;
+        }
         let schema = schema_file.get_table(overlap_table).unwrap();
         let mut columnar_readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for l0_tbl in &l0_tbls {
@@ -4642,7 +4651,8 @@ async fn compact_columnar_l0_files(
         }
     }
     let overlap_tables = schema_file.overlap_columnar_tables(smallest, biggest);
-    if overlap_tables.is_empty() {
+    let columnar_table_ids = columnar_compaction.columnar_table_ids.as_slice();
+    if overlap_tables.is_empty() || columnar_table_ids.is_empty() {
         return Ok(ret);
     }
     let mut file_builder = ColumnarFileBuilder::new(
@@ -4653,6 +4663,9 @@ async fn compact_columnar_l0_files(
     let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
     let mut cnt = 0;
     for table_id in overlap_tables {
+        if !columnar_table_ids.contains(&table_id) {
+            continue;
+        }
         let schema = schema_file.get_table(table_id).unwrap();
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for columnar_file in &col_tbls {
@@ -4789,7 +4802,8 @@ async fn compact_columnar_l1_files(
     }
 
     let mut overlap_tables = schema_file.overlap_columnar_tables(smallest, biggest);
-    if overlap_tables.is_empty() {
+    let columnar_table_ids = columnar_compaction.columnar_table_ids.as_slice();
+    if overlap_tables.is_empty() || columnar_table_ids.is_empty() {
         return Ok(ret);
     }
     overlap_tables.sort();
@@ -4801,6 +4815,9 @@ async fn compact_columnar_l1_files(
     let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
     let mut cnt = 0;
     for table_id in overlap_tables {
+        if !columnar_table_ids.contains(&table_id) {
+            continue;
+        }
         let schema = schema_file.get_table(table_id).unwrap();
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for columnar_file in &l1_tbls {

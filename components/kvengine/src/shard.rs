@@ -1109,7 +1109,10 @@ impl Shard {
         }
 
         // ColumnarMajor compaction must be done before converting L0 to columnar.
-        if data.schema_file.is_some() && !data.col_levels.unconverted_l0s.is_empty() {
+        if data.schema_file.is_some()
+            && !data.col_levels.unconverted_l0s.is_empty()
+            && !data.columnar_table_ids.is_empty()
+        {
             // Schema is outdated, wait for update or clear columnar if there are too many
             // unconverted L0.
             if self.get_outdated_schema_ver() == data.schema_file.as_ref().unwrap().get_version() {
