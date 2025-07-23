@@ -1,6 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cell::UnsafeCell, marker::PhantomPinned, mem::ManuallyDrop, pin::Pin, sync::Arc};
+use std::{mem::ManuallyDrop, pin::Pin, sync::Arc};
 
 use engine_rocks::{RocksSstIterator, RocksSstReader};
 use engine_traits::{IterOptions, Iterator as TraitIterator, RefIterable, CF_DEFAULT, CF_WRITE};
@@ -165,8 +165,6 @@ fn entry(write_iter: &RocksSstIterator<'_>, default_value: Option<&[u8]>) -> cra
     let (key, commit_ts) = parse_rocksdb_key(write_iter.key())?;
     let write_ref = WriteRef::parse(write_iter.value())?;
     let start_ts = write_ref.start_ts.into_inner();
-    let default_key = (key, start_ts);
-    let key = default_key.0;
     let user_meta = UserMeta::new(start_ts, commit_ts);
     let val = match write_ref.write_type {
         WriteType::Put => match write_ref.short_value {
@@ -248,10 +246,8 @@ impl RocksMultiFileIterator {
             return Ok(());
         }
 
-        if !self.state.as_ref().unwrap().iter.valid()? {
-            if !self.move_to_next_file()? {
-                return Ok(());
-            }
+        if !self.state.as_ref().unwrap().iter.valid()? && !self.move_to_next_file()? {
+            return Ok(());
         }
 
         self.state.as_mut().unwrap().iter.next()?;
@@ -311,13 +307,7 @@ pub(crate) fn convert_sst(
     let region_ver = req.get_header().get_region_epoch().get_version();
     let mut it = RocksEntriesIterator::new(importer, req);
     let ingest_id = it.ingest_id().to_vec();
-    let cs = kv.build_ingest_files(
-        region_id,
-        region_ver,
-        Box::new(&mut it),
-        ingest_id,
-        shard_meta,
-    )?;
+    let cs = kv.build_ingest_files(region_id, region_ver, &mut it, ingest_id, shard_meta)?;
     it.result?;
     Ok(cs)
 }
