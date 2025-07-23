@@ -2,7 +2,7 @@
 
 # To daily run:
 # crontab -e
-# 0 0 * * * /xxx/cloud-storage-engine/scripts/docker-random/replication.sh >> /tmp/random-replication.log 2>&1
+# 0 0 * * * /xxx/cloud-storage-engine/scripts/docker-random/replication.sh >> /tmp/random-rep.log 2>&1
 
 set -euo pipefail
 

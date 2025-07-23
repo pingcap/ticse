@@ -221,7 +221,8 @@ fn test_random_upgrade() {
     let stdout = std::io::stdout();
     writeln!(
         stdout.lock(),
-        "TEST SUCCEED: elapsed {:?},{:?}, region_number {}, {:?}",
+        "{} TEST SUCCEED: elapsed {:?},{:?}, region_number {}, {:?}",
+        test_id(),
         prepare_time.saturating_elapsed(),
         start_time.saturating_elapsed(),
         region_number,
