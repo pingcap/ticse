@@ -181,7 +181,7 @@ impl SnapAccess {
         Ok((snap, mem_limiter_guard))
     }
 
-    async fn construct_memtables(
+    pub async fn construct_memtables(
         shard_id: u64,
         shard_ver: u64,
         mut mem_table_data: &[u8],
@@ -1003,7 +1003,7 @@ impl SnapAccessCore {
         let mut mem_data = Vec::with_capacity(U32_SIZE /* format */);
         let (skls, txn_file_refs) = self.get_mem_tables_group_by_type(WRITE_CF, &data_bounds);
         mem_data.put_u32_le(MEM_DATA_FORMAT_V2);
-        self.build_skl_data(outer_ranges, start_ts, skls, &mut mem_data, true);
+        self.build_skl_data(outer_ranges, start_ts, skls, &mut mem_data);
         self.build_txn_file_data(txn_file_refs, &mut mem_data);
         mem_data
     }
@@ -1014,7 +1014,6 @@ impl SnapAccessCore {
         start_ts: u64,
         skls: Vec<SkipList>,
         mem_data: &mut Vec<u8>,
-        encode_meta: bool,
     ) {
         let skl_iters = skls
             .iter()
@@ -1078,12 +1077,8 @@ impl SnapAccessCore {
         let mem_size = bincode::serialized_size(&rows)
             .map_err(|e| Error::Other(e))
             .unwrap();
-        if encode_meta {
-            mem_data.reserve(U64_SIZE /* mem_size */ + mem_size as usize);
-            mem_data.put_u64_le(mem_size);
-        } else {
-            mem_data.reserve(mem_size as usize);
-        }
+        mem_data.reserve(U64_SIZE /* mem_size */ + mem_size as usize);
+        mem_data.put_u64_le(mem_size);
         bincode::serialize_into(mem_data, &rows).unwrap();
     }
 
