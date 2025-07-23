@@ -34,8 +34,6 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
 
     #[maybe_async]
     async fn get(&self, user_key: &Key, statistics: &mut Statistics) -> Result<Option<Value>> {
-        let raw_key = user_key.to_raw()?;
-
         let item = Self::get_inner(
             user_key,
             &self.snapshot,
@@ -45,18 +43,6 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             self.value_cache.as_ref(),
         )
         .await?;
-        if item.version > 0 {
-            if let Some(cache) = &self.value_cache {
-                let um = UserMeta::from_slice(item.user_meta());
-                let cache_value = ValueCacheValue::new(
-                    Bytes::copy_from_slice(item.get_value()),
-                    um.start_ts,
-                    item.version,
-                    self.snapshot.get_write_sequence(),
-                );
-                cache.set(&self.snapshot, &raw_key, cache_value);
-            }
-        }
         if item.value_len() > 0 {
             Ok(Some(item.get_value().to_vec()))
         } else {
@@ -184,14 +170,18 @@ impl<S: Snapshot> CloudStore<S> {
             );
             return Ok(Item::default());
         }
-        if let Some(cache) = value_cache {
+        let item = if let Some(cache) = value_cache {
             if let Some(val) = cache.get(snap, &raw_key, start_ts) {
                 return Ok(Item::from_cached_value(&val));
             }
-        }
-        let item = snap.get(WRITE_CF, &raw_key, start_ts).await;
-        if let Some(cache) = value_cache {
-            if item.version > 0 {
+            // We use the u64::MAX to get first to fill the cache, if version is newer,
+            // use start_ts to get again. If the we use start_ts first to get the value,
+            // we do not know if the value can be cached, because the value may be updated
+            // after the start_ts.
+            let mut item = snap.get(WRITE_CF, &raw_key, u64::MAX).await;
+            if item.version > start_ts {
+                item = snap.get(WRITE_CF, &raw_key, start_ts).await;
+            } else if item.version > 0 {
                 let um = UserMeta::from_slice(item.user_meta());
                 let val = ValueCacheValue::new(
                     Bytes::copy_from_slice(item.get_value()),
@@ -201,7 +191,10 @@ impl<S: Snapshot> CloudStore<S> {
                 );
                 cache.set(snap, &raw_key, val);
             }
-        }
+            item
+        } else {
+            snap.get(WRITE_CF, &raw_key, start_ts).await
+        };
         statistics.write.get += 1;
         statistics.write.flow_stats.read_keys += 1;
         statistics.write.flow_stats.read_bytes += user_key.len() + item.value_len();

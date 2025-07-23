@@ -129,13 +129,9 @@ impl ValueCache {
         queue.push(validation_task);
     }
 
-    pub fn peek(&self, key: &ValueCacheKey) -> Option<ValueCacheValue> {
-        self.inner.peek(key)
-    }
-
     pub(crate) fn remove<Q>(&self, key: &Q) -> bool
     where
-        Q: Hash + Equivalent<ValueCacheKey> + ?Sized,
+        Q: Hash + Debug + Equivalent<ValueCacheKey> + ?Sized,
     {
         self.inner.remove(key).is_some()
     }
@@ -156,6 +152,18 @@ pub struct ValueCacheKey {
     pub shard_ver: u32,
     pub keyspace_id: u32,
     pub inner_key: Bytes,
+}
+
+impl Debug for ValueCacheKey {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ValueCacheKey(shard_ver: {}, keyspace_id: {}, inner_key: {})",
+            self.shard_ver,
+            self.keyspace_id,
+            hex::encode(self.inner_key.deref())
+        )
+    }
 }
 
 #[derive(Eq, PartialEq, Clone, Hash)]
@@ -192,6 +200,19 @@ pub struct ValueCacheValue {
     pub version: u64,
     pub shard_write_seq: u64,
     pub validated: Arc<AtomicBool>,
+}
+
+impl Debug for ValueCacheValue {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ValueCacheValue(val_len: {}, start_ts: {}, version: {}, shard_write_seq: {})",
+            self.value.len(),
+            self.start_ts,
+            self.version,
+            self.shard_write_seq
+        )
+    }
 }
 
 impl ValueCacheValue {
