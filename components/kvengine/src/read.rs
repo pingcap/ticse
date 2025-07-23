@@ -1002,15 +1002,6 @@ impl SnapAccessCore {
 
         let mut mem_data = Vec::with_capacity(U32_SIZE /* format */);
         let (skls, txn_file_refs) = self.get_mem_tables_group_by_type(WRITE_CF, &data_bounds);
-
-        if txn_file_refs.get_txn_file_refs().is_empty() {
-            // For backward compatible.
-            // TODO: remove after all tikv-workers are upgraded.
-            mem_data.put_u32_le(MEM_DATA_FORMAT_V1);
-            self.build_skl_data(outer_ranges, start_ts, skls, &mut mem_data, false);
-            return mem_data;
-        }
-
         mem_data.put_u32_le(MEM_DATA_FORMAT_V2);
         self.build_skl_data(outer_ranges, start_ts, skls, &mut mem_data, true);
         self.build_txn_file_data(txn_file_refs, &mut mem_data);
@@ -1034,8 +1025,10 @@ impl SnapAccessCore {
         let data = self.data.clone();
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
+        // If start_ts is u64::MAX, it means all versions are needed.
+        let all_versions = start_ts == u64::MAX;
         let mut mem_iterator = Iterator {
-            all_versions: false,
+            all_versions,
             reversed: false,
             read_ts: start_ts,
             key,
@@ -1047,20 +1040,40 @@ impl SnapAccessCore {
         };
 
         let mut rows = vec![];
+        // Save mvcc versions of the same key temporarily, and append to rows with
+        // reverse order.
+        let mut mvcc_rows = vec![];
+        let mut last_key = vec![];
         for (range_start, range_end) in ranges {
             mem_iterator.seek(range_start.chunk());
             while mem_iterator.valid() {
-                let key = mem_iterator.key();
-                if key >= range_end.chunk() {
+                let key = mem_iterator.key().to_vec();
+                if key.as_slice() >= range_end.chunk() {
                     break;
                 }
-                rows.push(table::Row {
-                    key: key.to_vec(),
-                    user_meta: UserMeta::from_slice(mem_iterator.user_meta()),
-                    value: mem_iterator.val().to_vec(),
-                });
+                if key != last_key {
+                    for _ in 0..mvcc_rows.len() {
+                        rows.push(mvcc_rows.pop().unwrap());
+                    }
+                    mvcc_rows.clear();
+                    rows.push(table::Row {
+                        key: key.clone(),
+                        user_meta: UserMeta::from_slice(mem_iterator.user_meta()),
+                        value: mem_iterator.val().to_vec(),
+                    });
+                } else {
+                    mvcc_rows.push(table::Row {
+                        key: key.clone(),
+                        user_meta: UserMeta::from_slice(mem_iterator.user_meta()),
+                        value: mem_iterator.val().to_vec(),
+                    });
+                }
                 mem_iterator.next();
+                last_key = key;
             }
+        }
+        for _ in 0..mvcc_rows.len() {
+            rows.push(mvcc_rows.pop().unwrap());
         }
         let mem_size = bincode::serialized_size(&rows)
             .map_err(|e| Error::Other(e))
