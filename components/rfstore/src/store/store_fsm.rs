@@ -39,6 +39,7 @@ use raftstore::{
     },
 };
 use rfengine::{REGION_META_KEY_BYTE, TRUNCATE_ALL_INDEX};
+use kvengine::dfs::Dfs;
 use sst_importer::SstImporter;
 use tikv_util::{
     box_err,
@@ -77,10 +78,12 @@ pub struct RaftBatchSystem {
     peer_receiver: Option<Receiver<(u64, Box<PeerMsg>)>>,
     store_fsm: Option<StoreFsm>,
     join_handles: Vec<JoinHandle<()>>,
+
+    dfs: Arc<dyn Dfs>,
 }
 
 impl RaftBatchSystem {
-    pub fn new(engines: &Engines, conf: &Config) -> Self {
+    pub fn new(engines: &Engines, conf: &Config, dfs: Arc<dyn Dfs>) -> Self {
         let (store_sender, store_receiver) =
             engines.meta_change_channel.lock().unwrap().take().unwrap();
         let (peer_sender, peer_receiver) = tikv_util::mpsc::unbounded();
@@ -91,6 +94,7 @@ impl RaftBatchSystem {
             peer_receiver: Some(peer_receiver),
             store_fsm: Some(StoreFsm::new(store_receiver, conf)),
             join_handles: vec![],
+            dfs,
         }
     }
 
@@ -162,6 +166,7 @@ impl RaftBatchSystem {
             destroying: HashSet::default(),
             engine_total_bytes_written: Arc::new(AtomicU64::new(0)),
             engine_total_keys_written: Arc::new(AtomicU64::new(0)),
+            dfs: self.dfs.clone(),
         };
         let mut region_peers = self.load_peers(&ctx, &mut store_meta)?;
         for peer_fsm in &region_peers {
@@ -572,6 +577,7 @@ pub(crate) struct GlobalContext {
     pub(crate) destroying: HashSet<u64>,
     pub(crate) engine_total_bytes_written: Arc<AtomicU64>,
     pub(crate) engine_total_keys_written: Arc<AtomicU64>,
+    pub(crate) dfs: Arc<dyn Dfs>,
 }
 
 pub(crate) struct RaftContext {

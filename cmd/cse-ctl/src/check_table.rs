@@ -572,6 +572,7 @@ impl BackupReader {
             ia_ctx: IaCtx::Disabled,
             prepare_type: PrepareType::All,
             read_columnar: true,
+            encryption_key_manager: kv.encryption_key_manager.clone(),
         };
         Self {
             ts,

@@ -269,7 +269,7 @@ impl TikvServer {
         let raw_engines = Self::init_raw_engines(
             pd_client.clone(),
             &config,
-            dfs,
+            dfs.clone(),
             io_rate_limiter.clone(),
             store_limiter,
             master_key,
@@ -282,7 +282,7 @@ impl TikvServer {
         let mut rfstore_conf =
             rfstore::store::Config::from_old(&config.raft_store, &config.coprocessor);
         rfstore_conf.enable_inner_key_offset = config.enable_inner_key_offset;
-        let system = rfstore::store::RaftBatchSystem::new(&raw_engines, &rfstore_conf);
+        let system = rfstore::store::RaftBatchSystem::new(&raw_engines, &rfstore_conf, dfs);
         let router = system.router();
 
         let thread_count = config.server.background_thread_count;
@@ -364,6 +364,7 @@ impl TikvServer {
             io_rate_limiter,
             overload_protector,
             flow_controller: Arc::new(flow_controller),
+
         }
     }
 

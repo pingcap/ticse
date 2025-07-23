@@ -17,7 +17,7 @@ use std::{
 };
 
 use bytes::BufMut;
-use cloud_encryption::MasterKey;
+use cloud_encryption::{MasterKey, EncryptionKeyManager};
 use collections::HashSet;
 use crossbeam::channel::RecvTimeoutError;
 use dashmap::{mapref::entry::Entry, DashMap};
@@ -133,6 +133,9 @@ impl Engine {
         let (metas, files_in_blacklist) =
             tikv_util::init_task_local_sync(|| EngineCore::read_meta(meta_iter))?;
         let dfs_load_limiter = DfsLoadLimiter::new(&config);
+
+        let encryption_key_manager = Arc::new(EncryptionKeyManager::new());
+
         let core = EngineCore {
             engine_id: AtomicU64::new(meta_iter.engine_id()),
             shards: DashMap::new(),
@@ -169,6 +172,7 @@ impl Engine {
                 ))
             }),
             master_key,
+            encryption_key_manager,
             txn_chunk_mgr,
             ia_ctx,
             schema_files: Arc::new(DashMap::new()),
@@ -337,6 +341,7 @@ pub struct EngineCore {
     pub(crate) shutting_down: AtomicBool,
     pub(crate) cluster_gc_states: RollingRetriever<Arc<ClusterGcStates>>,
     pub(crate) master_key: MasterKey,
+    pub encryption_key_manager: Arc<EncryptionKeyManager>,
     pub(crate) txn_chunk_mgr: TxnChunkManager,
     pub(crate) ia_ctx: IaCtx,
     pub(crate) files_in_blacklist: Arc<HashSet<u64>>,
@@ -432,7 +437,7 @@ impl EngineCore {
 
     fn new_shard_from_change_set(&self, cs: ChangeSet) -> Shard {
         let engine_id = self.engine_id.load(Ordering::Acquire);
-        let shard = Shard::new_for_ingest(engine_id, &cs, self.opts.clone(), &self.master_key);
+        let shard = Shard::new_for_ingest(engine_id, &cs, self.opts.clone(), &self.master_key, self.encryption_key_manager.clone(), self.fs.get_runtime());
         let data = shard.get_data();
         info!(
             "ingest shard {} mem_table_version {}, inner_key_off {}, change {:?}",
@@ -1024,6 +1029,10 @@ pub fn new_tmp_filename(file_id: u64, tmp_id: u64) -> PathBuf {
 
 pub fn new_blob_filename(file_id: u64) -> PathBuf {
     PathBuf::from(format!("{:016x}.sst", file_id))
+}
+
+pub fn new_encryption_dict_filename(file_id: u64) -> PathBuf {
+    PathBuf::from(format!("{:016x}.dict", file_id))
 }
 
 pub fn new_schema_filename(file_id: u64) -> PathBuf {

@@ -83,6 +83,7 @@ pub(crate) struct Context {
     pub ia_ctx: IaCtx,
     pub read_columnar: bool,
     pub write_sst_manager: WriteSstManager,
+    pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 }
 
 impl Context {
@@ -102,6 +103,7 @@ impl Context {
             ia_ctx: self.ia_ctx.clone(),
             prepare_type: PrepareType::All,
             read_columnar: self.read_columnar,
+            encryption_key_manager: self.encryption_key_manager.clone(),
         }
     }
 }

@@ -1071,6 +1071,7 @@ impl ShardMeta {
                     snap.mut_blob_creates().push(v.to_blob_create(k));
                 }
                 FileType::VectorIndex => {} // already handled in vector_indexes.
+                FileType::EncryptionDict => {}
             }
         }
         cs.set_snapshot(snap);

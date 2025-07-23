@@ -473,6 +473,7 @@ impl EngineCore {
                     let vec_idx_file = cs.vec_index_files.get(&id).unwrap().clone();
                     new_vec_indexes.add_index_file(vec_idx_file);
                 }
+                FileType::EncryptionDict => unreachable!("EncryptionDict not supported"),
             }
         }
         new_l0s.sort_by(|a, b| b.version().cmp(&a.version()));
@@ -647,6 +648,7 @@ impl EngineCore {
             FileType::Columnar => self.local_columnar_file_path(file_id),
             FileType::TxnChunk => panic!("TxnChunk files are managed by TxnChunkManager"),
             FileType::VectorIndex => self.local_vector_index_file_path(file_id),
+            FileType::EncryptionDict => self.local_encryption_dict_file_path(file_id),
         }
     }
 
@@ -669,6 +671,11 @@ impl EngineCore {
     pub(crate) fn local_vector_index_file_path(&self, file_id: u64) -> PathBuf {
         self.opts.local_dir.join(new_vector_index_filename(file_id))
     }
+
+    pub(crate) fn local_encryption_dict_file_path(&self, file_id: u64) -> PathBuf {
+        self.opts.local_dir.join(new_encryption_dict_filename(file_id))
+    }
+    
 
     fn tmp_file_path(&self, file_id: u64) -> PathBuf {
         lazy_static::lazy_static! {

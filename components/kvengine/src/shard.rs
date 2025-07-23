@@ -197,6 +197,8 @@ impl Deref for Shard {
     }
 }
 
+use cloud_encryption::{EncodedDataKey, EncryptionKeyManager};
+
 impl Shard {
     pub fn new(
         engine_id: u64,
@@ -206,9 +208,19 @@ impl Shard {
         inner_key_off: usize,
         opt: Arc<Options>,
         master_key: &MasterKey,
+        encryption_key_manager: Arc<EncryptionKeyManager>,
+        rt: &tokio::runtime::Runtime,
     ) -> Self {
         let encryption_key = get_shard_property(ENCRYPTION_KEY, props)
-            .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+            .map(|v| {
+                if let Ok(k) = EncodedDataKey::decode(&v) {
+                    let master_key = encryption_key_manager.get_or_decrypt_master_key(&k, rt).unwrap();
+                    return master_key.decrypt_encryption_key(&k.encrypted_data_key).unwrap();
+                }
+                master_key.decrypt_encryption_key(&v).unwrap()
+            });
+               
+
         let limiter = RegionLimiter::new((&opt.flow_control).into());
         let shard = Self {
             engine_id,
@@ -271,6 +283,8 @@ impl Shard {
         cs: &pb::ChangeSet,
         opt: Arc<Options>,
         master_key: &MasterKey,
+        encryption_key_manager: Arc<EncryptionKeyManager>,
+        rt: &tokio::runtime::Runtime,
     ) -> Self {
         let snap = cs.get_snapshot();
         let range = ShardRange::from_snap(snap);
@@ -283,6 +297,8 @@ impl Shard {
             inner_key_off,
             opt,
             master_key,
+            encryption_key_manager,
+            rt,
         );
         if !cs.has_parent() {
             store_bool(&shard.initial_flushed, true);
@@ -462,7 +478,7 @@ impl Shard {
         let mut opts = Options::default();
         opts.read_columnar = ctx.read_columnar;
 
-        let mut shard = Shard::new_for_ingest(0, &cs, Arc::new(opts), &ctx.master_key);
+        let mut shard = Shard::new_for_ingest(0, &cs, Arc::new(opts), &ctx.master_key, ctx.encryption_key_manager.clone(), runtime);
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_mem_tbls(mem_tbls);
         create_snapshot_tables(

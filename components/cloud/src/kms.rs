@@ -79,6 +79,10 @@ impl PlainKey {
         // TODO: crypter.rs in encryption performs additional validation
         Ok(Self(key))
     }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 // Don't expose the key in a debug print

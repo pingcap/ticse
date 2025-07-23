@@ -7,11 +7,13 @@ use std::{
     fmt::{self, Display, Formatter, Write},
     mem,
     sync::{atomic::Ordering, Arc},
-    time::{Duration, Instant},
+    time::{Duration, Instant}, io,
 };
 
+use farmhash::fingerprint64;
 use api_version::{api_v2::is_whole_keyspace_range, ApiV2};
-use cloud_encryption::MasterKey;
+use cloud::KmsProvider;
+use cloud_encryption::{EncodedDataKey, MasterKey, CmekInfo};
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::{CfNamesExt, MiscExt};
 #[cfg(feature = "failpoints")]
@@ -468,14 +470,15 @@ impl PdRunner {
         callback: Callback,
         task: String,
         remote: Remote<yatp::task::future::TaskCell>,
-        master_key: MasterKey,
+        _: MasterKey,
+        dfs: Arc<dyn kvengine::dfs::Dfs>,
     ) {
         if split_keys.is_empty() {
             info!("empty split key, skip ask batch split";
                 "region" => tag);
             return;
         }
-        let mut encryption_keys = vec![];
+        let mut encryption_cfgs = vec![];
         for i in 0..=split_keys.len() {
             let raw_start = if i == 0 {
                 raw_start_key(&region)
@@ -493,6 +496,12 @@ impl PdRunner {
             };
             if is_whole_keyspace_range(&raw_start, &raw_end) {
                 let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&raw_start).unwrap_or_default();
+                info!("keyspace split is happening";
+                    "region tag" => tag,
+                    "keyspace_id" => keyspace_id,
+                    "raw_start" => ?raw_start,
+                    "raw_end" => ?raw_end,
+                );
                 match pd_client.get_keyspace_encryption(keyspace_id) {
                     Err(e) if pd_client::grpc_error_is_unimplemented(&e) => {
                         warn!(
@@ -511,45 +520,34 @@ impl PdRunner {
                     }
                     Ok(cfg) => {
                         if cfg.enabled {
-                            let encryption_key = master_key.generate_encryption_key().export();
-                            info!(
-                                "keyspace generate encryption key";
-                                "keyspace_id" => keyspace_id,
-                                "encryption_key" => ?encryption_key,
-                            );
-                            encryption_keys.push((keyspace_id, encryption_key));
+                            let vendor = cfg.vendor.clone().unwrap_or_default();
+                            let key_id = cfg.key_id.clone().unwrap_or_default();
+                            if vendor.is_empty() || key_id.is_empty() {
+                                warn!(
+                                    "invalid CMEK config, skip split!";
+                                    "keyspace_id" => keyspace_id,
+                                    "vendor" => vendor,
+                                    "key_id" => key_id,
+                                );
+                                return;
+                            }
+                            encryption_cfgs.push((keyspace_id, cfg));
                         }
                     }
                 }
             }
         }
+
         let resp = pd_client.ask_batch_split(region.clone(), split_keys.len());
         let f = async move {
+            let mut encryption_keys = vec![];
+            let ids;
             match resp.await {
                 Ok(mut resp) => {
-                    info!(
-                        "try to batch split region";
-                        "region" => tag,
-                        "new_region_ids" => ?resp.get_ids(),
-                        "region" => ?region,
-                        "task" => task,
-                    );
-
-                    let admin_req = new_batch_split_region_request(
-                        split_keys,
-                        resp.take_ids().into(),
-                        right_derive,
-                    );
-                    let region_id = region.get_id();
-                    let epoch = region.take_region_epoch();
-                    let mut req = new_admin_command(region_id, epoch, peer, admin_req);
-                    if !encryption_keys.is_empty() {
-                        let header = req.mut_header();
-                        header.set_flag_data(encode_split_flag_encryption_keys(encryption_keys));
-                    }
-                    router.send_command(req, callback);
+                    ids = resp.take_ids().into();
                 }
                 Err(e) => {
+                    ids = vec![];
                     warn!(
                         "ask batch split failed";
                         "region" => tag,
@@ -557,6 +555,108 @@ impl PdRunner {
                     );
                 }
             }
+
+            if encryption_cfgs.len() > 0 {
+                for (keyspace_id, cfg) in encryption_cfgs {
+                    let cmek = CmekInfo {
+                        key_id: cfg.key_id.unwrap().clone(),
+                        vendor: cfg.vendor.unwrap().clone(),
+                        endpoint: cfg.endpoint.clone(),
+                        region: cfg.region.clone(),
+                    };
+
+                    match cmek.generate_master_key().await {
+                        Ok((master_key, encrypted_master_key)) => {
+                            info!(
+                                "generate master key for keyspace";
+                                "keyspace_id" => keyspace_id,
+                                "encrypted_master_key" => ?encrypted_master_key,
+                            );
+
+                            let data_key = master_key.generate_encryption_key();
+                            let encrypted_data_key = data_key.export();
+                            encryption_keys.push(
+                                EncodedDataKey {
+                                    keyspace_id,
+                                    file_id: 0,
+                                    kms_vendor: cmek.vendor,
+                                    kms_region: cmek.region,
+                                    kms_endpoint: cmek.endpoint,
+                                    cmek_id: cmek.key_id,
+                                    encrypted_master_key: encrypted_master_key.into_inner(),
+                                    encrypted_data_key,
+                                },
+                            );
+                        }
+                        Err(e) => {
+                            warn!("failed to generate master key"; "keyspace_id" => keyspace_id, "err" => ?e);
+                            return;
+                        }
+                    }
+                }
+
+                let count = encryption_keys.len();
+                match pd_client.batch_get_tso(count as u32).await {
+                    Ok(tso) => {
+                        let first_id = tso.into_inner() - count as u64 + 1;
+                        for (i, key) in encryption_keys.iter_mut().enumerate() {
+                            key.file_id = first_id + i as u64;
+                        }
+                    }
+                    Err(e) => {
+                        warn!("failed to get tso for encryption keys"; "err" => ?e);
+                        return;
+                    }
+                }
+                
+                let rt = dfs.get_runtime();
+                for key in &encryption_keys {
+                    let mut opts = kvengine::dfs::Options::default();
+                    opts.file_type = kvengine::dfs::FileType::EncryptionDict;
+                    let file_id = key.file_id;
+                    let dfs_inner = dfs.clone();
+                    let res = rt.spawn(async move {
+                        dfs_inner.create(file_id, "clever huh?".into(), opts).await
+                    });
+                    
+                    match res.await {
+                        Ok(Ok(())) => info!(
+                            "Successfully created file in S3";
+                            "file_id" => key.file_id,
+                            "file_key" => file_key(key.file_id),
+                        ),
+                        Ok(Err(e)) => {
+                            warn!("Failed to create file in S3"; "err" => ?e);
+                            return;
+                        },
+                        Err(e) => {
+                            warn!("Tokio join error during S3 create"; "err" => ?e);
+                            return;
+                        }
+                    }
+                }
+            }
+            
+            info!(
+                "try to batch split region";
+                "region" => tag,
+                "new_region_ids" => ?ids,
+                "region" => ?region,
+                "task" => task,
+            );
+            let admin_req = new_batch_split_region_request(
+                split_keys,
+                ids,
+                right_derive,
+            );
+            let region_id = region.get_id();
+            let epoch = region.take_region_epoch();
+            let mut req = new_admin_command(region_id, epoch, peer, admin_req);
+            if !encryption_keys.is_empty() {
+                let header = req.mut_header();
+                header.set_flag_data(encode_split_flag_encryption_keys(encryption_keys));
+            }
+            router.send_command(req, callback);
         };
         remote.spawn(f);
     }
@@ -1467,6 +1567,7 @@ impl Runnable for PdRunner {
                 String::from("batch_split"),
                 self.remote.clone(),
                 self.kv.get_master_key(),
+                self.kv.fs.clone(),
             ),
 
             PdTask::Heartbeat(hb_task) => {
@@ -1744,4 +1845,9 @@ fn collect_report_read_peer_stats(
 
 fn get_read_query_num(stat: &pdpb::QueryStats) -> u64 {
     stat.get_get() + stat.get_coprocessor() + stat.get_scan()
+}
+
+pub fn file_key(file_id: u64) -> String {
+    let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
+    format!("tikv/encryption/{:02x}/{:016x}.dict", idx, file_id)
 }

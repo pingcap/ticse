@@ -13,7 +13,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::{Buf, BufMut};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncodedDataKey};
 use futures::executor::block_on;
 use futures_util::compat::Future01CompatExt;
 use kvproto::{metapb, raft_cmdpb::RaftCmdRequest};
@@ -30,7 +30,7 @@ use tikv_util::{
 };
 
 use crate::{
-    store::{ProposalContext, StoreMsg, SPLIT_FLAG_ENCRYPTION_KEYS},
+    store::{ProposalContext, StoreMsg, SPLIT_FLAG_ENCRYPTION_KEYS_CMEK},
     Error, RaftRouter, Result,
 };
 
@@ -324,29 +324,29 @@ pub fn region_has_peer(region: &metapb::Region, peer_id: u64) -> bool {
     region.get_peers().iter().any(|p| p.id == peer_id)
 }
 
-pub(crate) fn encode_split_flag_encryption_keys(encryption_keys: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
+pub(crate) fn encode_split_flag_encryption_keys(encryption_keys: Vec<EncodedDataKey>) -> Vec<u8> {
     let mut buf = vec![];
-    buf.put_u64(SPLIT_FLAG_ENCRYPTION_KEYS);
+    buf.put_u64(SPLIT_FLAG_ENCRYPTION_KEYS_CMEK);
     buf.put_u32(encryption_keys.len() as u32);
-    for (keyspace_id, key) in encryption_keys {
-        buf.put_u32(keyspace_id);
-        buf.put_u32(key.len() as u32);
-        buf.extend_from_slice(&key);
+    for k in encryption_keys {
+        let encoded = k.encode();
+        buf.put_u32(encoded.len() as u32);
+        buf.extend_from_slice(&encoded);
     }
     buf
 }
 
-pub(crate) fn decode_split_flag_encryption_keys(mut flag_data: &[u8]) -> HashMap<u32, Vec<u8>> {
+pub(crate) fn decode_split_flag_encryption_keys(mut buf: &[u8]) -> HashMap<u32, EncodedDataKey> {
     let mut keyspace_encryption_keys = HashMap::new();
-    let flag = flag_data.get_u64();
-    assert_eq!(flag, SPLIT_FLAG_ENCRYPTION_KEYS);
-    let mut num_keys = flag_data.get_u32();
+    let flag = buf.get_u64();
+    assert_eq!(flag, SPLIT_FLAG_ENCRYPTION_KEYS_CMEK);
+    let mut num_keys = buf.get_u32();
     while num_keys > 0 {
-        let keyspace_id = flag_data.get_u32();
-        let key_len = flag_data.get_u32();
-        let key = &flag_data[..key_len as usize];
-        keyspace_encryption_keys.insert(keyspace_id, key.to_vec());
-        flag_data = &flag_data[key_len as usize..];
+        let key_len = buf.get_u32() as usize;
+        let key_bytes = &buf[..key_len];
+        let key = EncodedDataKey::decode(key_bytes).unwrap();
+        keyspace_encryption_keys.insert(key.keyspace_id, key);
+        buf = &buf[key_len..];
         num_keys -= 1;
     }
     keyspace_encryption_keys
