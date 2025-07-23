@@ -2191,8 +2191,14 @@ mod tests {
 
     fn mem_table_op_strategy() -> impl Strategy<Value = MemTableOp> {
         prop_oneof![
-            (prop::collection::vec(1..MAX_I, 0..=20usize), any::<bool>())
-                .prop_map(|(batch, switch)| MemTableOp::WriteBatch(batch, switch)),
+            (
+                prop::collection::vec(1..MAX_I, 0..=20usize),
+                any::<bool>(),
+                0..5usize,
+            )
+                .prop_map(|(batch, switch, mvcc_count)| MemTableOp::WriteBatch(
+                    batch, switch, mvcc_count
+                )),
             (prop::collection::vec(1..MAX_I, 0..=20usize), any::<bool>())
                 .prop_map(|(batch, switch)| MemTableOp::WriteTxnFile(batch, switch)),
         ]
@@ -2323,7 +2329,11 @@ mod tests {
 
     #[derive(Debug, Clone)]
     enum MemTableOp {
-        WriteBatch(Vec<usize>, bool /* switch */),
+        WriteBatch(
+            Vec<usize>,
+            bool,  // switch
+            usize, // mvcc version count
+        ),
         WriteTxnFile(Vec<usize>, bool /* switch */),
     }
 
@@ -2382,7 +2392,7 @@ mod tests {
             let user_meta = UserMeta::new(start_ts, commit_ts);
 
             match op {
-                MemTableOp::WriteBatch(is, switch) => {
+                MemTableOp::WriteBatch(is, switch, mvcc_count) => {
                     for i in is {
                         let key = kb.i_to_inner_key(i);
                         let val = kb.i_to_val(start_ts as usize + i);
@@ -2393,7 +2403,22 @@ mod tests {
                             commit_ts,
                             val.as_bytes(),
                         );
-                        ref_store.put(key, val);
+                        ref_store.put(key.clone(), val.clone());
+                        let mut start_ts = start_ts;
+                        let mut commit_ts = commit_ts;
+                        for _ in 0..mvcc_count {
+                            start_ts += 1;
+                            commit_ts += 1;
+                            let user_meta = UserMeta::new(start_ts, commit_ts);
+                            wb.put(
+                                key.as_ref(),
+                                0,
+                                &user_meta.to_array(),
+                                commit_ts,
+                                val.as_bytes(),
+                            );
+                            ref_store.put(key.clone(), val.clone());
+                        }
                     }
                     let mem_tbl = mem_tbls[0].get_cf(WRITE_CF);
                     mem_tbl.put_batch(&mut wb, None, WRITE_CF);
