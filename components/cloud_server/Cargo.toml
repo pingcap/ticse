@@ -123,3 +123,7 @@ yatp = { git = "https://github.com/tikv/yatp.git", branch = "master" }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"
+
+[dev-dependencies]
+rstest = "0.18"
+test_util = { workspace = true }

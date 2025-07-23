@@ -489,11 +489,13 @@ impl TikvServer {
         std::fs::create_dir_all(&search_base)
             .unwrap_or_else(|_| panic!("create {} failed", search_base.display()));
 
+        let mut found = false;
         for entry in fs::read_dir(&search_base).unwrap().flatten() {
             if !entry.file_type().unwrap().is_file() {
                 continue;
             }
             let file_path = entry.path();
+            info!("file_path: {}", file_path.display());
             let file_name = file_path.file_name().unwrap().to_str().unwrap();
             if let Ok(addr) = file_name.replace('_', ":").parse::<SocketAddr>() {
                 let ip = addr.ip();
@@ -501,14 +503,18 @@ impl TikvServer {
                 if cur_port == port
                     && (cur_ip == ip || cur_ip.is_unspecified() || ip.is_unspecified())
                 {
-                    let _ = try_lock_conflict_addr(file_path);
+                    let f = try_lock_conflict_addr(file_path);
+                    self.lock_files.push(f);
+                    found = true;
                 }
             }
         }
 
-        let cur_path = search_base.join(cur_addr.to_string().replace(':', "_"));
-        let cur_file = try_lock_conflict_addr(cur_path);
-        self.lock_files.push(cur_file);
+        if !found {
+            let cur_path = search_base.join(cur_addr.to_string().replace(':', "_"));
+            let cur_file = try_lock_conflict_addr(cur_path);
+            self.lock_files.push(cur_file);
+        }
     }
 
     fn init_fs(&mut self) {
@@ -963,6 +969,10 @@ impl TikvServer {
         self.overload_protector.stop();
         self.background_worker.stop();
         self.raw_engines.kv.close();
+
+        for f in self.lock_files {
+            let _ = f.unlock();
+        }
     }
 
     pub fn get_kv_engine(&self) -> kvengine::Engine {
@@ -1612,5 +1622,39 @@ impl Stop for RefCell<Option<tokio::runtime::Runtime>> {
             .take()
             .unwrap()
             .shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use super::*;
+
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    fn test_check_conflict_addr(#[case] specified_ip: bool) {
+        let tmp_dir = tempfile::tempdir_in(".").unwrap();
+
+        let mut conf0 = TikvConfig::default();
+        conf0.log.file.filename = tmp_dir.path().join("tikv0.log").to_str().unwrap().to_string();
+        conf0.storage.data_dir = tmp_dir.path().join("svr0").to_str().unwrap().to_string();
+        conf0.server.addr = "127.0.0.1:40160".to_string();
+
+        let mut svr0 = TikvServer::new(conf0);
+        svr0.check_conflict_addr();
+
+        let mut conf = TikvConfig::default();
+        conf.log.file.filename = tmp_dir.path().join("tikv.log").to_str().unwrap().to_string();
+        conf.storage.data_dir = tmp_dir.path().join("svr").to_str().unwrap().to_string();
+        conf.server.addr = if specified_ip {
+            "127.0.0.1:40160".to_string()
+        } else {
+            "0.0.0.0:40160".to_string()
+        };
+        let mut svr = TikvServer::new(conf);
+        svr.check_conflict_addr();
+
+        // panic!("panic");
     }
 }
