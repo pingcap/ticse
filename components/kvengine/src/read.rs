@@ -2070,7 +2070,7 @@ mod tests {
         apply::create_snapshot_tables,
         context::{new_meta_file_cache, IaCtx, PrepareType, SnapCtx},
         dfs::{self, Dfs, InMemFs},
-        read::MEM_DATA_FORMAT_V1,
+        read::MEM_DATA_FORMAT_V2,
         shard::ShardDataBuilder,
         table::{
             self,
@@ -2248,7 +2248,6 @@ mod tests {
             let master_key = MasterKey::new(&[1u8; 32]);
             let enc_key = enable_enc.then(||master_key.generate_encryption_key());
 
-            let has_txn_file = ops.iter().any(|op| matches!(op, MemTableOp::WriteTxnFile(is, _) if !is.is_empty()));
             let (mem_tbls, ref_store) = make_mem_tables(ops, &kb, dfs.clone(), enc_key.as_ref());
             verify_mem_tables(&mem_tbls, &ref_store, &[(kb.i_to_inner_key(0).as_ref(), kb.i_to_inner_key(MAX_I).as_ref())])?;
 
@@ -2290,10 +2289,8 @@ mod tests {
 
                 snap_access.build_mem_data(&outer_ranges, u64::MAX)
             };
-            if !has_txn_file {
-                let format_ver = mem_bin.as_slice().get_u32_le();
-                prop_assert_eq!(format_ver, MEM_DATA_FORMAT_V1);
-            }
+            let format_ver = mem_bin.as_slice().get_u32_le();
+            prop_assert_eq!(format_ver, MEM_DATA_FORMAT_V2);
 
             // Deserialize
             let snap_ctx = SnapCtx {
