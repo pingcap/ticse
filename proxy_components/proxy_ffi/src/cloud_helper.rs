@@ -452,7 +452,6 @@ impl CloudHelper {
                 shard_id,
                 shard_ver,
                 table_id,
-                start_ts,
                 &ranges_clone,
                 &master_key_clone.unwrap(),
             )
@@ -529,7 +528,6 @@ async fn request_snapshot_from_leader(
     shard_id: u64,
     shard_ver: u64,
     table_id: i64,
-    start_ts: u64,
     key_ranges: &[tipb::KeyRange],
     master_key: &MasterKey,
 ) -> Result<SnapAccess, Error> {
@@ -579,7 +577,7 @@ async fn request_snapshot_from_leader(
             "{}/kvengine/snapshot/{}?start_ts={}&shard_ver={}&start_key={}&end_key={}",
             store.as_ref().unwrap().status_address,
             shard_id,
-            start_ts,
+            u64::MAX, // use u64::MAX to avoid snapshot cache data loss
             shard_ver,
             start_key,
             end_key
