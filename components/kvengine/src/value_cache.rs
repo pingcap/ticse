@@ -74,7 +74,7 @@ impl ValueCache {
         }
         if !val.is_valid(
             snap_access.get_write_sequence(),
-            snap_access.get_txn_file_sequence(),
+            snap_access.get_cache_invalidate_sequence(),
         ) {
             return None;
         }
@@ -206,11 +206,11 @@ impl ValueCacheValue {
         }
     }
 
-    pub fn is_valid(&self, shard_seq: u64, shard_txn_file_seq: u64) -> bool {
+    pub fn is_valid(&self, shard_seq: u64, cache_invalidate_seq: u64) -> bool {
         if self.shard_write_seq == shard_seq {
             return true;
         }
-        if self.shard_write_seq < shard_txn_file_seq {
+        if self.shard_write_seq < cache_invalidate_seq {
             return false;
         }
         self.validated.load(std::sync::atomic::Ordering::Relaxed)

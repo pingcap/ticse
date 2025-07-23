@@ -109,7 +109,7 @@ pub struct Shard {
     // write_sequence is the raft log index of the applied write batch.
     pub(crate) write_sequence: AtomicU64,
 
-    // cache_invalidate_sequence is sequence that invalidate all the previous cache.
+    // cache_invalidate_sequence is sequence that invalidates all the previous cached values.
     pub(crate) cache_invalidate_sequence: AtomicU64,
 
     // snap_version is the latest L0 table's version, equals to:
@@ -891,7 +891,7 @@ impl Shard {
         self.write_sequence.load(Ordering::Acquire)
     }
 
-    pub fn get_txn_file_sequence(&self) -> u64 {
+    pub fn get_cache_invalidate_sequence(&self) -> u64 {
         self.cache_invalidate_sequence.load(Ordering::Acquire)
     }
 

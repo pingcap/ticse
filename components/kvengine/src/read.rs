@@ -356,12 +356,12 @@ impl SnapAccessCore {
         let base_version = shard.get_base_version();
         let meta_seq = shard.get_meta_sequence();
         let write_sequence = shard.get_write_sequence();
-        let txn_file_sequence = shard.get_txn_file_sequence();
+        let cache_invalidate_sequence = shard.get_cache_invalidate_sequence();
         let is_sync = data.is_sync();
         Self {
             tag: shard.tag(),
             write_sequence,
-            cache_invalidate_sequence: txn_file_sequence,
+            cache_invalidate_sequence,
             meta_seq,
             base_version,
             managed_ts: 0,
@@ -773,7 +773,7 @@ impl SnapAccessCore {
         self.write_sequence
     }
 
-    pub fn get_txn_file_sequence(&self) -> u64 {
+    pub fn get_cache_invalidate_sequence(&self) -> u64 {
         self.cache_invalidate_sequence
     }
 
@@ -1781,10 +1781,8 @@ impl SnapAccessCore {
     }
 
     pub(crate) fn validate_cached_value(&self, task: &ValidationTask, value_cache: &ValueCache) {
-        let key = hex::encode(&task.key.inner_key);
         if self.get_write_sequence() == task.write_seq {
             task.validated.store(true, Ordering::Relaxed);
-            info!("validate {} by seq", key);
             return;
         }
         let target_version = task.write_seq + self.base_version;
@@ -1794,8 +1792,6 @@ impl SnapAccessCore {
             let mem_tbl_version = mem_tbl.get_version();
             if mem_tbl_version > 0 && mem_tbl_version < target_version {
                 task.validated.store(true, Ordering::Relaxed);
-                let key = hex::encode(&task.key.inner_key);
-                info!("validate {} by mem", key);
                 return;
             }
             let skl = mem_tbl.get_cf(WRITE_CF);
@@ -1813,12 +1809,9 @@ impl SnapAccessCore {
             .unwrap_or_default();
         if latest_l0_version > 0 && latest_l0_version < target_version {
             task.validated.store(true, Ordering::Relaxed);
-            info!("validate key {} by l0 version", key);
         } else {
             // We don't want to access L0 tables to validate it, so just remove it.
-            if value_cache.remove(&task.key) {
-                info!("validation task removed key {}", key);
-            }
+            value_cache.remove(&task.key);
         }
     }
 
