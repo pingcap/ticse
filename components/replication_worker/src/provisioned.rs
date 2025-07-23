@@ -314,7 +314,7 @@ pub mod local_provider {
                         match tidb_ctl.get::<TidbHealth>("health").await {
                             Ok(health) if health.status == "up" => Ok(()),
                             Ok(_) => Err("TiDB is not healthy".into()),
-                            Err(e) => Err(format!("failed to get TiDB health: {}", e).into()),
+                            Err(e) => Err(format!("failed to get TiDB health: {:?}", e)),
                         }
                     })
                 },
