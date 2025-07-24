@@ -126,4 +126,3 @@ signal-hook = "0.3"
 
 [dev-dependencies]
 rstest = "0.18"
-test_util = { workspace = true }

@@ -481,6 +481,13 @@ impl TikvServer {
             .addr
             .parse()
             .expect("failed to parse into a socket address");
+        self.lock_files
+            .extend(Self::check_conflict_addr_impl(cur_addr))
+    }
+
+    #[must_use]
+    fn check_conflict_addr_impl(cur_addr: SocketAddr) -> Vec<File> {
+        let mut lock_files = vec![];
         let cur_ip = cur_addr.ip();
         let cur_port = cur_addr.port();
         let lock_dir = get_lock_dir();
@@ -504,7 +511,7 @@ impl TikvServer {
                     && (cur_ip == ip || cur_ip.is_unspecified() || ip.is_unspecified())
                 {
                     let f = try_lock_conflict_addr(file_path);
-                    self.lock_files.push(f);
+                    lock_files.push(f);
                     found = true;
                 }
             }
@@ -513,8 +520,10 @@ impl TikvServer {
         if !found {
             let cur_path = search_base.join(cur_addr.to_string().replace(':', "_"));
             let cur_file = try_lock_conflict_addr(cur_path);
-            self.lock_files.push(cur_file);
+            lock_files.push(cur_file);
         }
+
+        lock_files
     }
 
     fn init_fs(&mut self) {
@@ -1628,33 +1637,19 @@ impl Stop for RefCell<Option<tokio::runtime::Runtime>> {
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
-    use super::*;
+
+    use super::TikvServer;
 
     #[rstest]
-    #[case(false)]
-    #[case(true)]
-    fn test_check_conflict_addr(#[case] specified_ip: bool) {
-        let tmp_dir = tempfile::tempdir_in(".").unwrap();
-
-        let mut conf0 = TikvConfig::default();
-        conf0.log.file.filename = tmp_dir.path().join("tikv0.log").to_str().unwrap().to_string();
-        conf0.storage.data_dir = tmp_dir.path().join("svr0").to_str().unwrap().to_string();
-        conf0.server.addr = "127.0.0.1:40160".to_string();
-
-        let mut svr0 = TikvServer::new(conf0);
-        svr0.check_conflict_addr();
-
-        let mut conf = TikvConfig::default();
-        conf.log.file.filename = tmp_dir.path().join("tikv.log").to_str().unwrap().to_string();
-        conf.storage.data_dir = tmp_dir.path().join("svr").to_str().unwrap().to_string();
-        conf.server.addr = if specified_ip {
-            "127.0.0.1:40160".to_string()
-        } else {
-            "0.0.0.0:40160".to_string()
-        };
-        let mut svr = TikvServer::new(conf);
-        svr.check_conflict_addr();
-
-        // panic!("panic");
+    #[case("10.0.0.1:40160", "10.0.0.1:40161")]
+    #[should_panic]
+    #[case("10.0.0.1:40160", "10.0.0.1:40160")]
+    #[should_panic]
+    #[case("10.0.0.1:40160", "0.0.0.0:40161")]
+    #[should_panic]
+    #[case("0.0.0.0:40160", "10.0.0.1:40161")]
+    fn test_check_conflict_addr(#[case] addr0: &str, #[case] addr1: &str) {
+        let _locks0 = TikvServer::check_conflict_addr_impl(addr0.parse().unwrap());
+        let _ = TikvServer::check_conflict_addr_impl(addr1.parse().unwrap());
     }
 }
