@@ -95,7 +95,6 @@ impl TxnFileCommand {
         txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
         txn_file_ref.set_start_ts(req.start_ts.into_inner());
         txn_file_ref.set_chunk_ids(req.txn_file_chunks.clone());
-        // Prepend keyspace to generate TxnFileRef the same as txn chunk files.
         txn_file_ref.set_inner_lower_bound(snap.get_inner_start().to_vec());
         txn_file_ref.set_inner_upper_bound(snap.get_inner_end().to_vec());
         txn_file_ref
