@@ -502,7 +502,6 @@ impl TikvServer {
                 continue;
             }
             let file_path = entry.path();
-            info!("file_path: {}", file_path.display());
             let file_name = file_path.file_name().unwrap().to_str().unwrap();
             if let Ok(addr) = file_name.replace('_', ":").parse::<SocketAddr>() {
                 let ip = addr.ip();
