@@ -255,21 +255,22 @@ impl SnapAccess {
 
         let mut txn_file_refs = TxnFileRefs::default();
         box_try!(txn_file_refs.merge_from_bytes(msg_data));
-
-        let worker_pool = txn_chunk_manager.worker_pool().clone();
-        let txn_chunk_manager = txn_chunk_manager.clone();
-        let txn_files = worker_pool
-            .spawn_blocking(move || {
-                txn_chunk_manager.load_txn_files_from_refs(
-                    shard_id,
-                    shard_ver,
-                    txn_file_refs.get_txn_file_refs(),
-                    encryption_key,
-                )
-            })
-            .await
-            .unwrap()?;
-        mem_tbl = mem_tbl.add_write_cf_txn_files(&txn_files);
+        if !txn_file_refs.get_txn_file_refs().is_empty() {
+            let worker_pool = txn_chunk_manager.worker_pool().clone();
+            let txn_chunk_manager = txn_chunk_manager.clone();
+            let txn_files = worker_pool
+                .spawn_blocking(move || {
+                    txn_chunk_manager.load_txn_files_from_refs(
+                        shard_id,
+                        shard_ver,
+                        txn_file_refs.get_txn_file_refs(),
+                        encryption_key,
+                    )
+                })
+                .await
+                .unwrap()?;
+            mem_tbl = mem_tbl.add_write_cf_txn_files(&txn_files);
+        }
 
         debug_assert!(
             mem_data.is_empty(),
