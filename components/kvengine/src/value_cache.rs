@@ -158,10 +158,8 @@ impl Debug for ValueCacheKey {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "ValueCacheKey(shard_ver: {}, keyspace_id: {}, inner_key: {})",
-            self.shard_ver,
-            self.keyspace_id,
-            hex::encode(self.inner_key.as_ref().deref())
+            "ValueCacheKey(shard_ver: {}, keyspace_id: {}, inner_key: {:?})",
+            self.shard_ver, self.keyspace_id, self.inner_key,
         )
     }
 }
