@@ -1650,10 +1650,12 @@ impl Engine {
     ) -> Option<Result<pb::ChangeSet>> {
         let tag = shard.tag();
         let data = shard.get_data();
-        if data.col_levels.unconverted_l0s.is_empty() || data.columnar_table_ids.is_empty() {
+        if data.col_levels.unconverted_l0s.is_empty() {
             info!("{} no unconverted l0s to convert to columnar", tag);
             return None;
         }
+        debug_assert!(!data.columnar_table_ids.is_empty());
+
         let schema_file = shard.get_schema_file()?;
         let mut req = self.new_compact_request_with_shard(shard);
         let mut source_row_tables = vec![];
