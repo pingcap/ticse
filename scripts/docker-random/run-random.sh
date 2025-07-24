@@ -31,7 +31,7 @@ COLUMNAR_WORKLOAD=0
 RESTART_TSO_SVC=1
 IA_TABLE_RATIO=0.5
 ASYNC_COMMIT_RATIO=0.1
-TXN_CHECK_BACKUP_TS=0
+TXN_CHECK_BACKUP_TS=1
 OSS_CHAOS_RATIO=0.2
 
 UPGRADE_TEST_DURATION="60s"
@@ -101,8 +101,8 @@ while [ $# -gt 0 ]; do
         ASYNC_COMMIT_RATIO="$2"
         shift
         ;;
-    --txn-check-backup-ts)
-        TXN_CHECK_BACKUP_TS=1
+    --no-check-backup-ts)
+        TXN_CHECK_BACKUP_TS=0
         ;;
     --oss-chaos-ratio)
         OSS_CHAOS_RATIO="$2"
@@ -184,9 +184,10 @@ for i in $(seq -w 1 100000); do
     mkdir -p "$CLUSTER_LOGS"
     # Random test get logs file path from env variable "LOG_FILE"
     export LOG_FILE="$CLUSTER_LOGS"/tikv.log
+    export TEST_ID="$i"
     /random/random-bin test_random_"$TESTNAME" --nocapture >"$LOG" 2>&1 || true
 
-    if [ "$TESTNAME" = "with_tidb" ] || [ "$TESTNAME" = "upgrade" ]; then
+    if [[ "$TESTNAME" =~ ^with_tidb|upgrade|replication$ ]]; then
         pkill -9 -f "/tidb-server" || true
         pkill -9 -f "/pd-server" || true
         pkill -9 -f "/tikv-server" || true
@@ -194,6 +195,7 @@ for i in $(seq -w 1 100000); do
         pkill -9 -f "/tiflash/tiflash" || true
         pkill -9 -f "/go-tpc" || true
         pkill -9 -f "minio" || true
+        pkill -9 -f "/cdc" || true
     fi
 
     sync -d "$LOG"
@@ -210,6 +212,10 @@ for i in $(seq -w 1 100000); do
         if compgen -G "$TMPDIR/tc*" >/dev/null; then
             chmod +r "$TMPDIR"/tc*/*.log
             cp "$TMPDIR"/tc*/*.log "$TMPDIR"/tc*/*.toml "$CLUSTER_LOGS" || true
+        fi
+        if compgen -G "$TMPDIR/rep*" >/dev/null; then
+            chmod +r "$TMPDIR"/rep*/*.log
+            cp "$TMPDIR"/rep*/*.log "$TMPDIR"/rep*/*.toml "$CLUSTER_LOGS" || true
         fi
 
         mv "$LOG" "$LOG_PATH"/error-logs/
