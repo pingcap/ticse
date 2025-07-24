@@ -6,6 +6,7 @@ use std::{
     future::Future,
     ops::{Deref, DerefMut},
     sync::Arc,
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -317,7 +318,7 @@ impl S3FsCore {
         if *retry_cnt < self.opts.max_retry_count {
             *retry_cnt += 1;
             let retry_sleep = 2u32.pow(*retry_cnt) * self.opts.retry_sleep_interval.0;
-            tokio::time::sleep(retry_sleep).await;
+            self.safe_sleep(retry_sleep).await;
             true
         } else {
             error!(
@@ -387,7 +388,7 @@ impl S3FsCore {
             } else if self.is_err_retryable(&err) && retry_cnt < self.opts.max_retry_count {
                 retry_cnt += 1;
                 let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
-                tokio::time::sleep(retry_sleep).await;
+                self.safe_sleep(retry_sleep).await;
                 continue;
             }
             error!(
@@ -438,7 +439,7 @@ impl S3FsCore {
             } else if self.is_err_retryable(&err) && retry_cnt < self.opts.max_retry_count {
                 retry_cnt += 1;
                 let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
-                tokio::time::sleep(retry_sleep).await;
+                self.safe_sleep(retry_sleep).await;
                 continue;
             }
             error!(
@@ -482,7 +483,7 @@ impl S3FsCore {
                     "Get file {} tagging fail {:?}, retry_cnt {}, retry after {:?}",
                     file_key, err, retry_cnt, retry_sleep
                 );
-                tokio::time::sleep(retry_sleep).await;
+                self.safe_sleep(retry_sleep).await;
                 continue;
             }
             return Err(dfs::Error::S3(format!(
@@ -765,7 +766,7 @@ impl S3FsCore {
                         .inc();
                     retry_cnt += 1;
                     let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
-                    tokio::time::sleep(retry_sleep).await;
+                    self.safe_sleep(retry_sleep).await;
                     warn!("retry create file {}, error {:?}", &file_name, &err);
                     continue;
                 } else {
@@ -808,7 +809,7 @@ impl S3FsCore {
                         .inc();
                     retry_cnt += 1;
                     let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
-                    tokio::time::sleep(retry_sleep).await;
+                    self.safe_sleep(retry_sleep).await;
                     warn!(
                         "retry delete file {}, error {:?}, retry cnt {}, retry after {:?}",
                         &file_name, &err, retry_cnt, retry_sleep
@@ -872,7 +873,7 @@ impl S3FsCore {
                         "retry copy file {}, retry count {}, retry after {:?}, err {:?}",
                         target_key, retry_cnt, retry_sleep, err,
                     );
-                    tokio::time::sleep(retry_sleep).await;
+                    self.safe_sleep(retry_sleep).await;
                     continue;
                 } else {
                     let err_msg = format!(
@@ -910,6 +911,18 @@ impl S3FsCore {
         } else {
             STORAGE_CLASS_DEFAULT
         }
+    }
+
+    async fn safe_sleep(&self, dur: Duration) {
+        let _ = self
+            .with_shutdown_safe(
+                async {
+                    tokio::time::sleep(dur).await;
+                    Ok(())
+                },
+                || (),
+            )
+            .await;
     }
 
     async fn with_shutdown_safe<F, T, E, FE>(&self, f: F, cancelled_error: FE) -> Result<T, E>
