@@ -28,6 +28,7 @@ use test_cloud_server::{
     keyspace::make_row_key,
     oss::{prepare_dfs, ObjectStorageService},
     tidb::TidbCluster,
+    util::broadcast_schema_file_request_and_check,
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions, IA_DISK_CAP_DEF,
     IA_FREQ_UPDATE_INTERVAL_DEF, IA_MEM_CAP_DEF,
 };
@@ -531,10 +532,11 @@ fn prepare_cluster(
                 ))
                 .unwrap();
             // Setup schema file to stores.
-            runtime.block_on(broadcast_schema_file_request(
+            runtime.block_on(broadcast_schema_file_request_and_check(
                 &stores,
                 keyspace_id,
                 schema_file_id,
+                schema_version,
                 Duration::from_secs(30),
             ));
         }

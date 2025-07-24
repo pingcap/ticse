@@ -63,7 +63,9 @@ use crate::{
     scheduler::Scheduler,
     tikv_bin::wait_tikv_worker_healthy,
     txn::{lock_resolver::LockResolver, txn_file::TxnFileHelper},
-    util::{broadcast_schema_file_request, get_keyspace_split_keys, get_table_split_keys},
+    util::{
+        broadcast_schema_file_request_and_check, get_keyspace_split_keys, get_table_split_keys,
+    },
 };
 
 const REGION_MEM_LIMIT_RATIO: f64 = 0.2;
@@ -1166,10 +1168,11 @@ impl ServerCluster {
             .unwrap();
 
             let stores = pd_client.get_all_stores(true).unwrap();
-            broadcast_schema_file_request(
+            broadcast_schema_file_request_and_check(
                 &stores,
                 keyspace_id,
                 schema_file_id,
+                schema_version,
                 Duration::from_secs(30),
             )
             .await;

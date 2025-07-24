@@ -51,7 +51,7 @@ use test_cloud_server::{
     scheduler::Scheduler,
     tidb::TidbCluster,
     try_wait_result,
-    util::broadcast_schema_file_request,
+    util::broadcast_schema_file_request_and_check,
     ServerCluster,
 };
 use test_pd_client::TestPdClient;
@@ -522,10 +522,11 @@ async fn create_new_keyspace(
         .await
         .unwrap();
         // Setup schema file to stores.
-        broadcast_schema_file_request(
+        broadcast_schema_file_request_and_check(
             &stores,
             new_keyspace,
             schema_file_id,
+            schema_version,
             Duration::from_secs(30),
         )
         .await;
