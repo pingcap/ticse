@@ -174,7 +174,12 @@ impl EngineCore {
             self.collect_snap_ids(snap, &mut ids);
             lock_txn_file_refs.extend(collect_snap_lock_txn_file_refs(snap));
             encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-                .map(|v| self.master_key.decrypt_encryption_key(&v).unwrap());
+                .map(|v| {
+                    if let Some(k) = self.decrypt_encryption_properties(&v) {
+                        return k;
+                    }
+                    self.master_key.decrypt_encryption_key(&v).unwrap()
+                });
             let sc = StorageClass::unmarshal(
                 get_shard_property(STORAGE_CLASS_KEY, snap.get_properties()).as_deref(),
             );

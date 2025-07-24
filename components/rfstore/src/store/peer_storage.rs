@@ -11,6 +11,7 @@ use kvproto::{
     raft_serverpb::{MergeState, PeerState, RaftMessage},
     *,
 };
+use cloud_encryption::EncodedDataKey;
 use protobuf::Message;
 use raft::{GetEntriesContext, Ready, StorageError};
 use raft_proto::{
@@ -557,9 +558,12 @@ impl PeerStorage {
 
     pub(crate) fn get_encryption_key(&self) -> Option<EncryptionKey> {
         let meta = self.shard_meta.as_ref()?;
-        let exported_key = meta.get_property(ENCRYPTION_KEY)?;
+        let v = meta.get_property(ENCRYPTION_KEY)?;
         let mgr = self.engines.kv.get_master_key();
-        Some(mgr.decrypt_encryption_key(exported_key.chunk()).unwrap())
+        if let Some(k) = self.engines.kv.decrypt_encryption_properties(&v) {
+            return Some(k);
+        }
+        Some(mgr.decrypt_encryption_key(v.chunk()).unwrap())
     }
 }
 

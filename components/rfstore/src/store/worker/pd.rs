@@ -496,7 +496,8 @@ impl PdRunner {
             };
             if is_whole_keyspace_range(&raw_start, &raw_end) {
                 let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&raw_start).unwrap_or_default();
-                info!("keyspace split is happening";
+                info!(
+                    "[CMEK] keyspace split is happening";
                     "region tag" => tag,
                     "keyspace_id" => keyspace_id,
                     "raw_start" => ?raw_start,
@@ -520,11 +521,12 @@ impl PdRunner {
                     }
                     Ok(cfg) => {
                         if cfg.enabled {
+                            info!("[CMEK] CMEK config found {:?}", cfg);
                             let vendor = cfg.vendor.clone().unwrap_or_default();
                             let key_id = cfg.key_id.clone().unwrap_or_default();
                             if vendor.is_empty() || key_id.is_empty() {
                                 warn!(
-                                    "invalid CMEK config, skip split!";
+                                    "[CMEK] invalid CMEK config, skip split!";
                                     "keyspace_id" => keyspace_id,
                                     "vendor" => vendor,
                                     "key_id" => key_id,
@@ -557,6 +559,7 @@ impl PdRunner {
             }
 
             if encryption_cfgs.len() > 0 {
+                info!("[CMEK] encryption_cfgs found {:?}", encryption_cfgs);
                 for (keyspace_id, cfg) in encryption_cfgs {
                     let cmek = CmekInfo {
                         key_id: cfg.key_id.unwrap().clone(),
@@ -621,22 +624,24 @@ impl PdRunner {
                     
                     match res.await {
                         Ok(Ok(())) => info!(
-                            "Successfully created file in S3";
+                            "[CMEK] Successfully created file in S3";
                             "file_id" => key.file_id,
                             "file_key" => file_key(key.file_id),
                         ),
                         Ok(Err(e)) => {
-                            warn!("Failed to create file in S3"; "err" => ?e);
+                            warn!("[CMEK] Failed to create file in S3"; "err" => ?e);
                             return;
                         },
                         Err(e) => {
-                            warn!("Tokio join error during S3 create"; "err" => ?e);
+                            warn!("[CMEK] Tokio join error during S3 create"; "err" => ?e);
                             return;
                         }
                     }
                 }
+            } else {
+                info!("[CMEK] no encryption_cfgs");
             }
-            
+
             info!(
                 "try to batch split region";
                 "region" => tag,

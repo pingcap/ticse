@@ -17,7 +17,7 @@ use std::{
 };
 
 use bytes::BufMut;
-use cloud_encryption::{MasterKey, EncryptionKeyManager};
+use cloud_encryption::{MasterKey, EncryptionKeyManager, EncodedDataKey, EncryptionKey};
 use collections::HashSet;
 use crossbeam::channel::RecvTimeoutError;
 use dashmap::{mapref::entry::Entry, DashMap};
@@ -965,6 +965,14 @@ impl EngineCore {
                 warn!("Failed to join worker thread: {:?}", e);
             }
         }
+    }
+
+    pub fn decrypt_encryption_properties(&self, data: &[u8]) -> Option<EncryptionKey> {
+        if let Ok(k) = EncodedDataKey::decode(&data) {
+            let master_key = self.encryption_key_manager.get_or_decrypt_master_key(&k, self.fs.get_runtime()).unwrap();
+            return Some(master_key.decrypt_encryption_key(&k.encrypted_data_key).unwrap());
+        }
+        None
     }
 }
 
