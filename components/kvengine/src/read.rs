@@ -1054,19 +1054,12 @@ impl SnapAccessCore {
                     for _ in 0..mvcc_rows.len() {
                         rows.push(mvcc_rows.pop().unwrap());
                     }
-                    mvcc_rows.clear();
-                    rows.push(table::Row {
-                        key: key.clone(),
-                        user_meta: UserMeta::from_slice(mem_iterator.user_meta()),
-                        value: mem_iterator.val().to_vec(),
-                    });
-                } else {
-                    mvcc_rows.push(table::Row {
-                        key: key.clone(),
-                        user_meta: UserMeta::from_slice(mem_iterator.user_meta()),
-                        value: mem_iterator.val().to_vec(),
-                    });
                 }
+                mvcc_rows.push(table::Row {
+                    key: key.clone(),
+                    user_meta: UserMeta::from_slice(mem_iterator.user_meta()),
+                    value: mem_iterator.val().to_vec(),
+                });
                 mem_iterator.next();
                 last_key = key;
             }
