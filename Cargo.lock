@@ -1444,7 +1444,6 @@ dependencies = [
  "rfengine",
  "rfenginepb",
  "rfstore",
- "rstest",
  "seahash",
  "security",
  "serde",

@@ -481,13 +481,6 @@ impl TikvServer {
             .addr
             .parse()
             .expect("failed to parse into a socket address");
-        self.lock_files
-            .extend(Self::check_conflict_addr_impl(cur_addr))
-    }
-
-    #[must_use]
-    fn check_conflict_addr_impl(cur_addr: SocketAddr) -> Vec<File> {
-        let mut lock_files = vec![];
         let cur_ip = cur_addr.ip();
         let cur_port = cur_addr.port();
         let lock_dir = get_lock_dir();
@@ -496,7 +489,6 @@ impl TikvServer {
         std::fs::create_dir_all(&search_base)
             .unwrap_or_else(|_| panic!("create {} failed", search_base.display()));
 
-        let mut found = false;
         for entry in fs::read_dir(&search_base).unwrap().flatten() {
             if !entry.file_type().unwrap().is_file() {
                 continue;
@@ -509,20 +501,14 @@ impl TikvServer {
                 if cur_port == port
                     && (cur_ip == ip || cur_ip.is_unspecified() || ip.is_unspecified())
                 {
-                    let f = try_lock_conflict_addr(file_path);
-                    lock_files.push(f);
-                    found = true;
+                    let _ = try_lock_conflict_addr(file_path);
                 }
             }
         }
 
-        if !found {
-            let cur_path = search_base.join(cur_addr.to_string().replace(':', "_"));
-            let cur_file = try_lock_conflict_addr(cur_path);
-            lock_files.push(cur_file);
-        }
-
-        lock_files
+        let cur_path = search_base.join(cur_addr.to_string().replace(':', "_"));
+        let cur_file = try_lock_conflict_addr(cur_path);
+        self.lock_files.push(cur_file);
     }
 
     fn init_fs(&mut self) {
@@ -1630,25 +1616,5 @@ impl Stop for RefCell<Option<tokio::runtime::Runtime>> {
             .take()
             .unwrap()
             .shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use rstest::rstest;
-
-    use super::TikvServer;
-
-    #[rstest]
-    #[case("10.0.0.1:40160", "10.0.0.1:40161")]
-    #[should_panic]
-    #[case("10.0.0.1:40260", "10.0.0.1:40260")]
-    #[should_panic]
-    #[case("10.0.0.1:40360", "0.0.0.0:40360")]
-    #[should_panic]
-    #[case("0.0.0.0:40460", "10.0.0.1:40460")]
-    fn test_check_conflict_addr(#[case] addr0: &str, #[case] addr1: &str) {
-        let _locks0 = TikvServer::check_conflict_addr_impl(addr0.parse().unwrap());
-        let _ = TikvServer::check_conflict_addr_impl(addr1.parse().unwrap());
     }
 }
