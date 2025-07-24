@@ -179,7 +179,9 @@ impl Engine {
             for col_level in &old_data.col_levels.levels {
                 let new_col_level = &mut new_col_levels.levels[col_level.level];
                 for col_file in &col_level.files {
-                    if new_shard.overlap_bound(col_file.data_bound()) {
+                    if new_shard.overlap_bound(col_file.data_bound())
+                        && !columnar_table_ids.is_empty()
+                    {
                         new_col_level.files.push(col_file.clone());
                     }
                 }

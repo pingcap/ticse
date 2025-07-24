@@ -954,6 +954,9 @@ impl ShardMeta {
                     {
                         new_shard.unconverted_l0s.push(*fid);
                     }
+                    if fm.is_columnar_file() && new_shard.columnar_table_ids.is_empty() {
+                        continue;
+                    }
                     new_shard.files.insert(*fid, fm.clone());
                 }
             }
