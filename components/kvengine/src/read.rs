@@ -7,7 +7,7 @@ use std::{
     iter::Iterator as _,
     marker::PhantomData,
     ops::Deref,
-    sync::{Arc, Mutex},
+    sync::{atomic::Ordering, Arc, Mutex},
 };
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -21,7 +21,7 @@ use tikv_util::{
     codec::number::{U32_SIZE, U64_SIZE},
     memory::{MemoryLimiter, MemoryLimiterGuard},
 };
-use tipb::{AnnQueryInfo, ColumnInfo};
+use tipb::{AnnQueryInfo, ColumnInfo, FtsQueryInfo};
 use txn_types::Lock;
 
 use crate::{
@@ -35,15 +35,17 @@ use crate::{
             filter::TableScanCtx, ColumnarConcatReader, ColumnarMergeReader, ColumnarMvccReader,
             ColumnarReader, ColumnarRowTableReader, ColumnarTableReader, HANDLE_COL_ID,
         },
+        fts_index::FtsBruteForceReader,
         memtable::{CfTable, Hint, SkipList, WriteBatch},
         schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::SsTable,
         table,
         vector_index::{VectorDistanceProjector, VectorItemsReader},
         AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey,
-        Iterator as TableIterator, SkipOpTxnFileIterator, TxnFile, TxnFileIterator,
+        Iterator as TableIterator, SkipOpTxnFileIterator, TxnFile, TxnFileIterator, Value,
     },
     txn_chunk_manager::TxnChunkManager,
+    value_cache::ValidationTask,
     *,
 };
 
@@ -81,6 +83,20 @@ impl Item<'_> {
             path: AccessPath::default(),
             phantom: Default::default(),
             owned_val: None,
+            owned_blob: None,
+        }
+    }
+
+    pub fn from_cached_value(cached: &ValueCacheValue) -> Self {
+        let um = UserMeta::new(cached.start_ts, cached.version);
+        let um_buf = um.to_array();
+        let buf = Value::encode_buf(0, &um_buf, cached.version, cached.value.chunk());
+        let val = Value::decode(&buf);
+        Self {
+            val,
+            path: Default::default(),
+            phantom: Default::default(),
+            owned_val: Some(buf),
             owned_blob: None,
         }
     }
@@ -321,6 +337,7 @@ pub struct SnapAccessCore {
     base_version: u64,
     meta_seq: u64,
     write_sequence: u64,
+    cache_invalidate_sequence: u64,
     data: ShardData,
     get_hint: Mutex<Hint>,
     blob_table_prefetch_size: usize,
@@ -339,10 +356,12 @@ impl SnapAccessCore {
         let base_version = shard.get_base_version();
         let meta_seq = shard.get_meta_sequence();
         let write_sequence = shard.get_write_sequence();
+        let cache_invalidate_sequence = shard.get_cache_invalidate_sequence();
         let is_sync = data.is_sync();
         Self {
             tag: shard.tag(),
             write_sequence,
+            cache_invalidate_sequence,
             meta_seq,
             base_version,
             managed_ts: 0,
@@ -752,6 +771,10 @@ impl SnapAccessCore {
 
     pub fn get_write_sequence(&self) -> u64 {
         self.write_sequence
+    }
+
+    pub fn get_cache_invalidate_sequence(&self) -> u64 {
+        self.cache_invalidate_sequence
     }
 
     pub fn get_mem_table_version(&self) -> u64 {
@@ -1433,7 +1456,6 @@ impl SnapAccessCore {
         let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
             return Ok(None);
         };
-
         let filter_op = scan_ctx.map(|ctx| ctx.to_filter_operator());
 
         let schema_to_read = if has_vector_distance_proj {
@@ -1441,6 +1463,72 @@ impl SnapAccessCore {
         } else {
             schema.clone()
         };
+        let mut readers = self.collect_column_row_readers(&schema_to_read);
+        for columnar_level in &self.data.col_levels.levels {
+            if columnar_level.level == 2 {
+                let concat_reader = ColumnarConcatReader::new(
+                    &columnar_level.files,
+                    schema_to_read.clone(),
+                    filter_op.clone(),
+                    self.encryption_key.clone(),
+                );
+                readers.push(Box::new(concat_reader));
+            } else {
+                for col_file in &columnar_level.files {
+                    if !col_file.has_table(schema_to_read.table_id) {
+                        continue;
+                    }
+                    let col_reader = ColumnarTableReader::new(
+                        col_file,
+                        schema_to_read.clone(),
+                        filter_op.clone(),
+                        self.encryption_key.clone(),
+                    );
+                    readers.push(Box::new(col_reader));
+                }
+            }
+        }
+        let mut merged_reader: Box<dyn ColumnarReader> =
+            Box::new(ColumnarMergeReader::new(schema_to_read.clone(), readers));
+        // As commented above, if vector distance projection is enabled,
+        // we will wrap a VectorDistanceProjector as the outside layer
+        // to produce a distance column from the vector column.
+        if has_vector_distance_proj {
+            merged_reader = Box::new(VectorDistanceProjector::new(
+                merged_reader,
+                schema.clone(),
+                ann_query.unwrap().clone(),
+            )?);
+        }
+
+        let mvcc_reader = ColumnarMvccReader::new(merged_reader, &schema, read_ts);
+        Ok(Some(mvcc_reader))
+    }
+
+    /// `new_fts_columnar_mvcc_reader` will try to construct a reader in
+    /// columnar mode. If `None` is returned, normal tikv row reading will
+    /// be used.
+    /// In `FtsBruteForceReader`, the matching fts_col may be filtered to return
+    /// only the matching rows.
+    pub fn new_fts_columnar_mvcc_reader(
+        &self,
+        table_id: i64,
+        columns: &[ColumnInfo],
+        scan_ctx: Option<&TableScanCtx>,
+        read_ts: u64,
+        fts_query: Arc<FtsQueryInfo>,
+    ) -> Result<Option<FtsBruteForceReader>> {
+        let Some(schema) = self.new_schema_from_columns(table_id, columns) else {
+            return Ok(None);
+        };
+
+        let filter_op = scan_ctx.map(|ctx| ctx.to_filter_operator());
+
+        // Fts index is not supported yet, so no matter for FtsQueryTypeNoScore or
+        // FtsQueryTypeWithScore, we need to read the fts_col column to
+        // perform fts matching or calculate scores. Therefore, we need to
+        // insert fts_col at the end of the schema if fts_col does not exist.
+        let schema_to_read = FtsBruteForceReader::generate_inner_schema(&schema, &fts_query)?;
 
         let mut readers = self.collect_column_row_readers(&schema_to_read);
 
@@ -1469,22 +1557,16 @@ impl SnapAccessCore {
             }
         }
 
-        let mut merged_reader: Box<dyn ColumnarReader> =
+        let merged_reader: Box<dyn ColumnarReader> =
             Box::new(ColumnarMergeReader::new(schema_to_read.clone(), readers));
 
-        // As commented above, if vector distance projection is enabled,
-        // we will wrap a VectorDistanceProjector as the outside layer
-        // to produce a distance column from the vector column.
-        if has_vector_distance_proj {
-            merged_reader = Box::new(VectorDistanceProjector::new(
-                merged_reader,
-                schema.clone(),
-                ann_query.unwrap().clone(),
-            )?);
-        }
-
-        let mvcc_reader = ColumnarMvccReader::new(merged_reader, &schema, read_ts);
-        Ok(Some(mvcc_reader))
+        let inner_mvcc_reader = ColumnarMvccReader::new(merged_reader, &schema_to_read, read_ts);
+        let fts_mvcc_reader = FtsBruteForceReader::new(
+            Box::new(inner_mvcc_reader),
+            schema.clone(),
+            fts_query.clone(),
+        )?;
+        Ok(Some(fts_mvcc_reader))
     }
 
     fn collect_column_row_readers(&self, schema: &Schema) -> Vec<Box<dyn ColumnarReader>> {
@@ -1696,6 +1778,40 @@ impl SnapAccessCore {
             }
         }
         tables
+    }
+
+    pub(crate) fn validate_cached_value(&self, task: &ValidationTask, value_cache: &ValueCache) {
+        if self.get_write_sequence() == task.write_seq {
+            task.validated.store(true, Ordering::Relaxed);
+            return;
+        }
+        let target_version = task.write_seq + self.base_version;
+        let mut outer_buf = vec![];
+        for mem_tbl in &self.data.mem_tbls {
+            let mem_tbl_version = mem_tbl.get_version();
+            if mem_tbl_version > 0 && mem_tbl_version < target_version {
+                task.validated.store(true, Ordering::Relaxed);
+                return;
+            }
+            let skl = mem_tbl.get_cf(WRITE_CF);
+            let new_val = skl.get(task.key.inner_key.as_ref(), u64::MAX, &mut outer_buf);
+            if new_val.version > 0 {
+                value_cache.remove(&task.key);
+                return;
+            }
+        }
+        let latest_l0_version = self
+            .data
+            .l0_tbls
+            .first()
+            .map(|l0| l0.version())
+            .unwrap_or_default();
+        if latest_l0_version > 0 && latest_l0_version < target_version {
+            task.validated.store(true, Ordering::Relaxed);
+        } else {
+            // We don't want to access L0 tables to validate it, so just remove it.
+            value_cache.remove(&task.key);
+        }
     }
 
     // To ensure that async `SnapAccess` must be called by async methods.
