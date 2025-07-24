@@ -36,6 +36,7 @@ use pd_client::{
     keyspace::to_keyspace_name, merge_bucket_stats, metrics::*, BucketStat, PdClient, RegionStat,
 };
 use prometheus::local::LocalHistogram;
+use protobuf::Message;
 use raft::{eraftpb::ConfChangeType, StateRole};
 use raftstore::store::{util, util::ConfChangeKind, ReadStats, TxnExt, WriteStats};
 use schema::schema::StorageClass;
@@ -414,6 +415,16 @@ fn hotspot_query_num_report_threshold() -> u64 {
     HOTSPOT_QUERY_RATE_THRESHOLD * 10
 }
 
+use twox_hash::XxHash64;
+use std::hash::Hasher;
+
+fn hash_to_u32(data: &[u8]) -> u32 {
+    let mut hasher = XxHash64::with_seed(0);
+    hasher.write(data);
+    let h = hasher.finish();
+    (h & 0xFFFF_FFFF) as u32 // truncate to 32 bits
+}
+
 impl PdRunner {
     #[allow(unused)]
     const INTERVAL_DIVISOR: u32 = 2;
@@ -560,7 +571,19 @@ impl PdRunner {
 
             if encryption_cfgs.len() > 0 {
                 info!("[CMEK] encryption_cfgs found {:?}", encryption_cfgs);
-                for (keyspace_id, cfg) in encryption_cfgs {
+
+                let count = encryption_cfgs.len();
+                let tso = match pd_client.batch_get_tso(count as u32).await {
+                    Ok(tso) => tso,
+                    Err(e) => {
+                        warn!("failed to get tso for encryption keys"; "err" => ?e);
+                        return; // early return on error
+                    }
+                };
+                let first_file_id = tso.into_inner() - count as u64 + 1;
+
+                for (idx, (keyspace_id, cfg)) in encryption_cfgs.into_iter().enumerate() {
+                    let file_id = first_file_id + idx as u64;
                     let cmek = CmekInfo {
                         key_id: cfg.key_id.unwrap().clone(),
                         vendor: cfg.vendor.unwrap().clone(),
@@ -578,18 +601,45 @@ impl PdRunner {
 
                             let data_key = master_key.generate_encryption_key();
                             let encrypted_data_key = data_key.export();
-                            encryption_keys.push(
-                                EncodedDataKey {
-                                    keyspace_id,
-                                    file_id: 0,
-                                    kms_vendor: cmek.vendor,
-                                    kms_region: cmek.region,
-                                    kms_endpoint: cmek.endpoint,
-                                    cmek_id: cmek.key_id,
-                                    encrypted_master_key: encrypted_master_key.into_inner(),
-                                    encrypted_data_key,
-                                },
-                            );
+                            let data_key_id = hash_to_u32(encrypted_data_key.as_ref());
+                            
+                            let mut meta = kvenginepb::EncryptionMeta::default();
+                            meta.keyspace_id = keyspace_id;
+
+                            meta.mut_current().set_file_id(file_id);
+                            meta.mut_current().set_data_key_id(data_key_id);
+                            meta.mut_current().set_created_at(tikv_util::time::UnixSecs::now().into_inner());
+                            // Master key
+                            let mut master_key = kvenginepb::MasterKey::default();
+                            master_key.set_cmek_id(cmek.key_id.clone());
+                            master_key.set_vendor(cmek.vendor.clone());
+                            if let Some(v) = &cmek.region {
+                                master_key.set_region(v.to_string());
+                            }
+                            if let Some(v) = &cmek.endpoint {
+                                master_key.set_endpoint(v.to_string());
+                            }
+                            master_key.set_ciphertext(encrypted_master_key.to_vec());
+                            meta.set_master_key(master_key);
+                            // Data key map. 
+                            let mut data_key = kvenginepb::DataKey::new();
+                            data_key.set_ciphertext(encrypted_data_key);
+                            meta.mut_data_keys().insert(data_key_id, data_key);
+                            
+                            encryption_keys.push(meta);
+
+                            // encryption_keys.push(
+                            //     EncodedDataKey {
+                            //         keyspace_id,
+                            //         file_id: 0,
+                            //         kms_vendor: cmek.vendor,
+                            //         kms_region: cmek.region,
+                            //         kms_endpoint: cmek.endpoint,
+                            //         cmek_id: cmek.key_id,
+                            //         encrypted_master_key: encrypted_master_key.into_inner(),
+                            //         encrypted_data_key,
+                            //     },
+                            // );
                         }
                         Err(e) => {
                             warn!("failed to generate master key"; "keyspace_id" => keyspace_id, "err" => ?e);
@@ -598,35 +648,23 @@ impl PdRunner {
                     }
                 }
 
-                let count = encryption_keys.len();
-                match pd_client.batch_get_tso(count as u32).await {
-                    Ok(tso) => {
-                        let first_id = tso.into_inner() - count as u64 + 1;
-                        for (i, key) in encryption_keys.iter_mut().enumerate() {
-                            key.file_id = first_id + i as u64;
-                        }
-                    }
-                    Err(e) => {
-                        warn!("failed to get tso for encryption keys"; "err" => ?e);
-                        return;
-                    }
-                }
-                
                 let rt = dfs.get_runtime();
-                for key in &encryption_keys {
+                for meta in &encryption_keys {
                     let mut opts = kvengine::dfs::Options::default();
                     opts.file_type = kvengine::dfs::FileType::EncryptionDict;
-                    let file_id = key.file_id;
+                    let file_id = meta.current.as_ref().unwrap().get_file_id();
                     let dfs_inner = dfs.clone();
+                    let content = meta.write_to_bytes().unwrap();
                     let res = rt.spawn(async move {
-                        dfs_inner.create(file_id, "clever huh?".into(), opts).await
+                        dfs_inner.create(file_id, content.into(), opts).await
                     });
                     
                     match res.await {
                         Ok(Ok(())) => info!(
                             "[CMEK] Successfully created file in S3";
-                            "file_id" => key.file_id,
-                            "file_key" => file_key(key.file_id),
+                            "file_id" => file_id,
+                            "file_key" => file_key(file_id),
+                            "content" => format!("{:#?}", meta),
                         ),
                         Ok(Err(e)) => {
                             warn!("[CMEK] Failed to create file in S3"; "err" => ?e);

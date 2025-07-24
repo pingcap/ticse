@@ -16,6 +16,7 @@ use bytes::{Buf, BufMut};
 use cloud_encryption::{EncryptionKey, EncodedDataKey};
 use futures::executor::block_on;
 use futures_util::compat::Future01CompatExt;
+use kvenginepb::EncryptionMeta;
 use kvproto::{metapb, raft_cmdpb::RaftCmdRequest};
 use protobuf::Message;
 use raft_proto::eraftpb;
@@ -324,12 +325,12 @@ pub fn region_has_peer(region: &metapb::Region, peer_id: u64) -> bool {
     region.get_peers().iter().any(|p| p.id == peer_id)
 }
 
-pub(crate) fn encode_split_flag_encryption_keys(encryption_keys: Vec<EncodedDataKey>) -> Vec<u8> {
+pub(crate) fn encode_split_flag_encryption_keys(encryption_keys: Vec<EncryptionMeta>) -> Vec<u8> {
     let mut buf = vec![];
     buf.put_u64(SPLIT_FLAG_ENCRYPTION_KEYS_CMEK);
     buf.put_u32(encryption_keys.len() as u32);
     for k in encryption_keys {
-        let encoded = k.encode();
+        let encoded = k.write_to_bytes().unwrap();
         buf.put_u32(encoded.len() as u32);
         buf.extend_from_slice(&encoded);
     }
