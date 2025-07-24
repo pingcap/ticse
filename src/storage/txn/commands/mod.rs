@@ -562,7 +562,7 @@ pub(crate) async fn find_mvcc_infos_by_key<S: Snapshot>(
     let mut values = vec![];
     let lock = reader.load_lock(key)?;
     if let Some(reader) = reader.cloud_reader.as_mut() {
-        writes = reader.scan_write(key, ts)?;
+        writes = reader.scan_write_for_key(key, ts)?;
         writes.extend(reader.get_extras(key));
     } else {
         loop {

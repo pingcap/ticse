@@ -159,7 +159,7 @@ impl CloudReader {
     }
 
     #[maybe_async::both]
-    pub async fn scan_write(
+    pub async fn scan_write_for_key(
         &mut self,
         key: &Key,
         ts: TimeStamp,

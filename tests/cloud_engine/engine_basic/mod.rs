@@ -125,7 +125,7 @@ fn test_increasing_put_and_split() {
 }
 
 #[test]
-fn test_cloud_reader_scan_write() {
+fn test_cloud_reader_scan_write_for_key() {
     test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let cluster = ServerCluster::new(vec![node_id], |_, _| {});
@@ -180,7 +180,7 @@ fn test_cloud_reader_scan_write() {
 
         let mut reader = CloudReader::new(snapshot.clone(), false);
         let writes = reader
-            .scan_write(&key_raw, txn_types::TimeStamp::max())
+            .scan_write_for_key(&key_raw, txn_types::TimeStamp::max())
             .unwrap();
         let mut actual_ts: Vec<u64> = writes.iter().map(|w| w.1.start_ts.into_inner()).collect();
         // the largest version is on the top.
@@ -194,7 +194,7 @@ fn test_cloud_reader_scan_write() {
         for &cutoff in &expect_ts {
             let mut reader = CloudReader::new(snapshot.clone(), false);
             let writes = reader
-                .scan_write(&key_raw, txn_types::TimeStamp::new(cutoff))
+                .scan_write_for_key(&key_raw, txn_types::TimeStamp::new(cutoff))
                 .unwrap();
             let mut actual_ts: Vec<u64> =
                 writes.iter().map(|w| w.1.start_ts.into_inner()).collect();
@@ -211,7 +211,7 @@ fn test_cloud_reader_scan_write() {
         let min_ts = *expect_ts.iter().min().unwrap();
         let mut reader = CloudReader::new(snapshot.clone(), false);
         let writes = reader
-            .scan_write(&key_raw, txn_types::TimeStamp::new(min_ts - 1))
+            .scan_write_for_key(&key_raw, txn_types::TimeStamp::new(min_ts - 1))
             .unwrap();
         assert!(
             writes.is_empty(),
