@@ -842,11 +842,7 @@ impl Engine {
                 if let Some(schema_file) = data.schema_file.as_ref() {
                     (
                         Some(schema_file.get_file_id()),
-                        data.columnar_table_ids
-                            .iter()
-                            .filter(|&&id| schema_file.contains_columnar_table(id))
-                            .copied()
-                            .collect(),
+                        data.get_columnar_table_ids_in_schema(),
                     )
                 } else {
                     (None, vec![])
@@ -945,11 +941,7 @@ impl Engine {
                 if let Some(schema_file) = data.schema_file.as_ref() {
                     (
                         Some(schema_file.get_file_id()),
-                        data.columnar_table_ids
-                            .iter()
-                            .filter(|&&id| schema_file.contains_columnar_table(id))
-                            .copied()
-                            .collect(),
+                        data.get_columnar_table_ids_in_schema(),
                     )
                 } else {
                     (None, vec![])
@@ -1065,11 +1057,7 @@ impl Engine {
                 if let Some(schema_file) = data.schema_file.as_ref() {
                     (
                         Some(schema_file.get_file_id()),
-                        data.columnar_table_ids
-                            .iter()
-                            .filter(|&&id| schema_file.contains_columnar_table(id))
-                            .copied()
-                            .collect(),
+                        data.get_columnar_table_ids_in_schema(),
                     )
                 } else {
                     (None, vec![])
@@ -1704,12 +1692,7 @@ impl Engine {
             total_size += l0.size();
         }
         let num_l0s = source_row_tables.len();
-        let columnar_table_ids = data
-            .columnar_table_ids
-            .iter()
-            .filter(|&&id| schema_file.contains_columnar_table(id))
-            .copied()
-            .collect();
+        let columnar_table_ids = data.get_columnar_table_ids_in_schema();
         let columnar_compaction = ColumnarCompaction {
             level: 0,
             safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
@@ -1920,12 +1903,7 @@ impl Engine {
         let estimated_num_files = total_size as usize / columnar_config.max_columnar_table_size;
         self.set_alloc_ids_for_request(&mut req, l0_tbl_ids.len(), estimated_num_files)
             .await;
-        let columnar_table_ids = data
-            .columnar_table_ids
-            .iter()
-            .filter(|&&id| schema_file.contains_columnar_table(id))
-            .copied()
-            .collect();
+        let columnar_table_ids = data.get_columnar_table_ids_in_schema();
         let col_compaction = ColumnarCompaction {
             level: 0,
             safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
@@ -2015,12 +1993,7 @@ impl Engine {
         )
         .await;
         let schema_file_id = schema_file.get_file_id();
-        let columnar_table_ids = data
-            .columnar_table_ids
-            .iter()
-            .filter(|&&id| schema_file.contains_columnar_table(id))
-            .copied()
-            .collect();
+        let columnar_table_ids = data.get_columnar_table_ids_in_schema();
         let columnar_compaction = ColumnarCompaction {
             level,
             safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),

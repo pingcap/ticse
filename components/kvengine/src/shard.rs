@@ -2354,6 +2354,22 @@ impl ShardDataCore {
     pub fn schema_file_id(&self) -> Option<u64> {
         self.schema_file.as_ref().map(|x| x.get_file_id())
     }
+
+    pub fn get_columnar_table_ids_in_schema(&self) -> Vec<i64> {
+        if self.schema_file.is_none() {
+            return vec![];
+        }
+        self.columnar_table_ids
+            .iter()
+            .filter(|&&id| {
+                self.schema_file
+                    .as_ref()
+                    .unwrap()
+                    .contains_columnar_table(id)
+            })
+            .copied()
+            .collect()
+    }
 }
 
 pub fn store_u64(ptr: &AtomicU64, val: u64) {
