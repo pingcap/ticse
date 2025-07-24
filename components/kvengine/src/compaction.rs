@@ -485,6 +485,7 @@ pub struct InPlaceCompactionCtx {
     block_size: usize,
     columnar_build_opts: ColumnarTableBuildOptions,
     schema_file_id: Option<u64>,
+    columnar_table_ids: Vec<i64>,
     spec: InPlaceCompaction,
 }
 
@@ -520,11 +521,6 @@ pub enum CompactionType {
     Major(MajorCompaction),
     L0(L0Compaction),
     L1Plus(L1PlusCompaction),
-    InPlace {
-        file_ids: Vec<(u64, u32, i32)>,
-        block_size: usize,
-        spec: InPlaceCompaction,
-    },
     InPlaceWithColumnar(InPlaceCompactionCtx),
     Columnar(ColumnarCompaction),
     ColumnarMajor(ColumnarMajorCompaction),
@@ -848,6 +844,7 @@ impl Engine {
                 block_size: self.opts.table_builder_options.block_size,
                 columnar_build_opts: self.opts.columnar_build_options,
                 schema_file_id: shard.get_schema_file().map(|f| f.get_file_id()),
+                columnar_table_ids: data.columnar_table_ids.clone(),
                 spec: in_place_compaction_type,
             };
             req.input_size = total_size;
@@ -937,6 +934,7 @@ impl Engine {
                 block_size: self.opts.table_builder_options.block_size,
                 columnar_build_opts: self.opts.columnar_build_options,
                 schema_file_id: shard.get_schema_file().map(|f| f.get_file_id()),
+                columnar_table_ids: data.columnar_table_ids.clone(),
                 spec: in_place_compaction,
             };
             req.input_size = total_size;
@@ -1043,6 +1041,7 @@ impl Engine {
                 block_size: self.opts.table_builder_options.block_size,
                 columnar_build_opts: self.opts.columnar_build_options,
                 schema_file_id: shard.get_schema_file().map(|f| f.get_file_id()),
+                columnar_table_ids: data.columnar_table_ids.clone(),
                 spec: InPlaceCompaction::TrimOverBound,
             };
             req.input_size = total_size;
@@ -1134,6 +1133,7 @@ impl Engine {
                 block_size: self.opts.table_builder_options.block_size,
                 columnar_build_opts: self.opts.columnar_build_options,
                 schema_file_id: Some(meta.schema.file_id()),
+                columnar_table_ids: meta.columnar_table_ids.clone(),
                 spec: InPlaceCompaction::TrimOverBound,
             };
             req.input_size = total_size;
@@ -2527,33 +2527,13 @@ async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
     info!("start compaction for {}, req {:?}", tag, req);
     let mut id_allocator = LocalIdAllocator::new(ctx.id_allocator.clone(), req.file_ids.clone());
     match &req.compaction_tp {
-        // For backward compatibility, remove InPlace compaction when tikv-server is upgraded
-        CompactionType::InPlace {
-            file_ids,
-            block_size,
-            spec,
-        } => match spec {
-            InPlaceCompaction::DestroyRange(del_prefix) => {
-                cs.set_destroy_range(
-                    compact_destroy_range(ctx, *block_size, file_ids, del_prefix).await?,
-                );
-            }
-            InPlaceCompaction::TrimOverBound => {
-                cs.set_trim_over_bound(compact_trim_over_bound(ctx, *block_size, file_ids).await?);
-            }
-            InPlaceCompaction::TruncateTs(truncate_ts) => {
-                cs.set_truncate_ts(
-                    compact_truncate_ts(ctx, *block_size, file_ids, *truncate_ts).await?,
-                );
-            }
-            InPlaceCompaction::Unknown => unreachable!(),
-        },
         CompactionType::InPlaceWithColumnar(InPlaceCompactionCtx {
             file_ids,
             col_file_ids,
             block_size,
             columnar_build_opts,
             schema_file_id,
+            columnar_table_ids,
             spec,
         }) => match spec {
             InPlaceCompaction::DestroyRange(del_prefix) => {
@@ -2569,6 +2549,7 @@ async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
                         col_file_ids,
                         &mut id_allocator,
                         *schema_file_id,
+                        columnar_table_ids,
                         del_prefix,
                     )
                     .await?
@@ -2590,6 +2571,7 @@ async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
                         col_file_ids,
                         &mut id_allocator,
                         *schema_file_id,
+                        columnar_table_ids,
                     )
                     .await?
                 } else {
@@ -2610,6 +2592,7 @@ async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
                         col_file_ids,
                         &mut id_allocator,
                         *schema_file_id,
+                        columnar_table_ids,
                         *truncate_ts,
                     )
                     .await?
@@ -2796,6 +2779,7 @@ async fn compact_destroy_range_for_columnar(
     files: &[(u64, u32)],
     id_allocator: &mut LocalIdAllocator,
     schema_file_id: Option<u64>,
+    columnar_table_ids: &[i64],
     del_prefix: &[u8],
 ) -> Result<pb::TableChange> {
     let req = &ctx.req;
@@ -2853,7 +2837,13 @@ async fn compact_destroy_range_for_columnar(
         delete.set_id(id);
         delete.set_level(level);
         deletes.push(delete);
-        if overlap_tables.is_empty() {
+        // TODO: disable fallback to overlap_tables after tikv-worker upgraded.
+        let columnar_table_ids = if !columnar_table_ids.is_empty() {
+            columnar_table_ids
+        } else {
+            overlap_tables.as_slice()
+        };
+        if columnar_table_ids.is_empty() {
             continue;
         }
         let mut file_builder = ColumnarFileBuilder::new(
@@ -2861,7 +2851,10 @@ async fn compact_destroy_range_for_columnar(
             columnar_file.get_l0_version(),
             ctx.encryption_key.clone(),
         );
-        for table_id in overlap_tables {
+        for &table_id in columnar_table_ids {
+            if !overlap_tables.contains(&table_id) {
+                continue;
+            }
             let table_row_key_prefix = [
                 api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id),
                 encode_row_key(table_id, 0),
@@ -3057,6 +3050,7 @@ async fn compact_truncate_ts_for_columnar(
     files: &[(u64, u32)],
     id_allocator: &mut LocalIdAllocator,
     schema_file_id: Option<u64>,
+    columnar_table_ids: &[i64],
     truncate_ts: u64,
 ) -> Result<pb::TableChange> {
     let req = &ctx.req;
@@ -3113,7 +3107,13 @@ async fn compact_truncate_ts_for_columnar(
         delete.set_level(level);
         deletes.push(delete);
 
-        if overlap_tables.is_empty() {
+        // TODO: disable fallback to overlap_tables after tikv-worker upgraded.
+        let columnar_table_ids = if !columnar_table_ids.is_empty() {
+            columnar_table_ids
+        } else {
+            overlap_tables.as_slice()
+        };
+        if columnar_table_ids.is_empty() {
             continue;
         }
         let mut file_builder = ColumnarFileBuilder::new(
@@ -3121,7 +3121,10 @@ async fn compact_truncate_ts_for_columnar(
             columnar_file.get_l0_version(),
             ctx.encryption_key.clone(),
         );
-        for table_id in overlap_tables {
+        for &table_id in columnar_table_ids {
+            if !overlap_tables.contains(&table_id) {
+                continue;
+            }
             let schema = schema_file.get_table(table_id).unwrap();
             if !columnar_file.has_table(table_id) {
                 continue;
@@ -3307,6 +3310,7 @@ async fn compact_trim_over_bound_for_columnar(
     files: &[(u64, u32)],
     id_allocator: &mut LocalIdAllocator,
     schema_file_id: Option<u64>,
+    columnar_table_ids: &[i64],
 ) -> Result<pb::TableChange> {
     let req = &ctx.req;
     let dfs = &ctx.dfs;
@@ -3362,7 +3366,13 @@ async fn compact_trim_over_bound_for_columnar(
         delete.set_id(id);
         delete.set_level(level);
         deletes.push(delete);
-        if overlap_tables.is_empty() {
+        // TODO: disable fallback to overlap_tables after tikv-worker upgraded.
+        let columnar_table_ids = if !columnar_table_ids.is_empty() {
+            columnar_table_ids
+        } else {
+            overlap_tables.as_slice()
+        };
+        if columnar_table_ids.is_empty() {
             continue;
         }
         let bound_start =
@@ -3385,7 +3395,10 @@ async fn compact_trim_over_bound_for_columnar(
             columnar_file.get_l0_version(),
             ctx.encryption_key.clone(),
         );
-        for table_id in overlap_tables {
+        for &table_id in columnar_table_ids {
+            if !overlap_tables.contains(&table_id) {
+                continue;
+            }
             let row_key_prefix = encode_row_key_prefix(table_id);
             let mut row_key_prefix_next = row_key_prefix.clone();
             convert_to_prefix_next(&mut row_key_prefix_next);
@@ -4502,8 +4515,14 @@ async fn convert_row_file_to_columnar_file(
     let smallest = l0_tbls.iter().map(|l0| l0.smallest()).min().unwrap();
     let biggest = l0_tbls.iter().map(|l0| l0.biggest()).max().unwrap();
     let overlap_tables = schema_file.overlap_columnar_tables(smallest, biggest);
-    let columnar_table_ids = columnar_compaction.columnar_table_ids.as_slice();
-    if overlap_tables.is_empty() || columnar_table_ids.is_empty() {
+    // TODO: use columnar_table_ids in compaction directly after tikv-worker
+    // upgraded.
+    let columnar_table_ids = if !columnar_compaction.columnar_table_ids.is_empty() {
+        columnar_compaction.columnar_table_ids.as_slice()
+    } else {
+        overlap_tables.as_slice()
+    };
+    if columnar_table_ids.is_empty() {
         return Ok(ret);
     }
     let mut file_builder = ColumnarFileBuilder::new(
@@ -4513,11 +4532,11 @@ async fn convert_row_file_to_columnar_file(
     );
     let mut cnt = 0;
     let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
-    for overlap_table in overlap_tables {
-        if !columnar_table_ids.contains(&overlap_table) {
+    for &table_id in columnar_table_ids {
+        if !overlap_tables.contains(&table_id) {
             continue;
         }
-        let schema = schema_file.get_table(overlap_table).unwrap();
+        let schema = schema_file.get_table(table_id).unwrap();
         let mut columnar_readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for l0_tbl in &l0_tbls {
             if let Some(tbl) = l0_tbl.get_cf(WRITE_CF) {
@@ -4651,8 +4670,14 @@ async fn compact_columnar_l0_files(
         }
     }
     let overlap_tables = schema_file.overlap_columnar_tables(smallest, biggest);
-    let columnar_table_ids = columnar_compaction.columnar_table_ids.as_slice();
-    if overlap_tables.is_empty() || columnar_table_ids.is_empty() {
+    // TODO: use columnar_table_ids in compaction directly after tikv-worker
+    // upgraded.
+    let columnar_table_ids = if !columnar_compaction.columnar_table_ids.is_empty() {
+        columnar_compaction.columnar_table_ids.as_slice()
+    } else {
+        overlap_tables.as_slice()
+    };
+    if columnar_table_ids.is_empty() {
         return Ok(ret);
     }
     let mut file_builder = ColumnarFileBuilder::new(
@@ -4662,8 +4687,8 @@ async fn compact_columnar_l0_files(
     );
     let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
     let mut cnt = 0;
-    for table_id in overlap_tables {
-        if !columnar_table_ids.contains(&table_id) {
+    for &table_id in columnar_table_ids {
+        if !overlap_tables.contains(&table_id) {
             continue;
         }
         let schema = schema_file.get_table(table_id).unwrap();
@@ -4802,11 +4827,18 @@ async fn compact_columnar_l1_files(
     }
 
     let mut overlap_tables = schema_file.overlap_columnar_tables(smallest, biggest);
-    let columnar_table_ids = columnar_compaction.columnar_table_ids.as_slice();
-    if overlap_tables.is_empty() || columnar_table_ids.is_empty() {
+    overlap_tables.sort();
+    // TODO: use columnar_table_ids in compaction directly after tikv-worker
+    // upgraded.
+    let columnar_table_ids = if !columnar_compaction.columnar_table_ids.is_empty() {
+        columnar_compaction.columnar_table_ids.as_slice()
+    } else {
+        overlap_tables.as_slice()
+    };
+    if columnar_table_ids.is_empty() {
         return Ok(ret);
     }
-    overlap_tables.sort();
+
     let mut file_builder = ColumnarFileBuilder::new(
         id_allocator.alloc_id().await,
         None,
@@ -4814,8 +4846,8 @@ async fn compact_columnar_l1_files(
     );
     let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
     let mut cnt = 0;
-    for table_id in overlap_tables {
-        if !columnar_table_ids.contains(&table_id) {
+    for &table_id in columnar_table_ids {
+        if !overlap_tables.contains(&table_id) {
             continue;
         }
         let schema = schema_file.get_table(table_id).unwrap();
