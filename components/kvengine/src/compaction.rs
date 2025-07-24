@@ -838,22 +838,13 @@ impl Engine {
                 .await
                 .unwrap();
             let in_place_compaction_type = InPlaceCompaction::DestroyRange(del_prefixes.marshal());
-            let (schema_file_id, columnar_table_ids) =
-                if let Some(schema_file) = data.schema_file.as_ref() {
-                    (
-                        Some(schema_file.get_file_id()),
-                        data.get_columnar_table_ids_in_schema(),
-                    )
-                } else {
-                    (None, vec![])
-                };
             let in_place_compaction = InPlaceCompactionCtx {
                 file_ids: overlaps,
                 col_file_ids: col_overlaps,
                 block_size: self.opts.table_builder_options.block_size,
                 columnar_build_opts: self.opts.columnar_build_options,
-                schema_file_id,
-                columnar_table_ids,
+                schema_file_id: data.schema_file.as_ref().map(|f| f.get_file_id()),
+                columnar_table_ids: data.get_columnar_table_ids_in_schema(),
                 spec: in_place_compaction_type,
             };
             req.input_size = total_size;
@@ -937,22 +928,13 @@ impl Engine {
                 .await
                 .unwrap();
             let in_place_compaction = InPlaceCompaction::TruncateTs(truncate_ts);
-            let (schema_file_id, columnar_table_ids) =
-                if let Some(schema_file) = data.schema_file.as_ref() {
-                    (
-                        Some(schema_file.get_file_id()),
-                        data.get_columnar_table_ids_in_schema(),
-                    )
-                } else {
-                    (None, vec![])
-                };
             let in_place_compaction_ctx = InPlaceCompactionCtx {
                 file_ids: overlaps,
                 col_file_ids: col_overlaps,
                 block_size: self.opts.table_builder_options.block_size,
                 columnar_build_opts: self.opts.columnar_build_options,
-                schema_file_id,
-                columnar_table_ids,
+                schema_file_id: data.schema_file.as_ref().map(|f| f.get_file_id()),
+                columnar_table_ids: data.get_columnar_table_ids_in_schema(),
                 spec: in_place_compaction,
             };
             req.input_size = total_size;
@@ -1053,22 +1035,13 @@ impl Engine {
                 .alloc_id_async(overlaps.len() + col_overlaps.len())
                 .await
                 .unwrap();
-            let (schema_file_id, columnar_table_ids) =
-                if let Some(schema_file) = data.schema_file.as_ref() {
-                    (
-                        Some(schema_file.get_file_id()),
-                        data.get_columnar_table_ids_in_schema(),
-                    )
-                } else {
-                    (None, vec![])
-                };
             let inplace_compaction = InPlaceCompactionCtx {
                 file_ids: overlaps,
                 col_file_ids: col_overlaps,
                 block_size: self.opts.table_builder_options.block_size,
                 columnar_build_opts: self.opts.columnar_build_options,
-                schema_file_id,
-                columnar_table_ids,
+                schema_file_id: data.schema_file.as_ref().map(|f| f.get_file_id()),
+                columnar_table_ids: data.get_columnar_table_ids_in_schema(),
                 spec: InPlaceCompaction::TrimOverBound,
             };
             req.input_size = total_size;
