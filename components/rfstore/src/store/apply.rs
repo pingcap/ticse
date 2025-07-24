@@ -1116,7 +1116,12 @@ impl Applier {
         {
             let master_key = ctx.engine.get_master_key();
             get_shard_property(ENCRYPTION_KEY, properties)
-                .map(|v| master_key.decrypt_encryption_key(&v).unwrap())
+                .map(|v| {
+                    if let Some(k) = ctx.engine.decrypt_encryption_properties(&v) {
+                        return k;
+                    }
+                    master_key.decrypt_encryption_key(&v).unwrap()
+                })
         } else {
             None
         };

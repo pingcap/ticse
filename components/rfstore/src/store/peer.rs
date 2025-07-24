@@ -2198,7 +2198,12 @@ impl<'a> PreprocessRef<'a> {
             let master_key = en.get_master_key();
             let encryption_key = new_meta
                 .get_property(ENCRYPTION_KEY)
-                .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+                .map(|v| {
+                    if let Some(k) = en.decrypt_encryption_properties(&v) {
+                        return k;
+                    }
+                    master_key.decrypt_encryption_key(&v).unwrap()
+                });
             *self.encryption_key = encryption_key;
         }
     }

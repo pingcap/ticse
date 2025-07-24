@@ -14,7 +14,7 @@ use std::{
 use api_version::ApiV2;
 use bstr::ByteSlice;
 use bytes::{Buf, Bytes, BytesMut};
-use cloud_encryption::{EncryptionKey, MasterKey};
+use cloud_encryption::{EncryptionKey, MasterKey, EncryptionKeyManager,EncodedDataKey};
 use fail::fail_point;
 use file_system::IoType;
 use futures::future::try_join_all;
@@ -125,6 +125,7 @@ pub struct CompactionClient {
     pub(crate) checksum_type: ChecksumType,
     allow_fallback_local: bool,
     master_key: MasterKey,
+    encryption_key_manager: Arc<EncryptionKeyManager>,
     local_dir: PathBuf,
     // Whether the compaction client is used during restore (trim over bound & truncate ts).
     for_restore: bool,
@@ -139,6 +140,7 @@ impl CompactionClient {
         allow_fallback_local: bool,
         id_allocator: Arc<dyn IdAllocator>,
         master_key: MasterKey,
+        encryption_key_manager: Arc<EncryptionKeyManager>,
         security_mgr: Arc<SecurityManager>,
         local_dir: PathBuf,
         for_restore: bool,
@@ -156,6 +158,7 @@ impl CompactionClient {
             allow_fallback_local,
             id_allocator,
             master_key,
+            encryption_key_manager,
             local_dir,
             for_restore,
         }
@@ -236,11 +239,16 @@ impl CompactionClient {
         let encryption_key = if req.exported_encryption_key.is_empty() {
             None
         } else {
-            Some(
-                self.master_key
-                    .decrypt_encryption_key(&req.exported_encryption_key)
-                    .unwrap(),
-            )
+            if let Ok(k) = EncodedDataKey::decode(&req.exported_encryption_key) {
+                let master_key = self.encryption_key_manager.get_or_decrypt_master_key(&k, self.dfs.get_runtime()).unwrap();
+                Some(master_key.decrypt_encryption_key(&k.encrypted_data_key).unwrap())
+            } else {
+                Some(
+                    self.master_key
+                        .decrypt_encryption_key(&req.exported_encryption_key)
+                        .unwrap(),
+                )
+            }
         };
         let ctx = CompactionCtx {
             req: Arc::new(req),

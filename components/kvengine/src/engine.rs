@@ -153,6 +153,7 @@ impl Engine {
                 allow_fallback_local,
                 id_allocator.clone(),
                 master_key.clone(),
+                encryption_key_manager.clone(),
                 security_mgr,
                 opts.local_dir.clone(),
                 opts.for_restore,
