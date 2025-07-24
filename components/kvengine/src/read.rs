@@ -2333,16 +2333,16 @@ mod tests {
 
     #[derive(Default, Debug)]
     struct RefStore {
-        inner: BTreeMap<Bytes, String>,
+        inner: BTreeMap<(Bytes, u64), String>,
     }
 
     impl RefStore {
-        fn put(&mut self, key: OwnedInnerKey, val: String) {
-            self.inner.insert(key.into_inner(), val);
+        fn put(&mut self, key: OwnedInnerKey, ver: u64, val: String) {
+            self.inner.insert((key.into_inner(), ver), val);
         }
 
-        fn get_value(&self, key: InnerKey<'_>) -> Option<&String> {
-            self.inner.get(key.deref())
+        fn get_value(&self, key: InnerKey<'_>, ver: u64) -> Option<&String> {
+            self.inner.get(&(Bytes::copy_from_slice(key.deref()), ver))
         }
 
         fn new_in_ranges(&self, ranges: &[(InnerKey<'_>, InnerKey<'_>)]) -> Self {
@@ -2350,8 +2350,11 @@ mod tests {
             for &(start, end) in ranges {
                 let start = Bytes::copy_from_slice(start.deref());
                 let end = Bytes::copy_from_slice(end.deref());
-                for (k, v) in self.inner.range::<Bytes, _>(&start..&end) {
-                    new_store.inner.insert(k.clone(), v.clone());
+                for ((k, ver), v) in self
+                    .inner
+                    .range::<(Bytes, u64), _>((start.clone(), 0)..(end, 0))
+                {
+                    new_store.inner.insert((k.clone(), *ver), v.clone());
                 }
             }
             new_store
@@ -2397,13 +2400,14 @@ mod tests {
                             commit_ts,
                             val.as_bytes(),
                         );
-                        ref_store.put(key.clone(), val.clone());
+                        ref_store.put(key.clone(), commit_ts, val.clone());
                         let mut start_ts = start_ts;
                         let mut commit_ts = commit_ts;
                         for _ in 0..mvcc_count {
                             start_ts += 1;
                             commit_ts += 1;
                             let user_meta = UserMeta::new(start_ts, commit_ts);
+                            let val = kb.i_to_val(start_ts as usize + i);
                             wb.put(
                                 key.as_ref(),
                                 0,
@@ -2411,7 +2415,7 @@ mod tests {
                                 commit_ts,
                                 val.as_bytes(),
                             );
-                            ref_store.put(key.clone(), val.clone());
+                            ref_store.put(key.clone(), commit_ts, val.clone());
                         }
                     }
                     let mem_tbl = mem_tbls[0].get_cf(WRITE_CF);
@@ -2438,7 +2442,7 @@ mod tests {
                                 OP_PUT,
                                 val.as_bytes(),
                             );
-                            ref_store.put(key, val);
+                            ref_store.put(key, commit_ts, val.clone());
                         }
                         let mut chunk_data = vec![];
                         builder.finish(&mut chunk_data);
@@ -2492,12 +2496,12 @@ mod tests {
             iter.seek(start);
             while iter.valid() && iter.key() < end {
                 count += 1;
-                let expect = ref_store.get_value(iter.key());
+                let expect = ref_store.get_value(iter.key(), iter.value().version);
                 prop_assert!(expect.is_some(), "key: {:?}", iter.key());
                 let val = iter.value();
                 prop_assert_eq!(val.get_value(), expect.unwrap().as_bytes());
 
-                iter.next();
+                iter.next_all_version();
             }
         }
         prop_assert_eq!(count, ref_store.len());
