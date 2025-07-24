@@ -1786,7 +1786,6 @@ impl SnapAccessCore {
             return;
         }
         let target_version = task.write_seq + self.base_version;
-        let inner_key = InnerKey::from_outer_key(&task.key.inner_key);
         let mut outer_buf = vec![];
         for mem_tbl in &self.data.mem_tbls {
             let mem_tbl_version = mem_tbl.get_version();
@@ -1795,7 +1794,7 @@ impl SnapAccessCore {
                 return;
             }
             let skl = mem_tbl.get_cf(WRITE_CF);
-            let new_val = skl.get(inner_key, u64::MAX, &mut outer_buf);
+            let new_val = skl.get(task.key.inner_key.as_ref(), u64::MAX, &mut outer_buf);
             if new_val.version > 0 {
                 value_cache.remove(&task.key);
                 return;
@@ -1813,10 +1812,6 @@ impl SnapAccessCore {
             // We don't want to access L0 tables to validate it, so just remove it.
             value_cache.remove(&task.key);
         }
-    }
-
-    pub fn txn_file_sequence(&self) -> u64 {
-        self.cache_invalidate_sequence
     }
 
     // To ensure that async `SnapAccess` must be called by async methods.

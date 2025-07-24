@@ -7,12 +7,12 @@ use std::{
     sync::{atomic::AtomicBool, Arc},
 };
 
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use quick_cache::{sync::GuardResult, Equivalent};
 
 use crate::{
     metrics::{ENGINE_VALUE_CACHE_CACHE_FILL, ENGINE_VALUE_CACHE_CACHE_HIT},
-    table::InnerKey,
+    table::{InnerKey, OwnedInnerKey},
     SnapAccess,
 };
 
@@ -88,7 +88,7 @@ impl ValueCache {
         let cache_key = ValueCacheKey {
             shard_ver: snap_access.get_version() as u32,
             keyspace_id: snap_access.get_keyspace_id(),
-            inner_key: Bytes::copy_from_slice(inner_key.deref()),
+            inner_key: inner_key.into(),
         };
         let write_seq = value.shard_write_seq;
         let shard_id = snap_access.get_id();
@@ -151,7 +151,7 @@ impl ValueCache {
 pub struct ValueCacheKey {
     pub shard_ver: u32,
     pub keyspace_id: u32,
-    pub inner_key: Bytes,
+    pub inner_key: OwnedInnerKey,
 }
 
 impl Debug for ValueCacheKey {
@@ -161,7 +161,7 @@ impl Debug for ValueCacheKey {
             "ValueCacheKey(shard_ver: {}, keyspace_id: {}, inner_key: {})",
             self.shard_ver,
             self.keyspace_id,
-            hex::encode(self.inner_key.deref())
+            hex::encode(self.inner_key.as_ref().deref())
         )
     }
 }
@@ -177,7 +177,7 @@ impl Equivalent<ValueCacheKey> for ValueCacheKeyRef<'_> {
     fn equivalent(&self, key: &ValueCacheKey) -> bool {
         key.shard_ver == self.shard_ver
             && key.keyspace_id == self.keyspace_id
-            && key.inner_key.chunk() == self.inner_key.deref()
+            && key.inner_key.as_ref() == self.inner_key
     }
 }
 
@@ -185,10 +185,8 @@ impl Debug for ValueCacheKeyRef<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "ValueCacheKeyRef(shard_ver: {}, keyspace_id: {}, inner_key: {})",
-            self.shard_ver,
-            self.keyspace_id,
-            hex::encode(self.inner_key.deref())
+            "ValueCacheKeyRef(shard_ver: {}, keyspace_id: {}, inner_key: {:?})",
+            self.shard_ver, self.keyspace_id, self.inner_key,
         )
     }
 }

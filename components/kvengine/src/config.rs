@@ -5,7 +5,7 @@ use std::{
     error::Error,
 };
 
-use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize};
+use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration};
 
 use crate::{
     ia::util::IaConfig,
@@ -163,7 +163,7 @@ impl Default for Config {
             dfs_load_concurrency_per_core: 64,
             dfs_load_concurrency_per_request: 16,
             fd_cache_capacity: DEFAULT_FD_CACHE_CAPCITY,
-            value_cache_capacity: AbsoluteOrPercentSize::Abs(ReadableSize(0)),
+            value_cache_capacity: 0.into(),
             checksum_type: ChecksumType::Crc32,
             block_cache_type: BlockCacheType::Quick,
             blob_table_build_options: Default::default(),
