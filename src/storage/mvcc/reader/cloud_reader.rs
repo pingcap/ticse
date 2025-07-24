@@ -173,8 +173,7 @@ impl CloudReader {
         cursor.seek(&raw_key).await;
 
         while cursor.valid() {
-            let cur_key = Key::from_raw(cursor.key());
-            if cur_key.as_encoded() != key.as_encoded() {
+            if cursor.key() != raw_key {
                 break;
             }
 
