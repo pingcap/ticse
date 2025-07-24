@@ -838,13 +838,26 @@ impl Engine {
                 .await
                 .unwrap();
             let in_place_compaction_type = InPlaceCompaction::DestroyRange(del_prefixes.marshal());
+            let (schema_file_id, columnar_table_ids) =
+                if let Some(schema_file) = data.schema_file.as_ref() {
+                    (
+                        Some(schema_file.get_file_id()),
+                        data.columnar_table_ids
+                            .iter()
+                            .filter(|&&id| schema_file.contains_columnar_table(id))
+                            .copied()
+                            .collect(),
+                    )
+                } else {
+                    (None, vec![])
+                };
             let in_place_compaction = InPlaceCompactionCtx {
                 file_ids: overlaps,
                 col_file_ids: col_overlaps,
                 block_size: self.opts.table_builder_options.block_size,
                 columnar_build_opts: self.opts.columnar_build_options,
-                schema_file_id: shard.get_schema_file().map(|f| f.get_file_id()),
-                columnar_table_ids: data.columnar_table_ids.clone(),
+                schema_file_id,
+                columnar_table_ids,
                 spec: in_place_compaction_type,
             };
             req.input_size = total_size;
@@ -928,13 +941,26 @@ impl Engine {
                 .await
                 .unwrap();
             let in_place_compaction = InPlaceCompaction::TruncateTs(truncate_ts);
+            let (schema_file_id, columnar_table_ids) =
+                if let Some(schema_file) = data.schema_file.as_ref() {
+                    (
+                        Some(schema_file.get_file_id()),
+                        data.columnar_table_ids
+                            .iter()
+                            .filter(|&&id| schema_file.contains_columnar_table(id))
+                            .copied()
+                            .collect(),
+                    )
+                } else {
+                    (None, vec![])
+                };
             let in_place_compaction_ctx = InPlaceCompactionCtx {
                 file_ids: overlaps,
                 col_file_ids: col_overlaps,
                 block_size: self.opts.table_builder_options.block_size,
                 columnar_build_opts: self.opts.columnar_build_options,
-                schema_file_id: shard.get_schema_file().map(|f| f.get_file_id()),
-                columnar_table_ids: data.columnar_table_ids.clone(),
+                schema_file_id,
+                columnar_table_ids,
                 spec: in_place_compaction,
             };
             req.input_size = total_size;
@@ -1035,13 +1061,26 @@ impl Engine {
                 .alloc_id_async(overlaps.len() + col_overlaps.len())
                 .await
                 .unwrap();
+            let (schema_file_id, columnar_table_ids) =
+                if let Some(schema_file) = data.schema_file.as_ref() {
+                    (
+                        Some(schema_file.get_file_id()),
+                        data.columnar_table_ids
+                            .iter()
+                            .filter(|&&id| schema_file.contains_columnar_table(id))
+                            .copied()
+                            .collect(),
+                    )
+                } else {
+                    (None, vec![])
+                };
             let inplace_compaction = InPlaceCompactionCtx {
                 file_ids: overlaps,
                 col_file_ids: col_overlaps,
                 block_size: self.opts.table_builder_options.block_size,
                 columnar_build_opts: self.opts.columnar_build_options,
-                schema_file_id: shard.get_schema_file().map(|f| f.get_file_id()),
-                columnar_table_ids: data.columnar_table_ids.clone(),
+                schema_file_id,
+                columnar_table_ids,
                 spec: InPlaceCompaction::TrimOverBound,
             };
             req.input_size = total_size;
@@ -1665,6 +1704,12 @@ impl Engine {
             total_size += l0.size();
         }
         let num_l0s = source_row_tables.len();
+        let columnar_table_ids = data
+            .columnar_table_ids
+            .iter()
+            .filter(|&&id| schema_file.contains_columnar_table(id))
+            .copied()
+            .collect();
         let columnar_compaction = ColumnarCompaction {
             level: 0,
             safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
@@ -1672,7 +1717,7 @@ impl Engine {
             source_row_files: source_row_tables,
             source_columnar_files: vec![],
             schema_file_id: schema_file.get_file_id(),
-            columnar_table_ids: data.columnar_table_ids.clone(),
+            columnar_table_ids,
             columnar_config: self.opts.columnar_build_options,
         };
         req.input_size = total_size;
@@ -1844,13 +1889,13 @@ impl Engine {
             );
             return None;
         }
-        if data.schema_file.is_none() {
+        let Some(schema_file) = data.schema_file.as_ref() else {
             info!(
                 "{} no schema file found, skip trigger_columnar_l0_compaction",
                 tag
             );
             return None;
-        }
+        };
         let mut req = self.new_compact_request_with_shard(shard);
         let mut total_size = 0;
         let mut smallest = l0_tbls[0].get_smallest();
@@ -1870,11 +1915,17 @@ impl Engine {
             total_size += col.get_file().size();
         }
 
-        let schema_file_id = data.schema_file.as_ref().unwrap().get_file_id();
+        let schema_file_id = schema_file.get_file_id();
         let columnar_config = self.opts.columnar_build_options;
         let estimated_num_files = total_size as usize / columnar_config.max_columnar_table_size;
         self.set_alloc_ids_for_request(&mut req, l0_tbl_ids.len(), estimated_num_files)
             .await;
+        let columnar_table_ids = data
+            .columnar_table_ids
+            .iter()
+            .filter(|&&id| schema_file.contains_columnar_table(id))
+            .copied()
+            .collect();
         let col_compaction = ColumnarCompaction {
             level: 0,
             safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
@@ -1882,7 +1933,7 @@ impl Engine {
             source_row_files: vec![],
             source_columnar_files: l0_tbl_ids,
             schema_file_id,
-            columnar_table_ids: data.columnar_table_ids.clone(),
+            columnar_table_ids,
             columnar_config,
         };
         req.input_size = total_size;
@@ -1906,13 +1957,13 @@ impl Engine {
             );
             return None;
         }
-        if data.schema_file.is_none() {
+        let Some(schema_file) = data.schema_file.as_ref() else {
             info!(
                 "{} no schema file found, skip trigger_columnar_l1_compaction",
                 tag
             );
             return None;
-        }
+        };
 
         let mut total_size = 0;
 
@@ -1963,7 +2014,13 @@ impl Engine {
             estimated_num_files,
         )
         .await;
-        let schema_file_id = data.schema_file.as_ref().unwrap().get_file_id();
+        let schema_file_id = schema_file.get_file_id();
+        let columnar_table_ids = data
+            .columnar_table_ids
+            .iter()
+            .filter(|&&id| schema_file.contains_columnar_table(id))
+            .copied()
+            .collect();
         let columnar_compaction = ColumnarCompaction {
             level,
             safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
@@ -1971,7 +2028,7 @@ impl Engine {
             source_row_files: vec![],
             source_columnar_files: [l1_tbl_ids, l2_tbl_ids].concat(),
             schema_file_id,
-            columnar_table_ids: data.columnar_table_ids.clone(),
+            columnar_table_ids,
             columnar_config,
         };
         req.input_size = total_size;
@@ -2805,7 +2862,7 @@ async fn compact_destroy_range_for_columnar(
     .map(|file| (file.id(), file))
     .collect();
 
-    let schema_file = if schema_file_id.is_some() {
+    let schema_file = {
         let file = load_table_files(
             &[schema_file_id.unwrap()],
             dfs.clone(),
@@ -2816,9 +2873,7 @@ async fn compact_destroy_range_for_columnar(
         .await?
         .pop()
         .unwrap();
-        Some(SchemaFile::open(file).unwrap())
-    } else {
-        None
+        SchemaFile::open(file).unwrap()
     };
 
     let mut deletes = vec![];
@@ -2828,7 +2883,6 @@ async fn compact_destroy_range_for_columnar(
     let mut cnt = 0;
     let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&req.outer_start).unwrap_or_default();
     for &(id, level) in files.iter() {
-        let schema_file = schema_file.as_ref().unwrap();
         let file = columnar_files.remove(&id).unwrap();
         let columnar_file = ColumnarFile::open(file).unwrap();
         let overlap_tables = schema_file
@@ -2852,9 +2906,6 @@ async fn compact_destroy_range_for_columnar(
             ctx.encryption_key.clone(),
         );
         for &table_id in columnar_table_ids {
-            if !overlap_tables.contains(&table_id) {
-                continue;
-            }
             let table_row_key_prefix = [
                 api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id),
                 encode_row_key(table_id, 0),
@@ -3076,7 +3127,7 @@ async fn compact_truncate_ts_for_columnar(
     .map(|file| (file.id(), file))
     .collect();
 
-    let schema_file = if schema_file_id.is_some() {
+    let schema_file = {
         let file = load_table_files(
             &[schema_file_id.unwrap()],
             dfs.clone(),
@@ -3087,9 +3138,7 @@ async fn compact_truncate_ts_for_columnar(
         .await?
         .pop()
         .unwrap();
-        Some(SchemaFile::open(file).unwrap())
-    } else {
-        None
+        SchemaFile::open(file).unwrap()
     };
 
     let mut deletes = vec![];
@@ -3097,7 +3146,6 @@ async fn compact_truncate_ts_for_columnar(
     let (tx, mut rx) = mpsc::channel(req.file_ids.len());
     let mut cnt = 0;
     for &(id, level) in files.iter() {
-        let schema_file = schema_file.as_ref().unwrap();
         let file = columnar_files.remove(&id).unwrap();
         let columnar_file = ColumnarFile::open(file).unwrap();
         let overlap_tables = schema_file
@@ -3122,9 +3170,6 @@ async fn compact_truncate_ts_for_columnar(
             ctx.encryption_key.clone(),
         );
         for &table_id in columnar_table_ids {
-            if !overlap_tables.contains(&table_id) {
-                continue;
-            }
             let schema = schema_file.get_table(table_id).unwrap();
             if !columnar_file.has_table(table_id) {
                 continue;
@@ -3336,7 +3381,7 @@ async fn compact_trim_over_bound_for_columnar(
     .map(|file| (file.id(), file))
     .collect();
 
-    let schema_file = if schema_file_id.is_some() {
+    let schema_file = {
         let file = load_table_files(
             &[schema_file_id.unwrap()],
             dfs.clone(),
@@ -3347,9 +3392,7 @@ async fn compact_trim_over_bound_for_columnar(
         .await?
         .pop()
         .unwrap();
-        Some(SchemaFile::open(file).unwrap())
-    } else {
-        None
+        SchemaFile::open(file).unwrap()
     };
 
     let mut deletes = vec![];
@@ -3357,7 +3400,6 @@ async fn compact_trim_over_bound_for_columnar(
     let (tx, mut rx) = mpsc::channel(req.file_ids.len());
     let mut cnt = 0;
     for &(id, level) in files.iter() {
-        let schema_file = schema_file.as_ref().unwrap();
         let file = columnar_files.remove(&id).unwrap();
         let columnar_file = ColumnarFile::open(file).unwrap();
         let overlap_tables = schema_file
@@ -3396,9 +3438,6 @@ async fn compact_trim_over_bound_for_columnar(
             ctx.encryption_key.clone(),
         );
         for &table_id in columnar_table_ids {
-            if !overlap_tables.contains(&table_id) {
-                continue;
-            }
             let row_key_prefix = encode_row_key_prefix(table_id);
             let mut row_key_prefix_next = row_key_prefix.clone();
             convert_to_prefix_next(&mut row_key_prefix_next);
@@ -4533,9 +4572,6 @@ async fn convert_row_file_to_columnar_file(
     let mut cnt = 0;
     let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
     for &table_id in columnar_table_ids {
-        if !overlap_tables.contains(&table_id) {
-            continue;
-        }
         let schema = schema_file.get_table(table_id).unwrap();
         let mut columnar_readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for l0_tbl in &l0_tbls {
@@ -4688,9 +4724,6 @@ async fn compact_columnar_l0_files(
     let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
     let mut cnt = 0;
     for &table_id in columnar_table_ids {
-        if !overlap_tables.contains(&table_id) {
-            continue;
-        }
         let schema = schema_file.get_table(table_id).unwrap();
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for columnar_file in &col_tbls {
@@ -4847,9 +4880,6 @@ async fn compact_columnar_l1_files(
     let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
     let mut cnt = 0;
     for &table_id in columnar_table_ids {
-        if !overlap_tables.contains(&table_id) {
-            continue;
-        }
         let schema = schema_file.get_table(table_id).unwrap();
         let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
         for columnar_file in &l1_tbls {
