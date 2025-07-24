@@ -392,7 +392,17 @@ impl Shard {
             }
             box_try!(
                 get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-                    .map(|v| ctx.master_key.decrypt_encryption_key(&v))
+                    .map(|v| {
+                        if let Ok(k) = EncodedDataKey::decode(&v) {
+                            let master_key = ctx
+                                .encryption_key_manager
+                                .get_or_decrypt_master_key(&k, ctx.dfs.get_runtime())
+                                .unwrap();
+                            master_key.decrypt_encryption_key(&k.encrypted_data_key)
+                        } else {
+                            ctx.master_key.decrypt_encryption_key(&v)
+                        }
+                    } )
                     .transpose()
             )
         } else {

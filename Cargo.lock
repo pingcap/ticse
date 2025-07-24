@@ -5168,6 +5168,7 @@ dependencies = [
  "thiserror",
  "tikv",
  "tikv_util",
+ "tokio",
 ]
 
 [[package]]
@@ -7211,6 +7212,7 @@ dependencies = [
  "bytes",
  "cdc",
  "chrono",
+ "cloud_encryption",
  "futures 0.3.28",
  "grpcio",
  "grpcio-health",

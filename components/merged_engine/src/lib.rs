@@ -29,6 +29,7 @@ use kvproto::{
 use native_br::common::{
     collect_snapshot_meta_rlog_files, replay_wal_logs_from_backup, ReplayWalLogsContext,
 };
+use kvengine::dfs::Dfs;
 use pd_client::PdClient;
 use protobuf::Message;
 use raft_proto::{eraftpb, eraftpb::Entry};
@@ -66,6 +67,7 @@ pub struct MergedEngineContext {
     pub master_key: MasterKey,
     pub config: MergedEngineConfig,
     pub security_config: Arc<SecurityConfig>,
+    pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -209,7 +211,7 @@ impl MergedEngine {
             if region_id == 0 {
                 continue;
             }
-            let processor = Preprocessor::new(&raft, merged_store_id, region_id, &ctx.master_key);
+            let processor = Preprocessor::new(&raft, merged_store_id, region_id, &ctx.master_key, &ctx.encryption_key_manager, ctx.fs.get_runtime());
             preprocessors.insert(region_id, processor);
         }
         let io_rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
@@ -718,6 +720,8 @@ impl MergedEngine {
                     ctx.store_id,
                     updated_region,
                     &self.ctx.master_key,
+                    &self.ctx.encryption_key_manager,
+                    self.ctx.fs.get_runtime(),
                 )
             });
             let mut preprocessor_ref = preprocessor.as_ref();

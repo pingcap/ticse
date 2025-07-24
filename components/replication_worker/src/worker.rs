@@ -71,6 +71,7 @@ impl ReplicationWorker {
         data_dir: String,
         security: SecurityConfig,
         config: ReplicationWorkerConfig,
+        encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
     ) -> Option<Self> {
         let data_dir = PathBuf::from(data_dir);
         let merged_engine_dir = data_dir.join("merged_engine");
@@ -83,6 +84,7 @@ impl ReplicationWorker {
             security_config: Arc::new(security),
             config: config.merged_engine.clone(),
             master_key,
+            encryption_key_manager,
         };
 
         let cluster_id = ctx.pd.get_cluster_id().unwrap();

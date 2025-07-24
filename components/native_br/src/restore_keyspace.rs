@@ -996,10 +996,14 @@ impl BackupCluster {
             )?;
 
             let encryption_key = self.get_keyspace_exported_encryption_key().map(|exported| {
-                kv_engine
-                    .get_master_key()
-                    .decrypt_encryption_key(&exported)
-                    .unwrap()
+                if let Some(k) = kv_engine.decrypt_encryption_properties(&exported) {
+                    k
+                } else {
+                    kv_engine
+                        .get_master_key()
+                        .decrypt_encryption_key(&exported)
+                        .unwrap()
+                }
             });
 
             // Move shards to meta_applier to apply meta change in `flush_mem_table`.
@@ -2244,6 +2248,7 @@ impl BackupCluster {
 
         for store_id in self.get_all_stores_id() {
             let rf_engine = self.raft_engines.get(&store_id).unwrap();
+            let kv_engine = self.kv_engine.as_ref().unwrap();
             for &shard_id in self.store_shards.get(&store_id).unwrap() {
                 let shard = self.get_shard(shard_id).unwrap();
 
@@ -2252,7 +2257,13 @@ impl BackupCluster {
 
                 let encryption_key =
                     kvengine::get_shard_property(ENCRYPTION_KEY, snap.get_properties()).map(
-                        |exported_key| master_key.decrypt_encryption_key(&exported_key).unwrap(),
+                        |exported_key| {
+                            if let Some(k) = kv_engine.decrypt_encryption_properties(&exported_key) {
+                                k
+                            } else {
+                                master_key.decrypt_encryption_key(&exported_key).unwrap()
+                            }
+                        },
                     );
 
                 let tag = ShardTag::new(store_id, IdVer::from_change_set(meta));

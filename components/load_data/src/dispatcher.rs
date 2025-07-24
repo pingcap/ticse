@@ -12,6 +12,7 @@ use bytes::{Buf, Bytes};
 use http::Request;
 use hyper::Body;
 use kvengine::{get_shard_property, ENCRYPTION_KEY};
+use cloud_encryption::EncodedDataKey;
 use pd_client::PdClient;
 use protobuf::Message;
 use tikv_util::{
@@ -369,10 +370,15 @@ impl Dispatcher {
             self.task_ctx.inner_key_off = Some(self.task_ctx.outer_key_prefix.len());
             self.task_ctx.encryption_key =
                 get_shard_property(ENCRYPTION_KEY, snapshot.get_properties()).map(|exported_key| {
-                    self.ctx
-                        .master_key
-                        .decrypt_encryption_key(&exported_key)
-                        .unwrap()
+                    if let Ok(k) = EncodedDataKey::decode(&exported_key) {
+                        let master_key = self.ctx.encryption_key_manager.get_or_decrypt_master_key(&k, self.ctx.dfs.get_runtime()).unwrap();
+                        master_key.decrypt_encryption_key(&k.encrypted_data_key).unwrap()
+                    } else {
+                        self.ctx
+                            .master_key
+                            .decrypt_encryption_key(&exported_key)
+                            .unwrap()
+                    }
                 });
         }
         Ok(())

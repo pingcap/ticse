@@ -2376,6 +2376,7 @@ pub async fn handle_remote_compaction(
     id_allocator: Arc<dyn IdAllocator>,
     master_key: MasterKey,
     memory_limiter: MemoryLimiter,
+    encryption_key_manager: Arc<EncryptionKeyManager>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     if comp_req.compactor_version > CURRENT_COMPACTOR_VERSION {
         warn!(
@@ -2413,11 +2414,20 @@ pub async fn handle_remote_compaction(
     let encryption_key = if comp_req.exported_encryption_key.is_empty() {
         None
     } else {
-        Some(
-            master_key
-                .decrypt_encryption_key(&comp_req.exported_encryption_key)
-                .unwrap(),
-        )
+        if let Ok(k) = EncodedDataKey::decode(&comp_req.exported_encryption_key) {
+            let master_key = encryption_key_manager.get_or_decrypt_master_key(&k, dfs.get_runtime()).unwrap();
+            Some(
+                master_key
+                    .decrypt_encryption_key(&k.encrypted_data_key)
+                    .unwrap(),
+            )
+        } else {
+            Some(
+                master_key
+                    .decrypt_encryption_key(&comp_req.exported_encryption_key)
+                    .unwrap(),
+            )
+        }
     };
     let ctx = CompactionCtx {
         req: Arc::new(comp_req),

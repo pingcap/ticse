@@ -279,6 +279,7 @@ async fn handle_compaction_internal(
         allocator,
         ctx.master_key.clone(),
         ctx.memory_limiter.clone(),
+        ctx.encryption_key_manager.clone(),
     )
     .await;
 

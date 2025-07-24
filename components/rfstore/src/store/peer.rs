@@ -2014,7 +2014,13 @@ impl<'a> PreprocessRef<'a> {
         if let Some(en) = ctx.kv {
             let master_key = en.get_master_key();
             let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-                .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+                .map(|v| 
+                    if let Some(k) = en.decrypt_encryption_properties(&v) {
+                        k
+                    } else {
+                        master_key.decrypt_encryption_key(&v).unwrap()
+                    }
+                );
             *self.encryption_key = encryption_key;
         }
 

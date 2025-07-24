@@ -4,7 +4,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use api_version::ApiV2;
 use bytes::Buf;
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncodedDataKey};
 use dashmap::DashMap;
 use http::{header, Request, Response, StatusCode};
 use hyper::Body;
@@ -210,6 +210,13 @@ impl TxnChunkHandler {
 
         let encryption_key =
             get_shard_property(ENCRYPTION_KEY, snapshot.get_properties()).map(|exported_key| {
+                if let Ok(k) = EncodedDataKey::decode(&exported_key) {
+                    let master_key = ctx
+                        .encryption_key_manager
+                        .get_or_decrypt_master_key(&k, ctx.s3fs.get_runtime())
+                        .unwrap();
+                    return master_key.decrypt_encryption_key(&k.encrypted_data_key).unwrap();
+                }
                 ctx.master_key
                     .decrypt_encryption_key(&exported_key)
                     .unwrap()

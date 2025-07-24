@@ -11,7 +11,7 @@ use std::{
 };
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncodedDataKey,EncryptionKey};
 use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
@@ -148,7 +148,17 @@ impl SnapAccess {
 
         let snap = change_set.get_snapshot();
         let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-            .map(|v| ctx.master_key.decrypt_encryption_key(&v).unwrap());
+            .map(|v| {
+                if let Ok(k) = EncodedDataKey::decode(&v) {
+                    let master_key = ctx
+                        .encryption_key_manager
+                        .get_or_decrypt_master_key(&k, ctx.dfs.get_runtime())
+                        .unwrap();
+                    master_key.decrypt_encryption_key(&k.encrypted_data_key).unwrap()
+                } else {
+                    ctx.master_key.decrypt_encryption_key(&v).unwrap()
+                }
+            });
 
         let shard_id = change_set.shard_id;
         let shard_ver = change_set.shard_ver;

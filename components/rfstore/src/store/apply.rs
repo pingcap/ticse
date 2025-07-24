@@ -1454,7 +1454,13 @@ impl Applier {
             let snap = cs.get_restore_shard();
             let master_key = ctx.engine.get_master_key();
             let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-                .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+                .map(|v| {
+                    if let Some(k) = ctx.engine.decrypt_encryption_properties(&v) {
+                        k
+                    } else {
+                        master_key.decrypt_encryption_key(&v).unwrap()
+                    }
+                });
             self.encryption_key = encryption_key;
 
             self.region.mut_region_epoch().set_version(cs.shard_ver + 1);

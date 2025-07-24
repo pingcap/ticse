@@ -236,6 +236,7 @@ fn start_server(
     }
 
     let load_data_config = init_load_data_config(&config, &pd, &thread_pool);
+    let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
     let load_manager = Arc::new(LoadDataManager::new(
         pd.clone(),
         config.data_dir.clone().into(),
@@ -245,6 +246,7 @@ fn start_server(
         worker_scaler_opt,
         config.worker_scaler.clone(),
         load_data_config,
+        encryption_key_manager.clone(),
     ));
 
     let native_br_data_dir = PathBuf::from(&config.data_dir).join("native_br");
@@ -323,6 +325,7 @@ fn start_server(
             config.data_dir.clone(),
             config.security.clone(),
             config.replication_worker.clone(),
+            encryption_key_manager.clone(),
         )
         .map(|mut replication_worker| {
             let scheduler = replication_worker.scheduler();
@@ -356,7 +359,7 @@ fn start_server(
         ia_ctx,
         read_columnar: config.read_columnar,
         write_sst_manager: WriteSstManager::new(pd.clone(), write_sst_limiter),
-        encryption_key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+        encryption_key_manager, 
     });
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);

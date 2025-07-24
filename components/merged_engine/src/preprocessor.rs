@@ -1,6 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use cloud_encryption::{EncryptionKey, MasterKey};
+use cloud_encryption::{EncryptionKey, MasterKey,EncodedDataKey};
 use kvengine::{ShardMeta, ENCRYPTION_KEY};
 use kvproto::{metapb, raft_serverpb::MergeState};
 use raft_proto::eraftpb::HardState;
@@ -27,6 +27,8 @@ impl Preprocessor {
         store_id: u64,
         region_id: u64,
         master_key: &MasterKey,
+        encryption_key_manager: &cloud_encryption::EncryptionKeyManager,
+        runtime: &tokio::runtime::Runtime,
     ) -> Self {
         let shard_meta = rfstore::store::load_engine_meta(raft, store_id, region_id)
             .unwrap_or_else(|| {
@@ -34,7 +36,16 @@ impl Preprocessor {
             });
         let encryption_key = shard_meta
             .get_property(ENCRYPTION_KEY)
-            .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+            .map(|v| {
+                if let Ok(k) = EncodedDataKey::decode(&v) {
+                    let master_key = encryption_key_manager
+                        .get_or_decrypt_master_key(&k, runtime)
+                        .unwrap();
+                    master_key.decrypt_encryption_key(&k.encrypted_data_key).unwrap()
+                } else {
+                    master_key.decrypt_encryption_key(&v).unwrap()
+                }
+            });
         let mut region = metapb::Region::default();
         region.set_id(shard_meta.id);
         let epoch = region.mut_region_epoch();
