@@ -929,7 +929,7 @@ impl Drop for S3FsCore {
     fn drop(&mut self) {
         if let Some(runtime) = self.runtime.take() {
             self.shutdown_token.cancel();
-            runtime.shutdown_background();
+            std::thread::spawn(|| drop(runtime));
         }
     }
 }
