@@ -3,7 +3,6 @@
 use std::{
     fmt::{Debug, Formatter},
     hash::Hash,
-    ops::Deref,
     sync::{atomic::AtomicBool, Arc},
 };
 
