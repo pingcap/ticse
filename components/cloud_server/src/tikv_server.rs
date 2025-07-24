@@ -1642,11 +1642,11 @@ mod tests {
     #[rstest]
     #[case("10.0.0.1:40160", "10.0.0.1:40161")]
     #[should_panic]
-    #[case("10.0.0.1:40160", "10.0.0.1:40160")]
+    #[case("10.0.0.1:40260", "10.0.0.1:40260")]
     #[should_panic]
-    #[case("10.0.0.1:40160", "0.0.0.0:40161")]
+    #[case("10.0.0.1:40360", "0.0.0.0:40360")]
     #[should_panic]
-    #[case("0.0.0.0:40160", "10.0.0.1:40161")]
+    #[case("0.0.0.0:40460", "10.0.0.1:40460")]
     fn test_check_conflict_addr(#[case] addr0: &str, #[case] addr1: &str) {
         let _locks0 = TikvServer::check_conflict_addr_impl(addr0.parse().unwrap());
         let _ = TikvServer::check_conflict_addr_impl(addr1.parse().unwrap());
