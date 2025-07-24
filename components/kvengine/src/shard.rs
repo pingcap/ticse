@@ -109,6 +109,9 @@ pub struct Shard {
     // write_sequence is the raft log index of the applied write batch.
     pub(crate) write_sequence: AtomicU64,
 
+    // cache_invalidate_sequence is sequence that invalidates all the previous cached values.
+    pub(crate) cache_invalidate_sequence: AtomicU64,
+
     // snap_version is the latest L0 table's version, equals to:
     //     ShardMeta.data_sequence + ShardMeta.base_version
     pub(crate) snap_version: AtomicU64,
@@ -240,6 +243,7 @@ impl Shard {
             lv2plus_entries_write_cf: Default::default(),
             meta_seq: Default::default(),
             write_sequence: Default::default(),
+            cache_invalidate_sequence: Default::default(),
             snap_version: Default::default(),
             compaction_priority: RwLock::new(None),
             encryption_key,
@@ -887,6 +891,10 @@ impl Shard {
         self.write_sequence.load(Ordering::Acquire)
     }
 
+    pub fn get_cache_invalidate_sequence(&self) -> u64 {
+        self.cache_invalidate_sequence.load(Ordering::Acquire)
+    }
+
     pub fn get_snap_version(&self) -> u64 {
         self.snap_version.load(Ordering::Acquire)
     }
@@ -1443,6 +1451,21 @@ impl Shard {
             size += (mem_tbl.skip_list_entries() * KEYSPACE_PREFIX_LEN) as u64;
         }
         (size, mem_tbl.unpersisted_props_size())
+    }
+
+    pub fn get_writable_mem_table(&self) -> memtable::CfTable {
+        let guard = self.data.read().unwrap();
+        return guard.get_writable_mem_table().clone();
+    }
+
+    pub fn get_mem_table_max_version(&self) -> u64 {
+        let guard = self.data.read().unwrap();
+        guard
+            .mem_tbls
+            .iter()
+            .map(|t| t.get_version())
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn has_over_bound_data(&self) -> bool {
