@@ -4,7 +4,7 @@ use std::{
     cmp,
     cmp::Ordering as CmpOrdering,
     collections::HashMap,
-    fmt::{self, Display, Formatter},
+    fmt::{self, Display, Formatter, Write},
     mem,
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
@@ -30,7 +30,9 @@ use kvproto::{
     raft_serverpb::RaftMessage,
     replication_modepb::RegionReplicationStatus,
 };
-use pd_client::{merge_bucket_stats, metrics::*, BucketStat, PdClient, RegionStat};
+use pd_client::{
+    keyspace::to_keyspace_name, merge_bucket_stats, metrics::*, BucketStat, PdClient, RegionStat,
+};
 use prometheus::local::LocalHistogram;
 use raft::{eraftpb::ConfChangeType, StateRole};
 use raftstore::store::{util, util::ConfChangeKind, ReadStats, TxnExt, WriteStats};
@@ -664,38 +666,41 @@ impl PdRunner {
         has_tiflash_replicas: bool,
         shard: Option<Arc<Shard>>,
     ) {
-        let keyspace_id = rfengine::get_region_keyspace_id_str(region);
+        let keyspace_id = rfengine::get_region_keyspace_id_u32(region);
         let region_id = region.get_id();
         let region_id_string = region_id.to_string();
         let region_id_str = region_id_string.as_str();
         match keyspace_id {
             None => {}
-            Some(keyspace_id_string) => {
-                let keyspace_id_str = keyspace_id_string.as_str();
+            Some(keyspace_id_u32) => {
+                let Some(keyspace_name) = to_keyspace_name(keyspace_id_u32) else {
+                    return;
+                };
+                let keyspace_name_str = keyspace_name.as_str();
                 match kv_size {
                     None => {
                         let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
                             "used",
                             region_id_str,
-                            keyspace_id_str,
+                            keyspace_name_str,
                             "standard",
                         ]);
                         let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
                             "tiflash_used",
                             region_id_str,
-                            keyspace_id_str,
+                            keyspace_name_str,
                             "standard",
                         ]);
                         let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
                             "used",
                             region_id_str,
-                            keyspace_id_str,
+                            keyspace_name_str,
                             "ia",
                         ]);
                         let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
                             "tiflash_used",
                             region_id_str,
-                            keyspace_id_str,
+                            keyspace_name_str,
                             "ia",
                         ]);
                     }
@@ -703,7 +708,7 @@ impl PdRunner {
                         debug!(
                             "update STORE_SIZE_GAUGE_VEC";
                             "region_id_str" => region_id_str,
-                            "keyspace_id_str" => keyspace_id_str,
+                            "keyspace_name" => keyspace_name_str,
                             "kv_size"=>size,
                             "has_tiflash_replicas" => has_tiflash_replicas,
                         );
@@ -724,7 +729,7 @@ impl PdRunner {
                                     "used"
                                 },
                                 region_id_str,
-                                keyspace_id_str,
+                                keyspace_name_str,
                                 storage_class,
                             ])
                             .set(size as i64);
@@ -1236,16 +1241,31 @@ impl PdRunner {
         let f = async move {
             match pd_client.get_all_keyspaces_gc_states().await {
                 Ok(cluster_gc_states) => {
-                    if let Some(gc_safe_point) = cluster_gc_states
-                        .keyspace_gc_states
-                        .get(&NULL_KEYSPACE_ID)
-                        .map(|s| s.gc_safe_point)
-                    {
-                        // Observe the GC safe point of null keyspace for behavior consistency.
-                        // Other keyspaces are omitted as it might be too verbose.
-                        raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE
-                            .set(gc_safe_point.into_inner() as i64);
+                    // Update metrics.
+                    // Use a single String object to format the keyspace id to avoid repeatedly
+                    // allocating for each keyspace.
+                    // Skip updating if the GC safe point is 0, so that if some special keyspaces
+                    // (null keyspace or default keyspace) exists but never used, it won't
+                    // show up as a zero in the metrics.
+                    let mut keyspace_id_str_buffer = String::new();
+                    for (&keyspace_id, gc_state) in &cluster_gc_states.keyspace_gc_states {
+                        if keyspace_id == NULL_KEYSPACE_ID {
+                            if !gc_state.gc_safe_point.is_zero() {
+                                raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE
+                                    .set(gc_state.gc_safe_point.into_inner() as i64);
+                            }
+                        } else if !gc_state.gc_safe_point.is_zero() {
+                            if keyspace_id_str_buffer.capacity() < 10 {
+                                keyspace_id_str_buffer.reserve(10);
+                            }
+                            keyspace_id_str_buffer.clear();
+                            write!(&mut keyspace_id_str_buffer, "{}", keyspace_id).unwrap();
+                            raftstore::store::metrics::KEYSPACE_GC_SAFE_POINTS_GAUGE_VEC
+                                .with_label_values(&[&keyspace_id_str_buffer])
+                                .set(gc_state.gc_safe_point.into_inner() as i64);
+                        }
                     }
+
                     info!(
                         "updating gc_safe_point (keyspace, gc_safe_point)";
                         "keyspace_gc_safe_points" => ?cluster_gc_states
