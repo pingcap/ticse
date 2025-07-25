@@ -1582,7 +1582,6 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_update_schema_file(&mut self, schema_file: SchemaFile) {
-        info!("{} on_update_schema_file", self.peer.tag());
         if !self.peer.is_leader() {
             return;
         }
