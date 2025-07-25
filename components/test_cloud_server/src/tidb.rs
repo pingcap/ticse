@@ -387,7 +387,7 @@ impl TidbServers {
         self.root_by_keyspace(keyspace_name_by_idx(idx).as_str())
     }
 
-    pub fn root_by_keyspace(&self, keyspace: &str) -> String {
+    fn root_by_keyspace(&self, keyspace: &str) -> String {
         format!("{}.root", keyspace)
     }
 
@@ -417,7 +417,7 @@ impl TidbServers {
         }
     }
 
-    pub fn start_by_keyspace(
+    fn start_by_keyspace(
         &self,
         keyspace: &str,
         pd_endpoints: &[String],
@@ -545,12 +545,7 @@ impl TidbServers {
         );
     }
 
-    pub fn get_tidb_control(&self, idx: u16) -> Option<TidbControl> {
-        let keyspace = keyspace_name_by_idx(idx);
-        self.get_tidb_control_by_keyspace(&keyspace)
-    }
-
-    pub fn get_tidb_control_by_keyspace(&self, keyspace: &str) -> Option<TidbControl> {
+    fn get_tidb_control(&self, keyspace: &str) -> Option<TidbControl> {
         let info = self.keyspace_tidb.get(keyspace);
         if let Some(tidb_info) = info {
             let endpoint = format!("127.0.0.1:{}", tidb_info.status_port);
@@ -560,8 +555,8 @@ impl TidbServers {
         }
     }
 
-    pub async fn must_healthy_by_keyspace(&self, keyspace: &str, timeout: Duration) {
-        let tidb_ctl = self.get_tidb_control_by_keyspace(keyspace).unwrap();
+    async fn must_healthy_by_keyspace(&self, keyspace: &str, timeout: Duration) {
+        let tidb_ctl = self.get_tidb_control(keyspace).unwrap();
         info!("TiDB-{keyspace} is starting...");
 
         try_wait_result_async(
@@ -592,7 +587,7 @@ impl TidbServers {
         }
     }
 
-    pub fn stop_by_keyspace(&self, keyspace: &str) {
+    fn stop_by_keyspace(&self, keyspace: &str) {
         let (_, info) = self.keyspace_tidb.remove(keyspace).unwrap();
         let mut child = info.process;
         // TODO: gracefully kill by SIGINT
