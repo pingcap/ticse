@@ -614,6 +614,12 @@ impl Engine {
             Some(CompactionPriority::TrimOverBound) => {
                 self.trim_over_bound(&shard).await.transpose()
             }
+            Some(CompactionPriority::GcLockFile) => {
+                self.trigger_gc_lock_file(&shard).transpose()
+            }
+            Some(CompactionPriority::GcExtraFile) => {
+                self.trigger_gc_extra_file(&shard).transpose()
+            }
             Some(CompactionPriority::L0ToColumnar) => self.trigger_l0_to_columnar(&shard).await,
             Some(CompactionPriority::ColumnarL0 { .. }) => {
                 self.trigger_columnar_l0_compaction(&shard).await
@@ -1153,6 +1159,77 @@ impl Engine {
             }
         }
         None
+    }
+
+    pub(crate) fn trigger_gc_lock_file(
+        &self,
+        shard: &Shard,
+    ) -> Result<Option<pb::ChangeSet>> {
+        let data = shard.get_data();
+        let safe_ts = self.get_keyspace_gc_safepoint_v2(shard.keyspace_id);
+        let mut cs = new_change_set(shard.id, shard.ver);
+        let comp = cs.mut_compaction();
+        let lock_cf = &data.cfs[LOCK_CF];
+        comp.cf = LOCK_CF as i32;
+        comp.level = 1;
+        let mut gc_count = 0;
+        let lock_level2 = lock_cf.get_level(2);
+        for tbl in lock_level2.tables.iter() {
+            if Self::lock_file_safe_to_gc(tbl, safe_ts) {
+                comp.mut_bottom_deletes().push(tbl.id());
+                gc_count += 1;
+            }
+        }
+        if gc_count < lock_level2.tables.len() {
+            // Not all level 2 lock files can be GCed, 
+            // we can not proceed to gc level 1 because level 1 would be tombstones.
+            if comp.bottom_deletes.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(cs));
+        }
+        for tbl in lock_cf.get_level(1).tables.iter() {
+            if Self::lock_file_safe_to_gc(tbl, safe_ts) {
+                comp.mut_top_deletes().push(tbl.id());
+                gc_count += 1;
+            }
+        }
+        if gc_count == 0 {
+            return Ok(None);
+        }
+        Ok(Some(cs))
+    }
+
+    fn lock_file_safe_to_gc(lock_tbl: &SsTable, safe_ts: u64) -> bool {
+        let mut lock_max_ts = lock_tbl.max_lock_ts;
+        if lock_max_ts == 0 {
+            lock_max_ts = lock_tbl.id();
+        }
+        lock_max_ts < safe_ts
+    }
+
+    pub(crate) fn trigger_gc_extra_file(
+        &self,
+        shard: &Shard,
+    ) -> Result<Option<pb::ChangeSet>> {
+        let data = shard.get_data();
+        let safe_ts = self.get_keyspace_gc_safepoint_v2(shard.keyspace_id);
+        let mut cs = new_change_set(shard.id, shard.ver);
+        let comp = cs.mut_compaction();
+        comp.cf = EXTRA_CF as i32;
+        comp.level = 1;
+        let extra_cf = &data.cfs[EXTRA_CF];
+        let extra_level = extra_cf.get_level(1);
+        for tbl in extra_level.tables.iter() {
+            if tbl.max_ts < safe_ts {
+                comp.mut_top_deletes().push(tbl.id());
+            }
+        }
+        if comp.get_top_deletes().is_empty() {
+            info!("{} no extra files to gc", shard.tag());
+            return Ok(None);
+        }
+        Ok(Some(cs))
     }
 
     pub(crate) async fn trigger_l0_compaction(
@@ -2073,6 +2150,8 @@ pub(crate) enum CompactionPriority {
     DestroyRange,
     TruncateTs,
     TrimOverBound,
+    GcLockFile,
+    GcExtraFile,
     L0ToColumnar,
     ColumnarL0 {
         score: f64,
@@ -2103,6 +2182,8 @@ impl CompactionPriority {
             CompactionPriority::DestroyRange => f64::MAX,
             CompactionPriority::TruncateTs => f64::MAX,
             CompactionPriority::TrimOverBound => f64::MAX,
+            CompactionPriority::GcLockFile => 1.5,
+            CompactionPriority::GcExtraFile => 1.5,
             CompactionPriority::L0ToColumnar => 2.0,
             CompactionPriority::ColumnarL0 { score } => *score,
             CompactionPriority::ColumnarL1 { score } => *score,
@@ -2120,6 +2201,8 @@ impl CompactionPriority {
             CompactionPriority::DestroyRange => -1,
             CompactionPriority::TruncateTs => -1,
             CompactionPriority::TrimOverBound => -1,
+            CompactionPriority::GcLockFile => -1,
+            CompactionPriority::GcExtraFile => -1,
             CompactionPriority::L0ToColumnar => 0,
             CompactionPriority::ColumnarL0 { .. } => 0,
             CompactionPriority::ColumnarL1 { .. } => 1,
@@ -2137,6 +2220,8 @@ impl CompactionPriority {
             CompactionPriority::DestroyRange => -1,
             CompactionPriority::TruncateTs => -1,
             CompactionPriority::TrimOverBound => -1,
+            CompactionPriority::GcLockFile => 1,
+            CompactionPriority::GcExtraFile => 2,
             CompactionPriority::L0ToColumnar => 0,
             CompactionPriority::ColumnarL0 { .. } => -1,
             CompactionPriority::ColumnarL1 { .. } => -1,
@@ -3496,6 +3581,9 @@ async fn compact_for_cf(
         checksum_tp,
         ctx.encryption_key.clone(),
     );
+    if cf == LOCK_CF {
+        sst_builder.set_is_lock_cf();
+    }
     let mut cur_blob_table_id = 0;
     // Owns the decompressed blob value while reading from the orginal blob
     // table, to reduce the memory re-allocation.

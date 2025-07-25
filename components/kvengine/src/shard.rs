@@ -101,6 +101,12 @@ pub struct Shard {
     pub(crate) lv2plus_tombs: AtomicU64,  // number of tombstone entries
     pub(crate) lv2plus_entries_write_cf: AtomicU64, // number of entries in WRITE_CF
 
+    // Used for gc lock cf files.
+    pub(crate) lv1plus_max_lock_ts: AtomicU64, // the max_ts of lock cf sst files.
+
+    // Used for gc extra cf files.
+    pub(crate) lv1_max_extra_ts: AtomicU64, // the max_ts of lock cf sst files.
+
     // meta_seq is the raft log index of the applied change set.
     // Because change set are applied in the worker thread, the value is usually smaller
     // than write_sequence.
@@ -241,6 +247,8 @@ impl Shard {
             lv2plus_max_ts: Default::default(),
             lv2plus_tombs: Default::default(),
             lv2plus_entries_write_cf: Default::default(),
+            lv1plus_max_lock_ts: Default::default(),
+            lv1_max_extra_ts: Default::default(),
             meta_seq: Default::default(),
             write_sequence: Default::default(),
             cache_invalidate_sequence: Default::default(),
@@ -643,6 +651,8 @@ impl Shard {
             &self.lv2plus_entries_write_cf,
             lv_stats.lv2plus_entries_write_cf,
         );
+        store_u64(&self.lv1plus_max_lock_ts, lv_stats.lv1plus_max_lock_ts);
+        store_u64(&self.lv1_max_extra_ts, lv_stats.lv1_max_extra_ts);
 
         data.refresh_for_limiter(&self.tag());
     }
@@ -1370,7 +1380,12 @@ impl Shard {
         {
             return false;
         }
-
+        if self.check_need_gc_lock_file(safe_ts) {
+            return true;
+        }
+        if self.check_need_gc_extra_file(safe_ts) {
+            return true;
+        }
         let lv2plus_max_ts = self.lv2plus_max_ts.load(Ordering::Relaxed);
         if lv2plus_max_ts > safe_ts {
             return false;
@@ -1406,6 +1421,34 @@ impl Shard {
         }
 
         false
+    }
+
+    fn check_need_gc_lock_file(&self, safe_ts: u64) -> bool {
+        let lv1plus_max_lock_ts = self.lv1plus_max_lock_ts.load(Ordering::Relaxed);
+        if lv1plus_max_lock_ts == 0 || lv1plus_max_lock_ts > safe_ts {
+            return false;
+        }
+        let mut priority = self.compaction_priority.write().unwrap();
+        if priority.is_some() {
+            return false;
+        }
+        *priority = Some(CompactionPriority::GcLockFile);
+        info!("{} trigger gc lock file", self.tag(); "safe_ts" => safe_ts);
+        true
+    }
+
+    fn check_need_gc_extra_file(&self, safe_ts: u64) -> bool {
+        let lv1_max_extra_ts = self.lv1_max_extra_ts.load(Ordering::Relaxed);
+        if lv1_max_extra_ts == 0 || lv1_max_extra_ts > safe_ts {
+            return false;
+        }
+        let mut priority = self.compaction_priority.write().unwrap();
+        if priority.is_some() {
+            return false;
+        }
+        *priority = Some(CompactionPriority::GcExtraFile);
+        info!("{} trigger gc extra file", self.tag(); "safe_ts" => safe_ts);
+        true
     }
 
     pub(crate) fn get_data(&self) -> ShardData {
@@ -2241,6 +2284,17 @@ impl ShardDataCore {
                         stats.lv2plus_tombs += tbl.tombs as u64;
                         stats.lv2plus_entries_write_cf += tbl.entries as u64;
                     }
+                } else if cf == LOCK_CF {
+                    // For legacy file, the max_lock_ts is zero, we use file id instead.
+                    // TODO: use tbl.max_lock_ts directly after all old lock files are GCed.
+                    let max_lock_ts = if tbl.max_lock_ts == 0 {
+                        tbl.id()
+                    } else {
+                        tbl.max_lock_ts
+                    };
+                    stats.lv1plus_max_lock_ts = cmp::max(stats.lv1plus_max_lock_ts, max_lock_ts);
+                } else if cf == EXTRA_CF {
+                    stats.lv1_max_extra_ts = cmp::max(stats.lv1_max_extra_ts, tbl.max_ts);
                 }
             }
             stats.max_ts = cmp::max(stats.max_ts, tbl.max_ts);
