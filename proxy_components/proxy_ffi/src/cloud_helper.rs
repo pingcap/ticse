@@ -1,6 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    ops::Deref,
     path::PathBuf,
     sync::{Arc, RwLock},
     time::Duration,
@@ -13,6 +14,7 @@ use cloud_encryption::MasterKey;
 use dashmap::DashMap;
 use engine_traits::CF_RAFT;
 use hyper::{Body, Request};
+use keys::next_key;
 use kvengine::{
     context::{new_meta_file_cache, IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs::{self, Dfs},
@@ -38,13 +40,16 @@ use kvproto::{
 };
 use pd_client::PdClient;
 use protobuf::Message;
-use quick_cache::sync::Cache;
+use quick_cache::{
+    sync::{Cache, DefaultLifecycle},
+    DefaultHashBuilder,
+};
 use security::SecurityManager;
 use thiserror::Error;
 use tidb_query_datatype::{
     codec::{
         mysql::VectorFloat32Decoder,
-        table::{decode_common_handle, decode_int_handle},
+        table::{decode_common_handle, decode_int_handle, PREFIX_LEN},
     },
     FieldTypeFlag,
 };
@@ -76,6 +81,9 @@ const CF_LOCK_IDX: usize = 1;
 const BACKOFF_INITIAL: Duration = Duration::from_millis(100);
 const BACKOFF_MAX: Duration = Duration::from_secs(10);
 const BACKOFF_RETRY_COUNT: usize = 5;
+
+const SNAPSHOT_CACHE_SIZE: usize = 10240; // 10k shards
+const SNAPSHOT_CACHE_CAP: u64 = 1024 * 1024 * 1024; // 1GB snapshot size with memtable
 
 // Due to the discarding of column_id in the vector index, the value assigned to
 // ann_query_info may be different in different versions of tidb. For
@@ -202,6 +210,7 @@ pub struct CloudHelper {
     txn_chunk_mgr: TxnChunkManager,
     pd_client: Option<Arc<PdClientWithCache>>,
     vector_index_cache: VectorIndexCache,
+    snapshot_cache: SnapCache,
     meta_file_cache: Arc<Cache<u64, Bytes, MetaFileCacheWeighter>>,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     runtime: Arc<tokio::runtime::Runtime>,
@@ -231,6 +240,7 @@ impl CloudHelper {
         let ia_ctx = IaCtx::Enabled(ia_mgr.clone(), local_path);
         let vector_index_cache =
             VectorIndexCache::new(vector_index_config, runtime.handle().clone(), ia_mgr);
+        let snapshot_cache = SnapCache::new(SNAPSHOT_CACHE_SIZE, SNAPSHOT_CACHE_CAP);
 
         // Create a long-lived HTTP client for connection reuse
         let http_client = {
@@ -249,6 +259,7 @@ impl CloudHelper {
             txn_chunk_mgr,
             pd_client: pd_client.map(|c| Arc::new(PdClientWithCache::new(c))),
             vector_index_cache,
+            snapshot_cache,
             meta_file_cache,
             schema_files: Arc::new(DashMap::new()),
             runtime,
@@ -417,13 +428,14 @@ impl CloudHelper {
         ranges.sort_by(|a, b| a.get_low().cmp(b.get_low()));
 
         info!(
-            "make_columnar_reader, start_ts: {:?}, table_scan: {:?}, filter_conditions: {:?}, ranges: {:?}",
-            start_ts, table_scan, filter_conditions, ranges
+            "make_columnar_reader, start_ts: {:?}, filter_conditions: {:?}, ranges: {:?}",
+            start_ts, filter_conditions, ranges
         );
         let scan_ctx = TableScanCtx::new(table_scan, filter_conditions);
         let (tx, rx) = tikv_util::mpsc::bounded(1);
         let start = Instant::now_coarse();
         let vector_index_cache = self.vector_index_cache.clone();
+        let snap_cache = self.snapshot_cache.clone();
         let meta_file_cache = self.meta_file_cache.clone();
         let ranges_clone = ranges.clone();
         self.runtime.spawn(async move {
@@ -433,12 +445,13 @@ impl CloudHelper {
                 dfs,
                 ia_ctx,
                 vector_index_cache,
+                snap_cache,
                 meta_file_cache,
                 schema_files,
                 txn_mgr,
                 shard_id,
                 shard_ver,
-                start_ts,
+                table_id,
                 &ranges_clone,
                 &master_key_clone.unwrap(),
             )
@@ -508,12 +521,13 @@ async fn request_snapshot_from_leader(
     dfs: Arc<dyn dfs::Dfs>,
     ia_ctx: IaCtx,
     vector_index_cache: VectorIndexCache,
+    snap_cache: SnapCache,
     meta_file_cache: Arc<Cache<u64, Bytes, MetaFileCacheWeighter>>,
     schema_files: Arc<DashMap<u64, SchemaFile>>,
     txn_chunk_manager: TxnChunkManager,
     shard_id: u64,
     shard_ver: u64,
-    start_ts: u64,
+    table_id: i64,
     key_ranges: &[tipb::KeyRange],
     master_key: &MasterKey,
 ) -> Result<SnapAccess, Error> {
@@ -527,8 +541,11 @@ async fn request_snapshot_from_leader(
         BACKOFF_RETRY_COUNT,
     );
     let start = Instant::now_coarse();
-    let start_key = hex::encode_upper(key_ranges[0].get_low());
-    let end_key = hex::encode_upper(key_ranges[key_ranges.len() - 1].get_high());
+    // To make the cache friendly, we request the snapshot of the whole table.
+    debug_assert!(key_ranges[0].get_low().len() > KEYSPACE_PREFIX_LEN + PREFIX_LEN);
+    let table_prefix = &key_ranges[0].get_low()[..KEYSPACE_PREFIX_LEN + PREFIX_LEN];
+    let start_key = hex::encode_upper(table_prefix);
+    let end_key = hex::encode_upper(next_key(table_prefix));
     while let Ok(next_delay) = backoff.next_delay() {
         if leader_changed {
             let store_res = pd_client.get_leader_store_by_region_id(shard_id).await;
@@ -553,14 +570,38 @@ async fn request_snapshot_from_leader(
             }
         }
 
+        // Try to get snapshot from local cache first.
+        let snap_cache_key = SnapCacheKey::new(shard_id, shard_ver, table_id);
+        let snap_entry = snap_cache.get(&snap_cache_key);
+        let mut uri_str = format!(
+            "{}/kvengine/snapshot/{}?start_ts={}&shard_ver={}&start_key={}&end_key={}",
+            store.as_ref().unwrap().status_address,
+            shard_id,
+            u64::MAX, // use u64::MAX to avoid snapshot cache data loss
+            shard_ver,
+            start_key,
+            end_key
+        );
+        let cache_resp = if let Some(SnapCacheEntry {
+            snap,
+            meta_seq,
+            write_seq,
+        }) = snap_entry
+        {
+            uri_str = format!("{}&meta_seq={}&write_seq={}", uri_str, meta_seq, write_seq);
+            snap
+        } else {
+            Bytes::new()
+        };
+
         let security_mgr = pd_client.get_security_mgr();
-        let uri = security_mgr
-        .build_uri(format! {"{}/kvengine/snapshot/{}?start_ts={}&shard_ver={}&start_key={}&end_key={}", store.as_ref().unwrap().status_address, shard_id, start_ts, shard_ver, start_key, end_key}).unwrap();
+        let uri = security_mgr.build_uri(&uri_str).unwrap();
         let req = Request::get(uri.clone()).body(Body::empty()).unwrap();
         match send_req_to_store(&http_client, req).await {
-            Ok(resp) => {
+            Ok((resp, cache_valid)) => {
+                let snap_data = if cache_valid { cache_resp } else { resp };
                 let mut delegate_resp = DelegateResponse::default();
-                delegate_resp.merge_from_bytes(&resp).unwrap();
+                delegate_resp.merge_from_bytes(&snap_data).unwrap();
                 if delegate_resp.get_region_error().has_not_leader() {
                     error!("{} request_snapshot_from_leader failed, not leader", tag);
                     pd_client.evict_region_cache(shard_id);
@@ -584,13 +625,19 @@ async fn request_snapshot_from_leader(
                     return Err(Error::KeyIsLocked(lock_info));
                 }
                 let elapsed = start.saturating_elapsed_secs();
+                let snap_bytes = delegate_resp.get_snapshot();
+                let mut cs = kvenginepb::ChangeSet::default();
+                cs.merge_from_bytes(&snap_bytes).unwrap();
                 info!(
-                    "{} request_snapshot_from_leader, resp size: {}, memtable size: {}, snapshot size: {}, cost: {:?}",
+                    "{} request_snapshot_from_leader, uri: {}, cache_hit: {}, resp size: {}, memtable size: {}, snapshot size: {}, cost: {:?}, snapshot: {:?}",
                     tag,
-                    resp.len(),
+                    uri_str,
+                    cache_valid,
+                    snap_data.len(),
                     delegate_resp.get_mem_table_data().len(),
-                    delegate_resp.get_snapshot().len(),
-                    elapsed
+                    snap_bytes.len(),
+                    elapsed,
+                    cs.get_snapshot(),
                 );
 
                 let snap_ctx = SnapCtx {
@@ -610,10 +657,21 @@ async fn request_snapshot_from_leader(
                     &tag,
                     &snap_ctx,
                     delegate_resp.get_mem_table_data(),
-                    delegate_resp.get_snapshot(),
+                    &snap_bytes,
                     memory_limiter,
                 )
                 .await?;
+                // Fill cache if not hit.
+                if !cache_valid {
+                    snap_cache.insert(
+                        SnapCacheKey::new(shard_id, shard_ver, table_id),
+                        SnapCacheEntry {
+                            snap: snap_data,
+                            meta_seq: cs.get_sequence(),
+                            write_seq: delegate_resp.get_mem_table_sequence(),
+                        },
+                    );
+                }
                 return Ok(snap);
             }
             Err(err) => {
@@ -637,16 +695,19 @@ async fn request_snapshot_from_leader(
 async fn send_req_to_store(
     http_client: &security::HttpClient,
     req: Request<Body>,
-) -> Result<Bytes, Error> {
+) -> Result<(Bytes, bool /* cache valid */), Error> {
     let uri = req.uri().clone();
     let resp = http_client.request(req).await?;
+    if resp.status() == hyper::StatusCode::NOT_MODIFIED {
+        return Ok((Bytes::new(), true));
+    }
     if !resp.status().is_success() {
         let status = resp.status();
         let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
         return Err(Error::Other(format!("{:?} {:?}: {:?}", uri, status, body)));
     }
     match hyper::body::to_bytes(resp.into_body()).await {
-        Ok(body) => Ok(body),
+        Ok(body) => Ok((body, false)),
         Err(e) => Err(Error::Other(format!("{:?}", e))),
     }
 }
@@ -1093,5 +1154,99 @@ impl UserMeta {
             start_ts: LittleEndian::read_u64(&buf[1..]),
             commit_ts: LittleEndian::read_u64(&buf[9..]),
         }
+    }
+}
+
+#[derive(Clone)]
+pub struct SnapCache {
+    core: Arc<SnapCacheCore>,
+}
+
+impl Deref for SnapCache {
+    type Target = SnapCacheCore;
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl SnapCache {
+    pub fn new(size: usize, cap: u64) -> Self {
+        Self {
+            core: Arc::new(SnapCacheCore::new(size, cap)),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SnapCacheCore {
+    cache: Arc<Cache<SnapCacheKey, SnapCacheEntry, SnapWeighter, DefaultHashBuilder>>,
+}
+
+impl SnapCacheCore {
+    pub fn new(size: usize, cap: u64) -> Self {
+        let opts = quick_cache::OptionsBuilder::new()
+            .weight_capacity(cap)
+            .estimated_items_capacity(size)
+            .build()
+            .unwrap();
+
+        let cache = Arc::new(Cache::with_options(
+            opts,
+            SnapWeighter,
+            DefaultHashBuilder::default(),
+            DefaultLifecycle::default(),
+        ));
+        Self { cache }
+    }
+
+    pub fn get(&self, key: &SnapCacheKey) -> Option<SnapCacheEntry> {
+        self.cache.get(key)
+    }
+
+    pub fn insert(&self, key: SnapCacheKey, entry: SnapCacheEntry) {
+        self.cache.insert(key, entry);
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Hash)]
+pub struct SnapCacheKey {
+    pub shard_id: u64,
+    pub shard_ver: u64,
+    pub table_id: i64,
+}
+
+impl SnapCacheKey {
+    pub fn new(shard_id: u64, shard_ver: u64, table_id: i64) -> Self {
+        Self {
+            shard_id,
+            shard_ver,
+            table_id,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SnapCacheEntry {
+    pub snap: Bytes,
+    pub meta_seq: u64,
+    pub write_seq: u64,
+}
+
+impl SnapCacheEntry {
+    pub fn new(meta_seq: u64, write_seq: u64, snap: Bytes) -> Self {
+        Self {
+            snap,
+            meta_seq,
+            write_seq,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SnapWeighter;
+
+impl quick_cache::Weighter<SnapCacheKey, SnapCacheEntry> for SnapWeighter {
+    fn weight(&self, _key: &SnapCacheKey, val: &SnapCacheEntry) -> u64 {
+        val.snap.len() as u64
     }
 }
