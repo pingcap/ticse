@@ -384,12 +384,7 @@ impl TidbServers {
         }
     }
 
-    pub fn root(&self, idx: u16) -> String {
-        self.root_by_keyspace(keyspace_name_by_idx(idx).as_str())
-    }
-
-    fn root_by_keyspace(&self, keyspace: &str) -> String {
-        // format!("{}.root", keyspace)
+    pub fn root(&self) -> String {
         String::from("root")
     }
 
@@ -405,7 +400,7 @@ impl TidbServers {
         ConnParams {
             host: "127.0.0.1".to_string(),
             port: self.port(idx),
-            user: self.root(idx),
+            user: self.root(),
             password: "".to_string(),
         }
     }
@@ -710,6 +705,8 @@ impl TidbClusterCore {
         if options.enable_system_tidb {
             self.tidb
                 .start_system(&pd_endpoints, log_level, options.clone());
+            // TODO tenfyzhong 2025-07-25 20:57:52
+            // The TiDB server on next gen does not support health checking currently.
             thread::sleep(Duration::from_secs(60));
         }
 
@@ -718,6 +715,8 @@ impl TidbClusterCore {
             self.tidb
                 .start(idx, &pd_endpoints, log_level, options.clone());
         }
+        // TODO tenfyzhong 2025-07-25 20:57:52
+        // The TiDB server on next gen does not support health checking currently.
         thread::sleep(Duration::from_secs(60));
         // self.tidb.must_all_healthy(timeout).await;
         info!("start TiDB success"; "takes" => ?start_time.saturating_elapsed());
