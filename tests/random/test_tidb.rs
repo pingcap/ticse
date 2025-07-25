@@ -473,6 +473,7 @@ pub(crate) fn start_components(
                     gc_lifetime: TIDB_GC_LIFETIME.to_owned(),
                     tiflash_disaggregated_mode: columnar_switch_on,
                     enable_tiflash_write_node,
+                    enable_system_tidb: false,
                 },
             )
             .await
