@@ -109,6 +109,9 @@ pub struct Shard {
     // write_sequence is the raft log index of the applied write batch.
     pub(crate) write_sequence: AtomicU64,
 
+    // cache_invalidate_sequence is sequence that invalidates all the previous cached values.
+    pub(crate) cache_invalidate_sequence: AtomicU64,
+
     // snap_version is the latest L0 table's version, equals to:
     //     ShardMeta.data_sequence + ShardMeta.base_version
     pub(crate) snap_version: AtomicU64,
@@ -240,6 +243,7 @@ impl Shard {
             lv2plus_entries_write_cf: Default::default(),
             meta_seq: Default::default(),
             write_sequence: Default::default(),
+            cache_invalidate_sequence: Default::default(),
             snap_version: Default::default(),
             compaction_priority: RwLock::new(None),
             encryption_key,
@@ -887,6 +891,10 @@ impl Shard {
         self.write_sequence.load(Ordering::Acquire)
     }
 
+    pub fn get_cache_invalidate_sequence(&self) -> u64 {
+        self.cache_invalidate_sequence.load(Ordering::Acquire)
+    }
+
     pub fn get_snap_version(&self) -> u64 {
         self.snap_version.load(Ordering::Acquire)
     }
@@ -1110,6 +1118,7 @@ impl Shard {
 
         // ColumnarMajor compaction must be done before converting L0 to columnar.
         if data.schema_file.is_some() && !data.col_levels.unconverted_l0s.is_empty() {
+            debug_assert!(!data.columnar_table_ids.is_empty());
             // Schema is outdated, wait for update or clear columnar if there are too many
             // unconverted L0.
             if self.get_outdated_schema_ver() == data.schema_file.as_ref().unwrap().get_version() {
@@ -1437,11 +1446,22 @@ impl Shard {
     ) {
         let guard = self.data.read().unwrap();
         let mem_tbl = &guard.mem_tbls[0];
-        let mut size = mem_tbl.size();
-        if guard.prepend_keyspace_id().is_some() {
-            size += (mem_tbl.skip_list_entries() * KEYSPACE_PREFIX_LEN) as u64;
-        }
-        (size, mem_tbl.unpersisted_props_size())
+        (mem_tbl.size(), mem_tbl.unpersisted_props_size())
+    }
+
+    pub fn get_writable_mem_table(&self) -> memtable::CfTable {
+        let guard = self.data.read().unwrap();
+        return guard.get_writable_mem_table().clone();
+    }
+
+    pub fn get_mem_table_max_version(&self) -> u64 {
+        let guard = self.data.read().unwrap();
+        guard
+            .mem_tbls
+            .iter()
+            .map(|t| t.get_version())
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn has_over_bound_data(&self) -> bool {
@@ -2346,12 +2366,24 @@ impl ShardDataCore {
         self.cfs[WRITE_CF].is_sync()
     }
 
-    pub fn prepend_keyspace_id(&self) -> Option<u32> {
-        (self.range.keyspace_id > 0 && self.inner_key_off == 0).then_some(self.range.keyspace_id)
-    }
-
     pub fn schema_file_id(&self) -> Option<u64> {
         self.schema_file.as_ref().map(|x| x.get_file_id())
+    }
+
+    pub fn get_columnar_table_ids_in_schema(&self) -> Vec<i64> {
+        if self.schema_file.is_none() {
+            return vec![];
+        }
+        self.columnar_table_ids
+            .iter()
+            .filter(|&&id| {
+                self.schema_file
+                    .as_ref()
+                    .unwrap()
+                    .contains_columnar_table(id)
+            })
+            .copied()
+            .collect()
     }
 }
 

@@ -11,10 +11,7 @@ use kvengine::{
         manager::IaManager,
         util::{IaCapacity, IaManagerOptionsBuilder},
     },
-    table::{
-        sstable::{BlockCache, BlockCacheType},
-        table::Row,
-    },
+    table::sstable::{BlockCache, BlockCacheType},
     txn_chunk_manager::{with_pool_size, TxnChunkManager, TxnChunkManagerConfig},
     ShardStats, SnapAccess, WRITE_CF,
 };
@@ -137,7 +134,7 @@ fn test_basic(#[case] enable_ia: bool) {
     let select_key_ranges = vec![dag_test.get_key_range(10, 15)];
     let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges);
 
-    snapshot.print_to_info();
+    snapshot.print_to_info(dag_test.get_txn_chunk_manager());
 }
 
 #[rstest]
@@ -2011,8 +2008,8 @@ fn test_memory_limiter() {
     let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges);
     let quota_limiter = Arc::new(QuotaLimiter::default());
 
-    // About 160000 bytes.
-    dag_test.set_memory_limiter_cap(100000);
+    // About 160000 bytes, and 74000 bytes if compacted.
+    dag_test.set_memory_limiter_cap(50000);
     let err = dag_test
         .execute(snapshot.clone(), quota_limiter.clone(), req.clone())
         .unwrap_err();
@@ -2258,24 +2255,25 @@ pub struct DagTestSnapshot {
 }
 
 impl DagTestSnapshot {
-    fn print_to_info(&self) {
-        let rows: Vec<Row> = bincode::deserialize(&self.memtable_rows[4..]).unwrap();
+    fn print_to_info(&self, txn_chunk_manager: &TxnChunkManager) {
+        let mem_tbls = block_on(SnapAccess::construct_memtables(
+            0,
+            0,
+            &self.memtable_rows,
+            txn_chunk_manager,
+            None,
+        ))
+        .unwrap();
+        let rows_count = mem_tbls
+            .iter()
+            .map(|tbl| tbl.get_cf(WRITE_CF).size())
+            .sum::<usize>();
         let mut change_set = kvenginepb::ChangeSet::default();
         change_set.merge_from_bytes(&self.cs).unwrap();
         info!(
             "changeset: {:?}, ctx: {:?}, rows.len: {}",
-            self.cs,
-            self.ctx,
-            rows.len()
+            self.cs, self.ctx, rows_count
         );
-        for row in rows {
-            info!(
-                "{:?} : {:?} => {:?}",
-                row.key,
-                row.user_meta,
-                std::str::from_utf8(&row.value).unwrap()
-            );
-        }
     }
 }
 
@@ -2495,6 +2493,10 @@ impl<'a> DagTest<'a> {
         RowCache::new(self.table)
     }
 
+    pub fn get_txn_chunk_manager(&self) -> &TxnChunkManager {
+        &self.snap_ctx.txn_chunk_manager
+    }
+
     pub fn get_key_range_all(&self) -> coppb::KeyRange {
         let mut key_range = self.table.get_record_range_all();
         encode_key_range(&mut key_range);
@@ -2674,7 +2676,7 @@ impl<'a> DagTest<'a> {
                 .unwrap();
             }
 
-            let snap = RegionSnapshot::from_snapshot(snap_access);
+            let snap = RegionSnapshot::from_snapshot(snap_access, None);
 
             let res = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
                 req,

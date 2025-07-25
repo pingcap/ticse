@@ -1334,6 +1334,7 @@ pub fn new_test_config(
     config.rfengine.wal_sync_dir = format!("{}/{}/wal", base_dir.to_str().unwrap(), node_id);
     config.kvengine.block_cache_type = BlockCacheType::Quick;
     config.kvengine.ia.auto_ia_check_interval = ReadableDuration::secs(10);
+    config.kvengine.value_cache_capacity = AbsoluteOrPercentSize::Abs(ReadableSize::mb(1));
 
     // Work around https://github.com/tidbcloud/cloud-storage-engine/issues/882.
     config.server.raft_client_initial_reconnect_backoff = ReadableDuration::millis(100);
@@ -1530,6 +1531,7 @@ impl TryWaiter {
         Err(last_err.unwrap())
     }
 
+    #[track_caller]
     pub fn must_wait<F, FnMsg>(&self, f: F, fail_msg: FnMsg)
     where
         F: FnMut() -> bool,
@@ -1541,6 +1543,7 @@ impl TryWaiter {
     }
 }
 
+#[track_caller]
 pub fn must_wait<F, FnMsg>(f: F, seconds: usize, fail_msg: FnMsg)
 where
     F: FnMut() -> bool,
@@ -1581,6 +1584,7 @@ where
 
 /// Return `None` when then the premise is not satisfied.
 /// `retry_idx` starts from 0.
+#[track_caller]
 #[must_use]
 pub fn must_wait_with_premise<T, P, F, FnMsg>(
     premise: P,
