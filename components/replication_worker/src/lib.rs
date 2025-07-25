@@ -7,6 +7,7 @@ mod provisioned;
 mod scheduler;
 mod ticdc_util;
 mod worker;
+mod delegate;
 
 use std::{collections::HashMap, sync::Arc};
 

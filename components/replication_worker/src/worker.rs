@@ -36,11 +36,13 @@ use kvproto::{
     raft_cmdpb::AdminRequest,
     tikvpb::create_tikv,
 };
+use log_wrappers::Value as LogValue;
 use merged_engine::{MergedEngine, MergedEngineContext};
 use native_br::common::{
     collect_wal_chunks_with_retry, get_latest_backup_meta, CollectWalChunksContext,
 };
 use pd_client::{PdClient, RegionStat, RpcClient};
+use resolved_ts::Resolver;
 use rfengine::{assemble_wal_chunks, RfEngine, TRUNCATE_ALL_INDEX};
 use rfstore::store::ApplyContext;
 use security::{HttpClient, SecurityConfig, SecurityManager};
@@ -68,46 +70,6 @@ const FETCH_WAL_TIMEOUT: Duration = Duration::from_secs(30);
 const DISPATCH_CDC_TIMEOUT: Duration = Duration::from_secs(30);
 const UPDATE_STORES_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// information about a ChangeDataRequest.
-struct RequestInfo {
-    conn_id: ConnId,
-    region_version: u64,
-    start_key: Vec<u8>,
-    end_key: Vec<u8>,
-    resolved_ts: TimeStamp,
-    initialized: bool,
-    pending_events: Vec<Event>,
-}
-
-impl RequestInfo {
-    fn in_range(&self, key: &[u8]) -> bool {
-        key >= self.start_key.as_slice() && key < self.end_key.as_slice()
-    }
-}
-
-#[derive(Default)]
-struct RegionRequests {
-    keyspace_id: u32,
-    requests: HashMap<u64, RequestInfo>,
-}
-
-impl RegionRequests {
-    fn add(&mut self, request: &ChangeDataRequest, conn_id: ConnId) {
-        let request_id = request.get_request_id();
-        let region_version = request.get_region_epoch().get_version();
-        let (start_key, end_key) = build_request_range(request);
-        let request_info = RequestInfo {
-            conn_id,
-            region_version,
-            start_key,
-            end_key,
-            resolved_ts: TimeStamp::zero(),
-            initialized: false,
-            pending_events: vec![],
-        };
-        self.requests.insert(request_id, request_info);
-    }
-}
 
 pub struct ReplicationWorker {
     ctx: MergedEngineContext,
@@ -128,9 +90,9 @@ pub struct ReplicationWorker {
 
     apply_ctx: ApplyContext,
 
-    region_requests: HashMap<u64, RegionRequests>,
-    conn_regions: HashMap<ConnId, HashSet<u64>>,
-    region_to_keyspace: HashMap<u64, u32>,
+    region_delegates: HashMap<u64 /* region_id */, RegionDelegate>,
+    conn_regions: HashMap<ConnId, HashSet<u64 /* region_id */>>,
+    region_to_keyspace: HashMap<u64 /* region_id */, u32 /* keyspace_id */>,
 
     last_update_time: TimeStamp,
     stop: bool,
@@ -239,7 +201,7 @@ impl ReplicationWorker {
             tx: tx.clone(),
             rx,
             apply_ctx,
-            region_requests: Default::default(),
+            region_delegates: Default::default(),
             conn_regions: Default::default(),
             region_to_keyspace: Default::default(),
             last_update_time: backup_ts,
@@ -486,7 +448,7 @@ impl ReplicationWorker {
             return Ok(());
         }
         info!("cdc register {:?}, conn_id {:?}", request, conn_id);
-        let region_changes = self.region_requests.entry(region_id).or_default();
+        let region_changes = self.region_delegates.entry(region_id).or_default();
         region_changes.keyspace_id = keyspace_id;
         region_changes.add(&request, conn_id);
         self.conn_regions
@@ -510,7 +472,7 @@ impl ReplicationWorker {
         initialized: bool,
     ) -> Result<()> {
         let region_id = event.get_region_id();
-        let Some(region_requests) = self.region_requests.get_mut(&region_id) else {
+        let Some(region_requests) = self.region_delegates.get_mut(&region_id) else {
             warn!("handle_register_result: region request not found"; "region_id" => region_id);
             return Ok(());
         };
@@ -560,10 +522,10 @@ impl ReplicationWorker {
         self.conns.remove(&conn_id);
         if let Some(conn_regions) = self.conn_regions.remove(&conn_id) {
             for region_id in conn_regions {
-                if let Some(region_change) = self.region_requests.get_mut(&region_id) {
+                if let Some(region_change) = self.region_delegates.get_mut(&region_id) {
                     region_change.requests.retain(|_, v| v.conn_id != conn_id);
                     if region_change.requests.is_empty() {
-                        self.region_requests.remove(&region_id);
+                        self.region_delegates.remove(&region_id);
                     }
                 }
             }
@@ -589,7 +551,7 @@ impl ReplicationWorker {
         for task in self.keyspaces.values_mut() {
             task.get_resolver().resolve(self.last_update_time);
         }
-        for (&region_id, region_request) in &mut self.region_requests {
+        for (&region_id, region_request) in &mut self.region_delegates {
             if let Some(task_ctx) = self.keyspaces.get_mut(&region_request.keyspace_id) {
                 let ts = task_ctx.get_resolver().resolved_ts();
                 for (&request_id, req_info) in &mut region_request.requests {
@@ -598,7 +560,7 @@ impl ReplicationWorker {
                         resolved_ts.set_regions(vec![region_id]);
                         resolved_ts.set_request_id(request_id);
                         resolved_ts.set_ts(ts.into_inner());
-                        debug!(
+                        info!(
                             "send resolved_ts {:?} to request {}",
                             resolved_ts, request_id
                         );
@@ -958,7 +920,7 @@ impl ReplicationWorker {
         let kv = self.merged_engine.get_kv();
         keyspace_regions.iter().for_each(|region_id| {
             self.region_to_keyspace.remove(region_id);
-            self.region_requests.remove(region_id);
+            self.region_delegates.remove(region_id);
             kv.remove_shard(*region_id);
         });
         self.merged_engine.remove_keyspace(keyspace_id);
@@ -985,7 +947,7 @@ impl ReplicationWorker {
     }
 
     fn handle_applied(&mut self, region_id: u64, region_events: RegionEvents) -> Result<()> {
-        if let Some(region_requests) = self.region_requests.get_mut(&region_id) {
+        if let Some(region_requests) = self.region_delegates.get_mut(&region_id) {
             for (&request_id, req_info) in &mut region_requests.requests {
                 let conn = self.conns.get(&req_info.conn_id).unwrap();
                 for event in &region_events.events {
@@ -997,6 +959,7 @@ impl ReplicationWorker {
                         let entries_to_send = event_to_send.mut_entries().mut_entries();
                         for entry in event.get_entries().get_entries() {
                             if req_info.in_range(entry.get_key()) {
+                                info!("send event"; "key" => LogValue::key(entry.get_key()), "commit_ts" => entry.get_commit_ts());
                                 entries_to_send.push(entry.clone());
                             }
                         }
@@ -1043,7 +1006,7 @@ impl ReplicationWorker {
                 Self::report_region_to_rep_pd(&raft, &pd_client, req.get_new_region_id());
             }
         }
-        if let Some(region_requests) = self.region_requests.get_mut(&region_id) {
+        if let Some(region_requests) = self.region_delegates.get_mut(&region_id) {
             let mut requests_to_remove = vec![];
             for (&request_id, request) in &region_requests.requests {
                 if request.region_version <= region_version {
@@ -1065,7 +1028,7 @@ impl ReplicationWorker {
                     .map_err(|e| cdc::Error::from(e))?;
             }
             if region_requests.requests.is_empty() {
-                self.region_requests.remove(&region_id);
+                self.region_delegates.remove(&region_id);
             }
         }
         Ok(())
