@@ -176,7 +176,6 @@ impl CloudReader {
             if cursor.key() != raw_key {
                 break;
             }
-
             if !cursor.user_meta().is_empty() {
                 let user_meta = UserMeta::from_slice(cursor.user_meta());
                 // only keep the write whose commit ts less or equal than required ts.
