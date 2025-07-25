@@ -420,6 +420,7 @@ pub(crate) fn start_components(
                     gc_interval: TIDB_GC_INTERVAL.to_owned(),
                     gc_lifetime: TIDB_GC_LIFETIME.to_owned(),
                     tiflash_compute_mode: columnar_switch_on,
+                    enable_system_tidb: false,
                 },
             )
             .await

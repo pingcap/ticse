@@ -16,6 +16,7 @@ use std::{
 };
 
 use lazy_static::lazy_static;
+use log::info;
 use tikv_util::warn;
 
 use crate::PdClient;
