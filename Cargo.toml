@@ -79,8 +79,8 @@ error_code = { workspace = true }
 fail = "0.5"
 farmhash = "1.1.5"
 file_system = { workspace = true }
-flow_controller = { workspace = true }
 flate2 = { version = "1.0", default-features = false, features = ["zlib"] }
+flow_controller = { workspace = true }
 futures = { version = "0.3", features = ["thread-pool", "compat"] }
 futures-executor = "0.3.1"
 futures-timer = "3.0"

@@ -1,6 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use tokio::sync::mpsc;
+use tikv_util::mpsc;
 
 use crate::Event;
 
@@ -9,13 +9,13 @@ pub trait Publisher: Send + Sync {
     fn publish(&self, event: Event);
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EventPublisher {
-    sender: mpsc::UnboundedSender<Event>,
+    sender: mpsc::Sender<Event>,
 }
 
 impl EventPublisher {
-    pub fn new(sender: mpsc::UnboundedSender<Event>) -> Self {
+    pub fn new(sender: mpsc::Sender<Event>) -> Self {
         Self { sender }
     }
 }

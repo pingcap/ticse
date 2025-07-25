@@ -5,13 +5,14 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use tikv_util::info;
 use tokio::sync::RwLock;
 
 use crate::{Event, Resource, Scope, Usage, BUCKETS};
 
 #[async_trait::async_trait]
 pub trait Subscriber: Send + Sync {
-    async fn on_event(&self, event: &Event);
+    fn on_event(&self, event: &Event);
 }
 
 #[derive(Clone)]
@@ -35,7 +36,7 @@ impl Default for WriteSubscriber {
 
 #[async_trait::async_trait]
 impl Subscriber for WriteSubscriber {
-    async fn on_event(&self, _event: &Event) {}
+    fn on_event(&self, _event: &Event) {}
 }
 
 #[derive(Clone)]
@@ -74,7 +75,7 @@ impl ReadSubscriber {
 
 #[async_trait::async_trait]
 impl Subscriber for ReadSubscriber {
-    async fn on_event(&self, event: &Event) {
+    fn on_event(&self, event: &Event) {
         let Event::CollectMetric(metric) = event else {
             return;
         };
@@ -83,6 +84,15 @@ impl Subscriber for ReadSubscriber {
                 let mut keyspace_quotas = self.keyspace_quotas[self.bucket_index(keyspace_id)]
                     .lock()
                     .unwrap();
+                let (bytes, cpu_time_ms) = if metric.severity.is_not_normal() {
+                    (bytes, cpu_time_ms)
+                } else {
+                    (u64::MAX, u32::MAX)
+                };
+                info!(
+                    "flow control on event, keyspace_id {}, read bytes {}, read cpu time ms {}, severity {}",
+                    keyspace_id, bytes, cpu_time_ms, metric.severity
+                );
                 keyspace_quotas
                     .entry(keyspace_id)
                     .and_modify(|usage_stats| {

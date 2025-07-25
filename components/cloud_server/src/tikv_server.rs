@@ -32,7 +32,9 @@ use engine_traits::{KvEngine, RaftEngine, CF_DEFAULT, CF_WRITE};
 use file_system::{
     BytesFetcher, IoRateLimitMode, IoRateLimiter, MetricsManager as IoMetricsManager,
 };
-use flow_controller::{EventHub, EventPublisher, Hub, ReadLimiter, ReadSubscriber, Usage};
+use flow_controller::{
+    EventHub, EventPublisher, Hub, ReadLimiter, ReadSubscriber, ResourceType, Usage,
+};
 use fs2::FileExt;
 use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
@@ -1348,9 +1350,10 @@ impl TikvServer {
     }
 
     fn init_event_hub(config: &TikvConfig) -> EventHub {
-        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, receiver) = tikv_util::mpsc::unbounded();
         let window_secs = config.flow_control.window_secs;
         let limiter_timeout_secs = config.flow_control.limiter_timeout_secs;
+        let limiter_stats_secs = config.flow_control.limiter_stats_secs;
         let mut total_quota = Usage::default();
         total_quota.read_cpu_time_ms = (SysQuota::cpu_cores_quota().max(1.0)
             * 1000.0
@@ -1363,10 +1366,17 @@ impl TikvServer {
             total_quota,
         );
         let read_subscriber = Arc::new(ReadSubscriber::new());
-        let read_limiter = ReadLimiter::new(read_subscriber.clone(), limiter_timeout_secs as usize);
+        event_hub.add_subscriber(ResourceType::Read, read_subscriber.clone());
+        let read_limiter = ReadLimiter::new(
+            read_subscriber.clone(),
+            limiter_timeout_secs as usize,
+            limiter_stats_secs as usize,
+        );
         event_hub.set_read_limiter(read_limiter);
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.spawn(event_hub.clone().run(receiver));
+        let event_hub_clone = event_hub.clone();
+        std::thread::spawn(move || {
+            event_hub_clone.run(receiver);
+        });
         event_hub
     }
 }

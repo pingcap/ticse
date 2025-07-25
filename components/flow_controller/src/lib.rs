@@ -10,7 +10,7 @@ mod stats;
 mod subscriber;
 
 pub use config::{Config, ConfigManager};
-pub use event::{Event, Metric, Resource, ResourceType, Scope, Severity};
+pub use event::{Event, Metric, Resource, ResourceType, Scope, Severity, SeverityThreshold};
 pub use hub::{EventHub, Hub};
 pub use limiter::{KeyspaceReadLimiter, ReadLimiter};
 pub use metrics::{

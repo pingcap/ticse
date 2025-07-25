@@ -5,6 +5,7 @@ use std::{
     future::Future,
     iter::FromIterator,
     marker::PhantomData,
+    ops::Add,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -21,7 +22,7 @@ use concurrency_manager::ConcurrencyManager;
 use engine_traits::PerfLevel;
 use flow_controller::{
     Event, EventHub, Hub, KeyspaceReadLimiter, Metric, Publisher, ReadLimiter, Resource, Scope,
-    Severity,
+    Severity, REQUEST_WAIT_HISTOGRAM_VEC,
 };
 use futures::{channel::mpsc, prelude::*};
 use futures_util::future::try_join_all;
@@ -535,8 +536,11 @@ impl<E: Engine> Endpoint<E> {
         handler_builder: RequestHandlerBuilder<E::Snap>,
         remote_ctx: Option<RemoteContext>,
         event_publisher: Option<Arc<dyn Publisher>>,
-        keyspace_read_limiter: Option<KeyspaceReadLimiter>,
-        event_dry_run: Option<bool>,
+        keyspace_read_limiter: Option<(
+            KeyspaceReadLimiter,
+            bool, // dry_run
+            bool, // debug
+        )>,
     ) -> Result<MemoryTraceGuard<coppb::Response>> {
         // When this function is being executed, it may be queued for a long time, so
         // that deadline may exceed.
@@ -581,28 +585,42 @@ impl<E: Engine> Endpoint<E> {
         } else {
             handler_builder(snapshot, &tracker.req_ctx)?
         };
+
+        tracker.on_slow_down();
+
         let (mut request_type, mut is_remote) = (RequestType::Unknown, false);
         with_tls_tracker(|tracker| {
             request_type = tracker.req_info.request_type;
             is_remote = tracker.req_info.is_remote;
         });
-        if let Some(keyspace_read_limiter) = &keyspace_read_limiter
+        if let Some((keyspace_read_limiter, dry_run, debug)) = &keyspace_read_limiter
             && !is_remote
             && matches!(request_type, RequestType::CoprocessorDag)
         {
-            let dur = keyspace_read_limiter.wait_time();
-            if !dur.is_zero() {
-                if event_dry_run.unwrap() {
-                    let keyspace_id = tracker.req_ctx.context.keyspace_id;
-                    let region_id = tracker.req_ctx.context.region_id;
-                    let task_id = tracker.req_ctx.context.task_id;
-                    info!(
-                        "keyspace {}, region {}, task {}, mock sleep {:?} for Dag request",
-                        keyspace_id, region_id, task_id, dur
-                    );
-                } else {
+            let mut wait_time = Duration::default();
+            if *dry_run {
+                wait_time = keyspace_read_limiter.take_wait_time();
+            } else {
+                loop {
+                    let dur = keyspace_read_limiter.wait_time();
+                    if dur.is_zero() {
+                        break;
+                    }
                     tokio::time::sleep(dur).await;
+                    wait_time = wait_time.add(dur);
                 }
+            }
+            REQUEST_WAIT_HISTOGRAM_VEC
+                .with_label_values(&["read"])
+                .observe(wait_time.as_secs_f64());
+            if *debug && !wait_time.is_zero() {
+                let keyspace_id = tracker.req_ctx.context.keyspace_id;
+                let region_id = tracker.req_ctx.context.region_id;
+                let task_id = tracker.req_ctx.context.task_id;
+                info!(
+                    "flow control keyspace {}, region {}, task {}, mock {} sleep {:?} for DAG request",
+                    keyspace_id, region_id, task_id, *dry_run, wait_time
+                );
             }
         }
 
@@ -628,6 +646,7 @@ impl<E: Engine> Endpoint<E> {
         handler.collect_scan_statistics(&mut storage_stats);
         let processed_size = storage_stats.processed_size;
         let processed_time = Duration::from_nanos(exec_summary.time_processed_ns as u64);
+        let time_processed_ms = exec_summary.time_processed_ns / 1000000;
         tracker.collect_storage_statistics(storage_stats);
         if let Some(lazy_remote_pattern) = tracker.req_ctx.lazy_remote_pattern.take() {
             if let Some(remote_ctx) = remote_ctx {
@@ -656,14 +675,12 @@ impl<E: Engine> Endpoint<E> {
         if let Some(event_publisher) = &event_publisher
             && !is_remote
             && matches!(request_type, RequestType::CoprocessorDag)
+            && (processed_size > 0 || time_processed_ms > 0)
         {
-            let exec_details = resp.get_exec_details_v2();
-            let process_wall_time_ms =
-                exec_details.get_time_detail().get_process_wall_time_ms() as u32;
             event_publisher.publish(Event::CollectMetric(Metric {
                 resource: Resource::Read {
                     bytes: processed_size as u64,
-                    cpu_time_ms: process_wall_time_ms,
+                    cpu_time_ms: time_processed_ms as u32,
                 },
                 scope: Scope::Region {
                     keyspace_id: tracker.req_ctx.context.keyspace_id,
@@ -671,8 +688,8 @@ impl<E: Engine> Endpoint<E> {
                 },
                 severity: Severity::Normal,
             }));
-            if let Some(keyspace_read_limiter) = &keyspace_read_limiter {
-                keyspace_read_limiter.consume(process_wall_time_ms as usize, processed_size)
+            if let Some((keyspace_read_limiter, ..)) = &keyspace_read_limiter {
+                keyspace_read_limiter.consume(time_processed_ms, processed_size)
             }
         }
         Ok(resp)
@@ -702,15 +719,27 @@ impl<E: Engine> Endpoint<E> {
         let tracker = Box::new(Tracker::new(req_ctx, self.slow_log_threshold));
 
         let remote_ctx = self.remote_ctx.clone();
-        let event_publisher = self.event_publisher.clone();
-        let event_dry_run = self
+        let (event_enabled, event_dry_run, event_debug) = self
             .event_hub
             .as_ref()
-            .map(|event_hub| event_hub.get_dry_run());
-        let keyspace_read_limiter = self
-            .read_limiter
-            .as_ref()
-            .and_then(|read_limiter| read_limiter.get_limiter(keyspace_id));
+            .map(|event_hub| {
+                (
+                    event_hub.get_enabled(),
+                    event_hub.get_dry_run(),
+                    event_hub.get_debug(),
+                )
+            })
+            .unwrap_or_default();
+        let (event_publisher, keyspace_read_limiter) = if event_enabled {
+            let keyspace_read_limiter = self
+                .read_limiter
+                .as_ref()
+                .and_then(|read_limiter| read_limiter.get_limiter(keyspace_id))
+                .map(|limiter| (limiter, event_dry_run, event_debug));
+            (self.event_publisher.clone(), keyspace_read_limiter)
+        } else {
+            (None, None)
+        };
         let res = self
             .read_pool
             .spawn_handle(
@@ -721,7 +750,6 @@ impl<E: Engine> Endpoint<E> {
                     remote_ctx,
                     event_publisher,
                     keyspace_read_limiter,
-                    event_dry_run,
                 )
                 .in_resource_metering_tag(resource_tag),
                 priority,

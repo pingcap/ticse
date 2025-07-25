@@ -66,21 +66,58 @@ pub enum Severity {
     Exhausted,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct SeverityThreshold {
+    pub stressed: f64,
+    pub critical: f64,
+    pub exhausted: f64,
+}
+
+impl Default for SeverityThreshold {
+    fn default() -> SeverityThreshold {
+        SeverityThreshold {
+            stressed: 0.4,
+            critical: 0.7,
+            exhausted: 0.9,
+        }
+    }
+}
+
 impl Severity {
-    pub(crate) fn get_severity(ratio: f64) -> Severity {
+    pub(crate) fn get_severity(ratio: f64, severity_threshold: SeverityThreshold) -> Severity {
         let mut severity = Severity::Normal;
-        if ratio >= 0.25 {
-            severity = Severity::Stressed;
-        } else if ratio >= 0.50 {
-            severity = Severity::Critical;
-        } else if ratio >= 0.75 {
+        if ratio >= severity_threshold.exhausted {
             severity = Severity::Exhausted;
+        } else if ratio >= severity_threshold.critical {
+            severity = Severity::Critical;
+        } else if ratio >= severity_threshold.stressed {
+            severity = Severity::Stressed;
         }
         severity
     }
 
     pub(crate) fn is_not_normal(&self) -> bool {
         !self.eq(&Severity::Normal)
+    }
+}
+
+impl Display for Severity {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Severity::Normal => {
+                write!(f, "Normal")?;
+            }
+            Severity::Stressed => {
+                write!(f, "Stressed")?;
+            }
+            Severity::Critical => {
+                write!(f, "Critical")?;
+            }
+            Severity::Exhausted => {
+                write!(f, "Exhausted")?;
+            }
+        }
+        Ok(())
     }
 }
 
