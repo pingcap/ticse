@@ -409,7 +409,7 @@ impl TidbServers {
         ConnParams {
             host: "127.0.0.1".to_string(),
             port: self.port(0),
-            user: self.root_by_keyspace(SYSTEM_KEYSPACE_NAME),
+            user: self.root(),
             password: "".to_string(),
         }
     }
