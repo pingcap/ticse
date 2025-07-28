@@ -162,7 +162,7 @@ impl LocalProvider {
         let keyspace_id = self.keyspace_id;
         let data_dir = self.data_dir.join(format!("tidb-{keyspace_id}"));
         let log_file = self.data_dir.join(format!("tidb-{keyspace_id}.log"));
-        let config_file = self.data_dir.join("tidb-SYSTEM.toml".to_string());
+        let config_file = self.data_dir.join("tidb-SYSTEM.toml");
         let tidb_config = "keyspace-name = \"SYSTEM\"\n";
         fs::write(&config_file, tidb_config).unwrap();
         cmd.arg(format!("--P={}", self.local_tidb_port()))
