@@ -593,7 +593,11 @@ fn test_backup_pessimistic_lock() {
     let pk = i_to_key(DATA_LEN);
     let sk = i_to_key(0);
 
+<<<<<<< HEAD
     let region = client.pd_client().get_region(&enc(&pk)).unwrap();
+=======
+    let region = client.pd_client.get_region(&enc(&pk)).unwrap();
+>>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
     assert_eq!(region.peers.len(), 1, "{:?}", region);
     cluster.evict_peer(region.peers[0].id);
     let region = client.pd_client().get_region(&enc(&sk)).unwrap();

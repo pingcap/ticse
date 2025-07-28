@@ -5,6 +5,7 @@ mod config;
 mod metrics;
 mod remote_cached;
 mod s3;
+mod s3_overlay;
 
 use std::{
     any::Any,
@@ -32,6 +33,7 @@ use metrics::*;
 use regex::Regex;
 pub use remote_cached::*;
 pub use s3::*;
+pub use s3_overlay::OverlaidFs;
 use thiserror::Error;
 use tikv_util::{sys::thread::ThreadBuildWrapper, time::Instant};
 use tokio::runtime::Runtime;

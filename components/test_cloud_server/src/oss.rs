@@ -493,6 +493,7 @@ impl ObjectStorageService {
             .ok_or(anyhow!("x-amz-copy-source is missing"))?
             .to_str()
             .unwrap();
+<<<<<<< HEAD
         let target = parts.uri.path();
         if copy_source != target {
             return Err(anyhow!(
@@ -502,8 +503,27 @@ impl ObjectStorageService {
             ));
         }
 
+=======
+        let target = parts.uri.path().strip_prefix('/').unwrap();
+>>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
         let file_path = Self::make_file_path(&ctx.store_path, parts.uri.path());
         let file = file_path.as_os_str().to_str().unwrap().to_owned();
+
+        if copy_source != target {
+            let source = Self::make_file_path(&ctx.store_path, &format!("/{}", copy_source));
+            let parent = file_path.parent().unwrap();
+            info!("moving local file"; "copy_source" => copy_source, "target" => target,
+                "file_path" => %file_path.display(), "source" => %source.display());
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
+            std::fs::copy(&source, &file_path).with_context(|| {
+                format!(
+                    "Failed to copy file from {} to {}",
+                    source.display(),
+                    file_path.display(),
+                )
+            })?;
+        }
 
         let tagging_directive = parts
             .headers

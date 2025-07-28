@@ -1,5 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
+<<<<<<< HEAD
 use std::{
     io::Write,
     path::PathBuf,
@@ -8,6 +9,9 @@ use std::{
         atomic::{AtomicI64, Ordering},
     },
 };
+=======
+use std::{cell::RefCell, path::PathBuf, sync::Arc, time::Instant};
+>>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use clap::{Args, Subcommand};
@@ -31,7 +35,7 @@ use slog_global::{error, info};
 use tikv_util::{box_try, config::ReadableSize, time::Instant};
 
 use crate::{
-    backup::show_backup_summary,
+    backup::{show_backup_summary, show_packed_backup_summary},
     restore::Commands::{Keyspace, Pd, Tikv},
 };
 
@@ -139,6 +143,7 @@ pub struct RestoreKeyspaceArgs {
     /// Keep silent and NO confirmation when restore. Use with caution.
     #[clap(long)]
     pub silent: bool,
+<<<<<<< HEAD
     /// Max throughput for restore process, e.g. 500GiB. 0 to disable the limit.
     #[clap(long, default_value = "500MiB")]
     pub max_throughput: ReadableSize,
@@ -148,6 +153,12 @@ pub struct RestoreKeyspaceArgs {
     /// NOTE: specify this option to enable calibration after TiKV supports it.
     #[clap(long)]
     pub calibrate_restore_size_threshold: Option<ReadableSize>,
+=======
+    /// Whether to restore from a packed backup.
+    /// When this enabled, will find backups from `<prefix>/packed_backup/`
+    #[clap(long)]
+    pub packed: bool,
+>>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
 }
 
 pub fn execute_restore_command(cmd: RestoreCommand) {
@@ -316,6 +327,7 @@ pub fn get_restore_keyspace_config_from_args(args: &RestoreKeyspaceArgs) -> Rest
     if args.key.exists() {
         config.security.key_path = args.key.to_str().unwrap().to_owned();
     }
+    config.restore_packed_backup = args.packed;
     config.dfs.override_from_env();
     config.security.override_from_env();
     config
@@ -346,13 +358,18 @@ fn create_limiter(
 
 #[derive(Default)]
 struct CliRestoreStepReporter {
+<<<<<<< HEAD
     total_restore_size: AtomicI64,
     restored_size: AtomicI64,
     restore_snapshot_start_time: AtomicI64,
+=======
+    step_start: RefCell<Option<(Instant, RestoreStep)>>,
+>>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
 }
 
 impl ReportRestoreStepTrait for CliRestoreStepReporter {
     fn report_step(&self, step: RestoreStep) {
+<<<<<<< HEAD
         if step == RestoreStep::RestoreSnapshotsToServers {
             self.restore_snapshot_start_time
                 .store(Instant::now_coarse().second(), Ordering::Relaxed);
@@ -411,6 +428,35 @@ impl CliRestoreStepReporter {
         )
         .unwrap();
         out.flush().unwrap();
+=======
+        let mut step_start = self.step_start.borrow_mut();
+        match &*step_start {
+            Some((start, last_step)) => {
+                let elapsed = start.elapsed();
+                step!(
+                    "restore keyspace step done. takes={:?} step={:?}",
+                    elapsed,
+                    last_step
+                );
+            }
+            None => {}
+        }
+        step!("restore keyspace step started. step={:?}", step);
+        *step_start = Some((Instant::now(), step));
+    }
+}
+
+impl Drop for CliRestoreStepReporter {
+    fn drop(&mut self) {
+        if let Some((start, last_step)) = self.step_start.borrow_mut().take() {
+            let elapsed = start.elapsed();
+            step!(
+                "restore keyspace step eventually done. takes={:?} step={:?}",
+                elapsed,
+                last_step
+            );
+        }
+>>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
     }
 }
 
@@ -432,9 +478,22 @@ fn show_restore_keyspace_info(
     println!("Restore Keyspace");
     println!();
 
+<<<<<<< HEAD
     let cluster_backup =
         native_br::restore::get_cluster_backup_meta(dfs.as_ref(), args.name.clone());
     show_backup_summary(&cluster_backup, &args.name, 0);
+=======
+    if args.packed {
+        let packed_backup =
+            native_br::archive::get_packed_backup_meta(&s3fs, args.name.clone()).unwrap();
+        if !show_packed_backup_summary(&packed_backup, &args.name, 0) {
+            std::process::exit(1);
+        }
+    } else {
+        let cluster_backup = native_br::restore::get_cluster_backup_meta(&s3fs, args.name.clone());
+        show_backup_summary(&cluster_backup, &args.name, 0);
+    }
+>>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
     println!();
 
     let inplace = args.keyspace_name == target_keyspace_name;

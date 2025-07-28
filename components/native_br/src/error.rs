@@ -98,10 +98,15 @@ pub enum Error {
     RfengineDfsWorkerUnhealthy(String),
     #[error("Fetch RfEngine WAL chunk error due to epoch {epoch_id} overwritten")]
     RfengineWalEpochOverwritten { epoch_id: u32 },
+<<<<<<< HEAD
     #[error("Stopped")]
     Stopped,
     #[error("Dropped")]
     Dropped,
+=======
+    #[error("Incompatible dataset: {0}")]
+    Incompatible(String),
+>>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
 }
 
 #[derive(Debug, thiserror::Error)]

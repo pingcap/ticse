@@ -14,6 +14,7 @@ mod dfsgc;
 mod fts;
 mod http;
 mod mvcc;
+mod pack_backup;
 mod recovery;
 mod region;
 mod resolve_lock;
@@ -24,6 +25,7 @@ mod stats;
 mod test;
 mod txn_file;
 mod txn_log;
+mod unpack_backup;
 mod unsafe_recover;
 
 use std::{env, fs::OpenOptions, io, sync::LazyLock};
@@ -35,6 +37,26 @@ use region::{RegionCommand, execute_region_command};
 use slog::Drain;
 
 use crate::{
+<<<<<<< HEAD
+=======
+    archive::{execute_archive, execute_show_archive, ArchiveArgs, ShowArchiveArgs},
+    backup::{execute_backup, execute_show_backup, BackupArgs, ShowBackupArgs},
+    check_table::{execute_check_table, CheckTableArgs},
+    dfsgc::{execute_dfsgc, DfsGcArgs},
+    http::HttpArgs,
+    mvcc::{execute_mvcc, MvccArgs},
+    pack_backup::{execute_pack_backup, PackBackupArgs},
+    recovery::{execute_recovery, RecoveryArgs},
+    resolve_lock::{execute_resolve_lock, ResolveLockArgs},
+    restore::{execute_restore_command, RestoreCommand},
+    sst::{execute_scan_bad_table, execute_show_sst, ScanBadTableFileArgs, ShowSstArgs},
+    stats::{execute_stats, StatsArgs},
+    test::{execute_test, TestArgs},
+    txn_file::{execute_show_txn_chunk, ShowTxnChunkArgs},
+    txn_log::{execute_show_txn_log, ShowTxnLogArgs},
+    unpack_backup::{execute_unpack_backup, UnpackBackupArgs},
+    unsafe_recover::{execute_unsafe_recover, UnsafeRecoverArgs},
+>>>>>>> 971e8681a (native_br: allow restore to another cluster (#2873))
     Commands::*,
     archive::{ArchiveArgs, ShowArchiveArgs, execute_archive, execute_show_archive},
     backup::{BackupArgs, ShowBackupArgs, execute_backup, execute_show_backup},
@@ -76,6 +98,12 @@ fn main() {
         }
         Archive(archive_args) => {
             execute_archive(archive_args);
+        }
+        PackBackup(pack_backup_args) => {
+            execute_pack_backup(pack_backup_args);
+        }
+        UnpackBackup(unpack_backup_args) => {
+            execute_unpack_backup(unpack_backup_args);
         }
         Stats(stats_arg) => {
             execute_stats(stats_arg);
@@ -170,6 +198,10 @@ pub enum Commands {
     Restore(RestoreCommand),
     /// Archive old backups.
     Archive(ArchiveArgs),
+    /// Pack backup files into a compact representation.
+    PackBackup(PackBackupArgs),
+    /// Unpack backup files from another cluster to the current cluster.
+    UnpackBackup(UnpackBackupArgs),
     /// Stats s3 objects.
     Stats(StatsArgs),
     /// Resolve lock
