@@ -614,7 +614,7 @@ impl<'a> PeerMsgHandler<'a> {
             self.on_transfer_leader_msg(msg.get_message());
             Ok(())
         } else {
-            // This can be a message that sent when it's still a follower. Nevertheleast,
+            // This can be a message that sent when it's still a follower. Nevertheless,
             // it's meaningless to continue to handle the request as callbacks are cleared.
             if msg.get_message().get_msg_type() == MessageType::MsgReadIndex
                 && self.fsm.peer.is_leader()
