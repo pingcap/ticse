@@ -7,7 +7,7 @@ use std::{
 
 use clap::Args;
 use native_br::packing::{self, PackBackupStep, PackConfig, ReportPackBackupStepTrait};
-use tikv_util::{info, time::Instant};
+use tikv_util::{crit, info, time::Instant};
 
 #[derive(Args)]
 /// Arguments for the pack backup command
@@ -95,6 +95,10 @@ impl Drop for CliReportPackBackupStep {
 }
 
 pub fn execute_pack_backup(args: PackBackupArgs) {
+    if let Err(err) = args.verify() {
+        crit!("Failed to verify arguments."; "err" => err);
+    }
+
     let mut config = PackConfig::default();
     if args.config.exists() {
         let data = std::fs::read(args.config.clone()).expect("failed to read config file");
