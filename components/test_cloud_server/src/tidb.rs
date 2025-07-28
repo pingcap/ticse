@@ -696,7 +696,7 @@ impl TidbClusterCore {
     pub async fn start_tidb(
         &self,
         count: u16,
-        timeout: Duration,
+        _timeout: Duration,
         log_level: &str,
         options: StartTidbOptions,
     ) {
