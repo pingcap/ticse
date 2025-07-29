@@ -1225,6 +1225,7 @@ fn check_task(task: &RestoreTask, keyspace_name: &str) -> Result<()> {
 pub mod v1x {
     use std::{collections::HashMap, fmt::Display, marker::PhantomData, str::FromStr, sync::Arc};
 
+    use chrono::{DateTime, Utc};
     use futures::{stream::FuturesUnordered, TryStreamExt};
     use http::StatusCode;
     use hyper::{Body, Request, Response};
@@ -1243,7 +1244,7 @@ pub mod v1x {
         common::{make_json_response, make_response},
         error::Error,
         metrics::{NATIVE_BR_COUNTER_VEC, NATIVE_BR_HISTOGRAM_VEC},
-        native_br::{BackupItem, NativeBrManager},
+        native_br::{BackupItem, NativeBrManager, RestoreType},
     };
 
     pub(crate) const V1X_BACKUPS_API_PATH: &str = "/api/v1/x/backups";
@@ -1414,6 +1415,50 @@ pub mod v1x {
         pub safe_ts: u64,
         pub keyspaces: Vec<KeyspaceBackupInfo>,
     }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(tag = "state")]
+    enum TaskState {
+        Pending,
+        Init,
+        Running {
+            start_time: DateTime<Utc>,
+            status: serde_json::Value,
+        },
+        Error {
+            start_time: DateTime<Utc>,
+            error_time: DateTime<Utc>,
+            error: Error,
+        },
+        Done {
+            start_time: DateTime<Utc>,
+            end_time: DateTime<Utc>,
+            done_info: serde_json::Value,
+        },
+    }
+
+    #[derive(Serialize, Deserialize)]
+    enum TaskType {
+        PackBackup,
+        RestoreNormal,
+        RestorePitr,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Task {
+        id: u64,
+        ty: TaskType,
+        #[serde(default = "Utc::now", skip(serialize))]
+        create_time: DateTime<Utc>,
+        #[serde(flatten)]
+        state: TaskState,
+    }
+
+    struct CreatePackBackupRequest {
+        backup_name: String,
+        keyspace: String,
+    }
+
     pub(crate) async fn serve_backup(
         br_ctx: Arc<NativeBrManager>,
         req: Request<Body>,
@@ -1555,6 +1600,8 @@ pub mod v1x {
             has_more: more,
         })
     }
+
+    async fn handle_pack_backup(ctx: RequestContext) -> Result<Task> {}
 
     async fn fetch_backup_details(
         s3fs: &S3Fs,

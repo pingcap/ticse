@@ -183,7 +183,6 @@ where
                         native_br::v1x::V1X_BACKUPS_API_PATH => {
                             native_br::v1x::serve_backup(ctx.br_manager.clone(), req).await
                         }
-
                         _ => Ok(hyper::Response::builder()
                             .status(404)
                             .body(hyper::Body::from("Not Found"))
