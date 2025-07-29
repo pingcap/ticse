@@ -5,9 +5,9 @@ use std::{
     result::Result as StdResult,
 };
 
-use api_version::{ApiV2, KeyMode, KvFormat};
+use api_version::ApiV2;
 use bytes::{BufMut, Bytes, BytesMut};
-use kvproto::{metapb, raft_serverpb::RegionLocalState};
+use kvproto::raft_serverpb::RegionLocalState;
 use protobuf::Message as _;
 use regex::Regex;
 use tikv_util::info;
@@ -34,16 +34,6 @@ pub fn region_state_key(version: u64) -> Bytes {
     key.put_u8(REGION_META_KEY_BYTE);
     key.put_u32(version as u32);
     key.freeze()
-}
-
-fn is_api_v2_region(region: &metapb::Region) -> bool {
-    let startkey = region.start_key.as_slice();
-    let endkey = region.end_key.as_slice();
-
-    let start_key_mode = ApiV2::parse_key_mode(startkey);
-    let end_key_mode = ApiV2::parse_key_mode(endkey);
-
-    start_key_mode == KeyMode::Txn && end_key_mode == KeyMode::Txn
 }
 
 pub fn compress_lz4(uncompressed: &[u8], compressed_buf: &mut Vec<u8>) -> std::io::Result<usize> {
