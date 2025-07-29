@@ -126,6 +126,7 @@ pub enum PdTask {
     },
     DestroyPeer {
         region_id: u64,
+        keyspace_id: Option<u32>,
     },
     UpdateMaxTimestamp {
         region_id: u64,
@@ -329,8 +330,15 @@ impl Display for PdTask {
             PdTask::WriteStats { ref write_stats } => {
                 write!(f, "get the write statistics {:?}", write_stats)
             }
-            PdTask::DestroyPeer { ref region_id } => {
-                write!(f, "destroy peer of region {}", region_id)
+            PdTask::DestroyPeer {
+                ref region_id,
+                keyspace_id,
+            } => {
+                write!(
+                    f,
+                    "destroy peer of region {} keyspace_id {:?}",
+                    region_id, keyspace_id
+                )
             }
             PdTask::UpdateMaxTimestamp { region_id, .. } => write!(
                 f,
@@ -1136,7 +1144,7 @@ impl PdRunner {
         }
     }
 
-    fn handle_destroy_peer(&mut self, region_id: u64) {
+    fn handle_destroy_peer(&mut self, region_id: u64, keyspace_id: Option<u32>) {
         self.region_map.remove(region_id);
         self.region_buckets.remove(&region_id);
         match self.region_peers.remove(&region_id) {
@@ -1146,6 +1154,7 @@ impl PdRunner {
                 info!("remove peer statistic record in pd"; "region" => tag)
             }
         }
+        Self::set_storage_size_metric(region_id, keyspace_id, None, false);
     }
 
     #[allow(unused)]
@@ -1512,7 +1521,10 @@ impl Runnable for PdRunner {
             PdTask::ValidatePeer { region, peer } => self.handle_validate_peer(region, peer),
             PdTask::ReadStats { read_stats } => self.handle_read_stats(read_stats),
             PdTask::WriteStats { write_stats } => self.handle_write_stats(write_stats),
-            PdTask::DestroyPeer { region_id } => self.handle_destroy_peer(region_id),
+            PdTask::DestroyPeer {
+                region_id,
+                keyspace_id,
+            } => self.handle_destroy_peer(region_id, keyspace_id),
             PdTask::UpdateMaxTimestamp {
                 region_id,
                 initial_status,
