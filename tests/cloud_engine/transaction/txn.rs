@@ -111,7 +111,7 @@ fn test_assertions() {
         case!(prewrite!(150), commit!(150, 155), prewrite!(160).delete().assert(Assertion::Exist); ok!()),
         case!(prewrite!(170).delete().assert(Assertion::NotExist); ok!()),
         case!(prewrite!(180).delete().assert(Assertion::Exist); fail!()),
-        // None should alwyas succeed
+        // None should always succeed
         case!(prewrite!(190).assert(Assertion::None); ok!()),
         case!(prewrite!(200), commit!(200, 205), prewrite!(210).assert(Assertion::None); ok!()),
     ];

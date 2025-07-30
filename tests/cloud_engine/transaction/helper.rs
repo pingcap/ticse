@@ -133,7 +133,7 @@ pub fn new_put_mutation(key: Vec<u8>, value: Vec<u8>) -> Mutation {
         key: key.into(),
         value: value.into(),
         op: kvrpcpb::Op::Put,
-        assertion: kvrpcpb::Assertion::None,
+        ..Default::default()
     }
 }
 
@@ -142,7 +142,7 @@ pub fn new_pessimistic_lock_mutation(key: Vec<u8>) -> Mutation {
         key: key.into(),
         value: vec![].into(),
         op: kvrpcpb::Op::PessimisticLock,
-        assertion: kvrpcpb::Assertion::None,
+        ..Default::default()
     }
 }
 
@@ -151,7 +151,7 @@ pub fn new_delete_mutation(key: Vec<u8>) -> Mutation {
         key: key.into(),
         value: vec![].into(),
         op: kvrpcpb::Op::Del,
-        assertion: kvrpcpb::Assertion::None,
+        ..Default::default()
     }
 }
 
@@ -160,6 +160,6 @@ pub fn new_lock_mutation(key: Vec<u8>) -> Mutation {
         key: key.into(),
         value: vec![].into(),
         op: kvrpcpb::Op::Lock,
-        assertion: kvrpcpb::Assertion::None,
+        ..Default::default()
     }
 }

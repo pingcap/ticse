@@ -190,17 +190,6 @@ macro_rules! prewrite {
             op_type: Op::Put,
         }
     };
-    ($start_ts:expr, $op_type:expr) => {
-        TestOperation::Prewrite {
-            start_ts: ts($start_ts),
-            expired: false,
-            key: None,
-            for_update_ts: None,
-            value: None,
-            assertion: Assertion::None,
-            op_type: $op_type,
-        }
-    };
 }
 
 macro_rules! pessimistic_prewrite {

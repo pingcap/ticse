@@ -31,7 +31,7 @@ fn test_resolve_lock() {
                 key: Bytes::from(i_to_key(i)),
                 value: Bytes::from(i_to_val(i)),
                 op: kvrpcpb::Op::Put,
-                assertion: kvrpcpb::Assertion::None,
+                ..Default::default()
             });
         }
         let start_ts = client.get_ts();
@@ -54,7 +54,7 @@ fn test_resolve_lock() {
                 key: Bytes::from(i_to_key(i)),
                 value: Bytes::from(i_to_val(i)),
                 op: kvrpcpb::Op::Put,
-                assertion: kvrpcpb::Assertion::None,
+                ..Default::default()
             });
         }
         let start_ts = client.get_ts();

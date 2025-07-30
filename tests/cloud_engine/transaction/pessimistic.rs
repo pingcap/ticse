@@ -2,7 +2,7 @@
 
 use std::{thread, time::Duration};
 
-use kvproto::kvrpcpb::{Assertion, Op};
+use kvproto::kvrpcpb::Op;
 use test_cloud_server::{
     client::{MutateOptions, PrewriteExt, TxnMutations},
     util::Mutation,
@@ -156,7 +156,7 @@ fn test_pes_acquire_lock_key_locked_wait_and_write_conflict_after_release() {
                     op: Op::PessimisticLock,
                     key: k1.clone().into(),
                     value: vec![].into(),
-                    assertion: Assertion::None,
+                    ..Default::default()
                 }]),
                 start_ts_other,
             )

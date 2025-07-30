@@ -475,7 +475,7 @@ impl ClusterClient {
                     op: Op::Put,
                     key,
                     value,
-                    assertion: kvrpcpb::Assertion::None,
+                    ..Default::default()
                 });
             }
 
@@ -2108,7 +2108,7 @@ impl ClusterClient {
                 op: Op::PessimisticLock,
                 key: k.clone(),
                 value: vec![].into(),
-                assertion: kvrpcpb::Assertion::None,
+                ..Default::default()
             })
             .collect();
 
