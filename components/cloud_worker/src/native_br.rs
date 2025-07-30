@@ -675,6 +675,8 @@ pub(crate) struct BrContext {
     pub restore_tasks: RwLock<TasksMap>,
     pub keyspace_tasks: RwLock<KeyspacesMap>,
     pub backup_worker: BackupWorker,
+
+    pub v1x_tasks: RwLock<HashMap<u64, v1x::Task>>,
 }
 
 impl BrContext {
@@ -1044,6 +1046,8 @@ impl NativeBrManager {
             restore_tasks: Default::default(),
             keyspace_tasks: Default::default(),
             backup_worker,
+
+            v1x_tasks: Default::default(),
         };
         if let Err(err) = context.init() {
             warn!("BR context init failed: {:?}", err);
@@ -1223,32 +1227,52 @@ fn check_task(task: &RestoreTask, keyspace_name: &str) -> Result<()> {
 }
 
 pub mod v1x {
-    use std::{collections::HashMap, fmt::Display, marker::PhantomData, str::FromStr, sync::Arc};
+    use std::{
+        collections::HashMap,
+        fmt::{Debug, Display},
+        marker::PhantomData,
+        path::Path,
+        str::FromStr,
+        sync::Arc,
+    };
 
     use chrono::{DateTime, Utc};
-    use futures::{stream::FuturesUnordered, TryStreamExt};
-    use http::StatusCode;
+    use futures::{stream::FuturesUnordered, Future, TryStreamExt};
+    use http::{Method, StatusCode};
     use hyper::{Body, Request, Response};
     use kvengine::dfs::S3Fs;
-    use native_br::backup::IncrementalBackupFile;
+    use native_br::{
+        backup::IncrementalBackupFile,
+        error::Error::HttpPbError,
+        packing::{
+            maybe_block_in_place, pack_backup_with_cfg, PackBackupStep, PackConfig, PackContext,
+            ReportPackBackupStepTrait,
+        },
+    };
     use pd_client::pd_control::KeyspaceMeta;
     use protobuf::Message;
     use rfenginepb::ClusterBackupMeta;
     use serde::{
         de::{value::MapDeserializer, IntoDeserializer},
-        Deserialize, Deserializer,
+        Deserialize, Deserializer, Serialize,
     };
-    use tikv_util::{box_try, warn};
+    use serde_json::json;
+    use tikv_util::{box_try, info, warn, HandyRwLock};
+    use toml::value::Datetime;
 
     use crate::{
         common::{make_json_response, make_response},
-        error::Error,
-        metrics::{NATIVE_BR_COUNTER_VEC, NATIVE_BR_HISTOGRAM_VEC},
-        native_br::{BackupItem, NativeBrManager, RestoreType},
+        error::{Error, Error::NotFound},
+        metrics::{NATIVE_BR_COUNTER_VEC, NATIVE_BR_HISTOGRAM_VEC, NATIVE_BR_V1X_COUNTER_VEC},
+        native_br::{BackupItem, BrContext, NativeBrManager, RestoreType, BACKUPS_API_PATH},
     };
 
     pub(crate) const V1X_BACKUPS_API_PATH: &str = "/api/v1/x/backups";
-    pub type Result<T> = std::result::Result<T, HttpError>;
+    pub(crate) const V1X_TASKS_API_PATH: &str = "/api/v1/x/task";
+    pub(crate) const API_V1X: &str = "/api/v1/x";
+
+    type HttpResult<T> = std::result::Result<T, HttpError>;
+    type Result<T> = std::result::Result<T, Error>;
 
     #[derive(Debug)]
     pub struct HttpError(Response<Body>);
@@ -1258,6 +1282,22 @@ pub mod v1x {
             let crate_err: Error = err.into();
             match crate_err {
                 Error::CheckError(msg) => Self::error_response(StatusCode::BAD_REQUEST, msg),
+                Error::NotFound(resource) => Self::error_response(
+                    StatusCode::NOT_FOUND,
+                    format!("resource {resource} not found"),
+                ),
+                Error::RestoreKeyspaceTaskConflict(task_id) => Self::error_response(
+                    StatusCode::CONFLICT,
+                    format!("task {task_id} conflicts with your request"),
+                ),
+                Error::Existed(msg) => Self::error_response(
+                    StatusCode::CONFLICT,
+                    format!("resource already existed: {}", msg),
+                ),
+                Error::ReachConcurrencyLimit(limit) => Self::error_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    format!("concurrent running task reaches limit: {}", limit),
+                ),
                 otherwise => {
                     Self::error_response(StatusCode::INTERNAL_SERVER_ERROR, otherwise.to_string())
                 }
@@ -1416,89 +1456,349 @@ pub mod v1x {
         pub keyspaces: Vec<KeyspaceBackupInfo>,
     }
 
-    #[derive(Serialize, Deserialize)]
+    #[derive(Serialize, Deserialize, Clone, Debug)]
     #[serde(tag = "state")]
-    enum TaskState {
+    pub enum TaskState {
         Pending,
         Init,
         Running {
-            start_time: DateTime<Utc>,
+            last_update_time: DateTime<Utc>,
             status: serde_json::Value,
         },
         Error {
-            start_time: DateTime<Utc>,
-            error_time: DateTime<Utc>,
-            error: Error,
+            error: String,
         },
         Done {
-            start_time: DateTime<Utc>,
-            end_time: DateTime<Utc>,
-            done_info: serde_json::Value,
+            info: serde_json::Value,
         },
     }
 
-    #[derive(Serialize, Deserialize)]
-    enum TaskType {
+    #[derive(Serialize, Deserialize, Debug, Clone)]
+    struct StateTransform {
+        to: String,
+        at: DateTime<Utc>,
+    }
+
+    impl TaskState {
+        fn state_string(&self) -> String {
+            serde_json::to_value(self).unwrap()["state"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+
+        fn init(&mut self) {
+            if let TaskState::Done { .. } | TaskState::Running { .. } = self {
+                warn!("invalid state transform: Done | Running -> Init");
+                return;
+            }
+            if let TaskState::Error { error } = self {
+                info!("retrying failed task"; "err" => %error);
+            }
+
+            *self = TaskState::Init;
+        }
+
+        fn running(&mut self, new_status: impl Serialize) {
+            *self = Self::Running {
+                last_update_time: Utc::now(),
+                status: serde_json::to_value(new_status).unwrap_or_default(),
+            }
+        }
+
+        fn error(&mut self, err: &Error) {
+            if let TaskState::Error { .. } | TaskState::Done { .. } = self {
+                warn!("invalid state transform: Error | Done -> Error"; "err" => %err);
+                return;
+            }
+
+            *self = Self::Error {
+                error: err.to_string(),
+            };
+        }
+
+        fn done(&mut self, by: serde_json::value::Value) {
+            if let TaskState::Error { .. } | TaskState::Done { .. } = self {
+                warn!("invalid state transform: Error | Done -> Done"; "by" => %by);
+                return;
+            }
+
+            *self = Self::Done { info: by };
+        }
+    }
+
+    #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+    pub enum TaskType {
         PackBackup,
         RestoreNormal,
         RestorePitr,
     }
 
-    #[derive(Serialize, Deserialize)]
-    struct Task {
+    #[derive(Serialize, Deserialize, Clone, Debug)]
+    pub struct Task {
         id: u64,
         ty: TaskType,
-        #[serde(default = "Utc::now", skip(serialize))]
+        #[serde(default = "Utc::now", skip_deserializing)]
         create_time: DateTime<Utc>,
         #[serde(flatten)]
         state: TaskState,
+        state_trans: Vec<StateTransform>,
     }
 
+    impl Task {
+        pub fn with_mut_state(&mut self, f: impl FnOnce(&mut TaskState)) {
+            let old_state_str = self.state.state_string();
+            f(&mut self.state);
+            let new_state_str = self.state.state_string();
+            if new_state_str != old_state_str {
+                self.state_trans.push(StateTransform {
+                    to: new_state_str,
+                    at: Utc::now(),
+                })
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
     struct CreatePackBackupRequest {
+        #[serde(deserialize_with = "de_from_str")]
+        id: u64,
         backup_name: String,
         keyspace: String,
     }
 
-    pub(crate) async fn serve_backup(
+    #[derive(Deserialize)]
+    struct TaskRef {
+        #[serde(deserialize_with = "de_from_str")]
+        id: u64,
+    }
+
+    #[derive(Serialize)]
+    struct PackedBackupView {
+        cluster_id: u64,
+        backup_ts: u64,
+        safe_ts: u64,
+        keyspace_name: String,
+        resolved_ts: u64,
+        engine_size: u64,
+        keyspace_size: u64,
+        path: String,
+    }
+
+    trait ResponseableExt {
+        fn json_with_status(self, status: StatusCode);
+    }
+
+    impl<T: Serialize> ResponseableExt for HttpResult<T> {
+        fn json_with_status(self, status: StatusCode) -> Response<Body> {
+            match self {
+                Ok(v) => make_json_response(status, &v),
+                Err(err_resp) => err_resp,
+            }
+        }
+    }
+
+    impl BrContext {
+        fn with_task(&self, id: u64, f: impl FnOnce(&mut Task)) {
+            let mut tasks = self.v1x_tasks.wl();
+            let Some(task) = tasks.get_mut(&id) else {
+                warn!("Reporting error to a removed task."; "task" => %id);
+                return;
+            };
+
+            f(task)
+        }
+
+        fn spawn_task_with<Fut>(
+            self: &Arc<Self>,
+            task_id: u64,
+            task_ty: TaskType,
+            fut: Fut,
+        ) -> Result<Task>
+        where
+            Fut: Future<Output = ()> + Send + 'static,
+        {
+            let mut tasks = self.v1x_tasks.wl();
+            if let Some(task) = tasks.get(&task_id) {
+                // NOTE: maybe add a digest to each task...
+                // So we can know this is a confliction or just a duplicated request.
+                return Err(Error::Existed(format!(
+                    "task(id={},ty={:?})",
+                    task.id, task.ty
+                )));
+            }
+
+            let state = TaskState::Pending;
+            let task = Task {
+                id: task_id,
+                ty: task_ty,
+                create_time: Utc::now(),
+                state,
+                state_trans: vec![],
+            };
+            tasks.insert(task_id, task);
+            drop(tasks);
+
+            self.runtime.spawn(fut);
+            self.get_task_for_api(task_id)
+        }
+
+        fn get_task_for_api(&self, id: u64) -> Result<Task> {
+            let tasks = self.v1x_tasks.rl();
+            let Some(task) = tasks.get(&id) else {
+                return Err(NotFound(format!("task(id={id})")));
+            };
+
+            Ok(task.clone())
+        }
+
+        fn delete_task_for_api(&self, id: u64) -> Result<Task> {
+            let mut tasks = self.v1x_tasks.wl();
+            let Some(task) = tasks.remove(&id) else {
+                return Err(NotFound(format!("task(id={id})")));
+            };
+
+            Ok(task)
+        }
+
+        fn finish_task(&self, task_id: u64, result: Result<impl Serialize>) {
+            let mut tasks = self.v1x_tasks.wl();
+            let Some(task) = tasks.get_mut(&task_id) else {
+                return;
+            };
+
+            match result {
+                Ok(val) => {
+                    let json_val = serde_json::to_value(val).unwrap();
+                    task.with_mut_state(|s| s.done(json_val));
+                }
+                Err(err) => task.with_mut_state(|s| s.error(&err)),
+            }
+        }
+    }
+
+    struct ApiV1xReporter {
+        cx: Arc<BrContext>,
+        id: u64,
+    }
+
+    impl ApiV1xReporter {}
+
+    impl ReportPackBackupStepTrait for ApiV1xReporter {
+        fn report_step(&self, step: PackBackupStep) {
+            self.cx
+                .with_task(self.id, |task| task.with_mut_state(|s| s.running(step)))
+        }
+    }
+
+    pub(crate) async fn serve(
         br_ctx: Arc<NativeBrManager>,
         req: Request<Body>,
     ) -> hyper::Result<Response<Body>> {
-        let ctx = RequestContext::new(req, br_ctx);
+        let ctx = HttpRequestContext::new(req, br_ctx);
 
-        Ok(match handle_backup(ctx).await {
-            Ok(resp) => resp,
-            Err(err) => {
-                warn!("handle backup error: {:?}", err);
-                err.0
-            }
-        })
-    }
+        let path = ctx.raw_req.uri().path().to_owned();
+        let method = ctx.raw_req.method().clone();
+        let res = do_serve(ctx).await;
 
-    async fn handle_backup(ctx: RequestContext) -> Result<Response<Body>> {
-        let res = match ctx.raw_req.method() {
-            &hyper::Method::GET => handle_list_backup(ctx)
-                .await
-                .map(|v| make_json_response(StatusCode::OK, &v)),
-            _ => Err(HttpError::error_response(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "",
-            )),
+        let result = if res.status().is_success() {
+            "success"
+        } else if res.status().is_client_error() {
+            "client_error"
+        } else {
+            "failure"
         };
-        if res.is_err() {
-            NATIVE_BR_COUNTER_VEC
-                .with_label_values(&["list_backup_x_fail"])
-                .inc();
+        NATIVE_BR_V1X_COUNTER_VEC
+            .with_label_values(&[tag, result])
+            .inc();
+
+        if res.status().is_server_error() {
+            warn!("API V1x encounters internal error."; "resp" => ?res, "req" => ?req);
         }
         res
     }
 
-    struct RequestContext {
+    async fn do_serve(mut ctx: HttpRequestContext) -> Response<Body> {
+        let path = ctx
+            .raw_req
+            .uri()
+            .path()
+            .split('/')
+            .map(|s| s.to_owned())
+            .collect::<Vec<_>>();
+        let borrowed_path = path.iter().map(|s| &**s).collect::<Vec<_>>();
+        let method = ctx.raw_req.method().clone();
+
+        let not_found = |ctx: &HttpRequestContext| {
+            (
+                make_json_response(
+                    StatusCode::NOT_FOUND,
+                    &json!({"path": ctx.raw_req.uri().path()}),
+                ),
+                "path_not_found",
+            )
+        };
+        let method_not_allowed = |ctx: &HttpRequestContext| {
+            (
+                make_json_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    &json!({"path": ctx.raw_req.uri().path(), "method": method}),
+                ),
+                "method_not_allowed",
+            )
+        };
+        let fill_id = |ctx: &mut HttpRequestContext, id: &str| {
+            ctx.request_params.insert("id".to_string(), id.to_string());
+        };
+
+        let (res, tag) = match borrowed_path.as_slice() {
+            [.., "task", "pack_backup", id] => match method {
+                Method::PUT => {
+                    fill_id(&mut ctx, id);
+                    let res = handle_create_pack(ctx)
+                        .await
+                        .json_with_status(StatusCode::CREATED);
+                    (res, "create_pack_backup")
+                }
+                _ => method_not_allowed(&ctx),
+            },
+            [.., "task", id] => {
+                fill_id(&mut ctx, id);
+                match method {
+                    Method::GET => {
+                        let res = handle_get_task(ctx).await.json_with_status(StatusCode::OK);
+                        (res, "get_task")
+                    }
+                    Method::DELETE => {
+                        let res = handle_delete_task(ctx)
+                            .await
+                            .json_with_status(StatusCode::OK);
+                        (res, "delete_task")
+                    }
+                    _ => method_not_allowed(&ctx),
+                }
+            }
+            [.., "backups"] => match method {
+                Method::GET => {
+                    let res = handle_list_backup(ctx)
+                        .await
+                        .json_with_status(StatusCode::OK);
+                    (res, "list_backup")
+                }
+                _ => method_not_allowed(&ctx),
+            },
+            _ => not_found(&ctx),
+        };
+
+        res
+    }
+    struct HttpRequestContext {
         br: Arc<NativeBrManager>,
         raw_req: Request<Body>,
         request_params: HashMap<String, String>,
     }
 
-    impl RequestContext {
+    impl HttpRequestContext {
         fn new(req: Request<Body>, br: Arc<NativeBrManager>) -> Self {
             Self {
                 br,
@@ -1507,7 +1807,7 @@ pub mod v1x {
             }
         }
 
-        fn query_params<'de, T: Deserialize<'de>>(&self) -> Result<T> {
+        fn query_params<'de, T: Deserialize<'de>>(&self) -> HttpResult<T> {
             let query = self.raw_req.uri().query().unwrap_or("");
             let query_pairs: HashMap<_, _> =
                 url::form_urlencoded::parse(query.as_bytes()).collect();
@@ -1526,7 +1826,66 @@ pub mod v1x {
         }
     }
 
-    async fn handle_list_backup(ctx: RequestContext) -> Result<ListBackupResponse> {
+    async fn handle_get_task(ctx: HttpRequestContext) -> HttpResult<Task> {
+        let r: TaskRef = ctx.query_params()?;
+        let task = ctx.br.context.get_task_for_api(r.id)?;
+        Ok(task)
+    }
+
+    async fn handle_delete_task(ctx: HttpRequestContext) -> HttpResult<Task> {
+        let r: TaskRef = ctx.query_params()?;
+        let task = ctx.br.context.delete_task_for_api(r.id)?;
+        Ok(task)
+    }
+
+    async fn handle_create_pack(ctx: HttpRequestContext) -> HttpResult<Task> {
+        let req: CreatePackBackupRequest = ctx.query_params()?;
+        let cfg = ctx.br.config.rl().clone();
+        let br_cx = ctx.br.context.clone();
+        ctx.br
+            .context
+            .spawn_task_with(req.id, TaskType::PackBackup, async move {
+                let mut pcfg = PackConfig::default();
+                pcfg.offline = true;
+                pcfg.dfs = cfg.dfs;
+                pcfg.backup_name = req.backup_name;
+                pcfg.keyspace_name = req.keyspace;
+                pcfg.data_dir = Some(Path::new(&cfg.data_dir).to_owned());
+                let reporter = ApiV1xReporter {
+                    cx: Arc::clone(&br_cx),
+                    id: req.id,
+                };
+
+                br_cx.with_task(req.id, |task| task.with_mut_state(|s| s.init()));
+
+                let res = async {
+                    // NOTE: `create_from_config` cannot be asyncrhonous because it create a runtime
+                    // internally... (Somehow it is terrifying to bind a tokio runtime to every S3
+                    // client...)
+                    let mut ctx = maybe_block_in_place(|| PackContext::create_from_config(&pcfg))?;
+                    ctx.set_reporter(Arc::new(reporter));
+                    let (path, meta) = ctx.execute(&pcfg.backup_name).await?;
+                    let view = PackedBackupView {
+                        cluster_id: meta.cluster_id,
+                        backup_ts: meta.backup_ts,
+                        safe_ts: meta.safe_ts,
+                        keyspace_name: meta.get_keyspace_name().to_string(),
+                        resolved_ts: meta.resolved_ts,
+                        engine_size: meta.engine_size,
+                        keyspace_size: meta.keyspace_size,
+                        path,
+                    };
+                    tokio::task::spawn_blocking(move || drop(ctx));
+                    Result::Ok(view)
+                }
+                .await;
+
+                br_cx.finish_task(req.id, res);
+            })
+            .map_err(HttpError::from)
+    }
+
+    async fn handle_list_backup(ctx: HttpRequestContext) -> HttpResult<ListBackupResponse> {
         let ob_start_time = tikv_util::time::Instant::now();
         let cluster_id = ctx.br.get_cluster_id()?;
 
@@ -1560,7 +1919,7 @@ pub mod v1x {
             let mut st = FuturesUnordered::new();
             for v in files {
                 st.push(async move {
-                    Result::Ok(Backup {
+                    HttpResult::Ok(Backup {
                         name: v.key.strip_prefix(full_prefix).unwrap().to_string(),
                         last_modify_time: v.last_modified,
                         details: if load_details {
@@ -1601,13 +1960,11 @@ pub mod v1x {
         })
     }
 
-    async fn handle_pack_backup(ctx: RequestContext) -> Result<Task> {}
-
     async fn fetch_backup_details(
         s3fs: &S3Fs,
         key: &str,
         keyspaces: &HashMap<u32, KeyspaceMeta>,
-    ) -> Result<BackupDetails> {
+    ) -> HttpResult<BackupDetails> {
         let backup_meta_bytes = s3fs
             .get_object(key.to_owned(), key.to_owned(), Default::default())
             .await?;
@@ -1642,7 +1999,7 @@ pub mod v1x {
     }
 
     #[cfg(not(feature = "testexport"))]
-    async fn load_keyspaces(br_ctx: &NativeBrManager) -> Result<HashMap<u32, KeyspaceMeta>> {
+    async fn load_keyspaces(br_ctx: &NativeBrManager) -> HttpResult<HashMap<u32, KeyspaceMeta>> {
         let ctl = br_ctx.get_pd_ctl()?;
         let mut keyspaces = HashMap::default();
         let mut next_page_token = None;
@@ -1659,7 +2016,7 @@ pub mod v1x {
     // for now the test cluster doesn't support PD's http API...
     // use a mocked keyspace meta to make the test case happy...
     #[cfg(feature = "testexport")]
-    async fn load_keyspaces(_br_ctx: &NativeBrManager) -> Result<HashMap<u32, KeyspaceMeta>> {
+    async fn load_keyspaces(_br_ctx: &NativeBrManager) -> HttpResult<HashMap<u32, KeyspaceMeta>> {
         let meta = |id, name: &str| {
             let mut meta = KeyspaceMeta::default();
             meta.id = id;
@@ -1741,6 +2098,34 @@ pub mod test_utils {
                 .finish();
             Ok(box_try!(
                 self.inner.get(format!("api/v1/x/backups?{query}")).await
+            ))
+        }
+
+        pub async fn pack_backup(
+            &self,
+            id: u64,
+            backup_name: &str,
+            keyspace_name: &str,
+        ) -> HttpResult<super::v1x::Task> {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs([
+                    ("backup_name", backup_name.to_string()),
+                    ("keyspace", keyspace_name.to_string()),
+                ])
+                .finish();
+            Ok(box_try!(
+                self.inner
+                    .put(
+                        format!("api/v1/x/task/pack_backup/{id}?{query}"),
+                        &DummyRequest {}
+                    )
+                    .await
+            ))
+        }
+
+        pub async fn get_task_status(&self, id: u64) -> HttpResult<serde_json::Value> {
+            Ok(box_try!(
+                self.inner.get(format!("api/v1/x/task/{id}")).await
             ))
         }
 

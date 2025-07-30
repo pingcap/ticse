@@ -198,11 +198,11 @@ pub fn restore_keyspace_with_cfg(
     )
 }
 
-pub fn load_norm_backup_meta(
+pub async fn load_norm_backup_meta(
     s3fs: &Arc<S3Fs>,
     backup_name: &str,
 ) -> Result<(ClusterBackupMeta, Option<ArchiveReader>)> {
-    match get_cluster_backup_file_and_meta(s3fs, backup_name.to_owned()) {
+    match get_cluster_backup_file_and_meta(s3fs, backup_name.to_owned()).await {
         Ok((_, backup_meta)) => Ok((backup_meta, None)),
         Err(dfs::Error::NoSuchKey(err)) => {
             warn!(
@@ -279,7 +279,9 @@ pub fn restore_keyspace(
         let restored = env.execute(packed)?;
         return Ok(restored);
     }
-    let (cluster_backup, archive_reader) = load_norm_backup_meta(&s3fs, backup_name)?;
+    let (cluster_backup, archive_reader) = s3fs
+        .get_runtime()
+        .block_on(load_norm_backup_meta(&s3fs, backup_name))?;
     let truncate_ts = if archive_reader.is_none() {
         truncate_ts
     } else {

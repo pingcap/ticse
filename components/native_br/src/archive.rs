@@ -410,9 +410,9 @@ fn archive_backup_files(
     }
     let back_file = backups.first().unwrap();
     let file_name = back_file.name().to_string();
-    let (meta_file_data, cluster_backup) =
-        get_cluster_backup_file_and_meta(&s3fs, file_name.clone())
-            .map_err(|e| Error::DfsError(e))?;
+    let (meta_file_data, cluster_backup) = runtime
+        .block_on(get_cluster_backup_file_and_meta(&s3fs, file_name.clone()))
+        .map_err(|e| Error::DfsError(e))?;
     let files = get_cluster_backup_files(
         pd_client.clone(),
         s3fs.clone(),
@@ -635,17 +635,18 @@ pub fn get_incremental_backup_with_name(prefix: String, name: String) -> Increme
     IncrementalBackupFile::try_from_full_path(&backup_key).unwrap()
 }
 
-pub fn get_cluster_backup_file_and_meta(
+pub async fn get_cluster_backup_file_and_meta(
     s3fs: &S3Fs,
     name: String,
 ) -> dfs::Result<(Bytes, ClusterBackupMeta)> {
     let key = backup_file_full_path(s3fs.get_prefix(), name.clone(), None);
-    let runtime = s3fs.get_runtime();
-    let data = runtime.block_on(s3fs.get_object(
-        key.clone(),
-        name,
-        engine_traits::GetObjectOptions::default(),
-    ))?;
+    let data = s3fs
+        .get_object(
+            key.clone(),
+            name,
+            engine_traits::GetObjectOptions::default(),
+        )
+        .await?;
     let mut cluster_backup = ClusterBackupMeta::default();
     cluster_backup.merge_from_bytes(&data).map_err(|e| {
         dfs::Error::Other(format!("Incorrect encoded data from s3 {}, err {}", key, e))
