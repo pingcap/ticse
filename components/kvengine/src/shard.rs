@@ -1425,7 +1425,14 @@ impl Shard {
 
     fn check_need_gc_lock_file(&self, safe_ts: u64) -> bool {
         let lv1plus_max_lock_ts = self.lv1plus_max_lock_ts.load(Ordering::Relaxed);
-        if lv1plus_max_lock_ts == 0 || lv1plus_max_lock_ts > safe_ts {
+        if lv1plus_max_lock_ts == 0 {
+            return false;
+        }
+        let sst_max_ts = self.get_sst_max_ts();
+        let now_ts = TimeStamp::now().into_inner();
+        if sst_max_ts.saturating_sub(lv1plus_max_lock_ts) < now_ts.saturating_sub(safe_ts) {
+            // If the max_sst_ts is not new enough, it means the lock may be used to recover
+            // raft log on restart, so we don't trigger gc lock file.
             return false;
         }
         let mut priority = self.compaction_priority.write().unwrap();

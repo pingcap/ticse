@@ -1167,8 +1167,12 @@ impl Engine {
         comp.level = 1;
         let mut gc_count = 0;
         let lock_level2 = lock_cf.get_level(2);
+        let sst_max_ts = shard.get_sst_max_ts();
+        let now_sub_safe_ts = txn_types::TimeStamp::now()
+            .into_inner()
+            .saturating_sub(safe_ts);
         for tbl in lock_level2.tables.iter() {
-            if Self::lock_file_safe_to_gc(tbl, safe_ts) {
+            if Self::lock_file_safe_to_gc(tbl, now_sub_safe_ts, sst_max_ts) {
                 comp.mut_bottom_deletes().push(tbl.id());
                 gc_count += 1;
             }
@@ -1182,7 +1186,7 @@ impl Engine {
             return Ok(Some(cs));
         }
         for tbl in lock_cf.get_level(1).tables.iter() {
-            if Self::lock_file_safe_to_gc(tbl, safe_ts) {
+            if Self::lock_file_safe_to_gc(tbl, now_sub_safe_ts, sst_max_ts) {
                 comp.mut_top_deletes().push(tbl.id());
                 gc_count += 1;
             }
@@ -1193,12 +1197,12 @@ impl Engine {
         Ok(Some(cs))
     }
 
-    fn lock_file_safe_to_gc(lock_tbl: &SsTable, safe_ts: u64) -> bool {
+    fn lock_file_safe_to_gc(lock_tbl: &SsTable, now_sub_safe_ts: u64, max_sst_ts: u64) -> bool {
         let mut lock_max_ts = lock_tbl.max_lock_ts;
         if lock_max_ts == 0 {
             lock_max_ts = lock_tbl.id();
         }
-        lock_max_ts < safe_ts
+        max_sst_ts.saturating_sub(lock_max_ts) > now_sub_safe_ts
     }
 
     pub(crate) fn trigger_gc_extra_file(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
