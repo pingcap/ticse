@@ -614,12 +614,8 @@ impl Engine {
             Some(CompactionPriority::TrimOverBound) => {
                 self.trim_over_bound(&shard).await.transpose()
             }
-            Some(CompactionPriority::GcLockFile) => {
-                self.trigger_gc_lock_file(&shard).transpose()
-            }
-            Some(CompactionPriority::GcExtraFile) => {
-                self.trigger_gc_extra_file(&shard).transpose()
-            }
+            Some(CompactionPriority::GcLockFile) => self.trigger_gc_lock_file(&shard).transpose(),
+            Some(CompactionPriority::GcExtraFile) => self.trigger_gc_extra_file(&shard).transpose(),
             Some(CompactionPriority::L0ToColumnar) => self.trigger_l0_to_columnar(&shard).await,
             Some(CompactionPriority::ColumnarL0 { .. }) => {
                 self.trigger_columnar_l0_compaction(&shard).await
@@ -1161,10 +1157,7 @@ impl Engine {
         None
     }
 
-    pub(crate) fn trigger_gc_lock_file(
-        &self,
-        shard: &Shard,
-    ) -> Result<Option<pb::ChangeSet>> {
+    pub(crate) fn trigger_gc_lock_file(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
         let data = shard.get_data();
         let safe_ts = self.get_keyspace_gc_safepoint_v2(shard.keyspace_id);
         let mut cs = new_change_set(shard.id, shard.ver);
@@ -1181,7 +1174,7 @@ impl Engine {
             }
         }
         if gc_count < lock_level2.tables.len() {
-            // Not all level 2 lock files can be GCed, 
+            // Not all level 2 lock files can be GCed,
             // we can not proceed to gc level 1 because level 1 would be tombstones.
             if comp.bottom_deletes.is_empty() {
                 return Ok(None);
@@ -1208,10 +1201,7 @@ impl Engine {
         lock_max_ts < safe_ts
     }
 
-    pub(crate) fn trigger_gc_extra_file(
-        &self,
-        shard: &Shard,
-    ) -> Result<Option<pb::ChangeSet>> {
+    pub(crate) fn trigger_gc_extra_file(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
         let data = shard.get_data();
         let safe_ts = self.get_keyspace_gc_safepoint_v2(shard.keyspace_id);
         let mut cs = new_change_set(shard.id, shard.ver);

@@ -981,8 +981,8 @@ mod tests {
                 lv2plus_max_ts: 60,
                 lv2plus_tombs: 2000,            // unchanged
                 lv2plus_entries_write_cf: 3000, // unchanged
-                lv1plus_max_lock_ts: 90,       // unchanged
-                lv1_max_extra_ts: 30,          // unchanged
+                lv1plus_max_lock_ts: 90,        // unchanged
+                lv1_max_extra_ts: 30,           // unchanged
                 max_ts: 110,                    // unchanged
                 columnar_size: 60000,
             }
@@ -1001,8 +1001,8 @@ mod tests {
                 lv2plus_max_ts: 60,             // unchanged
                 lv2plus_tombs: 2000,            // unchanged
                 lv2plus_entries_write_cf: 3000, // unchanged
-                lv1plus_max_lock_ts: 90,       // unchanged
-                lv1_max_extra_ts: 30,          // unchanged
+                lv1plus_max_lock_ts: 90,        // unchanged
+                lv1_max_extra_ts: 30,           // unchanged
                 max_ts: 130,
                 columnar_size: 60000,
             }
@@ -1022,8 +1022,8 @@ mod tests {
                 lv2plus_max_ts: 60,             // unchanged
                 lv2plus_tombs: 2000,            // unchanged
                 lv2plus_entries_write_cf: 3000, // unchanged
-                lv1plus_max_lock_ts: 90,       // unchanged
-                lv1_max_extra_ts: 30,          // unchanged
+                lv1plus_max_lock_ts: 90,        // unchanged
+                lv1_max_extra_ts: 30,           // unchanged
                 max_ts: 130,                    // unchanged
                 columnar_size: 70000,
             }

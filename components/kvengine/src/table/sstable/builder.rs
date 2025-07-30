@@ -6,8 +6,9 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
 use cloud_encryption::EncryptionKey;
 use farmhash;
-use xorf::BinaryFuse8;
 use txn_types::Lock;
+use xorf::BinaryFuse8;
+
 use super::super::table::Value;
 use crate::table::{
     blobtable::BlobRef, ChecksumType, InnerKey, BIT_HAS_OLD_VERSION, LZ4_COMPRESSION,

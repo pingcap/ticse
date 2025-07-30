@@ -390,14 +390,14 @@ impl Lock {
         lock.is_txn_file = is_txn_file;
         Ok(lock)
     }
-    
-    fn parse_header(mut b: &[u8]) -> Result<(LockType, Vec<u8>, TimeStamp)> {
+
+    fn parse_header(b: &mut &[u8]) -> Result<(LockType, Vec<u8>, TimeStamp)> {
         if b.is_empty() {
             return Err(Error::from(ErrorInner::BadFormatLock));
         }
         let lock_type = LockType::from_u8(b.read_u8()?).ok_or(ErrorInner::BadFormatLock)?;
-        let primary = bytes::decode_compact_bytes(&mut b)?;
-        let ts = number::decode_var_u64(&mut b)?.into();
+        let primary = bytes::decode_compact_bytes(b)?;
+        let ts = number::decode_var_u64(b)?.into();
         Ok((lock_type, primary, ts))
     }
 
