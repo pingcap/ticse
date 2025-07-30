@@ -1,13 +1,14 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod apply_observer;
+mod delegate;
 mod error;
 mod kube;
 mod provisioned;
 mod scheduler;
 mod ticdc_util;
+mod util;
 mod worker;
-mod delegate;
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -38,7 +39,6 @@ use merged_engine::MergedEngineConfig;
 use pd_client::{PdClient, RpcClient};
 #[cfg(feature = "testexport")]
 pub use provisioned::local_provider::LocalProvider;
-use resolved_ts::Resolver;
 pub use scheduler::*;
 use serde_derive::{Deserialize, Serialize};
 use tikv::tikv_build_version;
@@ -135,8 +135,6 @@ pub trait KeyspaceService: Send {
     fn get_states_mut(&mut self) -> &mut KeyspaceStates;
 
     fn get_pd_client(&self) -> Arc<dyn PdClient>;
-
-    fn get_resolver(&mut self) -> &mut Resolver;
 }
 
 pub enum CdcMsg {
@@ -163,11 +161,13 @@ pub enum CdcMsg {
         conn_id: ConnId,
     },
     RegisterResult {
-        keyspace_id: u32,
         event: cdcpb::Event,
-        tracked_locks: Vec<(Vec<u8>, TimeStamp)>,
         conn_id: ConnId,
         initialized: bool,
+    },
+    ScanLocksResult {
+        region_id: u64,
+        locks: Result<Vec<(Vec<u8>, TimeStamp)>>,
     },
     Applied {
         region_id: u64,

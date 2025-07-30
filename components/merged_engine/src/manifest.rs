@@ -1,11 +1,11 @@
 use std::{
-    collections::HashMap,
     fs::{self, create_dir_all, File},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
 };
 
 use bytes::{Buf, BufMut, Bytes};
+use collections::HashMap;
 
 use crate::{Result, StoreProgress};
 
@@ -29,8 +29,8 @@ impl Manifest {
             create_dir_all(dir)?;
         }
         let file_path = manifest_path(dir);
-        let mut keyspace_states = HashMap::new();
-        let mut store_progresses = HashMap::new();
+        let mut keyspace_states = HashMap::default();
+        let mut store_progresses = HashMap::default();
         let file_data_vec = fs::read(&file_path).unwrap_or_default();
         if file_data_vec.len() < CHANGESET_META_SIZE {
             return Ok(Self {

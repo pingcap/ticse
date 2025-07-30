@@ -1,39 +1,57 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::collections::HashMap;
-use kvproto::cdcpb::{ChangeDataRequest, Event};
-use cdc::ConnId;
+use std::mem;
+
+use cdc::{CdcEvent, Conn, ConnId};
+use collections::HashMap;
+use kvproto::cdcpb;
 use resolved_ts::Resolver;
+use tikv_util::warn;
 use txn_types::TimeStamp;
+
+use crate::{error::Result, util::build_request_range};
 
 /// information about a ChangeDataRequest.
 pub(crate) struct RequestInfo {
-    conn_id: ConnId,
-    region_version: u64,
-    start_key: Vec<u8>,
-    end_key: Vec<u8>,
-    resolved_ts: TimeStamp,
-    initialized: bool,
-    pending_events: Vec<Event>,
+    pub(crate) conn_id: ConnId,
+    pub(crate) region_version: u64,
+    pub(crate) start_key: Vec<u8>,
+    pub(crate) end_key: Vec<u8>,
+    pub(crate) resolved_ts: TimeStamp,
+    pub(crate) initialized: bool,
+    pub(crate) pending_events: Vec<cdcpb::Event>,
 }
 
 impl RequestInfo {
-    fn in_range(&self, key: &[u8]) -> bool {
+    pub(crate) fn in_range(&self, key: &[u8]) -> bool {
         key >= self.start_key.as_slice() && key < self.end_key.as_slice()
     }
 }
 
 #[derive(Default)]
 pub(crate) struct RegionRequests {
-    keyspace_id: u32,
-    requests: HashMap<u64, RequestInfo>,
+    inner: HashMap<u64 /* request_id */, RequestInfo>,
+}
+
+impl std::ops::Deref for RegionRequests {
+    type Target = HashMap<u64, RequestInfo>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for RegionRequests {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
 }
 
 impl RegionRequests {
-    fn add(&mut self, request: &ChangeDataRequest, conn_id: ConnId) {
+    pub(crate) fn add(&mut self, request: &cdcpb::ChangeDataRequest, conn_id: ConnId) {
         let request_id = request.get_request_id();
         let region_version = request.get_region_epoch().get_version();
-        let (start_key, end_key) = crate::worker::build_request_range(request);
+        let (start_key, end_key) = build_request_range(request);
         let request_info = RequestInfo {
             conn_id,
             region_version,
@@ -43,16 +61,142 @@ impl RegionRequests {
             initialized: false,
             pending_events: vec![],
         };
-        self.requests.insert(request_id, request_info);
+        self.inner.insert(request_id, request_info);
     }
 }
 
-enum RegionResolver {
+pub(crate) enum PendingLock {
+    Track { key: Vec<u8>, start_ts: TimeStamp },
+    Untrack { key: Vec<u8> },
+}
+
+pub(crate) enum RegionResolver {
     Resolver(Resolver),
-    Pending()
+    Pending { locks: Vec<PendingLock>, bytes: u64 },
+}
+
+impl RegionResolver {
+    pub(crate) fn new_pending() -> Self {
+        RegionResolver::Pending {
+            locks: vec![],
+            bytes: 0,
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        matches!(self, RegionResolver::Pending { .. })
+    }
+
+    pub fn track_lock(&mut self, start_ts: TimeStamp, key: Vec<u8>) -> Result<()> {
+        match self {
+            RegionResolver::Resolver(resolver) => resolver.track_lock(start_ts, key, None),
+            RegionResolver::Pending { locks, bytes } => {
+                // TODO: handle OOM.
+                *bytes =
+                    bytes.saturating_add(key.len() as u64 + mem::size_of::<TimeStamp>() as u64);
+                locks.push(PendingLock::Track { key, start_ts });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn untrack_lock(&mut self, key: &[u8]) -> Result<()> {
+        match self {
+            RegionResolver::Resolver(resolver) => resolver.untrack_lock(key, None),
+            RegionResolver::Pending { locks, bytes } => {
+                *bytes = bytes.saturating_add(key.len() as u64);
+                locks.push(PendingLock::Untrack { key: key.to_vec() });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn resolve(&mut self, min_ts: TimeStamp) -> Option<TimeStamp> {
+        match self {
+            RegionResolver::Resolver(resolver) => Some(resolver.resolve(min_ts)),
+            RegionResolver::Pending { .. } => None,
+        }
+    }
+
+    pub fn to_resolver(self, region_id: u64, tracked_locks: Vec<(Vec<u8>, TimeStamp)>) -> Self {
+        let Self::Pending { locks, .. } = self else {
+            unreachable!();
+        };
+
+        let mut resolver = Resolver::new(region_id);
+        for (key, ts) in tracked_locks {
+            resolver.track_lock(ts, key, None);
+        }
+
+        for lock in locks {
+            match lock {
+                PendingLock::Track { key, start_ts } => {
+                    resolver.track_lock(start_ts, key, None);
+                }
+                PendingLock::Untrack { key } => {
+                    resolver.untrack_lock(&key, None);
+                }
+            }
+        }
+
+        Self::Resolver(resolver)
+    }
 }
 
 /// A CDC delegate of a region.
 pub(crate) struct RegionDelegate {
-    requests: RegionRequests,
+    pub(crate) keyspace_id: u32,
+    pub(crate) region_id: u64,
+    pub(crate) requests: RegionRequests,
+    pub(crate) resolver: Option<RegionResolver>,
+}
+
+impl RegionDelegate {
+    pub(crate) fn new(keyspace_id: u32, region_id: u64) -> Self {
+        Self {
+            keyspace_id,
+            region_id,
+            requests: RegionRequests::default(),
+            resolver: None,
+        }
+    }
+
+    pub(crate) fn broadcast_error(&self, error: cdcpb::Error, conns: &HashMap<ConnId, Conn>) {
+        let mut event = cdcpb::Event {
+            region_id: self.region_id,
+            ..Default::default()
+        };
+        for (&request_id, req_info) in self.requests.iter() {
+            let Some(conn) = conns.get(&req_info.conn_id) else {
+                continue;
+            };
+
+            event.set_request_id(request_id);
+            event.set_error(error.clone());
+            if let Err(err) = conn
+                .get_sink()
+                .unbounded_send(CdcEvent::Event(event.clone()), true)
+            {
+                warn!("failed to send error event"; "keyspace" => self.keyspace_id, "region" => self.region_id,
+                    "conn" => ?req_info.conn_id, "request" => request_id, "err" => ?err);
+            }
+        }
+    }
+
+    pub(crate) fn handle_scan_locks(&mut self, locks: Vec<(Vec<u8>, TimeStamp)>) {
+        let pending_resolver = self.resolver.take().unwrap_or_else(|| {
+            panic!(
+                "handle_scan_locks: resolver is None, region_id: {}",
+                self.region_id
+            );
+        });
+        if !pending_resolver.is_pending() {
+            panic!(
+                "handle_scan_locks: resolver not pending, region_id: {}",
+                self.region_id
+            );
+        }
+        let resolver = pending_resolver.to_resolver(self.region_id, locks);
+        self.resolver = Some(resolver);
+    }
 }
