@@ -947,7 +947,6 @@ mod tests {
 
         stats2.max_ts = 110;
         stats2.lv2plus_max_ts = 60;
-        stats2.lv1plus_max_lock_ts = 90;
         stats1.add(&stats2, WRITE_CF);
         assert_eq!(
             stats1,
@@ -960,7 +959,7 @@ mod tests {
                 lv2plus_max_ts: 60,
                 lv2plus_tombs: 2000,
                 lv2plus_entries_write_cf: 3000,
-                lv1plus_max_lock_ts: 90,
+                lv1plus_max_lock_ts: 80,
                 lv1_max_extra_ts: 30,
                 max_ts: 110,
                 columnar_size: 60000,
@@ -969,6 +968,7 @@ mod tests {
 
         stats2.max_ts = 120;
         stats2.lv2plus_max_ts = 70;
+        stats2.lv1plus_max_lock_ts = 90;
         stats1.add(&stats2, LOCK_CF);
         assert_eq!(
             stats1,
