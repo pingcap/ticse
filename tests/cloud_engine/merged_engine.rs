@@ -11,7 +11,7 @@ use merged_engine::{MergedEngine, MergedEngineConfig, MergedEngineContext};
 use native_br::{backup, backup::BackupType, common::send_request_to_store};
 use pd_client::PdClient;
 use rand::Rng;
-use rfstore::store::ApplyContext;
+use rfstore::store::{load_raft_engine_meta, ApplyContext};
 use security::{GetSecurityManager, SecurityManager};
 use test_cloud_server::{
     client::{RefStore, RequestOptions},
@@ -45,7 +45,6 @@ fn test_merged_engine_once() {
         conf.dfs = dfs_conf.clone();
         conf.rfengine.lightweight_backup = true;
         conf.rfengine.target_file_size = ReadableSize::kb(256);
-        conf.enable_inner_key_offset = true;
     });
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
