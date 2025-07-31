@@ -894,7 +894,7 @@ impl S3FsCore {
 impl Drop for S3FsCore {
     fn drop(&mut self) {
         if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
+            std::thread::spawn(|| drop(runtime));
         }
     }
 }

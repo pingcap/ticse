@@ -347,6 +347,8 @@ pub struct TidbServers {
     security_mgr: Arc<SecurityManager>,
 
     children: DashMap<u16 /* idx */, process::Child>,
+
+    next_gen: bool,
 }
 
 impl TidbServers {
@@ -356,6 +358,7 @@ impl TidbServers {
         port_base: u16,
         status_port_base: u16,
         security_mgr: Arc<SecurityManager>,
+        next_gen: bool,
     ) -> Self {
         Self {
             bin_path,
@@ -364,11 +367,16 @@ impl TidbServers {
             status_port_base,
             security_mgr,
             children: DashMap::new(),
+            next_gen,
         }
     }
 
     pub fn root(&self, idx: u16) -> String {
-        format!("{}.root", keyspace_name_by_idx(idx))
+        if !self.next_gen {
+            format!("{}.root", keyspace_name_by_idx(idx))
+        } else {
+            "root".to_string()
+        }
     }
 
     pub fn port(&self, idx: u16) -> u16 {
@@ -474,7 +482,7 @@ impl TidbServers {
 
     pub fn get_tidb_control(&self, idx: u16) -> TidbControl {
         let endpoint = format!("127.0.0.1:{}", self.status_port(idx));
-        TidbControl::new(endpoint, self.security_mgr.clone())
+        TidbControl::new(endpoint, self.security_mgr.clone(), self.next_gen)
     }
 
     pub async fn must_healthy(&self, idx: u16, timeout: Duration) {
@@ -549,13 +557,16 @@ impl TidbCluster {
         tidb_bin: PathBuf,
         tidb_port_base: u16,
         tidb_status_port_base: u16,
-        tiflash_bin: PathBuf,
+        tiflash_bin: Option<PathBuf>,
         pre_alloc_keyspaces: u16,
         security_conf: &SecurityConfig,
+        next_gen: bool,
     ) -> Self {
         check_binary("pd_server", &pd_bin);
         check_binary("tidb-server", &tidb_bin);
-        check_binary("tiflash", &tiflash_bin);
+        if let Some(ref tiflash_bin) = tiflash_bin {
+            check_binary("tiflash", tiflash_bin);
+        }
 
         let security_mgr = Arc::new(SecurityManager::new(security_conf).unwrap());
         let base_path = tempfile::Builder::new().prefix("tc_").tempdir().unwrap();
@@ -575,8 +586,11 @@ impl TidbCluster {
             tidb_port_base,
             tidb_status_port_base,
             security_mgr.clone(),
+            next_gen,
         );
-        let tiflash = TiFlashServers::new(tiflash_bin, base_path.path().to_owned(), security_mgr);
+        let tiflash = tiflash_bin.map(|tiflash_bin| {
+            TiFlashServers::new(tiflash_bin, base_path.path().to_owned(), security_mgr)
+        });
 
         let inner = TidbClusterCore {
             data_path: base_path,
@@ -615,7 +629,7 @@ pub struct TidbClusterCore {
 
     pub pd: PdServers,
     pub tidb: TidbServers,
-    pub tiflash: TiFlashServers,
+    pub tiflash: Option<TiFlashServers>,
 }
 
 impl TidbClusterCore {
@@ -651,27 +665,28 @@ impl TidbClusterCore {
         tiflash_disaggregated_mode: bool,
         enable_tiflash_write_node: bool,
     ) {
+        let Some(tiflash) = self.tiflash.as_ref() else {
+            return;
+        };
+
         let start_time = Instant::now_coarse();
         if tiflash_disaggregated_mode && enable_tiflash_write_node {
-            self.tiflash.start_minio().await;
+            tiflash.start_minio().await;
         }
         let pd_endpoints = self.pd.endpoints();
         for idx in 0..count {
             if !tiflash_disaggregated_mode {
-                self.tiflash
-                    .start(idx, dfs.clone(), &pd_endpoints, TiFlashRole::Legacy);
+                tiflash.start(idx, dfs.clone(), &pd_endpoints, TiFlashRole::Legacy);
             } else if enable_tiflash_write_node {
-                self.tiflash
-                    .start(idx, dfs.clone(), &pd_endpoints, TiFlashRole::Write);
+                tiflash.start(idx, dfs.clone(), &pd_endpoints, TiFlashRole::Write);
             }
         }
         // Start 1 compute node for compute mode.
         if tiflash_disaggregated_mode {
-            self.tiflash
-                .start(count, dfs.clone(), &pd_endpoints, TiFlashRole::Compute);
+            tiflash.start(count, dfs.clone(), &pd_endpoints, TiFlashRole::Compute);
         }
 
-        self.tiflash.must_all_healthy(timeout).await;
+        tiflash.must_all_healthy(timeout).await;
         // Note: TiFlash compute node may not register self to pd.
         if !tiflash_disaggregated_mode || enable_tiflash_write_node {
             self.wait_tiflash_up(count, timeout);
@@ -836,6 +851,7 @@ struct TikvClientConfig {
 }
 
 const TIDB_HEALTH_PATH: &str = "health";
+const TIDB_STATUS_PATH: &str = "status";
 
 // Ref: https://github.com/tidbcloud/tidb-cse/blob/release-7.1-keyspace/server/health_handler.go
 // {"status":"up","token":"keyspace_a"}
@@ -846,20 +862,43 @@ struct TidbHealth {
     token: String,  // keyspace name
 }
 
+// Ref: https://github.com/pingcap/tidb/blob/v8.5.2/pkg/server/http_status.go#L563
+#[derive(Default, Deserialize, Debug)]
+#[serde(default)]
+struct TidbStatus {
+    version: String,
+    status: TidbStatusDetail,
+}
+
+#[derive(Default, Deserialize, Debug)]
+#[serde(default)]
+struct TidbStatusDetail {
+    init_stats_percentage: f64,
+}
+
 /// TidbControl provides access to HTTP APIs of TiDB, which are not included in
 /// gRPC interface. It's also expected to act like the tool `tidb-ctl`.
 #[derive(Clone)]
 pub struct TidbControl {
     client: RestfulClient,
+    next_gen: bool,
 }
 
 impl TidbControl {
-    pub fn new(endpoint: String, security_mgr: Arc<SecurityManager>) -> Self {
+    pub fn new(endpoint: String, security_mgr: Arc<SecurityManager>, next_gen: bool) -> Self {
         let client = RestfulClient::new("tidb-ctl", vec![endpoint], security_mgr).unwrap();
-        Self { client }
+        Self { client, next_gen }
     }
 
     pub async fn health(&self) -> Result<()> {
+        if !self.next_gen {
+            self.query_health().await
+        } else {
+            self.query_status().await
+        }
+    }
+
+    async fn query_health(&self) -> Result<()> {
         let resp = self.client.get::<TidbHealth>(TIDB_HEALTH_PATH).await;
         match resp {
             Ok(health) if health.status == "up" => {
@@ -868,6 +907,18 @@ impl TidbControl {
             }
             Ok(health) => Err(box_err!("tidb-ctl: unhealthy: {:?}", health)),
             Err(e) => Err(box_err!("tidb-ctl: check healthy failed: {:?}", e)),
+        }
+    }
+
+    async fn query_status(&self) -> Result<()> {
+        let resp = self.client.get::<TidbStatus>(TIDB_STATUS_PATH).await;
+        match resp {
+            Ok(status) if status.status.init_stats_percentage >= 90.0 => {
+                info!("tidb-ctl: status: {:?}", status);
+                Ok(())
+            }
+            Ok(status) => Err(box_err!("tidb-ctl: not ready: {:?}", status)),
+            Err(e) => Err(box_err!("tidb-ctl: check status failed: {:?}", e)),
         }
     }
 }

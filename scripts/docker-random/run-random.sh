@@ -23,7 +23,7 @@ JEPSEN_WORKLOAD=1
 JEPSEN_TXN_FILE=1
 JEPSEN_TXNS_THRESHOLD=100
 
-LOAD_DATA_TASK_TIMEOUT_SEC=60
+LOAD_DATA_TASK_TIMEOUT_SEC=90
 
 UNIQUE_WORKLOAD=0
 COLUMNAR_WORKLOAD=0
@@ -31,14 +31,16 @@ COLUMNAR_WORKLOAD=0
 RESTART_TSO_SVC=1
 IA_TABLE_RATIO=0.5
 ASYNC_COMMIT_RATIO=0.1
-TXN_CHECK_BACKUP_TS=0
+TXN_CHECK_BACKUP_TS=1
 OSS_CHAOS_RATIO=0.2
 
 UPGRADE_TEST_DURATION="60s"
-DISABLE_IA_FOR_OLD_VERSION=0
 
-ENABLE_KV_ENGINE_META_DIFF=0
+ENABLE_KV_ENGINE_META_DIFF=1
+ENABLE_VALUE_CACHE=0
 ENABLE_TIFLASH_WRITE_NODE=0
+
+TIDB_NEXT_GEN=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -99,8 +101,8 @@ while [ $# -gt 0 ]; do
         ASYNC_COMMIT_RATIO="$2"
         shift
         ;;
-    --txn-check-backup-ts)
-        TXN_CHECK_BACKUP_TS=1
+    --no-check-backup-ts)
+        TXN_CHECK_BACKUP_TS=0
         ;;
     --oss-chaos-ratio)
         OSS_CHAOS_RATIO="$2"
@@ -110,14 +112,17 @@ while [ $# -gt 0 ]; do
         UPGRADE_TEST_DURATION="$2"
         shift
         ;;
-    --disable-ia-for-old-version)
-        DISABLE_IA_FOR_OLD_VERSION=1
+    --disable-kv-engine-meta-diff)
+        ENABLE_KV_ENGINE_META_DIFF=0
         ;;
-    --enable-kv-engine-meta-diff)
-        ENABLE_KV_ENGINE_META_DIFF=1
+    --enable-value-cache)
+        ENABLE_VALUE_CACHE=1
         ;;
     --enable-tiflash-write-node)
         ENABLE_TIFLASH_WRITE_NODE=1
+        ;;
+    --tidb-next-gen)
+        TIDB_NEXT_GEN=1
         ;;
     *)
         echo "Usage: $0 DOCKER_ID TESTNAME [--keep-tmp-on-error] [--log-path LOG_PATH] [--memory-profile]"
@@ -159,9 +164,12 @@ export OSS_CHAOS_RATIO
 export TEST_DUR_BEFORE_UPGRADE="$UPGRADE_TEST_DURATION"
 export TEST_DUR_AFTER_UPGRADE="$UPGRADE_TEST_DURATION"
 export TEST_DUR_AFTER_DOWNGRADE="$UPGRADE_TEST_DURATION"
-export DISABLE_IA_FOR_OLD_VERSION
+
 export ENABLE_KV_ENGINE_META_DIFF
+export ENABLE_VALUE_CACHE
 export ENABLE_TIFLASH_WRITE_NODE
+
+export TIDB_NEXT_GEN
 
 mkdir -p "$LOG_PATH"/logs "$LOG_PATH"/error-logs
 for i in $(seq -w 1 100000); do
@@ -177,9 +185,10 @@ for i in $(seq -w 1 100000); do
     mkdir -p "$CLUSTER_LOGS"
     # Random test get logs file path from env variable "LOG_FILE"
     export LOG_FILE="$CLUSTER_LOGS"/tikv.log
+    export TEST_ID="$i"
     /random/random-bin test_random_"$TESTNAME" --nocapture >"$LOG" 2>&1 || true
 
-    if [ "$TESTNAME" = "with_tidb" ] || [ "$TESTNAME" = "upgrade" ]; then
+    if [[ "$TESTNAME" =~ ^with_tidb|upgrade|replication$ ]]; then
         pkill -9 -f "/tidb-server" || true
         pkill -9 -f "/pd-server" || true
         pkill -9 -f "/tikv-server" || true
@@ -187,6 +196,7 @@ for i in $(seq -w 1 100000); do
         pkill -9 -f "/tiflash/tiflash" || true
         pkill -9 -f "/go-tpc" || true
         pkill -9 -f "minio" || true
+        pkill -9 -f "/cdc" || true
     fi
 
     sync -d "$LOG"
@@ -203,6 +213,10 @@ for i in $(seq -w 1 100000); do
         if compgen -G "$TMPDIR/tc*" >/dev/null; then
             chmod +r "$TMPDIR"/tc*/*.log
             cp "$TMPDIR"/tc*/*.log "$TMPDIR"/tc*/*.toml "$CLUSTER_LOGS" || true
+        fi
+        if compgen -G "$TMPDIR/rep*" >/dev/null; then
+            chmod +r "$TMPDIR"/rep*/*.log
+            cp "$TMPDIR"/rep*/*.log "$TMPDIR"/rep*/*.toml "$CLUSTER_LOGS" || true
         fi
 
         mv "$LOG" "$LOG_PATH"/error-logs/

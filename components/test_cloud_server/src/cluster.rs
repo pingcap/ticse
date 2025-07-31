@@ -11,7 +11,8 @@ use std::{
 
 use anyhow::bail;
 use bstr::ByteSlice;
-use cloud_server::TikvServer;
+use bytes::Bytes;
+use cloud_server::{server::GRPC_THREAD_PREFIX, TikvServer};
 use cloud_worker::{
     local_gc::LocalGcConfig, native_br::NativeBrConfig, CloudWorker, CloudWorkerLimiterConfig,
 };
@@ -23,7 +24,11 @@ use kvengine::{
     dfs,
     dfs::{DFSConnOptions, Dfs, FileType},
     ia::{gc::IaGcConfig, util::IaConfig},
-    table::{schema_file::build_schema_file, sstable::BlockCacheType},
+    table::{
+        file::InMemFile,
+        schema_file::{build_schema_file, SchemaFile},
+        sstable::BlockCacheType,
+    },
     txn_chunk_manager::TxnChunkManagerConfig,
     ShardStats,
 };
@@ -50,6 +55,7 @@ use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     error, info,
     sys::SysQuota,
+    thd_name,
     thread_group::GroupProperties,
     time::Instant,
     warn,
@@ -63,7 +69,9 @@ use crate::{
     scheduler::Scheduler,
     tikv_bin::wait_tikv_worker_healthy,
     txn::{lock_resolver::LockResolver, txn_file::TxnFileHelper},
-    util::{broadcast_schema_file_request, get_keyspace_split_keys, get_table_split_keys},
+    util::{
+        broadcast_schema_file_request_and_check, get_keyspace_split_keys, get_table_split_keys,
+    },
 };
 
 const REGION_MEM_LIMIT_RATIO: f64 = 0.2;
@@ -212,13 +220,23 @@ impl ServerCluster {
         // Use new DFS instance for each node to be the same as production env.
         let dfs = Self::prepare_dfs(&config, pd_client.clone());
         let _ = self.dfs.get_or_insert_with(|| dfs.clone());
-        let mut server = TikvServer::setup(
-            config,
-            self.security_mgr.clone(),
-            self.env.clone(),
-            pd_client,
-            dfs,
+
+        let props = tikv_util::thread_group::current_properties();
+        let env = Arc::new(
+            EnvBuilder::new()
+                .cq_count(config.server.grpc_concurrency)
+                .name_prefix(thd_name!(format!("{}-{}", GRPC_THREAD_PREFIX, node_id)))
+                .after_start(move || {
+                    tikv_alloc::add_thread_memory_accessor();
+                    tikv_util::thread_group::set_properties(props.clone());
+                })
+                .before_stop(move || {
+                    tikv_alloc::remove_thread_memory_accessor();
+                })
+                .build(),
         );
+
+        let mut server = TikvServer::setup(config, self.security_mgr.clone(), env, pd_client, dfs);
         server.run();
         let store_id = server.get_store_id();
         if let std::collections::hash_map::Entry::Vacant(e) = self.channels.entry(store_id) {
@@ -930,6 +948,7 @@ impl ServerCluster {
                     // TODO: remove after upgrade.
                     global_concurrency_factor: 10.0,
                     keyspace_concurrency_factor: 8.0,
+                    vector_index_concurrency_factor: 1.0,
                 },
                 memory_upper_threshold,
                 ..Default::default()
@@ -1152,24 +1171,26 @@ impl ServerCluster {
 
         if !schemas.is_empty() {
             let schema_version = 10;
-            let schema_data = build_schema_file(keyspace_id, schema_version, schemas, 0);
+            let schema_data: Bytes =
+                build_schema_file(keyspace_id, schema_version, schemas, 0).into();
             let schema_file_id = pd_client.alloc_id().unwrap();
 
             let fs = self.get_dfs().unwrap();
             let _enter = fs.get_runtime().enter();
             fs.create(
                 schema_file_id,
-                schema_data.into(),
+                schema_data.clone(),
                 dfs::Options::default().with_type(FileType::Schema),
             )
             .await
             .unwrap();
-
+            let schema_file =
+                SchemaFile::open(Arc::new(InMemFile::new(schema_file_id, schema_data))).unwrap();
             let stores = pd_client.get_all_stores(true).unwrap();
-            broadcast_schema_file_request(
+            broadcast_schema_file_request_and_check(
                 &stores,
                 keyspace_id,
-                schema_file_id,
+                &schema_file,
                 Duration::from_secs(30),
             )
             .await;
@@ -1311,6 +1332,7 @@ pub fn new_test_config(
     config.server.cluster_id = 1;
     config.server.addr = node_addr(node_id);
     config.server.status_addr = node_status_addr(node_id);
+    config.server.grpc_concurrency = 2;
     config.server.grpc_keepalive_time = ReadableDuration::secs(1);
     config.server.grpc_keepalive_timeout = ReadableDuration::secs(1);
     config.readpool.unified.max_tasks_per_worker = 4000;
@@ -1334,6 +1356,7 @@ pub fn new_test_config(
     config.rfengine.wal_sync_dir = format!("{}/{}/wal", base_dir.to_str().unwrap(), node_id);
     config.kvengine.block_cache_type = BlockCacheType::Quick;
     config.kvengine.ia.auto_ia_check_interval = ReadableDuration::secs(10);
+    config.kvengine.value_cache_capacity = 0.into();
 
     // Work around https://github.com/tidbcloud/cloud-storage-engine/issues/882.
     config.server.raft_client_initial_reconnect_backoff = ReadableDuration::millis(100);
@@ -1530,6 +1553,7 @@ impl TryWaiter {
         Err(last_err.unwrap())
     }
 
+    #[track_caller]
     pub fn must_wait<F, FnMsg>(&self, f: F, fail_msg: FnMsg)
     where
         F: FnMut() -> bool,
@@ -1541,6 +1565,7 @@ impl TryWaiter {
     }
 }
 
+#[track_caller]
 pub fn must_wait<F, FnMsg>(f: F, seconds: usize, fail_msg: FnMsg)
 where
     F: FnMut() -> bool,
@@ -1581,6 +1606,7 @@ where
 
 /// Return `None` when then the premise is not satisfied.
 /// `retry_idx` starts from 0.
+#[track_caller]
 #[must_use]
 pub fn must_wait_with_premise<T, P, F, FnMsg>(
     premise: P,
