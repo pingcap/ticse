@@ -5,8 +5,9 @@ use std::mem;
 use cdc::{CdcEvent, Conn, ConnId};
 use collections::HashMap;
 use kvproto::cdcpb;
+use log_wrappers::Value as LogValue;
 use resolved_ts::Resolver;
-use tikv_util::warn;
+use tikv_util::{info, warn};
 use txn_types::TimeStamp;
 
 use crate::{error::Result, util::build_request_range};
@@ -118,6 +119,13 @@ impl RegionResolver {
         }
     }
 
+    pub fn resolved_ts(&self) -> Option<TimeStamp> {
+        match self {
+            RegionResolver::Resolver(resolver) => Some(resolver.resolved_ts()),
+            RegionResolver::Pending { .. } => None,
+        }
+    }
+
     pub fn to_resolver(self, region_id: u64, tracked_locks: Vec<(Vec<u8>, TimeStamp)>) -> Self {
         let Self::Pending { locks, .. } = self else {
             unreachable!();
@@ -125,15 +133,18 @@ impl RegionResolver {
 
         let mut resolver = Resolver::new(region_id);
         for (key, ts) in tracked_locks {
+            info!("{} to_resolver: track lock", region_id; "key" => LogValue::key(&key), "ts" => ts);
             resolver.track_lock(ts, key, None);
         }
 
         for lock in locks {
             match lock {
                 PendingLock::Track { key, start_ts } => {
+                    info!("{} to_resolver: track lock", region_id; "key" => LogValue::key(&key), "ts" => start_ts);
                     resolver.track_lock(start_ts, key, None);
                 }
                 PendingLock::Untrack { key } => {
+                    info!("{} to_resolver: untrack lock", region_id; "key" => LogValue::key(&key));
                     resolver.untrack_lock(&key, None);
                 }
             }

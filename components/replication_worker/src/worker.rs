@@ -333,8 +333,9 @@ impl ReplicationWorker {
             CdcMsg::Applied {
                 region_id,
                 region_events,
+                global_min_ts,
             } => {
-                let res = self.handle_applied(region_id, region_events);
+                let res = self.handle_applied(region_id, region_events, global_min_ts);
                 self.handle_result(res, "applied");
             }
             CdcMsg::AppliedAdmin {
@@ -578,11 +579,14 @@ impl ReplicationWorker {
 
     fn send_resolved_ts(&mut self) -> Result<()> {
         for (&region_id, delegate) in &mut self.region_delegates {
-            let Some(ts) = delegate
-                .resolver
-                .as_mut()
-                .and_then(|r| r.resolve(self.last_update_time))
-            else {
+            // let Some(ts) = delegate
+            //     .resolver
+            //     .as_mut()
+            //     .and_then(|r| r.resolve(self.last_update_time))
+            // else {
+            //     continue;
+            // };
+            let Some(ts) = delegate.resolver.as_ref().and_then(|r| r.resolved_ts()) else {
                 continue;
             };
             for (&request_id, req_info) in delegate.requests.iter_mut() {
@@ -612,7 +616,7 @@ impl ReplicationWorker {
         }
         let new_timestamp = self.update_stores_with_retry(UPDATE_STORES_TIMEOUT)?;
         self.merged_engine.sync_merged(&mut self.apply_ctx)?;
-        self.apply_ctx.flush_observer();
+        self.apply_ctx.flush_observer(new_timestamp);
         self.last_update_time = new_timestamp;
         Ok(())
     }
@@ -683,7 +687,7 @@ impl ReplicationWorker {
     fn update_stores(&mut self) -> Result<TimeStamp> {
         let _enter = self.ctx.fs.get_runtime().enter();
         let stores = native_br::common::get_all_stores_except_tiflash(self.ctx.pd.as_ref())?;
-        let ts = block_on(self.ctx.pd.get_tso())?;
+        let ts = self.ctx.pd.get_min_tso()?;
         let mut errors = vec![];
         for store in stores {
             let store_id = store.id;
@@ -974,7 +978,12 @@ impl ReplicationWorker {
         Ok(())
     }
 
-    fn handle_applied(&mut self, region_id: u64, region_events: RegionEvents) -> Result<()> {
+    fn handle_applied(
+        &mut self,
+        region_id: u64,
+        region_events: RegionEvents,
+        global_min_ts: Option<TimeStamp>,
+    ) -> Result<()> {
         if let Some(delegate) = self.region_delegates.get_mut(&region_id) {
             for (&request_id, req_info) in delegate.requests.iter_mut() {
                 let conn = self.conns.get(&req_info.conn_id).unwrap();
@@ -987,7 +996,9 @@ impl ReplicationWorker {
                         let entries_to_send = event_to_send.mut_entries().mut_entries();
                         for entry in event.get_entries().get_entries() {
                             if req_info.in_range(entry.get_key()) {
-                                info!("send event"; "key" => LogValue::key(entry.get_key()), "commit_ts" => entry.get_commit_ts());
+                                info!("send event"; "key" => LogValue::key(entry.get_key()), "commit_ts" => entry.get_commit_ts(),
+                                    "region" => region_id, "request" => request_id,
+                                    "r_type" => ?entry.r_type, "op_type" => ?entry.op_type);
                                 entries_to_send.push(entry.clone());
                             }
                         }
@@ -1011,6 +1022,11 @@ impl ReplicationWorker {
                         // TODO: handle error.
                         resolver.track_lock(start_ts.into(), track_key).unwrap();
                     }
+                }
+
+                if let Some(global_min_ts) = global_min_ts {
+                    let resolved_ts = resolver.resolve(global_min_ts);
+                    info!("handle_applied: resolved ts: {:?}", resolved_ts; "region" => region_id, "global_min_ts" => global_min_ts);
                 }
             }
         }
@@ -1262,6 +1278,10 @@ impl ScanLocksHandler {
         let mut lock_iter = self
             .snap_access
             .new_iterator(LOCK_CF, false, false, None, false);
+        lock_iter.set_range(
+            self.snap_access.clone_start_key(),
+            self.snap_access.clone_end_key(),
+        );
         while lock_iter.valid() {
             let inner_lock_key = &lock_iter.key()[keyspace_prefix_len..];
             if is_index_key(inner_lock_key) {
@@ -1279,6 +1299,7 @@ impl ScanLocksHandler {
             lock_iter.next();
         }
 
+        info!("{}:{} cdc scan locks", keyspace_id, tag; "locks" => self.locks.len());
         Ok(())
     }
 }

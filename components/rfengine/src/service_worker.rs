@@ -203,6 +203,7 @@ impl ServiceWorker {
             wal_writer.write_batch(wb).unwrap();
             let file_off = wal_writer.file_off;
             let epoch_id = wal_writer.epoch_id;
+            info!("{} handle_write", self.get_engine_id(); "epoch_id" => epoch_id, "file_off" => file_off);
             if self.is_lightweight_enabled() {
                 // Send write task to object storage worker.
                 let task = crate::dfs_worker::ObjectStorageTask::Sync { epoch_id, file_off };

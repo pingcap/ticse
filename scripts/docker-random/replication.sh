@@ -108,7 +108,9 @@ RUN_ARGS=(
     "--no-txn-file"
     "--no-jepsen"
     "--no-tpc"
+    "--async-commit-ratio" "0.0"
     "--ia-table-ratio" "0.0"
+    "--disable-kv-engine-meta-diff"
 )
 
 if [ "$MEMORY_PROFILE" -eq 1 ]; then

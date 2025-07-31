@@ -7,10 +7,11 @@ use kvengine::{
     table::memtable::WriteBatchEntry, SnapAccess, UserMeta, WriteBatch, LOCK_CF, WRITE_CF,
 };
 use kvproto::{cdcpb, cdcpb::Event, raft_cmdpb::AdminRequest};
+use log_wrappers::Value as LogValue;
 use rfstore::store::ApplyObserver;
 use tidb_query_datatype::codec::table::{INDEX_PREFIX_SEP, PREFIX_LEN, TABLE_PREFIX};
 use tikv_util::{error, info};
-use txn_types::{Lock, LockType};
+use txn_types::{Lock, LockType, TimeStamp};
 
 use crate::CdcMsg;
 
@@ -48,10 +49,12 @@ impl CdcApplyObserver {
         sender: &tikv_util::mpsc::Sender<CdcMsg>,
         region_id: u64,
         region_events: RegionEvents,
+        global_min_ts: Option<TimeStamp>,
     ) {
         let msg = CdcMsg::Applied {
             region_id,
             region_events,
+            global_min_ts,
         };
         if let Err(e) = sender.send(msg) {
             error!("send cdc event failed"; "error" => ?e);
@@ -91,7 +94,7 @@ impl ApplyObserver for CdcApplyObserver {
             || admin.has_rollback_merge()
         {
             if let Some(region_events) = self.region_events.remove(&region_id) {
-                Self::send_msg(&self.sender, region_id, region_events);
+                Self::send_msg(&self.sender, region_id, region_events, None);
             }
             info!(
                 "{}:{} on apply admin {:?}",
@@ -108,7 +111,7 @@ impl ApplyObserver for CdcApplyObserver {
         }
     }
 
-    fn flush(&mut self) {
+    fn flush(&mut self, global_min_ts: TimeStamp) {
         for handle in self.join_handles.drain(..) {
             let Ok(mut event_builder) = self.runtime.block_on(handle) else {
                 error!("Failed to join event builder task");
@@ -125,7 +128,7 @@ impl ApplyObserver for CdcApplyObserver {
                 .extend_from_slice(&event_builder.tracked_locks);
         }
         for (region_id, region_events) in self.region_events.drain() {
-            Self::send_msg(&self.sender, region_id, region_events);
+            Self::send_msg(&self.sender, region_id, region_events, Some(global_min_ts));
         }
     }
 }
@@ -166,6 +169,13 @@ impl EventBuilder {
         }
         event_row.set_type(cdcpb::EventLogType::Committed);
         self.rows.mut_entries().push(event_row);
+
+        info!("add_row";
+            "key" => LogValue::key(entry_key),
+            "version" => entry.version,
+            "start_ts" => user_meta.start_ts,
+            "commit_ts" => user_meta.commit_ts,
+        );
     }
 
     fn add_lock(&mut self, entry: &WriteBatchEntry, buf: &[u8]) {
@@ -176,9 +186,22 @@ impl EventBuilder {
         }
         if entry.value(buf).is_empty() {
             self.tracked_locks.push((entry_key.to_vec(), 0));
+
+            info!("add_lock (untrack)";
+                "key" => LogValue::key(entry_key),
+                "version" => entry.version,
+            );
             return;
         }
         let lock = Lock::parse(entry.value(buf)).unwrap();
+
+        info!("add_lock";
+            "key" => LogValue::key(entry_key),
+            "version" => entry.version,
+            "lock.ts" => lock.ts,
+            "lock.ty" => ?lock.lock_type,
+        );
+
         self.tracked_locks
             .push((entry.key(buf).to_vec(), lock.ts.into_inner()));
         let mut event_row = cdcpb::EventRow::default();

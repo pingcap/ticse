@@ -129,6 +129,7 @@ fn test_random_replication() {
 
     let pool = runtime.block_on(connect_tidb(&tc, &keyspace_manager, KEYSPACE_ID));
 
+    info!("create table");
     let table_name = "rep_table";
     let create_table =
         format!("create table {table_name} (id int primary key, col_i int, col_s varchar(1024))");
@@ -142,6 +143,7 @@ fn test_random_replication() {
     let val_fn = generate_random_string("rep".to_string());
 
     // Start workload.
+    info!("start workload");
     let start_time = Instant::now();
 
     for i in 1..=10 {
@@ -152,6 +154,7 @@ fn test_random_replication() {
     }
 
     // pause the changefeed
+    info!("pause changefeed");
     let pause_task_url =
         format!("{worker_base_url}/api/v2/changefeeds/{changefeed_id}/pause?keyspace_id=1");
     dispatch_http(&worker_client, pause_task_url, "POST", "".to_string()).unwrap();
@@ -172,6 +175,7 @@ fn test_random_replication() {
     thread::sleep(Duration::from_secs(3));
 
     // resume the changefeed
+    info!("resume changefeed");
     let resume_task_url =
         format!("{worker_base_url}/api/v2/changefeeds/{changefeed_id}/resume?keyspace_id=1");
     dispatch_http(
@@ -217,9 +221,12 @@ fn test_random_replication() {
         10,
         || "wait for region merge".into(),
     );
+
+    info!("shutdown replication worker");
     worker.shutdown();
 
     // write some data to make the wal rotate more than 4 times.
+    info!("update workload");
     let update_count = 20;
     for _ in 0..update_count {
         let sql = format!("update `{table_name}` set col_i = col_i + 1");
@@ -227,6 +234,7 @@ fn test_random_replication() {
     }
 
     // restart the replication worker.
+    info!("restart replication worker");
     worker = CloudWorker::new(worker_conf.clone(), None, 2, pd_client.clone());
     worker.start();
     for i in 4..=8 {

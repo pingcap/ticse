@@ -331,6 +331,7 @@ impl RfEngineCore {
                 .store(writer.epoch_id, Ordering::SeqCst);
             self.try_send_task(ServiceTask::Rotate { epoch_id });
         }
+        info!("{} rf.persist", self.get_engine_id(); "epoch_id" => epoch_id, "file_off" => writer.file_off);
         if self.is_async_wal_enabled() {
             self.try_send_task(ServiceTask::Write { wb });
         }

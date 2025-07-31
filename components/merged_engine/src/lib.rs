@@ -636,6 +636,7 @@ impl MergedEngine {
                     RegionProgress::new(keyspace_id)
                 });
                 if progress.truncated_index == TRUNCATE_ALL_INDEX {
+                    info!("update_wal: truncate all"; "region" => region_id);
                     continue;
                 }
                 if let Some(truncated_idx) = origin_wb.get_truncated_idx(peer_id) {
@@ -653,6 +654,7 @@ impl MergedEngine {
                         raft_state.unmarshal(v);
                         if raft_state.get_commit() > progress.commit_index {
                             progress.commit_index = raft_state.get_commit();
+                            info!("update_wal: set commit index {}", progress.commit_index; "region" => region_id);
                         }
                     }
                 }
@@ -663,6 +665,7 @@ impl MergedEngine {
                                 continue;
                             }
                         }
+                        info!("update_wal: insert log index {}", log_op.index; "region" => region_id);
                         progress.entries.insert(log_op.index, log_op.clone());
                     }
                 });
