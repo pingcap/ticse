@@ -80,7 +80,7 @@ fail = "0.5"
 farmhash = "1.1.5"
 file_system = { workspace = true }
 flate2 = { version = "1.0", default-features = false, features = ["zlib"] }
-flow_controller = { workspace = true }
+resource_control = { workspace = true }
 futures = { version = "0.3", features = ["thread-pool", "compat"] }
 futures-executor = "0.3.1"
 futures-timer = "3.0"
@@ -263,7 +263,7 @@ members = [
     "components/external_storage",
     "components/external_storage/export",
     "components/file_system",
-    "components/flow_controller",
+    "components/resource_control",
     "components/into_other",
     "components/keys",
     "components/kvengine",
@@ -352,7 +352,7 @@ error_code = { path = "components/error_code" }
 external_storage = { path = "components/external_storage" }
 external_storage_export = { path = "components/external_storage/export" }
 file_system = { path = "components/file_system" }
-flow_controller = { path = "components/flow_controller" }
+resource_control = { path = "components/resource_control" }
 gcp = { path = "components/cloud/gcp" }
 into_other = { path = "components/into_other" }
 keys = { path = "components/keys" }

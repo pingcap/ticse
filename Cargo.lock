@@ -1401,7 +1401,6 @@ dependencies = [
  "fail 0.5.0",
  "file_system",
  "flate2",
- "flow_controller",
  "fs2",
  "futures 0.3.28",
  "futures-timer",
@@ -1440,6 +1439,7 @@ dependencies = [
  "recovery",
  "regex",
  "resolved_ts",
+ "resource_control",
  "resource_metering",
  "rev_lines",
  "rfengine",
@@ -3007,34 +3007,6 @@ dependencies = [
  "crc32fast",
  "libz-sys",
  "miniz_oxide 0.8.9",
-]
-
-[[package]]
-name = "flow_controller"
-version = "0.1.0"
-dependencies = [
- "api_version",
- "async-trait",
- "bytes",
- "http",
- "hyper",
- "kvengine",
- "kvproto",
- "lazy_static",
- "online_config",
- "pd_client",
- "prometheus",
- "prometheus-static-metric",
- "rand 0.8.5",
- "serde",
- "serde_derive",
- "serde_json",
- "slog",
- "slog-global",
- "test_util",
- "tikv-client",
- "tikv_util",
- "tokio",
 ]
 
 [[package]]
@@ -7131,6 +7103,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "resource_control"
+version = "0.1.0"
+dependencies = [
+ "api_version",
+ "async-trait",
+ "bytes",
+ "dashmap 4.0.2",
+ "http",
+ "hyper",
+ "kvengine",
+ "kvproto",
+ "lazy_static",
+ "online_config",
+ "pd_client",
+ "prometheus",
+ "prometheus-static-metric",
+ "rand 0.8.5",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "slog",
+ "slog-global",
+ "test_util",
+ "tikv-client",
+ "tikv_util",
+ "tokio",
+]
+
+[[package]]
 name = "resource_metering"
 version = "0.0.1"
 dependencies = [
@@ -9757,7 +9758,6 @@ dependencies = [
  "farmhash",
  "file_system",
  "flate2",
- "flow_controller",
  "futures 0.3.28",
  "futures-executor",
  "futures-timer",
@@ -9816,6 +9816,7 @@ dependencies = [
  "recovery",
  "regex",
  "reqwest",
+ "resource_control",
  "resource_metering",
  "rev_lines",
  "rfengine",

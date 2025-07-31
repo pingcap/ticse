@@ -32,9 +32,6 @@ use engine_traits::{KvEngine, RaftEngine, CF_DEFAULT, CF_WRITE};
 use file_system::{
     BytesFetcher, IoRateLimitMode, IoRateLimiter, MetricsManager as IoMetricsManager,
 };
-use flow_controller::{
-    EventHub, EventPublisher, Hub, ReadLimiter, ReadSubscriber, ResourceType, Usage,
-};
 use fs2::FileExt;
 use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
@@ -59,6 +56,7 @@ use raftstore::{
     },
     RegionInfoAccessor,
 };
+use resource_control::{ReadLimiter, ReadSubscriber, ResourceController, ResourceType, Usage};
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 use rfstore::{
     store::{
@@ -145,7 +143,7 @@ pub struct TikvServer {
     io_rate_limiter: Arc<IoRateLimiter>,
     overload_protector: OverloadProtector,
     flow_controller: Arc<FlowController>,
-    event_hub: EventHub,
+    resource_controller: ResourceController,
 }
 
 struct Servers {
@@ -317,7 +315,7 @@ impl TikvServer {
             config.quota.max_delay_duration,
             config.quota.enable_auto_tune,
         ));
-        let event_hub = Self::init_event_hub(&config);
+        let resource_controller = Self::init_resource_controller(&config);
         let mut overload_protector_worker = OverloadProtectorWorker::new(config.overload.clone());
         let overload_protector = overload_protector_worker.get_protector();
         std::thread::spawn(move || {
@@ -347,7 +345,7 @@ impl TikvServer {
             io_rate_limiter,
             overload_protector,
             flow_controller: Arc::new(flow_controller),
-            event_hub,
+            resource_controller,
         }
     }
 
@@ -663,13 +661,13 @@ impl TikvServer {
             Box::new(overload_cfg_manager),
         );
 
-        let flow_control_cfg_manager = flow_controller::ConfigManager::new(
-            self.event_hub.publisher(),
-            self.config.flow_control.clone(),
+        let resource_control_cfg_manager = resource_control::ConfigManager::new(
+            self.resource_controller.publisher(),
+            self.config.resource_control.clone(),
         );
         cfg_controller.register(
-            tikv::config::Module::FlowControl,
-            Box::new(flow_control_cfg_manager),
+            tikv::config::Module::ResourceControl,
+            Box::new(resource_control_cfg_manager),
         );
 
         let storage_read_pool_handle = unified_read_pool.handle();
@@ -740,7 +738,7 @@ impl TikvServer {
                 .remote_coprocessor_min_process_duration
                 .0,
         );
-        copr.set_event_hub(self.event_hub.clone());
+        copr.set_resource_controller(self.resource_controller.clone());
         // Create server
         let server = Server::new(
             node.id(),
@@ -987,7 +985,7 @@ impl TikvServer {
         self.to_stop.into_iter().for_each(|s| s.stop());
         self.raw_engines.raft.stop_worker(force);
         self.overload_protector.stop();
-        self.event_hub.stop();
+        self.resource_controller.stop();
         self.background_worker.stop();
         self.raw_engines.kv.close();
 
@@ -1364,35 +1362,15 @@ impl TikvServer {
         (flow_controller, limiter)
     }
 
-    fn init_event_hub(config: &TikvConfig) -> EventHub {
-        let (sender, receiver) = tikv_util::mpsc::unbounded();
-        let window_secs = config.flow_control.window_secs;
-        let limiter_timeout_secs = config.flow_control.limiter_timeout_secs;
-        let limiter_stats_secs = config.flow_control.limiter_stats_secs;
-        let mut total_quota = Usage::default();
-        total_quota.read_cpu_time_ms = (SysQuota::cpu_cores_quota().max(1.0)
-            * 1000.0
-            * config.flow_control.max_read_cpu_ratio) as u32
-            * window_secs as u32;
-        total_quota.read_bytes = config.flow_control.max_read_bytes_per_second * window_secs;
-        let mut event_hub = EventHub::new(
-            Arc::new(EventPublisher::new(sender)),
-            config.flow_control.clone(),
-            total_quota,
-        );
-        let read_subscriber = Arc::new(ReadSubscriber::new());
-        event_hub.add_subscriber(ResourceType::Read, read_subscriber.clone());
-        let read_limiter = ReadLimiter::new(
-            read_subscriber.clone(),
-            limiter_timeout_secs as usize,
-            limiter_stats_secs as usize,
-        );
-        event_hub.set_read_limiter(read_limiter);
-        let event_hub_clone = event_hub.clone();
-        std::thread::spawn(move || {
-            event_hub_clone.run(receiver);
-        });
-        event_hub
+    fn init_resource_controller(config: &TikvConfig) -> ResourceController {
+        let mut resource_controller =
+            ResourceController::new(config.resource_control.clone(), Usage::default());
+        let read_subscriber = ReadSubscriber::new();
+        resource_controller.add_subscriber(ResourceType::Read, Box::new(read_subscriber.clone()));
+        let read_limiter =
+            ReadLimiter::new(read_subscriber.clone(), config.resource_control.clone());
+        resource_controller.set_read_limiter(read_limiter);
+        resource_controller
     }
 }
 

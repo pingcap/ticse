@@ -20,10 +20,6 @@ use api_version::{dispatch_api_version, KvFormat};
 use async_stream::try_stream;
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::PerfLevel;
-use flow_controller::{
-    Event, EventHub, Hub, KeyspaceReadLimiter, Metric, Publisher, ReadLimiter, Resource, Scope,
-    Severity, REQUEST_WAIT_HISTOGRAM_VEC,
-};
 use futures::{channel::mpsc, prelude::*};
 use futures_util::future::try_join_all;
 use kvengine::{
@@ -36,6 +32,10 @@ use kvproto::{
 };
 use overload_protector::{CopTaskStats, OverloadProtector};
 use protobuf::{CodedInputStream, Message};
+use resource_control::{
+    KeyspaceReadLimiter, Metric, ReadLimiter, Resource, ResourceController, ResourceEvent,
+    ResourcePublisher, Scope, Severity, REQUEST_WAIT_HISTOGRAM_VEC,
+};
 use resource_metering::{FutureExt, ResourceTagFactory, StreamExt};
 use security::SecurityManager;
 use tidb_query_common::execute_stats::ExecSummary;
@@ -119,8 +119,8 @@ pub struct Endpoint<E: Engine> {
 
     security_mgr: Arc<SecurityManager>,
 
-    pub event_publisher: Option<Arc<dyn Publisher>>,
-    pub event_hub: Option<EventHub>,
+    pub resource_publisher: Option<Arc<dyn ResourcePublisher>>,
+    pub resource_controller: Option<ResourceController>,
     pub read_limiter: Option<ReadLimiter>,
 }
 
@@ -164,8 +164,8 @@ impl<E: Engine> Endpoint<E> {
             remote_pool: None,
             overload_protector,
             security_mgr,
-            event_publisher: None,
-            event_hub: None,
+            resource_publisher: None,
+            resource_controller: None,
             read_limiter: None,
         }
     }
@@ -203,10 +203,10 @@ impl<E: Engine> Endpoint<E> {
         self.remote_pool = Some(pool);
     }
 
-    pub fn set_event_hub(&mut self, mut event_hub: EventHub) {
-        self.event_publisher = Some(event_hub.publisher());
-        self.read_limiter = event_hub.get_read_limiter();
-        self.event_hub = Some(event_hub);
+    pub fn set_resource_controller(&mut self, mut controller: ResourceController) {
+        self.resource_publisher = Some(controller.publisher());
+        self.read_limiter = controller.get_read_limiter();
+        self.resource_controller = Some(controller);
     }
 
     fn check_memory_locks(
@@ -535,7 +535,7 @@ impl<E: Engine> Endpoint<E> {
         mut tracker: Box<Tracker<E>>,
         handler_builder: RequestHandlerBuilder<E::Snap>,
         remote_ctx: Option<RemoteContext>,
-        event_publisher: Option<Arc<dyn Publisher>>,
+        resource_publisher: Option<Arc<dyn ResourcePublisher>>,
         keyspace_read_limiter: Option<(
             KeyspaceReadLimiter,
             bool, // dry_run
@@ -618,7 +618,7 @@ impl<E: Engine> Endpoint<E> {
                 let region_id = tracker.req_ctx.context.region_id;
                 let task_id = tracker.req_ctx.context.task_id;
                 info!(
-                    "flow control keyspace {}, region {}, task {}, mock {} sleep {:?} for DAG request",
+                    "resource control keyspace {}, region {}, task {}, mock {} sleep {:?} for DAG request",
                     keyspace_id, region_id, task_id, *dry_run, wait_time
                 );
             }
@@ -672,12 +672,12 @@ impl<E: Engine> Endpoint<E> {
             resp.set_exec_details_v2(exec_details_v2);
         }
         resp.set_latest_buckets_version(buckets_version);
-        if let Some(event_publisher) = &event_publisher
+        if let Some(resource_publisher) = &resource_publisher
             && !is_remote
             && matches!(request_type, RequestType::CoprocessorDag)
             && (processed_size > 0 || time_processed_ms > 0)
         {
-            event_publisher.publish(Event::CollectMetric(Metric {
+            resource_publisher.publish(ResourceEvent::CollectMetric(Metric {
                 resource: Resource::Read {
                     bytes: processed_size as u64,
                     cpu_time_ms: time_processed_ms as u32,
@@ -719,24 +719,24 @@ impl<E: Engine> Endpoint<E> {
         let tracker = Box::new(Tracker::new(req_ctx, self.slow_log_threshold));
 
         let remote_ctx = self.remote_ctx.clone();
-        let (event_enabled, event_dry_run, event_debug) = self
-            .event_hub
+        let (resource_enabled, resource_dry_run, resource_debug) = self
+            .resource_controller
             .as_ref()
-            .map(|event_hub| {
+            .map(|controller| {
                 (
-                    event_hub.get_enabled(),
-                    event_hub.get_dry_run(),
-                    event_hub.get_debug(),
+                    controller.get_enabled(),
+                    controller.get_dry_run(),
+                    controller.get_debug(),
                 )
             })
             .unwrap_or_default();
-        let (event_publisher, keyspace_read_limiter) = if event_enabled {
+        let (resource_publisher, keyspace_read_limiter) = if resource_enabled {
             let keyspace_read_limiter = self
                 .read_limiter
                 .as_ref()
                 .and_then(|read_limiter| read_limiter.get_limiter(keyspace_id))
-                .map(|limiter| (limiter, event_dry_run, event_debug));
-            (self.event_publisher.clone(), keyspace_read_limiter)
+                .map(|limiter| (limiter, resource_dry_run, resource_debug));
+            (self.resource_publisher.clone(), keyspace_read_limiter)
         } else {
             (None, None)
         };
@@ -748,7 +748,7 @@ impl<E: Engine> Endpoint<E> {
                     tracker,
                     handler_builder,
                     remote_ctx,
-                    event_publisher,
+                    resource_publisher,
                     keyspace_read_limiter,
                 )
                 .in_resource_metering_tag(resource_tag),

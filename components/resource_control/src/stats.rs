@@ -5,11 +5,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tikv_util::info;
+use tikv_util::{info, sys::SysQuota};
 
 use crate::{
-    event::{Metric, Resource, ResourceType, Scope, Severity, SeverityThreshold},
-    ACTIVE_KEYSPACE_READ_BYTES, ACTIVE_KEYSPACE_READ_CPU,
+    event::{Metric, Scope, Severity, SeverityThreshold},
+    Config, Resource, ResourceType, ACTIVE_KEYSPACE_READ_BYTES, ACTIVE_KEYSPACE_READ_CPU,
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -27,6 +27,14 @@ pub struct Usage {
 }
 
 impl Usage {
+    pub fn update_with_config(&mut self, config: Config) {
+        let window_secs = config.window_size.as_secs();
+        self.read_cpu_time_ms =
+            (SysQuota::cpu_cores_quota().max(1.0) * 1000.0 * config.max_read_cpu_ratio) as u32
+                * window_secs as u32;
+        self.read_bytes = config.max_read_bytes_per_second.0 * window_secs;
+    }
+
     pub fn is_default(&self) -> bool {
         self.eq(&Usage::default())
     }
@@ -125,7 +133,7 @@ impl Usage {
 
         let read_severity = Severity::get_severity(read_ratio, severity_threshold);
         info!(
-            "flow control update_resource_severity read_cpu_ratio {}, read_bytes_ratio {} read_ratio {} read_severity {}",
+            "resource control update_resource_severity read_cpu_ratio {}, read_bytes_ratio {} read_ratio {} read_severity {}",
             read_cpu_ratio, read_bytes_ratio, read_ratio, read_severity
         );
         resource_stats.update_severity(ResourceType::Read, read_severity);
@@ -134,8 +142,8 @@ impl Usage {
 
 #[derive(Default, Clone)]
 pub struct RegionStats {
-    pub queue: VecDeque<(Instant, Usage)>,
-    pub usage: Usage,
+    pub(crate) queue: VecDeque<(Instant, Usage)>,
+    pub(crate) usage: Usage,
 }
 
 impl RegionStats {
@@ -164,9 +172,8 @@ impl RegionStats {
 
 #[derive(Default)]
 pub struct KeyspaceStats {
-    pub regions: HashMap<u64, RegionStats>,
-    pub usage: Usage,
-    pub quota: Usage,
+    pub(crate) regions: HashMap<u64, RegionStats>,
+    pub(crate) usage: Usage,
 }
 
 impl KeyspaceStats {
@@ -194,71 +201,74 @@ impl KeyspaceStats {
     }
 }
 
+pub struct KeyspaceResource {
+    severity: Severity,
+    keyspace_metrics: Vec<Metric>,
+    active_pos: usize,
+}
+
 #[derive(Default)]
 pub struct ResourceStats {
-    pub resources: HashMap<
-        ResourceType,
-        (
-            Severity,
-            Vec<Metric>, // keyspace metrics
-            usize,       // active pos
-        ),
-    >,
-    pub keyspace_quota: Usage,
+    pub(crate) resources: HashMap<ResourceType, KeyspaceResource>,
+    pub(crate) keyspace_quota: Usage,
 }
 
 impl ResourceStats {
     pub fn update_severity(&mut self, resource_type: ResourceType, severity: Severity) {
         self.resources
             .entry(resource_type)
-            .and_modify(|rs| rs.0 = severity)
-            .or_insert((severity, Vec::default(), 0));
+            .and_modify(|rs| rs.severity = severity)
+            .or_insert(KeyspaceResource {
+                severity,
+                keyspace_metrics: Vec::default(),
+                active_pos: 0,
+            });
     }
 
     pub fn get_severity(&mut self, resource_type: ResourceType) -> Severity {
         self.resources
             .get(&resource_type)
-            .map(|s| s.0)
+            .map(|s| s.severity)
             .unwrap_or(Severity::Normal)
     }
 
     pub fn update_metrics(&mut self, resource_type: ResourceType, metrics: Vec<Metric>) {
         self.resources
             .entry(resource_type)
-            .and_modify(|rs| rs.1 = metrics);
+            .and_modify(|rs| rs.keyspace_metrics = metrics);
     }
 
     pub fn get_metrics(&mut self, resource_type: ResourceType) -> Vec<Metric> {
         self.resources
             .get(&resource_type)
-            .map(|s| s.1.clone())
+            .map(|s| s.keyspace_metrics.clone())
             .unwrap_or_default()
     }
 
     pub fn update_active_pos(&mut self, resource_type: ResourceType, active_pos: usize) {
         self.resources
             .entry(resource_type)
-            .and_modify(|rs| rs.2 = active_pos);
+            .and_modify(|rs| rs.active_pos = active_pos);
     }
 
     pub fn get_active_pos(&mut self, resource_type: ResourceType) -> usize {
         self.resources
             .get(&resource_type)
-            .map(|s| s.2)
+            .map(|s| s.active_pos)
             .unwrap_or_default()
     }
 
     pub fn get_active_metrics(&mut self) -> Option<Vec<Metric>> {
         let mut active_metrics = Vec::new();
-        for (severity, metrics, active_pos) in self.resources.values() {
-            for i in 0..*active_pos {
-                let mut metric = metrics[i];
-                metric.severity = *severity;
+        for keyspace_resource in self.resources.values() {
+            for i in 0..keyspace_resource.active_pos {
+                let mut metric = keyspace_resource.keyspace_metrics[i];
+                metric.severity = keyspace_resource.severity;
                 active_metrics.push(metric);
             }
         }
         self.resources
-            .retain(|_, (severity, ..)| severity.is_not_normal());
+            .retain(|_, keyspace_resource| keyspace_resource.severity.is_abnormal());
         if active_metrics.is_empty() {
             return None;
         }
@@ -267,44 +277,57 @@ impl ResourceStats {
 }
 
 pub struct GlobalStats {
-    pub keyspaces: HashMap<u32, KeyspaceStats>,
-    pub resource_stats: ResourceStats,
-    pub usage: Usage,
-    pub total_quota: Usage,
-    pub window_size: Duration,
-    pub stats_interval: Duration,
-    pub smoothing_factor: f64, /* The `smoothing_factor` is used to control the weight ratio
-                                * between the old value and the new target value */
-    pub active_quota_ratio: f64, /* The `active_quota_ratio` represents the proportion of the
-                                  * active usage to the total quota. */
-    pub min_quota_ratio: f64, /* The `min_quota_ratio` represents the proportion of the
-                               * min usage to the total quota. */
-    pub severity_threshold: SeverityThreshold,
-    pub last_time: Instant,
+    pub(crate) keyspaces: HashMap<u32, KeyspaceStats>,
+    pub(crate) resource_stats: ResourceStats,
+    pub(crate) usage: Usage,
+    pub(crate) total_quota: Usage,
+    pub(crate) window_size: Duration,
+    pub(crate) stats_interval: Duration,
+    pub(crate) smoothing_factor: f64, /* The `smoothing_factor` is used to control the weight
+                                       * ratio between the
+                                       * old value and the new target value */
+    pub(crate) active_quota_ratio: f64, /* The `active_quota_ratio` represents the proportion of
+                                         * the
+                                         * active usage to the total quota. */
+    pub(crate) min_quota_ratio: f64, /* The `min_quota_ratio` represents the proportion of the
+                                      * min usage to the total quota. */
+    pub(crate) severity_threshold: SeverityThreshold,
+    pub(crate) severity_stressed_factor: f64,
+    pub(crate) severity_critical_factor: f64,
+    pub(crate) severity_exhausted_factor: f64,
+    pub(crate) last_time: Instant,
+    pub(crate) take: bool,
 }
 
 impl GlobalStats {
-    pub fn new(
-        total_quota: Usage,
-        window_size: Duration,
-        stats_interval: Duration,
-        smoothing_factor: f64,
-        active_quota_ratio: f64,
-        min_quota_ratio: f64,
-        severity_threshold: SeverityThreshold,
-    ) -> Self {
+    pub fn new(total_quota: Usage, config: Config) -> Self {
+        let severity_threshold = SeverityThreshold {
+            stressed: config.severity_threshold_stressed,
+            critical: config.severity_threshold_critical,
+            exhausted: config.severity_threshold_exhausted,
+        };
+        let mut total_quota = total_quota;
+        total_quota.update_with_config(config.clone());
+        info!(
+            "resource control config:{:?}, total quota:{:?}, severity threshold {:?}",
+            config, total_quota, severity_threshold
+        );
         Self {
             keyspaces: HashMap::new(),
             resource_stats: ResourceStats::default(),
             usage: Usage::default(),
             total_quota,
-            window_size,
-            stats_interval,
-            smoothing_factor,
-            active_quota_ratio,
-            min_quota_ratio,
+            window_size: config.window_size.0,
+            stats_interval: config.stats_interval.0,
+            smoothing_factor: config.smoothing_factor,
+            active_quota_ratio: config.active_quota_ratio,
+            min_quota_ratio: config.min_quota_ratio,
             severity_threshold,
+            severity_stressed_factor: config.severity_stressed_factor,
+            severity_critical_factor: config.severity_critical_factor,
+            severity_exhausted_factor: config.severity_exhausted_factor,
             last_time: Instant::now(),
+            take: false,
         }
     }
 
@@ -351,12 +374,7 @@ impl GlobalStats {
         }
     }
 
-    pub fn on_region_metric(
-        &mut self,
-        keyspace_id: u32,
-        region_id: u64,
-        usage_stats: Usage,
-    ) -> Option<Vec<Metric>> {
+    pub fn on_region_metric(&mut self, keyspace_id: u32, region_id: u64, usage_stats: Usage) {
         let window_size = self.window_size;
 
         let keyspace_stats = self.keyspaces.entry(keyspace_id).or_default();
@@ -376,13 +394,20 @@ impl GlobalStats {
         if now.duration_since(self.last_time) > self.stats_interval {
             self.last_time = now;
             self.refresh();
+            self.take = true;
+        }
+    }
+
+    pub fn take_active_metrics(&mut self) -> Option<Vec<Metric>> {
+        if self.take {
+            self.take = false;
             return self.resource_stats.get_active_metrics();
         }
         None
     }
 
     pub fn refresh(&mut self) {
-        info!("refresh metrics {}", self.total());
+        info!("resource control refresh metrics {}", self.total());
         let window_size = self.window_size;
         let heavy_usage = self.get_heavy_usage();
         let now = Instant::now();
@@ -416,7 +441,7 @@ impl GlobalStats {
         }
         {
             let read_severity = self.resource_stats.get_severity(ResourceType::Read);
-            if read_severity.is_not_normal() {
+            if read_severity.is_abnormal() {
                 let mut read_usage: Vec<(u32, u64, u32)> = self
                     .keyspaces
                     .iter()
@@ -462,7 +487,7 @@ impl GlobalStats {
             .multiply((1000000.0 * self.min_quota_ratio) as usize)
             .divide(1000000);
         info!(
-            "flow control active quota {:?}, min quota {:?}",
+            "resource control active quota {:?}, min quota {:?}",
             active_quota, min_quota
         );
         {
@@ -471,7 +496,7 @@ impl GlobalStats {
             let min_read_bytes_quota = min_quota.read_bytes;
             let min_read_cpu_quota = min_quota.read_cpu_time_ms;
             let read_severity = self.resource_stats.get_severity(ResourceType::Read);
-            if read_severity.is_not_normal() {
+            if read_severity.is_abnormal() {
                 let mut active_cpu_time_ms = 0u32;
                 let mut active_bytes = 0u64;
                 let mut active_pos = 0usize;
@@ -497,7 +522,7 @@ impl GlobalStats {
                     }
                 }
                 info!(
-                    "flow control active read quota, active_bytes:{} active_cpu_time_ms:{}, active_pos:{}",
+                    "resource control active read quota, active_bytes:{} active_cpu_time_ms:{}, active_pos:{}",
                     active_bytes, active_cpu_time_ms, active_pos
                 );
                 self.resource_stats
@@ -506,23 +531,29 @@ impl GlobalStats {
                 if active_pos == 0 {
                     return;
                 }
+                let mut factor = 1.0;
                 match read_severity {
                     Severity::Normal => {}
                     Severity::Stressed => {
                         keyspace_read_bytes_quota = active_bytes / active_pos as u64;
                         keyspace_read_cpu_quota = active_cpu_time_ms / active_pos as u32;
+                        factor = 1.1 * self.severity_stressed_factor;
                     }
                     Severity::Critical => {
-                        keyspace_read_bytes_quota = active_bytes / 2 / active_pos as u64;
-                        keyspace_read_cpu_quota = active_cpu_time_ms / 2 / active_pos as u32;
+                        keyspace_read_bytes_quota = active_bytes / active_pos as u64;
+                        keyspace_read_cpu_quota = active_cpu_time_ms / active_pos as u32;
+                        factor = 0.9 * self.severity_critical_factor;
                     }
                     Severity::Exhausted => {
                         keyspace_read_bytes_quota = min_read_bytes_quota;
                         keyspace_read_cpu_quota = min_read_cpu_quota;
+                        factor = self.severity_exhausted_factor;
                     }
                 }
+                keyspace_read_bytes_quota = (keyspace_read_bytes_quota as f64 * factor) as u64;
+                keyspace_read_cpu_quota = (keyspace_read_cpu_quota as f64 * factor) as u32;
                 info!(
-                    "flow control keyspace read quota, bytes:{}, cpu time ms:{}",
+                    "resource control keyspace read quota, bytes:{}, cpu time ms:{}",
                     keyspace_read_bytes_quota, keyspace_read_cpu_quota
                 );
                 for metric in metrics.iter_mut() {
@@ -537,7 +568,7 @@ impl GlobalStats {
                             / window_secs;
                         if let Scope::Keyspace { keyspace_id } = metric.scope {
                             info!(
-                                "flow control keyspace {} cpu_time_ms {} bytes {} target read, bytes:{}, cpu time ms:{} ",
+                                "resource control keyspace {} cpu_time_ms {} bytes {} target read, bytes:{}, cpu time ms:{} ",
                                 keyspace_id, cpu_time_ms, bytes, target_bytes, target_cpu_time_ms
                             );
                         }

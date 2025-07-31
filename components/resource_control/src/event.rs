@@ -96,7 +96,7 @@ impl Severity {
         severity
     }
 
-    pub(crate) fn is_not_normal(&self) -> bool {
+    pub(crate) fn is_abnormal(&self) -> bool {
         !self.eq(&Severity::Normal)
     }
 }
@@ -128,22 +128,22 @@ pub struct Metric {
     pub severity: Severity,
 }
 
-pub enum Event {
+pub enum ResourceEvent {
     CollectMetric(Metric),
     UpdateConfig(Config),
     Stop,
 }
 
-impl Display for Event {
+impl Display for ResourceEvent {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Event::CollectMetric { .. } => {
+            ResourceEvent::CollectMetric { .. } => {
                 write!(f, "CollectMetric")?;
             }
-            Event::UpdateConfig(_) => {
+            ResourceEvent::UpdateConfig(_) => {
                 write!(f, "UpdateConfig")?;
             }
-            Event::Stop => {
+            ResourceEvent::Stop => {
                 write!(f, "Stop")?;
             }
         }
