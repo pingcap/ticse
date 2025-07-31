@@ -251,6 +251,7 @@ pub(crate) fn prepare_tidb_cluster(security_config: &SecurityConfig) -> TidbClus
         PathBuf::from(tiflash_bin),
         INITIAL_KEYSPACE_COUNT as u16,
         security_config,
+        true,
     );
     block_on(tc.start_pd(PD_COUNT as u16, PD_HEALTHY_TIMEOUT));
     tc
