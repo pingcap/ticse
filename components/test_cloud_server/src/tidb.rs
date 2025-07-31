@@ -7,7 +7,6 @@ use std::{
         Child, Command, {self},
     },
     sync::Arc,
-    thread,
     time::Duration,
 };
 
