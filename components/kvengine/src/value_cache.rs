@@ -72,7 +72,7 @@ impl ValueCache {
             return None;
         }
         let val_snap_version = val.valid_snap_version.load(Relaxed);
-        if val_snap_version == snap_access.get_snap_version() {
+        if val_snap_version >= snap_access.get_snap_version() {
             // The shard is not changed, we can use the cached value.
             ENGINE_VALUE_CACHE_CACHE_HIT.inc();
             return Some(val);
