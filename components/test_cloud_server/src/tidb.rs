@@ -413,12 +413,7 @@ impl TidbServers {
     }
 
     pub fn system_conn_params(&self) -> ConnParams {
-        ConnParams {
-            host: "127.0.0.1".to_string(),
-            port: self.port(0),
-            user: self.root(0),
-            password: "".to_string(),
-        }
+        self.conn_params(0)
     }
 
     pub fn start_by_keyspace(
