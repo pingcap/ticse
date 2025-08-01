@@ -183,6 +183,7 @@ impl super::Engine {
                 let engine_col_level = &mut engine_stats.columnar_levels[i];
                 engine_col_level.num_files += col_level.num_files;
                 engine_col_level.data_size += col_level.data_size;
+                engine_col_level.data_kv_size += col_level.data_kv_size;
             }
             engine_stats.vector_indexes.data_size += shard.vector_indexes.data_size;
             engine_stats.vector_indexes.num_files += shard.vector_indexes.num_files;
@@ -326,7 +327,6 @@ pub struct ShardStats {
     pub l0_table_size: u64,
     pub l0_cf_table_size: [u64; NUM_CFS],
     pub cfs: Vec<CfStats>,
-    pub col_levels_stats: Vec<LevelStats>,
 
     pub index_size: u64,
     pub in_mem_index_size: u64,
@@ -472,6 +472,7 @@ impl CfStats {
 pub struct ColumnarLevelStats {
     pub num_files: usize,
     pub data_size: u64,
+    pub data_kv_size: u64,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug, Clone)]
@@ -726,16 +727,6 @@ impl super::Shard {
             }
             cfs.push(cf_stat);
         }
-        let mut col_levels_stats = vec![];
-        for cl in data.col_levels.levels.as_slice() {
-            let mut level_stats = LevelStats::default();
-            level_stats.level = cl.level;
-            for tbl in cl.files.as_slice() {
-                level_stats.columnar_size += tbl.size();
-                level_stats.columnar_kv_size += tbl.get_estimated_kv_size() as u64;
-            }
-            col_levels_stats.push(level_stats);
-        }
         total_size += in_use_blob_size;
         let priority = self.compaction_priority.read().unwrap().clone();
         let compaction_cf = priority.as_ref().map_or(0, |x| x.cf());
@@ -749,6 +740,11 @@ impl super::Shard {
         for (i, l) in data.col_levels.levels.iter().enumerate() {
             columnar_levels[i].num_files = l.files.len();
             columnar_levels[i].data_size = l.files.iter().map(|c| c.get_file().size()).sum();
+            columnar_levels[i].data_kv_size = l
+                .files
+                .iter()
+                .map(|c| c.get_estimated_kv_size() as u64)
+                .sum();
         }
         let mut vector_indexes = VectorIndexStats::default();
         for vi in data.vector_indexes.get_all() {
@@ -779,7 +775,6 @@ impl super::Shard {
             total_blob_size,
             in_use_blob_size,
             cfs,
-            col_levels_stats,
             base_version: self.get_base_version(),
             meta_sequence: self.get_meta_sequence(),
             write_sequence: self.get_write_sequence(),
