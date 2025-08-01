@@ -24,6 +24,7 @@
 //! which is transparent to the scheduler.
 
 use std::{
+    cell::RefCell,
     future::Future,
     marker::PhantomData,
     mem,
@@ -115,6 +116,69 @@ pub(super) struct Task {
     pub(super) tracker: TrackerToken,
     pub(super) cmd: Command,
     pub(super) extra_op: ExtraOp,
+    pub(super) stage_times: StageTimes,
+}
+
+pub(super) struct StageTimes {
+    pub(super) sched_start: Instant,
+    pub(super) stages: Vec<(&'static str, Instant)>,
+}
+
+impl Default for StageTimes {
+    fn default() -> Self {
+        StageTimes {
+            sched_start: Instant::now_coarse(),
+            stages: vec![],
+        }
+    }
+}
+
+thread_local! {
+    static LAST_SLOW_LOG_TIME : RefCell<Instant> = RefCell::new(Instant::now_coarse());
+}
+
+impl StageTimes {
+    pub(super) fn add_stage(&mut self, stage: &'static str) {
+        self.stages.push((stage, Instant::now_coarse()));
+    }
+
+    fn is_slow(&self) -> bool {
+        if let Some((_, last)) = self.stages.last() {
+            last.saturating_duration_since(self.sched_start) > Duration::from_millis(100)
+        } else {
+            false
+        }
+    }
+
+    fn maybe_log_slow(&self, region_id: u64, cmd_kind: CommandKind, rows: usize) {
+        LAST_SLOW_LOG_TIME.with(|last| {
+            let mut last = last.borrow_mut();
+            if self.is_slow()
+                && self.sched_start.saturating_duration_since(*last) > Duration::from_secs(10)
+            {
+                warn!(
+                    "slow command detected region {} {} rows {} {:?}",
+                    region_id, cmd_kind, rows, self
+                );
+                *last = Instant::now_coarse();
+            }
+        })
+    }
+}
+
+impl std::fmt::Debug for StageTimes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "StageTimes")?;
+        for (stage, time) in &self.stages {
+            write!(
+                f,
+                " {}:{:?}",
+                stage,
+                time.saturating_duration_since(self.sched_start)
+            )?;
+        }
+        Ok(())
+    }
 }
 
 impl Task {
@@ -125,6 +189,7 @@ impl Task {
             tracker,
             cmd,
             extra_op: ExtraOp::Noop,
+            stage_times: Default::default(),
         }
     }
 }
@@ -588,15 +653,17 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let ts = cmd.ts().into_inner();
         let mut task_slot = self.inner.get_task_slot(cid);
         let tctx = task_slot.entry(cid).or_insert_with(|| {
+            let task = Task::new(cid, tracker, cmd);
             self.inner
-                .new_task_context(Task::new(cid, tracker, cmd), callback, prepared_latches)
+                .new_task_context(task, callback, prepared_latches)
         });
         tctx.lock.set_region_id_start_ts(region_id, ts);
 
         if self.inner.latches.acquire(&mut tctx.lock, cid) {
             fail_point!("txn_scheduler_acquire_success");
             tctx.on_schedule();
-            let task = tctx.task.take().unwrap();
+            let mut task = tctx.task.take().unwrap();
+            task.stage_times.add_stage("acquired_latch");
             drop(task_slot);
             self.execute(task);
             return;
@@ -820,6 +887,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                             sched.finish_with_err(task.cid, StorageErrorInner::DeadlineExceeded);
                             return;
                         }
+                        task.stage_times.add_stage("got_snap");
 
                         if let Some(term) = term {
                             task.cmd.ctx_mut().set_term(term.get());
@@ -1253,7 +1321,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     /// Processes a write command within a worker thread, then posts either a
     /// `WriteFinished` message if successful or a `FinishedWithErr` message
     /// back to the `Scheduler`.
-    async fn process_write(self, snapshot: E::Snap, task: Task, statistics: &mut Statistics) {
+    async fn process_write(self, snapshot: E::Snap, mut task: Task, statistics: &mut Statistics) {
         fail_point!("txn_before_process_write");
         let snap = snapshot.get_kvengine_snap();
         let region_id = snap.as_ref().map(|snap| snap.get_id()).unwrap_or_default();
@@ -1289,6 +1357,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let raw_ext = raw_ext.unwrap();
 
         let deadline = task.cmd.deadline();
+        let mut stage_times = mem::take(&mut task.stage_times);
         let write_result = {
             let context = WriteContext {
                 lock_mgr: &self.inner.lock_mgr,
@@ -1301,6 +1370,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             let begin_instant = Instant::now();
             let res = command_process_write!(task.cmd, snapshot, context, sample)
                 .map_err(StorageError::from);
+            stage_times.add_stage("process_write");
             SCHED_PROCESSING_READ_HISTOGRAM_STATIC
                 .get(tag)
                 .observe(begin_instant.saturating_elapsed_secs());
@@ -1568,6 +1638,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         drop(downgraded_guard);
 
         while let Some(ev) = res.next().await {
+            stage_times.add_stage("async_write");
             match ev {
                 WriteEvent::Committed => {
                     let early_return = (|| {
@@ -1626,6 +1697,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         is_async_apply_prewrite,
                         tag,
                     );
+                    stage_times.add_stage("finished");
+                    stage_times.maybe_log_slow(region_id, tag, rows);
                     KV_COMMAND_KEYWRITE_HISTOGRAM_VEC
                         .get(tag)
                         .observe(rows as f64);
