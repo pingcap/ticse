@@ -498,6 +498,7 @@ pub struct LevelStatsLite {
     pub max_ts: u64,
     // The following is for Columnar.
     pub columnar_size: u64,
+    pub columnar_kv_size: u64, // Total kv size of columnar tables.
 }
 
 impl LevelStatsLite {
@@ -512,6 +513,7 @@ impl LevelStatsLite {
             self.lv2plus_tombs += other.lv2plus_tombs;
             self.lv2plus_entries_write_cf += other.lv2plus_entries_write_cf;
             self.columnar_size += other.columnar_size;
+            self.columnar_kv_size += other.columnar_kv_size;
         }
         self.max_ts = max_ts_by_cf(self.max_ts, cf, other.max_ts);
     }
@@ -535,6 +537,7 @@ pub struct LevelStats {
     pub kv_size: u64,
     pub in_use_blob_size: u64,
     pub columnar_size: u64,
+    pub columnar_kv_size: u64,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, PartialEq)]
@@ -729,6 +732,7 @@ impl super::Shard {
             level_stats.level = cl.level;
             for tbl in cl.files.as_slice() {
                 level_stats.columnar_size += tbl.size();
+                level_stats.columnar_kv_size += tbl.get_estimated_kv_size() as u64;
             }
             col_levels_stats.push(level_stats);
         }
@@ -924,6 +928,7 @@ mod tests {
             data_size: 10000,
             blob_size: 20000,
             kv_size: 8000,
+            columnar_kv_size: 1000,
             ia_kv_size: 800,
             entries: 2000,
             lv2plus_max_ts: 50,
@@ -943,6 +948,7 @@ mod tests {
                 data_size: 20000,
                 blob_size: 40000,
                 kv_size: 16000,
+                columnar_kv_size: 2000,
                 ia_kv_size: 1600,
                 entries: 4000,
                 lv2plus_max_ts: 60,
@@ -961,8 +967,9 @@ mod tests {
             LevelStatsLite {
                 data_size: 30000,
                 blob_size: 60000,
-                kv_size: 16000,   // unchanged
-                ia_kv_size: 1600, // unchanged
+                kv_size: 16000,         // unchanged
+                columnar_kv_size: 2000, // unchanged
+                ia_kv_size: 1600,       // unchanged
                 entries: 6000,
                 lv2plus_max_ts: 60,
                 lv2plus_tombs: 2000,            // unchanged
@@ -979,8 +986,9 @@ mod tests {
             LevelStatsLite {
                 data_size: 40000,
                 blob_size: 80000,
-                kv_size: 16000,   // unchanged
-                ia_kv_size: 1600, // unchanged
+                kv_size: 16000,         // unchanged
+                columnar_kv_size: 2000, // unchanged
+                ia_kv_size: 1600,       // unchanged
                 entries: 8000,
                 lv2plus_max_ts: 60,             // unchanged
                 lv2plus_tombs: 2000,            // unchanged
@@ -999,6 +1007,7 @@ mod tests {
                 data_size: 40000,               // unchanged
                 blob_size: 80000,               // unchanged
                 kv_size: 16000,                 // unchanged
+                columnar_kv_size: 2000,         // unchanged
                 ia_kv_size: 1600,               // unchanged
                 entries: 8000,                  // unchanged
                 lv2plus_max_ts: 60,             // unchanged
