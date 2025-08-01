@@ -80,7 +80,6 @@ fail = "0.5"
 farmhash = "1.1.5"
 file_system = { workspace = true }
 flate2 = { version = "1.0", default-features = false, features = ["zlib"] }
-resource_control = { workspace = true }
 futures = { version = "0.3", features = ["thread-pool", "compat"] }
 futures-executor = "0.3.1"
 futures-timer = "3.0"
@@ -135,6 +134,7 @@ raftstore = { workspace = true, features = ["engine_rocks"] }
 rand = "0.7.3"
 recovery = { workspace = true }
 regex = "1.3"
+resource_control = { workspace = true }
 resource_metering = { workspace = true }
 rev_lines = "0.2.1"
 rfengine = { path = "components/rfengine" }
@@ -263,7 +263,6 @@ members = [
     "components/external_storage",
     "components/external_storage/export",
     "components/file_system",
-    "components/resource_control",
     "components/into_other",
     "components/keys",
     "components/kvengine",
@@ -282,6 +281,7 @@ members = [
     "components/recovery",
     "components/replication_worker",
     "components/resolved_ts",
+    "components/resource_control",
     "components/resource_metering",
     "components/rfengine",
     "components/rfenginepb",

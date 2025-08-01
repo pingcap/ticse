@@ -47,7 +47,6 @@ error_code = { path = "../error_code", default-features = false }
 fail = "0.5"
 file_system = { path = "../file_system", default-features = false }
 flate2 = { version = "1.0", default-features = false, features = ["zlib"] }
-resource_control = { path = "../resource_control", default-features = false }
 fs2 = "0.4"
 futures = { version = "0.3.15", features = ["async-await", "compat"] }
 futures-timer = "3.0"
@@ -86,6 +85,7 @@ rand = "0.8"
 recovery = { workspace = true }
 regex = "1.5"
 resolved_ts = { path = "../resolved_ts", default-features = false }
+resource_control = { path = "../resource_control", default-features = false }
 resource_metering = { path = "../resource_metering" }
 rev_lines = "0.2.1"
 rfengine = { path = "../rfengine", default-features = false }
