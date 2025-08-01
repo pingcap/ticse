@@ -39,6 +39,7 @@ use prometheus::local::LocalHistogram;
 use raft::{eraftpb::ConfChangeType, StateRole};
 use raftstore::store::{util, util::ConfChangeKind, ReadStats, TxnExt, WriteStats};
 use tikv_util::{
+    codec::bytes::decode_bytes,
     debug, error, info,
     store::{find_peer, QueryStats},
     time::UnixSecs,
@@ -639,14 +640,20 @@ impl PdRunner {
                 .get(&store_id)
                 .map_or(false, |is_tiflash| *is_tiflash)
         });
-        let data_bound = DataBound::new(
-            InnerKey::from_outer_key(region.get_start_key()),
-            InnerKey::from_outer_end_key(region.get_end_key()),
-            false,
-        );
-        let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
-        let columnar_one_table =
-            min_table_id == max_table_id && region_stat.approximate_columnar_size > 0;
+        let columnar_one_table = if let (Ok(lower_bound), Ok(upper_bound)) = (
+            decode_bytes(&mut region.get_start_key(), false),
+            decode_bytes(&mut region.get_end_key(), false),
+        ) {
+            let data_bound = DataBound::new(
+                InnerKey::from_outer_key(&lower_bound),
+                InnerKey::from_outer_end_key(&upper_bound),
+                false,
+            );
+            let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
+            min_table_id == max_table_id && region_stat.approximate_columnar_size > 0
+        } else {
+            false
+        };
         // If there has tiflash replicas, use the kv size as the columnar kv size.
         let columnar_kv_size = if has_tiflash_replicas || columnar_one_table {
             region_stat.approximate_kv_size

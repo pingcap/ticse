@@ -2295,6 +2295,7 @@ impl ShardDataCore {
         let mut stats = LevelStatsLite::default();
         level.files.iter().for_each(|tbl| {
             stats.columnar_size += tbl.size();
+            stats.columnar_kv_size += tbl.get_estimated_kv_size() as u64;
         });
         stats
     }
