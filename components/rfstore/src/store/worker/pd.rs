@@ -656,19 +656,21 @@ impl PdRunner {
         };
         // If there has tiflash replicas, use the kv size as the columnar kv size.
         let columnar_kv_size = if has_tiflash_replicas || columnar_one_table {
-            region_stat.approximate_kv_size
+            Some(region_stat.approximate_kv_size)
         // TODO: uncomment this when we have columnar kv size freshed.
         // } else if region_stat.approximate_columnar_kv_size > 0 {
-        //     region_stat.approximate_columnar_kv_size
+        //     Some(region_stat.approximate_columnar_kv_size)
+        } else if region_stat.approximate_columnar_size > 0 {
+            Some(region_stat.approximate_columnar_size)
         } else {
-            region_stat.approximate_columnar_size
+            None
         };
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(region.get_start_key());
         PdRunner::set_storage_size_metric(
             region.id,
             keyspace_id,
             Some(region_stat.approximate_kv_size),
-            Some(columnar_kv_size),
+            columnar_kv_size,
         );
 
         let changed = self
