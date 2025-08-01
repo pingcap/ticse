@@ -12,7 +12,9 @@ use std::{
 use bytes::Bytes;
 use chrono::Utc;
 use cloud_worker::native_br::{
-    test_utils::NativeBrSvcClient, v1x::Backup, BackupItem, RestoreState,
+    test_utils::NativeBrSvcClient,
+    v1x::{Backup, PackedBackupView, TaskState},
+    BackupItem, RestoreState,
 };
 use collections::HashMap;
 use fail::cfg_callback;
@@ -495,6 +497,7 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
 
 #[test]
 fn test_native_br_service_x() {
+    test_util::init_log_for_test();
     const KEYSPACE_ID: u32 = 1;
     const DATA_LEN: usize = 100;
     const VALUE_SIZE: usize = 64;
@@ -507,7 +510,7 @@ fn test_native_br_service_x() {
     let runtime = Runtime::new().unwrap();
     let _enter = runtime.enter();
 
-    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("t_");
+    let (_temp_dir, _oss, dfs_config) = prepare_dfs("t_");
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(3), |_, conf| {
         conf.dfs = dfs_config.clone();
@@ -531,13 +534,14 @@ fn test_native_br_service_x() {
 
     let mut client = cluster.new_client();
     client.split_keyspace(KEYSPACE_ID);
+    client.split_keyspace(2);
 
     let i_to_key = i_to_keyspace_key(KEYSPACE_ID);
     client.put_kv(0..DATA_LEN, &i_to_key, random_value::<VALUE_SIZE>);
     client.verify_data_with_ref_store();
 
     let datetime0 = Utc::now();
-    let ref_store0 = client.dump_ref_store();
+    let mut ref_store0 = client.dump_ref_store();
 
     let security_mgr = Arc::new(SecurityManager::default());
     let br_cli =
@@ -571,13 +575,30 @@ fn test_native_br_service_x() {
 
     let pack_backup =
         block_on(br_cli.pack_backup(1, &backup_x.name, &format!("ks{KEYSPACE_ID}"))).unwrap();
-    println!("{:?}", pack_backup);
+    println!(">>> {pack_backup:?}");
 
-    for _ in 0..10 {
-        let task = block_on(br_cli.get_task_status(1));
-        println!("{task:?}");
-        std::thread::sleep(Duration::from_secs(5));
-    }
+    assert!(TryWaiter::timeout(10).interval(1).try_wait(|| {
+        let task = block_on(br_cli.get_task_status(1)).unwrap();
+        task.state().is_done()
+    }));
+    let task = block_on(br_cli.get_task_status(1)).unwrap();
+    let TaskState::Done { info } = task.state() else {
+        unreachable!()
+    };
+    let packed_backup = serde_json::from_value::<PackedBackupView>(info.clone()).unwrap();
+
+    let restore = block_on(br_cli.restore_packed_backup(2, &packed_backup.path, "ks2")).unwrap();
+    println!(">>> {restore:?}");
+
+    assert!(TryWaiter::timeout(100).interval(1).try_wait(|| {
+        let task = block_on(br_cli.get_task_status(2)).unwrap();
+        println!(">> {task:?}");
+        task.state().is_done()
+    }));
+    ref_store0.rewrite_keyspace_prefix(2);
+    client
+        .verify_data_with_given_ref_store(&ref_store0, None, &Default::default())
+        .unwrap();
 
     fail::remove(mock_get_keyspace_fp);
     fail::remove(mock_get_keyspace_fp2);

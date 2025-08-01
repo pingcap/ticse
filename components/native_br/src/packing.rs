@@ -8,8 +8,7 @@ use std::{
 };
 
 use chrono::Utc;
-use futures::{executor::block_on, stream::FuturesUnordered, TryStreamExt};
-use itertools::Itertools;
+use futures::{stream::FuturesUnordered, TryStreamExt};
 use kvengine::{
     dfs::{DFSConfig, Dfs, FileType, OverlaidFs, S3Fs},
     util::TxnFileRefPropertyHelper,
@@ -81,12 +80,13 @@ pub enum PackBackupStep {
     CreateMeta,
 }
 
+pub struct NoopReporter;
+
 pub trait ReportPackBackupStepTrait: Send + Sync + 'static {
     fn report_step(&self, _step: PackBackupStep) {}
 }
 
-pub struct NopReportBackupStep;
-impl ReportPackBackupStepTrait for NopReportBackupStep {}
+impl ReportPackBackupStepTrait for NoopReporter {}
 
 pub fn pack_backup_with_cfg(
     reporter: Arc<dyn ReportPackBackupStepTrait>,
@@ -205,7 +205,7 @@ impl PackContext {
             offline: config.offline,
             _temp_dir,
             restore_conf,
-            reporter: Arc::new(NopReportBackupStep),
+            reporter: Arc::new(NoopReporter),
         };
         Self::create_from_env(env, backup_meta, archive_reader, keyspace_meta)
     }
@@ -377,6 +377,10 @@ pub struct MigratePackEnv {
 }
 
 impl MigratePackEnv {
+    pub fn get_packed_backup(&self) -> &PackedBackup {
+        &self.packed
+    }
+
     pub async fn load_exotic(s3fs: Arc<S3Fs>, exotic_path: &str) -> Result<Self> {
         let uuid = Uuid::new_v4();
         let now = Utc::now();
@@ -399,12 +403,6 @@ impl MigratePackEnv {
             exotic_path: exotic_path.to_owned(),
         })
     }
-}
-
-pub struct UnpackRun {
-    menv: MigratePackEnv,
-    pd_client: Arc<dyn PdClient>,
-    id_remap: BTreeMap<u64, u64>,
 }
 
 pub struct RestorePackEnv<'a> {
@@ -455,12 +453,38 @@ impl MigratePackEnv {
     }
 }
 
+#[derive(Debug)]
+pub enum UnpackStep {
+    VerifyBackup,
+    AllocateNewIds,
+    MoveTableFiles,
+    WriteNewMeta,
+}
+
+pub trait ReportUnpackStepTrait: Send + Sync + 'static {
+    fn report_step(&self, _step: UnpackStep) {}
+}
+
+impl ReportUnpackStepTrait for NoopReporter {}
+
+pub struct UnpackRun {
+    menv: MigratePackEnv,
+    pd_client: Arc<dyn PdClient>,
+    id_remap: BTreeMap<u64, u64>,
+    reporter: Arc<dyn ReportUnpackStepTrait>,
+}
+
 impl UnpackRun {
-    pub fn new(env: MigratePackEnv, pd_client: Arc<dyn PdClient>) -> Self {
+    pub fn new(
+        env: MigratePackEnv,
+        pd_client: Arc<dyn PdClient>,
+        reporter: Arc<dyn ReportUnpackStepTrait>,
+    ) -> Self {
         Self {
             menv: env,
             pd_client,
             id_remap: BTreeMap::new(),
+            reporter,
         }
     }
 
@@ -488,10 +512,16 @@ impl UnpackRun {
     }
 
     pub async fn unpack_ssts(&mut self) -> Result<()> {
-        for chunk in &self.menv.packed.get_shards().iter().chunks(128) {
-            futures::future::try_join_all(chunk.map(|cs| self.verify_changeset_recoverable(cs)))
-                .await?;
+        self.reporter.report_step(UnpackStep::VerifyBackup);
+        let max_conc = 128;
+        let mut futures = FuturesUnordered::new();
+        for cs in self.menv.packed.get_shards().iter() {
+            futures.push(self.verify_changeset_recoverable(cs));
+            if futures.len() >= max_conc {
+                futures.try_next().await?;
+            }
         }
+        futures.try_for_each(|()| futures::future::ok(())).await?;
         self.move_files().await?;
         let mut shards = self.menv.packed.take_shards();
         for shard in shards.iter_mut() {
@@ -523,8 +553,10 @@ impl UnpackRun {
     async fn move_files(&mut self) -> Result<()> {
         let max_conc = 128;
         let mut futures = FuturesUnordered::new();
+        self.reporter.report_step(UnpackStep::AllocateNewIds);
         let new_ids = self.paged_allocate_new_ids().await?;
 
+        self.reporter.report_step(UnpackStep::MoveTableFiles);
         for (file, new_id) in self
             .menv
             .packed
