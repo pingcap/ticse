@@ -729,11 +729,20 @@ impl PdRunner {
                 }
                 match columnar_kv_size {
                     None => {
-                        let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
-                            "tiflash_used",
-                            region_id_str,
-                            keyspace_id_str,
-                        ]);
+                        if STORE_SIZE_GAUGE_VEC
+                            .get_metric_with_label_values(&[
+                                "tiflash_used",
+                                region_id_str,
+                                keyspace_id_str,
+                            ])
+                            .is_ok()
+                        {
+                            let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
+                                "tiflash_used",
+                                region_id_str,
+                                keyspace_id_str,
+                            ]);
+                        }
                     }
                     Some(size) => {
                         debug!(
