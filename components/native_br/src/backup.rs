@@ -378,13 +378,12 @@ pub fn backup_cluster_with_ts(
 
     let alloc_id = pd_client.alloc_id()?;
     let gc_status = runtime.block_on(pd_client.get_all_keyspaces_gc_states())?;
-    gc_status
+    let safe_ts = gc_status
         .keyspace_gc_states
         .values()
         .map(|v| v.txn_safe_point.into_inner())
-        .min()
-        .unwrap_or(backup_ts);
-    let safe_ts = runtime.block_on(pd_client.get_gc_safe_point())?;
+        .max()
+        .unwrap_or_default();
     if safe_ts > backup_ts {
         return Err(Error::TsError(safe_ts, backup_ts));
     }
