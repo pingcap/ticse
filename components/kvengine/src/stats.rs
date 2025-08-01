@@ -537,8 +537,6 @@ pub struct LevelStats {
     pub tombs: usize,
     pub kv_size: u64,
     pub in_use_blob_size: u64,
-    pub columnar_size: u64,
-    pub columnar_kv_size: u64,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize, PartialEq)]
