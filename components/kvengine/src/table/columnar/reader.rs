@@ -1521,7 +1521,7 @@ impl ColumnarRowTableReader {
                             Self::push_col_buf_with_common_handle_datum(col_buf, col_info, datum)
                         {
                             error!(
-                                "decode_row_columns_v2 pk: {:?}, col_info col_id: {}, col_buf col_id: {}, tp: {}, offset: {}, val_len: {}, schema: {:?}",
+                                "decode_row_columns_v1 pk: {:?}, col_info col_id: {}, col_buf col_id: {}, tp: {}, offset: {}, val_len: {}, schema: {:?}",
                                 e,
                                 col_id,
                                 col_buf.col_id,
