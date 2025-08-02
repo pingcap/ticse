@@ -1500,7 +1500,15 @@ impl Peer {
     }
 
     pub fn heartbeat_pd(&mut self, ctx: &RaftContext) {
+        let update_bucket_start = tikv_util::time::Instant::now_coarse();
         self.update_buckets(ctx);
+        if update_bucket_start.saturating_elapsed() > SLOW_LOG_DURATION {
+            warn!(
+                "{} update_buckets takes too long {:?}",
+                self.tag(),
+                update_bucket_start.saturating_elapsed(),
+            );
+        }
         let bucket_stat = self.buckets.as_mut().map(|buckets| {
             let stats =
                 std::mem::replace(&mut buckets.stats, new_bucket_write_stats(&buckets.meta));

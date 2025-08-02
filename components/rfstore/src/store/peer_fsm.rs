@@ -46,7 +46,7 @@ use tikv_util::{
 };
 use txn_types::{Key, WriteBatchFlags};
 
-use super::{RequestInspector, SchemaTask, WorkerType};
+use super::{RequestInspector, SchemaTask, WorkerType, SLOW_LOG_DURATION};
 use crate::{
     store::{
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
@@ -1272,7 +1272,15 @@ impl<'a> PeerMsgHandler<'a> {
             if self.fsm.peer.last_bucket_update_meta_sequence != shard.get_meta_sequence() {
                 // In case the region is under heavy write, we need to update the bucket more
                 // frequently than pd heartbeat.
+                let update_bucket_start = tikv_util::time::Instant::now_coarse();
                 self.fsm.peer.update_buckets(self.ctx);
+                if update_bucket_start.saturating_elapsed() > SLOW_LOG_DURATION {
+                    warn!(
+                        "{} update_buckets takes too long {:?}",
+                        self.peer.tag(),
+                        update_bucket_start.saturating_elapsed(),
+                    );
+                }
             }
             let mut region_max_size = self.ctx.cfg.region_split_size.0 * 3 / 2;
             let mut region_max_entries = self.ctx.cfg.region_split_keys * 3 / 2;
