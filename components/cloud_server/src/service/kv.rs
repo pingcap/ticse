@@ -55,7 +55,6 @@ use super::batch::{BatcherBuilder, ReqBatcher};
 use crate::server::{Error, Result as ServerResult};
 
 const GRPC_MSG_MAX_BATCH_SIZE: usize = 128;
-const GRPC_MSG_NOTIFY_SIZE: usize = 8;
 
 macro_rules! has_data_in_prefix {
     ($snap:expr, $prefix:expr) => {{
@@ -736,7 +735,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         mut sink: DuplexSink<BatchCommandsResponse>,
     ) {
         forward_duplex!(self.proxy, batch_commands, ctx, stream, sink);
-        let (tx, rx) = unbounded(WakePolicy::TillReach(GRPC_MSG_NOTIFY_SIZE));
+        let (tx, rx) = unbounded(WakePolicy::Immediately);
 
         let ctx = Arc::new(ctx);
         let peer = ctx.peer();
