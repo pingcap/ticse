@@ -777,6 +777,10 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                     begin,
                     source: _,
                 } = measure;
+                let duration = begin.saturating_elapsed();
+                if label == GrpcTypeKind::kv_prewrite && duration > PREWRITE_SLOW_THRESHOLD {
+                    warn!("grpc batch kv prewrite takes too long {:?}", duration);
+                }
                 GRPC_MSG_HISTOGRAM_STATIC
                     .get(label)
                     .observe(begin.saturating_elapsed_secs());
@@ -1066,6 +1070,12 @@ fn response_batch_commands_request<F, T>(
                 label,
                 source: String::default(),
             };
+            if label == GrpcTypeKind::kv_prewrite {
+                let duration = measure.begin.saturating_elapsed();
+                if duration > PREWRITE_SLOW_THRESHOLD {
+                    warn!("response batch kv prewrite takes too long {:?}", duration);
+                }
+            }
             let task = MeasuredSingleResponse::new(id, resp, measure);
             if let Err(e) = tx.send_with(task, WakePolicy::Immediately) {
                 error!("KvService response batch commands fail"; "err" => ?e);
@@ -1688,13 +1698,37 @@ macro_rules! txn_command_future {
     };
 }
 
-txn_command_future!(future_prewrite, PrewriteRequest, PrewriteResponse, (v, resp) {{
-    if let Ok(v) = &v {
-        resp.set_min_commit_ts(v.min_commit_ts.into_inner());
-        resp.set_one_pc_commit_ts(v.one_pc_commit_ts.into_inner());
+fn future_prewrite<E: Engine, L: LockManager, F: KvFormat>(
+    storage: &Storage<E, L, F>,
+    req: PrewriteRequest,
+) -> impl Future<Output = ServerResult<PrewriteResponse>> {
+    PREWRITE_START_TIME.with_borrow_mut(|t| {
+        *t = Instant::now_coarse();
+    });
+    let (cb, f) = paired_future_callback();
+    let res = storage.sched_txn_command(req.into(), cb);
+
+    async move {
+        let v = match res {
+            Err(e) => Err(e),
+            Ok(_) => f.await?,
+        };
+        let mut resp = PrewriteResponse::default();
+        if let Some(err) = extract_region_error(&v) {
+            resp.set_region_error(err);
+        } else {
+            {
+                if let Ok(v) = &v {
+                    resp.set_min_commit_ts(v.min_commit_ts.into_inner());
+                    resp.set_one_pc_commit_ts(v.one_pc_commit_ts.into_inner());
+                }
+                resp.set_errors(extract_key_errors(v.map(|v| v.locks)).into());
+            };
+        }
+        Ok(resp)
     }
-    resp.set_errors(extract_key_errors(v.map(|v| v.locks)).into());
-}});
+}
+
 txn_command_future!(future_acquire_pessimistic_lock, PessimisticLockRequest, PessimisticLockResponse, (v, resp) {
     match v {
         Ok(Ok(res)) => {
@@ -1821,7 +1855,10 @@ pub mod batch_commands_request {
 
 use protobuf::RepeatedField;
 use rfstore::store::StoreMsg;
-use tikv::server::service::{GrpcRequestDuration, MeasuredBatchResponse, MeasuredSingleResponse};
+use tikv::{
+    server::service::{GrpcRequestDuration, MeasuredBatchResponse, MeasuredSingleResponse},
+    storage::txn::scheduler::{PREWRITE_SLOW_THRESHOLD, PREWRITE_START_TIME},
+};
 use tikv_alloc::MemoryTraceGuard;
 use tikv_util::timer::GLOBAL_TIMER_HANDLE;
 

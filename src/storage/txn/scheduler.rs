@@ -135,7 +135,10 @@ impl Default for StageTimes {
 
 thread_local! {
     static LAST_SLOW_LOG_TIME : RefCell<Instant> = RefCell::new(Instant::now_coarse());
+    pub static PREWRITE_START_TIME: RefCell<Instant> = RefCell::new(Instant::now_coarse());
 }
+
+pub const PREWRITE_SLOW_THRESHOLD: Duration = Duration::from_millis(100);
 
 impl StageTimes {
     pub(super) fn add_stage(&mut self, stage: &'static str) {
@@ -144,7 +147,7 @@ impl StageTimes {
 
     fn is_slow(&self) -> bool {
         if let Some((_, last)) = self.stages.last() {
-            last.saturating_duration_since(self.sched_start) > Duration::from_millis(100)
+            last.saturating_duration_since(self.sched_start) > PREWRITE_SLOW_THRESHOLD
         } else {
             false
         }
@@ -653,7 +656,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let ts = cmd.ts().into_inner();
         let mut task_slot = self.inner.get_task_slot(cid);
         let tctx = task_slot.entry(cid).or_insert_with(|| {
-            let task = Task::new(cid, tracker, cmd);
+            let mut task = Task::new(cid, tracker, cmd);
+            PREWRITE_START_TIME.with_borrow(|start_time| {
+                task.stage_times.sched_start = *start_time;
+            });
             self.inner
                 .new_task_context(task, callback, prepared_latches)
         });
