@@ -128,7 +128,9 @@ use crate::{
         txn::{
             commands::{RawAtomicStore, RawCompareAndSwap, TypedCommand},
             flow_controller::{EngineFlowController, FlowController},
-            scheduler::Scheduler as TxnScheduler,
+            scheduler::{
+                Scheduler as TxnScheduler, AFTER_TRACKER_TIME, BEFORE_TRACKER_TIME, SCHED_TXN_TIME,
+            },
             Command, ErrorInner as TxnError,
         },
         types::StorageCallbackType,
@@ -1471,6 +1473,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         use crate::storage::txn::commands::{
             AcquirePessimisticLock, AcquirePessimisticLockResumed, Prewrite, PrewritePessimistic,
         };
+        SCHED_TXN_TIME.with_borrow_mut(|t| {
+            *t = Instant::now_coarse();
+        });
 
         let cmd: Command = cmd.into();
         if recovery::check_request_rejected(cmd.ctx().keyspace_id) {
@@ -1523,9 +1528,15 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             }
             _ => {}
         }
+        BEFORE_TRACKER_TIME.with_borrow_mut(|t| {
+            *t = Instant::now_coarse();
+        });
         with_tls_tracker(|tracker| {
             tracker.req_info.start_ts = cmd.ts().into_inner();
             tracker.req_info.request_type = cmd.request_type();
+        });
+        AFTER_TRACKER_TIME.with_borrow_mut(|t| {
+            *t = Instant::now_coarse();
         });
 
         fail_point!("storage_drop_message", |_| Ok(()));

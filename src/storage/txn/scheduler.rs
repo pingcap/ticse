@@ -136,6 +136,9 @@ impl Default for StageTimes {
 thread_local! {
     static LAST_SLOW_LOG_TIME : RefCell<Instant> = RefCell::new(Instant::now_coarse());
     pub static PREWRITE_START_TIME: RefCell<Instant> = RefCell::new(Instant::now_coarse());
+    pub static BEFORE_TRACKER_TIME: RefCell<Instant> = RefCell::new(Instant::now_coarse());
+    pub static AFTER_TRACKER_TIME: RefCell<Instant> = RefCell::new(Instant::now_coarse());
+    pub static SCHED_TXN_TIME: RefCell<Instant> = RefCell::new(Instant::now_coarse());
 }
 
 pub const PREWRITE_SLOW_THRESHOLD: Duration = Duration::from_millis(100);
@@ -634,6 +637,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         callback: SchedulerTaskCallback,
         prepared_latches: Option<Lock>,
     ) {
+        let sched_cmd_time = Instant::now_coarse();
         let cid = specified_cid.unwrap_or_else(|| self.inner.gen_id());
         let tracker = get_tls_tracker_token();
         debug!("received new command"; "cid" => cid, "cmd" => ?cmd, "tracker" => ?tracker);
@@ -660,11 +664,21 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             let mut task = Task::new(cid, tracker, cmd);
             PREWRITE_START_TIME.with_borrow(|start_time| {
                 task.stage_times.sched_start = *start_time;
-                task.stage_times
-                    .stages
-                    .push(("before_get_slot", before_get_slot));
-                task.stage_times.add_stage("new_task");
             });
+            SCHED_TXN_TIME.with_borrow(|t| {
+                task.stage_times.stages.push(("sched_txn", *t));
+            });
+            BEFORE_TRACKER_TIME.with_borrow(|t| {
+                task.stage_times.stages.push(("before_tracker", *t));
+            });
+            AFTER_TRACKER_TIME.with_borrow(|t| {
+                task.stage_times.stages.push(("after_tracker", *t));
+            });
+            task.stage_times.stages.push(("sched_cmd", sched_cmd_time));
+            task.stage_times
+                .stages
+                .push(("before_get_slot", before_get_slot));
+            task.stage_times.add_stage("new_task");
             self.inner
                 .new_task_context(task, callback, prepared_latches)
         });
