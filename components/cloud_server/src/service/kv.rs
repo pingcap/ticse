@@ -765,7 +765,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         let grpc_thread_load = Arc::clone(&self.grpc_thread_load);
         let response_retriever = BatchReceiver::new(
             rx,
-            GRPC_MSG_MAX_BATCH_SIZE,
+            1,
             MeasuredBatchResponse::default,
             collect_batch_resp,
         );
