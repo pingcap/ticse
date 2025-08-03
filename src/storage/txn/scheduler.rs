@@ -654,11 +654,16 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             return;
         }
         let ts = cmd.ts().into_inner();
+        let before_get_slot = Instant::now_coarse();
         let mut task_slot = self.inner.get_task_slot(cid);
         let tctx = task_slot.entry(cid).or_insert_with(|| {
             let mut task = Task::new(cid, tracker, cmd);
             PREWRITE_START_TIME.with_borrow(|start_time| {
                 task.stage_times.sched_start = *start_time;
+                task.stage_times
+                    .stages
+                    .push(("before_get_slot", before_get_slot));
+                task.stage_times.add_stage("new_task");
             });
             self.inner
                 .new_task_context(task, callback, prepared_latches)
