@@ -662,23 +662,25 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let mut task_slot = self.inner.get_task_slot(cid);
         let tctx = task_slot.entry(cid).or_insert_with(|| {
             let mut task = Task::new(cid, tracker, cmd);
-            PREWRITE_START_TIME.with_borrow(|start_time| {
-                task.stage_times.sched_start = *start_time;
-            });
-            SCHED_TXN_TIME.with_borrow(|t| {
-                task.stage_times.stages.push(("sched_txn", *t));
-            });
-            BEFORE_TRACKER_TIME.with_borrow(|t| {
-                task.stage_times.stages.push(("before_tracker", *t));
-            });
-            AFTER_TRACKER_TIME.with_borrow(|t| {
-                task.stage_times.stages.push(("after_tracker", *t));
-            });
-            task.stage_times.stages.push(("sched_cmd", sched_cmd_time));
-            task.stage_times
-                .stages
-                .push(("before_get_slot", before_get_slot));
-            task.stage_times.add_stage("new_task");
+            if tag == CommandKind::prewrite {
+                PREWRITE_START_TIME.with_borrow(|start_time| {
+                    task.stage_times.sched_start = *start_time;
+                });
+                SCHED_TXN_TIME.with_borrow(|t| {
+                    task.stage_times.stages.push(("sched_txn", *t));
+                });
+                BEFORE_TRACKER_TIME.with_borrow(|t| {
+                    task.stage_times.stages.push(("before_tracker", *t));
+                });
+                AFTER_TRACKER_TIME.with_borrow(|t| {
+                    task.stage_times.stages.push(("after_tracker", *t));
+                });
+                task.stage_times.stages.push(("sched_cmd", sched_cmd_time));
+                task.stage_times
+                    .stages
+                    .push(("before_get_slot", before_get_slot));
+                task.stage_times.add_stage("new_task");
+            }
             self.inner
                 .new_task_context(task, callback, prepared_latches)
         });

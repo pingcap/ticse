@@ -154,12 +154,45 @@ macro_rules! handle_request {
 impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service<T, L, F> {
     handle_request!(kv_get, future_get, GetRequest, GetResponse);
     handle_request!(kv_scan, future_scan, ScanRequest, ScanResponse);
-    handle_request!(
-        kv_prewrite,
-        future_prewrite,
-        PrewriteRequest,
-        PrewriteResponse
-    );
+
+    fn kv_prewrite(
+        &mut self,
+        ctx: RpcContext<'_>,
+        req: PrewriteRequest,
+        sink: UnarySink<PrewriteResponse>,
+    ) {
+        forward_unary!(self.proxy, kv_prewrite, ctx, req, sink);
+        let begin_instant = Instant::now_coarse();
+
+        let resp = future_prewrite(&self.storage, req);
+        let task = async move {
+            let resp = resp.await?;
+            let resp_duration = begin_instant.saturating_elapsed();
+            sink.success(resp).await?;
+            let grpc_duration = begin_instant.saturating_elapsed();
+            if grpc_duration > PREWRITE_SLOW_THRESHOLD {
+                warn!(
+                    "grpc kv prewrite takes too long resp:{:?} sink:{:?}",
+                    resp_duration, grpc_duration
+                );
+            }
+            GRPC_MSG_HISTOGRAM_STATIC
+                .kv_prewrite
+                .observe(duration_to_sec(grpc_duration));
+            ServerResult::Ok(())
+        }
+        .map_err(|e| {
+            debug!("kv rpc failed";
+                "request" => stringify!(kv_prewrite),
+                "err" => ?e
+            );
+            GRPC_MSG_FAIL_COUNTER.kv_prewrite.inc();
+        })
+        .map(|_| ());
+
+        ctx.spawn(task);
+    }
+
     handle_request!(
         kv_pessimistic_lock,
         future_acquire_pessimistic_lock,
