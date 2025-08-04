@@ -154,6 +154,10 @@ impl File for IaAutoFile {
         self.ia_file.mmap_async().await
     }
 
+    async fn mmap_segment_async(&self, start_offset: u64, length: u64) -> Result<MmapData> {
+        self.ia_file.mmap_segment_async(start_offset, length).await
+    }
+
     fn storage_class(&self) -> StorageClass {
         if self.has_local_file() {
             StorageClass::Unspecified
