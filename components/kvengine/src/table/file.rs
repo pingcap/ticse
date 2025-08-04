@@ -80,9 +80,13 @@ pub trait File: std::any::Any + Sync + Send {
     async fn mmap_async(&self) -> table::Result<MmapData> {
         unimplemented!()
     }
-    
+
     // `mmap_segment_async` mmaps a segment of the file.
-    async fn mmap_segment_async(&self, start_offsets: u64, length: u64) -> Result<MmapData> {
+    async fn mmap_segment_async(
+        &self,
+        _start_offset: u64,
+        _length: u64,
+    ) -> table::Result<MmapData> {
         unimplemented!()
     }
 
