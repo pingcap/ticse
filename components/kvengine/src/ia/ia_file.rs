@@ -448,6 +448,23 @@ impl File for IaFile {
         Ok(file.mmap()?.to_aligned())
     }
 
+    async fn mmap_segment_async(&self, start_offset: u64, length: u64) -> Result<MmapData> {
+        if length == 0 {
+            return Err(Error::Other("segment length is 0".to_string()));
+        }
+
+        let ident = FileSegmentIdent {
+            file_id: self.id(),
+            start_off: start_offset,
+            end_off: start_offset + length,
+        };
+
+        let segment_handle = self.mgr.get_segment_handle(ident, self.ftype).await?;
+
+        let file = segment_handle.into_inner();
+        Ok(file.mmap()?.to_aligned())
+    }
+
     fn get_remote_segments(
         &self,
         ranges: &[(u64 /* start_off */, u64 /* end_off */)],

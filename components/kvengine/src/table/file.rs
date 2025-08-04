@@ -80,6 +80,11 @@ pub trait File: std::any::Any + Sync + Send {
     async fn mmap_async(&self) -> table::Result<MmapData> {
         unimplemented!()
     }
+    
+    // `mmap_segment_async` mmaps a segment of the file.
+    async fn mmap_segment_async(&self, start_offsets: u64, length: u64) -> Result<MmapData> {
+        unimplemented!()
+    }
 
     /// `get_remote_segments` returns the remote segments of the file. Used for
     /// prefetching. Available for IA files only.
