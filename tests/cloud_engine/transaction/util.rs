@@ -104,6 +104,16 @@ impl TestOperation {
         }
         self
     }
+
+    pub fn lock(mut self) -> Self {
+        match self {
+            TestOperation::Prewrite {
+                ref mut op_type, ..
+            } => *op_type = Op::Lock,
+            _ => unreachable!("op_type can only be set for prewrite"),
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -613,7 +623,7 @@ fn execute_single_operation(
             key,
         } => {
             let target_key = key.as_deref().unwrap_or(default_key);
-            let mutations = vec![new_put_mutation(target_key.to_vec(), i_to_val(2))];
+            let mutations = vec![new_put_mutation(target_key.to_vec(), vec![])];
             let txn_muts = TxnMutations::from_normal(mutations);
             match client.kv_commit(txn_muts, *start_ts, *commit_ts) {
                 Ok(_) => ExpectedResult::Success,
@@ -662,6 +672,8 @@ pub(crate) fn run_test_cases(cases: Vec<TestCase>) {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
 
     for (i, case) in cases.iter().enumerate() {
         info!("Running test case {}: {:?}", i + 1, case);
@@ -684,6 +696,12 @@ pub(crate) fn run_test_cases(cases: Vec<TestCase>) {
         // Execute all operations except the last one
         let setup_ops = &case.operations[..case.operations.len() - 1];
         for (j, op) in setup_ops.iter().enumerate() {
+            info!(
+                "Executing setup operation {} in test case {}: {:?}",
+                j + 1,
+                i + 1,
+                op
+            );
             let result = execute_operation(&mut client, &default_key, op);
             assert_eq!(
                 result,
@@ -695,7 +713,15 @@ pub(crate) fn run_test_cases(cases: Vec<TestCase>) {
             );
         }
 
+        // Wait a bit for writes to be visible
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
         // Execute the last operation and assert the result
+        info!(
+            "Executing last operation in test case {}: {:?}",
+            i + 1,
+            case.operations.last()
+        );
         let last_op = &case.operations[case.operations.len() - 1];
         let actual = execute_operation(&mut client, &default_key, last_op);
 

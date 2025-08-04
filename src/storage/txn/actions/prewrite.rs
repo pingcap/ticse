@@ -405,28 +405,41 @@ impl<'a> PrewriteMutation<'a> {
                         }
                     }
                 };
-                if let Some((commit_ts, write)) =
-                    cloud_reader.get_newer(&self.key, check_ts).await?
-                {
+                // Check WRITE_CF for newer writes
+                let check_conflict = |write: Write, commit_ts: TimeStamp| -> Result<()> {
                     match conflict_reason {
                         Some(reason) => {
                             MVCC_CONFLICT_COUNTER.prewrite_write_conflict.inc();
-                            self.write_conflict_error(&write, commit_ts, reason)?;
+                            self.write_conflict_error(&write, commit_ts, reason)
                         }
                         None => {
-                            warn!("conflicting write was found, pessimistic lock must be lost for the corresponding row key"; 
-                            "key" => %self.key, 
-                            "start_ts" => self.txn_props.start_ts, 
+                            warn!("conflicting write was found, pessimistic lock must be lost for the corresponding row key";
+                            "key" => %self.key,
+                            "start_ts" => self.txn_props.start_ts,
                             "for_update_ts" => check_ts,
                             "conflicting start_ts" => write.start_ts,
                             "conflicting commit_ts" => commit_ts);
-                            return Err(ErrorInner::PessimisticLockNotFound {
+                            Err(ErrorInner::PessimisticLockNotFound {
                                 start_ts: self.txn_props.start_ts,
                                 key: self.key.clone().into_raw()?,
                             }
-                            .into());
+                            .into())
                         }
                     }
+                };
+
+                if let Some((commit_ts, write)) = cloud_reader
+                    .get_newer_from_write_cf(&self.key, check_ts)
+                    .await?
+                {
+                    check_conflict(write, commit_ts)?;
+                }
+
+                // Check EXTRA CF for LOCK and ROLLBACK records
+                if let Some((commit_ts, write)) =
+                    cloud_reader.get_newer_from_extra_cf(&self.key, check_ts)?
+                {
+                    check_conflict(write, commit_ts)?;
                 }
                 return Ok(None);
             }
@@ -487,9 +500,9 @@ impl<'a> PrewriteMutation<'a> {
                             continue;
                         }
 
-                        warn!("conflicting write was found, pessimistic lock must be lost for the corresponding row key"; 
-                            "key" => %self.key, 
-                            "start_ts" => self.txn_props.start_ts, 
+                        warn!("conflicting write was found, pessimistic lock must be lost for the corresponding row key";
+                            "key" => %self.key,
+                            "start_ts" => self.txn_props.start_ts,
                             "for_update_ts" => for_update_ts,
                             "conflicting start_ts" => write.start_ts,
                             "conflicting commit_ts" => commit_ts);

@@ -297,7 +297,7 @@ impl CloudReader {
     /// Returns an arbitrary write that is newer than `ts`, or None if no such
     /// write exists.
     #[maybe_async::both]
-    pub async fn get_newer(
+    pub async fn get_newer_from_write_cf(
         &mut self,
         key: &Key,
         ts: TimeStamp,
@@ -309,8 +309,69 @@ impl CloudReader {
             .await;
         if item.user_meta_len() > 0 {
             let user_meta = UserMeta::from_slice(item.user_meta());
-            return Ok(Some(parse_write(&user_meta, item.get_value())));
+            let (commit_ts, write) = parse_write(&user_meta, item.get_value());
+            return Ok(Some((commit_ts, write)));
         }
+        Ok(None)
+    }
+
+    /// Returns a Lock write from EXTRA_CF that is newer than `ts`, or None if
+    /// no such write exists. This is optimized for conflict detection and
+    /// returns early.
+    ///
+    /// This implementation skips rollback records (commit_ts == 0) since:
+    /// 1. Self-rollback is checked separately via get_extra()
+    /// 2. EXTRA_CF prevents rollback collapsing, ensuring self-rollback
+    ///    detection
+    /// 3. Other transactions' rollbacks don't represent real conflicts
+    pub fn get_newer_from_extra_cf(
+        &mut self,
+        key: &Key,
+        ts: TimeStamp,
+    ) -> Result<Option<(TimeStamp, Write)>> {
+        use crate::storage::mvcc::metrics::EXTRA_CF_SCAN_ITERATIONS;
+
+        let raw_key = key.to_raw()?;
+        let mut extra_iter =
+            self.snapshot
+                .new_iterator(EXTRA_CF, false, false, None, self.fill_cache);
+        extra_iter.seek(&raw_key);
+
+        let mut iterations = 0;
+
+        while extra_iter.valid() {
+            iterations += 1;
+            if !extra_iter.key().starts_with(&raw_key) {
+                break;
+            }
+            // Check if this is a valid extra key (raw_key + 8 bytes for start_ts)
+            if extra_iter.key().len() == raw_key.len() + 8 {
+                let um = UserMeta::from_slice(extra_iter.user_meta());
+
+                // Skip rollback records (commit_ts == 0)
+                if um.commit_ts == 0 {
+                    extra_iter.next();
+                    continue;
+                }
+
+                // Check if this Lock write is newer than ts
+                if um.commit_ts > ts.into_inner() {
+                    EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
+
+                    return Ok(Some((
+                        um.commit_ts.into(),
+                        Write::new(WriteType::Lock, um.start_ts.into(), None),
+                    )));
+                }
+            }
+            extra_iter.next();
+        }
+
+        // Record metrics for no conflict case
+        if iterations > 0 {
+            EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
+        }
+
         Ok(None)
     }
 

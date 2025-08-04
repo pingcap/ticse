@@ -120,4 +120,10 @@ lazy_static! {
         )
         .unwrap()
     };
+    pub static ref EXTRA_CF_SCAN_ITERATIONS: Histogram = register_histogram!(
+        "tikv_storage_extra_cf_scan_iterations",
+        "Histogram of iterations needed to scan EXTRA_CF for conflict detection",
+        exponential_buckets(1.0, 2.0, 10).unwrap()
+    )
+    .unwrap();
 }
