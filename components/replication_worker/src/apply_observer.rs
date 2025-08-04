@@ -175,6 +175,8 @@ impl EventBuilder {
             "version" => entry.version,
             "start_ts" => user_meta.start_ts,
             "commit_ts" => user_meta.commit_ts,
+            "region" => self.snap_access.get_id(),
+            "log_index" => self.index,
         );
     }
 
@@ -190,6 +192,8 @@ impl EventBuilder {
             info!("add_lock (untrack)";
                 "key" => LogValue::key(entry_key),
                 "version" => entry.version,
+                "region" => self.snap_access.get_id(),
+                "log_index" => self.index,
             );
             return;
         }
@@ -200,6 +204,8 @@ impl EventBuilder {
             "version" => entry.version,
             "lock.ts" => lock.ts,
             "lock.ty" => ?lock.lock_type,
+            "region" => self.snap_access.get_id(),
+            "log_index" => self.index,
         );
 
         self.tracked_locks

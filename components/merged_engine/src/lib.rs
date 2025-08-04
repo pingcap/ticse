@@ -7,7 +7,7 @@ mod preprocessor;
 use std::{
     cmp::max,
     collections::VecDeque,
-    mem,
+    mem, ops,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -57,9 +57,14 @@ use tikv_util::{
     info, mpsc, warn,
 };
 
-use crate::{manifest::Manifest, preprocessor::Preprocessor};
+use crate::{
+    manifest::{Manifest, UncommittedEntries},
+    preprocessor::Preprocessor,
+};
 
 const RAFT_WRITE_BATCH_SIZE: usize = 4 * 1024 * 1024;
+
+const QUORUM_SIZE: u8 = 2;
 
 #[derive(Clone)]
 pub struct MergedEngineContext {
@@ -97,21 +102,40 @@ impl Default for MergedEngineConfig {
 #[derive(Clone, Debug)]
 pub struct RegionProgress {
     pub keyspace_id: u32,
-    pub entries: HashMap<u64, RaftLogOp>,
+    pub region_id: u64,
+    pub entries: HashMap<u64 /* log_index */, RaftLogOpWithCounter>,
     pub synced_index: u64,
     pub commit_index: u64,
     pub truncated_index: u64,
 }
 
 impl RegionProgress {
-    pub fn new(keyspace_id: u32) -> Self {
+    pub fn new(keyspace_id: u32, region_id: u64) -> Self {
         Self {
             keyspace_id,
+            region_id,
             entries: HashMap::default(),
             synced_index: 0,
             commit_index: 0,
             truncated_index: 0,
         }
+    }
+
+    pub fn try_update_existing_entry(&mut self, log_index: u64, term: u64) -> bool /* updated */ {
+        if let Some(existing_op) = self.entries.get_mut(&log_index) {
+            debug_assert_eq!(log_index, existing_op.index);
+            if existing_op.term > term as u32 {
+                return true;
+            } else if existing_op.term == term as u32 {
+                existing_op.inc_counter();
+                if existing_op.counter() >= QUORUM_SIZE && existing_op.index > self.commit_index {
+                    self.commit_index = existing_op.index;
+                    info!("try_update_existing_entry"; "commit_index" => self.commit_index, "region" => self.region_id);
+                }
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -204,10 +228,12 @@ impl MergedEngine {
             let (region_progresses, store_progresses) =
                 Self::recover_from_backup(&ctx, &backup_meta, &raft)?;
             manifest.store_progresses = store_progresses;
+            manifest.uncommitted_entries =
+                UncommittedEntries::from_region_progresses(&region_progresses);
             manifest.persist()?;
             region_progresses
         } else {
-            Self::recover_from_merged_raft_engine(&raft)?
+            Self::recover_from_merged_raft_engine(&raft, &manifest.uncommitted_entries)?
         };
         let mut preprocessors = HashMap::default();
         for (region_id, _) in raft.get_region_peer_map() {
@@ -315,7 +341,7 @@ impl MergedEngine {
     ) -> Result<(HashMap<u64, RegionProgress>, HashMap<u64, StoreProgress>)> {
         let mut region_progresses = HashMap::default();
         let mut store_progresses = HashMap::default();
-        let mut raftdb_pathes = Vec::new();
+        let mut raftdb_paths = Vec::new();
         for store in backup_meta.get_stores() {
             let store_progress = StoreProgress {
                 store_id: store.get_store_id(),
@@ -330,7 +356,7 @@ impl MergedEngine {
                 store_path.join("raft").to_str().unwrap().to_string();
             store_config.rfengine.lightweight_backup = false;
             let origin = Self::setup_raft_engine(ctx, backup_meta, store).unwrap();
-            raftdb_pathes.push(store_config.raft_store.raftdb_path);
+            raftdb_paths.push(store_config.raft_store.raftdb_path);
             let region_peers_map = origin.get_region_peer_map();
             for (region_id, peer_id) in region_peers_map {
                 if region_id == 0 {
@@ -346,7 +372,7 @@ impl MergedEngine {
                 let preprocess_index = raft_state.get_last_preprocessed_index();
                 let region_progress = region_progresses
                     .entry(region_id)
-                    .or_insert(RegionProgress::new(keyspace_id));
+                    .or_insert(RegionProgress::new(keyspace_id, region_id));
                 if raft_state.get_last_index() > preprocess_index {
                     // Fetch uncommitted entries, and insert them into region progress, so that they
                     // will be replayed when commit index advances (during sync_merged).
@@ -366,14 +392,13 @@ impl MergedEngine {
                         );
                     }
                     for entry in entry_buf.iter() {
-                        if let Some(existing_op) = region_progress.entries.get(&entry.index) {
-                            if existing_op.term >= entry.term as u32 {
-                                continue;
-                            }
+                        info!("recover from backup: insert log index {}", entry.index; "region" => region_id);
+                        if region_progress.try_update_existing_entry(entry.index, entry.term) {
+                            continue;
                         }
                         region_progress
                             .entries
-                            .insert(entry.index, RaftLogOp::new(entry));
+                            .insert(entry.index, RaftLogOp::new(entry).into());
                     }
                 }
                 // Committed entries will be replayed right away during the recovery process
@@ -419,7 +444,7 @@ impl MergedEngine {
             }
         }
         // destroy original raft engines
-        for raftdb_path in raftdb_pathes {
+        for raftdb_path in raftdb_paths {
             let raft_path = Path::new(&raftdb_path);
             // clean up dir
             std::fs::remove_dir_all(raft_path).unwrap();
@@ -429,8 +454,9 @@ impl MergedEngine {
 
     fn recover_from_merged_raft_engine(
         merged_raft: &RfEngine,
+        uncommitted_entries: &UncommittedEntries,
     ) -> Result<HashMap<u64, RegionProgress>> {
-        let mut region_progersses = HashMap::default();
+        let mut region_progresses = HashMap::default();
 
         // Get region progresses from RfEngine.
         let region_peers_map = merged_raft.get_region_peer_map();
@@ -446,17 +472,20 @@ impl MergedEngine {
             let keyspace_id =
                 ApiV2::get_u32_keyspace_id_by_key(region_state.get_region().get_start_key())
                     .unwrap_or_default();
-            let region_progress = region_progersses
+            let region_progress = region_progresses
                 .entry(region_id)
-                .or_insert(RegionProgress::new(keyspace_id));
+                .or_insert(RegionProgress::new(keyspace_id, region_id));
             region_progress.commit_index = commit;
             region_progress.synced_index = commit;
             region_progress.truncated_index = merged_raft
                 .get_truncated_index(region_id)
                 .unwrap_or(RAFT_INIT_LOG_INDEX);
+            if let Some(entries) = uncommitted_entries.get_region_entries(region_id) {
+                region_progress.entries = entries.clone();
+            }
         }
 
-        Ok(region_progersses)
+        Ok(region_progresses)
     }
 
     fn setup_raft_engine(
@@ -633,7 +662,7 @@ impl MergedEngine {
                         region_local_state.get_region().get_start_key(),
                     )
                     .unwrap_or_default();
-                    RegionProgress::new(keyspace_id)
+                    RegionProgress::new(keyspace_id, region_id)
                 });
                 if progress.truncated_index == TRUNCATE_ALL_INDEX {
                     info!("update_wal: truncate all"; "region" => region_id);
@@ -660,13 +689,11 @@ impl MergedEngine {
                 }
                 origin_wb.read_peer_logs(peer_id, |logs| {
                     for log_op in logs {
-                        if let Some(existing_op) = progress.entries.get(&log_op.index) {
-                            if existing_op.term >= log_op.term {
-                                continue;
-                            }
-                        }
                         info!("update_wal: insert log index {}", log_op.index; "region" => region_id);
-                        progress.entries.insert(log_op.index, log_op.clone());
+                        if progress.try_update_existing_entry(log_op.index, log_op.term as u64) {
+                            continue;
+                        }
+                        progress.entries.insert(log_op.index, log_op.clone().into());
                     }
                 });
                 self.updated_regions.insert(region_id);
@@ -733,6 +760,8 @@ impl MergedEngine {
         if !raft_wb.is_empty() {
             self.raft.write(raft_wb)?;
         }
+        self.manifest
+            .update_region_progresses(&self.region_progresses);
         self.manifest.persist()?;
         Ok(())
     }
@@ -931,6 +960,7 @@ impl MergedEngine {
             let commit_index = progress.commit_index;
             progress.synced_index = commit_index;
             // We need to keep the uncommitted index for the next round.
+            info!("update_progress_and_truncate: truncate <= {}", commit_index; "region" => region_id);
             progress.entries.retain(|&index, _| index > commit_index);
 
             let truncated_idx = self.raft.get_truncated_index(region_id).unwrap();
@@ -1087,4 +1117,40 @@ fn merge_region_local_state(
         }
     }
     merged
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RaftLogOpWithCounter {
+    pub op: RaftLogOp,
+    counter: u8,
+}
+
+impl ops::Deref for RaftLogOpWithCounter {
+    type Target = RaftLogOp;
+
+    fn deref(&self) -> &Self::Target {
+        &self.op
+    }
+}
+
+impl ops::DerefMut for RaftLogOpWithCounter {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.op
+    }
+}
+
+impl From<RaftLogOp> for RaftLogOpWithCounter {
+    fn from(op: RaftLogOp) -> Self {
+        RaftLogOpWithCounter { op, counter: 1 }
+    }
+}
+
+impl RaftLogOpWithCounter {
+    pub fn inc_counter(&mut self) {
+        self.counter = self.counter.saturating_add(1);
+    }
+
+    pub fn counter(&self) -> u8 {
+        self.counter
+    }
 }
