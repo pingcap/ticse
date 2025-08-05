@@ -596,3 +596,131 @@ fn make_sstable(
     let user_data = file_data.slice(0..res.meta_offset as usize);
     (file_data, user_data, res.meta_offset as u64)
 }
+
+#[test]
+fn test_mmap_segment_async() {
+    use kvengine::table::file::File;
+
+    init_log_for_test();
+
+    let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test_mmap_segment_async");
+    let temp_dir = temp_dir.path();
+    let local_path = temp_dir.join("ia");
+
+    let s3fs = S3Fs::new_from_config(dfs_conf);
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let rt = runtime.handle().clone();
+
+    runtime.block_on(async move {
+        let file_id = 12345u64;
+        let file_type = FileType::Sst;
+        let (file_data, user_data, table_meta_off) =
+            make_sstable(file_id, BLOCK_SIZE, 10, 7, 5, false);
+
+        s3fs.put_object(
+            s3fs.file_key(file_id, file_type),
+            file_data,
+            format!("{}.{}", file_id, file_type.suffix()),
+        )
+        .await
+        .unwrap();
+
+        // create IA Manager
+        let ia_cap = IaCapacity::MemoryAndDiskCap(
+            (1024 * 1024).into(), // 1MB memory
+            local_path.clone(),
+            (10 * 1024 * 1024).into(), // 10MB disk
+        );
+
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(ia_cap)
+            .segment_size(64)
+            .freq_update_interval(FREQ_UPDATE_INTERVAL)
+            .build()
+            .unwrap();
+
+        let mgr = IaManager::new(options, Arc::new(s3fs.clone()), None, rt.into()).unwrap();
+
+        // prepare meta data
+        let dfs_opts = dfs::Options::default().with_shard(1, 1);
+        let table_meta_data = IaFile::prepare_table_meta(
+            file_id,
+            file_type,
+            table_meta_off,
+            &local_path,
+            &dfs_opts,
+            &mgr,
+        )
+        .await
+        .unwrap();
+
+        let table_meta_file = InMemFile::new(file_id, table_meta_data);
+        let fm = make_file_meta(file_type);
+        let ia_file = IaFile::open(file_id, &fm, Arc::new(table_meta_file), mgr.clone()).unwrap();
+
+        // case 1: length is 0, should return error
+        let result = ia_file.mmap_segment_async(0, 0).await;
+        assert!(result.is_err());
+
+        // case 2: mmap segment
+        let start_offset = 0u64;
+        let length = 64u64;
+        let result = ia_file.mmap_segment_async(start_offset, length).await;
+
+        match result {
+            Ok(mmap_data) => {
+                // Verify the result is not empty
+                assert!(!mmap_data.is_empty(), "mmap data should not be empty");
+
+                // Verify the length matches what we requested
+                assert_eq!(
+                    mmap_data.len(),
+                    length as usize,
+                    "mmap data length should match requested length"
+                );
+
+                // Verify the data is correct
+                let data = &mmap_data[..length as usize];
+                assert_eq!(
+                    data,
+                    &user_data[start_offset as usize..(start_offset + length) as usize]
+                );
+            }
+            Err(e) => {
+                panic!("mmap_segment_async failed with: {}", e);
+            }
+        }
+
+        // case 3: mmap segment with different offset and length
+        let test_cases = vec![(0, 32), (32, 32), (64, 64)];
+
+        for (offset, len) in test_cases {
+            let result = ia_file.mmap_segment_async(offset, len).await;
+            match result {
+                Ok(mmap_data) => {
+                    // Verify the result is not empty
+                    assert!(!mmap_data.is_empty(), "mmap data should not be empty");
+
+                    // Verify the length matches what we requested
+                    assert_eq!(
+                        mmap_data.len(),
+                        len as usize,
+                        "mmap data length should match requested length"
+                    );
+
+                    // Verify the data is correct
+                    let data = &mmap_data[..len as usize];
+                    assert_eq!(data, &user_data[offset as usize..(offset + len) as usize]);
+                }
+                Err(e) => panic!("mmap_segment_async({}, {}) failed: {}", offset, len, e),
+            }
+        }
+    });
+
+    oss.shutdown();
+}
