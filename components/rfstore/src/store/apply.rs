@@ -1115,13 +1115,13 @@ impl Applier {
             .find(|s| s.get_shard_id() == self.region_id())
         {
             let master_key = ctx.engine.get_master_key();
-            get_shard_property(ENCRYPTION_KEY, properties)
-                .map(|v| {
-                    if let Some(k) = ctx.engine.decrypt_encryption_properties(&v) {
-                        return k;
-                    }
-                    master_key.decrypt_encryption_key(&v).unwrap()
-                })
+            get_shard_property(ENCRYPTION_KEY, properties).map(|v| {
+                info!("[CMEK] Applier::exec_split, curr data key");
+                if let Some(k) = ctx.engine.current_data_key_from_encryption_meta(&v) {
+                    return k;
+                }
+                master_key.decrypt_encryption_key(&v).unwrap()
+            })
         } else {
             None
         };
@@ -1453,9 +1453,10 @@ impl Applier {
             // enabled.
             let snap = cs.get_restore_shard();
             let master_key = ctx.engine.get_master_key();
-            let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-                .map(|v| {
-                    if let Some(k) = ctx.engine.decrypt_encryption_properties(&v) {
+            let encryption_key =
+                get_shard_property(ENCRYPTION_KEY, snap.get_properties()).map(|v| {
+                    info!("[CMEK] Applier::handle_apply_change_set_result, curr data key");
+                    if let Some(k) = ctx.engine.current_data_key_from_encryption_meta(&v) {
                         k
                     } else {
                         master_key.decrypt_encryption_key(&v).unwrap()
@@ -2154,10 +2155,10 @@ pub(crate) fn build_split_pb(
     properties_helper: &PropertiesHelper,
 ) -> kvenginepb::Split {
     let mut split = kvenginepb::Split::new();
-    let mut keyspace_encryption_keys = HashMap::new();
+    let mut keyspace_encryption_metas = HashMap::new();
     let flag_data = header.get_flag_data();
     if !flag_data.is_empty() {
-        keyspace_encryption_keys = decode_split_flag_encryption_keys(flag_data);
+        keyspace_encryption_metas = decode_split_flag_encryption_metas(flag_data);
     }
     for new_region in new_regions {
         let raw_start = raw_start_key(new_region);
@@ -2173,16 +2174,18 @@ pub(crate) fn build_split_pb(
                 .mut_values()
                 .push(RAFT_INIT_LOG_TERM.to_le_bytes().to_vec());
         }
-        if let Some(encryption_key) = parent_encryption_key.as_ref() {
+        if let Some(encryption_meta_bytes) = parent_encryption_key.as_ref() {
             props.mut_keys().push(ENCRYPTION_KEY.to_string());
-            props.mut_values().push(encryption_key.to_vec());
+            props.mut_values().push(encryption_meta_bytes.to_vec());
         } else if is_whole_keyspace_range(&raw_start, &raw_end)
-            && !keyspace_encryption_keys.is_empty()
+            && !keyspace_encryption_metas.is_empty()
         {
             let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&raw_start).unwrap_or_default();
-            if let Some(encryption_key) = keyspace_encryption_keys.remove(&keyspace_id) {
+            if let Some(encryption_meta) = keyspace_encryption_metas.remove(&keyspace_id) {
                 props.mut_keys().push(ENCRYPTION_KEY.to_string());
-                props.mut_values().push(encryption_key.encode());
+                props
+                    .mut_values()
+                    .push(encryption_meta.write_to_bytes().unwrap());
             }
         }
         properties_helper.split_to_properties(&raw_start, &raw_end, &mut props);

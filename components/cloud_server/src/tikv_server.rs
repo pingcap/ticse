@@ -364,7 +364,6 @@ impl TikvServer {
             io_rate_limiter,
             overload_protector,
             flow_controller: Arc::new(flow_controller),
-
         }
     }
 

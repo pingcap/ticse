@@ -17,12 +17,13 @@ use std::{
 };
 
 use bytes::BufMut;
-use cloud_encryption::{MasterKey, EncryptionKeyManager, EncodedDataKey, EncryptionKey};
+use cloud_encryption::{EncodedDataKey, EncryptionKey, EncryptionKeyManager, MasterKey};
 use collections::HashSet;
 use crossbeam::channel::RecvTimeoutError;
 use dashmap::{mapref::entry::Entry, DashMap};
 use file_system::IoRateLimiter;
 use fslock;
+use protobuf::Message;
 use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{
@@ -438,7 +439,14 @@ impl EngineCore {
 
     fn new_shard_from_change_set(&self, cs: ChangeSet) -> Shard {
         let engine_id = self.engine_id.load(Ordering::Acquire);
-        let shard = Shard::new_for_ingest(engine_id, &cs, self.opts.clone(), &self.master_key, self.encryption_key_manager.clone(), self.fs.get_runtime());
+        let shard = Shard::new_for_ingest(
+            engine_id,
+            &cs,
+            self.opts.clone(),
+            &self.master_key,
+            self.encryption_key_manager.clone(),
+            self.fs.get_runtime(),
+        );
         let data = shard.get_data();
         info!(
             "ingest shard {} mem_table_version {}, inner_key_off {}, change {:?}",
@@ -968,12 +976,9 @@ impl EngineCore {
         }
     }
 
-    pub fn decrypt_encryption_properties(&self, data: &[u8]) -> Option<EncryptionKey> {
-        if let Ok(k) = EncodedDataKey::decode(&data) {
-            let master_key = self.encryption_key_manager.get_or_decrypt_master_key(&k, self.fs.get_runtime()).unwrap();
-            return Some(master_key.decrypt_encryption_key(&k.encrypted_data_key).unwrap());
-        }
-        None
+    pub fn current_data_key_from_encryption_meta(&self, data: &[u8]) -> Option<EncryptionKey> {
+        self.encryption_key_manager
+            .current_data_key_from_encryption_meta_bytes(data, self.fs.get_runtime())
     }
 }
 

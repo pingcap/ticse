@@ -17,6 +17,7 @@ use std::{
 use api_version::ApiV2;
 use concurrency_manager::ConcurrencyManager;
 use fail::fail_point;
+use kvengine::dfs::Dfs;
 use kvproto::{
     metapb::{self, Region, RegionEpoch},
     pdpb,
@@ -39,7 +40,6 @@ use raftstore::{
     },
 };
 use rfengine::{REGION_META_KEY_BYTE, TRUNCATE_ALL_INDEX};
-use kvengine::dfs::Dfs;
 use sst_importer::SstImporter;
 use tikv_util::{
     box_err,

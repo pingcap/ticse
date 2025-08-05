@@ -1,10 +1,11 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use cloud_encryption::{EncryptionKey, MasterKey,EncodedDataKey};
+use cloud_encryption::{EncodedDataKey, EncryptionKey, MasterKey};
 use kvengine::{ShardMeta, ENCRYPTION_KEY};
 use kvproto::{metapb, raft_serverpb::MergeState};
 use raft_proto::eraftpb::HardState;
 use rfstore::store::{state::RaftState, PreprocessRef, RAFT_INIT_LOG_TERM};
+use tikv_util::info;
 
 pub(crate) struct Preprocessor {
     preprocessed_index: u64,
@@ -34,18 +35,12 @@ impl Preprocessor {
             .unwrap_or_else(|| {
                 panic!("failed to load engine meta for region {}", region_id);
             });
-        let encryption_key = shard_meta
-            .get_property(ENCRYPTION_KEY)
-            .map(|v| {
-                if let Ok(k) = EncodedDataKey::decode(&v) {
-                    let master_key = encryption_key_manager
-                        .get_or_decrypt_master_key(&k, runtime)
-                        .unwrap();
-                    master_key.decrypt_encryption_key(&k.encrypted_data_key).unwrap()
-                } else {
-                    master_key.decrypt_encryption_key(&v).unwrap()
-                }
-            });
+        let encryption_key = shard_meta.get_property(ENCRYPTION_KEY).map(|v| {
+            info!("[CMEK] Preprocessor::new, curr data key");
+            encryption_key_manager
+                .current_data_key_from_encryption_meta_bytes(&v, runtime)
+                .unwrap()
+        });
         let mut region = metapb::Region::default();
         region.set_id(shard_meta.id);
         let epoch = region.mut_region_epoch();

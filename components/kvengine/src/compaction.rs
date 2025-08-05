@@ -14,7 +14,7 @@ use std::{
 use api_version::ApiV2;
 use bstr::ByteSlice;
 use bytes::{Buf, Bytes, BytesMut};
-use cloud_encryption::{EncryptionKey, MasterKey, EncryptionKeyManager,EncodedDataKey};
+use cloud_encryption::{EncodedDataKey, EncryptionKey, EncryptionKeyManager, MasterKey};
 use fail::fail_point;
 use file_system::IoType;
 use futures::future::try_join_all;
@@ -239,16 +239,12 @@ impl CompactionClient {
         let encryption_key = if req.exported_encryption_key.is_empty() {
             None
         } else {
-            if let Ok(k) = EncodedDataKey::decode(&req.exported_encryption_key) {
-                let master_key = self.encryption_key_manager.get_or_decrypt_master_key(&k, self.dfs.get_runtime()).unwrap();
-                Some(master_key.decrypt_encryption_key(&k.encrypted_data_key).unwrap())
-            } else {
-                Some(
-                    self.master_key
-                        .decrypt_encryption_key(&req.exported_encryption_key)
-                        .unwrap(),
+            info!("[CMEK] CompactionClient::get_remote_compactor");
+            self.encryption_key_manager
+                .current_data_key_from_encryption_meta_bytes(
+                    &req.exported_encryption_key,
+                    self.dfs.get_runtime(),
                 )
-            }
         };
         let ctx = CompactionCtx {
             req: Arc::new(req),
@@ -2414,20 +2410,11 @@ pub async fn handle_remote_compaction(
     let encryption_key = if comp_req.exported_encryption_key.is_empty() {
         None
     } else {
-        if let Ok(k) = EncodedDataKey::decode(&comp_req.exported_encryption_key) {
-            let master_key = encryption_key_manager.get_or_decrypt_master_key(&k, dfs.get_runtime()).unwrap();
-            Some(
-                master_key
-                    .decrypt_encryption_key(&k.encrypted_data_key)
-                    .unwrap(),
-            )
-        } else {
-            Some(
-                master_key
-                    .decrypt_encryption_key(&comp_req.exported_encryption_key)
-                    .unwrap(),
-            )
-        }
+        info!("[CMEK] kvengine::handle_remote_compaction");
+        encryption_key_manager.current_data_key_from_encryption_meta_bytes(
+            &comp_req.exported_encryption_key,
+            dfs.get_runtime(),
+        )
     };
     let ctx = CompactionCtx {
         req: Arc::new(comp_req),

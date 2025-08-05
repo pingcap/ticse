@@ -996,7 +996,8 @@ impl BackupCluster {
             )?;
 
             let encryption_key = self.get_keyspace_exported_encryption_key().map(|exported| {
-                if let Some(k) = kv_engine.decrypt_encryption_properties(&exported) {
+                info!("[CMEK] BackupCluster::new, curr data key");
+                if let Some(k) = kv_engine.current_data_key_from_encryption_meta(&exported) {
                     k
                 } else {
                     kv_engine
@@ -2255,16 +2256,19 @@ impl BackupCluster {
                 let meta = self.raw_metas.get(&shard_id).unwrap();
                 let snap = meta.get_snapshot();
 
-                let encryption_key =
-                    kvengine::get_shard_property(ENCRYPTION_KEY, snap.get_properties()).map(
-                        |exported_key| {
-                            if let Some(k) = kv_engine.decrypt_encryption_properties(&exported_key) {
-                                k
-                            } else {
-                                master_key.decrypt_encryption_key(&exported_key).unwrap()
-                            }
-                        },
-                    );
+                let encryption_key = kvengine::get_shard_property(
+                    ENCRYPTION_KEY,
+                    snap.get_properties(),
+                )
+                .map(|exported_key| {
+                    info!("[CMEK] BackupCluster::collect_txn_chunks_in_wal, data key");
+                    if let Some(k) = kv_engine.current_data_key_from_encryption_meta(&exported_key)
+                    {
+                        k
+                    } else {
+                        master_key.decrypt_encryption_key(&exported_key).unwrap()
+                    }
+                });
 
                 let tag = ShardTag::new(store_id, IdVer::from_change_set(meta));
                 let peer_tag =

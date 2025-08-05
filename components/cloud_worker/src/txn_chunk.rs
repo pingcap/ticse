@@ -4,7 +4,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use api_version::ApiV2;
 use bytes::Buf;
-use cloud_encryption::{EncryptionKey, EncodedDataKey};
+use cloud_encryption::{EncodedDataKey, EncryptionKey};
 use dashmap::DashMap;
 use http::{header, Request, Response, StatusCode};
 use hyper::Body;
@@ -15,7 +15,7 @@ use kvengine::{
     ENCRYPTION_KEY,
 };
 use load_data::dispatcher::get_shard_meta;
-use tikv_util::{box_err, warn};
+use tikv_util::{box_err, info, warn};
 
 use crate::{
     common::{get_body, get_param, make_response},
@@ -210,15 +210,12 @@ impl TxnChunkHandler {
 
         let encryption_key =
             get_shard_property(ENCRYPTION_KEY, snapshot.get_properties()).map(|exported_key| {
-                if let Ok(k) = EncodedDataKey::decode(&exported_key) {
-                    let master_key = ctx
-                        .encryption_key_manager
-                        .get_or_decrypt_master_key(&k, ctx.s3fs.get_runtime())
-                        .unwrap();
-                    return master_key.decrypt_encryption_key(&k.encrypted_data_key).unwrap();
-                }
-                ctx.master_key
-                    .decrypt_encryption_key(&exported_key)
+                info!("[CMEK] TxnChunkHandler::acquire_keyspace_info");
+                ctx.encryption_key_manager
+                    .current_data_key_from_encryption_meta_bytes(
+                        &exported_key,
+                        ctx.s3fs.get_runtime(),
+                    )
                     .unwrap()
             });
 

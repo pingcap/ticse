@@ -18,7 +18,11 @@ use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::MasterKey;
 pub use error::{Error, Result};
 use file_system::{IoRateLimitMode, IoRateLimiter};
-use kvengine::{dfs::S3Fs, limiter::StoreLimiter, MetaIterator, Shard, ShardMeta, TERM_KEY};
+use kvengine::{
+    dfs::{Dfs, S3Fs},
+    limiter::StoreLimiter,
+    MetaIterator, Shard, ShardMeta, TERM_KEY,
+};
 use kvenginepb::ChangeSet;
 use kvproto::{
     metapb,
@@ -29,7 +33,6 @@ use kvproto::{
 use native_br::common::{
     collect_snapshot_meta_rlog_files, replay_wal_logs_from_backup, ReplayWalLogsContext,
 };
-use kvengine::dfs::Dfs;
 use pd_client::PdClient;
 use protobuf::Message;
 use raft_proto::{eraftpb, eraftpb::Entry};
@@ -211,7 +214,14 @@ impl MergedEngine {
             if region_id == 0 {
                 continue;
             }
-            let processor = Preprocessor::new(&raft, merged_store_id, region_id, &ctx.master_key, &ctx.encryption_key_manager, ctx.fs.get_runtime());
+            let processor = Preprocessor::new(
+                &raft,
+                merged_store_id,
+                region_id,
+                &ctx.master_key,
+                &ctx.encryption_key_manager,
+                ctx.fs.get_runtime(),
+            );
             preprocessors.insert(region_id, processor);
         }
         let io_rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));

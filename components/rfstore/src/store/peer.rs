@@ -73,7 +73,7 @@ use crate::{errors::*, RaftRouter};
 const SHRINK_CACHE_CAPACITY: usize = 64;
 const MAX_COMMITTED_SIZE_PER_READY: u64 = 16 * 1024 * 1024;
 pub(crate) const SPLIT_FLAG_ENCRYPTION_KEYS: u64 = 0x01;
-pub(crate) const SPLIT_FLAG_ENCRYPTION_KEYS_CMEK: u64 = 0x02;
+pub(crate) const SPLIT_FLAG_ENCRYPTION_METAS: u64 = 0x02;
 pub(crate) const PENDING_CONF_CHANGE_ERR_MSG: &str = "pending conf change";
 
 /// The returned states of the peer after checking whether it is stale
@@ -2013,14 +2013,15 @@ impl<'a> PreprocessRef<'a> {
         // enabled.
         if let Some(en) = ctx.kv {
             let master_key = en.get_master_key();
-            let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-                .map(|v| 
-                    if let Some(k) = en.decrypt_encryption_properties(&v) {
+            let encryption_key =
+                get_shard_property(ENCRYPTION_KEY, snap.get_properties()).map(|v| {
+                    info!("[CMEK] PreprocessRef::preprocess_restore_shard, curr data key");
+                    if let Some(k) = en.current_data_key_from_encryption_meta(&v) {
                         k
                     } else {
                         master_key.decrypt_encryption_key(&v).unwrap()
                     }
-                );
+                });
             *self.encryption_key = encryption_key;
         }
 
@@ -2202,14 +2203,13 @@ impl<'a> PreprocessRef<'a> {
         // enabled.
         if let Some(en) = ctx.kv {
             let master_key = en.get_master_key();
-            let encryption_key = new_meta
-                .get_property(ENCRYPTION_KEY)
-                .map(|v| {
-                    if let Some(k) = en.decrypt_encryption_properties(&v) {
-                        return k;
-                    }
-                    master_key.decrypt_encryption_key(&v).unwrap()
-                });
+            let encryption_key = new_meta.get_property(ENCRYPTION_KEY).map(|v| {
+                info!("[CMEK] PreprocessRef::update_meta_on_version_change, curr data key");
+                if let Some(k) = en.current_data_key_from_encryption_meta(&v) {
+                    return k;
+                }
+                master_key.decrypt_encryption_key(&v).unwrap()
+            });
             *self.encryption_key = encryption_key;
         }
     }

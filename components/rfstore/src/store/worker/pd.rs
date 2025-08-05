@@ -5,19 +5,19 @@ use std::{
     cmp::Ordering as CmpOrdering,
     collections::HashMap,
     fmt::{self, Display, Formatter, Write},
-    mem,
+    io, mem,
     sync::{atomic::Ordering, Arc},
-    time::{Duration, Instant}, io,
+    time::{Duration, Instant},
 };
 
-use farmhash::fingerprint64;
 use api_version::{api_v2::is_whole_keyspace_range, ApiV2};
 use cloud::KmsProvider;
-use cloud_encryption::{EncodedDataKey, MasterKey, CmekInfo};
+use cloud_encryption::{CmekInfo, EncodedDataKey, MasterKey};
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::{CfNamesExt, MiscExt};
 #[cfg(feature = "failpoints")]
 use fail::fail_point;
+use farmhash::fingerprint64;
 use futures::{compat::Future01CompatExt, FutureExt};
 use kvengine::{context::IaCtx, Shard, GLOBAL_SHARD_END_KEY};
 use kvproto::{
@@ -54,7 +54,7 @@ use yatp::Remote;
 
 use crate::{
     store::{
-        encode_split_flag_encryption_keys, raw_end_key, raw_start_key, Callback, CasualMessage,
+        encode_split_flag_encryption_metas, raw_end_key, raw_start_key, Callback, CasualMessage,
         CpuUtilCollector, PeerMsg, PeerTag, RegionIdVer, RegionMap, StoreInfo, StoreMsg,
     },
     RaftRouter, RaftStoreRouter,
@@ -415,8 +415,9 @@ fn hotspot_query_num_report_threshold() -> u64 {
     HOTSPOT_QUERY_RATE_THRESHOLD * 10
 }
 
-use twox_hash::XxHash64;
 use std::hash::Hasher;
+
+use twox_hash::XxHash64;
 
 fn hash_to_u32(data: &[u8]) -> u32 {
     let mut hasher = XxHash64::with_seed(0);
@@ -507,13 +508,6 @@ impl PdRunner {
             };
             if is_whole_keyspace_range(&raw_start, &raw_end) {
                 let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&raw_start).unwrap_or_default();
-                info!(
-                    "[CMEK] keyspace split is happening";
-                    "region tag" => tag,
-                    "keyspace_id" => keyspace_id,
-                    "raw_start" => ?raw_start,
-                    "raw_end" => ?raw_end,
-                );
                 match pd_client.get_keyspace_encryption(keyspace_id) {
                     Err(e) if pd_client::grpc_error_is_unimplemented(&e) => {
                         warn!(
@@ -532,15 +526,15 @@ impl PdRunner {
                     }
                     Ok(cfg) => {
                         if cfg.enabled {
-                            info!("[CMEK] CMEK config found {:?}", cfg);
+                            info!("[CMEK] Keyspace split, CMEK config found {:?}", cfg);
                             let vendor = cfg.vendor.clone().unwrap_or_default();
-                            let key_id = cfg.key_id.clone().unwrap_or_default();
-                            if vendor.is_empty() || key_id.is_empty() {
+                            let cmek_id = cfg.cmek_id.clone().unwrap_or_default();
+                            if vendor.is_empty() || cmek_id.is_empty() {
                                 warn!(
                                     "[CMEK] invalid CMEK config, skip split!";
                                     "keyspace_id" => keyspace_id,
                                     "vendor" => vendor,
-                                    "key_id" => key_id,
+                                    "cmek_id" => cmek_id,
                                 );
                                 return;
                             }
@@ -553,7 +547,7 @@ impl PdRunner {
 
         let resp = pd_client.ask_batch_split(region.clone(), split_keys.len());
         let f = async move {
-            let mut encryption_keys = vec![];
+            let mut encryption_metas = vec![];
             let ids;
             match resp.await {
                 Ok(mut resp) => {
@@ -585,7 +579,7 @@ impl PdRunner {
                 for (idx, (keyspace_id, cfg)) in encryption_cfgs.into_iter().enumerate() {
                     let file_id = first_file_id + idx as u64;
                     let cmek = CmekInfo {
-                        key_id: cfg.key_id.unwrap().clone(),
+                        key_id: cfg.cmek_id.unwrap().clone(),
                         vendor: cfg.vendor.unwrap().clone(),
                         endpoint: cfg.endpoint.clone(),
                         region: cfg.region.clone(),
@@ -602,13 +596,14 @@ impl PdRunner {
                             let data_key = master_key.generate_encryption_key();
                             let encrypted_data_key = data_key.export();
                             let data_key_id = hash_to_u32(encrypted_data_key.as_ref());
-                            
+
                             let mut meta = kvenginepb::EncryptionMeta::default();
                             meta.keyspace_id = keyspace_id;
 
                             meta.mut_current().set_file_id(file_id);
                             meta.mut_current().set_data_key_id(data_key_id);
-                            meta.mut_current().set_created_at(tikv_util::time::UnixSecs::now().into_inner());
+                            meta.mut_current()
+                                .set_created_at(tikv_util::time::UnixSecs::now().into_inner());
                             // Master key
                             let mut master_key = kvenginepb::MasterKey::default();
                             master_key.set_cmek_id(cmek.key_id.clone());
@@ -621,12 +616,13 @@ impl PdRunner {
                             }
                             master_key.set_ciphertext(encrypted_master_key.to_vec());
                             meta.set_master_key(master_key);
-                            // Data key map. 
+
+                            // Data key map.
                             let mut data_key = kvenginepb::DataKey::new();
                             data_key.set_ciphertext(encrypted_data_key);
                             meta.mut_data_keys().insert(data_key_id, data_key);
-                            
-                            encryption_keys.push(meta);
+
+                            encryption_metas.push(meta);
 
                             // encryption_keys.push(
                             //     EncodedDataKey {
@@ -636,7 +632,8 @@ impl PdRunner {
                             //         kms_region: cmek.region,
                             //         kms_endpoint: cmek.endpoint,
                             //         cmek_id: cmek.key_id,
-                            //         encrypted_master_key: encrypted_master_key.into_inner(),
+                            //         encrypted_master_key:
+                            // encrypted_master_key.into_inner(),
                             //         encrypted_data_key,
                             //     },
                             // );
@@ -649,16 +646,17 @@ impl PdRunner {
                 }
 
                 let rt = dfs.get_runtime();
-                for meta in &encryption_keys {
+                for meta in &encryption_metas {
                     let mut opts = kvengine::dfs::Options::default();
                     opts.file_type = kvengine::dfs::FileType::EncryptionDict;
                     let file_id = meta.current.as_ref().unwrap().get_file_id();
                     let dfs_inner = dfs.clone();
                     let content = meta.write_to_bytes().unwrap();
-                    let res = rt.spawn(async move {
-                        dfs_inner.create(file_id, content.into(), opts).await
-                    });
-                    
+                    let res =
+                        rt.spawn(
+                            async move { dfs_inner.create(file_id, content.into(), opts).await },
+                        );
+
                     match res.await {
                         Ok(Ok(())) => info!(
                             "[CMEK] Successfully created file in S3";
@@ -669,17 +667,14 @@ impl PdRunner {
                         Ok(Err(e)) => {
                             warn!("[CMEK] Failed to create file in S3"; "err" => ?e);
                             return;
-                        },
+                        }
                         Err(e) => {
                             warn!("[CMEK] Tokio join error during S3 create"; "err" => ?e);
                             return;
                         }
                     }
                 }
-            } else {
-                info!("[CMEK] no encryption_cfgs");
             }
-
             info!(
                 "try to batch split region";
                 "region" => tag,
@@ -687,17 +682,13 @@ impl PdRunner {
                 "region" => ?region,
                 "task" => task,
             );
-            let admin_req = new_batch_split_region_request(
-                split_keys,
-                ids,
-                right_derive,
-            );
+            let admin_req = new_batch_split_region_request(split_keys, ids, right_derive);
             let region_id = region.get_id();
             let epoch = region.take_region_epoch();
             let mut req = new_admin_command(region_id, epoch, peer, admin_req);
-            if !encryption_keys.is_empty() {
+            if !encryption_metas.is_empty() {
                 let header = req.mut_header();
-                header.set_flag_data(encode_split_flag_encryption_keys(encryption_keys));
+                header.set_flag_data(encode_split_flag_encryption_metas(encryption_metas));
             }
             router.send_command(req, callback);
         };

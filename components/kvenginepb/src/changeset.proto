@@ -269,7 +269,7 @@ message EncryptionMeta {
   repeated EncryptionEpoch history = 5;
 }
 
-// Represents one version (epoch) of encryption: a file ID, the data key used,
+// Represents one epoch (version) of encryption: a file ID, the data key used,
 // and the time it was created. Useful for auditing and reconstructing key usage
 // history.
 message EncryptionEpoch {
@@ -292,4 +292,5 @@ message MasterKey {
 // master key.
 message DataKey {
   bytes ciphertext = 1;
+  // TODO: use new encryption algorithm, e.g., AES-256-GCM.
 }

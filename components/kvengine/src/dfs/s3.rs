@@ -233,7 +233,10 @@ impl S3FsCore {
                 format!("{}/vec/{:02x}/{:016x}.vec", self.prefix, idx, file_id)
             }
             FileType::EncryptionDict => {
-                format!("{}/encryption/{:02x}/{:016x}.dict", self.prefix, idx, file_id)
+                format!(
+                    "{}/encryption/{:02x}/{:016x}.dict",
+                    self.prefix, idx, file_id
+                )
             }
         }
     }

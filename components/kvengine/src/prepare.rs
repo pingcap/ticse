@@ -173,13 +173,13 @@ impl EngineCore {
         if let Some(snap) = snap {
             self.collect_snap_ids(snap, &mut ids);
             lock_txn_file_refs.extend(collect_snap_lock_txn_file_refs(snap));
-            encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-                .map(|v| {
-                    if let Some(k) = self.decrypt_encryption_properties(&v) {
-                        return k;
-                    }
-                    self.master_key.decrypt_encryption_key(&v).unwrap()
-                });
+            encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties()).map(|v| {
+                info!("[CMEK] kvengine::prepare_change_set, get_data_key");
+                if let Some(k) = self.current_data_key_from_encryption_meta(&v) {
+                    return k;
+                }
+                self.master_key.decrypt_encryption_key(&v).unwrap()
+            });
             let sc = StorageClass::unmarshal(
                 get_shard_property(STORAGE_CLASS_KEY, snap.get_properties()).as_deref(),
             );
@@ -678,9 +678,10 @@ impl EngineCore {
     }
 
     pub(crate) fn local_encryption_dict_file_path(&self, file_id: u64) -> PathBuf {
-        self.opts.local_dir.join(new_encryption_dict_filename(file_id))
+        self.opts
+            .local_dir
+            .join(new_encryption_dict_filename(file_id))
     }
-    
 
     fn tmp_file_path(&self, file_id: u64) -> PathBuf {
         lazy_static::lazy_static! {

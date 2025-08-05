@@ -1,8 +1,16 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{ops::Deref, sync::Arc, io, error::Error};
+use std::{
+    backtrace::Backtrace,
+    error::Error,
+    io,
+    ops::Deref,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 use bytes::{Buf, BufMut};
+use cloud::KmsProvider;
+use dashmap::DashMap;
 use derive_more::Deref;
 use hmac::{Hmac, Mac, NewMac};
 use openssl::{
@@ -11,7 +19,7 @@ use openssl::{
 };
 use rand::RngCore;
 use serde_derive::{Deserialize, Serialize};
-use cloud::KmsProvider;
+use tikv_util::info;
 
 type Hmac256 = Hmac<sha2::Sha256>;
 use kvproto::encryptionpb::MasterKeyKms;
@@ -22,7 +30,7 @@ const KEY_EXPORTED_SIZE: usize = 1 + 4 + 64;
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct KeyspaceEncryptionConfig {
     pub enabled: bool,
-    pub key_id: Option<String>,
+    pub cmek_id: Option<String>,
     pub vendor: Option<String>,
     pub region: Option<String>,
     pub endpoint: Option<String>,
@@ -51,7 +59,6 @@ pub struct KeyspaceEncryptionConfig {
 //     pub plain_text: Vec<u8>,
 // }
 
-
 // impl DataKey {
 //     pub fn new(cipher_text: Vec<u8>, plain_text: Vec<u8>) -> Self {
 //         Self {
@@ -71,14 +78,14 @@ pub struct KeyspaceEncryptionConfig {
 // }
 
 // impl DataKeyCore {
-//     pub fn encrypt(&self, data: &[u8], iv_high: u64, iv_low: u32, buf: &mut Vec<u8>) {
-//         let mut iv = [0u8; 16];
+//     pub fn encrypt(&self, data: &[u8], iv_high: u64, iv_low: u32, buf: &mut
+// Vec<u8>) {         let mut iv = [0u8; 16];
 //         iv[0..8].copy_from_slice(&iv_high.to_be_bytes());
 //         iv[8..12].copy_from_slice(&iv_low.to_be_bytes());
 //         let cipher = Cipher::aes_256_ctr();
 //         let mut crypter =
-//             Crypter::new(cipher, Mode::Encrypt, &self.plain_text, Some(&iv)).unwrap();
-//         let origin_len = buf.len();
+//             Crypter::new(cipher, Mode::Encrypt, &self.plain_text,
+// Some(&iv)).unwrap();         let origin_len = buf.len();
 //         let additional_len = data.len() + cipher.block_size();
 //         buf.resize(origin_len + additional_len, 0);
 //         let dst = &mut buf[origin_len..];
@@ -98,8 +105,8 @@ pub struct KeyspaceEncryptionConfig {
 //         iv[0..8].copy_from_slice(&iv_high.to_be_bytes());
 //         iv[8..12].copy_from_slice(&iv_low.to_be_bytes());
 //         let cipher = Cipher::aes_256_ctr();
-//         let mut crypter = Crypter::new(cipher, Mode::Decrypt, &self.plain_text, Some(&iv)).unwrap();
-//         let origin_len = buf.len();
+//         let mut crypter = Crypter::new(cipher, Mode::Decrypt,
+// &self.plain_text, Some(&iv)).unwrap();         let origin_len = buf.len();
 //         let additional_len = ciphertext.len() + cipher.block_size();
 //         buf.resize(origin_len + additional_len, 0);
 //         let dst = &mut buf[origin_len..];
@@ -119,9 +126,7 @@ pub struct KeyspaceEncryptionConfig {
 //     }
 // }
 
-
-
-// TODO: use `DataKey` instead. 
+// TODO: use `DataKey` instead.
 #[derive(Clone)]
 pub struct EncryptionKey {
     pub core: Arc<EncryptionKeyCore>,
@@ -330,8 +335,8 @@ impl MasterKeyCore {
         let mut rng = rand::thread_rng();
         let mut plain_text = vec![0u8; 64];
         rng.fill_bytes(&mut plain_text[..]);
-        
-        // TODO: support aes_256_gcm 
+
+        // TODO: support aes_256_gcm
         let cipher_text =
             symm::encrypt(Cipher::aes_256_ctr(), &self.master_key, None, &plain_text).unwrap();
         EncryptionKey::new(cipher_text, plain_text, 0)
@@ -357,7 +362,6 @@ impl MasterKeyCore {
         ExportedMasterKey::new(self.master_key.clone())
     }
 }
-
 
 const MAGIC_VERSION: u64 = 0xC5E4_D3B2_9A78_1357;
 pub struct EncodedDataKey {
@@ -399,7 +403,8 @@ impl EncodedDataKey {
         }
         let keyspace_id = buf.get_u32();
         let file_id = buf.get_u64();
-        let kms_vendor = get_string_opt(&mut buf).ok_or_else(|| "missing kms_vendor".to_string())?; // required
+        let kms_vendor =
+            get_string_opt(&mut buf).ok_or_else(|| "missing kms_vendor".to_string())?; // required
         let kms_region = get_string_opt(&mut buf);
         let kms_endpoint = get_string_opt(&mut buf);
         let cmek_id = get_string_opt(&mut buf).ok_or_else(|| "missing cmek_id".to_string())?; // required
@@ -424,7 +429,6 @@ impl EncodedDataKey {
     }
 }
 
-
 fn put_string_opt(buf: &mut Vec<u8>, s: Option<&str>) {
     match s {
         Some(val) => {
@@ -448,8 +452,10 @@ fn get_string_opt(buf: &mut &[u8]) -> Option<String> {
     }
 }
 
-use aes_gcm::{Aes256Gcm, Key, Nonce};
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{
+    aead::{Aead, KeyInit},
+    Aes256Gcm, Key, Nonce,
+};
 const TEST_KDF_KEY: &[u8; 32] = b"01234567012345670123456701234567"; // 32 bytes
 const TEST_NONCE: &[u8; 12] = b"test-fixednc"; // 12 bytes for AES-GCM
 
@@ -459,7 +465,7 @@ pub struct CmekInfo {
     pub endpoint: Option<String>,
     pub region: Option<String>,
 }
-                
+
 impl CmekInfo {
     pub async fn generate_master_key(&self) -> cloud::Result<(MasterKey, cloud::EncryptedKey)> {
         match self.vendor.as_str() {
@@ -478,12 +484,13 @@ impl CmekInfo {
                 let kms = aws::AwsKms::new(conf).unwrap();
                 let key_pair = kms.generate_data_key().await?;
 
-                // Master key has been generated. 
+                // Master key has been generated.
                 let master_key = MasterKey::new(key_pair.plaintext.as_slice());
-                let encrypted_master_key = cloud::EncryptedKey::new(key_pair.encrypted.into_inner()).unwrap();
+                let encrypted_master_key =
+                    cloud::EncryptedKey::new(key_pair.encrypted.into_inner()).unwrap();
 
                 Ok((master_key, encrypted_master_key))
-            },
+            }
             "test" => {
                 let mut master_key = self.key_id.as_bytes().to_vec();
                 master_key.resize(32, 11);
@@ -491,16 +498,15 @@ impl CmekInfo {
                 let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(TEST_KDF_KEY));
                 let nonce = Nonce::from_slice(TEST_NONCE);
 
-                let ciphertext = cipher
-                    .encrypt(nonce, master_key.as_slice()).unwrap();
+                let ciphertext = cipher.encrypt(nonce, master_key.as_slice()).unwrap();
 
                 let encrypted_master_key = cloud::EncryptedKey::new(ciphertext)?;
                 Ok((MasterKey::new(master_key.as_slice()), encrypted_master_key))
-            },
+            }
             _ => Err(cloud::Error::Other(Box::new(io::Error::new(
                 io::ErrorKind::Other,
                 format!("unsupported vendor: {}", self.vendor),
-            ))))
+            )))),
         }
     }
 
@@ -524,51 +530,94 @@ impl CmekInfo {
                 let kms = aws::AwsKms::new(conf).unwrap();
                 let master_key = kms.decrypt_data_key(encrypted_master_key).await?;
                 Ok(MasterKey::new(master_key.as_slice()))
-            },
+            }
             "test" => {
                 let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(TEST_KDF_KEY));
                 let nonce = Nonce::from_slice(TEST_NONCE);
                 let plaintext = cipher
-                    .decrypt(nonce, encrypted_master_key.as_slice()).unwrap();
+                    .decrypt(nonce, encrypted_master_key.as_slice())
+                    .unwrap();
                 Ok(MasterKey::new(&plaintext))
-            },
+            }
             _ => Err(cloud::Error::Other(Box::new(io::Error::new(
                 io::ErrorKind::Other,
                 format!("unsupported vendor: {}", self.vendor),
-            ))))
+            )))),
         }
     }
 }
 
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::RwLock,
+};
+
+// Import the Message trait for merge_from_bytes
+use protobuf::Message;
 use tokio::runtime::Runtime;
-use std::hash::Hash;
-use std::collections::HashMap;
-use std::hash::DefaultHasher;
-use std::hash::Hasher;
-use std::sync::RwLock;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct MasterKeyCacheKey {
-    keyspace_id: u32,
-    cmek_id_hash: u64,
+    cmek_id: Vec<u8>,
     encrypted_master_key: Vec<u8>,
 }
 
-fn hash_str(s: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    s.hash(&mut hasher);
-    hasher.finish()
+fn short_backtrace() -> String {
+    let bt = Backtrace::force_capture();
+    bt.to_string()
+        .lines()
+        .filter(|l| !l.contains("std::") && !l.contains("core::") && !l.contains("alloc::") && !l.contains("libunwind.rs") && !l.contains("backtrace"))
+        .take(20) // limit to top frames
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub struct EncryptionKeyManager {
-    master_key_cache: RwLock<HashMap<MasterKeyCacheKey, Arc<MasterKey>>>,
+    master_key_cache: DashMap<MasterKeyCacheKey, Arc<Mutex<Option<Arc<MasterKey>>>>>,
 }
 
 impl EncryptionKeyManager {
     pub fn new() -> Self {
         Self {
-            master_key_cache: RwLock::new(HashMap::new()),
+            master_key_cache: DashMap::new(),
         }
+    }
+
+    pub fn current_data_key_from_encryption_meta_bytes(
+        &self,
+        encryption_meta_bytes: &[u8],
+        rt: &Runtime,
+    ) -> Option<EncryptionKey> {
+        let mut m = kvenginepb::EncryptionMeta::default();
+        m.merge_from_bytes(encryption_meta_bytes).unwrap();
+
+        let master_key = m.master_key.unwrap();
+        let epoch = m.current.unwrap();
+        let data_key = m.data_keys.get(&epoch.data_key_id).unwrap();
+        let k = EncodedDataKey {
+            keyspace_id: m.keyspace_id,
+            file_id: epoch.file_id,
+            kms_vendor: master_key.vendor,
+            kms_region: if master_key.region.is_empty() {
+                None
+            } else {
+                Some(master_key.region)
+            },
+            kms_endpoint: if master_key.endpoint.is_empty() {
+                None
+            } else {
+                Some(master_key.endpoint)
+            },
+            cmek_id: master_key.cmek_id,
+            encrypted_master_key: master_key.ciphertext,
+            encrypted_data_key: data_key.ciphertext.clone(),
+        };
+
+        let master_key = self.get_or_decrypt_master_key(&k, rt).unwrap();
+        master_key
+            .decrypt_encryption_key(&k.encrypted_data_key)
+            .ok()
     }
 
     pub fn get_or_decrypt_master_key(
@@ -577,31 +626,37 @@ impl EncryptionKeyManager {
         rt: &Runtime,
     ) -> Result<Arc<MasterKey>, String> {
         let cache_key = MasterKeyCacheKey {
-            keyspace_id: encoded.keyspace_id,
-            cmek_id_hash: hash_str(&encoded.cmek_id),
+            cmek_id: encoded.cmek_id.clone().into_bytes(),
             encrypted_master_key: encoded.encrypted_master_key.clone(),
         };
 
-        if let Some(k) = self.master_key_cache.read().unwrap().get(&cache_key) {
-            println!("[CMEK] hit cache for master key");
-            return Ok(k.clone());
+        let entry = self
+            .master_key_cache
+            .entry(cache_key)
+            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .clone();
+
+        let mut guard = entry.lock().unwrap();
+        if let Some(master_key) = &*guard {
+            return Ok(master_key.clone());
         }
 
+        let bt = short_backtrace();
+        info!("[CMEK] cache miss, {}", bt);
         let cmek = CmekInfo {
             key_id: encoded.cmek_id.clone(),
             vendor: encoded.kms_vendor.clone(),
             region: encoded.kms_region.clone(),
             endpoint: encoded.kms_endpoint.clone(),
         };
-
-        let encrypted_master_key = cloud::EncryptedKey::new(encoded.encrypted_master_key.clone()).unwrap();
+        let encrypted_master_key =
+            cloud::EncryptedKey::new(encoded.encrypted_master_key.clone()).unwrap();
         let master_key = rt
             .block_on(cmek.decrypt_master_key(&encrypted_master_key))
             .map_err(|e| format!("failed to decrypt master key: {}", e))?;
-        println!("[CMEK] decrypted master key {:?}", master_key.export());
-        let arc = Arc::new(master_key);
-        self.master_key_cache.write().unwrap().insert(cache_key, arc.clone());
-        Ok(arc)
+        let arc_key = Arc::new(master_key);
+        *guard = Some(arc_key.clone());
+        Ok(arc_key)
     }
 }
 

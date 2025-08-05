@@ -359,7 +359,7 @@ fn start_server(
         ia_ctx,
         read_columnar: config.read_columnar,
         write_sst_manager: WriteSstManager::new(pd.clone(), write_sst_limiter),
-        encryption_key_manager, 
+        encryption_key_manager,
     });
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);

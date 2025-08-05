@@ -13,7 +13,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::{Buf, BufMut};
-use cloud_encryption::{EncryptionKey, EncodedDataKey};
+use cloud_encryption::{EncodedDataKey, EncryptionKey};
 use futures::executor::block_on;
 use futures_util::compat::Future01CompatExt;
 use kvenginepb::EncryptionMeta;
@@ -31,7 +31,7 @@ use tikv_util::{
 };
 
 use crate::{
-    store::{ProposalContext, StoreMsg, SPLIT_FLAG_ENCRYPTION_KEYS_CMEK},
+    store::{ProposalContext, StoreMsg, SPLIT_FLAG_ENCRYPTION_METAS},
     Error, RaftRouter, Result,
 };
 
@@ -325,11 +325,11 @@ pub fn region_has_peer(region: &metapb::Region, peer_id: u64) -> bool {
     region.get_peers().iter().any(|p| p.id == peer_id)
 }
 
-pub(crate) fn encode_split_flag_encryption_keys(encryption_keys: Vec<EncryptionMeta>) -> Vec<u8> {
+pub(crate) fn encode_split_flag_encryption_metas(encryption_metas: Vec<EncryptionMeta>) -> Vec<u8> {
     let mut buf = vec![];
-    buf.put_u64(SPLIT_FLAG_ENCRYPTION_KEYS_CMEK);
-    buf.put_u32(encryption_keys.len() as u32);
-    for k in encryption_keys {
+    buf.put_u64(SPLIT_FLAG_ENCRYPTION_METAS);
+    buf.put_u32(encryption_metas.len() as u32);
+    for k in encryption_metas {
         let encoded = k.write_to_bytes().unwrap();
         buf.put_u32(encoded.len() as u32);
         buf.extend_from_slice(&encoded);
@@ -337,20 +337,21 @@ pub(crate) fn encode_split_flag_encryption_keys(encryption_keys: Vec<EncryptionM
     buf
 }
 
-pub(crate) fn decode_split_flag_encryption_keys(mut buf: &[u8]) -> HashMap<u32, EncodedDataKey> {
-    let mut keyspace_encryption_keys = HashMap::new();
+pub(crate) fn decode_split_flag_encryption_metas(mut buf: &[u8]) -> HashMap<u32, EncryptionMeta> {
+    let mut keyspace_encryption_metas = HashMap::new();
     let flag = buf.get_u64();
-    assert_eq!(flag, SPLIT_FLAG_ENCRYPTION_KEYS_CMEK);
+    assert_eq!(flag, SPLIT_FLAG_ENCRYPTION_METAS);
     let mut num_keys = buf.get_u32();
     while num_keys > 0 {
         let key_len = buf.get_u32() as usize;
         let key_bytes = &buf[..key_len];
-        let key = EncodedDataKey::decode(key_bytes).unwrap();
-        keyspace_encryption_keys.insert(key.keyspace_id, key);
+        let mut m = EncryptionMeta::default();
+        m.merge_from_bytes(key_bytes).unwrap();
+        keyspace_encryption_metas.insert(m.keyspace_id, m);
         buf = &buf[key_len..];
         num_keys -= 1;
     }
-    keyspace_encryption_keys
+    keyspace_encryption_metas
 }
 
 pub struct PdIdAllocator {

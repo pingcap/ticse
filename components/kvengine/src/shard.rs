@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    backtrace::Backtrace,
     cmp,
     collections::{HashMap, HashSet},
     fmt,
@@ -17,6 +18,7 @@ use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
 use dashmap::DashMap;
 use kvenginepb::{self as pb, TxnFileRef};
+use protobuf::Message;
 use rand::Rng;
 use schema::schema::StorageClass;
 use slog_global::*;
@@ -142,6 +144,7 @@ pub const TXN_FILE_REF: &str = "_txn_file_ref";
 // during flush.
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
 pub const ENCRYPTION_KEY: &str = "_encryption";
+pub const ENCRYPTION_META_KEY: &str = "_encryption_meta";
 pub const STORAGE_CLASS_KEY: &str = "_storage_class";
 pub const INNER_KEY_OFFSET_UPDATE_SEQ_KEY: &str = "_iko_upd_seq";
 
@@ -211,15 +214,12 @@ impl Shard {
         encryption_key_manager: Arc<EncryptionKeyManager>,
         rt: &tokio::runtime::Runtime,
     ) -> Self {
-        let encryption_key = get_shard_property(ENCRYPTION_KEY, props)
-            .map(|v| {
-                if let Ok(k) = EncodedDataKey::decode(&v) {
-                    let master_key = encryption_key_manager.get_or_decrypt_master_key(&k, rt).unwrap();
-                    return master_key.decrypt_encryption_key(&k.encrypted_data_key).unwrap();
-                }
-                master_key.decrypt_encryption_key(&v).unwrap()
-            });
-               
+        let encryption_key = get_shard_property(ENCRYPTION_KEY, props).map(|v| {
+            info!("[CMEK] Shard::new, get_data_key");
+            encryption_key_manager
+                .current_data_key_from_encryption_meta_bytes(&v, rt)
+                .unwrap()
+        });
 
         let limiter = RegionLimiter::new((&opt.flow_control).into());
         let shard = Self {
@@ -390,21 +390,13 @@ impl Shard {
             if !ignore_lock {
                 lock_txn_file_refs = collect_snap_lock_txn_file_refs(snap);
             }
-            box_try!(
-                get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-                    .map(|v| {
-                        if let Ok(k) = EncodedDataKey::decode(&v) {
-                            let master_key = ctx
-                                .encryption_key_manager
-                                .get_or_decrypt_master_key(&k, ctx.dfs.get_runtime())
-                                .unwrap();
-                            master_key.decrypt_encryption_key(&k.encrypted_data_key)
-                        } else {
-                            ctx.master_key.decrypt_encryption_key(&v)
-                        }
-                    } )
-                    .transpose()
-            )
+
+            get_shard_property(ENCRYPTION_KEY, snap.get_properties()).map(|v| {
+                info!("[CMEK] Shard::from_change_set, get_data_key");
+                ctx.encryption_key_manager
+                    .current_data_key_from_encryption_meta_bytes(&v, ctx.dfs.get_runtime())
+                    .unwrap()
+            })
         } else {
             None
         };
@@ -488,7 +480,14 @@ impl Shard {
         let mut opts = Options::default();
         opts.read_columnar = ctx.read_columnar;
 
-        let mut shard = Shard::new_for_ingest(0, &cs, Arc::new(opts), &ctx.master_key, ctx.encryption_key_manager.clone(), runtime);
+        let mut shard = Shard::new_for_ingest(
+            0,
+            &cs,
+            Arc::new(opts),
+            &ctx.master_key,
+            ctx.encryption_key_manager.clone(),
+            runtime,
+        );
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_mem_tbls(mem_tbls);
         create_snapshot_tables(
