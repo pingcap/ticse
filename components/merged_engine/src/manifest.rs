@@ -265,11 +265,10 @@ mod tests {
     fn make_entries(entry_indexes: &[u64]) -> HashMap<u64, RaftLogOp> {
         let mut m: HashMap<u64, RaftLogOp> = Default::default();
         for &index in entry_indexes {
-            let op = RaftLogOp {
+            m.entry(index).or_insert_with(|| RaftLogOp {
                 index,
                 ..Default::default()
-            };
-            m.entry(index).or_insert_with(|| op.into());
+            });
         }
         m
     }
