@@ -619,7 +619,8 @@ fn test_mmap_segment_async() {
     runtime.block_on(async move {
         let file_id = 12345u64;
         let file_type = FileType::Sst;
-        let (file_data, _, table_meta_off) = make_sstable(file_id, BLOCK_SIZE, 10, 7, 5, false);
+        let (file_data, user_data, table_meta_off) =
+            make_sstable(file_id, BLOCK_SIZE, 10, 7, 5, false);
 
         s3fs.put_object(
             s3fs.file_key(file_id, file_type),
@@ -668,13 +669,27 @@ fn test_mmap_segment_async() {
 
         // case 2: mmap segment
         let start_offset = 0u64;
-        let length = 64u64; // 一个段的大小
+        let length = 64u64;
         let result = ia_file.mmap_segment_async(start_offset, length).await;
 
         match result {
             Ok(mmap_data) => {
-                // the result should not be empty
-                assert!(!mmap_data.is_empty(), "mmap data should not be null");
+                // Verify the result is not empty
+                assert!(!mmap_data.is_empty(), "mmap data should not be empty");
+
+                // Verify the length matches what we requested
+                assert_eq!(
+                    mmap_data.len(),
+                    length as usize,
+                    "mmap data length should match requested length"
+                );
+
+                // Verify the data is correct
+                let data = &mmap_data[..length as usize];
+                assert_eq!(
+                    data,
+                    &user_data[start_offset as usize..(start_offset + length) as usize]
+                );
             }
             Err(e) => {
                 panic!("mmap_segment_async failed with: {}", e);
@@ -688,8 +703,19 @@ fn test_mmap_segment_async() {
             let result = ia_file.mmap_segment_async(offset, len).await;
             match result {
                 Ok(mmap_data) => {
-                    // the result should not be empty
-                    assert!(!mmap_data.is_empty(), "mmap data should not be null");
+                    // Verify the result is not empty
+                    assert!(!mmap_data.is_empty(), "mmap data should not be empty");
+
+                    // Verify the length matches what we requested
+                    assert_eq!(
+                        mmap_data.len(),
+                        len as usize,
+                        "mmap data length should match requested length"
+                    );
+
+                    // Verify the data is correct
+                    let data = &mmap_data[..len as usize];
+                    assert_eq!(data, &user_data[offset as usize..(offset + len) as usize]);
                 }
                 Err(e) => panic!("mmap_segment_async({}, {}) failed: {}", offset, len, e),
             }
