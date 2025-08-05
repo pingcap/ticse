@@ -235,9 +235,7 @@ mod tests {
 
     #[test]
     fn test_manifest() -> Result<()> {
-        let dir = tempfile::Builder::new()
-            .prefix("manifest_test")
-            .tempdir()?;
+        let dir = tempfile::Builder::new().prefix("manifest_test").tempdir()?;
 
         let region_entry_indexes = vec![
             (1, vec![10, 11, 11]),
