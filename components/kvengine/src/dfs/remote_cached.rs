@@ -12,6 +12,7 @@ use txn_types::TimeStamp;
 use crate::dfs::{Dfs, Options};
 
 pub const DFS_REMOTE_CACHE_ADDR_HEADER: &str = "x-dfs-remote-cache-addr";
+const READ_REMOTE_CACHE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct RemoteCachedDfs {
     inner: Arc<dyn Dfs>,
@@ -53,7 +54,7 @@ impl RemoteCachedDfs {
 
     async fn try_read_remote_cache(&self, file_id: u64, opts: Options) -> Option<Bytes> {
         if self.cache_expired(file_id) {
-            info!("cache expired");
+            debug!("cache expired"; "file_id" => file_id);
             return None;
         }
         let end_off = opts
@@ -65,9 +66,9 @@ impl RemoteCachedDfs {
             self.scheme, &self.remote_cache_addr, file_id, opts.file_type, opts.start_off, end_off
         ))
         .unwrap();
-        let res = tokio::time::timeout(Duration::from_secs(10), self.http_client.get(uri)).await;
+        let res = tokio::time::timeout(READ_REMOTE_CACHE_TIMEOUT, self.http_client.get(uri)).await;
         if res.is_err() {
-            warn!("read from cache timeout");
+            warn!("read from cache timeout"; "file_id" => file_id);
             return None;
         }
         let resp_res = res.unwrap();
@@ -86,7 +87,16 @@ impl RemoteCachedDfs {
             );
             return None;
         }
-        let body_res = hyper::body::to_bytes(resp.into_body()).await;
+        let res = tokio::time::timeout(
+            READ_REMOTE_CACHE_TIMEOUT,
+            hyper::body::to_bytes(resp.into_body()),
+        )
+        .await;
+        if res.is_err() {
+            warn!("read body from cache timeout"; "file_id" => file_id);
+            return None;
+        }
+        let body_res = res.unwrap();
         if body_res.is_err() {
             warn!("read cache body failed";
                 "file_id" => file_id,
