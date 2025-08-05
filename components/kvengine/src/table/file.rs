@@ -81,7 +81,8 @@ pub trait File: std::any::Any + Sync + Send {
         unimplemented!()
     }
 
-    // `mmap_segment_async` mmaps a segment of the file.
+    // `mmap_segment_async` mmaps a segment of a remote file. Local file is
+    // currently not supported because mmap must be aligned by OS Page.
     async fn mmap_segment_async(
         &self,
         _start_offset: u64,
