@@ -336,6 +336,12 @@ fn start_server(
     } else {
         None
     };
+    // TODO: meta file cache
+    let http_client = Arc::new(
+        security_mgr
+            .http_client(hyper::Client::builder())
+            .expect("create http client failed"),
+    );
     let ctx = Arc::new(server::Context {
         cluster_id,
         block_size,
@@ -360,6 +366,8 @@ fn start_server(
         ia_ctx,
         read_columnar: config.read_columnar,
         write_sst_manager: WriteSstManager::new(pd.clone(), write_sst_limiter),
+        http_client,
+        remote_cache_ttl: config.cop_remote_dfs_cache_ttl.0,
     });
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
@@ -777,6 +785,8 @@ pub struct Config {
     pub cop_block_cache_type: BlockCacheType,
     // Used to calculate block cache capacity of items. Should be the same as tikv-server.
     pub cop_block_size: ReadableSize,
+    // Used to determine if the file is expired on the remote dfs cache.
+    pub cop_remote_dfs_cache_ttl: ReadableDuration,
     pub report_wru: bool,
     pub enable_load_data_check_point: bool,
     pub checksum_type: ChecksumType,
@@ -835,6 +845,7 @@ impl Default for Config {
             cop_block_cache_size: ReadableSize::default(),
             cop_block_cache_type: BlockCacheType::Moka,
             cop_block_size: ReadableSize::kb(32),
+            cop_remote_dfs_cache_ttl: ReadableDuration::hours(1),
             worker_scaler: WorkerScalerConfig::default(),
             report_wru: false,
             enable_load_data_check_point: false,
