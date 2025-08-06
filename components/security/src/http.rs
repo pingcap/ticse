@@ -24,7 +24,7 @@ use rustls::{
     SignatureScheme,
 };
 use rustls_pemfile::Item;
-use tikv_util::{box_err, debug, error, time::Instant, warn, Either};
+use tikv_util::{box_err, debug, error, info, time::Instant, warn, Either};
 
 use crate::{SecurityConfig, SecurityManager};
 
@@ -142,7 +142,15 @@ impl ReloadWhenChanged {
 impl ResolvesServerCert for ReloadWhenChanged {
     fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<sign::CertifiedKey>> {
         self.resolve_impl()
-            .map_err(|e| warn!("fail to load certificates: {}", e))
+            .map(|certified_key| {
+                // TODO(iosmanthus): remove this debug log after we check the reload process
+                info!(
+                    "http server load certificate {:?}",
+                    hex::encode(&certified_key.cert[0])
+                );
+                certified_key
+            })
+            .map_err(|e| warn!("http server fail to load certificates: {}", e))
             .ok()
     }
 }
@@ -153,7 +161,17 @@ impl ResolvesClientCert for ReloadWhenChanged {
         _acceptable_issuers: &[&[u8]],
         _sigschemes: &[SignatureScheme],
     ) -> Option<Arc<sign::CertifiedKey>> {
-        self.resolve_impl().ok()
+        self.resolve_impl()
+            .map(|certified_key| {
+                // TODO(iosmanthus): remove this debug log after we check the reload process
+                info!(
+                    "http client load certificate {:?}",
+                    hex::encode(&certified_key.cert[0])
+                );
+                certified_key
+            })
+            .map_err(|e| warn!("http client fail to load certificates: {}", e))
+            .ok()
     }
 
     fn has_certs(&self) -> bool {
