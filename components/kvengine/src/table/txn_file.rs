@@ -1458,10 +1458,11 @@ impl TxnChunkBuilder {
             &self.check_constraint_blocks.marshall(),
         );
         if let Some(encryption_key) = &self.encryption_key {
+            let current_ver: u32 = 0;
             Self::add_property(
                 buf,
                 TXN_FILE_PROP_ENCRYPTION_VER.as_bytes(),
-                &encryption_key.current_ver.to_le_bytes(),
+                &current_ver.to_le_bytes(),
             )
         }
         let checksum = self.checksum_type.checksum(buf);

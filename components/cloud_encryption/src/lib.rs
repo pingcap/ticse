@@ -24,8 +24,11 @@ use tikv_util::info;
 type Hmac256 = Hmac<sha2::Sha256>;
 use kvproto::encryptionpb::MasterKeyKms;
 
-const KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR: u8 = 1;
-const KEY_EXPORTED_SIZE: usize = 1 + 4 + 64;
+const KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V1: u8 = 1;
+const KEY_EXPORTED_SIZE_V1: usize = 1 + 4 + 64;
+
+const KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V2: u8 = 2;
+const KEY_EXPORTED_SIZE_V2: usize = 1 + 32;
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct KeyspaceEncryptionConfig {
@@ -36,97 +39,6 @@ pub struct KeyspaceEncryptionConfig {
     pub endpoint: Option<String>,
 }
 
-// pub struct DataKey {
-//     pub core: Arc<DataKeyCore>,
-// }
-
-// impl std::fmt::Debug for DataKey {
-//     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-//         f.debug_struct("data_key")
-//             .field(
-//                 "export",
-//                 &self.export().iter().fold(String::new(), |mut acc, byte| {
-//                     acc.push_str(format!("{:02X}", byte).as_str());
-//                     acc
-//                 }),
-//             )
-//             .finish()
-//     }
-// }
-
-// pub struct DataKeyCore {
-//     pub cipher_text: Vec<u8>,
-//     pub plain_text: Vec<u8>,
-// }
-
-// impl DataKey {
-//     pub fn new(cipher_text: Vec<u8>, plain_text: Vec<u8>) -> Self {
-//         Self {
-//             core: Arc::new(DataKeyCore {
-//                 cipher_text,
-//                 plain_text,
-//             }),
-//         }
-//     }
-// }
-
-// impl Deref for DataKey {
-//     type Target = DataKeyCore;
-//     fn deref(&self) -> &Self::Target {
-//         &self.core
-//     }
-// }
-
-// impl DataKeyCore {
-//     pub fn encrypt(&self, data: &[u8], iv_high: u64, iv_low: u32, buf: &mut
-// Vec<u8>) {         let mut iv = [0u8; 16];
-//         iv[0..8].copy_from_slice(&iv_high.to_be_bytes());
-//         iv[8..12].copy_from_slice(&iv_low.to_be_bytes());
-//         let cipher = Cipher::aes_256_ctr();
-//         let mut crypter =
-//             Crypter::new(cipher, Mode::Encrypt, &self.plain_text,
-// Some(&iv)).unwrap();         let origin_len = buf.len();
-//         let additional_len = data.len() + cipher.block_size();
-//         buf.resize(origin_len + additional_len, 0);
-//         let dst = &mut buf[origin_len..];
-//         let count = crypter.update(data, dst).unwrap();
-//         let rest = crypter.finalize(&mut dst[count..]).unwrap();
-//         buf.truncate(origin_len + count + rest);
-//     }
-
-//     pub fn decrypt(
-//         &self,
-//         ciphertext: &[u8],
-//         iv_high: u64,
-//         iv_low: u32,
-//         buf: &mut Vec<u8>,
-//     ) {
-//         let mut iv = [0u8; 16];
-//         iv[0..8].copy_from_slice(&iv_high.to_be_bytes());
-//         iv[8..12].copy_from_slice(&iv_low.to_be_bytes());
-//         let cipher = Cipher::aes_256_ctr();
-//         let mut crypter = Crypter::new(cipher, Mode::Decrypt,
-// &self.plain_text, Some(&iv)).unwrap();         let origin_len = buf.len();
-//         let additional_len = ciphertext.len() + cipher.block_size();
-//         buf.resize(origin_len + additional_len, 0);
-//         let dst = &mut buf[origin_len..];
-//         let count = crypter.update(ciphertext, dst).unwrap();
-//         let rest = crypter.finalize(&mut dst[count..]).unwrap();
-//         buf.truncate(origin_len + count + rest);
-//     }
-
-//     pub fn export(&self) -> Vec<u8> {
-//         let mut data = Vec::with_capacity(KEY_EXPORTED_SIZE);
-//         data.extend_from_slice(&self.cipher_text);
-//         data
-//     }
-
-//     pub fn encryption_block_size(&self) -> usize {
-//         Cipher::aes_256_ctr().block_size()
-//     }
-// }
-
-// TODO: use `DataKey` instead.
 #[derive(Clone)]
 pub struct EncryptionKey {
     pub core: Arc<EncryptionKeyCore>,
@@ -147,21 +59,39 @@ impl std::fmt::Debug for EncryptionKey {
 }
 
 impl EncryptionKey {
+    // old API, old EncryptionKey data format, 64 bytes
     pub fn new(cipher_text: Vec<u8>, plain_text: Vec<u8>, current_ver: u32) -> Self {
-        let current_key = EncryptionKeyCore::new_current_key(&plain_text, current_ver);
+        assert!(current_ver == 0);
+        let plain_text = EncryptionKeyCore::transform_old_encryption_key(&plain_text, 0);
         Self {
             core: Arc::new(EncryptionKeyCore {
-                plain_text,
+                key_type: KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V1,
                 cipher_text,
-                current_ver,
-                current_key,
+                plain_text, // will be used for actual work.
             }),
         }
     }
 
-    pub fn set_version(&self, key_ver: u32) -> Self {
-        let core = Arc::new(self.core.set_version(key_ver));
-        EncryptionKey { core }
+    // new API, new EncryptionKey data format, 32 bytes
+    pub fn new_data_key(cipher_text: Vec<u8>, plain_text: Vec<u8>) -> Self {
+        Self {
+            core: Arc::new(EncryptionKeyCore {
+                key_type: KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V2,
+                cipher_text,
+                plain_text,
+            }),
+        }
+    }
+
+    // Unified API.
+    pub fn new_with_type(cipher_text: Vec<u8>, plain_text: Vec<u8>, key_type: u8) -> Self {
+        match key_type {
+            KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V1 => Self::new(cipher_text, plain_text, 0),
+            KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V2 => {
+                Self::new_data_key(cipher_text, plain_text)
+            }
+            _ => unimplemented!(),
+        }
     }
 }
 
@@ -173,10 +103,9 @@ impl Deref for EncryptionKey {
 }
 
 pub struct EncryptionKeyCore {
-    pub cipher_text: Vec<u8>,
-    pub plain_text: Vec<u8>,
-    pub current_key: Vec<u8>,
-    pub current_ver: u32,
+    pub key_type: u8,
+    pub cipher_text: Vec<u8>, // old -> 64 bytes, new -> 32 bytes
+    pub plain_text: Vec<u8>,  // old -> 64 bytes, new -> 32 bytes
 }
 
 impl EncryptionKeyCore {
@@ -185,8 +114,7 @@ impl EncryptionKeyCore {
         iv[0..8].copy_from_slice(&iv_high.to_be_bytes());
         iv[8..12].copy_from_slice(&iv_low.to_be_bytes());
         let cipher = Cipher::aes_256_ctr();
-        let mut crypter =
-            Crypter::new(cipher, Mode::Encrypt, &self.current_key, Some(&iv)).unwrap();
+        let mut crypter = Crypter::new(cipher, Mode::Encrypt, &self.plain_text, Some(&iv)).unwrap();
         let origin_len = buf.len();
         let additional_len = data.len() + cipher.block_size();
         buf.resize(origin_len + additional_len, 0);
@@ -207,17 +135,8 @@ impl EncryptionKeyCore {
         let mut iv = [0u8; 16];
         iv[0..8].copy_from_slice(&iv_high.to_be_bytes());
         iv[8..12].copy_from_slice(&iv_low.to_be_bytes());
-        let mut versioned_key_buf = [0u8; 32];
-        let versioned_key = if self.current_ver != key_ver {
-            let mut hmac = Hmac256::new_varkey(&self.plain_text).unwrap();
-            hmac.update(&key_ver.to_be_bytes());
-            versioned_key_buf[..].copy_from_slice(hmac.finalize().into_bytes().as_slice());
-            &versioned_key_buf[..]
-        } else {
-            &self.current_key
-        };
         let cipher = Cipher::aes_256_ctr();
-        let mut crypter = Crypter::new(cipher, Mode::Decrypt, versioned_key, Some(&iv)).unwrap();
+        let mut crypter = Crypter::new(cipher, Mode::Decrypt, &self.plain_text, Some(&iv)).unwrap();
         let origin_len = buf.len();
         let additional_len = ciphertext.len() + cipher.block_size();
         buf.resize(origin_len + additional_len, 0);
@@ -227,25 +146,27 @@ impl EncryptionKeyCore {
         buf.truncate(origin_len + count + rest);
     }
 
-    pub fn set_version(&self, key_ver: u32) -> Self {
-        let current_key = Self::new_current_key(&self.plain_text, key_ver);
-        Self {
-            plain_text: self.plain_text.clone(),
-            cipher_text: self.cipher_text.clone(),
-            current_ver: key_ver,
-            current_key,
+    pub fn export(&self) -> Vec<u8> {
+        match self.key_type {
+            KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V1 => {
+                let mut data = Vec::with_capacity(KEY_EXPORTED_SIZE_V1);
+                let current_ver: u32 = 0;
+                data.push(KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V1);
+                data.extend_from_slice(&current_ver.to_be_bytes());
+                data.extend_from_slice(&self.cipher_text);
+                data
+            }
+            KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V2 => {
+                let mut data = Vec::with_capacity(KEY_EXPORTED_SIZE_V2);
+                data.push(KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V2);
+                data.extend_from_slice(&self.cipher_text);
+                data
+            }
+            _ => unimplemented!(),
         }
     }
 
-    pub fn export(&self) -> Vec<u8> {
-        let mut data = Vec::with_capacity(KEY_EXPORTED_SIZE);
-        data.push(KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR);
-        data.extend_from_slice(&self.current_ver.to_be_bytes());
-        data.extend_from_slice(&self.cipher_text);
-        data
-    }
-
-    fn new_current_key(plain_text: &[u8], key_version: u32) -> Vec<u8> {
+    fn transform_old_encryption_key(plain_text: &[u8], key_version: u32) -> Vec<u8> {
         let mut hmac = Hmac256::new_varkey(plain_text).unwrap();
         hmac.update(&key_version.to_be_bytes());
         hmac.finalize().into_bytes().to_vec()
@@ -333,29 +254,47 @@ impl MasterKeyCore {
     // TODO: generate data key instead
     pub fn generate_encryption_key(&self) -> EncryptionKey {
         let mut rng = rand::thread_rng();
-        let mut plain_text = vec![0u8; 64];
+        let mut plain_text = vec![0u8; 32];
         rng.fill_bytes(&mut plain_text[..]);
 
         // TODO: support aes_256_gcm
         let cipher_text =
             symm::encrypt(Cipher::aes_256_ctr(), &self.master_key, None, &plain_text).unwrap();
-        EncryptionKey::new(cipher_text, plain_text, 0)
+        EncryptionKey::new_with_type(
+            cipher_text,
+            plain_text,
+            KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V2,
+        )
     }
 
     // TODO: generate data key instead
     pub fn decrypt_encryption_key(&self, mut exported: &[u8]) -> Result<EncryptionKey, String> {
-        if exported.len() != KEY_EXPORTED_SIZE {
+        if exported.len() == 0 {
             return Err(format!("invalid exported key len {}", exported.len()));
         }
         let key_type = exported.get_u8();
-        if key_type != KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR {
-            return Err(format!("invalid exported key type {}", exported[0]));
+        match key_type {
+            KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V1 => {
+                let key_ver = exported.get_u32();
+                let cipher_text = exported.to_vec();
+                let plain_text =
+                    symm::decrypt(Cipher::aes_256_ctr(), &self.master_key, None, &cipher_text)
+                        .unwrap();
+                Ok(EncryptionKey::new(cipher_text, plain_text, key_ver))
+            }
+            KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V2 => {
+                let cipher_text = exported.to_vec();
+                let plain_text =
+                    symm::decrypt(Cipher::aes_256_ctr(), &self.master_key, None, &cipher_text)
+                        .unwrap();
+                Ok(EncryptionKey::new_with_type(
+                    cipher_text,
+                    plain_text,
+                    KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V2,
+                ))
+            }
+            _ => Err(format!("invalid exported key type {}", exported[0])),
         }
-        let key_ver = exported.get_u32();
-        let cipher_text = exported.to_vec();
-        let plain_text =
-            symm::decrypt(Cipher::aes_256_ctr(), &self.master_key, None, &cipher_text).unwrap();
-        Ok(EncryptionKey::new(cipher_text, plain_text, key_ver))
     }
 
     pub fn export(&self) -> ExportedMasterKey {
@@ -642,7 +581,10 @@ impl EncryptionKeyManager {
         }
 
         let bt = short_backtrace();
-        info!("[CMEK] cache miss, {}", bt);
+        info!(
+            "[CMEK] cache miss for keyspace {}, {}",
+            encoded.keyspace_id, bt
+        );
         let cmek = CmekInfo {
             key_id: encoded.cmek_id.clone(),
             vendor: encoded.kms_vendor.clone(),

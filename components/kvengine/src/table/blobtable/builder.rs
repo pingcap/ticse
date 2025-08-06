@@ -331,10 +331,11 @@ impl BlobTableBuilder {
         BlobTableBuilder::add_property(&mut buf, PROP_KEY_SMALLEST.as_bytes(), &self.smallest_key);
         BlobTableBuilder::add_property(&mut buf, PROP_KEY_BIGGEST.as_bytes(), &self.biggest_key);
         if let Some(encryption_key) = &self.encryption_key {
+            let current_ver: u32 = 0;
             BlobTableBuilder::add_property(
                 &mut buf,
                 PROP_KEY_ENCRYPTION_VER.as_bytes(),
-                &encryption_key.current_ver.to_le_bytes(),
+                &current_ver.to_le_bytes(),
             )
         }
 
