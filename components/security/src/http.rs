@@ -7,9 +7,9 @@ use std::{
     fs, io, iter,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use bstr::ByteSlice;
@@ -17,11 +17,16 @@ use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use hyper::{client::HttpConnector, server::conn::AddrIncoming, Body, Uri};
 use hyper_rustls::{HttpsConnector, TlsAcceptor};
-use rustls::server::AllowAnyAnonymousOrAuthenticatedClient;
+use rustls::{
+    client::ResolvesClientCert,
+    server::{AllowAnyAnonymousOrAuthenticatedClient, ClientHello, ResolvesServerCert},
+    sign::{self, any_supported_type, CertifiedKey},
+    SignatureScheme,
+};
 use rustls_pemfile::Item;
 use tikv_util::{box_err, debug, error, time::Instant, Either};
 
-use crate::SecurityManager;
+use crate::{SecurityConfig, SecurityManager};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -61,13 +66,13 @@ impl SecurityManager {
 
     fn tls_acceptor(&self, incoming: AddrIncoming) -> Result<TlsAcceptor> {
         let ca = load_root_store(&self.cfg.ca_path)?;
-        let cert = load_certs(&self.cfg.cert_path)?;
-        let key = load_key(&self.cfg.key_path)?;
+        let cert_resolver = ReloadWhenChanged::new(self.cfg.clone())?;
 
         let tls_config = rustls::ServerConfig::builder()
             .with_safe_defaults()
             .with_client_cert_verifier(AllowAnyAnonymousOrAuthenticatedClient::new(ca).boxed())
-            .with_single_cert(cert, key)?;
+            .with_cert_resolver(Arc::new(cert_resolver));
+
         let acceptor = TlsAcceptor::builder()
             .with_tls_config(tls_config)
             .with_alpn_protocols(vec![b"http/1.1".to_vec(), b"h2".to_vec()])
@@ -81,12 +86,11 @@ impl SecurityManager {
             Ok(HttpClient::Http(hyper::Client::new()))
         } else {
             let ca = load_root_store(&self.cfg.ca_path)?;
-            let cert = load_certs(&self.cfg.cert_path)?;
-            let key = load_key(&self.cfg.key_path)?;
+            let cert_resolver = ReloadWhenChanged::new(self.cfg.clone())?;
             let tls_config = rustls::ClientConfig::builder()
                 .with_safe_defaults()
                 .with_root_certificates(ca)
-                .with_client_auth_cert(cert, key)?;
+                .with_client_cert_resolver(Arc::new(cert_resolver));
 
             let connector = hyper_rustls::HttpsConnectorBuilder::new()
                 .with_tls_config(tls_config)
@@ -95,6 +99,69 @@ impl SecurityManager {
                 .build();
             Ok(HttpClient::Https(client_builder.build(connector)))
         }
+    }
+}
+
+struct ReloadWhenChanged {
+    cfg: Arc<SecurityConfig>,
+    latest: Arc<Mutex<CertState>>,
+}
+
+struct CertState {
+    key: Arc<CertifiedKey>,
+    ts: Option<SystemTime>,
+}
+
+impl ReloadWhenChanged {
+    fn new(
+        cfg: Arc<SecurityConfig>,
+    ) -> std::result::Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        let cert = load_certs(&cfg.cert_path)?;
+        let key = load_key(&cfg.key_path)?;
+        let certified_key = Arc::new(CertifiedKey::new(cert, any_supported_type(&key)?));
+
+        Ok(Self {
+            cfg,
+            latest: Arc::new(Mutex::new(CertState {
+                ts: None,
+                key: certified_key,
+            })),
+        })
+    }
+
+    fn resolve_impl(
+        &self,
+    ) -> std::result::Result<Arc<sign::CertifiedKey>, Box<dyn std::error::Error + '_>> {
+        let mut latest = self.latest.lock()?;
+        if self.cfg.is_modified(&mut latest.ts)? {
+            let cert = load_certs(&self.cfg.cert_path)?;
+            let key = load_key(&self.cfg.key_path)?;
+            let certified_key = Arc::new(CertifiedKey::new(cert, any_supported_type(&key)?));
+            latest.key = certified_key.clone();
+            Ok(certified_key)
+        } else {
+            Ok(latest.key.clone())
+        }
+    }
+}
+
+impl ResolvesServerCert for ReloadWhenChanged {
+    fn resolve(&self, _: ClientHello) -> Option<Arc<sign::CertifiedKey>> {
+        self.resolve_impl().ok()
+    }
+}
+
+impl ResolvesClientCert for ReloadWhenChanged {
+    fn resolve(
+        &self,
+        _acceptable_issuers: &[&[u8]],
+        _sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<sign::CertifiedKey>> {
+        self.resolve_impl().ok()
+    }
+
+    fn has_certs(&self) -> bool {
+        true
     }
 }
 
