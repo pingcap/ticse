@@ -123,21 +123,26 @@ impl RegionProgress {
         }
     }
 
-    pub fn upsert_entry<F>(&mut self, log_index: u64, term: u64, or_insert: F)
+    pub fn upsert_entry<F>(&mut self, log_index: u64, term: u32, or_insert: F)
     where
         F: FnOnce() -> RaftLogOpWithCounter,
     {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+
         if let Some(existing_op) = self.entries.get_mut(&log_index) {
             debug_assert_eq!(log_index, existing_op.index);
-            if existing_op.term > term as u32 {
-                return;
-            } else if existing_op.term == term as u32 {
-                existing_op.inc_counter();
-                if existing_op.counter() >= QUORUM_SIZE && existing_op.index > self.commit_index {
-                    self.commit_index = existing_op.index;
-                    debug!("upsert_entry: advance commit index: {}", self.commit_index; "region" => self.region_id);
+            match existing_op.term.cmp(&term) {
+                Greater => return,
+                Equal => {
+                    existing_op.inc_counter();
+                    if existing_op.counter() >= QUORUM_SIZE && existing_op.index > self.commit_index
+                    {
+                        self.commit_index = existing_op.index;
+                        debug!("upsert_entry: advance commit index: {}", self.commit_index; "region" => self.region_id);
+                    }
+                    return;
                 }
-                return;
+                Less => {}
             }
         }
         self.entries.insert(log_index, or_insert());
@@ -398,8 +403,9 @@ impl MergedEngine {
                     }
                     for entry in entry_buf.iter() {
                         debug!("recover from backup: insert log index {}", entry.index; "region" => region_id);
-                        region_progress
-                            .upsert_entry(entry.index, entry.term, || RaftLogOp::new(entry).into());
+                        region_progress.upsert_entry(entry.index, entry.term as u32, || {
+                            RaftLogOp::new(entry).into()
+                        });
                     }
                 }
                 // Committed entries will be replayed right away during the recovery process
@@ -691,7 +697,7 @@ impl MergedEngine {
                 origin_wb.read_peer_logs(peer_id, |logs| {
                     for log_op in logs {
                         debug!("update_wal: insert log index {}", log_op.index; "region" => region_id);
-                        progress.upsert_entry(log_op.index, log_op.term as u64, ||log_op.clone().into());
+                        progress.upsert_entry(log_op.index, log_op.term, ||log_op.clone().into());
                     }
                 });
                 self.updated_regions.insert(region_id);
