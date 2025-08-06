@@ -257,10 +257,10 @@ impl S3Fifo {
             queue_item.access(self.freq_update_interval);
             pos
         } else if insert_main || small_queue_cap == 0 || self.is_in_ghost(ident) {
-            self.insert_main(ident);
+            self.insert_main(*ident);
             QueueItemPos::Main
         } else {
-            self.insert_small(ident);
+            self.insert_small(*ident);
             QueueItemPos::Small
         };
         Ok(pos)
@@ -292,9 +292,9 @@ impl S3Fifo {
 
             if queue_item.freq() > 1 {
                 // Item meta is cleared when move to main queue.
-                self.insert_main(tail.clone());
+                self.insert_main(tail);
             } else {
-                self.insert_ghost(tail.clone());
+                self.insert_ghost(tail);
                 self.evict_item(tail);
             };
         }

@@ -427,7 +427,7 @@ impl IaManagerCore {
         };
 
         if res.is_some() {
-            self.fifo.read(ident, false)?;
+            self.fifo.read(*ident, false)?;
         }
         Ok(res)
     }

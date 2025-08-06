@@ -213,7 +213,7 @@ impl LocalSegmentMap {
     #[cfg(any(test, feature = "testexport"))]
     pub(crate) fn get_all(&self) -> Vec<(FileSegmentIdent, FileSegmentData)> {
         let core = self.core.pin();
-        core.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        core.iter().map(|(k, v)| (*k, v.clone())).collect()
     }
 }
 
