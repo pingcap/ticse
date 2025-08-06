@@ -22,7 +22,7 @@ use crate::{
     dfs::FileType,
     ia::{
         manager::{IaManager, ReadAt},
-        types::{FileSegmentIdent, TABLE_META_LOCAL_FILE_SUFFIX},
+        types::{FileSegmentIdent, FileSegmentPosition, TABLE_META_LOCAL_FILE_SUFFIX},
     },
     metrics::ENGINE_IA_SYNC_READ_COUNTER,
     new_columnar_filename, new_sst_filename, new_vector_index_filename,
@@ -345,6 +345,49 @@ impl IaFile {
     pub(crate) fn table_meta_file(&self) -> &Arc<dyn File> {
         &self.table_meta_file
     }
+
+    /// Mmaps part of a remote file.
+    ///
+    /// WARNING: The returned byte slice does not have any alignment guarantees
+    /// because we will actually read by segments. However If your requested
+    /// offset is properly aligned within a segment, then the returned slice
+    /// will be properly aligned.
+    ///
+    /// WARNING: As a IaFile, the returned bytes may either be in-memory or
+    /// on-disk. The returned bytes is always accessible. However it is not
+    /// wise to keep the returned bytes for a long time, because data may
+    /// be moved from memory into disk. If you keep the returned bytes,
+    /// then the memory is always pinned in memory, which may cause
+    /// OOM. Also, the data may be evicted on disk, but the disk space
+    /// will not be released while bytes are still kept.
+    /// For this reason, a `IaMmapSource` is additionally returned, so that
+    /// you can check whether the returned bytes shall be dropped to free
+    /// the underlying resource.
+    pub async fn mmap_range(&self, offset: u64, length: usize) -> Result<(Bytes, IaMmapSource)> {
+        let ident = self.align_to_segment(offset, offset + length as u64)?;
+        let segment_handle = self.mgr.get_segment_handle(ident, self.ftype).await?;
+
+        // The file here may be in-memory or on-disk. It will be never remote.
+        let segment_file = segment_handle.into_inner();
+        let mmap = segment_file.mmap2()?;
+
+        // This is unexpected, possibly caused by wrong segment offsets.
+        if offset < ident.start_off || offset + length as u64 > ident.end_off {
+            return Err(Error::IaMgr(format!(
+                "{} mmap segment: out of range: offset {}, length {}, ident {}",
+                self.id, offset, length, ident
+            )));
+        }
+
+        let offset_in_segment = (offset - ident.start_off) as usize;
+        let sliced = mmap.slice(offset_in_segment..(offset_in_segment + length));
+        let source = IaMmapSource {
+            ident,
+            mgr: self.mgr.clone(),
+            is_source_in_memory: segment_file.path().is_none(),
+        };
+        Ok((sliced, source))
+    }
 }
 
 #[async_trait]
@@ -429,6 +472,10 @@ impl File for IaFile {
         unimplemented!()
     }
 
+    fn mmap2(&self) -> Result<Bytes> {
+        unimplemented!()
+    }
+
     async fn mmap_async(&self) -> Result<MmapData> {
         let file_size = self.size();
         if file_size == 0 {
@@ -440,23 +487,6 @@ impl File for IaFile {
             file_id: self.id(),
             start_off: 0,
             end_off: self.table_meta_off,
-        };
-
-        let segment_handle = self.mgr.get_segment_handle(ident, self.ftype).await?;
-
-        let file = segment_handle.into_inner();
-        Ok(file.mmap()?.to_aligned())
-    }
-
-    async fn mmap_segment_async(&self, start_offset: u64, length: u64) -> Result<MmapData> {
-        if length == 0 {
-            return Err(Error::Other("segment length is 0".to_string()));
-        }
-
-        let ident = FileSegmentIdent {
-            file_id: self.id(),
-            start_off: start_offset,
-            end_off: start_offset + length,
         };
 
         let segment_handle = self.mgr.get_segment_handle(ident, self.ftype).await?;
@@ -503,6 +533,27 @@ impl File for IaFile {
 
     fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
         self
+    }
+}
+
+/// Used to indicate whether the underlying entity of mmapped bytes from IaFile
+/// are not valid any more. When the underlying entity is not valid, the mmapped
+/// bytes is still accessible, but is encouraged to be dropped in order to free
+/// memory or free file handle.
+#[derive(Clone)]
+pub struct IaMmapSource {
+    ident: FileSegmentIdent,
+    mgr: IaManager,
+    is_source_in_memory: bool,
+}
+
+impl IaMmapSource {
+    pub fn is_valid(&self) -> bool {
+        match self.mgr.segment_cached_position(&self.ident) {
+            FileSegmentPosition::InMem => self.is_source_in_memory,
+            FileSegmentPosition::InStore => !self.is_source_in_memory,
+            FileSegmentPosition::NotExist => false,
+        }
     }
 }
 
