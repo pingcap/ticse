@@ -15,6 +15,7 @@ cloud_encryption = { workspace = true }
 collections = { workspace = true }
 encryption = { workspace = true }
 grpcio = { workspace = true }
+hex = "0.4"
 http = "0.2.8"
 hyper = { version = "0.14", features = ["full"] }
 hyper-rustls = "0.24.1"
@@ -29,7 +30,6 @@ slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global
 thiserror = "1.0"
 tikv_util = { workspace = true }
 tokio = { version = "1", features = ["time"] }
-hex = "0.4"
 
 [dev-dependencies]
 tempfile = "3.0"
