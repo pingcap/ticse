@@ -107,8 +107,9 @@ struct ReloadWhenChanged {
     latest: Arc<Mutex<CertState>>,
 }
 
+#[derive(Default)]
 struct CertState {
-    key: Arc<CertifiedKey>,
+    key: Option<Arc<CertifiedKey>>,
     ts: Option<SystemTime>,
 }
 
@@ -116,16 +117,9 @@ impl ReloadWhenChanged {
     fn new(
         cfg: Arc<SecurityConfig>,
     ) -> std::result::Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-        let cert = load_certs(&cfg.cert_path)?;
-        let key = load_key(&cfg.key_path)?;
-        let certified_key = Arc::new(CertifiedKey::new(cert, any_supported_type(&key)?));
-
         Ok(Self {
             cfg,
-            latest: Arc::new(Mutex::new(CertState {
-                ts: None,
-                key: certified_key,
-            })),
+            latest: Arc::new(Mutex::new(CertState::default())),
         })
     }
 
@@ -137,10 +131,10 @@ impl ReloadWhenChanged {
             let cert = load_certs(&self.cfg.cert_path)?;
             let key = load_key(&self.cfg.key_path)?;
             let certified_key = Arc::new(CertifiedKey::new(cert, any_supported_type(&key)?));
-            latest.key = certified_key.clone();
+            latest.key = Some(certified_key.clone());
             Ok(certified_key)
         } else {
-            Ok(latest.key.clone())
+            Ok(latest.key.clone().unwrap())
         }
     }
 }
