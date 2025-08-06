@@ -55,6 +55,8 @@ pub struct CheckColumnarArgs {
     pub schemas_path: PathBuf,
 }
 
+// This command is used to check the pk column loss in columnar files.
+// See https://github.com/tidbcloud/cloud-storage-engine/pull/3210 for more details.
 pub(crate) fn execute_check_columnar(args: CheckColumnarArgs) {
     let config = CheckColumnarConfig::from_args(&args);
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
@@ -79,7 +81,6 @@ pub(crate) fn execute_check_columnar(args: CheckColumnarArgs) {
     );
 
     runtime.block_on(check_columnar(ctx, &schema_manager, security_mgr, &config));
-    // print result
 }
 
 async fn check_columnar(
@@ -343,8 +344,8 @@ async fn check_columnar_for_shard(
                     if col_data.is_empty() {
                         error!(
                             "check_failed pk col empty: handle: {}, version: {}, col_id: {}",
-                            log_wrappers::hex_encode_upper(&handle),
-                            log_wrappers::hex_encode_upper(&version),
+                            log_wrappers::hex_encode_upper(handle),
+                            log_wrappers::hex_encode_upper(version),
                             col.col_id()
                         );
                         // Check failed.
