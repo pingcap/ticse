@@ -228,9 +228,9 @@ impl MergedEngine {
             let (region_progresses, store_progresses) =
                 Self::recover_from_backup(&ctx, &backup_meta, &raft)?;
             manifest.store_progresses = store_progresses;
-            manifest.uncommitted_entries =
-                UncommittedEntries::from_region_progresses(&region_progresses);
-            manifest.persist()?;
+            // Note: manifest is not persisted here to avoid saving all entries. If
+            // replication worker restart before next loop, we will recover from backup
+            // again.
             region_progresses
         } else {
             Self::recover_from_merged_raft_engine(&raft, &manifest.uncommitted_entries)?

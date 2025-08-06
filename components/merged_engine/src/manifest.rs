@@ -12,7 +12,7 @@ use collections::{HashMap, HashMapExt};
 use protobuf::Message;
 use raft_proto::eraftpb;
 use rfengine::RaftLogOp;
-use tikv_util::box_err;
+use tikv_util::{box_err, info};
 
 use crate::{Error, RaftLogOpWithCounter, RegionProgress, Result, StoreProgress};
 
@@ -111,10 +111,14 @@ impl Manifest {
         let checksum = crc32fast::hash(&buf);
         buf.put_u32_le(checksum);
 
+        let file_len = buf.len();
+
         tmp_file.write_all_at(&buf, 0)?;
         tmp_file.sync_all()?;
         fs::rename(&tmp_path, &self.file_path)?;
         file_system::sync_dir(dir)?;
+
+        info!("manifest persist"; "file_len" => file_len);
         Ok(())
     }
 
