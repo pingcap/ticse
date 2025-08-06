@@ -24,7 +24,7 @@ use rustls::{
     SignatureScheme,
 };
 use rustls_pemfile::Item;
-use tikv_util::{box_err, debug, error, time::Instant, Either};
+use tikv_util::{box_err, debug, error, time::Instant, warn, Either};
 
 use crate::{SecurityConfig, SecurityManager};
 
@@ -71,7 +71,7 @@ impl SecurityManager {
         let tls_config = rustls::ServerConfig::builder()
             .with_safe_defaults()
             .with_client_cert_verifier(AllowAnyAnonymousOrAuthenticatedClient::new(ca).boxed())
-            .with_cert_resolver(Arc::new(cert_resolver));
+            .with_cert_resolver(cert_resolver);
 
         let acceptor = TlsAcceptor::builder()
             .with_tls_config(tls_config)
@@ -90,7 +90,7 @@ impl SecurityManager {
             let tls_config = rustls::ClientConfig::builder()
                 .with_safe_defaults()
                 .with_root_certificates(ca)
-                .with_client_cert_resolver(Arc::new(cert_resolver));
+                .with_client_cert_resolver(cert_resolver);
 
             let connector = hyper_rustls::HttpsConnectorBuilder::new()
                 .with_tls_config(tls_config)
@@ -104,7 +104,7 @@ impl SecurityManager {
 
 struct ReloadWhenChanged {
     cfg: Arc<SecurityConfig>,
-    latest: Arc<Mutex<CertState>>,
+    latest: Mutex<CertState>,
 }
 
 #[derive(Default)]
@@ -116,11 +116,11 @@ struct CertState {
 impl ReloadWhenChanged {
     fn new(
         cfg: Arc<SecurityConfig>,
-    ) -> std::result::Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-        Ok(Self {
+    ) -> std::result::Result<Arc<Self>, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Arc::new(Self {
             cfg,
-            latest: Arc::new(Mutex::new(CertState::default())),
-        })
+            latest: Mutex::new(CertState::default()),
+        }))
     }
 
     fn resolve_impl(
@@ -140,8 +140,10 @@ impl ReloadWhenChanged {
 }
 
 impl ResolvesServerCert for ReloadWhenChanged {
-    fn resolve(&self, _: ClientHello) -> Option<Arc<sign::CertifiedKey>> {
-        self.resolve_impl().ok()
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<sign::CertifiedKey>> {
+        self.resolve_impl()
+            .map_err(|e| warn!("fail to load certificates: {}", e))
+            .ok()
     }
 }
 
