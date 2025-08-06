@@ -150,12 +150,12 @@ impl File for IaAutoFile {
         unimplemented!()
     }
 
-    async fn mmap_async(&self) -> Result<MmapData> {
-        self.ia_file.mmap_async().await
+    fn mmap2(&self) -> Result<Bytes> {
+        unimplemented!()
     }
 
-    async fn mmap_segment_async(&self, start_offset: u64, length: u64) -> Result<MmapData> {
-        self.ia_file.mmap_segment_async(start_offset, length).await
+    async fn mmap_async(&self) -> Result<MmapData> {
+        self.ia_file.mmap_async().await
     }
 
     fn storage_class(&self) -> StorageClass {

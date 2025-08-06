@@ -75,19 +75,15 @@ pub trait File: std::any::Any + Sync + Send {
         self.read_at(buf, offset)
     }
 
+    /// Deprecated. Recommend to use mmap2 instead.
     fn mmap(&self) -> table::Result<MmapData>;
 
-    async fn mmap_async(&self) -> table::Result<MmapData> {
-        unimplemented!()
-    }
+    /// Create a memory-map of the whole file.
+    /// The memory-map is valid even if the file is dropped, closed or removed.
+    fn mmap2(&self) -> table::Result<Bytes>;
 
-    // `mmap_segment_async` mmaps a segment of a remote file. Local file is
-    // currently not supported because mmap must be aligned by OS Page.
-    async fn mmap_segment_async(
-        &self,
-        _start_offset: u64,
-        _length: u64,
-    ) -> table::Result<MmapData> {
+    /// TODO: Remove. We should provide this method on `IaFile` only.
+    async fn mmap_async(&self) -> table::Result<MmapData> {
         unimplemented!()
     }
 
@@ -248,6 +244,12 @@ impl File for LocalFile {
         Ok(MmapData::Local(mmap))
     }
 
+    fn mmap2(&self) -> table::Result<Bytes> {
+        let fd = self.get_file()?;
+        let mmap = unsafe { Mmap::map(&fd).table_ctx(self.id(), "local.mmap2")? };
+        Ok(Bytes::from_owner(mmap))
+    }
+
     fn storage_class(&self) -> StorageClass {
         StorageClass::Unspecified
     }
@@ -356,6 +358,10 @@ impl File for InMemFile {
 
     fn mmap(&self) -> table::Result<MmapData> {
         Ok(MmapData::InMem(self.data.clone()))
+    }
+
+    fn mmap2(&self) -> table::Result<Bytes> {
+        Ok(self.data.clone())
     }
 
     fn storage_class(&self) -> StorageClass {
