@@ -34,6 +34,6 @@ jobs:
         with:
           workflow: Bump TiKV version
           repo: tidbcloud/aws-shared-cd
-          ref: refs/heads/pingyu/bump-tikv-ack
+          ref: refs/heads/main
           token: ${{ secrets.GIT_ACTION_BOT }}
           inputs: '{ "commit_tikv": "${{ github.event.inputs.version }}", "env": "${{ github.event.inputs.deploy_env }}", "action_url": "${{github.server_url}}/${{ github.repository }}/actions/runs/${{ github.run_id }}", "author": "${{ github.actor }}" }'
