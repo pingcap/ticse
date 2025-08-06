@@ -564,12 +564,12 @@ pub mod test_util {
     };
 
     #[cfg(feature = "debug-trace-ia-segments")]
-    fn dump_segment_action_history(ident: &FileSegmentIdent) -> Vec<SegmentAction> {
+    fn dump_segment_action_history(ident: FileSegmentIdent) -> Vec<SegmentAction> {
         crate::ia::debug::dump_segment_action_history(ident)
     }
 
     #[cfg(not(feature = "debug-trace-ia-segments"))]
-    fn dump_segment_action_history(_ident: &FileSegmentIdent) -> &'static str {
+    fn dump_segment_action_history(_ident: FileSegmentIdent) -> &'static str {
         "(disabled)"
     }
 
@@ -586,7 +586,7 @@ pub mod test_util {
         let mut main_cached_size = 0;
         let mut mismatch_segments = vec![];
         for (ident, segment, queue_item) in segments {
-            let history = dump_segment_action_history(ident);
+            let history = dump_segment_action_history(*ident);
             debug!("verify_local_segments"; "ident" => ?ident, "segment" => ?segment,
                 "queue_item" => ?queue_item, "history" => ?history);
 

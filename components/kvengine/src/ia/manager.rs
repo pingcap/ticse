@@ -76,7 +76,7 @@ impl<'a> ReadAt<'a> {
         self.offset + self.buf.len() as u64
     }
 
-    fn read_from_segment_bytes(&mut self, ident: &FileSegmentIdent, seg_data: &Bytes) {
+    fn read_from_segment_bytes(&mut self, ident: FileSegmentIdent, seg_data: &Bytes) {
         let (start_off, end_off) = (self.start_off(), self.end_off());
         debug_assert!(
             start_off <= end_off && ident.start_off <= start_off && end_off <= ident.end_off
@@ -354,7 +354,7 @@ impl IaManagerCore {
             }
             debug!("read segment finished"; "ident" => %ident, "elapsed" => ?elapsed, "cache_hit" => cache_hit);
         };
-        if let Some(()) = self.read_segment_from_cache(&ident, read_at)? {
+        if let Some(()) = self.read_segment_from_cache(ident, read_at)? {
             on_finish(true);
             return Ok(());
         }
@@ -363,7 +363,7 @@ impl IaManagerCore {
             let _loading_guard = self.loading_segments.get_locked(ident).await;
 
             // Check cache again. Another thread may have filled the cache.
-            if let Some(()) = self.read_segment_from_cache(&ident, read_at)? {
+            if let Some(()) = self.read_segment_from_cache(ident, read_at)? {
                 on_finish(true);
                 // Not necessary to remove ident from `loading_segments`, as there must be
                 // another concurrent request read the segment from remote.
@@ -371,7 +371,7 @@ impl IaManagerCore {
             }
 
             let data = self
-                .read_segment_from_remote(&ident, ftype, keyspace_id, deadline, dfs)
+                .read_segment_from_remote(ident, ftype, keyspace_id, deadline, dfs)
                 .await?;
             self.segments
                 .set_segment_data(ident, FileSegmentData::InMem(data.clone()));
@@ -383,14 +383,14 @@ impl IaManagerCore {
 
         self.fifo.read(ident, false)?;
 
-        read_at.read_from_segment_bytes(&ident, &data);
+        read_at.read_from_segment_bytes(ident, &data);
         on_finish(false);
         Ok(())
     }
 
     async fn read_segment_from_remote(
         &self,
-        ident: &FileSegmentIdent,
+        ident: FileSegmentIdent,
         ftype: FileType,
         keyspace_id: Option<u32>,
         deadline: Option<Deadline>,
@@ -414,7 +414,7 @@ impl IaManagerCore {
 
     fn read_segment_from_cache(
         &self,
-        ident: &FileSegmentIdent,
+        ident: FileSegmentIdent,
         read_at: &mut ReadAt<'_>,
     ) -> Result<Option<()>> {
         let segment_data = try_some!(self.segments.get_segment(ident));
@@ -427,7 +427,7 @@ impl IaManagerCore {
         };
 
         if res.is_some() {
-            self.fifo.read(*ident, false)?;
+            self.fifo.read(ident, false)?;
         }
         Ok(res)
     }
@@ -435,7 +435,7 @@ impl IaManagerCore {
     // Note: when `read_at.buf` is empty, the existence of segment is not checked.
     fn read_segment_from_local_store(
         &self,
-        ident: &FileSegmentIdent,
+        ident: FileSegmentIdent,
         read_at: &mut ReadAt<'_>,
     ) -> Result<Option<()>> {
         debug!("read segment from local"; "ident" => %ident);
@@ -460,11 +460,11 @@ impl IaManagerCore {
     // Note: It's possible that the segment is of `SegmentData::InStore` but
     // actually not existed. In such condition this method will still return
     // true.
-    pub fn is_segment_cached(&self, ident: &FileSegmentIdent) -> bool {
+    pub fn is_segment_cached(&self, ident: FileSegmentIdent) -> bool {
         self.segments.get_segment(ident).is_some()
     }
 
-    pub fn segment_cached_position(&self, ident: &FileSegmentIdent) -> FileSegmentPosition {
+    pub fn segment_cached_position(&self, ident: FileSegmentIdent) -> FileSegmentPosition {
         match self.segments.get_segment(ident) {
             Some(FileSegmentData::InMem(_)) => FileSegmentPosition::InMem,
             Some(FileSegmentData::InStore) => FileSegmentPosition::InStore,
@@ -537,7 +537,7 @@ impl IaManagerCore {
         }
     }
 
-    pub fn contains_segment(&self, ident: &FileSegmentIdent) -> bool {
+    pub fn contains_segment(&self, ident: FileSegmentIdent) -> bool {
         self.segments.contains(ident)
     }
 
@@ -737,23 +737,23 @@ impl SegmentDataContext {
     }
 
     #[inline]
-    pub(crate) fn get_segment_data(&self, ident: &FileSegmentIdent) -> Option<FileSegmentData> {
+    pub(crate) fn get_segment_data(&self, ident: FileSegmentIdent) -> Option<FileSegmentData> {
         self.segments.get_segment(ident)
     }
 
     #[inline]
-    pub(crate) fn remove_segment_data(&self, ident: &FileSegmentIdent) -> Option<FileSegmentData> {
+    pub(crate) fn remove_segment_data(&self, ident: FileSegmentIdent) -> Option<FileSegmentData> {
         self.segments.remove(ident)
     }
 
     #[inline]
-    pub(crate) fn remove_from_main_store(&self, ident: &FileSegmentIdent) -> Result<Option<()>> {
+    pub(crate) fn remove_from_main_store(&self, ident: FileSegmentIdent) -> Result<Option<()>> {
         self.main_store
             .remove(ident.file_id, &ident.local_filename())
     }
 
     #[inline]
-    pub(crate) fn save_to_main_store(&self, ident: &FileSegmentIdent, bytes: Bytes) -> Result<()> {
+    pub(crate) fn save_to_main_store(&self, ident: FileSegmentIdent, bytes: Bytes) -> Result<()> {
         self.main_store
             .save(ident.file_id, &ident.local_filename(), bytes)
     }
