@@ -314,7 +314,7 @@ impl IaManagerCore {
         for k in keys {
             if let Some(ident) = FileSegmentIdent::parse_local_filename(&k) {
                 self.segments
-                    .set_segment_data(ident.clone(), FileSegmentData::InStore);
+                    .set_segment_data(ident, FileSegmentData::InStore);
                 self.fifo.read(ident, true)?;
             }
         }
@@ -360,7 +360,7 @@ impl IaManagerCore {
         }
 
         let data = {
-            let _loading_guard = self.loading_segments.get_locked(ident.clone()).await;
+            let _loading_guard = self.loading_segments.get_locked(ident).await;
 
             // Check cache again. Another thread may have filled the cache.
             if let Some(()) = self.read_segment_from_cache(&ident, read_at)? {
@@ -374,14 +374,14 @@ impl IaManagerCore {
                 .read_segment_from_remote(&ident, ftype, keyspace_id, deadline, dfs)
                 .await?;
             self.segments
-                .set_segment_data(ident.clone(), FileSegmentData::InMem(data.clone()));
+                .set_segment_data(ident, FileSegmentData::InMem(data.clone()));
 
             self.loading_segments.remove(&ident);
 
             data
         };
 
-        self.fifo.read(ident.clone(), false)?;
+        self.fifo.read(ident, false)?;
 
         read_at.read_from_segment_bytes(&ident, &data);
         on_finish(false);
@@ -427,7 +427,7 @@ impl IaManagerCore {
         };
 
         if res.is_some() {
-            self.fifo.read(ident.clone(), false)?;
+            self.fifo.read(ident, false)?;
         }
         Ok(res)
     }
@@ -501,7 +501,7 @@ impl IaManagerCore {
     ) -> Result<SegmentHandle> {
         let mut buf: [u8; 0] = [];
         let mut read_at = ReadAt::new(buf.as_mut_slice(), ident.start_off, true);
-        self.read_segment(ident.clone(), ftype, None, None, &mut read_at, dfs)
+        self.read_segment(ident, ftype, None, None, &mut read_at, dfs)
             .await?;
         let handle = read_at.segment_handle.unwrap();
         debug!("get segment handle"; "ident" => ?ident, "ftype" => ?ftype, "handle" => ?handle);
@@ -692,7 +692,7 @@ impl IaManager {
         let mut segments = Vec::with_capacity(local_segments.len());
         // TODO: find segments in queue but not in local store.
         for (ident, segment) in local_segments {
-            let queue_item = self.fifo.get_item(ident.clone()).await.unwrap();
+            let queue_item = self.fifo.get_item(ident).await.unwrap();
             segments.push((ident, segment, queue_item));
         }
         segments

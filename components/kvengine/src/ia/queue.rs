@@ -80,10 +80,7 @@ impl S3FifoHandle {
 
     pub(crate) fn read(&self, ident: FileSegmentIdent, insert_main: bool) -> Result<()> {
         self.task_tx
-            .send(FifoTask::Read {
-                ident: ident.clone(),
-                insert_main,
-            })
+            .send(FifoTask::Read { ident, insert_main })
             .map_err(|e| Error::IaMgr(format!("read: send failed: {ident}: {e:?}")))?;
         Ok(())
     }
@@ -97,10 +94,7 @@ impl S3FifoHandle {
             let _ = tx.send(x);
         });
         self.task_tx
-            .send(FifoTask::GetItem {
-                ident: ident.clone(),
-                cb,
-            })
+            .send(FifoTask::GetItem { ident, cb })
             .map_err(|e| Error::IaMgr(format!("get_item: send failed: {ident}: {e:?}")))?;
         Ok(rx.await.unwrap())
     }
@@ -263,10 +257,10 @@ impl S3Fifo {
             queue_item.access(self.freq_update_interval);
             pos
         } else if insert_main || small_queue_cap == 0 || self.is_in_ghost(ident) {
-            self.insert_main(ident.clone());
+            self.insert_main(ident);
             QueueItemPos::Main
         } else {
-            self.insert_small(ident.clone());
+            self.insert_small(ident);
             QueueItemPos::Small
         };
         Ok(pos)
@@ -277,7 +271,7 @@ impl S3Fifo {
         #[cfg(feature = "debug-trace-ia-segments")]
         trace_segment_action(&ident, SegmentAction::InsertSmall);
 
-        self.small_queue.push(ident.clone());
+        self.small_queue.push(ident);
         self.evict_small(&ident);
     }
 
@@ -311,9 +305,9 @@ impl S3Fifo {
         #[cfg(feature = "debug-trace-ia-segments")]
         trace_segment_action(&ident, SegmentAction::InsertMain);
 
-        let current = self.move_item_to_store(ident.clone());
+        let current = self.move_item_to_store(ident);
         if current.is_some() {
-            self.main_queue.push(ident.clone());
+            self.main_queue.push(ident);
             self.evict_main(&ident);
         } else {
             warn!("insert main: skip, segment data is not cached"; "ident" => %ident);
@@ -438,8 +432,7 @@ impl S3Fifo {
             trace_segment_action(&ident, SegmentAction::MoveToMainStore(res));
 
             // Hold the `task_counter` to help detecting there is another new task.
-            if let Err(err) = task_tx.send(FifoTask::SavedToMainStore(ident.clone(), task_counter))
-            {
+            if let Err(err) = task_tx.send(FifoTask::SavedToMainStore(ident, task_counter)) {
                 warn!("save to main store: send task failed"; "ident" => %ident, "err" => ?err);
             }
         });
@@ -448,7 +441,7 @@ impl S3Fifo {
     fn post_move_item_to_store(&self, ident: FileSegmentIdent) {
         let res = self
             .segment_data_ctx
-            .set_segment_data_from_mem_to_store(ident.clone());
+            .set_segment_data_from_mem_to_store(ident);
         match &res {
             Ok(()) => {
                 debug!("post move item: done"; "ident" => %ident);
@@ -460,7 +453,7 @@ impl S3Fifo {
             Err(None) => {
                 // Aggressively remove from main store, as disk usage is more important.
                 warn!("move item: skip, segment has been evicted"; "ident" => %ident);
-                self.spawn_remove_from_main_store(ident.clone());
+                self.spawn_remove_from_main_store(ident);
             }
         }
 
@@ -574,7 +567,7 @@ impl Queue {
 
     fn push(&mut self, ident: FileSegmentIdent) {
         self.total_size += ident.size() as i64;
-        self.items.insert(ident.clone(), QueueItemMeta::default());
+        self.items.insert(ident, QueueItemMeta::default());
         self.queue.push_back(ident);
     }
 

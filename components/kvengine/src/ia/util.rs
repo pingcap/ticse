@@ -617,7 +617,7 @@ pub mod test_util {
                         // See https://github.com/tidbcloud/cloud-storage-engine/issues/1993#issuecomment-2567583092.
                         warn!("pos mismatch, queue: {:?}, store: {:?}", queue_item.pos, segment;
                                 "ident" =>?ident, "segment" => ?segment, "queue_item" => ?queue_item, "history" => ?history);
-                        mismatch_segments.push(ident.clone());
+                        mismatch_segments.push(ident);
                     }
                     (QueueItemPos::Main, FileSegmentData::InMem(_)) => {
                         panic!(

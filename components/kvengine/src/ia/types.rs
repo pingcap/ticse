@@ -19,7 +19,7 @@ pub const SEGMENT_LOCAL_FILE_DOT_SUFFIX: &str = ".seg";
 
 /// The identifier of a file segment.
 #[repr(C)]
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FileSegmentIdent {
     pub file_id: u64,
     pub start_off: u64,
@@ -141,7 +141,7 @@ impl LocalSegmentMap {
 
         let mut memory_delta = segment_data.memory_size();
         let core = self.core.pin();
-        let prev = core.insert(ident.clone(), segment_data).cloned();
+        let prev = core.insert(ident, segment_data).cloned();
 
         memory_delta -= prev.as_ref().map_or(0, |x| x.memory_size());
         ENGINE_IA_MANAGER_SEGMENTS_MEMORY_SIZE.add(memory_delta);

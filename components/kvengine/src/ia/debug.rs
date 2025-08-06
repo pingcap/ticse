@@ -38,7 +38,7 @@ lazy_static::lazy_static! {
 
 pub(crate) fn trace_segment_action(ident: &FileSegmentIdent, action: SegmentAction) {
     let history = SEGMENTS_ACTION_HISTORY
-        .entry(ident.clone())
+        .entry(ident)
         .or_insert_with(|| Arc::new(ArrayQueue::new(SEGMENT_ACTION_HISTORY_CAP)))
         .clone();
     history.force_push(action);
