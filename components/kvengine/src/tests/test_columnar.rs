@@ -1,6 +1,7 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    path::PathBuf,
     rc::Rc,
     sync::{atomic::Ordering, Arc, Mutex},
     thread,
@@ -8,12 +9,17 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
+use farmhash::fingerprint64;
 use futures::executor::block_on;
 use rand::prelude::*;
 use tidb_query_datatype::{
-    codec::table::{encode_row_key, encode_row_key_prefix},
+    codec::{
+        datum::{self, BYTES_FLAG},
+        table::{encode_row_key, encode_row_key_prefix},
+    },
     expr::EvalContext,
 };
+use tikv_util::codec::bytes::decode_bytes;
 
 use crate::{
     compaction::CompactionPriority,
@@ -26,12 +32,13 @@ use crate::{
             tests::{
                 build_table, i_to_common_handle, merge_refs, new_schema, verify_with_ref_rows,
             },
-            Block, ColumnarFile, ColumnarFilterReader, ColumnarLevels, ColumnarReader,
-            ColumnarRowTableReader, MinMaxIndex,
+            Block, ColumnarCompactReader, ColumnarConcatReader, ColumnarFile, ColumnarFilterReader,
+            ColumnarLevels, ColumnarMergeReader, ColumnarReader, ColumnarRowTableReader,
+            ColumnarTableReader, MinMaxIndex,
         },
-        file::{File, InMemFile},
+        file::{File, InMemFile, LocalFile},
         schema_file::{build_schema_file, SchemaFile},
-        sstable::{BlockCache, SsTable},
+        sstable::{BlockCache, BlockCacheType, SsTable},
         ChecksumType,
     },
     tests::{
@@ -1065,6 +1072,236 @@ fn test_min_max_index_not_in() {
             ),
             expected
         );
+    }
+}
+
+#[test]
+fn test_columnar_reader() {
+    ::test_util::init_log_for_test();
+    let schema_file_id = 459808418526396467;
+    let columnar_file_ids: Vec<u64> =
+        vec![459810193149526110, 459810193149526109, 459810193149526108];
+    let prefix = "/cache/tmp";
+    let schema_file_key = file_key(prefix, schema_file_id, FileType::Schema);
+    info!("schema_file_key: {}", schema_file_key);
+    let schema_raw_file = Arc::new(
+        LocalFile::open(schema_file_id, PathBuf::from(schema_file_key), None, false).unwrap(),
+    );
+    let schema_file = SchemaFile::open(schema_raw_file).unwrap();
+    let table_id = 360;
+
+    let schema = schema_file.get_table(table_id).unwrap();
+    info!("schema: {:?}", schema);
+    let columnar_files = columnar_file_ids
+        .iter()
+        .map(|id| {
+            let columnar_file_key = file_key(prefix, *id, FileType::Columnar);
+            info!("columnar_file_key: {}", columnar_file_key);
+            let columnar_raw_file = Arc::new(
+                LocalFile::open(*id, PathBuf::from(columnar_file_key), None, false).unwrap(),
+            );
+            let cf = ColumnarFile::open(columnar_raw_file).unwrap();
+            info!(
+                "columnar file: {:?}, smallest: {:?}, biggest: {:?}",
+                cf.id(),
+                cf.get_smallest(),
+                cf.get_biggest()
+            );
+            cf
+        })
+        .collect::<Vec<_>>();
+    let mut readers: Vec<Box<dyn ColumnarReader>> = vec![];
+    for columnar_file in &columnar_files {
+        let reader = ColumnarTableReader::new(columnar_file, schema.clone(), None, None);
+        readers.push(Box::new(reader));
+    }
+    let mut block = Block::new(&schema);
+    let mut concat_reader = ColumnarConcatReader::new(&columnar_files, schema.clone(), None, None);
+    block_on(concat_reader.seek(&[])).unwrap();
+    let mut res = block_on(concat_reader.read(&mut block, 1024)).unwrap();
+    let mut total_rows = 0;
+    let mut min_version = u64::MAX;
+    let mut max_version = 0;
+    let mut has_value_min_version = u64::MAX;
+    let mut has_value_max_version = 0;
+    while res > 0 {
+        for i in 0..block.length() {
+            let version = block.versions.get_version(i);
+            let handle = block.handles.get_not_null_value(i);
+            let col1 = block.get_column(1).get_value(i).unwrap();
+            let col2 = block.get_column(2).get_value(i).unwrap();
+            let (mut datum, mut remain) = datum::split_datum(handle, false).unwrap();
+            assert_eq!(datum.get_u8(), BYTES_FLAG);
+            let v = decode_bytes(&mut datum, false).unwrap();
+            if !col1.is_empty() {
+                has_value_min_version = std::cmp::min(has_value_min_version, version);
+                has_value_max_version = std::cmp::max(has_value_max_version, version);
+                // info!(
+                //     "handle: {:?}, version: {}, col1: {:?}",
+                //     hex::encode_upper(handle.to_vec()),
+                //     version,
+                //     hex::encode_upper(col1.to_vec())
+                // );
+            }
+            min_version = std::cmp::min(min_version, version);
+            max_version = std::cmp::max(max_version, version);
+            total_rows += 1;
+        }
+        block.reset();
+        res = block_on(concat_reader.read(&mut block, 1024)).unwrap();
+    }
+    info!(
+        "total_rows read from concat reader: {}, min_version: {}, max_version: {}, has_value_min_version: {}, has_value_max_version: {}",
+        total_rows, min_version, max_version, has_value_min_version, has_value_max_version
+    );
+}
+
+fn file_key(prefix: &str, file_id: u64, file_type: FileType) -> String {
+    let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
+    let file_key = match file_type {
+        FileType::Sst => {
+            format!("{}/{:016x}.sst", prefix, file_id)
+        }
+        FileType::Blob => {
+            format!("{}/blob/{:02x}/{:016x}.blob", prefix, idx, file_id)
+        }
+        FileType::TxnChunk => {
+            format!("{}/txn/{:02x}/{:016x}.txn", prefix, idx, file_id)
+        }
+        FileType::Schema => {
+            format!("{}/{:016x}.schema", prefix, file_id)
+        }
+        FileType::Columnar => {
+            format!("{}/{:016x}.col", prefix, file_id)
+        }
+        FileType::VectorIndex => {
+            format!("{}/vec/{:02x}/{:016x}.vec", prefix, idx, file_id)
+        }
+    };
+    info!(
+        "file_id: {:016x}, idx: {:02x}, file_key: {}",
+        file_id, idx, file_key
+    );
+    file_key
+}
+
+#[test]
+fn test_columnar_major_compaction_panic() {
+    ::test_util::init_log_for_test();
+    let prefix = "/cache/tmp";
+    let schema_file_id = 459808418526396467;
+    let l1_ids = [459786318109475045, 459786318109475044];
+    let l3_ids = [
+        456452797427613763,
+        456411133426794599,
+        456411133426794598,
+        456411133426794597,
+        459786089925967960,
+    ];
+
+    let schema_raw_file = Arc::new(
+        LocalFile::open(
+            schema_file_id,
+            PathBuf::from(file_key(prefix, schema_file_id, FileType::Schema)),
+            None,
+            false,
+        )
+        .unwrap(),
+    );
+    let schema_file = SchemaFile::open(schema_raw_file).unwrap();
+    let l1_tbls = l1_ids
+        .iter()
+        .map(|&id| {
+            let file = Arc::new(
+                LocalFile::open(
+                    id,
+                    PathBuf::from(file_key(prefix, id, FileType::Sst)),
+                    None,
+                    false,
+                )
+                .unwrap(),
+            );
+            SsTable::new(file, BlockCache::new(BlockCacheType::None, 0, 0), None).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let l3_tbls = l3_ids
+        .iter()
+        .map(|&id| {
+            let file = Arc::new(
+                LocalFile::open(
+                    id,
+                    PathBuf::from(file_key(prefix, id, FileType::Sst)),
+                    None,
+                    false,
+                )
+                .unwrap(),
+            );
+            SsTable::new(file, BlockCache::new(BlockCacheType::None, 0, 0), None).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let mut smallest = l1_tbls[0].smallest();
+    let mut biggest = l1_tbls[0].biggest();
+    let merge_tbls = [l1_tbls.clone(), l3_tbls.clone()];
+    let all_tbls = merge_tbls.iter().flatten().collect::<Vec<_>>();
+    for tbl in all_tbls.iter() {
+        if tbl.smallest() < smallest {
+            smallest = tbl.smallest();
+        }
+        if tbl.biggest() > biggest {
+            biggest = tbl.biggest();
+        }
+    }
+    let overlap_tables = schema_file.overlap_columnar_tables(smallest, biggest);
+    info!("overlap_tables: {:?}", overlap_tables);
+    let level = 2;
+    let safe_ts = u64::MAX;
+    for table_id in overlap_tables {
+        let schema = schema_file.get_table(table_id).unwrap();
+        info!("table {} schema: {:?}", table_id, schema);
+        let mut columnar_readers: Vec<Box<dyn ColumnarReader>> = vec![];
+        for tbl in all_tbls.iter() {
+            let iter = tbl.new_iterator(false, false);
+            let reader = ColumnarRowTableReader::new(schema.clone(), iter, None, true, None);
+            columnar_readers.push(Box::new(reader));
+        }
+        let merged_reader = ColumnarMergeReader::new(schema.clone(), columnar_readers);
+        let mut compact_reader =
+            ColumnarCompactReader::new(Box::new(merged_reader), level, &schema, safe_ts);
+        block_on(compact_reader.set_unbounded_handle_range()).unwrap();
+        let mut block = Block::new(&schema);
+        let mut col_empty_total = 0;
+        loop {
+            let counts = block_on(compact_reader.read_block(&mut block, 102400)).unwrap();
+            info!("mvcc_reader read block with {} rows", counts);
+            if counts == 0 {
+                break;
+            }
+            let mut col_empty = 0;
+            for i in 0..counts {
+                let handle = block.handles.get_not_null_value(i);
+                let col1 = block.get_column(1).get_value(i).unwrap();
+                let col2 = block.get_column(2).get_value(i).unwrap();
+                let (mut datum, mut _remain) = datum::split_datum(handle, false).unwrap();
+                assert_eq!(datum.get_u8(), BYTES_FLAG);
+                let v = decode_bytes(&mut datum, false).unwrap();
+                // assert!(!col1.is_empty());
+                // assert!(!col2.is_empty());
+                // info!(
+                //     "handle: {:?}, pk: {:?}, col1: {:?}, col2: {:?}",
+                //     hex::encode_upper(handle.to_vec()),
+                //     hex::encode_upper(v),
+                //     hex::encode_upper(col1.to_vec()),
+                //     hex::encode_upper(col2.to_vec())
+                // );
+                if col1.is_empty() {
+                    col_empty_total += 1;
+                    col_empty += 1;
+                }
+            }
+            block.reset();
+            info!("read row {}, col_empty: {}", counts, col_empty);
+        }
+        info!("col_empty_total: {}", col_empty_total);
     }
 }
 
