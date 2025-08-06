@@ -1779,7 +1779,7 @@ impl SnapAccessCore {
     }
 
     pub fn get_columnar_table_ids(&self) -> Vec<i64> {
-        self.data.columnar_table_ids.iter().map(|id| *id).collect()
+        self.data.columnar_table_ids.clone()
     }
 
     pub(crate) fn validate_cached_value(&self, task: &ValidationTask, value_cache: &ValueCache) {
