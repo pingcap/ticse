@@ -2000,7 +2000,6 @@ pub struct ClusterBackupMeta {
     pub meta_revision: i64,
     pub is_lightweight: bool,
     pub tolerated_err: u32,
-    pub keyspace_txn_safepoint: ::std::collections::HashMap<u32, u64>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -2171,31 +2170,6 @@ impl ClusterBackupMeta {
     pub fn set_tolerated_err(&mut self, v: u32) {
         self.tolerated_err = v;
     }
-
-    // repeated .rfpb.ClusterBackupMeta.keyspace_txn_safepoint_MapEntry keyspace_txn_safepoint = 20;
-
-
-    pub fn get_keyspace_txn_safepoint(&self) -> &::std::collections::HashMap<u32, u64> {
-        &self.keyspace_txn_safepoint
-    }
-    pub fn clear_keyspace_txn_safepoint(&mut self) {
-        self.keyspace_txn_safepoint.clear();
-    }
-
-    // Param is passed by value, moved
-    pub fn set_keyspace_txn_safepoint(&mut self, v: ::std::collections::HashMap<u32, u64>) {
-        self.keyspace_txn_safepoint = v;
-    }
-
-    // Mutable pointer to the field.
-    pub fn mut_keyspace_txn_safepoint(&mut self) -> &mut ::std::collections::HashMap<u32, u64> {
-        &mut self.keyspace_txn_safepoint
-    }
-
-    // Take field
-    pub fn take_keyspace_txn_safepoint(&mut self) -> ::std::collections::HashMap<u32, u64> {
-        ::std::mem::replace(&mut self.keyspace_txn_safepoint, ::std::collections::HashMap::new())
-    }
 }
 
 impl ::protobuf::Message for ClusterBackupMeta {
@@ -2267,9 +2241,6 @@ impl ::protobuf::Message for ClusterBackupMeta {
                     let tmp = is.read_uint32()?;
                     self.tolerated_err = tmp;
                 },
-                20 => {
-                    ::protobuf::rt::read_map_into::<::protobuf::types::ProtobufTypeUint32, ::protobuf::types::ProtobufTypeUint64>(wire_type, is, &mut self.keyspace_txn_safepoint)?;
-                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -2308,7 +2279,6 @@ impl ::protobuf::Message for ClusterBackupMeta {
         if self.tolerated_err != 0 {
             my_size += ::protobuf::rt::value_size(9, self.tolerated_err, ::protobuf::wire_format::WireTypeVarint);
         }
-        my_size += ::protobuf::rt::compute_map_size::<::protobuf::types::ProtobufTypeUint32, ::protobuf::types::ProtobufTypeUint64>(20, &self.keyspace_txn_safepoint);
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -2342,7 +2312,6 @@ impl ::protobuf::Message for ClusterBackupMeta {
         if self.tolerated_err != 0 {
             os.write_uint32(9, self.tolerated_err)?;
         }
-        ::protobuf::rt::write_map_with_cached_sizes::<::protobuf::types::ProtobufTypeUint32, ::protobuf::types::ProtobufTypeUint64>(20, &self.keyspace_txn_safepoint, os)?;
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -2430,11 +2399,6 @@ impl ::protobuf::Message for ClusterBackupMeta {
                     |m: &ClusterBackupMeta| { &m.tolerated_err },
                     |m: &mut ClusterBackupMeta| { &mut m.tolerated_err },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_map_accessor::<_, ::protobuf::types::ProtobufTypeUint32, ::protobuf::types::ProtobufTypeUint64>(
-                    "keyspace_txn_safepoint",
-                    |m: &ClusterBackupMeta| { &m.keyspace_txn_safepoint },
-                    |m: &mut ClusterBackupMeta| { &mut m.keyspace_txn_safepoint },
-                ));
                 ::protobuf::reflect::MessageDescriptor::new::<ClusterBackupMeta>(
                     "ClusterBackupMeta",
                     fields,
@@ -2466,7 +2430,6 @@ impl ::protobuf::Clear for ClusterBackupMeta {
         self.meta_revision = 0;
         self.is_lightweight = false;
         self.tolerated_err = 0;
-        self.keyspace_txn_safepoint.clear();
         self.unknown_fields.clear();
     }
 }
@@ -2485,7 +2448,6 @@ impl ::protobuf::PbPrint for ClusterBackupMeta {
         ::protobuf::PbPrint::fmt(&self.meta_revision, "meta_revision", buf);
         ::protobuf::PbPrint::fmt(&self.is_lightweight, "is_lightweight", buf);
         ::protobuf::PbPrint::fmt(&self.tolerated_err, "tolerated_err", buf);
-        ::protobuf::PbPrint::fmt(&self.keyspace_txn_safepoint, "keyspace_txn_safepoint", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -2505,7 +2467,6 @@ impl ::std::fmt::Debug for ClusterBackupMeta {
         ::protobuf::PbPrint::fmt(&self.meta_revision, "meta_revision", &mut s);
         ::protobuf::PbPrint::fmt(&self.is_lightweight, "is_lightweight", &mut s);
         ::protobuf::PbPrint::fmt(&self.tolerated_err, "tolerated_err", &mut s);
-        ::protobuf::PbPrint::fmt(&self.keyspace_txn_safepoint, "keyspace_txn_safepoint", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -3543,31 +3504,28 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x10.rfpb.BackupSize:\x028\x01:\0\"\x1e\n\nBackupSize\x12\x0e\n\x04size\
     \x18\x01\x20\x01(\x04B\0:\0\"E\n\x08WalChunk\x12\x0f\n\x05epoch\x18\x01\
     \x20\x01(\rB\0\x12\x13\n\tstart_off\x18\x02\x20\x01(\x04B\0\x12\x11\n\
-    \x07end_off\x18\x03\x20\x01(\x04B\0:\0\"\xf5\x03\n\x11ClusterBackupMeta\
+    \x07end_off\x18\x03\x20\x01(\x04B\0:\0\"\xdb\x02\n\x11ClusterBackupMeta\
     \x12'\n\x06stores\x18\x01\x20\x03(\x0b2\x15.rfpb.StoreBackupMetaB\0\x12\
     \x14\n\ncluster_id\x18\x02\x20\x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x03\
     \x20\x01(\x04B\0\x12\x12\n\x08alloc_id\x18\x04\x20\x01(\x04B\0\x12\x11\n\
     \x07safe_ts\x18\x05\x20\x01(\x04B\0\x12G\n\rkeyspace_meta\x18\x06\x20\
     \x03(\x0b2..rfpb.ClusterBackupMeta.keyspace_meta_MapEntryB\0\x12\x17\n\r\
     meta_revision\x18\x07\x20\x01(\x03B\0\x12\x18\n\x0eis_lightweight\x18\
-    \x08\x20\x01(\x08B\0\x12\x17\n\rtolerated_err\x18\t\x20\x01(\rB\0\x12Y\n\
-    \x16keyspace_txn_safepoint\x18\x14\x20\x03(\x0b27.rfpb.ClusterBackupMeta\
-    .keyspace_txn_safepoint_MapEntryB\0\x1a4\n\x16keyspace_meta_MapEntry\x12\
-    \t\n\x03key\x18\x01(\x0c\x12\x0b\n\x05value\x18\x02(\x0c:\x028\x01\x1a=\
-    \n\x1fkeyspace_txn_safepoint_MapEntry\x12\t\n\x03key\x18\x01(\r\x12\x0b\
-    \n\x05value\x18\x02(\x04:\x028\x01:\0\"}\n\x11RaftLogBackupFile\x12\x11\
-    \n\x07peer_id\x18\x01\x20\x01(\x04B\0\x12\x15\n\x0bfirst_index\x18\x02\
-    \x20\x01(\x04B\0\x12\x14\n\nlast_index\x18\x03\x20\x01(\x04B\0\x12\x13\n\
-    \tstart_off\x18\x04\x20\x01(\x04B\0\x12\x11\n\x07end_off\x18\x05\x20\x01\
-    (\x04B\0:\0\"W\n\x12KeySpaceBackupMeta\x12\x15\n\x0bkeyspace_id\x18\x01\
-    \x20\x01(\rB\0\x12(\n\x05files\x18\x02\x20\x03(\x0b2\x17.rfpb.RaftLogBac\
-    kupFileB\0:\0\"D\n\x11RaftLogMetaHeader\x12\x11\n\x07version\x18\x01\x20\
-    \x01(\x04B\0\x12\x1a\n\x10compression_type\x18\x02\x20\x01(\rB\0:\0\"\
-    \xd7\x01\n\x16StoreRaftLogBackupMeta\x12)\n\x06header\x18\x01\x20\x01(\
-    \x0b2\x17.rfpb.RaftLogMetaHeaderB\0\x12D\n\traft_logs\x18\x02\x20\x03(\
-    \x0b2/.rfpb.StoreRaftLogBackupMeta.raft_logs_MapEntryB\0\x1aJ\n\x12raft_\
-    logs_MapEntry\x12\t\n\x03key\x18\x01(\r\x12%\n\x05value\x18\x02(\x0b2\
-    \x18.rfpb.KeySpaceBackupMeta:\x028\x01:\0B\0b\x06proto3\
+    \x08\x20\x01(\x08B\0\x12\x17\n\rtolerated_err\x18\t\x20\x01(\rB\0\x1a4\n\
+    \x16keyspace_meta_MapEntry\x12\t\n\x03key\x18\x01(\x0c\x12\x0b\n\x05valu\
+    e\x18\x02(\x0c:\x028\x01:\0\"}\n\x11RaftLogBackupFile\x12\x11\n\x07peer_\
+    id\x18\x01\x20\x01(\x04B\0\x12\x15\n\x0bfirst_index\x18\x02\x20\x01(\x04\
+    B\0\x12\x14\n\nlast_index\x18\x03\x20\x01(\x04B\0\x12\x13\n\tstart_off\
+    \x18\x04\x20\x01(\x04B\0\x12\x11\n\x07end_off\x18\x05\x20\x01(\x04B\0:\0\
+    \"W\n\x12KeySpaceBackupMeta\x12\x15\n\x0bkeyspace_id\x18\x01\x20\x01(\rB\
+    \0\x12(\n\x05files\x18\x02\x20\x03(\x0b2\x17.rfpb.RaftLogBackupFileB\0:\
+    \0\"D\n\x11RaftLogMetaHeader\x12\x11\n\x07version\x18\x01\x20\x01(\x04B\
+    \0\x12\x1a\n\x10compression_type\x18\x02\x20\x01(\rB\0:\0\"\xd7\x01\n\
+    \x16StoreRaftLogBackupMeta\x12)\n\x06header\x18\x01\x20\x01(\x0b2\x17.rf\
+    pb.RaftLogMetaHeaderB\0\x12D\n\traft_logs\x18\x02\x20\x03(\x0b2/.rfpb.St\
+    oreRaftLogBackupMeta.raft_logs_MapEntryB\0\x1aJ\n\x12raft_logs_MapEntry\
+    \x12\t\n\x03key\x18\x01(\r\x12%\n\x05value\x18\x02(\x0b2\x18.rfpb.KeySpa\
+    ceBackupMeta:\x028\x01:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

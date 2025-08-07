@@ -75,8 +75,6 @@ message ClusterBackupMeta {
     int64 meta_revision = 7;
     bool is_lightweight = 8;
     uint32 tolerated_err = 9;
-
-    map<uint32, uint64> keyspace_txn_safepoint = 20;
 }
 
 message RaftLogBackupFile {
