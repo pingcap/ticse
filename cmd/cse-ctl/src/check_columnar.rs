@@ -269,10 +269,7 @@ async fn check_columnar_for_shard(
         })
         .collect::<Vec<_>>();
     if table_ids.is_empty() {
-        return Err(format!(
-            "no common handle table found for keyspace_id: {}",
-            keyspace_id
-        ));
+        return Ok(true);
     }
     let memory_limiter = MemoryLimiter::new(u64::MAX, None);
     let Some(leader_store_id) = get_leader_store(ctx.pd.clone(), shard.id).await else {
