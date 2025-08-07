@@ -15,7 +15,7 @@ use std::{
 
 use api_version::ApiV2;
 use bytes::{Buf, BufMut, Bytes};
-use cloud_encryption::MasterKey;
+use cloud_encryption::{EncryptionKeyManager, MasterKey};
 pub use error::{Error, Result};
 use file_system::{IoRateLimitMode, IoRateLimiter};
 use kvengine::{
@@ -220,7 +220,6 @@ impl MergedEngine {
                 region_id,
                 &ctx.master_key,
                 &ctx.encryption_key_manager,
-                ctx.fs.get_runtime(),
             );
             preprocessors.insert(region_id, processor);
         }
@@ -731,7 +730,6 @@ impl MergedEngine {
                     updated_region,
                     &self.ctx.master_key,
                     &self.ctx.encryption_key_manager,
-                    self.ctx.fs.get_runtime(),
                 )
             });
             let mut preprocessor_ref = preprocessor.as_ref();
@@ -828,10 +826,14 @@ impl MergedEngine {
             }
             let shard = shard.unwrap();
             // apply committed entries.
-            let applier = self
-                .appliers
-                .entry(updated_region)
-                .or_insert_with(|| Self::new_applier(&shard, preprocessor_ref, low - 1));
+            let applier = self.appliers.entry(updated_region).or_insert_with(|| {
+                Self::new_applier(
+                    &shard,
+                    preprocessor_ref,
+                    low - 1,
+                    self.kv.encryption_key_manager.clone(),
+                )
+            });
             ctx.build_apply_msg_for_replication(entries);
             ctx.handle_apply_msgs_for_replication(applier, apply_ctx);
             // We keep waiting for paused region because later region may depend on it.
@@ -926,6 +928,7 @@ impl MergedEngine {
         shard: &Shard,
         preprocess_ref: PreprocessRef<'_>,
         applied_index: u64,
+        encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Applier {
         let encryption_key = shard.get_encryption_key();
         let term_val = shard.get_property(TERM_KEY).unwrap();
@@ -933,6 +936,7 @@ impl MergedEngine {
         Applier::new_for_replication(
             preprocess_ref.region.clone(),
             encryption_key,
+            encryption_key_manager,
             RaftApplyState::new(applied_index, term),
         )
     }

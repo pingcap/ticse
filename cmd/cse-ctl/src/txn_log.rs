@@ -3,6 +3,7 @@
 use std::{path::PathBuf, sync::Arc};
 
 use clap::Args;
+use cloud_encryption::EncryptionKeyManager;
 use kvengine::dfs::{DFSConfig, S3Fs};
 use native_br::{
     common::create_pd_client,
@@ -128,6 +129,7 @@ pub(crate) fn execute_show_txn_log(args: ShowTxnLogArgs) {
                 args.start_ts,
                 args.commit_ts,
                 &entries,
+                cluster.get_kvengine().encryption_key_manager.clone(),
             ));
         }
     }
@@ -136,14 +138,26 @@ pub(crate) fn execute_show_txn_log(args: ShowTxnLogArgs) {
     }
 }
 
-fn parse_txn_log(tag: &PeerTag, start_ts: u64, commit_ts: u64, entries: &[Entry]) -> Vec<String> {
+fn parse_txn_log(
+    tag: &PeerTag,
+    start_ts: u64,
+    commit_ts: u64,
+    entries: &[Entry],
+    encryption_key_manager: Arc<EncryptionKeyManager>,
+) -> Vec<String> {
     let mut txn_logs = vec![];
     for e in entries {
         if e.data.is_empty() || e.entry_type != EntryType::EntryNormal {
             continue;
         }
         let mut buf = vec![];
-        let req = rfstore::store::parse_raft_cmd(tag, e, None, &mut buf);
+        let req = rfstore::store::parse_raft_cmd(
+            tag,
+            e,
+            None,
+            Some(encryption_key_manager.clone()),
+            &mut buf,
+        );
         if let Some(cl) = rlog::get_custom_log(&req) {
             match cl.get_type() {
                 rlog::TYPE_PREWRITE => cl.iterate_lock(|k, v| {

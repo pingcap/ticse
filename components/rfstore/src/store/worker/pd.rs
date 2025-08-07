@@ -12,7 +12,7 @@ use std::{
 
 use api_version::{api_v2::is_whole_keyspace_range, ApiV2};
 use cloud::KmsProvider;
-use cloud_encryption::{CmekInfo, EncodedDataKey, MasterKey};
+use cloud_encryption::{CmekInfo, MasterKey};
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::{CfNamesExt, MiscExt};
 #[cfg(feature = "failpoints")]
@@ -415,17 +415,6 @@ fn hotspot_query_num_report_threshold() -> u64 {
     HOTSPOT_QUERY_RATE_THRESHOLD * 10
 }
 
-use std::hash::Hasher;
-
-use twox_hash::XxHash64;
-
-fn hash_to_u32(data: &[u8]) -> u32 {
-    let mut hasher = XxHash64::with_seed(0);
-    hasher.write(data);
-    let h = hasher.finish();
-    (h & 0xFFFF_FFFF) as u32 // truncate to 32 bits
-}
-
 impl PdRunner {
     #[allow(unused)]
     const INTERVAL_DIVISOR: u32 = 2;
@@ -595,7 +584,7 @@ impl PdRunner {
 
                             let data_key = master_key.generate_encryption_key();
                             let encrypted_data_key = data_key.export();
-                            let data_key_id = hash_to_u32(encrypted_data_key.as_ref());
+                            let data_key_id = data_key.get_key_id();
 
                             let mut meta = kvenginepb::EncryptionMeta::default();
                             meta.keyspace_id = keyspace_id;
@@ -623,20 +612,6 @@ impl PdRunner {
                             meta.mut_data_keys().insert(data_key_id, data_key);
 
                             encryption_metas.push(meta);
-
-                            // encryption_keys.push(
-                            //     EncodedDataKey {
-                            //         keyspace_id,
-                            //         file_id: 0,
-                            //         kms_vendor: cmek.vendor,
-                            //         kms_region: cmek.region,
-                            //         kms_endpoint: cmek.endpoint,
-                            //         cmek_id: cmek.key_id,
-                            //         encrypted_master_key:
-                            // encrypted_master_key.into_inner(),
-                            //         encrypted_data_key,
-                            //     },
-                            // );
                         }
                         Err(e) => {
                             warn!("failed to generate master key"; "keyspace_id" => keyspace_id, "err" => ?e);

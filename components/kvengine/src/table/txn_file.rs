@@ -1458,7 +1458,7 @@ impl TxnChunkBuilder {
             &self.check_constraint_blocks.marshall(),
         );
         if let Some(encryption_key) = &self.encryption_key {
-            let current_ver: u32 = 0;
+            let current_ver = encryption_key.encryption_header();
             Self::add_property(
                 buf,
                 TXN_FILE_PROP_ENCRYPTION_VER.as_bytes(),

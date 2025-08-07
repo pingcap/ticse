@@ -96,7 +96,6 @@ impl Engine {
                 self.opts.clone(),
                 &self.master_key,
                 self.encryption_key_manager.clone(),
-                self.fs.get_runtime(),
             );
             new_shard.parent_id = old_shard.id;
             if new_shard.id == old_shard.id {
@@ -619,7 +618,6 @@ impl Engine {
             old_shard.opt.clone(),
             &self.master_key,
             self.encryption_key_manager.clone(),
-            self.fs.get_runtime(),
         );
         new_shard.set_data_opt(old_shard.get_data(), false);
         new_shard.set_active(old_shard.is_active());

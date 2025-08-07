@@ -1882,6 +1882,7 @@ dependencies = [
  "slog-global",
  "tikv_util",
  "tokio",
+ "twox-hash",
 ]
 
 [[package]]
@@ -7471,7 +7472,6 @@ dependencies = [
  "tikv_util",
  "time 0.1.43",
  "tokio",
- "twox-hash",
  "txn_types",
  "uuid 0.8.2",
  "yatp",

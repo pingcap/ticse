@@ -14,7 +14,7 @@ use std::{
 use api_version::ApiV2;
 use bstr::ByteSlice;
 use bytes::{Buf, Bytes, BytesMut};
-use cloud_encryption::{EncodedDataKey, EncryptionKey, EncryptionKeyManager, MasterKey};
+use cloud_encryption::{EncryptionKey, EncryptionKeyManager, MasterKey};
 use fail::fail_point;
 use file_system::IoType;
 use futures::future::try_join_all;
@@ -241,10 +241,7 @@ impl CompactionClient {
         } else {
             info!("[CMEK] CompactionClient::get_remote_compactor");
             self.encryption_key_manager
-                .current_data_key_from_encryption_meta_bytes(
-                    &req.exported_encryption_key,
-                    self.dfs.get_runtime(),
-                )
+                .current_data_key_from_encryption_meta_bytes(&req.exported_encryption_key)
         };
         let ctx = CompactionCtx {
             req: Arc::new(req),
@@ -2411,10 +2408,8 @@ pub async fn handle_remote_compaction(
         None
     } else {
         info!("[CMEK] kvengine::handle_remote_compaction");
-        encryption_key_manager.current_data_key_from_encryption_meta_bytes(
-            &comp_req.exported_encryption_key,
-            dfs.get_runtime(),
-        )
+        encryption_key_manager
+            .current_data_key_from_encryption_meta_bytes(&comp_req.exported_encryption_key)
     };
     let ctx = CompactionCtx {
         req: Arc::new(comp_req),
@@ -3728,8 +3723,7 @@ async fn compact_for_cf(
                     // If the encryption ver is changed, we should decrypt the blob value and
                     // encrypt with the new encryption ver.
                     let need_re_encrypt = if let Some(encryption_key) = &ctx.encryption_key {
-                        // blob_table.encryption_ver != encryption_key.current_ver
-                        blob_table.encryption_ver != 0
+                        blob_table.encryption_ver != encryption_key.encryption_header()
                     } else {
                         false
                     };

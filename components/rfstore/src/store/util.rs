@@ -13,7 +13,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::{Buf, BufMut};
-use cloud_encryption::{EncodedDataKey, EncryptionKey};
+use cloud_encryption::{EncryptionKey, EncryptionKeyManager};
 use futures::executor::block_on;
 use futures_util::compat::Future01CompatExt;
 use kvenginepb::EncryptionMeta;
@@ -218,21 +218,25 @@ pub fn parse_raft_cmd(
     tag: &PeerTag,
     entry: &eraftpb::Entry,
     encryption_key: Option<&EncryptionKey>,
+    encryption_manager: Option<Arc<EncryptionKeyManager>>,
     decryption_buf: &mut Vec<u8>,
 ) -> RaftCmdRequest {
     let mut data = entry.get_data();
     let proposal_ctx = ProposalContext::from_bytes(entry.get_context());
     let index = entry.index;
     if proposal_ctx.contains(ProposalContext::ENCRYPTED) {
-        let key_ver = data.get_u32();
+        let encryption_header = data.get_u32();
+        let encryption_key = encryption_key.unwrap();
         decryption_buf.truncate(0);
-        encryption_key.unwrap().decrypt(
-            data,
-            tag.id_ver.id(),
-            entry.index as u32,
-            key_ver,
-            decryption_buf,
-        );
+        if encryption_header == encryption_key.encryption_header() {
+            encryption_key.decrypt(data, tag.id_ver.id(), entry.index as u32, 0, decryption_buf);
+        } else {
+            let encryption_key = encryption_manager
+                .unwrap()
+                .get_data_key_by_header(encryption_key.keyspace_id, encryption_header)
+                .unwrap();
+            encryption_key.decrypt(data, tag.id_ver.id(), entry.index as u32, 0, decryption_buf);
+        }
         parse_data_at(decryption_buf, index, tag)
     } else {
         parse_data_at(data, index, tag)

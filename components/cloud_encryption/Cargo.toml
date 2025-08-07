@@ -26,5 +26,6 @@ slog = { version = "2.3", features = [
 ] }
 sha2 = "0.9.1"
 tokio = { version = "1.5", features = ["full"] }
+twox-hash = "1"
 aes-gcm = "0.10"
 kvenginepb = { path = "../kvenginepb", default-features = false }

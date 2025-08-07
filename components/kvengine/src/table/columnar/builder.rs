@@ -212,7 +212,7 @@ impl ColumnarFileBuilder {
             );
         }
         if let Some(encryption_key) = &self.encryption_key {
-            let current_ver: u32 = 0;
+            let current_ver = encryption_key.encryption_header();
             add_property(
                 &mut property_buf,
                 PROP_KEY_ENCRYPTION_VER.as_bytes(),

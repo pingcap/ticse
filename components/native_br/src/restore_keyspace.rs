@@ -2307,8 +2307,13 @@ impl BackupCluster {
                         continue;
                     }
 
-                    let req =
-                        parse_raft_cmd(&peer_tag, &e, encryption_key.as_ref(), &mut decryption_buf);
+                    let req = parse_raft_cmd(
+                        &peer_tag,
+                        &e,
+                        encryption_key.as_ref(),
+                        Some(kv_engine.encryption_key_manager.clone()),
+                        &mut decryption_buf,
+                    );
                     if req.get_header().get_region_epoch().version != meta.shard_ver {
                         continue;
                     }

@@ -217,7 +217,13 @@ impl RecoverHandler {
 
         let snap = shard.new_snap_access();
         let encryption_key = snap.get_encryption_key();
-        let mut applier = Applier::new_for_recover(self.store_id, region_meta, snap, apply_state);
+        let mut applier = Applier::new_for_recover(
+            self.store_id,
+            region_meta,
+            snap,
+            apply_state,
+            ctx.engine.encryption_key_manager.clone(),
+        );
 
         for e in &entries {
             if e.data.is_empty() || e.entry_type != eraftpb::EntryType::EntryNormal {
@@ -527,7 +533,13 @@ pub fn apply_custom_log_in_recover(
     let apply_state = RaftApplyState::new(applied_index, applied_index_term);
 
     let snap = shard.new_snap_access();
-    let mut applier = Applier::new_for_recover(store_id, region_meta, snap, apply_state);
+    let mut applier = Applier::new_for_recover(
+        store_id,
+        region_meta,
+        snap,
+        apply_state,
+        engine.encryption_key_manager.clone(),
+    );
     ctx.exec_log_index = applied_index + 1;
     ctx.exec_log_term = applied_index_term;
     debug!("{} apply_custom_log_in_recover", shard.tag(); "log_index" => ctx.exec_log_index);

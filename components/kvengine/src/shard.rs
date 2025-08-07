@@ -200,7 +200,7 @@ impl Deref for Shard {
     }
 }
 
-use cloud_encryption::{EncodedDataKey, EncryptionKeyManager};
+use cloud_encryption::EncryptionKeyManager;
 
 impl Shard {
     pub fn new(
@@ -212,12 +212,11 @@ impl Shard {
         opt: Arc<Options>,
         master_key: &MasterKey,
         encryption_key_manager: Arc<EncryptionKeyManager>,
-        rt: &tokio::runtime::Runtime,
     ) -> Self {
         let encryption_key = get_shard_property(ENCRYPTION_KEY, props).map(|v| {
             info!("[CMEK] Shard::new, get_data_key");
             encryption_key_manager
-                .current_data_key_from_encryption_meta_bytes(&v, rt)
+                .current_data_key_from_encryption_meta_bytes(&v)
                 .unwrap()
         });
 
@@ -284,7 +283,6 @@ impl Shard {
         opt: Arc<Options>,
         master_key: &MasterKey,
         encryption_key_manager: Arc<EncryptionKeyManager>,
-        rt: &tokio::runtime::Runtime,
     ) -> Self {
         let snap = cs.get_snapshot();
         let range = ShardRange::from_snap(snap);
@@ -298,7 +296,6 @@ impl Shard {
             opt,
             master_key,
             encryption_key_manager,
-            rt,
         );
         if !cs.has_parent() {
             store_bool(&shard.initial_flushed, true);
@@ -394,7 +391,7 @@ impl Shard {
             get_shard_property(ENCRYPTION_KEY, snap.get_properties()).map(|v| {
                 info!("[CMEK] Shard::from_change_set, get_data_key");
                 ctx.encryption_key_manager
-                    .current_data_key_from_encryption_meta_bytes(&v, ctx.dfs.get_runtime())
+                    .current_data_key_from_encryption_meta_bytes(&v)
                     .unwrap()
             })
         } else {
@@ -486,7 +483,6 @@ impl Shard {
             Arc::new(opts),
             &ctx.master_key,
             ctx.encryption_key_manager.clone(),
-            runtime,
         );
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_mem_tbls(mem_tbls);

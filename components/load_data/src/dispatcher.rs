@@ -9,7 +9,6 @@ use std::{
 
 use api_version::ApiV2;
 use bytes::{Buf, Bytes};
-use cloud_encryption::EncodedDataKey;
 use http::Request;
 use hyper::Body;
 use kvengine::{get_shard_property, ENCRYPTION_KEY};
@@ -373,10 +372,7 @@ impl Dispatcher {
                     info!("[CMEK] Dispatcher::set_inner_key_off_and_encryption_key");
                     self.ctx
                         .encryption_key_manager
-                        .current_data_key_from_encryption_meta_bytes(
-                            &exported_key,
-                            self.ctx.dfs.get_runtime(),
-                        )
+                        .current_data_key_from_encryption_meta_bytes(&exported_key)
                         .unwrap()
                 });
         }

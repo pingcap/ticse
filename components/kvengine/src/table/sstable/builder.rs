@@ -407,7 +407,7 @@ impl Builder {
             &self.total_blob_size.to_le_bytes(),
         );
         if let Some(encryption_key) = &self.encryption_key {
-            let current_ver: u32 = 0;
+            let current_ver = encryption_key.encryption_header();
             Builder::add_property(
                 buf,
                 PROP_KEY_ENCRYPTION_VER.as_bytes(),

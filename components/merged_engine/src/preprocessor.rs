@@ -1,6 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use cloud_encryption::{EncodedDataKey, EncryptionKey, MasterKey};
+use cloud_encryption::{EncryptionKey, MasterKey};
 use kvengine::{ShardMeta, ENCRYPTION_KEY};
 use kvproto::{metapb, raft_serverpb::MergeState};
 use raft_proto::eraftpb::HardState;
@@ -29,7 +29,6 @@ impl Preprocessor {
         region_id: u64,
         master_key: &MasterKey,
         encryption_key_manager: &cloud_encryption::EncryptionKeyManager,
-        runtime: &tokio::runtime::Runtime,
     ) -> Self {
         let shard_meta = rfstore::store::load_engine_meta(raft, store_id, region_id)
             .unwrap_or_else(|| {
@@ -38,7 +37,7 @@ impl Preprocessor {
         let encryption_key = shard_meta.get_property(ENCRYPTION_KEY).map(|v| {
             info!("[CMEK] Preprocessor::new, curr data key");
             encryption_key_manager
-                .current_data_key_from_encryption_meta_bytes(&v, runtime)
+                .current_data_key_from_encryption_meta_bytes(&v)
                 .unwrap()
         });
         let mut region = metapb::Region::default();

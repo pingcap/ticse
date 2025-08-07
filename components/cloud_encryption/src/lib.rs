@@ -13,6 +13,7 @@ use cloud::KmsProvider;
 use dashmap::DashMap;
 use derive_more::Deref;
 use hmac::{Hmac, Mac, NewMac};
+use kvenginepb::EncryptionMeta;
 use openssl::{
     symm,
     symm::{Cipher, Crypter, Mode},
@@ -37,6 +38,20 @@ pub struct KeyspaceEncryptionConfig {
     pub vendor: Option<String>,
     pub region: Option<String>,
     pub endpoint: Option<String>,
+}
+
+use twox_hash::XxHash64;
+
+fn hash_to_3bytes(data: &[u8]) -> [u8; 3] {
+    let mut hasher = XxHash64::with_seed(0);
+    hasher.write(data);
+    let h = hasher.finish();
+    let truncated = (h & 0x00FF_FFFF) as u32;
+    [
+        ((truncated >> 16) & 0xFF) as u8,
+        ((truncated >> 8) & 0xFF) as u8,
+        (truncated & 0xFF) as u8,
+    ]
 }
 
 #[derive(Clone)]
@@ -65,6 +80,8 @@ impl EncryptionKey {
         let plain_text = EncryptionKeyCore::transform_old_encryption_key(&plain_text, 0);
         Self {
             core: Arc::new(EncryptionKeyCore {
+                keyspace_id: 0,
+                key_id: [0, 0, 0], // unspecified
                 key_type: KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V1,
                 cipher_text,
                 plain_text, // will be used for actual work.
@@ -74,8 +91,11 @@ impl EncryptionKey {
 
     // new API, new EncryptionKey data format, 32 bytes
     pub fn new_data_key(cipher_text: Vec<u8>, plain_text: Vec<u8>) -> Self {
+        let key_id = hash_to_3bytes(cipher_text.as_ref());
         Self {
             core: Arc::new(EncryptionKeyCore {
+                keyspace_id: 0,
+                key_id,
                 key_type: KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V2,
                 cipher_text,
                 plain_text,
@@ -93,6 +113,11 @@ impl EncryptionKey {
             _ => unimplemented!(),
         }
     }
+
+    pub fn set_keyspace_id(&self, keyspace_id: u32) -> Self {
+        let core = Arc::new(self.core.set_keyspace_id(keyspace_id));
+        EncryptionKey { core }
+    }
 }
 
 impl Deref for EncryptionKey {
@@ -104,6 +129,8 @@ impl Deref for EncryptionKey {
 
 pub struct EncryptionKeyCore {
     pub key_type: u8,
+    pub key_id: [u8; 3], // three bytes
+    pub keyspace_id: u32,
     pub cipher_text: Vec<u8>, // old -> 64 bytes, new -> 32 bytes
     pub plain_text: Vec<u8>,  // old -> 64 bytes, new -> 32 bytes
 }
@@ -129,7 +156,7 @@ impl EncryptionKeyCore {
         ciphertext: &[u8],
         iv_high: u64,
         iv_low: u32,
-        key_ver: u32,
+        key_ver: u32, // will be removed
         buf: &mut Vec<u8>,
     ) {
         let mut iv = [0u8; 16];
@@ -170,6 +197,31 @@ impl EncryptionKeyCore {
         let mut hmac = Hmac256::new_varkey(plain_text).unwrap();
         hmac.update(&key_version.to_be_bytes());
         hmac.finalize().into_bytes().to_vec()
+    }
+
+    pub fn get_key_id(&self) -> u32 {
+        (self.key_id[0] as u32) << 16 | (self.key_id[1] as u32) << 8 | (self.key_id[2] as u32)
+    }
+
+    pub fn set_keyspace_id(&self, keyspace_id: u32) -> Self {
+        Self {
+            key_type: self.key_type,
+            key_id: self.key_id.clone(),
+            keyspace_id,
+            cipher_text: self.cipher_text.clone(),
+            plain_text: self.plain_text.clone(),
+        }
+    }
+
+    pub fn encryption_header(&self) -> u32 {
+        match self.key_type {
+            KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V1 => 0,
+            KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V2 => {
+                let data_format_version = KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V2;
+                ((data_format_version as u32) << 24) | self.get_key_id()
+            }
+            _ => unimplemented!(),
+        }
     }
 
     pub fn encryption_block_size(&self) -> usize {
@@ -302,95 +354,6 @@ impl MasterKeyCore {
     }
 }
 
-const MAGIC_VERSION: u64 = 0xC5E4_D3B2_9A78_1357;
-pub struct EncodedDataKey {
-    pub keyspace_id: u32,
-    pub file_id: u64,
-    pub kms_vendor: String,
-    pub kms_region: Option<String>,
-    pub kms_endpoint: Option<String>,
-    pub cmek_id: String,
-    pub encrypted_master_key: Vec<u8>,
-    pub encrypted_data_key: Vec<u8>,
-}
-
-impl EncodedDataKey {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut buf = vec![];
-        buf.put_u64(MAGIC_VERSION);
-        buf.put_u32(self.keyspace_id);
-        buf.put_u64(self.file_id);
-        put_string_opt(&mut buf, Some(&self.kms_vendor));
-        put_string_opt(&mut buf, self.kms_region.as_deref());
-        put_string_opt(&mut buf, self.kms_endpoint.as_deref());
-        put_string_opt(&mut buf, Some(&self.cmek_id));
-
-        buf.put_u32(self.encrypted_master_key.len() as u32);
-        buf.extend_from_slice(&self.encrypted_master_key);
-
-        buf.put_u32(self.encrypted_data_key.len() as u32);
-        buf.extend_from_slice(&self.encrypted_data_key);
-
-        buf
-    }
-
-    pub fn decode(data: &[u8]) -> Result<Self, String> {
-        let mut buf = data;
-        let magic_version = buf.get_u64();
-        if magic_version != MAGIC_VERSION {
-            return Err(format!("invalid magic version {}", magic_version));
-        }
-        let keyspace_id = buf.get_u32();
-        let file_id = buf.get_u64();
-        let kms_vendor =
-            get_string_opt(&mut buf).ok_or_else(|| "missing kms_vendor".to_string())?; // required
-        let kms_region = get_string_opt(&mut buf);
-        let kms_endpoint = get_string_opt(&mut buf);
-        let cmek_id = get_string_opt(&mut buf).ok_or_else(|| "missing cmek_id".to_string())?; // required
-
-        let master_key_len = buf.get_u32() as usize;
-        let encrypted_master_key = buf[..master_key_len].to_vec();
-        buf = &buf[master_key_len..];
-
-        let data_key_len = buf.get_u32() as usize;
-        let encrypted_data_key = buf[..data_key_len].to_vec();
-
-        Ok(Self {
-            keyspace_id,
-            file_id,
-            kms_vendor,
-            kms_region,
-            kms_endpoint,
-            cmek_id,
-            encrypted_master_key,
-            encrypted_data_key,
-        })
-    }
-}
-
-fn put_string_opt(buf: &mut Vec<u8>, s: Option<&str>) {
-    match s {
-        Some(val) => {
-            buf.put_u8(1); // presence flag
-            buf.put_u32(val.len() as u32);
-            buf.extend_from_slice(val.as_bytes());
-        }
-        None => buf.put_u8(0),
-    }
-}
-
-fn get_string_opt(buf: &mut &[u8]) -> Option<String> {
-    let present = buf.get_u8();
-    if present == 0 {
-        None
-    } else {
-        let len = buf.get_u32() as usize;
-        let s = std::str::from_utf8(&buf[..len]).ok()?.to_string();
-        *buf = &buf[len..];
-        Some(s)
-    }
-}
-
 use aes_gcm::{
     aead::{Aead, KeyInit},
     Aes256Gcm, Key, Nonce,
@@ -496,12 +459,6 @@ use std::{
 use protobuf::Message;
 use tokio::runtime::Runtime;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct MasterKeyCacheKey {
-    cmek_id: Vec<u8>,
-    encrypted_master_key: Vec<u8>,
-}
-
 fn short_backtrace() -> String {
     let bt = Backtrace::force_capture();
     bt.to_string()
@@ -512,61 +469,126 @@ fn short_backtrace() -> String {
         .join("\n")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct MasterKeyCacheKey {
+    cmek_id: Vec<u8>,
+    encrypted_master_key: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct EncryptionKeyCacheKey {
+    keyspace_id: u32,
+    data_key_id: u32,
+}
+
 pub struct EncryptionKeyManager {
+    runtime: Arc<tokio::runtime::Runtime>,
+    encryption_metas: DashMap<u32, Arc<EncryptionMeta>>,
     master_key_cache: DashMap<MasterKeyCacheKey, Arc<Mutex<Option<Arc<MasterKey>>>>>,
+    encryption_key_cache: DashMap<EncryptionKeyCacheKey, EncryptionKey>,
 }
 
 impl EncryptionKeyManager {
     pub fn new() -> Self {
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("encryption-manager")
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+
         Self {
+            runtime,
             master_key_cache: DashMap::new(),
+            encryption_metas: DashMap::new(),
+            encryption_key_cache: DashMap::new(),
         }
+    }
+
+    pub fn get_data_key_by_header(
+        &self,
+        keyspace_id: u32,
+        encryption_header: u32,
+    ) -> Option<EncryptionKey> {
+        let data_key_id = encryption_header & 0x00FF_FFFF;
+        self.get_data_key_by_id(keyspace_id, data_key_id)
+    }
+
+    pub fn get_data_key_by_id(&self, keyspace_id: u32, data_key_id: u32) -> Option<EncryptionKey> {
+        // Implement a cache mechanism using encryption_key_cache
+        let cache_key = EncryptionKeyCacheKey {
+            keyspace_id,
+            data_key_id,
+        };
+        if let Some(key) = self.encryption_key_cache.get(&cache_key) {
+            return Some(key.value().clone());
+        }
+
+        // get the encryption meta, extract the data key id, look it up in the meta and
+        // decrypt it.
+        let m = self.encryption_metas.get(&keyspace_id)?;
+        let m = m.value();
+
+        // Find the data key id from the encryption header
+        // let key_type = (encryption_header >> 24) as u8;
+        // match key_type {
+        //     KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V1 => Self::new(cipher_text,
+        // plain_text, 0),     KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V2 => {
+        //         Self::new_data_key(cipher_text, plain_text)
+        //     }
+        //     _ => unimplemented!(),
+        // }
+
+        // Find the corresponding data key
+        let data_key = m.data_keys.get(&data_key_id)?;
+        let master_key = self.get_or_decrypt_master_key(&m).unwrap();
+
+        master_key
+            .decrypt_encryption_key(&data_key.ciphertext)
+            .ok()
+            .map(|key| {
+                let key = key.set_keyspace_id(m.keyspace_id);
+                self.encryption_key_cache.insert(cache_key, key.clone());
+                key
+            })
     }
 
     pub fn current_data_key_from_encryption_meta_bytes(
         &self,
         encryption_meta_bytes: &[u8],
-        rt: &Runtime,
     ) -> Option<EncryptionKey> {
         let mut m = kvenginepb::EncryptionMeta::default();
         m.merge_from_bytes(encryption_meta_bytes).unwrap();
 
-        let master_key = m.master_key.unwrap();
-        let epoch = m.current.unwrap();
-        let data_key = m.data_keys.get(&epoch.data_key_id).unwrap();
-        let k = EncodedDataKey {
-            keyspace_id: m.keyspace_id,
-            file_id: epoch.file_id,
-            kms_vendor: master_key.vendor,
-            kms_region: if master_key.region.is_empty() {
-                None
-            } else {
-                Some(master_key.region)
-            },
-            kms_endpoint: if master_key.endpoint.is_empty() {
-                None
-            } else {
-                Some(master_key.endpoint)
-            },
-            cmek_id: master_key.cmek_id,
-            encrypted_master_key: master_key.ciphertext,
-            encrypted_data_key: data_key.ciphertext.clone(),
-        };
+        // hack (this needs more careful consideration when accounting for
+        // rotation): if the meta is not in the encryption_metas map, or if the
+        // current file id is larger, insert it.
+        let entry = self.encryption_metas.entry(m.keyspace_id);
+        match entry {
+            dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+                let existing = occ.get();
+                let existing_file_id = existing.current.as_ref().map(|e| e.file_id).unwrap_or(0);
+                let new_file_id = m.current.as_ref().map(|e| e.file_id).unwrap_or(0);
+                if new_file_id > existing_file_id {
+                    occ.insert(Arc::new(m.clone()));
+                }
+            }
+            dashmap::mapref::entry::Entry::Vacant(vac) => {
+                vac.insert(Arc::new(m.clone()));
+            }
+        }
 
-        let master_key = self.get_or_decrypt_master_key(&k, rt).unwrap();
-        master_key
-            .decrypt_encryption_key(&k.encrypted_data_key)
-            .ok()
+        let epoch = m.current.clone().unwrap();
+        self.get_data_key_by_id(m.keyspace_id, epoch.data_key_id)
     }
 
-    pub fn get_or_decrypt_master_key(
-        &self,
-        encoded: &EncodedDataKey,
-        rt: &Runtime,
-    ) -> Result<Arc<MasterKey>, String> {
+    pub fn get_or_decrypt_master_key(&self, m: &EncryptionMeta) -> Result<Arc<MasterKey>, String> {
+        let master_key = m.master_key.clone().unwrap();
         let cache_key = MasterKeyCacheKey {
-            cmek_id: encoded.cmek_id.clone().into_bytes(),
-            encrypted_master_key: encoded.encrypted_master_key.clone(),
+            cmek_id: master_key.cmek_id.clone().into_bytes(),
+            encrypted_master_key: master_key.ciphertext.clone(),
         };
 
         let entry = self
@@ -581,19 +603,24 @@ impl EncryptionKeyManager {
         }
 
         let bt = short_backtrace();
-        info!(
-            "[CMEK] cache miss for keyspace {}, {}",
-            encoded.keyspace_id, bt
-        );
+        info!("[CMEK] cache miss for keyspace {}, {}", m.keyspace_id, bt);
         let cmek = CmekInfo {
-            key_id: encoded.cmek_id.clone(),
-            vendor: encoded.kms_vendor.clone(),
-            region: encoded.kms_region.clone(),
-            endpoint: encoded.kms_endpoint.clone(),
+            key_id: master_key.cmek_id.clone(),
+            vendor: master_key.vendor.clone(),
+            region: if master_key.region.is_empty() {
+                None
+            } else {
+                Some(master_key.region)
+            },
+            endpoint: if master_key.endpoint.is_empty() {
+                None
+            } else {
+                Some(master_key.endpoint)
+            },
         };
-        let encrypted_master_key =
-            cloud::EncryptedKey::new(encoded.encrypted_master_key.clone()).unwrap();
-        let master_key = rt
+        let encrypted_master_key = cloud::EncryptedKey::new(master_key.ciphertext.clone()).unwrap();
+        let master_key = self
+            .runtime
             .block_on(cmek.decrypt_master_key(&encrypted_master_key))
             .map_err(|e| format!("failed to decrypt master key: {}", e))?;
         let arc_key = Arc::new(master_key);

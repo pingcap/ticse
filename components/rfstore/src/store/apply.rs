@@ -14,7 +14,7 @@ use std::{
 
 use api_version::{api_v2::is_whole_keyspace_range, ApiV2};
 use bytes::{Buf, Bytes};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionKeyManager};
 use fail::fail_point;
 use kvengine::{
     encode_extra_txn_status_key, get_shard_property, mvcc, table::InnerKey, util::PropertiesHelper,
@@ -276,6 +276,8 @@ pub struct Applier {
     buckets: Option<BucketStat>,
 
     encryption_key: Option<EncryptionKey>,
+    encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
+
     decryption_buf: Vec<u8>,
 
     /// Shard is waiting to be active/inactive until the raft logs of previous
@@ -339,6 +341,7 @@ impl Applier {
             region: reg.region,
             apply_state: reg.apply_state,
             encryption_key: reg.encryption_key,
+            encryption_key_manager: Some(reg.encryption_key_manager),
             ..Default::default()
         }
     }
@@ -361,6 +364,7 @@ impl Applier {
         region: metapb::Region,
         snap: SnapAccess,
         apply_state: RaftApplyState,
+        encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Self {
         let peer = find_peer(&region, store_id)
             .unwrap_or_else(|| {
@@ -384,6 +388,7 @@ impl Applier {
             apply_state,
             snap: Some(snap),
             encryption_key,
+            encryption_key_manager: Some(encryption_key_manager),
             ..Default::default()
         }
     }
@@ -391,6 +396,7 @@ impl Applier {
     pub fn new_for_replication(
         region: metapb::Region,
         encryption_key: Option<EncryptionKey>,
+        encryption_key_manager: Arc<EncryptionKeyManager>,
         apply_state: RaftApplyState,
     ) -> Self {
         let peer = region.peers.first().cloned().unwrap();
@@ -401,6 +407,7 @@ impl Applier {
             apply_state,
             snap: None,
             encryption_key,
+            encryption_key_manager: Some(encryption_key_manager),
             ..Default::default()
         }
     }
@@ -924,6 +931,7 @@ impl Applier {
             &self.tag(),
             entry,
             self.encryption_key.as_ref(),
+            self.encryption_key_manager.clone(),
             &mut self.decryption_buf,
         )
     }

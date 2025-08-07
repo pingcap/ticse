@@ -4,7 +4,7 @@ use std::cell::RefCell;
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use cloud_encryption::{EncodedDataKey, EncryptionKey};
+use cloud_encryption::EncryptionKey;
 use collections::HashSet;
 use kvengine::{ShardMeta, ENCRYPTION_KEY};
 use kvproto::{

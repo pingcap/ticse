@@ -10,7 +10,7 @@ use std::{
 
 use bitflags::bitflags;
 use bytes::{Buf, BufMut};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionKeyManager};
 use collections::{HashMap, HashSet};
 use error_code::ErrorCodeExt;
 use fail::fail_point;
@@ -513,6 +513,7 @@ pub(crate) struct Peer {
     pub check_stale_conf_ver: u64,
     pub check_stale_peers: Vec<metapb::Peer>,
     pub(crate) encryption_key: Option<EncryptionKey>,
+    pub(crate) encryption_key_manager: Arc<EncryptionKeyManager>,
     pub(crate) encryption_buf: Vec<u8>,
 }
 
@@ -527,7 +528,7 @@ impl Peer {
         if peer.get_id() == raft::INVALID_ID {
             return Err(box_err!("invalid peer id"));
         }
-
+        let encryption_key_manager = engines.kv.encryption_key_manager.clone();
         let ps = PeerStorage::new(engines, region.clone(), peer.get_id(), store_id)?;
         let first = ps.first_index();
         let truncated = ps.truncated_index();
@@ -608,6 +609,7 @@ impl Peer {
             check_stale_conf_ver: 0,
             check_stale_peers: vec![],
             encryption_key,
+            encryption_key_manager,
             encryption_buf: vec![],
         };
         // If this region has only one peer and I am the one, campaign directly.
@@ -3492,7 +3494,7 @@ impl Peer {
             req.write_to_vec(buf)?;
             let mut data =
                 Vec::with_capacity(4 + buf.len() + encryption_key.encryption_block_size());
-            let current_ver = 0;
+            let current_ver = encryption_key.encryption_header();
             data.put_u32(current_ver);
             encryption_key.encrypt(buf, self.region_id, propose_index as u32, &mut data);
             data

@@ -17,7 +17,7 @@ use std::{
 };
 
 use bytes::BufMut;
-use cloud_encryption::{EncodedDataKey, EncryptionKey, EncryptionKeyManager, MasterKey};
+use cloud_encryption::{EncryptionKey, EncryptionKeyManager, MasterKey};
 use collections::HashSet;
 use crossbeam::channel::RecvTimeoutError;
 use dashmap::{mapref::entry::Entry, DashMap};
@@ -445,7 +445,6 @@ impl EngineCore {
             self.opts.clone(),
             &self.master_key,
             self.encryption_key_manager.clone(),
-            self.fs.get_runtime(),
         );
         let data = shard.get_data();
         info!(
@@ -978,7 +977,7 @@ impl EngineCore {
 
     pub fn current_data_key_from_encryption_meta(&self, data: &[u8]) -> Option<EncryptionKey> {
         self.encryption_key_manager
-            .current_data_key_from_encryption_meta_bytes(data, self.fs.get_runtime())
+            .current_data_key_from_encryption_meta_bytes(data)
     }
 }
 

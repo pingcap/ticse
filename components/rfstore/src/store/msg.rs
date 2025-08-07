@@ -2,7 +2,7 @@
 
 use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Debug, sync::Arc};
 
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionKeyManager};
 use kvengine::table::columnar::SchemaFile;
 use kvenginepb::TxnFileRef;
 use kvproto::{
@@ -266,6 +266,8 @@ pub struct MsgRegistration {
     pub(crate) region: metapb::Region,
     #[derivative(Debug = "ignore")]
     pub(crate) encryption_key: Option<EncryptionKey>,
+    #[derivative(Debug = "ignore")]
+    pub(crate) encryption_key_manager: Arc<EncryptionKeyManager>,
 }
 
 impl MsgRegistration {
@@ -276,6 +278,7 @@ impl MsgRegistration {
             apply_state: peer.get_store().apply_state(),
             region: peer.get_store().region().clone(),
             encryption_key: peer.encryption_key.clone(),
+            encryption_key_manager: peer.encryption_key_manager.clone(),
         }
     }
 }
