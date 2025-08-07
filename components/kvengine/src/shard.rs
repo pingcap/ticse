@@ -1732,8 +1732,8 @@ pub(crate) struct ShardDataBuilder {
     blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
     lock_txn_files: Option<Vec<TxnFile>>,
     schema: Option<(
-        i64, // schema_version
-        u64, // restore_version
+        i64,         // schema_version
+        Option<u64>, // restore_version
         Option<SchemaFile>,
     )>,
     columnar_levels: Option<ColumnarLevels>,
@@ -1808,12 +1808,17 @@ impl ShardDataBuilder {
                 .as_ref()
                 .map_or(true, |x| x.get_version() == schema_version)
         );
-        self.schema = Some((schema_version, restore_version, schema_file));
+        self.schema = Some((schema_version, Some(restore_version), schema_file));
     }
 
     #[inline]
-    pub(crate) fn clear_schema(&mut self) {
-        self.set_schema(0, 0, None);
+    pub(crate) fn clear_schema(&mut self, retain_restore_version: bool) {
+        let restore_version = if retain_restore_version {
+            None
+        } else {
+            Some(0)
+        };
+        self.schema = Some((0, restore_version, None));
     }
 
     pub(crate) fn set_columnar_levels(&mut self, columnar_levels: ColumnarLevels) {
@@ -1833,7 +1838,7 @@ impl ShardDataBuilder {
             self.schema.take().unwrap_or_else(|| {
                 (
                     self.old.schema_version,
-                    self.old.restore_version,
+                    Some(self.old.restore_version),
                     self.old.schema_file.clone(),
                 )
             });
@@ -1877,7 +1882,7 @@ impl ShardDataBuilder {
                 .unwrap_or_else(|| self.old.limiter.clone()),
             self.old.update_counter + 1,
             schema_version,
-            restore_version,
+            restore_version.unwrap_or(self.old.restore_version),
             schema_file,
             col_levels,
             vector_indexes,

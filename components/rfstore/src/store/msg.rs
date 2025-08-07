@@ -520,7 +520,9 @@ pub enum CasualMessage {
         shard_ver: u64,
         callback: Callback,
     },
-    ClearColumnar,
+    ClearColumnar {
+        retain_restore_version: bool,
+    },
     TriggerRefreshShardStates,
     ForceSwitchMemTable {
         current_size: u64,
@@ -570,8 +572,14 @@ impl fmt::Debug for CasualMessage {
             CasualMessage::CheckLeader { shard_ver, .. } => {
                 write!(fmt, "check leader with version {}", shard_ver)
             }
-            CasualMessage::ClearColumnar => {
-                write!(fmt, "clear columnar",)
+            CasualMessage::ClearColumnar {
+                retain_restore_version,
+            } => {
+                write!(
+                    fmt,
+                    "clear columnar, retain_restore_version: {}",
+                    retain_restore_version
+                )
             }
             CasualMessage::TriggerRefreshShardStates => {
                 write!(fmt, "trigger refresh shard states")

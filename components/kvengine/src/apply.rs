@@ -424,8 +424,10 @@ impl EngineCore {
             self.apply_restore_shard(&shard, cs)?;
         } else if cs.has_update_schema_meta() {
             self.apply_update_schema_meta(&shard, cs);
-        } else if cs.get_clear_columnar() {
-            self.apply_clear_columnar(&shard);
+        } else if cs.get_clear_columnar()
+            || cs.get_clear_columnar_mode() != kvenginepb::ClearColumnarMode::ModeNone
+        {
+            self.apply_clear_columnar(&shard, cs);
         } else if cs.get_property_key() == STORAGE_CLASS_KEY {
             self.apply_update_storage_class(&shard, cs);
         }
@@ -1128,11 +1130,19 @@ impl EngineCore {
         }
     }
 
-    fn apply_clear_columnar(&self, shard: &Shard) {
-        info!("{} shard apply clear_columnar", shard.tag());
+    fn apply_clear_columnar(&self, shard: &Shard, cs: &ChangeSet) {
+        let retain_restore_version = !matches!(
+            cs.get_clear_columnar_mode(),
+            kvenginepb::ClearColumnarMode::ModeAll
+        );
+        info!(
+            "{} shard apply clear_columnar, retain_restore_version: {}",
+            shard.tag(),
+            retain_restore_version
+        );
         let old_data = shard.get_data();
         let mut builder = ShardDataBuilder::new(old_data);
-        builder.clear_schema();
+        builder.clear_schema(retain_restore_version);
         builder.set_columnar_levels(ColumnarLevels::new());
         builder.set_vector_indexes(VectorIndexes::default());
         builder.set_columnar_table_ids(vec![]);
@@ -1203,7 +1213,7 @@ impl EngineCore {
         vector_indexes.retain(|vec_idx| columnar_table_ids.contains(&vec_idx.table_id));
         let mut builder = ShardDataBuilder::new(old_data);
         if clear_schema {
-            builder.clear_schema();
+            builder.clear_schema(true);
         }
         builder.set_columnar_levels(new_col_levels);
         builder.set_columnar_table_ids(columnar_table_ids);

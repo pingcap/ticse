@@ -337,7 +337,9 @@ impl<'a> PeerMsgHandler<'a> {
                 shard_ver,
                 callback,
             } => self.on_check_leader(shard_ver, callback),
-            CasualMessage::ClearColumnar => self.on_clear_columnar(),
+            CasualMessage::ClearColumnar {
+                retain_restore_version,
+            } => self.on_clear_columnar(retain_restore_version),
             CasualMessage::TriggerRefreshShardStates => self.on_trigger_refresh_shard_states(),
             CasualMessage::ForceSwitchMemTable {
                 current_size,
@@ -1620,6 +1622,7 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
+        update_schema_meta.set_restore_version(schema_file.get_restore_version());
         if shard_meta.schema.file_ver() >= schema_file.get_version() {
             info!("{} skip stale schema file", tag);
             return;
@@ -1646,10 +1649,8 @@ impl<'a> PeerMsgHandler<'a> {
             }
         }
         info!(
-            "{} propose update schema file {}",
-            tag,
-            update_schema_meta.get_file_id();
-            "schema_version" => update_schema_meta.get_version(),
+            "{} propose update schema file {:?}",
+            tag, update_schema_meta
         );
         self.propose_change_set(change_set, Callback::None);
     }
@@ -1724,7 +1725,7 @@ impl<'a> PeerMsgHandler<'a> {
         callback.invoke_with_response(resp);
     }
 
-    fn on_clear_columnar(&mut self) {
+    fn on_clear_columnar(&mut self, retain_restore_version: bool) {
         if !self.peer.is_leader() {
             return;
         }
@@ -1733,6 +1734,13 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         let mut change_set = kvengine::new_change_set(shard_meta.id, shard_meta.ver);
+        let mode = if retain_restore_version {
+            kvenginepb::ClearColumnarMode::ModeRetainRestoreVersion
+        } else {
+            kvenginepb::ClearColumnarMode::ModeAll
+        };
+        change_set.set_clear_columnar_mode(mode);
+        // TODO: Deprecated field. Remove it after all tikv upgraded.
         change_set.set_clear_columnar(true);
         info!("{} propose clear_columnar", self.peer.tag());
         self.propose_change_set(change_set, Callback::None);
