@@ -359,7 +359,13 @@ async fn check_columnar_for_shard(
     .unwrap();
 
     for table_id in snap.get_columnar_table_ids() {
-        let schema = schema_file.get_table(table_id).unwrap();
+        let Some(schema) = schema_file.get_table(table_id) else {
+            error!(
+                "table {} not found in schema file for shard {}:{}",
+                table_id, shard.id, shard.ver
+            );
+            continue;
+        };
         if !schema.with_columnar() || !schema.is_common_handle() {
             continue;
         }
