@@ -224,7 +224,7 @@ async fn check_columnar(
                 Err(e) => {
                     error!(
                         "check {} for shard {}:{}:{}: {}",
-                        "error".bright_yellow().bold(),
+                        "ERROR".bright_yellow().bold(),
                         keyspace_id,
                         shard.id,
                         shard.ver,
