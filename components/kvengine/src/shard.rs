@@ -1812,12 +1812,7 @@ impl ShardDataBuilder {
     }
 
     #[inline]
-    pub(crate) fn clear_schema(&mut self, retain_restore_version: bool) {
-        let restore_version = if retain_restore_version {
-            None
-        } else {
-            Some(0)
-        };
+    pub(crate) fn clear_schema(&mut self, restore_version: Option<u64>) {
         self.schema = Some((0, restore_version, None));
     }
 

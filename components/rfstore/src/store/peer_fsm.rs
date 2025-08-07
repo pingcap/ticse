@@ -337,9 +337,9 @@ impl<'a> PeerMsgHandler<'a> {
                 shard_ver,
                 callback,
             } => self.on_check_leader(shard_ver, callback),
-            CasualMessage::ClearColumnar {
-                retain_restore_version,
-            } => self.on_clear_columnar(retain_restore_version),
+            CasualMessage::ClearColumnar { restore_version } => {
+                self.on_clear_columnar(restore_version)
+            }
             CasualMessage::TriggerRefreshShardStates => self.on_trigger_refresh_shard_states(),
             CasualMessage::ForceSwitchMemTable {
                 current_size,
@@ -1623,6 +1623,12 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         update_schema_meta.set_restore_version(schema_file.get_restore_version());
+        info!(
+            "{} on_update_schema_file {:?}, file_ver: {}",
+            tag,
+            shard_meta.schema,
+            schema_file.get_version()
+        );
         if shard_meta.schema.file_ver() >= schema_file.get_version() {
             info!("{} skip stale schema file", tag);
             return;
@@ -1725,7 +1731,7 @@ impl<'a> PeerMsgHandler<'a> {
         callback.invoke_with_response(resp);
     }
 
-    fn on_clear_columnar(&mut self, retain_restore_version: bool) {
+    fn on_clear_columnar(&mut self, restore_version: Option<u64>) {
         if !self.peer.is_leader() {
             return;
         }
@@ -1734,14 +1740,10 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         let mut change_set = kvengine::new_change_set(shard_meta.id, shard_meta.ver);
-        let mode = if retain_restore_version {
-            kvenginepb::ClearColumnarMode::ModeRetainRestoreVersion
-        } else {
-            kvenginepb::ClearColumnarMode::ModeAll
-        };
-        change_set.set_clear_columnar_mode(mode);
-        // TODO: Deprecated field. Remove it after all tikv upgraded.
-        change_set.set_clear_columnar(true);
+        let clear_columnar = change_set.mut_clear_columnar_with_restore_version();
+        if let Some(restore_version) = restore_version {
+            clear_columnar.set_restore_version(restore_version);
+        }
         info!("{} propose clear_columnar", self.peer.tag());
         self.propose_change_set(change_set, Callback::None);
     }
