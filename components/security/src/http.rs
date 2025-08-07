@@ -20,7 +20,7 @@ use hyper_rustls::{HttpsConnector, TlsAcceptor};
 use rustls::{
     client::ResolvesClientCert,
     server::{AllowAnyAnonymousOrAuthenticatedClient, ClientHello, ResolvesServerCert},
-    sign::{self, any_supported_type, CertifiedKey},
+    sign::{any_supported_type, CertifiedKey},
     SignatureScheme,
 };
 use rustls_pemfile::Item;
@@ -66,7 +66,8 @@ impl SecurityManager {
 
     fn tls_acceptor(&self, incoming: AddrIncoming) -> Result<TlsAcceptor> {
         let ca = load_root_store(&self.cfg.ca_path)?;
-        let cert_resolver = ReloadWhenChanged::new(self.cfg.clone())?;
+        let cert_resolver = ReloadWhenChanged::new(self.cfg.clone())
+            .map_err(|e| Error::Other(format!("{}", e).into()))?;
 
         let tls_config = rustls::ServerConfig::builder()
             .with_safe_defaults()
@@ -86,7 +87,8 @@ impl SecurityManager {
             Ok(HttpClient::Http(hyper::Client::new()))
         } else {
             let ca = load_root_store(&self.cfg.ca_path)?;
-            let cert_resolver = ReloadWhenChanged::new(self.cfg.clone())?;
+            let cert_resolver = ReloadWhenChanged::new(self.cfg.clone())
+                .map_err(|e| Error::Other(format!("{}", e).into()))?;
             let tls_config = rustls::ClientConfig::builder()
                 .with_safe_defaults()
                 .with_root_certificates(ca)
@@ -107,40 +109,47 @@ struct ReloadWhenChanged {
     latest: Mutex<CertState>,
 }
 
-#[derive(Default)]
 struct CertState {
-    key: Option<Arc<CertifiedKey>>,
-    ts: Option<SystemTime>,
+    key: Arc<CertifiedKey>,
+    mtime: Option<SystemTime>,
 }
 
 impl ReloadWhenChanged {
-    fn new(
-        cfg: Arc<SecurityConfig>,
-    ) -> std::result::Result<Arc<Self>, Box<dyn std::error::Error + Sync + Send>> {
+    fn new(cfg: Arc<SecurityConfig>) -> std::result::Result<Arc<Self>, Box<dyn std::error::Error>> {
+        let mtime = fs::metadata(&cfg.cert_path)?.modified()?;
         Ok(Arc::new(Self {
-            cfg,
-            latest: Mutex::new(CertState::default()),
+            cfg: cfg.clone(),
+            latest: Mutex::new(CertState {
+                key: Self::load_certified_key(cfg)?,
+                mtime: Some(mtime),
+            }),
         }))
+    }
+
+    fn load_certified_key(
+        cfg: Arc<SecurityConfig>,
+    ) -> std::result::Result<Arc<CertifiedKey>, Box<dyn std::error::Error>> {
+        let cert = load_certs(&cfg.cert_path)?;
+        let key = load_key(&cfg.key_path)?;
+        Ok(Arc::new(CertifiedKey::new(cert, any_supported_type(&key)?)))
     }
 
     fn resolve_impl(
         &self,
-    ) -> std::result::Result<Arc<sign::CertifiedKey>, Box<dyn std::error::Error + '_>> {
+    ) -> std::result::Result<Arc<CertifiedKey>, Box<dyn std::error::Error + '_>> {
         let mut latest = self.latest.lock()?;
-        if self.cfg.is_modified(&mut latest.ts)? {
-            let cert = load_certs(&self.cfg.cert_path)?;
-            let key = load_key(&self.cfg.key_path)?;
-            let certified_key = Arc::new(CertifiedKey::new(cert, any_supported_type(&key)?));
-            latest.key = Some(certified_key.clone());
-            Ok(certified_key)
-        } else {
-            Ok(latest.key.clone().unwrap())
+        if SystemTime::now().duration_since(latest.mtime.clone().unwrap())?
+            > Duration::from_secs(10)
+            && self.cfg.is_modified(&mut latest.mtime)?
+        {
+            latest.key = Self::load_certified_key(self.cfg.clone())?;
         }
+        Ok(latest.key.clone())
     }
 }
 
 impl ResolvesServerCert for ReloadWhenChanged {
-    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<sign::CertifiedKey>> {
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         self.resolve_impl()
             .map(|certified_key| {
                 // TODO(iosmanthus): remove this debug log after we check the reload process
@@ -160,7 +169,7 @@ impl ResolvesClientCert for ReloadWhenChanged {
         &self,
         _acceptable_issuers: &[&[u8]],
         _sigschemes: &[SignatureScheme],
-    ) -> Option<Arc<sign::CertifiedKey>> {
+    ) -> Option<Arc<CertifiedKey>> {
         self.resolve_impl()
             .map(|certified_key| {
                 // TODO(iosmanthus): remove this debug log after we check the reload process
