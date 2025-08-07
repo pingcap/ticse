@@ -170,12 +170,11 @@ impl EventBuilder {
         event_row.set_type(cdcpb::EventLogType::Committed);
         self.rows.mut_entries().push(event_row);
 
-        info!("add_row";
+        info!("{} add_row", self.snap_access.get_tag();
             "key" => LogValue::key(entry_key),
             "version" => entry.version,
             "start_ts" => user_meta.start_ts,
             "commit_ts" => user_meta.commit_ts,
-            "region" => self.snap_access.get_id(),
             "log_index" => self.index,
         );
     }
@@ -189,22 +188,20 @@ impl EventBuilder {
         if entry.value(buf).is_empty() {
             self.tracked_locks.push((entry_key.to_vec(), 0));
 
-            info!("add_lock (untrack)";
+            info!("{} add_lock (untrack)", self.snap_access.get_tag();
                 "key" => LogValue::key(entry_key),
                 "version" => entry.version,
-                "region" => self.snap_access.get_id(),
                 "log_index" => self.index,
             );
             return;
         }
         let lock = Lock::parse(entry.value(buf)).unwrap();
 
-        info!("add_lock";
+        info!("{} add_lock", self.snap_access.get_tag();
             "key" => LogValue::key(entry_key),
             "version" => entry.version,
             "lock.ts" => lock.ts,
             "lock.ty" => ?lock.lock_type,
-            "region" => self.snap_access.get_id(),
             "log_index" => self.index,
         );
 

@@ -33,7 +33,7 @@ impl Preprocessor {
     ) -> Option<Self> {
         let shard_meta =
             rfstore::store::load_engine_meta(raft, store_id, region_id).or_else(|| {
-                info!("no engine meta for region {}", region_id);
+                info!("{} no engine meta for region", region_id);
                 None
             })?;
         let encryption_key = shard_meta

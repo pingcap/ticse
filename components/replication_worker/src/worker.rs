@@ -369,7 +369,7 @@ impl ReplicationWorker {
     ) {
         let tag = format!("{keyspace_id}:new_task");
         let body_string = String::from_utf8_lossy(&body).to_string();
-        info!("{}: body: {}", keyspace_id, body_string,);
+        info!("new task"; "keyspace" => keyspace_id, "req" => &body_string);
         #[allow(clippy::map_entry)]
         if !self.keyspaces.contains_key(&keyspace_id) {
             cb(Err(Error::OtherError("keyspace not found".into())));
@@ -439,7 +439,7 @@ impl ReplicationWorker {
             self.send_epoch_not_match(conn_id, &request);
             return Ok(());
         }
-        info!("cdc register {:?}, conn_id {:?}", request, conn_id);
+        info!("cdc register"; "req" => ?request, "conn" => ?conn_id);
         let delegate = self
             .region_delegates
             .entry(region_id)
@@ -475,11 +475,14 @@ impl ReplicationWorker {
     ) -> Result<()> {
         let region_id = event.get_region_id();
         let Some(delegate) = self.region_delegates.get_mut(&region_id) else {
-            warn!("handle_register_result: region request not found"; "region_id" => region_id);
+            warn!(
+                "{} handle_register_result: region request not found",
+                region_id
+            );
             return Ok(());
         };
         let Some(request_info) = delegate.requests.get_mut(&event.get_request_id()) else {
-            warn!("handle_register_result: request not found"; "region_id" => region_id, "request_id" => event.get_request_id());
+            warn!("{} handle_register_result: request not found", region_id; "request_id" => event.get_request_id());
             return Ok(());
         };
         request_info.initialized = initialized;
@@ -508,7 +511,10 @@ impl ReplicationWorker {
         locks: Result<Vec<(Vec<u8>, TimeStamp)>>,
     ) -> Result<()> {
         let Some(delegate) = self.region_delegates.get_mut(&region_id) else {
-            warn!("handle_scan_locks_result: region request not found"; "region_id" => region_id);
+            warn!(
+                "{} handle_scan_locks_result: region request not found",
+                region_id
+            );
             return Ok(());
         };
 
@@ -517,7 +523,7 @@ impl ReplicationWorker {
                 delegate.handle_scan_locks(locks);
             }
             Err(err) => {
-                error!("handle_scan_locks_result: scan locks error"; "region_id" => region_id, "err" => ?err);
+                error!("{} handle_scan_locks_result: scan locks error", region_id; "err" => ?err);
                 delegate.resolver = None;
 
                 let server_is_busy = errorpb::ServerIsBusy {
@@ -616,10 +622,7 @@ impl ReplicationWorker {
                     resolved_ts.set_regions(vec![region_id]);
                     resolved_ts.set_request_id(request_id);
                     resolved_ts.set_ts(ts.into_inner());
-                    info!(
-                        "send resolved_ts {:?} to request {}",
-                        resolved_ts, request_id
-                    );
+                    info!("{} send resolved_ts {}", region_id, ts; "request" => request_id);
                     let conn = self.conns.get(&req_info.conn_id).unwrap();
                     conn.get_sink()
                         .unbounded_send(CdcEvent::ResolvedTs(resolved_ts), false)
@@ -843,7 +846,7 @@ impl ReplicationWorker {
         let mut region = region_local_state.take_region();
         region.set_start_key(Self::trim_keyspace_prefix(region.get_start_key()));
         region.set_end_key(Self::trim_keyspace_prefix(region.get_end_key()));
-        info!("report region to pd event {:?}", region);
+        info!("{} report region to pd event {:?}", region.id, region);
         let leader = region.get_peers()[0].clone();
         let mut stats = RegionStat::default();
         stats.approximate_kv_size = 100 * 1024 * 1024;
@@ -1047,7 +1050,7 @@ impl ReplicationWorker {
 
                 if let Some(global_min_ts) = global_min_ts {
                     let resolved_ts = resolver.resolve(global_min_ts);
-                    info!("handle_applied: resolved ts: {:?}", resolved_ts; "region" => region_id, "global_min_ts" => global_min_ts);
+                    info!("{} handle_applied: resolved ts: {:?}", region_id, resolved_ts; "global_min_ts" => global_min_ts);
                 }
             }
         }
@@ -1144,10 +1147,8 @@ impl RegisterHandler {
     }
 
     async fn handle_register(&mut self) {
-        info!(
-            "cdc register {:?}, conn_id {:?}",
-            self.request_id, self.conn_id
-        );
+        let region_id = self.snap_access.get_id();
+        info!("{} cdc register", region_id; "request" => self.request_id, "conn" => ?self.conn_id);
         let mut entries_bytes = 0;
         let keyspace_id = self.snap_access.get_keyspace_id();
         let keyspace_prefix_len = keyspace_prefix_len(keyspace_id);
@@ -1187,11 +1188,8 @@ impl RegisterHandler {
             }
             lock_iter.next();
         }
-        let region_id = self.snap_access.get_id();
-        info!(
-            "{}:{} incremental scan checkpoint ts {}",
-            region_id, self.request_id, self.checkpoint_ts,
-        );
+
+        info!("{} start incremental scan", region_id; "request" => self.request_id, "checkpoint_ts" => self.checkpoint_ts);
         // scan incremental write after checkpoint ts;
         let mut write_iter = self
             .snap_access
@@ -1288,14 +1286,14 @@ impl ScanLocksHandler {
             .sender
             .send(CdcMsg::ScanLocksResult { region_id, locks })
         {
-            warn!("failed to send scan locks result"; "region_id" => region_id);
+            warn!("{} failed to send scan locks result", region_id);
         }
     }
 
     fn scan_locks_impl(&mut self) -> Result<()> {
         let keyspace_id = self.snap_access.get_keyspace_id();
         let tag = self.snap_access.get_tag();
-        info!("{}:{} cdc scan locks", keyspace_id, tag);
+        info!("{} cdc scan locks", tag; "keyspace" => keyspace_id);
 
         let keyspace_prefix_len = keyspace_prefix_len(keyspace_id);
         let mut lock_iter = self
@@ -1322,7 +1320,7 @@ impl ScanLocksHandler {
             lock_iter.next();
         }
 
-        info!("{}:{} cdc scan locks", keyspace_id, tag; "locks" => self.locks.len());
+        info!("{} cdc scan locks", tag; "keyspace" => keyspace_id, "locks" => self.locks.len());
         Ok(())
     }
 }

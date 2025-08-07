@@ -287,7 +287,7 @@ impl ChangeData for ReplicationService {
             let res = event_drain.forward(&mut sink).await;
             // Unregister this downstream only.
             if let Err(e) = scheduler.send(CdcMsg::Deregister(conn_id)) {
-                error!("cdc deregister failed"; "error" => ?e);
+                error!("cdc deregister failed"; "error" => ?e, "conn_id" => ?conn_id);
             }
             match res {
                 Ok(_s) => {
@@ -299,7 +299,7 @@ impl ChangeData for ReplicationService {
                 }
             }
         });
-        info!("cdc event feed started");
+        info!("cdc event feed started"; "conn_id" => ?conn_id);
     }
 }
 

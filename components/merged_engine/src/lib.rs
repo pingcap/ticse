@@ -20,7 +20,8 @@ use collections::{HashMap, HashSet};
 pub use error::{Error, Result};
 use file_system::{IoRateLimitMode, IoRateLimiter};
 use kvengine::{
-    dfs::S3Fs, ia::util::IaConfig, limiter::StoreLimiter, MetaIterator, Shard, ShardMeta, TERM_KEY,
+    dfs::S3Fs, ia::util::IaConfig, limiter::StoreLimiter, IdVer, MetaIterator, Shard, ShardMeta,
+    ShardTag, TERM_KEY,
 };
 use kvenginepb::ChangeSet;
 use kvproto::{
@@ -130,7 +131,7 @@ impl RegionProgress {
                 existing_op.inc_counter();
                 if existing_op.counter() >= QUORUM_SIZE && existing_op.index > self.commit_index {
                     self.commit_index = existing_op.index;
-                    info!("try_update_existing_entry"; "commit_index" => self.commit_index, "region" => self.region_id);
+                    info!("{} try_update_existing_entry", self.region_id; "commit_index" => self.commit_index);
                 }
                 return true;
             }
@@ -323,9 +324,10 @@ impl MergedEngine {
         let engine_id = ctx.config.merged_store_id;
         let mut metas = std::collections::HashMap::default();
         recoverer.iterate(|cs| {
+            let tag = ShardTag::new(engine_id, IdVer::from_change_set(&cs));
             let meta = ShardMeta::new(engine_id, &cs);
             if keyspace_states.contains_key(&meta.range.keyspace_id) {
-                info!("load keyspace insert cs {:?}", cs);
+                info!("{} load keyspace: insert shard: {:?}", tag, cs);
                 metas.insert(meta.id, meta);
             }
         })?;
@@ -396,7 +398,10 @@ impl MergedEngine {
                         );
                     }
                     for entry in entry_buf.iter() {
-                        info!("recover from backup: insert log index {}", entry.index; "region" => region_id);
+                        info!(
+                            "{} recover from backup: insert log index {}",
+                            region_id, entry.index
+                        );
                         if region_progress.try_update_existing_entry(entry.index, entry.term) {
                             continue;
                         }
@@ -664,7 +669,7 @@ impl MergedEngine {
                         let Some(bin) =
                             origin_wb.get_latest_state(peer_id, region_id, REGION_META_KEY_PREFIX)
                         else {
-                            info!("store {} region {} meta not found", store_id, region_id);
+                            info!("{}:{} meta not found", store_id, region_id);
                             continue 'LOOP;
                         };
                         let mut region_local_state = RegionLocalState::new();
@@ -677,7 +682,7 @@ impl MergedEngine {
                     }
                 };
                 if progress.truncated_index == TRUNCATE_ALL_INDEX {
-                    info!("update_wal: truncate all"; "region" => region_id);
+                    info!("{} update_wal: truncate all", region_id);
                     continue;
                 }
                 if let Some(truncated_idx) = origin_wb.get_truncated_idx(peer_id) {
@@ -695,13 +700,19 @@ impl MergedEngine {
                         raft_state.unmarshal(v);
                         if raft_state.get_commit() > progress.commit_index {
                             progress.commit_index = raft_state.get_commit();
-                            info!("update_wal: set commit index {}", progress.commit_index; "region" => region_id);
+                            info!(
+                                "{} update_wal: set commit index {}",
+                                region_id, progress.commit_index
+                            );
                         }
                     }
                 }
                 origin_wb.read_peer_logs(peer_id, |logs| {
                     for log_op in logs {
-                        info!("update_wal: insert log index {}", log_op.index; "region" => region_id);
+                        info!(
+                            "{} update_wal: insert log index {}",
+                            region_id, log_op.index
+                        );
                         if progress.try_update_existing_entry(log_op.index, log_op.term as u64) {
                             continue;
                         }
@@ -803,7 +814,7 @@ impl MergedEngine {
             if self.raft.get_truncated_index(updated_region).is_none() {
                 // region is newly inserted, should process parent first.
                 update_queue.push_back(updated_region);
-                info!("newly inserted region {}", updated_region);
+                info!("{} region is newly inserted", updated_region);
                 continue;
             }
             let preprocessor = match self.preprocessors.entry(updated_region) {
@@ -815,7 +826,7 @@ impl MergedEngine {
                         updated_region,
                         &self.ctx.master_key,
                     ) else {
-                        info!("region is merged or destroyed"; "region" => updated_region);
+                        info!("{} region is merged or destroyed", updated_region);
                         continue 'LOOP;
                     };
                     e.insert(preprocessor)
@@ -979,7 +990,10 @@ impl MergedEngine {
             let commit_index = progress.commit_index;
             progress.synced_index = commit_index;
             // We need to keep the uncommitted index for the next round.
-            info!("update_progress_and_truncate: truncate <= {}", commit_index; "region" => region_id);
+            info!(
+                "{} update_progress_and_truncate: truncate <= {}",
+                region_id, commit_index
+            );
             progress.entries.retain(|&index, _| index > commit_index);
 
             let truncated_idx = self.raft.get_truncated_index(region_id).unwrap();
