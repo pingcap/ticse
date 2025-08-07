@@ -610,16 +610,14 @@ impl DoubleWriter {
         manifest_epoch: u32,
     ) -> Result<Self> {
         Self::sync_writer_files(&primary_writer.dir, &secondary_writer.dir, manifest_epoch)?;
-        let epoch_id = primary_writer.epoch_id;
-        let file_off = primary_writer.file_off;
         let (primary_sender, primary_handle) = DoubleWriterWorker::start(primary_writer);
         let (secondary_sender, secondary_handle) = DoubleWriterWorker::start(secondary_writer);
         RFENGINE_DOUBLE_WRITE_HEALTHY_GAUGE.set(1);
         Ok(Self {
             senders: vec![primary_sender, secondary_sender],
             handles: vec![primary_handle, secondary_handle],
-            epoch_id,
-            file_off,
+            epoch_id: 0, // will be set on open_file.
+            file_off: 0, // will be set on open_file.
         })
     }
 
@@ -762,8 +760,6 @@ impl DoubleWriterWorker {
     }
 
     pub(crate) fn run(&mut self) {
-        // Implement the logic for writing to the WAL
-        // This is a placeholder for the actual writing logic
         while let Ok(msg) = self.rx.recv() {
             match msg {
                 DoubleWriterMessage::Write { wb, res_tx } => {
