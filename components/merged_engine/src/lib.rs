@@ -6,7 +6,7 @@ mod preprocessor;
 
 use std::{
     cmp::max,
-    collections::VecDeque,
+    collections::{hash_map::Entry as HashMapEntry, VecDeque},
     mem, ops,
     path::{Path, PathBuf},
     sync::Arc,
@@ -240,7 +240,11 @@ impl MergedEngine {
             if region_id == 0 {
                 continue;
             }
-            let processor = Preprocessor::new(&raft, merged_store_id, region_id, &ctx.master_key);
+            let Some(processor) =
+                Preprocessor::new(&raft, merged_store_id, region_id, &ctx.master_key)
+            else {
+                panic!("failed to create preprocessor for region {}", region_id);
+            };
             preprocessors.insert(region_id, processor);
         }
         let io_rate_limiter = Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, true));
@@ -614,6 +618,10 @@ impl MergedEngine {
         regions
     }
 
+    pub fn get_region(&self, region_id: u64) -> Option<&metapb::Region> {
+        self.preprocessors.get(&region_id).map(|p| p.region())
+    }
+
     pub fn update_wal(
         &mut self,
         store_id: u64,
@@ -644,26 +652,30 @@ impl MergedEngine {
         wal_iterator.iterate_write_batch(|origin_wb| {
             origin_batches.push(origin_wb);
         })?;
-        for mut origin_wb in origin_batches {
+        'LOOP: for mut origin_wb in origin_batches {
             let region_peer_map = origin_wb.get_region_peer_map();
             for (&region_id, &peer_id) in &region_peer_map {
                 if region_id == 0 {
                     continue;
                 }
-                let progress = self.region_progresses.entry(region_id).or_insert_with(|| {
-                    let bin = origin_wb
-                        .get_latest_state(peer_id, region_id, REGION_META_KEY_PREFIX)
-                        .unwrap_or_else(|| {
-                            panic!("store {} region {} meta not found", store_id, region_id);
-                        });
-                    let mut region_local_state = RegionLocalState::new();
-                    region_local_state.merge_from_bytes(bin).unwrap();
-                    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(
-                        region_local_state.get_region().get_start_key(),
-                    )
-                    .unwrap_or_default();
-                    RegionProgress::new(keyspace_id, region_id)
-                });
+                let progress = match self.region_progresses.entry(region_id) {
+                    HashMapEntry::Occupied(e) => e.into_mut(),
+                    HashMapEntry::Vacant(e) => {
+                        let Some(bin) =
+                            origin_wb.get_latest_state(peer_id, region_id, REGION_META_KEY_PREFIX)
+                        else {
+                            info!("store {} region {} meta not found", store_id, region_id);
+                            continue 'LOOP;
+                        };
+                        let mut region_local_state = RegionLocalState::new();
+                        region_local_state.merge_from_bytes(bin).unwrap();
+                        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(
+                            region_local_state.get_region().get_start_key(),
+                        )
+                        .unwrap_or_default();
+                        e.insert(RegionProgress::new(keyspace_id, region_id))
+                    }
+                };
                 if progress.truncated_index == TRUNCATE_ALL_INDEX {
                     info!("update_wal: truncate all"; "region" => region_id);
                     continue;
@@ -780,7 +792,7 @@ impl MergedEngine {
         let mut merged_wb = rfengine::WriteBatch::new();
         let mut merged_wb_estimated_size = 0;
         let mut finished_regions = HashSet::default();
-        while let Some(updated_region) = update_queue.pop_front() {
+        'LOOP: while let Some(updated_region) = update_queue.pop_front() {
             let progress = self.region_progresses.get_mut(&updated_region).unwrap();
             let low = progress.synced_index.max(RAFT_INIT_LOG_INDEX) + 1;
             let high: u64 = progress.commit_index + 1;
@@ -794,14 +806,21 @@ impl MergedEngine {
                 info!("newly inserted region {}", updated_region);
                 continue;
             }
-            let preprocessor = self.preprocessors.entry(updated_region).or_insert_with(|| {
-                Preprocessor::new(
-                    &self.raft,
-                    ctx.store_id,
-                    updated_region,
-                    &self.ctx.master_key,
-                )
-            });
+            let preprocessor = match self.preprocessors.entry(updated_region) {
+                HashMapEntry::Occupied(e) => e.into_mut(),
+                HashMapEntry::Vacant(e) => {
+                    let Some(preprocessor) = Preprocessor::new(
+                        &self.raft,
+                        ctx.store_id,
+                        updated_region,
+                        &self.ctx.master_key,
+                    ) else {
+                        info!("region is merged or destroyed"; "region" => updated_region);
+                        continue 'LOOP;
+                    };
+                    e.insert(preprocessor)
+                }
+            };
             let mut preprocessor_ref = preprocessor.as_ref();
             let mut entries = Vec::new();
             let mut postponed = false;

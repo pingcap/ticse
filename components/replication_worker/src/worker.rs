@@ -427,21 +427,16 @@ impl ReplicationWorker {
 
     fn handle_register(&mut self, request: ChangeDataRequest, conn_id: ConnId) -> Result<()> {
         let region_id = request.region_id;
-        let keyspace_id = self.get_keyspace_id(region_id);
-        let conn = self.conns.get(&conn_id).unwrap();
-        let shard_opt = self.merged_engine.get_kv().get_shard(request.region_id);
-        if shard_opt.is_none() {
-            let mut error = cdcpb::Error::new();
-            let not_found = error.mut_region_not_found();
-            not_found.set_region_id(request.region_id);
-            Self::send_error_event(conn, &request, error);
+        let Some(keyspace_id) = self.get_keyspace_id(region_id) else {
+            self.send_region_not_found(conn_id, &request);
             return Ok(());
-        }
-        let shard = shard_opt.unwrap();
+        };
+        let Some(shard) = self.merged_engine.get_kv().get_shard(request.region_id) else {
+            self.send_region_not_found(conn_id, &request);
+            return Ok(());
+        };
         if shard.ver != request.get_region_epoch().get_version() {
-            let mut error = cdcpb::Error::new();
-            error.set_epoch_not_match(EpochNotMatch::new());
-            Self::send_error_event(conn, &request, error);
+            self.send_epoch_not_match(conn_id, &request);
             return Ok(());
         }
         info!("cdc register {:?}, conn_id {:?}", request, conn_id);
@@ -538,14 +533,36 @@ impl ReplicationWorker {
         Ok(())
     }
 
-    fn send_error_event(conn: &Conn, request: &ChangeDataRequest, error: cdcpb::Error) {
+    fn send_error_event(&self, conn_id: ConnId, request: &ChangeDataRequest, error: cdcpb::Error) {
+        let Some(conn) = self.conns.get(&conn_id) else {
+            warn!("conn id not found"; "conn_id" => ?conn_id);
+            return;
+        };
+
         let mut event = Event::new();
         event.set_region_id(request.region_id);
         event.set_request_id(request.request_id);
         event.set_error(error);
-        conn.get_sink()
-            .unbounded_send(CdcEvent::Event(event), false)
-            .unwrap();
+        if let Err(err) = conn.get_sink().unbounded_send(CdcEvent::Event(event), true) {
+            warn!("send error event failed"; "conn_id" => ?conn_id, "err" => ?err);
+        }
+    }
+
+    fn send_region_not_found(&self, conn_id: ConnId, request: &ChangeDataRequest) {
+        let mut error = cdcpb::Error::new();
+        let not_found = error.mut_region_not_found();
+        not_found.set_region_id(request.region_id);
+        self.send_error_event(conn_id, &request, error);
+    }
+
+    fn send_epoch_not_match(&self, conn_id: ConnId, request: &ChangeDataRequest) {
+        let mut epoch_not_match = EpochNotMatch::default();
+        if let Some(region) = self.merged_engine.get_region(request.region_id) {
+            epoch_not_match.mut_current_regions().push(region.clone());
+        }
+        let mut error = cdcpb::Error::new();
+        error.set_epoch_not_match(epoch_not_match);
+        self.send_error_event(conn_id, &request, error);
     }
 
     fn handle_deregister(&mut self, conn_id: ConnId) {
@@ -568,12 +585,16 @@ impl ReplicationWorker {
         }
     }
 
-    fn get_keyspace_id(&mut self, region_id: u64) -> u32 {
-        *self.region_to_keyspace.entry(region_id).or_insert_with(|| {
-            self.merged_engine
-                .get_region_progress(region_id)
-                .unwrap()
-                .keyspace_id
+    fn get_keyspace_id(&mut self, region_id: u64) -> Option<u32> {
+        Some(match self.region_to_keyspace.entry(region_id) {
+            Entry::Occupied(e) => *e.get(),
+            Entry::Vacant(e) => {
+                let keyspace_id = self
+                    .merged_engine
+                    .get_region_progress(region_id)?
+                    .keyspace_id;
+                *e.insert(keyspace_id)
+            }
         })
     }
 
@@ -1040,7 +1061,9 @@ impl ReplicationWorker {
         admin: AdminRequest,
     ) -> Result<()> {
         let raft = self.merged_engine.get_raft();
-        let keyspace_id = self.get_keyspace_id(region_id);
+        let keyspace_id = self.get_keyspace_id(region_id).unwrap_or_else(|| {
+            panic!("region {} not found", region_id);
+        });
         let task_ctx = self.keyspaces.get(&keyspace_id).unwrap();
         let pd_client = task_ctx.get_pd_client();
         Self::report_region_to_rep_pd(&raft, &pd_client, region_id);
