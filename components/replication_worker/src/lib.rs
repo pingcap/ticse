@@ -225,7 +225,7 @@ impl ChangeData for ReplicationService {
         &mut self,
         ctx: RpcContext<'_>,
         stream: RequestStream<ChangeDataRequest>,
-        mut sink: DuplexSink<ChangeDataEvent>,
+        sink: DuplexSink<ChangeDataEvent>,
     ) {
         self.event_feed_v2(ctx, stream, sink);
     }
