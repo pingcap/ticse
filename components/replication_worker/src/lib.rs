@@ -227,6 +227,15 @@ impl ChangeData for ReplicationService {
         stream: RequestStream<ChangeDataRequest>,
         mut sink: DuplexSink<ChangeDataEvent>,
     ) {
+        self.event_feed_v2(ctx, stream, sink);
+    }
+
+    fn event_feed_v2(
+        &mut self,
+        ctx: RpcContext<'_>,
+        stream: RequestStream<ChangeDataRequest>,
+        mut sink: DuplexSink<ChangeDataEvent>,
+    ) {
         let (event_sink, mut event_drain) =
             cdc::channel(CDC_CHANNEL_CAPACITY, self.memory_quota.clone());
         let peer = ctx.peer();
