@@ -432,6 +432,12 @@ impl CheckColumnarConfig {
         if !args.working_dir.display().to_string().is_empty() {
             config.working_dir = args.working_dir.clone();
         }
+        if args.keyspace_id > 0 {
+            config.keyspace_id = args.keyspace_id;
+        }
+        if args.keyspace_id_start > 0 {
+            config.keyspace_id_start = args.keyspace_id_start;
+        }
         if args.cacert.exists() {
             config.security.ca_path = args.cacert.to_str().unwrap().to_owned();
         }
