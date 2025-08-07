@@ -1,6 +1,11 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use clap::Args;
 use cloud_encryption::MasterKey;
@@ -11,8 +16,10 @@ use hyper::Body;
 use kvengine::{
     context::{new_meta_file_cache, IaCtx, PrepareType, SnapCtx},
     dfs::{DFSConfig, Dfs, S3Fs},
+    ia::{manager::IaManager, util::IaConfig},
     table::{
         columnar::{Block, ColumnarFilterReader, GLOBAL_COMMON_HANDLE_END},
+        file::FdCache,
         sstable::BlockCache,
     },
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig},
@@ -20,9 +27,12 @@ use kvengine::{
 };
 use kvproto::{coprocessor::DelegateResponse, metapb::Store};
 use native_br::common::{create_pd_client, send_request_to_store};
+use pd_client::PdClient;
 use protobuf::Message;
 use security::{SecurityConfig, SecurityManager};
-use tikv_util::{error, info, memory::MemoryLimiter, worker_pool::WorkerPool};
+use tikv_util::{
+    config::AbsoluteOrPercentSize, error, info, memory::MemoryLimiter, worker_pool::WorkerPool,
+};
 use tokio::{fs::OpenOptions, io::AsyncWriteExt};
 
 const CHECK_RESULT_FILE: &str = "check_columnar_result.txt";
@@ -53,6 +63,9 @@ pub struct CheckColumnarArgs {
     /// The path of the schema file.
     #[clap(long, default_value = "")]
     pub schemas_path: PathBuf,
+    /// The path of the working directory.
+    #[clap(long, default_value = "/tmp/cse-ctl-check-columnar")]
+    pub working_dir: PathBuf,
 }
 
 // This command is used to check the pk column loss in columnar files.
@@ -129,7 +142,26 @@ async fn check_columnar(
         .iter()
         .map(|(_, shard_stats)| shard_stats.len())
         .sum::<usize>();
-
+    let master_key = config.security.new_master_key().await;
+    let txn_chunk_manager = TxnChunkManager::new(
+        None,
+        ctx.s3fs.clone(),
+        BlockCache::None,
+        None,
+        WorkerPool::Handle(ctx.s3fs.get_runtime().handle().clone()),
+        TxnChunkManagerConfig::default(),
+    );
+    let ia_config = IaConfig {
+        mem_cap: AbsoluteOrPercentSize::Percent(20.0),
+        disk_cap: AbsoluteOrPercentSize::Percent(50.0),
+        ..Default::default()
+    };
+    let ia_mgr = build_ia_mgr(
+        ctx.s3fs.clone(),
+        ctx.s3fs.get_runtime(),
+        &config.working_dir,
+        &ia_config,
+    );
     for (i, (keyspace_id, shard_stats)) in sorted_keyspace_stats.into_iter().enumerate() {
         let total_region_count_in_keyspace = shard_stats.len();
         for (shard_idx, shard) in shard_stats.iter().enumerate() {
@@ -149,6 +181,10 @@ async fn check_columnar(
                 ctx.clone(),
                 schema_manager,
                 security_mgr.clone(),
+                txn_chunk_manager.clone(),
+                ia_mgr.clone(),
+                &config.working_dir,
+                &master_key,
                 keyspace_id,
                 shard,
                 &stores,
@@ -204,6 +240,10 @@ async fn check_columnar_for_shard(
     ctx: Arc<SchemaMgrContext>,
     schema_manager: &SchemaManager,
     security_mgr: Arc<SecurityManager>,
+    txn_chunk_manager: TxnChunkManager,
+    ia_mgr: IaManager,
+    working_dir: &Path,
+    master_key: &MasterKey,
     keyspace_id: u32,
     shard: &ShardStatsLite,
     stores: &[Store],
@@ -234,79 +274,88 @@ async fn check_columnar_for_shard(
             keyspace_id
         ));
     }
-    let mut resp_bytes = None;
     let memory_limiter = MemoryLimiter::new(u64::MAX, None);
-    for store in stores {
-        let mut delegate_resp = DelegateResponse::default();
-        let status_addr = store.get_status_address();
-        let uri = security_mgr
-            .build_uri(format!(
-                "{}/kvengine/snapshot/{}?shard_ver={}&start_ts={}",
-                status_addr,
-                shard.id,
-                shard.ver,
-                u64::MAX,
-            ))
-            .unwrap();
-        let req = Request::get(uri.clone()).body(Body::empty()).unwrap();
-        let (resp_code, resp) =
-            send_request_to_store(req, store, security_mgr.as_ref(), Duration::from_secs(10))
-                .await
-                .unwrap();
-        if resp_code != StatusCode::OK {
-            continue;
-        }
-        delegate_resp.merge_from_bytes(resp.as_ref()).unwrap();
-        if delegate_resp.has_region_error()
-            && (delegate_resp.get_region_error().has_not_leader()
-                || delegate_resp.get_region_error().has_epoch_not_match())
-        {
-            continue;
-        }
-        if delegate_resp.has_locked() {
-            return Err(format!(
-                "get snapshot failed for shard {}:{} due to locked {:?}, skip",
-                shard.id,
-                shard.ver,
-                delegate_resp.get_locked()
-            ));
-        }
-        resp_bytes = Some(resp);
-    }
-    if resp_bytes.is_none() {
+    let Some(leader_store_id) = get_leader_store(ctx.pd.clone(), shard.id).await else {
         return Err(format!(
-            "get snapshot failed for shard {}:{}, skip",
+            "get leader store failed for shard {}:{}, ignore, region has no leader",
             shard.id, shard.ver
+        ));
+    };
+    let store = stores
+        .iter()
+        .find(|store| store.get_id() == leader_store_id);
+    let Some(store) = store else {
+        return Err(format!(
+            "store {} not found in stores for shard {}:{}",
+            leader_store_id, shard.id, shard.ver
+        ));
+    };
+    let mut delegate_resp = DelegateResponse::default();
+    let status_addr = store.get_status_address();
+    let uri = security_mgr
+        .build_uri(format!(
+            "{}/kvengine/snapshot/{}?shard_ver={}&start_ts={}",
+            status_addr,
+            shard.id,
+            shard.ver,
+            u64::MAX,
+        ))
+        .unwrap();
+    let req = Request::get(uri.clone()).body(Body::empty()).unwrap();
+    let Ok((resp_code, resp)) =
+        send_request_to_store(req, store, security_mgr.as_ref(), Duration::from_secs(10)).await
+    else {
+        return Err(format!(
+            "get snapshot failed for shard {}:{}",
+            shard.id, shard.ver
+        ));
+    };
+    if resp_code != StatusCode::OK {
+        return Err(format!(
+            "get snapshot failed for shard {}:{}, status code: {}",
+            shard.id, shard.ver, resp_code
+        ));
+    }
+    delegate_resp.merge_from_bytes(resp.as_ref()).unwrap();
+    if delegate_resp.has_region_error()
+        && (delegate_resp.get_region_error().has_not_leader()
+            || delegate_resp.get_region_error().has_epoch_not_match())
+    {
+        return Err(format!(
+            "get snapshot failed for shard {}:{} due to region error: {:?}, skip",
+            shard.id,
+            shard.ver,
+            delegate_resp.get_region_error()
+        ));
+    }
+    if delegate_resp.has_locked() {
+        return Err(format!(
+            "get snapshot failed for shard {}:{} due to locked {:?}, skip",
+            shard.id,
+            shard.ver,
+            delegate_resp.get_locked()
         ));
     }
     let tag = format!("{}:{}", shard.id, shard.ver);
-    let txn_chunk_manager = TxnChunkManager::new(
-        None,
-        ctx.s3fs.clone(),
-        BlockCache::None,
-        None,
-        WorkerPool::Handle(ctx.s3fs.get_runtime().handle().clone()),
-        TxnChunkManagerConfig::default(),
-    );
     let snap_ctx = SnapCtx {
         dfs: ctx.s3fs.clone(),
-        master_key: MasterKey::new(b""), // TODO: support decryption
+        master_key: master_key.clone(),
         block_cache: BlockCache::None,
         vector_index_cache: None,
         meta_file_cache: new_meta_file_cache(0),
         schema_files: None,
         txn_chunk_manager,
-        ia_ctx: IaCtx::Disabled,
+        ia_ctx: IaCtx::Enabled(ia_mgr, working_dir.to_path_buf().into()),
         prepare_type: PrepareType::ColumnarOnly,
         read_columnar: true,
     };
-    let mut resp = DelegateResponse::default();
-    resp.merge_from_bytes(resp_bytes.unwrap().as_ref()).unwrap();
+    let mut delegate_resp = DelegateResponse::default();
+    delegate_resp.merge_from_bytes(resp.as_ref()).unwrap();
     let (snap, _) = SnapAccess::construct_snapshot(
         &tag,
         &snap_ctx,
-        resp.get_mem_table_data(),
-        resp.get_snapshot(),
+        delegate_resp.get_mem_table_data(),
+        delegate_resp.get_snapshot(),
         memory_limiter.clone(),
     )
     .await
@@ -369,6 +418,7 @@ pub struct CheckColumnarConfig {
     pub dfs: DFSConfig,
     pub keyspace_id: u32,
     pub keyspace_id_start: u32,
+    pub working_dir: PathBuf,
 }
 
 impl CheckColumnarConfig {
@@ -381,6 +431,9 @@ impl CheckColumnarConfig {
         // override from args and ENV
         if !args.pd.is_empty() {
             config.pd.endpoints = args.pd.split(',').map(|x| x.to_owned()).collect();
+        }
+        if !args.working_dir.display().to_string().is_empty() {
+            config.working_dir = args.working_dir.clone();
         }
         if args.cacert.exists() {
             config.security.ca_path = args.cacert.to_str().unwrap().to_owned();
@@ -396,4 +449,28 @@ impl CheckColumnarConfig {
 
         config
     }
+}
+
+fn build_ia_mgr(
+    dfs: Arc<dyn Dfs>,
+    runtime: &tokio::runtime::Runtime,
+    data_dir: &Path,
+    ia: &IaConfig,
+) -> IaManager {
+    // Create the data directory if it doesn't exist.
+    if !data_dir.exists() {
+        std::fs::create_dir_all(data_dir).unwrap();
+    }
+    let options = ia.to_manager_options(data_dir.to_path_buf()).unwrap();
+    let handle = runtime.handle().clone();
+    let fd_cache = FdCache::new(ia.fd_cache_capacity);
+    IaManager::new(options, dfs, Some(fd_cache), handle.into()).unwrap()
+}
+
+async fn get_leader_store(pd_client: Arc<dyn PdClient>, region_id: u64) -> Option<u64> {
+    let (_, peer) = pd_client
+        .get_region_leader_by_id(region_id)
+        .await
+        .unwrap()?;
+    Some(peer.get_store_id())
 }
