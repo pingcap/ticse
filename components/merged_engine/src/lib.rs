@@ -65,6 +65,8 @@ use crate::{
 
 const RAFT_WRITE_BATCH_SIZE: usize = 4 * 1024 * 1024;
 
+// The quorum size when replicas number is 3.
+// Used to check whether the Raft log is committed.
 const QUORUM_SIZE: u8 = 2;
 
 #[derive(Clone)]
@@ -122,21 +124,32 @@ impl RegionProgress {
         }
     }
 
-    pub fn try_update_existing_entry(&mut self, log_index: u64, term: u64) -> bool /* updated */ {
+    pub fn upsert_entry<F>(&mut self, log_index: u64, term: u32, or_insert: F)
+    where
+        F: FnOnce() -> RaftLogOpWithCounter,
+    {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+
         if let Some(existing_op) = self.entries.get_mut(&log_index) {
             debug_assert_eq!(log_index, existing_op.index);
-            if existing_op.term > term as u32 {
-                return true;
-            } else if existing_op.term == term as u32 {
-                existing_op.inc_counter();
-                if existing_op.counter() >= QUORUM_SIZE && existing_op.index > self.commit_index {
-                    self.commit_index = existing_op.index;
-                    info!("{} try_update_existing_entry", self.region_id; "commit_index" => self.commit_index);
+            match existing_op.term.cmp(&term) {
+                Greater => return,
+                Equal => {
+                    existing_op.inc_counter();
+                    if existing_op.counter() >= QUORUM_SIZE && existing_op.index > self.commit_index
+                    {
+                        self.commit_index = existing_op.index;
+                        info!(
+                            "{} upsert_entry: advance commit index: {}",
+                            self.region_id, self.commit_index
+                        );
+                    }
+                    return;
                 }
-                return true;
+                Less => {}
             }
         }
-        false
+        self.entries.insert(log_index, or_insert());
     }
 }
 
@@ -402,12 +415,9 @@ impl MergedEngine {
                             "{} recover from backup: insert log index {}",
                             region_id, entry.index
                         );
-                        if region_progress.try_update_existing_entry(entry.index, entry.term) {
-                            continue;
-                        }
-                        region_progress
-                            .entries
-                            .insert(entry.index, RaftLogOp::new(entry).into());
+                        region_progress.upsert_entry(entry.index, entry.term as u32, || {
+                            RaftLogOp::new(entry).into()
+                        });
                     }
                 }
                 // Committed entries will be replayed right away during the recovery process
@@ -701,7 +711,7 @@ impl MergedEngine {
                         if raft_state.get_commit() > progress.commit_index {
                             progress.commit_index = raft_state.get_commit();
                             info!(
-                                "{} update_wal: set commit index {}",
+                                "{} update_wal: advance commit index {}",
                                 region_id, progress.commit_index
                             );
                         }
@@ -713,10 +723,7 @@ impl MergedEngine {
                             "{} update_wal: insert log index {}",
                             region_id, log_op.index
                         );
-                        if progress.try_update_existing_entry(log_op.index, log_op.term as u64) {
-                            continue;
-                        }
-                        progress.entries.insert(log_op.index, log_op.clone().into());
+                        progress.upsert_entry(log_op.index, log_op.term, || log_op.clone().into());
                     }
                 });
                 self.updated_regions.insert(region_id);
