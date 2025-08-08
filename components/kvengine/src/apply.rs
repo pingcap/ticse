@@ -1129,11 +1129,7 @@ impl EngineCore {
     }
 
     fn apply_clear_columnar(&self, shard: &Shard, cs: &ChangeSet) {
-        let restore_version = if cs.has_clear_columnar_with_restore_version()
-            && cs
-                .get_clear_columnar_with_restore_version()
-                .has_restore_version()
-        {
+        let restore_version = if cs.has_clear_columnar_with_restore_version() {
             Some(
                 cs.get_clear_columnar_with_restore_version()
                     .get_restore_version(),

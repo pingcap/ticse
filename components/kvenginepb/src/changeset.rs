@@ -10259,8 +10259,8 @@ impl ::protobuf::reflect::ProtobufValue for VectorIndexDef {
 
 #[derive(PartialEq,Clone,Default)]
 pub struct ClearColumnar {
-    // message oneof groups
-    pub _restore_version: ::std::option::Option<ClearColumnar_oneof__restore_version>,
+    // message fields
+    pub restore_version: u64,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -10269,19 +10269,6 @@ pub struct ClearColumnar {
 impl<'a> ::std::default::Default for &'a ClearColumnar {
     fn default() -> &'a ClearColumnar {
         <ClearColumnar as ::protobuf::Message>::default_instance()
-    }
-}
-
-#[derive(Clone,PartialEq)]
-pub enum ClearColumnar_oneof__restore_version {
-    RestoreVersion(u64),
-}
-
-impl ::protobuf::PbPrint for ClearColumnar_oneof__restore_version {
-    fn fmt(&self, name: &str, buf: &mut String) {
-        match self {
-            ClearColumnar_oneof__restore_version::RestoreVersion(v) => ::protobuf::PbPrint::fmt(v, name, buf),
-        }
     }
 }
 
@@ -10294,25 +10281,15 @@ impl ClearColumnar {
 
 
     pub fn get_restore_version(&self) -> u64 {
-        match self._restore_version {
-            ::std::option::Option::Some(ClearColumnar_oneof__restore_version::RestoreVersion(v)) => v,
-            _ => 0,
-        }
+        self.restore_version
     }
     pub fn clear_restore_version(&mut self) {
-        self._restore_version = ::std::option::Option::None;
-    }
-
-    pub fn has_restore_version(&self) -> bool {
-        match self._restore_version {
-            ::std::option::Option::Some(ClearColumnar_oneof__restore_version::RestoreVersion(..)) => true,
-            _ => false,
-        }
+        self.restore_version = 0;
     }
 
     // Param is passed by value, moved
     pub fn set_restore_version(&mut self, v: u64) {
-        self._restore_version = ::std::option::Option::Some(ClearColumnar_oneof__restore_version::RestoreVersion(v))
+        self.restore_version = v;
     }
 }
 
@@ -10329,7 +10306,8 @@ impl ::protobuf::Message for ClearColumnar {
                     if wire_type != ::protobuf::wire_format::WireTypeVarint {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
-                    self._restore_version = ::std::option::Option::Some(ClearColumnar_oneof__restore_version::RestoreVersion(is.read_uint64()?));
+                    let tmp = is.read_uint64()?;
+                    self.restore_version = tmp;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -10343,12 +10321,8 @@ impl ::protobuf::Message for ClearColumnar {
     #[allow(unused_variables)]
     fn compute_size(&self) -> u32 {
         let mut my_size = 0;
-        if let ::std::option::Option::Some(ref v) = self._restore_version {
-            match v {
-                &ClearColumnar_oneof__restore_version::RestoreVersion(v) => {
-                    my_size += ::protobuf::rt::value_size(1, v, ::protobuf::wire_format::WireTypeVarint);
-                },
-            };
+        if self.restore_version != 0 {
+            my_size += ::protobuf::rt::value_size(1, self.restore_version, ::protobuf::wire_format::WireTypeVarint);
         }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
@@ -10356,12 +10330,8 @@ impl ::protobuf::Message for ClearColumnar {
     }
 
     fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
-        if let ::std::option::Option::Some(ref v) = self._restore_version {
-            match v {
-                &ClearColumnar_oneof__restore_version::RestoreVersion(v) => {
-                    os.write_uint64(1, v)?;
-                },
-            };
+        if self.restore_version != 0 {
+            os.write_uint64(1, self.restore_version)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -10405,10 +10375,10 @@ impl ::protobuf::Message for ClearColumnar {
         unsafe {
             descriptor.get(|| {
                 let mut fields = ::std::vec::Vec::new();
-                fields.push(::protobuf::reflect::accessor::make_singular_u64_accessor::<_>(
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "restore_version",
-                    ClearColumnar::has_restore_version,
-                    ClearColumnar::get_restore_version,
+                    |m: &ClearColumnar| { &m.restore_version },
+                    |m: &mut ClearColumnar| { &mut m.restore_version },
                 ));
                 ::protobuf::reflect::MessageDescriptor::new::<ClearColumnar>(
                     "ClearColumnar",
@@ -10432,7 +10402,7 @@ impl ::protobuf::Message for ClearColumnar {
 
 impl ::protobuf::Clear for ClearColumnar {
     fn clear(&mut self) {
-        self._restore_version = ::std::option::Option::None;
+        self.restore_version = 0;
         self.unknown_fields.clear();
     }
 }
@@ -10442,7 +10412,7 @@ impl ::protobuf::PbPrint for ClearColumnar {
     fn fmt(&self, name: &str, buf: &mut String) {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
-        ::protobuf::PbPrint::fmt(&self._restore_version, "_restore_version", buf);
+        ::protobuf::PbPrint::fmt(&self.restore_version, "restore_version", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -10453,7 +10423,7 @@ impl ::std::fmt::Debug for ClearColumnar {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = String::new();
-        ::protobuf::PbPrint::fmt(&self._restore_version, "_restore_version", &mut s);
+        ::protobuf::PbPrint::fmt(&self.restore_version, "restore_version", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -10587,9 +10557,8 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \0\"z\n\x0eVectorIndexDef\x12\x12\n\x08index_id\x18\x01\x20\x01(\x03B\0\
     \x12\x10\n\x06col_id\x18\x02\x20\x01(\x03B\0\x12\x14\n\nindex_kind\x18\
     \x03\x20\x01(\tB\0\x12\x13\n\tspec_keys\x18\x04\x20\x03(\tB\0\x12\x15\n\
-    \x0bspec_values\x18\x05\x20\x03(\x0cB\0:\0\"B\n\rClearColumnar\x12\x1b\n\
-    \x0frestore_version\x18\x01\x20\x01(\x04H\0B\0B\x12\n\x10_restore_versio\
-    n:\0B\0b\x06proto3\
+    \x0bspec_values\x18\x05\x20\x03(\x0cB\0:\0\",\n\rClearColumnar\x12\x19\n\
+    \x0frestore_version\x18\x01\x20\x01(\x04B\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

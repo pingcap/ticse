@@ -1743,6 +1743,8 @@ impl<'a> PeerMsgHandler<'a> {
         let clear_columnar = change_set.mut_clear_columnar_with_restore_version();
         if let Some(restore_version) = restore_version {
             clear_columnar.set_restore_version(restore_version);
+        } else {
+            clear_columnar.set_restore_version(shard_meta.schema.restore_ver());
         }
         info!("{} propose clear_columnar", self.peer.tag());
         self.propose_change_set(change_set, Callback::None);

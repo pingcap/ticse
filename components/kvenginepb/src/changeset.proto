@@ -270,6 +270,4 @@ message VectorIndexDef {
   repeated bytes spec_values = 5;
 }
 
-message ClearColumnar {
-  oneof _restore_version { uint64 restore_version = 1; }
-}
+message ClearColumnar { uint64 restore_version = 1; }
