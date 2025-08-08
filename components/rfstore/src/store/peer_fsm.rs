@@ -1629,8 +1629,22 @@ impl<'a> PeerMsgHandler<'a> {
             shard_meta.schema,
             schema_file.get_version()
         );
-        if shard_meta.schema.file_ver() >= schema_file.get_version() {
-            info!("{} skip stale schema file", tag);
+        let cur_ver = shard_meta.schema.file_ver();
+        let new_ver = schema_file.get_version();
+        let valid = shard_meta.schema.is_valid();
+        // If the schema file is valid, we should skip if the new_ver is not newer.
+        // In `clear_columnar` case, the schema file is invalid and we need to update
+        // the schema file with the same version.
+        let should_skip = if valid {
+            cur_ver >= new_ver
+        } else {
+            cur_ver > new_ver
+        };
+        if should_skip {
+            info!(
+                "{} skip stale schema file (cur_ver={}, new_ver={}, valid={})",
+                tag, cur_ver, new_ver, valid
+            );
             return;
         }
         if !overlap {
