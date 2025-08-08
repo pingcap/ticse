@@ -648,7 +648,7 @@ impl DoubleWriter {
         let slow_dir_str = slower_dir.to_string_lossy();
         if faster_epoch != slower_epoch {
             // The slower writer maybe newly created, so we need to copy all files.
-            let start_epoch = manifest_epoch + 1;
+            let start_epoch = (manifest_epoch + 1).max(slower_epoch);
             for epoch_id in start_epoch..=faster_epoch {
                 let faster_file_path = wal_file_name(faster_dir, epoch_id);
                 let slower_file_path = wal_file_name(slower_dir, epoch_id);
