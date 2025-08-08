@@ -1,6 +1,7 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    borrow::Cow,
     cmp::{min, Ordering},
     collections::HashMap,
     mem,
@@ -523,12 +524,17 @@ impl PackLoader {
             }
             self.compressed_buf.clear();
 
-            let encryption_key = self
-                .encryption_key_manager
-                .clone()
-                .unwrap()
-                .get_data_key_by_header(encryption_key.keyspace_id, self.encryption_ver)
-                .unwrap();
+            let encryption_key = if self.encryption_ver == encryption_key.encryption_header() {
+                Cow::Borrowed(encryption_key)
+            } else {
+                Cow::Owned(
+                    self.encryption_key_manager
+                        .clone()
+                        .unwrap()
+                        .get_data_key_by_header(encryption_key.keyspace_id, self.encryption_ver)
+                        .unwrap(),
+                )
+            };
             encryption_key.decrypt(
                 decryption_buf,
                 self.file.id(),

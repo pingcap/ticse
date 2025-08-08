@@ -409,7 +409,7 @@ impl EngineCore {
             None,
             table_filter,
             None,
-            None,
+            Some(self.encryption_key_manager.clone()),
         )?;
         self.ingest(change_set, false)?;
         let shard = self.get_shard(meta.id);

@@ -579,14 +579,25 @@ impl EncryptionKeyManager {
         };
         let master_key = self.get_or_decrypt_master_key(&m).unwrap();
 
-        master_key
+        let encryption_key = master_key
             .decrypt_encryption_key(&data_key.ciphertext)
             .ok()
             .map(|key| {
                 let key = key.set_keyspace_id(m.keyspace_id);
                 self.encryption_key_cache.insert(cache_key, key.clone());
                 key
-            })
+            });
+
+        if encryption_key.is_none() {
+            panic!(
+                "{}",
+                format!(
+                    "[CMEK][keyspace={}][id={}] get_data_key_by_id, bt: {}",
+                    keyspace_id, data_key_id, bt
+                )
+            )
+        }
+        encryption_key
     }
 
     pub fn current_data_key_from_encryption_meta_bytes(

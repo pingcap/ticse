@@ -1,5 +1,5 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
-use std::{cmp, collections::HashMap, sync::Arc};
+use std::{borrow::Cow, cmp, collections::HashMap, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
@@ -129,11 +129,17 @@ impl BlobTable {
 
         if let Some(encryption_key) = &encryption_key {
             decryption_buf.clear();
-            let encryption_key = encryption_key_manager
-                .clone()
-                .unwrap()
-                .get_data_key_by_header(encryption_key.keyspace_id, self.encryption_ver)
-                .unwrap();
+            let encryption_key = if self.encryption_ver == encryption_key.encryption_header() {
+                Cow::Borrowed(encryption_key)
+            } else {
+                Cow::Owned(
+                    encryption_key_manager
+                        .clone()
+                        .unwrap()
+                        .get_data_key_by_header(encryption_key.keyspace_id, self.encryption_ver)
+                        .unwrap(),
+                )
+            };
             encryption_key.decrypt(data_slice, self.id(), blob_ref.offset, decryption_buf);
             data_slice = decryption_buf;
         }
@@ -175,10 +181,16 @@ impl BlobTable {
         if let Some(encryption_key) = &encryption_key {
             if need_decrypt {
                 decryption_buf.clear();
-                let encryption_key = encryption_key_manager
-                    .unwrap()
-                    .get_data_key_by_header(encryption_key.keyspace_id, self.encryption_ver)
-                    .unwrap();
+                let encryption_key = if self.encryption_ver == encryption_key.encryption_header() {
+                    Cow::Borrowed(encryption_key)
+                } else {
+                    Cow::Owned(
+                        encryption_key_manager
+                            .unwrap()
+                            .get_data_key_by_header(encryption_key.keyspace_id, self.encryption_ver)
+                            .unwrap(),
+                    )
+                };
                 encryption_key.decrypt(
                     data_slice,
                     // Must use blob_ref.fid instead of self.id(), since self.file is not
@@ -383,12 +395,17 @@ impl BlobPrefetcher {
 
         if let Some(encryption_key) = &self.encryption_key {
             let encryption_ver = blob_table.encryption_ver;
-            let encryption_key = self
-                .encryption_key_manager
-                .clone()
-                .unwrap()
-                .get_data_key_by_header(encryption_key.keyspace_id, encryption_ver)
-                .unwrap();
+            let encryption_key = if encryption_ver == encryption_key.encryption_header() {
+                Cow::Borrowed(encryption_key)
+            } else {
+                Cow::Owned(
+                    self.encryption_key_manager
+                        .clone()
+                        .unwrap()
+                        .get_data_key_by_header(encryption_key.keyspace_id, encryption_ver)
+                        .unwrap(),
+                )
+            };
             self.decryption_buffer.clear();
             encryption_key.decrypt(
                 data_slice,

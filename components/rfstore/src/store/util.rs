@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fmt,
     fmt::{Debug, Display, Formatter},
@@ -218,7 +219,7 @@ pub fn parse_raft_cmd(
     tag: &PeerTag,
     entry: &eraftpb::Entry,
     encryption_key: Option<&EncryptionKey>,
-    encryption_manager: Option<Arc<EncryptionKeyManager>>,
+    encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
     decryption_buf: &mut Vec<u8>,
 ) -> RaftCmdRequest {
     let mut data = entry.get_data();
@@ -228,15 +229,17 @@ pub fn parse_raft_cmd(
         let encryption_header = data.get_u32();
         let encryption_key = encryption_key.unwrap();
         decryption_buf.truncate(0);
-        if encryption_key.encryption_header() == encryption_header {
-            encryption_key.decrypt(data, tag.id_ver.id(), entry.index as u32, decryption_buf);
+        let encryption_key = if encryption_header == encryption_key.encryption_header() {
+            Cow::Borrowed(encryption_key)
         } else {
-            let encryption_key = encryption_manager
-                .unwrap()
-                .get_data_key_by_header(encryption_key.keyspace_id, encryption_header)
-                .unwrap();
-            encryption_key.decrypt(data, tag.id_ver.id(), entry.index as u32, decryption_buf);
-        }
+            Cow::Owned(
+                encryption_key_manager
+                    .unwrap()
+                    .get_data_key_by_header(encryption_key.keyspace_id, encryption_header)
+                    .unwrap(),
+            )
+        };
+        encryption_key.decrypt(data, tag.id_ver.id(), entry.index as u32, decryption_buf);
         parse_data_at(decryption_buf, index, tag)
     } else {
         parse_data_at(data, index, tag)
