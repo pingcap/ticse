@@ -58,6 +58,7 @@ impl ValueCache {
         snap_access: &SnapAccess,
         outer_key: &[u8],
         start_ts: u64,
+        has_lock: bool,
     ) -> Option<ValueCacheValue> {
         let keyspace_id = snap_access.get_keyspace_id();
         let inner_key = InnerKey::from_outer_key(outer_key);
@@ -90,12 +91,14 @@ impl ValueCache {
         if !newer_val.is_valid() {
             // The value is not changed, we update the valid_snap_version to reduce future
             // validation cost.
-            let _ = val.valid_snap_version.compare_exchange(
-                val_snap_version,
-                snap_access.get_snap_version(),
-                Relaxed,
-                Relaxed,
-            );
+            if !has_lock {
+                let _ = val.valid_snap_version.compare_exchange(
+                    val_snap_version,
+                    snap_access.get_snap_version(),
+                    Relaxed,
+                    Relaxed,
+                );
+            }
             ENGINE_VALUE_CACHE_CACHE_HIT.inc();
             return Some(val);
         }
@@ -109,8 +112,10 @@ impl ValueCache {
             newer_val.version,
             snap_access.get_snap_version(),
         );
-        ENGINE_VALUE_CACHE_CACHE_FILL.inc();
-        self.set(snap_access, outer_key, cache_value.clone());
+        if !has_lock {
+            ENGINE_VALUE_CACHE_CACHE_FILL.inc();
+            self.set(snap_access, outer_key, cache_value.clone());
+        }
         if start_ts >= newer_val.version {
             ENGINE_VALUE_CACHE_CACHE_HIT.inc();
             return Some(cache_value);
