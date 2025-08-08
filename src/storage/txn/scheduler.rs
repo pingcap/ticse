@@ -1875,6 +1875,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                             let encryption_key = snap.get_encryption_key();
                             let manager = manager.clone();
                             let chunks_id = chunks_id.to_vec();
+                            let encryption_key_manager = snap.get_encryption_key_manager();
                             let prepare_res = worker_pool
                                 .spawn_blocking(move || -> kvengine::Result<()> {
                                     tikv_util::set_current_region(region_id);
@@ -1882,7 +1883,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                                     let wait_dur = start.saturating_elapsed();
                                     start = Instant::now();
                                     manager
-                                        .prepare_txn_chunks(chunks_id.clone(), encryption_key)?;
+                                        .prepare_txn_chunks(chunks_id.clone(), encryption_key, encryption_key_manager)?;
                                     let prepare_dur = start.saturating_elapsed();
                                     SCHED_TXN_FILE_HISTOGRAM_VEC_STATIC
                                         .get(tag)

@@ -12,7 +12,7 @@ use std::{
 use api_version::ApiV2;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionKeyManager};
 use kvenginepb::TableCreate;
 use moka::sync::SegmentedCache;
 use xorf::{BinaryFuse8, Filter};
@@ -93,9 +93,10 @@ impl SsTable {
         file: Arc<dyn File>,
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
+        encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
     ) -> Result<Self> {
         let size = file.size();
-        let core = SsTableCore::new(file, 0, size, cache, encryption_key)?;
+        let core = SsTableCore::new(file, 0, size, cache, encryption_key, encryption_key_manager)?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -108,8 +109,16 @@ impl SsTable {
         end: u64,
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
+        encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
     ) -> Result<Self> {
-        let core = SsTableCore::new(file, start, end, cache, encryption_key)?;
+        let core = SsTableCore::new(
+            file,
+            start,
+            end,
+            cache,
+            encryption_key,
+            encryption_key_manager,
+        )?;
         Ok(Self {
             core: Arc::new(core),
         })
@@ -297,6 +306,7 @@ pub struct SsTableCore {
     idx: TtlCache<Index>,
     old_idx: TtlCache<Index>,
     encryption_key: Option<EncryptionKey>,
+    encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
     encryption_ver: u32,
     pub l0_version: u64,
     // Legacy table has key with keyspace_id prefix,
@@ -311,6 +321,7 @@ impl SsTableCore {
         end_off: u64,
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
+        encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
     ) -> Result<Self> {
         let size = end_off - start_off;
         let mut footer = Footer::default();
@@ -389,6 +400,7 @@ impl SsTableCore {
             old_idx: TtlCache::default(),
             encryption_ver,
             encryption_key,
+            encryption_key_manager,
             l0_version,
             keyspace_id,
         };
@@ -492,12 +504,17 @@ impl SsTableCore {
         if compression_type == NO_COMPRESSION {
             let mut raw_block = self.file.read(addr.curr_off as u64, length).await?;
             if let Some(encryption_key) = &self.encryption_key {
+                let encryption_key = self
+                    .encryption_key_manager
+                    .clone()
+                    .unwrap()
+                    .get_data_key_by_header(encryption_key.keyspace_id, self.encryption_ver)
+                    .unwrap();
                 let mut block = Vec::with_capacity(length + encryption_key.encryption_block_size());
                 encryption_key.decrypt(
                     raw_block.chunk(),
                     addr.origin_fid,
                     addr.curr_off,
-                    self.encryption_ver,
                     &mut block,
                 );
                 raw_block = Bytes::from(block)
@@ -507,18 +524,18 @@ impl SsTableCore {
         }
         buf.resize(length, 0);
         if let Some(encryption_key) = &self.encryption_key {
+            let encryption_key = self
+                .encryption_key_manager
+                .clone()
+                .unwrap()
+                .get_data_key_by_header(encryption_key.keyspace_id, self.encryption_ver)
+                .unwrap();
             decryption_buf.resize(length, 0);
             self.file
                 .read_at(decryption_buf, addr.curr_off as u64)
                 .await?;
             buf.truncate(0);
-            encryption_key.decrypt(
-                decryption_buf,
-                addr.origin_fid,
-                addr.curr_off,
-                self.encryption_ver,
-                buf,
-            );
+            encryption_key.decrypt(decryption_buf, addr.origin_fid, addr.curr_off, buf);
         } else {
             self.file.read_at(buf, addr.curr_off as u64).await?;
         }

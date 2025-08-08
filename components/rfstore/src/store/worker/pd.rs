@@ -515,7 +515,10 @@ impl PdRunner {
                     }
                     Ok(cfg) => {
                         if cfg.enabled {
-                            info!("[CMEK] Keyspace split, CMEK config found {:?}", cfg);
+                            info!(
+                                "[CMEK][keyspace_id={}] Keyspace split, CMEK config found {:?}",
+                                keyspace_id, cfg
+                            );
                             let vendor = cfg.vendor.clone().unwrap_or_default();
                             let cmek_id = cfg.cmek_id.clone().unwrap_or_default();
                             if vendor.is_empty() || cmek_id.is_empty() {

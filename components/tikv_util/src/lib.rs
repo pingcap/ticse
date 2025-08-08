@@ -652,9 +652,9 @@ pub fn set_panic_hook(panic_abort: bool, data_dir: &str) {
         if panic_mark_is_on() {
             create_panic_mark_file(data_dir.clone());
         }
-        if current_region > 0 {
-            create_panic_region_file(data_dir.as_str(), current_region);
-        }
+        // if current_region > 0 {
+        //     create_panic_region_file(data_dir.as_str(), current_region);
+        // }
         if is_dfs_worker_thread(name) && skip_dfs_worker_on_panic() {
             // If the panic is caused by dfs_worker, create panic file.
             create_panic_mark_dfs_worker_file(data_dir.as_str());

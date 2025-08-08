@@ -11,7 +11,7 @@ use std::{
 };
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionKeyManager};
 use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
@@ -162,6 +162,7 @@ impl SnapAccess {
             mem_table_data,
             &ctx.txn_chunk_manager,
             encryption_key,
+            Some(ctx.encryption_key_manager.clone()),
         )
         .await?;
         Self::from_change_set_and_memtable_data(tag, ctx, change_set, mem_tbls).await
@@ -173,6 +174,7 @@ impl SnapAccess {
         mut mem_table_data: &[u8],
         txn_chunk_manager: &TxnChunkManager,
         encryption_key: Option<EncryptionKey>,
+        encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
     ) -> Result<Vec<CfTable>> {
         if mem_table_data.is_empty() {
             return Ok(vec![]);
@@ -190,6 +192,7 @@ impl SnapAccess {
                 mem_table_data,
                 txn_chunk_manager,
                 encryption_key,
+                encryption_key_manager,
             )
             .await
         } else {
@@ -225,6 +228,7 @@ impl SnapAccess {
         mut mem_data: &[u8],
         txn_chunk_manager: &TxnChunkManager,
         encryption_key: Option<EncryptionKey>,
+        encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
     ) -> Result<Vec<CfTable>> {
         let mut mem_tbl = CfTable::new();
 
@@ -251,6 +255,7 @@ impl SnapAccess {
                     shard_ver,
                     txn_file_refs.get_txn_file_refs(),
                     encryption_key,
+                    encryption_key_manager,
                 )
             })
             .await
@@ -313,6 +318,7 @@ pub struct SnapAccessCore {
     blob_table_prefetch_size: usize,
     deleting_prefixes: Arc<DeletePrefixes>,
     encryption_key: Option<EncryptionKey>,
+    encryption_key_manager: Arc<EncryptionKeyManager>,
     is_sync: bool,
     read_columnar: bool,
 }
@@ -338,6 +344,7 @@ impl SnapAccessCore {
             blob_table_prefetch_size: shard.opt.blob_prefetch_size,
             deleting_prefixes: shard.get_del_prefixes(),
             encryption_key: shard.encryption_key.clone(),
+            encryption_key_manager: shard.encryption_key_manager.clone(),
             is_sync,
             read_columnar: shard.opt.read_columnar,
         }
@@ -401,6 +408,7 @@ impl SnapAccessCore {
             self.data.blob_tbl_map.clone(),
             self.blob_table_prefetch_size,
             self.encryption_key.clone(),
+            Some(self.encryption_key_manager.clone()),
         ));
         let data = self.data.clone();
         let mut key = BytesMut::new();
@@ -471,7 +479,12 @@ impl SnapAccessCore {
         // TODO: avoid reallocation
         let mut decryption_buf = vec![];
         blob_table
-            .get(&blob_ref, &mut decryption_buf, self.encryption_key.clone())
+            .get(
+                &blob_ref,
+                &mut decryption_buf,
+                self.encryption_key.clone(),
+                Some(self.encryption_key_manager.clone()),
+            )
             .unwrap_or_else(|e| panic!("[{}] blob table get failed {:?} {:?}", self.tag, key, e))
     }
 
@@ -1211,6 +1224,10 @@ impl SnapAccessCore {
         self.encryption_key.clone()
     }
 
+    pub fn get_encryption_key_manager(&self) -> Option<Arc<EncryptionKeyManager>> {
+        Some(self.encryption_key_manager.clone())
+    }
+
     pub fn estimated_range_blocks_size(&self, ranges: &[(Bytes, Bytes)]) -> usize {
         // ignore L0 tables, only estimate L1+ for simplicity and performance.
         let mut blocks_size = 0;
@@ -1426,6 +1443,7 @@ impl SnapAccessCore {
                     schema.clone(),
                     filter_op.clone(),
                     self.encryption_key.clone(),
+                    self.encryption_key_manager.clone(),
                 );
                 readers.push(Box::new(concat_reader));
             } else {
@@ -1438,6 +1456,7 @@ impl SnapAccessCore {
                         schema.clone(),
                         filter_op.clone(),
                         self.encryption_key.clone(),
+                        self.encryption_key_manager.clone(),
                     );
                     readers.push(Box::new(col_reader));
                 }
@@ -1460,6 +1479,7 @@ impl SnapAccessCore {
                     None,
                     false,
                     self.encryption_key.clone(),
+                    self.encryption_key_manager.clone(),
                 );
                 readers.push(Box::new(row_reader));
             }
@@ -1478,6 +1498,7 @@ impl SnapAccessCore {
                     None,
                     false,
                     self.encryption_key.clone(),
+                    self.encryption_key_manager.clone(),
                 );
                 readers.push(Box::new(row_reader));
             }
@@ -1511,6 +1532,7 @@ impl SnapAccessCore {
             end_handle,
             &self.data.col_levels,
             self.encryption_key.clone(),
+            self.encryption_key_manager.clone(),
         )
         .map_err(|e| {
             warn!("{} failed to search vector index {:?}", self.tag, e,);
@@ -1538,6 +1560,7 @@ impl SnapAccessCore {
                     schema.clone(),
                     None,
                     self.encryption_key.clone(),
+                    self.encryption_key_manager.clone(),
                 );
                 readers.push(Box::new(col_reader));
             }

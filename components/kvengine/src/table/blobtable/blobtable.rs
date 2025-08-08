@@ -3,7 +3,7 @@ use std::{cmp, collections::HashMap, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionKeyManager};
 use kvenginepb::BlobCreate;
 
 use super::{builder::*, BlobRef};
@@ -113,6 +113,7 @@ impl BlobTable {
         blob_ref: &BlobRef,
         decryption_buf: &mut Vec<u8>,
         encryption_key: Option<EncryptionKey>,
+        encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
     ) -> Result<Vec<u8>> {
         let data = self
             .file
@@ -128,13 +129,12 @@ impl BlobTable {
 
         if let Some(encryption_key) = &encryption_key {
             decryption_buf.clear();
-            encryption_key.decrypt(
-                data_slice,
-                self.id(),
-                blob_ref.offset,
-                self.encryption_ver,
-                decryption_buf,
-            );
+            let encryption_key = encryption_key_manager
+                .clone()
+                .unwrap()
+                .get_data_key_by_header(encryption_key.keyspace_id, self.encryption_ver)
+                .unwrap();
+            encryption_key.decrypt(data_slice, self.id(), blob_ref.offset, decryption_buf);
             data_slice = decryption_buf;
         }
         if self.footer.compression_type != NO_COMPRESSION {
@@ -164,6 +164,7 @@ impl BlobTable {
         buf: &'a mut Vec<u8>,
         decryption_buf: &'a mut Vec<u8>,
         encryption_key: Option<EncryptionKey>,
+        encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
     ) -> Result<&[u8]> {
         let data = &self.preloaded_data.as_ref().unwrap()[blob_ref.offset as usize
             ..blob_ref.offset as usize + BLOB_ENTRY_VALUE_OFFSET + blob_ref.len as usize];
@@ -174,13 +175,16 @@ impl BlobTable {
         if let Some(encryption_key) = &encryption_key {
             if need_decrypt {
                 decryption_buf.clear();
+                let encryption_key = encryption_key_manager
+                    .unwrap()
+                    .get_data_key_by_header(encryption_key.keyspace_id, self.encryption_ver)
+                    .unwrap();
                 encryption_key.decrypt(
                     data_slice,
                     // Must use blob_ref.fid instead of self.id(), since self.file is not
                     // initialized by BlobTable::from_bytes() at preload.
                     blob_ref.fid,
                     blob_ref.offset,
-                    self.encryption_ver,
                     decryption_buf,
                 );
                 data_slice = decryption_buf;
@@ -321,6 +325,7 @@ pub struct BlobPrefetcher {
     decompressed_buffer: Vec<u8>,
     decryption_buffer: Vec<u8>,
     encryption_key: Option<EncryptionKey>,
+    encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
 }
 
 impl BlobPrefetcher {
@@ -328,6 +333,7 @@ impl BlobPrefetcher {
         tables: Arc<HashMap<u64, BlobTable>>,
         prefetch_size: usize,
         encryption_key: Option<EncryptionKey>,
+        encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
     ) -> Self {
         Self {
             tables,
@@ -336,6 +342,7 @@ impl BlobPrefetcher {
             decompressed_buffer: vec![],
             decryption_buffer: vec![],
             encryption_key,
+            encryption_key_manager,
         }
     }
 
@@ -376,12 +383,17 @@ impl BlobPrefetcher {
 
         if let Some(encryption_key) = &self.encryption_key {
             let encryption_ver = blob_table.encryption_ver;
+            let encryption_key = self
+                .encryption_key_manager
+                .clone()
+                .unwrap()
+                .get_data_key_by_header(encryption_key.keyspace_id, encryption_ver)
+                .unwrap();
             self.decryption_buffer.clear();
             encryption_key.decrypt(
                 data_slice,
                 blob_table.id(),
                 blob_ref.offset,
-                encryption_ver,
                 &mut self.decryption_buffer,
             );
             data_slice = &self.decryption_buffer;

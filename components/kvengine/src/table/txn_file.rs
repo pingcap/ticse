@@ -3,7 +3,7 @@
 use std::{cmp, fmt, iter::Iterator as StdIterator, ops::Deref, sync::Arc};
 
 use bytes::{Buf, BufMut, Bytes};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionKeyManager};
 use itertools::Itertools;
 use log_wrappers::Value as LogValue;
 use tikv_util::codec::number::NumberEncoder;
@@ -457,8 +457,9 @@ impl TxnChunk {
         file: Arc<dyn File>,
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
+        encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
     ) -> Result<Self> {
-        let inner = TxnChunkInner::new(file, cache, encryption_key)?;
+        let inner = TxnChunkInner::new(file, cache, encryption_key, encryption_key_manager)?;
         Ok(Self {
             inner: Arc::new(inner),
         })
@@ -567,6 +568,7 @@ pub struct TxnChunkInner {
     inserts: u32,
     check_non_exists: u32,
     encryption_key: Option<EncryptionKey>,
+    encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
     encryption_ver: u32,
 
     /// Bitmap of block_pos indicate that the block have entries of constraint
@@ -645,6 +647,7 @@ impl TxnChunkInner {
         file: Arc<dyn File>,
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
+        encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
     ) -> Result<Self> {
         let footer = Self::load_footer(&file)?;
         let idx_length = footer.hash_index_offset - footer.index_offset;
@@ -690,6 +693,7 @@ impl TxnChunkInner {
             check_non_exists,
             inserts,
             encryption_key,
+            encryption_key_manager,
             encryption_ver,
             check_constraint_blocks,
         };
@@ -765,13 +769,13 @@ impl TxnChunkInner {
             decryption_buf.resize(length, 0);
             self.file.read_at(decryption_buf, offset)?;
             let mut block = Vec::with_capacity(length + encryption_key.encryption_block_size());
-            encryption_key.decrypt(
-                decryption_buf,
-                self.file.id(),
-                offset as u32,
-                self.encryption_ver,
-                &mut block,
-            );
+            let encryption_key = self
+                .encryption_key_manager
+                .clone()
+                .unwrap()
+                .get_data_key_by_header(encryption_key.keyspace_id, self.encryption_ver)
+                .unwrap();
+            encryption_key.decrypt(decryption_buf, self.file.id(), offset as u32, &mut block);
             Bytes::from(block)
         } else {
             self.file.read(offset, length)?

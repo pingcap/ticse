@@ -49,7 +49,7 @@ pub fn execute_show_txn_chunk(args: ShowTxnChunkArgs) {
     };
     let file = Arc::new(InMemFile::new(args.id, data));
     let txn_chunk =
-        TxnChunk::new(file, BlockCache::None, None).expect("failed to create txn chunk");
+        TxnChunk::new(file, BlockCache::None, None, None).expect("failed to create txn chunk");
     print_txn_chunk(&txn_chunk, 0);
 
     if let Some(mut head) = args.head {

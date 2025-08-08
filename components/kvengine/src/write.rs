@@ -327,7 +327,14 @@ impl Engine {
 
         let txn_file = self
             .txn_chunk_mgr
-            .load_txn_file_from_ref(shard.id, shard.ver, &txn_file_ref, true, encryption_key)
+            .load_txn_file_from_ref(
+                shard.id,
+                shard.ver,
+                &txn_file_ref,
+                true,
+                encryption_key,
+                Some(shard.encryption_key_manager.clone()),
+            )
             .unwrap();
 
         let (is_commit, is_rollback) = Self::merge_txn_file_ref(shard, txn_file_ref);

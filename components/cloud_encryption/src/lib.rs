@@ -27,9 +27,11 @@ use kvproto::encryptionpb::MasterKeyKms;
 
 const KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V1: u8 = 1;
 const KEY_EXPORTED_SIZE_V1: usize = 1 + 4 + 64;
+const ENCRYPTION_DATA_FORMAT_V1: u8 = 0;
 
 const KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V2: u8 = 2;
 const KEY_EXPORTED_SIZE_V2: usize = 1 + 32;
+const ENCRYPTION_DATA_FORMAT_V2: u8 = 1;
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct KeyspaceEncryptionConfig {
@@ -137,6 +139,11 @@ pub struct EncryptionKeyCore {
 
 impl EncryptionKeyCore {
     pub fn encrypt(&self, data: &[u8], iv_high: u64, iv_low: u32, buf: &mut Vec<u8>) {
+        info!(
+            "[CMEK][keyspace={}][id={}] encrypting data",
+            self.keyspace_id,
+            self.get_key_id()
+        );
         let mut iv = [0u8; 16];
         iv[0..8].copy_from_slice(&iv_high.to_be_bytes());
         iv[8..12].copy_from_slice(&iv_low.to_be_bytes());
@@ -151,14 +158,12 @@ impl EncryptionKeyCore {
         buf.truncate(origin_len + count + rest);
     }
 
-    pub fn decrypt(
-        &self,
-        ciphertext: &[u8],
-        iv_high: u64,
-        iv_low: u32,
-        key_ver: u32, // will be removed
-        buf: &mut Vec<u8>,
-    ) {
+    pub fn decrypt(&self, ciphertext: &[u8], iv_high: u64, iv_low: u32, buf: &mut Vec<u8>) {
+        info!(
+            "[CMEK][keyspace={}][id={}] decrypting data",
+            self.keyspace_id,
+            self.get_key_id()
+        );
         let mut iv = [0u8; 16];
         iv[0..8].copy_from_slice(&iv_high.to_be_bytes());
         iv[8..12].copy_from_slice(&iv_low.to_be_bytes());
@@ -215,10 +220,12 @@ impl EncryptionKeyCore {
 
     pub fn encryption_header(&self) -> u32 {
         match self.key_type {
-            KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V1 => 0,
+            KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V1 => {
+                assert!(ENCRYPTION_DATA_FORMAT_V1 == 0);
+                ENCRYPTION_DATA_FORMAT_V1 as u32
+            }
             KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V2 => {
-                let data_format_version = KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V2;
-                ((data_format_version as u32) << 24) | self.get_key_id()
+                ((ENCRYPTION_DATA_FORMAT_V2 as u32) << 24) | self.get_key_id()
             }
             _ => unimplemented!(),
         }
@@ -463,8 +470,11 @@ fn short_backtrace() -> String {
     let bt = Backtrace::force_capture();
     bt.to_string()
         .lines()
-        .filter(|l| !l.contains("std::") && !l.contains("core::") && !l.contains("alloc::") && !l.contains("libunwind.rs") && !l.contains("backtrace"))
-        .take(20) // limit to top frames
+        .filter(|l| !l.contains("std::") && !l.contains("core::") && 
+            !l.contains("alloc::") && !l.contains("libunwind.rs") && !l.contains("backtrace")
+            && !l.contains("EncryptionKeyManager")
+        )
+        .take(5) // limit to top frames
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -512,11 +522,26 @@ impl EncryptionKeyManager {
         keyspace_id: u32,
         encryption_header: u32,
     ) -> Option<EncryptionKey> {
-        let data_key_id = encryption_header & 0x00FF_FFFF;
-        self.get_data_key_by_id(keyspace_id, data_key_id)
+        let encryption_format = (encryption_header >> 24) as u8;
+        match encryption_format {
+            ENCRYPTION_DATA_FORMAT_V1 => {
+                assert!(encryption_header == 0); // V1, no key id is set
+                panic!("backward compatibility not supported yet");
+            }
+            ENCRYPTION_DATA_FORMAT_V2 => {
+                let data_key_id = encryption_header & 0x00FF_FFFF;
+                self.get_data_key_by_id(keyspace_id, data_key_id)
+            }
+            _ => unimplemented!(),
+        }
     }
 
     pub fn get_data_key_by_id(&self, keyspace_id: u32, data_key_id: u32) -> Option<EncryptionKey> {
+        let bt = short_backtrace();
+        info!(
+            "[CMEK][keyspace={}][id={}] get_data_key_by_id, bt: {}",
+            keyspace_id, data_key_id, bt
+        );
         // Implement a cache mechanism using encryption_key_cache
         let cache_key = EncryptionKeyCacheKey {
             keyspace_id,
@@ -528,7 +553,7 @@ impl EncryptionKeyManager {
 
         // get the encryption meta, extract the data key id, look it up in the meta and
         // decrypt it.
-        let m = self.encryption_metas.get(&keyspace_id)?;
+        let m = self.encryption_metas.get(&keyspace_id).unwrap(); // force existence for now
         let m = m.value();
 
         // Find the data key id from the encryption header
@@ -542,7 +567,16 @@ impl EncryptionKeyManager {
         // }
 
         // Find the corresponding data key
-        let data_key = m.data_keys.get(&data_key_id)?;
+        let data_key = match m.data_keys.get(&data_key_id) {
+            Some(k) => k,
+            None => panic!(
+                "{}",
+                format!(
+                    "data key id {} can't be found, data key map: {:#?}",
+                    data_key_id, m.data_keys
+                )
+            ),
+        };
         let master_key = self.get_or_decrypt_master_key(&m).unwrap();
 
         master_key

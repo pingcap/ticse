@@ -1567,6 +1567,7 @@ impl Applier {
         ctx: &mut ApplyContext,
         cs: kvenginepb::ChangeSet,
         encryption_key: Option<EncryptionKey>,
+        encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
         reload_snap: Option<kvenginepb::Snapshot>, /* The snap contains the current files that
                                                     * need to be reloaded. */
         shard_use_ia: bool, // The shard_use_ia means shard's storage class is IA.
@@ -1593,6 +1594,7 @@ impl Applier {
                 reload_snap,
                 None,
                 encryption_key,
+                encryption_key_manager,
             );
             router.send(id, PeerMsg::PrepareChangeSetResult(res, peer_id));
         });
@@ -1666,10 +1668,18 @@ impl Applier {
         let region_id = self.region_id();
         let router = ctx.router.as_ref().unwrap().clone();
         let encryption_key = self.encryption_key.clone();
+        let encryption_key_manager = self.encryption_key_manager.clone();
         spawn_anonymous_thread_with!(move || {
             tikv_util::set_current_region(source.shard_id);
-            let res =
-                engine.prepare_change_set(source, !is_leader, false, None, None, encryption_key);
+            let res = engine.prepare_change_set(
+                source,
+                !is_leader,
+                false,
+                None,
+                None,
+                encryption_key,
+                encryption_key_manager,
+            );
             router.send(
                 region_id,
                 PeerMsg::PrepareCommitMergeResult(res, commit_index),
@@ -1761,6 +1771,7 @@ impl Applier {
         txn_file_ref: TxnFileRef,
         entry_index: u64,
         encryption_key: Option<EncryptionKey>,
+        encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
     ) {
         let tag = self.tag();
         self.paused_apply_queue
@@ -1776,9 +1787,11 @@ impl Applier {
             PREPARE_TASK_WAIT_TIME_HISTOGRAM
                 .with_label_values(&["txn"])
                 .observe(duration_to_sec(start.saturating_elapsed()));
-            if let Err(err) =
-                txn_chunk_manager.prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), encryption_key)
-            {
+            if let Err(err) = txn_chunk_manager.prepare_txn_chunks(
+                txn_file_ref.chunk_ids.clone(),
+                encryption_key,
+                encryption_key_manager,
+            ) {
                 // We can't handle the error here, just panic.
                 panic!(
                     "{} failed to prepare txn chunks, err {:?}, txn_file_ref {:?}, entry_index {}",
@@ -1848,7 +1861,14 @@ impl Applier {
                 reload_snap,
                 shard_use_ia,
             } => {
-                self.handle_prepare_change_set(ctx, cs, encryption_key, reload_snap, shard_use_ia);
+                self.handle_prepare_change_set(
+                    ctx,
+                    cs,
+                    encryption_key,
+                    self.encryption_key_manager.clone(),
+                    reload_snap,
+                    shard_use_ia,
+                );
             }
             ApplyMsg::ApplyChangeSet(cs) => {
                 self.handle_apply_change_set(ctx, cs);
@@ -1879,7 +1899,13 @@ impl Applier {
                 commit_index,
                 encryption_key,
             } => {
-                self.handle_prepare_txn_file(ctx, txn_file_ref, commit_index, encryption_key);
+                self.handle_prepare_txn_file(
+                    ctx,
+                    txn_file_ref,
+                    commit_index,
+                    encryption_key,
+                    Some(ctx.engine.encryption_key_manager.clone()),
+                );
             }
             ApplyMsg::ResumeTxnFile(commit_index) => {
                 self.handle_resume_txn_file(ctx, commit_index);

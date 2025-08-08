@@ -9,7 +9,7 @@ use std::{
 };
 
 use bytes::Buf;
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionKeyManager};
 use kvenginepb as pb;
 use schema::schema::StorageClass;
 
@@ -107,14 +107,17 @@ impl ChangeSet {
         meta: &FileMeta,
         cache: BlockCache,
         encryption_key: Option<EncryptionKey>,
+        encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
     ) -> Result<()> {
         match meta.file_type {
             FileType::Sst => {
                 if meta.level == 0 {
-                    let l0_table = L0Table::new(file, cache, false, encryption_key)?;
+                    let l0_table =
+                        L0Table::new(file, cache, false, encryption_key, encryption_key_manager)?;
                     self.l0_tables.insert(id, l0_table.unwrap());
                 } else {
-                    let ln_table = SsTable::new(file, cache, encryption_key)?;
+                    let ln_table =
+                        SsTable::new(file, cache, encryption_key, encryption_key_manager)?;
                     self.ln_tables.insert(id, ln_table);
                 }
             }

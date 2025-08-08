@@ -4,7 +4,7 @@ use std::{collections::HashSet, ops::Deref, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::{Buf, BufMut};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionKeyManager};
 use tidb_query_datatype::codec::{
     mysql::{VectorFloat32Encoder, VectorFloat32Ref},
     table::{encode_common_handle_row_key, encode_row_key},
@@ -497,6 +497,7 @@ impl VectorItemsReader {
         end_handle: Option<&[u8]>,
         col_levels: &ColumnarLevels,
         encryption_key: Option<EncryptionKey>,
+        encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Result<Self> {
         let items = Self::search_items(
             &schema,
@@ -512,8 +513,13 @@ impl VectorItemsReader {
             .iter()
             .position(|c| c.get_column_id() == vector_index.col_id)
             .unwrap();
-        let inner_reader =
-            Self::build_inner_reader(&schema, vector_index, col_levels, encryption_key);
+        let inner_reader = Self::build_inner_reader(
+            &schema,
+            vector_index,
+            col_levels,
+            encryption_key,
+            encryption_key_manager,
+        );
         Ok(Self {
             schema,
             vector_col_idx,
@@ -568,6 +574,7 @@ impl VectorItemsReader {
         vector_index: &VectorIndex,
         col_levels: &ColumnarLevels,
         encryption_key: Option<EncryptionKey>,
+        encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Option<Box<dyn ColumnarReader>> {
         if schema.columns.len() == 1 {
             assert_eq!(schema.columns[0].get_column_id(), vector_index.col_id);
@@ -585,6 +592,7 @@ impl VectorItemsReader {
                     inner_schema.clone(),
                     None,
                     encryption_key.clone(),
+                    encryption_key_manager.clone(),
                 );
                 readers.push(Box::new(concat_reader));
             } else {
@@ -600,6 +608,7 @@ impl VectorItemsReader {
                         inner_schema.clone(),
                         None,
                         encryption_key.clone(),
+                        encryption_key_manager.clone(),
                     );
                     readers.push(Box::new(col_reader));
                 }

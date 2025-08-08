@@ -409,6 +409,7 @@ impl EngineCore {
             None,
             table_filter,
             None,
+            None,
         )?;
         self.ingest(change_set, false)?;
         let shard = self.get_shard(meta.id);
@@ -431,6 +432,7 @@ impl EngineCore {
             None,
             table_filter,
             None,
+            Some(self.encryption_key_manager.clone()),
         )?;
         let shard = self.new_shard_from_change_set(change_set);
         shard.refresh_states();

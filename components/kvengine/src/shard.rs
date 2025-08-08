@@ -114,6 +114,7 @@ pub struct Shard {
     pub(crate) compaction_priority: RwLock<Option<CompactionPriority>>,
 
     pub(crate) encryption_key: Option<EncryptionKey>,
+    pub(crate) encryption_key_manager: Arc<EncryptionKeyManager>,
 
     // outdated_schema_ver is used to record the last schema outdated error in convert L0 to
     // columnar if the schema is not updated, we skip retrying the convert.
@@ -248,6 +249,7 @@ impl Shard {
             snap_version: Default::default(),
             compaction_priority: RwLock::new(None),
             encryption_key,
+            encryption_key_manager,
             outdated_schema_ver: Default::default(),
             checked_schema_ver: Default::default(),
             #[cfg(any(test, feature = "testexport"))]
@@ -436,6 +438,7 @@ impl Shard {
                         &fm,
                         ctx.block_cache.clone(),
                         encryption_key.clone(),
+                        Some(ctx.encryption_key_manager.clone()),
                     )?;
                     if fm.is_schema_file() {
                         if let Some(schema_files) = ctx.schema_files.as_ref() {
@@ -459,6 +462,7 @@ impl Shard {
             let shard_id = cs.shard_id;
             let shard_ver = cs.shard_ver;
             let txn_chunk_manager = ctx.txn_chunk_manager.clone();
+            let encryption_key_manager = ctx.encryption_key_manager.clone();
             cs.lock_txn_files = box_try!(
                 worker_pool
                     .spawn_blocking(move || {
@@ -467,6 +471,7 @@ impl Shard {
                             shard_ver,
                             &lock_txn_file_refs,
                             encryption_key,
+                            Some(encryption_key_manager),
                         )
                     })
                     .await

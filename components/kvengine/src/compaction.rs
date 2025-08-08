@@ -250,6 +250,7 @@ impl CompactionClient {
             checksum_type: self.checksum_type,
             id_allocator: self.id_allocator.clone(),
             encryption_key,
+            encryption_key_manager: self.encryption_key_manager.clone(),
             local_dir: Some(self.local_dir.clone()),
             for_restore: self.for_restore,
         };
@@ -2303,13 +2304,20 @@ async fn load_table_files_from_dfs(
 fn files_to_l0_tables(
     files: Vec<Arc<dyn File>>,
     encryption_key: Option<EncryptionKey>,
+    encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
 ) -> Vec<sstable::L0Table> {
     files
         .into_iter()
         .map(|f| {
-            sstable::L0Table::new(f, BlockCache::None, false, encryption_key.clone())
-                .unwrap()
-                .unwrap()
+            sstable::L0Table::new(
+                f,
+                BlockCache::None,
+                false,
+                encryption_key.clone(),
+                encryption_key_manager.clone(),
+            )
+            .unwrap()
+            .unwrap()
         })
         .collect()
 }
@@ -2317,10 +2325,19 @@ fn files_to_l0_tables(
 fn files_to_tables(
     files: Vec<Arc<dyn File>>,
     encryption_key: Option<EncryptionKey>,
+    encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
 ) -> Vec<sstable::SsTable> {
     files
         .into_iter()
-        .map(|f| sstable::SsTable::new(f, BlockCache::None, encryption_key.clone()).unwrap())
+        .map(|f| {
+            sstable::SsTable::new(
+                f,
+                BlockCache::None,
+                encryption_key.clone(),
+                encryption_key_manager.clone(),
+            )
+            .unwrap()
+        })
         .collect()
 }
 
@@ -2417,6 +2434,7 @@ pub async fn handle_remote_compaction(
         compression_lvl,
         id_allocator,
         encryption_key,
+        encryption_key_manager,
         local_dir: None,
         for_restore: false,
         checksum_type,
@@ -2453,6 +2471,7 @@ pub(crate) struct CompactionCtx {
     pub(crate) checksum_type: ChecksumType,
     pub(crate) id_allocator: Arc<dyn IdAllocator>,
     pub(crate) encryption_key: Option<EncryptionKey>,
+    pub(crate) encryption_key_manager: Arc<EncryptionKeyManager>,
     pub(crate) local_dir: Option<PathBuf>,
     for_restore: bool,
 }
@@ -2682,10 +2701,15 @@ async fn compact_destroy_range(
         deletes.push(delete);
         let file = table_files.remove(&id).unwrap();
         let (data, smallest, biggest, meta_offset) = if level == 0 {
-            let t =
-                sstable::L0Table::new(file, BlockCache::None, false, ctx.encryption_key.clone())
-                    .unwrap()
-                    .unwrap();
+            let t = sstable::L0Table::new(
+                file,
+                BlockCache::None,
+                false,
+                ctx.encryption_key.clone(),
+                Some(ctx.encryption_key_manager.clone()),
+            )
+            .unwrap()
+            .unwrap();
             let mut builder = L0Builder::new(
                 new_id,
                 block_size,
@@ -2715,8 +2739,13 @@ async fn compact_destroy_range(
             let (mut l0_create, data) = builder.finish();
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
-            let t =
-                sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone()).unwrap();
+            let t = sstable::SsTable::new(
+                file,
+                BlockCache::None,
+                ctx.encryption_key.clone(),
+                Some(ctx.encryption_key_manager.clone()),
+            )
+            .unwrap();
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -2875,6 +2904,7 @@ async fn compact_destroy_range_for_columnar(
                 schema.clone(),
                 None,
                 ctx.encryption_key.clone(),
+                ctx.encryption_key_manager.clone(),
             );
             let mut compact_reader =
                 ColumnarCompactReader::new(Box::new(reader), level, schema, req.gc_safe_point);
@@ -2953,10 +2983,15 @@ async fn compact_truncate_ts(
         deletes.push(delete);
 
         let (data, smallest, biggest, meta_offset) = if level == 0 {
-            let t =
-                sstable::L0Table::new(file, BlockCache::None, false, ctx.encryption_key.clone())
-                    .unwrap()
-                    .unwrap();
+            let t = sstable::L0Table::new(
+                file,
+                BlockCache::None,
+                false,
+                ctx.encryption_key.clone(),
+                Some(ctx.encryption_key_manager.clone()),
+            )
+            .unwrap()
+            .unwrap();
             let mut builder = L0Builder::new(
                 new_id,
                 block_size,
@@ -2986,8 +3021,13 @@ async fn compact_truncate_ts(
             let (mut l0_create, data) = builder.finish();
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
-            let t =
-                sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone()).unwrap();
+            let t = sstable::SsTable::new(
+                file,
+                BlockCache::None,
+                ctx.encryption_key.clone(),
+                Some(ctx.encryption_key_manager.clone()),
+            )
+            .unwrap();
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -3124,6 +3164,7 @@ async fn compact_truncate_ts_for_columnar(
                 schema.clone(),
                 None,
                 ctx.encryption_key.clone(),
+                ctx.encryption_key_manager.clone(),
             );
             let mut truncate_ts_reader =
                 ColumnarTruncateTsReader::new(Box::new(reader), schema, truncate_ts);
@@ -3208,10 +3249,15 @@ async fn compact_trim_over_bound(
         deletes.push(delete);
 
         let (data, smallest, biggest, meta_offset) = if level == 0 {
-            let t =
-                sstable::L0Table::new(file, BlockCache::None, false, ctx.encryption_key.clone())
-                    .unwrap()
-                    .unwrap();
+            let t = sstable::L0Table::new(
+                file,
+                BlockCache::None,
+                false,
+                ctx.encryption_key.clone(),
+                Some(ctx.encryption_key_manager.clone()),
+            )
+            .unwrap()
+            .unwrap();
             let mut builder = L0Builder::new(
                 new_id,
                 block_size,
@@ -3239,8 +3285,13 @@ async fn compact_trim_over_bound(
             let (mut l0_create, data) = builder.finish();
             (data, l0_create.take_smallest(), l0_create.take_biggest(), 0)
         } else {
-            let t =
-                sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone()).unwrap();
+            let t = sstable::SsTable::new(
+                file,
+                BlockCache::None,
+                ctx.encryption_key.clone(),
+                Some(ctx.encryption_key_manager.clone()),
+            )
+            .unwrap();
             let mut builder = sstable::Builder::new(
                 new_id,
                 block_size,
@@ -3397,6 +3448,7 @@ async fn compact_trim_over_bound_for_columnar(
                 schema.clone(),
                 None,
                 ctx.encryption_key.clone(),
+                ctx.encryption_key_manager.clone(),
             );
             let mut compact_reader =
                 ColumnarCompactReader::new(Box::new(reader), level, schema, req.gc_safe_point);
@@ -3743,6 +3795,7 @@ async fn compact_for_cf(
                             &mut decompressed_blob_buf,
                             &mut decryption_buf,
                             ctx.encryption_key.clone(),
+                            Some(ctx.encryption_key_manager.clone()),
                         )
                         .unwrap();
                     // The value needs to be added to the blob table, if:
@@ -3833,7 +3886,11 @@ async fn l0_compact(
         ctx.for_restore,
     )
     .await?;
-    let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
+    let mut l0_tbls = files_to_l0_tables(
+        l0_files,
+        ctx.encryption_key.clone(),
+        Some(ctx.encryption_key_manager.clone()),
+    );
     l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
     let mut comp = pb::Compaction::new();
     comp.set_top_deletes(l0_compaction.l0_tables.clone());
@@ -3858,7 +3915,11 @@ async fn l0_compact(
             ctx.for_restore,
         )
         .await?;
-        let mut l1_tbls = files_to_tables(l1_files, ctx.encryption_key.clone());
+        let mut l1_tbls = files_to_tables(
+            l1_files,
+            ctx.encryption_key.clone(),
+            Some(ctx.encryption_key_manager.clone()),
+        );
         l1_tbls.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
         let mut iters: Vec<Box<dyn table::Iterator>> = vec![];
         for l0_tbl in &l0_tbls {
@@ -3911,7 +3972,11 @@ async fn l1_plus_compact(
         ctx.for_restore,
     )
     .await?;
-    let mut upper_tables = files_to_tables(upper_files, ctx.encryption_key.clone());
+    let mut upper_tables = files_to_tables(
+        upper_files,
+        ctx.encryption_key.clone(),
+        Some(ctx.encryption_key_manager.clone()),
+    );
     upper_tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
     let lower_files = load_table_files(
         &l1_plus_compaction.lower_level,
@@ -3921,7 +3986,11 @@ async fn l1_plus_compact(
         ctx.for_restore,
     )
     .await?;
-    let mut lower_tables = files_to_tables(lower_files, ctx.encryption_key.clone());
+    let mut lower_tables = files_to_tables(
+        lower_files,
+        ctx.encryption_key.clone(),
+        Some(ctx.encryption_key_manager.clone()),
+    );
     lower_tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
     let upper_iter = Box::new(ConcatIterator::new_with_tables(upper_tables, false, false));
     let lower_iter = Box::new(ConcatIterator::new_with_tables(lower_tables, false, false));
@@ -3970,7 +4039,11 @@ async fn major_compact(
         ctx.for_restore,
     )
     .await?;
-    let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
+    let mut l0_tbls = files_to_l0_tables(
+        l0_files,
+        ctx.encryption_key.clone(),
+        Some(ctx.encryption_key_manager.clone()),
+    );
     l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
     l0_tbls.iter().for_each(|tbl| {
         let mut tbl_delete = pb::TableDelete::new();
@@ -4006,7 +4079,11 @@ async fn major_compact(
                     ctx.for_restore,
                 )
                 .await?;
-                let mut tables = files_to_tables(files, ctx.encryption_key.clone());
+                let mut tables = files_to_tables(
+                    files,
+                    ctx.encryption_key.clone(),
+                    Some(ctx.encryption_key_manager.clone()),
+                );
                 tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
                 let level_concat_iter =
                     Box::new(ConcatIterator::new_with_tables(tables, false, false));
@@ -4137,6 +4214,7 @@ async fn transform_for_columnar(
                 blob_tbls.clone(),
                 true,
                 ctx.encryption_key.clone(),
+                ctx.encryption_key_manager.clone(),
             );
             columnar_readers.push(Box::new(reader));
         }
@@ -4205,7 +4283,11 @@ async fn columnar_major_compact_for_add_tables(
         ctx.for_restore,
     )
     .await?;
-    let mut l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
+    let mut l0_tbls = files_to_l0_tables(
+        l0_files,
+        ctx.encryption_key.clone(),
+        Some(ctx.encryption_key_manager.clone()),
+    );
     l0_tbls.sort_by(|a, b| b.version().cmp(&a.version()));
     let mut tbls = vec![];
     let mut smallest: Option<Vec<u8>> = None;
@@ -4230,7 +4312,11 @@ async fn columnar_major_compact_for_add_tables(
             ctx.for_restore,
         )
         .await?;
-        let mut tables = files_to_tables(files, ctx.encryption_key.clone());
+        let mut tables = files_to_tables(
+            files,
+            ctx.encryption_key.clone(),
+            Some(ctx.encryption_key_manager.clone()),
+        );
         tables.sort_by(|a, b| a.smallest().cmp(&b.smallest()));
         tables.iter().for_each(|tbl| {
             if smallest.is_none() || smallest.as_ref().unwrap().deref() > tbl.smallest().deref() {
@@ -4335,6 +4421,7 @@ async fn columnar_major_compact_for_clear_tables(
                 schema.clone(),
                 None,
                 ctx.encryption_key.clone(),
+                ctx.encryption_key_manager.clone(),
             );
             let mut compact_reader = ColumnarCompactReader::new(
                 Box::new(reader),
@@ -4516,7 +4603,11 @@ async fn convert_row_file_to_columnar_file(
         ctx.for_restore,
     )
     .await?;
-    let l0_tbls = files_to_l0_tables(l0_files, ctx.encryption_key.clone());
+    let l0_tbls = files_to_l0_tables(
+        l0_files,
+        ctx.encryption_key.clone(),
+        Some(ctx.encryption_key_manager.clone()),
+    );
     let smallest = l0_tbls.iter().map(|l0| l0.smallest()).min().unwrap();
     let biggest = l0_tbls.iter().map(|l0| l0.biggest()).max().unwrap();
     let overlap_tables = schema_file.overlap_columnar_tables(smallest, biggest);
@@ -4544,6 +4635,7 @@ async fn convert_row_file_to_columnar_file(
                     None,
                     true,
                     ctx.encryption_key.clone(),
+                    ctx.encryption_key_manager.clone(),
                 );
                 columnar_readers.push(Box::new(reader));
             }
@@ -4691,6 +4783,7 @@ async fn compact_columnar_l0_files(
                 schema.clone(),
                 None,
                 ctx.encryption_key.clone(),
+                ctx.encryption_key_manager.clone(),
             );
             readers.push(Box::new(reader));
         }
@@ -4841,14 +4934,20 @@ async fn compact_columnar_l1_files(
                 schema.clone(),
                 None,
                 ctx.encryption_key.clone(),
+                ctx.encryption_key_manager.clone(),
             );
             readers.push(Box::new(reader));
         }
         if readers.is_empty() {
             continue;
         }
-        let concat_reader =
-            ColumnarConcatReader::new(&l2_tbls, schema.clone(), None, ctx.encryption_key.clone());
+        let concat_reader = ColumnarConcatReader::new(
+            &l2_tbls,
+            schema.clone(),
+            None,
+            ctx.encryption_key.clone(),
+            ctx.encryption_key_manager.clone(),
+        );
         readers.push(Box::new(concat_reader));
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
         let mut compact_reader =
@@ -4953,6 +5052,7 @@ async fn update_vector_index(
             vector_col_schema.clone(),
             None,
             ctx.encryption_key.clone(),
+            ctx.encryption_key_manager.clone(),
         );
         readers.push(Box::new(reader));
     }

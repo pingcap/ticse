@@ -16,7 +16,7 @@ use std::{
 use ahash::HashMapExt;
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use bytes::Bytes;
-use cloud_encryption::{EncryptionKey, MasterKey};
+use cloud_encryption::{EncryptionKey, EncryptionKeyManager, MasterKey};
 use cloud_server::{RestoreShardResponse, TikvServer};
 use collections::{HashMap, HashSet};
 use file_system::{IoRateLimitMode, IoRateLimiter};
@@ -1014,6 +1014,7 @@ impl BackupCluster {
                 self.keyspace_id,
                 kv_engine.clone(),
                 encryption_key,
+                Some(kv_engine.encryption_key_manager.clone()),
                 shards,
                 receiver,
             ));
@@ -2345,6 +2346,7 @@ struct MetaApplier {
     keyspace_id: u32,
     engine: kvengine::Engine,
     encryption_key: Option<EncryptionKey>,
+    encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
     shards: RwLock<Option<HashMap<u64, BackupShard>>>,
     store_rx: mpsc::Receiver<StoreMsg>,
     errors: Mutex<Vec<Error>>,
@@ -2364,6 +2366,7 @@ impl MetaApplier {
         keyspace_id: u32,
         engine: kvengine::Engine,
         encryption_key: Option<EncryptionKey>,
+        encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
         shards: HashMap<u64, BackupShard>,
         store_rx: mpsc::Receiver<StoreMsg>,
     ) -> Self {
@@ -2371,6 +2374,7 @@ impl MetaApplier {
             keyspace_id,
             engine,
             encryption_key,
+            encryption_key_manager,
             shards: RwLock::new(Some(shards)),
             store_rx,
             errors: Default::default(),
@@ -2444,6 +2448,7 @@ impl MetaApplier {
                             None,
                             None,
                             self.encryption_key.clone(),
+                            self.encryption_key_manager.clone(),
                         )
                         .and_then(|cs| self.engine.apply_change_set(&cs))
                     {

@@ -228,14 +228,14 @@ pub fn parse_raft_cmd(
         let encryption_header = data.get_u32();
         let encryption_key = encryption_key.unwrap();
         decryption_buf.truncate(0);
-        if encryption_header == encryption_key.encryption_header() {
-            encryption_key.decrypt(data, tag.id_ver.id(), entry.index as u32, 0, decryption_buf);
+        if encryption_key.encryption_header() == encryption_header {
+            encryption_key.decrypt(data, tag.id_ver.id(), entry.index as u32, decryption_buf);
         } else {
             let encryption_key = encryption_manager
                 .unwrap()
                 .get_data_key_by_header(encryption_key.keyspace_id, encryption_header)
                 .unwrap();
-            encryption_key.decrypt(data, tag.id_ver.id(), entry.index as u32, 0, decryption_buf);
+            encryption_key.decrypt(data, tag.id_ver.id(), entry.index as u32, decryption_buf);
         }
         parse_data_at(decryption_buf, index, tag)
     } else {

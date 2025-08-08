@@ -15,7 +15,7 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionKeyManager};
 use dashmap::mapref::entry::Entry;
 use file_system::{IoOp, IoType};
 use kvenginepb::{TxnFileRef, TxnFileRefs};
@@ -55,6 +55,7 @@ impl EngineCore {
         table_filter: Option<LoadTableFilterFn>,
         encryption_key: Option<EncryptionKey>, /* encryption_key will be ignored if cs is
                                                 * snapshot or restore_shard */
+        encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
     ) -> Result<ChangeSet> {
         let mut ids: HashMap<u64, FileMeta> = HashMap::new();
         let mut lock_txn_file_refs: Vec<TxnFileRef> = vec![];
@@ -235,6 +236,7 @@ impl EngineCore {
             use_direct_io,
             shard_use_ia,
             encryption_key.clone(),
+            encryption_key_manager.clone(),
         )?;
 
         if !lock_txn_file_refs.is_empty() {
@@ -243,6 +245,7 @@ impl EngineCore {
                 cs.shard_ver,
                 &lock_txn_file_refs,
                 encryption_key.clone(),
+                Some(self.encryption_key_manager.clone()),
             )?;
             info!(
                 "{} is preparing change set, load lock txn files", tag;
@@ -286,6 +289,7 @@ impl EngineCore {
         use_direct_io: bool,
         shard_use_ia: bool,
         encryption_key: Option<EncryptionKey>,
+        encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
     ) -> Result<()> {
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(ids.len());
         let runtime = self.fs.get_runtime();
@@ -314,6 +318,7 @@ impl EngineCore {
                                     fm,
                                     self.cache.clone(),
                                     encryption_key.clone(),
+                                    encryption_key_manager.clone(),
                                 )?;
                                 continue;
                             }
@@ -329,6 +334,7 @@ impl EngineCore {
                         fm,
                         self.cache.clone(),
                         encryption_key.clone(),
+                        encryption_key_manager.clone(),
                     )?;
                     continue;
                 }
@@ -358,11 +364,23 @@ impl EngineCore {
             if msg_count < LOAD_FILE_CONCURRENCY {
                 msg_count += 1;
             } else {
-                self.recv_file_data(cs, use_direct_io, &result_rx, encryption_key.clone())?;
+                self.recv_file_data(
+                    cs,
+                    use_direct_io,
+                    &result_rx,
+                    encryption_key.clone(),
+                    encryption_key_manager.clone(),
+                )?;
             }
         }
         for _ in 0..msg_count {
-            self.recv_file_data(cs, use_direct_io, &result_rx, encryption_key.clone())?;
+            self.recv_file_data(
+                cs,
+                use_direct_io,
+                &result_rx,
+                encryption_key.clone(),
+                encryption_key_manager.clone(),
+            )?;
         }
         Ok(())
     }
@@ -381,6 +399,7 @@ impl EngineCore {
             )>,
         >,
         encryption_key: Option<EncryptionKey>,
+        encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
     ) -> Result<()> {
         let (id, meta, data, ia_ctx, _permit) = result_tx.recv().unwrap()?;
         let data_len = data.len();
@@ -395,7 +414,14 @@ impl EngineCore {
             let file = self.open_local_file(id, meta.file_type)?;
             Arc::new(file) as _
         };
-        cs.add_file(id, file, &meta, self.cache.clone(), encryption_key)?;
+        cs.add_file(
+            id,
+            file,
+            &meta,
+            self.cache.clone(),
+            encryption_key,
+            encryption_key_manager,
+        )?;
         ENGINE_LEVEL_WRITE_VEC
             .with_label_values(&[&meta.get_level().to_string()])
             .inc_by(data_len as u64);
@@ -429,6 +455,7 @@ impl EngineCore {
             use_direct_io,
             false,
             shard.encryption_key.clone(),
+            Some(shard.encryption_key_manager.clone()),
         )?;
 
         // level 0

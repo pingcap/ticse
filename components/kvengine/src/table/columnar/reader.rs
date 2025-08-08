@@ -13,7 +13,7 @@ use api_version::ApiV2;
 use arrow_buffer::i256;
 use async_trait::async_trait;
 use bytes::Buf;
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionKeyManager};
 use tidb_query_datatype::{
     codec::{
         datum,
@@ -81,6 +81,7 @@ impl ColumnarTableReader {
         schema: Schema,
         filter_op: Option<FilterOperator>,
         encryption_key: Option<EncryptionKey>,
+        encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> ColumnarTableReader {
         let table_meta = columnar_file.get_table(schema.table_id);
         debug_assert_eq!(table_meta.table_id, schema.table_id);
@@ -95,6 +96,7 @@ impl ColumnarTableReader {
             false,
             encryption_key.clone(),
             encryption_ver,
+            encryption_key_manager.clone(),
             packs_filter.clone(),
         );
         let version_reader = ColumnarColumnReader::new(
@@ -103,6 +105,7 @@ impl ColumnarTableReader {
             false,
             encryption_key.clone(),
             encryption_ver,
+            encryption_key_manager.clone(),
             packs_filter.clone(),
         );
         let columns_readers = schema
@@ -122,6 +125,7 @@ impl ColumnarTableReader {
                         false,
                         encryption_key.clone(),
                         encryption_ver,
+                        encryption_key_manager.clone(),
                         packs_filter,
                     )
                 } else {
@@ -132,6 +136,7 @@ impl ColumnarTableReader {
                         true,
                         encryption_key.clone(),
                         encryption_ver,
+                        encryption_key_manager.clone(),
                         packs_filter,
                     )
                 }
@@ -297,9 +302,15 @@ impl ColumnarColumnReader {
         is_default_val: bool,
         encryption_key: Option<EncryptionKey>,
         encryption_ver: u32,
+        encryption_key_manager: Arc<EncryptionKeyManager>,
         packs_filter: Option<Arc<FilterOpResults>>,
     ) -> ColumnarColumnReader {
-        let pack_loader = PackLoader::new(file, encryption_key, encryption_ver);
+        let pack_loader = PackLoader::new(
+            file,
+            encryption_key,
+            encryption_ver,
+            Some(encryption_key_manager),
+        );
         let pack_buffer = ColumnBuffer::new_from_col_info(&col_meta.col_info);
         let default_val = if is_default_val {
             parse_default_val(&col_meta.col_info)
@@ -472,6 +483,7 @@ struct PackLoader {
     uncompressed_buf: AVec<u8>,
     encryption_key: Option<EncryptionKey>,
     encryption_ver: u32,
+    encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
 }
 
 impl PackLoader {
@@ -479,11 +491,13 @@ impl PackLoader {
         file: Arc<dyn File>,
         encryption_key: Option<EncryptionKey>,
         encryption_ver: u32,
+        encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
     ) -> PackLoader {
         PackLoader {
             file,
             encryption_key,
             encryption_ver,
+            encryption_key_manager,
             compressed_buf: vec![],
             uncompressed_buf: avec![],
         }
@@ -508,11 +522,17 @@ impl PackLoader {
                     .await?;
             }
             self.compressed_buf.clear();
+
+            let encryption_key = self
+                .encryption_key_manager
+                .clone()
+                .unwrap()
+                .get_data_key_by_header(encryption_key.keyspace_id, self.encryption_ver)
+                .unwrap();
             encryption_key.decrypt(
                 decryption_buf,
                 self.file.id(),
                 pack_offset,
-                self.encryption_ver,
                 &mut self.compressed_buf,
             );
         } else {
@@ -1273,6 +1293,7 @@ pub struct ColumnarRowTableReader {
     check_schema: bool,
     max_col_id: i32,
     encryption_key: Option<EncryptionKey>,
+    encryption_key_manager: Arc<EncryptionKeyManager>,
     decryption_buf: Vec<u8>,
 }
 
@@ -1283,6 +1304,7 @@ impl ColumnarRowTableReader {
         blob_tbls: Option<Arc<HashMap<u64, BlobTable>>>,
         check_schema: bool,
         encryption_key: Option<EncryptionKey>,
+        encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> ColumnarRowTableReader {
         let mut prefix = encode_row_key(schema.table_id, 0);
         prefix.truncate(PREFIX_LEN);
@@ -1308,6 +1330,7 @@ impl ColumnarRowTableReader {
             check_schema,
             max_col_id,
             encryption_key,
+            encryption_key_manager,
             decryption_buf: vec![],
         }
     }
@@ -1646,6 +1669,7 @@ impl ColumnarReader for ColumnarRowTableReader {
                         &blob_ref,
                         &mut self.decryption_buf,
                         self.encryption_key.clone(),
+                        Some(self.encryption_key_manager.clone()),
                     )
                     .unwrap();
                 handle_row_value(self, &row_value)?
@@ -1667,6 +1691,7 @@ pub struct ColumnarConcatReader {
     reader: Option<ColumnarTableReader>,
     idx: usize,
     encryption_key: Option<EncryptionKey>,
+    encryption_key_manager: Arc<EncryptionKeyManager>,
 }
 
 impl ColumnarConcatReader {
@@ -1675,6 +1700,7 @@ impl ColumnarConcatReader {
         schema: Schema,
         filter_op: Option<FilterOperator>,
         encryption_key: Option<EncryptionKey>,
+        encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> ColumnarConcatReader {
         let mut reader_files = vec![];
         for file in files {
@@ -1689,6 +1715,7 @@ impl ColumnarConcatReader {
             reader: None,
             idx: 0,
             encryption_key,
+            encryption_key_manager,
         }
     }
 }
@@ -1723,6 +1750,7 @@ impl ColumnarReader for ColumnarConcatReader {
                 self.schema.clone(),
                 self.filter_op.clone(),
                 self.encryption_key.clone(),
+                self.encryption_key_manager.clone(),
             );
             reader.seek(handle).await?;
             self.reader = Some(reader);
@@ -1747,6 +1775,7 @@ impl ColumnarReader for ColumnarConcatReader {
                         self.schema.clone(),
                         self.filter_op.clone(),
                         self.encryption_key.clone(),
+                        self.encryption_key_manager.clone(),
                     );
                     reader.seek(&[]).await?;
                     self.reader = Some(reader);

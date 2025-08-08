@@ -4,7 +4,7 @@ use std::{collections::HashMap, iter::FromIterator, sync::Arc};
 
 use api_version::ApiV2;
 use bytes::Buf;
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionKeyManager};
 use collections::HashSet;
 use kvengine::{collect_snap_lock_txn_file_refs, Engine, Shard, ShardMeta};
 use kvenginepb::ChangeSet;
@@ -257,7 +257,12 @@ impl RecoverHandler {
             } else if let Some(custom) = rlog::get_custom_log(&req) {
                 if rlog::is_txn_file_ref(custom.data) {
                     let txn_file_ref = custom.get_txn_file_ref().unwrap();
-                    prepare_txn_file_ref(&ctx.engine, &txn_file_ref, encryption_key.clone())?;
+                    prepare_txn_file_ref(
+                        &ctx.engine,
+                        &txn_file_ref,
+                        encryption_key.clone(),
+                        Some(ctx.engine.encryption_key_manager.clone()),
+                    )?;
                 }
                 let cs = if rlog::is_engine_meta_log(custom.data) {
                     Some(recover_change_set(
@@ -265,6 +270,7 @@ impl RecoverHandler {
                         e,
                         meta,
                         encryption_key.as_ref(),
+                        Some(ctx.engine.encryption_key_manager.clone()),
                         &custom,
                     )?)
                 } else {
@@ -300,9 +306,14 @@ fn prepare_txn_file_ref(
     kv: &Engine,
     txn_file_ref: &kvenginepb::TxnFileRef,
     encryption_key: Option<EncryptionKey>,
+    encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
 ) -> kvengine::Result<()> {
     let manager = kv.get_txn_chunk_manager();
-    manager.prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), encryption_key)
+    manager.prepare_txn_chunks(
+        txn_file_ref.chunk_ids.clone(),
+        encryption_key,
+        encryption_key_manager,
+    )
 }
 
 fn recover_change_set(
@@ -310,6 +321,7 @@ fn recover_change_set(
     e: &eraftpb::Entry,
     meta: &ShardMeta,
     encryption_key: Option<&EncryptionKey>,
+    encryption_key_manager: Option<Arc<EncryptionKeyManager>>,
     custom: &CustomRaftLog<'_>,
 ) -> kvengine::Result<ChangeSet> {
     let mut cs = custom.get_change_set().unwrap();
@@ -327,6 +339,7 @@ fn recover_change_set(
                 None,
                 None,
                 encryption_key.cloned(),
+                encryption_key_manager.clone(),
             )?;
             ctx.engine.apply_change_set(&cs1)?;
             cs = cs1.into_inner();
