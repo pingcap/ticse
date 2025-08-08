@@ -55,7 +55,7 @@ use serde_derive::{Deserialize, Serialize};
 use tikv::config::TikvConfig;
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
-    info, mpsc, warn,
+    error, info, mpsc, warn,
 };
 
 use crate::{
@@ -257,7 +257,9 @@ impl MergedEngine {
             let Some(processor) =
                 Preprocessor::new(&raft, merged_store_id, region_id, &ctx.master_key)
             else {
-                panic!("failed to create preprocessor for region {}", region_id);
+                error!("{} failed to create preprocessor", region_id);
+                debug_assert!(false);
+                continue;
             };
             preprocessors.insert(region_id, processor);
         }
@@ -679,7 +681,7 @@ impl MergedEngine {
                         let Some(bin) =
                             origin_wb.get_latest_state(peer_id, region_id, REGION_META_KEY_PREFIX)
                         else {
-                            info!("{}:{} meta not found", store_id, region_id);
+                            info!("{}:{} update_wal: meta not found", store_id, region_id);
                             continue 'LOOP;
                         };
                         let mut region_local_state = RegionLocalState::new();
@@ -821,7 +823,7 @@ impl MergedEngine {
             if self.raft.get_truncated_index(updated_region).is_none() {
                 // region is newly inserted, should process parent first.
                 update_queue.push_back(updated_region);
-                info!("{} region is newly inserted", updated_region);
+                info!("{} sync_merged: region is newly inserted", updated_region);
                 continue;
             }
             let preprocessor = match self.preprocessors.entry(updated_region) {
@@ -833,7 +835,10 @@ impl MergedEngine {
                         updated_region,
                         &self.ctx.master_key,
                     ) else {
-                        info!("{} region is merged or destroyed", updated_region);
+                        info!(
+                            "{} sync_merged: region is merged or destroyed",
+                            updated_region
+                        );
                         continue 'LOOP;
                     };
                     e.insert(preprocessor)

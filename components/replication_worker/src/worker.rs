@@ -25,9 +25,7 @@ use kvproto::{
         create_change_data, ChangeDataRequest, Event, EventLogType, EventRow, EventRowOpType,
         ResolvedTs,
     },
-    errorpb,
-    errorpb::EpochNotMatch,
-    metapb,
+    errorpb, metapb,
     pdpb::StoreStats,
     raft_cmdpb::AdminRequest,
     tikvpb::create_tikv,
@@ -427,10 +425,6 @@ impl ReplicationWorker {
 
     fn handle_register(&mut self, request: ChangeDataRequest, conn_id: ConnId) -> Result<()> {
         let region_id = request.region_id;
-        let Some(keyspace_id) = self.get_keyspace_id(region_id) else {
-            self.send_region_not_found(conn_id, &request);
-            return Ok(());
-        };
         let Some(shard) = self.merged_engine.get_kv().get_shard(request.region_id) else {
             self.send_region_not_found(conn_id, &request);
             return Ok(());
@@ -443,7 +437,7 @@ impl ReplicationWorker {
         let delegate = self
             .region_delegates
             .entry(region_id)
-            .or_insert_with(|| RegionDelegate::new(keyspace_id, region_id));
+            .or_insert_with(|| RegionDelegate::new(shard.keyspace_id, region_id));
 
         let snap_access = shard.new_snap_access();
         if delegate.resolver.is_none() {
@@ -541,7 +535,7 @@ impl ReplicationWorker {
 
     fn send_error_event(&self, conn_id: ConnId, request: &ChangeDataRequest, error: cdcpb::Error) {
         let Some(conn) = self.conns.get(&conn_id) else {
-            warn!("conn id not found"; "conn_id" => ?conn_id);
+            warn!("send_error_event: conn not found"; "conn_id" => ?conn_id);
             return;
         };
 
@@ -550,25 +544,27 @@ impl ReplicationWorker {
         event.set_request_id(request.request_id);
         event.set_error(error);
         if let Err(err) = conn.get_sink().unbounded_send(CdcEvent::Event(event), true) {
-            warn!("send error event failed"; "conn_id" => ?conn_id, "err" => ?err);
+            warn!("send_error_event: failed"; "conn_id" => ?conn_id, "err" => ?err);
         }
     }
 
     fn send_region_not_found(&self, conn_id: ConnId, request: &ChangeDataRequest) {
         let mut error = cdcpb::Error::new();
-        let not_found = error.mut_region_not_found();
-        not_found.set_region_id(request.region_id);
-        self.send_error_event(conn_id, &request, error);
+        error
+            .mut_region_not_found()
+            .set_region_id(request.region_id);
+        self.send_error_event(conn_id, request, error);
     }
 
     fn send_epoch_not_match(&self, conn_id: ConnId, request: &ChangeDataRequest) {
-        let mut epoch_not_match = EpochNotMatch::default();
-        if let Some(region) = self.merged_engine.get_region(request.region_id) {
-            epoch_not_match.mut_current_regions().push(region.clone());
-        }
         let mut error = cdcpb::Error::new();
-        error.set_epoch_not_match(epoch_not_match);
-        self.send_error_event(conn_id, &request, error);
+        let epoch_not_match = error.mut_epoch_not_match();
+        let rep_region =
+            Self::get_region_for_rep(&self.merged_engine.get_raft(), request.region_id);
+        if let Some(rep_region) = rep_region {
+            epoch_not_match.mut_current_regions().push(rep_region);
+        }
+        self.send_error_event(conn_id, request, error);
     }
 
     fn handle_deregister(&mut self, conn_id: ConnId) {
@@ -838,14 +834,13 @@ impl ReplicationWorker {
     }
 
     fn report_region_to_rep_pd(raft: &RfEngine, rep_pd_cli: &Arc<dyn PdClient>, region_id: u64) {
-        if raft.get_truncated_index(region_id) == Some(TRUNCATE_ALL_INDEX) {
-            // region has been merged.
+        let Some(rep_region) = Self::get_region_for_rep(raft, region_id) else {
             return;
-        }
-        let mut region_local_state = rfstore::store::load_last_peer_state(raft, region_id).unwrap();
-        let mut region = region_local_state.take_region();
-        region.set_start_key(Self::trim_keyspace_prefix(region.get_start_key()));
-        region.set_end_key(Self::trim_keyspace_prefix(region.get_end_key()));
+        };
+        Self::report_region_to_rep_pd_ext(rep_pd_cli, rep_region);
+    }
+
+    fn report_region_to_rep_pd_ext(rep_pd_cli: &Arc<dyn PdClient>, region: metapb::Region) {
         info!("{} report region to pd event {:?}", region.id, region);
         let leader = region.get_peers()[0].clone();
         let mut stats = RegionStat::default();
@@ -858,6 +853,20 @@ impl ReplicationWorker {
                 warn!("region heartbeat failed"; "err" => ?err);
             }
         });
+    }
+
+    // The keyspace prefix will be trimmed for `rep-pd` & `rep-cdc`.
+    fn get_region_for_rep(raft: &RfEngine, region_id: u64) -> Option<metapb::Region> {
+        if raft.get_truncated_index(region_id) == Some(TRUNCATE_ALL_INDEX) {
+            // region has been merged.
+            return None;
+        }
+
+        let mut region_local_state = rfstore::store::load_last_peer_state(raft, region_id)?;
+        let mut region = region_local_state.take_region();
+        region.set_start_key(Self::trim_keyspace_prefix(region.get_start_key()));
+        region.set_end_key(Self::trim_keyspace_prefix(region.get_end_key()));
+        Some(region)
     }
 
     fn trim_keyspace_prefix(mut region_key: &[u8]) -> Vec<u8> {
@@ -1064,12 +1073,19 @@ impl ReplicationWorker {
         admin: AdminRequest,
     ) -> Result<()> {
         let raft = self.merged_engine.get_raft();
-        let keyspace_id = self.get_keyspace_id(region_id).unwrap_or_else(|| {
-            panic!("region {} not found", region_id);
-        });
+        let Some(keyspace_id) = self.get_keyspace_id(region_id) else {
+            let err_msg = format!("handle_applied_admin: region {} not found", region_id);
+            debug_assert!(false, "{}", &err_msg);
+            return Err(Error::OtherError(err_msg));
+        };
         let task_ctx = self.keyspaces.get(&keyspace_id).unwrap();
         let pd_client = task_ctx.get_pd_client();
-        Self::report_region_to_rep_pd(&raft, &pd_client, region_id);
+        let Some(rep_region) = Self::get_region_for_rep(&raft, region_id) else {
+            let err_msg = format!("handle_applied_admin: region {} not found", region_id);
+            debug_assert!(false, "{}", &err_msg);
+            return Err(Error::OtherError(err_msg));
+        };
+        Self::report_region_to_rep_pd_ext(&pd_client, rep_region.clone());
         if admin.has_splits() {
             let split = admin.get_splits();
             for req in split.get_requests() {
@@ -1090,7 +1106,10 @@ impl ReplicationWorker {
                 event.set_region_id(region_id);
                 event.set_request_id(request_id);
                 let mut error = cdcpb::Error::new();
-                error.set_epoch_not_match(EpochNotMatch::new());
+                error
+                    .mut_epoch_not_match()
+                    .mut_current_regions()
+                    .push(rep_region.clone());
                 event.set_error(error);
                 info!("{} send error event {:?}", region_id, event);
                 conn.get_sink()
