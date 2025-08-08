@@ -179,7 +179,9 @@ impl ReloadWhenChanged {
 
 impl ResolvesServerCert for ReloadWhenChanged {
     fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(self.resolve_impl(CertType::Server))
+        let new_key = self.resolve_impl(CertType::Server);
+        warn!("load server certificate: {}", hex::encode(&new_key.cert[0]));
+        Some(new_key)
     }
 }
 
@@ -189,7 +191,9 @@ impl ResolvesClientCert for ReloadWhenChanged {
         _acceptable_issuers: &[&[u8]],
         _sigschemes: &[SignatureScheme],
     ) -> Option<Arc<CertifiedKey>> {
-        Some(self.resolve_impl(CertType::Client))
+        let new_key = self.resolve_impl(CertType::Client);
+        warn!("load client certificate: {}", hex::encode(&new_key.cert[0]));
+        Some(new_key)
     }
 
     fn has_certs(&self) -> bool {
