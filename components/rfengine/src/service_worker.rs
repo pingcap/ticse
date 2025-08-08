@@ -31,6 +31,7 @@ use crate::{
     manifest::{Manifest, PeerFile},
     metrics::ENGINE_COMPACT_CACHE_WAL_SKIPPED_COUNTER,
     write_batch::WriteBatch,
+    manifest::Manifest,
     writer::WalWriter,
     BackupTask, DfsStatistic, Error,
 };
@@ -60,7 +61,7 @@ pub(crate) enum ServiceTask {
         cache_wb_for_compact: bool,
     },
     Write {
-        wb: crate::write_batch::WriteBatch,
+        wb: Arc<Vec<PeerBatch>>,
     },
     Backup(BackupTask),
     Truncates(Vec<Vec<RaftLogBlock>>),

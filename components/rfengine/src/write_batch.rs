@@ -118,6 +118,12 @@ impl WriteBatch {
     pub(crate) fn into_vector(self) -> Vec<PeerBatch> {
         self.peers.into_values().collect()
     }
+
+    /// Convert `WriteBatch` into a vector of `PeerBatch` to make the iteration
+    /// deterministic.
+    pub(crate) fn into_vector(self) -> Vec<PeerBatch> {
+        self.peers.into_values().collect()
+    }
 }
 
 const PEER_BATCH_HEADER_LEN: usize = 8 /* peer_id */ + 8 /* region_id */ + 8 /* truncated_idx */ + 8 /* start_index */ + 8 /* end_index */ + 4 /* states_len */;
