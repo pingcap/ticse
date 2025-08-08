@@ -391,9 +391,9 @@ impl Shard {
                 } else if fm.is_l0_sst_with_size() {
                     // Cache the whole file as a segment.
                     let ident = FileSegmentIdent::new(*id, 0, fm.l0_size as u64);
-                    ia_mgr.is_segment_cached(&ident).then_some(
+                    ia_mgr.is_segment_cached(ident).then_some(
                         ia_mgr
-                            .get_segment_handle(ident, fm.file_type)
+                            .get_segment_handle(ident, fm.file_type, Some(ctx.dfs.deref()))
                             .await?
                             .into_inner(),
                     )
@@ -544,6 +544,7 @@ impl Shard {
                                 data_dir.deref(),
                                 opts,
                                 ia_mgr,
+                                Some(fs),
                             )
                             .await
                         })
@@ -553,7 +554,7 @@ impl Shard {
                     // Cache the whole file as a segment.
                     let ident = FileSegmentIdent::new(id, 0, fm.l0_size as u64);
                     ia_mgr
-                        .get_segment_handle(ident, fm.file_type)
+                        .get_segment_handle(ident, fm.file_type, Some(fs))
                         .await
                         .map(|handle| handle.into_inner())
                         .map_err(|err| err.into())
@@ -696,8 +697,8 @@ impl Shard {
     }
 
     /// Get suggest key for region split.
-    pub fn get_suggest_split_key(&self) -> Option<Bytes> {
-        let candidate_keys = self.get_candidate_inner_keys();
+    pub fn get_suggest_split_key(&self, bucket_size: u64) -> Option<Bytes> {
+        let candidate_keys = self.get_candidate_inner_keys(bucket_size);
         if candidate_keys.is_empty() {
             return None;
         }
@@ -709,7 +710,7 @@ impl Shard {
         [self.keyspace_prefix(), inner_key.deref()].concat().into()
     }
 
-    fn get_candidate_inner_keys(&self) -> Vec<OwnedInnerKey> {
+    fn get_candidate_inner_keys(&self, bucket_size: u64) -> Vec<OwnedInnerKey> {
         let data = self.get_data();
         let mut ln_tables = 0;
         data.for_each_level(|_, lvl| {
@@ -729,26 +730,29 @@ impl Shard {
                 }
             }
         }
-        let max_table_size = self.opt.table_builder_options.max_table_size;
-        let block_size = self.opt.table_builder_options.block_size;
-        let step = max_table_size / block_size;
-        for l0 in data.l0_tbls.iter() {
-            for cf in WRITE_CF..=LOCK_CF {
-                if let Some(tbl) = l0.get_cf(cf) {
-                    if tbl.size() < max_table_size as u64 {
-                        // ignore small l0 table.
-                        continue;
-                    }
-                    let idx = tbl.load_index();
-                    if idx.num_blocks() <= step {
-                        continue;
-                    }
-                    for i in (step..idx.num_blocks()).step_by(step) {
-                        let sample_key = idx.clone_block_key(i);
-                        if sample_key.as_ref() > data.inner_start()
-                            && sample_key.as_ref() < data.inner_end()
-                        {
-                            candidate_inner_keys.push(sample_key);
+        let l0_size: u64 = data.l0_tbls.iter().map(|l0| l0.size()).sum();
+        if l0_size > bucket_size {
+            let max_table_size = self.opt.table_builder_options.max_table_size;
+            let block_size = self.opt.table_builder_options.block_size;
+            let step = max_table_size / block_size;
+            for l0 in data.l0_tbls.iter() {
+                for cf in WRITE_CF..=LOCK_CF {
+                    if let Some(tbl) = l0.get_cf(cf) {
+                        if tbl.size() < max_table_size as u64 {
+                            // ignore small l0 table.
+                            continue;
+                        }
+                        let idx = tbl.load_index();
+                        if idx.num_blocks() <= step {
+                            continue;
+                        }
+                        for i in (step..idx.num_blocks()).step_by(step) {
+                            let sample_key = idx.clone_block_key(i);
+                            if sample_key.as_ref() > data.inner_start()
+                                && sample_key.as_ref() < data.inner_end()
+                            {
+                                candidate_inner_keys.push(sample_key);
+                            }
                         }
                     }
                 }
@@ -758,11 +762,11 @@ impl Shard {
         candidate_inner_keys
     }
 
-    pub fn get_evenly_split_keys(&self, count: usize) -> Option<Vec<Bytes>> {
+    pub fn get_evenly_split_keys(&self, count: usize, bucket_size: u64) -> Option<Vec<Bytes>> {
         if count <= 1 {
             return None;
         }
-        let candidate_inner_keys = self.get_candidate_inner_keys();
+        let candidate_inner_keys = self.get_candidate_inner_keys(bucket_size);
         if candidate_inner_keys.len() < 2 {
             return None;
         }
@@ -1800,8 +1804,8 @@ impl ShardDataBuilder {
     }
 
     #[inline]
-    pub(crate) fn clear_schema(&mut self) {
-        self.set_schema(0, 0, None);
+    pub(crate) fn clear_schema(&mut self, restore_version: u64) {
+        self.schema = Some((0, restore_version, None));
     }
 
     pub(crate) fn set_columnar_levels(&mut self, columnar_levels: ColumnarLevels) {
