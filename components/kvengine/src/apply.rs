@@ -1130,12 +1130,10 @@ impl EngineCore {
 
     fn apply_clear_columnar(&self, shard: &Shard, cs: &ChangeSet) {
         let restore_version = if cs.has_clear_columnar_with_restore_version() {
-            Some(
-                cs.get_clear_columnar_with_restore_version()
-                    .get_restore_version(),
-            )
+            cs.get_clear_columnar_with_restore_version()
+                .get_restore_version()
         } else {
-            None
+            shard.get_data().restore_version
         };
         info!(
             "{} shard apply clear_columnar, restore_version: {:?}",
@@ -1213,9 +1211,10 @@ impl EngineCore {
         }
         let mut vector_indexes = old_data.vector_indexes.clone();
         vector_indexes.retain(|vec_idx| columnar_table_ids.contains(&vec_idx.table_id));
+        let old_restore_version = old_data.restore_version;
         let mut builder = ShardDataBuilder::new(old_data);
         if clear_schema {
-            builder.clear_schema(None);
+            builder.clear_schema(old_restore_version);
         }
         builder.set_columnar_levels(new_col_levels);
         builder.set_columnar_table_ids(columnar_table_ids);
