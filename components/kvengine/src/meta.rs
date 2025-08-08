@@ -1011,7 +1011,7 @@ impl ShardMeta {
             self.columnar_table_ids.clear();
             self.unconverted_l0s.clear();
             self.vector_indexes.clear();
-            self.schema.clear(None);
+            self.schema.clear(self.schema.restore_ver());
         } else {
             self.columnar_table_ids
                 .extend_from_slice(comp.get_columnar_table_ids());
@@ -1074,12 +1074,10 @@ impl ShardMeta {
 
     pub fn clear_columnar(&mut self, cs: &pb::ChangeSet) {
         let restore_version = if cs.has_clear_columnar_with_restore_version() {
-            Some(
-                cs.get_clear_columnar_with_restore_version()
-                    .get_restore_version(),
-            )
+            cs.get_clear_columnar_with_restore_version()
+                .get_restore_version()
         } else {
-            None
+            self.schema.restore_ver()
         };
         info!(
             "{} shard_meta apply clear_columnar, restore_version: {:?}",
@@ -1748,11 +1746,9 @@ impl SchemaFileMeta {
         self.schema_restore_ver = schema_restore_ver;
     }
 
-    pub fn clear(&mut self, reset_restore_version: Option<u64>) {
+    pub fn clear(&mut self, reset_restore_version: u64) {
         self.schema_file_id = 0;
-        if let Some(restore_version) = reset_restore_version {
-            self.schema_restore_ver = restore_version;
-        }
+        self.schema_restore_ver = reset_restore_version;
     }
 
     pub fn to_snapshot(&self, snap: &mut pb::Snapshot) {
