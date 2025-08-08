@@ -551,7 +551,7 @@ impl ReplicationWorker {
         error
             .mut_region_not_found()
             .set_region_id(request.region_id);
-        self.send_error_event(conn_id, &request, error);
+        self.send_error_event(conn_id, request, error);
     }
 
     fn send_epoch_not_match(&self, conn_id: ConnId, request: &ChangeDataRequest) {
@@ -561,7 +561,7 @@ impl ReplicationWorker {
         if let Some(region) = region {
             epoch_not_match.mut_current_regions().push(region);
         }
-        self.send_error_event(conn_id, &request, error);
+        self.send_error_event(conn_id, request, error);
     }
 
     fn handle_deregister(&mut self, conn_id: ConnId) {
