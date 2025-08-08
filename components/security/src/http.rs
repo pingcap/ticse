@@ -26,7 +26,7 @@ use rustls::{
     SignatureScheme,
 };
 use rustls_pemfile::Item;
-use tikv_util::{box_err, debug, error, info, time::Instant, warn, Either};
+use tikv_util::{box_err, debug, error, time::Instant, warn, Either};
 
 use crate::{SecurityConfig, SecurityManager};
 
