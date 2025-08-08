@@ -56,7 +56,9 @@ use raftstore::{
     },
     RegionInfoAccessor,
 };
-use resource_control::{ReadLimiter, ReadSubscriber, ResourceController, ResourceType, Usage};
+use resource_control::{
+    CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType, Usage,
+};
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 use rfstore::{
     store::{
@@ -377,6 +379,7 @@ impl TikvServer {
         {
             self.run_prometheus_push();
         }
+        self.resource_controller.run();
     }
 
     fn run_watch_ks_gc_safepoint(&mut self) {
@@ -1366,7 +1369,14 @@ impl TikvServer {
         let mut resource_controller =
             ResourceController::new(config.resource_control.clone(), Usage::default());
         let read_subscriber = ReadSubscriber::new();
-        resource_controller.add_subscriber(ResourceType::Read, Box::new(read_subscriber.clone()));
+        resource_controller.register_subscriber(
+            ResourceType::Cpu {
+                cpu_type: CpuType::UnifiedReadPool,
+            },
+            Box::new(read_subscriber.clone()),
+        );
+        resource_controller
+            .register_subscriber(ResourceType::Read, Box::new(read_subscriber.clone()));
         let read_limiter =
             ReadLimiter::new(read_subscriber.clone(), config.resource_control.clone());
         resource_controller.set_read_limiter(read_limiter);

@@ -2,19 +2,20 @@
 
 use std::{
     ops::{Add, Deref, Sub},
-    sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
-        Arc,
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use dashmap::DashMap;
-use tikv_util::info;
+use tikv_util::{error, info};
 
-use crate::{Config, ReadSubscriber};
+use crate::{
+    AtomicDuration, AtomicTime, Config, ReadSubscriber, TimeUnit, ACTIVE_KEYSPACE_READ_BYTES,
+};
 
-const MAX_WAIT_TIME_INTERVAL: Duration = Duration::from_millis(1);
+const MIN_WAIT_TIME_INTERVAL: Duration = Duration::from_millis(1);
+
+pub const MAX_WAIT_TIME: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(dead_code)]
@@ -31,8 +32,9 @@ pub struct ReadLimiter {
 }
 
 pub struct ReadLimiterCore {
-    pub(crate) timeout_secs: AtomicU64,
-    pub(crate) stats_secs: AtomicU64,
+    pub(crate) timeout: AtomicDuration,
+    pub(crate) stats_interval: AtomicDuration,
+    pub(crate) max_wait_time: AtomicDuration,
     pub(crate) subscriber: ReadSubscriber,
     pub(crate) keyspace_limiters: DashMap<u32, (Instant, KeyspaceReadLimiter)>,
 }
@@ -50,8 +52,9 @@ impl ReadLimiterCore {
         let timeout = config.limiter_timeout.0;
         let stats_interval = config.limiter_stats_interval.0;
         Self {
-            timeout_secs: AtomicU64::new(timeout.as_secs()),
-            stats_secs: AtomicU64::new(stats_interval.as_secs()),
+            timeout: AtomicDuration::new(timeout, TimeUnit::Millisecond),
+            stats_interval: AtomicDuration::new(stats_interval, TimeUnit::Millisecond),
+            max_wait_time: AtomicDuration::new(MAX_WAIT_TIME, TimeUnit::Millisecond),
             subscriber,
             keyspace_limiters: DashMap::new(),
         }
@@ -66,20 +69,24 @@ impl ReadLimiter {
     }
 
     pub fn update_timeout(&self, timeout: Duration) {
-        self.timeout_secs.store(timeout.as_secs(), Relaxed);
+        self.timeout.store(timeout);
     }
 
     pub fn update_stats_interval(&self, stats_interval: Duration) {
-        self.stats_secs.store(stats_interval.as_secs(), Relaxed);
+        self.stats_interval.store(stats_interval);
+    }
+
+    pub fn update_max_wait_time(&self, max_wait_time: Duration) {
+        self.max_wait_time.store(max_wait_time);
     }
 
     pub fn get_limiter(&self, keyspace_id: u32) -> Option<KeyspaceReadLimiter> {
-        if let Some(stats) = self.subscriber.take(keyspace_id) {
-            let cpu_speed_limit = if stats.read_cpu_time_ms < u32::MAX {
-                stats.read_cpu_time_ms as f64
-            } else {
-                f64::INFINITY
-            };
+        let timeout = self.timeout.load();
+        if let Some((instant, stats)) = self.subscriber.take(keyspace_id) {
+            if instant.elapsed() > timeout {
+                self.remove_limiter(keyspace_id);
+                return None;
+            }
             let bytes_speed_limit = if stats.read_bytes < u64::MAX {
                 stats.read_bytes as f64
             } else {
@@ -89,32 +96,44 @@ impl ReadLimiter {
             self.keyspace_limiters
                 .entry(keyspace_id)
                 .and_modify(|(ts, keyspace_read_limiter)| {
-                    *ts = Instant::now();
-                    keyspace_read_limiter.set_speed_limit(cpu_speed_limit, bytes_speed_limit);
-                    keyspace_read_limiter.update_stats_secs(self.stats_secs.load(Relaxed));
+                    *ts = instant;
+                    keyspace_read_limiter.set_speed_limit(None, Some(bytes_speed_limit));
+                    keyspace_read_limiter.update_stats_interval(self.stats_interval.load());
+                    keyspace_read_limiter.update_max_wait_time(self.max_wait_time.load());
                     keyspace_limiter = Some(keyspace_read_limiter.clone());
                 })
                 .or_insert_with(|| {
-                    let keyspace_read_limiter =
-                        KeyspaceReadLimiter::new(self.stats_secs.load(Relaxed));
-                    keyspace_read_limiter.set_speed_limit(cpu_speed_limit, bytes_speed_limit);
+                    let keyspace_read_limiter = KeyspaceReadLimiter::new(
+                        self.stats_interval.load(),
+                        self.max_wait_time.load(),
+                    );
+                    keyspace_read_limiter.set_speed_limit(None, Some(bytes_speed_limit));
                     keyspace_limiter = Some(keyspace_read_limiter.clone());
-                    (Instant::now(), keyspace_read_limiter)
+                    (instant, keyspace_read_limiter)
                 });
             return keyspace_limiter;
         }
         if let Some((ts, keyspace_read_limiter)) =
             self.keyspace_limiters.get(&keyspace_id).map(|v| v.clone())
         {
-            if ts.elapsed().as_secs() < self.timeout_secs.load(Relaxed) {
+            if ts.elapsed() < timeout {
                 Some(keyspace_read_limiter.clone())
             } else {
-                self.keyspace_limiters.remove(&keyspace_id);
+                self.remove_limiter(keyspace_id);
                 None
             }
         } else {
             None
         }
+    }
+
+    fn remove_limiter(&self, keyspace_id: u32) {
+        self.keyspace_limiters.remove(&keyspace_id);
+        let keyspace_label = keyspace_id.to_string();
+        let keyspace_str = keyspace_label.as_str();
+        let _ =  ACTIVE_KEYSPACE_READ_BYTES.remove_label_values(&[keyspace_str]).map_err(
+            |err| error!("failed to remove active keyspace read bytes metric"; "keyspace_id" => keyspace_str, "err" => %err),
+        );
     }
 }
 
@@ -124,13 +143,12 @@ pub struct KeyspaceReadLimiter {
 }
 
 pub struct KeyspaceReadLimiterCore {
-    cpu_limiter: tikv_util::time::Limiter,
+    req_limiter: tikv_util::time::Limiter,
     bytes_limiter: tikv_util::time::Limiter,
-    counter: AtomicU64,
-    start: Instant,
-    allowed_micros: AtomicU64,
-    last_micros: AtomicU64,
-    stats_secs: AtomicU64,
+    allowed_time: AtomicTime,
+    last_time: AtomicTime,
+    stats_interval: AtomicDuration,
+    max_wait_time: AtomicDuration,
 }
 
 impl Deref for KeyspaceReadLimiter {
@@ -142,66 +160,53 @@ impl Deref for KeyspaceReadLimiter {
 }
 
 impl KeyspaceReadLimiterCore {
-    pub fn new(stats_secs: u64) -> Self {
-        let cpu_limiter = <tikv_util::time::Limiter>::builder(f64::INFINITY).build();
+    pub fn new(stats_interval: Duration, max_wait_time: Duration) -> Self {
+        let req_limiter = <tikv_util::time::Limiter>::builder(f64::INFINITY).build();
         let bytes_limiter = <tikv_util::time::Limiter>::builder(f64::INFINITY).build();
         let start = Instant::now();
         Self {
-            cpu_limiter,
+            req_limiter,
             bytes_limiter,
-            counter: AtomicU64::new(0),
-            start,
-            allowed_micros: AtomicU64::new(0),
-            last_micros: AtomicU64::new(0),
-            stats_secs: AtomicU64::new(stats_secs),
+            allowed_time: AtomicTime::new(start, TimeUnit::Microsecond),
+            last_time: AtomicTime::new(start, TimeUnit::Millisecond),
+            stats_interval: AtomicDuration::new(stats_interval, TimeUnit::Millisecond),
+            max_wait_time: AtomicDuration::new(max_wait_time, TimeUnit::Millisecond),
         }
     }
 }
 
 impl Default for KeyspaceReadLimiter {
     fn default() -> Self {
-        Self::new(1)
+        Self::new(Duration::from_secs(1), MAX_WAIT_TIME)
     }
 }
 
 impl KeyspaceReadLimiter {
-    pub fn new(stats_secs: u64) -> Self {
+    pub fn new(stats_interval: Duration, max_wait_time: Duration) -> Self {
         Self {
-            core: Arc::new(KeyspaceReadLimiterCore::new(stats_secs)),
+            core: Arc::new(KeyspaceReadLimiterCore::new(stats_interval, max_wait_time)),
         }
-    }
-
-    pub(crate) fn get_instant(&self, micros: u64) -> Instant {
-        self.start.add(Duration::from_micros(micros))
-    }
-
-    pub(crate) fn get_micros(&self, instant: Instant) -> u64 {
-        instant.duration_since(self.start).as_micros() as u64
     }
 
     pub(crate) fn update_allowed_time<F>(&self, update: F) -> Duration
     where
         F: Fn(Instant) -> (Option<Instant>, Duration),
     {
-        let mut allowed_micros = self.allowed_micros.load(Relaxed);
+        let mut allowed_time = self.allowed_time.load();
         loop {
-            let allowed_time = self.get_instant(allowed_micros);
             let (new_allowed_time, dur) = update(allowed_time);
             let Some(new_allowed_time) = new_allowed_time else {
                 return dur;
             };
-            let new_allowed_micros = self.get_micros(new_allowed_time);
-            match self.allowed_micros.compare_exchange(
-                allowed_micros,
-                new_allowed_micros,
-                Relaxed,
-                Relaxed,
-            ) {
-                Ok(_) => {
-                    return dur;
+            match self
+                .allowed_time
+                .compare_exchange(allowed_time, new_allowed_time)
+            {
+                Some(current) => {
+                    allowed_time = current;
                 }
-                Err(current) => {
-                    allowed_micros = current;
+                None => {
+                    return dur;
                 }
             }
         }
@@ -211,7 +216,7 @@ impl KeyspaceReadLimiter {
         let update = |allowed_time: Instant| {
             let now = Instant::now();
             let dur = allowed_time.duration_since(now);
-            if dur < MAX_WAIT_TIME_INTERVAL {
+            if dur < MIN_WAIT_TIME_INTERVAL {
                 return (None, dur);
             }
             let new_allowed_time = now;
@@ -224,21 +229,36 @@ impl KeyspaceReadLimiter {
         let update = |allowed_time: Instant| {
             let now = Instant::now();
             let dur = allowed_time.duration_since(now);
-            if dur < MAX_WAIT_TIME_INTERVAL {
+            if dur < MIN_WAIT_TIME_INTERVAL {
                 return (None, dur);
             };
-            let new_allowed_time = allowed_time.sub(MAX_WAIT_TIME_INTERVAL);
-            (Some(new_allowed_time), MAX_WAIT_TIME_INTERVAL)
+            let new_allowed_time = allowed_time.sub(MIN_WAIT_TIME_INTERVAL);
+            (Some(new_allowed_time), MIN_WAIT_TIME_INTERVAL)
         };
         self.update_allowed_time(update)
     }
 
-    pub fn consume(&self, cpu_time_ms: usize, bytes: usize) {
+    pub async fn wait(&self) -> Duration {
+        let mut wait_time = Duration::default();
+        loop {
+            let dur = self.wait_time();
+            if dur.is_zero() {
+                break;
+            }
+            tokio::time::sleep(dur).await;
+            wait_time = wait_time.add(dur);
+            if wait_time >= self.max_wait_time.load() {
+                break;
+            }
+        }
+        wait_time
+    }
+
+    pub fn consume(&self, bytes: usize) {
         let dur = self
-            .cpu_limiter
-            .consume_duration(cpu_time_ms)
+            .req_limiter
+            .consume_duration(1)
             .max(self.bytes_limiter.consume_duration(bytes));
-        self.counter.fetch_add(1, Relaxed);
 
         let update = |allowed_time: Instant| {
             let now = Instant::now();
@@ -252,69 +272,71 @@ impl KeyspaceReadLimiter {
         self.update_allowed_time(update);
     }
 
-    pub fn unconsume(&self, cpu_time_ms: usize, bytes: usize) {
-        self.cpu_limiter.unconsume(cpu_time_ms);
+    pub fn unconsume(&self, bytes: usize) {
+        self.req_limiter.unconsume(1);
         self.bytes_limiter.unconsume(bytes);
     }
 
     pub fn is_unlimited(&self) -> bool {
-        self.cpu_limiter.speed_limit() == f64::INFINITY
+        self.req_limiter.speed_limit() == f64::INFINITY
             && self.bytes_limiter.speed_limit() == f64::INFINITY
     }
 
-    pub fn total_consumed(&self) -> (usize /* cpu */, usize /* bytes */) {
+    pub fn total_consumed(&self) -> (usize /* req */, usize /* bytes */) {
         (
-            self.cpu_limiter.total_bytes_consumed(),
+            self.req_limiter.total_bytes_consumed(),
             self.bytes_limiter.total_bytes_consumed(),
         )
     }
 
-    pub fn speed_limit(&self) -> (f64 /* cpu */, f64 /* bytes */) {
+    pub fn speed_limit(&self) -> (f64 /* req */, f64 /* bytes */) {
         (
-            self.cpu_limiter.speed_limit(),
+            self.req_limiter.speed_limit(),
             self.bytes_limiter.speed_limit(),
         )
     }
 
-    pub fn set_speed_limit(&self, cpu_speed_limit: f64, bytes_speed_limit: f64) {
-        self.cpu_limiter.set_speed_limit(cpu_speed_limit);
-        self.bytes_limiter.set_speed_limit(bytes_speed_limit);
+    pub fn set_speed_limit(&self, req_speed_limit: Option<f64>, bytes_speed_limit: Option<f64>) {
+        if let Some(req_speed_limit) = req_speed_limit {
+            self.req_limiter.set_speed_limit(req_speed_limit)
+        }
+        if let Some(bytes_speed_limit) = bytes_speed_limit {
+            self.bytes_limiter.set_speed_limit(bytes_speed_limit)
+        }
         self.update_statistics();
     }
 
     fn update_statistics(&self) {
-        let last_time = self.get_instant(self.last_micros.load(Relaxed));
+        let last_time = self.last_time.load();
         let dur = last_time.elapsed();
-        if dur < Duration::from_secs(self.stats_secs.load(Relaxed)) {
+        if dur < self.stats_interval.load() {
             return;
         }
-        self.last_micros
-            .store(self.get_micros(Instant::now()), Relaxed);
-        let total_cpu_time_ms = self.cpu_limiter.total_bytes_consumed();
-        let total_bytes = self.bytes_limiter.total_bytes_consumed();
-        self.cpu_limiter.reset_statistics();
+        self.last_time.store(Instant::now());
+        let total_requests = self.req_limiter.total_bytes_consumed() as f64;
+        let total_bytes = self.bytes_limiter.total_bytes_consumed() as f64;
+        self.req_limiter.reset_statistics();
         self.bytes_limiter.reset_statistics();
-        let count = self.counter.load(Relaxed) as f64;
-        self.counter.store(0, Relaxed);
-        if count == 0.0 {
+        if total_requests == 0.0 {
             return;
         }
-        let cpu_rate = total_cpu_time_ms as f64 / dur.as_secs_f64();
-        let bytes_rate = total_bytes as f64 / dur.as_secs_f64();
-        let cpu_per_req = total_cpu_time_ms as f64 / count;
-        let bytes_per_req = total_bytes as f64 / count;
+        let qps = total_requests / dur.as_secs_f64();
+        let bytes_rate = total_bytes / dur.as_secs_f64();
+        let bytes_per_req = total_bytes / total_requests;
         info!("resource control update_statistics dur {:?}", dur;
-            "total_cpu_time_ms" => total_cpu_time_ms,
+            "total_requests" => total_requests,
             "total_bytes" => total_bytes,
-            "count" => count,
-            "cpu_rate" => cpu_rate,
+            "qps" => qps,
             "bytes_rate" => bytes_rate,
-            "cpu_per_req" => cpu_per_req,
             "bytes_per_req" => bytes_per_req,
         );
     }
 
-    pub fn update_stats_secs(&self, stats_secs: u64) {
-        self.stats_secs.store(stats_secs, Relaxed);
+    fn update_stats_interval(&self, stats_interval: Duration) {
+        self.stats_interval.store(stats_interval);
+    }
+
+    fn update_max_wait_time(&self, max_wait_time: Duration) {
+        self.max_wait_time.store(max_wait_time);
     }
 }

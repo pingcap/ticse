@@ -1,5 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod collector;
 mod config;
 mod controller;
 mod event;
@@ -9,20 +10,22 @@ mod metrics;
 mod publisher;
 mod stats;
 mod subscriber;
+mod util;
 
+pub use collector::{ResourceCollector, ThreadCollector};
 pub use config::{Config, ConfigManager};
 pub use controller::ResourceController;
 pub use event::{
-    Metric, Resource, ResourceEvent, ResourceType, Scope, Severity, SeverityThreshold,
+    CpuType, Metric, Resource, ResourceEvent, ResourceType, Scope, Severity, SeverityThreshold,
 };
 use hub::{EventHub, ResourceHub};
 pub use limiter::{KeyspaceReadLimiter, ReadLimiter};
-pub use metrics::{
-    ACTIVE_KEYSPACE_READ_BYTES, ACTIVE_KEYSPACE_READ_CPU, REQUEST_WAIT_HISTOGRAM_VEC,
-};
+pub use metrics::{ACTIVE_KEYSPACE_READ_BYTES, REQUEST_WAIT_HISTOGRAM_VEC};
 use publisher::EventPublisher;
 pub use publisher::ResourcePublisher;
-pub use stats::{GlobalStats, KeyspaceStats, RegionStats, Usage};
+use stats::GlobalStats;
+pub use stats::Usage;
 pub use subscriber::{ReadSubscriber, ResourceSubscriber};
+pub use util::{AtomicDuration, AtomicTime, TimeUnit};
 
 const MAX_BATCH_SIZE: usize = 1024 * 1024;

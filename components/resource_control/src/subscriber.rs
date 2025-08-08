@@ -1,6 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{ops::Deref, sync::Arc};
+use std::{ops::Deref, sync::Arc, time::Instant};
 
 use dashmap::DashMap;
 use tikv_util::info;
@@ -19,7 +19,7 @@ pub struct ReadSubscriber {
 
 #[derive(Default)]
 pub struct ReadSubscriberCore {
-    pub(crate) keyspace_quotas: DashMap<u32, Usage>,
+    pub(crate) keyspace_quotas: DashMap<u32, (Instant, Usage)>,
 }
 
 impl Deref for ReadSubscriber {
@@ -43,10 +43,10 @@ impl ReadSubscriber {
         }
     }
 
-    pub fn take(&self, keyspace_id: u32) -> Option<Usage> {
+    pub fn take(&self, keyspace_id: u32) -> Option<(Instant, Usage)> {
         self.keyspace_quotas
             .remove(&keyspace_id)
-            .map(|(_, usage)| usage)
+            .map(|(_, (ts, usage))| (ts, usage))
     }
 }
 
@@ -57,27 +57,26 @@ impl ResourceSubscriber for ReadSubscriber {
             return;
         };
         if let Scope::Keyspace { keyspace_id } = metric.scope {
-            if let Resource::Read { bytes, cpu_time_ms } = metric.resource {
-                let (bytes, cpu_time_ms) = if metric.severity.is_abnormal() {
-                    (bytes, cpu_time_ms)
+            if let Resource::Read { bytes } = metric.resource {
+                let bytes = if metric.severity.is_abnormal() {
+                    bytes
                 } else {
-                    (u64::MAX, u32::MAX)
+                    u64::MAX
                 };
                 info!(
-                    "resource control on event, keyspace_id {}, read bytes {}, read cpu time ms {}, severity {}",
-                    keyspace_id, bytes, cpu_time_ms, metric.severity
+                    "resource control on event, keyspace_id {}, read bytes {}, severity {}",
+                    keyspace_id, bytes, metric.severity
                 );
                 self.keyspace_quotas
                     .entry(keyspace_id)
-                    .and_modify(|usage_stats| {
-                        usage_stats.read_cpu_time_ms = cpu_time_ms;
+                    .and_modify(|(ts, usage_stats)| {
+                        *ts = Instant::now();
                         usage_stats.read_bytes = bytes;
                     })
                     .or_insert_with(|| {
                         let mut usage_stats = Usage::default();
-                        usage_stats.read_cpu_time_ms = cpu_time_ms;
                         usage_stats.read_bytes = bytes;
-                        usage_stats
+                        (Instant::now(), usage_stats)
                     });
             }
         }

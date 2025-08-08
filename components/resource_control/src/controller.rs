@@ -1,12 +1,12 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
+use std::{sync::Arc, thread};
 
-use tikv_util::mpsc;
+use tikv_util::{info, mpsc};
 
 use crate::{
-    Config, EventHub, EventPublisher, GlobalStats, ReadLimiter, ResourceEvent, ResourceHub,
-    ResourcePublisher, ResourceSubscriber, ResourceType, Usage,
+    Config, EventHub, EventPublisher, GlobalStats, ReadLimiter, ResourceCollector, ResourceEvent,
+    ResourceHub, ResourcePublisher, ResourceSubscriber, ResourceType, Usage, MAX_BATCH_SIZE,
 };
 
 #[derive(Clone)]
@@ -21,9 +21,9 @@ impl ResourceController {
         let event_hub = EventHub::new(config, global_stats);
         let (sender, receiver) = mpsc::unbounded();
         let publisher = Arc::new(EventPublisher::new(sender));
-        let event_hub_clone = event_hub.clone();
+        let event_hub_clone_1 = event_hub.clone();
         std::thread::spawn(move || {
-            event_hub_clone.run(receiver);
+            ResourceController::recv_events(event_hub_clone_1, receiver);
         });
         Self {
             publisher,
@@ -51,12 +51,13 @@ impl ResourceController {
         self.event_hub.get_read_limiter()
     }
 
-    pub fn add_subscriber(
+    pub fn register_subscriber(
         &self,
         resource_type: ResourceType,
         subscriber: Box<dyn ResourceSubscriber>,
     ) {
-        self.event_hub.add_subscriber(resource_type, subscriber);
+        self.event_hub
+            .register_subscriber(resource_type, subscriber);
     }
 
     pub fn publisher(&self) -> Arc<dyn ResourcePublisher> {
@@ -65,6 +66,41 @@ impl ResourceController {
 
     pub fn stop(&self) {
         self.publisher.publish(ResourceEvent::Stop);
+    }
+
+    pub fn run(&self) {
+        info!("resource control run");
+        let controller = self.clone();
+        let collector = ResourceCollector::new();
+        std::thread::spawn(move || {
+            loop {
+                thread::sleep(controller.event_hub.get_stats_interval());
+                if controller.event_hub.get_stopped() {
+                    break;
+                }
+                let cpu_events = collector.collect_cpu_events();
+                for cpu_event in cpu_events {
+                    controller.publisher.publish(cpu_event);
+                }
+                controller.publisher.publish(ResourceEvent::Tick);
+            }
+        });
+    }
+
+    fn recv_events(event_hub: EventHub, receiver: mpsc::Receiver<ResourceEvent>) {
+        info!("resource control recv events");
+        let mut events = Vec::new();
+        while let Ok(event) = receiver.recv() {
+            events.push(event);
+            while let Ok(event) = receiver.try_recv() {
+                events.push(event);
+                if events.len() > MAX_BATCH_SIZE {
+                    break;
+                }
+            }
+            event_hub.on_events(&events);
+            events.clear();
+        }
     }
 }
 
@@ -83,17 +119,13 @@ mod tests {
     #[tokio::test]
     async fn test_resource_controller() {
         test_util::init_log_for_test();
-        let window_secs = 2u64;
-        let stats_interval_secs = 1u64;
-        let limiter_timeout_secs = 6u64;
-        let limiter_stats_secs = 1u64;
         let mut config = Config::default();
         config.enabled = true;
         config.dry_run = false;
-        config.window_size = ReadableDuration(Duration::from_secs(window_secs));
-        config.stats_interval = ReadableDuration(Duration::from_secs(stats_interval_secs));
-        config.limiter_timeout = ReadableDuration(Duration::from_secs(limiter_timeout_secs));
-        config.limiter_stats_interval = ReadableDuration(Duration::from_secs(limiter_stats_secs));
+        config.window_size = ReadableDuration(Duration::from_millis(100));
+        config.stats_interval = ReadableDuration(Duration::from_millis(10));
+        config.limiter_timeout = ReadableDuration(Duration::from_millis(50));
+        config.limiter_stats_interval = ReadableDuration(Duration::from_millis(10));
         config.smoothing_factor = 0.9;
         config.active_quota_ratio = 0.75;
         config.whitelist_keyspace_ids = "[41,42,43]".to_string();
@@ -101,138 +133,94 @@ mod tests {
         config.max_read_cpu_ratio = 0.3;
         config.max_read_bytes_per_second = ReadableSize::mb(16);
         let mut total_quota = Usage::default();
-        total_quota.read_cpu_time_ms =
-            (8000.0 * config.max_read_cpu_ratio) as u32 * window_secs as u32;
-        total_quota.read_bytes = config.max_read_bytes_per_second.0 * window_secs;
-        let controller = ResourceController::new(config.clone(), total_quota);
+        total_quota.update_with_config(config.clone());
+        total_quota.read_pool_cpu_time =
+            8.0 * config.window_size.as_secs_f64() * config.max_read_cpu_ratio;
+        let mut controller = ResourceController::new(config.clone(), total_quota);
+        controller.run();
         let read_subscriber = ReadSubscriber::new();
+        controller.register_subscriber(
+            ResourceType::Cpu {
+                cpu_type: CpuType::UnifiedReadPool,
+            },
+            Box::new(read_subscriber.clone()),
+        );
+        controller.register_subscriber(ResourceType::Read, Box::new(read_subscriber.clone()));
 
-        let read_limiter = ReadLimiter::new(read_subscriber.clone(), config);
-
-        controller.add_subscriber(ResourceType::Read, Box::new(read_subscriber.clone()));
+        let read_limiter = ReadLimiter::new(read_subscriber.clone(), config.clone());
+        controller.set_read_limiter(read_limiter.clone());
 
         let publisher = controller.publisher();
 
         publisher.publish(ResourceEvent::CollectMetric(Metric {
-            resource: Resource::Cpu { cpu_time_ms: 1000 },
+            resource: Resource::Cpu {
+                cpu_type: CpuType::UnifiedReadPool,
+                cpu_time: 1000.0,
+            },
+            scope: Scope::Global,
+            severity: Severity::Normal,
+        }));
+        publisher.publish(ResourceEvent::CollectMetric(Metric {
+            resource: Resource::Read { bytes: 600000 },
             scope: Scope::Region {
                 keyspace_id: 42,
                 region_id: 142,
             },
             severity: Severity::Normal,
         }));
-        tokio::time::sleep(Duration::from_millis(200)).await;
         publisher.publish(ResourceEvent::CollectMetric(Metric {
-            resource: Resource::Disk {
-                used_bytes: 2_000_000_000,
-            },
-            scope: Scope::Region {
-                keyspace_id: 42,
-                region_id: 142,
-            },
-            severity: Severity::Normal,
-        }));
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        publisher.publish(ResourceEvent::CollectMetric(Metric {
-            resource: Resource::Read {
-                bytes: 600000,
-                cpu_time_ms: 1500,
-            },
-            scope: Scope::Region {
-                keyspace_id: 42,
-                region_id: 142,
-            },
-            severity: Severity::Normal,
-        }));
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        publisher.publish(ResourceEvent::CollectMetric(Metric {
-            resource: Resource::Write { bytes: 2000 },
-            scope: Scope::Region {
-                keyspace_id: 42,
-                region_id: 142,
-            },
-            severity: Severity::Normal,
-        }));
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        publisher.publish(ResourceEvent::CollectMetric(Metric {
-            resource: Resource::MemTable { bytes: 600_000_000 },
-            scope: Scope::Region {
-                keyspace_id: 42,
-                region_id: 142,
-            },
-            severity: Severity::Normal,
-        }));
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        publisher.publish(ResourceEvent::CollectMetric(Metric {
-            resource: Resource::L0Table { bytes: 600_000_000 },
-            scope: Scope::Region {
-                keyspace_id: 42,
-                region_id: 142,
-            },
-            severity: Severity::Normal,
-        }));
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        publisher.publish(ResourceEvent::CollectMetric(Metric {
-            resource: Resource::Read {
-                bytes: 300000,
-                cpu_time_ms: 500,
-            },
+            resource: Resource::Read { bytes: 300000 },
             scope: Scope::Region {
                 keyspace_id: 41,
                 region_id: 141,
             },
             severity: Severity::Normal,
         }));
-        tokio::time::sleep(Duration::from_secs(stats_interval_secs + 1)).await;
+        tokio::time::sleep(config.stats_interval.0 * 2).await;
         let stats = controller.event_hub.get_keyspace_stats(42).unwrap();
         info!("stats {:?}", stats);
         if let Some(keyspace_read_limiter) = read_limiter.get_limiter(41) {
             let speed_limit = keyspace_read_limiter.speed_limit();
-            keyspace_read_limiter.consume(speed_limit.0 as usize, speed_limit.1 as usize);
+            keyspace_read_limiter.consume(speed_limit.1 as usize);
             let wait_time = keyspace_read_limiter.wait_time();
             info!(
-                "keyspace_read_limiter 41 speed_limit cpu {} bytes {} wait time {:?}",
+                "keyspace_read_limiter 41 speed_limit req {} bytes {} wait time {:?}",
                 speed_limit.0, speed_limit.1, wait_time
             );
         }
         if let Some(keyspace_read_limiter) = read_limiter.get_limiter(42) {
             let speed_limit = keyspace_read_limiter.speed_limit();
-            keyspace_read_limiter.consume(
-                (speed_limit.0 / 2.0) as usize,
-                (speed_limit.1 / 2.0) as usize,
-            );
+            keyspace_read_limiter.consume((speed_limit.1 / 2.0) as usize);
             let wait_time = keyspace_read_limiter.wait_time();
             info!(
-                "keyspace_read_limiter 42 speed_limit cpu {} bytes {} wait time {:?}",
+                "keyspace_read_limiter 42 speed_limit req {} bytes {} wait time {:?}",
                 speed_limit.0, speed_limit.1, wait_time
             );
         }
         publisher.publish(ResourceEvent::CollectMetric(Metric {
-            resource: Resource::Read {
-                bytes: 300000,
-                cpu_time_ms: 50000,
-            },
+            resource: Resource::Read { bytes: 300000 },
             scope: Scope::Region {
                 keyspace_id: 43,
                 region_id: 143,
             },
             severity: Severity::Normal,
         }));
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(config.stats_interval.0 * 2).await;
         if let Some(keyspace_read_limiter) = read_limiter.get_limiter(43) {
             let speed_limit = keyspace_read_limiter.speed_limit();
-            keyspace_read_limiter.consume(
-                (speed_limit.0 / 3.0) as usize,
-                (speed_limit.1 / 3.0) as usize,
-            );
+            keyspace_read_limiter.consume((speed_limit.1 / 3.0) as usize);
             let wait_time = keyspace_read_limiter.wait_time();
             info!(
                 "keyspace_read_limiter 43 speed_limit cpu {} bytes {} wait time {:?}",
                 speed_limit.0, speed_limit.1, wait_time
             );
         }
-        tokio::time::sleep(Duration::from_secs(limiter_timeout_secs + 1)).await;
+        assert!(read_limiter.get_limiter(41).is_some());
+        assert!(read_limiter.get_limiter(42).is_some());
+        assert!(read_limiter.get_limiter(43).is_some());
+        tokio::time::sleep(config.window_size.0 + config.limiter_timeout.0).await;
         assert!(read_limiter.get_limiter(41).is_none());
         assert!(read_limiter.get_limiter(42).is_none());
+        assert!(read_limiter.get_limiter(43).is_none());
     }
 }

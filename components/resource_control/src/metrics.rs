@@ -4,12 +4,6 @@ use lazy_static::*;
 use prometheus::*;
 
 lazy_static! {
-    pub static ref ACTIVE_KEYSPACE_READ_CPU: IntCounterVec = register_int_counter_vec!(
-        "tikv_active_keyspace_read_cpu_time_ms",
-        "Total CPU time used by active keyspace for reads",
-        &["keyspace_id"]
-    )
-    .unwrap();
     pub static ref ACTIVE_KEYSPACE_READ_BYTES: IntCounterVec = register_int_counter_vec!(
         "tikv_active_keyspace_read_bytes",
         "Total bytes read by active keyspace",

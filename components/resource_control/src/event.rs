@@ -9,7 +9,7 @@ use crate::Config;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResourceType {
-    Cpu,
+    Cpu { cpu_type: CpuType },
     Memory,
     Disk,
     Network,
@@ -23,12 +23,12 @@ pub enum ResourceType {
 #[derive(Debug, Clone, Copy)]
 pub enum Resource {
     // Physical
-    Cpu { cpu_time_ms: u32 },
+    Cpu { cpu_type: CpuType, cpu_time: f64 },
     Memory { used_bytes: u64 },
     Disk { used_bytes: u64 },
     Network { used_bytes: u64 },
     // Logical
-    Read { bytes: u64, cpu_time_ms: u32 },
+    Read { bytes: u64 },
     Write { bytes: u64 },
     PendingCompactionWal { count: u64 },
     MemTable { bytes: u64 },
@@ -38,7 +38,9 @@ pub enum Resource {
 impl Resource {
     pub(crate) fn resource_type(&self) -> ResourceType {
         match self {
-            Resource::Cpu { .. } => ResourceType::Cpu,
+            Resource::Cpu { cpu_type, .. } => ResourceType::Cpu {
+                cpu_type: *cpu_type,
+            },
             Resource::Memory { .. } => ResourceType::Memory,
             Resource::Disk { .. } => ResourceType::Disk,
             Resource::Network { .. } => ResourceType::Network,
@@ -49,6 +51,19 @@ impl Resource {
             Resource::L0Table { .. } => ResourceType::L0Table,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CpuType {
+    ToTal,
+    RaftWorker,
+    RaftIo,
+    Apply,
+    StatusServer,
+    PdWorker,
+    GrpcServer,
+    UnifiedReadPool,
+    RemoteCoprocessor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -131,6 +146,7 @@ pub struct Metric {
 pub enum ResourceEvent {
     CollectMetric(Metric),
     UpdateConfig(Config),
+    Tick,
     Stop,
 }
 
@@ -142,6 +158,9 @@ impl Display for ResourceEvent {
             }
             ResourceEvent::UpdateConfig(_) => {
                 write!(f, "UpdateConfig")?;
+            }
+            ResourceEvent::Tick => {
+                write!(f, "Tick")?;
             }
             ResourceEvent::Stop => {
                 write!(f, "Stop")?;

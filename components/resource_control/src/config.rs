@@ -9,7 +9,7 @@ use tikv_util::{
     info,
 };
 
-use crate::{ResourceEvent, ResourcePublisher, SeverityThreshold};
+use crate::{limiter::MAX_WAIT_TIME, ResourceEvent, ResourcePublisher, SeverityThreshold};
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
@@ -35,6 +35,7 @@ pub struct Config {
     pub ignore_keyspace_ids: String,
     pub max_read_cpu_ratio: f64,
     pub max_read_bytes_per_second: ReadableSize,
+    pub max_read_wait_time: ReadableDuration,
 }
 
 impl Default for Config {
@@ -61,6 +62,7 @@ impl Default for Config {
             ignore_keyspace_ids: "[]".to_string(),
             max_read_cpu_ratio: 0.3,
             max_read_bytes_per_second: ReadableSize::mb(512),
+            max_read_wait_time: ReadableDuration::millis(MAX_WAIT_TIME.as_millis() as u64),
         }
     }
 }
@@ -68,17 +70,17 @@ impl Default for Config {
 impl Config {
     /// Check whether the configuration is legal.
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
-        if self.window_size.0 < Duration::from_secs(1) {
-            return Err("window-size cannot be less than 1 second".into());
+        if self.window_size.0 < Duration::from_millis(1) {
+            return Err("window-size cannot be less than 1 milliseconds".into());
         }
-        if self.stats_interval.0 < Duration::from_secs(1) {
-            return Err("stats-interval cannot be less than 1 second".into());
+        if self.stats_interval.0 < Duration::from_millis(1) {
+            return Err("stats-interval cannot be less than 1 milliseconds".into());
         }
-        if self.limiter_timeout.0 < Duration::from_secs(1) {
-            return Err("limiter-timeout cannot be less than 1 second".into());
+        if self.limiter_timeout.0 < Duration::from_millis(1) {
+            return Err("limiter-timeout cannot be less than 1 milliseconds".into());
         }
-        if self.limiter_stats_interval.0 < Duration::from_secs(1) {
-            return Err("limiter-stats-interval cannot be less than 1 second".into());
+        if self.limiter_stats_interval.0 < Duration::from_millis(1) {
+            return Err("limiter-stats-interval cannot be less than 1 milliseconds".into());
         }
         if self.smoothing_factor <= 0.0 || self.smoothing_factor >= 1.0 {
             return Err("smoothing-factor must be a float in the range (0.0, 1.0).".into());
@@ -109,6 +111,9 @@ impl Config {
         }
         if self.max_read_bytes_per_second.0 == 0 {
             return Err("max-read-bytes-per-second cannot be 0".into());
+        }
+        if self.max_read_wait_time.0 < Duration::from_millis(1) {
+            return Err("max-read-wait-time cannot be less than 1 milliseconds".into());
         }
         Ok(())
     }

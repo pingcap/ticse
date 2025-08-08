@@ -5,7 +5,6 @@ use std::{
     future::Future,
     iter::FromIterator,
     marker::PhantomData,
-    ops::Add,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -597,19 +596,11 @@ impl<E: Engine> Endpoint<E> {
             && !is_remote
             && matches!(request_type, RequestType::CoprocessorDag)
         {
-            let mut wait_time = Duration::default();
-            if *dry_run {
-                wait_time = keyspace_read_limiter.take_wait_time();
+            let wait_time = if *dry_run {
+                keyspace_read_limiter.take_wait_time()
             } else {
-                loop {
-                    let dur = keyspace_read_limiter.wait_time();
-                    if dur.is_zero() {
-                        break;
-                    }
-                    tokio::time::sleep(dur).await;
-                    wait_time = wait_time.add(dur);
-                }
-            }
+                keyspace_read_limiter.wait().await
+            };
             REQUEST_WAIT_HISTOGRAM_VEC
                 .with_label_values(&["read"])
                 .observe(wait_time.as_secs_f64());
@@ -646,7 +637,6 @@ impl<E: Engine> Endpoint<E> {
         handler.collect_scan_statistics(&mut storage_stats);
         let processed_size = storage_stats.processed_size;
         let processed_time = Duration::from_nanos(exec_summary.time_processed_ns as u64);
-        let time_processed_ms = exec_summary.time_processed_ns / 1000000;
         tracker.collect_storage_statistics(storage_stats);
         if let Some(lazy_remote_pattern) = tracker.req_ctx.lazy_remote_pattern.take() {
             if let Some(remote_ctx) = remote_ctx {
@@ -675,12 +665,11 @@ impl<E: Engine> Endpoint<E> {
         if let Some(resource_publisher) = &resource_publisher
             && !is_remote
             && matches!(request_type, RequestType::CoprocessorDag)
-            && (processed_size > 0 || time_processed_ms > 0)
+            && processed_size > 0
         {
             resource_publisher.publish(ResourceEvent::CollectMetric(Metric {
                 resource: Resource::Read {
                     bytes: processed_size as u64,
-                    cpu_time_ms: time_processed_ms as u32,
                 },
                 scope: Scope::Region {
                     keyspace_id: tracker.req_ctx.context.keyspace_id,
@@ -689,7 +678,7 @@ impl<E: Engine> Endpoint<E> {
                 severity: Severity::Normal,
             }));
             if let Some((keyspace_read_limiter, ..)) = &keyspace_read_limiter {
-                keyspace_read_limiter.consume(time_processed_ms, processed_size)
+                keyspace_read_limiter.consume(processed_size)
             }
         }
         Ok(resp)
