@@ -253,9 +253,8 @@ impl MergedEngine {
             let Some(processor) =
                 Preprocessor::new(&raft, merged_store_id, region_id, &ctx.master_key)
             else {
-                let msg = format!("{} failed to create preprocessor", region_id);
-                error!("{}", msg);
-                debug_assert!(false, "{}", msg);
+                error!("{} failed to create preprocessor", region_id);
+                debug_assert!(false);
                 continue;
             };
             preprocessors.insert(region_id, processor);
