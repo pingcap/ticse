@@ -114,6 +114,9 @@ pub struct Config {
     pub aux_worker_max_util: usize,
 
     pub schema_worker_count: usize,
+
+    // The maximum batch size for io worker.
+    pub io_worker_max_batch_size: ReadableSize,
 }
 
 // WARNING:
@@ -170,6 +173,7 @@ impl Default for Config {
             // worker.
             aux_worker_max_util: 60,
             schema_worker_count: 1,
+            io_worker_max_batch_size: ReadableSize::mb(1),
         }
     }
 }
@@ -236,6 +240,8 @@ impl Config {
         cfg.local_file_gc_timeout = old.local_file_gc_timeout;
 
         cfg.schema_worker_count = (num_cpus / 16).max(1);
+
+        cfg.io_worker_max_batch_size = old.io_worker_max_batch_size;
 
         if cfg!(debug_assertions) && cfg.raft_base_tick_interval.as_millis() < 100 {
             // It is a test config, adjust the fields not included in the old.
