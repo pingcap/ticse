@@ -54,7 +54,7 @@ use serde_derive::{Deserialize, Serialize};
 use tikv::config::TikvConfig;
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
-    debug, info, mpsc, warn,
+    debug, error, info, mpsc, warn,
 };
 
 use crate::{
@@ -253,7 +253,10 @@ impl MergedEngine {
             let Some(processor) =
                 Preprocessor::new(&raft, merged_store_id, region_id, &ctx.master_key)
             else {
-                panic!("failed to create preprocessor for region {}", region_id);
+                let msg = format!("{} failed to create preprocessor", region_id);
+                error!("{}", msg);
+                debug_assert!(false, "{}", msg);
+                continue;
             };
             preprocessors.insert(region_id, processor);
         }

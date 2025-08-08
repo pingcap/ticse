@@ -557,9 +557,10 @@ impl ReplicationWorker {
     fn send_epoch_not_match(&self, conn_id: ConnId, request: &ChangeDataRequest) {
         let mut error = cdcpb::Error::new();
         let epoch_not_match = error.mut_epoch_not_match();
-        let region = Self::get_region_for_rep(&self.merged_engine.get_raft(), request.region_id);
-        if let Some(region) = region {
-            epoch_not_match.mut_current_regions().push(region);
+        let rep_region =
+            Self::get_region_for_rep(&self.merged_engine.get_raft(), request.region_id);
+        if let Some(rep_region) = rep_region {
+            epoch_not_match.mut_current_regions().push(rep_region);
         }
         self.send_error_event(conn_id, request, error);
     }
