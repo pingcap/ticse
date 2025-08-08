@@ -1059,25 +1059,34 @@ impl ReplicationWorker {
         admin: AdminRequest,
     ) -> Result<()> {
         let raft = self.merged_engine.get_raft();
-        let Some(keyspace_id) = self.get_keyspace_id(region_id) else {
-            let err_msg = format!("handle_applied_admin: region {} not found", region_id);
-            debug_assert!(false, "{}", &err_msg);
-            return Err(Error::OtherError(err_msg));
-        };
-        let task_ctx = self.keyspaces.get(&keyspace_id).unwrap();
-        let pd_client = task_ctx.get_pd_client();
-        let Some(rep_region) = Self::get_region_for_rep(&raft, region_id) else {
-            let err_msg = format!("handle_applied_admin: region {} not found", region_id);
-            debug_assert!(false, "{}", &err_msg);
-            return Err(Error::OtherError(err_msg));
-        };
-        Self::report_region_to_rep_pd_ext(&pd_client, rep_region.clone());
-        if admin.has_splits() {
-            let split = admin.get_splits();
-            for req in split.get_requests() {
-                Self::report_region_to_rep_pd(&raft, &pd_client, req.get_new_region_id());
+        let rep_region_opt = Self::get_region_for_rep(&raft, region_id);
+
+        if let Some(rep_region) = &rep_region_opt {
+            let Some(keyspace_id) = self.get_keyspace_id(region_id) else {
+                let err_msg = format!("handle_applied_admin: region {} not found", region_id);
+                debug_assert!(false, "{}", &err_msg);
+                return Err(Error::OtherError(err_msg));
+            };
+            let task_ctx = self.keyspaces.get(&keyspace_id).unwrap();
+            let pd_client = task_ctx.get_pd_client();
+            Self::report_region_to_rep_pd_ext(&pd_client, rep_region.clone());
+            if admin.has_splits() {
+                let split = admin.get_splits();
+                for req in split.get_requests() {
+                    Self::report_region_to_rep_pd(&raft, &pd_client, req.get_new_region_id());
+                }
             }
+        } else {
+            info!("{} handle_applied_admin: region is merged", region_id);
         }
+
+        let mut error = cdcpb::Error::new();
+        let epoch_not_match = error.mut_epoch_not_match();
+        // Set `region_not_found` if `rep_region_opt` is `None` ?
+        if let Some(rep_region) = rep_region_opt {
+            epoch_not_match.mut_current_regions().push(rep_region);
+        }
+
         if let Some(region_requests) = self.region_requests.get_mut(&region_id) {
             let mut requests_to_remove = vec![];
             for (&request_id, request) in &region_requests.requests {
@@ -1091,13 +1100,11 @@ impl ReplicationWorker {
                 let mut event = Event::new();
                 event.set_region_id(region_id);
                 event.set_request_id(request_id);
-                let mut error = cdcpb::Error::new();
-                error
-                    .mut_epoch_not_match()
-                    .mut_current_regions()
-                    .push(rep_region.clone());
-                event.set_error(error);
-                info!("{} send error event {:?}", region_id, event);
+                event.set_error(error.clone());
+                info!(
+                    "{} handle_applied_admin: send error event {:?}",
+                    region_id, event
+                );
                 conn.get_sink()
                     .unbounded_send(CdcEvent::Event(event), false)
                     .map_err(|e| cdc::Error::from(e))?;
