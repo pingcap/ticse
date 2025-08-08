@@ -325,6 +325,9 @@ pub struct Config {
     #[online_config(hidden)]
     // Interval to check peers availability info.
     pub check_peers_availability_interval: ReadableDuration,
+
+    /// The maximum batch size for io worker.
+    pub io_worker_max_batch_size: ReadableSize,
 }
 
 impl Default for Config {
@@ -437,6 +440,7 @@ impl Default for Config {
             unreachable_backoff: ReadableDuration::secs(10),
             // TODO: make its value reasonable
             check_peers_availability_interval: ReadableDuration::secs(30),
+            io_worker_max_batch_size: ReadableSize::mb(1),
         }
     }
 }
