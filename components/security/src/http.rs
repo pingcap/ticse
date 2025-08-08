@@ -4,7 +4,9 @@
 
 use std::{
     convert::TryFrom,
+    error::Error as StdError,
     fs, io, iter,
+    result::Result as StdResult,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
@@ -111,17 +113,23 @@ struct ReloadWhenChanged {
 
 struct CertState {
     key: Arc<CertifiedKey>,
-    mtime: Option<SystemTime>,
+    mtime: SystemTime,
+}
+
+#[derive(Debug)]
+enum CertType {
+    Server,
+    Client,
 }
 
 impl ReloadWhenChanged {
-    fn new(cfg: Arc<SecurityConfig>) -> std::result::Result<Arc<Self>, Box<dyn std::error::Error>> {
+    fn new(cfg: Arc<SecurityConfig>) -> StdResult<Arc<Self>, Box<dyn StdError>> {
         let mtime = fs::metadata(&cfg.cert_path)?.modified()?;
         Ok(Arc::new(Self {
             cfg: cfg.clone(),
             latest: Mutex::new(CertState {
                 key: Self::load_certified_key(cfg)?,
-                mtime: Some(mtime),
+                mtime,
             }),
         }))
     }
@@ -134,33 +142,44 @@ impl ReloadWhenChanged {
         Ok(Arc::new(CertifiedKey::new(cert, any_supported_type(&key)?)))
     }
 
-    fn resolve_impl(
-        &self,
-    ) -> std::result::Result<Arc<CertifiedKey>, Box<dyn std::error::Error + '_>> {
-        let mut latest = self.latest.lock()?;
-        if SystemTime::now().duration_since(latest.mtime.clone().unwrap())?
-            > Duration::from_secs(10)
-            && self.cfg.is_modified(&mut latest.mtime)?
+    fn resolve_impl(&self, cert_type: CertType) -> Arc<CertifiedKey> {
+        let mut latest = self.latest.lock().unwrap();
+        let old_key = latest.key.clone();
+        if SystemTime::now()
+            .duration_since(latest.mtime)
+            .unwrap_or_default()
+            < self.cfg.cert_reload_interval.0
         {
-            latest.key = Self::load_certified_key(self.cfg.clone())?;
+            return old_key;
         }
-        Ok(latest.key.clone())
+
+        let mut mtime = Some(latest.mtime);
+        match self.cfg.is_modified(&mut mtime) {
+            Ok(false) => return old_key,
+            Err(e) => {
+                error!( "fail to check mtime of certificates"; "err"=>?e, "cert_type"=>?cert_type);
+                return old_key;
+            }
+            _ => {}
+        }
+
+        match Self::load_certified_key(self.cfg.clone()) {
+            Ok(new_key) => {
+                latest.key = new_key;
+                latest.mtime = mtime.unwrap();
+                latest.key.clone()
+            }
+            Err(e) => {
+                error!("fail to load certificates";"err"=>?e,"cert_type"=>?cert_type);
+                old_key
+            }
+        }
     }
 }
 
 impl ResolvesServerCert for ReloadWhenChanged {
     fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        self.resolve_impl()
-            .map(|certified_key| {
-                // TODO(iosmanthus): remove this debug log after we check the reload process
-                info!(
-                    "http server load certificate {:?}",
-                    hex::encode(&certified_key.cert[0])
-                );
-                certified_key
-            })
-            .map_err(|e| warn!("http server fail to load certificates: {}", e))
-            .ok()
+        Some(self.resolve_impl(CertType::Server))
     }
 }
 
@@ -170,17 +189,7 @@ impl ResolvesClientCert for ReloadWhenChanged {
         _acceptable_issuers: &[&[u8]],
         _sigschemes: &[SignatureScheme],
     ) -> Option<Arc<CertifiedKey>> {
-        self.resolve_impl()
-            .map(|certified_key| {
-                // TODO(iosmanthus): remove this debug log after we check the reload process
-                info!(
-                    "http client load certificate {:?}",
-                    hex::encode(&certified_key.cert[0])
-                );
-                certified_key
-            })
-            .map_err(|e| warn!("http client fail to load certificates: {}", e))
-            .ok()
+        Some(self.resolve_impl(CertType::Client))
     }
 
     fn has_certs(&self) -> bool {
