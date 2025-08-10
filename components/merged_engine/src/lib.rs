@@ -657,7 +657,7 @@ impl MergedEngine {
         wal_iterator.iterate_write_batch(|origin_wb| {
             origin_batches.push(origin_wb);
         })?;
-        'LOOP: for mut origin_wb in origin_batches {
+        for mut origin_wb in origin_batches {
             let region_peer_map = origin_wb.get_region_peer_map();
             for (&region_id, &peer_id) in &region_peer_map {
                 if region_id == 0 {
@@ -670,7 +670,7 @@ impl MergedEngine {
                             origin_wb.get_latest_state(peer_id, region_id, REGION_META_KEY_PREFIX)
                         else {
                             info!("{}:{} update_wal: meta not found", store_id, region_id);
-                            continue 'LOOP;
+                            continue;
                         };
                         let mut region_local_state = RegionLocalState::new();
                         region_local_state.merge_from_bytes(bin).unwrap();
@@ -794,7 +794,7 @@ impl MergedEngine {
         let mut merged_wb = rfengine::WriteBatch::new();
         let mut merged_wb_estimated_size = 0;
         let mut finished_regions = HashSet::default();
-        'LOOP: while let Some(updated_region) = update_queue.pop_front() {
+        while let Some(updated_region) = update_queue.pop_front() {
             let progress = self.region_progresses.get_mut(&updated_region).unwrap();
             let low = progress.synced_index.max(RAFT_INIT_LOG_INDEX) + 1;
             let high: u64 = progress.commit_index + 1;
@@ -821,7 +821,7 @@ impl MergedEngine {
                             "{} sync_merged: region is merged or destroyed",
                             updated_region
                         );
-                        continue 'LOOP;
+                        continue;
                     };
                     e.insert(preprocessor)
                 }
