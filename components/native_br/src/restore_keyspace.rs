@@ -2087,6 +2087,12 @@ impl BackupCluster {
                         }
                     }
                 }
+                meta.vector_indexes
+                    .extend_from_slice(&shard.meta.vector_indexes);
+                meta.columnar_l2_snap_version = cmp::max(
+                    meta.columnar_l2_snap_version,
+                    shard.meta.columnar_l2_snap_version,
+                );
                 // Only add the filtered l0s from ShardMeta.unconverted_l0s
                 // to meta.unconverted_l0s
                 meta.unconverted_l0s.extend(
