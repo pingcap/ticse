@@ -1032,7 +1032,7 @@ impl RaftIdleWorker {
 struct ApplyLogger {}
 
 use log_wrappers::Value as LogValue;
-use txn_types::{Lock, TimeStamp};
+use txn_types::Lock;
 
 impl ApplyObserver for ApplyLogger {
     fn on_apply(&mut self, region_id: u64, log_index: u64, wb: &kvengine::WriteBatch) {
@@ -1094,5 +1094,5 @@ impl ApplyObserver for ApplyLogger {
         }
     }
 
-    fn flush(&mut self, _global_min_ts: TimeStamp) {}
+    fn flush(&mut self) {}
 }

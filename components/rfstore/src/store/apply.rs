@@ -53,7 +53,7 @@ use tikv_util::{
     warn,
 };
 use time::Timespec;
-use txn_types::{LockType, TimeStamp};
+use txn_types::LockType;
 
 use super::*;
 use crate::{
@@ -2370,7 +2370,7 @@ pub trait ApplyObserver: Send {
         admin: &AdminRequest,
     );
 
-    fn flush(&mut self, global_min_ts: TimeStamp);
+    fn flush(&mut self);
 }
 
 pub struct ApplyContext {
@@ -2408,9 +2408,9 @@ impl ApplyContext {
         self.observer.take()
     }
 
-    pub fn flush_observer(&mut self, global_min_ts: TimeStamp) {
+    pub fn flush_observer(&mut self) {
         if let Some(observer) = &mut self.observer {
-            observer.flush(global_min_ts);
+            observer.flush();
         }
     }
 

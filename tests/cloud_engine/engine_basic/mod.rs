@@ -250,7 +250,6 @@ fn test_apply_observer() {
     let recoverer = rfstore::store::RecoverHandler::new(rfengine.clone());
     let mut apply_ctx = ApplyContext::new(kvengine.clone(), None);
 
-    let ts = client.get_ts();
     let (tx, rx) = tikv_util::mpsc::unbounded();
     let runtime = cluster.get_dfs().unwrap().get_runtime().handle().clone();
     let observer = CdcApplyObserver::new(kvengine.clone(), tx.clone(), runtime);
@@ -259,7 +258,7 @@ fn test_apply_observer() {
         .recover_with_apply_ctx(&mut apply_ctx, &shard, &shard_meta)
         .unwrap();
     let mut observer = apply_ctx.take_apply_observer().unwrap();
-    observer.flush(ts);
+    observer.flush();
     let msg = rx.recv().unwrap();
     match msg {
         replication_worker::CdcMsg::Applied { region_events, .. } => {

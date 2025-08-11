@@ -176,12 +176,14 @@ pub enum CdcMsg {
     Applied {
         region_id: u64,
         region_events: RegionEvents,
-        global_min_ts: Option<TimeStamp>,
     },
     AppliedAdmin {
         region_id: u64,
         region_version: u64,
         admin: AdminRequest,
+    },
+    ResolveTs {
+        global_min_ts: TimeStamp,
     },
     Deregister(ConnId),
     RemoveTask {
