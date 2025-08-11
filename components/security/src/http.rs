@@ -43,7 +43,7 @@ pub enum Error {
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
-    Other(#[from] Box<dyn std::error::Error + Sync + Send>),
+    Other(#[from] Box<dyn StdError + Sync + Send>),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -68,8 +68,7 @@ impl SecurityManager {
 
     fn tls_acceptor(&self, incoming: AddrIncoming) -> Result<TlsAcceptor> {
         let ca = load_root_store(&self.cfg.ca_path)?;
-        let cert_resolver = ReloadWhenChanged::new(self.cfg.clone())
-            .map_err(|e| Error::Other(format!("{}", e).into()))?;
+        let cert_resolver = ReloadWhenChanged::new(self.cfg.clone())?;
 
         let tls_config = rustls::ServerConfig::builder()
             .with_safe_defaults()
@@ -89,8 +88,7 @@ impl SecurityManager {
             Ok(HttpClient::Http(hyper::Client::new()))
         } else {
             let ca = load_root_store(&self.cfg.ca_path)?;
-            let cert_resolver = ReloadWhenChanged::new(self.cfg.clone())
-                .map_err(|e| Error::Other(format!("{}", e).into()))?;
+            let cert_resolver = ReloadWhenChanged::new(self.cfg.clone())?;
             let tls_config = rustls::ClientConfig::builder()
                 .with_safe_defaults()
                 .with_root_certificates(ca)
@@ -123,20 +121,20 @@ enum CertType {
 }
 
 impl ReloadWhenChanged {
-    fn new(cfg: Arc<SecurityConfig>) -> StdResult<Arc<Self>, Box<dyn StdError>> {
+    fn new(cfg: Arc<SecurityConfig>) -> StdResult<Arc<Self>, Box<dyn StdError + Sync + Send>> {
         let mtime = fs::metadata(&cfg.cert_path)?.modified()?;
         Ok(Arc::new(Self {
             cfg: cfg.clone(),
             latest: Mutex::new(CertState {
-                key: Self::load_certified_key(cfg)?,
+                key: Self::load_certified_key(&cfg)?,
                 mtime,
             }),
         }))
     }
 
     fn load_certified_key(
-        cfg: Arc<SecurityConfig>,
-    ) -> std::result::Result<Arc<CertifiedKey>, Box<dyn std::error::Error>> {
+        cfg: &SecurityConfig,
+    ) -> std::result::Result<Arc<CertifiedKey>, Box<dyn StdError + Sync + Send>> {
         let cert = load_certs(&cfg.cert_path)?;
         let key = load_key(&cfg.key_path)?;
         Ok(Arc::new(CertifiedKey::new(cert, any_supported_type(&key)?)))
@@ -155,7 +153,10 @@ impl ReloadWhenChanged {
 
         let mut mtime = Some(latest.mtime);
         match self.cfg.is_modified(&mut mtime) {
-            Ok(false) => return old_key,
+            Ok(false) => {
+                latest.mtime = SystemTime::now();
+                return old_key;
+            }
             Err(e) => {
                 error!( "fail to check mtime of certificates"; "err"=>?e, "cert_type"=>?cert_type);
                 return old_key;
@@ -163,7 +164,7 @@ impl ReloadWhenChanged {
             _ => {}
         }
 
-        match Self::load_certified_key(self.cfg.clone()) {
+        match Self::load_certified_key(&self.cfg) {
             Ok(new_key) => {
                 latest.key = new_key;
                 latest.mtime = mtime.unwrap();
@@ -203,7 +204,7 @@ impl ResolvesClientCert for ReloadWhenChanged {
 
 fn error<E>(err: E) -> io::Error
 where
-    E: Into<Box<dyn std::error::Error + Send + Sync>>,
+    E: Into<Box<dyn StdError + Send + Sync>>,
 {
     io::Error::new(io::ErrorKind::Other, err)
 }
