@@ -111,6 +111,7 @@ struct ReloadWhenChanged {
 
 struct CertState {
     key: Arc<CertifiedKey>,
+    atime: SystemTime,
     mtime: SystemTime,
 }
 
@@ -127,6 +128,7 @@ impl ReloadWhenChanged {
             cfg: cfg.clone(),
             latest: Mutex::new(CertState {
                 key: Self::load_certified_key(&cfg)?,
+                atime: SystemTime::now(),
                 mtime,
             }),
         }))
@@ -144,17 +146,18 @@ impl ReloadWhenChanged {
         let mut latest = self.latest.lock().unwrap();
         let old_key = latest.key.clone();
         if SystemTime::now()
-            .duration_since(latest.mtime)
+            .duration_since(latest.atime)
             .unwrap_or_default()
             < self.cfg.cert_reload_interval.0
         {
             return old_key;
         }
 
+        // Update the access time of the cert state.
+        latest.atime = SystemTime::now();
         let mut mtime = Some(latest.mtime);
         match self.cfg.is_modified(&mut mtime) {
             Ok(false) => {
-                latest.mtime = SystemTime::now();
                 return old_key;
             }
             Err(e) => {
