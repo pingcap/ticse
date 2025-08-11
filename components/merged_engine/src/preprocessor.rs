@@ -99,8 +99,4 @@ impl Preprocessor {
             self.region = new_region;
         }
     }
-
-    pub fn region(&self) -> &metapb::Region {
-        &self.region
-    }
 }

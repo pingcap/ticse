@@ -626,10 +626,6 @@ impl MergedEngine {
         regions
     }
 
-    pub fn get_region(&self, region_id: u64) -> Option<&metapb::Region> {
-        self.preprocessors.get(&region_id).map(|p| p.region())
-    }
-
     pub fn update_wal(
         &mut self,
         store_id: u64,

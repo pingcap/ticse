@@ -356,7 +356,7 @@ impl RfEngineCore {
                 epoch_id: epoch_id - 1,
             });
         }
-        info!("{} rf.persist", self.get_engine_id(); "epoch_id" => epoch_id, "file_off" => writer.file_off);
+        info!("{} rf.persist", self.get_engine_id(); "epoch_id" => epoch_id, "file_off" => writer.get_file_off());
         if self.is_async_wal_enabled() {
             self.try_send_task(ServiceTask::Write { wb });
         }
