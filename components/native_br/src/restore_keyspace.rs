@@ -2093,9 +2093,9 @@ impl BackupCluster {
                     for file in vec_idx.files.iter() {
                         vector_indexes
                             .entry((vec_idx.table_id, vec_idx.col_id, vec_idx.index_id))
-                            .or_insert((vec![], vec_idx.get_snap_version()))
+                            .or_insert((HashMap::default(), vec_idx.get_snap_version()))
                             .0
-                            .push(file.clone());
+                            .insert(file.get_id(), file.clone());
                     }
                 }
                 meta.columnar_l2_snap_version = cmp::max(
@@ -2142,7 +2142,7 @@ impl BackupCluster {
                     vector_index.set_table_id(table_id);
                     vector_index.set_col_id(col_id);
                     vector_index.set_index_id(index_id);
-                    vector_index.set_files(files.into());
+                    vector_index.set_files(files.into_values().collect());
                     vector_index.set_snap_version(snap_version);
                     vector_index
                 })
