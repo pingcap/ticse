@@ -343,10 +343,6 @@ impl ReplicationWorker {
                 let res = self.handle_applied_admin(region_id, region_version, admin);
                 self.handle_result(res, "applied_admin");
             }
-            CdcMsg::ResolveTs { global_min_ts } => {
-                let res = self.handle_resolve_ts(global_min_ts);
-                self.handle_result(res, "resolve_ts");
-            }
             CdcMsg::RemoveTask {
                 keyspace_id,
                 change_feed_id,
@@ -605,9 +601,14 @@ impl ReplicationWorker {
 
     fn send_resolved_ts(&mut self) -> Result<()> {
         for (&region_id, delegate) in &mut self.region_delegates {
-            let Some(ts) = delegate.resolver.as_ref().and_then(|r| r.resolved_ts()) else {
+            let Some(ts) = delegate
+                .resolver
+                .as_mut()
+                .and_then(|r| r.resolve(self.last_update_time))
+            else {
                 continue;
             };
+            info!("{} resolve ts: {}", region_id, ts; "last_update_time" => self.last_update_time);
             for (&request_id, req_info) in delegate.requests.iter_mut() {
                 if req_info.resolved_ts != ts && req_info.initialized {
                     let mut resolved_ts = ResolvedTs::default();
@@ -632,11 +633,10 @@ impl ReplicationWorker {
         {
             return Ok(());
         }
-        let global_min_ts = self.update_stores_with_retry(UPDATE_STORES_TIMEOUT)?;
+        let new_timestamp = self.update_stores_with_retry(UPDATE_STORES_TIMEOUT)?;
         self.merged_engine.sync_merged(&mut self.apply_ctx)?;
         self.apply_ctx.flush_observer();
-        let _ = self.tx.send(CdcMsg::ResolveTs { global_min_ts });
-        self.last_update_time = global_min_ts;
+        self.last_update_time = new_timestamp;
         Ok(())
     }
 
@@ -1118,16 +1118,6 @@ impl ReplicationWorker {
             }
             if delegate.requests.is_empty() {
                 self.remove_region(region_id);
-            }
-        }
-        Ok(())
-    }
-
-    fn handle_resolve_ts(&mut self, global_min_ts: TimeStamp) -> Result<()> {
-        for (region_id, delegate) in &mut self.region_delegates {
-            if let Some(resolver) = delegate.resolver.as_mut() {
-                let resolved_ts = resolver.resolve(global_min_ts);
-                info!("{} resolve_ts: {:?}", *region_id, resolved_ts; "global_min_ts" => global_min_ts);
             }
         }
         Ok(())

@@ -119,6 +119,7 @@ impl RegionResolver {
         }
     }
 
+    #[allow(dead_code)]
     pub fn resolved_ts(&self) -> Option<TimeStamp> {
         match self {
             RegionResolver::Resolver(resolver) => Some(resolver.resolved_ts()),
