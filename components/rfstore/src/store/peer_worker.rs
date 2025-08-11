@@ -38,8 +38,6 @@ use tikv_util::{
 use super::*;
 use crate::{store::metrics::IDLE_PEER_COUNT, RaftRouter};
 
-const MERGED_WRITE_BATCH_MAX_SIZE: usize = 4 * 1024 * 1024; // 4 MiB.
-
 #[derive(Clone)]
 pub(crate) struct PeerStates {
     pub(crate) applier: Arc<Mutex<Applier>>,
@@ -216,7 +214,6 @@ pub(crate) struct RaftWorker {
 }
 
 const MAX_BATCH_COUNT: usize = 1024;
-const MAX_BATCH_SIZE: usize = 1024 * 1024;
 const PEER_INBOX_STATISTIC_COUNT: usize = 5;
 
 impl RaftWorker {
@@ -460,7 +457,9 @@ impl RaftWorker {
                 while let Ok((region_id, msg)) = self.receiver.try_recv() {
                     batch_size += msg.size();
                     self.append_msg(inboxes, region_id, msg);
-                    if self.batch_msg_count > MAX_BATCH_COUNT || batch_size > MAX_BATCH_SIZE {
+                    if self.batch_msg_count > MAX_BATCH_COUNT
+                        || batch_size > self.ctx.cfg.raft_worker_max_batch_size.0 as usize
+                    {
                         break;
                     }
                 }
@@ -730,6 +729,7 @@ pub(crate) struct IoWorker {
     router: RaftRouter,
     trans: Box<dyn Transport>,
     wb: WriteBatch,
+    max_batch_size: usize,
 }
 
 impl IoWorker {
@@ -737,6 +737,7 @@ impl IoWorker {
         engine: rfengine::RfEngine,
         router: RaftRouter,
         trans: Box<dyn Transport>,
+        max_batch_size: usize,
     ) -> (Self, Sender<Option<IoTask>>) {
         let (sender, receiver) = tikv_util::mpsc::bounded(256);
         (
@@ -746,6 +747,7 @@ impl IoWorker {
                 router,
                 trans,
                 wb: Default::default(),
+                max_batch_size,
             },
             sender,
         )
@@ -759,7 +761,7 @@ impl IoWorker {
             let mut total_estimated_size = task.raft_wb.estimated_size();
             tasks.push(task);
             for _ in 0..len {
-                if total_estimated_size >= MERGED_WRITE_BATCH_MAX_SIZE {
+                if total_estimated_size >= self.max_batch_size {
                     break;
                 }
 

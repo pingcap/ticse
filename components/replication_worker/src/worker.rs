@@ -379,7 +379,7 @@ impl ReplicationWorker {
         let keyspace_region_ids = self.merged_engine.get_keyspace_regions(keyspace_id);
         let raft = self.merged_engine.get_raft();
         for region_id in keyspace_region_ids {
-            Self::report_region_to_rep_pd(&raft, &pd_client, region_id);
+            Self::report_region_to_rep_pd_by_id(&raft, &pd_client, region_id);
         }
         let states = task_svc.get_states_mut();
         let req_body = match states.feeds.entry(changefeed_id) {
@@ -835,14 +835,18 @@ impl ReplicationWorker {
         });
     }
 
-    fn report_region_to_rep_pd(raft: &RfEngine, rep_pd_cli: &Arc<dyn PdClient>, region_id: u64) {
+    fn report_region_to_rep_pd_by_id(
+        raft: &RfEngine,
+        rep_pd_cli: &Arc<dyn PdClient>,
+        region_id: u64,
+    ) {
         let Some(rep_region) = Self::get_region_for_rep(raft, region_id) else {
             return;
         };
-        Self::report_region_to_rep_pd_ext(rep_pd_cli, rep_region);
+        Self::report_region_to_rep_pd(rep_pd_cli, rep_region);
     }
 
-    fn report_region_to_rep_pd_ext(rep_pd_cli: &Arc<dyn PdClient>, region: metapb::Region) {
+    fn report_region_to_rep_pd(rep_pd_cli: &Arc<dyn PdClient>, region: metapb::Region) {
         info!("{} report region to pd event {:?}", region.id, region);
         let leader = region.get_peers()[0].clone();
         let mut stats = RegionStat::default();
@@ -1085,11 +1089,11 @@ impl ReplicationWorker {
             };
             let task_ctx = self.keyspaces.get(&keyspace_id).unwrap();
             let pd_client = task_ctx.get_pd_client();
-            Self::report_region_to_rep_pd_ext(&pd_client, rep_region.clone());
+            Self::report_region_to_rep_pd(&pd_client, rep_region.clone());
             if admin.has_splits() {
                 let split = admin.get_splits();
                 for req in split.get_requests() {
-                    Self::report_region_to_rep_pd(&raft, &pd_client, req.get_new_region_id());
+                    Self::report_region_to_rep_pd_by_id(&raft, &pd_client, req.get_new_region_id());
                 }
             }
         } else {
