@@ -4,7 +4,7 @@ use bytes::Bytes;
 use kvengine::{UserMeta, EXTRA_CF, LOCK_CF, WRITE_CF};
 use txn_types::{Key, Lock, OldValue, TimeStamp, Value, Write, WriteType};
 
-use crate::storage::mvcc::{Result, TxnCommitRecord};
+use crate::storage::mvcc::{metrics::EXTRA_CF_SCAN_ITERATIONS, Result, TxnCommitRecord};
 
 pub struct CloudReader {
     snapshot: kvengine::SnapAccess,
@@ -94,7 +94,85 @@ impl CloudReader {
         }
     }
 
-    pub fn get_extra(&mut self, key: &Key, start_ts: TimeStamp) -> Option<(TimeStamp, Write)> {
+    /// Find transaction status records using optimal strategy based on search
+    /// criteria.
+    /// Check for write conflicts in EXTRA_CF.
+    /// Returns the first conflict found (either self-rollback or newer write).
+    /// Always checks for self-rollback first (ExactMatch) before checking newer
+    /// writes.
+    pub fn check_extra_cf_conflict(
+        &mut self,
+        key: &Key,
+        exact_start_ts: Option<TimeStamp>,
+        newer_than_ts: Option<TimeStamp>,
+    ) -> Result<Option<UserMeta>> {
+        match (exact_start_ts, newer_than_ts) {
+            (Some(start_ts), None) => self.check_self_rollback(key, start_ts),
+            _ => self.scan_extra_cf_for_write_conflict(key, exact_start_ts, newer_than_ts),
+        }
+    }
+
+    /// Check for self-rollback using point lookup optimization.
+    fn check_self_rollback(&mut self, key: &Key, start_ts: TimeStamp) -> Result<Option<UserMeta>> {
+        let raw_key = key.to_raw()?;
+        let extra_key = kvengine::encode_extra_txn_status_key(&raw_key, start_ts.into_inner());
+        let item = self.snapshot.get(EXTRA_CF, &extra_key, 0);
+
+        if item.user_meta_len() == 0 {
+            return Ok(None);
+        }
+
+        let user_meta = UserMeta::from_slice(item.user_meta());
+        Ok(Some(user_meta))
+    }
+
+    /// Scan EXTRA_CF for write conflicts.
+    /// Returns immediately upon finding the first conflict.
+    fn scan_extra_cf_for_write_conflict(
+        &mut self,
+        key: &Key,
+        exact_start_ts: Option<TimeStamp>,
+        newer_than_ts: Option<TimeStamp>,
+    ) -> Result<Option<UserMeta>> {
+        let raw_key = key.to_raw()?;
+        let mut extra_iter =
+            self.snapshot
+                .new_iterator(EXTRA_CF, false, false, None, self.fill_cache);
+        extra_iter.seek(&raw_key);
+
+        let mut iterations = 0usize;
+        while extra_iter.valid() && extra_iter.key().starts_with(&raw_key) {
+            if extra_iter.key().len() == raw_key.len() + 8 {
+                let um = UserMeta::from_slice(extra_iter.user_meta());
+                let record_start_ts = TimeStamp::new(um.start_ts);
+                iterations += 1;
+
+                // Priority 1: Check for self-rollback (exact match)
+                if let Some(target_start_ts) = exact_start_ts
+                    && um.commit_ts == 0
+                    && record_start_ts == target_start_ts
+                {
+                    EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
+                    return Ok(Some(um));
+                }
+
+                // Priority 2: Check for newer conflicts (only Lock records, not Rollbacks)
+                if let Some(newer_than) = newer_than_ts {
+                    if um.commit_ts > 0 && um.commit_ts > newer_than.into_inner() {
+                        EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
+                        return Ok(Some(um));
+                    }
+                }
+            }
+            extra_iter.next();
+        }
+        EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
+        Ok(None)
+    }
+
+    // do not use it for conflict check, use `check_write_conflict_in_extra_cf`
+    // instead.
+    fn get_extra(&mut self, key: &Key, start_ts: TimeStamp) -> Option<(TimeStamp, Write)> {
         let raw_key = key.to_raw().unwrap();
         let extra_key = kvengine::encode_extra_txn_status_key(&raw_key, start_ts.into_inner());
         let item = self.snapshot.get(EXTRA_CF, &extra_key, 0);
@@ -312,66 +390,6 @@ impl CloudReader {
             let (commit_ts, write) = parse_write(&user_meta, item.get_value());
             return Ok(Some((commit_ts, write)));
         }
-        Ok(None)
-    }
-
-    /// Returns a Lock write from EXTRA_CF that is newer than `ts`, or None if
-    /// no such write exists. This is optimized for conflict detection and
-    /// returns early.
-    ///
-    /// This implementation skips rollback records (commit_ts == 0) since:
-    /// 1. Self-rollback is checked separately via get_extra()
-    /// 2. EXTRA_CF prevents rollback collapsing, ensuring self-rollback
-    ///    detection
-    /// 3. Other transactions' rollbacks don't represent real conflicts
-    pub fn get_newer_from_extra_cf(
-        &mut self,
-        key: &Key,
-        ts: TimeStamp,
-    ) -> Result<Option<(TimeStamp, Write)>> {
-        use crate::storage::mvcc::metrics::EXTRA_CF_SCAN_ITERATIONS;
-
-        let raw_key = key.to_raw()?;
-        let mut extra_iter =
-            self.snapshot
-                .new_iterator(EXTRA_CF, false, false, None, self.fill_cache);
-        extra_iter.seek(&raw_key);
-
-        let mut iterations = 0;
-
-        while extra_iter.valid() {
-            iterations += 1;
-            if !extra_iter.key().starts_with(&raw_key) {
-                break;
-            }
-            // Check if this is a valid extra key (raw_key + 8 bytes for start_ts)
-            if extra_iter.key().len() == raw_key.len() + 8 {
-                let um = UserMeta::from_slice(extra_iter.user_meta());
-
-                // Skip rollback records (commit_ts == 0)
-                if um.commit_ts == 0 {
-                    extra_iter.next();
-                    continue;
-                }
-
-                // Check if this Lock write is newer than ts
-                if um.commit_ts > ts.into_inner() {
-                    EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
-
-                    return Ok(Some((
-                        um.commit_ts.into(),
-                        Write::new(WriteType::Lock, um.start_ts.into(), None),
-                    )));
-                }
-            }
-            extra_iter.next();
-        }
-
-        // Record metrics for no conflict case
-        if iterations > 0 {
-            EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
-        }
-
         Ok(None)
     }
 

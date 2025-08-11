@@ -24,13 +24,9 @@ use test_cloud_server::{
     ServerCluster,
 };
 use test_util::init_log_for_test;
-use tikv::storage::{
-    mvcc::{CloudReader, WriteType},
-    txn::CloudStoreScanner,
-    Scanner,
-};
+use tikv::storage::{mvcc::CloudReader, txn::CloudStoreScanner, Scanner};
 use tikv_util::config::ReadableSize;
-use txn_types::{Key, TimeStamp, TsSet};
+use txn_types::{Key, TsSet};
 
 use crate::alloc_node_id;
 
@@ -225,94 +221,6 @@ fn test_cloud_reader_scan_write_for_key() {
             writes
         );
     }
-}
-
-#[test]
-fn test_cloud_reader_get_newer_from_extra_cf() {
-    // Test that CloudReader properly detects Lock writes in EXTRA_CF
-    test_util::init_log_for_test();
-    let node_id = alloc_node_id();
-    let mut cluster = ServerCluster::new(vec![node_id], |_, _| {});
-    cluster.wait_region_replicated(&[], 1);
-    let mut client = cluster.new_client();
-
-    let key = b"test_key";
-
-    // Acquire and commit a pessimistic lock (creates Lock write in EXTRA_CF)
-    let start_ts = 10;
-    let for_update_ts = 10;
-    let commit_ts = 15;
-
-    client
-        .kv_pessimistic_lock(
-            key.to_vec().into(),
-            vec![key.to_vec().into()],
-            start_ts.into(),
-            20000,
-            for_update_ts.into(),
-            None,
-        )
-        .expect("pessimistic lock should succeed");
-
-    // Commit the lock (writes to EXTRA_CF)
-    client
-        .kv_commit(
-            TxnMutations::from_normal(vec![Mutation {
-                key: key.to_vec().into(),
-                value: vec![].into(),
-                op: Op::Lock,
-                assertion: kvproto::kvrpcpb::Assertion::None,
-            }]),
-            start_ts.into(),
-            commit_ts.into(),
-        )
-        .expect("commit should succeed");
-
-    // Wait for writes to be flushed
-    thread::sleep(Duration::from_millis(100));
-
-    // Get a snapshot and create CloudReader
-    let region_id = client.get_region_id(&[]);
-    let engine = cluster.get_kvengine(node_id);
-    let snap_access = engine.get_snap_access(region_id).unwrap();
-    let mut cloud_reader = CloudReader::new(snap_access, false);
-
-    // Test 1: Check that get_newer_from_extra finds the Lock write for ts >
-    // commit_ts
-    let key_raw = Key::from_raw(key);
-    let newer = cloud_reader
-        .get_newer_from_extra_cf(&key_raw, TimeStamp::new(20))
-        .unwrap();
-    assert!(
-        newer.is_none(),
-        "Should not find newer Lock write for ts=20 > commit_ts=15"
-    );
-
-    // Test 2: Check that get_newer_from_extra finds the Lock write for ts <
-    // commit_ts
-    let newer = cloud_reader
-        .get_newer_from_extra_cf(&key_raw, TimeStamp::new(12))
-        .unwrap();
-    assert!(
-        newer.is_some(),
-        "Should find Lock write for ts=12 < commit_ts=15"
-    );
-
-    let (found_commit_ts, write) = newer.unwrap();
-    assert_eq!(found_commit_ts, TimeStamp::new(commit_ts));
-    assert_eq!(write.write_type, WriteType::Lock);
-    assert_eq!(write.start_ts, TimeStamp::new(start_ts));
-
-    // Test 3: Check edge case where ts equals commit_ts
-    let newer = cloud_reader
-        .get_newer_from_extra_cf(&key_raw, TimeStamp::new(15))
-        .unwrap();
-    assert!(
-        newer.is_none(),
-        "Should not find newer Lock write for ts=15 == commit_ts=15"
-    );
-
-    cluster.stop();
 }
 
 #[test]

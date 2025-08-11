@@ -31,7 +31,6 @@ make_static_metric! {
     pub label_enum MvccPrewriteAssertionPerfKind {
         none,
         write_loaded,
-        non_data_version_reload,
         write_not_loaded_reload,
         write_not_loaded_skip
     }
