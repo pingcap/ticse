@@ -631,7 +631,9 @@ impl ReplicationWorker {
     }
 
     fn maybe_update_merged_engine(&mut self) -> Result<()> {
-        if TimeStamp::physical_now() - self.last_update_time.physical() < 3000 {
+        if TimeStamp::physical_now().saturating_sub(self.last_update_time.physical())
+            < self.config.sync_interval.as_millis()
+        {
             return Ok(());
         }
         let new_timestamp = self.update_stores_with_retry(UPDATE_STORES_TIMEOUT)?;

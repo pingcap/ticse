@@ -64,6 +64,9 @@ pub struct ReplicationWorkerConfig {
 
     pub report_region_interval: ReadableDuration,
     pub merged_engine: MergedEngineConfig,
+
+    /// The interval to sync changes from WAL.
+    pub sync_interval: ReadableDuration,
 }
 
 impl Default for ReplicationWorkerConfig {
@@ -77,6 +80,7 @@ impl Default for ReplicationWorkerConfig {
             namespace: "".to_string(),
             report_region_interval: ReadableDuration::secs(60),
             merged_engine: Default::default(),
+            sync_interval: ReadableDuration::secs(3),
         }
     }
 }
