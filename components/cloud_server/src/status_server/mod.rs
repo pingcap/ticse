@@ -831,7 +831,7 @@ impl StatusServer {
         } else if path.starts_with("/kvengine/all") {
             let all_shard_stats = engine.get_all_shard_stats();
             res = serde_json::to_string_pretty(&all_shard_stats);
-        } else if path.starts_with("/kvengine/active_lite") {
+        } else if path.starts_with("/kvengine/active-lite") {
             // get all active shard stats lite.
             let all_active_lite = engine.get_all_active_shard_stats_lite();
             res = serde_json::to_string(&all_active_lite);
@@ -1244,7 +1244,7 @@ impl StatusServer {
     }
 
     // URI: /major_compact?major_compact=xxx[&keyspace_id=xxx[&table_id=xxx]][&
-    // region_id=xxx]
+    // region_id=xxx][&columnar=true]
     // Note: return 404 when no match region is found.
     async fn major_compact(
         req: Request<Body>,
@@ -1272,6 +1272,9 @@ impl StatusServer {
         let region_id = query_pairs.get("region_id");
         let keyspace_id = query_pairs.get("keyspace_id");
         let table_id = query_pairs.get("table_id");
+        let columnar = query_pairs
+            .get("columnar")
+            .map_or(false, |s| bool::from_str(s).unwrap_or(false));
 
         let target_regions = if let Some(region_id) = region_id {
             let region_id = match u64::from_str(region_id) {
@@ -1336,6 +1339,7 @@ impl StatusServer {
                 *region_id,
                 CasualMessage::MajorCompact {
                     major_compact,
+                    columnar,
                     callback,
                 },
             );
@@ -2353,6 +2357,7 @@ impl StatusServer {
                             ));
                         }
 
+                        let path = normalize_path(path.as_ref());
                         match (method, path.as_ref()) {
                             (Method::GET, "/metrics") => {
                                 Self::handle_get_metrics(req, &ctx.cfg_controller)
@@ -2404,14 +2409,14 @@ impl StatusServer {
                             (Method::GET, path) if path.starts_with("/region") => {
                                 Self::dump_region_meta(req, &ctx.router).await
                             }
-                            (Method::GET, path) if path.starts_with("/sync_region_by_id") => {
+                            (Method::GET, path) if path.starts_with("/sync-region-by-id") => {
                                 let resp = Self::handle_sync_region_by_id(req, &ctx.router).await?;
                                 STATUS_REQ_HISTOGRAM_STATIC
                                     .sync_region_by_id
                                     .observe(start.saturating_elapsed().as_secs_f64());
                                 Ok(resp)
                             }
-                            (Method::GET, path) if path.starts_with("/sync_region") => {
+                            (Method::GET, path) if path.starts_with("/sync-region") => {
                                 let resp = Self::handle_sync_region(req, &ctx.router).await?;
                                 STATUS_REQ_HISTOGRAM_STATIC
                                     .sync_region
@@ -2424,9 +2429,9 @@ impl StatusServer {
                             (Method::GET, path) if path.starts_with("/kvengine") => {
                                 let res = if path.starts_with("/kvengine/snapshot/") {
                                     Self::dump_kvengine_snapshot(req, &ctx.kvengine, &ctx.router).await
-                                } else if path.starts_with("/kvengine/columnar_status") {
+                                } else if path.starts_with("/kvengine/columnar-status") {
                                     Self::collect_columnar_status(req, &ctx.kvengine).await
-                                } else if path.starts_with("/kvengine/columnar_index_stats") {
+                                } else if path.starts_with("/kvengine/columnar-index-stats") {
                                     Self::collect_columnar_index_stats(req, &ctx.kvengine).await
                                 } else if path.starts_with("/kvengine/meta/") {
                                     Self::dump_kvengine_meta(req, &ctx.kvengine).await
@@ -2439,7 +2444,7 @@ impl StatusServer {
                                 res
                             }
                             (Method::GET, path) if path.starts_with("/rfengine") => {
-                                if path.starts_with("/rfengine/wal_chunk") {
+                                if path.starts_with("/rfengine/wal-chunk") {
                                     let res = Self::rfengine_wal_chunk(req, &ctx.rfengine).await;
                                     STATUS_REQ_HISTOGRAM_STATIC
                                         .rf_wal_chunk
@@ -2466,14 +2471,14 @@ impl StatusServer {
                             (Method::POST, path) if path.starts_with("/kvengine/compactor") => {
                                 Self::add_remote_compactor(req, &ctx.kvengine.comp_client).await
                             }
-                            (Method::POST, path) if path.starts_with("/ingest_files") => {
+                            (Method::POST, path) if path.starts_with("/ingest-files") => {
                                 let res = Self::ingest_files(req, &ctx.router, &ctx.kvengine).await;
                                 STATUS_REQ_HISTOGRAM_STATIC
                                     .ingest_files
                                     .observe(start.saturating_elapsed().as_secs_f64());
                                 res
                             }
-                            (Method::POST, path) if path.starts_with("/unsafe_recover") => {
+                            (Method::POST, path) if path.starts_with("/unsafe-recover") => {
                                 Self::unsafe_recover(req, &ctx.rfengine, &ctx.kvengine).await
                             }
                             (Method::POST, path) if path.starts_with("/major-compact") => {
@@ -2482,17 +2487,17 @@ impl StatusServer {
                             (Method::POST, path) if path.starts_with("/flush") => {
                                 Self::flush(req, &ctx.router, &ctx.kvengine).await
                             }
-                            (Method::POST, path) if path.starts_with("/schema_file") => {
+                            (Method::POST, path) if path.starts_with("/schema-file") => {
                                 let res = Self::handle_schema_file(req, &ctx.router, &ctx.kvengine).await;
                                 STATUS_REQ_HISTOGRAM_STATIC
                                     .schema_file
                                     .observe(start.saturating_elapsed().as_secs_f64());
                                 res
                             }
-                            (Method::POST, path) if path.starts_with("/clear_columnar") => {
+                            (Method::POST, path) if path.starts_with("/clear-columnar") => {
                                 Self::handle_clear_columnar(req, &ctx.router).await
                             }
-                            (Method::POST, path) if path.starts_with("/build_columnar") => {
+                            (Method::POST, path) if path.starts_with("/build-columnar") => {
                                 Self::handle_build_columnar(req, &ctx.kvengine).await
                             }
                             (Method::GET, path) if path.starts_with("/dfs/") => {
@@ -2883,4 +2888,26 @@ fn tag_from_cs(engine: &kvengine::Engine, cs: &kvenginepb::ChangeSet) -> ShardTa
         engine.get_engine_id(),
         IdVer::new(cs.shard_id, cs.shard_ver),
     )
+}
+
+fn normalize_path(path: &str) -> String {
+    static WHITELIST: [&str; 12] = [
+        "/sync_region_by_id",
+        "/sync_region",
+        "/ingest_files",
+        "/unsafe_recover",
+        "/schema_file",
+        "/clear_columnar",
+        "/build_columnar",
+        "/kvengine/active_lite",
+        "/kvengine/columnar_status",
+        "/kvengine/columnar_index_status",
+        "/major_compact",
+        "/rfengine/wal_chunk",
+    ];
+    if WHITELIST.contains(&path) {
+        path.replace('_', "-")
+    } else {
+        path.to_string()
+    }
 }

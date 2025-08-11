@@ -1153,10 +1153,15 @@ impl EngineCore {
         if self.opts.ignore_columnar_table_load {
             return;
         }
+        let is_major_compaction = cs.get_columnar_compaction().get_is_major_compaction();
         let col_comp = cs.get_columnar_compaction();
         let col_change = col_comp.get_columnar_change();
         let old_data = shard.get_data();
-        let mut new_col_levels = old_data.col_levels.clone();
+        let mut new_col_levels = if is_major_compaction {
+            ColumnarLevels::new()
+        } else {
+            old_data.col_levels.clone()
+        };
         if col_comp.target_level == 2 {
             new_col_levels.l2_snap_version = col_comp.get_snap_version();
         }
@@ -1174,9 +1179,14 @@ impl EngineCore {
         new_col_levels
             .unconverted_l0s
             .retain(|l0| !col_comp.row_l0s.contains(&l0.id()));
-        if old_data.columnar_table_ids.is_empty() {
+        let mut columnar_table_ids = if is_major_compaction {
+            vec![]
+        } else {
+            old_data.columnar_table_ids.clone()
+        };
+        if columnar_table_ids.is_empty() {
             // If the columnar_table_ids is empty, this must be the first columnar major
-            // compaction.
+            // compaction or manual columnar major compaction.
             let new_flushed_l0_tbls: Vec<L0Table> = old_data
                 .l0_tbls
                 .iter()
@@ -1185,7 +1195,6 @@ impl EngineCore {
                 .collect();
             new_col_levels.unconverted_l0s.extend(new_flushed_l0_tbls);
         }
-        let mut columnar_table_ids = old_data.columnar_table_ids.clone();
         let mut clear_schema = false;
         if col_comp.get_snap_version() == 0 {
             new_col_levels.unconverted_l0s.clear();
@@ -1209,7 +1218,11 @@ impl EngineCore {
         if columnar_table_ids.is_empty() {
             new_col_levels.unconverted_l0s.clear();
         }
-        let mut vector_indexes = old_data.vector_indexes.clone();
+        let mut vector_indexes = if is_major_compaction {
+            VectorIndexes::default()
+        } else {
+            old_data.vector_indexes.clone()
+        };
         vector_indexes.retain(|vec_idx| columnar_table_ids.contains(&vec_idx.table_id));
         let old_restore_version = old_data.restore_version;
         let mut builder = ShardDataBuilder::new(old_data);

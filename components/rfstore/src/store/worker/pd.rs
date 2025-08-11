@@ -16,12 +16,7 @@ use engine_traits::{CfNamesExt, MiscExt};
 #[cfg(feature = "failpoints")]
 use fail::fail_point;
 use futures::{compat::Future01CompatExt, FutureExt};
-use kvengine::{
-    context::IaCtx,
-    table::{DataBound, InnerKey},
-    table_id::get_table_id_from_data_bound,
-    GLOBAL_SHARD_END_KEY,
-};
+use kvengine::{context::IaCtx, GLOBAL_SHARD_END_KEY};
 use kvproto::{
     metapb,
     metapb::Region,
@@ -39,7 +34,6 @@ use prometheus::local::LocalHistogram;
 use raft::{eraftpb::ConfChangeType, StateRole};
 use raftstore::store::{util, util::ConfChangeKind, ReadStats, TxnExt, WriteStats};
 use tikv_util::{
-    codec::bytes::decode_bytes,
     debug, error, info,
     store::{find_peer, QueryStats},
     time::UnixSecs,
@@ -640,24 +634,11 @@ impl PdRunner {
                 .get(&store_id)
                 .map_or(false, |is_tiflash| *is_tiflash)
         });
-        let columnar_one_table = if let (Ok(lower_bound), Ok(upper_bound)) = (
-            decode_bytes(&mut region.get_start_key(), false),
-            decode_bytes(&mut region.get_end_key(), false),
-        ) {
-            let data_bound = DataBound::new(
-                InnerKey::from_outer_key(&lower_bound),
-                InnerKey::from_outer_end_key(&upper_bound),
-                false,
-            );
-            let (min_table_id, max_table_id) = get_table_id_from_data_bound(data_bound);
-            min_table_id == max_table_id && region_stat.approximate_columnar_size > 0
-        } else {
-            false
-        };
+
         // If there has tiflash replicas, use the kv size as the columnar kv size.
-        let columnar_kv_size = if has_tiflash_replicas || columnar_one_table {
+        let columnar_kv_size = if has_tiflash_replicas {
             Some(region_stat.approximate_kv_size)
-        // TODO: uncomment this when we have columnar kv size freshed.
+        // TODO: uncomment after columnar kv size freshed.
         // } else if region_stat.approximate_columnar_kv_size > 0 {
         //     Some(region_stat.approximate_columnar_kv_size)
         } else if region_stat.approximate_columnar_size > 0 {

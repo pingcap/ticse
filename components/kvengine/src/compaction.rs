@@ -4269,6 +4269,7 @@ async fn columnar_major_compact(
     let mut ret = pb::ColumnarCompaction::new();
     ret.set_snap_version(major_compaction.snap_version);
     ret.set_target_level(major_compaction.target_level);
+    ret.set_is_major_compaction(true);
     // Clear all columnar tables.
     if major_compaction.snap_version == 0 {
         let columnar_changes = ret.mut_columnar_change();
