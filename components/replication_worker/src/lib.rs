@@ -148,9 +148,9 @@ pub enum CdcMsg {
         cdc_addr: String,
         cb: Box<dyn FnOnce(Result<()>) + Send>,
     },
-    AddKeyspaceResult {
+    LoadKeyspaceShards {
         keyspace_id: u32,
-        result: Result<Box<dyn KeyspaceService>>,
+        task_service: Box<dyn KeyspaceService>,
         cb: Box<dyn FnOnce(Result<()>) + Send>,
     },
     NewTask {
