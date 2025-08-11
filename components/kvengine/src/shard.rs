@@ -1049,6 +1049,7 @@ impl Shard {
                 Some(CompactionPriority::ColumnarMajor {
                     table_ids_to_add: data.columnar_table_ids.clone(),
                     table_ids_to_clear: vec![],
+                    is_manual_major_compaction: true,
                 })
             };
             return;
@@ -1253,6 +1254,7 @@ impl Shard {
             return Some(CompactionPriority::ColumnarMajor {
                 table_ids_to_add,
                 table_ids_to_clear,
+                is_manual_major_compaction: false,
             });
         }
 

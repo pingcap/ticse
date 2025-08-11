@@ -459,6 +459,7 @@ pub struct ColumnarMajorCompaction {
     columnar_config: ColumnarTableBuildOptions,
     snap_version: u64,
     target_level: u32, // target level for columnar tables create
+    is_manual_major_compaction: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -624,10 +625,12 @@ impl Engine {
             Some(CompactionPriority::ColumnarMajor {
                 table_ids_to_add,
                 table_ids_to_clear,
+                is_manual_major_compaction,
             }) => {
                 self.trigger_columnar_major_compaction(
                     &shard,
                     (table_ids_to_add, table_ids_to_clear),
+                    is_manual_major_compaction,
                 )
                 .await
             }
@@ -1629,6 +1632,7 @@ impl Engine {
             snap_version: 0,
             columnar_config: self.opts.columnar_build_options,
             target_level: 2, // Set target level to 2 for clear columnar to reset l2_snap_version.
+            is_manual_major_compaction: false,
         };
         req.input_size = 1; // To help for detect that all `input_size` are set.
         req.compaction_tp = CompactionType::ColumnarMajor(columnar_major_compaction);
@@ -1685,6 +1689,7 @@ impl Engine {
         &self,
         shard: &Shard,
         table_ids: (Vec<i64>, Vec<i64>),
+        is_manual_major_compaction: bool,
     ) -> Option<Result<pb::ChangeSet>> {
         info!(
             "{} trigger_columnar_major_compaction, table_ids_to_add: {:?}, table_ids_to_clear: {:?}",
@@ -1812,6 +1817,7 @@ impl Engine {
             columnar_config,
             snap_version,
             target_level,
+            is_manual_major_compaction,
         };
         req.input_size = total_size;
         req.compaction_tp = CompactionType::ColumnarMajor(major_compaction);
@@ -2083,6 +2089,7 @@ pub(crate) enum CompactionPriority {
     ColumnarMajor {
         table_ids_to_add: Vec<i64>,
         table_ids_to_clear: Vec<i64>,
+        is_manual_major_compaction: bool,
     },
     ColumnarClear,
     UpdateVectorIndex {
@@ -4269,7 +4276,7 @@ async fn columnar_major_compact(
     let mut ret = pb::ColumnarCompaction::new();
     ret.set_snap_version(major_compaction.snap_version);
     ret.set_target_level(major_compaction.target_level);
-    ret.set_is_major_compaction(true);
+    ret.set_is_manual_major_compaction(major_compaction.is_manual_major_compaction);
     // Clear all columnar tables.
     if major_compaction.snap_version == 0 {
         let columnar_changes = ret.mut_columnar_change();

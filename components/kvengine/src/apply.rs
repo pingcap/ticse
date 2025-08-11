@@ -1153,11 +1153,13 @@ impl EngineCore {
         if self.opts.ignore_columnar_table_load {
             return;
         }
-        let is_major_compaction = cs.get_columnar_compaction().get_is_major_compaction();
+        let is_manual_major_compaction = cs
+            .get_columnar_compaction()
+            .get_is_manual_major_compaction();
         let col_comp = cs.get_columnar_compaction();
         let col_change = col_comp.get_columnar_change();
         let old_data = shard.get_data();
-        let mut new_col_levels = if is_major_compaction {
+        let mut new_col_levels = if is_manual_major_compaction {
             ColumnarLevels::new()
         } else {
             old_data.col_levels.clone()
@@ -1179,7 +1181,7 @@ impl EngineCore {
         new_col_levels
             .unconverted_l0s
             .retain(|l0| !col_comp.row_l0s.contains(&l0.id()));
-        let mut columnar_table_ids = if is_major_compaction {
+        let mut columnar_table_ids = if is_manual_major_compaction {
             vec![]
         } else {
             old_data.columnar_table_ids.clone()
@@ -1218,7 +1220,7 @@ impl EngineCore {
         if columnar_table_ids.is_empty() {
             new_col_levels.unconverted_l0s.clear();
         }
-        let mut vector_indexes = if is_major_compaction {
+        let mut vector_indexes = if is_manual_major_compaction {
             VectorIndexes::default()
         } else {
             old_data.vector_indexes.clone()

@@ -801,10 +801,9 @@ impl StatusServer {
     }
 
     async fn dump_kvengine_stats(
-        req: Request<Body>,
+        path: &str,
         engine: &kvengine::Engine,
     ) -> hyper::Result<Response<Body>> {
-        let path = req.uri().path();
         let last = get_last_path_segment(path);
         let res;
         if let Ok(id) = u64::from_str(last) {
@@ -2436,7 +2435,7 @@ impl StatusServer {
                                 } else if path.starts_with("/kvengine/meta/") {
                                     Self::dump_kvengine_meta(req, &ctx.kvengine).await
                                 } else {
-                                    Self::dump_kvengine_stats(req, &ctx.kvengine).await
+                                    Self::dump_kvengine_stats( path, &ctx.kvengine).await
                                 };
                                 STATUS_REQ_HISTOGRAM_STATIC
                                     .kvengine
