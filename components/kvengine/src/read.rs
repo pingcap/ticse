@@ -1403,16 +1403,11 @@ impl SnapAccessCore {
     }
 
     pub fn new_schema_from_columns(&self, table_id: i64, columns: &[ColumnInfo]) -> Option<Schema> {
-        info!(
-            "new_schema_from_columns: table_id: {}, read_columnar: {}, columnar_table_ids: {:?}",
-            table_id, self.read_columnar, self.data.columnar_table_ids
-        );
         if !self.read_columnar || !self.data.columnar_table_ids.contains(&table_id) {
             return None;
         }
         let schema_file = self.data.schema_file.as_ref()?;
         let table_schema = schema_file.get_table(table_id)?;
-        info!("table_schema: {:?}", table_schema);
         if !table_schema.with_columnar() {
             return None;
         }

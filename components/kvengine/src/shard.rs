@@ -55,6 +55,16 @@ pub(crate) enum MajorCompactionType {
     EnableColumnar,
 }
 
+impl From<&[u8]> for MajorCompactionType {
+    fn from(s: &[u8]) -> Self {
+        match s {
+            MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR => MajorCompactionType::EnableColumnar,
+            MANUAL_MAJOR_COMPACTION_ENABLE => MajorCompactionType::Enable,
+            _ => MajorCompactionType::Disable,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ShardPendingOperations {
     pub(crate) del_prefixes: Arc<DeletePrefixes>,
@@ -277,11 +287,7 @@ impl Shard {
             }
             if let Some(val) = get_shard_property(MANUAL_MAJOR_COMPACTION, props) {
                 if !val.is_empty() {
-                    pending_ops.manual_major_compaction = if val == MANUAL_MAJOR_COMPACTION_ENABLE {
-                        MajorCompactionType::Enable
-                    } else {
-                        MajorCompactionType::EnableColumnar
-                    };
+                    pending_ops.manual_major_compaction = MajorCompactionType::from(val.as_slice());
                 }
             }
             if let Some(val) = get_shard_property(STORAGE_CLASS_KEY, props) {
@@ -704,16 +710,8 @@ impl Shard {
 
     pub(crate) fn set_manual_major_compaction(&self, val: &[u8]) -> bool {
         let mut pending_ops = self.pending_ops.write().unwrap();
-        if !val.is_empty() {
-            pending_ops.manual_major_compaction = if val == MANUAL_MAJOR_COMPACTION_ENABLE {
-                MajorCompactionType::Enable
-            } else {
-                MajorCompactionType::EnableColumnar
-            };
-            return true;
-        }
-        pending_ops.manual_major_compaction = MajorCompactionType::Disable;
-        false
+        pending_ops.manual_major_compaction = MajorCompactionType::from(val);
+        !val.is_empty()
     }
 
     /// Get suggest key for region split.
@@ -824,13 +822,7 @@ impl Shard {
                     self.properties.remove(MANUAL_MAJOR_COMPACTION);
                 }
                 let mut pending_ops = self.pending_ops.write().unwrap();
-                pending_ops.manual_major_compaction = if val.is_empty() {
-                    MajorCompactionType::Disable
-                } else if val == MANUAL_MAJOR_COMPACTION_ENABLE {
-                    MajorCompactionType::Enable
-                } else {
-                    MajorCompactionType::EnableColumnar
-                };
+                pending_ops.manual_major_compaction = MajorCompactionType::from(val);
             }
             STORAGE_CLASS_KEY => {
                 let mut pending_ops = self.pending_ops.write().unwrap();
@@ -1018,7 +1010,11 @@ impl Shard {
     }
 
     fn ready_to_manual_major_compaction(comp: MajorCompactionType, shard_data: &ShardData) -> bool {
-        comp != MajorCompactionType::Disable && !shard_data.has_unconverted_l0s()
+        match comp {
+            MajorCompactionType::Disable => false,
+            MajorCompactionType::Enable => !shard_data.has_unconverted_l0s(),
+            MajorCompactionType::EnableColumnar => !shard_data.columnar_table_ids.is_empty(),
+        }
     }
 
     fn refresh_compaction_priority(&self) {
@@ -1049,7 +1045,7 @@ impl Shard {
                 Some(CompactionPriority::ColumnarMajor {
                     table_ids_to_add: data.columnar_table_ids.clone(),
                     table_ids_to_clear: vec![],
-                    is_manual_major_compaction: true,
+                    is_manual: true,
                 })
             };
             return;
@@ -1254,7 +1250,7 @@ impl Shard {
             return Some(CompactionPriority::ColumnarMajor {
                 table_ids_to_add,
                 table_ids_to_clear,
-                is_manual_major_compaction: false,
+                is_manual: false,
             });
         }
 

@@ -376,7 +376,7 @@ fn test_columnar_major_compaction() {
     *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::ColumnarMajor {
         table_ids_to_add: vec![table_id],
         table_ids_to_clear: vec![],
-        is_manual_major_compaction: false,
+        is_manual: false,
     });
     engine.trigger_compact(id_ver);
     info!("trigger columnar major compaction {}", shard.tag());
@@ -571,7 +571,7 @@ fn test_columnar_major_compaction_multiple_tables() {
     *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::ColumnarMajor {
         table_ids_to_add: schema_file.export_backend_table_ids(),
         table_ids_to_clear: vec![],
-        is_manual_major_compaction: false,
+        is_manual: false,
     });
     engine.trigger_compact(id_ver);
     info!("trigger columnar major compaction {}", shard.tag());
@@ -660,7 +660,7 @@ fn test_columnar_major_compaction_multiple_tables() {
     *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::ColumnarMajor {
         table_ids_to_add: vec![4, 5],
         table_ids_to_clear: vec![3],
-        is_manual_major_compaction: false,
+        is_manual: false,
     });
     engine.trigger_compact(id_ver);
     info!("trigger columnar major compaction {}", shard.tag());
