@@ -897,6 +897,10 @@ impl Shard {
         self.write_sequence.load(Ordering::Acquire)
     }
 
+    pub fn update_write_sequence_on_recover(&self, seq: u64) {
+        self.write_sequence.store(seq, Ordering::Release);
+    }
+
     pub fn get_snap_version(&self) -> u64 {
         self.snap_version.load(Ordering::Acquire)
     }

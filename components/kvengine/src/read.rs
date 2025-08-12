@@ -1776,7 +1776,7 @@ impl SnapAccessCore {
         }
         tables
     }
-  
+
     pub fn get_columnar_table_ids(&self) -> Vec<i64> {
         self.data.columnar_table_ids.clone()
     }
