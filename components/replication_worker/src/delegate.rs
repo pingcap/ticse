@@ -12,7 +12,7 @@ use txn_types::TimeStamp;
 
 use crate::{error::Result, util::build_request_range};
 
-/// information about a ChangeDataRequest.
+/// Information about a ChangeDataRequest.
 pub(crate) struct RequestInfo {
     pub(crate) conn_id: ConnId,
     pub(crate) region_version: u64,
@@ -189,24 +189,21 @@ impl RegionDelegate {
                 .get_sink()
                 .unbounded_send(CdcEvent::Event(event.clone()), true)
             {
-                warn!("failed to send error event"; "keyspace" => self.keyspace_id, "region" => self.region_id,
-                    "conn" => ?req_info.conn_id, "request" => request_id, "err" => ?err);
+                warn!("{} failed to send error event", self.region_id;
+                    "keyspace" => self.keyspace_id,
+                    "conn" => ?req_info.conn_id,
+                    "request" => request_id,
+                    "err" => ?err);
             }
         }
     }
 
     pub(crate) fn handle_scan_locks(&mut self, locks: Vec<(Vec<u8>, TimeStamp)>) {
         let pending_resolver = self.resolver.take().unwrap_or_else(|| {
-            panic!(
-                "handle_scan_locks: resolver is None, region_id: {}",
-                self.region_id
-            );
+            panic!("{} handle_scan_locks: resolver is None", self.region_id);
         });
         if !pending_resolver.is_pending() {
-            panic!(
-                "handle_scan_locks: resolver not pending, region_id: {}",
-                self.region_id
-            );
+            panic!("{} handle_scan_locks: resolver not pending", self.region_id);
         }
         let resolver = pending_resolver.to_resolver(self.region_id, locks);
         self.resolver = Some(resolver);

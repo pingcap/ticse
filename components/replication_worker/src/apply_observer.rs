@@ -194,7 +194,8 @@ impl EventBuilder {
             return;
         }
         let lock = Lock::parse(entry.value(buf)).unwrap();
-
+        self.tracked_locks
+            .push((entry.key(buf).to_vec(), lock.ts.into_inner()));
         info!("{} add_lock", self.snap_access.get_tag();
             "key" => LogValue::key(entry_key),
             "version" => entry.version,
@@ -203,8 +204,6 @@ impl EventBuilder {
             "log_index" => self.index,
         );
 
-        self.tracked_locks
-            .push((entry.key(buf).to_vec(), lock.ts.into_inner()));
         let mut event_row = cdcpb::EventRow::default();
         event_row.set_key(entry_key.to_vec());
         event_row.set_start_ts(lock.ts.into_inner());

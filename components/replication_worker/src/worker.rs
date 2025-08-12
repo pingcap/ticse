@@ -25,7 +25,7 @@ use kvproto::{
         create_change_data, ChangeDataRequest, Event, EventLogType, EventRow, EventRowOpType,
         ResolvedTs,
     },
-    errorpb, metapb,
+    metapb,
     pdpb::StoreStats,
     raft_cmdpb::AdminRequest,
     tikvpb::create_tikv,
@@ -468,7 +468,7 @@ impl ReplicationWorker {
         let region_id = event.get_region_id();
         let Some(delegate) = self.region_delegates.get_mut(&region_id) else {
             warn!(
-                "{} handle_register_result: region request not found",
+                "{} handle_register_result: region delegate not found",
                 region_id
             );
             return Ok(());
@@ -504,7 +504,7 @@ impl ReplicationWorker {
     ) -> Result<()> {
         let Some(delegate) = self.region_delegates.get_mut(&region_id) else {
             warn!(
-                "{} handle_scan_locks_result: region request not found",
+                "{} handle_scan_locks_result: region delegate not found",
                 region_id
             );
             return Ok(());
@@ -518,12 +518,10 @@ impl ReplicationWorker {
                 error!("{} handle_scan_locks_result: scan locks error", region_id; "err" => ?err);
                 delegate.resolver = None;
 
-                let server_is_busy = errorpb::ServerIsBusy {
-                    reason: format!("scan locks failed: {:?}", err),
-                    ..Default::default()
-                };
                 let mut cdc_err = cdcpb::Error::default();
-                cdc_err.set_server_is_busy(server_is_busy);
+                cdc_err
+                    .mut_server_is_busy()
+                    .set_reason(format!("scan locks failed: {:?}", err));
                 delegate.broadcast_error(cdc_err, &self.conns);
             }
         }
@@ -599,6 +597,7 @@ impl ReplicationWorker {
     }
 
     fn send_resolved_ts(&mut self) -> Result<()> {
+        info!("send_resolved_ts"; "last_update_time" => self.last_update_time);
         for (&region_id, delegate) in &mut self.region_delegates {
             let Some(ts) = delegate
                 .resolver
@@ -607,7 +606,7 @@ impl ReplicationWorker {
             else {
                 continue;
             };
-            info!("{} resolve ts: {}", region_id, ts; "last_update_time" => self.last_update_time);
+            info!("{} resolved ts: {}", region_id, ts);
             for (&request_id, req_info) in delegate.requests.iter_mut() {
                 if req_info.resolved_ts != ts && req_info.initialized {
                     let mut resolved_ts = ResolvedTs::default();
@@ -1023,10 +1022,15 @@ impl ReplicationWorker {
                         let entries_to_send = event_to_send.mut_entries().mut_entries();
                         for entry in event.get_entries().get_entries() {
                             if req_info.in_range(entry.get_key()) {
-                                info!("send event"; "key" => LogValue::key(entry.get_key()), "commit_ts" => entry.get_commit_ts(),
-                                    "region" => region_id, "request" => request_id,
-                                    "r_type" => ?entry.r_type, "op_type" => ?entry.op_type);
                                 entries_to_send.push(entry.clone());
+
+                                info!("send event";
+                                    "key" => LogValue::key(entry.get_key()),
+                                    "commit_ts" => entry.get_commit_ts(),
+                                    "region" => region_id,
+                                    "request" => request_id,
+                                    "r_type" => ?entry.r_type,
+                                    "op_type" => ?entry.op_type);
                             }
                         }
                     }
@@ -1301,7 +1305,7 @@ impl ScanLocksHandler {
             .sender
             .send(CdcMsg::ScanLocksResult { region_id, locks })
         {
-            warn!("{} failed to send scan locks result", region_id; "err" => ?e);
+            warn!("{} failed to send scan locks result", self.snap_access.get_tag(); "err" => ?e);
         }
     }
 
