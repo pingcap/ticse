@@ -323,12 +323,12 @@ impl ReplicationWorker {
             CdcMsg::GetKeyspaces { cb } => {
                 cb(self.keyspaces.keys().cloned().collect());
             }
-            CdcMsg::AddKeyspaceResult {
+            CdcMsg::LoadKeyspaceShards {
                 keyspace_id,
-                result,
+                task_service,
                 cb,
             } => {
-                let res = self.handle_add_keyspace_result(keyspace_id, result);
+                let res = self.handle_load_keyspace_shards(keyspace_id, task_service);
                 cb(res);
             }
             CdcMsg::RemoveKeyspace { keyspace_id, cb } => {
@@ -913,9 +913,6 @@ impl ReplicationWorker {
             ))
         };
         let scheduler = self.scheduler();
-        let merged_engine_ctx = self.merged_engine.ctx.clone();
-        let kv = self.merged_engine.kv.clone();
-        let recover_handler = self.merged_engine.recover_handler.clone();
         let http_client = self.http_client.clone();
         tokio::spawn(async move {
             let res = task_service.start().await;
@@ -929,31 +926,31 @@ impl ReplicationWorker {
                 cb(Err(Error::OtherError("cdc_status failed".into())));
                 return;
             }
-            // When new keyspace added, loading shards takes long time, we need a dedicated
-            // thread to do it.
-            std::thread::spawn(move || {
-                let mut states = HashMap::default();
-                states.insert(keyspace_id, Bytes::new());
-                let res =
-                    MergedEngine::load_shards(&merged_engine_ctx, &kv, recover_handler, &states)
-                        .map_err(|e| Error::from(e));
-                scheduler.schedule(CdcMsg::AddKeyspaceResult {
-                    keyspace_id,
-                    result: res.map(|_| task_service),
-                    cb,
-                });
+
+            scheduler.schedule(CdcMsg::LoadKeyspaceShards {
+                keyspace_id,
+                task_service,
+                cb,
             });
         });
     }
 
-    fn handle_add_keyspace_result(
+    fn handle_load_keyspace_shards(
         &mut self,
         keyspace_id: u32,
-        result: Result<Box<dyn KeyspaceService>>,
+        task_service: Box<dyn KeyspaceService>,
     ) -> Result<()> {
-        let svc = result?;
-        let states = svc.get_states().marshal();
-        let rep_pd_cli = svc.get_pd_client();
+        let mut states = HashMap::default();
+        states.insert(keyspace_id, Bytes::new());
+        MergedEngine::load_shards(
+            &self.merged_engine.ctx,
+            &self.merged_engine.kv,
+            self.merged_engine.recover_handler.clone(),
+            &states,
+        )?;
+
+        let states = task_service.get_states().marshal();
+        let rep_pd_cli = task_service.get_pd_client();
         let raft = self.merged_engine.get_raft();
         let kv = self.merged_engine.get_kv();
         let interval = self.config.report_region_interval.0;
@@ -967,7 +964,7 @@ impl ReplicationWorker {
             )
             .await
         });
-        self.keyspaces.insert(keyspace_id, svc);
+        self.keyspaces.insert(keyspace_id, task_service);
         self.merged_engine
             .set_keyspace_states(keyspace_id, states)?;
         Ok(())
