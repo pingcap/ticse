@@ -1045,6 +1045,9 @@ impl ShardMeta {
                 self.unconverted_l0s.clear();
             }
         }
+        if is_manual_major_compaction {
+            self.del_property(MANUAL_MAJOR_COMPACTION);
+        }
     }
 
     pub fn apply_update_vector_index(&mut self, update_vec_idx: &pb::UpdateVectorIndex) {

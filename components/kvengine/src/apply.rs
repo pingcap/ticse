@@ -1235,6 +1235,9 @@ impl EngineCore {
         builder.set_columnar_table_ids(columnar_table_ids);
         builder.set_vector_indexes(vector_indexes);
         shard.set_data(builder.build());
+        if is_manual_major_compaction {
+            shard.set_property(MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE);
+        }
     }
 
     fn apply_update_vector_index(&self, shard: &Shard, cs: &ChangeSet) {

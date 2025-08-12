@@ -1013,7 +1013,11 @@ impl Shard {
         match comp {
             MajorCompactionType::Disable => false,
             MajorCompactionType::Enable => !shard_data.has_unconverted_l0s(),
-            MajorCompactionType::EnableColumnar => !shard_data.columnar_table_ids.is_empty(),
+            MajorCompactionType::EnableColumnar => shard_data
+                .schema_file
+                .as_ref()
+                .map(|f| !f.tables_with_columnar().is_empty())
+                .unwrap_or(false),
         }
     }
 
@@ -1042,8 +1046,13 @@ impl Shard {
                     is_manual: true,
                 })
             } else {
+                let table_ids_to_add = data
+                    .schema_file
+                    .as_ref()
+                    .map(|f| f.tables_with_columnar())
+                    .unwrap_or_default();
                 Some(CompactionPriority::ColumnarMajor {
-                    table_ids_to_add: data.columnar_table_ids.clone(),
+                    table_ids_to_add,
                     table_ids_to_clear: vec![],
                     is_manual: true,
                 })

@@ -273,8 +273,10 @@ pub(crate) async fn run_columnar_workload(
 
     let pd_client_copy = pd_client.clone();
     handles.push(tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(30)).await;
-        trigger_manual_columnar_major_compaction(pd_client_copy, keyspace_id).await;
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            trigger_manual_columnar_major_compaction(pd_client_copy.clone(), keyspace_id).await;
+        }
     }));
 
     join_all(handles).await;
