@@ -7848,7 +7848,6 @@ dependencies = [
  "collections",
  "encryption",
  "grpcio",
- "hex 0.4.3",
  "http",
  "hyper",
  "hyper-rustls 0.24.2",

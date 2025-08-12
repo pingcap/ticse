@@ -26,7 +26,7 @@ use rustls::{
     SignatureScheme,
 };
 use rustls_pemfile::Item;
-use tikv_util::{box_err, debug, error, time::Instant, warn, Either};
+use tikv_util::{box_err, debug, error, time::Instant, Either};
 
 use crate::{metrics::HYPER_RELOAD_CERT_COUNTER, SecurityConfig, SecurityManager};
 
@@ -177,11 +177,6 @@ impl ReloadWhenChanged {
                 HYPER_RELOAD_CERT_COUNTER
                     .with_label_values(&["success", &format!("{:?}", cert_type)])
                     .inc();
-                warn!(
-                    "load {:?} certificate: {}",
-                    cert_type,
-                    hex::encode(&latest.key.cert[0]),
-                );
                 latest.key.clone()
             }
             Err(e) => {

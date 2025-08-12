@@ -15,7 +15,6 @@ cloud_encryption = { workspace = true }
 collections = { workspace = true }
 encryption = { workspace = true }
 grpcio = { workspace = true }
-hex = "0.4"
 http = "0.2.8"
 hyper = { version = "0.14", features = ["full"] }
 hyper-rustls = "0.24.1"
