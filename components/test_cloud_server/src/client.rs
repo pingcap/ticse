@@ -250,6 +250,7 @@ pub struct MutateOptions {
     pub commit_action: CommitAction,
     pub write_method: TxnWriteMethod,
     pub gen_index: Option<GenIndexFn>,
+    pub no_verify: bool,
 }
 
 impl Default for MutateOptions {
@@ -259,6 +260,7 @@ impl Default for MutateOptions {
             commit_action: CommitAction::SyncCommit,
             write_method: TxnWriteMethod::Normal,
             gen_index: None,
+            no_verify: false,
         }
     }
 }
@@ -485,10 +487,11 @@ impl ClusterClient {
 
         let first = mutations.first().unwrap().clone();
         let no_commit = matches!(options.commit_action, CommitAction::NoCommit);
+        let no_verify = options.no_verify;
         let put_time = Instant::now();
         let commit_ts = self.prewrite_and_commit(mutations, options, PrewriteExt::default())?;
 
-        if !no_commit {
+        if !no_commit && !no_verify {
             self.verify_key_value(
                 first.get_key(),
                 Some(first.get_value()),
@@ -515,6 +518,8 @@ impl ClusterClient {
         ))?;
         let mut txn = self.begin_transaction(Some(start_ts));
         let secondaries = txn.async_commit.then(|| txn_muts.secondaries());
+
+        fail::fail_point!("client::before_kv_prewrite");
 
         self.kv_prewrite_ext(
             txn_muts.primary(),
@@ -707,7 +712,10 @@ impl ClusterClient {
                     txn.async_commit = false;
                     txn.min_commit_ts = 0.into();
                 } else {
+                    let prev_min_commit_ts = txn.min_commit_ts;
                     txn.min_commit_ts = txn.min_commit_ts.max(resp.min_commit_ts.into());
+                    debug!("{} async commit resp", tag; "resp" => ?resp, "start_ts" => txn.start_ts,
+                        "min_commit_ts" => txn.min_commit_ts, "prev_min_commit_ts" => prev_min_commit_ts);
                 }
             }
             return Ok(());
@@ -819,6 +827,7 @@ impl ClusterClient {
             }
             CommitAction::NoCommit => Ok(0.into()),
             CommitAction::AsyncCommit(delay) => {
+                assert!(self.async_commit);
                 let mut client = self.clone();
                 thread::spawn(move || {
                     thread::sleep(delay);

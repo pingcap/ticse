@@ -746,6 +746,8 @@ impl<K: PrewriteKind> Prewriter<K> {
             result.response_policy = ResponsePolicy::OnCommitted
         }
 
+        fail::fail_point!("txn::prewrite_process_write_finish");
+
         result
     }
 }

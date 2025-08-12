@@ -79,6 +79,7 @@ pub struct MvccTxn {
     // Used to indicate that the `backup_ts` has been checked (with `commit_ts`).
     pub(crate) backup_ts_checked: bool,
     // Used to indicate whether it is an async commit transaction. `None` if not set.
+    // Currently, it's only used for check `commit_ts` with `backup_ts`.
     pub(crate) use_async_commit: Option<bool>,
 }
 
