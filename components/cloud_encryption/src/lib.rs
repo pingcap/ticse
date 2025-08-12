@@ -648,7 +648,7 @@ impl EncryptionKeyManager {
         }
 
         let bt = short_backtrace();
-        info!("[CMEK] cache miss for keyspace {}, {}", m.keyspace_id, bt);
+        // info!("[CMEK] cache miss for keyspace {}, {}", m.keyspace_id, bt);
         let cmek = CmekInfo {
             key_id: master_key.cmek_id.clone(),
             vendor: master_key.vendor.clone(),

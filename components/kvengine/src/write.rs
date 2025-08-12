@@ -281,7 +281,9 @@ impl Engine {
                     mem_tbl = data.get_writable_mem_table();
                 }
                 _ => {
+                    let kkk = k.clone();
                     shard.properties.set(k.as_str(), v.chunk());
+                    info!("Engine::write updated shard property {}", kkk.as_str());
                 }
             }
 

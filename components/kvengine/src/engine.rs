@@ -535,6 +535,21 @@ impl EngineCore {
         None
     }
 
+    pub fn get_shard_encryption_file_id(&self, id: u64) -> String {
+        if let Some(shard) = self.get_shard(id) {
+            let mut m = kvenginepb::EncryptionMeta::default();
+            if let Some(bytes) = shard.get_property(ENCRYPTION_KEY) {
+                m.merge_from_bytes(&bytes).unwrap();
+            }
+            return format!(
+                "encryption file id: {}, id_ver: {:?}",
+                m.get_current().get_file_id(),
+                shard.id_ver()
+            );
+        }
+        "".to_owned()
+    }
+
     /// Iterate over shards.
     pub fn shards(&self) -> impl Iterator<Item = Arc<Shard>> + '_ {
         let ids = self.get_all_shard_id_vers();

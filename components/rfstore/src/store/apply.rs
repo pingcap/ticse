@@ -1407,6 +1407,14 @@ impl Applier {
     fn apply_prepared_change_set(&mut self, ctx: &mut ApplyContext) {
         let mut exec_results = VecDeque::<ExecResult>::new();
         while let Some(cs) = self.take_prepared_change_set() {
+            if let Some(ek) = &self.encryption_key {
+                info!(
+                    "[ROTATION] start of apply_prepared_change_set, region {}, applier encryption key id {}",
+                    cs.shard_id,
+                    ek.get_key_id()
+                );
+            }
+
             let seq = cs.sequence;
             let label = change_set_label(&cs.change_set);
             let cs_pb = cs.change_set.clone();
@@ -1439,6 +1447,14 @@ impl Applier {
         }
         if !exec_results.is_empty() {
             ctx.finish_for(self, exec_results);
+        }
+
+        if let Some(ek) = &self.encryption_key {
+            info!(
+                "[ROTATION] end of apply_prepared_change_set, region {}, applier encryption key id {}",
+                self.region_id(),
+                ek.get_key_id()
+            );
         }
     }
 
@@ -1572,6 +1588,12 @@ impl Applier {
                                                     * need to be reloaded. */
         shard_use_ia: bool, // The shard_use_ia means shard's storage class is IA.
     ) {
+        let id = cs.shard_id;
+        info!(
+            "[ROTATION] Applier::handle_prepare_change_set, region {}, encryption file {}",
+            id,
+            ctx.engine.get_shard_encryption_file_id(id)
+        );
         if cs.has_ingest_files() {
             self.paused_apply_queue
                 .pause(cs.sequence, &format!("{} ingest", self.tag()));

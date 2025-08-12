@@ -11,6 +11,7 @@ use std::{
 use bytes::Buf;
 use cloud_encryption::{EncryptionKey, EncryptionKeyManager};
 use kvenginepb as pb;
+use protobuf::Message;
 use schema::schema::StorageClass;
 
 use crate::{
@@ -297,10 +298,15 @@ impl EngineCore {
             return Err(Error::ShardNotFound);
         }
         let shard = shard.unwrap();
+
+        let mut m = kvenginepb::EncryptionMeta::default();
+        m.merge_from_bytes(&shard.get_property(ENCRYPTION_KEY).unwrap())
+            .unwrap();
         info!(
-            "{} kvengine apply change set sequence: {}",
+            "{} before kvengine apply change set sequence: {}, encryption property file id: {:#?}",
             shard.tag(),
-            cs.sequence
+            cs.sequence,
+            m.get_current().get_file_id(),
         );
         if shard.ver != cs.shard_ver {
             warn!(

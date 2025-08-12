@@ -39,7 +39,8 @@ use hyper::{
 use kvengine::{
     dfs::{DFSConfig, FileType},
     util::new_table_create_pb,
-    IdVer, Shard, ShardStats, ShardTag, GLOBAL_SHARD_END_KEY, WRITE_CF, WRITE_CF_BOTTOM_LEVEL,
+    IdVer, Shard, ShardStats, ShardTag, ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, WRITE_CF,
+    WRITE_CF_BOTTOM_LEVEL,
 };
 use kvproto::{coprocessor::DelegateResponse, raft_serverpb::StoreIdent};
 use online_config::OnlineConfig;
@@ -873,6 +874,89 @@ impl StatusServer {
     ) -> hyper::Result<Response<Body>> {
         let cs = Self::get_change_set_request(req).await?;
         Self::handle_ingest_request(cs, router, engine).await
+    }
+
+    async fn encryption_rotate(
+        req: Request<Body>,
+        router: RaftRouter,
+        engine: kvengine::Engine,
+    ) -> hyper::Result<Response<Body>> {
+        let query = req.uri().query().unwrap_or("");
+        let params: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes())
+            .into_owned()
+            .collect();
+        let region_id = params.get("region_id").and_then(|v| v.parse::<u64>().ok());
+        let encryption_file_id = params
+            .get("encryption_file_id")
+            .and_then(|v| v.parse::<u64>().ok());
+
+        if region_id.is_none() || encryption_file_id.is_none() {
+            let mut err = kvproto::errorpb::Error::default();
+            err.set_message("missing required parameter".to_string());
+            return Ok(Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(Body::from(err.write_to_bytes().unwrap()))
+                .unwrap());
+        }
+        let region_id = region_id.unwrap();
+        let encryption_file_id = encryption_file_id.unwrap();
+
+        let mut opts = kvengine::dfs::Options::default();
+        opts.file_type = kvengine::dfs::FileType::EncryptionDict;
+        // Check s3 file exist
+        let encryption_meta_bytes = match engine.core.fs.read_file(encryption_file_id, opts).await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let mut err = kvproto::errorpb::Error::default();
+                err.set_message(format!("failed to read encryption file from s3: {}", e));
+                return Ok(Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Body::from(err.write_to_bytes().unwrap()))
+                    .unwrap());
+            }
+        };
+
+        let mut m = kvenginepb::EncryptionMeta::default();
+        m.merge_from_bytes(&encryption_meta_bytes).unwrap();
+
+        let shard = engine.get_shard(region_id).unwrap();
+        let mut cs = kvengine::new_change_set(shard.id, shard.ver);
+        cs.set_property_key(ENCRYPTION_KEY.to_string());
+        cs.set_property_value(encryption_meta_bytes.to_vec());
+
+        let msg = StoreMsg::GenerateEngineChangeSet(cs);
+        router.send_store_msg(msg);
+
+        // Wait to finish updating the encryption property.
+        let begin = Instant::now();
+        let timeout = std::time::Duration::from_secs(10);
+        loop {
+            // check that the shard already has the latest encryption meta.
+            match shard.get_property(ENCRYPTION_KEY) {
+                Some(bytes) if bytes == encryption_meta_bytes => {
+                    info!("[ROTATION] changed!");
+                    return Ok(make_response(
+                        StatusCode::OK,
+                        format!("wait time: {:?}, meta: {:?}", begin.elapsed(), m),
+                    ));
+                }
+                _ => {
+                    info!("[ROTATION] not changed yet");
+                }
+            }
+
+            if begin.elapsed() < timeout {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            }
+
+            // warn!("{} wait for updating encryption meta timeout", tag;
+            //     "current" => ?current, "expect" => ?storage_class);
+            return Ok(Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(Body::from("timed out"))
+                .unwrap());
+        }
     }
 
     async fn ingest_s3(
@@ -2225,6 +2309,9 @@ impl StatusServer {
                                 let data_dir = &cfg_controller.get_current().storage.data_dir;
                                 Self::handle_recovery(req, engine, data_dir).await
                             },
+                            (Method::POST, path) if path.starts_with("/encryption_rotate") => {
+                                Self::encryption_rotate(req, router, engine).await
+                            }
                             _ => {
                                 is_unknown_path = true;
                                 Ok(make_response(StatusCode::NOT_FOUND, "path not found"))

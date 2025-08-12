@@ -1859,10 +1859,10 @@ impl<'a> PreprocessRef<'a> {
         let mut cs = custom_log.get_change_set().unwrap();
         cs.set_sequence(entry.get_index());
         let peer_id = self.peer_id();
-        let region_id = self.region_id();
         let tag = self.tag();
         let opt_parent_id = self.parent_id();
         let shard_meta = self.shard_meta();
+        let region_id = shard_meta.id;
         let mut rejected = false;
         let mut err: Option<Error> = None;
         if shard_meta.ver != cs.get_shard_ver() {
@@ -1938,6 +1938,7 @@ impl<'a> PreprocessRef<'a> {
         if cs.has_restore_shard() {
             self.preprocess_restore_shard(ctx, entry, &mut cs);
         }
+
         let shard_meta = self.mut_shard_meta();
         shard_meta.apply_change_set(&cs);
         info!(
@@ -2213,6 +2214,14 @@ impl<'a> PreprocessRef<'a> {
                 master_key.decrypt_encryption_key(&v).unwrap()
             });
             *self.encryption_key = encryption_key;
+        }
+        let region_id = self.region_id();
+        if let Some(k) = self.encryption_key {
+            info!(
+                "[CMEK] PreprocessRef::update_meta_on_version_change region {} encryption key id {}",
+                region_id,
+                k.get_key_id()
+            );
         }
     }
 

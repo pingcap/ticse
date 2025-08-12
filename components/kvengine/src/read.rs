@@ -319,6 +319,7 @@ pub struct SnapAccessCore {
     deleting_prefixes: Arc<DeletePrefixes>,
     encryption_key: Option<EncryptionKey>,
     encryption_key_manager: Arc<EncryptionKeyManager>,
+    encryption_key_properties: Option<Bytes>,
     is_sync: bool,
     read_columnar: bool,
 }
@@ -333,6 +334,7 @@ impl SnapAccessCore {
         let meta_seq = shard.get_meta_sequence();
         let write_sequence = shard.get_write_sequence();
         let is_sync = data.is_sync();
+
         Self {
             tag: shard.tag(),
             write_sequence,
@@ -345,6 +347,7 @@ impl SnapAccessCore {
             deleting_prefixes: shard.get_del_prefixes(),
             encryption_key: shard.encryption_key.clone(),
             encryption_key_manager: shard.encryption_key_manager.clone(),
+            encryption_key_properties: shard.get_property(ENCRYPTION_KEY),
             is_sync,
             read_columnar: shard.opt.read_columnar,
         }
@@ -851,12 +854,17 @@ impl SnapAccessCore {
         let mut cs = new_change_set(self.get_tag().id_ver.id, self.get_tag().id_ver.ver);
         cs.set_sequence(self.meta_seq);
 
+        let mut m = kvenginepb::EncryptionMeta::default();
         let snap = cs.mut_snapshot();
         let mut properties = pb::Properties::new();
         properties.shard_id = self.get_tag().id_ver.id;
         if let Some(encryption_key) = &self.encryption_key {
             properties.mut_keys().push(ENCRYPTION_KEY.to_string());
-            properties.mut_values().push(encryption_key.export());
+            properties
+                .mut_values()
+                .push(self.encryption_key_properties.clone().unwrap().to_vec());
+            m.merge_from_bytes(&self.encryption_key_properties.clone().unwrap())
+                .unwrap();
         }
 
         snap.set_outer_start(self.get_start_key().to_vec());
@@ -966,11 +974,12 @@ impl SnapAccessCore {
         }
 
         info!(
-            "convert snap access to change set for {}, total files {}, overlapped files {}, unconverted_l0s {}",
+            "convert snap access to change set for {}, total files {}, overlapped files {}, unconverted_l0s {}, encryption file id {}",
             self.get_tag(),
             count,
             overlapped_count,
             snap.get_unconverted_l0s().len(),
+            m.get_current().get_file_id(),
         );
         cs
     }

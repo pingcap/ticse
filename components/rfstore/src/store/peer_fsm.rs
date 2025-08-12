@@ -1778,6 +1778,13 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_pd_heartbeat_tick(&mut self) {
+        if let Some(ek) = &self.peer.encryption_key {
+            info!(
+                "[CMEK] on_pd_heartbeat_tick, region {}, peer encryption key id {}",
+                self.region_id(),
+                ek.get_key_id()
+            );
+        }
         self.ticker.schedule(PEER_TICK_PD_HEARTBEAT);
         self.fsm.peer.check_peers();
         self.update_max_lag_metrics();
@@ -1803,6 +1810,16 @@ impl<'a> PeerMsgHandler<'a> {
         req.set_custom_request(custom_req);
         let router = self.ctx.global.router.clone();
         let kv = self.ctx.global.engines.kv.clone();
+
+        if let Some(ek) = &self.peer.encryption_key {
+            info!(
+                "[ROTATION] Going to propose change set, region {}, file id {}, data key id {}",
+                cs.shard_id,
+                kv.get_shard_encryption_file_id(cs.shard_id),
+                ek.get_key_id()
+            );
+        }
+        let region_id = self.region_id();
         let cb = Callback::write(Box::new(move |resp| {
             if resp.response.get_header().has_error() {
                 let err_msg = resp.response.get_header().get_error().get_message();
@@ -1815,7 +1832,12 @@ impl<'a> PeerMsgHandler<'a> {
                     kv.meta_committed(&cs, true);
                 }
             } else {
-                info!("{} proposed meta change event", tag);
+                // info!("{} proposed meta change event", tag);
+                info!(
+                    "[ROTATION] After apply ChangeSet raft log, region {}, file id {}",
+                    cs.shard_id,
+                    kv.get_shard_encryption_file_id(cs.shard_id)
+                );
             }
         }));
         self.propose_raft_command(req, cb, None);
