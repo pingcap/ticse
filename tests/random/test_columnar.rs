@@ -243,9 +243,10 @@ pub(crate) async fn run_columnar_workload(
 
     let pool_copy = pool.clone();
     let running_mutex_copy = running_mutex.clone();
+    let running_copy = running.clone();
     handles.push(tokio::spawn(async move {
         let start_time = Instant::now();
-        while running.get() {
+        while running_copy.get() {
             let guard = running_mutex_copy.lock().await;
             info!("verify_data randomly");
             match verify_data(&pool_copy, false, vector_common_handle).await {
@@ -272,8 +273,9 @@ pub(crate) async fn run_columnar_workload(
     }));
 
     let pd_client_copy = pd_client.clone();
+    let running_copy = running.clone();
     handles.push(tokio::spawn(async move {
-        loop {
+        while running_copy.get() {
             tokio::time::sleep(Duration::from_secs(30)).await;
             trigger_manual_columnar_major_compaction(pd_client_copy.clone(), keyspace_id).await;
         }
