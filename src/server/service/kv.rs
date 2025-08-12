@@ -170,14 +170,15 @@ macro_rules! handle_request {
             let begin_instant = Instant::now();
 
             let source = req.mut_context().take_request_source();
+            let keyspace_name = req.mut_context().take_keyspace_name();
             let resp = $future_name(&self.storage, req);
             let task = async move {
                 let resp = resp.await?;
                 let elapsed = begin_instant.saturating_elapsed();
                 set_total_time!(resp, elapsed, $time_detail);
                 sink.success(resp).await?;
-                GRPC_MSG_HISTOGRAM_STATIC
-                    .$fn_name
+                GRPC_MSG_HISTOGRAM_VEC
+                    .with_label_values(&[stringify!($fn_name), keyspace_name.as_str()])
                     .observe(elapsed.as_secs_f64());
                 record_request_source_metrics(source, elapsed);
                 ServerResult::Ok(())
@@ -385,13 +386,14 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
         let begin_instant = Instant::now();
 
         let source = req.mut_context().take_request_source();
+        let keyspace_name = req.mut_context().take_keyspace_name();
         let resp = future_prepare_flashback_to_version(&self.storage, req);
         let task = async move {
             let resp = resp.await?;
             let elapsed = begin_instant.saturating_elapsed();
             sink.success(resp).await?;
-            GRPC_MSG_HISTOGRAM_STATIC
-                .kv_prepare_flashback_to_version
+            GRPC_MSG_HISTOGRAM_VEC
+                .with_label_values(&["kv_prepare_flashback_to_version", keyspace_name.as_str()])
                 .observe(elapsed.as_secs_f64());
             record_request_source_metrics(source, elapsed);
             ServerResult::Ok(())
@@ -416,13 +418,14 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
         let begin_instant = Instant::now();
 
         let source = req.mut_context().take_request_source();
+        let keyspace_name = req.mut_context().take_keyspace_name();
         let resp = future_flashback_to_version(&self.storage, req);
         let task = async move {
             let resp = resp.await?;
             let elapsed = begin_instant.saturating_elapsed();
             sink.success(resp).await?;
-            GRPC_MSG_HISTOGRAM_STATIC
-                .kv_flashback_to_version
+            GRPC_MSG_HISTOGRAM_VEC
+                .with_label_values(&["kv_flashback_to_version", keyspace_name.as_str()])
                 .observe(elapsed.as_secs_f64());
             record_request_source_metrics(source, elapsed);
             ServerResult::Ok(())
@@ -441,14 +444,15 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
     fn coprocessor(&mut self, ctx: RpcContext<'_>, mut req: Request, sink: UnarySink<Response>) {
         forward_unary!(self.proxy, coprocessor, ctx, req, sink);
         let source = req.mut_context().take_request_source();
+        let keyspace_name = req.mut_context().take_keyspace_name();
         let begin_instant = Instant::now();
         let future = future_copr(&self.copr, Some(ctx.peer()), req);
         let task = async move {
             let resp = future.await?.consume();
             sink.success(resp).await?;
             let elapsed = begin_instant.saturating_elapsed();
-            GRPC_MSG_HISTOGRAM_STATIC
-                .coprocessor
+            GRPC_MSG_HISTOGRAM_VEC
+                .with_label_values(&["coprocessor", keyspace_name.as_str()])
                 .observe(elapsed.as_secs_f64());
             record_request_source_metrics(source, elapsed);
             ServerResult::Ok(())
@@ -471,14 +475,15 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
         sink: UnarySink<RawCoprocessorResponse>,
     ) {
         let source = req.mut_context().take_request_source();
+        let keyspace_name = req.mut_context().take_keyspace_name();
         let begin_instant = Instant::now();
         let future = future_raw_coprocessor(&self.copr_v2, &self.storage, req);
         let task = async move {
             let resp = future.await?;
             sink.success(resp).await?;
             let elapsed = begin_instant.saturating_elapsed();
-            GRPC_MSG_HISTOGRAM_STATIC
-                .raw_coprocessor
+            GRPC_MSG_HISTOGRAM_VEC
+                .with_label_values(&["raw_coprocessor", keyspace_name.as_str()])
                 .observe(elapsed.as_secs_f64());
             record_request_source_metrics(source, elapsed);
             ServerResult::Ok(())
@@ -508,6 +513,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
         assert!(!req.get_end_key().is_empty());
 
         let source = req.mut_context().take_request_source();
+        let keyspace_name = req.mut_context().take_keyspace_name();
         let (cb, f) = paired_future_callback();
         let res = self.gc_worker.unsafe_destroy_range(
             req.take_context(),
@@ -528,8 +534,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
             }
             sink.success(resp).await?;
             let elapsed = begin_instant.saturating_elapsed();
-            GRPC_MSG_HISTOGRAM_STATIC
-                .unsafe_destroy_range
+            GRPC_MSG_HISTOGRAM_VEC
+                .with_label_values(&["unsafe_destroy_range", keyspace_name.as_str()])
                 .observe(elapsed.as_secs_f64());
             record_request_source_metrics(source, elapsed);
             ServerResult::Ok(())
@@ -552,7 +558,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
         mut sink: ServerStreamingSink<Response>,
     ) {
         let begin_instant = Instant::now();
-
+        let keyspace_name = req.get_context().get_keyspace_name().to_string();
         let mut stream = self
             .copr
             .parse_and_handle_stream_request(req, Some(ctx.peer()))
@@ -565,8 +571,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
         let future = async move {
             match sink.send_all(&mut stream).await.map_err(Error::from) {
                 Ok(_) => {
-                    GRPC_MSG_HISTOGRAM_STATIC
-                        .coprocessor_stream
+                    GRPC_MSG_HISTOGRAM_VEC
+                        .with_label_values(&["coprocessor_stream", keyspace_name.as_str()])
                         .observe(duration_to_sec(begin_instant.saturating_elapsed()));
                     let _ = sink.close().await;
                 }
@@ -702,6 +708,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
         let begin_instant = Instant::now();
 
         let region_id = req.get_context().get_region_id();
+        let keyspace_name = req.mut_context().take_keyspace_name();
         let mut split_keys = if req.is_raw_kv {
             if !req.get_split_key().is_empty() {
                 vec![F::encode_raw_key_owned(req.take_split_key(), None).into_encoded()]
@@ -764,8 +771,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Tikv for Service<E, L, F> {
                 }
             }
             sink.success(resp).await?;
-            GRPC_MSG_HISTOGRAM_STATIC
-                .split_region
+            GRPC_MSG_HISTOGRAM_VEC
+                .with_label_values(&["split_region", keyspace_name.as_str()])
                 .observe(duration_to_sec(begin_instant.saturating_elapsed()));
             ServerResult::Ok(())
         }
@@ -1015,6 +1022,7 @@ fn response_batch_commands_request<F, T>(
                 begin,
                 label,
                 source,
+                keyspace_name: String::default(),
             };
             let task = MeasuredSingleResponse::new(id, resp, measure);
             if let Err(e) = tx.send_with(task, WakePolicy::Immediately) {
@@ -1169,10 +1177,11 @@ fn handle_measures_for_batch_commands(measures: &mut MeasuredBatchResponse) {
             label,
             begin,
             source,
+            keyspace_name,
         } = measure;
         let elapsed = now.saturating_duration_since(begin);
-        GRPC_MSG_HISTOGRAM_STATIC
-            .get(label)
+        GRPC_MSG_HISTOGRAM_VEC
+            .with_label_values(&[label.get_str(), keyspace_name.as_str()])
             .observe(elapsed.as_secs_f64());
         record_request_source_metrics(source, elapsed);
         let exec_details = resp.cmd.as_mut().and_then(|cmd| match cmd {
@@ -2096,13 +2105,15 @@ pub struct GrpcRequestDuration {
     pub begin: Instant,
     pub label: GrpcTypeKind,
     pub source: String,
+    pub keyspace_name: String,
 }
 impl GrpcRequestDuration {
-    pub fn new(begin: Instant, label: GrpcTypeKind, source: String) -> Self {
+    pub fn new(begin: Instant, label: GrpcTypeKind, source: String, keyspace_name: String) -> Self {
         GrpcRequestDuration {
             begin,
             label,
             source,
+            keyspace_name,
         }
     }
 }

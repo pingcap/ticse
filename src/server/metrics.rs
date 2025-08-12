@@ -131,10 +131,6 @@ make_auto_flush_static_metric! {
         "success" => WhetherSuccess,
     }
 
-    pub struct GrpcMsgHistogramVec: LocalHistogram {
-        "type" => GrpcTypeKind,
-    }
-
     pub struct ReplicaReadLockCheckHistogramVec: LocalHistogram {
         "result" => ReplicaReadLockCheckResult,
     }
@@ -227,7 +223,7 @@ lazy_static! {
     pub static ref GRPC_MSG_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
         "tikv_grpc_msg_duration_seconds",
         "Bucketed histogram of grpc server messages",
-        &["type"],
+        &["type", "keyspace_name"],
         exponential_buckets(5e-5, 2.0, 22).unwrap() // 50us ~ 104s
     )
     .unwrap();
@@ -267,10 +263,6 @@ lazy_static! {
 }
 
 lazy_static! {
-    pub static ref GRPC_MSG_HISTOGRAM_STATIC: GrpcMsgHistogramVec =
-        auto_flush_from!(GRPC_MSG_HISTOGRAM_VEC, GrpcMsgHistogramVec);
-    pub static ref GRPC_MSG_HISTOGRAM_GLOBAL: GrpcMsgHistogramGlobal =
-        GrpcMsgHistogramGlobal::from(&GRPC_MSG_HISTOGRAM_VEC);
     pub static ref GC_COMMAND_COUNTER_VEC_STATIC: GcCommandCounterVec =
         auto_flush_from!(GC_COMMAND_COUNTER_VEC, GcCommandCounterVec);
     pub static ref SNAP_TASK_COUNTER_STATIC: SnapTaskCounterVec =

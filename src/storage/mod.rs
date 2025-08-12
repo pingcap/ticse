@@ -757,6 +757,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let priority = requests[0].get_context().get_priority();
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
+        let keyspace_name = requests[0].get_context().get_keyspace_name().to_string();
 
         // The resource tags of these batched requests are not the same, and it is quite
         // expensive to distinguish them, so we can find random one of them as a
@@ -824,7 +825,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             snap_ctx
                         }
                         Err(e) => {
-                            consumer.consume(id, Err(e), begin_instant, source);
+                            consumer.consume(
+                                id,
+                                Err(e),
+                                begin_instant,
+                                source,
+                                keyspace_name.clone(),
+                            );
                             continue;
                         }
                     };
@@ -882,6 +889,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     v.map_err(|e| Error::from(e)).map(|v| (v, stat)),
                                     begin_instant,
                                     source,
+                                    keyspace_name.clone(),
                                 );
                             } else {
                                 let buckets = snapshot.ext().get_buckets();
@@ -909,6 +917,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                                 .map(|v| (v, stat)),
                                             begin_instant,
                                             source,
+                                            keyspace_name.clone(),
                                         );
                                     }
                                     Err(e) => {
@@ -917,13 +926,20 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                             Err(Error::from(txn::Error::from(e))),
                                             begin_instant,
                                             source,
+                                            keyspace_name.clone(),
                                         );
                                     }
                                 }
                             }
                         }
                         Err(e) => {
-                            consumer.consume(id, Err(e), begin_instant, source);
+                            consumer.consume(
+                                id,
+                                Err(e),
+                                begin_instant,
+                                source,
+                                keyspace_name.clone(),
+                            );
                         }
                     }
                 }
@@ -1792,6 +1808,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                             .map_err(Error::from),
                                         begin_instant,
                                         ctx.take_request_source(),
+                                        ctx.take_keyspace_name(),
                                     );
                                     tls_collect_read_flow(
                                         ctx.get_region_id(),
@@ -1807,12 +1824,19 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                         Err(e),
                                         begin_instant,
                                         ctx.take_request_source(),
+                                        ctx.take_keyspace_name(),
                                     );
                                 }
                             }
                         }
                         Err(e) => {
-                            consumer.consume(id, Err(e), begin_instant, ctx.take_request_source());
+                            consumer.consume(
+                                id,
+                                Err(e),
+                                begin_instant,
+                                ctx.take_request_source(),
+                                ctx.take_keyspace_name(),
+                            );
                         }
                     }
                 }
@@ -3272,6 +3296,7 @@ pub trait ResponseBatchConsumer<ConsumeResponse: Sized>: Send {
         res: Result<ConsumeResponse>,
         begin: Instant,
         request_source: String,
+        keyspace_name: String,
     );
 }
 
@@ -3573,6 +3598,7 @@ pub mod test_util {
             res: Result<(Option<Vec<u8>>, Statistics)>,
             _: Instant,
             _source: String,
+            _keyspace_name: String,
         ) {
             self.data.lock().unwrap().push(GetResult {
                 id,
@@ -3582,7 +3608,14 @@ pub mod test_util {
     }
 
     impl ResponseBatchConsumer<Option<Vec<u8>>> for GetConsumer {
-        fn consume(&self, id: u64, res: Result<Option<Vec<u8>>>, _: Instant, _source: String) {
+        fn consume(
+            &self,
+            id: u64,
+            res: Result<Option<Vec<u8>>>,
+            _: Instant,
+            _source: String,
+            _keyspace_name: String,
+        ) {
             self.data.lock().unwrap().push(GetResult { id, res });
         }
     }
