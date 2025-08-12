@@ -66,7 +66,6 @@ use crate::{
 
 const MAX_INITIALIZE_SCAN_BATCH_BYTES: usize = 1024 * 1024;
 const FETCH_WAL_TIMEOUT: Duration = Duration::from_secs(30);
-
 const UPDATE_STORES_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub struct ReplicationWorker {
