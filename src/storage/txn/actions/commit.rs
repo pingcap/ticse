@@ -44,24 +44,37 @@ pub async fn commit<S: Snapshot>(
 
             // A lock with larger min_commit_ts than current commit_ts can't be committed
             if commit_ts < min_commit_ts {
-                info!(
-                    "trying to commit with smaller commit_ts than min_commit_ts";
-                    "key" => %key,
-                    "start_ts" => reader.start_ts,
-                    "commit_ts" => commit_ts,
-                    "min_commit_ts" => min_commit_ts,
-                    "reject_by_backup_ts" => reject_by_backup_ts,
-                );
-                if reject_by_backup_ts {
-                    MVCC_COMMIT_REJECT_BY_BACKUP_TS_COUNTER_VEC.normal.inc();
+                if txn.use_async_commit == Some(true) {
+                    // Should not reject async commit.
+                    warn!(
+                        "trying to async commit with commit_ts < min_commit_ts";
+                        "key" => %key,
+                        "start_ts" => reader.start_ts,
+                        "commit_ts" => commit_ts,
+                        "min_commit_ts" => min_commit_ts,
+                        "by_backup_ts" => reject_by_backup_ts,
+                    );
+                    debug_assert!(false);
+                } else {
+                    info!(
+                        "trying to commit with smaller commit_ts than min_commit_ts";
+                        "key" => %key,
+                        "start_ts" => reader.start_ts,
+                        "commit_ts" => commit_ts,
+                        "min_commit_ts" => min_commit_ts,
+                        "reject_by_backup_ts" => reject_by_backup_ts,
+                    );
+                    if reject_by_backup_ts {
+                        MVCC_COMMIT_REJECT_BY_BACKUP_TS_COUNTER_VEC.normal.inc();
+                    }
+                    return Err(ErrorInner::CommitTsExpired {
+                        start_ts: reader.start_ts,
+                        commit_ts,
+                        key: key.into_raw()?,
+                        min_commit_ts,
+                    }
+                    .into());
                 }
-                return Err(ErrorInner::CommitTsExpired {
-                    start_ts: reader.start_ts,
-                    commit_ts,
-                    key: key.into_raw()?,
-                    min_commit_ts,
-                }
-                .into());
             }
 
             // It's an abnormal routine since pessimistic locks shouldn't be committed in
