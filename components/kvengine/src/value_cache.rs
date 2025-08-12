@@ -73,7 +73,7 @@ impl ValueCache {
             return None;
         }
         let val_snap_version = val.valid_snap_version.load(Relaxed);
-        if val_snap_version >= snap_access.get_snap_version() {
+        if val_snap_version >= snap_access.get_mem_table_version() {
             // The shard is not changed, we can use the cached value.
             ENGINE_VALUE_CACHE_CACHE_HIT.inc();
             return Some(val);
@@ -94,7 +94,7 @@ impl ValueCache {
             if !has_lock {
                 let _ = val.valid_snap_version.compare_exchange(
                     val_snap_version,
-                    snap_access.get_snap_version(),
+                    snap_access.get_mem_table_version(),
                     Relaxed,
                     Relaxed,
                 );
@@ -110,7 +110,7 @@ impl ValueCache {
             Bytes::copy_from_slice(newer_val.get_value()),
             new_start_ts,
             newer_val.version,
-            snap_access.get_snap_version(),
+            snap_access.get_mem_table_version(),
         );
         if !has_lock {
             ENGINE_VALUE_CACHE_CACHE_FILL.inc();

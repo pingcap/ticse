@@ -1187,10 +1187,6 @@ impl SnapAccessCore {
         table::Value::new()
     }
 
-    pub(crate) fn get_snap_version(&self) -> u64 {
-        self.base_version + self.write_sequence
-    }
-
     #[maybe_async::both]
     pub async fn has_data_in_prefix<'a>(&'a self, mut prefix: &'a [u8]) -> bool {
         self.check_sync(WRITE_CF).await;

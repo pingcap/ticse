@@ -188,7 +188,7 @@ impl<S: Snapshot> CloudStore<S> {
                     Bytes::copy_from_slice(item.get_value()),
                     um.start_ts,
                     item.version,
-                    snap.get_write_sequence(),
+                    snap.get_mem_table_version(),
                 );
                 cache.set(snap, &raw_key, val);
             }
