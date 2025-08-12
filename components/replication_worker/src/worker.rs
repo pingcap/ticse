@@ -606,7 +606,7 @@ impl ReplicationWorker {
             else {
                 continue;
             };
-            info!("{} resolved ts: {}", region_id, ts);
+            debug!("{} resolved ts: {}", region_id, ts);
             for (&request_id, req_info) in delegate.requests.iter_mut() {
                 if req_info.resolved_ts != ts && req_info.initialized {
                     let mut resolved_ts = ResolvedTs::default();
@@ -1308,7 +1308,7 @@ impl ScanLocksHandler {
             .sender
             .send(CdcMsg::ScanLocksResult { region_id, locks })
         {
-            warn!("{} failed to send scan locks result", region_id; "err" => ?e);
+            warn!("{} failed to send scan locks result", self.snap_access.get_tag(); "err" => ?e);
         }
     }
 
