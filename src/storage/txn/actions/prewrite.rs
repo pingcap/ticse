@@ -760,10 +760,13 @@ impl<'a> PrewriteMutation<'a> {
             TransactionKind::Optimistic(skip) => {
                 if *skip {
                     warn!(
-                        "optimistic transaction should not skip constraint check, force conflict check now"
+                        "optimistic transaction should not skip constraint check";
+                        "start_ts" => self.txn_props.start_ts,
+                        "kind" => ?self.txn_props.kind,
+                        "key" => ?self.key,
                     );
                 }
-                false
+                *skip
             }
             TransactionKind::Pessimistic(_) => {
                 match self.pessimistic_action {
@@ -772,7 +775,12 @@ impl<'a> PrewriteMutation<'a> {
                     // This intents to protect idempotency.
                     // Ref: https://github.com/tikv/tikv/issues/11187
                     SkipPessimisticCheck => {
-                        warn!("SkipPessimisticCheck is deprecated, force conflict check now");
+                        warn!(
+                            "SkipPessimisticCheck is deprecated, force conflict check now";
+                            "start_ts" => self.txn_props.start_ts,
+                            "kind" => ?self.txn_props.kind,
+                            "key" => ?self.key,
+                        );
                         false
                     }
                     // For keys that postpones constraint check to prewrite, do not skip constraint
