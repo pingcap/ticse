@@ -62,11 +62,11 @@ pub struct ReplicationWorkerConfig {
     pub cdc_sts_name: String,
     pub namespace: String,
 
-    pub report_region_interval: ReadableDuration,
-    pub merged_engine: MergedEngineConfig,
-
     /// The interval to sync changes from WAL.
     pub sync_interval: ReadableDuration,
+
+    pub report_region_interval: ReadableDuration,
+    pub merged_engine: MergedEngineConfig,
 }
 
 impl Default for ReplicationWorkerConfig {
@@ -78,9 +78,9 @@ impl Default for ReplicationWorkerConfig {
             pd_sts_name: "".to_string(),
             cdc_sts_name: "".to_string(),
             namespace: "".to_string(),
+            sync_interval: ReadableDuration::secs(3),
             report_region_interval: ReadableDuration::secs(60),
             merged_engine: Default::default(),
-            sync_interval: ReadableDuration::secs(3),
         }
     }
 }

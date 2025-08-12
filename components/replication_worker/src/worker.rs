@@ -1298,11 +1298,11 @@ impl ScanLocksHandler {
         let region_id = self.snap_access.get_id();
         let res = self.scan_locks_impl();
         let locks = res.map(|_| mem::take(&mut self.locks));
-        if let Err(_) = self
+        if let Err(e) = self
             .sender
             .send(CdcMsg::ScanLocksResult { region_id, locks })
         {
-            warn!("{} failed to send scan locks result", region_id);
+            warn!("{} failed to send scan locks result", region_id; "err" => ?e);
         }
     }
 
