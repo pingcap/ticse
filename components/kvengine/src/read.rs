@@ -802,6 +802,10 @@ impl SnapAccessCore {
         self.data.inner_end()
     }
 
+    pub fn clone_start_key(&self) -> Bytes {
+        self.data.outer_start.clone()
+    }
+
     pub fn clone_end_key(&self) -> Bytes {
         self.data.outer_end.clone()
     }
@@ -1776,6 +1780,10 @@ impl SnapAccessCore {
             }
         }
         tables
+    }
+
+    pub fn get_columnar_table_ids(&self) -> Vec<i64> {
+        self.data.columnar_table_ids.clone()
     }
 
     pub(crate) fn validate_cached_value(&self, task: &ValidationTask, value_cache: &ValueCache) {
