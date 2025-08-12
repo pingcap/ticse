@@ -1811,15 +1811,6 @@ impl<'a> PeerMsgHandler<'a> {
         let router = self.ctx.global.router.clone();
         let kv = self.ctx.global.engines.kv.clone();
 
-        if let Some(ek) = &self.peer.encryption_key {
-            info!(
-                "[ROTATION] Going to propose change set, region {}, file id {}, data key id {}",
-                cs.shard_id,
-                kv.get_shard_encryption_file_id(cs.shard_id),
-                ek.get_key_id()
-            );
-        }
-        let region_id = self.region_id();
         let cb = Callback::write(Box::new(move |resp| {
             if resp.response.get_header().has_error() {
                 let err_msg = resp.response.get_header().get_error().get_message();
@@ -1832,12 +1823,7 @@ impl<'a> PeerMsgHandler<'a> {
                     kv.meta_committed(&cs, true);
                 }
             } else {
-                // info!("{} proposed meta change event", tag);
-                info!(
-                    "[ROTATION] After apply ChangeSet raft log, region {}, file id {}",
-                    cs.shard_id,
-                    kv.get_shard_encryption_file_id(cs.shard_id)
-                );
+                info!("{} proposed meta change event", tag);
             }
         }));
         self.propose_raft_command(req, cb, None);

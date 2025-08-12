@@ -934,24 +934,22 @@ impl StatusServer {
             // check that the shard already has the latest encryption meta.
             match shard.get_property(ENCRYPTION_KEY) {
                 Some(bytes) if bytes == encryption_meta_bytes => {
-                    info!("[ROTATION] changed!");
+                    info!("[CMEK] changed!");
                     return Ok(make_response(
                         StatusCode::OK,
                         format!("wait time: {:?}, meta: {:?}", begin.elapsed(), m),
                     ));
                 }
                 _ => {
-                    info!("[ROTATION] not changed yet");
+                    info!("[CMEK] not changed yet");
                 }
             }
 
             if begin.elapsed() < timeout {
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                std::thread::sleep(std::time::Duration::from_millis(100));
                 continue;
             }
 
-            // warn!("{} wait for updating encryption meta timeout", tag;
-            //     "current" => ?current, "expect" => ?storage_class);
             return Ok(Response::builder()
                 .status(StatusCode::INTERNAL_SERVER_ERROR)
                 .body(Body::from("timed out"))

@@ -61,7 +61,7 @@ impl EngineCore {
         let mut lock_txn_file_refs: Vec<TxnFileRef> = vec![];
         let mut cs = ChangeSet::new(cs);
         info!(
-            "[ROTATION] EngineCore::prepare_change_set -> {}, encryption file id {}",
+            "[CMEK] EngineCore::prepare_change_set -> {}, encryption file id {}",
             cs.shard_id,
             self.get_shard_encryption_file_id(cs.shard_id),
         );
@@ -118,9 +118,6 @@ impl EngineCore {
                 ids.insert(col.id, FileMeta::from_columnar_table(col));
             }
         }
-        // info!(
-        //     "[ROTATION] EngineCore::prepare_change_set -> {}, encryption file id {}",
-        // cs.shard_id, self.get_shard_encryption_file_id(cs.shard_id), );
         if cs.has_snapshot() {
             snap = Some(cs.get_snapshot());
         }
@@ -177,9 +174,6 @@ impl EngineCore {
                 );
             }
         }
-        // info!(
-        //     "[ROTATION] EngineCore::prepare_change_set -> {}, encryption file id {}",
-        // cs.shard_id, self.get_shard_encryption_file_id(cs.shard_id), );
         let mut encryption_key = encryption_key;
         let mut shard_use_ia = shard_use_ia;
         if let Some(snap) = snap {
@@ -239,10 +233,6 @@ impl EngineCore {
             "encryption_key" => ?encryption_key,
             "shard_use_ia" => shard_use_ia,
         );
-        // info!(
-        //     "[ROTATION] EngineCore::prepare_change_set -> {}, encryption file id {}",
-        // cs.shard_id, self.get_shard_encryption_file_id(cs.shard_id), );
-
         self.load_tables_by_ids(
             cs.shard_id,
             cs.shard_ver,

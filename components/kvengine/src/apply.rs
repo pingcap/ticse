@@ -371,8 +371,14 @@ impl EngineCore {
         }
 
         if !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_KEY {
-            let encryption_key = self.encryption_key_manager.current_data_key_from_encryption_meta_bytes(cs.get_property_value());
-            shard.set_encryption_key(encryption_key)
+            let encryption_key = self
+                .encryption_key_manager
+                .current_data_key_from_encryption_meta_bytes(cs.get_property_value());
+            info!(
+                "EngineCore::apply_change_set, Shard data key updated to {}",
+                encryption_key.clone().unwrap().get_key_id()
+            );
+            shard.set_encryption_key(encryption_key);
         }
         debug!("{} finished applying change set: {:?}", shard.tag(), cs);
 

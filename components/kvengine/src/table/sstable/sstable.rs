@@ -384,7 +384,9 @@ impl SsTableCore {
         let encryption_key = encryption_key.and_then(|ek| {
             // Note that we can't use the keyspace_id above, which is for legacy
             // purpose and can be `None`.
-            encryption_key_manager.unwrap().get_data_key_by_header(ek.keyspace_id, encryption_ver)
+            encryption_key_manager
+                .unwrap()
+                .get_data_key_by_header(ek.keyspace_id, encryption_ver)
         });
 
         let core = Self {

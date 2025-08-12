@@ -1407,14 +1407,6 @@ impl Applier {
     fn apply_prepared_change_set(&mut self, ctx: &mut ApplyContext) {
         let mut exec_results = VecDeque::<ExecResult>::new();
         while let Some(cs) = self.take_prepared_change_set() {
-            if let Some(ek) = &self.encryption_key {
-                info!(
-                    "[ROTATION] start of apply_prepared_change_set, region {}, applier encryption key id {}",
-                    cs.shard_id,
-                    ek.get_key_id()
-                );
-            }
-
             let seq = cs.sequence;
             let label = change_set_label(&cs.change_set);
             let cs_pb = cs.change_set.clone();
@@ -1447,14 +1439,6 @@ impl Applier {
         }
         if !exec_results.is_empty() {
             ctx.finish_for(self, exec_results);
-        }
-
-        if let Some(ek) = &self.encryption_key {
-            info!(
-                "[ROTATION] end of apply_prepared_change_set, region {}, applier encryption key id {}",
-                self.region_id(),
-                ek.get_key_id()
-            );
         }
     }
 
@@ -1491,11 +1475,18 @@ impl Applier {
             self.region.mut_region_epoch().set_version(cs.shard_ver + 1);
             exec_results.push_back(ExecResult::RestoreShard { cs });
         } else if !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_KEY {
-            self.encryption_key = ctx.engine.encryption_key_manager.current_data_key_from_encryption_meta_bytes(cs.get_property_value());
+            self.encryption_key = ctx
+                .engine
+                .encryption_key_manager
+                .current_data_key_from_encryption_meta_bytes(cs.get_property_value());
         }
 
         if self.encryption_key.is_some() {
-            info!("[CMEK] Applier::handle_apply_change_set_result region {}, data key {}", self.region_id(), self.encryption_key.clone().unwrap().get_key_id());
+            info!(
+                "[CMEK] Applier::handle_apply_change_set_result region {}, data key {}",
+                self.region_id(),
+                self.encryption_key.clone().unwrap().get_key_id()
+            );
         }
     }
 
@@ -1595,11 +1586,6 @@ impl Applier {
         shard_use_ia: bool, // The shard_use_ia means shard's storage class is IA.
     ) {
         let id = cs.shard_id;
-        info!(
-            "[ROTATION] Applier::handle_prepare_change_set, region {}, encryption file {}",
-            id,
-            ctx.engine.get_shard_encryption_file_id(id)
-        );
         if cs.has_ingest_files() {
             self.paused_apply_queue
                 .pause(cs.sequence, &format!("{} ingest", self.tag()));

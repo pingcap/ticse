@@ -496,6 +496,7 @@ pub struct EncryptionKeyManager {
     encryption_metas: DashMap<u32, Arc<EncryptionMeta>>, // keyspace -> meta
     master_key_cache: DashMap<MasterKeyCacheKey, Arc<Mutex<Option<Arc<MasterKey>>>>>,
     encryption_key_cache: DashMap<EncryptionKeyCacheKey, EncryptionKey>,
+    // region_current_key_cache: DashMap<u64, EncryptionKey>,
 }
 
 impl EncryptionKeyManager {
@@ -514,9 +515,12 @@ impl EncryptionKeyManager {
             master_key_cache: DashMap::new(),
             encryption_metas: DashMap::new(),
             encryption_key_cache: DashMap::new(),
+            // region_current_key_cache: DashMap::new(),
         }
     }
 
+    // Read path. It's Ok to query by keyspace id and look up the shared encryption
+    // meta.
     pub fn get_data_key_by_header(
         &self,
         keyspace_id: u32,
@@ -530,19 +534,101 @@ impl EncryptionKeyManager {
             }
             ENCRYPTION_DATA_FORMAT_V2 => {
                 let data_key_id = encryption_header & 0x00FF_FFFF;
-                self.get_data_key_by_id(keyspace_id, data_key_id)
+                self.get_data_key_for_keyspace(keyspace_id, data_key_id)
             }
             _ => unimplemented!(),
         }
     }
 
-    pub fn get_data_key_by_id(&self, keyspace_id: u32, data_key_id: u32) -> Option<EncryptionKey> {
+    // Usually for the write path. Return the current, latest data key.
+    pub fn current_data_key_from_encryption_meta_bytes(
+        &self,
+        encryption_meta_bytes: &[u8],
+    ) -> Option<EncryptionKey> {
+        let mut m = kvenginepb::EncryptionMeta::default();
+        m.merge_from_bytes(encryption_meta_bytes).unwrap();
+        let data_key = self.get_data_key_from_meta(m.get_current().data_key_id, &m);
+
+        // Update the keyspace-shared encryption meta if necessary. The shared
+        // encryption meta is for the read path.
+        let entry = self.encryption_metas.entry(m.keyspace_id);
+        match entry {
+            dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+                let existing = occ.get();
+                let existing_file_id = existing.current.as_ref().map(|e| e.file_id).unwrap_or(0);
+                let new_file_id = m.current.as_ref().map(|e| e.file_id).unwrap_or(0);
+                if new_file_id > existing_file_id {
+                    occ.insert(Arc::new(m.clone()));
+                }
+            }
+            dashmap::mapref::entry::Entry::Vacant(vac) => {
+                vac.insert(Arc::new(m.clone()));
+            }
+        }
+        data_key
+    }
+
+    // Could be used by TiFlash FFI.
+    pub fn encryption_meta_by_keyspace(&self, keyspace_id: u32) -> Option<Arc<EncryptionMeta>> {
+        self.encryption_metas
+            .get(&keyspace_id)
+            .map(|v| v.value().clone())
+    }
+
+    // pub fn register_region_encryption_meta(&self, region_id: u64,
+    // encryption_meta_bytes: &[u8]) {     let mut m =
+    // kvenginepb::EncryptionMeta::default();
+    //     m.merge_from_bytes(encryption_meta_bytes).unwrap();
+
+    //     let current_key =
+    // self.get_data_key_from_meta(m.get_current().data_key_id, &m).unwrap();
+    //     self.region_current_key_cache.insert(region_id, current_key);
+
+    //     // Update the shared keyspace meta if necessary.
+    //     let entry = self.encryption_metas.entry(m.keyspace_id);
+    //     match entry {
+    //         dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+    //             let existing = occ.get();
+    //             let existing_file_id = existing.current.as_ref().map(|e|
+    // e.file_id).unwrap_or(0);             let new_file_id =
+    // m.current.as_ref().map(|e| e.file_id).unwrap_or(0);             if
+    // new_file_id > existing_file_id {
+    // occ.insert(Arc::new(m.clone()));             }
+    //         }
+    //         dashmap::mapref::entry::Entry::Vacant(vac) => {
+    //             vac.insert(Arc::new(m.clone()));
+    //         }
+    //     }
+    // }
+
+    // pub fn get_current_key_for_region(&self, region_id: u64) ->
+    // Option<EncryptionKey> {     self.region_current_key_cache.get(&
+    // region_id).map(|v| v.value().clone()) }
+
+    fn get_data_key_for_keyspace(
+        &self,
+        keyspace_id: u32,
+        data_key_id: u32,
+    ) -> Option<EncryptionKey> {
         let bt = short_backtrace();
         info!(
-            "[CMEK][keyspace={}][id={}] get_data_key_by_id, bt: {}",
+            "[CMEK][keyspace={}][id={}] get_data_key_for_keyspace, bt: {}",
             keyspace_id, data_key_id, bt
         );
-        // Implement a cache mechanism using encryption_key_cache
+
+        let m = self.encryption_metas.get(&keyspace_id).unwrap(); // force existence for now
+        let m = m.value();
+        self.get_data_key_from_meta(data_key_id, m)
+    }
+
+    fn get_data_key_from_meta(
+        &self,
+        data_key_id: u32,
+        m: &EncryptionMeta,
+    ) -> Option<EncryptionKey> {
+        let keyspace_id = m.keyspace_id;
+
+        // Look up encryption_key_cache
         let cache_key = EncryptionKeyCacheKey {
             keyspace_id,
             data_key_id,
@@ -550,21 +636,6 @@ impl EncryptionKeyManager {
         if let Some(key) = self.encryption_key_cache.get(&cache_key) {
             return Some(key.value().clone());
         }
-
-        // get the encryption meta, extract the data key id, look it up in the meta and
-        // decrypt it.
-        let m = self.encryption_metas.get(&keyspace_id).unwrap(); // force existence for now
-        let m = m.value();
-
-        // Find the data key id from the encryption header
-        // let key_type = (encryption_header >> 24) as u8;
-        // match key_type {
-        //     KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V1 => Self::new(cipher_text,
-        // plain_text, 0),     KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V2 => {
-        //         Self::new_data_key(cipher_text, plain_text)
-        //     }
-        //     _ => unimplemented!(),
-        // }
 
         // Find the corresponding data key
         let data_key = match m.data_keys.get(&data_key_id) {
@@ -578,75 +649,14 @@ impl EncryptionKeyManager {
             ),
         };
         let master_key = self.get_or_decrypt_master_key(&m).unwrap();
-
-        let encryption_key = master_key
+        master_key
             .decrypt_encryption_key(&data_key.ciphertext)
             .ok()
             .map(|key| {
                 let key = key.set_keyspace_id(m.keyspace_id);
                 self.encryption_key_cache.insert(cache_key, key.clone());
                 key
-            });
-
-        if encryption_key.is_none() {
-            panic!(
-                "{}",
-                format!(
-                    "[CMEK][keyspace={}][id={}] get_data_key_by_id, bt: {}",
-                    keyspace_id, data_key_id, bt
-                )
-            )
-        }
-        encryption_key
-    }
-
-    pub fn register_encryption_meta(&self, encryption_meta_bytes: &[u8]) {
-        let mut m = kvenginepb::EncryptionMeta::default();
-        m.merge_from_bytes(encryption_meta_bytes).unwrap();
-
-        let entry = self.encryption_metas.entry(m.keyspace_id);
-        match entry {
-            dashmap::mapref::entry::Entry::Occupied(mut occ) => {
-                let existing = occ.get();
-                let existing_file_id = existing.current.as_ref().map(|e| e.file_id).unwrap_or(0);
-                let new_file_id = m.current.as_ref().map(|e| e.file_id).unwrap_or(0);
-                if new_file_id > existing_file_id {
-                    occ.insert(Arc::new(m.clone()));
-                }
-            }
-            dashmap::mapref::entry::Entry::Vacant(vac) => {
-                vac.insert(Arc::new(m.clone()));
-            }
-        }
-    }
-
-    pub fn current_data_key_from_encryption_meta_bytes(
-        &self,
-        encryption_meta_bytes: &[u8],
-    ) -> Option<EncryptionKey> {
-        let mut m = kvenginepb::EncryptionMeta::default();
-        m.merge_from_bytes(encryption_meta_bytes).unwrap();
-
-        // hack (this needs more careful consideration when accounting for
-        // rotation): if the meta is not in the encryption_metas map, or if the
-        // current file id is larger, insert it.
-        let entry = self.encryption_metas.entry(m.keyspace_id);
-        match entry {
-            dashmap::mapref::entry::Entry::Occupied(mut occ) => {
-                let existing = occ.get();
-                let existing_file_id = existing.current.as_ref().map(|e| e.file_id).unwrap_or(0);
-                let new_file_id = m.current.as_ref().map(|e| e.file_id).unwrap_or(0);
-                if new_file_id > existing_file_id {
-                    occ.insert(Arc::new(m.clone()));
-                }
-            }
-            dashmap::mapref::entry::Entry::Vacant(vac) => {
-                vac.insert(Arc::new(m.clone()));
-            }
-        }
-
-        let epoch = m.current.clone().unwrap();
-        self.get_data_key_by_id(m.keyspace_id, epoch.data_key_id)
+            })
     }
 
     pub fn get_or_decrypt_master_key(&self, m: &EncryptionMeta) -> Result<Arc<MasterKey>, String> {
@@ -668,7 +678,7 @@ impl EncryptionKeyManager {
         }
 
         let bt = short_backtrace();
-        // info!("[CMEK] cache miss for keyspace {}, {}", m.keyspace_id, bt);
+        // info!("[CMEK] master key cache miss for keyspace {}, {}", m.keyspace_id, bt);
         let cmek = CmekInfo {
             key_id: master_key.cmek_id.clone(),
             vendor: master_key.vendor.clone(),
