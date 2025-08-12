@@ -1,6 +1,7 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod http;
+mod metrics;
 pub use crate::http::{Error as HttpClientError, HttpClient, RestfulClient, Result as HttpResult};
 
 #[macro_use]

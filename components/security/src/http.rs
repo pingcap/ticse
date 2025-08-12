@@ -28,7 +28,7 @@ use rustls::{
 use rustls_pemfile::Item;
 use tikv_util::{box_err, debug, error, time::Instant, warn, Either};
 
-use crate::{SecurityConfig, SecurityManager};
+use crate::{metrics::HYPER_RELOAD_CERT_COUNTER, SecurityConfig, SecurityManager};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -161,6 +161,9 @@ impl ReloadWhenChanged {
                 return old_key;
             }
             Err(e) => {
+                HYPER_RELOAD_CERT_COUNTER
+                    .with_label_values(&["fail", &format!("{:?}", cert_type)])
+                    .inc();
                 error!( "fail to check mtime of certificates"; "err"=>?e, "cert_type"=>?cert_type);
                 return old_key;
             }
@@ -171,6 +174,9 @@ impl ReloadWhenChanged {
             Ok(new_key) => {
                 latest.key = new_key;
                 latest.mtime = mtime.unwrap();
+                HYPER_RELOAD_CERT_COUNTER
+                    .with_label_values(&["success", &format!("{:?}", cert_type)])
+                    .inc();
                 warn!(
                     "load {:?} certificate: {}",
                     cert_type,
@@ -179,6 +185,9 @@ impl ReloadWhenChanged {
                 latest.key.clone()
             }
             Err(e) => {
+                HYPER_RELOAD_CERT_COUNTER
+                    .with_label_values(&["fail", &format!("{:?}", cert_type)])
+                    .inc();
                 error!("fail to load certificates";"err"=>?e,"cert_type"=>?cert_type);
                 old_key
             }
