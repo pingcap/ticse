@@ -894,7 +894,7 @@ async fn amend_pessimistic_lock<S: Snapshot>(
         if let Some(user_meta) = cloud_reader.check_extra_cf_conflict(
             &mutation.key,
             Some(mutation.txn_props.start_ts),
-            Some(mutation.txn_props.start_ts), // Any LOCK >= start_ts is a conflict
+            Some(mutation.txn_props.start_ts), // Any LOCK > start_ts is a conflict
         )? {
             if user_meta.commit_ts == 0 {
                 warn!(

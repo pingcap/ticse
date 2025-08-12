@@ -117,13 +117,3 @@ fn test_assertions() {
     ];
     run_test_cases(cases);
 }
-
-#[test]
-fn test_lock_write_conflict_detection() {
-    // Test that Lock writes are properly detected during conflict check
-    let cases = vec![
-        // case!(prewrite!(10).lock(), commit!(10, 15), prewrite!(20); ok!()),
-        case!(prewrite!(10).lock(), commit!(10, 15), prewrite!(12); fail!()),
-    ];
-    run_test_cases(cases);
-}

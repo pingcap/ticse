@@ -11,6 +11,7 @@ mod pessimistic;
 mod resolve_lock;
 mod txn;
 mod txn_file;
+mod write_conflict;
 
 use bytes::Bytes;
 use kvproto::{kvrpcpb, kvrpcpb::WriteConflictReason};
