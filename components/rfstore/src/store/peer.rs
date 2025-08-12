@@ -1969,9 +1969,18 @@ impl<'a> PreprocessRef<'a> {
                 ctx.add_remove_dependent(parent_id, self.region_id());
             }
         }
+
+        let encryption_key = self.encryption_key.clone();
+        if !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_KEY {
+            if let Some(kv) = ctx.kv.as_ref() {
+                // kv.encryption_key_manager.register_encryption_meta(cs.get_property_value());
+                let ek = kv.encryption_key_manager.current_data_key_from_encryption_meta_bytes(cs.get_property_value());
+                *self.encryption_key = ek;
+            }
+        }
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
             cs,
-            encryption_key: self.encryption_key.clone(),
+            encryption_key,
             reload_snap,
             shard_use_ia,
         });

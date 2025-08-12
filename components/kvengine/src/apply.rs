@@ -369,6 +369,11 @@ impl EngineCore {
         if !cs.get_property_key().is_empty() && cs.get_property_key() == STORAGE_CLASS_KEY {
             self.apply_update_storage_class(&shard, cs)
         }
+
+        if !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_KEY {
+            let encryption_key = self.encryption_key_manager.current_data_key_from_encryption_meta_bytes(cs.get_property_value());
+            shard.set_encryption_key(encryption_key)
+        }
         debug!("{} finished applying change set: {:?}", shard.tag(), cs);
 
         // Get shard again as version may be changed after change set applied.

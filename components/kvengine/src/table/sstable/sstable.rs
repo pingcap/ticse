@@ -10,7 +10,7 @@ use std::{
     sync::Arc,
 };
 
-use api_version::ApiV2;
+use api_version::{ApiV2, KvFormat};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, EncryptionKeyManager};
@@ -307,7 +307,6 @@ pub struct SsTableCore {
     idx: TtlCache<Index>,
     old_idx: TtlCache<Index>,
     encryption_key: Option<EncryptionKey>,
-    encryption_key_manager: Arc<EncryptionKeyManager>,
     encryption_ver: u32,
     pub l0_version: u64,
     // Legacy table has key with keyspace_id prefix,
@@ -382,6 +381,12 @@ impl SsTableCore {
             }
         }
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(smallest_buf.chunk());
+        let encryption_key = encryption_key.and_then(|ek| {
+            // Note that we can't use the keyspace_id above, which is for legacy
+            // purpose and can be `None`.
+            encryption_key_manager.unwrap().get_data_key_by_header(ek.keyspace_id, encryption_ver)
+        });
+
         let core = Self {
             file,
             cache,
@@ -401,7 +406,6 @@ impl SsTableCore {
             old_idx: TtlCache::default(),
             encryption_ver,
             encryption_key,
-            encryption_key_manager: encryption_key_manager.unwrap(),
             l0_version,
             keyspace_id,
         };
@@ -505,20 +509,7 @@ impl SsTableCore {
         if compression_type == NO_COMPRESSION {
             let mut raw_block = self.file.read(addr.curr_off as u64, length).await?;
             if let Some(encryption_key) = &self.encryption_key {
-                let encryption_key = if self.encryption_ver == encryption_key.encryption_header() {
-                    Cow::Borrowed(encryption_key)
-                } else {
-                    info!(
-                        "[CMEK] mismatch, self.encryption_ver={}, existing_encrytion_header={}",
-                        self.encryption_ver,
-                        encryption_key.encryption_header()
-                    );
-                    Cow::Owned(
-                        self.encryption_key_manager
-                            .get_data_key_by_header(encryption_key.keyspace_id, self.encryption_ver)
-                            .unwrap(),
-                    )
-                };
+                assert_eq!(self.encryption_ver, encryption_key.encryption_header());
                 let mut block = Vec::with_capacity(length + encryption_key.encryption_block_size());
                 encryption_key.decrypt(
                     raw_block.chunk(),
@@ -533,20 +524,7 @@ impl SsTableCore {
         }
         buf.resize(length, 0);
         if let Some(encryption_key) = &self.encryption_key {
-            let encryption_key = if self.encryption_ver == encryption_key.encryption_header() {
-                Cow::Borrowed(encryption_key)
-            } else {
-                info!(
-                    "[CMEK] mismatch, self.encryption_ver={}, existing_encrytion_header={}",
-                    self.encryption_ver,
-                    encryption_key.encryption_header()
-                );
-                Cow::Owned(
-                    self.encryption_key_manager
-                        .get_data_key_by_header(encryption_key.keyspace_id, self.encryption_ver)
-                        .unwrap(),
-                )
-            };
+            assert_eq!(self.encryption_ver, encryption_key.encryption_header());
             decryption_buf.resize(length, 0);
             self.file
                 .read_at(decryption_buf, addr.curr_off as u64)

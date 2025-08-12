@@ -345,7 +345,7 @@ impl SnapAccessCore {
             get_hint: Mutex::new(Hint::new()),
             blob_table_prefetch_size: shard.opt.blob_prefetch_size,
             deleting_prefixes: shard.get_del_prefixes(),
-            encryption_key: shard.encryption_key.clone(),
+            encryption_key: shard.get_encryption_key().clone(),
             encryption_key_manager: shard.encryption_key_manager.clone(),
             encryption_key_properties: shard.get_property(ENCRYPTION_KEY),
             is_sync,

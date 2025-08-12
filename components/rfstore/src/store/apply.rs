@@ -1490,6 +1490,12 @@ impl Applier {
 
             self.region.mut_region_epoch().set_version(cs.shard_ver + 1);
             exec_results.push_back(ExecResult::RestoreShard { cs });
+        } else if !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_KEY {
+            self.encryption_key = ctx.engine.encryption_key_manager.current_data_key_from_encryption_meta_bytes(cs.get_property_value());
+        }
+
+        if self.encryption_key.is_some() {
+            info!("[CMEK] Applier::handle_apply_change_set_result region {}, data key {}", self.region_id(), self.encryption_key.clone().unwrap().get_key_id());
         }
     }
 

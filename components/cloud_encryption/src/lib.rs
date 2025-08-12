@@ -493,7 +493,7 @@ struct EncryptionKeyCacheKey {
 
 pub struct EncryptionKeyManager {
     runtime: Arc<tokio::runtime::Runtime>,
-    encryption_metas: DashMap<u32, Arc<EncryptionMeta>>,
+    encryption_metas: DashMap<u32, Arc<EncryptionMeta>>, // keyspace -> meta
     master_key_cache: DashMap<MasterKeyCacheKey, Arc<Mutex<Option<Arc<MasterKey>>>>>,
     encryption_key_cache: DashMap<EncryptionKeyCacheKey, EncryptionKey>,
 }
@@ -598,6 +598,26 @@ impl EncryptionKeyManager {
             )
         }
         encryption_key
+    }
+
+    pub fn register_encryption_meta(&self, encryption_meta_bytes: &[u8]) {
+        let mut m = kvenginepb::EncryptionMeta::default();
+        m.merge_from_bytes(encryption_meta_bytes).unwrap();
+
+        let entry = self.encryption_metas.entry(m.keyspace_id);
+        match entry {
+            dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+                let existing = occ.get();
+                let existing_file_id = existing.current.as_ref().map(|e| e.file_id).unwrap_or(0);
+                let new_file_id = m.current.as_ref().map(|e| e.file_id).unwrap_or(0);
+                if new_file_id > existing_file_id {
+                    occ.insert(Arc::new(m.clone()));
+                }
+            }
+            dashmap::mapref::entry::Entry::Vacant(vac) => {
+                vac.insert(Arc::new(m.clone()));
+            }
+        }
     }
 
     pub fn current_data_key_from_encryption_meta_bytes(

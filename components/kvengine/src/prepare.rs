@@ -469,7 +469,7 @@ impl EngineCore {
             &mut cs,
             use_direct_io,
             false,
-            shard.encryption_key.clone(),
+            shard.get_encryption_key().clone(),
             Some(shard.encryption_key_manager.clone()),
         )?;
 

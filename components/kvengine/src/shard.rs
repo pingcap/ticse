@@ -113,7 +113,7 @@ pub struct Shard {
 
     pub(crate) compaction_priority: RwLock<Option<CompactionPriority>>,
 
-    pub(crate) encryption_key: Option<EncryptionKey>,
+    pub(crate) encryption_key: RwLock<Option<EncryptionKey>>,
     pub(crate) encryption_key_manager: Arc<EncryptionKeyManager>,
 
     // outdated_schema_ver is used to record the last schema outdated error in convert L0 to
@@ -248,7 +248,7 @@ impl Shard {
             write_sequence: Default::default(),
             snap_version: Default::default(),
             compaction_priority: RwLock::new(None),
-            encryption_key,
+            encryption_key: encryption_key.into(),
             encryption_key_manager,
             outdated_schema_ver: Default::default(),
             checked_schema_ver: Default::default(),
@@ -1427,7 +1427,11 @@ impl Shard {
     }
 
     pub fn get_encryption_key(&self) -> Option<EncryptionKey> {
-        self.encryption_key.clone()
+        self.encryption_key.read().unwrap().clone()
+    }
+
+    pub fn set_encryption_key(&self, encryption_key: Option<EncryptionKey>) {
+        *self.encryption_key.write().unwrap() = encryption_key;
     }
 
     // When recover is called multiple times, the write_sequence may be smaller than

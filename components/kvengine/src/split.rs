@@ -287,11 +287,11 @@ impl Engine {
         // key property will be removed in `commit_merge`.
         let inconsistent_encryption_key = belongs_to_same_keyspace
             && source_shard
-                .encryption_key
+                .get_encryption_key()
                 .as_ref()
                 .map(|k| k.cipher_text.clone())
                 != target_shard
-                    .encryption_key
+                    .get_encryption_key()
                     .as_ref()
                     .map(|k| k.cipher_text.clone());
 
