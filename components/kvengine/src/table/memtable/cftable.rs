@@ -45,7 +45,7 @@ impl CfTable {
     pub fn new_split(&self) -> Self {
         let tbls = self.core.tbls.clone();
         let arena = self.core.arena.clone();
-        let ver = AtomicSnapVersion::new(self.ver.load());
+        let snap_ver = AtomicSnapVersion::new(self.snap_ver.load());
         let force_switch = AtomicBool::new(self.force_switch.load(Ordering::Acquire));
         let props = Mutex::new(self.core.props.lock().unwrap().clone());
         let unpersisted_props_size = AtomicUsize::new(self.core.unpersisted_props_size());
@@ -53,7 +53,7 @@ impl CfTable {
             core: Arc::new(CfTableCore {
                 tbls,
                 arena,
-                ver,
+                snap_ver,
                 force_switch,
                 props,
                 unpersisted_props_size,
@@ -66,7 +66,7 @@ impl CfTable {
         let mut tbls = self.core.tbls.clone();
         tbls[WRITE_CF] = tbls[WRITE_CF].add_txn_files(txn_files);
         let arena = self.core.arena.clone();
-        let ver = AtomicSnapVersion::new(self.ver.load());
+        let snap_ver = AtomicSnapVersion::new(self.snap_ver.load());
         let force_switch = AtomicBool::new(self.force_switch.load(Ordering::Acquire));
         let props = Mutex::new(self.core.props.lock().unwrap().clone());
         let unpersisted_props_size = AtomicUsize::new(self.core.unpersisted_props_size());
@@ -74,7 +74,7 @@ impl CfTable {
             core: Arc::new(CfTableCore {
                 tbls,
                 arena,
-                ver,
+                snap_ver,
                 force_switch,
                 props,
                 unpersisted_props_size,
@@ -86,7 +86,7 @@ impl CfTable {
 pub struct CfTableCore {
     tbls: [SkipListExt; NUM_CFS],
     arena: Arc<Arena>,
-    ver: AtomicSnapVersion,
+    snap_ver: AtomicSnapVersion,
     force_switch: AtomicBool,
     props: Mutex<Option<kvenginepb::Properties>>,
     unpersisted_props_size: AtomicUsize,
@@ -108,7 +108,7 @@ impl CfTableCore {
                 SkipListExt::new(SkipList::new(Some(arena.clone()))),
             ],
             arena,
-            ver: AtomicSnapVersion::new(SnapVersion::zero()),
+            snap_ver: AtomicSnapVersion::new(SnapVersion::zero()),
             force_switch: AtomicBool::new(false),
             props: Mutex::new(None),
             unpersisted_props_size: AtomicUsize::default(),
@@ -136,8 +136,8 @@ impl CfTableCore {
         self.tbls.iter().map(|t| t.skl_size()).sum()
     }
 
-    pub fn set_snap_version(&self, ver: SnapVersion) {
-        self.ver.store(ver)
+    pub fn set_snap_version(&self, snap_ver: SnapVersion) {
+        self.snap_ver.store(snap_ver)
     }
 
     pub fn set_properties(&self, props: kvenginepb::Properties) {
@@ -158,7 +158,7 @@ impl CfTableCore {
     }
 
     pub fn get_snap_version(&self) -> SnapVersion {
-        self.ver.load()
+        self.snap_ver.load()
     }
 
     pub fn set_force_switch(&self) {

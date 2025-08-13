@@ -403,11 +403,11 @@ impl Engine {
     pub fn flush_shard_for_restore(&self, shard: &Shard) -> Result<()> {
         let write_seq = shard.get_write_sequence();
         let meta_seq = shard.get_meta_sequence();
-        let ver = SnapVersion::new(shard.get_base_version(), cmp::max(write_seq, meta_seq) + 1);
+        let snap_ver = SnapVersion::new(shard.get_base_version(), cmp::max(write_seq, meta_seq) + 1);
         debug!(
-            "{} flush_shard_for_restore, ver: {}, base_ver: {}, write_seq: {}, meta_seq: {}",
+            "{} flush_shard_for_restore, snap_ver: {}, base_ver: {}, write_seq: {}, meta_seq: {}",
             shard.tag(),
-            ver,
+            snap_ver,
             shard.get_base_version(),
             write_seq,
             meta_seq,
@@ -416,7 +416,7 @@ impl Engine {
         if !shard.get_initial_flushed() {
             self.load_unloaded_tables(shard.id, shard.ver, false)?;
         }
-        self.switch_mem_table(shard, ver, false, write_seq);
+        self.switch_mem_table(shard, snap_ver, false, write_seq);
         self.set_shard_active(shard.id, true);
         self.trigger_flush(shard)
     }
