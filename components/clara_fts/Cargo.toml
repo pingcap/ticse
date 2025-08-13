@@ -23,16 +23,16 @@ version = "0.9.6"
 # Chinese normalization is disabled due to not useful, See https://github.com/meilisearch/charabia/issues/331
 features = [
     "chinese-segmentation",
-    "hebrew",
-    "japanese",
-    "thai",
-    "korean",
-    "greek",
-    "khmer",
-    "vietnamese",
-    "swedish-recomposition",
-    "turkish",
-    "german-segmentation",
+    # "hebrew",
+    # "japanese",
+    # "thai",
+    # "korean",
+    # "greek",
+    # "khmer",
+    # "vietnamese",
+    # "swedish-recomposition",
+    # "turkish",
+    # "german-segmentation",
 ]
 default-features = false
 
