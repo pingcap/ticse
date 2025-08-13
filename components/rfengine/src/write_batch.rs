@@ -287,6 +287,7 @@ impl PeerBatch {
             let end_index = log_index_buf.get_u32_le() as usize;
             let log_op = RaftLogOp::decode(&buf[start_index..end_index]);
             start_index = end_index;
+            batch.raft_logs_encoded_len += log_op.encoded_len();
             batch.raft_logs.push_back(log_op);
         }
         batch
