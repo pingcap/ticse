@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     ptr::NonNull,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicUsize, Ordering},
         Arc,
     },
     thread::JoinHandle,
@@ -600,6 +600,7 @@ pub(crate) struct DoubleWriter {
     pub(crate) handles: Vec<JoinHandle<()>>,
     pub(crate) epoch_id: u32,
     pub(crate) file_off: u64,
+    pub(crate) total_size: Arc<AtomicUsize>,
 }
 
 impl DoubleWriter {
@@ -610,16 +611,18 @@ impl DoubleWriter {
         unhealthy_size: usize,
     ) -> Result<Self> {
         Self::sync_writer_files(&primary_writer.dir, &secondary_writer.dir, manifest_epoch)?;
+        let total_size = Arc::new(AtomicUsize::new(0));
         let (primary_sender, primary_handle) =
-            DoubleWriterWorker::start(primary_writer, unhealthy_size);
+            DoubleWriterWorker::start(primary_writer, unhealthy_size, total_size.clone());
         let (secondary_sender, secondary_handle) =
-            DoubleWriterWorker::start(secondary_writer, unhealthy_size);
+            DoubleWriterWorker::start(secondary_writer, unhealthy_size, total_size.clone());
         RFENGINE_DOUBLE_WRITE_HEALTHY_GAUGE.set(1);
         Ok(Self {
             senders: vec![primary_sender, secondary_sender],
             handles: vec![primary_handle, secondary_handle],
             epoch_id: 0, // will be set on open_file.
             file_off: 0, // will be set on open_file.
+            total_size,
         })
     }
 
@@ -685,6 +688,8 @@ impl DoubleWriter {
 
     pub(crate) fn write_batch(&mut self, wb: Arc<Vec<PeerBatch>>) -> Result<(u32, u64, bool)> {
         let (tx, rx) = tikv_util::mpsc::bounded(2);
+        self.total_size
+            .fetch_add(write_batch_size(&wb), Ordering::SeqCst);
         for sender in &self.senders {
             sender
                 .send(DoubleWriterMessage::Write {
@@ -733,6 +738,8 @@ pub(crate) struct DoubleWriterWorker {
     rx: Receiver<DoubleWriterMessage>,
     healthy: bool,
     unhealthy_size: usize,
+    total_size: Arc<AtomicUsize>,
+    handled_size: usize,
 }
 
 pub(crate) enum DoubleWriterMessage {
@@ -752,6 +759,7 @@ impl DoubleWriterWorker {
     pub(crate) fn start(
         writer: WalWriter,
         unhealthy_size: usize,
+        total_size: Arc<AtomicUsize>,
     ) -> (Sender<DoubleWriterMessage>, JoinHandle<()>) {
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let handle = std::thread::spawn(move || {
@@ -760,6 +768,8 @@ impl DoubleWriterWorker {
                 rx,
                 healthy: true,
                 unhealthy_size,
+                total_size,
+                handled_size: 0,
             };
             worker.run();
         });
@@ -767,19 +777,15 @@ impl DoubleWriterWorker {
     }
 
     pub(crate) fn run(&mut self) {
-        let mut write_msgs = vec![];
-        let mut total_estimated_size = 0;
         while let Ok(msg) = self.rx.recv() {
             match msg {
                 DoubleWriterMessage::Write { wb, res_tx } => {
                     if !self.healthy {
                         continue;
                     }
-                    for peer_batch in wb.iter() {
-                        total_estimated_size += peer_batch.raft_logs_encoded_len;
-                    }
-                    write_msgs.push((wb, res_tx));
-                    if total_estimated_size > self.unhealthy_size {
+                    let fall_behind_size =
+                        self.total_size.load(Ordering::Relaxed) - self.handled_size;
+                    if fall_behind_size > self.unhealthy_size {
                         // If the writer fall behind too much, we stop writing.
                         self.healthy = false;
                         let dir_str = self.writer.dir.to_string_lossy();
@@ -788,15 +794,10 @@ impl DoubleWriterWorker {
                             dir_str
                         );
                         RFENGINE_DOUBLE_WRITE_HEALTHY_GAUGE.set(0);
-                        write_msgs.clear();
                         continue;
                     }
-                    if !self.rx.is_empty() {
-                        continue;
-                    }
-                    for (wb, res_tx) in write_msgs.drain(..) {
-                        let _ = res_tx.send(self.writer.write_batch(&wb));
-                    }
+                    self.handled_size += write_batch_size(&wb);
+                    let _ = res_tx.send(self.writer.write_batch(&wb));
                 }
                 DoubleWriterMessage::OpenFile {
                     epoch_id,
@@ -812,6 +813,10 @@ impl DoubleWriterWorker {
             }
         }
     }
+}
+
+fn write_batch_size(wb: &[PeerBatch]) -> usize {
+    wb.iter().map(|b| b.raft_logs_encoded_len).sum()
 }
 
 #[cfg(test)]
