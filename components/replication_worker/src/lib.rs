@@ -1,10 +1,13 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod apply_observer;
+mod delegate;
 mod error;
 mod kube;
 mod provisioned;
 mod scheduler;
+mod ticdc_util;
+mod util;
 mod worker;
 
 use std::{collections::HashMap, sync::Arc};
@@ -34,8 +37,8 @@ use kvproto::{
 };
 use merged_engine::MergedEngineConfig;
 use pd_client::{PdClient, RpcClient};
-pub use provisioned::LocalProvider;
-use resolved_ts::Resolver;
+#[cfg(feature = "testexport")]
+pub use provisioned::local_provider::LocalProvider;
 pub use scheduler::*;
 use serde_derive::{Deserialize, Serialize};
 use tikv::tikv_build_version;
@@ -59,6 +62,9 @@ pub struct ReplicationWorkerConfig {
     pub cdc_sts_name: String,
     pub namespace: String,
 
+    /// The interval to sync changes from WAL.
+    pub sync_interval: ReadableDuration,
+
     pub report_region_interval: ReadableDuration,
     pub merged_engine: MergedEngineConfig,
 }
@@ -72,6 +78,7 @@ impl Default for ReplicationWorkerConfig {
             pd_sts_name: "".to_string(),
             cdc_sts_name: "".to_string(),
             namespace: "".to_string(),
+            sync_interval: ReadableDuration::secs(3),
             report_region_interval: ReadableDuration::secs(60),
             merged_engine: Default::default(),
         }
@@ -132,8 +139,6 @@ pub trait KeyspaceService: Send {
     fn get_states_mut(&mut self) -> &mut KeyspaceStates;
 
     fn get_pd_client(&self) -> Arc<dyn PdClient>;
-
-    fn get_resolver(&mut self) -> &mut Resolver;
 }
 
 pub enum CdcMsg {
@@ -143,9 +148,9 @@ pub enum CdcMsg {
         cdc_addr: String,
         cb: Box<dyn FnOnce(Result<()>) + Send>,
     },
-    AddKeyspaceResult {
+    LoadKeyspaceShards {
         keyspace_id: u32,
-        result: Result<Box<dyn KeyspaceService>>,
+        task_service: Box<dyn KeyspaceService>,
         cb: Box<dyn FnOnce(Result<()>) + Send>,
     },
     NewTask {
@@ -160,11 +165,13 @@ pub enum CdcMsg {
         conn_id: ConnId,
     },
     RegisterResult {
-        keyspace_id: u32,
         event: cdcpb::Event,
-        tracked_locks: Vec<(Vec<u8>, TimeStamp)>,
         conn_id: ConnId,
         initialized: bool,
+    },
+    ScanLocksResult {
+        region_id: u64,
+        locks: Result<Vec<(Vec<u8>, TimeStamp)>>,
     },
     Applied {
         region_id: u64,
@@ -222,15 +229,6 @@ static CDC_CHANNEL_CAPACITY: usize = 128;
 
 impl ChangeData for ReplicationService {
     fn event_feed(
-        &mut self,
-        ctx: RpcContext<'_>,
-        stream: RequestStream<ChangeDataRequest>,
-        sink: DuplexSink<ChangeDataEvent>,
-    ) {
-        self.event_feed_v2(ctx, stream, sink);
-    }
-
-    fn event_feed_v2(
         &mut self,
         ctx: RpcContext<'_>,
         stream: RequestStream<ChangeDataRequest>,
@@ -292,7 +290,7 @@ impl ChangeData for ReplicationService {
             let res = event_drain.forward(&mut sink).await;
             // Unregister this downstream only.
             if let Err(e) = scheduler.send(CdcMsg::Deregister(conn_id)) {
-                error!("cdc deregister failed"; "error" => ?e);
+                error!("cdc deregister failed"; "error" => ?e, "conn_id" => ?conn_id);
             }
             match res {
                 Ok(_s) => {
@@ -304,7 +302,7 @@ impl ChangeData for ReplicationService {
                 }
             }
         });
-        info!("cdc event feed started");
+        info!("cdc event feed started"; "conn_id" => ?conn_id);
     }
 }
 

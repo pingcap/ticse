@@ -13,7 +13,11 @@ use std::{
 
 use crossbeam::channel::RecvTimeoutError;
 use fail::fail_point;
-use kvproto::{errorpb, raft_cmdpb::RaftCmdResponse};
+use kvengine::{UserMeta, LOCK_CF, WRITE_CF};
+use kvproto::{
+    errorpb,
+    raft_cmdpb::{AdminRequest, RaftCmdResponse},
+};
 use raftstore::store::{
     metrics::{
         STORE_WRITE_RAFTDB_DURATION_HISTOGRAM, STORE_WRITE_SEND_DURATION_HISTOGRAM,
@@ -558,7 +562,8 @@ impl ApplyWorker {
         router: RaftRouter,
         receiver: Receiver<Option<ApplyBatch>>,
     ) -> Self {
-        let ctx = ApplyContext::new(engine, Some(router));
+        let mut ctx = ApplyContext::new(engine, Some(router));
+        ctx.set_apply_observer(Box::new(ApplyLogger {}));
         Self { ctx, receiver }
     }
 
@@ -719,4 +724,72 @@ impl IoWorker {
         let send_time = duration_to_sec(timer.saturating_elapsed());
         STORE_WRITE_SEND_DURATION_HISTOGRAM.observe(send_time);
     }
+}
+
+struct ApplyLogger {}
+
+use log_wrappers::Value as LogValue;
+use txn_types::Lock;
+
+impl ApplyObserver for ApplyLogger {
+    fn on_apply(&mut self, region_id: u64, log_index: u64, wb: &kvengine::WriteBatch) {
+        let write_cf = wb.get_cf(WRITE_CF);
+        write_cf.iterate(|entry, buf| {
+            let entry_key = entry.key(buf);
+            let user_meta = UserMeta::from_slice(entry.user_meta(buf));
+            info!("add_row";
+                "key" => LogValue::key(entry_key),
+                "version" => entry.version,
+                "start_ts" => user_meta.start_ts,
+                "commit_ts" => user_meta.commit_ts,
+                "region" => region_id,
+                "log_index" => log_index,
+            );
+        });
+        let lock_cf = wb.get_cf(LOCK_CF);
+        lock_cf.iterate(|entry, buf| {
+            let entry_key = entry.key(buf);
+
+            if entry.value(buf).is_empty() {
+                info!("add_lock (untrack)";
+                    "key" => LogValue::key(entry_key),
+                    "version" => entry.version,
+                    "region" => region_id,
+                    "log_index" => log_index,
+                );
+                return;
+            }
+
+            let lock = Lock::parse(entry.value(buf)).unwrap();
+            info!("add_lock";
+                "key" => LogValue::key(entry_key),
+                "version" => entry.version,
+                "lock.ts" => lock.ts,
+                "lock.ty" => ?lock.lock_type,
+                "region" => region_id,
+                "log_index" => log_index,
+            );
+        });
+    }
+
+    fn on_apply_admin(
+        &mut self,
+        region_id: u64,
+        region_version: u64,
+        _log_index: u64,
+        admin: &AdminRequest,
+    ) {
+        if admin.has_splits()
+            || admin.has_prepare_merge()
+            || admin.has_commit_merge()
+            || admin.has_rollback_merge()
+        {
+            info!(
+                "{}:{} on apply admin {:?}",
+                region_id, region_version, admin
+            );
+        }
+    }
+
+    fn flush(&mut self) {}
 }
