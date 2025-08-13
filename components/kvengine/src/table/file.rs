@@ -396,7 +396,10 @@ impl<T> TtlCache<T> {
         }
     }
 
-    pub fn get(&self, init: impl FnOnce() -> table::Result<T>) -> table::Result<Arc<T>> {
+    pub fn get<E>(
+        &self,
+        init: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<Arc<T>, E> {
         let now_ns = time::precise_time_ns();
         self.access_ns.store(now_ns, Relaxed);
         let mut guard = self.data.lock().unwrap();
@@ -549,7 +552,7 @@ mod tests {
     fn test_ttl_cache() {
         let cache: TtlCache<Vec<u8>> = TtlCache::default();
         assert!(!cache.is_loaded());
-        let data = cache.get(|| Ok(vec![1, 2, 3, 4])).unwrap();
+        let data = cache.get(|| Ok::<_, ()>(vec![1, 2, 3, 4])).unwrap();
         assert_eq!(data.deref(), &[1, 2, 3, 4]);
         assert!(cache.is_loaded());
         cache.expire(1);
@@ -564,7 +567,7 @@ mod tests {
         let cache: TtlCache<u64> = TtlCache::default();
         b.iter(|| {
             for _ in 0..1000 {
-                black_box(cache.get(|| Ok(1)).unwrap());
+                black_box(cache.get(|| Ok::<_, ()>(1)).unwrap());
             }
         });
     }

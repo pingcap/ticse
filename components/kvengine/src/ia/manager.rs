@@ -824,8 +824,18 @@ impl Manifest {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use tempfile::TempDir;
+
     use super::*;
+    use crate::{
+        dfs::{InMemFs, Options},
+        ia::ia_file::IaFile,
+        table::file::InMemFile,
+        FileMeta,
+    };
 
     #[test]
     fn test_manifest() {
@@ -842,5 +852,129 @@ mod tests {
 
         let manifest1 = Manifest::read_from_path(dir.path()).unwrap().unwrap();
         assert_eq!(manifest1, manifest);
+    }
+
+    /// Test helper for testing with IaFiles.
+    pub struct IaFileTester {
+        _temp_dir: TempDir, // Keep to make it valid in lifetime
+        runtime: tokio::runtime::Runtime,
+        mgr: IaManager,
+        file_id_counter: AtomicU64,
+        dfs: Arc<InMemFs>,
+    }
+
+    impl IaFileTester {
+        pub fn default() -> Self {
+            Self::new(1 * 1024 * 1024, 10 * 1024 * 1024, 64)
+        }
+
+        pub fn new(mem_capacity: usize, disk_capacity: usize, segment_size: usize) -> Self {
+            use tikv_util::config::ReadableSize;
+
+            use crate::ia::util::{IaCapacity, IaManagerOptionsBuilder};
+
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+
+            let temp_dir = TempDir::new().unwrap();
+            let local_path = temp_dir.path().join("ia-segment");
+            std::fs::create_dir_all(&local_path).unwrap();
+
+            let ia_cap = IaCapacity::MemoryAndDiskCap(
+                ReadableSize::kb(mem_capacity as u64).into(),
+                local_path,
+                ReadableSize::kb(disk_capacity as u64).into(),
+            );
+            let options = IaManagerOptionsBuilder::default()
+                .capacity(ia_cap)
+                .segment_size(segment_size as i64)
+                .build()
+                .unwrap();
+
+            let dfs = Arc::new(InMemFs::new());
+
+            let mgr = IaManager::new(options, dfs.clone(), None, runtime.handle().clone().into())
+                .unwrap();
+
+            Self {
+                _temp_dir: temp_dir,
+                runtime,
+                mgr,
+                file_id_counter: AtomicU64::new(1),
+                dfs,
+            }
+        }
+
+        pub fn new_ia_file(
+            &self,
+            file_type: FileType,
+            all_data: &[u8],
+            meta_file_offset: u64,
+        ) -> IaFile {
+            let file_id = self.file_id_counter.fetch_add(1, Ordering::SeqCst);
+            let all_data_bytes = Bytes::from(all_data.to_vec());
+            self.runtime.block_on(async {
+                // Create file in DFS using the create method
+                let dfs_opts = Options::default().with_type(file_type).with_shard(1, 1);
+                self.dfs
+                    .create(file_id, all_data_bytes.clone(), dfs_opts)
+                    .await
+                    .unwrap();
+                let meta_file =
+                    InMemFile::new(file_id, all_data_bytes.slice(meta_file_offset as usize..));
+                let fm = FileMeta {
+                    cf: 0,
+                    level: 0,
+                    file_type,
+                    smallest: Bytes::new(),
+                    biggest: Bytes::new(),
+                    l0_size: 0,
+                    table_meta_off: meta_file_offset as u32, // Will be calculated from footer
+                };
+                IaFile::open(file_id, &fm, Arc::new(meta_file), self.mgr.clone()).unwrap()
+            })
+        }
+
+        pub fn run_async<T>(&self, fut: impl std::future::Future<Output = T>) -> T {
+            self.runtime.block_on(fut)
+        }
+    }
+
+    #[test]
+    fn test_ia_file_tester() {
+        use crate::table::{sstable, ChecksumType, InnerKey, Value, NO_COMPRESSION};
+
+        let tester = IaFileTester::new(1024, 1024, 64);
+
+        // Create some dummy SST data.
+        let mut builder = sstable::Builder::new(
+            0,  // file_id, will be overridden by tester
+            32, // block_size
+            NO_COMPRESSION,
+            0,
+            ChecksumType::default(),
+            None,
+        );
+        let value1_buf = Value::encode_buf(0, &[], 1, b"value1");
+        let value1 = Value::decode(&value1_buf);
+        builder.add(InnerKey::from_inner_buf(b"key1"), &value1, None);
+        let value2_buf = Value::encode_buf(0, &[], 1, b"value2");
+        let value2 = Value::decode(&value2_buf);
+        builder.add(InnerKey::from_inner_buf(b"key2"), &value2, None);
+        let mut buf = Vec::new();
+        let res = builder.finish(0, &mut buf);
+        let all_data = Bytes::from(buf);
+        let user_data = all_data.slice(0..res.meta_offset as usize);
+
+        let ia_file = tester.new_ia_file(FileType::Sst, &all_data, res.meta_offset as u64);
+
+        // Now test reading from the ia_file
+        let read_data = tester
+            .runtime
+            .block_on(async { ia_file.multi_read_async(0, user_data.len()).await.unwrap() });
+
+        assert_eq!(read_data, user_data);
     }
 }
