@@ -4,7 +4,6 @@ use std::{
     fmt::{Debug, Formatter},
     hash::Hash,
     sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
         Arc,
     },
 };
@@ -17,6 +16,7 @@ use crate::{
     table::{InnerKey, OwnedInnerKey},
     SnapAccess, UserMeta,
 };
+use crate::table::{AtomicSnapVersion, SnapVersion};
 
 // ValueCache caches the values in the engine.
 // When the reader performs a get operation, it first checks the cache, if the
@@ -72,8 +72,8 @@ impl ValueCache {
             // The start_ts is too old, we cannot use the cached value.
             return None;
         }
-        let val_snap_version = val.valid_snap_version.load(Relaxed);
-        if val_snap_version >= snap_access.get_mem_table_version() {
+        let val_snap_version = val.valid_snap_version.load();
+        if val_snap_version >= snap_access.get_mem_table_snap_version() {
             // The shard is not changed, we can use the cached value.
             ENGINE_VALUE_CACHE_CACHE_HIT.inc();
             return Some(val);
@@ -94,9 +94,7 @@ impl ValueCache {
             if !has_lock {
                 let _ = val.valid_snap_version.compare_exchange(
                     val_snap_version,
-                    snap_access.get_mem_table_version(),
-                    Relaxed,
-                    Relaxed,
+                    snap_access.get_mem_table_snap_version(),
                 );
             }
             ENGINE_VALUE_CACHE_CACHE_HIT.inc();
@@ -110,7 +108,7 @@ impl ValueCache {
             Bytes::copy_from_slice(newer_val.get_value()),
             new_start_ts,
             newer_val.version,
-            snap_access.get_mem_table_version(),
+            snap_access.get_mem_table_snap_version(),
         );
         if !has_lock {
             ENGINE_VALUE_CACHE_CACHE_FILL.inc();
@@ -192,7 +190,7 @@ pub struct ValueCacheValue {
     pub value: Bytes,
     pub start_ts: u64,
     pub version: u64,
-    pub valid_snap_version: Arc<AtomicU64>,
+    pub(crate) valid_snap_version: Arc<AtomicSnapVersion>,
 }
 
 impl Debug for ValueCacheValue {
@@ -203,18 +201,18 @@ impl Debug for ValueCacheValue {
             self.value.len(),
             self.start_ts,
             self.version,
-            self.valid_snap_version.load(Relaxed),
+            self.valid_snap_version.load(),
         )
     }
 }
 
 impl ValueCacheValue {
-    pub fn new(value: Bytes, start_ts: u64, version: u64, shard_snap_version: u64) -> Self {
+    pub fn new(value: Bytes, start_ts: u64, version: u64, shard_snap_version: SnapVersion) -> Self {
         ValueCacheValue {
             value,
             start_ts,
             version,
-            valid_snap_version: Arc::new(AtomicU64::new(shard_snap_version)),
+            valid_snap_version: Arc::new(AtomicSnapVersion::new(shard_snap_version)),
         }
     }
 }

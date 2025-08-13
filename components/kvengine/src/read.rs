@@ -42,7 +42,8 @@ use crate::{
         table,
         vector_index::{VectorDistanceProjector, VectorItemsReader},
         AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey,
-        Iterator as TableIterator, SkipOpTxnFileIterator, TxnFile, TxnFileIterator, Value,
+        Iterator as TableIterator, SkipOpTxnFileIterator, SnapVersion, TxnFile, TxnFileIterator,
+        Value,
     },
     txn_chunk_manager::TxnChunkManager,
     *,
@@ -335,7 +336,7 @@ pub struct SnapAccessCore {
     tag: ShardTag,
     managed_ts: u64,
     base_version: u64,
-    l0_snap_version: u64,
+    persisted_snap_version: SnapVersion,
     meta_seq: u64,
     write_sequence: u64,
     data: ShardData,
@@ -354,7 +355,7 @@ impl SnapAccessCore {
 
     pub(crate) fn new_from_shard_data(shard: &Shard, data: ShardData) -> Self {
         let base_version = shard.get_base_version();
-        let l0_snap_version = shard.get_snap_version();
+        let persisted_snap_version = shard.get_persisted_snap_version();
         let meta_seq = shard.get_meta_sequence();
         let write_sequence = shard.get_write_sequence();
         let is_sync = data.is_sync();
@@ -363,7 +364,7 @@ impl SnapAccessCore {
             write_sequence,
             meta_seq,
             base_version,
-            l0_snap_version,
+            persisted_snap_version,
             managed_ts: 0,
             data,
             get_hint: Mutex::new(Hint::new()),
@@ -481,7 +482,7 @@ impl SnapAccessCore {
         } else if CF_MANAGED[cf] && self.managed_ts != 0 {
             self.managed_ts
         } else if !CF_MANAGED[cf] {
-            self.get_mem_table_version()
+            self.get_mem_table_snap_version().into_inner()
         } else {
             u64::MAX
         }
@@ -773,8 +774,8 @@ impl SnapAccessCore {
         self.write_sequence
     }
 
-    pub fn get_mem_table_version(&self) -> u64 {
-        self.base_version + self.write_sequence
+    pub fn get_mem_table_snap_version(&self) -> SnapVersion {
+        SnapVersion::new(self.base_version, self.write_sequence)
     }
 
     pub fn get_start_key(&self) -> &[u8] {
@@ -966,7 +967,7 @@ impl SnapAccessCore {
             snap.set_schema_meta(schema_file.to_schema_meta());
         }
         snap.set_columnar_table_ids(self.data.columnar_table_ids.clone());
-        snap.set_columnar_l2_snap_version(self.data.col_levels.l2_snap_version);
+        snap.set_columnar_l2_snap_version(self.data.col_levels.l2_snap_version.into_inner());
         let vector_indexes = snap.mut_vector_indexes();
         for index in self.data.vector_indexes.get_all() {
             vector_indexes.push(index.to_vector_index_pb());
@@ -1276,7 +1277,7 @@ impl SnapAccessCore {
             while txn_file_iter.valid() {
                 let mut val = vec![];
                 let txn_file_key = txn_file_iter.key();
-                let version = self.get_mem_table_version();
+                let version = self.get_mem_table_snap_version().into_inner();
                 let lock_val = self.get_value(
                     LOCK_CF,
                     txn_file_key,
@@ -1622,7 +1623,7 @@ impl SnapAccessCore {
         }
         if !self.data.col_levels.levels[2].files.is_empty() {
             // Make sure the l2_snap_version is set.
-            debug_assert!(self.data.col_levels.l2_snap_version > 0);
+            debug_assert!(self.data.col_levels.l2_snap_version.is_not_zero());
         }
 
         let Some(vector_index) = self.data.vector_indexes.get(table_id, index_id, col_id) else {
@@ -1790,14 +1791,14 @@ impl SnapAccessCore {
     pub(crate) fn validate_cached_value(
         &self,
         inner_key: InnerKey<'_>,
-        snap_version: u64,
+        snap_version: SnapVersion,
         out_val_owner: &mut Vec<u8>,
     ) -> Option<table::Value> {
         let key_hash = farmhash::fingerprint64(inner_key.deref());
         for i in 0..self.data.mem_tbls.len() {
             let cf_tbl = &self.data.mem_tbls[i];
-            let mem_tbl_snap_version = cf_tbl.get_version();
-            if mem_tbl_snap_version > 0 && mem_tbl_snap_version < snap_version {
+            let mem_tbl_snap_version = cf_tbl.get_snap_version();
+            if mem_tbl_snap_version.is_not_zero() && mem_tbl_snap_version < snap_version {
                 return Some(Value::new());
             }
             let tbl = cf_tbl.get_cf(WRITE_CF);
@@ -1806,11 +1807,11 @@ impl SnapAccessCore {
                 return Some(v);
             }
         }
-        if self.l0_snap_version < snap_version {
+        if self.persisted_snap_version < snap_version {
             return Some(Value::new());
         }
         for l0 in &self.data.l0_tbls {
-            if l0.version() < snap_version {
+            if l0.snap_version() < snap_version {
                 return Some(Value::new());
             }
             if let Some(tbl) = &l0.get_cf(WRITE_CF) {
