@@ -534,7 +534,6 @@ pub(crate) struct Switches {
 impl Switches {
     pub fn from_env() -> Self {
         let ia_table_ratio: f64 = env_param("IA_TABLE_RATIO", 0.2);
-
         Self { ia_table_ratio }
     }
 }

@@ -225,6 +225,8 @@ impl ConcurrencyManager {
         new_ts: TimeStamp,
         source: impl IntoErrorSource,
     ) -> Result<(), InvalidMaxTsUpdate> {
+        fail_point!("cm_before_update_max_ts", |_| { Ok(()) });
+
         if new_ts.is_max() {
             return Ok(());
         }

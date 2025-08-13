@@ -1725,7 +1725,9 @@ fn write_simple_data(cluster: &ServerCluster, keyspace: u32) {
     client
         .kv_prewrite_with_retry(chunks.primary(), None, chunks.clone(), start_ts)
         .unwrap();
-    client.kv_commit(chunks, start_ts, client.get_ts()).unwrap();
+    client
+        .kv_commit(chunks, start_ts, client.get_ts(), false)
+        .unwrap();
     request_major_compaction(&runtime(), &cluster.get_pd_client(), keyspace);
     // Wait the compaction finish to generate blob files...
     std::thread::sleep(Duration::from_secs(10));
