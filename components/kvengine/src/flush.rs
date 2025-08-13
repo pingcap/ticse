@@ -85,10 +85,10 @@ impl FlushTask {
         smallest < self.inner_start() && self.inner_end() <= biggest
     }
 
-    pub(crate) fn table_version(&self) -> SnapVersion {
+    pub(crate) fn snap_version(&self) -> SnapVersion {
         match (&self.normal, &self.initial) {
             (Some(normal), None) => normal.get_snap_version(),
-            (None, Some(initial)) => initial.table_version(),
+            (None, Some(initial)) => initial.snap_version(),
             _ => unreachable!(),
         }
     }
@@ -106,7 +106,7 @@ pub(crate) struct InitialFlush {
 }
 
 impl InitialFlush {
-    fn table_version(&self) -> SnapVersion {
+    fn snap_version(&self) -> SnapVersion {
         SnapVersion::new(self.base_version, self.data_sequence)
     }
 }
@@ -141,18 +141,18 @@ impl Engine {
 
         let mut cs = new_change_set(task.id_ver.id, task.id_ver.ver);
         let m = task.normal.as_ref().unwrap();
-        let flush_version = m.get_snap_version();
+        let snap_version = m.get_snap_version();
         let tag = ShardTag::new(self.get_engine_id(), task.id_ver);
         let max_ts = m.data_max_ts();
         info!(
-            "{} flush mem-table version {}, size {}, data max ts {}",
+            "{} flush mem-table snap_version {}, size {}, data max ts {}",
             tag,
-            flush_version,
+            snap_version,
             m.size(),
             max_ts,
         );
         let flush = cs.mut_flush();
-        flush.set_version(flush_version.into_inner());
+        flush.set_version(snap_version.into_inner());
         flush.set_max_ts(max_ts);
         if let Some(props) = m.get_properties() {
             let mut filtered_props = kvenginepb::Properties::default();
@@ -160,7 +160,7 @@ impl Engine {
             for (key, mut val) in props.keys.into_iter().zip(props.values.into_iter()) {
                 if is_property_need_flush(&key) {
                     if key == TXN_FILE_REF {
-                        val = clear_finished_txn_files(&tag, val, flush_version);
+                        val = clear_finished_txn_files(&tag, val, snap_version);
                     }
                     filtered_props.mut_keys().push(key);
                     filtered_props.mut_values().push(val);
@@ -572,9 +572,9 @@ impl FlushWorker {
                         }
                     }
                 }
-                FlushMsg::Committed((id_ver, table_version)) => {
+                FlushMsg::Committed((id_ver, snap_version)) => {
                     let task_manager = self.get_shard_task_manager(id_ver.id);
-                    if let Some(finished) = task_manager.handle_committed(table_version) {
+                    if let Some(finished) = task_manager.handle_committed(snap_version) {
                         self.engine.meta_change_listener.on_change_set(finished);
                     }
                 }
@@ -601,7 +601,7 @@ impl FlushWorker {
     fn spawn_flush_task(&mut self, task: FlushTask, term: u64) {
         let engine = self.engine.clone();
         self.pool.spawn(tikv_util::init_task_local(async move {
-            let table_version = task.table_version();
+            let snap_version = task.snap_version();
             let id_ver = task.id_ver;
             tikv_util::set_current_region(id_ver.id);
             let res = if task.normal.is_some() {
@@ -611,7 +611,7 @@ impl FlushWorker {
             };
             engine.send_flush_msg(FlushMsg::Result(FlushResult {
                 id_ver,
-                table_version,
+                snap_version,
                 term,
                 res,
             }));
@@ -635,9 +635,9 @@ pub(crate) struct ShardTaskManager {
     finished: HashMap<SnapVersion, kvenginepb::ChangeSet>,
     /// The flush notified the meta listener but not yet committed.
     notified: Option<kvenginepb::ChangeSet>,
-    /// committed_table_version is updated when the notified change set is
+    /// committed_snap_version is updated when the notified change set is
     /// committed in the raft group.
-    committed_table_version: SnapVersion,
+    committed_snap_version: SnapVersion,
 }
 
 impl ShardTaskManager {
@@ -650,12 +650,12 @@ impl ShardTaskManager {
     }
 
     fn enqueue_task(&mut self, task: &FlushTask) -> bool {
-        if task.table_version() <= self.last_enqueued_table_version() {
+        if task.snap_version() <= self.last_enqueued_snap_version() {
             debug!("{} flush task dropped", task.id_ver;
-                "task.table_version" => task.table_version(),
-                "last_task" => self.task_queue.back().map(|t| t.table_version()),
-                "notified" => self.notified.as_ref().map(|cs| change_set_table_version(cs)),
-                "committed" => self.committed_table_version,
+                "task.snap_version" => task.snap_version(),
+                "last_task" => self.task_queue.back().map(|t| t.snap_version()),
+                "notified" => self.notified.as_ref().map(|cs| change_set_snap_version(cs)),
+                "committed" => self.committed_snap_version,
             );
             return false;
         }
@@ -663,13 +663,13 @@ impl ShardTaskManager {
         true
     }
 
-    fn last_enqueued_table_version(&self) -> SnapVersion {
+    fn last_enqueued_snap_version(&self) -> SnapVersion {
         if let Some(task) = self.task_queue.back() {
-            task.table_version()
+            task.snap_version()
         } else if let Some(notified) = self.notified.as_ref() {
-            change_set_table_version(notified)
+            change_set_snap_version(notified)
         } else {
-            self.committed_table_version
+            self.committed_snap_version
         }
     }
 
@@ -682,10 +682,10 @@ impl ShardTaskManager {
             info!("{} discard old term flush result {:?}", tag, res.res);
             return Either::Left(None);
         }
-        let table_version = res.table_version;
+        let snap_version = res.snap_version;
         match res.res {
             Ok(cs) => {
-                self.finished.insert(table_version, cs);
+                self.finished.insert(snap_version, cs);
                 Either::Left(
                     self.notified
                         .is_none()
@@ -695,13 +695,13 @@ impl ShardTaskManager {
             }
             Err(err) => {
                 info!(
-                    "{} flush task failed, table version {}, error {:?}, retrying",
-                    tag, res.table_version, err
+                    "{} flush task failed, snap version {}, error {:?}, retrying",
+                    tag, res.snap_version, err
                 );
                 let task = self
                     .task_queue
                     .iter()
-                    .find(|task| task.table_version() == table_version)
+                    .find(|task| task.snap_version() == snap_version)
                     .expect("failed task should exist")
                     .clone();
                 Either::Right(task)
@@ -709,13 +709,13 @@ impl ShardTaskManager {
         }
     }
 
-    fn handle_committed(&mut self, table_version: SnapVersion) -> Option<kvenginepb::ChangeSet> {
-        if self.committed_table_version < table_version {
-            self.committed_table_version = table_version;
+    fn handle_committed(&mut self, snap_version: SnapVersion) -> Option<kvenginepb::ChangeSet> {
+        if self.committed_snap_version < snap_version {
+            self.committed_snap_version = snap_version;
         }
         if let Some(notified) = self.notified.take() {
-            let notified_table_version = change_set_table_version(&notified);
-            if notified_table_version == table_version {
+            let notified_snap_version = change_set_snap_version(&notified);
+            if notified_snap_version == snap_version {
                 return self.take_finished_task_for_notify();
             }
             self.notified = Some(notified);
@@ -725,7 +725,7 @@ impl ShardTaskManager {
 
     fn take_finished_task_for_notify(&mut self) -> Option<kvenginepb::ChangeSet> {
         if let Some(task) = self.task_queue.front() {
-            if let Some(cs) = self.finished.remove(&task.table_version()) {
+            if let Some(cs) = self.finished.remove(&task.snap_version()) {
                 self.task_queue.pop_front();
                 self.notified = Some(cs.clone());
                 return Some(cs);
@@ -735,7 +735,7 @@ impl ShardTaskManager {
     }
 }
 
-pub(crate) fn change_set_table_version(cs: &kvenginepb::ChangeSet) -> SnapVersion {
+pub(crate) fn change_set_snap_version(cs: &kvenginepb::ChangeSet) -> SnapVersion {
     if cs.has_flush() {
         return cs.get_flush().version.into();
     } else if cs.has_initial_flush() {
@@ -758,7 +758,7 @@ pub(crate) fn clear_finished_txn_files(
 
 pub(crate) struct FlushResult {
     id_ver: IdVer,
-    table_version: SnapVersion,
+    snap_version: SnapVersion,
     term: u64,
     res: Result<kvenginepb::ChangeSet>,
 }

@@ -645,7 +645,7 @@ impl EngineCore {
         let mut properties: Option<kvenginepb::Properties> = None;
         for mem_tbl in &data.mem_tbls.as_slice()[1..] {
             debug!(
-                "trigger initial flush check mem table version {}, size {}",
+                "trigger initial flush check mem table snap version {}, size {}",
                 mem_tbl.get_snap_version(),
                 mem_tbl.size(),
             );
@@ -846,9 +846,9 @@ impl EngineCore {
                     warn!("{} trigger_flush error: {:?}", shard.tag(), err);
                 }
             } else {
-                let table_version = change_set_table_version(cs);
+                let snap_version = change_set_snap_version(cs);
                 let id_ver = IdVer::new(cs.shard_id, cs.shard_ver);
-                self.send_flush_msg(FlushMsg::Committed((id_ver, table_version)));
+                self.send_flush_msg(FlushMsg::Committed((id_ver, snap_version)));
             }
         }
         if rejected
