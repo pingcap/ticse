@@ -62,6 +62,13 @@ pub fn decompress_lz4(content: &[u8]) -> std::io::Result<Vec<u8>> {
     lz4::block::decompress(content, None)
 }
 
+pub fn get_region_keyspace_id_u32(region: &metapb::Region) -> Option<u32> {
+    if is_api_v2_region(region) {
+        return ApiV2::get_u32_keyspace_id_by_key(region.start_key.as_slice());
+    }
+    None
+}
+
 pub fn get_region_keyspace_id_str(region: &metapb::Region) -> Option<String> {
     if is_api_v2_region(region) {
         let keyspace_id_str = ApiV2::get_keyspace_id_str(region.start_key.as_slice());
@@ -77,7 +84,7 @@ pub(crate) fn raft_log_file_name(dir: &Path, peer_id: u64, first: u64, last: u64
     ))
 }
 
-pub(crate) fn store_raft_log_file_key(store_id: u64, epoch: u32) -> String {
+pub fn store_raft_log_file_key(store_id: u64, epoch: u32) -> String {
     format!("{:016x}/r{:016x}.rlog", store_id, epoch)
 }
 
