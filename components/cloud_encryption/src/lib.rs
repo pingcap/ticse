@@ -486,17 +486,24 @@ struct MasterKeyCacheKey {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct EncryptionKeyCacheKey {
+struct EncryptionKeyRef {
     keyspace_id: u32,
     data_key_id: u32,
 }
 
 pub struct EncryptionKeyManager {
     runtime: Arc<tokio::runtime::Runtime>,
-    encryption_metas: DashMap<u32, Arc<EncryptionMeta>>, // keyspace -> meta
+    // keyspace_id -> meta
+    encryption_metas: DashMap<u32, Arc<EncryptionMeta>>, 
+
+    // (keyspace_id, data_key_id) -> data key
+    encryption_key_cache: DashMap<EncryptionKeyRef, EncryptionKey>, 
+
+    // region -> (keyspace_id, data_key_id) 
+    region_current_key_cache: DashMap<u64, EncryptionKeyRef>, 
+
+    // (cmek_id, ciphertext) -> master_key
     master_key_cache: DashMap<MasterKeyCacheKey, Arc<Mutex<Option<Arc<MasterKey>>>>>,
-    encryption_key_cache: DashMap<EncryptionKeyCacheKey, EncryptionKey>,
-    // region_current_key_cache: DashMap<u64, EncryptionKey>,
 }
 
 impl EncryptionKeyManager {
@@ -515,32 +522,12 @@ impl EncryptionKeyManager {
             master_key_cache: DashMap::new(),
             encryption_metas: DashMap::new(),
             encryption_key_cache: DashMap::new(),
-            // region_current_key_cache: DashMap::new(),
+            region_current_key_cache: DashMap::new(),
         }
     }
 
-    // Read path. It's Ok to query by keyspace id and look up the shared encryption
-    // meta.
-    pub fn get_data_key_by_header(
-        &self,
-        keyspace_id: u32,
-        encryption_header: u32,
-    ) -> Option<EncryptionKey> {
-        let encryption_format = (encryption_header >> 24) as u8;
-        match encryption_format {
-            ENCRYPTION_DATA_FORMAT_V1 => {
-                assert!(encryption_header == 0); // V1, no key id is set
-                panic!("backward compatibility not supported yet");
-            }
-            ENCRYPTION_DATA_FORMAT_V2 => {
-                let data_key_id = encryption_header & 0x00FF_FFFF;
-                self.get_data_key_for_keyspace(keyspace_id, data_key_id)
-            }
-            _ => unimplemented!(),
-        }
-    }
-
-    // Usually for the write path. Return the current, latest data key.
+    // Return the current data key from the encryption meta. Usually for the
+    // write path. 
     pub fn current_data_key_from_encryption_meta_bytes(
         &self,
         encryption_meta_bytes: &[u8],
@@ -568,42 +555,50 @@ impl EncryptionKeyManager {
         data_key
     }
 
-    // Could be used by TiFlash FFI.
+    // Get the data key for a given encryption header. This is for the read path. 
+    pub fn get_data_key_by_header(
+        &self,
+        keyspace_id: u32,
+        encryption_header: u32,
+    ) -> Option<EncryptionKey> {
+        let encryption_format = (encryption_header >> 24) as u8;
+        match encryption_format {
+            ENCRYPTION_DATA_FORMAT_V1 => {
+                assert!(encryption_header == 0); // V1, no key id is set
+                panic!("backward compatibility not supported yet");
+            }
+            ENCRYPTION_DATA_FORMAT_V2 => {
+                let data_key_id = encryption_header & 0x00FF_FFFF;
+                self.get_data_key_for_keyspace(keyspace_id, data_key_id)
+            }
+            _ => unimplemented!(),
+        }
+    }
+
+    // Register current key for a region.
+    pub fn register_current_key_for_region(&self, region_id: u64, k: EncryptionKey) {
+        let key_ref = EncryptionKeyRef {
+            keyspace_id: k.keyspace_id,
+            data_key_id: k.get_key_id(),
+        };
+        self.region_current_key_cache.insert(region_id, key_ref);
+    }
+
+    // Could be used by TiFlash FFI. The returned encryption key can be used for
+    // encryption.
+    pub fn get_current_key_for_region(&self, region_id: u64) -> Option<EncryptionKey> {
+        let key_ref = self.region_current_key_cache.get(&region_id)?;
+        self.encryption_key_cache.get(&*key_ref).map(|k| k.clone())
+    }
+
+    // Could be used by TiFlash FFI. The encryption meta contains all data keys
+    // that can be used for decryption. This may not be necessary since
+    // `get_data_key_by_header` can be used.
     pub fn encryption_meta_by_keyspace(&self, keyspace_id: u32) -> Option<Arc<EncryptionMeta>> {
         self.encryption_metas
             .get(&keyspace_id)
             .map(|v| v.value().clone())
     }
-
-    // pub fn register_region_encryption_meta(&self, region_id: u64,
-    // encryption_meta_bytes: &[u8]) {     let mut m =
-    // kvenginepb::EncryptionMeta::default();
-    //     m.merge_from_bytes(encryption_meta_bytes).unwrap();
-
-    //     let current_key =
-    // self.get_data_key_from_meta(m.get_current().data_key_id, &m).unwrap();
-    //     self.region_current_key_cache.insert(region_id, current_key);
-
-    //     // Update the shared keyspace meta if necessary.
-    //     let entry = self.encryption_metas.entry(m.keyspace_id);
-    //     match entry {
-    //         dashmap::mapref::entry::Entry::Occupied(mut occ) => {
-    //             let existing = occ.get();
-    //             let existing_file_id = existing.current.as_ref().map(|e|
-    // e.file_id).unwrap_or(0);             let new_file_id =
-    // m.current.as_ref().map(|e| e.file_id).unwrap_or(0);             if
-    // new_file_id > existing_file_id {
-    // occ.insert(Arc::new(m.clone()));             }
-    //         }
-    //         dashmap::mapref::entry::Entry::Vacant(vac) => {
-    //             vac.insert(Arc::new(m.clone()));
-    //         }
-    //     }
-    // }
-
-    // pub fn get_current_key_for_region(&self, region_id: u64) ->
-    // Option<EncryptionKey> {     self.region_current_key_cache.get(&
-    // region_id).map(|v| v.value().clone()) }
 
     fn get_data_key_for_keyspace(
         &self,
@@ -629,7 +624,7 @@ impl EncryptionKeyManager {
         let keyspace_id = m.keyspace_id;
 
         // Look up encryption_key_cache
-        let cache_key = EncryptionKeyCacheKey {
+        let cache_key = EncryptionKeyRef {
             keyspace_id,
             data_key_id,
         };

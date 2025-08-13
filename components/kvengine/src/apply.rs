@@ -378,6 +378,8 @@ impl EngineCore {
                 "EngineCore::apply_change_set, Shard data key updated to {}",
                 encryption_key.clone().unwrap().get_key_id()
             );
+            self.encryption_key_manager
+                .register_current_key_for_region(shard.id, encryption_key.clone().unwrap());
             shard.set_encryption_key(encryption_key);
         }
         debug!("{} finished applying change set: {:?}", shard.tag(), cs);

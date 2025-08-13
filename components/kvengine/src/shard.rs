@@ -145,7 +145,7 @@ pub const TXN_FILE_REF: &str = "_txn_file_ref";
 // during flush.
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
 pub const ENCRYPTION_KEY: &str = "_encryption";
-// pub const ENCRYPTION_META_KEY: &str = "_encryption_meta";
+pub const ENCRYPTION_META_KEY: &str = "_encryption_meta";
 pub const STORAGE_CLASS_KEY: &str = "_storage_class";
 pub const INNER_KEY_OFFSET_UPDATE_SEQ_KEY: &str = "_iko_upd_seq";
 
@@ -216,9 +216,11 @@ impl Shard {
     ) -> Self {
         let encryption_key = get_shard_property(ENCRYPTION_KEY, props).map(|v| {
             info!("[CMEK] Shard::new, get_data_key");
-            encryption_key_manager
+            let ek = encryption_key_manager
                 .current_data_key_from_encryption_meta_bytes(&v)
-                .unwrap()
+                .unwrap();
+            encryption_key_manager.register_current_key_for_region(props.shard_id, ek.clone());
+            ek
         });
 
         let limiter = RegionLimiter::new((&opt.flow_control).into());
