@@ -550,8 +550,6 @@ pub(crate) enum WalWriterExt {
     DoubleWriter(DoubleWriter),
 }
 
-const DOUBLE_WRITE_UNHEALTHY_THRESHOLD: usize = 4096;
-
 impl WalWriterExt {
     pub(crate) fn write_batch(&mut self, wb: Arc<Vec<PeerBatch>>) -> Result<(u32, u64, bool)> {
         match self {
@@ -609,10 +607,13 @@ impl DoubleWriter {
         primary_writer: WalWriter,
         secondary_writer: WalWriter,
         manifest_epoch: u32,
+        unhealthy_size: usize,
     ) -> Result<Self> {
         Self::sync_writer_files(&primary_writer.dir, &secondary_writer.dir, manifest_epoch)?;
-        let (primary_sender, primary_handle) = DoubleWriterWorker::start(primary_writer);
-        let (secondary_sender, secondary_handle) = DoubleWriterWorker::start(secondary_writer);
+        let (primary_sender, primary_handle) =
+            DoubleWriterWorker::start(primary_writer, unhealthy_size);
+        let (secondary_sender, secondary_handle) =
+            DoubleWriterWorker::start(secondary_writer, unhealthy_size);
         RFENGINE_DOUBLE_WRITE_HEALTHY_GAUGE.set(1);
         Ok(Self {
             senders: vec![primary_sender, secondary_sender],
@@ -731,6 +732,7 @@ pub(crate) struct DoubleWriterWorker {
     writer: WalWriter,
     rx: Receiver<DoubleWriterMessage>,
     healthy: bool,
+    unhealthy_size: usize,
 }
 
 pub(crate) enum DoubleWriterMessage {
@@ -747,13 +749,17 @@ pub(crate) enum DoubleWriterMessage {
 }
 
 impl DoubleWriterWorker {
-    pub(crate) fn start(writer: WalWriter) -> (Sender<DoubleWriterMessage>, JoinHandle<()>) {
+    pub(crate) fn start(
+        writer: WalWriter,
+        unhealthy_size: usize,
+    ) -> (Sender<DoubleWriterMessage>, JoinHandle<()>) {
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let handle = std::thread::spawn(move || {
             let mut worker = Self {
                 writer,
                 rx,
                 healthy: true,
+                unhealthy_size,
             };
             worker.run();
         });
@@ -761,14 +767,20 @@ impl DoubleWriterWorker {
     }
 
     pub(crate) fn run(&mut self) {
+        let mut write_msgs = vec![];
+        let mut total_estimated_size = 0;
         while let Ok(msg) = self.rx.recv() {
             match msg {
                 DoubleWriterMessage::Write { wb, res_tx } => {
                     if !self.healthy {
                         continue;
                     }
-                    if self.rx.len() > DOUBLE_WRITE_UNHEALTHY_THRESHOLD {
-                        // The writer fall behind too much, to void OOM, we stop writing.
+                    for peer_batch in wb.iter() {
+                        total_estimated_size += peer_batch.raft_logs_encoded_len;
+                    }
+                    write_msgs.push((wb, res_tx));
+                    if total_estimated_size > self.unhealthy_size {
+                        // If the writer fall behind too much, we stop writing.
                         self.healthy = false;
                         let dir_str = self.writer.dir.to_string_lossy();
                         tikv_util::error!(
@@ -776,9 +788,15 @@ impl DoubleWriterWorker {
                             dir_str
                         );
                         RFENGINE_DOUBLE_WRITE_HEALTHY_GAUGE.set(0);
+                        write_msgs.clear();
                         continue;
                     }
-                    let _ = res_tx.send(self.writer.write_batch(&wb));
+                    if !self.rx.is_empty() {
+                        continue;
+                    }
+                    for (wb, res_tx) in write_msgs.drain(..) {
+                        let _ = res_tx.send(self.writer.write_batch(&wb));
+                    }
                 }
                 DoubleWriterMessage::OpenFile {
                     epoch_id,
