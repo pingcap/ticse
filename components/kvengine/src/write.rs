@@ -403,7 +403,8 @@ impl Engine {
     pub fn flush_shard_for_restore(&self, shard: &Shard) -> Result<()> {
         let write_seq = shard.get_write_sequence();
         let meta_seq = shard.get_meta_sequence();
-        let snap_ver = SnapVersion::new(shard.get_base_version(), cmp::max(write_seq, meta_seq) + 1);
+        let snap_ver =
+            SnapVersion::new(shard.get_base_version(), cmp::max(write_seq, meta_seq) + 1);
         debug!(
             "{} flush_shard_for_restore, snap_ver: {}, base_ver: {}, write_seq: {}, meta_seq: {}",
             shard.tag(),
