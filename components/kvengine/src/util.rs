@@ -285,7 +285,7 @@ impl TxnFileRefPropertyHelper {
         (is_commit, is_rollback)
     }
 
-    pub fn clear_finished_txn_file_log(&mut self, version: SnapVersion) {
+    pub fn clear_finished_txn_file_lock(&mut self, version: SnapVersion) {
         let mut refs = self.txn_file_refs.take_txn_file_refs().into_vec();
         refs.retain(|r| {
             r.get_version() > version.into_inner() || !r.get_lock_val_prefix().is_empty()

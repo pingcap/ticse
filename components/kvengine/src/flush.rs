@@ -751,7 +751,7 @@ pub(crate) fn clear_finished_txn_files(
     version: SnapVersion,
 ) -> Vec<u8> {
     let mut prop = TxnFileRefPropertyHelper::from_property(Some(Bytes::from(v))).unwrap();
-    prop.clear_finished_txn_file_log(version);
+    prop.clear_finished_txn_file_lock(version);
     debug!("{} flush mem-table: clear finished txn files", tag; "prop" => ?prop, "version" => version);
     prop.marshall()
 }

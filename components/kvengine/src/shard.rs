@@ -1662,7 +1662,7 @@ impl Shard {
     pub(crate) fn clear_finished_txn_file_refs(&self, version: SnapVersion) {
         if let Some(val) = self.get_property(TXN_FILE_REF) {
             let mut prop = TxnFileRefPropertyHelper::from_property(Some(val)).unwrap();
-            prop.clear_finished_txn_file_log(version);
+            prop.clear_finished_txn_file_lock(version);
             self.set_property(TXN_FILE_REF, &prop.marshall());
             debug!("{} clear finished txn file ref", self.tag(); "prop" => ?prop, "version" => version);
         }
