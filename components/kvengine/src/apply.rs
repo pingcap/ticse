@@ -298,16 +298,6 @@ impl EngineCore {
             return Err(Error::ShardNotFound);
         }
         let shard = shard.unwrap();
-
-        let mut m = kvenginepb::EncryptionMeta::default();
-        m.merge_from_bytes(&shard.get_property(ENCRYPTION_KEY).unwrap())
-            .unwrap();
-        info!(
-            "{} before kvengine apply change set sequence: {}, encryption property file id: {:#?}",
-            shard.tag(),
-            cs.sequence,
-            m.get_current().get_file_id(),
-        );
         if shard.ver != cs.shard_ver {
             warn!(
                 "{} kvengine::apply_change_set: shard not match, shard {}, cs {}, {:?}",
@@ -370,7 +360,7 @@ impl EngineCore {
             self.apply_update_storage_class(&shard, cs)
         }
 
-        if !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_KEY {
+        if !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_META_KEY {
             let encryption_key = self
                 .encryption_key_manager
                 .current_data_key_from_encryption_meta_bytes(cs.get_property_value());

@@ -15,8 +15,8 @@ use collections::{HashMap, HashSet};
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
-    get_shard_property, set_shard_property, table::InnerKey, util::PropertiesHelper, ShardMeta,
-    ENCRYPTION_KEY, STORAGE_CLASS_KEY,
+    encryption_key_from_shard_properties, set_shard_property, table::InnerKey,
+    util::PropertiesHelper, ShardMeta, ENCRYPTION_KEY, ENCRYPTION_META_KEY, STORAGE_CLASS_KEY,
 };
 use kvproto::{
     disk_usage::DiskUsage,
@@ -1971,7 +1971,7 @@ impl<'a> PreprocessRef<'a> {
         }
 
         let encryption_key = self.encryption_key.clone();
-        if !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_KEY {
+        if !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_META_KEY {
             if let Some(kv) = ctx.kv.as_ref() {
                 let ek = kv
                     .encryption_key_manager
@@ -2030,15 +2030,11 @@ impl<'a> PreprocessRef<'a> {
         // enabled.
         if let Some(en) = ctx.kv {
             let master_key = en.get_master_key();
-            let encryption_key =
-                get_shard_property(ENCRYPTION_KEY, snap.get_properties()).map(|v| {
-                    info!("[CMEK] PreprocessRef::preprocess_restore_shard, curr data key");
-                    if let Some(k) = en.current_data_key_from_encryption_meta(&v) {
-                        k
-                    } else {
-                        master_key.decrypt_encryption_key(&v).unwrap()
-                    }
-                });
+            let encryption_key = encryption_key_from_shard_properties(
+                snap.get_properties(),
+                &en.encryption_key_manager,
+                &en.get_master_key(),
+            );
             *self.encryption_key = encryption_key;
         }
 
@@ -2126,6 +2122,7 @@ impl<'a> PreprocessRef<'a> {
             entry.term,
             req.get_header(),
             shard_meta.get_property(ENCRYPTION_KEY),
+            shard_meta.get_property(ENCRYPTION_META_KEY),
             &properties_helper,
         );
         info!("{} preprocess_pending_splits, split: {:?}", tag, split);
@@ -2219,14 +2216,11 @@ impl<'a> PreprocessRef<'a> {
         // Update peer's encryption_key when split a whole keyspace with encryption
         // enabled.
         if let Some(en) = ctx.kv {
-            let master_key = en.get_master_key();
-            let encryption_key = new_meta.get_property(ENCRYPTION_KEY).map(|v| {
-                info!("[CMEK] PreprocessRef::update_meta_on_version_change, curr data key");
-                if let Some(k) = en.current_data_key_from_encryption_meta(&v) {
-                    return k;
-                }
-                master_key.decrypt_encryption_key(&v).unwrap()
-            });
+            let encryption_key = encryption_key_from_shard_properties(
+                &new_meta.get_properties_pb(),
+                &en.encryption_key_manager,
+                &en.get_master_key(),
+            );
             *self.encryption_key = encryption_key;
         }
         let region_id = self.region_id();

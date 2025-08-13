@@ -39,7 +39,7 @@ use hyper::{
 use kvengine::{
     dfs::{DFSConfig, FileType},
     util::new_table_create_pb,
-    IdVer, Shard, ShardStats, ShardTag, ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, WRITE_CF,
+    IdVer, Shard, ShardStats, ShardTag, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, WRITE_CF,
     WRITE_CF_BOTTOM_LEVEL,
 };
 use kvproto::{coprocessor::DelegateResponse, raft_serverpb::StoreIdent};
@@ -921,7 +921,7 @@ impl StatusServer {
 
         let shard = engine.get_shard(region_id).unwrap();
         let mut cs = kvengine::new_change_set(shard.id, shard.ver);
-        cs.set_property_key(ENCRYPTION_KEY.to_string());
+        cs.set_property_key(ENCRYPTION_META_KEY.to_string());
         cs.set_property_value(encryption_meta_bytes.to_vec());
 
         let msg = StoreMsg::GenerateEngineChangeSet(cs);
@@ -932,7 +932,7 @@ impl StatusServer {
         let timeout = std::time::Duration::from_secs(10);
         loop {
             // check that the shard already has the latest encryption meta.
-            match shard.get_property(ENCRYPTION_KEY) {
+            match shard.get_property(ENCRYPTION_META_KEY) {
                 Some(bytes) if bytes == encryption_meta_bytes => {
                     info!("[CMEK] changed!");
                     return Ok(make_response(

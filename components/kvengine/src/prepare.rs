@@ -60,11 +60,6 @@ impl EngineCore {
         let mut ids: HashMap<u64, FileMeta> = HashMap::new();
         let mut lock_txn_file_refs: Vec<TxnFileRef> = vec![];
         let mut cs = ChangeSet::new(cs);
-        info!(
-            "[CMEK] EngineCore::prepare_change_set -> {}, encryption file id {}",
-            cs.shard_id,
-            self.get_shard_encryption_file_id(cs.shard_id),
-        );
         let mut snap = None;
         let mut schema_meta = None;
         if cs.has_flush() {
@@ -179,13 +174,11 @@ impl EngineCore {
         if let Some(snap) = snap {
             self.collect_snap_ids(snap, &mut ids);
             lock_txn_file_refs.extend(collect_snap_lock_txn_file_refs(snap));
-            encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties()).map(|v| {
-                info!("[CMEK] kvengine::prepare_change_set, get_data_key");
-                if let Some(k) = self.current_data_key_from_encryption_meta(&v) {
-                    return k;
-                }
-                self.master_key.decrypt_encryption_key(&v).unwrap()
-            });
+            encryption_key = encryption_key_from_shard_properties(
+                snap.get_properties(),
+                &self.encryption_key_manager,
+                &self.master_key,
+            );
             let sc = StorageClass::unmarshal(
                 get_shard_property(STORAGE_CLASS_KEY, snap.get_properties()).as_deref(),
             );

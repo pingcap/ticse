@@ -214,15 +214,14 @@ impl Shard {
         master_key: &MasterKey,
         encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Self {
-        let encryption_key = get_shard_property(ENCRYPTION_KEY, props).map(|v| {
-            info!("[CMEK] Shard::new, get_data_key");
-            let ek = encryption_key_manager
-                .current_data_key_from_encryption_meta_bytes(&v)
-                .unwrap();
-            encryption_key_manager.register_current_key_for_region(props.shard_id, ek.clone());
-            ek
-        });
-
+        let encryption_key =
+            encryption_key_from_shard_properties(props, &encryption_key_manager, master_key).map(
+                |ek| {
+                    encryption_key_manager
+                        .register_current_key_for_region(props.shard_id, ek.clone());
+                    ek
+                },
+            );
         let limiter = RegionLimiter::new((&opt.flow_control).into());
         let shard = Self {
             engine_id,
@@ -391,13 +390,11 @@ impl Shard {
             if !ignore_lock {
                 lock_txn_file_refs = collect_snap_lock_txn_file_refs(snap);
             }
-
-            get_shard_property(ENCRYPTION_KEY, snap.get_properties()).map(|v| {
-                info!("[CMEK] Shard::from_change_set, get_data_key");
-                ctx.encryption_key_manager
-                    .current_data_key_from_encryption_meta_bytes(&v)
-                    .unwrap()
-            })
+            encryption_key_from_shard_properties(
+                snap.get_properties(),
+                &ctx.encryption_key_manager,
+                &ctx.master_key,
+            )
         } else {
             None
         };
@@ -2502,6 +2499,27 @@ impl PartialEq for Properties {
                 .map_or(false, |other_kv| kv.value() == other_kv.value())
         })
     }
+}
+
+pub fn encryption_key_from_shard_properties(
+    props: &kvenginepb::Properties,
+    encryption_key_manager: &EncryptionKeyManager,
+    legacy_master_key: &MasterKey,
+) -> Option<EncryptionKey> {
+    get_shard_property(ENCRYPTION_META_KEY, props)
+        .map(|v| {
+            encryption_key_manager
+                .current_data_key_from_encryption_meta_bytes(&v)
+                .unwrap()
+        })
+        .or_else(|| {
+            let legacy_bytes = get_shard_property(ENCRYPTION_KEY, props)?;
+            Some(
+                legacy_master_key
+                    .decrypt_encryption_key(&legacy_bytes)
+                    .unwrap(),
+            )
+        })
 }
 
 pub fn get_shard_property(key: &str, props: &kvenginepb::Properties) -> Option<Vec<u8>> {

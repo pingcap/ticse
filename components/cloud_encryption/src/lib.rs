@@ -139,11 +139,11 @@ pub struct EncryptionKeyCore {
 
 impl EncryptionKeyCore {
     pub fn encrypt(&self, data: &[u8], iv_high: u64, iv_low: u32, buf: &mut Vec<u8>) {
-        info!(
-            "[CMEK][keyspace={}][id={}] encrypting data",
-            self.keyspace_id,
-            self.get_key_id()
-        );
+        // info!(
+        //     "[CMEK][keyspace={}][id={}] encrypting data",
+        //     self.keyspace_id,
+        //     self.get_key_id()
+        // );
         let mut iv = [0u8; 16];
         iv[0..8].copy_from_slice(&iv_high.to_be_bytes());
         iv[8..12].copy_from_slice(&iv_low.to_be_bytes());
@@ -159,11 +159,11 @@ impl EncryptionKeyCore {
     }
 
     pub fn decrypt(&self, ciphertext: &[u8], iv_high: u64, iv_low: u32, buf: &mut Vec<u8>) {
-        info!(
-            "[CMEK][keyspace={}][id={}] decrypting data",
-            self.keyspace_id,
-            self.get_key_id()
-        );
+        // info!(
+        //     "[CMEK][keyspace={}][id={}] decrypting data",
+        //     self.keyspace_id,
+        //     self.get_key_id()
+        // );
         let mut iv = [0u8; 16];
         iv[0..8].copy_from_slice(&iv_high.to_be_bytes());
         iv[8..12].copy_from_slice(&iv_low.to_be_bytes());
@@ -494,13 +494,13 @@ struct EncryptionKeyRef {
 pub struct EncryptionKeyManager {
     runtime: Arc<tokio::runtime::Runtime>,
     // keyspace_id -> meta
-    encryption_metas: DashMap<u32, Arc<EncryptionMeta>>, 
+    encryption_metas: DashMap<u32, Arc<EncryptionMeta>>,
 
     // (keyspace_id, data_key_id) -> data key
-    encryption_key_cache: DashMap<EncryptionKeyRef, EncryptionKey>, 
+    encryption_key_cache: DashMap<EncryptionKeyRef, EncryptionKey>,
 
-    // region -> (keyspace_id, data_key_id) 
-    region_current_key_cache: DashMap<u64, EncryptionKeyRef>, 
+    // region -> (keyspace_id, data_key_id)
+    region_current_key_cache: DashMap<u64, EncryptionKeyRef>,
 
     // (cmek_id, ciphertext) -> master_key
     master_key_cache: DashMap<MasterKeyCacheKey, Arc<Mutex<Option<Arc<MasterKey>>>>>,
@@ -527,7 +527,7 @@ impl EncryptionKeyManager {
     }
 
     // Return the current data key from the encryption meta. Usually for the
-    // write path. 
+    // write path.
     pub fn current_data_key_from_encryption_meta_bytes(
         &self,
         encryption_meta_bytes: &[u8],
@@ -535,7 +535,13 @@ impl EncryptionKeyManager {
         let mut m = kvenginepb::EncryptionMeta::default();
         m.merge_from_bytes(encryption_meta_bytes).unwrap();
         let data_key = self.get_data_key_from_meta(m.get_current().data_key_id, &m);
-
+        let bt = short_backtrace();
+        info!(
+            "[CMEK][keyspace={}] current_data_key_from_encryption_meta_bytes, data_key id {}, bt: {}",
+            m.keyspace_id,
+            data_key.clone().unwrap().get_key_id(),
+            bt,
+        );
         // Update the keyspace-shared encryption meta if necessary. The shared
         // encryption meta is for the read path.
         let entry = self.encryption_metas.entry(m.keyspace_id);
@@ -555,12 +561,20 @@ impl EncryptionKeyManager {
         data_key
     }
 
-    // Get the data key for a given encryption header. This is for the read path. 
+    // Get the data key for a given encryption header. This is for the read path.
     pub fn get_data_key_by_header(
         &self,
         keyspace_id: u32,
         encryption_header: u32,
     ) -> Option<EncryptionKey> {
+        let bt = short_backtrace();
+        info!(
+            "[CMEK][keyspace={}][id={}] get_data_key_by_header, data_key_id={}, bt: {}",
+            keyspace_id,
+            encryption_header,
+            encryption_header & 0x00FF_FFFF,
+            bt
+        );
         let encryption_format = (encryption_header >> 24) as u8;
         match encryption_format {
             ENCRYPTION_DATA_FORMAT_V1 => {
@@ -605,12 +619,6 @@ impl EncryptionKeyManager {
         keyspace_id: u32,
         data_key_id: u32,
     ) -> Option<EncryptionKey> {
-        let bt = short_backtrace();
-        info!(
-            "[CMEK][keyspace={}][id={}] get_data_key_for_keyspace, bt: {}",
-            keyspace_id, data_key_id, bt
-        );
-
         let m = self.encryption_metas.get(&keyspace_id).unwrap(); // force existence for now
         let m = m.value();
         self.get_data_key_from_meta(data_key_id, m)

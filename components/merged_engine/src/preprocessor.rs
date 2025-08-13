@@ -1,7 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use cloud_encryption::{EncryptionKey, MasterKey};
-use kvengine::{ShardMeta, ENCRYPTION_KEY};
+use kvengine::{encryption_key_from_shard_properties, ShardMeta};
 use kvproto::{metapb, raft_serverpb::MergeState};
 use raft_proto::eraftpb::HardState;
 use rfstore::store::{state::RaftState, PreprocessRef, RAFT_INIT_LOG_TERM};
@@ -34,12 +34,11 @@ impl Preprocessor {
             .unwrap_or_else(|| {
                 panic!("failed to load engine meta for region {}", region_id);
             });
-        let encryption_key = shard_meta.get_property(ENCRYPTION_KEY).map(|v| {
-            info!("[CMEK] Preprocessor::new, curr data key");
-            encryption_key_manager
-                .current_data_key_from_encryption_meta_bytes(&v)
-                .unwrap()
-        });
+        let encryption_key = encryption_key_from_shard_properties(
+            &shard_meta.get_properties_pb(),
+            &encryption_key_manager,
+            master_key,
+        );
         let mut region = metapb::Region::default();
         region.set_id(shard_meta.id);
         let epoch = region.mut_region_epoch();

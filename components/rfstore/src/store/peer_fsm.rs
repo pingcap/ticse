@@ -1778,13 +1778,6 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_pd_heartbeat_tick(&mut self) {
-        if let Some(ek) = &self.peer.encryption_key {
-            info!(
-                "[CMEK] on_pd_heartbeat_tick, region {}, peer encryption key id {}",
-                self.region_id(),
-                ek.get_key_id()
-            );
-        }
         self.ticker.schedule(PEER_TICK_PD_HEARTBEAT);
         self.fsm.peer.check_peers();
         self.update_max_lag_metrics();

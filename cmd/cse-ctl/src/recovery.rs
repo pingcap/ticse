@@ -6,7 +6,7 @@ use api_version::ApiV2;
 use clap::{Args, Subcommand};
 use cloud_encryption::EncryptionKeyManager;
 use futures::executor::block_on;
-use kvengine::{dfs::Dfs, get_shard_property, ENCRYPTION_KEY};
+use kvengine::{dfs::Dfs, get_shard_property, ENCRYPTION_META_KEY};
 use kvproto::metapb::Store;
 use pd_client::{
     pd_control::{PdControl, RegionInfo},
@@ -49,7 +49,7 @@ pub enum RecoveryCommands {
     AddWhiteList,
     AddBlackList,
     RemoveBlackList,
-    EncryptionStatus,
+    EncryptionKeyRotate,
 }
 
 pub fn execute_recovery(args: RecoveryArgs) {
@@ -78,13 +78,13 @@ pub fn execute_recovery(args: RecoveryArgs) {
         RecoveryCommands::RemoveBlackList => {
             execute_black_list(&ctx, &stores, keyspace_ids, true);
         }
-        RecoveryCommands::EncryptionStatus => {
-            encryption_status(&ctx, keyspace_id);
+        RecoveryCommands::EncryptionKeyRotate => {
+            encryption_key_rotate(&ctx, keyspace_id);
         }
     }
 }
 
-fn encryption_status(ctx: &CtlContext, keyspace_id: u32) {
+fn encryption_key_rotate(ctx: &CtlContext, keyspace_id: u32) {
     // given a keyspace, find one of its regions, find its leader
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _enter = runtime.enter();
@@ -96,15 +96,9 @@ fn encryption_status(ctx: &CtlContext, keyspace_id: u32) {
         .get_region(ks_start_key.as_encoded())
         .expect("get region");
 
-    println!(
-        "first region for keyspace {}: id={}, start_key={:?}",
-        keyspace_id, current_region.id, current_region.start_key
-    );
-
     let leader = block_on(ctx.pd_client.get_region_leader_by_id(current_region.id))
         .expect("get_region_leader_by_id API")
         .expect("get leader");
-
     let leader = leader.1;
     println!("leader is {:?}", leader);
 
@@ -122,7 +116,7 @@ fn encryption_status(ctx: &CtlContext, keyspace_id: u32) {
     let mut cs = kvenginepb::ChangeSet::default();
     cs.merge_from_bytes(&body).expect("change set");
     let snapshot = cs.get_snapshot();
-    let mut meta = get_shard_property(ENCRYPTION_KEY, snapshot.get_properties())
+    let mut meta = get_shard_property(ENCRYPTION_META_KEY, snapshot.get_properties())
         .map(|exported_key| {
             let mut m = kvenginepb::EncryptionMeta::default();
             m.merge_from_bytes(&exported_key).unwrap();
@@ -201,6 +195,37 @@ fn encryption_status(ctx: &CtlContext, keyspace_id: u32) {
         );
     } else {
         panic!("failed: {}, body: {:?}", status, body);
+    }
+
+    while !current_region.end_key.is_empty() && &current_region.end_key < ks_end_key.as_encoded() {
+        current_region = ctx
+            .pd_client
+            .get_region(&current_region.end_key)
+            .expect("get next region");
+
+        let leader = block_on(ctx.pd_client.get_region_leader_by_id(current_region.id))
+            .expect("get_region_leader_by_id API")
+            .expect("get leader");
+        let leader = leader.1;
+
+        // query kv engine meta
+        let store = ctx.pd_client.get_store(leader.store_id).expect("get store");
+
+        // propose a change set command to the leader.
+        let uri = build_uri(
+            ctx,
+            &store,
+            &format!(
+                "encryption_rotate?region_id={}&encryption_file_id={}",
+                current_region.id, file_id
+            ),
+        );
+        let (status, body) = send_request(ctx, true, uri.clone(), "");
+        if status.is_success() {
+            println!("{}: status: {}", uri, status);
+        } else {
+            panic!("{}: failed: {}, body: {:?}", uri, status, body,);
+        }
     }
 }
 

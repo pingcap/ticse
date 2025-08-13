@@ -538,7 +538,7 @@ impl EngineCore {
     pub fn get_shard_encryption_file_id(&self, id: u64) -> String {
         if let Some(shard) = self.get_shard(id) {
             let mut m = kvenginepb::EncryptionMeta::default();
-            if let Some(bytes) = shard.get_property(ENCRYPTION_KEY) {
+            if let Some(bytes) = shard.get_property(ENCRYPTION_META_KEY) {
                 m.merge_from_bytes(&bytes).unwrap();
             }
             return format!("{}", m.get_current().get_file_id(),);
@@ -986,11 +986,6 @@ impl EngineCore {
                 warn!("Failed to join worker thread: {:?}", e);
             }
         }
-    }
-
-    pub fn current_data_key_from_encryption_meta(&self, data: &[u8]) -> Option<EncryptionKey> {
-        self.encryption_key_manager
-            .current_data_key_from_encryption_meta_bytes(data)
     }
 }
 

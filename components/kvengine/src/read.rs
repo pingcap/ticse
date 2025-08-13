@@ -147,12 +147,11 @@ impl SnapAccess {
         }
 
         let snap = change_set.get_snapshot();
-        let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties()).map(|v| {
-            info!("[CMEK] kvengine::construct_snapshot, get_data_key");
-            ctx.encryption_key_manager
-                .current_data_key_from_encryption_meta_bytes(&v)
-                .unwrap()
-        });
+        let encryption_key = encryption_key_from_shard_properties(
+            snap.get_properties(),
+            &ctx.encryption_key_manager,
+            &ctx.master_key,
+        );
 
         let shard_id = change_set.shard_id;
         let shard_ver = change_set.shard_ver;
@@ -319,7 +318,7 @@ pub struct SnapAccessCore {
     deleting_prefixes: Arc<DeletePrefixes>,
     encryption_key: Option<EncryptionKey>,
     encryption_key_manager: Arc<EncryptionKeyManager>,
-    encryption_key_properties: Option<Bytes>,
+    encryption_property: Option<Bytes>,
     is_sync: bool,
     read_columnar: bool,
 }
@@ -347,7 +346,7 @@ impl SnapAccessCore {
             deleting_prefixes: shard.get_del_prefixes(),
             encryption_key: shard.get_encryption_key().clone(),
             encryption_key_manager: shard.encryption_key_manager.clone(),
-            encryption_key_properties: shard.get_property(ENCRYPTION_KEY),
+            encryption_property: shard.get_property(ENCRYPTION_META_KEY),
             is_sync,
             read_columnar: shard.opt.read_columnar,
         }
@@ -854,17 +853,12 @@ impl SnapAccessCore {
         let mut cs = new_change_set(self.get_tag().id_ver.id, self.get_tag().id_ver.ver);
         cs.set_sequence(self.meta_seq);
 
-        let mut m = kvenginepb::EncryptionMeta::default();
         let snap = cs.mut_snapshot();
         let mut properties = pb::Properties::new();
         properties.shard_id = self.get_tag().id_ver.id;
-        if let Some(encryption_key) = &self.encryption_key {
-            properties.mut_keys().push(ENCRYPTION_KEY.to_string());
-            properties
-                .mut_values()
-                .push(self.encryption_key_properties.clone().unwrap().to_vec());
-            m.merge_from_bytes(&self.encryption_key_properties.clone().unwrap())
-                .unwrap();
+        if let Some(p) = &self.encryption_property {
+            properties.mut_keys().push(ENCRYPTION_META_KEY.to_string());
+            properties.mut_values().push(p.to_vec());
         }
 
         snap.set_outer_start(self.get_start_key().to_vec());
@@ -974,12 +968,11 @@ impl SnapAccessCore {
         }
 
         info!(
-            "convert snap access to change set for {}, total files {}, overlapped files {}, unconverted_l0s {}, encryption file id {}",
+            "convert snap access to change set for {}, total files {}, overlapped files {}, unconverted_l0s {}",
             self.get_tag(),
             count,
             overlapped_count,
             snap.get_unconverted_l0s().len(),
-            m.get_current().get_file_id(),
         );
         cs
     }

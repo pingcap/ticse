@@ -401,6 +401,7 @@ impl Engine {
             ApiV2::is_belongs_to_same_keyspace(&source_snap.outer_start, &old_shard.outer_start);
         if !belongs_to_same_keyspace {
             old_shard.del_property(ENCRYPTION_KEY);
+            old_shard.del_property(ENCRYPTION_META_KEY);
         }
 
         let (clear_source, clear_target) =

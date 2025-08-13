@@ -236,12 +236,20 @@ impl CompactionClient {
     }
 
     pub(crate) async fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
-        let encryption_key = if req.exported_encryption_key.is_empty() {
-            None
+        let encryption_key = if req.exported_encryption_meta.len() > 0 {
+            Some(
+                self.encryption_key_manager
+                    .current_data_key_from_encryption_meta_bytes(&req.exported_encryption_meta)
+                    .unwrap(),
+            )
+        } else if req.exported_encryption_key.len() > 0 {
+            Some(
+                self.master_key
+                    .decrypt_encryption_key(&req.exported_encryption_key)
+                    .unwrap(),
+            )
         } else {
-            info!("[CMEK] CompactionClient::get_remote_compactor");
-            self.encryption_key_manager
-                .current_data_key_from_encryption_meta_bytes(&req.exported_encryption_key)
+            None
         };
         let ctx = CompactionCtx {
             req: Arc::new(req),
@@ -381,6 +389,7 @@ pub struct CompactionRequest {
     #[serde(rename = "safe-ts")]
     pub gc_safe_point: u64,
     pub exported_encryption_key: Vec<u8>,
+    pub exported_encryption_meta: Vec<u8>,
 
     /// The size in bytes of input tables used as source of compaction.
     pub input_size: u64,
@@ -674,6 +683,11 @@ impl Engine {
             .get(ENCRYPTION_KEY)
             .unwrap_or_default()
             .to_vec();
+        let exported_encryption_meta = shard
+            .properties
+            .get(ENCRYPTION_META_KEY)
+            .unwrap_or_default()
+            .to_vec();
         let inner_key_off = shard.get_data().inner_key_off;
         self.new_compact_request(
             shard.engine_id,
@@ -682,6 +696,7 @@ impl Engine {
             shard.range.clone(),
             inner_key_off,
             exported_encryption_key,
+            exported_encryption_meta,
         )
     }
 
@@ -691,6 +706,11 @@ impl Engine {
             .get(ENCRYPTION_KEY)
             .unwrap_or_default()
             .to_vec();
+        let exported_encryption_meta = meta
+            .properties
+            .get(ENCRYPTION_META_KEY)
+            .unwrap_or_default()
+            .to_vec();
         self.new_compact_request(
             meta.engine_id,
             meta.id,
@@ -698,6 +718,7 @@ impl Engine {
             meta.range.clone(),
             meta.inner_key_off,
             exported_encryption_key,
+            exported_encryption_meta,
         )
     }
 
@@ -709,6 +730,7 @@ impl Engine {
         range: ShardRange,
         inner_key_off: usize,
         exported_encryption_key: Vec<u8>,
+        exported_encryption_meta: Vec<u8>,
     ) -> CompactionRequest {
         CompactionRequest {
             engine_id,
@@ -722,6 +744,7 @@ impl Engine {
             compactor_version: self.opts.compaction_request_version,
             gc_safe_point: self.get_gc_safe_point(range.keyspace_id).into_inner(),
             exported_encryption_key,
+            exported_encryption_meta,
             input_size: 0,
         }
     }
@@ -2421,12 +2444,20 @@ pub async fn handle_remote_compaction(
         }
     };
 
-    let encryption_key = if comp_req.exported_encryption_key.is_empty() {
-        None
+    let encryption_key = if comp_req.exported_encryption_meta.len() > 0 {
+        Some(
+            encryption_key_manager
+                .current_data_key_from_encryption_meta_bytes(&comp_req.exported_encryption_meta)
+                .unwrap(),
+        )
+    } else if comp_req.exported_encryption_key.len() > 0 {
+        Some(
+            master_key
+                .decrypt_encryption_key(&comp_req.exported_encryption_key)
+                .unwrap(),
+        )
     } else {
-        info!("[CMEK] kvengine::handle_remote_compaction");
-        encryption_key_manager
-            .current_data_key_from_encryption_meta_bytes(&comp_req.exported_encryption_key)
+        None
     };
     let ctx = CompactionCtx {
         req: Arc::new(comp_req),
