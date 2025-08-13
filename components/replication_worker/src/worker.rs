@@ -597,7 +597,6 @@ impl ReplicationWorker {
     }
 
     fn send_resolved_ts(&mut self) -> Result<()> {
-        info!("send_resolved_ts"; "last_update_time" => self.last_update_time);
         for (&region_id, delegate) in &mut self.region_delegates {
             let Some(ts) = delegate
                 .resolver
@@ -606,19 +605,20 @@ impl ReplicationWorker {
             else {
                 continue;
             };
-            info!("{} resolved ts: {}", region_id, ts);
             for (&request_id, req_info) in delegate.requests.iter_mut() {
                 if req_info.resolved_ts != ts && req_info.initialized {
                     let mut resolved_ts = ResolvedTs::default();
                     resolved_ts.set_regions(vec![region_id]);
                     resolved_ts.set_request_id(request_id);
                     resolved_ts.set_ts(ts.into_inner());
-                    info!("{} send resolved_ts {}", region_id, ts; "request" => request_id);
                     let conn = self.conns.get(&req_info.conn_id).unwrap();
                     conn.get_sink()
                         .unbounded_send(CdcEvent::ResolvedTs(resolved_ts), false)
                         .map_err(|e| cdc::Error::from(e))?;
                     req_info.resolved_ts = ts;
+                    info!("send resolved_ts";
+                        "resolved_ts" => ts, "last_update_time" => self.last_update_time,
+                        "request" => request_id, "region_id" => region_id);
                 }
             }
         }
@@ -962,7 +962,7 @@ impl ReplicationWorker {
                 rep_pd_cli.clone(),
                 interval,
             )
-            .await
+                .await
         });
         self.keyspaces.insert(keyspace_id, task_service);
         self.merged_engine
