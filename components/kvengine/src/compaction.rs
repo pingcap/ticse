@@ -626,11 +626,13 @@ impl Engine {
                 table_ids_to_add,
                 table_ids_to_clear,
                 is_manual,
+                schema_version,
             }) => {
                 self.trigger_columnar_major_compaction(
                     &shard,
                     (table_ids_to_add, table_ids_to_clear),
                     is_manual,
+                    schema_version,
                 )
                 .await
             }
@@ -1690,6 +1692,7 @@ impl Engine {
         shard: &Shard,
         table_ids: (Vec<i64>, Vec<i64>),
         is_manual: bool,
+        schema_version: i64,
     ) -> Option<Result<pb::ChangeSet>> {
         let (mut tables_to_add, tables_to_clear) = table_ids;
         let mut req = self.new_compact_request_with_shard(shard);
@@ -1701,16 +1704,15 @@ impl Engine {
             );
             return None;
         }
-        // Check if the table_ids exists in the schema file. Schema file may be updated
-        // since refresh_compaction_priority.
+        // Check if the schema file changed. Schema file may be updated since
+        // refresh_compaction_priority.
         let schema_file = data.schema_file.as_ref().unwrap();
-        if tables_to_add
-            .iter()
-            .any(|&id| schema_file.get_table(id).is_none())
-        {
+        if schema_version != schema_file.get_version() {
             warn!(
-                "{} trigger_columnar_major_compaction: table_ids_to_add not found in schema file, skip",
-                shard.tag()
+                "{} trigger_columnar_major_compaction: schema_version mismatch, schema_version: {}, schema_file_version: {}",
+                shard.tag(),
+                schema_version,
+                schema_file.get_version()
             );
             return None;
         }
@@ -2108,6 +2110,7 @@ pub(crate) enum CompactionPriority {
         table_ids_to_add: Vec<i64>,
         table_ids_to_clear: Vec<i64>,
         is_manual: bool,
+        schema_version: i64,
     },
     ColumnarClear,
     UpdateVectorIndex {

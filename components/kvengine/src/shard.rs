@@ -1051,6 +1051,7 @@ impl Shard {
                                                * trigger_columnar_major_compaction. */
                     table_ids_to_clear: vec![],
                     is_manual: true,
+                    schema_version: data.schema_file.as_ref().unwrap().get_version(),
                 })
             };
             return;
@@ -1256,6 +1257,7 @@ impl Shard {
                 table_ids_to_add,
                 table_ids_to_clear,
                 is_manual: false,
+                schema_version: data.schema_file.as_ref().unwrap().get_version(),
             });
         }
 

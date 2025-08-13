@@ -371,7 +371,7 @@ fn test_columnar_major_compaction() {
 
     let mut builder = ShardDataBuilder::new(shard.get_data());
     builder.set_cfs([write_cf, ShardCf::new(LOCK_CF), ShardCf::new(EXTRA_CF)]);
-    builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file.clone()));
     shard.set_data(builder.build());
     shard.initial_flushed.store(true, Ordering::SeqCst);
     let id_ver = shard.id_ver();
@@ -379,6 +379,7 @@ fn test_columnar_major_compaction() {
         table_ids_to_add: vec![table_id],
         table_ids_to_clear: vec![],
         is_manual: false,
+        schema_version: schema_file.get_version(),
     });
     engine.trigger_compact(id_ver);
     info!("trigger columnar major compaction {}", shard.tag());
@@ -574,6 +575,7 @@ fn test_columnar_major_compaction_multiple_tables() {
         table_ids_to_add: schema_file.export_backend_table_ids(),
         table_ids_to_clear: vec![],
         is_manual: false,
+        schema_version: schema_file.get_version(),
     });
     engine.trigger_compact(id_ver);
     info!("trigger columnar major compaction {}", shard.tag());
@@ -663,6 +665,7 @@ fn test_columnar_major_compaction_multiple_tables() {
         table_ids_to_add: vec![4, 5],
         table_ids_to_clear: vec![3],
         is_manual: false,
+        schema_version: schema_file.get_version(),
     });
     engine.trigger_compact(id_ver);
     info!("trigger columnar major compaction {}", shard.tag());
@@ -702,6 +705,7 @@ fn test_columnar_major_compaction_multiple_tables() {
         table_ids_to_add: vec![1, 2, 4, 5],
         table_ids_to_clear: vec![],
         is_manual: true,
+        schema_version: schema_file.get_version(),
     });
     engine.trigger_compact(id_ver);
     info!("trigger manual columnar major compaction {}", shard.tag());
