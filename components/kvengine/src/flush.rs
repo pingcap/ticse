@@ -24,7 +24,7 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedSender as Sender};
 use crate::{
     table::{
         memtable, memtable::CfTable, sstable, sstable::Builder, BoundedDataSet, InnerKey,
-        NO_COMPRESSION,
+        SnapVersion, NO_COMPRESSION,
     },
     util::{new_l0_create_pb, TxnFileRefPropertyHelper},
     *,
@@ -85,9 +85,9 @@ impl FlushTask {
         smallest < self.inner_start() && self.inner_end() <= biggest
     }
 
-    pub(crate) fn table_version(&self) -> u64 {
+    pub(crate) fn table_version(&self) -> SnapVersion {
         match (&self.normal, &self.initial) {
-            (Some(normal), None) => normal.get_version(),
+            (Some(normal), None) => normal.get_snap_version(),
             (None, Some(initial)) => initial.table_version(),
             _ => unreachable!(),
         }
@@ -106,8 +106,8 @@ pub(crate) struct InitialFlush {
 }
 
 impl InitialFlush {
-    fn table_version(&self) -> u64 {
-        self.base_version + self.data_sequence
+    fn table_version(&self) -> SnapVersion {
+        SnapVersion::new(self.base_version, self.data_sequence)
     }
 }
 
@@ -141,7 +141,7 @@ impl Engine {
 
         let mut cs = new_change_set(task.id_ver.id, task.id_ver.ver);
         let m = task.normal.as_ref().unwrap();
-        let flush_version = m.get_version();
+        let flush_version = m.get_snap_version();
         let tag = ShardTag::new(self.get_engine_id(), task.id_ver);
         let max_ts = m.data_max_ts();
         info!(
@@ -152,7 +152,7 @@ impl Engine {
             max_ts,
         );
         let flush = cs.mut_flush();
-        flush.set_version(flush_version);
+        flush.set_version(flush_version.into_inner());
         flush.set_max_ts(max_ts);
         if let Some(props) = m.get_properties() {
             let mut filtered_props = kvenginepb::Properties::default();
@@ -220,7 +220,7 @@ impl Engine {
         initial_flush.set_data_sequence(flush.data_sequence);
         initial_flush.set_max_ts(flush.max_ts);
         if let Some(props) = flush.properties {
-            let flush_version = flush.base_version + flush.data_sequence;
+            let flush_version = SnapVersion::new(flush.base_version, flush.data_sequence);
             let mut filtered_props = kvenginepb::Properties::default();
             debug_assert_eq!(props.get_keys().len(), props.get_values().len());
             for (key, mut val) in props.keys.into_iter().zip(props.values.into_iter()) {
@@ -301,9 +301,9 @@ impl Engine {
                         }
                         false
                     });
-                    if flush.shard_data.col_levels.l2_snap_version > 0 {
+                    if flush.shard_data.col_levels.l2_snap_version.is_not_zero() {
                         initial_flush.set_columnar_l2_snap_version(
-                            flush.shard_data.col_levels.l2_snap_version,
+                            flush.shard_data.col_levels.l2_snap_version.into_inner(),
                         );
                     }
 
@@ -387,7 +387,7 @@ impl Engine {
                 checksum_type,
                 task.encryption_key.clone(),
             );
-            write_cf_builder.set_l0_version(m.get_version());
+            write_cf_builder.set_snap_version(m.get_snap_version());
             let mut it = m.get_cf(WRITE_CF).new_iterator(false);
             it.seek(start);
             let mut last_key = vec![];
@@ -429,7 +429,7 @@ impl Engine {
         let mut l0_builder = sstable::L0Builder::new(
             l0_fid,
             self.opts.table_builder_options.block_size,
-            m.get_version(),
+            m.get_snap_version(),
             checksum_type,
             task.encryption_key.clone(),
         );
@@ -524,7 +524,7 @@ pub(crate) enum FlushMsg {
 
     /// Committed message is sent when a flush is committed to the raft group,
     /// so we can notify the next finished task.
-    Committed((IdVer, u64)),
+    Committed((IdVer, SnapVersion)),
 
     /// Clear message is sent when a shard changed its version or set to
     /// inactive. Then all the previous tasks will be discarded.
@@ -632,12 +632,12 @@ pub(crate) struct ShardTaskManager {
     task_queue: VecDeque<FlushTask>,
     /// finished contains tasks that successfully flushed, but not yet notified
     /// to the meta listener.
-    finished: HashMap<u64, kvenginepb::ChangeSet>,
+    finished: HashMap<SnapVersion, kvenginepb::ChangeSet>,
     /// The flush notified the meta listener but not yet committed.
     notified: Option<kvenginepb::ChangeSet>,
     /// committed_table_version is updated when the notified change set is
     /// committed in the raft group.
-    committed_table_version: u64,
+    committed_table_version: SnapVersion,
 }
 
 impl ShardTaskManager {
@@ -663,7 +663,7 @@ impl ShardTaskManager {
         true
     }
 
-    fn last_enqueued_table_version(&self) -> u64 {
+    fn last_enqueued_table_version(&self) -> SnapVersion {
         if let Some(task) = self.task_queue.back() {
             task.table_version()
         } else if let Some(notified) = self.notified.as_ref() {
@@ -709,7 +709,7 @@ impl ShardTaskManager {
         }
     }
 
-    fn handle_committed(&mut self, table_version: u64) -> Option<kvenginepb::ChangeSet> {
+    fn handle_committed(&mut self, table_version: SnapVersion) -> Option<kvenginepb::ChangeSet> {
         if self.committed_table_version < table_version {
             self.committed_table_version = table_version;
         }
@@ -735,26 +735,30 @@ impl ShardTaskManager {
     }
 }
 
-pub(crate) fn change_set_table_version(cs: &kvenginepb::ChangeSet) -> u64 {
+pub(crate) fn change_set_table_version(cs: &kvenginepb::ChangeSet) -> SnapVersion {
     if cs.has_flush() {
-        return cs.get_flush().version;
+        return cs.get_flush().version.into();
     } else if cs.has_initial_flush() {
         let initial_flush = cs.get_initial_flush();
-        return initial_flush.base_version + initial_flush.data_sequence;
+        return SnapVersion::new(initial_flush.base_version, initial_flush.data_sequence);
     }
     unreachable!("unexpected change set {:?}", cs);
 }
 
-pub(crate) fn clear_finished_txn_files(tag: &ShardTag, v: Vec<u8>, version: u64) -> Vec<u8> {
+pub(crate) fn clear_finished_txn_files(
+    tag: &ShardTag,
+    v: Vec<u8>,
+    version: SnapVersion,
+) -> Vec<u8> {
     let mut prop = TxnFileRefPropertyHelper::from_property(Some(Bytes::from(v))).unwrap();
-    prop.clear_finished(version);
+    prop.clear_finished_txn_file_log(version);
     debug!("{} flush mem-table: clear finished txn files", tag; "prop" => ?prop, "version" => version);
     prop.marshall()
 }
 
 pub(crate) struct FlushResult {
     id_ver: IdVer,
-    table_version: u64,
+    table_version: SnapVersion,
     term: u64,
     res: Result<kvenginepb::ChangeSet>,
 }
