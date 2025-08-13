@@ -1936,7 +1936,11 @@ pub mod tests {
     }
 
     fn new_test_encryption_key() -> EncryptionKey {
-        EncryptionKey::new(b"cipher".to_vec(), b"plain".to_vec(), 0)
+        EncryptionKey::new(
+            b"cipher".to_vec(),
+            b"plain".to_vec(),
+            cloud_encryption::KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V1,
+        )
     }
 
     pub fn build_table_with_encryption(

@@ -1817,15 +1817,27 @@ dependencies = [
 name = "cloud_encryption"
 version = "0.1.0"
 dependencies = [
+ "aliyun",
+ "aws",
+ "base64 0.13.0",
  "bytes",
+ "cloud",
+ "dashmap 5.1.0",
  "derive_more",
+ "fxhash",
  "hmac 0.10.1",
+ "kvenginepb",
+ "kvproto",
  "openssl",
+ "protobuf",
  "rand 0.8.5",
  "serde",
  "serde_derive",
  "serde_json",
  "sha2 0.9.1",
+ "slog",
+ "slog-global",
+ "tokio",
 ]
 
 [[package]]
