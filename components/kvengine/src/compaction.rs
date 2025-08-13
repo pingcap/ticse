@@ -1691,13 +1691,7 @@ impl Engine {
         table_ids: (Vec<i64>, Vec<i64>),
         is_manual: bool,
     ) -> Option<Result<pb::ChangeSet>> {
-        info!(
-            "{} trigger_columnar_major_compaction, table_ids_to_add: {:?}, table_ids_to_clear: {:?}",
-            shard.tag(),
-            table_ids.0,
-            table_ids.1
-        );
-        let (tables_to_add, tables_to_clear) = &table_ids;
+        let (mut tables_to_add, tables_to_clear) = table_ids;
         let mut req = self.new_compact_request_with_shard(shard);
         let data = shard.get_data();
         if !shard.opt.build_columnar() || data.schema_file.is_none() {
@@ -1707,7 +1701,31 @@ impl Engine {
             );
             return None;
         }
-        let schema_file_id = shard.get_data().schema_file.as_ref().unwrap().get_file_id();
+        // Check if the table_ids exists in the schema file. Schema file may be updated
+        // since refresh_compaction_priority.
+        let schema_file = data.schema_file.as_ref().unwrap();
+        if tables_to_add
+            .iter()
+            .any(|&id| schema_file.get_table(id).is_none())
+        {
+            warn!(
+                "{} trigger_columnar_major_compaction: table_ids_to_add not found in schema file, skip",
+                shard.tag()
+            );
+            return None;
+        }
+        let schema_file_id = data.schema_file.as_ref().unwrap().get_file_id();
+        if is_manual {
+            // Get all tables with columnar from schema file.
+            tables_to_add = data.schema_file.as_ref().unwrap().tables_with_columnar();
+        }
+        info!(
+            "{} trigger_columnar_major_compaction, table_ids_to_add: {:?}, table_ids_to_clear: {:?}, is_manual: {}",
+            shard.tag(),
+            tables_to_add,
+            tables_to_clear,
+            is_manual
+        );
         let mut total_size = 0;
         let mut num_ln_files = 0;
         let shard_cf = data.get_cf(WRITE_CF);
@@ -1741,7 +1759,7 @@ impl Engine {
         // Check if columnar file in level 2 overlaps with the tables to add.
         let has_columnar_file_overlap = data.col_levels.levels[2].files.iter().any(|col| {
             let data_bound = col.data_bound();
-            is_bound_overlap_with_table_ids(data_bound, tables_to_add)
+            is_bound_overlap_with_table_ids(data_bound, &tables_to_add)
         });
         // NOTE: add the columnar table to old_columnar_tables if the columnar file
         // contains the table.
@@ -1813,7 +1831,7 @@ impl Engine {
             blob_tables: blob_tbls.iter().map(|t| t.id()).collect(),
             old_columnar_tables,
             schema_file_id,
-            table_ids,
+            table_ids: (tables_to_add, tables_to_clear),
             columnar_config,
             snap_version,
             target_level,

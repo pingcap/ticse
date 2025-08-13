@@ -1046,13 +1046,9 @@ impl Shard {
                     is_manual: true,
                 })
             } else {
-                let table_ids_to_add = data
-                    .schema_file
-                    .as_ref()
-                    .map(|f| f.tables_with_columnar())
-                    .unwrap_or_default();
                 Some(CompactionPriority::ColumnarMajor {
-                    table_ids_to_add,
+                    table_ids_to_add: vec![], /* table_ids_to_add will be set in
+                                               * trigger_columnar_major_compaction. */
                     table_ids_to_clear: vec![],
                     is_manual: true,
                 })
