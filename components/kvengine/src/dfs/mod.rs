@@ -152,7 +152,7 @@ pub enum FileType {
     Columnar = 3,
     Blob = 4,
     VectorIndex = 5,
-    FTSPackedFile = 6,
+    FtsPackedFile = 6,
 }
 
 impl FileType {
@@ -164,7 +164,7 @@ impl FileType {
             3 => Some(FileType::Columnar),
             4 => Some(FileType::Blob),
             5 => Some(FileType::VectorIndex),
-            6 => Some(FileType::FTSPackedFile),
+            6 => Some(FileType::FtsPackedFile),
             _ => None,
         }
     }
@@ -177,7 +177,7 @@ impl FileType {
             FileType::Columnar => "col",
             FileType::Blob => "blob",
             FileType::VectorIndex => "vec",
-            FileType::FTSPackedFile => "ftspack",
+            FileType::FtsPackedFile => "ftspack",
         }
     }
 
@@ -189,7 +189,7 @@ impl FileType {
             FileType::Columnar => ColumnarFileFooter::compute_size(),
             FileType::Blob => BlobTable::footer_size(),
             FileType::VectorIndex => unimplemented!(), // TODO
-            FileType::FTSPackedFile => PackedFileFooter::footer_size(),
+            FileType::FtsPackedFile => PackedFileFooter::footer_size(),
         }
     }
 }
@@ -211,7 +211,7 @@ impl TryFrom<&str> for FileType {
             "col" => FileType::Columnar,
             "blob" => FileType::Blob,
             "vec" => FileType::VectorIndex,
-            "ftspack" => FileType::FTSPackedFile,
+            "ftspack" => FileType::FtsPackedFile,
             _ => {
                 return Err(format!("invalid suffix: {value}"));
             }
@@ -282,7 +282,7 @@ impl LocalFs {
             FileType::Columnar => self.local_columnar_file_path(file_id),
             FileType::Blob => self.local_blob_file_path(file_id),
             FileType::VectorIndex => self.local_vector_index_file_path(file_id),
-            FileType::FTSPackedFile => self.local_ftspack_file_path(file_id),
+            FileType::FtsPackedFile => self.local_ftspack_file_path(file_id),
         }
     }
 }

@@ -34,7 +34,7 @@ impl Default for PackedFileBuilderOptions {
 /// Holds the internal state for building a single logical partition.
 /// This struct is designed to group state and be reusable via `reset`.
 #[derive(Default)]
-struct CurrentLP {
+struct CurrentLp {
     is_touched: bool,
     is_int_pk: bool,
     lp_key: Vec<u8>,
@@ -69,7 +69,7 @@ struct CurrentLP {
     pk_hashes_buf: Vec<u64>,
 }
 
-impl CurrentLP {
+impl CurrentLp {
     /// Resets the state for a new logical partition.
     fn clear(&mut self) {
         self.is_touched = false;
@@ -152,7 +152,7 @@ pub struct PackedFileBuilder<W: Write> {
     this_data_block: CurrentDataBlock,
 
     // State for the current logical partition being built
-    this_lp: CurrentLP,
+    this_lp: CurrentLp,
 }
 
 impl<W: Write> PackedFileBuilder<W> {
@@ -171,7 +171,7 @@ impl<W: Write> PackedFileBuilder<W> {
             props: ftspb::PackedFilePropertyBlock::new(),
             last_lp_key: Vec::new(),
             this_data_block: CurrentDataBlock::default(),
-            this_lp: CurrentLP::default(),
+            this_lp: CurrentLp::default(),
         }
     }
 
@@ -385,16 +385,16 @@ impl<W: Write> PackedFileBuilder<W> {
 
             let lp_key = self.this_lp.lp_key.as_slice();
             if self.props.smallest_lp_key.is_empty() {
-                self.props.smallest_lp_key.extend_from_slice(&lp_key);
+                self.props.smallest_lp_key.extend_from_slice(lp_key);
             } else if lp_key < self.props.smallest_lp_key.as_slice() {
                 self.props.smallest_lp_key.clear();
-                self.props.smallest_lp_key.extend_from_slice(&lp_key);
+                self.props.smallest_lp_key.extend_from_slice(lp_key);
             }
             if self.props.largest_lp_key.is_empty() {
-                self.props.largest_lp_key.extend_from_slice(&lp_key);
+                self.props.largest_lp_key.extend_from_slice(lp_key);
             } else if lp_key > self.props.largest_lp_key.as_slice() {
                 self.props.largest_lp_key.clear();
-                self.props.largest_lp_key.extend_from_slice(&lp_key);
+                self.props.largest_lp_key.extend_from_slice(lp_key);
             }
             self.props.total_lps += 1;
         }

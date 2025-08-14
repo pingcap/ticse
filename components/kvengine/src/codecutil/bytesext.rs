@@ -163,7 +163,7 @@ mod tests {
         // Error case
         let mut bytes = Bytes::from(vec![1, 2]);
         let result = bytes.try_get_last(5);
-        assert!(result.is_err());
+        result.unwrap_err();
     }
 
     #[test]
@@ -177,7 +177,7 @@ mod tests {
         // Error case
         let mut bytes = Bytes::from(vec![1, 2]);
         let result = bytes.try_get_first(5);
-        assert!(result.is_err());
+        result.unwrap_err();
     }
 
     #[test]
@@ -191,7 +191,7 @@ mod tests {
         // Error case
         let mut bytes = Bytes::from(vec![1]);
         let result = bytes.try_get_last_u16_le();
-        assert!(result.is_err());
+        result.unwrap_err();
     }
 
     #[test]
@@ -205,7 +205,7 @@ mod tests {
         // Error case
         let mut bytes = Bytes::from(vec![1, 2]);
         let result = bytes.try_get_last_u32_le();
-        assert!(result.is_err());
+        result.unwrap_err();
     }
 
     #[test]
@@ -219,20 +219,17 @@ mod tests {
         // Error case
         let mut bytes = Bytes::from(vec![1, 2, 3]);
         let result = bytes.try_get_last_u64_le();
-        assert!(result.is_err());
+        result.unwrap_err();
     }
 
     #[test]
     fn test_check_aligned() {
-        // Success case - most bytes should be aligned to u8
+        // A standard byte allocation should be aligned
         let bytes = Bytes::from(vec![1, 2, 3, 4]);
-        let result = bytes.check_aligned::<u8>();
-        assert!(result.is_ok());
+        let result = bytes.check_aligned::<u32>();
+        result.unwrap();
 
-        // Error case is harder to create reliably since alignment depends on memory
-        // layout We'll just test that the function exists and can be called
-        let bytes = Bytes::from(vec![1, 2, 3]);
-        let _result = bytes.check_aligned::<u64>(); // May or may not be aligned
+        bytes.slice(1..).check_aligned::<u32>().unwrap_err();
     }
 
     #[test]
@@ -245,7 +242,7 @@ mod tests {
         // Error case - misaligned size
         let bytes = Bytes::from(vec![1u8, 2, 3]);
         let result = bytes.try_as_slice::<u32>();
-        assert!(result.is_err());
+        result.unwrap_err();
     }
 
     #[test]
@@ -258,10 +255,11 @@ mod tests {
 
         // Error case - out of bounds
         let result = bytes.try_slice(10..20);
-        assert!(result.is_err());
+        result.unwrap_err();
 
         // Error case - invalid range (start > end)
+        #[allow(clippy::reversed_empty_ranges)]
         let result = bytes.try_slice(4..2);
-        assert!(result.is_err());
+        result.unwrap_err();
     }
 }

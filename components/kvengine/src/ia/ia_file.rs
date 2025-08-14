@@ -71,7 +71,7 @@ impl IaFile {
             FileType::Sst => Self::open_for_sst(id, table_meta_file, mgr),
             FileType::Columnar => Self::open_for_columnar(id, table_meta_file, mgr),
             FileType::VectorIndex => Self::open_for_vector(id, fm, table_meta_file, mgr),
-            FileType::FTSPackedFile => Self::open_for_fts_packed(id, fm, table_meta_file, mgr),
+            FileType::FtsPackedFile => Self::open_for_fts_packed(id, fm, table_meta_file, mgr),
             _ => Err(Error::IaMgr(format!(
                 "{id} open: file type not supported: {:?}",
                 fm.file_type
@@ -261,7 +261,7 @@ impl IaFile {
         let mut f = Self {
             id,
             size: total_file_size,
-            ftype: FileType::FTSPackedFile,
+            ftype: FileType::FtsPackedFile,
             table_meta_off,
             segment_offsets: vec![],
             table_meta_file: table_meta_file.clone(),
@@ -711,7 +711,7 @@ pub fn table_meta_file_local_path(file_id: u64, file_type: FileType, data_dir: &
             new_vector_index_filename(file_id).display(),
             TABLE_META_LOCAL_FILE_SUFFIX
         )),
-        FileType::FTSPackedFile => data_dir.join(format!(
+        FileType::FtsPackedFile => data_dir.join(format!(
             "{}.{}",
             new_fts_packed_filename(file_id).display(),
             TABLE_META_LOCAL_FILE_SUFFIX

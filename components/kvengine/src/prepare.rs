@@ -530,7 +530,7 @@ impl EngineCore {
                     let vec_idx_file = cs.vec_index_files.get(&id).unwrap().clone();
                     new_vec_indexes.add_index_file(vec_idx_file);
                 }
-                FileType::FTSPackedFile => {
+                FileType::FtsPackedFile => {
                     unimplemented!("FTS packed files are not handled in prepare yet");
                 }
             }
@@ -956,7 +956,7 @@ impl EngineCore {
             FileType::Columnar => self.local_columnar_file_path(file_id),
             FileType::TxnChunk => panic!("TxnChunk files are managed by TxnChunkManager"),
             FileType::VectorIndex => self.local_vector_index_file_path(file_id),
-            FileType::FTSPackedFile => self.local_fts_packed_file_path(file_id),
+            FileType::FtsPackedFile => self.local_fts_packed_file_path(file_id),
         }
     }
 

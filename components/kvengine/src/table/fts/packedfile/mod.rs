@@ -124,7 +124,7 @@ impl PackedFileFooter {
             if checksum_footer != checksum_footer_actual {
                 copied_data[8..12].copy_from_slice(&checksum_footer.to_le_bytes());
                 bail!(
-                    "FTSPackedFile footer checksum mismatch, actual {:#08x}, expect {:#08x}, footer data: {}, ChecksumType={:?}",
+                    "FtsPackedFile footer checksum mismatch, actual {:#08x}, expect {:#08x}, footer data: {}, ChecksumType={:?}",
                     checksum_footer_actual,
                     checksum_footer,
                     hex(&copied_data),
@@ -177,11 +177,11 @@ impl PackedFileFooter {
     }
 }
 
-/// A FTSPackedFile in memory. Only minimal metadata is kept in memory.
+/// A FtsPackedFile in memory. Only minimal metadata is kept in memory.
 /// The main data is accessed through mmap and acceleration data is cached via
 /// TtlCache.
 ///
-/// FTSPackedFile layout:
+/// FtsPackedFile layout:
 /// - Data blocks:     Each data block contains several LP entries
 ///                    > Data block is aligned to 8 bytes, paddings may be added
 ///                    > at the *beginning*
@@ -280,7 +280,7 @@ impl PackedFile<()> {
         let checksum_actual = footer.checksum_type.checksum(&rest_meta_data);
         if checksum_actual != footer.checksum_other_meta {
             bail!(
-                "FTSPackedFile meta checksum mismatch, actual {:#08x}, expect {:#08x}, ChecksumType={:?}",
+                "FtsPackedFile meta checksum mismatch, actual {:#08x}, expect {:#08x}, ChecksumType={:?}",
                 checksum_actual,
                 footer.checksum_other_meta,
                 footer.checksum_type
@@ -342,7 +342,7 @@ impl<Info> PackedFile<Info> {
         if file.is_sync() {
             // Currently local file is not supported.
             bail!(
-                "FTSPackedFile can be only accessed via IaFile, got {:?}",
+                "FtsPackedFile can be only accessed via IaFile, got {:?}",
                 file.path()
             );
         }
@@ -391,7 +391,7 @@ impl<Info> PackedFile<Info> {
 
     /// Get a logical partition for future access.
     /// Note: This function will download the data block if it is not in IA.
-    pub async fn get_logical_partition(&self, lp_key: &[u8]) -> Result<Option<PackedFileLP>> {
+    pub async fn get_logical_partition(&self, lp_key: &[u8]) -> Result<Option<PackedFileLp>> {
         let lp_filter = self.get_lp_filter()?;
         let key_hash = farmhash::fingerprint64(lp_key);
         if !lp_filter.contains(&key_hash) {
@@ -514,7 +514,7 @@ impl PackedFileDataBlockAccessor {
         let checksum_actual = checksum_type.checksum(content);
         if self.checksum != checksum_actual {
             bail!(
-                "FTSPackedFile data block checksum mismatch, actual {:#08x}, expect {:#08x}, ChecksumType={:?}",
+                "FtsPackedFile data block checksum mismatch, actual {:#08x}, expect {:#08x}, ChecksumType={:?}",
                 checksum_actual,
                 self.checksum,
                 checksum_type
@@ -532,7 +532,7 @@ impl PackedFileDataBlockAccessor {
     }
 
     /// Extracts the LPKey from the entry data without constructing
-    /// PackedFileLP.
+    /// PackedFileLp.
     fn fast_extract_lp_key(entry_data: &Bytes) -> Result<Bytes> {
         let mut entry_data = entry_data.clone();
         let key_len = entry_data.try_get_u16_le()?;
@@ -542,7 +542,7 @@ impl PackedFileDataBlockAccessor {
         entry_data.try_get_first(key_len as usize)
     }
 
-    fn find_lp(&self, lp_key: &[u8]) -> Result<Option<PackedFileLP>> {
+    fn find_lp(&self, lp_key: &[u8]) -> Result<Option<PackedFileLp>> {
         let n_entries = self.n_entries as usize;
         let pos = crate::table::try_search(n_entries, |i| {
             let entry_data = self.entry_data_at(i)?;
@@ -556,7 +556,7 @@ impl PackedFileDataBlockAccessor {
         if lp_key_at_pos.as_ref() != lp_key {
             return Ok(None);
         }
-        Ok(Some(PackedFileLP::new(
+        Ok(Some(PackedFileLp::new(
             entry_data,
             self.source_guard.clone(),
         )?))
@@ -592,15 +592,17 @@ impl PackedFileDataBlockAccessor {
 /// (1,  3)
 /// (3,  100)
 ///
-/// They will be stored in PackedFileLP in this way:
+/// They will be stored in PackedFileLp in this way:
 /// PK:      [1, 1, 3,   7] (ascending order)
 /// Version: [3, 1, 100, 2] (newer version comes first for the same PK)
 #[derive(Clone)]
-pub struct PackedFileLP(Arc<PackedFileLPCore>);
+pub struct PackedFileLp(Arc<PackedFileLpCore>);
 
-struct PackedFileLPCore {
+struct PackedFileLpCore {
     _entry_data: Bytes, /* Contains the whole entry data. It must be kept so that the rest
                          * fields' lifetime is valid */
+
+    #[allow(unused)]
     source_guard: IaMmapSource,
 
     lp_key: Bytes,
@@ -613,6 +615,7 @@ struct PackedFileLPCore {
     versions: &'static [u64],
     /// 'static because comes from `entry_data`.
     /// MUST NOT expose to outside.
+    #[allow(unused)]
     delete_marks: &'static [u8],
 
     /// Only exists when pk is common PK (is_pk_int == false).
@@ -627,14 +630,15 @@ struct PackedFileLPCore {
 
     pk_filter: BinaryFuse8, // The underlying storage is still entry_data, sharing same lifecycle.
 
+    #[allow(unused)]
     tantivy_index_data: Bytes,
     // tantivy_index_cache: TtlCache<clara_fts::IndexReader>,
 }
 
-impl PackedFileLP {
+impl PackedFileLp {
     /// Creates a new PackedFileEntryDataAccessor from the given entry data.
     /// PackedFileEntryDataAccessor is too large so it is wrapped in a Box.
-    fn new(mut entry_data: Bytes, source_guard: IaMmapSource) -> Result<PackedFileLP> {
+    fn new(mut entry_data: Bytes, source_guard: IaMmapSource) -> Result<PackedFileLp> {
         entry_data.check_aligned::<u64>()?;
 
         let mut current_offset = 0usize;
@@ -722,7 +726,7 @@ impl PackedFileLP {
         // Make lint happy
         _ = current_offset;
 
-        Ok(PackedFileLP(Arc::new(PackedFileLPCore {
+        Ok(PackedFileLp(Arc::new(PackedFileLpCore {
             _entry_data: entry_data,
             source_guard,
             lp_key,
@@ -756,11 +760,7 @@ impl PackedFileLP {
     /// Usually the approximate size is used for cache weight.
     pub fn memory_size(&self) -> usize {
         // Most data is mmapped so that they do not count towards the weight.
-        std::mem::size_of::<PackedFileLPCore>() + self.0.pk_filter.len()
-    }
-
-    fn get_index_data(&self) -> Bytes {
-        self.0.tantivy_index_data.clone()
+        std::mem::size_of::<PackedFileLpCore>() + self.0.pk_filter.len()
     }
 
     /// Check if this file stores the specified PK with its version > given
@@ -915,13 +915,13 @@ mod tests {
     #[test]
     fn footer_unmarshal_invalid_size() {
         // Too short
-        assert!(PackedFileFooter::unmarshal(&[]).is_err());
+        PackedFileFooter::unmarshal(&[]).unwrap_err();
         // Too long
         let mut v = vec![0u8; FTS_PACKED_FILE_FOOTER_SIZE + 1];
-        assert!(PackedFileFooter::unmarshal(&v).is_err());
+        PackedFileFooter::unmarshal(&v).unwrap_err();
         // Off by one short
         v.truncate(FTS_PACKED_FILE_FOOTER_SIZE - 1);
-        assert!(PackedFileFooter::unmarshal(&v).is_err());
+        PackedFileFooter::unmarshal(&v).unwrap_err();
     }
 
     #[test]
@@ -939,8 +939,8 @@ mod tests {
     fn test_has_newer_version() {
         // Test data: PK: [1, 1, 3, 7], Version: [3, 1, 100, 2]
         // This represents: (1,3), (1,1), (3,100), (7,2)
-        let pk_data = vec![1u64, 1, 3, 7];
-        let versions = vec![3u64, 1, 100, 2];
+        let pk_data = [1u64, 1, 3, 7];
+        let versions = [3u64, 1, 100, 2];
 
         let version_at = |i: usize| -> Result<u64> { Ok(versions[i]) };
         let pk_at = |i: usize| -> Result<u64> { Ok(pk_data[i]) };
@@ -1030,7 +1030,7 @@ mod tests {
 
         let tester = IaFileTester::default();
         let ia_file = tester.new_ia_file(
-            FileType::FTSPackedFile,
+            FileType::FtsPackedFile,
             &buffer,
             get_packed_file_metadata_offset(&buffer),
         );
@@ -1085,7 +1085,7 @@ mod tests {
 
         let tester = IaFileTester::default();
         let ia_file = tester.new_ia_file(
-            FileType::FTSPackedFile,
+            FileType::FtsPackedFile,
             &buffer,
             get_packed_file_metadata_offset(&buffer),
         );
@@ -1140,7 +1140,7 @@ mod tests {
 
         let tester = IaFileTester::default();
         let ia_file = tester.new_ia_file(
-            FileType::FTSPackedFile,
+            FileType::FtsPackedFile,
             &buffer,
             get_packed_file_metadata_offset(&buffer),
         );
@@ -1226,7 +1226,7 @@ mod tests {
 
         let tester = IaFileTester::default();
         let ia_file = tester.new_ia_file(
-            FileType::FTSPackedFile,
+            FileType::FtsPackedFile,
             &buffer,
             get_packed_file_metadata_offset(&buffer),
         );
@@ -1281,7 +1281,7 @@ mod tests {
 
         let tester = IaFileTester::default();
         let ia_file = tester.new_ia_file(
-            FileType::FTSPackedFile,
+            FileType::FtsPackedFile,
             &buffer,
             get_packed_file_metadata_offset(&buffer),
         );
@@ -1333,7 +1333,7 @@ mod tests {
         // Create IaFile using IaFileTester
         let tester = IaFileTester::default();
         let ia_file = tester.new_ia_file(
-            FileType::FTSPackedFile,
+            FileType::FtsPackedFile,
             &buffer,
             get_packed_file_metadata_offset(&buffer),
         );
@@ -1385,7 +1385,7 @@ mod tests {
         // Open and read should fail with data block checksum mismatch.
         let tester = IaFileTester::default();
         let ia_file = tester.new_ia_file(
-            FileType::FTSPackedFile,
+            FileType::FtsPackedFile,
             &buffer,
             get_packed_file_metadata_offset(&buffer),
         );
@@ -1423,7 +1423,7 @@ mod tests {
 
         let tester = IaFileTester::default();
         let ia_file = tester.new_ia_file(
-            FileType::FTSPackedFile,
+            FileType::FtsPackedFile,
             &buffer,
             get_packed_file_metadata_offset(&buffer),
         );
@@ -1468,7 +1468,7 @@ mod tests {
 
         let tester = IaFileTester::default();
         let ia_file = tester.new_ia_file(
-            FileType::FTSPackedFile,
+            FileType::FtsPackedFile,
             &buffer,
             get_packed_file_metadata_offset(&buffer),
         );
