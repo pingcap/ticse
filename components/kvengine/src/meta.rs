@@ -1144,6 +1144,9 @@ impl ShardMeta {
                     snap.mut_blob_creates().push(v.to_blob_create(k));
                 }
                 FileType::VectorIndex => {} // already handled in vector_indexes.
+                FileType::FtsPackedFile => {
+                    unimplemented!("FTS packed files are not handled in snapshots yet.");
+                }
             }
         }
         cs.set_snapshot(snap);

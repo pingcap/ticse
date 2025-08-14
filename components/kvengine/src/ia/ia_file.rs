@@ -25,7 +25,7 @@ use crate::{
         types::{FileSegmentIdent, FileSegmentPosition, TABLE_META_LOCAL_FILE_SUFFIX},
     },
     metrics::ENGINE_IA_SYNC_READ_COUNTER,
-    new_columnar_filename, new_sst_filename, new_vector_index_filename,
+    new_columnar_filename, new_fts_packed_filename, new_sst_filename, new_vector_index_filename,
     table::{
         columnar::{ColumnarFileFooter, TableMeta, TableOffsets},
         file::{File, InMemFile, MmapData},
@@ -71,6 +71,7 @@ impl IaFile {
             FileType::Sst => Self::open_for_sst(id, table_meta_file, mgr),
             FileType::Columnar => Self::open_for_columnar(id, table_meta_file, mgr),
             FileType::VectorIndex => Self::open_for_vector(id, fm, table_meta_file, mgr),
+            FileType::FtsPackedFile => Self::open_for_fts_packed(id, fm, table_meta_file, mgr),
             _ => Err(Error::IaMgr(format!(
                 "{id} open: file type not supported: {:?}",
                 fm.file_type
@@ -241,6 +242,48 @@ impl IaFile {
         Ok(f)
     }
 
+    fn open_for_fts_packed(
+        id: u64,
+        _fm: &FileMeta,
+        table_meta_file: Arc<dyn File>,
+        mgr: IaManager,
+    ) -> Result<Self> {
+        use crate::table::fts::{PackedFile, PackedFileFooter};
+        let footer_size = PackedFileFooter::footer_size();
+        let footer_data = table_meta_file.read_footer(footer_size)?;
+        let footer = PackedFileFooter::unmarshal(&footer_data)
+            .map_err(|e| Error::IaMgr(format!("{id} failed to unmarshal footer: {}", e)))?;
+
+        let table_meta_off = footer.index_block_offset as u64;
+        let meta_size = table_meta_file.size();
+        let total_file_size = table_meta_off + meta_size;
+
+        let mut f = Self {
+            id,
+            size: total_file_size,
+            ftype: FileType::FtsPackedFile,
+            table_meta_off,
+            segment_offsets: vec![],
+            table_meta_file: table_meta_file.clone(),
+            mgr,
+        };
+
+        // A correct table_meta_off must be set before feed into PackedFile, otherwise
+        // PackedFile cannot read the meta from the offset correctly.
+
+        let segments = PackedFile::generate_ia_segment_boundaries(&f, f.mgr.segment_size() as u64)
+            .map_err(|e| {
+                Error::IaMgr(format!(
+                    "{} failed to generate ia segment boundaries: {}",
+                    id, e
+                ))
+            })?;
+        f.segment_offsets = segments;
+
+        debug!("{} ia open for fts packed: {:?}", id, f);
+        Ok(f)
+    }
+
     async fn read_range(&self, mut read_at: ReadAt<'_>) -> Result<()> {
         let (start_off, end_off) = (read_at.start_off(), read_at.end_off());
 
@@ -364,7 +407,7 @@ impl IaFile {
     /// the underlying resource.
     pub async fn mmap_range(&self, offset: u64, length: usize) -> Result<(Bytes, IaMmapSource)> {
         let ident = self.align_to_segment(offset, offset + length as u64)?;
-        let segment_handle = self.mgr.get_segment_handle(ident, self.ftype).await?;
+        let segment_handle = self.mgr.get_segment_handle(ident, self.ftype, None).await?;
 
         // The file here may be in-memory or on-disk. It will be never remote.
         let segment_file = segment_handle.into_inner();
@@ -548,7 +591,7 @@ pub struct IaMmapSource {
 
 impl IaMmapSource {
     pub fn is_valid(&self) -> bool {
-        match self.mgr.segment_cached_position(&self.ident) {
+        match self.mgr.segment_cached_position(self.ident) {
             FileSegmentPosition::InMem => self.is_source_in_memory,
             FileSegmentPosition::InStore => !self.is_source_in_memory,
             FileSegmentPosition::NotExist => false,
@@ -666,6 +709,11 @@ pub fn table_meta_file_local_path(file_id: u64, file_type: FileType, data_dir: &
         FileType::VectorIndex => data_dir.join(format!(
             "{}.{}",
             new_vector_index_filename(file_id).display(),
+            TABLE_META_LOCAL_FILE_SUFFIX
+        )),
+        FileType::FtsPackedFile => data_dir.join(format!(
+            "{}.{}",
+            new_fts_packed_filename(file_id).display(),
             TABLE_META_LOCAL_FILE_SUFFIX
         )),
         _ => unimplemented!("file type not supported: {:?}", file_type),
