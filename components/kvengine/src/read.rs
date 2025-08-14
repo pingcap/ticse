@@ -1807,7 +1807,10 @@ impl SnapAccessCore {
                 return Some(v);
             }
         }
-        if self.persisted_snap_version < snap_version {
+        if self.data.l0_tbls.is_empty() && self.persisted_snap_version < snap_version {
+            // If there l0_tables is not empty, the persisted snap version may not be
+            // accurate. Because the data is updated before
+            // persisted_snap_version.
             return Some(Value::new());
         }
         for l0 in &self.data.l0_tbls {

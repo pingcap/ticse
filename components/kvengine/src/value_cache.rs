@@ -3,9 +3,7 @@
 use std::{
     fmt::{Debug, Formatter},
     hash::Hash,
-    sync::{
-        Arc,
-    },
+    sync::Arc,
 };
 
 use bytes::Bytes;
@@ -13,10 +11,9 @@ use quick_cache::{sync::GuardResult, Equivalent};
 
 use crate::{
     metrics::{ENGINE_VALUE_CACHE_CACHE_FILL, ENGINE_VALUE_CACHE_CACHE_HIT},
-    table::{InnerKey, OwnedInnerKey},
+    table::{AtomicSnapVersion, InnerKey, OwnedInnerKey, SnapVersion},
     SnapAccess, UserMeta,
 };
-use crate::table::{AtomicSnapVersion, SnapVersion};
 
 // ValueCache caches the values in the engine.
 // When the reader performs a get operation, it first checks the cache, if the
@@ -92,10 +89,9 @@ impl ValueCache {
             // The value is not changed, we update the valid_snap_version to reduce future
             // validation cost.
             if !has_lock {
-                let _ = val.valid_snap_version.compare_exchange(
-                    val_snap_version,
-                    snap_access.get_mem_table_snap_version(),
-                );
+                let _ = val
+                    .valid_snap_version
+                    .compare_exchange(val_snap_version, snap_access.get_mem_table_snap_version());
             }
             ENGINE_VALUE_CACHE_CACHE_HIT.inc();
             return Some(val);
