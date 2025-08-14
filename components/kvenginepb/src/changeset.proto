@@ -14,6 +14,8 @@
 // Use ./gen.sh to generate .pb.go files.
 syntax = "proto3";
 
+import "./fts.proto";
+
 package enginepb;
 
 message ChangeSet {
@@ -232,6 +234,7 @@ message Schema {
   repeated bytes columns = 2;
   repeated int64 pk_col_ids = 3;
   repeated VectorIndexDef vector_indexes = 4;
+  repeated FullTextIndexDef fulltext_indexes = 10;
   repeated string keys = 5;
   repeated bytes values = 6;
   repeated Partition partitions = 7;

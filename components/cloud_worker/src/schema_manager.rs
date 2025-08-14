@@ -983,6 +983,7 @@ fn table_info_to_schema(ti: &TableInfo) -> Result<Schema> {
             new_int_handle_column_info()
         };
         let vector_indexes = parse_vector_indexes(ti_cols, ti.index_info.as_ref());
+        let fulltext_indexes = parse_fulltext_indexes(ti.index_info.as_ref());
 
         builder.columns(
             handle_column,
@@ -991,6 +992,7 @@ fn table_info_to_schema(ti: &TableInfo) -> Result<Schema> {
             pk_col_ids,
             ti.max_col_id,
             vector_indexes,
+            fulltext_indexes,
         );
     }
 
@@ -1212,6 +1214,26 @@ fn parse_vector_indexes(
         }
     }
     vec_idxes
+}
+
+fn parse_fulltext_indexes(
+    idx_infos: Option<&Vec<IndexInfo>>,
+) -> Vec<kvenginepb::fts::FullTextIndexDef> {
+    let mut idxes = vec![];
+    if let Some(idx_infos) = idx_infos {
+        for idx_info in idx_infos {
+            if let Some(fts_info) = &idx_info.full_text_index {
+                let column_offset = idx_info.idx_cols[0].offset as usize;
+                let col_id = ti_cols[column_offset].id;
+                idxes.push(kvenginepb::fts::FullTextIndexDef {
+                    index_id: idx_info.id,
+                    col_id,
+                    parser_type: fts_info.parser_type.clone(),
+                    ..Default::default()
+                });
+            }
+        }
+    }
 }
 
 fn new_vec_idx_def(info: &VectorIndexInfo, index_id: i64, col_id: i64) -> VectorIndexDef {

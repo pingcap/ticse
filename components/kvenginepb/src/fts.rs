@@ -27,6 +27,264 @@ use protobuf::ProtobufEnum as ProtobufEnum_imported_for_functions;
 const _PROTOBUF_VERSION_CHECK: () = ::protobuf::VERSION_2_8_0;
 
 #[derive(PartialEq,Clone,Default)]
+pub struct FullTextIndexDef {
+    // message fields
+    pub index_id: i64,
+    pub col_id: i64,
+    pub parser_type: ::std::string::String,
+    // special fields
+    pub unknown_fields: ::protobuf::UnknownFields,
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a FullTextIndexDef {
+    fn default() -> &'a FullTextIndexDef {
+        <FullTextIndexDef as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl FullTextIndexDef {
+    pub fn new() -> FullTextIndexDef {
+        ::std::default::Default::default()
+    }
+
+    // int64 index_id = 1;
+
+
+    pub fn get_index_id(&self) -> i64 {
+        self.index_id
+    }
+    pub fn clear_index_id(&mut self) {
+        self.index_id = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_index_id(&mut self, v: i64) {
+        self.index_id = v;
+    }
+
+    // int64 col_id = 2;
+
+
+    pub fn get_col_id(&self) -> i64 {
+        self.col_id
+    }
+    pub fn clear_col_id(&mut self) {
+        self.col_id = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_col_id(&mut self, v: i64) {
+        self.col_id = v;
+    }
+
+    // string parser_type = 10;
+
+
+    pub fn get_parser_type(&self) -> &str {
+        &self.parser_type
+    }
+    pub fn clear_parser_type(&mut self) {
+        self.parser_type.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_parser_type(&mut self, v: ::std::string::String) {
+        self.parser_type = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_parser_type(&mut self) -> &mut ::std::string::String {
+        &mut self.parser_type
+    }
+
+    // Take field
+    pub fn take_parser_type(&mut self) -> ::std::string::String {
+        ::std::mem::replace(&mut self.parser_type, ::std::string::String::new())
+    }
+}
+
+impl ::protobuf::Message for FullTextIndexDef {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_int64()?;
+                    self.index_id = tmp;
+                },
+                2 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_int64()?;
+                    self.col_id = tmp;
+                },
+                10 => {
+                    ::protobuf::rt::read_singular_proto3_string_into(wire_type, is, &mut self.parser_type)?;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        if self.index_id != 0 {
+            my_size += ::protobuf::rt::value_size(1, self.index_id, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.col_id != 0 {
+            my_size += ::protobuf::rt::value_size(2, self.col_id, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if !self.parser_type.is_empty() {
+            my_size += ::protobuf::rt::string_size(10, &self.parser_type);
+        }
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
+        if self.index_id != 0 {
+            os.write_int64(1, self.index_id)?;
+        }
+        if self.col_id != 0 {
+            os.write_int64(2, self.col_id)?;
+        }
+        if !self.parser_type.is_empty() {
+            os.write_string(10, &self.parser_type)?;
+        }
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> FullTextIndexDef {
+        FullTextIndexDef::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static mut descriptor: ::protobuf::lazy::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const ::protobuf::reflect::MessageDescriptor,
+        };
+        unsafe {
+            descriptor.get(|| {
+                let mut fields = ::std::vec::Vec::new();
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeInt64>(
+                    "index_id",
+                    |m: &FullTextIndexDef| { &m.index_id },
+                    |m: &mut FullTextIndexDef| { &mut m.index_id },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeInt64>(
+                    "col_id",
+                    |m: &FullTextIndexDef| { &m.col_id },
+                    |m: &mut FullTextIndexDef| { &mut m.col_id },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeString>(
+                    "parser_type",
+                    |m: &FullTextIndexDef| { &m.parser_type },
+                    |m: &mut FullTextIndexDef| { &mut m.parser_type },
+                ));
+                ::protobuf::reflect::MessageDescriptor::new::<FullTextIndexDef>(
+                    "FullTextIndexDef",
+                    fields,
+                    file_descriptor_proto()
+                )
+            })
+        }
+    }
+
+    fn default_instance() -> &'static FullTextIndexDef {
+        static mut instance: ::protobuf::lazy::Lazy<FullTextIndexDef> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const FullTextIndexDef,
+        };
+        unsafe {
+            instance.get(FullTextIndexDef::new)
+        }
+    }
+}
+
+impl ::protobuf::Clear for FullTextIndexDef {
+    fn clear(&mut self) {
+        self.index_id = 0;
+        self.col_id = 0;
+        self.parser_type.clear();
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::protobuf::PbPrint for FullTextIndexDef {
+    #[allow(unused_variables)]
+    fn fmt(&self, name: &str, buf: &mut String) {
+        ::protobuf::push_message_start(name, buf);
+        let old_len = buf.len();
+        ::protobuf::PbPrint::fmt(&self.index_id, "index_id", buf);
+        ::protobuf::PbPrint::fmt(&self.col_id, "col_id", buf);
+        ::protobuf::PbPrint::fmt(&self.parser_type, "parser_type", buf);
+        if old_len < buf.len() {
+          buf.push(' ');
+        }
+        buf.push('}');
+    }
+}
+impl ::std::fmt::Debug for FullTextIndexDef {
+    #[allow(unused_variables)]
+    fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
+        let mut s = String::new();
+        ::protobuf::PbPrint::fmt(&self.index_id, "index_id", &mut s);
+        ::protobuf::PbPrint::fmt(&self.col_id, "col_id", &mut s);
+        ::protobuf::PbPrint::fmt(&self.parser_type, "parser_type", &mut s);
+        write!(f, "{}", s)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for FullTextIndexDef {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
+        ::protobuf::reflect::ProtobufValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
 pub struct PackedFileIndexBlock {
     // message fields
     pub data_block_start_keys: ::protobuf::RepeatedField<::std::vec::Vec<u8>>,
@@ -629,14 +887,16 @@ impl ::protobuf::reflect::ProtobufValue for PackedFilePropertyBlock {
 }
 
 static file_descriptor_proto_data: &'static [u8] = b"\
-    \n\tfts.proto\x12\x08enginepb\"W\n\x14PackedFileIndexBlock\x12\x1f\n\x15\
-    data_block_start_keys\x18\x01\x20\x03(\x0cB\0\x12\x1c\n\x12data_block_of\
-    fsets\x18\x02\x20\x03(\rB\0:\0\"\xb4\x01\n\x17PackedFilePropertyBlock\
-    \x12\x19\n\x0fsmallest_lp_key\x18\x01\x20\x01(\x0cB\0\x12\x18\n\x0elarge\
-    st_lp_key\x18\x02\x20\x01(\x0cB\0\x12\x13\n\ttotal_lps\x18\x03\x20\x01(\
-    \rB\0\x12\x14\n\ntotal_keys\x18\x04\x20\x01(\rB\0\x12\x1b\n\x11total_ind\
-    ex_bytes\x18\x05\x20\x01(\rB\0\x12\x1a\n\x10total_keys_bytes\x18\x06\x20\
-    \x01(\rB\0:\0B\0b\x06proto3\
+    \n\tfts.proto\x12\x08enginepb\"Q\n\x10FullTextIndexDef\x12\x12\n\x08inde\
+    x_id\x18\x01\x20\x01(\x03B\0\x12\x10\n\x06col_id\x18\x02\x20\x01(\x03B\0\
+    \x12\x15\n\x0bparser_type\x18\n\x20\x01(\tB\0:\0\"W\n\x14PackedFileIndex\
+    Block\x12\x1f\n\x15data_block_start_keys\x18\x01\x20\x03(\x0cB\0\x12\x1c\
+    \n\x12data_block_offsets\x18\x02\x20\x03(\rB\0:\0\"\xb4\x01\n\x17PackedF\
+    ilePropertyBlock\x12\x19\n\x0fsmallest_lp_key\x18\x01\x20\x01(\x0cB\0\
+    \x12\x18\n\x0elargest_lp_key\x18\x02\x20\x01(\x0cB\0\x12\x13\n\ttotal_lp\
+    s\x18\x03\x20\x01(\rB\0\x12\x14\n\ntotal_keys\x18\x04\x20\x01(\rB\0\x12\
+    \x1b\n\x11total_index_bytes\x18\x05\x20\x01(\rB\0\x12\x1a\n\x10total_key\
+    s_bytes\x18\x06\x20\x01(\rB\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

@@ -8636,6 +8636,7 @@ pub struct Schema {
     pub columns: ::protobuf::RepeatedField<::std::vec::Vec<u8>>,
     pub pk_col_ids: ::std::vec::Vec<i64>,
     pub vector_indexes: ::protobuf::RepeatedField<VectorIndexDef>,
+    pub fulltext_indexes: ::protobuf::RepeatedField<super::fts::FullTextIndexDef>,
     pub keys: ::protobuf::RepeatedField<::std::string::String>,
     pub values: ::protobuf::RepeatedField<::std::vec::Vec<u8>>,
     pub partitions: ::protobuf::RepeatedField<Partition>,
@@ -8746,6 +8747,31 @@ impl Schema {
         ::std::mem::replace(&mut self.vector_indexes, ::protobuf::RepeatedField::new())
     }
 
+    // repeated .enginepb.FullTextIndexDef fulltext_indexes = 10;
+
+
+    pub fn get_fulltext_indexes(&self) -> &[super::fts::FullTextIndexDef] {
+        &self.fulltext_indexes
+    }
+    pub fn clear_fulltext_indexes(&mut self) {
+        self.fulltext_indexes.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_fulltext_indexes(&mut self, v: ::protobuf::RepeatedField<super::fts::FullTextIndexDef>) {
+        self.fulltext_indexes = v;
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_fulltext_indexes(&mut self) -> &mut ::protobuf::RepeatedField<super::fts::FullTextIndexDef> {
+        &mut self.fulltext_indexes
+    }
+
+    // Take field
+    pub fn take_fulltext_indexes(&mut self) -> ::protobuf::RepeatedField<super::fts::FullTextIndexDef> {
+        ::std::mem::replace(&mut self.fulltext_indexes, ::protobuf::RepeatedField::new())
+    }
+
     // repeated string keys = 5;
 
 
@@ -8844,6 +8870,11 @@ impl ::protobuf::Message for Schema {
                 return false;
             }
         };
+        for v in &self.fulltext_indexes {
+            if !v.is_initialized() {
+                return false;
+            }
+        };
         for v in &self.partitions {
             if !v.is_initialized() {
                 return false;
@@ -8871,6 +8902,9 @@ impl ::protobuf::Message for Schema {
                 },
                 4 => {
                     ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.vector_indexes)?;
+                },
+                10 => {
+                    ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.fulltext_indexes)?;
                 },
                 5 => {
                     ::protobuf::rt::read_repeated_string_into(wire_type, is, &mut self.keys)?;
@@ -8913,6 +8947,10 @@ impl ::protobuf::Message for Schema {
             let len = value.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         };
+        for value in &self.fulltext_indexes {
+            let len = value.compute_size();
+            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
+        };
         for value in &self.keys {
             my_size += ::protobuf::rt::string_size(5, &value);
         };
@@ -8943,6 +8981,11 @@ impl ::protobuf::Message for Schema {
         };
         for v in &self.vector_indexes {
             os.write_tag(4, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_raw_varint32(v.get_cached_size())?;
+            v.write_to_with_cached_sizes(os)?;
+        };
+        for v in &self.fulltext_indexes {
+            os.write_tag(10, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         };
@@ -9022,6 +9065,11 @@ impl ::protobuf::Message for Schema {
                     |m: &Schema| { &m.vector_indexes },
                     |m: &mut Schema| { &mut m.vector_indexes },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<super::fts::FullTextIndexDef>>(
+                    "fulltext_indexes",
+                    |m: &Schema| { &m.fulltext_indexes },
+                    |m: &mut Schema| { &mut m.fulltext_indexes },
+                ));
                 fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeString>(
                     "keys",
                     |m: &Schema| { &m.keys },
@@ -9068,6 +9116,7 @@ impl ::protobuf::Clear for Schema {
         self.columns.clear();
         self.pk_col_ids.clear();
         self.vector_indexes.clear();
+        self.fulltext_indexes.clear();
         self.keys.clear();
         self.values.clear();
         self.partitions.clear();
@@ -9085,6 +9134,7 @@ impl ::protobuf::PbPrint for Schema {
         ::protobuf::PbPrint::fmt(&self.columns, "columns", buf);
         ::protobuf::PbPrint::fmt(&self.pk_col_ids, "pk_col_ids", buf);
         ::protobuf::PbPrint::fmt(&self.vector_indexes, "vector_indexes", buf);
+        ::protobuf::PbPrint::fmt(&self.fulltext_indexes, "fulltext_indexes", buf);
         ::protobuf::PbPrint::fmt(&self.keys, "keys", buf);
         ::protobuf::PbPrint::fmt(&self.values, "values", buf);
         ::protobuf::PbPrint::fmt(&self.partitions, "partitions", buf);
@@ -9103,6 +9153,7 @@ impl ::std::fmt::Debug for Schema {
         ::protobuf::PbPrint::fmt(&self.columns, "columns", &mut s);
         ::protobuf::PbPrint::fmt(&self.pk_col_ids, "pk_col_ids", &mut s);
         ::protobuf::PbPrint::fmt(&self.vector_indexes, "vector_indexes", &mut s);
+        ::protobuf::PbPrint::fmt(&self.fulltext_indexes, "fulltext_indexes", &mut s);
         ::protobuf::PbPrint::fmt(&self.keys, "keys", &mut s);
         ::protobuf::PbPrint::fmt(&self.values, "values", &mut s);
         ::protobuf::PbPrint::fmt(&self.partitions, "partitions", &mut s);
@@ -10760,28 +10811,29 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     B\0\x12\x19\n\x0flock_val_prefix\x18\x05\x20\x01(\x0cB\0\x12\x13\n\tshar\
     d_ver\x18\x06\x20\x01(\x04B\0\x12\x1b\n\x11inner_lower_bound\x18\x07\x20\
     \x01(\x0cB\0\x12\x1b\n\x11inner_upper_bound\x18\x08\x20\x01(\x0cB\0:\0\"\
-    \xde\x01\n\x06Schema\x12\x12\n\x08table_id\x18\x01\x20\x01(\x03B\0\x12\
+    \x96\x02\n\x06Schema\x12\x12\n\x08table_id\x18\x01\x20\x01(\x03B\0\x12\
     \x11\n\x07columns\x18\x02\x20\x03(\x0cB\0\x12\x14\n\npk_col_ids\x18\x03\
     \x20\x03(\x03B\0\x122\n\x0evector_indexes\x18\x04\x20\x03(\x0b2\x18.engi\
-    nepb.VectorIndexDefB\0\x12\x0e\n\x04keys\x18\x05\x20\x03(\tB\0\x12\x10\n\
-    \x06values\x18\x06\x20\x03(\x0cB\0\x12)\n\npartitions\x18\x07\x20\x03(\
-    \x0b2\x13.enginepb.PartitionB\0\x12\x14\n\nmax_col_id\x18\x08\x20\x01(\
-    \x03B\0:\0\"=\n\tPartition\x12\x0c\n\x02id\x18\x01\x20\x01(\x03B\0\x12\
-    \x0e\n\x04keys\x18\x02\x20\x03(\tB\0\x12\x10\n\x06values\x18\x03\x20\x03\
-    (\x0cB\0:\0\"\x8d\x01\n\x0bVectorIndex\x12\x12\n\x08table_id\x18\x01\x20\
-    \x01(\x03B\0\x12\x12\n\x08index_id\x18\x02\x20\x01(\x03B\0\x12\x10\n\x06\
-    col_id\x18\x03\x20\x01(\x03B\0\x12*\n\x05files\x18\x04\x20\x03(\x0b2\x19\
-    .enginepb.VectorIndexFileB\0\x12\x16\n\x0csnap_version\x18\x05\x20\x01(\
-    \x04B\0:\0\"w\n\x0fVectorIndexFile\x12\x0c\n\x02id\x18\x01\x20\x01(\x04B\
-    \0\x12\x16\n\x0csnap_version\x18\x02\x20\x01(\x04B\0\x12\x12\n\x08smalle\
-    st\x18\x03\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x04\x20\x01(\x0cB\0\
-    \x12\x15\n\x0bmeta_offset\x18\x06\x20\x01(\rB\0:\0\"z\n\x0eVectorIndexDe\
-    f\x12\x12\n\x08index_id\x18\x01\x20\x01(\x03B\0\x12\x10\n\x06col_id\x18\
-    \x02\x20\x01(\x03B\0\x12\x14\n\nindex_kind\x18\x03\x20\x01(\tB\0\x12\x13\
-    \n\tspec_keys\x18\x04\x20\x03(\tB\0\x12\x15\n\x0bspec_values\x18\x05\x20\
-    \x03(\x0cB\0:\0\"L\n\x0bFtsL0Create\x12\x0c\n\x02id\x18\x01\x20\x01(\x04\
-    B\0\x12\x1a\n\x10source_l0_sst_id\x18\x04\x20\x01(\x04B\0\x12\x11\n\x07v\
-    ersion\x18\x05\x20\x01(\x04B\0:\0B\0b\x06proto3\
+    nepb.VectorIndexDefB\0\x126\n\x10fulltext_indexes\x18\n\x20\x03(\x0b2\
+    \x1a.enginepb.FullTextIndexDefB\0\x12\x0e\n\x04keys\x18\x05\x20\x03(\tB\
+    \0\x12\x10\n\x06values\x18\x06\x20\x03(\x0cB\0\x12)\n\npartitions\x18\
+    \x07\x20\x03(\x0b2\x13.enginepb.PartitionB\0\x12\x14\n\nmax_col_id\x18\
+    \x08\x20\x01(\x03B\0:\0\"=\n\tPartition\x12\x0c\n\x02id\x18\x01\x20\x01(\
+    \x03B\0\x12\x0e\n\x04keys\x18\x02\x20\x03(\tB\0\x12\x10\n\x06values\x18\
+    \x03\x20\x03(\x0cB\0:\0\"\x8d\x01\n\x0bVectorIndex\x12\x12\n\x08table_id\
+    \x18\x01\x20\x01(\x03B\0\x12\x12\n\x08index_id\x18\x02\x20\x01(\x03B\0\
+    \x12\x10\n\x06col_id\x18\x03\x20\x01(\x03B\0\x12*\n\x05files\x18\x04\x20\
+    \x03(\x0b2\x19.enginepb.VectorIndexFileB\0\x12\x16\n\x0csnap_version\x18\
+    \x05\x20\x01(\x04B\0:\0\"w\n\x0fVectorIndexFile\x12\x0c\n\x02id\x18\x01\
+    \x20\x01(\x04B\0\x12\x16\n\x0csnap_version\x18\x02\x20\x01(\x04B\0\x12\
+    \x12\n\x08smallest\x18\x03\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x04\
+    \x20\x01(\x0cB\0\x12\x15\n\x0bmeta_offset\x18\x06\x20\x01(\rB\0:\0\"z\n\
+    \x0eVectorIndexDef\x12\x12\n\x08index_id\x18\x01\x20\x01(\x03B\0\x12\x10\
+    \n\x06col_id\x18\x02\x20\x01(\x03B\0\x12\x14\n\nindex_kind\x18\x03\x20\
+    \x01(\tB\0\x12\x13\n\tspec_keys\x18\x04\x20\x03(\tB\0\x12\x15\n\x0bspec_\
+    values\x18\x05\x20\x03(\x0cB\0:\0\"L\n\x0bFtsL0Create\x12\x0c\n\x02id\
+    \x18\x01\x20\x01(\x04B\0\x12\x1a\n\x10source_l0_sst_id\x18\x04\x20\x01(\
+    \x04B\0\x12\x11\n\x07version\x18\x05\x20\x01(\x04B\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

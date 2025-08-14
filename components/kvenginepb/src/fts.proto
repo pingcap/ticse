@@ -15,6 +15,13 @@ syntax = "proto3";
 
 package enginepb;
 
+message FullTextIndexDef {
+  int64 index_id = 1;
+  int64 col_id = 2;
+
+  string parser_type = 10;
+}
+
 message PackedFileIndexBlock {
   repeated bytes data_block_start_keys = 1;
 
