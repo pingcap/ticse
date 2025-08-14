@@ -26,5 +26,18 @@ message PackedFileIndexBlock {
 }
 
 message PackedFilePropertyBlock {
-
+  // Smallest LogicalPartitionKey in the file.
+  // Used to quickly filter out LPs
+  bytes smallest_lp_key = 1;
+  // Largest LogicalPartitionKey in the file.
+  // Used to quickly filter out LPs
+  bytes largest_lp_key = 2;
+  // Total number of logical partitions
+  uint32 total_lps = 3;
+  // Total number of keys (docs)
+  uint32 total_keys = 4;
+  // Total number of bytes of Tantivy indexes
+  uint32 total_index_bytes = 5;
+  // Total number of bytes of all Primary Keys
+  uint32 total_keys_bytes = 6;
 }

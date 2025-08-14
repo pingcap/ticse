@@ -1,6 +1,9 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::{Arc, RwLock};
+use std::{
+    fmt::Debug,
+    sync::{Arc, RwLock},
+};
 
 use anyhow::{anyhow, bail, Result};
 use byteorder::{ByteOrder, LittleEndian};
@@ -187,40 +190,50 @@ impl PackedFileFooter {
 /// - Property block:  Some additional properties (in Protobuf)
 /// - Footer:          Metadata
 #[derive(Clone)]
-pub struct PackedFile(Arc<PackedFileCore>);
+pub struct PackedFile<Info>(Arc<PackedFileCore<Info>>);
 
 /// Core implementation of PackedFile
-struct PackedFileCore {
+struct PackedFileCore<Info> {
     file: Arc<IaFile>,
 
     index_block: TtlCache<ftspb::PackedFileIndexBlock>,
     lp_filter: TtlCache<BinaryFuse8>,
-    _props: ftspb::PackedFilePropertyBlock, // Currently not used yet
+    props: ftspb::PackedFilePropertyBlock,
     footer: PackedFileFooter,
     data_block_checked: RwLock<Vec<bool>>,
+
+    additional_info: Info,
 }
 
-impl PackedFile {
+impl PackedFile<()> {
     /// Create a new PackedFile from a remote file.
-    pub fn new(file: Arc<IaFile>) -> Result<Self> {
-        if file.is_sync() {
-            // Currently local file is not supported.
-            bail!(
-                "FTSPackedFile can be only accessed via IaFile, got {:?}",
-                file.path()
-            );
+    pub fn new(file: Arc<IaFile>) -> Result<PackedFile<()>> {
+        PackedFile::<()>::new_with_info(file, ())
+    }
+
+    /// Calculate IA segment offsets for an FTS packed file based on data
+    /// blocks. This function reads the index block and calculates segment
+    /// boundaries based on the standard IA segment size
+    pub fn generate_ia_segment_boundaries(file: &IaFile, segment_size: u64) -> Result<Vec<u64>> {
+        let footer = Self::load_footer(file)?;
+        let index_block = Self::load_index_block(file, &footer)?;
+
+        let mut segment_offsets = vec![0]; // Always start with offset 0
+        let mut current_segment_start = 0u64;
+
+        // Iterate through data block offsets and create segments when accumulated size
+        // reaches the standard IA segment size
+        for &block_offset in &index_block.data_block_offsets {
+            let block_offset = block_offset as u64;
+            // If this block would make the current segment exceed the segment size,
+            // start a new segment
+            if block_offset >= current_segment_start + segment_size {
+                segment_offsets.push(block_offset);
+                current_segment_start = block_offset;
+            }
         }
 
-        let footer = Self::load_footer(file.as_ref())?;
-        let props = Self::load_props(file.as_ref(), &footer)?;
-        Ok(Self(Arc::new(PackedFileCore {
-            file,
-            index_block: TtlCache::default(),
-            lp_filter: TtlCache::default(),
-            _props: props,
-            footer,
-            data_block_checked: RwLock::new(vec![]),
-        })))
+        Ok(segment_offsets)
     }
 
     /// Load the footer from the packed file.
@@ -312,6 +325,41 @@ impl PackedFile {
             BinaryFuse8::try_from_bytes(&data).map_err(|e| anyhow!("Bad LPKey filter: {}", e))?;
         Ok(filter)
     }
+}
+
+impl<Info: Debug> Debug for PackedFile<Info> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PackedFile")
+            .field("file", &self.0.file)
+            .field("props", &self.0.props)
+            .field("info", &self.0.additional_info)
+            .finish()
+    }
+}
+
+impl<Info> PackedFile<Info> {
+    pub fn new_with_info(file: Arc<IaFile>, additional_info: Info) -> Result<PackedFile<Info>> {
+        if file.is_sync() {
+            // Currently local file is not supported.
+            bail!(
+                "FTSPackedFile can be only accessed via IaFile, got {:?}",
+                file.path()
+            );
+        }
+
+        let footer = PackedFile::load_footer(file.as_ref())?;
+        let props = PackedFile::load_props(file.as_ref(), &footer)?;
+        Ok(Self(Arc::new(PackedFileCore::<_> {
+            file,
+            index_block: TtlCache::default(),
+            lp_filter: TtlCache::default(),
+            props,
+            footer,
+            data_block_checked: RwLock::new(vec![]),
+
+            additional_info,
+        })))
+    }
 
     /// Get or load the index block.
     /// Index block can be used to quickly find which data block contains the
@@ -319,7 +367,7 @@ impl PackedFile {
     fn get_index_block(&self) -> Result<Arc<ftspb::PackedFileIndexBlock>> {
         self.0
             .index_block
-            .get(|| Self::load_index_block(&self.0.file, &self.0.footer))
+            .get(|| PackedFile::load_index_block(&self.0.file, &self.0.footer))
     }
 
     /// Get or load the LogicalPartition filter.
@@ -328,32 +376,12 @@ impl PackedFile {
     fn get_lp_filter(&self) -> Result<Arc<BinaryFuse8>> {
         self.0
             .lp_filter
-            .get(|| Self::load_lp_filter(&self.0.file, &self.0.footer))
+            .get(|| PackedFile::load_lp_filter(&self.0.file, &self.0.footer))
     }
 
-    /// Calculate IA segment offsets for an FTS packed file based on data
-    /// blocks. This function reads the index block and calculates segment
-    /// boundaries based on the standard IA segment size
-    pub fn generate_ia_segment_boundaries(file: &IaFile, segment_size: u64) -> Result<Vec<u64>> {
-        let footer = Self::load_footer(file)?;
-        let index_block = Self::load_index_block(file, &footer)?;
-
-        let mut segment_offsets = vec![0]; // Always start with offset 0
-        let mut current_segment_start = 0u64;
-
-        // Iterate through data block offsets and create segments when accumulated size
-        // reaches the standard IA segment size
-        for &block_offset in &index_block.data_block_offsets {
-            let block_offset = block_offset as u64;
-            // If this block would make the current segment exceed the segment size,
-            // start a new segment
-            if block_offset >= current_segment_start + segment_size {
-                segment_offsets.push(block_offset);
-                current_segment_start = block_offset;
-            }
-        }
-
-        Ok(segment_offsets)
+    /// Returns the property block.
+    pub fn props(&self) -> &ftspb::PackedFilePropertyBlock {
+        &self.0.props
     }
 
     /// Return the number of data blocks.
@@ -1460,4 +1488,6 @@ mod tests {
             Ok(())
         })
     }
+
+    // TODO: Check smallest LP key and largest LP key
 }

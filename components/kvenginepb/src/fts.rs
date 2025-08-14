@@ -254,6 +254,13 @@ impl ::protobuf::reflect::ProtobufValue for PackedFileIndexBlock {
 
 #[derive(PartialEq,Clone,Default)]
 pub struct PackedFilePropertyBlock {
+    // message fields
+    pub smallest_lp_key: ::std::vec::Vec<u8>,
+    pub largest_lp_key: ::std::vec::Vec<u8>,
+    pub total_lps: u32,
+    pub total_keys: u32,
+    pub total_index_bytes: u32,
+    pub total_keys_bytes: u32,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -269,6 +276,118 @@ impl PackedFilePropertyBlock {
     pub fn new() -> PackedFilePropertyBlock {
         ::std::default::Default::default()
     }
+
+    // bytes smallest_lp_key = 1;
+
+
+    pub fn get_smallest_lp_key(&self) -> &[u8] {
+        &self.smallest_lp_key
+    }
+    pub fn clear_smallest_lp_key(&mut self) {
+        self.smallest_lp_key.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_smallest_lp_key(&mut self, v: ::std::vec::Vec<u8>) {
+        self.smallest_lp_key = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_smallest_lp_key(&mut self) -> &mut ::std::vec::Vec<u8> {
+        &mut self.smallest_lp_key
+    }
+
+    // Take field
+    pub fn take_smallest_lp_key(&mut self) -> ::std::vec::Vec<u8> {
+        ::std::mem::replace(&mut self.smallest_lp_key, ::std::vec::Vec::new())
+    }
+
+    // bytes largest_lp_key = 2;
+
+
+    pub fn get_largest_lp_key(&self) -> &[u8] {
+        &self.largest_lp_key
+    }
+    pub fn clear_largest_lp_key(&mut self) {
+        self.largest_lp_key.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_largest_lp_key(&mut self, v: ::std::vec::Vec<u8>) {
+        self.largest_lp_key = v;
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_largest_lp_key(&mut self) -> &mut ::std::vec::Vec<u8> {
+        &mut self.largest_lp_key
+    }
+
+    // Take field
+    pub fn take_largest_lp_key(&mut self) -> ::std::vec::Vec<u8> {
+        ::std::mem::replace(&mut self.largest_lp_key, ::std::vec::Vec::new())
+    }
+
+    // uint32 total_lps = 3;
+
+
+    pub fn get_total_lps(&self) -> u32 {
+        self.total_lps
+    }
+    pub fn clear_total_lps(&mut self) {
+        self.total_lps = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_total_lps(&mut self, v: u32) {
+        self.total_lps = v;
+    }
+
+    // uint32 total_keys = 4;
+
+
+    pub fn get_total_keys(&self) -> u32 {
+        self.total_keys
+    }
+    pub fn clear_total_keys(&mut self) {
+        self.total_keys = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_total_keys(&mut self, v: u32) {
+        self.total_keys = v;
+    }
+
+    // uint32 total_index_bytes = 5;
+
+
+    pub fn get_total_index_bytes(&self) -> u32 {
+        self.total_index_bytes
+    }
+    pub fn clear_total_index_bytes(&mut self) {
+        self.total_index_bytes = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_total_index_bytes(&mut self, v: u32) {
+        self.total_index_bytes = v;
+    }
+
+    // uint32 total_keys_bytes = 6;
+
+
+    pub fn get_total_keys_bytes(&self) -> u32 {
+        self.total_keys_bytes
+    }
+    pub fn clear_total_keys_bytes(&mut self) {
+        self.total_keys_bytes = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_total_keys_bytes(&mut self, v: u32) {
+        self.total_keys_bytes = v;
+    }
 }
 
 impl ::protobuf::Message for PackedFilePropertyBlock {
@@ -280,6 +399,40 @@ impl ::protobuf::Message for PackedFilePropertyBlock {
         while !is.eof()? {
             let (field_number, wire_type) = is.read_tag_unpack()?;
             match field_number {
+                1 => {
+                    ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.smallest_lp_key)?;
+                },
+                2 => {
+                    ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.largest_lp_key)?;
+                },
+                3 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.total_lps = tmp;
+                },
+                4 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.total_keys = tmp;
+                },
+                5 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.total_index_bytes = tmp;
+                },
+                6 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint32()?;
+                    self.total_keys_bytes = tmp;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -292,12 +445,48 @@ impl ::protobuf::Message for PackedFilePropertyBlock {
     #[allow(unused_variables)]
     fn compute_size(&self) -> u32 {
         let mut my_size = 0;
+        if !self.smallest_lp_key.is_empty() {
+            my_size += ::protobuf::rt::bytes_size(1, &self.smallest_lp_key);
+        }
+        if !self.largest_lp_key.is_empty() {
+            my_size += ::protobuf::rt::bytes_size(2, &self.largest_lp_key);
+        }
+        if self.total_lps != 0 {
+            my_size += ::protobuf::rt::value_size(3, self.total_lps, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.total_keys != 0 {
+            my_size += ::protobuf::rt::value_size(4, self.total_keys, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.total_index_bytes != 0 {
+            my_size += ::protobuf::rt::value_size(5, self.total_index_bytes, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.total_keys_bytes != 0 {
+            my_size += ::protobuf::rt::value_size(6, self.total_keys_bytes, ::protobuf::wire_format::WireTypeVarint);
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
     }
 
     fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
+        if !self.smallest_lp_key.is_empty() {
+            os.write_bytes(1, &self.smallest_lp_key)?;
+        }
+        if !self.largest_lp_key.is_empty() {
+            os.write_bytes(2, &self.largest_lp_key)?;
+        }
+        if self.total_lps != 0 {
+            os.write_uint32(3, self.total_lps)?;
+        }
+        if self.total_keys != 0 {
+            os.write_uint32(4, self.total_keys)?;
+        }
+        if self.total_index_bytes != 0 {
+            os.write_uint32(5, self.total_index_bytes)?;
+        }
+        if self.total_keys_bytes != 0 {
+            os.write_uint32(6, self.total_keys_bytes)?;
+        }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -339,7 +528,37 @@ impl ::protobuf::Message for PackedFilePropertyBlock {
         };
         unsafe {
             descriptor.get(|| {
-                let fields = ::std::vec::Vec::new();
+                let mut fields = ::std::vec::Vec::new();
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
+                    "smallest_lp_key",
+                    |m: &PackedFilePropertyBlock| { &m.smallest_lp_key },
+                    |m: &mut PackedFilePropertyBlock| { &mut m.smallest_lp_key },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
+                    "largest_lp_key",
+                    |m: &PackedFilePropertyBlock| { &m.largest_lp_key },
+                    |m: &mut PackedFilePropertyBlock| { &mut m.largest_lp_key },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                    "total_lps",
+                    |m: &PackedFilePropertyBlock| { &m.total_lps },
+                    |m: &mut PackedFilePropertyBlock| { &mut m.total_lps },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                    "total_keys",
+                    |m: &PackedFilePropertyBlock| { &m.total_keys },
+                    |m: &mut PackedFilePropertyBlock| { &mut m.total_keys },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                    "total_index_bytes",
+                    |m: &PackedFilePropertyBlock| { &m.total_index_bytes },
+                    |m: &mut PackedFilePropertyBlock| { &mut m.total_index_bytes },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint32>(
+                    "total_keys_bytes",
+                    |m: &PackedFilePropertyBlock| { &m.total_keys_bytes },
+                    |m: &mut PackedFilePropertyBlock| { &mut m.total_keys_bytes },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<PackedFilePropertyBlock>(
                     "PackedFilePropertyBlock",
                     fields,
@@ -362,6 +581,12 @@ impl ::protobuf::Message for PackedFilePropertyBlock {
 
 impl ::protobuf::Clear for PackedFilePropertyBlock {
     fn clear(&mut self) {
+        self.smallest_lp_key.clear();
+        self.largest_lp_key.clear();
+        self.total_lps = 0;
+        self.total_keys = 0;
+        self.total_index_bytes = 0;
+        self.total_keys_bytes = 0;
         self.unknown_fields.clear();
     }
 }
@@ -369,12 +594,31 @@ impl ::protobuf::Clear for PackedFilePropertyBlock {
 impl ::protobuf::PbPrint for PackedFilePropertyBlock {
     #[allow(unused_variables)]
     fn fmt(&self, name: &str, buf: &mut String) {
+        ::protobuf::push_message_start(name, buf);
+        let old_len = buf.len();
+        ::protobuf::PbPrint::fmt(&self.smallest_lp_key, "smallest_lp_key", buf);
+        ::protobuf::PbPrint::fmt(&self.largest_lp_key, "largest_lp_key", buf);
+        ::protobuf::PbPrint::fmt(&self.total_lps, "total_lps", buf);
+        ::protobuf::PbPrint::fmt(&self.total_keys, "total_keys", buf);
+        ::protobuf::PbPrint::fmt(&self.total_index_bytes, "total_index_bytes", buf);
+        ::protobuf::PbPrint::fmt(&self.total_keys_bytes, "total_keys_bytes", buf);
+        if old_len < buf.len() {
+          buf.push(' ');
+        }
+        buf.push('}');
     }
 }
 impl ::std::fmt::Debug for PackedFilePropertyBlock {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
-        Ok(())
+        let mut s = String::new();
+        ::protobuf::PbPrint::fmt(&self.smallest_lp_key, "smallest_lp_key", &mut s);
+        ::protobuf::PbPrint::fmt(&self.largest_lp_key, "largest_lp_key", &mut s);
+        ::protobuf::PbPrint::fmt(&self.total_lps, "total_lps", &mut s);
+        ::protobuf::PbPrint::fmt(&self.total_keys, "total_keys", &mut s);
+        ::protobuf::PbPrint::fmt(&self.total_index_bytes, "total_index_bytes", &mut s);
+        ::protobuf::PbPrint::fmt(&self.total_keys_bytes, "total_keys_bytes", &mut s);
+        write!(f, "{}", s)
     }
 }
 
@@ -387,8 +631,12 @@ impl ::protobuf::reflect::ProtobufValue for PackedFilePropertyBlock {
 static file_descriptor_proto_data: &'static [u8] = b"\
     \n\tfts.proto\x12\x08enginepb\"W\n\x14PackedFileIndexBlock\x12\x1f\n\x15\
     data_block_start_keys\x18\x01\x20\x03(\x0cB\0\x12\x1c\n\x12data_block_of\
-    fsets\x18\x02\x20\x03(\rB\0:\0\"\x1b\n\x17PackedFilePropertyBlock:\0B\0b\
-    \x06proto3\
+    fsets\x18\x02\x20\x03(\rB\0:\0\"\xb4\x01\n\x17PackedFilePropertyBlock\
+    \x12\x19\n\x0fsmallest_lp_key\x18\x01\x20\x01(\x0cB\0\x12\x18\n\x0elarge\
+    st_lp_key\x18\x02\x20\x01(\x0cB\0\x12\x13\n\ttotal_lps\x18\x03\x20\x01(\
+    \rB\0\x12\x14\n\ntotal_keys\x18\x04\x20\x01(\rB\0\x12\x1b\n\x11total_ind\
+    ex_bytes\x18\x05\x20\x01(\rB\0\x12\x1a\n\x10total_keys_bytes\x18\x06\x20\
+    \x01(\rB\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

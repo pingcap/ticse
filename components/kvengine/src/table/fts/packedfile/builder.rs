@@ -217,6 +217,12 @@ impl<W: Write> PackedFileBuilder<W> {
             }
         }
 
+        {
+            // Props
+            self.props.total_keys += 1;
+            self.props.total_keys_bytes += 8;
+        }
+
         self.this_lp.pks_int.push(pk);
         self.this_lp.versions.push(version);
         self.this_lp.delete_marks.push(is_delete as u8);
@@ -253,6 +259,12 @@ impl<W: Write> PackedFileBuilder<W> {
             {
                 bail!("Versions for the same PK must be in descending order.");
             }
+        }
+
+        {
+            // Props
+            self.props.total_keys += 1;
+            self.props.total_keys_bytes += pk.len() as u32;
         }
 
         self.this_lp.pk_common_data.extend_from_slice(pk);
@@ -365,6 +377,26 @@ impl<W: Write> PackedFileBuilder<W> {
     pub fn finish_lp(&mut self) -> Result<()> {
         if !self.this_lp.is_touched {
             bail!("No active LP to finish.");
+        }
+
+        {
+            // Props
+            self.props.total_index_bytes += u32::try_from(self.this_lp.tantivy_index_data.len())?;
+
+            let lp_key = self.this_lp.lp_key.as_slice();
+            if self.props.smallest_lp_key.is_empty() {
+                self.props.smallest_lp_key.extend_from_slice(&lp_key);
+            } else if lp_key < self.props.smallest_lp_key.as_slice() {
+                self.props.smallest_lp_key.clear();
+                self.props.smallest_lp_key.extend_from_slice(&lp_key);
+            }
+            if self.props.largest_lp_key.is_empty() {
+                self.props.largest_lp_key.extend_from_slice(&lp_key);
+            } else if lp_key > self.props.largest_lp_key.as_slice() {
+                self.props.largest_lp_key.clear();
+                self.props.largest_lp_key.extend_from_slice(&lp_key);
+            }
+            self.props.total_lps += 1;
         }
 
         self.serialize_lp_entry()?;
