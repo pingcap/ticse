@@ -213,9 +213,10 @@ pub async fn load_norm_backup_meta(
             let backup_file =
                 get_incremental_backup_with_name(s3fs.get_prefix(), backup_name.to_owned());
             let backup_date = backup_file.created_at().date_naive();
-            let archive_reader = ArchiveReader::new(s3fs.clone(), &backup_date)?;
+            let archive_reader = ArchiveReader::new_async(s3fs.clone(), &backup_date).await?;
             let backup_meta = archive_reader
-                .read_meta_file()
+                .read_meta_file_async()
+                .await
                 .map_err(|_| MetaNotFound(backup_file.id()))?;
             Ok((backup_meta, Some(archive_reader)))
         }
