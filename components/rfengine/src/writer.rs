@@ -428,7 +428,7 @@ impl WalWriter {
             std::thread::sleep(duration);
         }
 
-        let timer = Instant::now_coarse();
+        let timer = Instant::now();
         self.file().write_all_at(self.buf.as_ref(), self.file_off)?;
         ENGINE_WAL_WRITE_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         self.file_off += aligned_len as u64;
