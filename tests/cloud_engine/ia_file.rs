@@ -674,6 +674,7 @@ fn test_mmap_range(#[case] ia_capacity: IaCapacity) {
             &local_path,
             &dfs_opts,
             &mgr,
+            None,
         )
         .await
         .unwrap();
@@ -846,6 +847,7 @@ fn test_mmap_source_validity() {
             &local_path,
             &dfs_opts,
             &mgr,
+            None,
         )
         .await
         .unwrap();

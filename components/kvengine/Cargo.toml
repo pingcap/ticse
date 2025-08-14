@@ -52,6 +52,7 @@ filetime = "0.2"
 fslock = "0.1.7"
 futures = { version = "0.3", features = ["thread-pool"] }
 hex = "0.4"
+hexhex = "1.1.1"
 http = "0.2"
 hyper = "0.14"
 hyper-rustls = "0.24.2"

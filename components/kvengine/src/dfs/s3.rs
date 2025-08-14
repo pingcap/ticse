@@ -234,6 +234,9 @@ impl S3FsCore {
             FileType::VectorIndex => {
                 format!("{}/vec/{:02x}/{:016x}.vec", self.prefix, idx, file_id)
             }
+            FileType::FtsPackedFile => {
+                format!("{}/fts/{:02x}/{:016x}.ftspack", self.prefix, idx, file_id)
+            }
         }
     }
 
