@@ -1376,10 +1376,12 @@ impl BackupCluster {
                         ftype: FileType::TxnChunk,
                     }),
             );
-            files.push(TableFile {
-                id: shard.meta.schema.file_id(),
-                ftype: FileType::Schema,
-            });
+            if shard.meta.schema.is_valid() {
+                files.push(TableFile {
+                    id: shard.meta.schema.file_id(),
+                    ftype: FileType::Schema,
+                });
+            }
             for vec_idx in &shard.meta.vector_indexes {
                 for idx_file in vec_idx.get_files() {
                     files.push(TableFile {
