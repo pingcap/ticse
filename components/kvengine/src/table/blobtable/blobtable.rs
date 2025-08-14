@@ -19,6 +19,7 @@ use crate::{
 pub struct BlobTable {
     file: Option<Arc<dyn File>>,
     preloaded_data: Option<Bytes>,
+    offsets: Vec<u32>,
     footer: BlobFooter,
     smallest_key: Bytes,
     biggest_key: Bytes,
@@ -31,6 +32,14 @@ impl BlobTable {
         let size = file.size();
         let footer_data = file.read_footer(Self::footer_size())?;
         footer.unmarshal(&footer_data);
+        let offsets_data = file.read(footer.indexes_offset as u64, footer.indexes_len())?;
+        let offsets_len = footer.indexes_len() / std::mem::size_of::<u32>();
+        let mut offsets = Vec::with_capacity(offsets_len);
+        for i in 0..offsets_len {
+            offsets.push(LittleEndian::read_u32(
+                &offsets_data[i * std::mem::size_of::<u32>()..],
+            ));
+        }
         let props_data = file.read(
             footer.properties_offset as u64,
             footer.properties_len(size as usize),
@@ -53,6 +62,7 @@ impl BlobTable {
         Ok(Self {
             file: Some(file),
             preloaded_data: None,
+            offsets,
             footer,
             smallest_key,
             biggest_key,
@@ -68,6 +78,15 @@ impl BlobTable {
         }
         let footer_data = &bytes[size - BLOB_TABLE_FOOTER_SIZE..size];
         footer.unmarshal(footer_data);
+        let offsets_data = &bytes
+            [footer.indexes_offset as usize..footer.indexes_offset as usize + footer.indexes_len()];
+        let offsets_len = footer.indexes_len() / std::mem::size_of::<u32>();
+        let mut offsets = Vec::with_capacity(offsets_len);
+        for i in 0..offsets_len {
+            offsets.push(LittleEndian::read_u32(
+                &offsets_data[i * std::mem::size_of::<u32>()..],
+            ));
+        }
         let mut props_data = &bytes[footer.properties_offset as usize
             ..footer.properties_offset as usize + footer.properties_len(size)];
         let mut smallest_key = Bytes::new();
@@ -87,6 +106,7 @@ impl BlobTable {
         Ok(Self {
             file: None,
             preloaded_data: Some(bytes),
+            offsets,
             footer,
             smallest_key,
             biggest_key,
@@ -268,6 +288,10 @@ impl BlobTable {
         self.footer.min_blob_size
     }
 
+    pub fn meta_offset(&self) -> Vec<u32> {
+        self.offsets.clone()
+    }
+
     pub const fn footer_size() -> usize {
         BLOB_TABLE_FOOTER_SIZE
     }
@@ -277,6 +301,7 @@ impl BlobTable {
         blob_create.set_id(self.id());
         blob_create.set_smallest(self.smallest_key().to_vec());
         blob_create.set_biggest(self.biggest_key().to_vec());
+        blob_create.set_meta_offset(self.footer.indexes_offset);
         blob_create
     }
 }
@@ -418,8 +443,14 @@ mod tests {
         } else {
             None
         };
-        let mut builder =
-            super::BlobTableBuilder::new(1, NO_COMPRESSION, 0, 0, encryption_key.clone());
+        let mut builder = super::BlobTableBuilder::new(
+            1,
+            NO_COMPRESSION,
+            0,
+            0,
+            1024 * 1024,
+            encryption_key.clone(),
+        );
         let mut test_data = Vec::new();
         let meta: u8 = 0;
 
@@ -461,8 +492,14 @@ mod tests {
         } else {
             None
         };
-        let mut builder =
-            super::BlobTableBuilder::new(1, NO_COMPRESSION, 0, 0, encryption_key.clone());
+        let mut builder = super::BlobTableBuilder::new(
+            1,
+            NO_COMPRESSION,
+            0,
+            0,
+            1024 * 1024,
+            encryption_key.clone(),
+        );
         let mut offsets = Vec::new();
         for i in 0..100 {
             let key_str = format!("key_{:03}", i);

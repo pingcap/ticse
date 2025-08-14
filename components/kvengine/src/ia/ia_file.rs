@@ -13,6 +13,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Bytes, BytesMut};
 use log_wrappers::Value as LogValue;
 use schema::schema::StorageClass;
@@ -27,6 +28,7 @@ use crate::{
     metrics::ENGINE_IA_SYNC_READ_COUNTER,
     new_columnar_filename, new_sst_filename, new_vector_index_filename,
     table::{
+        blobtable::{self, blobtable::BlobTable},
         columnar::{ColumnarFileFooter, TableMeta, TableOffsets},
         file::{File, InMemFile, MmapData},
         search, sstable,
@@ -71,6 +73,7 @@ impl IaFile {
             FileType::Sst => Self::open_for_sst(id, table_meta_file, mgr),
             FileType::Columnar => Self::open_for_columnar(id, table_meta_file, mgr),
             FileType::VectorIndex => Self::open_for_vector(id, fm, table_meta_file, mgr),
+            FileType::Blob => Self::open_for_blob(id, table_meta_file, mgr),
             _ => Err(Error::IaMgr(format!(
                 "{id} open: file type not supported: {:?}",
                 fm.file_type
@@ -238,6 +241,44 @@ impl IaFile {
         };
 
         debug!("{} ia open for vector: {:?}", id, f);
+        Ok(f)
+    }
+
+    fn open_for_blob(id: u64, table_meta_file: Arc<dyn File>, mgr: IaManager) -> Result<Self> {
+        let footer_data = table_meta_file.read_footer(BlobTable::footer_size())?;
+        let mut footer = blobtable::builder::BlobFooter::default();
+        footer.unmarshal(&footer_data);
+        if !footer.is_match() {
+            return Err(Error::IaMgr(format!(
+                "{id} open for blob: footer not match"
+            )));
+        }
+
+        let meta_size = table_meta_file.size();
+        let table_meta_off = footer.indexes_offset as u64;
+        let segment_size = mgr.segment_size() as u64;
+        let mut f = Self {
+            id,
+            size: table_meta_off + meta_size,
+            ftype: FileType::Blob,
+            table_meta_off,
+            segment_offsets: vec![],
+            table_meta_file: table_meta_file.clone(),
+            mgr,
+        };
+
+        let table_offsets_data =
+            table_meta_file.read_table_meta(table_meta_off, footer.indexes_len())?;
+        let offsets_count = table_offsets_data.len() / std::mem::size_of::<u32>();
+        let mut builder = SegmentOffsetsBuilder::new(segment_size);
+        for i in 0..offsets_count {
+            let offset =
+                LittleEndian::read_u32(&table_offsets_data[i * std::mem::size_of::<u32>()..]);
+            builder.push_block_off(offset as u64);
+        }
+        builder.push_boundary(footer.indexes_offset as u64);
+        f.segment_offsets = builder.finish();
+
         Ok(f)
     }
 
@@ -585,7 +626,7 @@ fn align_to_segment(
 
 pub fn table_meta_file_local_path(file_id: u64, file_type: FileType, data_dir: &Path) -> PathBuf {
     match file_type {
-        FileType::Sst => data_dir.join(format!(
+        FileType::Sst | FileType::Blob => data_dir.join(format!(
             "{}.{}",
             new_sst_filename(file_id).display(),
             TABLE_META_LOCAL_FILE_SUFFIX

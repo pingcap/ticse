@@ -33,6 +33,8 @@ pub const PROP_KEY_SMALLEST: &[u8] = b"smallest_key";
 // +---------------------------------+
 // |          blob record n          |
 // +---------------------------------+
+// |          blob indexes           |
+// +---------------------------------+
 // |         blob properties         |
 // +---------------------------------+
 // |           blob footer           |
@@ -52,6 +54,7 @@ pub const PROP_KEY_SMALLEST: &[u8] = b"smallest_key";
 #[derive(Default, Clone, Copy)]
 pub struct BlobFooter {
     pub properties_offset: u32,
+    pub indexes_offset: u32, // TODO: compatible with old version
     pub padding: u32,
     pub version: u64,
     pub total_blob_size: u64,
@@ -77,8 +80,13 @@ impl BlobFooter {
         table_size - BLOB_TABLE_FOOTER_SIZE - self.properties_offset as usize
     }
 
+    pub fn indexes_len(&self) -> usize {
+        self.properties_offset as usize - self.indexes_offset as usize
+    }
+
     pub fn unmarshal(&mut self, mut data: &[u8]) {
         self.properties_offset = data.get_u32_le();
+        self.indexes_offset = data.get_u32_le();
         self.padding = data.get_u32_le();
         self.version = data.get_u64_le();
         self.total_blob_size = data.get_u64_le();
@@ -92,6 +100,7 @@ impl BlobFooter {
 
     pub fn marshal(&self, buf: &mut BytesMut) {
         buf.put_u32_le(self.properties_offset);
+        buf.put_u32_le(self.indexes_offset);
         buf.put_u32_le(self.padding);
         buf.put_u64_le(self.version);
         buf.put_u64_le(self.total_blob_size);
@@ -117,6 +126,7 @@ pub struct BlobTableBuildOptions {
     pub max_blob_table_size: usize,
     // Do not bother creating a blob table if the target blob table size is not reached.
     pub target_blob_table_size: usize,
+    pub segment_size: u32,
 }
 
 impl Default for BlobTableBuildOptions {
@@ -126,6 +136,7 @@ impl Default for BlobTableBuildOptions {
             min_blob_size: 4096,
             max_blob_table_size: 64 * 1024 * 1024,
             target_blob_table_size: 2 * 1024 * 1024,
+            segment_size: 1024 * 1024,
         }
     }
 }
@@ -134,6 +145,9 @@ impl Default for BlobTableBuildOptions {
 pub struct BlobTableBuilder {
     fid: u64,
     buf: Vec<u8>,
+    offsets: Vec<u32>,
+    current_segment_size: u32,
+    segment_size: u32,
     checksum_tp: u8,
     compression_tp: u8,
     compression_lvl: i32,
@@ -151,11 +165,15 @@ impl BlobTableBuilder {
         compression_tp: u8,
         compression_lvl: i32,
         min_blob_size: u32,
+        segment_size: u32,
         encryption_key: Option<EncryptionKey>,
     ) -> Self {
         Self {
             fid,
             buf: vec![],
+            offsets: vec![],
+            current_segment_size: 0,
+            segment_size,
             checksum_tp: 0,
             compression_tp,
             compression_lvl,
@@ -171,6 +189,8 @@ impl BlobTableBuilder {
     pub fn reset(&mut self, fid: u64) {
         self.fid = fid;
         self.buf.clear();
+        self.offsets.clear();
+        self.current_segment_size = 0;
         self.total_blob_size = 0;
         self.smallest_key.clear();
         self.biggest_key.clear();
@@ -197,6 +217,11 @@ impl BlobTableBuilder {
             self.biggest_key.extend_from_slice(key);
         }
         self.total_blob_size += blob.len() as u64;
+        self.current_segment_size += blob.len() as u32;
+        if self.current_segment_size >= self.segment_size {
+            self.offsets.push(self.buf.len() as u32);
+            self.current_segment_size = 0;
+        }
 
         let begin_off = self.buf.len();
         self.buf.resize(self.buf.len() + BLOB_ENTRY_META_SIZE, 0);
@@ -303,6 +328,9 @@ impl BlobTableBuilder {
     // Smallest and biggest key are used to indicate the key range of the blob file.
     pub fn finish(&self) -> Bytes {
         let mut buf = BytesMut::from(&self.buf[..]);
+        for offset in &self.offsets {
+            buf.put_u32_le(*offset);
+        }
 
         let properties_offset = buf.len();
         BlobTableBuilder::add_property(&mut buf, PROP_KEY_SMALLEST, &self.smallest_key);
@@ -327,6 +355,10 @@ impl BlobTableBuilder {
         footer.magic = BLOB_MAGIC_NUMBER;
         footer.marshal(&mut buf);
         buf.freeze()
+    }
+
+    pub fn meta_offset(&self) -> usize {
+        self.buf.len()
     }
 
     pub fn is_empty(&self) -> bool {

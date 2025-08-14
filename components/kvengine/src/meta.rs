@@ -1546,6 +1546,7 @@ impl FileMeta {
             FileType::Sst if (self.cf as usize == WRITE_CF && self.level > 0) => true,
             FileType::Columnar => true,
             FileType::VectorIndex => true,
+            FileType::Blob => true,
             _ => false,
         }
     }
@@ -1598,7 +1599,7 @@ impl FileMeta {
             table.get_smallest(),
             table.get_biggest(),
             0,
-            0,
+            table.get_meta_offset(),
         )
     }
 

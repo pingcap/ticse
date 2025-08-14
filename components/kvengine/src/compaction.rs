@@ -3421,7 +3421,8 @@ fn persist_blob_table(
 ) {
     let buf = builder.finish();
     let (smallest, biggest) = builder.smallest_biggest_key();
-    let blob_table_create = new_blob_create_pb(id, smallest.to_vec(), biggest.to_vec());
+    let meta_off = builder.meta_offset() as u32;
+    let blob_table_create = new_blob_create_pb(id, smallest.to_vec(), biggest.to_vec(), meta_off);
     let fs_clone = fs.clone();
     fs.get_runtime().spawn(async move {
         let _ = tx
@@ -3510,6 +3511,7 @@ async fn compact_for_cf(
                 config.compression_type,
                 compression_lvl,
                 config.min_blob_size,
+                config.segment_size,
                 ctx.encryption_key.clone(),
             ),
         ))

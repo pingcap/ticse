@@ -715,7 +715,8 @@ impl EngineCore {
         let mut fids = vec![];
 
         for (id, smallest, biggest) in meta.get_blob_files() {
-            let blob_create = new_blob_create_pb(id, smallest.to_vec(), biggest.to_vec());
+            // Unknown meta_offset for external ingested blobs; set 0 to remain compatible.
+            let blob_create = new_blob_create_pb(id, smallest.to_vec(), biggest.to_vec(), 0);
             warn!("ingest blob file: {}, {:?}, {:?}", id, smallest, biggest);
             ingest_files.mut_blob_creates().push(blob_create);
         }
