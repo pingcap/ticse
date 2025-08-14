@@ -214,11 +214,19 @@ pub fn restore_keyspace_with_cfg(
     )
 }
 
+<<<<<<< HEAD
 pub fn load_norm_backup_meta(
     dfs: Arc<dyn Dfs>,
     backup_name: &str,
 ) -> Result<(ClusterBackupMeta, Option<ArchiveReader>)> {
     match get_cluster_backup_file_and_meta(dfs.as_ref(), backup_name.to_owned()) {
+=======
+pub async fn load_norm_backup_meta(
+    s3fs: &Arc<S3Fs>,
+    backup_name: &str,
+) -> Result<(ClusterBackupMeta, Option<ArchiveReader>)> {
+    match get_cluster_backup_file_and_meta(s3fs, backup_name.to_owned()).await {
+>>>>>>> d5ebc97a5 (tikv-worker: implement pack / unpack API (#3213))
         Ok((_, backup_meta)) => Ok((backup_meta, None)),
         Err(dfs::Error::NoSuchKey(err)) => {
             warn!(
@@ -229,9 +237,14 @@ pub fn load_norm_backup_meta(
             let backup_file =
                 get_incremental_backup_with_name(dfs.get_prefix(), backup_name.to_owned());
             let backup_date = backup_file.created_at().date_naive();
+<<<<<<< HEAD
             let archive_reader = ArchiveReader::new(dfs.clone(), &backup_date)?;
+=======
+            let archive_reader = ArchiveReader::new_async(s3fs.clone(), &backup_date).await?;
+>>>>>>> d5ebc97a5 (tikv-worker: implement pack / unpack API (#3213))
             let backup_meta = archive_reader
-                .read_meta_file()
+                .read_meta_file_async()
+                .await
                 .map_err(|_| MetaNotFound(backup_file.id()))?;
             Ok((backup_meta, Some(archive_reader)))
         }
@@ -298,7 +311,13 @@ pub fn restore_keyspace(
         let restored = env.execute(packed)?;
         return Ok(restored);
     }
+<<<<<<< HEAD
     let (cluster_backup, archive_reader) = load_norm_backup_meta(dfs.clone(), backup_name)?;
+=======
+    let (cluster_backup, archive_reader) = s3fs
+        .get_runtime()
+        .block_on(load_norm_backup_meta(&s3fs, backup_name))?;
+>>>>>>> d5ebc97a5 (tikv-worker: implement pack / unpack API (#3213))
     let truncate_ts = if archive_reader.is_none() {
         truncate_ts
     } else {

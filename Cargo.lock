@@ -1963,6 +1963,7 @@ dependencies = [
  "serde_derive",
  "serde_ignored",
  "serde_json",
+ "serde_with",
  "slog",
  "slog-global",
  "slog-term",

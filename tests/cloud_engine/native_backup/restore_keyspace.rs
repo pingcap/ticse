@@ -26,11 +26,18 @@ use native_br::{
     archive,
     backup::{self, BackupType},
     common::now,
+<<<<<<< HEAD
     metrics::{
         NATIVE_BR_RFENGINE_CACHE_HIT, NATIVE_BR_RFENGINE_CACHE_MISS,
         NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR,
     },
     packing::{MigratePackEnv, PackContext, PackEnv, UnpackRun, offline_pd::OfflinePd},
+=======
+    metrics::NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR,
+    packing::{
+        offline_pd::OfflinePd, MigratePackEnv, NoopReporter, PackContext, PackEnv, UnpackRun,
+    },
+>>>>>>> d5ebc97a5 (tikv-worker: implement pack / unpack API (#3213))
     restore::RestoreConfig,
     restore_keyspace,
     rfengine_cache::RfEngineCache,
@@ -2070,7 +2077,9 @@ fn test_restore_packed_backup(
         .block_on(MigratePackEnv::load_exotic(s3fs.clone(), &packed_path))
         .unwrap();
     let packed_path = runtime
-        .block_on(UnpackRun::new(env, cluster.get_pure_pd_client()).execute())
+        .block_on(
+            UnpackRun::new(env, cluster.get_pure_pd_client(), Arc::new(NoopReporter)).execute(),
+        )
         .unwrap();
 
     restore_keyspace::restore_keyspace(
