@@ -5935,7 +5935,7 @@ def CloudWorkerService() -> RowPanel:
                     ),
                     target(
                         expr=expr_sum_rate(
-                            "tikv_worker_remote_cop_dag_request_counter",
+                            "tikv_worker_remote_cop_analyze_request_counter",
                             label_selectors=['instance=~"$worker_instance"'],
                             by_labels=[],
                             skip_default_instance=True,
@@ -5945,7 +5945,7 @@ def CloudWorkerService() -> RowPanel:
                     ),
                     target(
                         expr=expr_sum_rate(
-                            "tikv_worker_remote_cop_dag_request_counter",
+                            "tikv_worker_remote_cop_checksum_request_counter",
                             label_selectors=['instance=~"$worker_instance"'],
                             by_labels=[],
                             skip_default_instance=True,
