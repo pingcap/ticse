@@ -738,7 +738,7 @@ impl IoWorker {
         max_batch_size: usize,
         min_write_duration: Duration,
     ) -> (Self, Sender<Option<IoTask>>) {
-        let (sender, receiver) = tikv_util::mpsc::bounded(256);
+        let (sender, receiver) = tikv_util::mpsc::bounded(1024);
         (
             Self {
                 engine,
