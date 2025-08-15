@@ -793,7 +793,7 @@ impl IoWorker {
             let write_raft_db_dur = after_write.saturating_duration_since(timer);
             if write_raft_db_dur > Duration::from_millis(40) {
                 info!(
-                    "io worker write raft db takes {:?}， size {}",
+                    "io worker write raft db takes too long {:?}， size {}",
                     write_raft_db_dur, write_size
                 );
             }
