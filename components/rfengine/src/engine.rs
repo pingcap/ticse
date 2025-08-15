@@ -366,7 +366,7 @@ impl RfEngineCore {
     /// implement async I/O, i.e., call `apply` in the main thread and call
     /// `persist` in the I/O thread.
     pub fn persist(&self, wb: WriteBatch) -> Result<usize> {
-        let timer = Instant::now_coarse();
+        let timer = Instant::now();
         let mut writer = self.writer.lock().unwrap();
         let epoch_id = writer.epoch_id;
         let (size, rotated) = writer.write_batch(&wb)?;
