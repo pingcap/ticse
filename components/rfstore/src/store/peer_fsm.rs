@@ -38,6 +38,7 @@ use raft_proto::eraftpb;
 use raftstore::store::util;
 use rand::{thread_rng, Rng};
 use schema::schema::StorageClass;
+use tikv_alloc::trace::TraceEvent;
 use tikv_util::{
     box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
@@ -49,12 +50,14 @@ use tikv_util::{
 };
 use txn_types::{Key, WriteBatchFlags};
 
+use self::memtrace::*;
 use super::{write_engine_meta, PeerStat, RequestInspector, SchemaTask};
 use crate::{
     store::{
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
         ingest::convert_sst,
         load_last_peer_state,
+        memory::MEMTRACE_PEERS,
         metrics::STORE_INGEST_CONVERT_TASK_STATUS,
         msg::Callback,
         notify_req_region_removed,
@@ -92,6 +95,8 @@ pub struct PeerFsm {
     // When we need to change the worker idx, we need to make sure the applying_cnt is zero.
     pub(crate) applying_cnt: Arc<AtomicU64>,
     ticker: Ticker,
+
+    trace: PeerMemoryTrace,
 }
 
 impl PeerFsm {
@@ -135,6 +140,7 @@ impl PeerFsm {
             follower_apply_worker_idx,
             applying_cnt: Arc::new(AtomicU64::new(0)),
             ticker: Ticker::new(cfg),
+            trace: PeerMemoryTrace::default(),
         })
     }
 
@@ -177,6 +183,7 @@ impl PeerFsm {
             leader_apply_worker_idx,
             follower_apply_worker_idx,
             applying_cnt: Arc::new(AtomicU64::new(0)),
+            trace: PeerMemoryTrace::default(),
         })
     }
 
@@ -213,6 +220,32 @@ impl PeerFsm {
     #[inline]
     pub fn stop(&mut self) {
         self.stopped = true;
+    }
+
+    pub fn update_memory_trace(&mut self, event: &mut TraceEvent) {
+        let task = PeerMemoryTrace {
+            read_only: self.raft_read_size(),
+            progress: self.raft_progress_size(),
+            proposals: 0,
+            rest: 0,
+        };
+        if let Some(e) = self.trace.reset(task) {
+            *event = *event + e;
+        }
+    }
+}
+
+impl Drop for PeerFsm {
+    fn drop(&mut self) {
+        // MEMTRACE_RAFT_MESSAGES.trace(TraceEvent::Sub(raft_messages_size));
+        // MEMTRACE_RAFT_ENTRIES.trace(TraceEvent::Sub(self.peer.
+        // memtrace_raft_entries));
+
+        let mut event = TraceEvent::default();
+        if let Some(e) = self.trace.reset(PeerMemoryTrace::default()) {
+            event = event + e;
+        }
+        MEMTRACE_PEERS.trace(event);
     }
 }
 
@@ -2701,5 +2734,42 @@ impl std::fmt::Display for MsgDebug<'_> {
             msg.reject,
             msg.get_entries().len(),
         )
+    }
+}
+
+mod memtrace {
+    use memory_trace_macros::MemoryTraceHelper;
+
+    use super::*;
+
+    /// Heap size for Raft internal `ReadOnly`.
+    #[derive(MemoryTraceHelper, Default, Debug)]
+    pub struct PeerMemoryTrace {
+        /// `ReadOnly` memory usage in Raft groups.
+        pub read_only: usize,
+        /// `Progress` memory usage in Raft groups.
+        pub progress: usize,
+        /// `Proposal` memory usage for peers.
+        pub proposals: usize,
+        pub rest: usize,
+    }
+
+    impl PeerFsm {
+        pub fn raft_read_size(&self) -> usize {
+            let msg_size = 0;
+            let raft = &self.peer.raft_group.raft;
+
+            // We use Uuid for read request.
+            let mut size = raft.read_states.len() * (0 + 16);
+            size += raft.read_only.read_index_queue.len() * 16;
+
+            // Every requests have at least header, which should be at least 8 bytes.
+            size + raft.read_only.pending_read_index.len() * (16 + msg_size)
+        }
+
+        pub fn raft_progress_size(&self) -> usize {
+            let peer_cnt = self.peer.region().get_peers().len();
+            0 * peer_cnt * 6 / 5 + self.peer.raft_group.raft.inflight_buffers_size()
+        }
     }
 }

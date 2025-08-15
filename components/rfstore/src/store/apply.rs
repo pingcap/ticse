@@ -47,7 +47,9 @@ use raftstore::store::{
 };
 use rand::Rng;
 use tikv_util::{
-    box_err, debug, error, info, spawn_anonymous_thread_with,
+    box_err, debug, error, info,
+    memory::HeapSize,
+    spawn_anonymous_thread_with,
     store::{find_peer, find_peer_mut, remove_peer},
     sys::thread::StdThreadBuildWrapper,
     time::{duration_to_sec, Instant},
@@ -193,6 +195,8 @@ pub(crate) struct Proposal {
     pub propose_time: Option<Timespec>,
     pub must_pass_epoch_check: bool,
 }
+
+impl HeapSize for Proposal {}
 
 #[derive(Default)]
 pub struct ApplyMsgs {

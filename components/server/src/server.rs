@@ -81,6 +81,7 @@ use raftstore::{
     },
     RaftRouterCompactedEventSender,
 };
+use rfstore::store::memory::MEMTRACE_ROOT as MEMTRACE_RFSTORE;
 use security::SecurityManager;
 use snap_recovery::RecoveryService;
 use tikv::{
@@ -1415,7 +1416,8 @@ where
         }
 
         let mut mem_trace_metrics = MemoryTraceManager::default();
-        mem_trace_metrics.register_provider(MEMTRACE_RAFTSTORE.clone());
+        // mem_trace_metrics.register_provider(MEMTRACE_RAFTSTORE.clone());
+        mem_trace_metrics.register_provider(MEMTRACE_RFSTORE.clone());
         mem_trace_metrics.register_provider(MEMTRACE_COPROCESSOR.clone());
         self.background_worker
             .spawn_interval_task(DEFAULT_MEMTRACE_FLUSH_INTERVAL, move || {
