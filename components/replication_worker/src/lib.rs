@@ -182,6 +182,12 @@ pub enum CdcMsg {
         region_version: u64,
         admin: AdminRequest,
     },
+
+    ResolvedTs {
+        regions: Vec<u64>,
+        min_ts: TimeStamp,
+    },
+
     Deregister(ConnId),
     RemoveTask {
         keyspace_id: u32,

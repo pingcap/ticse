@@ -4,9 +4,10 @@ use std::{
     collections::hash_map::Entry, fs, mem, net::SocketAddr, ops::Deref, path::PathBuf,
     str::FromStr, sync::Arc, time::Duration,
 };
-
+use std::ops::Sub;
 use api_version::ApiV2;
 use bytes::Bytes;
+use futures::compat::Future01CompatExt;
 use cdc::{CdcEvent, Conn, ConnId};
 use collections::{HashMap, HashSet};
 use futures::executor::block_on;
@@ -45,7 +46,9 @@ use tikv_util::{
     thd_name,
     time::Instant,
     warn,
+    timer::SteadyTimer,
 };
+use tikv_util::config::ReadableDuration;
 use txn_types::{LockType, TimeStamp};
 
 use crate::{
@@ -75,7 +78,10 @@ pub struct ReplicationWorker {
     merged_engine: MergedEngine,
     grpc_server: Option<grpcio::Server>,
     kube_api: Option<Arc<KubeApi>>,
+
     runtime: tokio::runtime::Runtime,
+    tso_runtime: tokio::runtime::Runtime,
+    timer: SteadyTimer,
 
     keyspaces: HashMap<u32, Box<dyn KeyspaceService>>,
     cdc_addrs: Arc<dashmap::DashMap<u32, String>>,
@@ -169,6 +175,14 @@ impl ReplicationWorker {
             .enable_all()
             .build()
             .unwrap();
+
+        let tso_runtime = tokio::runtime::Builder::new_multi_thread()
+            .thread_name("tso")
+            .worker_threads(1)
+            // .enable_time()
+            .build()
+            .unwrap();
+
         let interval = config.report_region_interval.0;
         for (&keyspace_id, ks_svc) in &keyspace_services {
             let raft = merged_engine.get_raft();
@@ -190,6 +204,8 @@ impl ReplicationWorker {
             http_client: Arc::new(http_client),
             merged_engine,
             runtime,
+            tso_runtime,
+            timer: SteadyTimer::default(),
             grpc_server: None,
             kube_api,
             keyspaces: keyspace_services,
@@ -233,6 +249,8 @@ impl ReplicationWorker {
         let mut grpc_server = sb.build().unwrap();
         grpc_server.start();
         worker.grpc_server = Some(grpc_server);
+
+        worker.start_resolve_ts_loop(Instant::now());
         Ok(worker)
     }
 
@@ -342,6 +360,12 @@ impl ReplicationWorker {
                 let res = self.handle_applied_admin(region_id, region_version, admin);
                 self.handle_result(res, "applied_admin");
             }
+
+            CdcMsg::ResolvedTs { regions, min_ts, current_ts } => {
+                let res = self.handle_min_ts(regions, min_ts, current_ts);
+                self.handle_result(res, "resolved_ts");
+            }
+
             CdcMsg::RemoveTask {
                 keyspace_id,
                 change_feed_id,
@@ -583,6 +607,21 @@ impl ReplicationWorker {
         }
     }
 
+    fn handle_min_ts(&mut self, regions: Vec<u64>, min_ts: TimeStamp, current_ts: TimeStamp) -> Result<()> {
+        if regions.is_empty() {
+            return Ok(());
+        }
+        let min_ts_pd = min_ts.into_inner();
+        info!("handle_min_ts"; "regions" => ?regions, "min_ts" => min_ts_pd, "current_ts" => current_ts.into_inner());
+        for region_id in regions {
+            if let Some(delegate) = self.region_delegates.get_mut(&region_id) {
+                delegate.resolver.as_mut().map(|r| r.update_min_ts(min_ts));
+            }
+        }
+        self.start_resolve_ts_loop(Instant::now());
+        Ok(())
+    }
+
     fn get_keyspace_id(&mut self, region_id: u64) -> Option<u32> {
         Some(match self.region_to_keyspace.entry(region_id) {
             Entry::Occupied(e) => *e.get(),
@@ -636,6 +675,31 @@ impl ReplicationWorker {
         self.apply_ctx.flush_observer();
         self.last_update_time = new_timestamp;
         Ok(())
+    }
+
+    fn start_resolve_ts_loop(&self, event_time: Instant) {
+        let interval = ReadableDuration::secs(1).0.checked_sub(event_time.saturating_elapsed());
+        let timeout = self.timer.delay(interval.unwrap_or_default());
+
+        // before update resolved-ts, make sure the current region is the leader.
+        let regions: Vec<u64> = self.region_delegates.keys().copied().collect();
+
+        let task = async move {
+            let _ = timeout.compat().await;
+
+            if !regions.is_empty() {
+                self.scheduler().schedule(CdcMsg::ResolvedTs {
+                    regions,
+                    // why min_ts and current_ts ?
+                    min_ts: TimeStamp::zero(),
+                })
+            }
+        };
+
+
+        // let scheduler = self.scheduler().clone();
+
+        self.tso_runtime.spawn(task);
     }
 
     async fn report_regions_loop(
