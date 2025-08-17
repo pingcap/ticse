@@ -262,6 +262,7 @@ impl ReplicationWorker {
     pub fn run(&mut self) {
         let _enter = self.ctx.fs.get_runtime().enter();
         info!("replication worker started");
+        worker.tso_runtime.spawn(worker.update_merged_engine_loop);
         loop {
             let res = self.rx.recv_timeout(Duration::from_millis(100));
             match res {
@@ -672,12 +673,15 @@ impl ReplicationWorker {
     // }
 
     async fn update_merged_engine_loop(&mut self) {
+        info!("start update merge engine each 500 milliseconds");
         let interval = ReadableDuration::millis(500).0;
         loop {
             let start = Instant::now();
 
             if let Err(e) = self.update_stores() {
                 warn!("failed to update stores"; "error" => ?e);
+            } else {
+                info!("merge engine updated")
             }
 
             let elapsed = start.saturating_elapsed();
