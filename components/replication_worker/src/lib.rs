@@ -183,10 +183,10 @@ pub enum CdcMsg {
         admin: AdminRequest,
     },
 
-    ResolvedTs {
-        regions: Vec<u64>,
-        min_ts: TimeStamp,
-    },
+    // ResolvedTs {
+    //     regions: Vec<u64>,
+    //     min_ts: TimeStamp,
+    // },
 
     Deregister(ConnId),
     RemoveTask {

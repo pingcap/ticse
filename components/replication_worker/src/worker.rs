@@ -4,7 +4,6 @@ use std::{
     collections::hash_map::Entry, fs, mem, net::SocketAddr, ops::Deref, path::PathBuf,
     str::FromStr, sync::Arc, time::Duration,
 };
-use std::ops::Sub;
 use api_version::ApiV2;
 use bytes::Bytes;
 use futures::compat::Future01CompatExt;
@@ -249,8 +248,6 @@ impl ReplicationWorker {
         let mut grpc_server = sb.build().unwrap();
         grpc_server.start();
         worker.grpc_server = Some(grpc_server);
-
-        worker.start_resolve_ts_loop(Instant::now());
         Ok(worker)
     }
 
@@ -270,9 +267,6 @@ impl ReplicationWorker {
             match res {
                 Ok(msg) => {
                     self.handle_msg(msg);
-                    while let Ok(msg) = self.rx.try_recv() {
-                        self.handle_msg(msg);
-                    }
                 }
                 Err(err) => {
                     if err.is_disconnected() {
@@ -283,12 +277,6 @@ impl ReplicationWorker {
             if self.stop {
                 info!("replication_worker stopped");
                 return;
-            }
-            if let Err(err) = self.send_resolved_ts() {
-                error!("send resolved ts error"; "err" => ?err);
-            }
-            if let Err(err) = self.maybe_update_merged_engine() {
-                error!("update merged engine error"; "err" => ?err);
             }
         }
     }
@@ -359,11 +347,6 @@ impl ReplicationWorker {
             } => {
                 let res = self.handle_applied_admin(region_id, region_version, admin);
                 self.handle_result(res, "applied_admin");
-            }
-
-            CdcMsg::ResolvedTs { regions, min_ts, current_ts } => {
-                let res = self.handle_min_ts(regions, min_ts, current_ts);
-                self.handle_result(res, "resolved_ts");
             }
 
             CdcMsg::RemoveTask {
@@ -606,21 +589,21 @@ impl ReplicationWorker {
             error!("handle {} error {:?}", tag, err);
         }
     }
-
-    fn handle_min_ts(&mut self, regions: Vec<u64>, min_ts: TimeStamp, current_ts: TimeStamp) -> Result<()> {
-        if regions.is_empty() {
-            return Ok(());
-        }
-        let min_ts_pd = min_ts.into_inner();
-        info!("handle_min_ts"; "regions" => ?regions, "min_ts" => min_ts_pd, "current_ts" => current_ts.into_inner());
-        for region_id in regions {
-            if let Some(delegate) = self.region_delegates.get_mut(&region_id) {
-                delegate.resolver.as_mut().map(|r| r.update_min_ts(min_ts));
-            }
-        }
-        self.start_resolve_ts_loop(Instant::now());
-        Ok(())
-    }
+    //
+    // fn handle_min_ts(&mut self, regions: Vec<u64>, min_ts: TimeStamp, current_ts: TimeStamp) -> Result<()> {
+    //     if regions.is_empty() {
+    //         return Ok(());
+    //     }
+    //     let min_ts_pd = min_ts.into_inner();
+    //     info!("handle_min_ts"; "regions" => ?regions, "min_ts" => min_ts_pd, "current_ts" => current_ts.into_inner());
+    //     for region_id in regions {
+    //         if let Some(delegate) = self.region_delegates.get_mut(&region_id) {
+    //             delegate.resolver.as_mut().map(|r| r.update_min_ts(min_ts));
+    //         }
+    //     }
+    //     self.start_resolve_ts_loop(Instant::now());
+    //     Ok(())
+    // }
 
     fn get_keyspace_id(&mut self, region_id: u64) -> Option<u32> {
         Some(match self.region_to_keyspace.entry(region_id) {
@@ -664,42 +647,42 @@ impl ReplicationWorker {
         Ok(())
     }
 
-    fn maybe_update_merged_engine(&mut self) -> Result<()> {
-        if TimeStamp::physical_now().saturating_sub(self.last_update_time.physical())
-            < self.config.sync_interval.as_millis()
-        {
-            return Ok(());
-        }
-        let new_timestamp = self.update_stores_with_retry(UPDATE_STORES_TIMEOUT)?;
-        self.merged_engine.sync_merged(&mut self.apply_ctx)?;
-        self.apply_ctx.flush_observer();
-        self.last_update_time = new_timestamp;
-        Ok(())
-    }
+    // fn send_resolved_ts_loop(&mut self, event_time: Instant) {
+    //     let interval = ReadableDuration::secs(1).0.checked_sub(event_time.saturating_elapsed());
+    //     let timeout = self.timer.delay(interval.unwrap_or_default());
+    //     let _ = block_on(timeout.compat());
+    //
+    //     let task = async move {
+    //         if let Err(err) = self.send_resolved_ts() {
+    //             error!("send resolved ts error"; "err" => ?err);
+    //         }
+    //     };
+    //
+    //
+    //     //         if let Ok(ts) = self.ctx.pd.get_min_tso() {
+    //     //             self.last_update_time = ts;
+    //     //         } else {
+    //     //             warn!("failed to get min tso from pd";);
+    //     //         }
+    //
+    //     // self.merged_engine.sync_merged(&mut self.apply_ctx)?;
+    //     // self.apply_ctx.flush_observer();
+    //
+    //     self.tso_runtime.spawn(task);
+    // }
 
-    fn start_resolve_ts_loop(&self, event_time: Instant) {
-        let interval = ReadableDuration::secs(1).0.checked_sub(event_time.saturating_elapsed());
-        let timeout = self.timer.delay(interval.unwrap_or_default());
+    async fn update_merged_engine_loop(&mut self) {
+        let interval = ReadableDuration::millis(500).0;
+        loop {
+            let start = Instant::now();
 
-        // before update resolved-ts, make sure the current region is the leader.
-        let regions: Vec<u64> = self.region_delegates.keys().copied().collect();
-
-        let task = async move {
-            let _ = timeout.compat().await;
-
-            if !regions.is_empty() {
-                self.scheduler().schedule(CdcMsg::ResolvedTs {
-                    regions,
-                    // why min_ts and current_ts ?
-                    min_ts: TimeStamp::zero(),
-                })
+            if let Err(e) = self.update_stores() {
+                warn!("failed to update stores"; "error" => ?e);
             }
-        };
 
-
-        // let scheduler = self.scheduler().clone();
-
-        self.tso_runtime.spawn(task);
+            let elapsed = start.saturating_elapsed();
+            tokio::time::sleep(interval.saturating_sub(elapsed)).await;
+        }
     }
 
     async fn report_regions_loop(
@@ -750,37 +733,18 @@ impl ReplicationWorker {
         }
     }
 
-    fn update_stores_with_retry(&mut self, timeout: Duration) -> Result<TimeStamp> {
-        let mut last_err: Option<Error> = None;
-        let start_time = Instant::now_coarse();
-        while start_time.saturating_elapsed() < timeout {
-            match self.update_stores() {
-                Ok(ts) => return Ok(ts),
-                Err(err) => {
-                    last_err = Some(err);
-                    std::thread::sleep(Duration::from_secs(1));
-                }
-            }
-        }
-        Err(last_err.unwrap())
-    }
-
-    fn update_stores(&mut self) -> Result<TimeStamp> {
+    fn update_stores(&mut self) -> Result<()> {
         let _enter = self.ctx.fs.get_runtime().enter();
         let stores = native_br::common::get_all_stores_except_tiflash(self.ctx.pd.as_ref())?;
-        let ts = self.ctx.pd.get_min_tso()?;
-        let mut errors = vec![];
+
         for store in stores {
             let store_id = store.id;
             if let Err(err) = self.update_store_wal(store) {
                 warn!("failed to update store {}, err {:?}", store_id, err);
-                errors.push(err);
+                return Err(err);
             }
         }
-        if errors.len() <= 1 {
-            return Ok(ts);
-        }
-        Err(errors.pop().unwrap())
+        Ok(())
     }
 
     fn update_store_wal(&mut self, store: metapb::Store) -> Result<()> {
