@@ -267,6 +267,7 @@ fn test_serde_custom_tikv_config() {
         enable_kv_engine_meta_diff: true,
         kv_engine_meta_diff_rewrite_percent: 20,
         raft_worker_max_batch_size: ReadableSize::mb(1),
+        io_worker_min_write_duration: ReadableDuration::millis(1),
     };
     value.pd = PdConfig::new(vec!["example.com:443".to_owned()]);
     let titan_cf_config = TitanCfConfig {
@@ -755,6 +756,7 @@ fn test_serde_custom_tikv_config() {
         ca_path: "invalid path".to_owned(),
         cert_path: "invalid path".to_owned(),
         key_path: "invalid path".to_owned(),
+        cert_reload_interval: ReadableDuration::ZERO,
         override_ssl_target: "".to_owned(),
         cert_allowed_cn,
         redact_info_log: Some(true),
