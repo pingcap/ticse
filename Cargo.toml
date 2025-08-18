@@ -236,7 +236,6 @@ members = [
   "cmd/tikv-worker",
   "components/api_version",
   "components/backup",
-  "components/backup-stream",
   "components/batch-system",
   "components/builtin_dfs",
   "components/case_macros",
@@ -276,7 +275,6 @@ members = [
   "components/pd_client",
   "components/profiler",
   "components/raftstore",
-  "components/raftstore-v2",
   "components/recovery",
   "components/replication_worker",
   "components/resolved_ts",
@@ -324,7 +322,6 @@ aws = { path = "components/cloud/aws" }
 azure = { path = "components/cloud/azure" }
 aliyun = { path = "components/cloud/aliyun" }
 backup = { path = "components/backup", default-features = false }
-backup-stream = { path = "components/backup-stream", default-features = false }
 batch-system = { path = "components/batch-system" }
 case_macros = { path = "components/case_macros" }
 causal_ts = { path = "components/causal_ts" }
