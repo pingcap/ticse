@@ -41,9 +41,8 @@ use pd_client::{PdClient, RpcClient};
 pub use provisioned::local_provider::LocalProvider;
 pub use scheduler::*;
 use serde_derive::{Deserialize, Serialize};
-use tikv_util::time::Instant;
 use tikv::tikv_build_version;
-use tikv_util::{config::ReadableDuration, error, info, warn};
+use tikv_util::{config::ReadableDuration, error, info, time::Instant, warn};
 use txn_types::TimeStamp;
 pub use worker::ReplicationWorker;
 

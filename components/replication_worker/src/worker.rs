@@ -4,12 +4,12 @@ use std::{
     collections::hash_map::Entry, fs, mem, net::SocketAddr, ops::Deref, path::PathBuf,
     str::FromStr, sync::Arc, time::Duration,
 };
+
 use api_version::ApiV2;
 use bytes::Bytes;
-use futures::compat::Future01CompatExt;
 use cdc::{CdcEvent, Conn, ConnId};
 use collections::{HashMap, HashSet};
-use futures::executor::block_on;
+use futures::{compat::Future01CompatExt, executor::block_on};
 use grpcio::{ChannelBuilder, EnvBuilder, ServerBuilder};
 use grpcio_health::{create_health, HealthService, ServingStatus};
 use http::Request;
@@ -40,14 +40,15 @@ use rfengine::{assemble_wal_chunks, RfEngine, TRUNCATE_ALL_INDEX};
 use rfstore::store::ApplyContext;
 use security::{HttpClient, SecurityConfig};
 use tikv_util::{
-    codec, debug, error, info,
+    codec,
+    config::ReadableDuration,
+    debug, error, info,
     mpsc::{Receiver, Sender},
     thd_name,
     time::Instant,
-    warn,
     timer::SteadyTimer,
+    warn,
 };
-use tikv_util::config::ReadableDuration;
 use txn_types::{LockType, TimeStamp};
 
 use crate::{
@@ -262,8 +263,10 @@ impl ReplicationWorker {
     pub fn run(&mut self) {
         let _enter = self.ctx.fs.get_runtime().enter();
         info!("replication worker started");
-        
-        self.scheduler().schedule(CdcMsg::UpdateMergeEngine { event_time: Instant::now() });
+
+        self.scheduler().schedule(CdcMsg::UpdateMergeEngine {
+            event_time: Instant::now(),
+        });
         loop {
             let res = self.rx.recv_timeout(Duration::from_millis(100));
             match res {
@@ -351,15 +354,11 @@ impl ReplicationWorker {
                 self.handle_result(res, "applied_admin");
             }
 
-            CdcMsg::UpdateMergeEngine {
-                event_time,
-            } => {
+            CdcMsg::UpdateMergeEngine { event_time } => {
                 let res = self.maybe_update_merge_engine(event_time);
                 self.handle_result(res, "update_merge_engine");
             }
-            CdcMsg::ResolvedTs {
-                resolved_ts,
-            } => {
+            CdcMsg::ResolvedTs { resolved_ts } => {
                 let res = self.send_resolved_ts();
                 self.handle_result(res, "resolved_ts");
             }
@@ -639,7 +638,7 @@ impl ReplicationWorker {
                         .unbounded_send(CdcEvent::ResolvedTs(resolved_ts), false)
                         .map_err(|e| cdc::Error::from(e))?;
                     req_info.resolved_ts = ts;
-                    info!("send resolved_ts";
+                    debug!("send resolved_ts";
                         "resolved_ts" => ts, "last_update_time" => self.last_update_time,
                         "request" => request_id, "region_id" => region_id);
                 }
@@ -647,21 +646,22 @@ impl ReplicationWorker {
         }
 
         self.scheduler().schedule(CdcMsg::UpdateMergeEngine {
-            event_time: Instant::now()
+            event_time: Instant::now(),
         });
         Ok(())
     }
 
-
     fn maybe_update_merge_engine(&mut self, event_time: Instant) -> Result<()> {
-        let interval = ReadableDuration::millis(500).0.checked_sub(event_time.saturating_elapsed());
+        let interval = ReadableDuration::millis(500)
+            .0
+            .checked_sub(event_time.saturating_elapsed());
         let timeout = self.timer.delay(interval.unwrap_or_default());
 
         let _ = block_on(async { timeout.compat().await });
 
         if let Ok(ts) = self.update_stores() {
             self.last_update_time = ts;
-            info!("merge engine updated"; "last_update_time" => ts.into_inner());
+            debug!("merge engine updated"; "last_update_time" => ts.into_inner());
         } else {
             warn!("failed to update merge engine");
         }
@@ -671,7 +671,7 @@ impl ReplicationWorker {
 
         // event update merged engine failed, still try to send resolved-ts
         self.scheduler().schedule(CdcMsg::ResolvedTs {
-            resolved_ts: self.last_update_time
+            resolved_ts: self.last_update_time,
         });
         Ok(())
     }
@@ -985,7 +985,7 @@ impl ReplicationWorker {
                 rep_pd_cli.clone(),
                 interval,
             )
-                .await
+            .await
         });
         self.keyspaces.insert(keyspace_id, task_service);
         self.merged_engine

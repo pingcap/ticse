@@ -118,7 +118,7 @@ impl Manifest {
         fs::rename(&tmp_path, &self.file_path)?;
         file_system::sync_dir(dir)?;
 
-        info!("manifest persist"; "file_len" => file_len);
+        debug!("manifest persist"; "file_len" => file_len);
         Ok(())
     }
 

@@ -784,7 +784,9 @@ impl MergedEngine {
         destroyed_regions: &mut HashSet<u64>,
         prepared_msgs: &mut HashMap<u64, Vec<(u64, Box<PeerMsg>)>>,
     ) -> Result<()> {
-        info!("sync merged for regions {:?}", updated_regions);
+        if !updated_regions.is_empty() {
+            info!("sync merged for regions {:?}", updated_regions);
+        }
         let mut update_queue = VecDeque::from(updated_regions.to_vec());
         let merged_store_id = self.ctx.config.merged_store_id;
         let mut merged_wb = rfengine::WriteBatch::new();
