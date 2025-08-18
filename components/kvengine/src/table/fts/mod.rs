@@ -5,3 +5,6 @@ mod packedfile;
 
 pub use layer::*;
 pub use packedfile::*;
+pub mod dedicated_file;
+
+pub use dedicated_file::*;

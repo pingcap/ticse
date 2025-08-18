@@ -48,3 +48,32 @@ message PackedFilePropertyBlock {
   // Total number of bytes of all Primary Keys
   uint32 total_keys_bytes = 6;
 }
+
+message FileRange {
+    uint64 offset = 1;
+    uint64 size = 2;
+}
+
+message Files {
+    FileRange meta = 1;
+    FileRange term = 2;
+    FileRange idx = 3;
+    FileRange pos = 4;
+    FileRange store = 5;
+    FileRange fast = 6;
+    FileRange fieldnorm = 7;
+}
+
+message PropertyBlock {
+    bytes lp_key = 1;
+    bool is_int_handle = 2; // your spec had uint32, bool is more correct
+    Files files = 10;
+}
+
+message HandleIndexBlock {
+    // Sorted start keys of each handle block
+    repeated bytes handle_block_start_key = 1;
+    // Offsets for each handle block. If there are N blocks, there are N+1 offsets.
+    // The i-th block is located at [offset[i], offset[i+1])).
+    repeated uint64 handle_block_offset = 2;
+}
