@@ -262,6 +262,8 @@ impl ReplicationWorker {
     pub fn run(&mut self) {
         let _enter = self.ctx.fs.get_runtime().enter();
         info!("replication worker started");
+        
+        self.scheduler().schedule(CdcMsg::UpdateMergeEngine { event_time: Instant::now() });
         loop {
             let res = self.rx.recv_timeout(Duration::from_millis(100));
             match res {
@@ -912,7 +914,6 @@ impl ReplicationWorker {
             return;
         }
         let mut task_service: Box<dyn KeyspaceService> = if self.config.is_kube_mode() {
-            info!("kube mode, create KeyspaceKubeService"; "keyspace_id" => keyspace_id);
             let kube_api = self.kube_api.clone().unwrap();
             Box::new(KeyspaceKubeService::new(
                 keyspace_id,
@@ -924,7 +925,6 @@ impl ReplicationWorker {
             cb(Err(Error::OtherError("pd_url or cdc_addr is empty".into())));
             return;
         } else {
-            info!("Not kube mode, create KeyspaceProvisionedService"; "keyspace_id" => keyspace_id);
             let mut states = KeyspaceStates::default();
             states.pd_url = pd_url;
             states.cdc_addr = cdc_addr;
