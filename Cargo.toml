@@ -64,7 +64,6 @@ chrono = "0.4"
 codec = { workspace = true }
 collections = { workspace = true }
 concurrency_manager = { workspace = true }
-coprocessor_plugin_api = { workspace = true }
 crc32fast = "1.2"
 crc64fast = "0.1"
 crossbeam = "0.8"
@@ -177,7 +176,6 @@ yatp = { workspace = true }
 
 [dev-dependencies]
 api_version = { workspace = true, features = ["testexport"] }
-example_coprocessor_plugin = { workspace = true } # should be a binary dependency
 hyper-openssl = "0.9"
 kvengine = { workspace = true, features = ["testexport"] }
 panic_hook = { workspace = true }
@@ -253,7 +251,6 @@ members = [
   "components/codec",
   "components/collections",
   "components/concurrency_manager",
-  "components/coprocessor_plugin_api",
   "components/encryption",
   "components/encryption/export",
   "components/engine_rocks_helper",
@@ -289,7 +286,6 @@ members = [
   "components/test_backup",
   "components/test_cloud_server",
   "components/test_coprocessor",
-  "components/test_coprocessor_plugin/example_plugin",
   "components/test_pd",
   "components/test_pd_client",
   "components/test_raftstore",
@@ -377,7 +373,6 @@ server = { path = "components/server" }
 sst_importer = { path = "components/sst_importer" }
 test_backup = { path = "components/test_backup" }
 test_coprocessor = { path = "components/test_coprocessor", default-features = false }
-example_coprocessor_plugin = { path = "components/test_coprocessor_plugin/example_plugin" }
 test_cloud_server = { path = "components/test_cloud_server" }
 test_pd = { path = "components/test_pd" }
 test_pd_client = { path = "components/test_pd_client" }

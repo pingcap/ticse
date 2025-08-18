@@ -79,7 +79,6 @@ use security::SecurityManager;
 use tikv::{
     config::{ConfigController, DbConfigManger, DbType, LogConfigManager, TikvConfig},
     coprocessor::{self, MEMTRACE_ROOT as MEMTRACE_COPROCESSOR},
-    coprocessor_v2,
     import::{ImportSstService, SstImporter},
     read_pool::{build_yatp_read_pool, ReadPool, ReadPoolConfigManager},
     server::{
@@ -918,7 +917,6 @@ where
                 None,
                 self.security_mgr.clone(),
             ),
-            coprocessor_v2::Endpoint::new(&self.config.coprocessor_v2),
             self.resolver.clone().unwrap(),
             snap_mgr.clone(),
             gc_worker.clone(),
