@@ -33,7 +33,6 @@ nortcheck = ["engine_rocks/nortcheck"]
 
 [dependencies]
 api_version = { workspace = true }
-backup = { workspace = true }
 causal_ts = { workspace = true }
 cdc = { workspace = true }
 chrono = "0.4"

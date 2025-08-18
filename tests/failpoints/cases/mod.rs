@@ -2,7 +2,6 @@
 
 mod test_async_fetch;
 mod test_async_io;
-mod test_backup;
 mod test_bootstrap;
 mod test_cmd_epoch_checker;
 mod test_conf_change;

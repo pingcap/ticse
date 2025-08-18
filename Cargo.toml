@@ -229,11 +229,9 @@ procinfo = { git = "https://github.com/tikv/procinfo-rs", rev = "6599eb9dca74229
 resolver = "2"
 members = [
   "cmd/cse-ctl",
-  "cmd/tikv-ctl",
   "cmd/tikv-server",
   "cmd/tikv-worker",
   "components/api_version",
-  "components/backup",
   "components/batch-system",
   "components/builtin_dfs",
   "components/case_macros",
@@ -283,7 +281,6 @@ members = [
   "components/security",
   "components/server",
   "components/sst_importer",
-  "components/test_backup",
   "components/test_cloud_server",
   "components/test_coprocessor",
   "components/test_pd",
@@ -317,7 +314,6 @@ api_version = { path = "components/api_version" }
 aws = { path = "components/cloud/aws" }
 azure = { path = "components/cloud/azure" }
 aliyun = { path = "components/cloud/aliyun" }
-backup = { path = "components/backup", default-features = false }
 batch-system = { path = "components/batch-system" }
 case_macros = { path = "components/case_macros" }
 causal_ts = { path = "components/causal_ts" }
@@ -371,7 +367,6 @@ schema = { path = "components/schema" }
 security = { path = "components/security" }
 server = { path = "components/server" }
 sst_importer = { path = "components/sst_importer" }
-test_backup = { path = "components/test_backup" }
 test_coprocessor = { path = "components/test_coprocessor", default-features = false }
 test_cloud_server = { path = "components/test_cloud_server" }
 test_pd = { path = "components/test_pd" }

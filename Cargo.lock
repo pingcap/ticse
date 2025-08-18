@@ -230,17 +230,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-channel"
-version = "1.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2114d64672151c0c5eaa5e131ec84a74f06e1e559830dabba01ca30605d66319"
-dependencies = [
- "concurrent-queue",
- "event-listener",
- "futures-core",
-]
-
-[[package]]
 name = "async-compression"
 version = "0.3.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -632,55 +621,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "backup"
-version = "0.0.1"
-dependencies = [
- "api_version",
- "async-channel",
- "aws",
- "causal_ts",
- "collections",
- "concurrency_manager",
- "crc64fast",
- "encryption",
- "engine_rocks",
- "engine_traits",
- "error_code",
- "external_storage",
- "external_storage_export",
- "file_system",
- "futures 0.3.28",
- "futures-util",
- "grpcio",
- "hex 0.4.3",
- "keys",
- "kvproto",
- "lazy_static",
- "log_wrappers",
- "online_config",
- "pd_client",
- "prometheus",
- "raft",
- "raftstore",
- "rand 0.8.5",
- "security",
- "serde",
- "serde_derive",
- "slog",
- "slog-global",
- "tempfile",
- "thiserror 1.0.44",
- "tidb_query_common",
- "tikv",
- "tikv_alloc",
- "tikv_util",
- "tokio",
- "tokio-stream",
- "txn_types",
- "yatp",
-]
-
-[[package]]
 name = "base64"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -965,12 +905,6 @@ dependencies = [
  "lazy_static",
  "ppv-lite86",
 ]
-
-[[package]]
-name = "cache-padded"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "631ae5198c9be5e753e5cc215e1bd73c2b466a3565173db433f52bb9d3e66dba"
 
 [[package]]
 name = "callgrind"
@@ -1311,7 +1245,6 @@ dependencies = [
  "api_version",
  "async-stream 0.2.0",
  "backtrace",
- "backup",
  "builtin_dfs",
  "bytes",
  "cdc",
@@ -1537,15 +1470,6 @@ dependencies = [
  "tikv_util",
  "tokio",
  "txn_types",
-]
-
-[[package]]
-name = "concurrent-queue"
-version = "1.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30ed07550be01594c6026cff2a1d7fe9c8f683caa798e12b68694ac9e88286a3"
-dependencies = [
- "cache-padded",
 ]
 
 [[package]]
@@ -6456,22 +6380,11 @@ dependencies = [
  "prometheus-static-metric",
  "protobuf",
  "rayon",
- "rhai",
  "scopeguard",
  "serde",
  "serde_repr",
  "strum 0.24.1",
  "thiserror 1.0.44",
-]
-
-[[package]]
-name = "raft-engine-ctl"
-version = "0.3.0"
-source = "git+https://github.com/tikv/raft-engine.git#82f6da7b8dff1856483e8e72a59dda903fb2499b"
-dependencies = [
- "clap 3.2.22",
- "env_logger",
- "raft-engine",
 ]
 
 [[package]]
@@ -7142,32 +7055,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e74fdc210d8f24a7dbfedc13b04ba5764f5232754ccebfdf5fff1bad791ccbc6"
 dependencies = [
  "bytemuck",
-]
-
-[[package]]
-name = "rhai"
-version = "1.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6eec3a3db30f591ece18c66b3db4c9fa26f3bce20bc821c50550968361f84333"
-dependencies = [
- "ahash 0.8.11",
- "bitflags 1.3.2",
- "instant",
- "num-traits",
- "rhai_codegen",
- "smallvec",
- "smartstring",
-]
-
-[[package]]
-name = "rhai_codegen"
-version = "1.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75a39bc2aa9258b282ee5518dac493491a9c4c11a6d7361b9d2644c922fc6488"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 1.0.107",
 ]
 
 [[package]]
@@ -7978,7 +7865,6 @@ name = "server"
 version = "0.0.1"
 dependencies = [
  "api_version",
- "backup",
  "causal_ts",
  "cdc",
  "chrono",
@@ -8256,17 +8142,6 @@ name = "smallvec"
 version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c5e1a9a646d36c3599cd173a41282daf47c44583ad367b8e6837255952e5c67"
-
-[[package]]
-name = "smartstring"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fb72c633efbaa2dd666986505016c32c3044395ceaf881518399d2f4127ee29"
-dependencies = [
- "autocfg",
- "static_assertions",
- "version_check 0.9.4",
-]
 
 [[package]]
 name = "snappy-sys"
@@ -8957,33 +8832,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "test_backup"
-version = "0.0.1"
-dependencies = [
- "api_version",
- "backup",
- "collections",
- "concurrency_manager",
- "crc64fast",
- "engine_traits",
- "external_storage_export",
- "file_system",
- "futures 0.3.28",
- "futures-executor",
- "futures-util",
- "grpcio",
- "kvproto",
- "protobuf",
- "rand 0.8.5",
- "tempfile",
- "test_raftstore",
- "tidb_query_common",
- "tikv",
- "tikv_util",
- "txn_types",
-]
-
-[[package]]
 name = "test_cloud_server"
 version = "0.1.0"
 dependencies = [
@@ -9296,7 +9144,6 @@ dependencies = [
  "sqlx",
  "sst_importer",
  "tempfile",
- "test_backup",
  "test_cloud_server",
  "test_coprocessor",
  "test_pd",
@@ -9713,58 +9560,6 @@ dependencies = [
  "thiserror 1.0.44",
  "tokio",
  "tonic 0.10.2",
-]
-
-[[package]]
-name = "tikv-ctl"
-version = "0.0.1"
-dependencies = [
- "backup",
- "cc",
- "cdc",
- "chrono",
- "clap 2.34.0",
- "collections",
- "concurrency_manager",
- "crossbeam",
- "encryption_export",
- "engine_rocks",
- "engine_traits",
- "error_code",
- "file_system",
- "futures 0.3.28",
- "gag",
- "grpcio",
- "hex 0.4.3",
- "keys",
- "kvproto",
- "libc 0.2.174",
- "log",
- "log_wrappers",
- "pd_client",
- "prometheus",
- "protobuf",
- "raft",
- "raft-engine-ctl",
- "raft_log_engine",
- "raftstore",
- "rand 0.8.5",
- "regex",
- "security",
- "serde_json",
- "server",
- "signal-hook",
- "slog",
- "slog-global",
- "structopt",
- "tempfile",
- "tikv",
- "tikv_alloc",
- "tikv_util",
- "time 0.1.43",
- "tokio",
- "toml",
- "txn_types",
 ]
 
 [[package]]
