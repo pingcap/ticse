@@ -1047,7 +1047,7 @@ impl ReplicationWorker {
                             if req_info.in_range(entry.get_key()) {
                                 entries_to_send.push(entry.clone());
 
-                                info!("send event";
+                                debug!("send event";
                                     "key" => LogValue::key(entry.get_key()),
                                     "commit_ts" => entry.get_commit_ts(),
                                     "region" => region_id,

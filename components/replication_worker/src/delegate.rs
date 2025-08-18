@@ -7,7 +7,7 @@ use collections::HashMap;
 use kvproto::cdcpb;
 use log_wrappers::Value as LogValue;
 use resolved_ts::Resolver;
-use tikv_util::{info, warn};
+use tikv_util::{debug, info, warn};
 use txn_types::TimeStamp;
 
 use crate::{error::Result, util::build_request_range};
@@ -134,18 +134,18 @@ impl RegionResolver {
 
         let mut resolver = Resolver::new(region_id);
         for (key, ts) in tracked_locks {
-            info!("{} to_resolver: track lock", region_id; "key" => LogValue::key(&key), "ts" => ts);
+            debug!("{} to_resolver: track lock", region_id; "key" => LogValue::key(&key), "ts" => ts);
             resolver.track_lock(ts, key, None);
         }
 
         for lock in locks {
             match lock {
                 PendingLock::Track { key, start_ts } => {
-                    info!("{} to_resolver: track lock", region_id; "key" => LogValue::key(&key), "ts" => start_ts);
+                    debug!("{} to_resolver: track lock", region_id; "key" => LogValue::key(&key), "ts" => start_ts);
                     resolver.track_lock(start_ts, key, None);
                 }
                 PendingLock::Untrack { key } => {
-                    info!("{} to_resolver: untrack lock", region_id; "key" => LogValue::key(&key));
+                    debug!("{} to_resolver: untrack lock", region_id; "key" => LogValue::key(&key));
                     resolver.untrack_lock(&key, None);
                 }
             }

@@ -46,7 +46,7 @@ use serde_derive::{Deserialize, Serialize};
 use tikv::config::TikvConfig;
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
-    error, info, mpsc, warn,
+    debug, error, info, mpsc, warn,
 };
 
 use crate::{
@@ -691,7 +691,7 @@ impl MergedEngine {
                 if let Some(raft_state) = load_last_raft_state_from_wb(&origin_wb, peer_id) {
                     if raft_state.get_commit() > progress.commit_index {
                         progress.commit_index = raft_state.get_commit();
-                        info!(
+                        debug!(
                             "{} update_wal: advance commit index {}",
                             region_id, progress.commit_index
                         );
@@ -699,7 +699,7 @@ impl MergedEngine {
                 }
                 origin_wb.read_peer_logs(peer_id, |logs| {
                     for log_op in logs {
-                        info!(
+                        debug!(
                             "{} update_wal: insert log index {}",
                             region_id, log_op.index
                         );
@@ -982,7 +982,7 @@ impl MergedEngine {
             let commit_index = progress.commit_index;
             progress.synced_index = commit_index;
             // We need to keep the uncommitted index for the next round.
-            info!(
+            debug!(
                 "{} update_progress_and_truncate: truncate <= {}",
                 region_id, commit_index
             );
