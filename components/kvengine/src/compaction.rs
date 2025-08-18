@@ -1725,14 +1725,12 @@ impl Engine {
             tables_to_clear,
         );
         let mut total_size = 0;
-        let mut num_ln_files = 0;
         let shard_cf = data.get_cf(WRITE_CF);
-        let mut ln_tables = vec![];
+        let mut ln_tables: Vec<(usize, Vec<u64>)> = vec![];
         for lh in &shard_cf.levels {
             if lh.tables.is_empty() {
                 continue;
             }
-            num_ln_files += lh.tables.len();
             ln_tables.push((
                 lh.level,
                 lh.tables
@@ -1744,6 +1742,7 @@ impl Engine {
                             .iter()
                             .any(|&id| id >= min_table_id && id <= max_table_id)
                         {
+                            total_size += t.size();
                             Some(t.id())
                         } else {
                             None
@@ -1751,7 +1750,6 @@ impl Engine {
                     })
                     .collect(),
             ));
-            total_size += lh.tables.iter().map(|t| t.size()).sum::<u64>();
         }
 
         // Check if columnar file in level 2 overlaps with the tables to add.
@@ -1818,7 +1816,7 @@ impl Engine {
         let estimated_num_files = total_size as usize / columnar_config.max_columnar_table_size;
         self.set_alloc_ids_for_request(
             &mut req,
-            l0_tbls.len() + num_ln_files + blob_tbls.len(),
+            l0_tbls.len() + ln_tables.len() + blob_tbls.len(),
             estimated_num_files,
         )
         .await;
@@ -1837,7 +1835,7 @@ impl Engine {
         req.input_size = total_size;
         req.compaction_tp = CompactionType::ColumnarMajor(major_compaction);
         info!(
-            "{} start columnar major compact, num_ids: {}, input_size: {}",
+            "{} start columnar major compact from sst, num_ids: {}, input_size: {}",
             shard.tag(),
             req.file_ids.len(),
             total_size,
@@ -1873,8 +1871,12 @@ impl Engine {
             return None;
         }
         let schema_file_id = data.schema_file.as_ref().unwrap().get_file_id();
-        info!("{} trigger_columnar_major_compaction_from_col", shard.tag(),);
-        let mut snap_version = 0;
+        info!(
+            "{} trigger_columnar_major_compaction_from_col, schema_version: {}",
+            shard.tag(),
+            schema_version
+        );
+        let mut snap_version = SnapVersion::zero();
         let mut total_size = 0;
         let mut all_columnar_ids = vec![];
         let vec_index_version = data
@@ -1882,13 +1884,13 @@ impl Engine {
             .iter()
             .min_by_key(|v| v.snap_version())
             .map(|v| v.snap_version())
-            .unwrap_or(0);
+            .unwrap_or(SnapVersion::zero());
         for (level, files) in data.col_levels.levels.iter().enumerate() {
             for file in &files.files {
                 if level < 2 {
-                    let l0_version = file.get_l0_version().unwrap();
+                    let l0_version = file.get_snap_version().unwrap();
                     // Keep the columnar file if has not converted to vector index.
-                    if vec_index_version > 0 && vec_index_version < l0_version {
+                    if vec_index_version > SnapVersion::zero() && vec_index_version < l0_version {
                         continue;
                     }
                     snap_version = snap_version.max(l0_version);
@@ -1902,7 +1904,7 @@ impl Engine {
         let columnar_compaction = ColumnarCompaction {
             level: 2,
             safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
-            snap_version,
+            snap_version: snap_version.max(data.col_levels.l2_snap_version),
             source_row_files: vec![],
             source_columnar_files: all_columnar_ids,
             schema_file_id,
@@ -4891,7 +4893,7 @@ async fn compact_all_columnar_files(
     id_allocator: &mut LocalIdAllocator,
 ) -> Result<pb::ColumnarCompaction> {
     let mut ret = pb::ColumnarCompaction::default();
-    ret.set_snap_version(columnar_compaction.snap_version);
+    ret.set_snap_version(columnar_compaction.snap_version.into_inner());
     ret.set_target_level(2);
     ret.set_is_manual_major_compaction(true);
     let tag = ctx.req.get_tag();
@@ -4941,7 +4943,7 @@ async fn compact_all_columnar_files(
                 col_delete.set_id(tbl.get_file().id());
                 col_delete.set_level(level);
                 tbl_changes.mut_columnar_deletes().push(col_delete);
-                if level < 2 {
+                if level < 2 && tbl.has_table(table_id) {
                     let reader = ColumnarTableReader::new(
                         tbl,
                         schema.clone(),
@@ -4964,7 +4966,7 @@ async fn compact_all_columnar_files(
         }
         let merge_reader = ColumnarMergeReader::new(schema.clone(), readers);
         let mut compact_reader =
-            ColumnarCompactReader::new(Box::new(merge_reader), 0, schema, ctx.req.safe_ts);
+            ColumnarCompactReader::new(Box::new(merge_reader), 2, schema, ctx.req.safe_ts);
         compact_reader.set_unbounded_handle_range().await?;
         compact_table_for_columnar(
             ctx,
@@ -4998,7 +5000,7 @@ async fn compact_all_columnar_files(
         return Err(errors.pop().unwrap().into());
     }
     info!(
-        "{} compact_columnar_l1_files done, tbl_changes: {:?}",
+        "{} compact_all_columnar_files done, tbl_changes: {:?}",
         tag, tbl_changes
     );
 

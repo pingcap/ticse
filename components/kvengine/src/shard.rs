@@ -1050,8 +1050,7 @@ impl Shard {
                 })
             } else {
                 Some(CompactionPriority::ColumnarMajor {
-                    table_ids_to_add: vec![], /* table_ids_to_add will be set in
-                                               * trigger_columnar_major_compaction. */
+                    table_ids_to_add: vec![],
                     table_ids_to_clear: vec![],
                     is_manual: true,
                     schema_version: data.schema_file.as_ref().unwrap().get_version(),

@@ -1225,7 +1225,7 @@ impl EngineCore {
         builder.set_vector_indexes(vector_indexes);
         shard.set_data(builder.build());
         if is_manual_major_compaction {
-            shard.del_property(MANUAL_MAJOR_COMPACTION);
+            shard.set_property(MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE);
         }
     }
 
