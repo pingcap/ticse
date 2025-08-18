@@ -12,7 +12,7 @@ use collections::{HashMap, HashMapExt};
 use protobuf::Message;
 use raft_proto::eraftpb;
 use rfengine::RaftLogOp;
-use tikv_util::{box_err, info};
+use tikv_util::{box_err, info, debug};
 
 use crate::{Error, RaftLogOpWithCounter, RegionProgress, Result, StoreProgress};
 
@@ -62,7 +62,7 @@ impl Manifest {
                 std::io::ErrorKind::InvalidData,
                 "unsupported changeset version",
             )
-            .into());
+                .into());
         }
 
         let num_keyspaces = content.get_u32_le() as usize;
@@ -277,7 +277,7 @@ mod tests {
                         index,
                         ..Default::default()
                     }
-                    .into()
+                        .into()
                 });
         }
         m
