@@ -262,7 +262,6 @@ impl ReplicationWorker {
     pub fn run(&mut self) {
         let _enter = self.ctx.fs.get_runtime().enter();
         info!("replication worker started");
-        worker.tso_runtime.spawn(worker.update_merged_engine_loop);
         loop {
             let res = self.rx.recv_timeout(Duration::from_millis(100));
             match res {
@@ -648,45 +647,49 @@ impl ReplicationWorker {
         Ok(())
     }
 
-    // fn send_resolved_ts_loop(&mut self, event_time: Instant) {
-    //     let interval = ReadableDuration::secs(1).0.checked_sub(event_time.saturating_elapsed());
-    //     let timeout = self.timer.delay(interval.unwrap_or_default());
-    //     let _ = block_on(timeout.compat());
-    //
-    //     let task = async move {
-    //         if let Err(err) = self.send_resolved_ts() {
-    //             error!("send resolved ts error"; "err" => ?err);
-    //         }
-    //     };
-    //
-    //
-    //     //         if let Ok(ts) = self.ctx.pd.get_min_tso() {
-    //     //             self.last_update_time = ts;
-    //     //         } else {
-    //     //             warn!("failed to get min tso from pd";);
-    //     //         }
-    //
-    //     // self.merged_engine.sync_merged(&mut self.apply_ctx)?;
-    //     // self.apply_ctx.flush_observer();
-    //
-    //     self.tso_runtime.spawn(task);
-    // }
+    fn send_resolved_ts_loop(&mut self, event_time: Instant) {
+        let interval = ReadableDuration::secs(1).0.checked_sub(event_time.saturating_elapsed());
+        let timeout = self.timer.delay(interval.unwrap_or_default());
+        let _ = block_on(timeout.compat());
+
+        let task = async move {
+            if let Err(err) = self.send_resolved_ts() {
+                error!("send resolved ts error"; "err" => ?err);
+            }
+        };
+
+
+        //         if let Ok(ts) = self.ctx.pd.get_min_tso() {
+        //             self.last_update_time = ts;
+        //         } else {
+        //             warn!("failed to get min tso from pd";);
+        //         }
+
+        // self.merged_engine.sync_merged(&mut self.apply_ctx)?;
+        // self.apply_ctx.flush_observer();
+
+        self.tso_runtime.spawn(task);
+    }
 
     async fn update_merged_engine_loop(&mut self) {
         info!("start update merge engine each 500 milliseconds");
-        let interval = ReadableDuration::millis(500).0;
-        loop {
-            let start = Instant::now();
+        self.tso_runtime.spawn(
+            async move {
+                let interval = ReadableDuration::millis(500).0;
+                loop {
+                    let start = Instant::now();
 
-            if let Err(e) = self.update_stores() {
-                warn!("failed to update stores"; "error" => ?e);
-            } else {
-                info!("merge engine updated")
+                    if let Err(e) = self.update_stores() {
+                        warn!("failed to update stores"; "error" => ?e);
+                    } else {
+                        info!("merge engine updated")
+                    }
+
+                    let elapsed = start.saturating_elapsed();
+                    tokio::time::sleep(interval.saturating_sub(elapsed)).await;
+                }
             }
-
-            let elapsed = start.saturating_elapsed();
-            tokio::time::sleep(interval.saturating_sub(elapsed)).await;
-        }
+        );
     }
 
     async fn report_regions_loop(

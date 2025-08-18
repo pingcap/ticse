@@ -182,6 +182,7 @@ pub enum CdcMsg {
         region_version: u64,
         admin: AdminRequest,
     },
+    UpdateMergeEngine,
 
     // ResolvedTs {
     //     regions: Vec<u64>,
