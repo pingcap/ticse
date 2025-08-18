@@ -1131,10 +1131,7 @@ impl ReplicationWorker {
                 event.set_region_id(region_id);
                 event.set_request_id(request_id);
                 event.set_error(error.clone());
-                info!(
-                    "{} handle_applied_admin: send error event {:?}",
-                    region_id, event
-                );
+                info!("handle_applied_admin: send error event {:?}", event);
                 conn.get_sink()
                     .unbounded_send(CdcEvent::Event(event), false)
                     .map_err(|e| cdc::Error::from(e))?;
@@ -1190,7 +1187,6 @@ impl RegisterHandler {
 
     async fn handle_register(&mut self) {
         let region_id = self.snap_access.get_id();
-        info!("{} cdc register", region_id; "request" => self.request_id, "conn" => ?self.conn_id);
         let mut entries_bytes = 0;
         let keyspace_id = self.snap_access.get_keyspace_id();
         let keyspace_prefix_len = keyspace_prefix_len(keyspace_id);

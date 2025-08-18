@@ -270,7 +270,6 @@ impl ChangeData for ReplicationService {
 
         let scheduler = self.scheduler.clone();
         let recv_req = stream.try_for_each(move |request| {
-            info!("got event feed request {:?}", request);
             let ret = scheduler
                 .send(CdcMsg::Register { request, conn_id })
                 .map_err(|e| {
