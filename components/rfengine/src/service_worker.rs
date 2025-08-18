@@ -14,6 +14,7 @@ use std::{
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
+use file_system::IoRateLimiter;
 use rfenginepb::StoreBackupMeta;
 use slog_global::{error, info};
 use tikv_util::{
@@ -93,6 +94,7 @@ impl ServiceWorker {
         compacted_epoch: Arc<AtomicU32>,
         lightweight_backup_config: Option<LightweightBackupConfig>,
         healthy: Healthy,
+        compact_rate_limiter: Arc<IoRateLimiter>,
         compact_wal_sync_concurrency: usize,
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
     ) -> Self {
@@ -111,6 +113,7 @@ impl ServiceWorker {
             lightweight_backup_config.as_ref(),
             s3fs.clone(),
             healthy.clone(),
+            compact_rate_limiter,
             compact_wal_sync_concurrency,
             pending_compact_wb_count.clone(),
             peer_rlog_files,
