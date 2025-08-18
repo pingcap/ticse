@@ -638,8 +638,9 @@ impl ReplicationWorker {
                         .unbounded_send(CdcEvent::ResolvedTs(resolved_ts), false)
                         .map_err(|e| cdc::Error::from(e))?;
                     req_info.resolved_ts = ts;
-                    debug!("send resolved_ts";
+                    info!("send resolved_ts";
                         "resolved_ts" => ts, "last_update_time" => self.last_update_time,
+                        "region_version" => req_info.region_version,
                         "request" => request_id, "region_id" => region_id);
                 }
             }
@@ -985,7 +986,7 @@ impl ReplicationWorker {
                 rep_pd_cli.clone(),
                 interval,
             )
-            .await
+                .await
         });
         self.keyspaces.insert(keyspace_id, task_service);
         self.merged_engine
