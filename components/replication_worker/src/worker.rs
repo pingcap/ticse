@@ -349,6 +349,19 @@ impl ReplicationWorker {
                 self.handle_result(res, "applied_admin");
             }
 
+            CdcMsg::UpdateMergeEngine {
+                event_time,
+            } => {
+                let res = self.maybe_update_merge_engine(event_time);
+                self.handle_result(res, "update_merge_engine");
+            }
+            CdcMsg::ResolvedTs {
+                resolved_ts,
+            } => {
+                let res = self.send_resolved_ts();
+                self.handle_result(res, "resolved_ts");
+            }
+
             CdcMsg::RemoveTask {
                 keyspace_id,
                 change_feed_id,
@@ -589,22 +602,8 @@ impl ReplicationWorker {
             error!("handle {} error {:?}", tag, err);
         }
     }
-    //
-    // fn handle_min_ts(&mut self, regions: Vec<u64>, min_ts: TimeStamp, current_ts: TimeStamp) -> Result<()> {
-    //     if regions.is_empty() {
-    //         return Ok(());
-    //     }
-    //     let min_ts_pd = min_ts.into_inner();
-    //     info!("handle_min_ts"; "regions" => ?regions, "min_ts" => min_ts_pd, "current_ts" => current_ts.into_inner());
-    //     for region_id in regions {
-    //         if let Some(delegate) = self.region_delegates.get_mut(&region_id) {
-    //             delegate.resolver.as_mut().map(|r| r.update_min_ts(min_ts));
-    //         }
-    //     }
-    //     self.start_resolve_ts_loop(Instant::now());
-    //     Ok(())
-    // }
 
+    //
     fn get_keyspace_id(&mut self, region_id: u64) -> Option<u32> {
         Some(match self.region_to_keyspace.entry(region_id) {
             Entry::Occupied(e) => *e.get(),
@@ -644,52 +643,35 @@ impl ReplicationWorker {
                 }
             }
         }
+
+        self.scheduler().schedule(CdcMsg::UpdateMergeEngine {
+            event_time: Instant::now()
+        });
         Ok(())
     }
 
-    fn send_resolved_ts_loop(&mut self, event_time: Instant) {
-        let interval = ReadableDuration::secs(1).0.checked_sub(event_time.saturating_elapsed());
+
+    fn maybe_update_merge_engine(&mut self, event_time: Instant) -> Result<()> {
+        let interval = ReadableDuration::millis(500).0.checked_sub(event_time.saturating_elapsed());
         let timeout = self.timer.delay(interval.unwrap_or_default());
-        let _ = block_on(timeout.compat());
 
-        let task = async move {
-            if let Err(err) = self.send_resolved_ts() {
-                error!("send resolved ts error"; "err" => ?err);
-            }
-        };
+        let _ = block_on(async { timeout.compat().await });
 
+        if let Ok(ts) = self.update_stores() {
+            self.last_update_time = ts;
+            info!("merge engine updated"; "last_update_time" => ts.into_inner());
+        } else {
+            warn!("failed to update merge engine");
+        }
 
-        //         if let Ok(ts) = self.ctx.pd.get_min_tso() {
-        //             self.last_update_time = ts;
-        //         } else {
-        //             warn!("failed to get min tso from pd";);
-        //         }
+        self.merged_engine.sync_merged(&mut self.apply_ctx)?;
+        self.apply_ctx.flush_observer();
 
-        // self.merged_engine.sync_merged(&mut self.apply_ctx)?;
-        // self.apply_ctx.flush_observer();
-
-        self.tso_runtime.spawn(task);
-    }
-
-    async fn update_merged_engine_loop(&mut self) {
-        info!("start update merge engine each 500 milliseconds");
-        self.tso_runtime.spawn(
-            async move {
-                let interval = ReadableDuration::millis(500).0;
-                loop {
-                    let start = Instant::now();
-
-                    if let Err(e) = self.update_stores() {
-                        warn!("failed to update stores"; "error" => ?e);
-                    } else {
-                        info!("merge engine updated")
-                    }
-
-                    let elapsed = start.saturating_elapsed();
-                    tokio::time::sleep(interval.saturating_sub(elapsed)).await;
-                }
-            }
-        );
+        // event update merged engine failed, still try to send resolved-ts
+        self.scheduler().schedule(CdcMsg::ResolvedTs {
+            resolved_ts: self.last_update_time
+        });
+        Ok(())
     }
 
     async fn report_regions_loop(
@@ -740,18 +722,22 @@ impl ReplicationWorker {
         }
     }
 
-    fn update_stores(&mut self) -> Result<()> {
+    fn update_stores(&mut self) -> Result<TimeStamp> {
         let _enter = self.ctx.fs.get_runtime().enter();
         let stores = native_br::common::get_all_stores_except_tiflash(self.ctx.pd.as_ref())?;
-
+        let ts = self.ctx.pd.get_min_tso()?;
+        let mut errors = vec![];
         for store in stores {
             let store_id = store.id;
             if let Err(err) = self.update_store_wal(store) {
                 warn!("failed to update store {}, err {:?}", store_id, err);
-                return Err(err);
+                errors.push(err);
             }
         }
-        Ok(())
+        if errors.len() <= 1 {
+            return Ok(ts);
+        }
+        Err(errors.pop().unwrap())
     }
 
     fn update_store_wal(&mut self, store: metapb::Store) -> Result<()> {
