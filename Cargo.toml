@@ -364,7 +364,6 @@ pd_client = { path = "components/pd_client" }
 profiler = { path = "components/profiler" }
 raft_log_engine = { path = "components/raft_log_engine" }
 raftstore = { path = "components/raftstore", default-features = false }
-raftstore_v2 = { path = "components/raftstore-v2", default-features = false }
 recovery = { path = "components/recovery" }
 replication_worker = { path = "components/replication_worker" }
 resolved_ts = { path = "components/resolved_ts" }
@@ -375,7 +374,6 @@ rfstore = { path = "components/rfstore" }
 schema = { path = "components/schema" }
 security = { path = "components/security" }
 server = { path = "components/server" }
-snap_recovery = { path = "components/snap_recovery" }
 sst_importer = { path = "components/sst_importer" }
 test_backup = { path = "components/test_backup" }
 test_coprocessor = { path = "components/test_coprocessor", default-features = false }
