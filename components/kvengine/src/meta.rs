@@ -993,14 +993,7 @@ impl ShardMeta {
         if comp.target_level == 2 {
             self.columnar_l2_snap_version = comp.snap_version;
         }
-        let is_manual_major_compaction = comp.get_is_manual_major_compaction();
-        if is_manual_major_compaction {
-            self.files
-                .retain(|_, fm| fm.file_type != FileType::Columnar);
-            self.unconverted_l0s.clear();
-            self.columnar_table_ids.clear();
-            self.vector_indexes.clear();
-        }
+
         let col_change = comp.get_columnar_change();
         for col_create in col_change.get_columnar_creates() {
             self.files.insert(
@@ -1045,7 +1038,7 @@ impl ShardMeta {
                 self.unconverted_l0s.clear();
             }
         }
-        if is_manual_major_compaction {
+        if comp.get_is_manual_major_compaction() {
             self.del_property(MANUAL_MAJOR_COMPACTION);
         }
     }
