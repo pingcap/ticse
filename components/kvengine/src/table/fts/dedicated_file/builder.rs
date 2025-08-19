@@ -10,7 +10,7 @@ use kvenginepb::fts;
 use protobuf::Message;
 use xorf::BinaryFuse8;
 
-use super::{calculate_checksum, Footer, HandleData, FOOTER_SIZE, HANDLE_BLOCK_TARGET_SIZE};
+use super::{calculate_checksum, DedicatedFileFooter, HandleData, FOOTER_SIZE, HANDLE_BLOCK_TARGET_SIZE};
 
 pub struct DedicatedFileBuilder<W: Write> {
     writer: W,
@@ -189,7 +189,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
 
         let handle_index_bytes = self.handle_index.write_to_bytes()?;
 
-        let mut footer = Footer {
+        let mut footer = DedicatedFileFooter {
             format_version: 1,
             checksum_type: 1, // Crc32
             data_block_offset: 0,

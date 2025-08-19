@@ -18,7 +18,7 @@ pub const FOOTER_SIZE: usize = 52;
 pub const HANDLE_BLOCK_TARGET_SIZE: usize = 1024 * 1024;
 
 #[derive(Debug, PartialEq, Clone)]
-pub struct Footer {
+pub struct DedicatedFileFooter {
     pub format_version: u8,
     pub checksum_type: u8,
     pub data_block_offset: u64,
@@ -27,7 +27,7 @@ pub struct Footer {
     pub property_block_offset: u64,
 }
 
-impl Footer {
+impl DedicatedFileFooter {
     pub fn encode(&self, buf: &mut [u8]) -> Result<()> {
         if buf.len() < FOOTER_SIZE {
             bail!(
@@ -90,7 +90,7 @@ pub struct HandleData {
 
 pub struct DedicatedFileReader {
     file: Arc<dyn File>,
-    footer: Footer,
+    footer: DedicatedFileFooter,
     pk_filter_cache: OnceCell<Option<BinaryFuse8>>,
     handle_index_cache: OnceCell<fts::DedicatedFileHandleIndexBlock>,
     properties_cache: OnceCell<fts::DedicatedFilePropertyBlock>,
@@ -115,7 +115,7 @@ impl DedicatedFileReader {
                 (&footer_buf[8..12]).get_u32_le()
             );
         }
-        let footer = Footer::decode(&footer_buf)?;
+        let footer = DedicatedFileFooter::decode(&footer_buf)?;
         let meta_end = footer_offset;
         let meta_start = footer.pk_filter_block_offset;
         if meta_end < meta_start {
@@ -143,7 +143,7 @@ impl DedicatedFileReader {
         })
     }
 
-    pub fn footer(&self) -> &Footer {
+    pub fn footer(&self) -> &DedicatedFileFooter {
         &self.footer
     }
 
