@@ -2,7 +2,6 @@
 
 use std::{cell::RefCell, marker::PhantomData};
 
-use ::tracker::{get_tls_tracker_token, with_tls_tracker};
 use engine_traits::{PerfContext, PerfContextExt, PerfContextKind};
 use kvproto::{kvrpcpb, kvrpcpb::ScanDetailV2};
 use pd_client::BucketMeta;
@@ -10,6 +9,7 @@ use protobuf::Message;
 use tikv_kv::Engine;
 use tikv_util::time::{self, Duration, Instant};
 use tipb::ResourceGroupTag;
+use ::tracker::{get_tls_tracker_token, with_tls_tracker};
 use txn_types::Key;
 
 use super::metrics::*;
@@ -80,6 +80,8 @@ pub struct Tracker<E: Engine> {
     // Request info, used to print slow log.
     pub req_ctx: ReqContext,
 
+    req_tag: ReqTag,
+
     _phantom: PhantomData<fn() -> E>,
 }
 
@@ -87,7 +89,7 @@ impl<E: Engine> Tracker<E> {
     /// Initialize the tracker. Normally it is called outside future pool's
     /// factory context, because the future pool might be full and we need
     /// to wait it. This kind of wait time has to be recorded.
-    pub fn new(req_ctx: ReqContext, slow_log_threshold: Duration) -> Self {
+    pub fn new(req_ctx: ReqContext, req_tag: ReqTag, slow_log_threshold: Duration) -> Self {
         let now = Instant::now();
         Tracker {
             request_begin_at: now,
@@ -106,6 +108,7 @@ impl<E: Engine> Tracker<E> {
             scan_process_time_ms: 0,
             slow_log_threshold,
             req_ctx,
+            req_tag,
             buckets: None,
             _phantom: PhantomData,
         }
@@ -290,7 +293,7 @@ impl<E: Engine> Tracker<E> {
                     "total_suspend_time" => ?self.total_suspend_time,
                     "txn_start_ts" => self.req_ctx.txn_start_ts,
                     "table_id" => some_table_id,
-                    "tag" => self.req_ctx.tag.get_str(),
+                    "tag" => self.req_tag.get_str(),
                     "scan.is_desc" => self.req_ctx.is_desc_scan,
                     "scan.processed" => total_storage_stats.write.processed_keys,
                     "scan.processed_size" => total_storage_stats.processed_size,
@@ -310,48 +313,48 @@ impl<E: Engine> Tracker<E> {
 
         // req time
         COPR_REQ_HISTOGRAM_STATIC
-            .get(self.req_ctx.tag)
+            .get(self.req_tag)
             .observe(time::duration_to_sec(self.req_lifetime));
 
         // wait time
         COPR_REQ_WAIT_TIME_STATIC
-            .get(self.req_ctx.tag)
+            .get(self.req_tag)
             .all
             .observe(time::duration_to_sec(self.wait_time));
 
         // schedule wait time
         COPR_REQ_WAIT_TIME_STATIC
-            .get(self.req_ctx.tag)
+            .get(self.req_tag)
             .schedule
             .observe(time::duration_to_sec(self.schedule_wait_time));
 
         // snapshot wait time
         COPR_REQ_WAIT_TIME_STATIC
-            .get(self.req_ctx.tag)
+            .get(self.req_tag)
             .snapshot
             .observe(time::duration_to_sec(self.snapshot_wait_time));
 
         // handler build time
         COPR_REQ_HANDLER_BUILD_TIME_STATIC
-            .get(self.req_ctx.tag)
+            .get(self.req_tag)
             .observe(time::duration_to_sec(self.handler_build_time));
 
         // handle time
         COPR_REQ_HANDLE_TIME_STATIC
-            .get(self.req_ctx.tag)
+            .get(self.req_tag)
             .observe(time::duration_to_sec(self.total_process_time));
 
         // scan keys
         COPR_SCAN_KEYS_STATIC
-            .get(self.req_ctx.tag)
+            .get(self.req_tag)
             .total
             .observe(total_storage_stats.write.total_op_count() as f64);
         COPR_SCAN_KEYS_STATIC
-            .get(self.req_ctx.tag)
+            .get(self.req_tag)
             .processed_keys
             .observe(total_storage_stats.write.processed_keys as f64);
 
-        tls_collect_scan_details(self.req_ctx.tag, &total_storage_stats);
+        tls_collect_scan_details(self.req_tag, &total_storage_stats);
 
         let peer = self.req_ctx.context.get_peer();
         let region_id = self.req_ctx.context.get_region_id();
@@ -394,7 +397,7 @@ impl<E: Engine> Tracker<E> {
             static CHECKSUM_INDEX: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
             static TEST: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
         }
-        let tls_cell = match self.req_ctx.tag {
+        let tls_cell = match self.req_tag {
             ReqTag::select => &SELECT,
             ReqTag::index => &INDEX,
             ReqTag::analyze_table => &ANALYZE_TABLE,
@@ -409,7 +412,7 @@ impl<E: Engine> Tracker<E> {
             let perf_context = c.get_or_insert_with(|| {
                 Box::new(E::Local::get_perf_context(
                     PerfLevel::Uninitialized,
-                    PerfContextKind::Coprocessor(self.req_ctx.tag.get_str()),
+                    PerfContextKind::Coprocessor(self.req_tag.get_str()),
                 )) as Box<dyn PerfContext>
             });
             f(perf_context)
@@ -454,7 +457,7 @@ mod tests {
     use pd_client::BucketMeta;
     use tikv_kv::RocksEngine;
 
-    use super::{PerfLevel, ReqContext, ReqTag, TimeStamp, Tracker, TLS_COP_METRICS};
+    use super::{PerfLevel, ReqContext, TimeStamp, Tracker, TLS_COP_METRICS};
     use crate::storage::Statistics;
 
     #[test]
@@ -463,7 +466,6 @@ mod tests {
         context.set_region_id(1);
 
         let mut req_ctx = ReqContext::new(
-            ReqTag::test,
             context,
             vec![],
             Duration::from_secs(0),

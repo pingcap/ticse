@@ -48,10 +48,14 @@ use kvenginepb::TxnFileRef;
 use kvproto::{
     errorpb::Error as ErrorHeader,
     kvrpcpb::{Context, DiskFullOpt, ExtraOp as TxnExtraOp, KeyRange},
+    metapb::{Peer, RegionEpoch},
     raft_cmdpb,
 };
 use pd_client::BucketMeta;
-use raftstore::store::{PessimisticLockPair, TxnExt};
+use raftstore::{
+    store::{PessimisticLockPair, TxnExt},
+    SeekRegionCallback,
+};
 use thiserror::Error;
 use tikv_util::{deadline::Deadline, escape, time::ThreadReadId, timer::GLOBAL_TIMER_HANDLE};
 use tracker::with_tls_tracker;
@@ -312,6 +316,14 @@ impl WriteEvent {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct SecondaryRegionOverride {
+    pub region_id: u64,
+    pub region_epoch: RegionEpoch,
+    pub peer: Peer,
+    pub check_term: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SnapContext<'a> {
     pub pb_ctx: &'a Context,
@@ -324,6 +336,15 @@ pub struct SnapContext<'a> {
     pub key_ranges: Vec<KeyRange>,
     // Marks that this read is a FlashbackToVersionReadPhase.
     pub for_flashback: bool,
+    // secondary_region_override overrides some context fields in the `pb_ctx` for the secondary
+    // regions.
+    // The "secondary region" means the regions that are not the source region
+    // in a request.
+    // For example, if a cop-task contains a `IndexLookUp` executor which needs to
+    // access look up the primary rows,
+    // it will set this field to get the secondary region snapshot
+    // in lookup phase.
+    pub secondary_region_override: Option<SecondaryRegionOverride>,
 }
 
 /// Engine defines the common behaviour for a storage engine type.
@@ -463,6 +484,12 @@ pub trait Engine: Send + Clone + 'static {
 
     fn get_kvengine(&self) -> Option<kvengine::Engine> {
         None
+    }
+    /// seek the regions from the specified key
+    /// The argument `from` should be the comparable format, you should use
+    /// `Key::from_raw` encode the raw key.
+    fn seek_region(&self, _from: &[u8], _callback: SeekRegionCallback) -> Result<()> {
+        Err(box_err!("not supported"))
     }
 }
 
