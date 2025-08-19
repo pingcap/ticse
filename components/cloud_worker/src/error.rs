@@ -28,6 +28,12 @@ pub enum Error {
     NotFound(String),
     #[error("resource {0} already exists")]
     Existed(String),
+    #[error("state trans {from:?} => {to:?} isn't avaliable in resource {resource:?}")]
+    InvalidStateTrans {
+        resource: String,
+        from: String,
+        to: String,
+    },
     #[error("datetime parse error {0}")]
     DateTimeParseError(#[from] chrono::ParseError),
     #[error("ReachLimit {0}")]

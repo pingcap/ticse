@@ -1243,8 +1243,9 @@ pub mod v1x {
     use native_br::{
         backup::IncrementalBackupFile,
         packing::{
-            maybe_block_in_place, MigratePackEnv, PackBackupStep, PackConfig, PackContext,
-            ReportPackBackupStepTrait, ReportUnpackStepTrait, UnpackRun, UnpackStep,
+            maybe_block_in_place, CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep,
+            PackConfig, PackContext, ReportCopyStepTrait, ReportPackBackupStepTrait,
+            ReportUnpackStepTrait, UnpackRun, UnpackStep,
         },
         restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
     };
@@ -1298,6 +1299,12 @@ pub mod v1x {
                 Error::Existed(msg) => Self::error_response(
                     StatusCode::CONFLICT,
                     format!("resource already existed: {}", msg),
+                ),
+                Error::InvalidStateTrans { resource, from, to } => Self::error_response(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "state trans {from:?} => {to:?} isn't avaliable in resource {resource:?}"
+                    ),
                 ),
                 Error::ReachConcurrencyLimit(limit) => Self::error_response(
                     StatusCode::TOO_MANY_REQUESTS,
@@ -1509,6 +1516,19 @@ pub mod v1x {
             }
         }
 
+        fn running_info(&mut self, new_status: String, info: impl Serialize) {
+            if let TaskState::Done { .. } | TaskState::Error { .. } = self {
+                warn!("invalid state transform: Done | Error -> Running");
+                return;
+            }
+
+            *self = Self::Running {
+                last_update_time: Utc::now(),
+                status: new_status,
+                info: serde_json::to_value(info).unwrap_or_default(),
+            };
+        }
+
         fn error(&mut self, err: &Error) {
             if let TaskState::Error { .. } | TaskState::Done { .. } = self {
                 warn!("invalid state transform: Error | Done -> Error"; "err" => %err);
@@ -1535,6 +1555,7 @@ pub mod v1x {
     pub enum TaskRequest {
         PackBackup(CreatePackBackupRequest),
         RestorePacked(CreateRestorePackedBackupRequest),
+        CopyPacked(CreateCopyBackupRequest),
     }
 
     impl TaskRequest {
@@ -1542,6 +1563,7 @@ pub mod v1x {
             match self {
                 TaskRequest::PackBackup(r) => r.id,
                 TaskRequest::RestorePacked(r) => r.id,
+                TaskRequest::CopyPacked(r) => r.id,
             }
         }
 
@@ -1549,7 +1571,35 @@ pub mod v1x {
             match self {
                 TaskRequest::PackBackup(req) => Self::run_create_pack_backup(br_mgr, req).await,
                 TaskRequest::RestorePacked(req) => Self::run_restore_packed(br_mgr, req).await,
+                TaskRequest::CopyPacked(req) => Self::run_copy_packed(br_mgr, req).await,
             }
+        }
+
+        async fn run_copy_packed(br: Arc<NativeBrManager>, req: CreateCopyBackupRequest) {
+            let mut cfg = br.config.rl().clone();
+            let br_cx = &br.context;
+            let s3fs = if req.s3_override.enabled() {
+                req.s3_override.apply(&mut cfg.dfs);
+                Arc::new(S3Fs::new_from_config(cfg.dfs.clone()))
+            } else {
+                br.context.s3fs.clone()
+            };
+
+            let exec = async {
+                let reporter = Arc::new(ApiV1xReporter {
+                    cx: br_cx.clone(),
+                    id: req.id,
+                }) as Arc<dyn ReportCopyStepTrait>;
+                reporter.report_step(CopyStep::FetchMeta);
+                let mig_env = MigratePackEnv::load_exotic(s3fs, &req.exotic_backup).await?;
+                let mut copy_run = CopyPackedRun::new(mig_env, &req.copy_to, reporter.clone());
+                let res = copy_run.execute().await?;
+                // To drop the s3fs with its internal runtime...
+                tokio::task::spawn_blocking(move || drop(copy_run));
+                Result::Ok(res)
+            };
+
+            br_cx.finish_task(req.id, exec.await)
         }
 
         async fn run_restore_packed(
@@ -1732,6 +1782,21 @@ pub mod v1x {
         point_in_time: Option<DateTime<Utc>>,
     }
 
+    #[derive(Serialize, Deserialize, Clone, Debug)]
+    pub struct CreateCopyBackupRequest {
+        #[serde(with = "serde_with::rust::display_fromstr")]
+        id: u64,
+        /// Override the target (defaultly current DFS configuration of
+        /// `tikv-api`)
+        #[serde(flatten)]
+        s3_override: S3Override,
+        /// The exotic backup path.
+        /// It should be <bucket>/<meta_object_key>.
+        exotic_backup: String,
+        /// Copy the backup to the specified prefix.
+        copy_to: String,
+    }
+
     #[derive(Serialize, Debug, Deserialize)]
     pub struct PackedBackupView {
         pub cluster_id: u64,
@@ -1781,6 +1846,10 @@ pub mod v1x {
             if let Some(ref prefix) = self.prefix {
                 cfg.prefix = prefix.clone();
             }
+        }
+
+        fn enabled(&self) -> bool {
+            self.bucket.is_some() || self.prefix.is_some()
         }
     }
 
@@ -1848,11 +1917,18 @@ pub mod v1x {
 
         fn delete_task_for_api(&self, id: u64) -> Result<Task> {
             let mut tasks = self.v1x_tasks.wl();
-            let Some(task) = tasks.remove(&id) else {
+            let Some(task) = tasks.get(&id) else {
                 return Err(NotFound(format!("task(id={id})")));
             };
+            if !matches!(task.state, TaskState::Done { .. } | TaskState::Error { .. }) {
+                return Err(Error::InvalidStateTrans {
+                    resource: "v1x::task".to_owned(),
+                    from: task.state.state_string(),
+                    to: "Absent".to_owned(),
+                });
+            }
 
-            Ok(task)
+            Ok(tasks.remove(&id).unwrap())
         }
 
         fn finish_task(&self, task_id: u64, result: Result<impl Serialize>) {
@@ -1898,6 +1974,14 @@ pub mod v1x {
         fn report_step(&self, step: UnpackStep) {
             self.cx.with_task(self.id, |task| {
                 task.with_mut_state(|s| s.running(format!("{step:?}")))
+            })
+        }
+    }
+
+    impl ReportCopyStepTrait for ApiV1xReporter {
+        fn report_step(&self, step: native_br::packing::CopyStep) {
+            self.cx.with_task(self.id, |task| {
+                task.with_mut_state(|s| s.running_info(step.stage_name().to_owned(), step))
             })
         }
     }
@@ -1949,6 +2033,16 @@ pub mod v1x {
         };
 
         let (res, tag) = match borrowed_path.as_slice() {
+            [.., "task", "copy_backup", id] => match method {
+                Method::PUT => {
+                    ctx.request_params.insert("id".to_string(), id.to_string());
+                    let res = handle_copy_pack(ctx)
+                        .await
+                        .json_with_status(StatusCode::CREATED);
+                    (res, "create_copy_backup")
+                }
+                _ => method_not_allowed(&ctx),
+            },
             [.., "task", "pack_backup", id] => match method {
                 Method::PUT => {
                     ctx.request_params.insert("id".to_string(), id.to_string());
@@ -2056,6 +2150,13 @@ pub mod v1x {
         let r: TaskRef = ctx.query_params()?;
         let task = ctx.br.context.delete_task_for_api(r.id)?;
         Ok(task)
+    }
+
+    async fn handle_copy_pack(ctx: HttpRequestContext) -> HttpResult<Task> {
+        let req: CreateCopyBackupRequest = ctx.query_params()?;
+        ctx.br
+            .spawn_task(TaskRequest::CopyPacked(req.clone()))
+            .map_err(HttpError::from)
     }
 
     async fn handle_create_pack(ctx: HttpRequestContext) -> HttpResult<Task> {
@@ -2301,12 +2402,36 @@ pub mod test_utils {
             backup_name: &str,
             keyspace_name: &str,
         ) -> HttpResult<super::v1x::Task> {
-            let query = url::form_urlencoded::Serializer::new(String::new())
-                .extend_pairs([
-                    ("backup_name", backup_name.to_string()),
-                    ("keyspace", keyspace_name.to_string()),
-                ])
-                .finish();
+            // Backward compatible: call the variant with no S3 override.
+            self.pack_backup_with_override(
+                id,
+                backup_name,
+                keyspace_name,
+                super::v1x::S3Override {
+                    bucket: None,
+                    prefix: None,
+                },
+            )
+            .await
+        }
+
+        pub async fn pack_backup_with_override(
+            &self,
+            id: u64,
+            backup_name: &str,
+            keyspace_name: &str,
+            s3_override: super::v1x::S3Override,
+        ) -> HttpResult<super::v1x::Task> {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            ser.append_pair("backup_name", backup_name);
+            ser.append_pair("keyspace", keyspace_name);
+            if let Some(bucket) = s3_override.bucket.as_deref() {
+                ser.append_pair("use_s3_bucket", bucket);
+            }
+            if let Some(prefix) = s3_override.prefix.as_deref() {
+                ser.append_pair("use_prefix", prefix);
+            }
+            let query = ser.finish();
             Ok(box_try!(
                 self.inner
                     .put(
@@ -2323,17 +2448,61 @@ pub mod test_utils {
             exotic_path: &str,
             keyspace_name: &str,
         ) -> HttpResult<super::v1x::Task> {
-            let query = url::form_urlencoded::Serializer::new(String::new())
-                .extend_pairs([
-                    ("cluster_id", self.cluster_id.to_string()),
-                    ("exotic_backup", exotic_path.to_string()),
-                    ("keyspace", keyspace_name.to_string()),
-                ])
-                .finish();
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            ser.append_pair("cluster_id", &self.cluster_id.to_string());
+            ser.append_pair("exotic_backup", exotic_path);
+            ser.append_pair("keyspace", keyspace_name);
+            let query = ser.finish();
             Ok(box_try!(
                 self.inner
                     .put(
                         format!("api/v1/x/task/restore_packed/{id}?{query}"),
+                        &DummyRequest {}
+                    )
+                    .await
+            ))
+        }
+
+        pub async fn copy_packed_backup(
+            &self,
+            id: u64,
+            exotic_path: &str,
+            copy_to: &str,
+        ) -> HttpResult<super::v1x::Task> {
+            // Backward compatible: call the variant with no S3 override.
+            self.copy_packed_backup_with_override(
+                id,
+                exotic_path,
+                copy_to,
+                super::v1x::S3Override {
+                    bucket: None,
+                    prefix: None,
+                },
+            )
+            .await
+        }
+
+        pub async fn copy_packed_backup_with_override(
+            &self,
+            id: u64,
+            exotic_path: &str,
+            copy_to: &str,
+            s3_override: super::v1x::S3Override,
+        ) -> HttpResult<super::v1x::Task> {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            ser.append_pair("exotic_backup", exotic_path);
+            ser.append_pair("copy_to", copy_to);
+            if let Some(bucket) = s3_override.bucket.as_deref() {
+                ser.append_pair("use_s3_bucket", bucket);
+            }
+            if let Some(prefix) = s3_override.prefix.as_deref() {
+                ser.append_pair("use_prefix", prefix);
+            }
+            let query = ser.finish();
+            Ok(box_try!(
+                self.inner
+                    .put(
+                        format!("api/v1/x/task/copy_backup/{id}?{query}"),
                         &DummyRequest {}
                     )
                     .await
