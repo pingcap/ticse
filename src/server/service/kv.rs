@@ -1286,9 +1286,6 @@ fn set_time_detail(
     time_detail_v2.set_kv_read_wall_time_ns(duration_ns);
     time_detail_v2.set_wait_wall_time_ns(stats.wait_wall_time_ns);
     time_detail_v2.set_process_wall_time_ns(stats.process_wall_time_ns);
-    // currently, the schedule suspend_wall_time is always 0 for get and
-    // batch_get. TODO: once we support aync-io, we may also count the
-    // schedule suspend duration here.
 }
 
 fn future_scan<E: Engine, L: LockManager, F: KvFormat>(
