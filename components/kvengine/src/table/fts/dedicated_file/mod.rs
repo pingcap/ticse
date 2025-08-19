@@ -1,14 +1,17 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 pub mod builder;
-use anyhow::{bail, Result};
+use std::sync::Arc;
+
+use anyhow::{anyhow, bail, Result};
 pub use builder::*;
-use bytes::{Buf, BufMut};
+use bytes::{Buf, BufMut, Bytes};
 use crc32fast::Hasher;
-// Depends on fastbloom 0.14.0+ and bincode
-use fastbloom::BloomFilter;
 use kvenginepb::fts;
 use once_cell::sync::OnceCell;
+use xorf::{BinaryFuse8, Filter};
+
+use crate::{table, table::file::File};
 
 pub const DEDICATED_FILE_MAGIC: u32 = 0xFDED1CA7;
 pub const FOOTER_SIZE: usize = 52;
@@ -37,13 +40,13 @@ impl Footer {
         writer.put_u8(self.format_version);
         writer.put_u8(self.checksum_type);
         writer.put(&[0u8; 6][..]);
-        writer.put_u32(0);
-        writer.put_u32(0);
-        writer.put_u64(self.data_block_offset);
-        writer.put_u64(self.pk_filter_block_offset);
-        writer.put_u64(self.handle_index_block_offset);
-        writer.put_u64(self.property_block_offset);
-        writer.put_u32(DEDICATED_FILE_MAGIC);
+        writer.put_u32_le(0);
+        writer.put_u32_le(0);
+        writer.put_u64_le(self.data_block_offset);
+        writer.put_u64_le(self.pk_filter_block_offset);
+        writer.put_u64_le(self.handle_index_block_offset);
+        writer.put_u64_le(self.property_block_offset);
+        writer.put_u32_le(DEDICATED_FILE_MAGIC);
         Ok(())
     }
     pub fn decode(buf: &[u8]) -> Result<Self> {
@@ -60,15 +63,15 @@ impl Footer {
             checksum_type: reader.get_u8(),
             data_block_offset: {
                 reader.advance(6);
-                let _ = reader.get_u32();
-                let _ = reader.get_u32();
-                reader.get_u64()
+                let _ = reader.get_u32_le();
+                let _ = reader.get_u32_le();
+                reader.get_u64_le()
             },
-            pk_filter_block_offset: reader.get_u64(),
-            handle_index_block_offset: reader.get_u64(),
-            property_block_offset: reader.get_u64(),
+            pk_filter_block_offset: reader.get_u64_le(),
+            handle_index_block_offset: reader.get_u64_le(),
+            property_block_offset: reader.get_u64_le(),
         };
-        if reader.get_u32() != DEDICATED_FILE_MAGIC {
+        if reader.get_u32_le() != DEDICATED_FILE_MAGIC {
             bail!(
                 "Invalid magic number. Expected: {:#X}, found: {:#X}",
                 DEDICATED_FILE_MAGIC,
@@ -85,53 +88,58 @@ pub struct HandleData {
     pub delete_marks: Vec<u8>,
 }
 
-pub struct DedicatedFileReader<'a> {
-    buffer: &'a [u8],
+pub struct DedicatedFileReader {
+    file: Arc<dyn File>,
     footer: Footer,
-    pk_filter_cache: OnceCell<BloomFilter>,
+    pk_filter_cache: OnceCell<Option<BinaryFuse8>>,
+    handle_index_cache: OnceCell<fts::DedicatedFileHandleIndexBlock>,
+    properties_cache: OnceCell<fts::DedicatedFilePropertyBlock>,
 }
 
-impl<'a> DedicatedFileReader<'a> {
-    pub fn new(buffer: &'a [u8]) -> Result<Self> {
-        if buffer.len() < FOOTER_SIZE {
+impl DedicatedFileReader {
+    pub fn new(file: Arc<dyn File>) -> Result<Self> {
+        if file.size() < FOOTER_SIZE as u64 {
             bail!(
-                "Buffer is too small. Minimum size: {}, actual size: {}",
+                "File is too small. Minimum size: {}, actual size: {}",
                 FOOTER_SIZE,
-                buffer.len()
+                file.size()
             );
         }
-        let footer_offset = buffer.len() - FOOTER_SIZE;
-        let footer_buf = &buffer[footer_offset..];
+        let footer_offset = file.size() - FOOTER_SIZE as u64;
+        let footer_buf = file.read(footer_offset, FOOTER_SIZE)?;
         let expected_footer_checksum = calculate_checksum(&footer_buf[..8]);
-        if (&footer_buf[8..12]).get_u32() != expected_footer_checksum {
+        if (&footer_buf[8..12]).get_u32_le() != expected_footer_checksum {
             bail!(
                 "Footer checksum mismatch. Expected: {}, found: {}",
                 expected_footer_checksum,
-                (&footer_buf[8..12]).get_u32()
+                (&footer_buf[8..12]).get_u32_le()
             );
         }
-        let footer = Footer::decode(footer_buf)?;
+        let footer = Footer::decode(&footer_buf)?;
         let meta_end = footer_offset;
-        let meta_start = footer.pk_filter_block_offset as usize;
+        let meta_start = footer.pk_filter_block_offset;
         if meta_end < meta_start {
             bail!(
-                "Buffer is too small. Minimum size: {}, actual size: {}",
+                "File is too small. Minimum size: {}, actual size: {}",
                 meta_start,
                 meta_end
             );
         }
-        let expected_meta_checksum = calculate_checksum(&buffer[meta_start..meta_end]);
-        if (&footer_buf[12..16]).get_u32() != expected_meta_checksum {
+        let meta_buf = file.read(meta_start, (meta_end - meta_start) as usize)?;
+        let expected_meta_checksum = calculate_checksum(&meta_buf);
+        if (&footer_buf[12..16]).get_u32_le() != expected_meta_checksum {
             bail!(
                 "Metadata checksum mismatch. Expected: {}, found: {}",
                 expected_meta_checksum,
-                (&footer_buf[12..16]).get_u32()
+                (&footer_buf[12..16]).get_u32_le()
             );
         }
         Ok(Self {
-            buffer,
+            file,
             footer,
             pk_filter_cache: OnceCell::new(),
+            handle_index_cache: OnceCell::new(),
+            properties_cache: OnceCell::new(),
         })
     }
 
@@ -139,35 +147,48 @@ impl<'a> DedicatedFileReader<'a> {
         &self.footer
     }
 
-    pub fn properties(&self) -> Result<fts::PropertyBlock> {
-        Ok(protobuf::parse_from_bytes::<fts::PropertyBlock>(
-            &self.buffer
-                [self.footer.property_block_offset as usize..self.buffer.len() - FOOTER_SIZE],
-        )?)
+    pub fn properties(&self) -> Result<&fts::DedicatedFilePropertyBlock> {
+        self.properties_cache.get_or_try_init(|| {
+            let offset = self.footer.property_block_offset as u64;
+            let len = self.file.size() - offset - (FOOTER_SIZE as u64);
+            let data = self.file.read(offset, len as usize)?;
+            Ok(protobuf::parse_from_bytes::<fts::DedicatedFilePropertyBlock>(&data)?)
+        })
     }
 
-    pub fn handle_index(&self) -> Result<fts::HandleIndexBlock> {
-        Ok(protobuf::parse_from_bytes::<fts::HandleIndexBlock>(
-            &self.buffer[self.footer.handle_index_block_offset as usize
-                ..self.footer.property_block_offset as usize],
-        )?)
+    pub fn handle_index(&self) -> Result<&fts::DedicatedFileHandleIndexBlock> {
+        self.handle_index_cache.get_or_try_init(|| {
+            let offset = self.footer.handle_index_block_offset as u64;
+            let len = self.footer.property_block_offset as u64 - offset;
+            let data = self.file.read(offset, len as usize)?;
+            Ok(protobuf::parse_from_bytes::<
+                fts::DedicatedFileHandleIndexBlock,
+            >(&data)?)
+        })
     }
 
-    fn pk_filter_bytes(&self) -> &'a [u8] {
-        &self.buffer[self.footer.pk_filter_block_offset as usize
-            ..self.footer.handle_index_block_offset as usize]
+    fn pk_filter_bytes(&self) -> table::Result<Bytes> {
+        let offset = self.footer.pk_filter_block_offset as u64;
+        let len = self.footer.handle_index_block_offset as u64 - offset;
+        self.file.read(offset, len as usize)
     }
 
     pub fn check_pk_filter(&self, key: &[u8]) -> Result<bool> {
         let filter = self.pk_filter_cache.get_or_try_init(|| {
-            let bytes = self.pk_filter_bytes();
+            let bytes = self.pk_filter_bytes()?;
             if bytes.is_empty() {
-                return Ok(BloomFilter::with_num_bits(8).expected_items(0));
+                return Ok(None);
             }
-            // Use bincode for deserialization
-            bincode::deserialize(bytes).map_err(|e| e)
+            BinaryFuse8::try_from_bytes(&bytes)
+                .map_err(|e| anyhow!("Bad PK filter: {}", e))
+                .map(Some)
         })?;
-        Ok(filter.contains(key))
+        if let Some(filter) = filter {
+            let hash = farmhash::fingerprint64(key);
+            Ok(filter.contains(&hash))
+        } else {
+            Ok(false)
+        }
     }
 
     pub fn contains_handle(&self, key: &[u8]) -> Result<bool> {
@@ -189,10 +210,16 @@ impl<'a> DedicatedFileReader<'a> {
         if block_idx + 1 >= offsets.len() {
             bail!("Handle index is malformed");
         }
-        let mut block_data =
-            &self.buffer[offsets[block_idx] as usize..offsets[block_idx + 1] as usize];
+
+        let block_start = offsets[block_idx];
+        let block_end = offsets[block_idx + 1];
+        let block_data_bytes = self
+            .file
+            .read(block_start, (block_end - block_start) as usize)?;
+        let mut block_data = block_data_bytes.as_ref();
+
         while block_data.has_remaining() && block_data.remaining() > 8 {
-            let key_len = block_data.get_u32() as usize;
+            let key_len = block_data.get_u32_le() as usize;
             if block_data.remaining() < key_len {
                 break;
             }
@@ -201,9 +228,9 @@ impl<'a> DedicatedFileReader<'a> {
             if current_key == key {
                 return Ok(true);
             }
-            let versions_len = block_data.get_u32() as usize;
+            let versions_len = block_data.get_u32_le() as usize;
             block_data.advance(versions_len * 8);
-            let deletes_len = block_data.get_u32() as usize;
+            let deletes_len = block_data.get_u32_le() as usize;
             block_data.advance(deletes_len);
             if block_data.remaining() == 0 {
                 break;
@@ -221,6 +248,7 @@ fn calculate_checksum(data: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
+
     use std::convert::TryInto;
 
     use super::*;
@@ -241,37 +269,58 @@ mod tests {
 
     #[test]
     fn test_roundtrip_happy_path() {
-        let mut builder = DedicatedFileBuilder::new(b"lp_1".to_vec(), false, 0.01);
-        builder.add_handle(make_common_handle_key(1), make_handle_data(1));
-        builder.add_handle(make_common_handle_key(10), make_handle_data(10));
-        builder.add_handle(make_common_handle_key(5), make_handle_data(5));
-        builder.set_index_data(b"tantivy_index_goes_here".to_vec());
-        let buffer = builder.build().unwrap();
-        let reader = DedicatedFileReader::new(&buffer).unwrap();
+        let mut buffer = Vec::new();
+        let mut builder = DedicatedFileBuilder::new(&mut buffer, b"lp_1".to_vec(), false);
+        builder
+            .write_index_data(b"tantivy_index_goes_here")
+            .unwrap();
+        builder
+            .add_handle(&make_common_handle_key(1), &make_handle_data(1))
+            .unwrap();
+        builder
+            .add_handle(&make_common_handle_key(10), &make_handle_data(10))
+            .unwrap();
+        builder
+            .add_handle(&make_common_handle_key(5), &make_handle_data(5))
+            .unwrap_err(); // Order check
+        builder
+            .add_handle(&make_common_handle_key(15), &make_handle_data(15))
+            .unwrap();
+        builder.finish().unwrap();
+
+        let file = Arc::new(crate::table::file::InMemFile::new(1, buffer.into()));
+        let reader = DedicatedFileReader::new(file).unwrap();
         let props = reader.properties().unwrap();
         assert_eq!(props.get_lp_key(), b"lp_1");
         assert!(reader.contains_handle(&make_common_handle_key(1)).unwrap());
-        assert!(reader.contains_handle(&make_common_handle_key(5)).unwrap());
+        assert!(!reader.contains_handle(&make_common_handle_key(5)).unwrap());
         assert!(reader.contains_handle(&make_common_handle_key(10)).unwrap());
+        assert!(reader.contains_handle(&make_common_handle_key(15)).unwrap());
         assert!(!reader.contains_handle(&make_common_handle_key(99)).unwrap());
     }
 
     #[test]
     fn test_pk_filter_logic() {
-        let mut builder = DedicatedFileBuilder::new(b"lp_filter_test".to_vec(), false, 0.0001);
+        let mut buffer = Vec::new();
         let key_count = 1000;
-        for i in 0..key_count {
-            builder.add_handle(make_common_handle_key(i), make_handle_data(i));
+        let mut builder = DedicatedFileBuilder::new(&mut buffer, b"lp_filter_test".to_vec(), false);
+        builder.write_index_data(b"index").unwrap();
+        for i in 0..key_count as u32 {
+            builder
+                .add_handle(&make_common_handle_key(i), &make_handle_data(i))
+                .unwrap();
         }
-        let buffer = builder.build().unwrap();
-        let reader = DedicatedFileReader::new(&buffer).unwrap();
-        for i in 0..key_count {
+        builder.finish().unwrap();
+
+        let file = Arc::new(crate::table::file::InMemFile::new(1, buffer.into()));
+        let reader = DedicatedFileReader::new(file).unwrap();
+        for i in 0..key_count as u32 {
             assert!(reader.check_pk_filter(&make_common_handle_key(i)).unwrap());
             assert!(reader.contains_handle(&make_common_handle_key(i)).unwrap());
         }
         let mut false_positives = 0;
         let test_count = 10000;
-        for i in key_count..(key_count + test_count) {
+        for i in (key_count as u32)..(key_count as u32 + test_count) {
             let non_existent_key = make_common_handle_key(i);
             assert!(!reader.contains_handle(&non_existent_key).unwrap());
             if reader.check_pk_filter(&non_existent_key).unwrap() {
@@ -280,14 +329,19 @@ mod tests {
         }
         let fp_rate = false_positives as f64 / test_count as f64;
         println!("False positive rate: {}", fp_rate);
+        // With XORF, the FP rate should be low, typically around 0.3%.
+        // We check it's not abnormally high.
         assert!(fp_rate < 0.01, "False positive rate is too high!");
     }
 
     #[test]
     fn test_roundtrip_empty_handles() {
-        let builder = DedicatedFileBuilder::new(b"lp_2".to_vec(), true, 0.01);
-        let buffer = builder.build().unwrap();
-        let reader = DedicatedFileReader::new(&buffer).unwrap();
+        let mut buffer = Vec::new();
+        let builder = DedicatedFileBuilder::new(&mut buffer, b"lp_2".to_vec(), true);
+        builder.finish().unwrap();
+
+        let file = Arc::new(crate::table::file::InMemFile::new(1, buffer.into()));
+        let reader = DedicatedFileReader::new(file).unwrap();
         assert_eq!(reader.properties().unwrap().get_lp_key(), b"lp_2");
         assert!(!reader.check_pk_filter(b"any_handle").unwrap());
         assert!(!reader.contains_handle(b"any_handle").unwrap());
@@ -302,15 +356,31 @@ mod tests {
 
     #[test]
     fn test_single_common_handle_block() {
-        let mut builder = DedicatedFileBuilder::new(b"lp_single_block".to_vec(), false, 0.01);
+        let mut buffer = Vec::new();
+        let mut builder = DedicatedFileBuilder::new(
+            &mut buffer,
+            b"lp_single_block".to_vec(),
+            false, // common handle
+        );
+        builder
+            .write_index_data(b"tantivy_index_single_block")
+            .unwrap();
 
-        // Add 1000 handles, total size is much less than 1MB, ensuring only one block
+        let mut handles = Vec::new();
         for i in 0..1000 {
-            builder.add_handle(make_common_handle_key(i), make_handle_data(i));
+            handles.push((make_common_handle_key(i), make_handle_data(i)));
         }
 
-        let buffer = builder.build().unwrap();
-        let reader = DedicatedFileReader::new(&buffer).unwrap();
+        handles.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (key, data) in handles {
+            builder.add_handle(&key, &data).unwrap();
+        }
+
+        builder.finish().unwrap();
+
+        let file = Arc::new(crate::table::file::InMemFile::new(1, buffer.into()));
+        let reader = DedicatedFileReader::new(file).unwrap();
 
         // Verify the structure of the index block
         let handle_index = reader.handle_index().unwrap();
@@ -352,18 +422,36 @@ mod tests {
 
     #[test]
     fn test_multiple_common_handle_blocks() {
-        let mut builder = DedicatedFileBuilder::new(b"lp_multi_block".to_vec(), false, 0.01);
+        let mut buffer = Vec::new();
+        let mut builder = DedicatedFileBuilder::new(
+            &mut buffer,
+            b"lp_multi_block".to_vec(),
+            false, // common handle
+        );
+        builder
+            .write_index_data(b"tantivy_index_multi_block")
+            .unwrap();
 
         // One handle is about 40 bytes. To create more than 2MB of data (to guarantee
         // at least 3 blocks), we need 2 * 1024 * 1024 / 40 = ~52428 handles. We
         // use 60000 to be sure.
         let key_count = 60000;
+
+        let mut handles = Vec::new();
         for i in 0..key_count {
-            builder.add_handle(make_common_handle_key(i), make_handle_data(i));
+            handles.push((make_common_handle_key(i), make_handle_data(i)));
         }
 
-        let buffer = builder.build().unwrap();
-        let reader = DedicatedFileReader::new(&buffer).unwrap();
+        handles.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (key, data) in handles {
+            builder.add_handle(&key, &data).unwrap();
+        }
+
+        builder.finish().unwrap();
+
+        let file = Arc::new(crate::table::file::InMemFile::new(1, buffer.into()));
+        let reader = DedicatedFileReader::new(file).unwrap();
 
         // Verify the structure of the index block
         let handle_index = reader.handle_index().unwrap();
@@ -425,83 +513,29 @@ mod tests {
     }
 
     #[test]
-    fn test_int_handle_metadata_flag() {
-        // This test only verifies that the is_int_handle flag is stored and read
-        // correctly
-        let mut builder = DedicatedFileBuilder::new(b"lp_int_handle_meta".to_vec(), true, 0.01);
-
-        // We can use a u64 to represent an int handle, then convert it to bytes
-        let int_handle_key = 1234567890_u64.to_be_bytes().to_vec();
-        builder.add_handle(int_handle_key.clone(), make_handle_data(1));
-
-        let buffer = builder.build().unwrap();
-        let reader = DedicatedFileReader::new(&buffer).unwrap();
-
-        // Core assertion: verify metadata
-        let props = reader.properties().unwrap();
-        assert!(
-            props.get_is_int_handle(),
-            "is_int_handle flag should be true"
-        );
-
-        // Also, verify that the data can still be found
-        assert!(reader.contains_handle(&int_handle_key).unwrap());
-    }
-
-    #[test]
-    fn test_generic_handle_types_are_just_bytes() {
-        // This test proves our implementation treats different handle types equally
-        let mut builder = DedicatedFileBuilder::new(b"lp_generic_handles".to_vec(), false, 0.01);
-
-        // 1. An "int handle" (u64 -> bytes)
-        let int_handle = 999_u64.to_be_bytes().to_vec();
-        builder.add_handle(int_handle.clone(), make_handle_data(999));
-
-        // 2. A "common handle" (string -> bytes)
-        let common_handle = "user_id:123,tenant_id:456".as_bytes().to_vec();
-        builder.add_handle(common_handle.clone(), make_handle_data(123));
-
-        // 3. A regular string handle
-        let simple_string_handle = make_common_handle_key(500);
-        builder.add_handle(simple_string_handle.clone(), make_handle_data(500));
-
-        let buffer = builder.build().unwrap();
-        let reader = DedicatedFileReader::new(&buffer).unwrap();
-
-        // Verify all types of handles can be found correctly
-        assert!(
-            reader.contains_handle(&int_handle).unwrap(),
-            "Should find the int handle"
-        );
-        assert!(
-            reader.contains_handle(&common_handle).unwrap(),
-            "Should find the common handle"
-        );
-        assert!(
-            reader.contains_handle(&simple_string_handle).unwrap(),
-            "Should find the simple string handle"
-        );
-
-        // Verify a non-existent handle
-        let non_existent_int_handle = 1000_u64.to_be_bytes().to_vec();
-        assert!(
-            !reader.contains_handle(&non_existent_int_handle).unwrap(),
-            "Should not find a non-existent int handle"
-        );
-    }
-
-    #[test]
     fn test_single_int_handle_block() {
-        let mut builder = DedicatedFileBuilder::new(b"lp_single_int_block".to_vec(), true, 0.01);
+        let mut buffer = Vec::new();
+        let mut builder = DedicatedFileBuilder::new(
+            &mut buffer,
+            b"lp_single_int_block".to_vec(),
+            true, // int handle
+        );
+        builder
+            .write_index_data(b"tantivy_index_single_int_block")
+            .unwrap();
 
         // A u64 handle is 8 bytes, plus data, an entry is about 30 bytes.
         // 1000 entries (~30KB) is much smaller than 1MB, ensuring only one block.
         for i in 0..1000_u64 {
-            builder.add_handle(make_int_handle_key(i), make_handle_data(i as u32));
+            builder
+                .add_handle(&make_int_handle_key(i), &make_handle_data(i as u32))
+                .unwrap();
         }
 
-        let buffer = builder.build().unwrap();
-        let reader = DedicatedFileReader::new(&buffer).unwrap();
+        builder.finish().unwrap();
+
+        let file = Arc::new(crate::table::file::InMemFile::new(1, buffer.into()));
+        let reader = DedicatedFileReader::new(file).unwrap();
 
         // Verify the structure of the index block
         let handle_index = reader.handle_index().unwrap();
@@ -537,18 +571,30 @@ mod tests {
 
     #[test]
     fn test_multiple_int_handle_blocks() {
-        let mut builder = DedicatedFileBuilder::new(b"lp_multi_int_block".to_vec(), true, 0.01);
+        let mut buffer = Vec::new();
+        let mut builder = DedicatedFileBuilder::new(
+            &mut buffer,
+            b"lp_multi_int_block".to_vec(),
+            true, // int handle
+        );
+        builder
+            .write_index_data(b"tantivy_index_multi_int_block")
+            .unwrap();
 
         // An int handle entry is about 30-40 bytes.
         // 70000 entries will produce more than 2MB of data, enough to create multiple
         // blocks.
         let key_count = 70000_u64;
         for i in 0..key_count {
-            builder.add_handle(make_int_handle_key(i), make_handle_data(i as u32));
+            builder
+                .add_handle(&make_int_handle_key(i), &make_handle_data(i as u32))
+                .unwrap();
         }
 
-        let buffer = builder.build().unwrap();
-        let reader = DedicatedFileReader::new(&buffer).unwrap();
+        builder.finish().unwrap();
+
+        let file = Arc::new(crate::table::file::InMemFile::new(1, buffer.into()));
+        let reader = DedicatedFileReader::new(file).unwrap();
 
         // Verify the structure of the index block
         let handle_index = reader.handle_index().unwrap();
@@ -605,5 +651,134 @@ mod tests {
             !reader.contains_handle(&non_existent_key).unwrap(),
             "Should not find a key outside the total range"
         );
+    }
+
+    #[test]
+    fn test_add_pk_int_single_records() {
+        let mut buffer = Vec::new();
+        let mut builder = DedicatedFileBuilder::new(
+            &mut buffer,
+            b"lp_int_single".to_vec(),
+            true, // int handle
+        );
+        builder
+            .write_index_data(b"tantivy_index_int_single")
+            .unwrap();
+
+        // Add single int handle records, each containing one version and delete mark
+        builder.add_pk_int(1, 100, 0).unwrap(); // handle=1, version=100, not deleted
+        builder.add_pk_int(5, 200, 1).unwrap(); // handle=5, version=200, deleted
+        builder.add_pk_int(10, 150, 0).unwrap(); // handle=10, version=150, not deleted
+
+        builder.finish().unwrap();
+
+        let file = Arc::new(crate::table::file::InMemFile::new(1, buffer.into()));
+        let reader = DedicatedFileReader::new(file).unwrap();
+
+        // Verify properties
+        let props = reader.properties().unwrap();
+        assert!(
+            props.get_is_int_handle(),
+            "Should be configured for int handles"
+        );
+
+        // Verify data exists
+        assert!(reader.contains_handle(&make_int_handle_key(1)).unwrap());
+        assert!(reader.contains_handle(&make_int_handle_key(5)).unwrap());
+        assert!(reader.contains_handle(&make_int_handle_key(10)).unwrap());
+        assert!(!reader.contains_handle(&make_int_handle_key(3)).unwrap());
+    }
+
+    #[test]
+    fn test_add_pk_common_single_records() {
+        let mut buffer = Vec::new();
+        let mut builder = DedicatedFileBuilder::new(
+            &mut buffer,
+            b"lp_common_single".to_vec(),
+            false, // common handle
+        );
+        builder
+            .write_index_data(b"tantivy_index_common_single")
+            .unwrap();
+
+        // Collect and sort common handle records
+        let mut records = vec![
+            (b"user_001".to_vec(), 100, 0), // version=100, not deleted
+            (b"user_005".to_vec(), 200, 1), // version=200, deleted
+            (b"user_010".to_vec(), 150, 0), // version=150, not deleted
+        ];
+
+        // Sort by byte order
+        records.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // Add sorted records
+        for (handle, version, delete_mark) in records {
+            builder
+                .add_pk_common(&handle, version, delete_mark)
+                .unwrap();
+        }
+
+        builder.finish().unwrap();
+
+        let file = Arc::new(crate::table::file::InMemFile::new(1, buffer.into()));
+        let reader = DedicatedFileReader::new(file).unwrap();
+
+        // Verify properties
+        let props = reader.properties().unwrap();
+        assert!(
+            !props.get_is_int_handle(),
+            "Should be configured for common handles"
+        );
+
+        // Verify data exists
+        assert!(reader.contains_handle(b"user_001").unwrap());
+        assert!(reader.contains_handle(b"user_005").unwrap());
+        assert!(reader.contains_handle(b"user_010").unwrap());
+        assert!(!reader.contains_handle(b"user_003").unwrap());
+    }
+
+    #[test]
+    fn test_add_pk_type_mismatch() {
+        // Test error cases for type mismatch
+        let mut buffer = Vec::new();
+        let mut builder = DedicatedFileBuilder::new(
+            &mut buffer,
+            b"lp_type_test".to_vec(),
+            true, // configured for int handle
+        );
+        builder
+            .write_index_data(b"tantivy_index_type_test")
+            .unwrap();
+
+        // Attempting to use add_pk_common on int handle builder should fail
+        let result = builder.add_pk_common(b"common_handle", 100, 0);
+        assert!(
+            result.is_err(),
+            "Should fail when using add_pk_common on int handle builder"
+        );
+
+        // Correctly using add_pk_int should succeed
+        builder.add_pk_int(123, 100, 0).unwrap();
+
+        // Test the reverse case
+        let mut buffer2 = Vec::new();
+        let mut builder2 = DedicatedFileBuilder::new(
+            &mut buffer2,
+            b"lp_type_test2".to_vec(),
+            false, // configured for common handle
+        );
+        builder2
+            .write_index_data(b"tantivy_index_type_test2")
+            .unwrap();
+
+        // Attempting to use add_pk_int on common handle builder should fail
+        let result = builder2.add_pk_int(123, 100, 0);
+        assert!(
+            result.is_err(),
+            "Should fail when using add_pk_int on common handle builder"
+        );
+
+        // Correctly using add_pk_common should succeed
+        builder2.add_pk_common(b"common_handle", 100, 0).unwrap();
     }
 }
