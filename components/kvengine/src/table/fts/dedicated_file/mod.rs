@@ -173,6 +173,13 @@ impl DedicatedFileReader {
         self.file.read(offset, len as usize)
     }
 
+    /// Read the index data (Tantivy index) from the data block
+    pub fn read_index_data(&self) -> table::Result<Bytes> {
+        let offset = self.footer.data_block_offset;
+        let len = self.footer.pk_filter_block_offset - offset;
+        self.file.read(offset, len as usize)
+    }
+
     pub fn check_pk_filter(&self, key: &[u8]) -> Result<bool> {
         let filter = self.pk_filter_cache.get_or_try_init(|| {
             let bytes = self.pk_filter_bytes()?;
@@ -191,7 +198,7 @@ impl DedicatedFileReader {
         }
     }
 
-        pub fn contains_handle(&self, key: &[u8]) -> Result<bool> {
+    pub fn contains_handle(&self, key: &[u8]) -> Result<bool> {
         if !self.check_pk_filter(key)? {
             return Ok(false);
         }
@@ -293,7 +300,28 @@ fn calculate_checksum(data: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
-
+    pub const SCORE_SAMPLE_DOCS: &[&str] = &[
+        // 0
+        "machine learning machine learning machine learning",
+        // 1
+        "machine learning algorithms. Machine learning models. Machine learning optimization.",
+        // 2
+        "Machine learning (Machine learning (Machine learning (Machine learning (Machine learning (is used in AI. Machine learning (Machine learning (Machine learning (Machine learning (Machine learning (is used in AI. Machine learning (Machine learning (Machine learning (Machine learning (Machine learning (is used in AI. Machine learning ends.",
+        // 3
+        "Understanding machine learning: basics of learning from machines. Machine learning requires data.",
+        // 4
+        "machine learning",
+        // 5
+        "This 50-word document briefly mentions machine learning once. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. ",
+        // 6
+        "Learning machine learning machine. Learning machine applications.",
+        // 7
+        "Space Tourism: Risks and Opportunities - Private companies like SpaceX and Blue Origin are making suborbital flights accessible, but safety protocols remain a critical concern.",
+        // 8
+        "Sustainable Fashion Trends - Eco-friendly materials like mushroom leather and recycled polyester are reshaping the fashion industry’s environmental impact.",
+        // 9
+        "AI-powered tools are transforming medical imaging analysis. Deep learning algorithms now detect early-stage tumors with 95% accuracy.",
+    ];
     use std::convert::TryInto;
 
     use super::*;
@@ -342,6 +370,60 @@ mod tests {
         assert!(reader.contains_handle(&make_common_handle_key(10)).unwrap());
         assert!(reader.contains_handle(&make_common_handle_key(15)).unwrap());
         assert!(!reader.contains_handle(&make_common_handle_key(99)).unwrap());
+    }
+
+    #[test]
+    fn test_roundtrip_happy_path_with_index_data() {
+        let mut buffer = Vec::new();
+        let mut builder = DedicatedFileBuilder::new(&mut buffer, b"lp_1".to_vec(), false);
+        let mut index_writer = clara_fts::IndexWriterInMemory::new("STANDARD_V1").unwrap();
+        for i in 0..SCORE_SAMPLE_DOCS.len() {
+            index_writer.add_document(SCORE_SAMPLE_DOCS[i]).unwrap();
+            builder
+                .add_handle(
+                    &make_common_handle_key(i as u32),
+                    &make_handle_data(i as u32),
+                )
+                .unwrap();
+        }
+        let index_data = index_writer.finalize().unwrap();
+        builder.write_index_data(index_data.as_slice()).unwrap();
+        builder.finish().unwrap();
+
+        let file = Arc::new(crate::table::file::InMemFile::new(1, buffer.into()));
+        let reader = DedicatedFileReader::new(file).unwrap();
+        let props = reader.properties().unwrap();
+        assert_eq!(props.get_lp_key(), b"lp_1");
+
+        // Test the index data read
+        let index_data = reader.read_index_data().unwrap();
+
+        // Verify we can create an IndexReader from the read data
+        let index_reader = clara_fts::IndexReader::new_memory(index_data.to_vec()).unwrap();
+
+        // Test searching in the index
+        let mut results = Vec::new();
+        index_reader
+            .search_no_score(
+                "machine learning",
+                &clara_fts::BitmapFilter::all_match(),
+                &mut results,
+            )
+            .unwrap();
+
+        // Should find matches since we indexed SCORE_SAMPLE_DOCS which contains
+        // "machine learning"
+        assert!(
+            !results.is_empty(),
+            "Should find matches for 'machine learning' in the index"
+        );
+
+        // Verify the number of results matches the expected documents
+        assert_eq!(
+            results.len(),
+            8,
+            "Number of search results should match expected documents containing 'machine learning'"
+        );
     }
 
     #[test]
