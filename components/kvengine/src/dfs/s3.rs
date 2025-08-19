@@ -4,6 +4,7 @@ use std::{
     convert::TryFrom,
     fmt::{Debug, Formatter},
     ops::{Deref, DerefMut},
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -29,7 +30,7 @@ use rusoto_s3::{
     ListObjectsV2Error, PutObjectError,
 };
 use tikv_util::{sys::thread::ThreadBuildWrapper, time::Instant};
-use tokio::runtime::Runtime;
+use tokio::{io::AsyncWriteExt, runtime::Runtime};
 
 use crate::dfs::{
     self, config::Config, Dfs, Error, FileType, MetricsFileType, Options, KVENGINE_DFS_LATENCY,
@@ -697,6 +698,45 @@ impl S3FsCore {
             buf.extend_from_slice(chunk.chunk());
         }
         Ok(Bytes::from(buf))
+    }
+
+    pub async fn download_object(
+        &self,
+        full_key: String,
+        dst_path: impl AsRef<Path>,
+    ) -> crate::dfs::Result<()> {
+        let client = self
+            .aws_s3c
+            .as_ref()
+            .expect("download object only supports the official AWS SDK (aws_sdk_s3)");
+
+        let resp = client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(&full_key)
+            .send()
+            .await?;
+
+        let path: &Path = dst_path.as_ref();
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let tmp_path: PathBuf = path.with_extension("part");
+
+        let mut reader = resp.body.into_async_read();
+        let mut file = tokio::fs::File::create(&tmp_path)
+            .await?;
+
+        tokio::io::copy(&mut reader, &mut file)
+            .await?;
+
+        file.flush()
+            .await?;
+
+        tokio::fs::rename(&tmp_path, path)
+            .await?;
+
+        Ok(())
     }
 
     pub async fn get_object(
