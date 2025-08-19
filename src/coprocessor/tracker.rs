@@ -444,15 +444,15 @@ mod tests {
     use pd_client::BucketMeta;
     use tikv_kv::RocksEngine;
 
-    use super::{PerfLevel, ReqContext, ReqTag, TimeStamp, Tracker, TLS_COP_METRICS};
-    use crate::storage::Statistics;
+    use super::{PerfLevel, ReqTag, TimeStamp, Tracker, TLS_COP_METRICS};
+    use crate::{coprocessor::ReqContextInner, storage::Statistics};
 
     #[test]
     fn test_track() {
         let mut context = kvrpcpb::Context::default();
         context.set_region_id(1);
 
-        let mut req_ctx = ReqContext::new(
+        let mut req_ctx_inner = ReqContextInner::new(
             ReqTag::test,
             context,
             vec![],
@@ -463,12 +463,13 @@ mod tests {
             None,
             PerfLevel::EnableCount,
         );
-        req_ctx.lower_bound = vec![
+        req_ctx_inner.lower_bound = vec![
             116, 128, 0, 0, 0, 0, 0, 0, 184, 95, 114, 128, 0, 0, 0, 0, 0, 70, 67,
         ];
-        req_ctx.upper_bound = vec![
+        req_ctx_inner.upper_bound = vec![
             116, 128, 0, 0, 0, 0, 0, 0, 184, 95, 114, 128, 0, 0, 0, 0, 0, 70, 167,
         ];
+        let req_ctx = req_ctx_inner.into();
         let mut track: Tracker<RocksEngine> = Tracker::new(req_ctx, Duration::default());
         let mut bucket = BucketMeta::default();
         bucket.region_id = 1;
