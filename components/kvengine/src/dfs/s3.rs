@@ -85,10 +85,11 @@ impl S3Fs {
     }
 
     #[cfg(any(test, feature = "testexport"))]
-    pub fn new_for_test(s3c: rusoto_core::Client, bucket: String, prefix: String) -> Self {
+    pub fn new_for_test(rusoto_s3c: rusoto_core::Client, bucket: String, prefix: String) -> Self {
         Self {
             core: Arc::new(S3FsCore::new_with_s3_client(
-                s3c,
+                rusoto_s3c,
+                None,
                 "".to_string(),
                 "local".to_string(),
                 bucket,
@@ -107,7 +108,8 @@ impl Deref for S3Fs {
 }
 
 pub struct S3FsCore {
-    s3c: rusoto_core::Client,
+    rusoto_s3c: rusoto_core::Client,
+    aws_s3c: Option<aws_sdk_s3::Client>,
     hostname: String,
     region: Region,
     bucket: String,
@@ -116,7 +118,63 @@ pub struct S3FsCore {
     virtual_host: bool,
 }
 
+type RusotoProvider = Arc<dyn rusoto_credential::ProvideAwsCredentials + Send + Sync>;
+type AwsProvider = aws_credential_types::provider::SharedCredentialsProvider;
+
+// Introduce the official AWS SDK to replace rusoto (now in maintenance mode).
+// This base provider encapsulates both SDKs: existing code can continue using
+// rusoto, while new code should adopt the official AWS SDK.
+// The long-term goal is to fully migrate away from rusoto once all legacy usage
+// is retired.
+pub struct CredProviders {
+    pub rusoto: BoxedRusotoProvider,
+    pub aws: AwsProvider,
+}
+
+#[derive(Clone)]
+pub struct BoxedRusotoProvider(RusotoProvider);
+
+#[async_trait::async_trait]
+impl rusoto_credential::ProvideAwsCredentials for BoxedRusotoProvider {
+    async fn credentials(
+        &self,
+    ) -> Result<rusoto_credential::AwsCredentials, rusoto_credential::CredentialsError> {
+        self.0.credentials().await
+    }
+}
+
 impl S3FsCore {
+    fn build_provider(endpoint: String, key_id: String, secret_key: String) -> CredProviders {
+        let rusoto: RusotoProvider = if !key_id.is_empty() {
+            Arc::new(rusoto_credential::StaticProvider::new(
+                key_id.to_owned(),
+                secret_key.to_owned(),
+                None,
+                None,
+            ))
+        } else if endpoint.contains(aliyun::DOMAIN_STRING) {
+            Arc::new(aliyun::new_credential_provider().expect("failed to get aliyun provider"))
+        } else {
+            Arc::new(aws::new_credentials_provider_rusoto_wrapper())
+        };
+
+        let aws: AwsProvider = if !key_id.is_empty() {
+            aws_credential_types::provider::SharedCredentialsProvider::new(
+                aws_credential_types::Credentials::from_keys(key_id, secret_key, None),
+            )
+        } else {
+            // use aws official default provider to handle both aliyun and aws.
+            let aws_client = aws::new_http_client();
+            aws_credential_types::provider::SharedCredentialsProvider::new(
+                aws::new_credentials_provider(aws_client),
+            )
+        };
+        CredProviders {
+            rusoto: BoxedRusotoProvider(rusoto),
+            aws,
+        }
+    }
+
     pub fn new(
         endpoint: String,
         key_id: String,
@@ -133,42 +191,40 @@ impl S3FsCore {
             endpoint
         };
         let use_tls = endpoint.starts_with("https");
-        let default_provider = aws::new_credentials_provider_rusoto_wrapper();
-        let static_provider =
-            rusoto_credential::StaticProvider::new(key_id.clone(), secret_key, None, None);
         let mut http_connector = hyper::client::connect::HttpConnector::new();
         http_connector.set_connect_timeout(Some(CONNECTION_TIMEOUT));
-        let s3c = if use_tls {
+        let providers = Self::build_provider(endpoint.clone(), key_id.clone(), secret_key.clone());
+        let rusoto_s3c = if use_tls {
             let https_connector = HttpsConnector::new_with_connector(http_connector);
             let http_client = HttpClient::from_connector_with_config(https_connector, config);
-            if key_id.is_empty() {
-                if endpoint.contains(aliyun::DOMAIN_STRING) {
-                    let ali_provider = aliyun::new_credential_provider().unwrap();
-                    rusoto_core::Client::new_with(ali_provider, http_client)
-                } else {
-                    rusoto_core::Client::new_with(default_provider, http_client)
-                }
-            } else {
-                rusoto_core::Client::new_with(static_provider, http_client)
-            }
+            rusoto_core::Client::new_with(providers.rusoto, http_client)
         } else {
             let http_client = HttpClient::from_connector_with_config(http_connector, config);
-            if key_id.is_empty() {
-                if endpoint.contains(aliyun::DOMAIN_STRING) {
-                    let ali_provider = aliyun::new_credential_provider().unwrap();
-                    rusoto_core::Client::new_with(ali_provider, http_client)
-                } else {
-                    rusoto_core::Client::new_with(default_provider, http_client)
-                }
-            } else {
-                rusoto_core::Client::new_with(static_provider, http_client)
-            }
+            rusoto_core::Client::new_with(providers.rusoto, http_client)
         };
-        Self::new_with_s3_client(s3c, endpoint, region, bucket, prefix)
+
+        let aws_s3c = {
+            let aws_client = aws::new_http_client();
+            let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .credentials_provider(providers.aws);
+            if !region.is_empty() {
+                loader = loader.region(aws_config::Region::new(region.clone()));
+            }
+            if !endpoint.is_empty() {
+                loader = loader.endpoint_url(endpoint.clone());
+            }
+            loader = loader.http_client(aws_client);
+            let sdk_config = futures::executor::block_on(loader.load());
+            let builder = aws_sdk_s3::config::Builder::from(&sdk_config);
+            aws_sdk_s3::Client::from_conf(builder.build())
+        };
+
+        Self::new_with_s3_client(rusoto_s3c, Some(aws_s3c), endpoint, region, bucket, prefix)
     }
 
     pub fn new_with_s3_client(
-        s3c: rusoto_core::Client,
+        rusoto_s3c: rusoto_core::Client,
+        aws_s3c: Option<aws_sdk_s3::Client>,
         endpoint: String,
         region: String,
         bucket: String,
@@ -201,7 +257,8 @@ impl S3FsCore {
             endpoint,
         };
         Self {
-            s3c,
+            rusoto_s3c,
+            aws_s3c,
             hostname,
             region,
             bucket,
@@ -615,7 +672,7 @@ impl S3FsCore {
     ) -> Result<Response, RusotoError<E>> {
         req.set_hostname(Some(self.hostname.clone()));
         let mut resp = self
-            .s3c
+            .rusoto_s3c
             .sign_and_dispatch_timeout(req, DISPATCH_TIMEOUT)
             .await?;
         if !resp.status.is_success() {
