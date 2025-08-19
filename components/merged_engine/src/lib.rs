@@ -495,6 +495,7 @@ impl MergedEngine {
             complete_wal_chunks: false,
             full_restore: false,
             fetch_wal_timeout: ctx.config.timeout_fetch_wal.0,
+            tmp_path: None,
         };
         let tag = &format!("merged_{}", store_id);
         replay_wal_logs_from_backup(tag, &ctx, rlog_files.snap_epoch)?;

@@ -18,6 +18,7 @@ use crate::{
 
 pub struct WalIterator {
     dir: PathBuf,
+    chunks_file: Vec<PathBuf>,
     epoch_id: u32,
     buf: BytesMut,
     pub(crate) offset: u64,
@@ -30,7 +31,19 @@ impl WalIterator {
     pub(crate) fn new(dir: PathBuf, epoch_id: u32) -> Self {
         Self {
             dir,
+            chunks_file: vec![],
             epoch_id,
+            buf: BytesMut::new(),
+            offset: 0,
+            in_mem_reader: None,
+        }
+    }
+
+    pub fn new_from_chunks_file(files: Vec<PathBuf>) -> Self {
+        Self {
+            dir: PathBuf::new(),
+            chunks_file: files,
+            epoch_id: 0,
             buf: BytesMut::new(),
             offset: 0,
             in_mem_reader: None,
@@ -40,6 +53,7 @@ impl WalIterator {
     pub fn new_from_chunks(file_data: Bytes, epoch_id: u32, offset: u64) -> Self {
         Self {
             dir: PathBuf::new(),
+            chunks_file: vec![],
             epoch_id,
             buf: BytesMut::new(),
             offset,
@@ -66,6 +80,19 @@ impl WalIterator {
     {
         let mut buf_reader: Box<dyn std::io::Read> = if self.in_mem_iterator() {
             self.in_mem_reader.take().unwrap()
+        } else if !self.chunks_file.is_empty() {
+            let mut it = self.chunks_file.clone().into_iter();
+
+            let first = it
+                .next()
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no file"))?;
+            let mut reader: Box<dyn Read> = Box::new(BufReader::new(fs::File::open(first)?));
+
+            for path in it {
+                let f = fs::File::open(path)?;
+                reader = Box::new(reader.chain(BufReader::new(f)));
+            }
+            reader
         } else {
             let filename = wal_file_name(self.dir.as_path(), self.epoch_id);
             let fd = fs::File::open(filename)?;

@@ -2,6 +2,7 @@
 use std::{
     cell::Cell,
     fmt::{self, Formatter},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -25,7 +26,7 @@ use protobuf::Message;
 use rfengine::{
     assemble_wal_chunks, find_latest_snapshot, get_integral_wal_chunks,
     parse_epoch_from_snapshot_key, snapshot_store_meta_key, wal_chunk_file_prefix,
-    wal_chunk_file_suffix, RfEngine, MAX_EPOCH_BACKWARD,
+    wal_chunk_file_suffix, ChunkHeader, RfEngine, MAX_EPOCH_BACKWARD,
 };
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::store::state::RaftState;
@@ -398,6 +399,8 @@ pub struct ReplayWalLogsContext<'a> {
     pub complete_wal_chunks: bool,
     pub full_restore: bool,
     pub fetch_wal_timeout: Duration,
+    // tmporary download wal file and wait for replayed
+    pub tmp_path: Option<PathBuf>,
 }
 
 // TODO: Filter out the write batches of specified keyspace to replay to save
@@ -442,16 +445,56 @@ pub fn replay_wal_logs_from_backup(
             epoch_id,
             backup_epoch,
             backup_offset,
+            ctx.tmp_path.clone(),
         )?;
-        replay_wal_chunks(
-            tag,
-            ctx,
-            chunks,
-            last_chunk,
-            epoch_id,
-            backup_epoch,
-            backup_offset,
-        )?;
+        if ctx.tmp_path.is_some() {
+            let mut chunk_size: u64 = 0;
+            let chunks_file_path: Vec<PathBuf> = chunks
+                .iter()
+                .filter_map(|c| {
+                    if let ChunkData::OnDisk(b) = c {
+                        Some(b.clone())
+                    } else if let ChunkData::InMemory(b) = c {
+                        // remove chunk header: fix 8 bytes
+                        chunk_size += (b.len() - ChunkHeader::len()) as u64;
+                        None
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            debug_assert!(chunks_file_path.len() == chunks.len());
+            replay_wal_chunks_from_disk(
+                tag,
+                ctx,
+                chunks_file_path,
+                last_chunk,
+                epoch_id,
+                backup_epoch,
+                backup_offset - chunk_size,
+            )?;
+        } else {
+            let chunks_in_memory: Vec<Bytes> = chunks
+                .iter()
+                .filter_map(|c| {
+                    if let ChunkData::InMemory(b) = c {
+                        Some(b.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            debug_assert!(chunks_in_memory.len() == chunks.len());
+            replay_wal_chunks(
+                tag,
+                ctx,
+                chunks_in_memory,
+                last_chunk,
+                epoch_id,
+                backup_epoch,
+                backup_offset,
+            )?;
+        }
         info!("{} replay wal logs for epoch: done", tag; "epoch" => epoch_id);
     }
     Ok(())
@@ -500,6 +543,10 @@ impl From<&ReplayWalLogsContext<'_>> for CollectWalChunksContext {
         }
     }
 }
+pub enum ChunkData {
+    InMemory(Bytes),
+    OnDisk(PathBuf),
+}
 
 pub fn collect_wal_chunks_with_retry(
     tag: &str,
@@ -507,7 +554,8 @@ pub fn collect_wal_chunks_with_retry(
     epoch_id: u32,
     backup_epoch: u32,
     backup_offset: u64,
-) -> Result<(Vec<Bytes>, Option<Bytes>)> {
+    tmp_path: Option<PathBuf>,
+) -> Result<(Vec<ChunkData>, Option<Bytes>)> {
     let start_time = Instant::now_coarse();
 
     let (chunk_keys, last_chunk) = if epoch_id == backup_epoch && !ctx.complete_wal_chunks {
@@ -530,9 +578,16 @@ pub fn collect_wal_chunks_with_retry(
         (chunk_keys, None)
     };
 
-    let chunks_data = with_retry(
+    let chunks = with_retry(
         tag,
-        || collect_all_chunk_files(ctx.dfs.as_ref(), epoch_id, chunk_keys.clone()),
+        || {
+            collect_all_chunk_files(
+                ctx.dfs.as_ref(),
+                epoch_id,
+                chunk_keys.clone(),
+                tmp_path.clone(),
+            )
+        },
         |err| {
             warn!("{} collect wal chunks: collect chunk files failed", tag; "err" => ?err);
             true
@@ -542,7 +597,17 @@ pub fn collect_wal_chunks_with_retry(
         ctx.fetch_wal_timeout,
         Some(start_time),
     )?;
-    Ok((chunks_data, last_chunk))
+    let result = chunks
+        .iter()
+        .map(|(key, data)| {
+            if tmp_path.is_some() {
+                ChunkData::OnDisk(PathBuf::from(key))
+            } else {
+                ChunkData::InMemory(data.to_owned())
+            }
+        })
+        .collect();
+    Ok((result, last_chunk))
 }
 
 /// `end_off`:
@@ -755,16 +820,29 @@ fn collect_wal_chunk_keys_with_online_rfengine(
 
 // Collect wal chunk files of the specified epoch concurrently and return the
 // chunks data in order. The data is compressed with lz4 and all chunks data
-// size about 512MB (see `target_file_size`) at most, so it's safe to keep all
-// data in memory.
+// size about 512MB (see `target_file_size`) at most.
+// To avoid OOM when several stores apply a chunk simultaneously,
+// first persist the chunk to disk, then replay it from disk.
 fn collect_all_chunk_files(
     dfs: &S3Fs,
     epoch_id: u32,
     chunk_keys: Vec<String>,
-) -> Result<Vec<Bytes>> {
+    tmp_path: Option<PathBuf>,
+) -> Result<Vec<(String, Bytes)>> {
+    let base = tmp_path.as_ref();
+
     let chunk_keys_with_option = chunk_keys
         .into_iter()
-        .map(|key| (key, GetObjectOptions::default()))
+        .map(|key| {
+            if let Some(dir) = base {
+                let mut opt = GetObjectOptions::default();
+                opt.persist_to_disk = true;
+                let tmp_disk_path = dir.join(&key).to_string_lossy().into_owned();
+                (tmp_disk_path, opt)
+            } else {
+                (key, GetObjectOptions::default())
+            }
+        })
         .collect::<Vec<_>>();
 
     let mut chunks = dfs
@@ -772,19 +850,42 @@ fn collect_all_chunk_files(
         .map_err(|e| Error::DfsError(dfs::Error::S3(e)))?;
 
     chunks.sort_by(|a, b| a.0.cmp(&b.0));
-    let chunks_data = chunks
+    let chunks_key_and_data = chunks
         .into_iter()
         .map(|(key, data)| {
-            info!(
-                "collect wal chunk file {} epoch {} size {}",
-                key,
-                epoch_id,
-                data.len()
-            );
-            data
+            info!("collect wal chunk file {} epoch {}", key, epoch_id,);
+            (key, data)
         })
         .collect::<Vec<_>>();
-    Ok(chunks_data)
+
+    Ok(chunks_key_and_data)
+}
+
+fn replay_wal_chunks_from_disk(
+    tag: &str,
+    ctx: &ReplayWalLogsContext<'_>,
+    chunks_file_path: Vec<PathBuf>,
+    last_chunk: Option<Bytes>,
+    epoch_id: u32,
+    backup_epoch: u32,
+    backup_offset: u64,
+) -> Result<()> {
+    info!("{} replay wal chunk file for epoch {} first", tag, epoch_id,);
+    // replay all previous chunks from disk
+    ctx.rf_engine
+        .replay_wal_file_from_disk(chunks_file_path, ctx.full_restore)?;
+
+    if backup_epoch == epoch_id && last_chunk.is_some() {
+        ctx.rf_engine.replay_wal_file(
+            last_chunk.unwrap(),
+            epoch_id,
+            backup_offset,
+            ctx.full_restore,
+        )?
+    };
+
+    info!("{} replay wal chunk file for epoch {}", tag, epoch_id,);
+    Ok(())
 }
 
 fn replay_wal_chunks(
@@ -1039,9 +1140,20 @@ pub fn collect_store_wal_rlog_files(
     // `snap_epoch` is 0. Replay wal logs from `snap_epoch` + 1 to backup point.
     for epoch_id in store_rlog.snap_epoch + 1..=backup_epoch {
         let (epoch_wals, last_chunk) =
-            collect_wal_chunks_with_retry(tag, &ctx, epoch_id, backup_epoch, backup_offset)?;
+            collect_wal_chunks_with_retry(tag, &ctx, epoch_id, backup_epoch, backup_offset, None)?;
         debug_assert!(last_chunk.is_none());
-        wals.push((epoch_id, epoch_wals))
+        let memory_wals: Vec<Bytes> = epoch_wals
+            .iter()
+            .filter_map(|c| {
+                if let ChunkData::InMemory(b) = c {
+                    Some(b.to_owned())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        debug_assert!(memory_wals.len() == epoch_wals.len());
+        wals.push((epoch_id, memory_wals))
     }
 
     let store_wal_rlog_files = StoreWalRlog::new(

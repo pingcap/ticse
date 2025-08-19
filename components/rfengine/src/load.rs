@@ -1,6 +1,12 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::VecDeque, fs, os::unix::fs::FileExt, path::Path, sync::atomic::Ordering};
+use std::{
+    collections::VecDeque,
+    fs,
+    os::unix::fs::FileExt,
+    path::{Path, PathBuf},
+    sync::atomic::Ordering,
+};
 
 use bytes::Bytes;
 use tikv_util::{info, warn};
@@ -142,6 +148,31 @@ impl RfEngineCore {
 
         info!("load wal done, it.offset {}", it.offset);
         Ok((it.offset, async_offset))
+    }
+
+    // `replay_wal_file` replay a wal chunk data to rfengine. It's used for
+    // lightweight restoration to recover a `BackupCluster` from an previous
+    // snapshot.
+    pub fn replay_wal_file_from_disk(
+        &self,
+        wal_chunk_path: Vec<PathBuf>,
+        full_restore: bool,
+    ) -> Result<()> {
+        let mut it = WalIterator::new_from_chunks_file(wal_chunk_path);
+        it.iterate_batch(|data, _| {
+            let mut wb = WriteBatch::new();
+            WalIterator::iterate_peer_batch(data, |peer_batch| {
+                wb.peers.insert(peer_batch.peer_id, peer_batch);
+            });
+            if full_restore {
+                self.write(wb).unwrap();
+            } else {
+                // In scene of restore keyspace, we don't persist WAL to avoid unnecessary I/O,
+                // as the rfengine is only used temporarily during the restoration process.
+                self.apply(&mut wb);
+            }
+        })?;
+        Ok(())
     }
 
     // `replay_wal_file` replay a wal chunk data to rfengine. It's used for

@@ -724,17 +724,13 @@ impl S3FsCore {
         let tmp_path: PathBuf = path.with_extension("part");
 
         let mut reader = resp.body.into_async_read();
-        let mut file = tokio::fs::File::create(&tmp_path)
-            .await?;
+        let mut file = tokio::fs::File::create(&tmp_path).await?;
 
-        tokio::io::copy(&mut reader, &mut file)
-            .await?;
+        tokio::io::copy(&mut reader, &mut file).await?;
 
-        file.flush()
-            .await?;
+        file.flush().await?;
 
-        tokio::fs::rename(&tmp_path, path)
-            .await?;
+        tokio::fs::rename(&tmp_path, path).await?;
 
         Ok(())
     }
@@ -1229,10 +1225,18 @@ impl ObjectStorage for S3Fs {
             let full_key = format!("{}/{}", self.prefix, key);
             let fs = self.clone();
             handles.push(runtime.spawn(async move {
-                fs.get_object(full_key, key.clone(), opts)
-                    .await
-                    .map_err(|err| format!("put {} failed {:?}", &key, err))
-                    .map(|data| (key.clone(), data))
+                if opts.persist_to_disk {
+                    fs.download_object(full_key, key.clone())
+                        .await
+                        .map_err(|err| format!("download {} failed {:?}", &key, err))
+                        // download file has no content, only return file name
+                        .map(|_| (key.clone(), Bytes::new()))
+                } else {
+                    fs.get_object(full_key, key.clone(), opts)
+                        .await
+                        .map_err(|err| format!("get {} failed {:?}", &key, err))
+                        .map(|data| (key.clone(), data))
+                }
             }));
         }
 
@@ -1288,6 +1292,7 @@ impl Dfs for S3Fs {
             GetObjectOptions {
                 start_off: Some(opts.start_off),
                 end_off: opts.end_off,
+                persist_to_disk: false,
             },
         )
         .await
