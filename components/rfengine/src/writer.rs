@@ -373,7 +373,7 @@ impl WalWriter {
         Ok(())
     }
 
-    fn file(&self) -> &File {
+    pub(crate) fn file(&self) -> &File {
         self.fd.as_ref().unwrap()
     }
 
@@ -389,9 +389,8 @@ impl WalWriter {
         }
     }
 
-    pub(crate) fn flush(&mut self) -> Result<(usize, bool)> {
+    pub(crate) fn flush(&mut self) -> Result<(u32, u64, bool)> {
         self.compress_batch();
-        let data_len = self.buf.len();
         let batch = self.buf.as_mut();
         let (mut batch_header, batch_payload) = batch.split_at_mut(BATCH_HEADER_SIZE);
         let checksum = crc32c::crc32c(batch_payload);
@@ -429,7 +428,7 @@ impl WalWriter {
         self.file_off += aligned_len as u64;
         self.buf.truncate(BATCH_HEADER_SIZE);
 
-        Ok((data_len, rotated))
+        Ok((self.epoch_id, self.file_off, rotated))
     }
 
     fn maybe_log_slow_write(write_duration: Duration, aligned_len: usize) {
@@ -441,7 +440,7 @@ impl WalWriter {
         }
     }
 
-    pub(crate) fn write_batch(&mut self, wb: &WriteBatch) -> Result<(usize, bool)> {
+    pub(crate) fn write_batch(&mut self, wb: &WriteBatch) -> Result<(u32, u64, bool)> {
         for peer_batch in wb.peers.values() {
             self.append_region_data(peer_batch);
         }
