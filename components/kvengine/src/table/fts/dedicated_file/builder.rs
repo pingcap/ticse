@@ -152,11 +152,13 @@ impl<W: Write> DedicatedFileBuilder<W> {
             return Ok(());
         }
 
+        // The block format is [data][checksum:u32][data_len:u32].
+        let data_len = self.current_handle_block.len();
         let checksum = calculate_checksum(&self.current_handle_block);
+
         self.current_handle_block.put_u32_le(checksum);
-        let padding = (8 - (self.current_handle_block.len() % 8)) % 8;
         self.current_handle_block
-            .extend_from_slice(&vec![0; padding]);
+            .put_u32_le(u32::try_from(data_len)?);
 
         self.writer.write_all(&self.current_handle_block)?;
         self.offset += u64::try_from(self.current_handle_block.len())?;

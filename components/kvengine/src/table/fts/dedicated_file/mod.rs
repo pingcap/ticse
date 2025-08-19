@@ -191,7 +191,7 @@ impl DedicatedFileReader {
         }
     }
 
-    pub fn contains_handle(&self, key: &[u8]) -> Result<bool> {
+        pub fn contains_handle(&self, key: &[u8]) -> Result<bool> {
         if !self.check_pk_filter(key)? {
             return Ok(false);
         }
@@ -213,28 +213,73 @@ impl DedicatedFileReader {
 
         let block_start = offsets[block_idx];
         let block_end = offsets[block_idx + 1];
-        let block_data_bytes = self
-            .file
-            .read(block_start, (block_end - block_start) as usize)?;
-        let mut block_data = block_data_bytes.as_ref();
+        let block_len = (block_end - block_start) as usize;
+        if block_len < 8 {
+            bail!("Handle block is too small to be valid");
+        }
+        let block_data_bytes = self.file.read(block_start, block_len)?;
 
-        while block_data.has_remaining() && block_data.remaining() > 8 {
+        // --- Checksum Verification ---
+        let mut trailer = &block_data_bytes[block_len - 8..];
+        let stored_checksum = trailer.get_u32_le();
+        let data_len = trailer.get_u32_le() as usize;
+
+        if data_len + 8 != block_len {
+            bail!(
+                "Handle block corrupted: length mismatch. Expected data len: {}, block len: {}",
+                block_len - 8,
+                data_len
+            );
+        }
+
+        let data_slice = &block_data_bytes[..data_len];
+        let expected_checksum = calculate_checksum(data_slice);
+
+        if expected_checksum != stored_checksum {
+            bail!(
+                "Handle block checksum mismatch. Expected: {}, found: {}",
+                expected_checksum,
+                stored_checksum
+            );
+        }
+        // --- End Checksum Verification ---
+
+        // --- Search Logic ---
+        let mut block_data = data_slice;
+        while block_data.has_remaining() {
+            if block_data.remaining() < 4 {
+                bail!("Handle block corrupted: truncated entry header");
+            }
             let key_len = block_data.get_u32_le() as usize;
             if block_data.remaining() < key_len {
-                break;
+                bail!("Handle block corrupted: invalid key length");
             }
             let current_key = &block_data[..key_len];
-            block_data.advance(key_len);
+
             if current_key == key {
                 return Ok(true);
             }
-            let versions_len = block_data.get_u32_le() as usize;
-            block_data.advance(versions_len * 8);
-            let deletes_len = block_data.get_u32_le() as usize;
-            block_data.advance(deletes_len);
-            if block_data.remaining() == 0 {
-                break;
+
+            // Skip the rest of the entry to get to the next one.
+            block_data.advance(key_len);
+            if block_data.remaining() < 4 {
+                bail!("Handle block corrupted: missing versions count");
             }
+            let versions_count = block_data.get_u32_le() as usize;
+            let versions_size = versions_count * 8;
+            if block_data.remaining() < versions_size {
+                bail!("Handle block corrupted: missing versions data");
+            }
+            block_data.advance(versions_size);
+
+            if block_data.remaining() < 4 {
+                bail!("Handle block corrupted: missing deletes count");
+            }
+            let deletes_count = block_data.get_u32_le() as usize;
+            if block_data.remaining() < deletes_count {
+                bail!("Handle block corrupted: missing deletes data");
+            }
+            block_data.advance(deletes_count);
         }
         Ok(false)
     }
@@ -780,5 +825,37 @@ mod tests {
 
         // Correctly using add_pk_common should succeed
         builder2.add_pk_common(b"common_handle", 100, 0).unwrap();
+    }
+
+    #[test]
+    fn test_handle_block_checksum_error() {
+        let mut buffer = Vec::new();
+        let mut builder = DedicatedFileBuilder::new(&mut buffer, b"lp_checksum".to_vec(), false);
+        let index_data = b"tantivy_index_checksum";
+        builder.write_index_data(index_data).unwrap();
+        builder
+            .add_handle(&make_common_handle_key(1), &make_handle_data(1))
+            .unwrap();
+        builder
+            .add_handle(&make_common_handle_key(10), &make_handle_data(10))
+            .unwrap();
+        builder.finish().unwrap();
+
+        // Corrupt a byte in the handle block data
+        let corruption_offset = index_data.len() + 15;
+        buffer[corruption_offset] ^= 0xff;
+
+        let file = Arc::new(crate::table::file::InMemFile::new(1, buffer.into()));
+        let reader = DedicatedFileReader::new(file).unwrap();
+
+        // This should fail because the handle block is corrupted
+        let result = reader.contains_handle(&make_common_handle_key(10));
+        assert!(result.is_err());
+        let err_msg = result.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("Handle block checksum mismatch"),
+            "Error message was: {}",
+            err_msg
+        );
     }
 }
