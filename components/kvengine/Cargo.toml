@@ -47,7 +47,6 @@ engine_rocks = { workspace = true }
 engine_traits = { path = "../engine_traits", default-features = false }
 fail = "0.5"
 farmhash = "1.1.5"
-fastbloom = { version = "0.14.0", features = ["serde"] }
 file_system = { path = "../file_system", default-features = false }
 filetime = "0.2"
 fslock = "0.1.7"
