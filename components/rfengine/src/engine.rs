@@ -369,11 +369,13 @@ impl RfEngineCore {
     /// Persists the write batch to WAL. It can be used in another thread to
     /// implement async I/O, i.e., call `apply` in the main thread and call
     /// `persist` in the I/O thread.
+    /// When the epoch is rotated, the return size would be 4096 which is not
+    /// accurate but ok to be used as metrics.
     pub fn persist(&self, wb: WriteBatch) -> Result<usize> {
         let timer = Instant::now();
         let mut writer = self.writer.lock().unwrap();
-        let epoch_id = writer.epoch_id;
-        let (size, rotated) = writer.write_batch(&wb)?;
+        let old_file_off = writer.file_off;
+        let (epoch_id, file_off, rotated) = writer.write_batch(&wb)?;
         if rotated {
             self.current_epoch_id
                 .store(writer.epoch_id, Ordering::SeqCst);
@@ -386,7 +388,11 @@ impl RfEngineCore {
         }
         self.task_sender.send(ServiceTask::Write { wb }).unwrap();
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
-        Ok(size)
+        Ok(if rotated {
+            4096
+        } else {
+            file_off.saturating_sub(old_file_off) as usize
+        })
     }
 
     pub fn is_empty(&self) -> bool {
