@@ -1016,11 +1016,15 @@ impl Shard {
         match comp {
             MajorCompactionType::Disable => false,
             MajorCompactionType::Enable => !shard_data.has_unconverted_l0s(),
-            MajorCompactionType::EnableColumnar => shard_data
-                .schema_file
-                .as_ref()
-                .map(|f| !f.tables_with_columnar().is_empty())
-                .unwrap_or(false),
+            MajorCompactionType::EnableColumnar => {
+                shard_data
+                    .schema_file
+                    .as_ref()
+                    .map(|f| !f.tables_with_columnar().is_empty())
+                    .unwrap_or(false)
+                    && !shard_data.columnar_table_ids.is_empty()
+                    && !shard_data.get_all_columnar_files().is_empty()
+            }
         }
     }
 

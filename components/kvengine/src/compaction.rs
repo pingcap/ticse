@@ -1888,18 +1888,25 @@ impl Engine {
         for (level, files) in data.col_levels.levels.iter().enumerate() {
             for file in &files.files {
                 if level < 2 {
-                    let l0_version = file.get_snap_version().unwrap();
+                    let version = file.get_snap_version().unwrap();
                     // Keep the columnar file if has not converted to vector index.
-                    if vec_index_version > SnapVersion::zero() && vec_index_version < l0_version {
+                    if vec_index_version > SnapVersion::zero() && vec_index_version < version {
                         continue;
                     }
-                    snap_version = snap_version.max(l0_version);
+                    snap_version = snap_version.max(version);
                 }
                 all_columnar_ids.push((level as u32, file.get_file().id()));
                 total_size += file.get_file().size();
             }
         }
         let columnar_table_ids = data.get_columnar_table_ids_in_schema();
+        if all_columnar_ids.is_empty() {
+            info!(
+                "{} no columnar files to compact, skip trigger_columnar_major_compaction_from_col",
+                shard.tag()
+            );
+            return None;
+        }
         let num_col_files = all_columnar_ids.len();
         let columnar_compaction = ColumnarCompaction {
             level: 2,
