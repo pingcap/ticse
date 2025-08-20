@@ -95,7 +95,7 @@ use tikv_util::{
     deadline::Deadline,
     future::try_poll,
     quota_limiter::QuotaLimiter,
-    time::{duration_to_ms, duration_to_sec, Instant, ThreadReadId},
+    time::{duration_to_sec, Instant, ThreadReadId},
     txn_debug,
 };
 use tracker::{
