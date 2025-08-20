@@ -28,7 +28,7 @@ pub struct WalIterator {
 const MAX_BATCH_SIZE: usize = 256 * 1024 * 1024;
 
 fn open_file_with_decompression(path: &PathBuf) -> Result<Box<dyn Read>> {
-    let file: fs::File = fs::File::open(path)?;
+    let file = fs::File::open(path)?;
     let mut reader = BufReader::new(file);
     let mut header_buf = [0u8; ChunkHeader::len()];
 
@@ -273,8 +273,8 @@ mod tests {
 
     fn make_header_bytes(kind: CompressionType) -> Vec<u8> {
         let header = match kind {
-            CompressionType::NoCompression => ChunkHeader::new(CompressionType::Lz4Compression),
-            CompressionType::Lz4Compression => ChunkHeader::new(CompressionType::NoCompression),
+            CompressionType::NoCompression => ChunkHeader::new(CompressionType::NoCompression),
+            CompressionType::Lz4Compression => ChunkHeader::new(CompressionType::Lz4Compression),
         };
         let mut buf = Vec::with_capacity(ChunkHeader::len());
         header.encode_to(&mut buf);
@@ -321,7 +321,7 @@ mod tests {
         let header = make_header_bytes(CompressionType::Lz4Compression);
 
         let mut file_data = header.clone();
-        file_data.extend_from_slice(&payload);
+        file_data.extend_from_slice(&compressed);
 
         let mut file = NamedTempFile::new().unwrap();
         file.write_all(&file_data).unwrap();
