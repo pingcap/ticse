@@ -1258,13 +1258,13 @@ pub mod v1x {
     };
     use serde_json::json;
     use tikv::storage::mvcc::TimeStamp;
-    use tikv_util::{box_try, info, warn, HandyRwLock};
+    use tikv_util::{box_try, defer, info, warn, HandyRwLock};
     use tokio::task::spawn_blocking;
 
     use crate::{
         common::{make_json_response, make_response},
         error::{Error, Error::NotFound},
-        metrics::{NATIVE_BR_HISTOGRAM_VEC, NATIVE_BR_V1X_COUNTER_VEC},
+        metrics::{self, NATIVE_BR_HISTOGRAM_VEC, NATIVE_BR_V1X_COUNTER_VEC},
         native_br::{BackupItem, BrContext, NativeBrManager},
     };
 
@@ -1509,6 +1509,11 @@ pub mod v1x {
         }
 
         fn running(&mut self, new_status: String) {
+            if let TaskState::Done { .. } | TaskState::Error { .. } = self {
+                warn!("invalid state transform: Done | Error -> Running");
+                return;
+            }
+
             *self = Self::Running {
                 last_update_time: Utc::now(),
                 status: new_status,
@@ -1567,7 +1572,18 @@ pub mod v1x {
             }
         }
 
+        fn task_type(&self) -> &'static str {
+            match self {
+                TaskRequest::PackBackup(_) => "pack_backup",
+                TaskRequest::RestorePacked(_) => "restore_packed",
+                TaskRequest::CopyPacked(_) => "copy_packed",
+            }
+        }
+
         async fn run(self, br_mgr: Arc<NativeBrManager>) {
+            let m = metrics::NATIVE_BR_V1X_BACKGROUND_TASKS.with_label_values(&[self.task_type()]);
+            m.inc();
+            defer! { m.dec() }
             match self {
                 TaskRequest::PackBackup(req) => Self::run_create_pack_backup(br_mgr, req).await,
                 TaskRequest::RestorePacked(req) => Self::run_restore_packed(br_mgr, req).await,
@@ -1699,13 +1715,24 @@ pub mod v1x {
 
             br_cx.with_task(req.id, |task| task.with_mut_state(|s| s.init()));
 
+            let pcfg2 = pcfg.clone();
             let res = async {
                 // NOTE: `create_from_config` cannot be asyncrhonous because it create a runtime
                 // internally... (Somehow it is terrifying to bind a tokio runtime to every S3
                 // client...)
-                let mut ctx = maybe_block_in_place(|| PackContext::create_from_config(&pcfg))?;
+                let mut ctx =
+                    tokio::task::spawn_blocking(move || PackContext::create_from_config(&pcfg2))
+                        .await
+                        .unwrap()?;
                 ctx.set_reporter(Arc::new(reporter));
-                let (path, meta) = ctx.execute(&pcfg.backup_name).await?;
+                let (path, meta) = ctx
+                    .execute(
+                        &pcfg
+                            .backup_name
+                            .strip_suffix(".meta")
+                            .unwrap_or(&pcfg.backup_name),
+                    )
+                    .await?;
                 let view = PackedBackupView {
                     cluster_id: meta.cluster_id,
                     backup_ts: meta.backup_ts,

@@ -583,7 +583,6 @@ fn test_native_br_service_x(#[case] override_pack: bool, #[case] copy_to_another
             &backup_x.name,
             &format!("ks{KEYSPACE_ID}"),
             S3Override {
-                // Maybe copy the backup to else where firstly...?
                 prefix: Some(dfs_config.prefix.clone()),
                 bucket: Some(dfs_config.s3_bucket.clone()),
             },
@@ -618,7 +617,6 @@ fn test_native_br_service_x(#[case] override_pack: bool, #[case] copy_to_another
         println!(">>> {copy:?}");
         assert!(TryWaiter::timeout(10).interval(1).try_wait(|| {
             let task = block_on(br_cli.get_task_status(3)).unwrap();
-            println!(">> {task:?}");
             task.state().is_done()
         }));
         let task = block_on(br_cli.get_task_status(3)).unwrap();
@@ -636,7 +634,6 @@ fn test_native_br_service_x(#[case] override_pack: bool, #[case] copy_to_another
 
     assert!(TryWaiter::timeout(100).interval(1).try_wait(|| {
         let task = block_on(br_cli.get_task_status(2)).unwrap();
-        println!(">> {task:?}");
         task.state().is_done()
     }));
     ref_store0.rewrite_keyspace_prefix(2);

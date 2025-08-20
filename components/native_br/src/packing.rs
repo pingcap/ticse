@@ -530,7 +530,7 @@ impl CopyPackedRun {
         Self {
             menv,
             target_prefix: target_prefix.to_string(),
-            new_name: Utc::now().format("backup/%Y%d%m/%H%M%S.meta").to_string(),
+            new_name: Utc::now().format("_meta/%Y%d%m/%H%M%S.meta").to_string(),
             reporter,
         }
     }
@@ -583,7 +583,7 @@ impl CopyPackedRun {
             }
 
             let source_key = self.menv.get_file_copy_source(file);
-            let file_key = self.menv.dfs.file_key(
+            let file_key = self.menv.dfs.rel_file_key(
                 file.file_id,
                 FileType::from_u8(file.file_type as u8).unwrap_or(FileType::Sst),
             );
