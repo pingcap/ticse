@@ -4,7 +4,7 @@ use std::{
     cell::RefCell,
     cmp,
     collections::VecDeque,
-    sync::{atomic::{Ordering, AtomicUsize}, Arc},
+    sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
 
@@ -421,10 +421,6 @@ impl DiskFullPeers {
     }
 }
 
-#[derive(PartialEq, Debug)]
-pub struct ApplySnapshotContext {
-    pub msgs: Vec<eraftpb::Message>,
-}
 pub(crate) struct Peer {
     /// The ID of the Region which this Peer belongs to.
     pub(crate) region_id: u64,
@@ -517,14 +513,6 @@ pub(crate) struct Peer {
     pub check_stale_peers: Vec<metapb::Peer>,
     pub(crate) encryption_key: Option<EncryptionKey>,
     pub(crate) encryption_buf: Vec<u8>,
-
-    /// The message count in `unpersisted_readies` for memory caculation.
-    unpersisted_message_count: usize,
-    /// The counter records pending snapshot requests.
-    pub pending_request_snapshot_count: Arc<AtomicUsize>,
-    
-    /// The context of applying snapshot.
-    apply_snap_ctx: Option<ApplySnapshotContext>,
 }
 
 impl Peer {
@@ -4144,41 +4132,6 @@ impl<'a> PreprocessContext<'a> {
                 .msgs
                 .push(ApplyMsg::ResumeTxnFile(entry_index)),
             _ => {}
-        }
-    }
-}
-
-mod memtrace {
-    use std::mem;
-
-    use tikv_util::memory::HeapSize;
-
-    use super::*;
-
-    impl Peer {
-        pub fn proposal_size(&self) -> usize {
-            let mut heap_size = self.pending_reads.heap_size();
-            for prop in &self.proposals.queue {
-                heap_size += prop.heap_size();
-            }
-            heap_size
-        }
-
-        pub fn rest_size(&self) -> usize {
-            // 2 words for every item in `peer_heartbeats`.
-            16 * self.peer_heartbeats.capacity()
-            // 2 words for every item in `peers_start_pending_time`.
-            + 16 * self.peers_start_pending_time.capacity()
-            // 1 word for every item in `down_peer_ids`
-            + 8 * self.down_peer_ids.capacity()
-            + mem::size_of::<metapb::Peer>() * self.check_stale_peers.capacity()
-            // 1 word for every item in `want_rollback_merge_peers`
-            + 8 * self.want_rollback_merge_peers.capacity()
-            // Ignore more heap content in `raft::eraftpb::Message`.
-            + (self.unpersisted_message_count
-                + self.apply_snap_ctx.as_ref().map_or(0, |ctx| ctx.msgs.len()))
-                * mem::size_of::<eraftpb::Message>()
-            + mem::size_of_val(self.pending_request_snapshot_count.as_ref())
         }
     }
 }
