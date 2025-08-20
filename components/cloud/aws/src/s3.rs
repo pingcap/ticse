@@ -259,7 +259,7 @@ impl S3Storage {
         Ok(loader.load().await)
     }
 
-    pub fn new_with_creds_client<Creds, Http>(
+    fn new_with_creds_client<Creds, Http>(
         config: Config,
         client: Http,
         credentials_provider: Creds,

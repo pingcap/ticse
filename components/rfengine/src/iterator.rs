@@ -28,7 +28,7 @@ pub struct WalIterator {
 const MAX_BATCH_SIZE: usize = 256 * 1024 * 1024;
 
 fn open_file_with_decompression(path: &PathBuf) -> Result<Box<dyn Read>> {
-    let file = fs::File::open(path)?;
+    let file: fs::File = fs::File::open(path)?;
     let mut reader = BufReader::new(file);
     let mut header_buf = [0u8; ChunkHeader::len()];
 
@@ -260,5 +260,80 @@ impl WalIterator {
         } else {
             Ok(Bytes::from(batch_data.to_vec()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+
+    use tempfile::NamedTempFile;
+
+    use super::*;
+
+    fn make_header_bytes(kind: CompressionType) -> Vec<u8> {
+        let header = match kind {
+            CompressionType::NoCompression => ChunkHeader::new(CompressionType::Lz4Compression),
+            CompressionType::Lz4Compression => ChunkHeader::new(CompressionType::NoCompression),
+        };
+        let mut buf = Vec::with_capacity(ChunkHeader::len());
+        header.encode_to(&mut buf);
+        buf
+    }
+
+    #[test]
+    fn read_no_compression_file_returns_payload() {
+        let payload = b"hello wal chunk".to_vec();
+        let header = make_header_bytes(CompressionType::NoCompression);
+
+        let mut file_data = header.clone();
+        file_data.extend_from_slice(&payload);
+
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(&file_data).unwrap();
+        file.flush().unwrap();
+        let path = file.path().to_path_buf();
+
+        let mut reader =
+            super::open_file_with_decompression(&path).expect("open & select decompressor");
+
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).expect("read_to_end");
+
+        assert_eq!(out, payload);
+    }
+
+    #[test]
+    fn read_lz4_file_returns_decompressed_payload() {
+        let payload = b"The quick brown fox jumps over the lazy dog".to_vec();
+
+        let mut compressed = Vec::new();
+        {
+            let mut enc = lz4::EncoderBuilder::new()
+                .level(4)
+                .build(&mut compressed)
+                .expect("lz4 encoder");
+            enc.write_all(&payload).expect("write payload");
+            let (_out, res) = enc.finish();
+            res.expect("finish lz4");
+        }
+
+        let header = make_header_bytes(CompressionType::Lz4Compression);
+
+        let mut file_data = header.clone();
+        file_data.extend_from_slice(&payload);
+
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(&file_data).unwrap();
+        file.flush().unwrap();
+        let path = file.path().to_path_buf();
+
+        let mut reader =
+            super::open_file_with_decompression(&path).expect("open & select decompressor");
+
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).expect("read_to_end");
+
+        assert_eq!(out, payload);
     }
 }
