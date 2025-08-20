@@ -100,24 +100,36 @@ impl CloudReader {
     /// Returns the first conflict found (either self-rollback or newer write).
     /// Always checks for self-rollback first (ExactMatch) before checking newer
     /// writes.
+    ///
+    /// # Parameters
+    /// - `start_ts`: The start_ts of the transaction to be checked for
+    ///   self-rollback
+    /// - `min_allowed_write`: Exclusive threshold - any write with commit_ts >
+    ///   this value is a conflict
     pub fn check_extra_cf_conflict(
         &mut self,
         key: &Key,
-        exact_start_ts: Option<TimeStamp>,
-        newer_than_ts: Option<TimeStamp>,
+        start_ts: Option<TimeStamp>,
+        min_allowed_write: Option<TimeStamp>,
     ) -> Result<Option<UserMeta>> {
-        match (exact_start_ts, newer_than_ts) {
+        match (start_ts, min_allowed_write) {
             (Some(start_ts), None) => self.check_self_rollback(key, start_ts),
-            _ => self.scan_extra_cf_for_write_conflict(key, exact_start_ts, newer_than_ts),
+            _ => self.scan_extra_cf_for_write_conflict(key, start_ts, min_allowed_write),
         }
     }
 
     /// Check for self-rollback using point lookup optimization.
+    ///
+    /// Note: EXTRA_CF uses raw keys with encoded start_ts suffix (raw_key +
+    /// reversed_start_ts), unlike WRITE_CF/LOCK_CF which use raw keys with
+    /// timestamp as separate parameter. This encoding ensures consistent
+    /// ordering across region splits/merges.
     fn check_self_rollback(&mut self, key: &Key, start_ts: TimeStamp) -> Result<Option<UserMeta>> {
         let raw_key = key.to_raw()?;
         let extra_key = kvengine::encode_extra_txn_status_key(&raw_key, start_ts.into_inner());
         let item = self.snapshot.get(EXTRA_CF, &extra_key, 0);
 
+        // Check if key exists: non-existent keys return items with user_meta_len == 0
         if item.user_meta_len() == 0 {
             return Ok(None);
         }
@@ -128,11 +140,15 @@ impl CloudReader {
 
     /// Scan EXTRA_CF for write conflicts.
     /// Returns immediately upon finding the first conflict.
+    ///
+    /// TODO: For batch operations (prewrite/pessimistic_lock with multiple
+    /// keys), consider reusing iterators if keys are processed in sorted
+    /// order to reduce overhead.
     fn scan_extra_cf_for_write_conflict(
         &mut self,
         key: &Key,
-        exact_start_ts: Option<TimeStamp>,
-        newer_than_ts: Option<TimeStamp>,
+        start_ts: Option<TimeStamp>,
+        min_allowed_write: Option<TimeStamp>,
     ) -> Result<Option<UserMeta>> {
         let raw_key = key.to_raw()?;
         let mut extra_iter =
@@ -148,7 +164,9 @@ impl CloudReader {
                 iterations += 1;
 
                 // Priority 1: Check for self-rollback (exact match)
-                if let Some(target_start_ts) = exact_start_ts
+                // Note: Self-rollback does not necessarily precede newer writes,
+                // when there are multiple keys in a transaction.
+                if let Some(target_start_ts) = start_ts
                     && um.commit_ts == 0
                     && record_start_ts == target_start_ts
                 {
@@ -157,8 +175,8 @@ impl CloudReader {
                 }
 
                 // Priority 2: Check for newer conflicts (only Lock records, not Rollbacks)
-                if let Some(newer_than) = newer_than_ts {
-                    if um.commit_ts > 0 && um.commit_ts > newer_than.into_inner() {
+                if let Some(threshold) = min_allowed_write {
+                    if um.commit_ts > 0 && um.commit_ts > threshold.into_inner() {
                         EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
                         return Ok(Some(um));
                     }
