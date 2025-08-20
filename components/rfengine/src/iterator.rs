@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    io::{BufReader, Read},
+    io::{BufRead, BufReader, Read},
     path::PathBuf,
 };
 
@@ -13,7 +13,7 @@ use crate::{
     compact_worker::wal_file_name,
     write_batch::PeerBatch,
     writer::{DmaBuffer, WalHeader, BATCH_HEADER_SIZE},
-    Error, Result, WriteBatch,
+    ChunkHeader, CompressionType, Error, Result, WriteBatch,
 };
 
 pub struct WalIterator {
@@ -26,6 +26,25 @@ pub struct WalIterator {
 }
 
 const MAX_BATCH_SIZE: usize = 256 * 1024 * 1024;
+
+fn open_file_with_decompression(path: &PathBuf) -> Result<Box<dyn Read>> {
+    let file = fs::File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let mut header_buf = [0u8; ChunkHeader::len()];
+
+    reader.read_exact(&mut header_buf)?;
+
+    let header = ChunkHeader::decode(&header_buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    match header.compression_type {
+        CompressionType::NoCompression => Ok(Box::new(reader)),
+        CompressionType::Lz4Compression => {
+            let decoder = lz4::Decoder::new(reader)?;
+            Ok(Box::new(decoder))
+        }
+    }
+}
 
 impl WalIterator {
     pub(crate) fn new(dir: PathBuf, epoch_id: u32) -> Self {
@@ -81,17 +100,19 @@ impl WalIterator {
         let mut buf_reader: Box<dyn std::io::Read> = if self.in_mem_iterator() {
             self.in_mem_reader.take().unwrap()
         } else if !self.chunks_file.is_empty() {
-            let mut it = self.chunks_file.clone().into_iter();
+            let readers = self
+                .chunks_file
+                .clone()
+                .into_iter()
+                .map(|p| open_file_with_decompression(&p))
+                .collect::<Result<Vec<_>>>()?;
 
+            let mut it = readers.into_iter();
             let first = it
                 .next()
                 .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no file"))?;
-            let mut reader: Box<dyn Read> = Box::new(BufReader::new(fs::File::open(first)?));
 
-            for path in it {
-                let f = fs::File::open(path)?;
-                reader = Box::new(reader.chain(BufReader::new(f)));
-            }
+            let reader = it.fold(first, |acc, r| Box::new(acc.chain(r)) as Box<dyn Read>);
             reader
         } else {
             let filename = wal_file_name(self.dir.as_path(), self.epoch_id);
