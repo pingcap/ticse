@@ -1,16 +1,18 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use api_version::ApiV2;
+use bytes::Bytes;
 use futures::executor::block_on;
 use kvengine::{dfs::S3Fs, table::BIT_DELETE, WRITE_CF};
+use kvproto::metapb;
 use merged_engine::{MergedEngine, MergedEngineConfig, MergedEngineContext};
 use native_br::{backup, backup::BackupType, common::send_request_to_store};
 use pd_client::PdClient;
 use rand::Rng;
-use rfstore::store::ApplyContext;
-use security::GetSecurityManager;
+use rfstore::store::{load_raft_engine_meta, ApplyContext};
+use security::{GetSecurityManager, SecurityManager};
 use test_cloud_server::{
     client::{RefStore, RequestOptions},
     oss::prepare_dfs,
@@ -22,6 +24,7 @@ use tikv_util::{
     codec::bytes::encode_bytes,
     config::{env_or_default, ReadableDuration, ReadableSize},
 };
+use tokio::runtime::Runtime;
 
 use crate::{alloc_node_id_vec, i_to_key};
 
@@ -41,8 +44,7 @@ fn test_merged_engine_once() {
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, conf: &mut TikvConfig| {
         conf.dfs = dfs_conf.clone();
         conf.rfengine.lightweight_backup = true;
-        conf.rfengine.target_file_size = ReadableSize::mb(16);
-        conf.enable_inner_key_offset = true;
+        conf.rfengine.target_file_size = ReadableSize::kb(256);
     });
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
@@ -89,8 +91,14 @@ fn test_merged_engine_once() {
         security_config: Arc::new(cluster.get_node_config(node_ids[0]).security.clone()),
     };
     let mut merged_engine = MergedEngine::new(ctx.clone(), backup_meta.clone()).unwrap();
-    merged_engine.load_keyspaces(vec![keyspace_id]).unwrap();
+    let recover_handle = merged_engine.recover_handler.clone();
     let merged_kv = merged_engine.get_kv();
+    let mut keyspaces = HashMap::default();
+    keyspaces.insert(keyspace_id, Bytes::new());
+    MergedEngine::load_shards(&ctx, &merged_kv, recover_handle, &keyspaces).unwrap();
+    merged_engine
+        .set_keyspace_states(keyspace_id, vec![0].into())
+        .unwrap();
     let all_shards = merged_kv.get_all_shard_id_vers();
     assert_eq!(all_shards.len(), 2);
     let mut ref_store = kv_engine_to_ref_store(&merged_kv);
@@ -129,7 +137,12 @@ fn test_merged_engine_once() {
     for (region_id, _) in region_peers {
         if let Some(progress) = merged_engine.get_region_progress(region_id) {
             let truncated_index = merged_raft.get_truncated_index(region_id).unwrap();
-            assert_eq!(progress.truncated_index, truncated_index);
+            if progress.truncated_index != truncated_index {
+                if let Some(cs) = load_raft_engine_meta(&merged_raft, region_id) {
+                    // When the shard is not initial flushed, the truncated index is not updated.
+                    assert!(cs.has_parent());
+                }
+            }
         }
     }
     merged_engine.close();
@@ -184,35 +197,56 @@ fn update_merged_engine(
     let dfs = cluster.get_dfs().unwrap();
     let stores = cluster.get_stores();
     for store_id in stores {
-        let store_progress = merged_engine.get_store_progress(store_id).unwrap();
-        let epoch = store_progress.epoch;
-        let start_off = store_progress.offset;
         let store = pd_client.get_store(store_id).unwrap();
+        update_merged_engine_for_store(&security_mgr, merged_engine, &store, dfs.get_runtime());
+    }
+    let router = merged_engine.get_router();
+    let mut apply_ctx = ApplyContext::new(merged_engine.get_kv(), Some(router));
+    merged_engine.sync_merged(&mut apply_ctx).unwrap();
+}
+
+fn update_merged_engine_for_store(
+    security_mgr: &SecurityManager,
+    merged_engine: &mut MergedEngine,
+    store: &metapb::Store,
+    runtime: &Runtime,
+) {
+    let store_id = store.id;
+    let store_progress = merged_engine.get_store_progress(store_id).unwrap();
+    let mut epoch = store_progress.epoch;
+    let mut start_off = store_progress.offset;
+    loop {
         let uri = security_mgr
             .build_uri(format!(
                 "{}/rfengine/wal_chunk?epoch_id={}&start_off={}&end_off=0",
-                &store.status_address, epoch, start_off
+                store.status_address, epoch, start_off
             ))
             .unwrap();
         let req = http::Request::get(uri.clone())
             .body(hyper::Body::empty())
             .unwrap();
-        let runtime = dfs.get_runtime();
-        let data = runtime
+        let (status, data) = runtime
             .block_on(send_request_to_store(
                 req,
-                &store,
-                &security_mgr,
+                store,
+                security_mgr,
                 Duration::from_secs(10),
             ))
             .unwrap();
+        let data_len = data.len();
         merged_engine
             .update_wal(store_id, epoch, start_off, data)
             .unwrap();
+        if status == http::StatusCode::PARTIAL_CONTENT {
+            merged_engine
+                .rotate_wal(store_id, epoch, start_off + data_len as u64)
+                .unwrap();
+            epoch += 1;
+            start_off = 0;
+            continue;
+        }
+        return;
     }
-    let router = merged_engine.get_router();
-    let mut apply_ctx = ApplyContext::new(merged_engine.get_kv(), Some(router));
-    merged_engine.sync_merged(&mut apply_ctx).unwrap();
 }
 
 fn kv_engine_to_ref_store(kv: &kvengine::Engine) -> RefStore {
