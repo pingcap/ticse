@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    io::{BufRead, BufReader, Read},
+    io::{BufReader, Read},
     path::PathBuf,
 };
 
@@ -34,8 +34,7 @@ fn open_file_with_decompression(path: &PathBuf) -> Result<Box<dyn Read>> {
 
     reader.read_exact(&mut header_buf)?;
 
-    let header = ChunkHeader::decode(&header_buf)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let header = ChunkHeader::decode(&header_buf)?;
 
     match header.compression_type {
         CompressionType::NoCompression => Ok(Box::new(reader)),
@@ -112,8 +111,7 @@ impl WalIterator {
                 .next()
                 .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no file"))?;
 
-            let reader = it.fold(first, |acc, r| Box::new(acc.chain(r)) as Box<dyn Read>);
-            reader
+            it.fold(first, |acc, r| Box::new(acc.chain(r)) as Box<dyn Read>)
         } else {
             let filename = wal_file_name(self.dir.as_path(), self.epoch_id);
             let fd = fs::File::open(filename)?;
