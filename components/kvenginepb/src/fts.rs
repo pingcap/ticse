@@ -887,7 +887,7 @@ impl ::protobuf::reflect::ProtobufValue for PackedFilePropertyBlock {
 }
 
 #[derive(PartialEq,Clone,Default)]
-pub struct DedicatedFileHandleBlockRange {
+pub struct FileRange {
     // message fields
     pub offset: u64,
     pub size: u64,
@@ -896,14 +896,14 @@ pub struct DedicatedFileHandleBlockRange {
     pub cached_size: ::protobuf::CachedSize,
 }
 
-impl<'a> ::std::default::Default for &'a DedicatedFileHandleBlockRange {
-    fn default() -> &'a DedicatedFileHandleBlockRange {
-        <DedicatedFileHandleBlockRange as ::protobuf::Message>::default_instance()
+impl<'a> ::std::default::Default for &'a FileRange {
+    fn default() -> &'a FileRange {
+        <FileRange as ::protobuf::Message>::default_instance()
     }
 }
 
-impl DedicatedFileHandleBlockRange {
-    pub fn new() -> DedicatedFileHandleBlockRange {
+impl FileRange {
+    pub fn new() -> FileRange {
         ::std::default::Default::default()
     }
 
@@ -938,7 +938,7 @@ impl DedicatedFileHandleBlockRange {
     }
 }
 
-impl ::protobuf::Message for DedicatedFileHandleBlockRange {
+impl ::protobuf::Message for FileRange {
     fn is_initialized(&self) -> bool {
         true
     }
@@ -1021,8 +1021,8 @@ impl ::protobuf::Message for DedicatedFileHandleBlockRange {
         Self::descriptor_static()
     }
 
-    fn new() -> DedicatedFileHandleBlockRange {
-        DedicatedFileHandleBlockRange::new()
+    fn new() -> FileRange {
+        FileRange::new()
     }
 
     fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
@@ -1035,16 +1035,16 @@ impl ::protobuf::Message for DedicatedFileHandleBlockRange {
                 let mut fields = ::std::vec::Vec::new();
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "offset",
-                    |m: &DedicatedFileHandleBlockRange| { &m.offset },
-                    |m: &mut DedicatedFileHandleBlockRange| { &mut m.offset },
+                    |m: &FileRange| { &m.offset },
+                    |m: &mut FileRange| { &mut m.offset },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "size",
-                    |m: &DedicatedFileHandleBlockRange| { &m.size },
-                    |m: &mut DedicatedFileHandleBlockRange| { &mut m.size },
+                    |m: &FileRange| { &m.size },
+                    |m: &mut FileRange| { &mut m.size },
                 ));
-                ::protobuf::reflect::MessageDescriptor::new::<DedicatedFileHandleBlockRange>(
-                    "DedicatedFileHandleBlockRange",
+                ::protobuf::reflect::MessageDescriptor::new::<FileRange>(
+                    "FileRange",
                     fields,
                     file_descriptor_proto()
                 )
@@ -1052,18 +1052,18 @@ impl ::protobuf::Message for DedicatedFileHandleBlockRange {
         }
     }
 
-    fn default_instance() -> &'static DedicatedFileHandleBlockRange {
-        static mut instance: ::protobuf::lazy::Lazy<DedicatedFileHandleBlockRange> = ::protobuf::lazy::Lazy {
+    fn default_instance() -> &'static FileRange {
+        static mut instance: ::protobuf::lazy::Lazy<FileRange> = ::protobuf::lazy::Lazy {
             lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const DedicatedFileHandleBlockRange,
+            ptr: 0 as *const FileRange,
         };
         unsafe {
-            instance.get(DedicatedFileHandleBlockRange::new)
+            instance.get(FileRange::new)
         }
     }
 }
 
-impl ::protobuf::Clear for DedicatedFileHandleBlockRange {
+impl ::protobuf::Clear for FileRange {
     fn clear(&mut self) {
         self.offset = 0;
         self.size = 0;
@@ -1071,7 +1071,7 @@ impl ::protobuf::Clear for DedicatedFileHandleBlockRange {
     }
 }
 
-impl ::protobuf::PbPrint for DedicatedFileHandleBlockRange {
+impl ::protobuf::PbPrint for FileRange {
     #[allow(unused_variables)]
     fn fmt(&self, name: &str, buf: &mut String) {
         ::protobuf::push_message_start(name, buf);
@@ -1084,7 +1084,7 @@ impl ::protobuf::PbPrint for DedicatedFileHandleBlockRange {
         buf.push('}');
     }
 }
-impl ::std::fmt::Debug for DedicatedFileHandleBlockRange {
+impl ::std::fmt::Debug for FileRange {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = String::new();
@@ -1094,43 +1094,43 @@ impl ::std::fmt::Debug for DedicatedFileHandleBlockRange {
     }
 }
 
-impl ::protobuf::reflect::ProtobufValue for DedicatedFileHandleBlockRange {
+impl ::protobuf::reflect::ProtobufValue for FileRange {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
 }
 
 #[derive(PartialEq,Clone,Default)]
-pub struct DedicatedFileIndexOffsets {
+pub struct TantivyFiles {
     // message fields
-    pub meta: ::protobuf::SingularPtrField<super::fts::DedicatedFileHandleBlockRange>,
-    pub term: ::protobuf::SingularPtrField<super::fts::DedicatedFileHandleBlockRange>,
-    pub idx: ::protobuf::SingularPtrField<super::fts::DedicatedFileHandleBlockRange>,
-    pub pos: ::protobuf::SingularPtrField<super::fts::DedicatedFileHandleBlockRange>,
-    pub store: ::protobuf::SingularPtrField<super::fts::DedicatedFileHandleBlockRange>,
-    pub fast: ::protobuf::SingularPtrField<super::fts::DedicatedFileHandleBlockRange>,
-    pub fieldnorm: ::protobuf::SingularPtrField<super::fts::DedicatedFileHandleBlockRange>,
+    pub meta: ::protobuf::SingularPtrField<FileRange>,
+    pub term: ::protobuf::SingularPtrField<FileRange>,
+    pub idx: ::protobuf::SingularPtrField<FileRange>,
+    pub pos: ::protobuf::SingularPtrField<FileRange>,
+    pub store: ::protobuf::SingularPtrField<FileRange>,
+    pub fast: ::protobuf::SingularPtrField<FileRange>,
+    pub fieldnorm: ::protobuf::SingularPtrField<FileRange>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
 }
 
-impl<'a> ::std::default::Default for &'a DedicatedFileIndexOffsets {
-    fn default() -> &'a DedicatedFileIndexOffsets {
-        <DedicatedFileIndexOffsets as ::protobuf::Message>::default_instance()
+impl<'a> ::std::default::Default for &'a TantivyFiles {
+    fn default() -> &'a TantivyFiles {
+        <TantivyFiles as ::protobuf::Message>::default_instance()
     }
 }
 
-impl DedicatedFileIndexOffsets {
-    pub fn new() -> DedicatedFileIndexOffsets {
+impl TantivyFiles {
+    pub fn new() -> TantivyFiles {
         ::std::default::Default::default()
     }
 
-    // .enginepb.DedicatedFileHandleBlockRange meta = 1;
+    // .enginepb.FileRange meta = 1;
 
 
-    pub fn get_meta(&self) -> &super::fts::DedicatedFileHandleBlockRange {
-        self.meta.as_ref().unwrap_or_else(|| super::fts::DedicatedFileHandleBlockRange::default_instance())
+    pub fn get_meta(&self) -> &FileRange {
+        self.meta.as_ref().unwrap_or_else(|| FileRange::default_instance())
     }
     pub fn clear_meta(&mut self) {
         self.meta.clear();
@@ -1141,13 +1141,13 @@ impl DedicatedFileIndexOffsets {
     }
 
     // Param is passed by value, moved
-    pub fn set_meta(&mut self, v: super::fts::DedicatedFileHandleBlockRange) {
+    pub fn set_meta(&mut self, v: FileRange) {
         self.meta = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_meta(&mut self) -> &mut super::fts::DedicatedFileHandleBlockRange {
+    pub fn mut_meta(&mut self) -> &mut FileRange {
         if self.meta.is_none() {
             self.meta.set_default();
         }
@@ -1155,15 +1155,15 @@ impl DedicatedFileIndexOffsets {
     }
 
     // Take field
-    pub fn take_meta(&mut self) -> super::fts::DedicatedFileHandleBlockRange {
-        self.meta.take().unwrap_or_else(|| super::fts::DedicatedFileHandleBlockRange::new())
+    pub fn take_meta(&mut self) -> FileRange {
+        self.meta.take().unwrap_or_else(|| FileRange::new())
     }
 
-    // .enginepb.DedicatedFileHandleBlockRange term = 2;
+    // .enginepb.FileRange term = 2;
 
 
-    pub fn get_term(&self) -> &super::fts::DedicatedFileHandleBlockRange {
-        self.term.as_ref().unwrap_or_else(|| super::fts::DedicatedFileHandleBlockRange::default_instance())
+    pub fn get_term(&self) -> &FileRange {
+        self.term.as_ref().unwrap_or_else(|| FileRange::default_instance())
     }
     pub fn clear_term(&mut self) {
         self.term.clear();
@@ -1174,13 +1174,13 @@ impl DedicatedFileIndexOffsets {
     }
 
     // Param is passed by value, moved
-    pub fn set_term(&mut self, v: super::fts::DedicatedFileHandleBlockRange) {
+    pub fn set_term(&mut self, v: FileRange) {
         self.term = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_term(&mut self) -> &mut super::fts::DedicatedFileHandleBlockRange {
+    pub fn mut_term(&mut self) -> &mut FileRange {
         if self.term.is_none() {
             self.term.set_default();
         }
@@ -1188,15 +1188,15 @@ impl DedicatedFileIndexOffsets {
     }
 
     // Take field
-    pub fn take_term(&mut self) -> super::fts::DedicatedFileHandleBlockRange {
-        self.term.take().unwrap_or_else(|| super::fts::DedicatedFileHandleBlockRange::new())
+    pub fn take_term(&mut self) -> FileRange {
+        self.term.take().unwrap_or_else(|| FileRange::new())
     }
 
-    // .enginepb.DedicatedFileHandleBlockRange idx = 3;
+    // .enginepb.FileRange idx = 3;
 
 
-    pub fn get_idx(&self) -> &super::fts::DedicatedFileHandleBlockRange {
-        self.idx.as_ref().unwrap_or_else(|| super::fts::DedicatedFileHandleBlockRange::default_instance())
+    pub fn get_idx(&self) -> &FileRange {
+        self.idx.as_ref().unwrap_or_else(|| FileRange::default_instance())
     }
     pub fn clear_idx(&mut self) {
         self.idx.clear();
@@ -1207,13 +1207,13 @@ impl DedicatedFileIndexOffsets {
     }
 
     // Param is passed by value, moved
-    pub fn set_idx(&mut self, v: super::fts::DedicatedFileHandleBlockRange) {
+    pub fn set_idx(&mut self, v: FileRange) {
         self.idx = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_idx(&mut self) -> &mut super::fts::DedicatedFileHandleBlockRange {
+    pub fn mut_idx(&mut self) -> &mut FileRange {
         if self.idx.is_none() {
             self.idx.set_default();
         }
@@ -1221,15 +1221,15 @@ impl DedicatedFileIndexOffsets {
     }
 
     // Take field
-    pub fn take_idx(&mut self) -> super::fts::DedicatedFileHandleBlockRange {
-        self.idx.take().unwrap_or_else(|| super::fts::DedicatedFileHandleBlockRange::new())
+    pub fn take_idx(&mut self) -> FileRange {
+        self.idx.take().unwrap_or_else(|| FileRange::new())
     }
 
-    // .enginepb.DedicatedFileHandleBlockRange pos = 4;
+    // .enginepb.FileRange pos = 4;
 
 
-    pub fn get_pos(&self) -> &super::fts::DedicatedFileHandleBlockRange {
-        self.pos.as_ref().unwrap_or_else(|| super::fts::DedicatedFileHandleBlockRange::default_instance())
+    pub fn get_pos(&self) -> &FileRange {
+        self.pos.as_ref().unwrap_or_else(|| FileRange::default_instance())
     }
     pub fn clear_pos(&mut self) {
         self.pos.clear();
@@ -1240,13 +1240,13 @@ impl DedicatedFileIndexOffsets {
     }
 
     // Param is passed by value, moved
-    pub fn set_pos(&mut self, v: super::fts::DedicatedFileHandleBlockRange) {
+    pub fn set_pos(&mut self, v: FileRange) {
         self.pos = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_pos(&mut self) -> &mut super::fts::DedicatedFileHandleBlockRange {
+    pub fn mut_pos(&mut self) -> &mut FileRange {
         if self.pos.is_none() {
             self.pos.set_default();
         }
@@ -1254,15 +1254,15 @@ impl DedicatedFileIndexOffsets {
     }
 
     // Take field
-    pub fn take_pos(&mut self) -> super::fts::DedicatedFileHandleBlockRange {
-        self.pos.take().unwrap_or_else(|| super::fts::DedicatedFileHandleBlockRange::new())
+    pub fn take_pos(&mut self) -> FileRange {
+        self.pos.take().unwrap_or_else(|| FileRange::new())
     }
 
-    // .enginepb.DedicatedFileHandleBlockRange store = 5;
+    // .enginepb.FileRange store = 5;
 
 
-    pub fn get_store(&self) -> &super::fts::DedicatedFileHandleBlockRange {
-        self.store.as_ref().unwrap_or_else(|| super::fts::DedicatedFileHandleBlockRange::default_instance())
+    pub fn get_store(&self) -> &FileRange {
+        self.store.as_ref().unwrap_or_else(|| FileRange::default_instance())
     }
     pub fn clear_store(&mut self) {
         self.store.clear();
@@ -1273,13 +1273,13 @@ impl DedicatedFileIndexOffsets {
     }
 
     // Param is passed by value, moved
-    pub fn set_store(&mut self, v: super::fts::DedicatedFileHandleBlockRange) {
+    pub fn set_store(&mut self, v: FileRange) {
         self.store = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_store(&mut self) -> &mut super::fts::DedicatedFileHandleBlockRange {
+    pub fn mut_store(&mut self) -> &mut FileRange {
         if self.store.is_none() {
             self.store.set_default();
         }
@@ -1287,15 +1287,15 @@ impl DedicatedFileIndexOffsets {
     }
 
     // Take field
-    pub fn take_store(&mut self) -> super::fts::DedicatedFileHandleBlockRange {
-        self.store.take().unwrap_or_else(|| super::fts::DedicatedFileHandleBlockRange::new())
+    pub fn take_store(&mut self) -> FileRange {
+        self.store.take().unwrap_or_else(|| FileRange::new())
     }
 
-    // .enginepb.DedicatedFileHandleBlockRange fast = 6;
+    // .enginepb.FileRange fast = 6;
 
 
-    pub fn get_fast(&self) -> &super::fts::DedicatedFileHandleBlockRange {
-        self.fast.as_ref().unwrap_or_else(|| super::fts::DedicatedFileHandleBlockRange::default_instance())
+    pub fn get_fast(&self) -> &FileRange {
+        self.fast.as_ref().unwrap_or_else(|| FileRange::default_instance())
     }
     pub fn clear_fast(&mut self) {
         self.fast.clear();
@@ -1306,13 +1306,13 @@ impl DedicatedFileIndexOffsets {
     }
 
     // Param is passed by value, moved
-    pub fn set_fast(&mut self, v: super::fts::DedicatedFileHandleBlockRange) {
+    pub fn set_fast(&mut self, v: FileRange) {
         self.fast = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_fast(&mut self) -> &mut super::fts::DedicatedFileHandleBlockRange {
+    pub fn mut_fast(&mut self) -> &mut FileRange {
         if self.fast.is_none() {
             self.fast.set_default();
         }
@@ -1320,15 +1320,15 @@ impl DedicatedFileIndexOffsets {
     }
 
     // Take field
-    pub fn take_fast(&mut self) -> super::fts::DedicatedFileHandleBlockRange {
-        self.fast.take().unwrap_or_else(|| super::fts::DedicatedFileHandleBlockRange::new())
+    pub fn take_fast(&mut self) -> FileRange {
+        self.fast.take().unwrap_or_else(|| FileRange::new())
     }
 
-    // .enginepb.DedicatedFileHandleBlockRange fieldnorm = 7;
+    // .enginepb.FileRange fieldnorm = 7;
 
 
-    pub fn get_fieldnorm(&self) -> &super::fts::DedicatedFileHandleBlockRange {
-        self.fieldnorm.as_ref().unwrap_or_else(|| super::fts::DedicatedFileHandleBlockRange::default_instance())
+    pub fn get_fieldnorm(&self) -> &FileRange {
+        self.fieldnorm.as_ref().unwrap_or_else(|| FileRange::default_instance())
     }
     pub fn clear_fieldnorm(&mut self) {
         self.fieldnorm.clear();
@@ -1339,13 +1339,13 @@ impl DedicatedFileIndexOffsets {
     }
 
     // Param is passed by value, moved
-    pub fn set_fieldnorm(&mut self, v: super::fts::DedicatedFileHandleBlockRange) {
+    pub fn set_fieldnorm(&mut self, v: FileRange) {
         self.fieldnorm = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_fieldnorm(&mut self) -> &mut super::fts::DedicatedFileHandleBlockRange {
+    pub fn mut_fieldnorm(&mut self) -> &mut FileRange {
         if self.fieldnorm.is_none() {
             self.fieldnorm.set_default();
         }
@@ -1353,12 +1353,12 @@ impl DedicatedFileIndexOffsets {
     }
 
     // Take field
-    pub fn take_fieldnorm(&mut self) -> super::fts::DedicatedFileHandleBlockRange {
-        self.fieldnorm.take().unwrap_or_else(|| super::fts::DedicatedFileHandleBlockRange::new())
+    pub fn take_fieldnorm(&mut self) -> FileRange {
+        self.fieldnorm.take().unwrap_or_else(|| FileRange::new())
     }
 }
 
-impl ::protobuf::Message for DedicatedFileIndexOffsets {
+impl ::protobuf::Message for TantivyFiles {
     fn is_initialized(&self) -> bool {
         for v in &self.meta {
             if !v.is_initialized() {
@@ -1534,8 +1534,8 @@ impl ::protobuf::Message for DedicatedFileIndexOffsets {
         Self::descriptor_static()
     }
 
-    fn new() -> DedicatedFileIndexOffsets {
-        DedicatedFileIndexOffsets::new()
+    fn new() -> TantivyFiles {
+        TantivyFiles::new()
     }
 
     fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
@@ -1546,43 +1546,43 @@ impl ::protobuf::Message for DedicatedFileIndexOffsets {
         unsafe {
             descriptor.get(|| {
                 let mut fields = ::std::vec::Vec::new();
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<super::fts::DedicatedFileHandleBlockRange>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FileRange>>(
                     "meta",
-                    |m: &DedicatedFileIndexOffsets| { &m.meta },
-                    |m: &mut DedicatedFileIndexOffsets| { &mut m.meta },
+                    |m: &TantivyFiles| { &m.meta },
+                    |m: &mut TantivyFiles| { &mut m.meta },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<super::fts::DedicatedFileHandleBlockRange>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FileRange>>(
                     "term",
-                    |m: &DedicatedFileIndexOffsets| { &m.term },
-                    |m: &mut DedicatedFileIndexOffsets| { &mut m.term },
+                    |m: &TantivyFiles| { &m.term },
+                    |m: &mut TantivyFiles| { &mut m.term },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<super::fts::DedicatedFileHandleBlockRange>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FileRange>>(
                     "idx",
-                    |m: &DedicatedFileIndexOffsets| { &m.idx },
-                    |m: &mut DedicatedFileIndexOffsets| { &mut m.idx },
+                    |m: &TantivyFiles| { &m.idx },
+                    |m: &mut TantivyFiles| { &mut m.idx },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<super::fts::DedicatedFileHandleBlockRange>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FileRange>>(
                     "pos",
-                    |m: &DedicatedFileIndexOffsets| { &m.pos },
-                    |m: &mut DedicatedFileIndexOffsets| { &mut m.pos },
+                    |m: &TantivyFiles| { &m.pos },
+                    |m: &mut TantivyFiles| { &mut m.pos },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<super::fts::DedicatedFileHandleBlockRange>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FileRange>>(
                     "store",
-                    |m: &DedicatedFileIndexOffsets| { &m.store },
-                    |m: &mut DedicatedFileIndexOffsets| { &mut m.store },
+                    |m: &TantivyFiles| { &m.store },
+                    |m: &mut TantivyFiles| { &mut m.store },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<super::fts::DedicatedFileHandleBlockRange>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FileRange>>(
                     "fast",
-                    |m: &DedicatedFileIndexOffsets| { &m.fast },
-                    |m: &mut DedicatedFileIndexOffsets| { &mut m.fast },
+                    |m: &TantivyFiles| { &m.fast },
+                    |m: &mut TantivyFiles| { &mut m.fast },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<super::fts::DedicatedFileHandleBlockRange>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FileRange>>(
                     "fieldnorm",
-                    |m: &DedicatedFileIndexOffsets| { &m.fieldnorm },
-                    |m: &mut DedicatedFileIndexOffsets| { &mut m.fieldnorm },
+                    |m: &TantivyFiles| { &m.fieldnorm },
+                    |m: &mut TantivyFiles| { &mut m.fieldnorm },
                 ));
-                ::protobuf::reflect::MessageDescriptor::new::<DedicatedFileIndexOffsets>(
-                    "DedicatedFileIndexOffsets",
+                ::protobuf::reflect::MessageDescriptor::new::<TantivyFiles>(
+                    "TantivyFiles",
                     fields,
                     file_descriptor_proto()
                 )
@@ -1590,18 +1590,18 @@ impl ::protobuf::Message for DedicatedFileIndexOffsets {
         }
     }
 
-    fn default_instance() -> &'static DedicatedFileIndexOffsets {
-        static mut instance: ::protobuf::lazy::Lazy<DedicatedFileIndexOffsets> = ::protobuf::lazy::Lazy {
+    fn default_instance() -> &'static TantivyFiles {
+        static mut instance: ::protobuf::lazy::Lazy<TantivyFiles> = ::protobuf::lazy::Lazy {
             lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const DedicatedFileIndexOffsets,
+            ptr: 0 as *const TantivyFiles,
         };
         unsafe {
-            instance.get(DedicatedFileIndexOffsets::new)
+            instance.get(TantivyFiles::new)
         }
     }
 }
 
-impl ::protobuf::Clear for DedicatedFileIndexOffsets {
+impl ::protobuf::Clear for TantivyFiles {
     fn clear(&mut self) {
         self.meta.clear();
         self.term.clear();
@@ -1614,7 +1614,7 @@ impl ::protobuf::Clear for DedicatedFileIndexOffsets {
     }
 }
 
-impl ::protobuf::PbPrint for DedicatedFileIndexOffsets {
+impl ::protobuf::PbPrint for TantivyFiles {
     #[allow(unused_variables)]
     fn fmt(&self, name: &str, buf: &mut String) {
         ::protobuf::push_message_start(name, buf);
@@ -1632,7 +1632,7 @@ impl ::protobuf::PbPrint for DedicatedFileIndexOffsets {
         buf.push('}');
     }
 }
-impl ::std::fmt::Debug for DedicatedFileIndexOffsets {
+impl ::std::fmt::Debug for TantivyFiles {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = String::new();
@@ -1647,7 +1647,233 @@ impl ::std::fmt::Debug for DedicatedFileIndexOffsets {
     }
 }
 
-impl ::protobuf::reflect::ProtobufValue for DedicatedFileIndexOffsets {
+impl ::protobuf::reflect::ProtobufValue for TantivyFiles {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
+        ::protobuf::reflect::ProtobufValueRef::Message(self)
+    }
+}
+
+#[derive(PartialEq,Clone,Default)]
+pub struct DedicatedFileHandleIndexBlock {
+    // message fields
+    pub handle_block_start_key: ::protobuf::RepeatedField<::std::vec::Vec<u8>>,
+    pub handle_block_offsets: ::std::vec::Vec<u64>,
+    // special fields
+    pub unknown_fields: ::protobuf::UnknownFields,
+    pub cached_size: ::protobuf::CachedSize,
+}
+
+impl<'a> ::std::default::Default for &'a DedicatedFileHandleIndexBlock {
+    fn default() -> &'a DedicatedFileHandleIndexBlock {
+        <DedicatedFileHandleIndexBlock as ::protobuf::Message>::default_instance()
+    }
+}
+
+impl DedicatedFileHandleIndexBlock {
+    pub fn new() -> DedicatedFileHandleIndexBlock {
+        ::std::default::Default::default()
+    }
+
+    // repeated bytes handle_block_start_key = 1;
+
+
+    pub fn get_handle_block_start_key(&self) -> &[::std::vec::Vec<u8>] {
+        &self.handle_block_start_key
+    }
+    pub fn clear_handle_block_start_key(&mut self) {
+        self.handle_block_start_key.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_handle_block_start_key(&mut self, v: ::protobuf::RepeatedField<::std::vec::Vec<u8>>) {
+        self.handle_block_start_key = v;
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_handle_block_start_key(&mut self) -> &mut ::protobuf::RepeatedField<::std::vec::Vec<u8>> {
+        &mut self.handle_block_start_key
+    }
+
+    // Take field
+    pub fn take_handle_block_start_key(&mut self) -> ::protobuf::RepeatedField<::std::vec::Vec<u8>> {
+        ::std::mem::replace(&mut self.handle_block_start_key, ::protobuf::RepeatedField::new())
+    }
+
+    // repeated uint64 handle_block_offsets = 2;
+
+
+    pub fn get_handle_block_offsets(&self) -> &[u64] {
+        &self.handle_block_offsets
+    }
+    pub fn clear_handle_block_offsets(&mut self) {
+        self.handle_block_offsets.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_handle_block_offsets(&mut self, v: ::std::vec::Vec<u64>) {
+        self.handle_block_offsets = v;
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_handle_block_offsets(&mut self) -> &mut ::std::vec::Vec<u64> {
+        &mut self.handle_block_offsets
+    }
+
+    // Take field
+    pub fn take_handle_block_offsets(&mut self) -> ::std::vec::Vec<u64> {
+        ::std::mem::replace(&mut self.handle_block_offsets, ::std::vec::Vec::new())
+    }
+}
+
+impl ::protobuf::Message for DedicatedFileHandleIndexBlock {
+    fn is_initialized(&self) -> bool {
+        true
+    }
+
+    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream) -> ::protobuf::ProtobufResult<()> {
+        while !is.eof()? {
+            let (field_number, wire_type) = is.read_tag_unpack()?;
+            match field_number {
+                1 => {
+                    ::protobuf::rt::read_repeated_bytes_into(wire_type, is, &mut self.handle_block_start_key)?;
+                },
+                2 => {
+                    ::protobuf::rt::read_repeated_uint64_into(wire_type, is, &mut self.handle_block_offsets)?;
+                },
+                _ => {
+                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
+                },
+            };
+        }
+        ::std::result::Result::Ok(())
+    }
+
+    // Compute sizes of nested messages
+    #[allow(unused_variables)]
+    fn compute_size(&self) -> u32 {
+        let mut my_size = 0;
+        for value in &self.handle_block_start_key {
+            my_size += ::protobuf::rt::bytes_size(1, &value);
+        };
+        for value in &self.handle_block_offsets {
+            my_size += ::protobuf::rt::value_size(2, *value, ::protobuf::wire_format::WireTypeVarint);
+        };
+        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
+        self.cached_size.set(my_size);
+        my_size
+    }
+
+    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
+        for v in &self.handle_block_start_key {
+            os.write_bytes(1, &v)?;
+        };
+        for v in &self.handle_block_offsets {
+            os.write_uint64(2, *v)?;
+        };
+        os.write_unknown_fields(self.get_unknown_fields())?;
+        ::std::result::Result::Ok(())
+    }
+
+    fn get_cached_size(&self) -> u32 {
+        self.cached_size.get()
+    }
+
+    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
+        &self.unknown_fields
+    }
+
+    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
+        &mut self.unknown_fields
+    }
+
+    fn as_any(&self) -> &dyn (::std::any::Any) {
+        self as &dyn (::std::any::Any)
+    }
+    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
+        self as &mut dyn (::std::any::Any)
+    }
+    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
+        self
+    }
+
+    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
+        Self::descriptor_static()
+    }
+
+    fn new() -> DedicatedFileHandleIndexBlock {
+        DedicatedFileHandleIndexBlock::new()
+    }
+
+    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
+        static mut descriptor: ::protobuf::lazy::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const ::protobuf::reflect::MessageDescriptor,
+        };
+        unsafe {
+            descriptor.get(|| {
+                let mut fields = ::std::vec::Vec::new();
+                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
+                    "handle_block_start_key",
+                    |m: &DedicatedFileHandleIndexBlock| { &m.handle_block_start_key },
+                    |m: &mut DedicatedFileHandleIndexBlock| { &mut m.handle_block_start_key },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_vec_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "handle_block_offsets",
+                    |m: &DedicatedFileHandleIndexBlock| { &m.handle_block_offsets },
+                    |m: &mut DedicatedFileHandleIndexBlock| { &mut m.handle_block_offsets },
+                ));
+                ::protobuf::reflect::MessageDescriptor::new::<DedicatedFileHandleIndexBlock>(
+                    "DedicatedFileHandleIndexBlock",
+                    fields,
+                    file_descriptor_proto()
+                )
+            })
+        }
+    }
+
+    fn default_instance() -> &'static DedicatedFileHandleIndexBlock {
+        static mut instance: ::protobuf::lazy::Lazy<DedicatedFileHandleIndexBlock> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const DedicatedFileHandleIndexBlock,
+        };
+        unsafe {
+            instance.get(DedicatedFileHandleIndexBlock::new)
+        }
+    }
+}
+
+impl ::protobuf::Clear for DedicatedFileHandleIndexBlock {
+    fn clear(&mut self) {
+        self.handle_block_start_key.clear();
+        self.handle_block_offsets.clear();
+        self.unknown_fields.clear();
+    }
+}
+
+impl ::protobuf::PbPrint for DedicatedFileHandleIndexBlock {
+    #[allow(unused_variables)]
+    fn fmt(&self, name: &str, buf: &mut String) {
+        ::protobuf::push_message_start(name, buf);
+        let old_len = buf.len();
+        ::protobuf::PbPrint::fmt(&self.handle_block_start_key, "handle_block_start_key", buf);
+        ::protobuf::PbPrint::fmt(&self.handle_block_offsets, "handle_block_offsets", buf);
+        if old_len < buf.len() {
+          buf.push(' ');
+        }
+        buf.push('}');
+    }
+}
+impl ::std::fmt::Debug for DedicatedFileHandleIndexBlock {
+    #[allow(unused_variables)]
+    fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
+        let mut s = String::new();
+        ::protobuf::PbPrint::fmt(&self.handle_block_start_key, "handle_block_start_key", &mut s);
+        ::protobuf::PbPrint::fmt(&self.handle_block_offsets, "handle_block_offsets", &mut s);
+        write!(f, "{}", s)
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for DedicatedFileHandleIndexBlock {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
@@ -1658,7 +1884,7 @@ pub struct DedicatedFilePropertyBlock {
     // message fields
     pub lp_key: ::std::vec::Vec<u8>,
     pub is_int_handle: bool,
-    pub files: ::protobuf::SingularPtrField<super::fts::DedicatedFileIndexOffsets>,
+    pub tantivy_files: ::protobuf::SingularPtrField<TantivyFiles>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -1716,43 +1942,43 @@ impl DedicatedFilePropertyBlock {
         self.is_int_handle = v;
     }
 
-    // .enginepb.DedicatedFileIndexOffsets files = 10;
+    // .enginepb.TantivyFiles tantivy_files = 10;
 
 
-    pub fn get_files(&self) -> &super::fts::DedicatedFileIndexOffsets {
-        self.files.as_ref().unwrap_or_else(|| super::fts::DedicatedFileIndexOffsets::default_instance())
+    pub fn get_tantivy_files(&self) -> &TantivyFiles {
+        self.tantivy_files.as_ref().unwrap_or_else(|| TantivyFiles::default_instance())
     }
-    pub fn clear_files(&mut self) {
-        self.files.clear();
+    pub fn clear_tantivy_files(&mut self) {
+        self.tantivy_files.clear();
     }
 
-    pub fn has_files(&self) -> bool {
-        self.files.is_some()
+    pub fn has_tantivy_files(&self) -> bool {
+        self.tantivy_files.is_some()
     }
 
     // Param is passed by value, moved
-    pub fn set_files(&mut self, v: super::fts::DedicatedFileIndexOffsets) {
-        self.files = ::protobuf::SingularPtrField::some(v);
+    pub fn set_tantivy_files(&mut self, v: TantivyFiles) {
+        self.tantivy_files = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_files(&mut self) -> &mut super::fts::DedicatedFileIndexOffsets {
-        if self.files.is_none() {
-            self.files.set_default();
+    pub fn mut_tantivy_files(&mut self) -> &mut TantivyFiles {
+        if self.tantivy_files.is_none() {
+            self.tantivy_files.set_default();
         }
-        self.files.as_mut().unwrap()
+        self.tantivy_files.as_mut().unwrap()
     }
 
     // Take field
-    pub fn take_files(&mut self) -> super::fts::DedicatedFileIndexOffsets {
-        self.files.take().unwrap_or_else(|| super::fts::DedicatedFileIndexOffsets::new())
+    pub fn take_tantivy_files(&mut self) -> TantivyFiles {
+        self.tantivy_files.take().unwrap_or_else(|| TantivyFiles::new())
     }
 }
 
 impl ::protobuf::Message for DedicatedFilePropertyBlock {
     fn is_initialized(&self) -> bool {
-        for v in &self.files {
+        for v in &self.tantivy_files {
             if !v.is_initialized() {
                 return false;
             }
@@ -1775,7 +2001,7 @@ impl ::protobuf::Message for DedicatedFilePropertyBlock {
                     self.is_int_handle = tmp;
                 },
                 10 => {
-                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.files)?;
+                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.tantivy_files)?;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -1795,7 +2021,7 @@ impl ::protobuf::Message for DedicatedFilePropertyBlock {
         if self.is_int_handle != false {
             my_size += 2;
         }
-        if let Some(ref v) = self.files.as_ref() {
+        if let Some(ref v) = self.tantivy_files.as_ref() {
             let len = v.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         }
@@ -1811,7 +2037,7 @@ impl ::protobuf::Message for DedicatedFilePropertyBlock {
         if self.is_int_handle != false {
             os.write_bool(2, self.is_int_handle)?;
         }
-        if let Some(ref v) = self.files.as_ref() {
+        if let Some(ref v) = self.tantivy_files.as_ref() {
             os.write_tag(10, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
@@ -1868,10 +2094,10 @@ impl ::protobuf::Message for DedicatedFilePropertyBlock {
                     |m: &DedicatedFilePropertyBlock| { &m.is_int_handle },
                     |m: &mut DedicatedFilePropertyBlock| { &mut m.is_int_handle },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<super::fts::DedicatedFileIndexOffsets>>(
-                    "files",
-                    |m: &DedicatedFilePropertyBlock| { &m.files },
-                    |m: &mut DedicatedFilePropertyBlock| { &mut m.files },
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<TantivyFiles>>(
+                    "tantivy_files",
+                    |m: &DedicatedFilePropertyBlock| { &m.tantivy_files },
+                    |m: &mut DedicatedFilePropertyBlock| { &mut m.tantivy_files },
                 ));
                 ::protobuf::reflect::MessageDescriptor::new::<DedicatedFilePropertyBlock>(
                     "DedicatedFilePropertyBlock",
@@ -1897,7 +2123,7 @@ impl ::protobuf::Clear for DedicatedFilePropertyBlock {
     fn clear(&mut self) {
         self.lp_key.clear();
         self.is_int_handle = false;
-        self.files.clear();
+        self.tantivy_files.clear();
         self.unknown_fields.clear();
     }
 }
@@ -1909,7 +2135,7 @@ impl ::protobuf::PbPrint for DedicatedFilePropertyBlock {
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.lp_key, "lp_key", buf);
         ::protobuf::PbPrint::fmt(&self.is_int_handle, "is_int_handle", buf);
-        ::protobuf::PbPrint::fmt(&self.files, "files", buf);
+        ::protobuf::PbPrint::fmt(&self.tantivy_files, "tantivy_files", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -1922,238 +2148,12 @@ impl ::std::fmt::Debug for DedicatedFilePropertyBlock {
         let mut s = String::new();
         ::protobuf::PbPrint::fmt(&self.lp_key, "lp_key", &mut s);
         ::protobuf::PbPrint::fmt(&self.is_int_handle, "is_int_handle", &mut s);
-        ::protobuf::PbPrint::fmt(&self.files, "files", &mut s);
+        ::protobuf::PbPrint::fmt(&self.tantivy_files, "tantivy_files", &mut s);
         write!(f, "{}", s)
     }
 }
 
 impl ::protobuf::reflect::ProtobufValue for DedicatedFilePropertyBlock {
-    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
-        ::protobuf::reflect::ProtobufValueRef::Message(self)
-    }
-}
-
-#[derive(PartialEq,Clone,Default)]
-pub struct DedicatedFileHandleIndexBlock {
-    // message fields
-    pub handle_block_start_key: ::protobuf::RepeatedField<::std::vec::Vec<u8>>,
-    pub handle_block_offset: ::std::vec::Vec<u64>,
-    // special fields
-    pub unknown_fields: ::protobuf::UnknownFields,
-    pub cached_size: ::protobuf::CachedSize,
-}
-
-impl<'a> ::std::default::Default for &'a DedicatedFileHandleIndexBlock {
-    fn default() -> &'a DedicatedFileHandleIndexBlock {
-        <DedicatedFileHandleIndexBlock as ::protobuf::Message>::default_instance()
-    }
-}
-
-impl DedicatedFileHandleIndexBlock {
-    pub fn new() -> DedicatedFileHandleIndexBlock {
-        ::std::default::Default::default()
-    }
-
-    // repeated bytes handle_block_start_key = 1;
-
-
-    pub fn get_handle_block_start_key(&self) -> &[::std::vec::Vec<u8>] {
-        &self.handle_block_start_key
-    }
-    pub fn clear_handle_block_start_key(&mut self) {
-        self.handle_block_start_key.clear();
-    }
-
-    // Param is passed by value, moved
-    pub fn set_handle_block_start_key(&mut self, v: ::protobuf::RepeatedField<::std::vec::Vec<u8>>) {
-        self.handle_block_start_key = v;
-    }
-
-    // Mutable pointer to the field.
-    pub fn mut_handle_block_start_key(&mut self) -> &mut ::protobuf::RepeatedField<::std::vec::Vec<u8>> {
-        &mut self.handle_block_start_key
-    }
-
-    // Take field
-    pub fn take_handle_block_start_key(&mut self) -> ::protobuf::RepeatedField<::std::vec::Vec<u8>> {
-        ::std::mem::replace(&mut self.handle_block_start_key, ::protobuf::RepeatedField::new())
-    }
-
-    // repeated uint64 handle_block_offset = 2;
-
-
-    pub fn get_handle_block_offset(&self) -> &[u64] {
-        &self.handle_block_offset
-    }
-    pub fn clear_handle_block_offset(&mut self) {
-        self.handle_block_offset.clear();
-    }
-
-    // Param is passed by value, moved
-    pub fn set_handle_block_offset(&mut self, v: ::std::vec::Vec<u64>) {
-        self.handle_block_offset = v;
-    }
-
-    // Mutable pointer to the field.
-    pub fn mut_handle_block_offset(&mut self) -> &mut ::std::vec::Vec<u64> {
-        &mut self.handle_block_offset
-    }
-
-    // Take field
-    pub fn take_handle_block_offset(&mut self) -> ::std::vec::Vec<u64> {
-        ::std::mem::replace(&mut self.handle_block_offset, ::std::vec::Vec::new())
-    }
-}
-
-impl ::protobuf::Message for DedicatedFileHandleIndexBlock {
-    fn is_initialized(&self) -> bool {
-        true
-    }
-
-    fn merge_from(&mut self, is: &mut ::protobuf::CodedInputStream) -> ::protobuf::ProtobufResult<()> {
-        while !is.eof()? {
-            let (field_number, wire_type) = is.read_tag_unpack()?;
-            match field_number {
-                1 => {
-                    ::protobuf::rt::read_repeated_bytes_into(wire_type, is, &mut self.handle_block_start_key)?;
-                },
-                2 => {
-                    ::protobuf::rt::read_repeated_uint64_into(wire_type, is, &mut self.handle_block_offset)?;
-                },
-                _ => {
-                    ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
-                },
-            };
-        }
-        ::std::result::Result::Ok(())
-    }
-
-    // Compute sizes of nested messages
-    #[allow(unused_variables)]
-    fn compute_size(&self) -> u32 {
-        let mut my_size = 0;
-        for value in &self.handle_block_start_key {
-            my_size += ::protobuf::rt::bytes_size(1, &value);
-        };
-        for value in &self.handle_block_offset {
-            my_size += ::protobuf::rt::value_size(2, *value, ::protobuf::wire_format::WireTypeVarint);
-        };
-        my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
-        self.cached_size.set(my_size);
-        my_size
-    }
-
-    fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
-        for v in &self.handle_block_start_key {
-            os.write_bytes(1, &v)?;
-        };
-        for v in &self.handle_block_offset {
-            os.write_uint64(2, *v)?;
-        };
-        os.write_unknown_fields(self.get_unknown_fields())?;
-        ::std::result::Result::Ok(())
-    }
-
-    fn get_cached_size(&self) -> u32 {
-        self.cached_size.get()
-    }
-
-    fn get_unknown_fields(&self) -> &::protobuf::UnknownFields {
-        &self.unknown_fields
-    }
-
-    fn mut_unknown_fields(&mut self) -> &mut ::protobuf::UnknownFields {
-        &mut self.unknown_fields
-    }
-
-    fn as_any(&self) -> &dyn (::std::any::Any) {
-        self as &dyn (::std::any::Any)
-    }
-    fn as_any_mut(&mut self) -> &mut dyn (::std::any::Any) {
-        self as &mut dyn (::std::any::Any)
-    }
-    fn into_any(self: Box<Self>) -> ::std::boxed::Box<dyn (::std::any::Any)> {
-        self
-    }
-
-    fn descriptor(&self) -> &'static ::protobuf::reflect::MessageDescriptor {
-        Self::descriptor_static()
-    }
-
-    fn new() -> DedicatedFileHandleIndexBlock {
-        DedicatedFileHandleIndexBlock::new()
-    }
-
-    fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
-        static mut descriptor: ::protobuf::lazy::Lazy<::protobuf::reflect::MessageDescriptor> = ::protobuf::lazy::Lazy {
-            lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const ::protobuf::reflect::MessageDescriptor,
-        };
-        unsafe {
-            descriptor.get(|| {
-                let mut fields = ::std::vec::Vec::new();
-                fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
-                    "handle_block_start_key",
-                    |m: &DedicatedFileHandleIndexBlock| { &m.handle_block_start_key },
-                    |m: &mut DedicatedFileHandleIndexBlock| { &mut m.handle_block_start_key },
-                ));
-                fields.push(::protobuf::reflect::accessor::make_vec_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
-                    "handle_block_offset",
-                    |m: &DedicatedFileHandleIndexBlock| { &m.handle_block_offset },
-                    |m: &mut DedicatedFileHandleIndexBlock| { &mut m.handle_block_offset },
-                ));
-                ::protobuf::reflect::MessageDescriptor::new::<DedicatedFileHandleIndexBlock>(
-                    "DedicatedFileHandleIndexBlock",
-                    fields,
-                    file_descriptor_proto()
-                )
-            })
-        }
-    }
-
-    fn default_instance() -> &'static DedicatedFileHandleIndexBlock {
-        static mut instance: ::protobuf::lazy::Lazy<DedicatedFileHandleIndexBlock> = ::protobuf::lazy::Lazy {
-            lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const DedicatedFileHandleIndexBlock,
-        };
-        unsafe {
-            instance.get(DedicatedFileHandleIndexBlock::new)
-        }
-    }
-}
-
-impl ::protobuf::Clear for DedicatedFileHandleIndexBlock {
-    fn clear(&mut self) {
-        self.handle_block_start_key.clear();
-        self.handle_block_offset.clear();
-        self.unknown_fields.clear();
-    }
-}
-
-impl ::protobuf::PbPrint for DedicatedFileHandleIndexBlock {
-    #[allow(unused_variables)]
-    fn fmt(&self, name: &str, buf: &mut String) {
-        ::protobuf::push_message_start(name, buf);
-        let old_len = buf.len();
-        ::protobuf::PbPrint::fmt(&self.handle_block_start_key, "handle_block_start_key", buf);
-        ::protobuf::PbPrint::fmt(&self.handle_block_offset, "handle_block_offset", buf);
-        if old_len < buf.len() {
-          buf.push(' ');
-        }
-        buf.push('}');
-    }
-}
-impl ::std::fmt::Debug for DedicatedFileHandleIndexBlock {
-    #[allow(unused_variables)]
-    fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
-        let mut s = String::new();
-        ::protobuf::PbPrint::fmt(&self.handle_block_start_key, "handle_block_start_key", &mut s);
-        ::protobuf::PbPrint::fmt(&self.handle_block_offset, "handle_block_offset", &mut s);
-        write!(f, "{}", s)
-    }
-}
-
-impl ::protobuf::reflect::ProtobufValue for DedicatedFileHandleIndexBlock {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
@@ -2169,23 +2169,20 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x12\x18\n\x0elargest_lp_key\x18\x02\x20\x01(\x0cB\0\x12\x13\n\ttotal_lp\
     s\x18\x03\x20\x01(\rB\0\x12\x14\n\ntotal_keys\x18\x04\x20\x01(\rB\0\x12\
     \x1b\n\x11total_index_bytes\x18\x05\x20\x01(\rB\0\x12\x1a\n\x10total_key\
-    s_bytes\x18\x06\x20\x01(\rB\0:\0\"C\n\x1dDedicatedFileHandleBlockRange\
-    \x12\x10\n\x06offset\x18\x01\x20\x01(\x04B\0\x12\x0e\n\x04size\x18\x02\
-    \x20\x01(\x04B\0:\0\"\xb0\x03\n\x19DedicatedFileIndexOffsets\x127\n\x04m\
-    eta\x18\x01\x20\x01(\x0b2'.enginepb.DedicatedFileHandleBlockRangeB\0\x12\
-    7\n\x04term\x18\x02\x20\x01(\x0b2'.enginepb.DedicatedFileHandleBlockRang\
-    eB\0\x126\n\x03idx\x18\x03\x20\x01(\x0b2'.enginepb.DedicatedFileHandleBl\
-    ockRangeB\0\x126\n\x03pos\x18\x04\x20\x01(\x0b2'.enginepb.DedicatedFileH\
-    andleBlockRangeB\0\x128\n\x05store\x18\x05\x20\x01(\x0b2'.enginepb.Dedic\
-    atedFileHandleBlockRangeB\0\x127\n\x04fast\x18\x06\x20\x01(\x0b2'.engine\
-    pb.DedicatedFileHandleBlockRangeB\0\x12<\n\tfieldnorm\x18\x07\x20\x01(\
-    \x0b2'.enginepb.DedicatedFileHandleBlockRangeB\0:\0\"\x7f\n\x1aDedicated\
-    FilePropertyBlock\x12\x10\n\x06lp_key\x18\x01\x20\x01(\x0cB\0\x12\x17\n\
-    \ris_int_handle\x18\x02\x20\x01(\x08B\0\x124\n\x05files\x18\n\x20\x01(\
-    \x0b2#.enginepb.DedicatedFileIndexOffsetsB\0:\0\"b\n\x1dDedicatedFileHan\
-    dleIndexBlock\x12\x20\n\x16handle_block_start_key\x18\x01\x20\x03(\x0cB\
-    \0\x12\x1d\n\x13handle_block_offset\x18\x02\x20\x03(\x04B\0:\0B\0b\x06pr\
-    oto3\
+    s_bytes\x18\x06\x20\x01(\rB\0:\0\"/\n\tFileRange\x12\x10\n\x06offset\x18\
+    \x01\x20\x01(\x04B\0\x12\x0e\n\x04size\x18\x02\x20\x01(\x04B\0:\0\"\x97\
+    \x02\n\x0cTantivyFiles\x12#\n\x04meta\x18\x01\x20\x01(\x0b2\x13.enginepb\
+    .FileRangeB\0\x12#\n\x04term\x18\x02\x20\x01(\x0b2\x13.enginepb.FileRang\
+    eB\0\x12\"\n\x03idx\x18\x03\x20\x01(\x0b2\x13.enginepb.FileRangeB\0\x12\
+    \"\n\x03pos\x18\x04\x20\x01(\x0b2\x13.enginepb.FileRangeB\0\x12$\n\x05st\
+    ore\x18\x05\x20\x01(\x0b2\x13.enginepb.FileRangeB\0\x12#\n\x04fast\x18\
+    \x06\x20\x01(\x0b2\x13.enginepb.FileRangeB\0\x12(\n\tfieldnorm\x18\x07\
+    \x20\x01(\x0b2\x13.enginepb.FileRangeB\0:\0\"c\n\x1dDedicatedFileHandleI\
+    ndexBlock\x12\x20\n\x16handle_block_start_key\x18\x01\x20\x03(\x0cB\0\
+    \x12\x1e\n\x14handle_block_offsets\x18\x02\x20\x03(\x04B\0:\0\"z\n\x1aDe\
+    dicatedFilePropertyBlock\x12\x10\n\x06lp_key\x18\x01\x20\x01(\x0cB\0\x12\
+    \x17\n\ris_int_handle\x18\x02\x20\x01(\x08B\0\x12/\n\rtantivy_files\x18\
+    \n\x20\x01(\x0b2\x16.enginepb.TantivyFilesB\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

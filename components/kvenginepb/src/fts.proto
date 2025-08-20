@@ -15,6 +15,7 @@ syntax = "proto3";
 
 package enginepb;
 
+// ----------------- PackedFile -----------------
 message FullTextIndexDef {
   int64 index_id = 1;
   int64 col_id = 2;
@@ -48,32 +49,46 @@ message PackedFilePropertyBlock {
   // Total number of bytes of all Primary Keys
   uint32 total_keys_bytes = 6;
 }
+// ----------------- PackedFile -----------------
 
-message DedicatedFileHandleBlockRange {
-    uint64 offset = 1;
-    uint64 size = 2;
+// ----------------- DedicatedFile -----------------
+
+// 定义一个在文件中的字节范围 [offset, offset+size)
+message FileRange {
+  uint64 offset = 1;
+  uint64 size = 2;
 }
 
-message DedicatedFileIndexOffsets {
-    DedicatedFileHandleBlockRange meta = 1;
-    DedicatedFileHandleBlockRange term = 2;
-    DedicatedFileHandleBlockRange idx = 3;
-    DedicatedFileHandleBlockRange pos = 4;
-    DedicatedFileHandleBlockRange store = 5;
-    DedicatedFileHandleBlockRange fast = 6;
-    DedicatedFileHandleBlockRange fieldnorm = 7;
+// 描述 Tantivy 索引的各个文件组件在 Data Block 中的位置
+message TantivyFiles {
+  FileRange meta = 1;      // meta.json
+  FileRange term = 2;      // .term
+  FileRange idx = 3;       // .idx
+  FileRange pos = 4;       // .pos
+  FileRange store = 5;     // .store
+  FileRange fast = 6;      // .fast
+  FileRange fieldnorm = 7; // .fieldnorm
 }
 
-message DedicatedFilePropertyBlock {
-    bytes lp_key = 1;
-    bool is_int_handle = 2; // your spec had uint32, bool is more correct
-    DedicatedFileIndexOffsets files = 10;
-}
-
+// Handle 索引块 (Handle Index Block)
+// 用于快速定位某个 handle (PK) 所在的 Handle Block
 message DedicatedFileHandleIndexBlock {
-    // Sorted start keys of each handle block
-    repeated bytes handle_block_start_key = 1;
-    // Offsets for each handle block. If there are N blocks, there are N+1 offsets.
-    // The i-th block is located at [offset[i], offset[i+1])).
-    repeated uint64 handle_block_offset = 2;
+  // 每个 Handle Block 的起始主键。
+  // 注意：这里的 start_keys 数量比 offsets 少一个。
+  repeated bytes handle_block_start_key = 1;
+
+  // 每个 Handle Block 在文件中的绝对偏移量。
+  // 包含 N+1 个元素，最后一个元素是最后一个块的结束偏移量。
+  repeated uint64 handle_block_offsets = 2;
 }
+
+// 属性块 (Property Block)
+message DedicatedFilePropertyBlock {
+  // 该文件服务的逻辑分区键 (LogicalPartitionKey)
+  bytes lp_key = 1;
+  // 主键是否为整数类型 (int handle)
+  bool is_int_handle = 2;
+  // 所有 Tantivy 索引文件在 Data Block 中的位置信息
+  TantivyFiles tantivy_files = 10;
+}
+// ----------------- DedicatedFile -----------------

@@ -1101,6 +1101,10 @@ pub fn new_fts_packed_filename(file_id: u64) -> PathBuf {
     PathBuf::from(format!("{:016x}.ftspack", file_id))
 }
 
+pub fn new_fts_dedicated_filename(file_id: u64) -> PathBuf {
+    PathBuf::from(format!("{:016x}.ftsdedicated", file_id))
+}
+
 const FREE_MEM_RECV_TIMEOUT: Duration = Duration::from_secs(5);
 
 // pub for testing.

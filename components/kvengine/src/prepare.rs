@@ -533,6 +533,9 @@ impl EngineCore {
                 FileType::FtsPackedFile => {
                     unimplemented!("FTS packed files are not handled in prepare yet");
                 }
+                FileType::FtsDedicatedFile => {
+                    unimplemented!("FTS dedicated files are not handled in prepare yet");
+                }
             }
         }
         new_l0s.sort_by(|a, b| b.version().cmp(&a.version()));
@@ -957,6 +960,7 @@ impl EngineCore {
             FileType::TxnChunk => panic!("TxnChunk files are managed by TxnChunkManager"),
             FileType::VectorIndex => self.local_vector_index_file_path(file_id),
             FileType::FtsPackedFile => self.local_fts_packed_file_path(file_id),
+            FileType::FtsDedicatedFile => self.local_fts_dedicated_file_path(file_id),
         }
     }
 
@@ -982,6 +986,12 @@ impl EngineCore {
 
     pub(crate) fn local_fts_packed_file_path(&self, file_id: u64) -> PathBuf {
         self.opts.local_dir.join(new_fts_packed_filename(file_id))
+    }
+
+    pub(crate) fn local_fts_dedicated_file_path(&self, file_id: u64) -> PathBuf {
+        self.opts
+            .local_dir
+            .join(new_fts_dedicated_filename(file_id))
     }
 
     fn tmp_file_path(file_path: &Path) -> PathBuf {

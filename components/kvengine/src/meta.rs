@@ -1147,6 +1147,9 @@ impl ShardMeta {
                 FileType::FtsPackedFile => {
                     unimplemented!("FTS packed files are not handled in snapshots yet.");
                 }
+                FileType::FtsDedicatedFile => {
+                    unimplemented!("FTS dedicated files are not handled in snapshots yet.");
+                }
             }
         }
         cs.set_snapshot(snap);
