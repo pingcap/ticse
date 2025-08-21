@@ -677,8 +677,19 @@ impl RfEngineCore {
         peer_id: u64,
         low: u64,
         high: u64,
+        buf: &mut Vec<Entry>,
+    ) -> engine_traits::Result<usize> /* entry count */ {
+        self.fetch_raft_entries_to_ext(peer_id, low, high, None, buf, false)
+    }
+
+    pub fn fetch_raft_entries_to_ext(
+        &self,
+        peer_id: u64,
+        mut low: u64,
+        high: u64,
         max_size: Option<usize>, // size limit of fetched entries
         buf: &mut Vec<Entry>,
+        tolerate_compacted: bool,
     ) -> engine_traits::Result<usize> /* entry count */ {
         if high <= low {
             return Ok(0);
@@ -690,7 +701,11 @@ impl RfEngineCore {
             .ok_or(engine_traits::Error::EntriesCompacted)?;
         let peer_data = peer_data.read().unwrap();
         if low <= peer_data.meta.truncated_idx {
-            return Err(engine_traits::Error::EntriesCompacted);
+            if !tolerate_compacted {
+                return Err(engine_traits::Error::EntriesCompacted);
+            } else {
+                low = peer_data.meta.truncated_idx + 1;
+            }
         }
 
         let timer = Instant::now_coarse();
@@ -1562,7 +1577,7 @@ mod tests {
                 for high in low + 1..=11 {
                     assert_eq!(
                         engine
-                            .fetch_raft_entries_to(peer_id, low, high, None, &mut buf)
+                            .fetch_raft_entries_to(peer_id, low, high, &mut buf)
                             .unwrap(),
                         (high - low) as usize
                     );
@@ -1579,14 +1594,14 @@ mod tests {
         for i in 1..=10 {
             assert_eq!(
                 engine
-                    .fetch_raft_entries_to(1, i, i + 1, None, &mut buf)
+                    .fetch_raft_entries_to(1, i, i + 1, &mut buf)
                     .unwrap(),
                 1
             );
             assert_eq!(buf, peer1_entries[..i as usize]);
         }
         assert!(matches!(
-            engine.fetch_raft_entries_to(1, 11, 12, None, &mut buf),
+            engine.fetch_raft_entries_to(1, 11, 12, &mut buf),
             Err(TraitError::EntriesUnavailable),
         ));
         // Test `fetch_entries_to` limits size.
@@ -1596,7 +1611,7 @@ mod tests {
             max_size += entry.compute_size();
             assert_eq!(
                 engine
-                    .fetch_raft_entries_to(1, 1, 11, Some(max_size as usize), &mut buf)
+                    .fetch_raft_entries_to_ext(1, 1, 11, Some(max_size as usize), &mut buf, false)
                     .unwrap(),
                 i + 1
             );
@@ -1607,7 +1622,7 @@ mod tests {
         buf.clear();
         assert_eq!(
             engine
-                .fetch_raft_entries_to(1, 1, 1, None, &mut buf)
+                .fetch_raft_entries_to(1, 1, 1,  &mut buf)
                 .unwrap(),
             0
         );

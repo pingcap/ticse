@@ -129,7 +129,6 @@ pub(crate) fn execute_show_txn_log(args: ShowTxnLogArgs) {
                     peer_id,
                     truncated_idx + 1,
                     last_index + 1,
-                    None,
                     &mut entries,
                 )
                 .unwrap();

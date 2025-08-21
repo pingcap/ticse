@@ -425,7 +425,6 @@ impl MergedEngine {
                         peer_id,
                         low_idx,
                         high_idx,
-                        None,
                         &mut entry_buf,
                     ) {
                         panic!(
@@ -471,7 +470,7 @@ impl MergedEngine {
                 let low_idx = merged_commit_index.max(truncated_index) + 1;
                 let high_idx = commit + 1;
                 if let Err(err) =
-                    origin.fetch_raft_entries_to(peer_id, low_idx, high_idx, None, &mut entry_buf)
+                    origin.fetch_raft_entries_to(peer_id, low_idx, high_idx, &mut entry_buf)
                 {
                     panic!(
                         "fetch raft entries failed for region {}, low: {}, high: {}, err: {}",
