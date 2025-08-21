@@ -776,12 +776,12 @@ impl<'a> PrewriteMutation<'a> {
                     // Ref: https://github.com/tikv/tikv/issues/11187
                     SkipPessimisticCheck => {
                         warn!(
-                            "SkipPessimisticCheck is deprecated, force conflict check now";
+                            "SkipPessimisticCheck is deprecated, should not be used";
                             "start_ts" => self.txn_props.start_ts,
                             "kind" => ?self.txn_props.kind,
                             "key" => ?self.key,
                         );
-                        false
+                        true
                     }
                     // For keys that postpones constraint check to prewrite, do not skip constraint
                     // check.
