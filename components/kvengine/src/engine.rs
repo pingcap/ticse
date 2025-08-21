@@ -326,33 +326,38 @@ impl Engine {
         let concurrency = usize::from_str(&env::var("RECOVERY_CONCURRENCY").unwrap_or_default())
             .unwrap_or_else(|_| std::cmp::min(num_cpus::get() * 8, 64));
         info!("prepare concurrency {}", concurrency);
-        let (token_tx, token_rx) = tikv_util::mpsc::bounded(concurrency);
-        for _ in 0..concurrency {
-            token_tx.send(true).unwrap();
-        }
+        let (result_tx, result_rx) = tikv_util::mpsc::bounded(concurrency);
+        let runtime = self.fs.get_runtime().handle();
+        let mut msg_count = 0;
         for (_, meta) in metas {
             let engine = self.clone();
             let recoverer = recoverer.clone();
-            let token_tx = token_tx.clone();
-            token_rx.recv().unwrap();
-            std::thread::spawn(move || {
+            let result_tx = result_tx.clone();
+            let prepare = move || -> Result<()> {
                 tikv_util::set_current_region(meta.id);
-                engine
-                    .prepare_change_set(
-                        meta.to_change_set(),
-                        false,
-                        FilePrepareType::from_shard_meta(&meta),
-                        None,
-                        None,
-                        None,
-                    )
-                    .unwrap();
-                recoverer.prepare_for_recover(&engine, &meta).unwrap();
-                token_tx.send(true).unwrap();
+                engine.prepare_change_set(
+                    meta.to_change_set(),
+                    false,
+                    FilePrepareType::from_shard_meta(&meta),
+                    None,
+                    None,
+                    None,
+                )?;
+                recoverer.prepare_for_recover(&engine, &meta)?;
+                Ok(())
+            };
+            runtime.spawn_blocking(move || {
+                let _ = result_tx.send(prepare());
             });
+
+            if msg_count < concurrency {
+                msg_count += 1;
+            } else {
+                result_rx.recv().unwrap()?;
+            }
         }
-        for _ in 0..concurrency {
-            token_rx.recv().unwrap();
+        for _ in 0..msg_count {
+            result_rx.recv().unwrap()?;
         }
         Ok(())
     }

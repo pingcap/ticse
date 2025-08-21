@@ -959,6 +959,9 @@ impl ReplicationWorker {
                 }
             };
 
+            // Prepare for load shards.
+            // Note that the rfengine will update at the same time. So during load shards,
+            // we will prepare again.
             if let Err(e) = kv.prepare_shards(metas, recover_handler) {
                 let msg = format!("prepare keyspace metas failed: {:?}", e);
                 cb(Err(Error::OtherError(msg)));

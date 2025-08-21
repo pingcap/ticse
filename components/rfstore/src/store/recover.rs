@@ -360,7 +360,7 @@ impl RecoverHandler {
             if let Some(custom) = rlog::get_custom_log(&req) {
                 if rlog::is_txn_file_ref(custom.data) {
                     let txn_file_ref = custom.get_txn_file_ref().unwrap();
-                    prepare_txn_file_ref(&engine, &txn_file_ref, encryption_key.clone())?;
+                    prepare_txn_file_ref(engine, &txn_file_ref, encryption_key.clone())?;
                 }
                 if rlog::is_engine_meta_log(custom.data) {
                     prepare_for_recover_change_set(
