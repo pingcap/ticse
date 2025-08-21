@@ -788,7 +788,7 @@ fn async_commit_timestamps(
             lock.min_commit_ts,
             min_commit_ts
         );
-      
+
         let mut reject_by_backup_ts = false;
         if let Some(backup_ts) = txn.backup_ts.as_ref() {
             let backup_ts = backup_ts.get();
