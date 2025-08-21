@@ -203,6 +203,14 @@ impl LockManager {
         role_change_notifier.register(host);
     }
 
+    pub fn register_detector_role_change_observer_for_rfstore(
+        &self,
+        host: &mut rfstore::coprocessor::CoprocessorHost<kvengine::Engine>,
+    ) {
+        let role_change_notifier = RoleChangeNotifier::new(self.detector_scheduler.clone());
+        role_change_notifier.register_for_rfstore(host);
+    }
+
     /// Creates a `DeadlockService` to handle deadlock detect requests from
     /// other nodes.
     pub fn deadlock_service(&self) -> DeadlockService {

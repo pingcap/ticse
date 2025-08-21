@@ -35,7 +35,7 @@ use kvproto::{
 use protobuf::Message;
 use raft::{self, eraftpb::MessageType, GetEntriesContext, Storage};
 use raft_proto::eraftpb;
-use raftstore::store::util;
+use raftstore::store::{util, SnapKey};
 use rand::{thread_rng, Rng};
 use schema::schema::StorageClass;
 use tikv_util::{
@@ -247,6 +247,10 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::RaftMessage(msg) => {
                     let msg_type = msg.get_message().get_msg_type();
                     let from_store = msg.get_from_peer().get_store_id();
+                    // Hook: on_raft_message
+                    if !self.ctx.global.coprocessor_host.on_raft_message(&msg) {
+                        continue;
+                    }
                     if let Err(e) = self.on_raft_message(msg) {
                         error!(%e;
                             "handle raft message err";
@@ -1879,6 +1883,18 @@ impl<'a> PeerMsgHandler<'a> {
                     error!("failed to send on apply snapshot msg {:?}", err);
                 }
             }
+            // Hook: post_apply_snapshot
+            let snap_key = SnapKey::new(
+                self.region().get_id(),
+                self.peer.get_store().truncated_term(),
+                self.peer.get_store().truncated_index(),
+            );
+            self.ctx.global.coprocessor_host.post_apply_snapshot(
+                self.region(),
+                self.peer_id(),
+                &snap_key,
+                &change,
+            );
         }
     }
 
@@ -1899,6 +1915,7 @@ impl<'a> PeerMsgHandler<'a> {
             self.peer.raft_group.on_persist_ready(ready.ready_number);
         }
 
+        let region_id = self.region().get_id();
         let store = self.peer.mut_store();
         let is_snapshot_ready = store
             .restored_snapshot
@@ -1907,6 +1924,12 @@ impl<'a> PeerMsgHandler<'a> {
             .unwrap_or_default();
         if is_snapshot_ready {
             let change_set = store.restored_snapshot.take().unwrap().0;
+            // Hook: on_apply_snapshot_committed
+            let snap_key = SnapKey::new(region_id, store.truncated_term(), store.truncated_index());
+            self.ctx
+                .global
+                .coprocessor_host
+                .on_apply_snapshot_committed(self.region(), self.peer_id(), &snap_key, &change_set);
             let reg = MsgRegistration::new(&self.peer);
             self.ctx.apply_msgs.msgs.push(ApplyMsg::Registration(reg));
             self.ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
@@ -2607,6 +2630,8 @@ impl<'a> PeerMsgHandler<'a> {
             if shard.check_need_gc_tombstones(gc_safe_point) {
                 kv.trigger_compact(shard.id_ver());
             }
+            // TODO: Check region safe ts and propose a raft message.
+            // Hook: on_update_safe_ts
         }
     }
 

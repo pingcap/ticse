@@ -7335,6 +7335,7 @@ dependencies = [
  "collections",
  "concurrency_manager",
  "crc32c",
+ "crc32fast",
  "crossbeam",
  "dashmap 4.0.2",
  "derivative",

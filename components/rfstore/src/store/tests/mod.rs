@@ -15,7 +15,6 @@ use kvproto::{
     metapb::{self},
     raft_serverpb::RaftMessage,
 };
-use raftstore::coprocessor::CoprocessorHost;
 use rfengine::{RfEngine, RfEngineConfig};
 use security::SecurityManager;
 use sst_importer::SstImporter;
@@ -24,6 +23,7 @@ use test_pd_client::TestPdClient;
 use tikv_util::{config::VersionTrack, store::new_peer, worker::LazyWorker};
 
 use crate::{
+    coprocessor::CoprocessorHost,
     store::{initial_region, prepare_bootstrap_cluster, Config, *},
     RaftRouter,
 };

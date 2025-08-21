@@ -27,16 +27,10 @@ use kvproto::{
 use pd_client::PdClient;
 use protobuf::Message;
 use raft::{eraftpb::ConfChangeType, StateRole};
-use raftstore::{
-    coprocessor::{
-        split_observer::SplitObserver, BoxAdminObserver, CoprocessorHost, RegionChangeEvent,
-        RegionChangeReason,
-    },
-    store::{
-        local_metrics::RaftMetrics,
-        util,
-        util::{is_initial_msg, is_region_initialized},
-    },
+use raftstore::store::{
+    local_metrics::RaftMetrics,
+    util,
+    util::{is_initial_msg, is_region_initialized},
 };
 use rfengine::{REGION_META_KEY_BYTE, TRUNCATE_ALL_INDEX};
 use sst_importer::SstImporter;
@@ -55,7 +49,14 @@ use tikv_util::{
 use time::Timespec;
 
 use super::{Config, *};
-use crate::{store::peer_worker::ApplyWorker, RaftRouter, RaftStoreRouter, Result};
+use crate::{
+    coprocessor::{
+        split_observer::SplitObserver, BoxAdminObserver, CoprocessorHost, RegionChangeEvent,
+        RegionChangeReason,
+    },
+    store::peer_worker::ApplyWorker,
+    RaftRouter, RaftStoreRouter, Result,
+};
 
 pub const PENDING_MSG_CAP: usize = 100;
 const UNREACHABLE_BACKOFF: Duration = Duration::from_secs(10);
@@ -191,6 +192,7 @@ impl RaftBatchSystem {
             workers.pd_worker.remote(),
             ctx.engines.kv.clone(),
             raft_cpu_util_collector,
+            ctx.coprocessor_host.clone(),
         );
         assert!(workers.pd_worker.start(pd_runner));
         self.workers = Some(workers);
@@ -237,8 +239,12 @@ impl RaftBatchSystem {
                 format!("apply-follower-{}", i - apply_pool_size)
             };
             let props = tikv_util::thread_group::current_properties();
-            let mut aw =
-                ApplyWorker::new(ctx.engines.kv.clone(), ctx.router.clone(), apply_receiver);
+            let mut aw = ApplyWorker::new(
+                ctx.engines.kv.clone(),
+                ctx.router.clone(),
+                apply_receiver,
+                ctx.coprocessor_host.clone(),
+            );
             let handle = std::thread::Builder::new()
                 .name(thread_name)
                 .spawn_wrapper(move || {
@@ -398,6 +404,7 @@ impl StoreMeta {
     pub(crate) fn destroy_region(&mut self, region: &Region) {
         self.region_map.remove(region.id);
         self.readers.remove(&region.id);
+        // Hook: on_region_changed
     }
 }
 
@@ -773,6 +780,17 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::GenerateEngineChangeSet(cs) => self.on_generate_engine_meta_change(cs),
             StoreMsg::RaftMessage(msg) => {
                 tikv_util::set_current_region_thread_local(msg.region_id);
+                // Hook: on_raft_message
+                if !self
+                    .ctx
+                    .raft_ctx
+                    .global
+                    .coprocessor_host
+                    .on_raft_message(&msg)
+                {
+                    return None;
+                }
+
                 self.on_raft_message(msg)
             }
             StoreMsg::SnapshotReady(region_id) => {

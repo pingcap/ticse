@@ -7,12 +7,10 @@ use concurrency_manager::ConcurrencyManager;
 use kvproto::{metapb, raft_serverpb::RegionLocalState, replication_modepb::ReplicationStatus};
 use pd_client::{Error as PdError, FeatureGate, PdClient, INVALID_ID};
 use protobuf::Message;
-use raftstore::{
-    coprocessor::dispatcher::CoprocessorHost,
-    store::{initial_region, FlowStatsReporter},
-};
+use raftstore::store::{initial_region, FlowStatsReporter};
 use resource_metering::ResourceTagFactory;
 use rfstore::{
+    coprocessor::dispatcher::CoprocessorHost,
     store::{
         self, store_fsm::StoreMeta, Config as StoreConfig, Engines, PdTask, RaftBatchSystem,
         Transport,

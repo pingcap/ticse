@@ -18,7 +18,7 @@ use raft_proto::{
     eraftpb::{ConfState, HardState},
 };
 use raft_serverpb::RegionLocalState;
-use raftstore::store::{util, util::conf_state_from_region};
+use raftstore::store::{util, util::conf_state_from_region, SnapKey};
 use rfengine::{
     self, raft_state_key, region_state_key, KV_ENGINE_META_KEY, RAFT_STATE_KEY_BYTE,
     RAFT_TRUNCATED_STATE_KEY, REGION_META_KEY_PREFIX,
@@ -477,6 +477,20 @@ impl PeerStorage {
                 region.get_id(),
                 self.get_region_id()
             ));
+        }
+        // Hook: pre_apply_snapshot
+        if ctx.global.coprocessor_host.should_pre_apply_snapshot() {
+            let snap_key = SnapKey::new(
+                self.region().get_id(),
+                self.truncated_term(),
+                self.truncated_index(),
+            );
+            ctx.global.coprocessor_host.pre_apply_snapshot(
+                self.region(),
+                self.peer_id,
+                &snap_key,
+                &change_set,
+            );
         }
         // If the region is created by raft message, parent_id is always None, but it's
         // possible a split request is applied lately and added it to the

@@ -40,18 +40,14 @@ use raft_proto::{
     eraftpb::{ConfChangeType, Entry, MessageType},
     *,
 };
-use raftstore::{
-    coprocessor,
-    coprocessor::{RegionChangeReason, RoleChange},
-    store::{
-        local_metrics::*,
-        metrics::*,
-        util::{
-            admin_cmd_epoch_lookup, is_epoch_stale, is_initial_msg, AdminCmdEpochState,
-            ChangePeerI, ConfChangeKind, Lease, LeaseState,
-        },
-        TxnExt,
+use raftstore::store::{
+    local_metrics::*,
+    metrics::*,
+    util::{
+        admin_cmd_epoch_lookup, is_epoch_stale, is_initial_msg, AdminCmdEpochState, ChangePeerI,
+        ConfChangeKind, Lease, LeaseState,
     },
+    TxnExt,
 };
 use rfengine::KV_ENGINE_META_KEY;
 use tikv_util::{
@@ -68,7 +64,12 @@ use txn_types::Key;
 use uuid::Uuid;
 
 use super::*;
-use crate::{errors::*, RaftRouter};
+use crate::{
+    coprocessor,
+    coprocessor::{CoprocessorHost, RegionChangeReason, RoleChange},
+    errors::*,
+    RaftRouter,
+};
 
 const SHRINK_CACHE_CAPACITY: usize = 64;
 const MAX_COMMITTED_SIZE_PER_READY: u64 = 16 * 1024 * 1024;
@@ -768,7 +769,7 @@ impl Peer {
     /// has been preserved in a durable device.
     pub fn set_region(
         &mut self,
-        host: &coprocessor::CoprocessorHost<kvengine::Engine>,
+        host: &CoprocessorHost<kvengine::Engine>,
         region: metapb::Region,
         reason: RegionChangeReason,
     ) {
@@ -786,6 +787,7 @@ impl Peer {
         self.mut_store().set_region(region);
 
         if !self.pending_remove {
+            // Hook: on_region_changed
             host.on_region_changed(
                 self.region(),
                 coprocessor::RegionChangeEvent::Update(reason),
@@ -1371,6 +1373,7 @@ impl Peer {
             self.notify_role_changed(&ctx.global.pd_scheduler, ss.raft_state);
             // TODO: it may possible that only the `leader_id` change and the role
             // didn't change
+            // Hook: on_role_change
             ctx.global.coprocessor_host.on_role_change(
                 self.region(),
                 RoleChange {
@@ -1378,6 +1381,8 @@ impl Peer {
                     leader_id: ss.leader_id,
                     prev_lead_transferee: self.lead_transferee,
                     vote: self.raft_group.raft.vote,
+                    initialized: self.is_initialized(),
+                    peer_id: self.peer_id(),
                 },
             );
             self.cmd_epoch_checker.maybe_update_term(self.term());
@@ -1481,6 +1486,7 @@ impl Peer {
                     self.buckets.as_ref().unwrap().meta.clone(),
                 ));
             }
+            // Hook: on_region_changed UpdateBuckets
         }
     }
 

@@ -22,10 +22,7 @@ use kvproto::{deadlock::*, metapb::Region};
 use pd_client::{PdClient, INVALID_ID};
 use raft::StateRole;
 use raftstore::{
-    coprocessor::{
-        BoxRegionChangeObserver, BoxRoleObserver, Coprocessor, CoprocessorHost, ObserverContext,
-        RegionChangeEvent, RegionChangeObserver, RoleChange, RoleObserver,
-    },
+    coprocessor::{BoxRegionChangeObserver, BoxRoleObserver, CoprocessorHost},
     store::util::is_region_initialized,
 };
 use security::SecurityManager;
@@ -550,56 +547,79 @@ impl RoleChangeNotifier {
         host.registry
             .register_region_change_observer(1, BoxRegionChangeObserver::new(self));
     }
-}
 
-impl Coprocessor for RoleChangeNotifier {}
-
-impl RoleObserver for RoleChangeNotifier {
-    fn on_role_change(&self, ctx: &mut ObserverContext<'_>, role_change: &RoleChange) {
-        let region = ctx.region();
-        // A region is created first, so the leader region id must be valid.
-        if Self::is_leader_region(region)
-            && *self.leader_region_id.lock().unwrap() == region.get_id()
-        {
-            self.scheduler.change_role(role_change.state.into());
-        }
+    pub(crate) fn register_for_rfstore(
+        self,
+        host: &mut rfstore::coprocessor::CoprocessorHost<kvengine::Engine>,
+    ) {
+        host.registry
+            .register_role_observer(1, rfstore::coprocessor::BoxRoleObserver::new(self.clone()));
+        host.registry.register_region_change_observer(
+            1,
+            rfstore::coprocessor::BoxRegionChangeObserver::new(self),
+        );
     }
 }
 
-impl RegionChangeObserver for RoleChangeNotifier {
-    fn on_region_changed(
-        &self,
-        ctx: &mut ObserverContext<'_>,
-        event: RegionChangeEvent,
-        role: StateRole,
-    ) {
-        let region = ctx.region();
-        if Self::is_leader_region(region) {
-            match event {
-                RegionChangeEvent::Create | RegionChangeEvent::Update(_) => {
-                    *self.leader_region_id.lock().unwrap() = region.get_id();
-                    self.scheduler.change_role(role.into());
+macro_rules! impl_role_change_notifier {
+    ($($mod_path:tt)+) => {
+        impl $($mod_path)+::Coprocessor for RoleChangeNotifier {}
+
+        impl $($mod_path)+::RoleObserver for RoleChangeNotifier {
+            fn on_role_change(
+                &self,
+                ctx: &mut $($mod_path)+::ObserverContext<'_>,
+                role_change: &$($mod_path)+::RoleChange,
+            ) {
+                let region = ctx.region();
+                // A region is created first, so the leader region id must be valid.
+                if Self::is_leader_region(region)
+                    && *self.leader_region_id.lock().unwrap() == region.get_id()
+                {
+                    self.scheduler.change_role(role_change.state.into());
                 }
-                RegionChangeEvent::Destroy => {
-                    // When one region is merged to target region, it will be destroyed.
-                    // If the leader region is merged to the target region and the node
-                    // is also the leader of the target region, the RoleChangeNotifier will
-                    // receive one RegionChangeEvent::Update of the target region and one
-                    // RegionChangeEvent::Destroy of the leader region. To prevent the
-                    // destroy event misleading the leader stepping down, it saves the
-                    // valid leader region id and only when the id equals to the destroyed
-                    // region id, it sends a ChangeRole(Follower) task to the deadlock detector.
-                    let mut leader_region_id = self.leader_region_id.lock().unwrap();
-                    if *leader_region_id == region.get_id() {
-                        *leader_region_id = INVALID_ID;
-                        self.scheduler.change_role(Role::Follower);
-                    }
-                }
-                RegionChangeEvent::UpdateBuckets(_) => {}
             }
         }
-    }
+
+        impl $($mod_path)+::RegionChangeObserver for RoleChangeNotifier {
+            fn on_region_changed(
+                &self,
+                ctx: &mut $($mod_path)+::ObserverContext<'_>,
+                event: $($mod_path)+::RegionChangeEvent,
+                role: StateRole,
+            ) {
+                let region = ctx.region();
+                if Self::is_leader_region(region) {
+                    match event {
+                        $($mod_path)+::RegionChangeEvent::Create | $($mod_path)+::RegionChangeEvent::Update(_) => {
+                            *self.leader_region_id.lock().unwrap() = region.get_id();
+                            self.scheduler.change_role(role.into());
+                        }
+                        $($mod_path)+::RegionChangeEvent::Destroy => {
+                            // When one region is merged to target region, it will be destroyed.
+                            // If the leader region is merged to the target region and the node
+                            // is also the leader of the target region, the RoleChangeNotifier will
+                            // receive one RegionChangeEvent::Update of the target region and one
+                            // RegionChangeEvent::Destroy of the leader region. To prevent the
+                            // destroy event misleading the leader stepping down, it saves the
+                            // valid leader region id and only when the id equals to the destroyed
+                            // region id, it sends a ChangeRole(Follower) task to the deadlock detector.
+                            let mut leader_region_id = self.leader_region_id.lock().unwrap();
+                            if *leader_region_id == region.get_id() {
+                                *leader_region_id = INVALID_ID;
+                                self.scheduler.change_role(Role::Follower);
+                            }
+                        }
+                        $($mod_path)+::RegionChangeEvent::UpdateBuckets(_) => {}
+                    }
+                }
+            }
+        }
+    };
 }
+
+impl_role_change_notifier!(raftstore::coprocessor);
+impl_role_change_notifier!(rfstore::coprocessor);
 
 struct Inner {
     /// The role of the deadlock detector. Default is `Role::Follower`.
@@ -1101,7 +1121,7 @@ impl Deadlock for Service {
 pub mod tests {
     use engine_test::kv::KvTestEngine;
     use futures::executor::block_on;
-    use raftstore::coprocessor::RegionChangeReason;
+    use raftstore::coprocessor::{RegionChangeEvent, RegionChangeReason, RoleChange};
     use security::{GetSecurityManager, SecurityConfig};
     use tikv_util::worker::FutureWorker;
 

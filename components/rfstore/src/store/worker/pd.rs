@@ -50,6 +50,7 @@ use txn_types::{Key, NULL_KEYSPACE_ID};
 use yatp::Remote;
 
 use crate::{
+    coprocessor::CoprocessorHost,
     store::{
         encode_split_flag_encryption_keys, raw_end_key, raw_start_key, Callback, CasualMessage,
         CpuUtilCollector, PeerMsg, PeerTag, RegionIdVer, RegionMap, StoreInfo, StoreMsg,
@@ -383,6 +384,7 @@ pub struct PdRunner {
     remote: Remote<yatp::task::future::TaskCell>,
     kv: kvengine::Engine,
     raft_cpu_collector: CpuUtilCollector,
+    coprocessor_host: CoprocessorHost<kvengine::Engine>,
 }
 
 const HOTSPOT_KEY_RATE_THRESHOLD: u64 = 128;
@@ -426,6 +428,7 @@ impl PdRunner {
         remote: Remote<yatp::task::future::TaskCell>,
         kv: kvengine::Engine,
         raft_cpu_collector: CpuUtilCollector,
+        coprocessor_host: CoprocessorHost<kvengine::Engine>,
     ) -> PdRunner {
         // TODO(x): support stats monitor.
         let cluster_id = pd_client.get_cluster_id().unwrap();
@@ -446,6 +449,7 @@ impl PdRunner {
             remote,
             kv,
             raft_cpu_collector,
+            coprocessor_host,
         }
     }
 
@@ -739,12 +743,15 @@ impl PdRunner {
         }
     }
 
-    fn handle_store_heartbeat(
-        &mut self,
-        mut stats: pdpb::StoreStats,
-        store_info: StoreInfo,
-        _send_detailed_report: bool,
-    ) {
+    fn collect_engine_size(
+        &self,
+        store_info: &StoreInfo,
+        coprocessor_host: &CoprocessorHost<kvengine::Engine>,
+    ) -> Option<(u64, u64, u64)> {
+        // Hook: on_compute_engine_size
+        if let Some(engine_size) = coprocessor_host.on_compute_engine_size() {
+            return Some((engine_size.capacity, engine_size.used, engine_size.avail));
+        }
         let disk_stats = match fs2::statvfs(store_info.kv_engine.path()) {
             Err(e) => {
                 error!(
@@ -752,11 +759,33 @@ impl PdRunner {
                     "engine_path" => store_info.kv_engine.path(),
                     "err" => ?e
                 );
-                return;
+                return None;
             }
             Ok(stats) => stats,
         };
+        let disk_cap = disk_stats.total_space();
+        let capacity = if store_info.capacity == 0 || disk_cap < store_info.capacity {
+            disk_cap
+        } else {
+            store_info.capacity
+        };
+        let used_size = store_info.kv_engine.get_engine_used_size().expect("cf")
+            + store_info.rf_engine.get_engine_stats().disk_size;
+        let available = cmp::min(capacity, disk_stats.available_space());
+        Some((capacity, used_size, available))
+    }
 
+    fn handle_store_heartbeat(
+        &mut self,
+        mut stats: pdpb::StoreStats,
+        store_info: StoreInfo,
+        _send_detailed_report: bool,
+    ) {
+        let Some((capacity, used_size, engine_avail)) =
+            self.collect_engine_size(&store_info, &self.coprocessor_host)
+        else {
+            return;
+        };
         let mut report_peers = HashMap::default();
         for (region_id, region_peer) in &mut self.region_peers {
             let read_bytes = region_peer.read_bytes - region_peer.last_store_report_read_bytes;
@@ -784,22 +813,13 @@ impl PdRunner {
         }
 
         stats = collect_report_read_peer_stats(HOTSPOT_REPORT_CAPACITY, report_peers, stats);
-
-        let disk_cap = disk_stats.total_space();
-        let capacity = if store_info.capacity == 0 || disk_cap < store_info.capacity {
-            disk_cap
-        } else {
-            store_info.capacity
-        };
         stats.set_capacity(capacity);
-        let used_size = store_info.kv_engine.get_engine_used_size().expect("cf")
-            + store_info.rf_engine.get_engine_stats().disk_size;
         stats.set_used_size(used_size);
 
         let mut available = capacity.checked_sub(used_size).unwrap_or_default();
         // We only care about rocksdb SST file size, so we should check disk available
         // here.
-        available = cmp::min(available, disk_stats.available_space());
+        available = cmp::min(available, engine_avail);
         store_info.kv_engine.set_available_space(available);
 
         if available == 0 {

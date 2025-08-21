@@ -31,7 +31,7 @@ use tikv_util::{
 };
 
 use super::*;
-use crate::RaftRouter;
+use crate::{coprocessor::CoprocessorHost, RaftRouter};
 
 const MERGED_WRITE_BATCH_MAX_SIZE: usize = 4 * 1024 * 1024; // 4 MiB.
 
@@ -557,8 +557,10 @@ impl ApplyWorker {
         engine: kvengine::Engine,
         router: RaftRouter,
         receiver: Receiver<Option<ApplyBatch>>,
+        host: CoprocessorHost<kvengine::Engine>,
     ) -> Self {
-        let ctx = ApplyContext::new(engine, Some(router));
+        let mut ctx = ApplyContext::new(engine, Some(router));
+        ctx.set_coprocessor_host(host);
         Self { ctx, receiver }
     }
 

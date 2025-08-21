@@ -38,7 +38,7 @@ use kvengine::{
     limiter::{LimiterOptions, StoreLimiter},
 };
 use kvproto::{
-    brpb::create_backup, deadlock::create_deadlock, diagnosticspb_grpc::create_diagnostics,
+    deadlock::create_deadlock, diagnosticspb_grpc::create_diagnostics,
     import_sstpb_grpc::create_import_sst, raft_serverpb::StoreIdent,
     resource_usage_agent::create_resource_metering_pub_sub,
 };
@@ -49,15 +49,9 @@ use pd_client::{
 };
 use prometheus::labels;
 use protobuf::Message;
-use raftstore::{
-    coprocessor::{
-        BoxConsistencyCheckObserver, ConsistencyCheckMethod, CoprocessorHost,
-        RawConsistencyCheckObserver,
-    },
-    RegionInfoAccessor,
-};
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 use rfstore::{
+    coprocessor::{CoprocessorHost, RegionInfoAccessor},
     store::{
         BlackList, Engines, LocalReader, MetaChangeListener, PdIdAllocator, RaftBatchSystem,
         StoreMeta, StoreMsg, PENDING_MSG_CAP,
@@ -599,7 +593,9 @@ impl TikvServer {
         );
 
         let lock_mgr = LockManager::new(&self.config.pessimistic_txn);
-        lock_mgr.register_detector_role_change_observer(self.coprocessor_host.as_mut().unwrap());
+        lock_mgr.register_detector_role_change_observer_for_rfstore(
+            self.coprocessor_host.as_mut().unwrap(),
+        );
 
         let engines = self.engines.as_mut().unwrap();
 
@@ -693,7 +689,7 @@ impl TikvServer {
         .unwrap_or_else(|e| fatal!("failed to create raft storage: {}", e));
 
         ReplicaReadLockChecker::new(self.concurrency_manager.clone())
-            .register(self.coprocessor_host.as_mut().unwrap());
+            .register_for_rfstore(self.coprocessor_host.as_mut().unwrap());
 
         // Create coprocessor endpoint.
         let cop_read_pool_handle = unified_read_pool.handle();
@@ -780,11 +776,15 @@ impl TikvServer {
         // `ConsistencyCheckObserver` must be registered before `Node::start`.
         let safe_point = Arc::new(AtomicU64::new(0));
         let observer = match self.config.coprocessor.consistency_check_method {
-            ConsistencyCheckMethod::Mvcc => {
-                BoxConsistencyCheckObserver::new(MvccConsistencyCheckObserver::new(safe_point))
+            raftstore::coprocessor::ConsistencyCheckMethod::Mvcc => {
+                rfstore::coprocessor::BoxConsistencyCheckObserver::new(
+                    MvccConsistencyCheckObserver::new(safe_point),
+                )
             }
-            ConsistencyCheckMethod::Raw => {
-                BoxConsistencyCheckObserver::new(RawConsistencyCheckObserver::default())
+            raftstore::coprocessor::ConsistencyCheckMethod::Raw => {
+                rfstore::coprocessor::BoxConsistencyCheckObserver::new(
+                    rfstore::coprocessor::RawConsistencyCheckObserver::default(),
+                )
             }
         };
         self.coprocessor_host
@@ -870,32 +870,34 @@ impl TikvServer {
         }
 
         // Backup service.
-        let mut backup_worker = Box::new(self.background_worker.lazy_build("backup-endpoint"));
-        let backup_scheduler = backup_worker.scheduler();
-        let backup_service = backup::Service::<kvengine::Engine>::new(backup_scheduler);
-        if servers
-            .server
-            .register_service(create_backup(backup_service))
-            .is_some()
-        {
-            fatal!("failed to register backup service");
-        }
+        // let mut backup_worker =
+        // Box::new(self.background_worker.lazy_build("backup-endpoint"));
+        // let backup_scheduler = backup_worker.scheduler();
+        // let backup_service =
+        // backup::Service::<kvengine::Engine>::new(backup_scheduler);
+        // if servers
+        //     .server
+        //     .register_service(create_backup(backup_service))
+        //     .is_some()
+        // {
+        //     fatal!("failed to register backup service");
+        // }
 
-        let backup_endpoint = backup::Endpoint::new(
-            servers.node.id(),
-            engines.engine.clone(),
-            self.region_info_accessor.clone(),
-            engines.engine.kv_engine().unwrap(),
-            self.config.backup.clone(),
-            self.concurrency_manager.clone(),
-            self.config.storage.api_version(),
-            None,
-        );
-        self.cfg_controller.as_mut().unwrap().register(
-            tikv::config::Module::Backup,
-            Box::new(backup_endpoint.get_config_manager()),
-        );
-        backup_worker.start(backup_endpoint);
+        // let backup_endpoint = backup::Endpoint::new(
+        //     servers.node.id(),
+        //     engines.engine.clone(),
+        //     self.region_info_accessor.clone(),
+        //     engines.engine.kv_engine().unwrap(),
+        //     self.config.backup.clone(),
+        //     self.concurrency_manager.clone(),
+        //     self.config.storage.api_version(),
+        //     None,
+        // );
+        // self.cfg_controller.as_mut().unwrap().register(
+        //     tikv::config::Module::Backup,
+        //     Box::new(backup_endpoint.get_config_manager()),
+        // );
+        // backup_worker.start(backup_endpoint);
 
         let diag_service = DiagnosticsService::new(
             servers.server.get_debug_thread_pool().clone(),

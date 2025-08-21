@@ -1717,8 +1717,12 @@ pub trait ConfiguredRaftEngine: RaftEngine {
         _: &Option<Arc<DataKeyManager>>,
         _: &Option<Cache>,
     ) -> Self;
-    fn as_rocks_engine(&self) -> Option<&RocksEngine>;
-    fn register_config(&self, _cfg_controller: &mut ConfigController, _share_cache: bool);
+    fn as_rocks_engine(&self) -> Option<&RocksEngine> {
+        unimplemented!()
+    }
+    fn register_config(&self, _cfg_controller: &mut ConfigController, _share_cache: bool) {
+        unimplemented!()
+    }
 }
 
 impl<T: RaftEngine> ConfiguredRaftEngine for T {

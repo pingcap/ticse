@@ -10,8 +10,8 @@ use cloud_server::{node::Node, server::Result as ServerResult};
 use collections::HashSet;
 use concurrency_manager::ConcurrencyManager;
 use kvproto::{raft_cmdpb::*, raft_serverpb::RaftMessage};
-use raftstore::coprocessor::CoprocessorHost;
 use rfstore::{
+    coprocessor::CoprocessorHost,
     router::{LocalReadRouter, RaftStoreRouter},
     store::{Callback, Engines, LocalReader, RaftBatchSystem, StoreMeta, StoreMsg, Transport},
     Error as RaftError, RaftRouter, Result, ServerRaftStoreRouter,

@@ -58,6 +58,7 @@ use txn_types::LockType;
 
 use super::*;
 use crate::{
+    coprocessor::{Cmd, CoprocessorHost},
     errors::*,
     store::{
         cmd_resp::{bind_term, err_resp},
@@ -831,17 +832,47 @@ impl Applier {
                 return (err_resp(err, ctx.exec_log_term), ApplyResult::None);
             }
         }
-        if req.has_admin_request() {
-            return match self.exec_admin_cmd(ctx, req) {
-                Ok((resp, result)) => (resp, result),
-                Err(e) => (err_resp(e, ctx.exec_log_term), ApplyResult::None),
+        // Hook: pre_apply
+        ctx.host.pre_apply(&self.region, req);
+
+        // Hook: pre_exec (pre_exec_query/pre_exec_admin)
+        let (resp, result) =
+            if ctx
+                .host
+                .pre_exec(&self.region, req, ctx.exec_log_index, ctx.exec_log_term)
+            {
+                // One of the observers want to filter execution of the command.
+                let mut resp = RaftCmdResponse::default();
+                if !req.get_header().get_uuid().is_empty() {
+                    let uuid = req.get_header().get_uuid().to_vec();
+                    resp.mut_header().set_uuid(uuid);
+                }
+                (resp, ApplyResult::None)
+            } else {
+                if req.has_admin_request() {
+                    return match self.exec_admin_cmd(ctx, req) {
+                        Ok((resp, result)) => (resp, result),
+                        Err(e) => (err_resp(e, ctx.exec_log_term), ApplyResult::None),
+                    };
+                }
+                let custom = rlog::get_custom_log(req).unwrap();
+                match self.exec_custom_log(ctx, &custom, None) {
+                    Ok((resp, result)) => (resp, result),
+                    Err(e) => (err_resp(e, ctx.exec_log_term), ApplyResult::None),
+                }
             };
-        }
-        let custom = rlog::get_custom_log(req).unwrap();
-        match self.exec_custom_log(ctx, &custom, None) {
-            Ok((resp, result)) => (resp, result),
-            Err(e) => (err_resp(e, ctx.exec_log_term), ApplyResult::None),
-        }
+
+        // Hook: post_exec (post_exec_query/post_exec_admin)
+        let cmd = Cmd::new(
+            ctx.exec_log_index,
+            ctx.exec_log_term,
+            req.clone(),
+            resp.clone(),
+        );
+        // TODO: need handle the should_write?
+        let _should_write = ctx.host.post_exec(&self.region, &cmd);
+
+        (resp, result)
     }
 
     fn handle_apply_result(
@@ -952,9 +983,16 @@ impl Applier {
             assert!(index > 0);
             // if pending remove, apply should be aborted already.
             assert!(!self.pending_remove);
+            // Hook: pre_persist
+            // TODO: handle the result.
+            let _pre_persist = ctx.host.pre_persist(&self.region, false, Some(&cmd));
+
             let (resp, result) = self.apply_raft_log(ctx, &cmd);
             self.handle_apply_result(ctx, resp, &result, false);
             return result;
+        } else {
+            // Hook: on_empty_cmd
+            ctx.host.on_empty_cmd(&self.region, index, term);
         }
         self.apply_state.applied_index = index;
         self.apply_state.applied_index_term = term;
@@ -2392,6 +2430,7 @@ pub struct ApplyContext {
     pub(crate) apply_wait: LocalHistogram,
     pub(crate) apply_time: LocalHistogram,
     pub(crate) observer: Option<Box<dyn ApplyObserver>>,
+    pub(crate) host: CoprocessorHost<kvengine::Engine>,
 }
 
 impl ApplyContext {
@@ -2405,6 +2444,7 @@ impl ApplyContext {
             apply_wait: APPLY_TASK_WAIT_TIME_HISTOGRAM.local(),
             apply_time: APPLY_TIME_HISTOGRAM.local(),
             observer: None,
+            host: CoprocessorHost::default(),
         }
     }
 
@@ -2420,6 +2460,10 @@ impl ApplyContext {
         if let Some(observer) = &mut self.observer {
             observer.flush();
         }
+    }
+
+    pub fn set_coprocessor_host(&mut self, host: CoprocessorHost<kvengine::Engine>) {
+        self.host = host;
     }
 
     pub(crate) fn get_engine_wb(&self, region_id: u64) -> RefMut<'_, WriteBatch> {

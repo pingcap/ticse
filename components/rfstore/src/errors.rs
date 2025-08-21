@@ -5,11 +5,10 @@ use std::{error::Error as StdError, io, net};
 use error_code::{self, ErrorCode, ErrorCodeExt};
 use kvproto::{errorpb, metapb};
 use protobuf::ProtobufError;
-use raftstore::coprocessor::Error as CopError;
 use thiserror::Error;
 use tikv_util::{codec, deadline::set_deadline_exceeded_busy_error};
 
-use crate::store::PeerMsg;
+use crate::{coprocessor::Error as CopError, store::PeerMsg};
 
 pub const RAFTSTORE_IS_BUSY: &str = "raftstore is busy";
 pub const MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG: &str =
