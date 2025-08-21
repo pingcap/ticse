@@ -2614,9 +2614,9 @@ mod memtrace {
     #[derive(MemoryTraceHelper, Default, Debug)]
     pub struct ApplyMemoryTrace {
         pub pending_cmds: usize,
-        // todo: here `pub merge_yield: usize` in
+        // todo: there `pub merge_yield: usize` in
         // `components/raftstore/fsm/apply.rs` but not here, maybe we need to
-        // figure out where `merge_tield` went.
+        // figure out where `merge_yield` went.
     }
 
     impl HeapSize for PendingCmdQueue {
