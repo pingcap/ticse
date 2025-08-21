@@ -2,14 +2,15 @@
 
 use std::sync::Arc;
 
-use fail::fail_point;
 use lazy_static::lazy_static;
 use tikv_alloc::{
     mem_trace,
     trace::{Id, MemoryTrace},
 };
-use tikv_util::sys::memory_usage_reaches_high_water;
 
+// Copy from `components/raftstore/fsm/apply.rs`.
+// todo: It is necessary to figure out what is no longer used in CSE.
+// At the same time, it may be necessary to add some memory trace metrics.
 lazy_static! {
     pub static ref MEMTRACE_ROOT: Arc<MemoryTrace> = mem_trace!(
         raftstore,
@@ -54,20 +55,4 @@ lazy_static! {
     /// Heap size trace for appended raft entries.
     pub static ref MEMTRACE_RAFT_ENTRIES: Arc<MemoryTrace> =
         MEMTRACE_ROOT.sub_trace(Id::Name("raft_entries"));
-}
-
-pub fn needs_evict_entry_cache(evict_cache_on_memory_ratio: f64) -> bool {
-    fail_point!("needs_evict_entry_cache", |_| true);
-    if evict_cache_on_memory_ratio < f64::EPSILON {
-        return false;
-    }
-
-    let mut usage = 0;
-    if memory_usage_reaches_high_water(&mut usage) {
-        let ec_usage = MEMTRACE_ENTRY_CACHE.sum() as u64;
-        if ec_usage as f64 > usage as f64 * evict_cache_on_memory_ratio {
-            return true;
-        }
-    }
-    false
 }

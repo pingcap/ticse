@@ -13,7 +13,6 @@ pub struct MemoryTraceManager {
 
 impl MemoryTraceManager {
     pub fn flush(&mut self, _now: Instant) {
-        info!("memorytrace: flush() called");
         for provider in &self.providers {
             let provider_name = provider.name();
             let ids = provider.get_children_ids();
@@ -25,11 +24,6 @@ impl MemoryTraceManager {
                     .set(sub_trace.sum() as i64)
             }
 
-            info!(
-                "provider: {:?}, sum: {:?}",
-                provider.id.name(),
-                provider.sum()
-            );
             MEM_TRACE_SUM_GAUGE
                 .with_label_values(&[&provider_name])
                 .set(provider.sum() as i64)
@@ -39,6 +33,5 @@ impl MemoryTraceManager {
     pub fn register_provider(&mut self, provider: Arc<MemoryTrace>) {
         let p = &mut self.providers;
         p.push(provider.clone());
-        info!("memorytrace: {:?}", provider.id.name());
     }
 }
