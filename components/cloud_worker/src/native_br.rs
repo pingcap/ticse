@@ -2059,6 +2059,7 @@ pub mod v1x {
             )
         };
 
+        let ob_start_time = tikv_util::time::Instant::now();
         let (res, tag) = match borrowed_path.as_slice() {
             [.., "task", "copy_backup", id] => match method {
                 Method::PUT => {
@@ -2066,7 +2067,7 @@ pub mod v1x {
                     let res = handle_copy_pack(ctx)
                         .await
                         .json_with_status(StatusCode::CREATED);
-                    (res, "create_copy_backup")
+                    (res, "x_create_copy_backup")
                 }
                 _ => method_not_allowed(&ctx),
             },
@@ -2076,7 +2077,7 @@ pub mod v1x {
                     let res = handle_create_pack(ctx)
                         .await
                         .json_with_status(StatusCode::CREATED);
-                    (res, "create_pack_backup")
+                    (res, "x_create_pack_backup")
                 }
                 _ => method_not_allowed(&ctx),
             },
@@ -2087,7 +2088,7 @@ pub mod v1x {
                         let res = handle_restore_packed(ctx)
                             .await
                             .json_with_status(StatusCode::CREATED);
-                        (res, "restore_packed_backup")
+                        (res, "x_restore_packed_backup")
                     }
                     _ => method_not_allowed(&ctx),
                 }
@@ -2103,7 +2104,7 @@ pub mod v1x {
                         let res = handle_delete_task(ctx)
                             .await
                             .json_with_status(StatusCode::OK);
-                        (res, "delete_task")
+                        (res, "x_delete_task")
                     }
                     _ => method_not_allowed(&ctx),
                 }
@@ -2113,7 +2114,7 @@ pub mod v1x {
                     let res = handle_list_backup(ctx)
                         .await
                         .json_with_status(StatusCode::OK);
-                    (res, "list_backup")
+                    (res, "x_list_backup")
                 }
                 _ => method_not_allowed(&ctx),
             },
@@ -2127,8 +2128,12 @@ pub mod v1x {
         } else {
             "failure"
         };
+
+        NATIVE_BR_HISTOGRAM_VEC
+            .with_label_values(&[tag])
+            .observe(ob_start_time.saturating_elapsed_secs());
         NATIVE_BR_V1X_COUNTER_VEC
-            .with_label_values(&[tag, result])
+            .with_label_values(&[tag.strip_prefix("x_").unwrap_or(tag), result])
             .inc();
 
         res
@@ -2208,7 +2213,6 @@ pub mod v1x {
     }
 
     async fn handle_list_backup(ctx: HttpRequestContext) -> HttpResult<ListBackupResponse> {
-        let ob_start_time = tikv_util::time::Instant::now();
         let cluster_id = ctx.br.get_cluster_id()?;
 
         let params: ListBackupRequest = ctx.query_params()?;
@@ -2270,10 +2274,6 @@ pub mod v1x {
         }
 
         backups.sort_by(|bk1, bk2| bk1.name.cmp(&bk2.name));
-
-        NATIVE_BR_HISTOGRAM_VEC
-            .with_label_values(&["list_backup_x"])
-            .observe(ob_start_time.saturating_elapsed_secs());
 
         Ok(ListBackupResponse {
             data: backups,
