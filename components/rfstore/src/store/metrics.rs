@@ -15,28 +15,24 @@ lazy_static! {
         &["status"]
     )
     .unwrap();
-
     pub static ref STORE_ACTIVE_AUX_WORKER_COUNT_HISTOGRAM: Histogram = register_histogram!(
         "rfstore_active_aux_worker_count",
         "Histogram of rfstore active aux worker count",
         vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0],
     )
     .unwrap();
-
     pub static ref STORE_RECEIVE_INBOX_COUNT_HISTOGRAM: Histogram = register_histogram!(
         "rfstore_receive_inbox_count",
         "Histogram of rfstore receive inbox count",
         exponential_buckets(1.0, 2.0, 10).unwrap(),
     )
     .unwrap();
-
     pub static ref STORE_RECEIVE_MESSAGE_COUNT_HISTOGRAM: Histogram = register_histogram!(
         "rfstore_receive_message_count",
         "Histogram of rfstore receive message count",
         exponential_buckets(1.0, 2.0, 10).unwrap(),
     )
     .unwrap();
-
     pub static ref STORE_RECEIVE_TICK_COUNT_HISTOGRAM: Histogram = register_histogram!(
         "rfstore_receive_tick_count",
         "Histogram of rfstore receive tick count",

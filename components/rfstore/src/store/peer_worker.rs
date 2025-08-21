@@ -31,7 +31,7 @@ use tikv_util::{
 };
 
 use super::*;
-use crate::{RaftRouter, store::metrics::*};
+use crate::{store::metrics::*, RaftRouter};
 
 const MERGED_WRITE_BATCH_MAX_SIZE: usize = 4 * 1024 * 1024; // 4 MiB.
 
@@ -282,8 +282,8 @@ impl RaftWorker {
         // let mut aux_inboxes = vec![];
         // let mut aux_msg_count = 0;
         // let mut aux_worker_idx = 0;
-        // let target_aux_msg_count = self.batch_msg_count / (self.active_aux_count + 1);
-        // while let Some(inbox) = inboxes.pop() {
+        // let target_aux_msg_count = self.batch_msg_count / (self.active_aux_count +
+        // 1); while let Some(inbox) = inboxes.pop() {
         //     aux_msg_count += inbox.msgs.len();
         //     aux_inboxes.push(inbox);
         //     if aux_msg_count >= target_aux_msg_count {
