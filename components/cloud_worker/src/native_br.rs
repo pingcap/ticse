@@ -1461,8 +1461,8 @@ pub mod v1x {
         Pending,
         Init,
         Running {
-            last_update_time: DateTime<Utc>,
-            status: String,
+            info_last_update_time: DateTime<Utc>,
+            step: String,
             info: serde_json::Value,
         },
         Error {
@@ -1489,7 +1489,7 @@ pub mod v1x {
                 .as_str()
                 .unwrap()
                 .to_owned();
-            if let Self::Running { status, .. } = self {
+            if let Self::Running { step: status, .. } = self {
                 base.push_str("::");
                 base.push_str(status.as_str());
             }
@@ -1508,28 +1508,28 @@ pub mod v1x {
             *self = TaskState::Init;
         }
 
-        fn running(&mut self, new_status: String) {
+        fn running(&mut self, to_step: String) {
             if let TaskState::Done { .. } | TaskState::Error { .. } = self {
                 warn!("invalid state transform: Done | Error -> Running");
                 return;
             }
 
             *self = Self::Running {
-                last_update_time: Utc::now(),
-                status: new_status,
+                info_last_update_time: Utc::now(),
+                step: to_step,
                 info: serde_json::Value::Null,
             }
         }
 
-        fn running_info(&mut self, new_status: String, info: impl Serialize) {
+        fn running_info(&mut self, to_step: String, info: impl Serialize) {
             if let TaskState::Done { .. } | TaskState::Error { .. } = self {
                 warn!("invalid state transform: Done | Error -> Running");
                 return;
             }
 
             *self = Self::Running {
-                last_update_time: Utc::now(),
-                status: new_status,
+                info_last_update_time: Utc::now(),
+                step: to_step,
                 info: serde_json::to_value(info).unwrap_or_default(),
             };
         }
@@ -1555,7 +1555,7 @@ pub mod v1x {
         }
     }
 
-    #[derive(Serialize, Deserialize, Clone, Debug)]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
     #[serde(tag = "type")]
     pub enum TaskRequest {
         PackBackup(CreatePackBackupRequest),
@@ -1781,7 +1781,7 @@ pub mod v1x {
         }
     }
 
-    #[derive(Deserialize, Clone, Serialize, Debug)]
+    #[derive(Deserialize, Clone, Serialize, Debug, PartialEq, Eq)]
     pub struct CreatePackBackupRequest {
         #[serde(with = "serde_with::rust::display_fromstr")]
         id: u64,
@@ -1797,7 +1797,7 @@ pub mod v1x {
         id: u64,
     }
 
-    #[derive(Serialize, Deserialize, Clone, Debug)]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
     pub struct CreateRestorePackedBackupRequest {
         #[serde(with = "serde_with::rust::display_fromstr")]
         id: u64,
@@ -1809,7 +1809,7 @@ pub mod v1x {
         point_in_time: Option<DateTime<Utc>>,
     }
 
-    #[derive(Serialize, Deserialize, Clone, Debug)]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
     pub struct CreateCopyBackupRequest {
         #[serde(with = "serde_with::rust::display_fromstr")]
         id: u64,
@@ -1849,7 +1849,7 @@ pub mod v1x {
         pub tolerated_err: usize,
     }
 
-    #[derive(Serialize, Debug, Clone, Deserialize)]
+    #[derive(Serialize, Debug, Clone, Deserialize, PartialEq, Eq)]
     pub struct S3Override {
         #[serde(
             default,
@@ -2000,7 +2000,7 @@ pub mod v1x {
     impl ReportUnpackStepTrait for ApiV1xReporter {
         fn report_step(&self, step: UnpackStep) {
             self.cx.with_task(self.id, |task| {
-                task.with_mut_state(|s| s.running(format!("{step:?}")))
+                task.with_mut_state(|s| s.running_info(step.stage_name().to_owned(), step))
             })
         }
     }

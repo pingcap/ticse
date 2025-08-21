@@ -612,12 +612,24 @@ impl CopyPackedRun {
     }
 }
 
-#[derive(Debug)]
+#[derive(Serialize, Debug)]
+#[serde(untagged)]
 pub enum UnpackStep {
-    VerifyBackup,
+    VerifyBackup { total: usize, finished: usize },
     AllocateNewIds,
-    MoveTableFiles,
+    MoveTableFiles { total: usize, finished: usize },
     WriteNewMeta,
+}
+
+impl UnpackStep {
+    pub fn stage_name(&self) -> &'static str {
+        match self {
+            UnpackStep::VerifyBackup { .. } => "VerifyBackup",
+            UnpackStep::AllocateNewIds => "AllocateNewIds",
+            UnpackStep::MoveTableFiles { .. } => "MoveTableFiles",
+            UnpackStep::WriteNewMeta => "WriteNewMeta",
+        }
+    }
 }
 
 pub trait ReportUnpackStepTrait: Send + Sync + 'static {
@@ -674,16 +686,27 @@ impl UnpackRun {
     }
 
     pub async fn unpack_ssts(&mut self) -> Result<()> {
-        self.reporter.report_step(UnpackStep::VerifyBackup);
+        let total = self.menv.packed.shards.len();
+        let mut finished = 0usize;
         let max_conc = 128;
         let mut futures = FuturesUnordered::new();
         for cs in self.menv.packed.get_shards().iter() {
+            self.reporter
+                .report_step(UnpackStep::VerifyBackup { total, finished });
             futures.push(self.verify_changeset_recoverable(cs));
             if futures.len() >= max_conc {
                 futures.try_next().await?;
+                finished += 1;
             }
         }
-        futures.try_for_each(|()| futures::future::ok(())).await?;
+        futures
+            .try_for_each(|()| {
+                finished += 1;
+                self.reporter
+                    .report_step(UnpackStep::VerifyBackup { total, finished });
+                futures::future::ok(())
+            })
+            .await?;
         self.move_files().await?;
         let mut shards = self.menv.packed.take_shards();
         for shard in shards.iter_mut() {
@@ -717,8 +740,9 @@ impl UnpackRun {
         let mut futures = FuturesUnordered::new();
         self.reporter.report_step(UnpackStep::AllocateNewIds);
         let new_ids = self.paged_allocate_new_ids().await?;
+        let total = self.menv.packed.content_file_refs.len();
+        let mut finished = 0usize;
 
-        self.reporter.report_step(UnpackStep::MoveTableFiles);
         for (file, new_id) in self
             .menv
             .packed
@@ -726,8 +750,11 @@ impl UnpackRun {
             .iter()
             .zip(new_ids.iter())
         {
+            self.reporter
+                .report_step(UnpackStep::MoveTableFiles { total, finished });
             if futures.len() > max_conc {
                 futures.try_next().await?;
+                finished += 1;
             }
             let source_key = format!(
                 "{}/{}",
@@ -754,7 +781,15 @@ impl UnpackRun {
             });
         }
 
-        futures.try_for_each(|()| futures::future::ok(())).await?;
+        futures
+            .try_for_each(|()| {
+                finished += 1;
+                self.reporter
+                    .report_step(UnpackStep::MoveTableFiles { total, finished });
+
+                futures::future::ok(())
+            })
+            .await?;
         Ok(())
     }
 
