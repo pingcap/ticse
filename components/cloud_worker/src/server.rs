@@ -58,9 +58,11 @@ use crate::{
     worker_limiter::WorkerLimiter,
     write_sst,
     write_sst::WriteSstManager,
+    Config,
 };
 
 pub(crate) struct Context {
+    pub config: Config,
     pub cluster_id: u64,
     pub block_size: usize,
     pub compression_lvl: i32,
@@ -460,6 +462,7 @@ async fn handle_remote_coprocessor(
         cop_req,
         None,
         Duration::from_secs(60),
+        ctx.config.cop_max_resp_size.0,
         ctx.quota_limiter.clone(),
         snap,
     )
