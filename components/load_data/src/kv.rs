@@ -55,10 +55,28 @@ impl KvPairsReader {
         upper_bound_suffix: Vec<u8>,
         table_prefix_offset: usize,
         io_runtime: Arc<runtime::Runtime>,
+        new_file_format: bool,
     ) -> Self {
         let (buf_tx, buf_rx) = mpsc::channel(1);
 
         io_runtime.spawn(async move {
+            // Skip file header containing first_key and last_key
+            if new_file_format {
+                let mut len_buf = [0u8; 2];
+                for _ in 0..2 {
+                    if let Err(err) = reader.read_exact(&mut len_buf) {
+                        let _ = buf_tx.send(Err(Error::IoError(err))).await;
+                        return;
+                    }
+                    let key_len = u16::from_le_bytes(len_buf) as usize;
+                    let mut skip_buf = vec![0; key_len];
+                    if let Err(err) = reader.read_exact(&mut skip_buf) {
+                        let _ = buf_tx.send(Err(Error::IoError(err))).await;
+                        return;
+                    }
+                }
+            }
+
             let mut compressed_size_buf = [0u8; 4];
             let mut compressed_buf: Vec<u8> = vec![];
             loop {
@@ -421,6 +439,7 @@ mod tests {
             vec![],
             vec![],
             io_runtime.clone(),
+            true,
         )
         .pop()
         .unwrap();
@@ -489,6 +508,7 @@ mod tests {
             vec![],
             vec![],
             io_runtime.clone(),
+            true,
         );
         let mut merge_iter = MergeIterator::new(readers, "".as_bytes()).unwrap();
 
@@ -509,9 +529,14 @@ mod tests {
         batch_size: usize,
     ) -> (FileMeta, Vec<u8>) {
         let kv_count = kv_pairs.len();
-        let (first_key, last_key, key_comm_prefix, kv_size) =
-            flush_l0_file_to_local(kv_pairs, task_ctx.clone(), file_path.clone(), batch_size)
-                .unwrap();
+        let (first_key, last_key, key_comm_prefix, kv_size) = flush_l0_file_to_local(
+            kv_pairs,
+            task_ctx.clone(),
+            file_path.clone(),
+            batch_size,
+            true,
+        )
+        .unwrap();
         let file_meta = FileMeta {
             file_path,
             kv_count,

@@ -124,6 +124,7 @@ pub struct KvPairsWorker {
     key_comm_prefix: Vec<u8>,
     handled_chunk_ids: HashMap<u64, u64>,
     flushed_chunk_ids: HashMap<u64, u64>,
+    new_file_format: bool,
 }
 
 impl KvPairsWorker {
@@ -138,6 +139,7 @@ impl KvPairsWorker {
         checkpoint: Arc<Mutex<LocalFileCheckpointStorage>>,
     ) -> Self {
         let mut checkpoint_guard = checkpoint.lock().unwrap();
+        let new_file_format = checkpoint_guard.checkpoint_ctx.new_file_format;
         let worker_ctx = checkpoint_guard
             .checkpoint_ctx
             .get_kvpairs_worker_ctx(worker_id);
@@ -188,6 +190,7 @@ impl KvPairsWorker {
             handled_chunk_ids,
             flushed_chunk_ids,
             dup_entries,
+            new_file_format,
         }
     }
 
@@ -704,6 +707,7 @@ impl KvPairsWorker {
             vec![],
             vec![],
             self.scheduler.io_runtime.clone(),
+            self.new_file_format,
         );
         let mut merge_iter = MergeIterator::new(readers, &self.task_ctx.outer_key_prefix)?;
 
@@ -812,12 +816,19 @@ impl KvPairsWorker {
         let file_idx = self.l0_file_idx;
         let worker_id = self.worker_id;
         let in_mem_size = self.in_mem_size;
+        let new_file_format = self.new_file_format;
         self.in_mem_size = 0;
         self.l0_file_idx += 1;
         std::thread::spawn(move || {
             let task_id = task_ctx.task_id.clone();
             let start = Instant::now();
-            match flush_l0_file_to_local(kv_pairs, task_ctx, file_path.clone(), batch_size) {
+            match flush_l0_file_to_local(
+                kv_pairs,
+                task_ctx,
+                file_path.clone(),
+                batch_size,
+                new_file_format,
+            ) {
                 Ok((first_key, last_key, key_comm_prefix, kv_size)) => {
                     tx.send(Ok(UnhandledFlushFile {
                         handled_chunk_ids,
@@ -861,6 +872,7 @@ impl KvPairsWorker {
         let file_idx = self.l1_file_idx;
         let file_path = self.l1_file_path(file_idx);
         let worker_id = self.worker_id;
+        let new_file_format = self.new_file_format;
 
         self.l1_file_idx += 1;
         std::thread::spawn(move || {
@@ -869,7 +881,14 @@ impl KvPairsWorker {
             let first_key = first_batch[2..2 + first_key_len as usize].to_vec();
             let task_id = task_ctx.task_id.clone();
             let start = Instant::now();
-            match flush_l1_file_to_local(batches, task_ctx, file_path.clone()) {
+            match flush_l1_file_to_local(
+                &first_key,
+                &last_key,
+                batches,
+                task_ctx,
+                file_path.clone(),
+                new_file_format,
+            ) {
                 Ok(()) => {
                     tx.send(Ok(FileMeta {
                         file_path,
@@ -961,11 +980,21 @@ fn new_file_writer(task_ctx: TaskContext, path: PathBuf) -> Result<EncrypterWrit
 }
 
 fn flush_l1_file_to_local(
+    first_key: &[u8],
+    last_key: &[u8],
     batches: Vec<Vec<u8>>,
     task_ctx: TaskContext,
     path: PathBuf,
+    new_file_format: bool,
 ) -> Result<()> {
     let mut writer = new_file_writer(task_ctx, path)?;
+    if new_file_format {
+        writer.write_all(&(first_key.len() as u16).to_le_bytes())?;
+        writer.write_all(first_key)?;
+        writer.write_all(&(last_key.len() as u16).to_le_bytes())?;
+        writer.write_all(last_key)?;
+    }
+
     let mut compressed_buf = vec![];
     for batch in &batches {
         let compressed_size = compress_lz4(batch, &mut compressed_buf)? as u32;
@@ -982,6 +1011,7 @@ pub fn flush_l0_file_to_local(
     task_ctx: TaskContext,
     path: PathBuf,
     batch_size: usize,
+    new_file_format: bool,
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, usize)> {
     kv_pairs.sort_by(|a, b| {
         let order = a.key.cmp(&b.key);
@@ -996,6 +1026,14 @@ pub fn flush_l0_file_to_local(
     let key_comm_prefix = get_common_prefix(&first_key, &last_key);
 
     let mut writer = new_file_writer(task_ctx, path)?;
+
+    if new_file_format {
+        writer.write_all(&(first_key.len() as u16).to_le_bytes())?;
+        writer.write_all(&first_key)?;
+        writer.write_all(&(last_key.len() as u16).to_le_bytes())?;
+        writer.write_all(&last_key)?;
+    }
+
     let mut kv_size = 0;
     let mut buf: Vec<u8> = Vec::with_capacity(batch_size + batch_size / 8);
     let mut compressed_buf: Vec<u8> = Vec::with_capacity(batch_size + batch_size / 8);
@@ -1058,6 +1096,7 @@ pub struct BuildingWorker {
     sst_metas: Vec<SstMeta>,
     dup_entries: Vec<DuplicateEntry>,
     ingested: bool,
+    new_file_format: bool,
 }
 
 impl BuildingWorker {
@@ -1074,6 +1113,7 @@ impl BuildingWorker {
         checkpoint_store: Arc<Mutex<LocalFileCheckpointStorage>>,
     ) -> Self {
         let mut checkpoint_guard = checkpoint_store.lock().unwrap();
+        let new_file_format = checkpoint_guard.checkpoint_ctx.new_file_format;
         let worker_ctx = checkpoint_guard
             .checkpoint_ctx
             .get_building_worker_ctx(worker_id);
@@ -1098,6 +1138,7 @@ impl BuildingWorker {
             sst_metas,
             dup_entries,
             ingested,
+            new_file_format,
         }
     }
 
@@ -1277,6 +1318,7 @@ impl BuildingWorker {
             start_key,
             end_key,
             self.scheduler.io_runtime.clone(),
+            self.new_file_format,
         );
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let mut sent_count = 0;
@@ -1788,6 +1830,7 @@ pub fn build_readers(
     lower_bound: Vec<u8>,
     upper_bound: Vec<u8>,
     io_runtime: Arc<runtime::Runtime>,
+    new_file_format: bool,
 ) -> Vec<KvPairsReader> {
     let table_prefix_offset = KEYSPACE_PREFIX_LEN - task_ctx.inner_key_off.unwrap();
     let mut readers = Vec::with_capacity(file_metas.len());
@@ -1827,6 +1870,7 @@ pub fn build_readers(
             upper_bound_suffix,
             table_prefix_offset,
             io_runtime.clone(),
+            new_file_format,
         );
         readers.push(reader);
     }

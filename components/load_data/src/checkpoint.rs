@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     fs,
     fs::OpenOptions,
-    io::Write,
+    io::{Read, Write},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -160,6 +160,9 @@ pub struct LoadDataCheckpointCtx {
     is_recover: bool,
     pub canceled: bool,
     pub error: String,
+
+    // TODO(zzm): remove it after upgrade
+    pub new_file_format: bool,
 }
 
 impl LoadDataCheckpointCtx {
@@ -183,6 +186,7 @@ impl LoadDataCheckpointCtx {
             error: "".to_string(),
             kvpairs_workers_ctx: HashMap::default(),
             building_workers_ctx: HashMap::default(),
+            new_file_format: true,
         }
     }
 
@@ -241,6 +245,7 @@ impl LocalFileCheckpointStorage {
     pub fn get_file_name_by_taskid(task_id: String) -> String {
         CHECKPOINT_WORKER_PREFIX.to_string() + &task_id
     }
+
     pub fn new(checkpoint_ctx: LoadDataCheckpointCtx, data_path: PathBuf) -> Result<Self> {
         let file_name =
             LocalFileCheckpointStorage::get_file_name_by_taskid(checkpoint_ctx.clone().task_id);
@@ -257,8 +262,42 @@ impl LocalFileCheckpointStorage {
         res.as_bytes().to_owned()
     }
 
-    pub fn binary_to_checkpoint(json_str: &str) -> LoadDataCheckpointCtx {
-        serde_json::from_str(json_str).unwrap()
+    pub fn new_checkpoint_ctx_from_binary(json_str: &str) -> LoadDataCheckpointCtx {
+        let mut checkpoint: LoadDataCheckpointCtx = serde_json::from_str(json_str).unwrap();
+
+        if checkpoint.new_file_format {
+            let read_keys = |file_path: &PathBuf| -> (Vec<u8>, Vec<u8>) {
+                let mut file = fs::File::open(file_path).unwrap();
+                let mut len_buf = [0u8; 2];
+
+                file.read_exact(&mut len_buf).unwrap();
+                let first_key_len = u16::from_le_bytes(len_buf) as usize;
+                let mut first_key = vec![0; first_key_len];
+                file.read_exact(&mut first_key).unwrap();
+
+                file.read_exact(&mut len_buf).unwrap();
+                let last_key_len = u16::from_le_bytes(len_buf) as usize;
+                let mut last_key = vec![0; last_key_len];
+                file.read_exact(&mut last_key).unwrap();
+
+                (first_key, last_key)
+            };
+
+            for (_, worker_ctx) in checkpoint.kvpairs_workers_ctx.iter_mut() {
+                for file_meta in worker_ctx.l0_file_metas.iter_mut() {
+                    let (first_key, last_key) = read_keys(&file_meta.file_path);
+                    file_meta.first_key = first_key;
+                    file_meta.last_key = last_key;
+                }
+                for file_meta in worker_ctx.l1_file_metas.iter_mut() {
+                    let (first_key, last_key) = read_keys(&file_meta.file_path);
+                    file_meta.first_key = first_key;
+                    file_meta.last_key = last_key;
+                }
+            }
+        }
+
+        checkpoint
     }
 
     fn write_atomic_file(&mut self, content: &[u8]) -> Result<()> {
@@ -361,7 +400,8 @@ impl LocalFileCheckpointStorage {
 
     pub fn load_checkpoint_ctx(&self) -> LoadDataCheckpointCtx {
         let file_data = LocalFileCheckpointStorage::read_file(self.get_file_path());
-        let checkpoint = LocalFileCheckpointStorage::binary_to_checkpoint(file_data.as_str());
+        let checkpoint =
+            LocalFileCheckpointStorage::new_checkpoint_ctx_from_binary(file_data.as_str());
         debug!(
             "{} [checkpoint store] loaded checkpoint: {:?},",
             self.checkpoint_ctx.task_id, checkpoint
@@ -388,6 +428,13 @@ impl LocalFileCheckpointStorage {
         mut l0_file_metas: Vec<FileMeta>,
         key_comm_prefix: Vec<u8>,
     ) -> Result<()> {
+        if self.checkpoint_ctx.new_file_format {
+            for file_meta in l0_file_metas.iter_mut() {
+                file_meta.first_key.clear();
+                file_meta.last_key.clear();
+            }
+        }
+
         let worker_ctx = self
             .checkpoint_ctx
             .kvpairs_workers_ctx
@@ -403,9 +450,16 @@ impl LocalFileCheckpointStorage {
     pub fn update_l1_flushed_info(
         &mut self,
         worker_id: u64,
-        l1_file_metas: Vec<FileMeta>,
+        mut l1_file_metas: Vec<FileMeta>,
         duplicated_entries: Vec<DuplicateEntry>,
     ) -> Result<()> {
+        if self.checkpoint_ctx.new_file_format {
+            for file_meta in l1_file_metas.iter_mut() {
+                file_meta.first_key.clear();
+                file_meta.last_key.clear();
+            }
+        }
+
         let worker_ctx = self
             .checkpoint_ctx
             .kvpairs_workers_ctx
@@ -740,7 +794,7 @@ mod tests {
 
     #[test]
     fn test_checkpoint_default() {
-        let _ = LocalFileCheckpointStorage::binary_to_checkpoint("{}");
+        let _ = LocalFileCheckpointStorage::new_checkpoint_ctx_from_binary("{}");
     }
 
     #[test]
