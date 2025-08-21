@@ -31,7 +31,7 @@ use tikv_util::{
 };
 
 use super::*;
-use crate::RaftRouter;
+use crate::{RaftRouter, store::metrics::*};
 
 const MERGED_WRITE_BATCH_MAX_SIZE: usize = 4 * 1024 * 1024; // 4 MiB.
 
@@ -233,6 +233,7 @@ impl RaftWorker {
                 Ok(start_time) => start_time,
                 Err(_) => return,
             };
+            STORE_RECEIVE_INBOX_COUNT_HISTOGRAM.observe(inboxes.inboxes.len() as f64);
             // If store msg is empty, we can sync aux_worker after receive latest messages.
             self.sync_aux_worker();
             let mut inboxes_vec: Vec<PeerInbox> =
@@ -272,36 +273,50 @@ impl RaftWorker {
         if self.active_aux_count == 0 {
             return;
         }
-        if inboxes.len() <= 1 {
-            // The aux worker is helpful only when the main raft worker is busy.
-            // When there only one inbox, redirect the task to aux worker doesn't
-            // have any benefit but increase the latency.
-            return;
-        }
+        // if inboxes.len() <= 1 {
+        //     // The aux worker is helpful only when the main raft worker is busy.
+        //     // When there only one inbox, redirect the task to aux worker doesn't
+        //     // have any benefit but increase the latency.
+        //     return;
+        // }
+        // let mut aux_inboxes = vec![];
+        // let mut aux_msg_count = 0;
+        // let mut aux_worker_idx = 0;
+        // let target_aux_msg_count = self.batch_msg_count / (self.active_aux_count + 1);
+        // while let Some(inbox) = inboxes.pop() {
+        //     aux_msg_count += inbox.msgs.len();
+        //     aux_inboxes.push(inbox);
+        //     if aux_msg_count >= target_aux_msg_count {
+        //         self.aux_task_senders[aux_worker_idx]
+        //             .send(mem::take(&mut aux_inboxes))
+        //             .unwrap();
+        //         self.sent_aux_task[aux_worker_idx] = true;
+        //         aux_msg_count = 0;
+        //         aux_worker_idx += 1;
+        //         if aux_worker_idx == self.active_aux_count {
+        //             break;
+        //         }
+        //     }
+        // }
+        // if !aux_inboxes.is_empty() {
+        //     self.aux_task_senders[aux_worker_idx]
+        //         .send(mem::take(&mut aux_inboxes))
+        //         .unwrap();
+        //     self.sent_aux_task[aux_worker_idx] = true;
+        // }
+
         let mut aux_inboxes = vec![];
-        let mut aux_msg_count = 0;
-        let mut aux_worker_idx = 0;
-        let target_aux_msg_count = self.batch_msg_count / (self.active_aux_count + 1);
-        while let Some(inbox) = inboxes.pop() {
-            aux_msg_count += inbox.msgs.len();
-            aux_inboxes.push(inbox);
-            if aux_msg_count >= target_aux_msg_count {
-                self.aux_task_senders[aux_worker_idx]
-                    .send(mem::take(&mut aux_inboxes))
-                    .unwrap();
-                self.sent_aux_task[aux_worker_idx] = true;
-                aux_msg_count = 0;
-                aux_worker_idx += 1;
-                if aux_worker_idx == self.active_aux_count {
-                    break;
-                }
-            }
+        for _ in 0..self.active_aux_count {
+            aux_inboxes.push(Vec::new());
         }
-        if !aux_inboxes.is_empty() {
-            self.aux_task_senders[aux_worker_idx]
-                .send(mem::take(&mut aux_inboxes))
-                .unwrap();
-            self.sent_aux_task[aux_worker_idx] = true;
+        for (i, inbox) in inboxes.drain(..).enumerate() {
+            aux_inboxes[i % self.active_aux_count].push(inbox);
+        }
+        for (i, worker_inboxes) in aux_inboxes.into_iter().enumerate() {
+            if !worker_inboxes.is_empty() {
+                self.aux_task_senders[i].send(worker_inboxes).unwrap();
+                self.sent_aux_task[i] = true;
+            }
         }
     }
 
@@ -400,6 +415,8 @@ impl RaftWorker {
                 },
             );
         }
+        STORE_RECEIVE_MESSAGE_COUNT_HISTOGRAM.observe(self.batch_msg_count as f64);
+        STORE_RECEIVE_TICK_COUNT_HISTOGRAM.observe(tick_cnt as f64);
         self.batch_msg_count += tick_cnt;
         if next_tick_seg_idx == PEER_SEGMENTS {
             self.last_tick = Instant::now();
@@ -479,7 +496,9 @@ impl RaftWorker {
         let cpu_usage = self.cpu_util.load(Relaxed);
         let origin_active_aux_count = self.active_aux_count;
         if cpu_usage < cfg.main_worker_max_util {
-            self.active_aux_count = 0;
+            // self.active_aux_count = 0;
+            // Try to keep 2 aux workers to offload the main rfstore thread.
+            self.active_aux_count = 2.min(cfg.aux_worker_count);
         } else {
             let expect_aux_usage = cpu_usage - cfg.main_worker_max_util;
             self.active_aux_count = ((expect_aux_usage + cfg.aux_worker_max_util - 1)
@@ -487,6 +506,7 @@ impl RaftWorker {
                 .min(cfg.aux_worker_count);
         }
         if self.active_aux_count != origin_active_aux_count {
+            STORE_ACTIVE_AUX_WORKER_COUNT_HISTOGRAM.observe(self.active_aux_count as f64);
             debug!(
                 "{}: update use aux worker count to {} on usage {}",
                 self.ctx.store_id(),
