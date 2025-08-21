@@ -421,12 +421,9 @@ impl MergedEngine {
                     let mut entry_buf = Vec::new();
                     let low_idx = preprocess_index + 1;
                     let high_idx = raft_state.get_last_index() + 1;
-                    if let Err(err) = origin.fetch_raft_entries_to(
-                        peer_id,
-                        low_idx,
-                        high_idx,
-                        &mut entry_buf,
-                    ) {
+                    if let Err(err) =
+                        origin.fetch_raft_entries_to(peer_id, low_idx, high_idx, &mut entry_buf)
+                    {
                         panic!(
                             "fetch raft entries failed for region {}, low: {}, high: {}, err: {}",
                             region_id, low_idx, high_idx, err

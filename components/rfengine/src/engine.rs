@@ -19,7 +19,7 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use engine_traits::{GetObjectOptions, ObjectStorage};
-use file_system::open_direct_file;
+use file_system::{open_direct_file, IoRateLimitMode, IoRateLimiter};
 use kvengine::dfs::{Dfs, S3Fs};
 use kvproto::raft_serverpb::{self, StoreIdent};
 use protobuf::Message;
@@ -208,6 +208,7 @@ impl RfEngineCore {
                 writer,
                 secondary_writer,
                 manifest.epoch_id,
+                cfg.wal_double_write_unhealthy_size.0 as usize,
             )?)
         };
         let dfs_worker_healthy = dfs_worker::Healthy::default();
@@ -277,6 +278,9 @@ impl RfEngineCore {
             } else {
                 None
             };
+            let compact_rate_limiter =
+                Arc::new(IoRateLimiter::new(IoRateLimitMode::WriteOnly, true, false));
+            compact_rate_limiter.set_io_rate_limit(cfg.compact_bytes_per_sec.0 as usize);
             let epoch_id = en.current_epoch_id.load(Ordering::SeqCst);
             let mut service_worker = ServiceWorker::new(
                 dir.to_owned(),
@@ -288,6 +292,7 @@ impl RfEngineCore {
                 lightweight_backup_args,
                 dfs_worker_healthy,
                 cfg.compact_wal_sync_concurrency,
+                compact_rate_limiter,
             );
             let join_handle = thread::spawn(move || service_worker.run());
             let mut guard = en.service_worker_handle.lock().unwrap();
@@ -345,8 +350,10 @@ impl RfEngineCore {
     /// Persists the write batch to WAL. It can be used in another thread to
     /// implement async I/O, i.e., call `apply` in the main thread and call
     /// `persist` in the I/O thread.
+    /// When the epoch is rotated, the return size would be 4096 which is not
+    /// accurate but ok to be used as metrics.
     pub fn persist(&self, wb: WriteBatch) -> Result<usize> {
-        let timer = Instant::now_coarse();
+        let timer = Instant::now();
         let wb = Arc::new(wb.into_vector());
         let mut writer = self.writer.lock().unwrap();
         let old_file_off = writer.get_file_off();
@@ -363,7 +370,7 @@ impl RfEngineCore {
         }
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
         if rotated {
-            return Ok(file_off as usize);
+            return Ok(4096);
         }
         Ok(file_off.saturating_sub(old_file_off) as usize)
     }
@@ -1593,9 +1600,7 @@ mod tests {
         let peer1_entries = &data_map.get(&1).unwrap().0;
         for i in 1..=10 {
             assert_eq!(
-                engine
-                    .fetch_raft_entries_to(1, i, i + 1, &mut buf)
-                    .unwrap(),
+                engine.fetch_raft_entries_to(1, i, i + 1, &mut buf).unwrap(),
                 1
             );
             assert_eq!(buf, peer1_entries[..i as usize]);
@@ -1620,12 +1625,7 @@ mod tests {
 
         // Test fetch empty logs.
         buf.clear();
-        assert_eq!(
-            engine
-                .fetch_raft_entries_to(1, 1, 1,  &mut buf)
-                .unwrap(),
-            0
-        );
+        assert_eq!(engine.fetch_raft_entries_to(1, 1, 1, &mut buf).unwrap(), 0);
         assert!(buf.is_empty());
 
         // Test `get_last_state_with_prefix`

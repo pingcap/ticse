@@ -7,7 +7,8 @@ use bytes::Buf;
 use cloud_encryption::EncryptionKey;
 use collections::HashSet;
 use kvengine::{
-    collect_snap_lock_txn_file_refs, Engine, FilePrepareType, Shard, ShardMeta, ENCRYPTION_KEY,
+    collect_snap_lock_txn_file_refs, table::SnapVersion, Engine, FilePrepareType, Shard, ShardMeta,
+    ENCRYPTION_KEY,
 };
 use kvenginepb::ChangeSet;
 use kvproto::{
@@ -264,7 +265,7 @@ impl RecoverHandler {
                     // children to copy.
                     ctx.engine.switch_mem_table(
                         shard,
-                        meta.base_version + ctx.exec_log_index,
+                        SnapVersion::new(meta.base_version, ctx.exec_log_index),
                         true,
                         ctx.exec_log_index,
                     );
