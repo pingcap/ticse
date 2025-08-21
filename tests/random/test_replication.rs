@@ -72,6 +72,29 @@ fn test_random_replication() {
     )
     .expect("backup::backup_cluster");
 
+    let pool = runtime.block_on(connect_tidb(&tc, &keyspace_manager, KEYSPACE_ID));
+
+    info!("create table");
+    let table_name = "rep_table";
+    let create_table =
+        format!("create table {table_name} (id int primary key, col_i int, col_s varchar(1024))");
+    block_on(sqlx::query(&create_table).execute(&pool)).unwrap();
+
+    let select_table_id = format!(
+        "select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = '{table_name}'"
+    );
+    let row = block_on(sqlx::query(&select_table_id).fetch_one(&pool)).unwrap();
+    let table_id: i64 = row.get("tidb_table_id");
+    let val_fn = generate_random_string("rep".to_string());
+
+    // Prepare workload.
+    info!("prepare table");
+    for i in 1..=5 {
+        let val = String::from_utf8(val_fn(1000)).unwrap();
+        let sql = format!("insert into `{table_name}` values ({i}, {i}, '{val}')");
+        block_on(sqlx::query(&sql).execute(&pool)).unwrap();
+    }
+
     let rep_dir = tempfile::Builder::new().prefix("rep_").tempdir().unwrap();
     let rep_dir = rep_dir.path();
 
@@ -127,26 +150,11 @@ fn test_random_replication() {
     let resp = dispatch_http(&worker_client, get_task_list_url, "GET", "".to_string()).unwrap();
     assert!(resp.contains(changefeed_id));
 
-    let pool = runtime.block_on(connect_tidb(&tc, &keyspace_manager, KEYSPACE_ID));
-
-    info!("create table");
-    let table_name = "rep_table";
-    let create_table =
-        format!("create table {table_name} (id int primary key, col_i int, col_s varchar(1024))");
-    block_on(sqlx::query(&create_table).execute(&pool)).unwrap();
-
-    let select_table_id = format!(
-        "select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = '{table_name}'"
-    );
-    let row = block_on(sqlx::query(&select_table_id).fetch_one(&pool)).unwrap();
-    let table_id: i64 = row.get("tidb_table_id");
-    let val_fn = generate_random_string("rep".to_string());
-
     // Start workload.
     info!("start workload");
     let start_time = Instant::now();
 
-    for i in 1..=10 {
+    for i in 6..=10 {
         let val = String::from_utf8(val_fn(1000)).unwrap();
         let sql = format!("insert into `{table_name}` values ({i}, {i}, '{val}')");
         block_on(sqlx::query(&sql).execute(&pool)).unwrap();

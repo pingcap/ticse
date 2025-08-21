@@ -1,8 +1,14 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::hash_map::Entry, fs, mem, net::SocketAddr, ops::Deref, path::PathBuf,
-    str::FromStr, sync::Arc, time::Duration,
+    collections::{hash_map::Entry, HashMap as StdHashMap},
+    fs, mem,
+    net::SocketAddr,
+    ops::Deref,
+    path::PathBuf,
+    str::FromStr,
+    sync::Arc,
+    time::Duration,
 };
 
 use api_version::ApiV2;
@@ -17,7 +23,7 @@ use hyper::{http, Body, StatusCode};
 use kvengine::{
     dfs::{Dfs, S3Fs},
     table::InnerKey,
-    Engine, SnapAccess, UserMeta, LOCK_CF, WRITE_CF,
+    Engine, ShardMeta, SnapAccess, UserMeta, LOCK_CF, WRITE_CF,
 };
 use kvproto::{
     cdcpb,
@@ -294,6 +300,10 @@ impl ReplicationWorker {
                 cb,
             } => {
                 let res = self.handle_load_keyspace_shards(keyspace_id, task_service);
+                cb(res);
+            }
+            CdcMsg::LoadKeyspaceShardMetas { keyspace_id, cb } => {
+                let res = self.handle_load_keyspace_shard_metas(keyspace_id);
                 cb(res);
             }
             CdcMsg::RemoveKeyspace { keyspace_id, cb } => {
@@ -913,6 +923,8 @@ impl ReplicationWorker {
             ))
         };
         let scheduler = self.scheduler();
+        let kv = self.merged_engine.kv.clone();
+        let recover_handler = self.merged_engine.recover_handler.clone();
         let http_client = self.http_client.clone();
         tokio::spawn(async move {
             let res = task_service.start().await;
@@ -924,6 +936,32 @@ impl ReplicationWorker {
             let res = get_cdc_status(&http_client, &cdc_addr, DISPATCH_CDC_TIMEOUT).await;
             if res.is_err() {
                 cb(Err(Error::OtherError("cdc_status failed".into())));
+                return;
+            }
+
+            let (metas_cb, fut) = tikv_util::future::paired_future_callback();
+            scheduler.schedule(CdcMsg::LoadKeyspaceShardMetas {
+                keyspace_id,
+                cb: metas_cb,
+            });
+            let metas = match fut.await {
+                Ok(Ok(metas)) => metas,
+                Ok(Err(e)) => {
+                    let msg = format!("load keyspace metas failed: {:?}", e);
+                    cb(Err(Error::OtherError(msg)));
+                    return;
+                }
+                Err(_e) => {
+                    cb(Err(Error::OtherError(
+                        "load keyspace metas canceled".to_string(),
+                    )));
+                    return;
+                }
+            };
+
+            if let Err(e) = kv.prepare_shards(metas, recover_handler) {
+                let msg = format!("prepare keyspace metas failed: {:?}", e);
+                cb(Err(Error::OtherError(msg)));
                 return;
             }
 
@@ -942,12 +980,7 @@ impl ReplicationWorker {
     ) -> Result<()> {
         let mut states = HashMap::default();
         states.insert(keyspace_id, Bytes::new());
-        MergedEngine::load_shards(
-            &self.merged_engine.ctx,
-            &self.merged_engine.kv,
-            self.merged_engine.recover_handler.clone(),
-            &states,
-        )?;
+        self.merged_engine.load_shards(&states)?;
 
         let states = task_service.get_states().marshal();
         let rep_pd_cli = task_service.get_pd_client();
@@ -968,6 +1001,15 @@ impl ReplicationWorker {
         self.merged_engine
             .set_keyspace_states(keyspace_id, states)?;
         Ok(())
+    }
+
+    fn handle_load_keyspace_shard_metas(
+        &mut self,
+        keyspace_id: u32,
+    ) -> Result<StdHashMap<u64 /* region_id */, ShardMeta>> {
+        self.merged_engine
+            .load_keyspace_shard_metas(keyspace_id)
+            .map_err(Into::into)
     }
 
     fn handle_remove_keyspace_service(

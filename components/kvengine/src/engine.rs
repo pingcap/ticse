@@ -297,6 +297,66 @@ impl Engine {
         Ok(())
     }
 
+    // This method is used for merged_engine to prepare remote files for recovery.
+    pub fn prepare_shards(
+        &self,
+        metas: HashMap<u64, ShardMeta>,
+        recoverer: impl RecoverHandler + 'static,
+    ) -> Result<()> {
+        let mut parents = HashSet::default();
+        for meta in metas.values() {
+            if let Some(parent) = &meta.parent {
+                let id_ver = IdVer::new(parent.id, parent.ver);
+                if !parents.contains(&id_ver) {
+                    info!("prepare parent of {}", meta.tag());
+                    tikv_util::set_current_region(id_ver.id);
+                    self.prepare_change_set(
+                        meta.to_change_set(),
+                        false,
+                        FilePrepareType::from_shard_meta(meta),
+                        None,
+                        None,
+                        None,
+                    )?;
+                    recoverer.prepare_for_recover(self, meta)?;
+                    parents.insert(id_ver);
+                }
+            }
+        }
+        let concurrency = usize::from_str(&env::var("RECOVERY_CONCURRENCY").unwrap_or_default())
+            .unwrap_or_else(|_| std::cmp::min(num_cpus::get() * 8, 64));
+        info!("prepare concurrency {}", concurrency);
+        let (token_tx, token_rx) = tikv_util::mpsc::bounded(concurrency);
+        for _ in 0..concurrency {
+            token_tx.send(true).unwrap();
+        }
+        for (_, meta) in metas {
+            let engine = self.clone();
+            let recoverer = recoverer.clone();
+            let token_tx = token_tx.clone();
+            token_rx.recv().unwrap();
+            std::thread::spawn(move || {
+                tikv_util::set_current_region(meta.id);
+                engine
+                    .prepare_change_set(
+                        meta.to_change_set(),
+                        false,
+                        FilePrepareType::from_shard_meta(&meta),
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                recoverer.prepare_for_recover(&engine, &meta).unwrap();
+                token_tx.send(true).unwrap();
+            });
+        }
+        for _ in 0..concurrency {
+            token_rx.recv().unwrap();
+        }
+        Ok(())
+    }
+
     /// Should close engine explicitly if engine is not useful anymore but
     /// process is still running.
     pub fn close(&self) {

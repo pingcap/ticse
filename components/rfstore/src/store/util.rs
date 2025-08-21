@@ -205,7 +205,7 @@ pub fn cf_name_to_num(cf_name: &str) -> usize {
 /// If `data` is corrupted, this function will panic.
 // TODO: make sure received entries are not corrupted
 #[inline]
-pub fn parse_data_at<T: Message + Default>(data: &[u8], index: u64, tag: &PeerTag) -> T {
+pub fn parse_data_at<T: Message + Default>(data: &[u8], index: u64, tag: PeerTag) -> T {
     let mut result = T::default();
     result.merge_from_bytes(data).unwrap_or_else(|e| {
         panic!("{} data is corrupted at {}: {:?}", tag, index, e);
@@ -214,7 +214,7 @@ pub fn parse_data_at<T: Message + Default>(data: &[u8], index: u64, tag: &PeerTa
 }
 
 pub fn parse_raft_cmd(
-    tag: &PeerTag,
+    tag: PeerTag,
     entry: &eraftpb::Entry,
     encryption_key: Option<&EncryptionKey>,
     decryption_buf: &mut Vec<u8>,
