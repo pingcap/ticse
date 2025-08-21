@@ -249,7 +249,7 @@ impl Default for Config {
             // than 10 senconds.
             grpc_keepalive_time: ReadableDuration::secs(10),
             grpc_keepalive_timeout: ReadableDuration::secs(3),
-            cop_max_resp_size: ReadableSize::mb(256),
+            cop_max_resp_size: ReadableSize::mb(32),
             concurrent_send_snap_limit: 32,
             concurrent_recv_snap_limit: 32,
             end_point_concurrency: None, // deprecated
