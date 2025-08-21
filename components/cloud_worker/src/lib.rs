@@ -744,8 +744,7 @@ pub struct Config {
     pub cop_block_size: ReadableSize,
     // Used to determine if the file is expired on the remote dfs cache.
     pub cop_remote_dfs_cache_ttl: ReadableDuration,
-    // When the coprocessor response reached the MAX_RESPONSE_SIZE, we update paging_size to
-    // return early.
+    // When the coprocessor response reached this value, we update paging_size to return early.
     pub cop_max_resp_size: ReadableSize,
     // The thread pool size is cpu_cores * thread_pool_size_factor,
     pub thread_pool_size_factor: f64,

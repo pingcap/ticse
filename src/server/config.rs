@@ -128,8 +128,7 @@ pub struct Config {
     pub grpc_keepalive_time: ReadableDuration,
     #[online_config(skip)]
     pub grpc_keepalive_timeout: ReadableDuration,
-    // When the coprocessor response reached the MAX_RESPONSE_SIZE, we update paging_size to
-    // return early.
+    // When the coprocessor response reached this value, we update paging_size to return early.
     pub cop_max_resp_size: ReadableSize,
     /// How many snapshots can be sent concurrently.
     pub concurrent_send_snap_limit: usize,
