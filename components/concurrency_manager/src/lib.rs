@@ -36,7 +36,7 @@ use parking_lot::{Mutex, RwLock};
 use pd_client::{PdClient, PdFuture};
 use prometheus::{register_int_gauge, IntGauge};
 use thiserror::Error;
-use tikv_util::{error, future::block_on_timeout, retry::sleep_async, time::Instant, warn};
+use tikv_util::{future::block_on_timeout, retry::sleep_async, time::Instant, *};
 use txn_types::{Key, Lock, TimeStamp};
 
 pub use self::{
@@ -223,13 +223,21 @@ impl ConcurrencyManager {
     pub fn update_max_ts(
         &self,
         new_ts: TimeStamp,
-        source: impl IntoErrorSource,
+        source: impl IntoErrorSource + Clone,
     ) -> Result<(), InvalidMaxTsUpdate> {
         fail_point!("cm_before_update_max_ts", |_| { Ok(()) });
 
         if new_ts.is_max() {
             return Ok(());
         }
+
+        txn_debug!(
+            "ConcurrencyManager::update_max_ts entry";
+            "new_ts" => ?new_ts,
+            "old_max_ts" => ?self.max_ts(),
+            "source" => source.clone().into_error_source()
+        );
+
         let limit = self.max_ts_limit.load();
 
         // check that new_ts is less than or equal to the limit
