@@ -1939,7 +1939,7 @@ pub mod tests {
         EncryptionKey::new(
             b"cipher".to_vec(),
             b"plain".to_vec(),
-            cloud_encryption::KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V1,
+            cloud_encryption::KEY_TYPE_AES_256_CTR_LEGACY,
         )
     }
 

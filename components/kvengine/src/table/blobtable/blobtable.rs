@@ -403,7 +403,7 @@ impl BlobPrefetcher {
 mod tests {
     use std::{collections::HashMap, sync::Arc};
 
-    use cloud_encryption::{EncryptionKey, KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V1};
+    use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY};
     use rand::{distributions::Alphanumeric, rngs::ThreadRng, Rng};
     use rstest::rstest;
     use test_util::init_log_for_test;
@@ -474,7 +474,7 @@ mod tests {
         EncryptionKey::new(
             b"cipher".to_vec(),
             b"plain".to_vec(),
-            KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR_V1,
+            KEY_TYPE_AES_256_CTR_LEGACY,
         )
     }
 
