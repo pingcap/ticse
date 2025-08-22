@@ -118,7 +118,9 @@ pub struct FileMeta {
     pub file_path: PathBuf,
     pub kv_count: usize,
     pub kv_size: usize,
+    #[serde(skip_serializing)]
     pub first_key: Vec<u8>,
+    #[serde(skip_serializing)]
     pub last_key: Vec<u8>,
 }
 
@@ -676,29 +678,36 @@ mod tests {
         handled_chunk_ids.insert(1, 100);
         handled_chunk_ids.insert(2, 200);
         handled_chunk_ids.insert(3, 300);
-        let l0_file_metas: Vec<FileMeta> = vec![
-            FileMeta {
-                file_path: PathBuf::from("/path/to/file1"),
-                kv_count: 10,
-                kv_size: 100,
-                first_key: "test_first_key1".as_bytes().to_vec(),
-                last_key: "test_last_key1".as_bytes().to_vec(),
-            },
-            FileMeta {
-                file_path: PathBuf::from("/path/to/file2"),
-                kv_count: 20,
-                kv_size: 200,
-                first_key: "test_first_key2".as_bytes().to_vec(),
-                last_key: "test_last_key2".as_bytes().to_vec(),
-            },
-            FileMeta {
-                file_path: PathBuf::from("/path/to/file3"),
-                kv_count: 30,
-                kv_size: 300,
-                first_key: "test_first_key3".as_bytes().to_vec(),
-                last_key: "test_last_key3".as_bytes().to_vec(),
-            },
-        ];
+
+        let l0_file_metas: Vec<FileMeta> = (1..4)
+            .map(|i| {
+                let first_key = format!("test_first_key{}", i).into_bytes();
+                let last_key = format!("test_last_key{}", i).into_bytes();
+
+                // Create file path and write keys
+                let file_path = checkpoint_dir.path().join(format!("file{}", i));
+                let mut file = fs::File::create(&file_path).unwrap();
+
+                // Write first_key
+                file.write_all(&(first_key.len() as u16).to_le_bytes())
+                    .unwrap();
+                file.write_all(&first_key).unwrap();
+
+                // Write last_key
+                file.write_all(&(last_key.len() as u16).to_le_bytes())
+                    .unwrap();
+                file.write_all(&last_key).unwrap();
+
+                FileMeta {
+                    file_path,
+                    kv_count: i * 10,
+                    kv_size: i * 100,
+                    first_key,
+                    last_key,
+                }
+            })
+            .collect();
+
         let key_comm_prefix = "test_".as_bytes().to_vec();
         store
             .update_l0_flushed_info(
@@ -708,6 +717,7 @@ mod tests {
                 key_comm_prefix.clone(),
             )
             .unwrap();
+
         let mut checkpoint_ctx = store.load_checkpoint_ctx();
         let worker_ctx = checkpoint_ctx.get_kvpairs_worker_ctx(0);
         assert_eq!(l0_file_metas, worker_ctx.l0_file_metas);
@@ -846,6 +856,31 @@ mod tests {
         assert!(scheduler2.states.read().unwrap().canceled);
         assert!(!scheduler3.states.read().unwrap().canceled);
         assert!(running_tasks.len() == 1);
+    }
+
+    #[test]
+    fn test_file_meta_serialization() {
+        let meta = FileMeta {
+            file_path: PathBuf::from("/test/path"),
+            kv_count: 100,
+            kv_size: 1000,
+            first_key: vec![1, 2, 3],
+            last_key: vec![4, 5, 6],
+        };
+
+        let json = serde_json::to_string(&meta).unwrap();
+
+        assert!(!json.contains("first_key"));
+        assert!(!json.contains("last_key"));
+
+        let target: FileMeta = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(meta.file_path, target.file_path);
+        assert_eq!(meta.kv_count, target.kv_count);
+        assert_eq!(meta.kv_size, target.kv_size);
+
+        assert!(target.first_key.is_empty());
+        assert!(target.last_key.is_empty());
     }
 
     fn make_test_scheduler(
