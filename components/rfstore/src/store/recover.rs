@@ -307,7 +307,7 @@ impl RecoverHandler {
     }
 
     fn prepare_for_recover_impl(&self, engine: &Engine, meta: &ShardMeta) -> kvengine::Result<()> {
-        match self.prepare_for_recover_inner(engine, &meta) {
+        match self.prepare_for_recover_inner(engine, meta) {
             Ok(()) => Ok(()),
             Err(
                 e @ kvengine::Error::ErrFetchRaftEntries(engine_traits::Error::EntriesCompacted),
