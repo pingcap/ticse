@@ -1244,9 +1244,9 @@ pub mod v1x {
         backup::{backup_file_full_path, IncrementalBackupFile},
         common::get_all_incremental_backups,
         packing::{
-            maybe_block_in_place, CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep,
-            PackConfig, PackContext, ReportCopyStepTrait, ReportPackBackupStepTrait,
-            ReportUnpackStepTrait, UnpackRun, UnpackStep,
+            CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep, PackConfig, PackContext,
+            ReportCopyStepTrait, ReportPackBackupStepTrait, ReportUnpackStepTrait, UnpackRun,
+            UnpackStep,
         },
         restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
     };
@@ -1263,7 +1263,7 @@ pub mod v1x {
     use tokio::task::spawn_blocking;
 
     use crate::{
-        common::{make_json_response, make_response},
+        common::make_json_response,
         error::Error,
         metrics::{self, NATIVE_BR_HISTOGRAM_VEC, NATIVE_BR_V1X_COUNTER_VEC},
         native_br::{BackupItem, BrContext, NativeBrManager, BACKUP_NAME_FORMAT},
@@ -1764,8 +1764,7 @@ pub mod v1x {
                 ctx.set_reporter(Arc::new(reporter));
                 let (path, meta) = ctx
                     .execute(
-                        &pcfg
-                            .backup_name
+                        pcfg.backup_name
                             .strip_suffix(".meta")
                             .unwrap_or(&pcfg.backup_name),
                     )
@@ -2243,7 +2242,7 @@ pub mod v1x {
                 );
             let de = MapDeserializer::<_, Error>::new(it);
 
-            Ok(T::deserialize(de)?)
+            T::deserialize(de)
         }
     }
 
@@ -2300,7 +2299,7 @@ pub mod v1x {
         )
         .await?;
 
-        if backups.len() == 0 {
+        if backups.is_empty() {
             return Err(Error::noted_not_found(
                 "backup",
                 format_args!(
