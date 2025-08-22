@@ -342,7 +342,7 @@ impl MergedEngine {
             let keyspace_id = get_keyspace_id_of_snapshot(cs.get_snapshot());
             if keyspace_states.contains_key(&keyspace_id) {
                 let meta = ShardMeta::new(engine_id, &cs);
-                info!("{} load shard: {:?}", meta.tag(), cs);
+                info!("{} load shard meta: {:?}", meta.tag(), cs);
                 metas.insert(meta.id, meta);
             }
         })?;
@@ -418,9 +418,13 @@ impl MergedEngine {
                     let mut entry_buf = Vec::new();
                     let low_idx = preprocess_index + 1;
                     let high_idx = raft_state.get_last_index() + 1;
-                    if let Err(err) =
-                        origin.fetch_raft_entries_to(peer_id, low_idx, high_idx, &mut entry_buf)
-                    {
+                    if let Err(err) = origin.fetch_raft_entries_to(
+                        peer_id,
+                        low_idx,
+                        high_idx,
+                        None,
+                        &mut entry_buf,
+                    ) {
                         panic!(
                             "fetch raft entries failed for region {}, low: {}, high: {}, err: {}",
                             region_id, low_idx, high_idx, err
@@ -461,7 +465,7 @@ impl MergedEngine {
                 let low_idx = merged_commit_index.max(truncated_index) + 1;
                 let high_idx = commit + 1;
                 if let Err(err) =
-                    origin.fetch_raft_entries_to(peer_id, low_idx, high_idx, &mut entry_buf)
+                    origin.fetch_raft_entries_to(peer_id, low_idx, high_idx, None, &mut entry_buf)
                 {
                     panic!(
                         "fetch raft entries failed for region {}, low: {}, high: {}, err: {}",

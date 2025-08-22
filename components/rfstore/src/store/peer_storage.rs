@@ -144,12 +144,11 @@ impl raft::Storage for PeerStorage {
             return Ok(ents);
         }
         let peer_id = self.peer_id;
-        self.engines.raft.fetch_raft_entries_to_ext(
+        self.engines.raft.fetch_raft_entries_to(
             peer_id,
             low,
             high,
             max_size.into().map(|x| x as usize),
-            false,
             &mut ents,
         )?;
         Ok(ents)

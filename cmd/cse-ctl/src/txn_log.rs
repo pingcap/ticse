@@ -125,7 +125,13 @@ pub(crate) fn execute_show_txn_log(args: ShowTxnLogArgs) {
             }
             let mut entries = vec![];
             rfengine
-                .fetch_raft_entries_to(peer_id, truncated_idx + 1, last_index + 1, &mut entries)
+                .fetch_raft_entries_to(
+                    peer_id,
+                    truncated_idx + 1,
+                    last_index + 1,
+                    None,
+                    &mut entries,
+                )
                 .unwrap();
             txn_logs.extend_from_slice(&parse_txn_log(peer_tag, filter.as_ref(), &entries));
         }
