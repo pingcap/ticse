@@ -245,7 +245,7 @@ impl MetaFile {
 
     fn add_file(&self, keyspace_id: u32, file_id: u64, schema_version: i64) {
         if let Some((_, version)) = self.get_latest_file(keyspace_id) {
-            assert!(version < schema_version, "schema version must be in order");
+            assert!(version <= schema_version, "schema version must be in order");
         }
 
         self.core
@@ -253,6 +253,10 @@ impl MetaFile {
             .entry(keyspace_id)
             .and_modify(|v| v.push((file_id, schema_version)))
             .or_insert(vec![(file_id, schema_version)]);
+    }
+
+    fn add_default_file(&self, keyspace_id: u32, schema_version: i64) {
+        self.add_file(keyspace_id, 0, schema_version);
     }
 
     fn add_checked_version(&self, keyspace_id: u32, version: i64) {
@@ -592,7 +596,7 @@ impl SchemaManager {
                 }
                 Some(cur_schema_version)
             } else {
-                None
+                get_stats_schema_version(keyspace_shard_stats)
             };
 
             // 2. Check the latest schema version compare with cache, if any
@@ -602,24 +606,26 @@ impl SchemaManager {
                 debug_assert!(checked >= cur, "{} {}", checked, cur);
             }
             let checked_version = checked_version.or(cur_schema_version);
+            let sync_from_version = if local_schema_file.is_some() {
+                checked_version
+            } else {
+                // If local schema file not exists, trigger full schema sync.
+                None
+            };
 
             let kv_scanner = Arc::new(self.clone());
             let kv_getter = Arc::new(self.clone());
-            let (schema_version, table_infos) = match schema::sync_schema(
-                kv_getter,
-                kv_scanner,
-                keyspace_id,
-                checked_version,
-            )
-            .await
-            {
-                Ok(result) => result,
-                Err(err) => {
-                    // TODO: report metrics and alarm.
-                    error!("{}: sync schema failed, skip", keyspace_id; "err" => ?err);
-                    continue;
-                }
-            };
+            let (schema_version, table_infos) =
+                match schema::sync_schema(kv_getter, kv_scanner, keyspace_id, sync_from_version)
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(err) => {
+                        // TODO: report metrics and alarm.
+                        error!("{}: sync schema failed, skip", keyspace_id; "err" => ?err);
+                        continue;
+                    }
+                };
 
             if checked_version.is_some_and(|v| v == schema_version) {
                 debug!("{}: schema is up-to-date, skip", keyspace_id; "schema_ver" => schema_version,
@@ -631,6 +637,9 @@ impl SchemaManager {
                 if let Some(write_sequence) = update_write_sequence {
                     self.meta_file
                         .add_write_sequence(keyspace_id, write_sequence);
+                }
+                if local_schema_file.is_none() {
+                    self.meta_file.add_default_file(keyspace_id, schema_version);
                 }
                 continue;
             }
@@ -699,6 +708,20 @@ impl SchemaManager {
             if schemas.is_none() {
                 self.meta_file
                     .add_checked_version(keyspace_id, schema_version);
+                if let Some(write_sequence) = update_write_sequence {
+                    self.meta_file
+                        .add_write_sequence(keyspace_id, write_sequence);
+                }
+                continue;
+            }
+
+            // No tables need to build.
+            if checked_version == Some(0) && schemas.as_ref().unwrap().is_empty() {
+                self.meta_file
+                    .add_checked_version(keyspace_id, schema_version);
+                // Add default file to indicate the keyspace is already synced. There is no
+                // valid schema file in local.
+                self.meta_file.add_default_file(keyspace_id, 0);
                 if let Some(write_sequence) = update_write_sequence {
                     self.meta_file
                         .add_write_sequence(keyspace_id, write_sequence);
@@ -932,12 +955,13 @@ impl SchemaManager {
             let base = schema_file.export_schemas();
             schemas = merge_schema_diffs(base, schemas, &to_be_removed);
         }
+
         Ok(Some(schemas))
     }
 
     fn remove_keyspace_local_file(&self, keyspace_id: u32) -> Result<bool> {
         if let Some((_, files)) = self.meta_file.remove_keyspace(keyspace_id) {
-            let file_ids: Vec<u64> = files.iter().map(|f| f.0).collect();
+            let file_ids: Vec<u64> = files.iter().map(|f| f.0).filter(|f| *f > 0).collect();
             remove_schema_file_from_local(&self.config.dir, keyspace_id, &file_ids).map_err(
                 |err| -> Error {
                     box_err!(
@@ -1298,6 +1322,9 @@ fn read_schema_file_from_local<P: AsRef<Path>>(
         let latest_schema_filename = latest_schema_filename.unwrap();
         u64::from_str_radix(latest_schema_filename.strip_suffix(".schema").unwrap(), 16)?
     };
+    if file_id == 0 {
+        return Ok(None);
+    }
 
     let file_path = dir.join(format!("{:016x}.schema", file_id));
     let fd = Arc::new(fs::File::open(file_path.as_path())?);
@@ -1390,6 +1417,24 @@ pub async fn get_keyspace_stats_from_store(
         send_request_to_store_with_retry(req, store, security_mgr.as_ref(), timeout).await?;
     let resp: Vec<ShardStatsLite> = serde_json::from_slice(&resp_bytes)?;
     Ok(resp)
+}
+
+fn get_stats_schema_version(keyspace_shard_stats: &[ShardStatsLite]) -> Option<i64> {
+    let mut valid_versions = keyspace_shard_stats
+        .iter()
+        .filter(|s| s.schema_version > 0)
+        .map(|s| s.schema_version);
+
+    if let Some(first_version) = valid_versions.next() {
+        if valid_versions.all(|v| v == first_version) {
+            Some(first_version)
+        } else {
+            None
+        }
+    } else {
+        // No valid schema version found, return 0.
+        Some(0)
+    }
 }
 
 #[inline]
