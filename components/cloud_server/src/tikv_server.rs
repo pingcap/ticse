@@ -56,9 +56,7 @@ use raftstore::{
     },
     RegionInfoAccessor,
 };
-use resource_control::{
-    CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType, Usage,
-};
+use resource_control::{CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType};
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 use rfstore::{
     store::{
@@ -1366,9 +1364,10 @@ impl TikvServer {
     }
 
     fn init_resource_controller(config: &TikvConfig) -> ResourceController {
-        let mut resource_controller =
-            ResourceController::new(config.resource_control.clone(), Usage::default());
-        let read_subscriber = ReadSubscriber::new();
+        let mut resource_controller = ResourceController::new(config.resource_control.clone());
+        let read_limiter = ReadLimiter::new(config.resource_control.clone());
+        resource_controller.set_read_limiter(read_limiter.clone());
+        let read_subscriber = ReadSubscriber::new(read_limiter, config.resource_control.clone());
         resource_controller.register_subscriber(
             ResourceType::Cpu {
                 cpu_type: CpuType::UnifiedReadPool,
@@ -1377,9 +1376,6 @@ impl TikvServer {
         );
         resource_controller
             .register_subscriber(ResourceType::Read, Box::new(read_subscriber.clone()));
-        let read_limiter =
-            ReadLimiter::new(read_subscriber.clone(), config.resource_control.clone());
-        resource_controller.set_read_limiter(read_limiter);
         resource_controller
     }
 }

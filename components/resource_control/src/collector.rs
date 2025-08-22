@@ -1,8 +1,8 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, time::Instant};
+use std::collections::HashMap;
 
-use tikv_util::sys::thread::Pid;
+use tikv_util::{error, sys::thread::Pid};
 
 use crate::{CpuType, Metric, Resource, ResourceEvent, Scope, Severity};
 
@@ -28,30 +28,49 @@ impl ThreadCollector {
         }
     }
 
-    pub(crate) fn collect_cpu_time(&self) -> (Instant, f64) {
+    pub(crate) fn collect_cpu_time(&self) -> f64 {
         let mut cpu_time = 0.0;
-        let now = Instant::now();
         for tid in &self.thread_ids {
             if let Ok(stat) = tikv_util::sys::thread::thread_stat(self.process_id, *tid) {
                 cpu_time += stat.total_cpu_time();
             }
         }
-        (now, cpu_time)
+        cpu_time
+    }
+}
+
+pub struct DiskCollector {
+    dir: String,
+}
+
+impl DiskCollector {
+    pub fn new(dir: String) -> Self {
+        Self { dir }
+    }
+
+    pub(crate) fn collect_used_bytes(&self) -> u64 {
+        if self.dir.is_empty() {
+            return 0;
+        }
+        let fs_stats = match fs2::statvfs(self.dir.as_str()) {
+            Ok(stats) => stats,
+            Err(e) => {
+                error!("failed to get fs stats for {}, err {:?}", self.dir, e);
+                return 0;
+            }
+        };
+        fs_stats.total_space() - fs_stats.available_space()
     }
 }
 
 pub struct ResourceCollector {
     cpu: HashMap<CpuType, ThreadCollector>,
-}
-
-impl Default for ResourceCollector {
-    fn default() -> Self {
-        Self::new()
-    }
+    disk: DiskCollector,
+    test: bool,
 }
 
 impl ResourceCollector {
-    pub fn new() -> Self {
+    pub fn new(dir: String) -> Self {
         let mut cpu = HashMap::new();
         let thread_prefixes = vec![
             (CpuType::RaftWorker, "raftstore_".to_string()),
@@ -67,19 +86,44 @@ impl ResourceCollector {
             let raft_worker = ThreadCollector::new(thread_prefix);
             cpu.insert(cpu_type, raft_worker);
         }
-        Self { cpu }
+        let disk = DiskCollector::new(dir);
+        Self {
+            cpu,
+            disk,
+            test: false,
+        }
     }
 
-    pub fn collect_cpu_events(&self) -> Vec<ResourceEvent> {
+    pub(crate) fn for_test(&mut self, test: bool) {
+        self.test = test;
+    }
+
+    pub fn collect_cpu_events(&self) -> Option<Vec<ResourceEvent>> {
+        if self.test {
+            return None;
+        }
         let mut cpu_events = Vec::with_capacity(self.cpu.len());
         for (&cpu_type, thread_collector) in &self.cpu {
-            let (_, cpu_time) = thread_collector.collect_cpu_time();
+            let cpu_time = thread_collector.collect_cpu_time();
             cpu_events.push(ResourceEvent::CollectMetric(Metric {
                 resource: Resource::Cpu { cpu_type, cpu_time },
                 scope: Scope::Global,
                 severity: Severity::Normal,
             }))
         }
-        cpu_events
+        Some(cpu_events)
+    }
+
+    pub fn collect_disk_events(&self) -> Option<ResourceEvent> {
+        if self.test {
+            return None;
+        }
+        let used_bytes = self.disk.collect_used_bytes();
+        let event = ResourceEvent::CollectMetric(Metric {
+            resource: Resource::Disk { used_bytes },
+            scope: Scope::Global,
+            severity: Severity::Normal,
+        });
+        Some(event)
     }
 }

@@ -9,9 +9,7 @@ use std::{
 use dashmap::DashMap;
 use tikv_util::{error, info};
 
-use crate::{
-    AtomicDuration, AtomicTime, Config, ReadSubscriber, TimeUnit, ACTIVE_KEYSPACE_READ_BYTES,
-};
+use crate::{AtomicDuration, AtomicTime, Config, TimeUnit, ACTIVE_KEYSPACE_READ_BYTES};
 
 const MIN_WAIT_TIME_INTERVAL: Duration = Duration::from_millis(1);
 
@@ -35,7 +33,6 @@ pub struct ReadLimiterCore {
     pub(crate) timeout: AtomicDuration,
     pub(crate) stats_interval: AtomicDuration,
     pub(crate) max_wait_time: AtomicDuration,
-    pub(crate) subscriber: ReadSubscriber,
     pub(crate) keyspace_limiters: DashMap<u32, (Instant, KeyspaceReadLimiter)>,
 }
 
@@ -48,23 +45,22 @@ impl Deref for ReadLimiter {
 }
 
 impl ReadLimiterCore {
-    pub fn new(subscriber: ReadSubscriber, config: Config) -> Self {
+    pub fn new(config: Config) -> Self {
         let timeout = config.limiter_timeout.0;
         let stats_interval = config.limiter_stats_interval.0;
         Self {
             timeout: AtomicDuration::new(timeout, TimeUnit::Millisecond),
             stats_interval: AtomicDuration::new(stats_interval, TimeUnit::Millisecond),
             max_wait_time: AtomicDuration::new(MAX_WAIT_TIME, TimeUnit::Millisecond),
-            subscriber,
             keyspace_limiters: DashMap::new(),
         }
     }
 }
 
 impl ReadLimiter {
-    pub fn new(subscriber: ReadSubscriber, config: Config) -> Self {
+    pub fn new(config: Config) -> Self {
         Self {
-            core: Arc::new(ReadLimiterCore::new(subscriber, config)),
+            core: Arc::new(ReadLimiterCore::new(config)),
         }
     }
 
@@ -80,39 +76,31 @@ impl ReadLimiter {
         self.max_wait_time.store(max_wait_time);
     }
 
+    pub fn update_limit(
+        &self,
+        keyspace_id: u32,
+        req_speed_limit: Option<f64>,
+        bytes_speed_limit: Option<f64>,
+        instant: Instant,
+    ) {
+        self.keyspace_limiters
+            .entry(keyspace_id)
+            .and_modify(|(ts, keyspace_read_limiter)| {
+                *ts = instant;
+                keyspace_read_limiter.set_speed_limit(req_speed_limit, bytes_speed_limit);
+                keyspace_read_limiter.update_stats_interval(self.stats_interval.load());
+                keyspace_read_limiter.update_max_wait_time(self.max_wait_time.load());
+            })
+            .or_insert_with(|| {
+                let keyspace_read_limiter =
+                    KeyspaceReadLimiter::new(self.stats_interval.load(), self.max_wait_time.load());
+                keyspace_read_limiter.set_speed_limit(req_speed_limit, bytes_speed_limit);
+                (instant, keyspace_read_limiter)
+            });
+    }
+
     pub fn get_limiter(&self, keyspace_id: u32) -> Option<KeyspaceReadLimiter> {
         let timeout = self.timeout.load();
-        if let Some((instant, stats)) = self.subscriber.take(keyspace_id) {
-            if instant.elapsed() > timeout {
-                self.remove_limiter(keyspace_id);
-                return None;
-            }
-            let bytes_speed_limit = if stats.read_bytes < u64::MAX {
-                stats.read_bytes as f64
-            } else {
-                f64::INFINITY
-            };
-            let mut keyspace_limiter: Option<KeyspaceReadLimiter> = None;
-            self.keyspace_limiters
-                .entry(keyspace_id)
-                .and_modify(|(ts, keyspace_read_limiter)| {
-                    *ts = instant;
-                    keyspace_read_limiter.set_speed_limit(None, Some(bytes_speed_limit));
-                    keyspace_read_limiter.update_stats_interval(self.stats_interval.load());
-                    keyspace_read_limiter.update_max_wait_time(self.max_wait_time.load());
-                    keyspace_limiter = Some(keyspace_read_limiter.clone());
-                })
-                .or_insert_with(|| {
-                    let keyspace_read_limiter = KeyspaceReadLimiter::new(
-                        self.stats_interval.load(),
-                        self.max_wait_time.load(),
-                    );
-                    keyspace_read_limiter.set_speed_limit(None, Some(bytes_speed_limit));
-                    keyspace_limiter = Some(keyspace_read_limiter.clone());
-                    (instant, keyspace_read_limiter)
-                });
-            return keyspace_limiter;
-        }
         if let Some((ts, keyspace_read_limiter)) =
             self.keyspace_limiters.get(&keyspace_id).map(|v| v.clone())
         {
@@ -298,10 +286,18 @@ impl KeyspaceReadLimiter {
 
     pub fn set_speed_limit(&self, req_speed_limit: Option<f64>, bytes_speed_limit: Option<f64>) {
         if let Some(req_speed_limit) = req_speed_limit {
-            self.req_limiter.set_speed_limit(req_speed_limit)
+            if req_speed_limit > 0.0 {
+                self.req_limiter.set_speed_limit(req_speed_limit);
+            } else {
+                self.req_limiter.set_speed_limit(f64::INFINITY);
+            }
         }
         if let Some(bytes_speed_limit) = bytes_speed_limit {
-            self.bytes_limiter.set_speed_limit(bytes_speed_limit)
+            if bytes_speed_limit > 0.0 {
+                self.bytes_limiter.set_speed_limit(bytes_speed_limit);
+            } else {
+                self.bytes_limiter.set_speed_limit(f64::INFINITY);
+            }
         }
         self.update_statistics();
     }

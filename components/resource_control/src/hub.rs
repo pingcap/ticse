@@ -13,10 +13,8 @@ use std::{
 use tikv_util::info;
 
 use crate::{
-    event::Metric,
-    stats::{GlobalStats, Usage},
-    AtomicDuration, Config, ReadLimiter, ResourceEvent, ResourceSubscriber, ResourceType, Scope,
-    TimeUnit,
+    AtomicDuration, Config, GlobalInstantUsages, Metric, ReadLimiter, ResourceEvent,
+    ResourceSubscriber, ResourceType, ResourceUsage, Scope, TimeUnit, Usages,
 };
 
 #[async_trait::async_trait]
@@ -45,14 +43,14 @@ pub struct EventHubCore {
 }
 
 impl EventHubCore {
-    pub(crate) fn new(config: Config, global_stats: GlobalStats) -> Self {
+    pub(crate) fn new(config: Config, usage: ResourceUsage) -> Self {
         Self {
             enabled: AtomicBool::from(config.enabled),
             dry_run: AtomicBool::from(config.dry_run),
             debug: AtomicBool::from(config.debug),
             stopped: AtomicBool::from(false),
             stats_interval: AtomicDuration::new(config.stats_interval.0, TimeUnit::Millisecond),
-            data: RwLock::new(EventHubData::new(config, global_stats)),
+            data: RwLock::new(EventHubData::new(config, usage)),
         }
     }
 }
@@ -69,13 +67,13 @@ pub struct EventHubData {
     pub(crate) config: Config,
     pub(crate) whitelist_keyspace_ids: Vec<u32>,
     pub(crate) ignore_keyspace_ids: Vec<u32>,
-    pub(crate) stats: GlobalStats,
+    pub(crate) usage: ResourceUsage,
     pub(crate) subscribers: HashMap<ResourceType, Vec<Box<dyn ResourceSubscriber>>>,
     pub(crate) metrics: Option<Vec<Metric>>,
 }
 
 impl EventHubData {
-    pub(crate) fn new(config: Config, global_stats: GlobalStats) -> Self {
+    pub(crate) fn new(config: Config, usage: ResourceUsage) -> Self {
         let whitelist_keyspace_ids =
             serde_json::from_str::<Vec<u32>>(&config.whitelist_keyspace_ids).unwrap_or_default();
         let ignore_keyspace_ids =
@@ -84,14 +82,18 @@ impl EventHubData {
             config: config.clone(),
             whitelist_keyspace_ids,
             ignore_keyspace_ids,
-            stats: global_stats,
+            usage,
             subscribers: HashMap::new(),
             metrics: Some(Vec::new()),
         }
     }
 
-    pub(crate) fn get_keyspace_stats(&self, keyspace_id: u32) -> Option<Usage> {
-        self.stats.keyspaces.get(&keyspace_id).map(|ks| ks.usage())
+    pub(crate) fn get_keyspace_usage(
+        &self,
+        resource_type: ResourceType,
+        keyspace_id: u32,
+    ) -> Option<GlobalInstantUsages> {
+        self.usage.get_keyspace_usage(resource_type, keyspace_id)
     }
 
     fn allow(&mut self, keyspace_id: u32) -> bool {
@@ -118,18 +120,38 @@ impl EventHubData {
                 return;
             }
         }
-        self.stats.on_metric(metric);
+        self.usage.on_metric(metric);
     }
 
-    fn dispatch(&mut self, event: &ResourceEvent) {
-        let ResourceEvent::CollectMetric(metric) = event else {
-            return;
+    fn dispatch_usages(&mut self, usages: &Usages) {
+        let resource_type = match usages {
+            Usages::Global { usages } => usages.resource_type,
+            Usages::Keyspace { usages } => usages.resource_type,
         };
-        if let Some(subscribers) = self.subscribers.get(&metric.resource.resource_type()) {
+
+        if let Some(subscribers) = self.subscribers.get_mut(&resource_type) {
             for sub in subscribers {
-                sub.on_event(event);
+                sub.on_event(&ResourceEvent::DispatchUsages(usages.clone()));
             }
         }
+    }
+
+    fn dispatch_config(&mut self, config: &Config) {
+        for (_, subscribers) in self.subscribers.iter_mut() {
+            for sub in subscribers {
+                sub.on_event(&ResourceEvent::UpdateConfig(config.clone()));
+            }
+        }
+    }
+
+    fn dispatch(&mut self, resource_event: &ResourceEvent) {
+        match resource_event {
+            ResourceEvent::DispatchUsages(usages) => {
+                self.dispatch_usages(usages);
+            }
+            ResourceEvent::UpdateConfig(config) => self.dispatch_config(config),
+            _ => {}
+        };
     }
 
     fn collect_metrics(&mut self, metrics: &Vec<Metric>) {
@@ -142,20 +164,25 @@ impl EventHubData {
     }
 
     fn on_tick(&mut self) {
-        self.stats.on_tick();
-        if let Some(active_metrics) = self.stats.take_active_metrics() {
-            for active_metric in active_metrics {
-                let active_event = ResourceEvent::CollectMetric(active_metric);
-                self.dispatch(&active_event);
-            }
+        self.usage.on_tick();
+        let (global_usages, keyspace_usages) = self.usage.usage();
+        for usages in global_usages.iter() {
+            self.dispatch_usages(&Usages::Global {
+                usages: usages.clone(),
+            });
+        }
+        for usages in keyspace_usages.iter() {
+            self.dispatch_usages(&Usages::Keyspace {
+                usages: usages.clone(),
+            });
         }
     }
 }
 
 impl EventHub {
-    pub(crate) fn new(config: Config, global_stats: GlobalStats) -> Self {
+    pub(crate) fn new(config: Config, usage: ResourceUsage) -> Self {
         Self {
-            core: Arc::new(EventHubCore::new(config, global_stats)),
+            core: Arc::new(EventHubCore::new(config, usage)),
             read_limiter: None,
         }
     }
@@ -181,9 +208,13 @@ impl EventHub {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn get_keyspace_stats(&self, keyspace_id: u32) -> Option<Usage> {
+    pub(crate) fn get_keyspace_usage(
+        &self,
+        resource_type: ResourceType,
+        keyspace_id: u32,
+    ) -> Option<GlobalInstantUsages> {
         let data = self.data.read().unwrap();
-        data.get_keyspace_stats(keyspace_id)
+        data.get_keyspace_usage(resource_type, keyspace_id)
     }
 
     pub(crate) fn set_read_limiter(&mut self, read_limiter: ReadLimiter) {
@@ -210,7 +241,7 @@ impl EventHub {
         }
         if config.window_size != new_config.window_size {
             config.window_size = new_config.window_size;
-            data.stats.update_window_size(config.window_size.0);
+            data.usage.update_window_size(config.window_size.0);
         }
         if config.stats_interval != new_config.stats_interval {
             config.stats_interval = new_config.stats_interval;
@@ -241,48 +272,40 @@ impl EventHub {
         }
         if config.smoothing_factor != new_config.smoothing_factor {
             config.smoothing_factor = new_config.smoothing_factor;
-            data.stats.update_smoothing_factor(config.smoothing_factor);
+            data.usage.update_smoothing_factor(config.smoothing_factor);
         }
         if config.active_quota_ratio != new_config.active_quota_ratio {
             config.active_quota_ratio = new_config.active_quota_ratio;
-            data.stats
+            data.usage
                 .update_active_quota_ratio(config.active_quota_ratio);
         }
         if config.min_quota_ratio != new_config.min_quota_ratio {
             config.min_quota_ratio = new_config.min_quota_ratio;
-            data.stats.update_min_quota_ratio(config.min_quota_ratio);
+            data.usage.update_min_quota_ratio(config.min_quota_ratio);
         }
         if config.severity_stressed_factor != new_config.severity_stressed_factor {
             config.severity_stressed_factor = new_config.severity_stressed_factor;
-            data.stats.severity_stressed_factor = config.severity_stressed_factor;
+            data.usage.severity_stressed_factor = config.severity_stressed_factor;
         }
         if config.severity_critical_factor != new_config.severity_critical_factor {
             config.severity_critical_factor = new_config.severity_critical_factor;
-            data.stats.severity_critical_factor = config.severity_critical_factor;
+            data.usage.severity_critical_factor = config.severity_critical_factor;
         }
         if config.severity_exhausted_factor != new_config.severity_exhausted_factor {
             config.severity_exhausted_factor = new_config.severity_exhausted_factor;
-            data.stats.severity_exhausted_factor = config.severity_exhausted_factor;
+            data.usage.severity_exhausted_factor = config.severity_exhausted_factor;
         }
         if config.severity_threshold_stressed != new_config.severity_threshold_stressed {
             config.severity_threshold_stressed = new_config.severity_threshold_stressed;
-            data.stats.severity_threshold.stressed = config.severity_threshold_stressed;
+            data.usage.severity_threshold.stressed = config.severity_threshold_stressed;
         }
         if config.severity_threshold_critical != new_config.severity_threshold_critical {
             config.severity_threshold_critical = new_config.severity_threshold_critical;
-            data.stats.severity_threshold.critical = config.severity_threshold_critical;
+            data.usage.severity_threshold.critical = config.severity_threshold_critical;
         }
         if config.severity_threshold_exhausted != new_config.severity_threshold_exhausted {
             config.severity_threshold_exhausted = new_config.severity_threshold_exhausted;
-            data.stats.severity_threshold.exhausted = config.severity_threshold_exhausted;
-        }
-        if config.max_read_cpu_ratio != new_config.max_read_cpu_ratio {
-            config.max_read_cpu_ratio = new_config.max_read_cpu_ratio;
-            data.stats.total_quota.update_with_config(config.clone());
-        }
-        if config.max_read_bytes_per_second != new_config.max_read_bytes_per_second {
-            config.max_read_bytes_per_second = new_config.max_read_bytes_per_second;
-            data.stats.total_quota.update_with_config(config.clone());
+            data.usage.severity_threshold.exhausted = config.severity_threshold_exhausted;
         }
         if config.max_read_wait_time != new_config.max_read_wait_time {
             config.max_read_wait_time = new_config.max_read_wait_time;
@@ -290,7 +313,6 @@ impl EventHub {
                 read_limiter.update_max_wait_time(config.max_read_wait_time.0);
             }
         }
-        data.stats.total_quota.update_with_config(config.clone());
         data.config = config;
     }
 
@@ -307,9 +329,16 @@ impl EventHub {
                 }
                 metrics.push(*metric);
             }
+            ResourceEvent::DispatchUsages(_usages) => {
+                if !self.enabled.load(Relaxed) {
+                    return false;
+                }
+                data.dispatch(event);
+            }
             ResourceEvent::UpdateConfig(config) => {
                 info!("resource control event hub update config {:?}", config);
                 self.update_config(config, data);
+                data.dispatch(event);
             }
             ResourceEvent::Tick => {
                 if !metrics.is_empty() {
@@ -344,7 +373,9 @@ impl ResourceHub for EventHub {
     }
 
     fn on_events(&self, events: &[ResourceEvent]) -> bool /* stop */ {
-        info!("resource control on events {} ", events.len());
+        if self.get_debug() {
+            info!("resource control on events {} ", events.len());
+        }
         let mut guard = self.data.write().unwrap();
         let data = guard.deref_mut();
         let mut metrics = data.metrics.take().unwrap();

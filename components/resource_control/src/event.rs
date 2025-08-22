@@ -5,66 +5,7 @@ use std::{
     fmt::{Display, Formatter},
 };
 
-use crate::Config;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ResourceType {
-    Cpu { cpu_type: CpuType },
-    Memory,
-    Disk,
-    Network,
-    Read,
-    Write,
-    PendingCompactionWal,
-    MemTable,
-    L0Table,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum Resource {
-    // Physical
-    Cpu { cpu_type: CpuType, cpu_time: f64 },
-    Memory { used_bytes: u64 },
-    Disk { used_bytes: u64 },
-    Network { used_bytes: u64 },
-    // Logical
-    Read { bytes: u64 },
-    Write { bytes: u64 },
-    PendingCompactionWal { count: u64 },
-    MemTable { bytes: u64 },
-    L0Table { bytes: u64 },
-}
-
-impl Resource {
-    pub(crate) fn resource_type(&self) -> ResourceType {
-        match self {
-            Resource::Cpu { cpu_type, .. } => ResourceType::Cpu {
-                cpu_type: *cpu_type,
-            },
-            Resource::Memory { .. } => ResourceType::Memory,
-            Resource::Disk { .. } => ResourceType::Disk,
-            Resource::Network { .. } => ResourceType::Network,
-            Resource::Read { .. } => ResourceType::Read,
-            Resource::Write { .. } => ResourceType::Write,
-            Resource::PendingCompactionWal { .. } => ResourceType::PendingCompactionWal,
-            Resource::MemTable { .. } => ResourceType::MemTable,
-            Resource::L0Table { .. } => ResourceType::L0Table,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CpuType {
-    ToTal,
-    RaftWorker,
-    RaftIo,
-    Apply,
-    StatusServer,
-    PdWorker,
-    GrpcServer,
-    UnifiedReadPool,
-    RemoteCoprocessor,
-}
+use crate::{Config, Resource, Usages};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Scope {
@@ -73,8 +14,9 @@ pub enum Scope {
     Region { keyspace_id: u32, region_id: u64 },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Severity {
+    #[default]
     Normal,
     Stressed,
     Critical,
@@ -145,6 +87,7 @@ pub struct Metric {
 
 pub enum ResourceEvent {
     CollectMetric(Metric),
+    DispatchUsages(Usages),
     UpdateConfig(Config),
     Tick,
     Stop,
@@ -155,6 +98,9 @@ impl Display for ResourceEvent {
         match self {
             ResourceEvent::CollectMetric { .. } => {
                 write!(f, "CollectMetric")?;
+            }
+            ResourceEvent::DispatchUsages { .. } => {
+                write!(f, "DispatchUsages")?;
             }
             ResourceEvent::UpdateConfig(_) => {
                 write!(f, "UpdateConfig")?;

@@ -7110,6 +7110,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "dashmap 4.0.2",
+ "fs2",
  "http",
  "hyper",
  "kvengine",

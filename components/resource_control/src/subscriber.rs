@@ -1,84 +1,217 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{ops::Deref, sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
-use dashmap::DashMap;
-use tikv_util::info;
+use tikv_util::{info, sys::SysQuota};
 
-use crate::{Resource, ResourceEvent, Scope, Usage};
+use crate::{
+    usage::{KeyspaceInstantUsages, Usages},
+    Config, ReadLimiter, ResourceEvent, Severity, SeverityThreshold, ACTIVE_KEYSPACE_READ_BYTES,
+};
 
 #[async_trait::async_trait]
 pub trait ResourceSubscriber: Send + Sync {
-    fn on_event(&self, event: &ResourceEvent);
+    fn on_event(&mut self, event: &ResourceEvent);
+}
+
+pub struct ReadSubscriberData {
+    pub(crate) config: Config,
+    pub(crate) max_cpu_time: f64,
+    pub(crate) max_read_bytes: u64,
+    pub(crate) severity_threshold: SeverityThreshold,
+    pub(crate) cpu_severity: Severity,
+    pub(crate) usages: KeyspaceInstantUsages,
+    pub(crate) read_limiter: ReadLimiter,
+}
+
+impl ReadSubscriberData {
+    pub fn new(read_limiter: ReadLimiter, config: Config) -> Self {
+        let mut subscriber = ReadSubscriberData {
+            config: config.clone(),
+            max_cpu_time: Default::default(),
+            max_read_bytes: Default::default(),
+            severity_threshold: Default::default(),
+            cpu_severity: Default::default(),
+            usages: Default::default(),
+            read_limiter,
+        };
+        subscriber.update_config(&config);
+        subscriber
+    }
+
+    pub fn update_config(&mut self, config: &Config) {
+        let window_secs = config.window_size.as_secs_f64();
+        self.max_cpu_time =
+            SysQuota::cpu_cores_quota().max(1.0) * window_secs * config.max_read_cpu_ratio;
+        self.max_read_bytes = (config.max_read_bytes_per_second.0 as f64 * window_secs) as u64;
+        let severity_threshold = SeverityThreshold {
+            stressed: config.severity_threshold_stressed,
+            critical: config.severity_threshold_critical,
+            exhausted: config.severity_threshold_exhausted,
+        };
+        self.severity_threshold = severity_threshold;
+        self.config = config.clone()
+    }
+
+    pub fn on_usages(&mut self, usages: &Usages) {
+        match usages {
+            Usages::Global { usages } => {
+                let cpu_time = usages.cpu_time();
+
+                let read_pool_cpu_ratio = cpu_time / self.max_cpu_time;
+                self.cpu_severity =
+                    Severity::get_severity(read_pool_cpu_ratio, self.severity_threshold);
+                info!(
+                    "read subscriber on_usages Global {:?} {:?} cpu_time {} max_cpu_time {} read_pool_cpu_ratio {} cpu_severity {:?}",
+                    usages.resource_type,
+                    usages.total(),
+                    cpu_time,
+                    self.max_cpu_time,
+                    read_pool_cpu_ratio,
+                    self.cpu_severity,
+                );
+            }
+            Usages::Keyspace { usages } => {
+                self.usages = usages.clone();
+                info!(
+                    "read subscriber on_usages Keyspace {:?} {:?} cpu_severity {:?}",
+                    usages.resource_type,
+                    usages.total(),
+                    self.cpu_severity
+                );
+                if !self.cpu_severity.is_abnormal() || self.usages.total() == 0 {
+                    return;
+                }
+
+                let bytes_usage = usages.bytes();
+                let heavy_usage = bytes_usage / 100;
+                let mut keyspace_usages = usages
+                    .usages
+                    .iter()
+                    .map(|(keyspace_id, usages)| (*keyspace_id, usages.bytes(), usages.qps()))
+                    .clone()
+                    .collect::<Vec<(u32, u64, usize)>>();
+                keyspace_usages.retain(|(_, bytes, _)| *bytes > heavy_usage);
+                keyspace_usages.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+                let active_quota_read_bytes = (self.max_read_bytes.max(bytes_usage) as f64
+                    * self.config.active_quota_ratio)
+                    as u64;
+                let min_read_bytes_quota =
+                    (self.max_read_bytes as f64 * self.config.min_quota_ratio) as u64;
+                let mut active_bytes = 0u64;
+                let mut active_pos = 0usize;
+                for (keyspace_id, bytes, _) in keyspace_usages.iter() {
+                    ACTIVE_KEYSPACE_READ_BYTES
+                        .with_label_values(&[&keyspace_id.to_string()])
+                        .inc_by(*bytes);
+                    active_bytes += *bytes;
+                    active_pos += 1;
+                    if active_bytes > active_quota_read_bytes {
+                        break;
+                    }
+                }
+                info!(
+                    "read subscriber active read quota, active_bytes:{} active_pos:{}",
+                    active_bytes, active_pos
+                );
+                let now = Instant::now();
+                let factor: f64;
+                let window_secs = self.config.window_size.as_secs_f64();
+                let keyspace_read_bytes_quota: u64;
+                match self.cpu_severity {
+                    Severity::Normal => {
+                        return;
+                    }
+                    Severity::Stressed => {
+                        factor = 1.1 * self.config.severity_stressed_factor;
+                        let (keyspace_id, _, qps) = keyspace_usages[0];
+                        self.read_limiter.update_limit(
+                            keyspace_id,
+                            Some(qps as f64 * factor),
+                            Some(f64::INFINITY),
+                            now,
+                        );
+                        info!(
+                            "read subscriber active read quota, keyspace_id: {}, qps: {}",
+                            keyspace_id, qps
+                        );
+                        return;
+                    }
+                    Severity::Critical => {
+                        factor = 0.9 * self.config.severity_critical_factor;
+                        keyspace_read_bytes_quota = active_bytes / active_pos as u64;
+                    }
+                    Severity::Exhausted => {
+                        factor = self.config.severity_critical_factor;
+                        keyspace_read_bytes_quota = min_read_bytes_quota;
+                    }
+                }
+                for (idx, (keyspace_id, bytes, qps)) in keyspace_usages.iter().enumerate() {
+                    if idx > active_pos {
+                        break;
+                    }
+                    let mut target_bytes = (*bytes as f64 * self.config.smoothing_factor
+                        + keyspace_read_bytes_quota as f64 * (1.0 - self.config.smoothing_factor))
+                        / window_secs;
+                    let qps = *qps as f64 * factor;
+                    target_bytes =
+                        target_bytes.max(min_read_bytes_quota as f64 / window_secs) * factor;
+                    info!(
+                        "read subscriber active read quota, keyspace_id: {}, qps: {}, target_bytes: {}",
+                        keyspace_id, qps, target_bytes
+                    );
+                    self.read_limiter.update_limit(
+                        *keyspace_id,
+                        Some(qps),
+                        Some(target_bytes),
+                        now,
+                    );
+                }
+            }
+        };
+    }
 }
 
 #[derive(Clone)]
 pub struct ReadSubscriber {
-    pub(crate) core: Arc<ReadSubscriberCore>,
-}
-
-#[derive(Default)]
-pub struct ReadSubscriberCore {
-    pub(crate) keyspace_quotas: DashMap<u32, (Instant, Usage)>,
-}
-
-impl Deref for ReadSubscriber {
-    type Target = ReadSubscriberCore;
-
-    fn deref(&self) -> &Self::Target {
-        &self.core
-    }
-}
-
-impl Default for ReadSubscriber {
-    fn default() -> Self {
-        Self::new()
-    }
+    pub(crate) data: Arc<Mutex<ReadSubscriberData>>,
 }
 
 impl ReadSubscriber {
-    pub fn new() -> Self {
-        Self {
-            core: Arc::new(ReadSubscriberCore::default()),
-        }
+    pub fn new(read_limiter: ReadLimiter, config: Config) -> Self {
+        let mut subscriber = ReadSubscriber {
+            data: Arc::new(Mutex::new(ReadSubscriberData::new(
+                read_limiter,
+                config.clone(),
+            ))),
+        };
+        subscriber.update_config(&config);
+        subscriber
     }
 
-    pub fn take(&self, keyspace_id: u32) -> Option<(Instant, Usage)> {
-        self.keyspace_quotas
-            .remove(&keyspace_id)
-            .map(|(_, (ts, usage))| (ts, usage))
+    pub fn update_config(&mut self, config: &Config) {
+        let mut data = self.data.lock().unwrap();
+        data.update_config(config);
+    }
+
+    pub fn on_usages(&mut self, usages: &Usages) {
+        let mut data = self.data.lock().unwrap();
+        data.on_usages(usages);
     }
 }
 
 #[async_trait::async_trait]
 impl ResourceSubscriber for ReadSubscriber {
-    fn on_event(&self, event: &ResourceEvent) {
-        let ResourceEvent::CollectMetric(metric) = event else {
-            return;
-        };
-        if let Scope::Keyspace { keyspace_id } = metric.scope {
-            if let Resource::Read { bytes } = metric.resource {
-                let bytes = if metric.severity.is_abnormal() {
-                    bytes
-                } else {
-                    u64::MAX
-                };
-                info!(
-                    "resource control on event, keyspace_id {}, read bytes {}, severity {}",
-                    keyspace_id, bytes, metric.severity
-                );
-                self.keyspace_quotas
-                    .entry(keyspace_id)
-                    .and_modify(|(ts, usage_stats)| {
-                        *ts = Instant::now();
-                        usage_stats.read_bytes = bytes;
-                    })
-                    .or_insert_with(|| {
-                        let mut usage_stats = Usage::default();
-                        usage_stats.read_bytes = bytes;
-                        (Instant::now(), usage_stats)
-                    });
+    fn on_event(&mut self, event: &ResourceEvent) {
+        match event {
+            ResourceEvent::DispatchUsages(usages) => {
+                self.on_usages(usages);
             }
+            ResourceEvent::UpdateConfig(config) => self.update_config(config),
+            _ => {}
         }
     }
 }

@@ -5,20 +5,22 @@ use std::{sync::Arc, thread};
 use tikv_util::{info, mpsc};
 
 use crate::{
-    Config, EventHub, EventPublisher, GlobalStats, ReadLimiter, ResourceCollector, ResourceEvent,
-    ResourceHub, ResourcePublisher, ResourceSubscriber, ResourceType, Usage, MAX_BATCH_SIZE,
+    Config, EventHub, EventPublisher, ReadLimiter, ResourceCollector, ResourceEvent, ResourceHub,
+    ResourcePublisher, ResourceSubscriber, ResourceType, ResourceUsage, MAX_BATCH_SIZE,
 };
 
 #[derive(Clone)]
 pub struct ResourceController {
     pub(crate) publisher: Arc<dyn ResourcePublisher>,
     pub(crate) event_hub: EventHub,
+    pub(crate) dir: String,
+    pub(crate) for_test: bool,
 }
 
 impl ResourceController {
-    pub fn new(config: Config, total_quota: Usage) -> Self {
-        let global_stats = GlobalStats::new(total_quota, config.clone());
-        let event_hub = EventHub::new(config, global_stats);
+    pub fn new(config: Config) -> Self {
+        let usage = ResourceUsage::new(config.clone());
+        let event_hub = EventHub::new(config, usage);
         let (sender, receiver) = mpsc::unbounded();
         let publisher = Arc::new(EventPublisher::new(sender));
         let event_hub_clone_1 = event_hub.clone();
@@ -28,6 +30,8 @@ impl ResourceController {
         Self {
             publisher,
             event_hub,
+            dir: String::new(),
+            for_test: false,
         }
     }
 
@@ -71,16 +75,21 @@ impl ResourceController {
     pub fn run(&self) {
         info!("resource control run");
         let controller = self.clone();
-        let collector = ResourceCollector::new();
+        let mut collector = ResourceCollector::new(self.dir.clone());
+        collector.for_test(self.for_test);
         std::thread::spawn(move || {
             loop {
                 thread::sleep(controller.event_hub.get_stats_interval());
                 if controller.event_hub.get_stopped() {
                     break;
                 }
-                let cpu_events = collector.collect_cpu_events();
-                for cpu_event in cpu_events {
-                    controller.publisher.publish(cpu_event);
+                if let Some(cpu_events) = collector.collect_cpu_events() {
+                    for cpu_event in cpu_events {
+                        controller.publisher.publish(cpu_event);
+                    }
+                }
+                if let Some(disk_event) = collector.collect_disk_events() {
+                    controller.publisher.publish(disk_event);
                 }
                 controller.publisher.publish(ResourceEvent::Tick);
             }
@@ -132,13 +141,14 @@ mod tests {
         config.ignore_keyspace_ids = "[]".to_string();
         config.max_read_cpu_ratio = 0.3;
         config.max_read_bytes_per_second = ReadableSize::mb(16);
-        let mut total_quota = Usage::default();
-        total_quota.update_with_config(config.clone());
-        total_quota.read_pool_cpu_time =
-            8.0 * config.window_size.as_secs_f64() * config.max_read_cpu_ratio;
-        let mut controller = ResourceController::new(config.clone(), total_quota);
+        let mut controller = ResourceController::new(config.clone());
+        controller.for_test = true;
         controller.run();
-        let read_subscriber = ReadSubscriber::new();
+
+        let read_limiter = ReadLimiter::new(config.clone());
+        controller.set_read_limiter(read_limiter.clone());
+
+        let read_subscriber = ReadSubscriber::new(read_limiter.clone(), config.clone());
         controller.register_subscriber(
             ResourceType::Cpu {
                 cpu_type: CpuType::UnifiedReadPool,
@@ -147,11 +157,17 @@ mod tests {
         );
         controller.register_subscriber(ResourceType::Read, Box::new(read_subscriber.clone()));
 
-        let read_limiter = ReadLimiter::new(read_subscriber.clone(), config.clone());
-        controller.set_read_limiter(read_limiter.clone());
-
         let publisher = controller.publisher();
 
+        publisher.publish(ResourceEvent::CollectMetric(Metric {
+            resource: Resource::Cpu {
+                cpu_type: CpuType::UnifiedReadPool,
+                cpu_time: 10.0,
+            },
+            scope: Scope::Global,
+            severity: Severity::Normal,
+        }));
+        tokio::time::sleep(config.stats_interval.0 * 2).await;
         publisher.publish(ResourceEvent::CollectMetric(Metric {
             resource: Resource::Cpu {
                 cpu_type: CpuType::UnifiedReadPool,
@@ -177,8 +193,12 @@ mod tests {
             severity: Severity::Normal,
         }));
         tokio::time::sleep(config.stats_interval.0 * 2).await;
-        let stats = controller.event_hub.get_keyspace_stats(42).unwrap();
-        info!("stats {:?}", stats);
+
+        let usage = controller
+            .event_hub
+            .get_keyspace_usage(ResourceType::Read, 42)
+            .unwrap();
+        info!("usage {:?} {}", usage.resource_type, usage.usages.total());
         if let Some(keyspace_read_limiter) = read_limiter.get_limiter(41) {
             let speed_limit = keyspace_read_limiter.speed_limit();
             keyspace_read_limiter.consume(speed_limit.1 as usize);
