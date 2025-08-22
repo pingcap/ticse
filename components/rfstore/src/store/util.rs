@@ -270,6 +270,15 @@ impl slog::Value for PeerTag {
     }
 }
 
+impl From<kvengine::ShardTag> for PeerTag {
+    fn from(tag: kvengine::ShardTag) -> Self {
+        Self {
+            store_id: tag.engine_id,
+            id_ver: RegionIdVer::new(tag.id_ver.id, tag.id_ver.ver),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub struct RegionIdVer {
     id: u64,

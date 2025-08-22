@@ -686,7 +686,7 @@ impl RfEngineCore {
         high: u64,
         buf: &mut Vec<Entry>,
     ) -> engine_traits::Result<usize> /* entry count */ {
-        self.fetch_raft_entries_to_ext(peer_id, low, high, None, buf, false)
+        self.fetch_raft_entries_to_ext(peer_id, low, high, None, false, buf)
     }
 
     pub fn fetch_raft_entries_to_ext(
@@ -695,8 +695,8 @@ impl RfEngineCore {
         mut low: u64,
         high: u64,
         max_size: Option<usize>, // size limit of fetched entries
+        skip_truncated: bool,
         buf: &mut Vec<Entry>,
-        tolerate_compacted: bool,
     ) -> engine_traits::Result<usize> /* entry count */ {
         if high <= low {
             return Ok(0);
@@ -708,10 +708,10 @@ impl RfEngineCore {
             .ok_or(engine_traits::Error::EntriesCompacted)?;
         let peer_data = peer_data.read().unwrap();
         if low <= peer_data.meta.truncated_idx {
-            if !tolerate_compacted {
+            if !skip_truncated {
                 return Err(engine_traits::Error::EntriesCompacted);
             } else {
-                low = peer_data.meta.truncated_idx + 1;
+                low = std::cmp::min(peer_data.meta.truncated_idx + 1, high);
             }
         }
 
@@ -1341,8 +1341,8 @@ impl Display for PeerTag {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::HashMap, fs::OpenOptions, io::BufReader, os::unix::prelude::FileExt,
-        time::Duration,
+        assert_matches::assert_matches, collections::HashMap, fs::OpenOptions, io::BufReader,
+        os::unix::prelude::FileExt, time::Duration,
     };
 
     use engine_traits::Error as TraitError;
@@ -1616,7 +1616,7 @@ mod tests {
             max_size += entry.compute_size();
             assert_eq!(
                 engine
-                    .fetch_raft_entries_to_ext(1, 1, 11, Some(max_size as usize), &mut buf, false)
+                    .fetch_raft_entries_to_ext(1, 1, 11, Some(max_size as usize), false, &mut buf)
                     .unwrap(),
                 i + 1
             );
@@ -1627,6 +1627,25 @@ mod tests {
         buf.clear();
         assert_eq!(engine.fetch_raft_entries_to(1, 1, 1, &mut buf).unwrap(), 0);
         assert!(buf.is_empty());
+
+        // Test fetch truncated logs.
+        let truncated_idx = 5;
+        buf.clear();
+        let mut wb = WriteBatch::new();
+        wb.truncate_raft_log(1, 2, truncated_idx);
+        engine.write(wb).unwrap();
+        assert_matches!(
+            engine.fetch_raft_entries_to(1, 1, 11, &mut buf),
+            Err(TraitError::EntriesCompacted),
+        );
+        engine
+            .fetch_raft_entries_to_ext(1, 1, truncated_idx, None, true, &mut buf)
+            .unwrap();
+        assert!(buf.is_empty());
+        engine
+            .fetch_raft_entries_to_ext(1, 1, 11, None, true, &mut buf)
+            .unwrap();
+        assert_eq!(buf, peer1_entries[truncated_idx as usize..]);
 
         // Test `get_last_state_with_prefix`
         assert_eq!(

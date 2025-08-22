@@ -324,7 +324,7 @@ impl RecoverHandler {
         let peer_id = self.get_peer_id(meta.id);
         // Tolerate Raft log truncated. As the rfengine are updating at the same time.
         self.rf_engine
-            .fetch_raft_entries_to_ext(peer_id, low_idx, high_idx, None, &mut entries, true)
+            .fetch_raft_entries_to_ext(peer_id, low_idx, high_idx, None, true, &mut entries)
             .map_err(|e| {
                 let stats = self.rf_engine.get_peer_stats(peer_id);
                 let truncated_state = load_raft_truncated_state(&self.rf_engine, peer_id);
@@ -345,10 +345,7 @@ impl RecoverHandler {
             .map(|v| engine.get_master_key().decrypt_encryption_key(&v).unwrap());
         let mut decryption_buf = vec![];
 
-        let peer_tag = PeerTag::new(
-            tag.engine_id,
-            RegionIdVer::new(tag.id_ver.id, tag.id_ver.ver),
-        );
+        let peer_tag = PeerTag::from(tag);
         for e in &entries {
             if e.data.is_empty() || e.entry_type != eraftpb::EntryType::EntryNormal {
                 continue;

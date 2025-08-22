@@ -926,7 +926,7 @@ impl ReplicationWorker {
         let kv = self.merged_engine.kv.clone();
         let recover_handler = self.merged_engine.recover_handler.clone();
         let http_client = self.http_client.clone();
-        tokio::spawn(async move {
+        tokio::spawn(tikv_util::init_task_local(async move {
             let res = task_service.start().await;
             if res.is_err() {
                 cb(res);
@@ -973,7 +973,7 @@ impl ReplicationWorker {
                 task_service,
                 cb,
             });
-        });
+        }));
     }
 
     fn handle_load_keyspace_shards(

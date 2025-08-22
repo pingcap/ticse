@@ -303,37 +303,18 @@ impl Engine {
         metas: HashMap<u64, ShardMeta>,
         recoverer: impl RecoverHandler + 'static,
     ) -> Result<()> {
-        let mut parents = HashSet::default();
-        for meta in metas.values() {
-            if let Some(parent) = &meta.parent {
-                let id_ver = IdVer::new(parent.id, parent.ver);
-                if !parents.contains(&id_ver) {
-                    info!("prepare parent of {}", meta.tag());
-                    tikv_util::set_current_region(id_ver.id);
-                    self.prepare_change_set(
-                        meta.to_change_set(),
-                        false,
-                        FilePrepareType::from_shard_meta(meta),
-                        None,
-                        None,
-                        None,
-                    )?;
-                    recoverer.prepare_for_recover(self, meta)?;
-                    parents.insert(id_ver);
-                }
-            }
-        }
         let concurrency = usize::from_str(&env::var("RECOVERY_CONCURRENCY").unwrap_or_default())
             .unwrap_or_else(|_| std::cmp::min(num_cpus::get() * 8, 64));
         info!("prepare concurrency {}", concurrency);
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(concurrency);
-        let runtime = self.fs.get_runtime().handle();
+        let runtime = self.fs.get_runtime();
         let mut msg_count = 0;
-        for (_, meta) in metas {
+
+        let mut prepare_meta = |meta: ShardMeta| -> Result<()> {
             let engine = self.clone();
             let recoverer = recoverer.clone();
             let result_tx = result_tx.clone();
-            let prepare = move || -> Result<()> {
+            let prepare_inner = move || -> Result<()> {
                 tikv_util::set_current_region(meta.id);
                 engine.prepare_change_set(
                     meta.to_change_set(),
@@ -346,15 +327,29 @@ impl Engine {
                 recoverer.prepare_for_recover(&engine, &meta)?;
                 Ok(())
             };
-            runtime.spawn_blocking(move || {
-                let _ = result_tx.send(prepare());
-            });
 
+            runtime.spawn_blocking(move || {
+                let _ = result_tx.send(tikv_util::init_task_local_sync(prepare_inner));
+            });
             if msg_count < concurrency {
                 msg_count += 1;
             } else {
                 result_rx.recv().unwrap()?;
             }
+            Ok(())
+        };
+
+        let mut parents = HashSet::default();
+        for (_, meta) in metas {
+            if let Some(parent) = &meta.parent {
+                let id_ver = IdVer::new(parent.id, parent.ver);
+                if !parents.contains(&id_ver) {
+                    prepare_meta(parent.as_ref().clone())?;
+                    parents.insert(id_ver);
+                }
+            }
+
+            prepare_meta(meta)?;
         }
         for _ in 0..msg_count {
             result_rx.recv().unwrap()?;

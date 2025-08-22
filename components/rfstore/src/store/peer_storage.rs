@@ -149,8 +149,8 @@ impl raft::Storage for PeerStorage {
             low,
             high,
             max_size.into().map(|x| x as usize),
-            &mut ents,
             false,
+            &mut ents,
         )?;
         Ok(ents)
     }
