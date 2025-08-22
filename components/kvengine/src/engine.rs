@@ -304,27 +304,41 @@ impl Engine {
         recoverer: impl RecoverHandler + 'static,
     ) -> Result<()> {
         let concurrency = usize::from_str(&env::var("RECOVERY_CONCURRENCY").unwrap_or_default())
-            .unwrap_or_else(|_| std::cmp::min(num_cpus::get() * 8, 64));
+            .unwrap_or_else(|_| std::cmp::min(num_cpus::get() * 4, 64));
         info!("prepare concurrency {}", concurrency);
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(concurrency);
         let runtime = self.fs.get_runtime();
         let mut msg_count = 0;
 
-        let mut prepare_meta = |meta: ShardMeta| -> Result<()> {
+        let mut prepare_meta = |mut meta: ShardMeta| -> Result<()> {
             let engine = self.clone();
             let recoverer = recoverer.clone();
             let result_tx = result_tx.clone();
             let prepare_inner = move || -> Result<()> {
                 tikv_util::set_current_region(meta.id);
-                engine.prepare_change_set(
-                    meta.to_change_set(),
-                    false,
-                    FilePrepareType::from_shard_meta(&meta),
-                    None,
-                    None,
-                    None,
-                )?;
-                recoverer.prepare_for_recover(&engine, &meta)?;
+                let mut previous_seq = 0;
+                // Limit times to avoid keep looping when the shard meta change too fast.
+                for idx in 0..3 {
+                    if idx == 0 || previous_seq < meta.seq {
+                        engine.prepare_change_set(
+                            meta.to_change_set(),
+                            false,
+                            FilePrepareType::from_shard_meta(&meta),
+                            None,
+                            None,
+                            None,
+                        )?;
+                    }
+                    match recoverer.prepare_for_recover(&engine, &meta) {
+                        Ok(()) => break,
+                        Err(Error::ShardMetaChanged(new_meta)) => {
+                            previous_seq = meta.seq;
+                            // new_meta.parent is not handled for simplicity.
+                            meta = new_meta;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
                 Ok(())
             };
 

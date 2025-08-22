@@ -225,7 +225,7 @@ impl RecoverHandler {
         let mut entries = Vec::with_capacity((high_idx.saturating_sub(low_idx)) as usize);
         let peer_id = self.get_peer_id(shard.id);
         self.rf_engine
-            .fetch_raft_entries_to(peer_id, low_idx, high_idx, &mut entries)
+            .fetch_raft_entries_to(peer_id, low_idx, high_idx, None, &mut entries)
             .map_err(|e| {
                 let stats = self.rf_engine.get_peer_stats(peer_id);
                 let truncated_state = load_raft_truncated_state(&self.rf_engine, peer_id);
@@ -306,11 +306,32 @@ impl RecoverHandler {
         Ok(())
     }
 
-    pub fn prepare_for_recover_impl(
-        &self,
-        engine: &Engine,
-        meta: &ShardMeta,
-    ) -> kvengine::Result<()> {
+    fn prepare_for_recover_impl(&self, engine: &Engine, meta: &ShardMeta) -> kvengine::Result<()> {
+        match self.prepare_for_recover_inner(engine, meta) {
+            Ok(()) => Ok(()),
+            Err(
+                e @ kvengine::Error::ErrFetchRaftEntries(engine_traits::Error::EntriesCompacted),
+            ) => {
+                let peer_id = self.get_peer_id(meta.id);
+                let Some(new_meta) =
+                    crate::store::load_engine_meta(&self.rf_engine, self.store_id, peer_id)
+                else {
+                    return Ok(());
+                };
+                debug_assert_eq!(new_meta.id, meta.id);
+                if new_meta.data_sequence > meta.data_sequence {
+                    info!("{} prepare_for_recover: shard meta changed", meta.tag();
+                        "old" => %meta, "new" => %new_meta);
+                    Err(kvengine::Error::ShardMetaChanged(new_meta))
+                } else {
+                    Err(e)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn prepare_for_recover_inner(&self, engine: &Engine, meta: &ShardMeta) -> kvengine::Result<()> {
         let tag = meta.tag();
         let applied_index = meta.data_sequence;
         let (_, preprocessed_index) = self.load_region_meta(meta.id, meta.ver);
@@ -322,13 +343,12 @@ impl RecoverHandler {
         );
         let mut entries = Vec::with_capacity((high_idx.saturating_sub(low_idx)) as usize);
         let peer_id = self.get_peer_id(meta.id);
-        // Tolerate Raft log truncated. As the rfengine are updating at the same time.
         self.rf_engine
-            .fetch_raft_entries_to_ext(peer_id, low_idx, high_idx, None, true, &mut entries)
+            .fetch_raft_entries_to(peer_id, low_idx, high_idx, None, &mut entries)
             .map_err(|e| {
                 let stats = self.rf_engine.get_peer_stats(peer_id);
                 let truncated_state = load_raft_truncated_state(&self.rf_engine, peer_id);
-                let err_msg = format!(
+                info!(
                     "{} prepare_for_recover: entries unavailable err: {:?}, stats {:?}, truncated_state: {:?}, low: {}, high {}",
                     tag,
                     e,
@@ -337,7 +357,7 @@ impl RecoverHandler {
                     low_idx,
                     high_idx
                 );
-                kvengine::Error::ErrOpen(err_msg)
+                kvengine::Error::ErrFetchRaftEntries(e)
             })?;
 
         let encryption_key = meta

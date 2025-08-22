@@ -927,6 +927,8 @@ impl ReplicationWorker {
         let recover_handler = self.merged_engine.recover_handler.clone();
         let http_client = self.http_client.clone();
         tokio::spawn(tikv_util::init_task_local(async move {
+            let start_time = Instant::now_coarse();
+            // Start service.
             let res = task_service.start().await;
             if res.is_err() {
                 cb(res);
@@ -939,6 +941,8 @@ impl ReplicationWorker {
                 return;
             }
 
+            // Load shard metas.
+            let load_metas_time = Instant::now_coarse();
             let (metas_cb, fut) = tikv_util::future::paired_future_callback();
             scheduler.schedule(CdcMsg::LoadKeyspaceShardMetas {
                 keyspace_id,
@@ -959,19 +963,34 @@ impl ReplicationWorker {
                 }
             };
 
-            // Prepare for load shards.
+            // Prepare shards.
             // Note that the rfengine will update at the same time. So during load shards,
             // we will prepare again.
+            let prepare_time = Instant::now_coarse();
             if let Err(e) = kv.prepare_shards(metas, recover_handler) {
                 let msg = format!("prepare keyspace metas failed: {:?}", e);
                 cb(Err(Error::OtherError(msg)));
                 return;
             }
 
+            // Load shards.
+            let load_shards_time = Instant::now_coarse();
+            let cb_with_log = move |res: Result<()>| {
+                let end_time = Instant::now_coarse();
+                info!("{} add_keyspace: {:?}", keyspace_id, &res;
+                    "takes" => ?end_time.saturating_duration_since(start_time),
+                    "start_svc" => ?load_metas_time.saturating_duration_since(start_time),
+                    "load_metas" => ?prepare_time.saturating_duration_since(load_metas_time),
+                    "prepare" => ?load_shards_time.saturating_duration_since(prepare_time),
+                    "load_shards" => ?end_time.saturating_duration_since(load_shards_time),
+                );
+
+                cb(res);
+            };
             scheduler.schedule(CdcMsg::LoadKeyspaceShards {
                 keyspace_id,
                 task_service,
-                cb,
+                cb: Box::new(cb_with_log),
             });
         }));
     }

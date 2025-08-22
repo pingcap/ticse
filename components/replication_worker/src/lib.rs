@@ -158,7 +158,7 @@ pub enum CdcMsg {
     },
     LoadKeyspaceShardMetas {
         keyspace_id: u32,
-        cb: Box<dyn FnOnce(Result<StdHashMap<u64 /* keyspace_id */, ShardMeta>>) + Send>,
+        cb: Box<dyn FnOnce(Result<StdHashMap<u64 /* region_id */, ShardMeta>>) + Send>,
     },
     NewTask {
         keyspace_id: u32,
