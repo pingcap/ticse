@@ -1,9 +1,8 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::HashSet,
     ops::Deref,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
 };
 
 use bytes::Buf;
@@ -53,6 +52,9 @@ pub enum EncryptionKeyError {
 
     #[error("Data key {0} missing in keyspace {1}")]
     DataKeyMissing(u32, u32),
+
+    #[error("No data key found for shard {0}")]
+    NoDataKeyForShard(u64),
 
     #[error("Unsupported KMS vendor: {0}")]
     UnsupportedVendor(String),
@@ -369,18 +371,18 @@ impl MasterKeyConfig {
                 let encrypted_key =
                     cloud::EncryptedKey::new(base64::decode(&self.cipher_text).unwrap()).unwrap();
                 let master_key_plain_text = aws_kms.decrypt_data_key(&encrypted_key).await?;
-                return Ok(MasterKey::new(&master_key_plain_text));
+                Ok(MasterKey::new(&master_key_plain_text))
             }
             Ok(KmsVendor::Aliyun) => {
                 let master_key_plain_text = aliyun::decrypt_master_key(&self.cipher_text)
                     .await
                     .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
-                return Ok(MasterKey::new(&master_key_plain_text));
+                Ok(MasterKey::new(&master_key_plain_text))
             }
             Ok(KmsVendor::Test) => {
                 let mut master_key = self.key_id.as_bytes().to_vec();
                 master_key.resize(32, 11);
-                return Ok(MasterKey::new(&master_key));
+                Ok(MasterKey::new(&master_key))
             }
             _ => {
                 // use a fixed master key for test.
@@ -476,41 +478,10 @@ impl MasterKeyCore {
 use std::hash::{Hash, Hasher};
 
 use protobuf::Message;
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct MasterKeyRef {
-    keyspace_id: u32,
-    master_key_ciphertext: Vec<u8>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct EncryptionKeyRef {
     keyspace_id: u32,
     data_key_id: u32,
-}
-
-const CACHE_SHRINK_SIZE: usize = 64;
-/// A singleton that manages encryption keys across all keyspaces.
-///
-/// This central manager handles caching and lookup of encryption metadata,
-/// data keys, and master keys associated with each keyspace.
-pub struct EncryptionKeyManager {
-    runtime: Arc<tokio::runtime::Runtime>,
-
-    // keyspace_id -> encryption meta
-    encryption_metas: DashMap<u32, Arc<EncryptionMeta>>,
-
-    // shard_id -> (keyspace_id, data_key_id)
-    shard_current_key_cache: DashMap<u64, EncryptionKeyRef>,
-
-    // (keyspace_id, data_key_id) -> data_key
-    encryption_key_cache: DashMap<EncryptionKeyRef, EncryptionKey>,
-
-    // (keyspace_id, ciphertext) -> decrypted master_key
-    master_key_cache: DashMap<MasterKeyRef, Arc<Mutex<Option<Arc<MasterKey>>>>>,
-
-    // keyspace_id -> regions within the keyspace (used to trigger GC)
-    keyspace_region_refs: DashMap<u32, Mutex<HashSet<u64>>>,
 }
 
 /// Extracts the current data key from serialized `EncryptionMeta` bytes.
@@ -524,6 +495,18 @@ pub fn current_data_key_from_encryption_meta_bytes(
 ) -> Result<EncryptionKey> {
     let key = m.register_encryption_meta_if_needed(encryption_meta_bytes);
     key.map(|k| k.with_key_manager(m))
+}
+
+/// A singleton that manages encryption keys across all keyspaces.
+pub struct EncryptionKeyManager {
+    // Tokio runtime for handling KMS operations (master key decryption).
+    runtime: Arc<tokio::runtime::Runtime>,
+
+    // shard_id -> (keyspace_id, data_key_id)
+    shard_to_current_key: DashMap<u64, EncryptionKeyRef>,
+
+    // keyspace_id -> keyspace encryption entry
+    keyspace_to_encryption_entry: DashMap<u32, Arc<KeyspaceEncryptionEntry>>,
 }
 
 impl Default for EncryptionKeyManager {
@@ -545,11 +528,8 @@ impl EncryptionKeyManager {
 
         Self {
             runtime,
-            master_key_cache: DashMap::new(),
-            encryption_metas: DashMap::new(),
-            encryption_key_cache: DashMap::new(),
-            shard_current_key_cache: DashMap::new(),
-            keyspace_region_refs: DashMap::new(),
+            shard_to_current_key: DashMap::new(),
+            keyspace_to_encryption_entry: DashMap::new(),
         }
     }
 
@@ -559,29 +539,27 @@ impl EncryptionKeyManager {
         &self,
         encryption_meta_bytes: &[u8],
     ) -> Result<EncryptionKey> {
-        let mut m = kvenginepb::EncryptionMeta::default();
-        m.merge_from_bytes(encryption_meta_bytes).unwrap();
-        let data_key = self.get_data_key_from_meta(m.get_current().data_key_id, &m)?;
-        // Update the per-keyspace encryption meta if necessary.
-        let entry = self.encryption_metas.entry(m.keyspace_id);
-        match entry {
-            dashmap::mapref::entry::Entry::Occupied(mut occ) => {
-                let existing = occ.get();
-                let existing_file_id = existing.current.as_ref().map(|e| e.file_id).unwrap_or(0);
-                let new_file_id = m.current.as_ref().map(|e| e.file_id).unwrap_or(0);
-                if new_file_id > existing_file_id {
-                    occ.insert(Arc::new(m.clone()));
-                }
-            }
-            dashmap::mapref::entry::Entry::Vacant(vac) => {
-                vac.insert(Arc::new(m.clone()));
-            }
-        }
+        let mut incoming = kvenginepb::EncryptionMeta::default();
+        incoming.merge_from_bytes(encryption_meta_bytes).unwrap();
+
+        let entry = self
+            .keyspace_to_encryption_entry
+            .entry(incoming.keyspace_id)
+            .or_insert_with(|| {
+                Arc::new(KeyspaceEncryptionEntry::new(
+                    &incoming,
+                    self.runtime.clone(),
+                ))
+            })
+            .clone();
+        entry.update_meta_if_newer(&incoming);
+
+        let data_key = entry.get_data_key(incoming.get_current().data_key_id)?;
         Ok(data_key)
     }
 
-    /// Registers the current encryption key used by a region (shard).
-    pub fn register_current_key_for_region(&self, region_id: u64, k: EncryptionKey) {
+    /// Registers the current encryption key used by a shard (region).
+    pub fn register_current_key_for_shard(&self, shard_id: u64, k: EncryptionKey) {
         if k.get_type() == KEY_TYPE_AES_256_CTR_LEGACY {
             // We don't expect the EncryptionKeyManager to deal with
             // legacy keys.
@@ -593,55 +571,27 @@ impl EncryptionKeyManager {
             keyspace_id,
             data_key_id: k.get_key_id(),
         };
-        self.shard_current_key_cache.insert(region_id, key_ref);
-
-        let lock = self
-            .keyspace_region_refs
-            .entry(keyspace_id)
-            .or_insert_with(|| Mutex::new(HashSet::new()));
-        let mut guard = lock.lock().unwrap();
-        guard.insert(region_id);
+        self.shard_to_current_key.insert(shard_id, key_ref);
     }
 
-    /// Returns the current encryption key for the given region, if available.
+    /// Returns the current encryption key for the given shard, if available.
     ///
     /// Might be used by TiFlash FFI.
-    pub fn current_key_by_region(&self, region_id: u64) -> Option<EncryptionKey> {
-        let key_ref = self.shard_current_key_cache.get(&region_id)?;
-        self.encryption_key_cache.get(&*key_ref).map(|k| k.clone())
+    pub fn current_key_by_shard(&self, shard_id: u64) -> Result<EncryptionKey> {
+        let key_ref = self
+            .shard_to_current_key
+            .get(&shard_id)
+            .ok_or_else(|| EncryptionKeyError::NoDataKeyForShard(shard_id))?;
+        let entry = self
+            .keyspace_to_encryption_entry
+            .get(&key_ref.keyspace_id)
+            .unwrap();
+        entry.get_data_key(key_ref.data_key_id)
     }
 
-    /// Deregisters the encryption key associated with a region.
-    ///
-    /// If the region is the last one using its keyspace, the keyspace is
-    /// eligible for garbage collection, and its associated metadata and keys
-    /// are evicted.
-    pub fn deregister_current_key_for_region(&self, region_id: u64) {
-        if let Some((_, key_ref)) = self.shard_current_key_cache.remove(&region_id) {
-            self.encryption_key_cache.remove(&key_ref);
-            if let Some(lock) = self.keyspace_region_refs.get(&key_ref.keyspace_id) {
-                let mut guard = lock.lock().unwrap();
-                guard.remove(&region_id);
-                if guard.is_empty() {
-                    self.gc_keyspace(key_ref.keyspace_id);
-                }
-            }
-        }
-    }
-
-    fn gc_keyspace(&self, keyspace_id: u32) {
-        self.encryption_metas.remove(&keyspace_id);
-        self.encryption_key_cache
-            .retain(|k, _| k.keyspace_id != keyspace_id);
-        self.master_key_cache
-            .retain(|k, _| k.keyspace_id != keyspace_id);
-        if self.encryption_key_cache.len() < CACHE_SHRINK_SIZE
-            && self.encryption_key_cache.capacity() > CACHE_SHRINK_SIZE
-        {
-            self.encryption_key_cache.shrink_to_fit();
-            self.encryption_metas.shrink_to_fit();
-            self.master_key_cache.shrink_to_fit();
-        }
+    /// Deregisters the encryption key associated with a shard.
+    pub fn deregister_current_key_for_shard(&self, shard_id: u64) {
+        self.shard_to_current_key.remove(&shard_id);
     }
 
     /// Retrieves the data key for a given keyspace and encryption header.
@@ -659,52 +609,69 @@ impl EncryptionKeyManager {
             }
             ENCRYPTION_DATA_FORMAT => {
                 let data_key_id = encryption_header & 0x00FF_FFFF;
-                self.get_data_key_for_keyspace(keyspace_id, data_key_id)
+                let entry = self.keyspace_to_encryption_entry.get(&keyspace_id).unwrap();
+                entry.get_data_key(data_key_id)
             }
             _ => unreachable!(),
         }
     }
+}
 
-    /// Retrieves the data key by keyspace ID and data key ID.
-    ///
-    /// Requires that the corresponding `EncryptionMeta` is already loaded.
-    fn get_data_key_for_keyspace(
-        &self,
-        keyspace_id: u32,
-        data_key_id: u32,
-    ) -> Result<EncryptionKey> {
-        let m = self.encryption_metas.get(&keyspace_id).unwrap();
-        let m = m.value();
-        self.get_data_key_from_meta(data_key_id, m)
+/// Holds all encryption-related info for a single keyspace.
+///
+/// It handles the caching and lookup of encryption metadata, data keys,
+/// and master keys.
+struct KeyspaceEncryptionEntry {
+    // Tokio runtime for handling KMS operations (master key decryption).
+    runtime: Arc<tokio::runtime::Runtime>,
+
+    // meta is read-often, updated on rotation
+    meta: RwLock<Arc<EncryptionMeta>>,
+
+    // data_key_id -> key (fast reads)
+    data_key_cache: DashMap<u32, EncryptionKey>,
+
+    // ciphertext -> decrypted master key
+    master_key_cache: DashMap<Vec<u8>, Arc<std::sync::Mutex<Option<Arc<MasterKey>>>>>,
+}
+
+impl KeyspaceEncryptionEntry {
+    pub fn new(encryption_meta: &EncryptionMeta, rt: Arc<tokio::runtime::Runtime>) -> Self {
+        Self {
+            meta: RwLock::new(Arc::new(encryption_meta.clone())),
+            data_key_cache: DashMap::new(),
+            master_key_cache: DashMap::new(),
+            runtime: rt,
+        }
+    }
+
+    pub fn update_meta_if_newer(&self, incoming: &kvenginepb::EncryptionMeta) {
+        let mut g = self.meta.write().unwrap();
+        let old_file_id = g.current.as_ref().map(|e| e.file_id).unwrap_or(0);
+        let new_file_id = incoming.current.as_ref().map(|e| e.file_id).unwrap_or(0);
+        if new_file_id > old_file_id {
+            *g = Arc::new(incoming.clone());
+        }
     }
 
     /// Retrieves or decrypts the data key from metadata and caches it.
-    fn get_data_key_from_meta(
-        &self,
-        data_key_id: u32,
-        m: &EncryptionMeta,
-    ) -> Result<EncryptionKey> {
-        let keyspace_id = m.keyspace_id;
-        // Look up encryption_key_cache
-        let cache_key = EncryptionKeyRef {
-            keyspace_id,
-            data_key_id,
-        };
-        if let Some(key) = self.encryption_key_cache.get(&cache_key) {
+    fn get_data_key(&self, data_key_id: u32) -> Result<EncryptionKey> {
+        if let Some(key) = self.data_key_cache.get(&data_key_id) {
             return Ok(key.value().clone());
         }
 
+        let m = self.meta.read().unwrap();
         let data_key = m
             .data_keys
             .get(&data_key_id)
-            .ok_or_else(|| EncryptionKeyError::DataKeyMissing(data_key_id, keyspace_id))?;
+            .ok_or_else(|| EncryptionKeyError::DataKeyMissing(data_key_id, m.keyspace_id))?;
 
-        let master_key = self.decrypt_master_key(m)?;
+        let master_key = self.decrypt_master_key(&m)?;
         master_key
             .decrypt_encryption_key(&data_key.ciphertext)
             .map(|key| {
                 let key = key.with_keyspace_id(m.keyspace_id);
-                self.encryption_key_cache.insert(cache_key, key.clone());
+                self.data_key_cache.insert(data_key_id, key.clone());
                 key
             })
     }
@@ -715,16 +682,13 @@ impl EncryptionKeyManager {
     /// Otherwise, it is decrypted via KMS and stored for future reuse.
     pub fn decrypt_master_key(&self, m: &EncryptionMeta) -> Result<Arc<MasterKey>> {
         let master_key = m.master_key.clone().unwrap();
-        let cache_key = MasterKeyRef {
-            keyspace_id: m.keyspace_id,
-            master_key_ciphertext: master_key.ciphertext.clone(),
-        };
+        let ciphertext = master_key.ciphertext.clone();
 
         // Insert a shared mutex-protected slot for this master key if it
         // doesn't exist. The mutex is for avoiding duplicate calls to KMS.
         let entry = self
             .master_key_cache
-            .entry(cache_key)
+            .entry(ciphertext)
             .or_insert_with(|| Arc::new(Mutex::new(None)))
             .clone();
 
@@ -886,17 +850,20 @@ mod tests {
         let data_key1 = k
             .switch_if_header_mismatch(data_key1.encryption_header())
             .unwrap();
-        assert!(mgr.current_key_by_region(5).is_none());
-        mgr.register_current_key_for_region(5, data_key1.clone());
-        assert!(mgr.current_key_by_region(5).is_some());
+        assert!(matches!(
+            mgr.current_key_by_shard(5),
+            Err(EncryptionKeyError::NoDataKeyForShard(_))
+        ));
+        mgr.register_current_key_for_shard(5, data_key1.clone());
+        mgr.current_key_by_shard(5).unwrap();
         assert_eq!(
-            mgr.current_key_by_region(5).unwrap().core.plain_text,
+            mgr.current_key_by_shard(5).unwrap().core.plain_text,
             data_key1.core.plain_text
         );
-        mgr.deregister_current_key_for_region(5);
-        assert!(mgr.current_key_by_region(5).is_none());
-
-        // Verified that the meta for the keyspace has been GCed.
-        assert!(!mgr.encryption_metas.contains_key(&keyspace_id));
+        mgr.deregister_current_key_for_shard(5);
+        assert!(matches!(
+            mgr.current_key_by_shard(5),
+            Err(EncryptionKeyError::NoDataKeyForShard(_))
+        ));
     }
 }

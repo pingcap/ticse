@@ -10,7 +10,6 @@ aws = { workspace = true }
 base64 = "0.13"
 bytes = "1.0"
 cloud = { workspace = true }
-strum = { version = "0.25", features = ["derive"] }
 dashmap = "5"
 derive_more = "0.99.3"
 fxhash = "0.2.1"
@@ -29,5 +28,6 @@ slog = { version = "2.3", features = [
     "release_max_level_debug",
 ] }
 slog-global = { version = "0.1", git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9" }
+strum = { version = "0.25", features = ["derive"] }
 thiserror = "1.0"
 tokio = { version = "1.5", features = ["full"] }
