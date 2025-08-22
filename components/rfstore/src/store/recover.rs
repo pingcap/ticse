@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, iter::FromIterator, sync::Arc, thread};
+use std::{collections::HashMap, iter::FromIterator, sync::Arc};
 
 use api_version::ApiV2;
 use bytes::Buf;
