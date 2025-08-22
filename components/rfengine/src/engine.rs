@@ -683,7 +683,18 @@ impl RfEngineCore {
         peer_id: u64,
         low: u64,
         high: u64,
+        buf: &mut Vec<Entry>,
+    ) -> engine_traits::Result<usize> /* entry count */ {
+        self.fetch_raft_entries_to_ext(peer_id, low, high, None, false, buf)
+    }
+
+    pub fn fetch_raft_entries_to_ext(
+        &self,
+        peer_id: u64,
+        mut low: u64,
+        high: u64,
         max_size: Option<usize>, // size limit of fetched entries
+        skip_truncated: bool,
         buf: &mut Vec<Entry>,
     ) -> engine_traits::Result<usize> /* entry count */ {
         if high <= low {
@@ -696,7 +707,11 @@ impl RfEngineCore {
             .ok_or(engine_traits::Error::EntriesCompacted)?;
         let peer_data = peer_data.read().unwrap();
         if low <= peer_data.meta.truncated_idx {
-            return Err(engine_traits::Error::EntriesCompacted);
+            if !skip_truncated {
+                return Err(engine_traits::Error::EntriesCompacted);
+            } else {
+                low = std::cmp::min(peer_data.meta.truncated_idx + 1, high);
+            }
         }
 
         let timer = Instant::now_coarse();
@@ -1325,8 +1340,8 @@ impl Display for PeerTag {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::HashMap, fs::OpenOptions, io::BufReader, os::unix::prelude::FileExt,
-        time::Duration,
+        assert_matches::assert_matches, collections::HashMap, fs::OpenOptions, io::BufReader,
+        os::unix::prelude::FileExt, time::Duration,
     };
 
     use engine_traits::Error as TraitError;
@@ -1568,7 +1583,7 @@ mod tests {
                 for high in low + 1..=11 {
                     assert_eq!(
                         engine
-                            .fetch_raft_entries_to(peer_id, low, high, None, &mut buf)
+                            .fetch_raft_entries_to(peer_id, low, high, &mut buf)
                             .unwrap(),
                         (high - low) as usize
                     );
@@ -1584,17 +1599,15 @@ mod tests {
         let peer1_entries = &data_map.get(&1).unwrap().0;
         for i in 1..=10 {
             assert_eq!(
-                engine
-                    .fetch_raft_entries_to(1, i, i + 1, None, &mut buf)
-                    .unwrap(),
+                engine.fetch_raft_entries_to(1, i, i + 1, &mut buf).unwrap(),
                 1
             );
             assert_eq!(buf, peer1_entries[..i as usize]);
         }
-        assert!(matches!(
-            engine.fetch_raft_entries_to(1, 11, 12, None, &mut buf),
+        assert_matches!(
+            engine.fetch_raft_entries_to(1, 11, 12, &mut buf),
             Err(TraitError::EntriesUnavailable),
-        ));
+        );
         // Test `fetch_entries_to` limits size.
         let mut max_size = 0;
         for (i, entry) in peer1_entries.iter().enumerate() {
@@ -1602,7 +1615,7 @@ mod tests {
             max_size += entry.compute_size();
             assert_eq!(
                 engine
-                    .fetch_raft_entries_to(1, 1, 11, Some(max_size as usize), &mut buf)
+                    .fetch_raft_entries_to_ext(1, 1, 11, Some(max_size as usize), false, &mut buf)
                     .unwrap(),
                 i + 1
             );
@@ -1611,13 +1624,27 @@ mod tests {
 
         // Test fetch empty logs.
         buf.clear();
-        assert_eq!(
-            engine
-                .fetch_raft_entries_to(1, 1, 1, None, &mut buf)
-                .unwrap(),
-            0
-        );
+        assert_eq!(engine.fetch_raft_entries_to(1, 1, 1, &mut buf).unwrap(), 0);
         assert!(buf.is_empty());
+
+        // Test fetch truncated logs.
+        let truncated_idx = 5;
+        let mut wb = WriteBatch::new();
+        wb.truncate_raft_log(1, 2, truncated_idx);
+        engine.write(wb).unwrap();
+        buf.clear();
+        assert_matches!(
+            engine.fetch_raft_entries_to(1, 1, 11, &mut buf),
+            Err(TraitError::EntriesCompacted),
+        );
+        engine
+            .fetch_raft_entries_to_ext(1, 1, truncated_idx, None, true, &mut buf)
+            .unwrap();
+        assert!(buf.is_empty());
+        engine
+            .fetch_raft_entries_to_ext(1, 1, 11, None, true, &mut buf)
+            .unwrap();
+        assert_eq!(buf, peer1_entries[truncated_idx as usize..]);
 
         // Test `get_last_state_with_prefix`
         assert_eq!(
