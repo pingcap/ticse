@@ -551,24 +551,12 @@ fn test_native_br_service_x(#[case] override_pack: bool, #[case] copy_to_another
     let br_cli =
         NativeBrSvcClient::new(cluster_id, cluster.tikv_worker_endpoints(), security_mgr).unwrap();
 
+    let target_datetime = datetime0 + chrono::Duration::seconds(1);
     let backup_x = TryWaiter::timeout(10)
         .interval(1)
         .try_wait_result(|| {
-            let mut backups = block_on(
-                br_cli.list_backups_x(
-                    // add 1s to fetch the backup after written.
-                    (datetime0 + chrono::Duration::seconds(1))
-                        .format("%Y%m%d/%H%M%S")
-                        .to_string(),
-                    true,
-                    1000,
-                ),
-            )
-            .unwrap();
-            backups
-                .data
-                .pop()
-                .ok_or(Err::<Backup, String>("no backup found".to_string()))
+            let backup = runtime.block_on(br_cli.get_backup_for_pitr(target_datetime));
+            backup
         })
         .unwrap();
     info!("backup v1x: {:?}", backup_x);

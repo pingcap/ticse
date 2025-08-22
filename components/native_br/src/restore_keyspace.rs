@@ -211,8 +211,13 @@ pub async fn load_norm_backup_meta(
                 backup_name.to_owned(),
                 err
             );
-            let backup_file =
-                get_incremental_backup_with_name(s3fs.get_prefix(), backup_name.to_owned());
+            let Some(backup_file) =
+                get_incremental_backup_with_name(s3fs.get_prefix(), backup_name.to_owned())
+            else {
+                // The key cannot be parsed as an periodical backup. Skip it.
+                return Err(Error::DfsError(dfs::Error::NoSuchKey(err)));
+            };
+
             let backup_date = backup_file.created_at().date_naive();
             let archive_reader = ArchiveReader::new_async(s3fs.clone(), &backup_date).await?;
             let backup_meta = archive_reader
