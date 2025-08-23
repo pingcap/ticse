@@ -18,7 +18,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{atomic::AtomicU64, Arc, Once},
+    sync::{Arc, Once},
     thread, u64,
 };
 
@@ -69,7 +69,6 @@ use tikv::{
         CPU_CORES_QUOTA_GAUGE, DEFAULT_CLUSTER_ID, GRPC_THREAD_PREFIX,
     },
     storage::{
-        mvcc::MvccConsistencyCheckObserver,
         txn::flow_controller::{FlowController, CLOUD_MIN_THROTTLE_SPEED},
         SCHED_WRITE_FLOW_GAUGE,
     },
@@ -772,26 +771,6 @@ impl TikvServer {
             importer.set_compression_type(cf_name, from_rocks_compression_type(*compression_type));
         }
         let importer = Arc::new(importer);
-
-        // `ConsistencyCheckObserver` must be registered before `Node::start`.
-        let safe_point = Arc::new(AtomicU64::new(0));
-        let observer = match self.config.coprocessor.consistency_check_method {
-            raftstore::coprocessor::ConsistencyCheckMethod::Mvcc => {
-                rfstore::coprocessor::BoxConsistencyCheckObserver::new(
-                    MvccConsistencyCheckObserver::new(safe_point),
-                )
-            }
-            raftstore::coprocessor::ConsistencyCheckMethod::Raw => {
-                rfstore::coprocessor::BoxConsistencyCheckObserver::new(
-                    rfstore::coprocessor::RawConsistencyCheckObserver::default(),
-                )
-            }
-        };
-        self.coprocessor_host
-            .as_mut()
-            .unwrap()
-            .registry
-            .register_consistency_check_observer(100, observer);
 
         node.start(
             self.raw_engines.clone(),

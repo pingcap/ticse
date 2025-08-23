@@ -134,10 +134,6 @@ impl<E: KvEngine> ConsistencyCheckObserver<E> for Mvcc<E> {
 
 impl<E: KvEngine> rfstore::coprocessor::Coprocessor for Mvcc<E> {}
 
-impl<E: KvEngine> rfstore::coprocessor::ConsistencyCheckObserver<E> for Mvcc<E> {
-    impl_consistency_check_observer!();
-}
-
 pub trait MvccInfoObserver {
     type Target;
 

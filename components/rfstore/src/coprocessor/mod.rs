@@ -18,37 +18,25 @@ use kvproto::{
 };
 use raft::{eraftpb, StateRole};
 
-pub mod config;
-mod consistency_check;
 pub mod dispatcher;
 mod metrics;
 pub mod region_info_accessor;
-mod split_check;
-pub mod split_observer;
 use kvproto::raft_serverpb::RaftMessage;
 use raftstore::store::SnapKey;
 pub use raftstore::{
-    coprocessor::{Error, Result},
+    coprocessor::{Config, ConsistencyCheckMethod, Error, Result},
     store::{Bucket, KeyEntry},
 };
 
 pub use self::{
-    config::{Config, ConsistencyCheckMethod},
-    consistency_check::{ConsistencyCheckObserver, Raw as RawConsistencyCheckObserver},
     dispatcher::{
-        BoxAdminObserver, BoxApplySnapshotObserver, BoxCmdObserver, BoxConsistencyCheckObserver,
-        BoxMessageObserver, BoxPdTaskObserver, BoxQueryObserver, BoxRegionChangeObserver,
-        BoxRoleObserver, BoxSplitCheckObserver, BoxUpdateSafeTsObserver, CoprocessorHost, Registry,
-        StoreHandle,
+        BoxAdminObserver, BoxApplySnapshotObserver, BoxCmdObserver, BoxMessageObserver,
+        BoxPdTaskObserver, BoxQueryObserver, BoxRegionChangeObserver, BoxRoleObserver,
+        BoxUpdateSafeTsObserver, CoprocessorHost, Registry, StoreHandle,
     },
     region_info_accessor::{
         Callback as RegionInfoCallback, RangeKey, RegionCollector, RegionInfo, RegionInfoAccessor,
         RegionInfoProvider, SeekRegionCallback,
-    },
-    split_check::{
-        get_region_approximate_keys, get_region_approximate_middle, get_region_approximate_size,
-        HalfCheckObserver, Host as SplitCheckerHost, KeysCheckObserver, SizeCheckObserver,
-        TableCheckObserver,
     },
 };
 
@@ -249,17 +237,6 @@ pub trait SplitChecker<E> {
 
     /// Get split policy.
     fn policy(&self) -> CheckPolicy;
-}
-
-pub trait SplitCheckObserver<E>: Coprocessor {
-    /// Add a checker for a split scan.
-    fn add_checker(
-        &self,
-        _: &mut ObserverContext<'_>,
-        _: &mut SplitCheckerHost<'_, E>,
-        _: &E,
-        policy: CheckPolicy,
-    );
 }
 
 /// Describes size information about all stores.

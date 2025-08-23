@@ -50,10 +50,7 @@ use time::Timespec;
 
 use super::{Config, *};
 use crate::{
-    coprocessor::{
-        split_observer::SplitObserver, BoxAdminObserver, CoprocessorHost, RegionChangeEvent,
-        RegionChangeReason,
-    },
+    coprocessor::{CoprocessorHost, RegionChangeEvent, RegionChangeReason},
     store::peer_worker::ApplyWorker,
     RaftRouter, RaftStoreRouter, Result,
 };
@@ -109,17 +106,12 @@ impl RaftBatchSystem {
         pd_client: Arc<dyn PdClient>,
         pd_worker: LazyWorker<PdTask>,
         mut store_meta: StoreMeta,
-        mut coprocessor_host: CoprocessorHost<kvengine::Engine>,
+        coprocessor_host: CoprocessorHost<kvengine::Engine>,
         importer: Arc<SstImporter>,
         concurrency_manager: ConcurrencyManager,
     ) -> Result<()> {
         assert!(self.workers.is_none());
         // TODO: we can get cluster meta regularly too later.
-
-        // TODO load coprocessors from configuration
-        coprocessor_host
-            .registry
-            .register_admin_observer(100, BoxAdminObserver::new(SplitObserver));
 
         let mut gc_worker = LazyWorker::new("gc-worker");
         let gc_runner = GcRunner::new(
