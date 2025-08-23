@@ -26,13 +26,14 @@ use kvengine::{
 };
 use kvenginepb::ChangeSet;
 use kvproto::{metapb, metapb::Peer, raft_cmdpb::AdminRequest, raft_serverpb::StoreIdent};
+use log_wrappers::Value as LogValue;
 use native_br::common::{
     collect_snapshot_meta_rlog_files, replay_wal_logs_from_backup, ReplayWalLogsContext,
 };
 use pd_client::PdClient;
 use protobuf::Message;
 use raft_proto::{eraftpb, eraftpb::Entry};
-use rfengine::{iterator::WalIterator, RaftLogOp, RfEngine, WriteBatch, TRUNCATE_ALL_INDEX};
+use rfengine::{iterator::WalIterator, RaftLogOp, RfEngine, WriteBatch, KV_ENGINE_META_KEY, TRUNCATE_ALL_INDEX};
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::{
     store::{
@@ -435,8 +436,8 @@ impl MergedEngine {
                     }
                     for entry in entry_buf.iter() {
                         info!(
-                            "{} recover from backup: insert log index {}",
-                            region_id, entry.index
+                            "{}:{} recover from backup: insert log index {}",
+                            store.store_id, region_id, entry.index
                         );
                         region_progress.upsert_entry(entry.index, entry.term as u32, || {
                             RaftLogOp::new(entry).into()
@@ -463,6 +464,18 @@ impl MergedEngine {
                 // merge states
                 let mut batch = rfengine::WriteBatch::new();
                 origin.iterate_peer_states(peer_id, false, |k, v| {
+                    let mut meta = kvenginepb::ChangeSet::default();
+                    let mut meta_diff = kvenginepb::ChangeSets::default();
+                    if k == KV_ENGINE_META_KEY {
+                        let _ = meta.merge_from_bytes(v);
+                    } else if k == rfengine::KV_ENGINE_META_DIFF_KEY {
+                        let _ = meta_diff.merge_from_bytes(v);
+                    }
+                    info!("{}:{} recover_from_backup", store.store_id, region_id;
+                        "k" => LogValue::key(k), "v" => LogValue::value(v),
+                        "meta" => ?meta, "meta_diff" => ?meta_diff,
+                        "peer_id" => peer_id,
+                    );
                     update_peer_state(&mut batch, k, v, merged_raft.get_engine_id(), region_id);
                     true
                 });
