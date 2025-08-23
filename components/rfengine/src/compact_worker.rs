@@ -894,10 +894,15 @@ pub(crate) fn fetch_entries_from_rlog(
     // Step 2: read end offsets.
     let mut end_offs_buf = vec![0u8; 4 * header.count as usize];
     reader.read_exact(&mut end_offs_buf)?;
-    let end_offs: Vec<u32> = end_offs_buf
+    let end_offs0: Vec<u32> = end_offs_buf
         .chunks_exact(4)
         .map(LittleEndian::read_u32)
         .collect();
+    let mut end_offs = Vec::with_capacity(end_offs0.len());
+    end_offs.push(end_offs0[0] as usize);
+    for i in 1..end_offs0.len() {
+        end_offs.push(end_offs[i-1] + (end_offs0[i] - end_offs0[i-1]) as usize);
+    }
     for i in 1..header.count as usize {
         debug_assert!(
             end_offs[i - 1] < end_offs[i],
@@ -916,8 +921,8 @@ pub(crate) fn fetch_entries_from_rlog(
     let entry_offsets = |log_idx: u64| -> (usize, usize) {
         let i = (log_idx - file_first_idx) as usize;
         (
-            if i == 0 { 0 } else { end_offs[i - 1] as usize },
-            end_offs[i] as usize,
+            if i == 0 { 0 } else { end_offs[i - 1] },
+            end_offs[i],
         )
     };
 
