@@ -538,8 +538,8 @@ impl EngineCore {
             SnapVersion::new(initial_flush.base_version, initial_flush.data_sequence);
         mem_tbls.retain(|x| {
             let mem_tbl_snap_version = x.get_snap_version();
-            let flushed = mem_tbl_snap_version > SnapVersion::zero()
-                && mem_tbl_snap_version <= new_snap_version;
+            let flushed =
+                mem_tbl_snap_version.is_not_zero() && mem_tbl_snap_version <= new_snap_version;
             if flushed {
                 if max_flushed_mem_tbl_version < mem_tbl_snap_version {
                     max_flushed_mem_tbl_version = mem_tbl_snap_version;
