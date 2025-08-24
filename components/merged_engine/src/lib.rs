@@ -33,7 +33,9 @@ use native_br::common::{
 use pd_client::PdClient;
 use protobuf::Message;
 use raft_proto::{eraftpb, eraftpb::Entry};
-use rfengine::{iterator::WalIterator, RaftLogOp, RfEngine, WriteBatch, KV_ENGINE_META_KEY, TRUNCATE_ALL_INDEX};
+use rfengine::{
+    iterator::WalIterator, RaftLogOp, RfEngine, WriteBatch, KV_ENGINE_META_KEY, TRUNCATE_ALL_INDEX,
+};
 use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use rfstore::{
     store::{
@@ -1110,6 +1112,15 @@ fn update_peer_state(
             region_id,
             &rfengine::region_state_key(region_version),
             &data,
+        );
+    } else if k == rfengine::KV_ENGINE_META_KEY {
+        wb.set_state(region_id, region_id, rfengine::KV_ENGINE_META_KEY, v);
+        wb.set_state(region_id, region_id, rfengine::KV_ENGINE_META_DIFF_KEY, b"");
+        wb.set_state(
+            region_id,
+            region_id,
+            rfengine::KV_ENGINE_META_SNAP_DIFF_KEY,
+            b"",
         );
     } else {
         wb.set_state(region_id, region_id, k, v);
