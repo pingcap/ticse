@@ -1028,6 +1028,19 @@ impl Default for NativeBrConfig {
     }
 }
 
+impl NativeBrConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.backup_ts_ttl < self.backup_ts_wait_timeout {
+            return Err(Error::CheckError(format!(
+                "backup_ts_ttl {:?} is less than backup_ts_wait_timeout {:?}",
+                self.backup_ts_ttl, self.backup_ts_wait_timeout
+            )));
+        }
+
+        Ok(())
+    }
+}
+
 pub(crate) struct NativeBrManager {
     pub context: Arc<BrContext>,
     pub config: RwLock<Config>,

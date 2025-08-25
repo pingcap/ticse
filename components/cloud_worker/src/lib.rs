@@ -893,6 +893,7 @@ impl Config {
         self.coprocessor_limiter.validate()?;
         self.compaction_limiter.validate()?;
         self.write_sst_limiter.validate()?;
+        self.native_br.validate()?;
         Ok(())
     }
 

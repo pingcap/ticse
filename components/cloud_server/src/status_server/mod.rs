@@ -1587,7 +1587,7 @@ impl StatusServer {
 
             concurrency_manager.replace_backup_ts(backup_ts.into());
             let start_time = tikv_util::time::Instant::now_coarse();
-            let ok = concurrency_manager
+            let mut ok = concurrency_manager
                 .wait_old_backup_ts_released(
                     backup_ts.into(),
                     backup_config.backup_ts_wait_timeout(),
@@ -1595,6 +1595,12 @@ impl StatusServer {
                     BACKUP_TS_WAIT_RETRY_INTERVAL,
                 )
                 .await;
+
+            if !concurrency_manager.need_check_backup_ts() {
+                warn!("Backup triggered when `need_check_backup_ts` disabled."; "backup_ts" => backup_ts);
+                ok = false;
+            }
+
             (ok, Some(start_time.saturating_elapsed()))
         } else {
             (true, None)

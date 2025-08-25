@@ -480,6 +480,10 @@ impl ConcurrencyManager {
         self.max_ts_drift_allowance_ms
             .store(allowance.as_millis() as u64, Ordering::SeqCst);
     }
+
+    pub fn need_check_backup_ts(&self) -> bool {
+        self.need_check_backup_ts
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -666,7 +670,7 @@ impl ConcurrencyManager {
 
 /// The backup timestamp using reference counting to track the transactions
 /// which has checked `commit_ts` with it but not applied yet.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct TrackedBackupTs(Arc<AtomicU64>);
 
 impl TrackedBackupTs {
@@ -715,21 +719,26 @@ impl TrackedBackupTsSet {
 
                 // Transactions tracked on larger `backup_ts` must have larger `commit_ts` as
                 // well.
-                let Some(pos) = set.iter().position(|x| x.get() < current_backup_ts) else {
+                let Some(pos) = set.iter().position(|x| {
+                    let ref_count = x.external_ref_count();
+                    let ts = x.get();
+                    if ref_count > 0 && x.elapsed_secs(current_backup_ts) >= ttl_secs {
+                        warn!("backup_ts is expired: {}: ref count: {}", ts, ref_count);
+                        // Ignore this backup_ts, and let the caller know.
+                        // Don't remove it from the set or a concurrent backup may omit it and won't
+                        // report to its caller.
+                        // It should eventually be removed once the ref_count down to zero.
+                        no_dropped = false;
+                        return false;
+                    }
+                    ts < current_backup_ts
+                }) else {
                     return no_dropped;
                 };
 
                 let ref_count = set[pos].external_ref_count();
                 if ref_count == 0 {
                     set.remove(pos);
-                } else if set[pos].elapsed_secs(current_backup_ts) >= ttl_secs {
-                    warn!(
-                        "backup_ts is dropped: {}: ref count: {}",
-                        set[pos].get(),
-                        ref_count
-                    );
-                    set.remove(pos);
-                    no_dropped = false;
                 } else if start_time.saturating_elapsed() > wait_timeout {
                     warn!(
                         "backup_ts: wait_released timeout: {}: ref count: {}",
@@ -1125,12 +1134,13 @@ mod tests {
             !set.wait_released(ts30, Duration::MAX, Duration::from_secs(10), retry_interval)
                 .await
         );
-        // Should be dropped.
+        // Manually drop backup ts 20, should no longer wait it.
+        assert_eq!(bts20.external_ref_count(), 1);
+        drop(bts20);
         assert!(
             set.wait_released(ts30, Duration::MAX, Duration::MAX, retry_interval)
                 .await
         );
-        assert_eq!(Arc::strong_count(&bts20.0), 1);
 
         // Test parallel.
         let bts30 = TrackedBackupTs::new(ts30);
