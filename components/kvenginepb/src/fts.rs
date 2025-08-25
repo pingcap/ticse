@@ -1103,13 +1103,14 @@ impl ::protobuf::reflect::ProtobufValue for FileRange {
 #[derive(PartialEq,Clone,Default)]
 pub struct TantivyFiles {
     // message fields
-    pub meta: ::protobuf::SingularPtrField<FileRange>,
-    pub term: ::protobuf::SingularPtrField<FileRange>,
-    pub idx: ::protobuf::SingularPtrField<FileRange>,
-    pub pos: ::protobuf::SingularPtrField<FileRange>,
-    pub store: ::protobuf::SingularPtrField<FileRange>,
-    pub fast: ::protobuf::SingularPtrField<FileRange>,
-    pub fieldnorm: ::protobuf::SingularPtrField<FileRange>,
+    pub meta: ::protobuf::SingularPtrField<super::fts::FileRange>,
+    pub managed: ::protobuf::SingularPtrField<super::fts::FileRange>,
+    pub term: ::protobuf::SingularPtrField<super::fts::FileRange>,
+    pub idx: ::protobuf::SingularPtrField<super::fts::FileRange>,
+    pub pos: ::protobuf::SingularPtrField<super::fts::FileRange>,
+    pub store: ::protobuf::SingularPtrField<super::fts::FileRange>,
+    pub fast: ::protobuf::SingularPtrField<super::fts::FileRange>,
+    pub fieldnorm: ::protobuf::SingularPtrField<super::fts::FileRange>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -1129,8 +1130,8 @@ impl TantivyFiles {
     // .enginepb.FileRange meta = 1;
 
 
-    pub fn get_meta(&self) -> &FileRange {
-        self.meta.as_ref().unwrap_or_else(|| FileRange::default_instance())
+    pub fn get_meta(&self) -> &super::fts::FileRange {
+        self.meta.as_ref().unwrap_or_else(|| super::fts::FileRange::default_instance())
     }
     pub fn clear_meta(&mut self) {
         self.meta.clear();
@@ -1141,13 +1142,13 @@ impl TantivyFiles {
     }
 
     // Param is passed by value, moved
-    pub fn set_meta(&mut self, v: FileRange) {
+    pub fn set_meta(&mut self, v: super::fts::FileRange) {
         self.meta = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_meta(&mut self) -> &mut FileRange {
+    pub fn mut_meta(&mut self) -> &mut super::fts::FileRange {
         if self.meta.is_none() {
             self.meta.set_default();
         }
@@ -1155,15 +1156,48 @@ impl TantivyFiles {
     }
 
     // Take field
-    pub fn take_meta(&mut self) -> FileRange {
-        self.meta.take().unwrap_or_else(|| FileRange::new())
+    pub fn take_meta(&mut self) -> super::fts::FileRange {
+        self.meta.take().unwrap_or_else(|| super::fts::FileRange::new())
     }
 
-    // .enginepb.FileRange term = 2;
+    // .enginepb.FileRange managed = 2;
 
 
-    pub fn get_term(&self) -> &FileRange {
-        self.term.as_ref().unwrap_or_else(|| FileRange::default_instance())
+    pub fn get_managed(&self) -> &super::fts::FileRange {
+        self.managed.as_ref().unwrap_or_else(|| super::fts::FileRange::default_instance())
+    }
+    pub fn clear_managed(&mut self) {
+        self.managed.clear();
+    }
+
+    pub fn has_managed(&self) -> bool {
+        self.managed.is_some()
+    }
+
+    // Param is passed by value, moved
+    pub fn set_managed(&mut self, v: super::fts::FileRange) {
+        self.managed = ::protobuf::SingularPtrField::some(v);
+    }
+
+    // Mutable pointer to the field.
+    // If field is not initialized, it is initialized with default value first.
+    pub fn mut_managed(&mut self) -> &mut super::fts::FileRange {
+        if self.managed.is_none() {
+            self.managed.set_default();
+        }
+        self.managed.as_mut().unwrap()
+    }
+
+    // Take field
+    pub fn take_managed(&mut self) -> super::fts::FileRange {
+        self.managed.take().unwrap_or_else(|| super::fts::FileRange::new())
+    }
+
+    // .enginepb.FileRange term = 3;
+
+
+    pub fn get_term(&self) -> &super::fts::FileRange {
+        self.term.as_ref().unwrap_or_else(|| super::fts::FileRange::default_instance())
     }
     pub fn clear_term(&mut self) {
         self.term.clear();
@@ -1174,13 +1208,13 @@ impl TantivyFiles {
     }
 
     // Param is passed by value, moved
-    pub fn set_term(&mut self, v: FileRange) {
+    pub fn set_term(&mut self, v: super::fts::FileRange) {
         self.term = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_term(&mut self) -> &mut FileRange {
+    pub fn mut_term(&mut self) -> &mut super::fts::FileRange {
         if self.term.is_none() {
             self.term.set_default();
         }
@@ -1188,15 +1222,15 @@ impl TantivyFiles {
     }
 
     // Take field
-    pub fn take_term(&mut self) -> FileRange {
-        self.term.take().unwrap_or_else(|| FileRange::new())
+    pub fn take_term(&mut self) -> super::fts::FileRange {
+        self.term.take().unwrap_or_else(|| super::fts::FileRange::new())
     }
 
-    // .enginepb.FileRange idx = 3;
+    // .enginepb.FileRange idx = 4;
 
 
-    pub fn get_idx(&self) -> &FileRange {
-        self.idx.as_ref().unwrap_or_else(|| FileRange::default_instance())
+    pub fn get_idx(&self) -> &super::fts::FileRange {
+        self.idx.as_ref().unwrap_or_else(|| super::fts::FileRange::default_instance())
     }
     pub fn clear_idx(&mut self) {
         self.idx.clear();
@@ -1207,13 +1241,13 @@ impl TantivyFiles {
     }
 
     // Param is passed by value, moved
-    pub fn set_idx(&mut self, v: FileRange) {
+    pub fn set_idx(&mut self, v: super::fts::FileRange) {
         self.idx = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_idx(&mut self) -> &mut FileRange {
+    pub fn mut_idx(&mut self) -> &mut super::fts::FileRange {
         if self.idx.is_none() {
             self.idx.set_default();
         }
@@ -1221,15 +1255,15 @@ impl TantivyFiles {
     }
 
     // Take field
-    pub fn take_idx(&mut self) -> FileRange {
-        self.idx.take().unwrap_or_else(|| FileRange::new())
+    pub fn take_idx(&mut self) -> super::fts::FileRange {
+        self.idx.take().unwrap_or_else(|| super::fts::FileRange::new())
     }
 
-    // .enginepb.FileRange pos = 4;
+    // .enginepb.FileRange pos = 5;
 
 
-    pub fn get_pos(&self) -> &FileRange {
-        self.pos.as_ref().unwrap_or_else(|| FileRange::default_instance())
+    pub fn get_pos(&self) -> &super::fts::FileRange {
+        self.pos.as_ref().unwrap_or_else(|| super::fts::FileRange::default_instance())
     }
     pub fn clear_pos(&mut self) {
         self.pos.clear();
@@ -1240,13 +1274,13 @@ impl TantivyFiles {
     }
 
     // Param is passed by value, moved
-    pub fn set_pos(&mut self, v: FileRange) {
+    pub fn set_pos(&mut self, v: super::fts::FileRange) {
         self.pos = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_pos(&mut self) -> &mut FileRange {
+    pub fn mut_pos(&mut self) -> &mut super::fts::FileRange {
         if self.pos.is_none() {
             self.pos.set_default();
         }
@@ -1254,15 +1288,15 @@ impl TantivyFiles {
     }
 
     // Take field
-    pub fn take_pos(&mut self) -> FileRange {
-        self.pos.take().unwrap_or_else(|| FileRange::new())
+    pub fn take_pos(&mut self) -> super::fts::FileRange {
+        self.pos.take().unwrap_or_else(|| super::fts::FileRange::new())
     }
 
-    // .enginepb.FileRange store = 5;
+    // .enginepb.FileRange store = 6;
 
 
-    pub fn get_store(&self) -> &FileRange {
-        self.store.as_ref().unwrap_or_else(|| FileRange::default_instance())
+    pub fn get_store(&self) -> &super::fts::FileRange {
+        self.store.as_ref().unwrap_or_else(|| super::fts::FileRange::default_instance())
     }
     pub fn clear_store(&mut self) {
         self.store.clear();
@@ -1273,13 +1307,13 @@ impl TantivyFiles {
     }
 
     // Param is passed by value, moved
-    pub fn set_store(&mut self, v: FileRange) {
+    pub fn set_store(&mut self, v: super::fts::FileRange) {
         self.store = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_store(&mut self) -> &mut FileRange {
+    pub fn mut_store(&mut self) -> &mut super::fts::FileRange {
         if self.store.is_none() {
             self.store.set_default();
         }
@@ -1287,15 +1321,15 @@ impl TantivyFiles {
     }
 
     // Take field
-    pub fn take_store(&mut self) -> FileRange {
-        self.store.take().unwrap_or_else(|| FileRange::new())
+    pub fn take_store(&mut self) -> super::fts::FileRange {
+        self.store.take().unwrap_or_else(|| super::fts::FileRange::new())
     }
 
-    // .enginepb.FileRange fast = 6;
+    // .enginepb.FileRange fast = 7;
 
 
-    pub fn get_fast(&self) -> &FileRange {
-        self.fast.as_ref().unwrap_or_else(|| FileRange::default_instance())
+    pub fn get_fast(&self) -> &super::fts::FileRange {
+        self.fast.as_ref().unwrap_or_else(|| super::fts::FileRange::default_instance())
     }
     pub fn clear_fast(&mut self) {
         self.fast.clear();
@@ -1306,13 +1340,13 @@ impl TantivyFiles {
     }
 
     // Param is passed by value, moved
-    pub fn set_fast(&mut self, v: FileRange) {
+    pub fn set_fast(&mut self, v: super::fts::FileRange) {
         self.fast = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_fast(&mut self) -> &mut FileRange {
+    pub fn mut_fast(&mut self) -> &mut super::fts::FileRange {
         if self.fast.is_none() {
             self.fast.set_default();
         }
@@ -1320,15 +1354,15 @@ impl TantivyFiles {
     }
 
     // Take field
-    pub fn take_fast(&mut self) -> FileRange {
-        self.fast.take().unwrap_or_else(|| FileRange::new())
+    pub fn take_fast(&mut self) -> super::fts::FileRange {
+        self.fast.take().unwrap_or_else(|| super::fts::FileRange::new())
     }
 
-    // .enginepb.FileRange fieldnorm = 7;
+    // .enginepb.FileRange fieldnorm = 8;
 
 
-    pub fn get_fieldnorm(&self) -> &FileRange {
-        self.fieldnorm.as_ref().unwrap_or_else(|| FileRange::default_instance())
+    pub fn get_fieldnorm(&self) -> &super::fts::FileRange {
+        self.fieldnorm.as_ref().unwrap_or_else(|| super::fts::FileRange::default_instance())
     }
     pub fn clear_fieldnorm(&mut self) {
         self.fieldnorm.clear();
@@ -1339,13 +1373,13 @@ impl TantivyFiles {
     }
 
     // Param is passed by value, moved
-    pub fn set_fieldnorm(&mut self, v: FileRange) {
+    pub fn set_fieldnorm(&mut self, v: super::fts::FileRange) {
         self.fieldnorm = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_fieldnorm(&mut self) -> &mut FileRange {
+    pub fn mut_fieldnorm(&mut self) -> &mut super::fts::FileRange {
         if self.fieldnorm.is_none() {
             self.fieldnorm.set_default();
         }
@@ -1353,14 +1387,19 @@ impl TantivyFiles {
     }
 
     // Take field
-    pub fn take_fieldnorm(&mut self) -> FileRange {
-        self.fieldnorm.take().unwrap_or_else(|| FileRange::new())
+    pub fn take_fieldnorm(&mut self) -> super::fts::FileRange {
+        self.fieldnorm.take().unwrap_or_else(|| super::fts::FileRange::new())
     }
 }
 
 impl ::protobuf::Message for TantivyFiles {
     fn is_initialized(&self) -> bool {
         for v in &self.meta {
+            if !v.is_initialized() {
+                return false;
+            }
+        };
+        for v in &self.managed {
             if !v.is_initialized() {
                 return false;
             }
@@ -1406,21 +1445,24 @@ impl ::protobuf::Message for TantivyFiles {
                     ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.meta)?;
                 },
                 2 => {
-                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.term)?;
+                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.managed)?;
                 },
                 3 => {
-                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.idx)?;
+                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.term)?;
                 },
                 4 => {
-                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.pos)?;
+                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.idx)?;
                 },
                 5 => {
-                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.store)?;
+                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.pos)?;
                 },
                 6 => {
-                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.fast)?;
+                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.store)?;
                 },
                 7 => {
+                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.fast)?;
+                },
+                8 => {
                     ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.fieldnorm)?;
                 },
                 _ => {
@@ -1436,6 +1478,10 @@ impl ::protobuf::Message for TantivyFiles {
     fn compute_size(&self) -> u32 {
         let mut my_size = 0;
         if let Some(ref v) = self.meta.as_ref() {
+            let len = v.compute_size();
+            my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
+        }
+        if let Some(ref v) = self.managed.as_ref() {
             let len = v.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         }
@@ -1474,33 +1520,38 @@ impl ::protobuf::Message for TantivyFiles {
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         }
-        if let Some(ref v) = self.term.as_ref() {
+        if let Some(ref v) = self.managed.as_ref() {
             os.write_tag(2, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         }
-        if let Some(ref v) = self.idx.as_ref() {
+        if let Some(ref v) = self.term.as_ref() {
             os.write_tag(3, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         }
-        if let Some(ref v) = self.pos.as_ref() {
+        if let Some(ref v) = self.idx.as_ref() {
             os.write_tag(4, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         }
-        if let Some(ref v) = self.store.as_ref() {
+        if let Some(ref v) = self.pos.as_ref() {
             os.write_tag(5, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         }
-        if let Some(ref v) = self.fast.as_ref() {
+        if let Some(ref v) = self.store.as_ref() {
             os.write_tag(6, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         }
-        if let Some(ref v) = self.fieldnorm.as_ref() {
+        if let Some(ref v) = self.fast.as_ref() {
             os.write_tag(7, ::protobuf::wire_format::WireTypeLengthDelimited)?;
+            os.write_raw_varint32(v.get_cached_size())?;
+            v.write_to_with_cached_sizes(os)?;
+        }
+        if let Some(ref v) = self.fieldnorm.as_ref() {
+            os.write_tag(8, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         }
@@ -1546,37 +1597,42 @@ impl ::protobuf::Message for TantivyFiles {
         unsafe {
             descriptor.get(|| {
                 let mut fields = ::std::vec::Vec::new();
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FileRange>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<super::fts::FileRange>>(
                     "meta",
                     |m: &TantivyFiles| { &m.meta },
                     |m: &mut TantivyFiles| { &mut m.meta },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FileRange>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<super::fts::FileRange>>(
+                    "managed",
+                    |m: &TantivyFiles| { &m.managed },
+                    |m: &mut TantivyFiles| { &mut m.managed },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<super::fts::FileRange>>(
                     "term",
                     |m: &TantivyFiles| { &m.term },
                     |m: &mut TantivyFiles| { &mut m.term },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FileRange>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<super::fts::FileRange>>(
                     "idx",
                     |m: &TantivyFiles| { &m.idx },
                     |m: &mut TantivyFiles| { &mut m.idx },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FileRange>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<super::fts::FileRange>>(
                     "pos",
                     |m: &TantivyFiles| { &m.pos },
                     |m: &mut TantivyFiles| { &mut m.pos },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FileRange>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<super::fts::FileRange>>(
                     "store",
                     |m: &TantivyFiles| { &m.store },
                     |m: &mut TantivyFiles| { &mut m.store },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FileRange>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<super::fts::FileRange>>(
                     "fast",
                     |m: &TantivyFiles| { &m.fast },
                     |m: &mut TantivyFiles| { &mut m.fast },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<FileRange>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<super::fts::FileRange>>(
                     "fieldnorm",
                     |m: &TantivyFiles| { &m.fieldnorm },
                     |m: &mut TantivyFiles| { &mut m.fieldnorm },
@@ -1604,6 +1660,7 @@ impl ::protobuf::Message for TantivyFiles {
 impl ::protobuf::Clear for TantivyFiles {
     fn clear(&mut self) {
         self.meta.clear();
+        self.managed.clear();
         self.term.clear();
         self.idx.clear();
         self.pos.clear();
@@ -1620,6 +1677,7 @@ impl ::protobuf::PbPrint for TantivyFiles {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
         ::protobuf::PbPrint::fmt(&self.meta, "meta", buf);
+        ::protobuf::PbPrint::fmt(&self.managed, "managed", buf);
         ::protobuf::PbPrint::fmt(&self.term, "term", buf);
         ::protobuf::PbPrint::fmt(&self.idx, "idx", buf);
         ::protobuf::PbPrint::fmt(&self.pos, "pos", buf);
@@ -1637,6 +1695,7 @@ impl ::std::fmt::Debug for TantivyFiles {
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = String::new();
         ::protobuf::PbPrint::fmt(&self.meta, "meta", &mut s);
+        ::protobuf::PbPrint::fmt(&self.managed, "managed", &mut s);
         ::protobuf::PbPrint::fmt(&self.term, "term", &mut s);
         ::protobuf::PbPrint::fmt(&self.idx, "idx", &mut s);
         ::protobuf::PbPrint::fmt(&self.pos, "pos", &mut s);
@@ -1884,7 +1943,7 @@ pub struct DedicatedFilePropertyBlock {
     // message fields
     pub lp_key: ::std::vec::Vec<u8>,
     pub is_int_handle: bool,
-    pub tantivy_files: ::protobuf::SingularPtrField<TantivyFiles>,
+    pub tantivy_files: ::protobuf::SingularPtrField<super::fts::TantivyFiles>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -1945,8 +2004,8 @@ impl DedicatedFilePropertyBlock {
     // .enginepb.TantivyFiles tantivy_files = 10;
 
 
-    pub fn get_tantivy_files(&self) -> &TantivyFiles {
-        self.tantivy_files.as_ref().unwrap_or_else(|| TantivyFiles::default_instance())
+    pub fn get_tantivy_files(&self) -> &super::fts::TantivyFiles {
+        self.tantivy_files.as_ref().unwrap_or_else(|| super::fts::TantivyFiles::default_instance())
     }
     pub fn clear_tantivy_files(&mut self) {
         self.tantivy_files.clear();
@@ -1957,13 +2016,13 @@ impl DedicatedFilePropertyBlock {
     }
 
     // Param is passed by value, moved
-    pub fn set_tantivy_files(&mut self, v: TantivyFiles) {
+    pub fn set_tantivy_files(&mut self, v: super::fts::TantivyFiles) {
         self.tantivy_files = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_tantivy_files(&mut self) -> &mut TantivyFiles {
+    pub fn mut_tantivy_files(&mut self) -> &mut super::fts::TantivyFiles {
         if self.tantivy_files.is_none() {
             self.tantivy_files.set_default();
         }
@@ -1971,8 +2030,8 @@ impl DedicatedFilePropertyBlock {
     }
 
     // Take field
-    pub fn take_tantivy_files(&mut self) -> TantivyFiles {
-        self.tantivy_files.take().unwrap_or_else(|| TantivyFiles::new())
+    pub fn take_tantivy_files(&mut self) -> super::fts::TantivyFiles {
+        self.tantivy_files.take().unwrap_or_else(|| super::fts::TantivyFiles::new())
     }
 }
 
@@ -2094,7 +2153,7 @@ impl ::protobuf::Message for DedicatedFilePropertyBlock {
                     |m: &DedicatedFilePropertyBlock| { &m.is_int_handle },
                     |m: &mut DedicatedFilePropertyBlock| { &mut m.is_int_handle },
                 ));
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<TantivyFiles>>(
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<super::fts::TantivyFiles>>(
                     "tantivy_files",
                     |m: &DedicatedFilePropertyBlock| { &m.tantivy_files },
                     |m: &mut DedicatedFilePropertyBlock| { &mut m.tantivy_files },
@@ -2170,19 +2229,20 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     s\x18\x03\x20\x01(\rB\0\x12\x14\n\ntotal_keys\x18\x04\x20\x01(\rB\0\x12\
     \x1b\n\x11total_index_bytes\x18\x05\x20\x01(\rB\0\x12\x1a\n\x10total_key\
     s_bytes\x18\x06\x20\x01(\rB\0:\0\"/\n\tFileRange\x12\x10\n\x06offset\x18\
-    \x01\x20\x01(\x04B\0\x12\x0e\n\x04size\x18\x02\x20\x01(\x04B\0:\0\"\x97\
+    \x01\x20\x01(\x04B\0\x12\x0e\n\x04size\x18\x02\x20\x01(\x04B\0:\0\"\xbf\
     \x02\n\x0cTantivyFiles\x12#\n\x04meta\x18\x01\x20\x01(\x0b2\x13.enginepb\
-    .FileRangeB\0\x12#\n\x04term\x18\x02\x20\x01(\x0b2\x13.enginepb.FileRang\
-    eB\0\x12\"\n\x03idx\x18\x03\x20\x01(\x0b2\x13.enginepb.FileRangeB\0\x12\
-    \"\n\x03pos\x18\x04\x20\x01(\x0b2\x13.enginepb.FileRangeB\0\x12$\n\x05st\
-    ore\x18\x05\x20\x01(\x0b2\x13.enginepb.FileRangeB\0\x12#\n\x04fast\x18\
-    \x06\x20\x01(\x0b2\x13.enginepb.FileRangeB\0\x12(\n\tfieldnorm\x18\x07\
-    \x20\x01(\x0b2\x13.enginepb.FileRangeB\0:\0\"c\n\x1dDedicatedFileHandleI\
-    ndexBlock\x12\x20\n\x16handle_block_start_key\x18\x01\x20\x03(\x0cB\0\
-    \x12\x1e\n\x14handle_block_offsets\x18\x02\x20\x03(\x04B\0:\0\"z\n\x1aDe\
-    dicatedFilePropertyBlock\x12\x10\n\x06lp_key\x18\x01\x20\x01(\x0cB\0\x12\
-    \x17\n\ris_int_handle\x18\x02\x20\x01(\x08B\0\x12/\n\rtantivy_files\x18\
-    \n\x20\x01(\x0b2\x16.enginepb.TantivyFilesB\0:\0B\0b\x06proto3\
+    .FileRangeB\0\x12&\n\x07managed\x18\x02\x20\x01(\x0b2\x13.enginepb.FileR\
+    angeB\0\x12#\n\x04term\x18\x03\x20\x01(\x0b2\x13.enginepb.FileRangeB\0\
+    \x12\"\n\x03idx\x18\x04\x20\x01(\x0b2\x13.enginepb.FileRangeB\0\x12\"\n\
+    \x03pos\x18\x05\x20\x01(\x0b2\x13.enginepb.FileRangeB\0\x12$\n\x05store\
+    \x18\x06\x20\x01(\x0b2\x13.enginepb.FileRangeB\0\x12#\n\x04fast\x18\x07\
+    \x20\x01(\x0b2\x13.enginepb.FileRangeB\0\x12(\n\tfieldnorm\x18\x08\x20\
+    \x01(\x0b2\x13.enginepb.FileRangeB\0:\0\"c\n\x1dDedicatedFileHandleIndex\
+    Block\x12\x20\n\x16handle_block_start_key\x18\x01\x20\x03(\x0cB\0\x12\
+    \x1e\n\x14handle_block_offsets\x18\x02\x20\x03(\x04B\0:\0\"z\n\x1aDedica\
+    tedFilePropertyBlock\x12\x10\n\x06lp_key\x18\x01\x20\x01(\x0cB\0\x12\x17\
+    \n\ris_int_handle\x18\x02\x20\x01(\x08B\0\x12/\n\rtantivy_files\x18\n\
+    \x20\x01(\x0b2\x16.enginepb.TantivyFilesB\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

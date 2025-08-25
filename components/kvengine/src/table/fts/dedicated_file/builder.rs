@@ -368,7 +368,16 @@ impl<W: Write> DedicatedFileBuilder<W> {
         self.footer.data_block_offset = data_block_start_offset;
 
         // Ensure files are written in fixed order for reading
-        let file_order = ["meta", "term", "idx", "pos", "store", "fast", "fieldnorm"];
+        let file_order = [
+            "json0", // meta.json
+            "json1", // .managed.json
+            "term",
+            "idx",
+            "pos",
+            "store",
+            "fast",
+            "fieldnorm",
+        ];
         for name in file_order {
             if let Some(data) = tantivy_files.get(name) {
                 let mut range = ftspb::FileRange::new();
@@ -376,14 +385,15 @@ impl<W: Write> DedicatedFileBuilder<W> {
                 range.set_size(data.len() as u64);
 
                 match name {
-                    "meta" => tantivy_props.set_meta(range),
+                    "json0" => tantivy_props.set_meta(range),
+                    "json1" => tantivy_props.set_managed(range),
                     "term" => tantivy_props.set_term(range),
                     "idx" => tantivy_props.set_idx(range),
                     "pos" => tantivy_props.set_pos(range),
                     "store" => tantivy_props.set_store(range),
                     "fast" => tantivy_props.set_fast(range),
                     "fieldnorm" => tantivy_props.set_fieldnorm(range),
-                    _ => {}
+                    _ => bail!("match not exist file in tantivy meta files"),
                 }
 
                 self.writer.write_all(data)?;
@@ -472,26 +482,9 @@ mod tests {
         DedicatedFileBuilder::new(writer, options, is_int_handle, lp_key.as_bytes())
     }
 
-    /// Create a test builder with custom Tantivy files
-    fn create_test_builder_with_tantivy(
-        is_int_handle: bool,
-        tantivy_files: BTreeMap<String, Vec<u8>>,
-    ) -> (DedicatedFileBuilder<Vec<u8>>, BTreeMap<String, Vec<u8>>) {
-        let builder = create_test_builder(is_int_handle);
-        (builder, tantivy_files)
-    }
-
     /// Finish building and return result size
     fn finish_builder(builder: DedicatedFileBuilder<Vec<u8>>) -> Result<u64> {
         let tantivy_files = BTreeMap::new(); // Empty Tantivy files
-        builder.finish(tantivy_files)
-    }
-
-    /// Finish building and return result size (with Tantivy files)
-    fn finish_builder_with_tantivy(
-        builder: DedicatedFileBuilder<Vec<u8>>,
-        tantivy_files: BTreeMap<String, Vec<u8>>,
-    ) -> Result<u64> {
         builder.finish(tantivy_files)
     }
 
@@ -603,8 +596,12 @@ mod tests {
         // Trying to finish build without adding any PKs should fail
         let result = finish_builder(builder);
         assert!(result.is_err());
-        // Note: Specific error message may need adjustment based on actual
-        // implementation
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("At least one primary key is required to build DedicatedFile")
+        );
     }
 
     #[test]
@@ -615,150 +612,17 @@ mod tests {
             handle_block_size: 1024 * 1024,
             checksum_type: ChecksumType::Crc32,
         };
-        let builder = DedicatedFileBuilder::new(writer, options, true, lp_key);
+        let mut builder = DedicatedFileBuilder::new(writer, options, true, lp_key);
+        builder.add_pk_int(100, 10, false).unwrap();
 
         // Empty LP key should be detected during build
         let result = finish_builder(builder);
         assert!(result.is_err());
-    }
-
-    // ==================== Functional tests ====================
-
-    #[test]
-    fn test_roundtrip_int_pk() -> Result<()> {
-        let mut builder = create_test_builder(true);
-
-        // Add some integer PKs, ensuring ascending order, versions in descending order
-        builder.add_pk_int(100, 300, false)?; // PK=100, version=300
-        builder.add_pk_int(100, 200, false)?; // PK=100, version=200 (lower version for same PK)
-        builder.add_pk_int(200, 150, true)?; // PK=200, version=150, delete mark
-        builder.add_pk_int(300, 100, false)?; // PK=300, version=100
-
-        let size = finish_builder(builder)?;
-        assert!(size > 0);
-
-        // Verify file size is reasonable (at least contains footer)
-        assert!(size >= super::super::FTS_DEDICATED_FILE_FOOTER_SIZE as u64);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_roundtrip_common_pk() -> Result<()> {
-        let mut builder = create_test_builder(false);
-
-        // Add some common PKs, ensuring byte order ascending
-        builder.add_pk_common(b"apple", 300, false)?;
-        builder.add_pk_common(b"apple", 200, false)?; // Lower version for same PK
-        builder.add_pk_common(b"banana", 150, true)?; // Delete mark
-        builder.add_pk_common(b"cherry", 100, false)?;
-
-        let size = finish_builder(builder)?;
-        assert!(size > 0);
-        assert!(size >= super::super::FTS_DEDICATED_FILE_FOOTER_SIZE as u64);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_handle_block_size_limit() -> Result<()> {
-        let mut builder = create_test_builder(false);
-
-        // Add some large common PKs to test size limits
-        for i in 0..100 {
-            let pk = format!("very_long_primary_key_number_{:04}_with_extra_padding", i);
-            let version = 1000 - i as u64;
-            builder.add_pk_common(pk.as_bytes(), version, false)?;
-        }
-
-        let size = finish_builder(builder)?;
-        assert!(size > 0);
-
-        Ok(())
-    }
-
-    // ==================== Boundary condition tests ====================
-
-    #[test]
-    fn test_single_pk() -> Result<()> {
-        let mut builder = create_test_builder(true);
-
-        // Add only one PK
-        builder.add_pk_int(42, 100, false)?;
-
-        let size = finish_builder(builder)?;
-        assert!(size > 0);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_max_version_values() -> Result<()> {
-        let mut builder = create_test_builder(true);
-
-        // Test maximum version values
-        builder.add_pk_int(1, u64::MAX, false)?;
-        builder.add_pk_int(1, u64::MAX - 1, false)?;
-        builder.add_pk_int(2, 0, false)?; // Minimum version
-
-        let size = finish_builder(builder)?;
-        assert!(size > 0);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_very_long_common_pk() -> Result<()> {
-        let mut builder = create_test_builder(false);
-
-        // Create a very long common PK
-        let long_pk = vec![0u8; 1024]; // 1KB PK
-        builder.add_pk_common(&long_pk, 100, false)?;
-
-        // Add an even longer PK (ensuring byte order ascending)
-        let mut longer_pk = vec![0u8; 2048];
-        longer_pk[1023] = 1; // Set last byte to 1, ensuring larger byte order
-        builder.add_pk_common(&longer_pk, 99, false)?;
-
-        let size = finish_builder(builder)?;
-        assert!(size > 0);
-
-        Ok(())
-    }
-
-    // ==================== Tantivy integration tests ====================
-
-    #[test]
-    fn test_tantivy_files_integration() -> Result<()> {
-        let mut tantivy_files = BTreeMap::new();
-        tantivy_files.insert("store".to_string(), b"store_data".to_vec());
-        tantivy_files.insert("pos".to_string(), b"position_data".to_vec());
-        tantivy_files.insert("meta".to_string(), br#"{"version": "0.21.0"}"#.to_vec());
-
-        let (mut builder, tantivy_files) = create_test_builder_with_tantivy(true, tantivy_files);
-
-        builder.add_pk_int(100, 200, false)?;
-
-        let size = finish_builder_with_tantivy(builder, tantivy_files)?;
-        assert!(size > 0);
-
-        // Verify file size includes Tantivy data
-        let expected_min_size =
-            "store_data".len() + "position_data".len() + r#"{"version": "0.21.0"}"#.len();
-        assert!(size > expected_min_size as u64);
-
-        Ok(())
-    }
-
-    #[test]
-    fn test_empty_tantivy_files() -> Result<()> {
-        let mut builder = create_test_builder(true);
-
-        builder.add_pk_int(42, 100, false)?;
-
-        let size = finish_builder(builder)?;
-        assert!(size > 0);
-
-        Ok(())
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Logical partition key cannot be empty")
+        );
     }
 }

@@ -62,12 +62,13 @@ message FileRange {
 // Describes the locations of various Tantivy index file components within the Data Block.
 message TantivyFiles {
   FileRange meta = 1;      // meta.json
-  FileRange term = 2;      // .term
-  FileRange idx = 3;       // .idx
-  FileRange pos = 4;       // .pos
-  FileRange store = 5;     // .store
-  FileRange fast = 6;      // .fast
-  FileRange fieldnorm = 7; // .fieldnorm
+  FileRange managed = 2;      // .managed.json
+  FileRange term = 3;      // .term
+  FileRange idx = 4;       // .idx
+  FileRange pos = 5;       // .pos
+  FileRange store = 6;     // .store
+  FileRange fast = 7;      // .fast
+  FileRange fieldnorm = 8; // .fieldnorm
 }
 
 // Handle Index Block

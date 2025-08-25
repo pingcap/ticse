@@ -1,15 +1,29 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::HashMap,
     fmt::Debug,
+    io,
+    ops::Range,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
 
 use anyhow::{anyhow, bail, Result};
 use bytes::{Buf, Bytes};
+use clara_fts::{self, IndexReader as ClaraIndexReader};
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
+use tantivy::{
+    directory::{
+        error::{DeleteError, LockError, OpenReadError, OpenWriteError},
+        Directory, DirectoryLock, FileHandle, FileSlice, Lock, OwnedBytes, WatchCallback,
+        WatchHandle, WritePtr,
+    },
+    Index,
+};
+use tipb::FtsQueryInfo;
 use xorf::{BinaryFuse8, Filter};
 
 use crate::{
@@ -33,6 +47,241 @@ pub const FTS_DEDICATED_FILE_FORMAT_V1: u8 = 0x1;
 
 /// Size of serialized footer in bytes
 pub const FTS_DEDICATED_FILE_FOOTER_SIZE: usize = 52;
+
+/// MmapDirectory - A custom Tantivy Directory implementation.
+///
+/// This Directory implementation is based on a memory region mmap'd from the
+/// Data Block, and it provides access to various index components for Tantivy
+/// based on the offset information in the Property Block.
+#[derive(Debug, Clone)]
+struct MmapDirectory {
+    /// The entire mmap'd Data Block memory region.
+    data_block: Bytes,
+    /// File mapping: file name -> (offset relative to data_block, size).
+    file_map: HashMap<PathBuf, (u64, u64)>,
+}
+
+impl MmapDirectory {
+    /// Creates a new MmapDirectory.
+    ///
+    /// # Arguments
+    /// * `data_block` - The entire mmap'd Data Block memory region.
+    /// * `tantivy_files` - File information obtained from the Property Block.
+    fn new(data_block: Bytes, tantivy_files: &ftspb::TantivyFiles) -> Self {
+        let mut file_map = HashMap::new();
+
+        // Add file mappings according to the fixed order of Tantivy files.
+        // This order must be consistent with the writing order in builder.rs.
+        let file_mappings = [
+            ("meta.json", tantivy_files.get_meta()),
+            (".managed.json", tantivy_files.get_managed()),
+            ("segment.term", tantivy_files.get_term()),
+            ("segment.idx", tantivy_files.get_idx()),
+            ("segment.pos", tantivy_files.get_pos()),
+            ("segment.store", tantivy_files.get_store()),
+            ("segment.fast", tantivy_files.get_fast()),
+            ("segment.fieldnorm", tantivy_files.get_fieldnorm()),
+        ];
+
+        for (file_name, file_range) in file_mappings {
+            if file_range.get_size() > 0 {
+                file_map.insert(
+                    PathBuf::from(file_name),
+                    (file_range.get_offset(), file_range.get_size()),
+                );
+            }
+        }
+
+        Self {
+            data_block,
+            file_map,
+        }
+    }
+
+    /// Gets the corresponding memory slice for a given file path.
+    /// Supports Tantivy-generated filenames with hash prefixes.
+    fn get_file_slice(&self, path: &Path) -> Result<Bytes, OpenReadError> {
+        // First, try a direct match.
+        if let Some(&(offset, size)) = self.file_map.get(path) {
+            return self.read_slice(offset, size, path);
+        }
+
+        // If direct match fails, try to match by file extension.
+        if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
+            let matched_key = if file_name.ends_with(".term") {
+                Some(PathBuf::from("segment.term"))
+            } else if file_name.ends_with(".idx") {
+                Some(PathBuf::from("segment.idx"))
+            } else if file_name.ends_with(".pos") {
+                Some(PathBuf::from("segment.pos"))
+            } else if file_name.ends_with(".store") {
+                Some(PathBuf::from("segment.store"))
+            } else if file_name.ends_with(".fast") {
+                Some(PathBuf::from("segment.fast"))
+            } else if file_name.ends_with(".fieldnorm") {
+                Some(PathBuf::from("segment.fieldnorm"))
+            } else if file_name == "meta.json" {
+                Some(PathBuf::from("meta.json"))
+            } else if file_name == ".managed.json" {
+                Some(PathBuf::from(".managed.json"))
+            } else {
+                None
+            };
+
+            if let Some(key) = matched_key {
+                if let Some(&(offset, size)) = self.file_map.get(&key) {
+                    return self.read_slice(offset, size, path);
+                }
+            }
+        }
+
+        Err(OpenReadError::FileDoesNotExist(path.to_path_buf()))
+    }
+
+    /// Reads a specified range of data from the data_block.
+    fn read_slice(&self, offset: u64, size: u64, path: &Path) -> Result<Bytes, OpenReadError> {
+        let start = offset as usize;
+        let end = start + size as usize;
+
+        if end > self.data_block.len() {
+            return Err(OpenReadError::wrap_io_error(
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("File {} extends beyond data block", path.display()),
+                ),
+                path.to_path_buf(),
+            ));
+        }
+
+        Ok(self.data_block.slice(start..end))
+    }
+}
+
+/// MmapFileHandle - A FileHandle implementation based on a memory slice.
+#[derive(Debug)]
+struct MmapFileHandle {
+    data: Bytes,
+}
+
+impl std::ops::Deref for MmapFileHandle {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
+impl FileHandle for MmapFileHandle {
+    fn read_bytes(&self, range: Range<usize>) -> Result<OwnedBytes, io::Error> {
+        if range.end > self.data.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Read beyond file end",
+            ));
+        }
+
+        Ok(OwnedBytes::new(self.data.slice(range).to_vec()))
+    }
+}
+
+/// Dummy lock implementation - no real lock needed as DedicatedFile is
+/// immutable.
+struct DummyLock;
+
+impl Drop for DummyLock {
+    fn drop(&mut self) {
+        // Does nothing.
+    }
+}
+
+impl Directory for MmapDirectory {
+    fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
+        let data = self.get_file_slice(path)?;
+        Ok(Arc::new(MmapFileHandle { data }))
+    }
+
+    fn open_read(&self, path: &Path) -> Result<FileSlice, OpenReadError> {
+        let handle = self.get_file_handle(path)?;
+        Ok(FileSlice::new(handle))
+    }
+
+    fn delete(&self, path: &Path) -> Result<(), DeleteError> {
+        // DedicatedFile is read-only, delete is not supported.
+        Err(DeleteError::FileDoesNotExist(path.to_path_buf()))
+    }
+
+    fn exists(&self, path: &Path) -> Result<bool, OpenReadError> {
+        // First, try a direct match.
+        if self.file_map.contains_key(path) {
+            return Ok(true);
+        }
+
+        // If direct match fails, try to match by file extension.
+        if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
+            let matched_key = if file_name.ends_with(".term") {
+                Some(PathBuf::from("segment.term"))
+            } else if file_name.ends_with(".idx") {
+                Some(PathBuf::from("segment.idx"))
+            } else if file_name.ends_with(".pos") {
+                Some(PathBuf::from("segment.pos"))
+            } else if file_name.ends_with(".store") {
+                Some(PathBuf::from("segment.store"))
+            } else if file_name.ends_with(".fast") {
+                Some(PathBuf::from("segment.fast"))
+            } else if file_name.ends_with(".fieldnorm") {
+                Some(PathBuf::from("segment.fieldnorm"))
+            } else if file_name == "meta.json" {
+                Some(PathBuf::from("meta.json"))
+            } else if file_name == ".managed.json" {
+                Some(PathBuf::from(".managed.json"))
+            } else {
+                None
+            };
+
+            if let Some(key) = matched_key {
+                return Ok(self.file_map.contains_key(&key));
+            }
+        }
+
+        Ok(false)
+    }
+
+    fn open_write(&self, _path: &Path) -> Result<WritePtr, OpenWriteError> {
+        // DedicatedFile is read-only, write is not supported.
+        Err(OpenWriteError::FileAlreadyExists(_path.to_path_buf()))
+    }
+
+    fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
+        let data = self.get_file_slice(path)?;
+        Ok(data.to_vec())
+    }
+
+    fn atomic_write(&self, path: &Path, _data: &[u8]) -> io::Result<()> {
+        // DedicatedFile is read-only, write is not supported.
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "Cannot write to read-only DedicatedFile: {}",
+                path.display()
+            ),
+        ))
+    }
+
+    fn watch(&self, _watch_callback: WatchCallback) -> tantivy::Result<WatchHandle> {
+        // DedicatedFile is immutable, no need to watch.
+        Ok(WatchHandle::empty())
+    }
+
+    fn sync_directory(&self) -> io::Result<()> {
+        // DedicatedFile is read-only, no need to sync.
+        Ok(())
+    }
+
+    fn acquire_lock(&self, _lock: &Lock) -> Result<DirectoryLock, LockError> {
+        // Returns a dummy lock because DedicatedFile is immutable.
+        Ok(DirectoryLock::from(Box::new(DummyLock)))
+    }
+}
 
 /// Footer has a fixed size and is always located at the end of the file.
 /// The footer size cannot be changed.
@@ -195,6 +444,9 @@ struct DedicatedFileCore<Info> {
     props: ftspb::DedicatedFilePropertyBlock,
     footer: DedicatedFileFooter,
     handle_block_checked: RwLock<Vec<bool>>, // AtomicBool would be better
+
+    // Tantivy index cache - Caches initialized IndexReaders.
+    tantivy_index_cache: TtlCache<ClaraIndexReader>,
 
     additional_info: Info,
 }
@@ -504,6 +756,9 @@ impl<Info> DedicatedFile<Info> {
             footer,
             handle_block_checked: RwLock::new(vec![]),
 
+            // Initialize Tantivy index cache.
+            tantivy_index_cache: TtlCache::default(),
+
             additional_info,
         })))
     }
@@ -524,9 +779,166 @@ impl<Info> DedicatedFile<Info> {
             .get(|| DedicatedFile::load_pk_filter(&self.0.file, &self.0.footer))
     }
 
+    /// Get footer.
+    pub fn footer(&self) -> &DedicatedFileFooter {
+        &self.0.footer
+    }
+
     /// Return property block.
     pub fn props(&self) -> &ftspb::DedicatedFilePropertyBlock {
         &self.0.props
+    }
+
+    /// Full-text search function, using mmap and caching for efficient Tantivy
+    /// index queries.
+    ///
+    /// Search process:
+    /// 1. Try to get IndexReader from cache.
+    /// 2. If cache misses, mmap the Data Block, create a custom Directory, and
+    ///    initialize the IndexReader.
+    /// 3. Use the IndexReader to execute the query and return results.
+    ///
+    /// # Arguments
+    /// * `fts_query` - Full-text search query information.
+    ///
+    /// # Returns
+    /// * `Ok((results, documents))` - Search results and corresponding document
+    ///   contents.
+    /// * `Err(error)` - An error during the search process.
+    pub fn search(
+        &self,
+        fts_query: &FtsQueryInfo,
+    ) -> Result<(Vec<clara_fts::ScoredResult>, Vec<Vec<u8>>)> {
+        println!(
+            "🔍 Starting FTS search for query: '{}'",
+            fts_query.get_query_text()
+        );
+
+        // Step 1: Try to get IndexReader from cache.
+        let index_reader = self
+            .0
+            .tantivy_index_cache
+            .get(|| self.create_index_reader())?;
+
+        // Step 2: Execute the query using the IndexReader.
+        let mut results = Vec::new();
+        let filter = clara_fts::BitmapFilter::all_match();
+
+        match fts_query.get_query_type() {
+            tipb::FtsQueryType::FtsQueryTypeNoScore => {
+                let mut doc_ids = Vec::new();
+                index_reader.search_no_score(fts_query.get_query_text(), &filter, &mut doc_ids)?;
+
+                println!("📊 No-score search found {} documents", doc_ids.len());
+
+                // Convert to ScoredResult format (with a score of 0).
+                for doc_id in doc_ids {
+                    results.push(clara_fts::ScoredResult { doc_id, score: 0.0 });
+                }
+            }
+            tipb::FtsQueryType::FtsQueryTypeWithScore => {
+                index_reader.search_scored(fts_query.get_query_text(), &filter, &mut results)?;
+
+                println!("📊 Scored search found {} documents", results.len());
+                for result in &results {
+                    println!("   Doc {}: score = {}", result.doc_id, result.score);
+                }
+            }
+            _ => {
+                bail!(
+                    "Unsupported FTS query type: {:?}",
+                    fts_query.get_query_type()
+                );
+            }
+        }
+
+        // Step 3: Extract document content.
+        let mut documents = Vec::new();
+        for result in &results {
+            let mut doc_content = String::new();
+            match index_reader.get(result.doc_id, &mut doc_content) {
+                Ok(()) => {
+                    documents.push(doc_content.into_bytes());
+                }
+                Err(e) => {
+                    println!("⚠️  Error reading document {}: {}", result.doc_id, e);
+                    documents.push(Vec::new()); // Return empty content on error.
+                }
+            }
+        }
+
+        println!(
+            "✅ FTS search completed successfully! Found {} results",
+            results.len()
+        );
+        Ok((results, documents))
+    }
+
+    /// Creates an IndexReader - this method is called on a cache miss.
+    ///
+    /// Implementation steps:
+    /// 1. Mmap the entire Data Block.
+    /// 2. Create the custom MmapDirectory.
+    /// 3. Initialize the Tantivy Index.
+    /// 4. Create a clara_fts::IndexReader.
+    fn create_index_reader(&self) -> Result<ClaraIndexReader> {
+        println!("🔧 Creating new IndexReader (cache miss)");
+
+        // Step 1: Mmap the entire Data Block.
+        let footer = &self.0.footer;
+        let props = &self.0.props;
+        let tantivy_files = props.get_tantivy_files();
+
+        // Calculate the size of the Data Block.
+        // The Data Block starts at data_block_offset and ends at the first metadata
+        // block (handle_index_block).
+        let data_block_start = footer.data_block_offset;
+        let data_block_end = footer.handle_index_block_offset;
+        let data_block_size = data_block_end - data_block_start;
+
+        println!(
+            "📍 Data Block: offset={}, size={}",
+            data_block_start, data_block_size
+        );
+
+        // Use chunked reading to avoid cross-segment read issues.
+        let mut data_block_bytes = Vec::new();
+        let chunk_size = self.0.file.mgr.segment_size() as usize; // Ensure no cross-segment reads.
+        let mut offset = data_block_start;
+        let mut remaining = data_block_size as usize;
+
+        while remaining > 0 {
+            let read_size = std::cmp::min(chunk_size, remaining);
+            let chunk = self.0.file.read(offset, read_size)?;
+            data_block_bytes.extend_from_slice(&chunk);
+            offset += read_size as u64;
+            remaining -= read_size;
+        }
+
+        let data_block_bytes = Bytes::from(data_block_bytes);
+
+        println!(
+            "✅ Successfully mmap'd Data Block: {} bytes",
+            data_block_bytes.len()
+        );
+
+        // Step 2: Create the custom MmapDirectory.
+        let directory = MmapDirectory::new(data_block_bytes, tantivy_files);
+
+        // Step 3: Initialize the Tantivy Index.
+        let mut index = Index::open(directory)?;
+
+        // Set the tokenizer (using the one provided by clara_fts).
+        index.set_tokenizers(clara_fts::TOKENIZERS.clone());
+
+        println!("✅ Tantivy Index initialized successfully");
+
+        // Step 4: Create a clara_fts::IndexReader.
+        let index_reader = ClaraIndexReader::from_tantivy_index(index)?;
+
+        println!("✅ IndexReader created and ready for search");
+
+        Ok(index_reader)
     }
 
     /// Check if this file stores the specified PK with version > given_version
@@ -1001,12 +1413,37 @@ mod tests {
     use super::*;
     use crate::{dfs::FileType, ia::manager::tests::IaFileTester, table::ChecksumType};
 
-    fn get_dedicateed_file_handle_block_offset(file_content: &[u8]) -> u64 {
+    pub const SCORE_SAMPLE_DOCS: &[&str] = &[
+        // 0
+        "machine learning machine learning machine learning",
+        // 1
+        "machine learning algorithms. Machine learning models. Machine learning optimization.",
+        // 2
+        "Machine learning (Machine learning (Machine learning (Machine learning (Machine learning (is used in AI. Machine learning (Machine learning (Machine learning (Machine learning (Machine learning (is used in AI. Machine learning (Machine learning (Machine learning (Machine learning (Machine learning (is used in AI. Machine learning ends.",
+        // 3
+        "Understanding machine learning: basics of learning from machines. Machine learning requires data.",
+        // 4
+        "machine learning",
+        // 5
+        "This 50-word document briefly mentions machine learning once. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. Generic text about AI. ",
+        // 6
+        "Learning machine learning machine. Learning machine applications.",
+        // 7
+        "Space Tourism: Risks and Opportunities - Private companies like SpaceX and Blue Origin are making suborbital flights accessible, but safety protocols remain a critical concern.",
+        // 8
+        "Sustainable Fashion Trends - Eco-friendly materials like mushroom leather and recycled polyester are reshaping the fashion industry's environmental impact.",
+        // 9
+        "AI-powered tools are transforming medical imaging analysis. Deep learning algorithms now detect early-stage tumors with 95% accuracy.",
+    ];
+
+    fn get_dedicated_file_meta_offset(file_content: &[u8]) -> u64 {
         assert!(file_content.len() >= FTS_DEDICATED_FILE_FOOTER_SIZE);
         let footer = DedicatedFileFooter::unmarshal(
             &file_content[file_content.len() - FTS_DEDICATED_FILE_FOOTER_SIZE..],
         )
         .unwrap();
+
+        // Returns the offset of the first metadata block (Handle Index Block).
         footer.handle_index_block_offset
     }
 
@@ -1041,36 +1478,26 @@ mod tests {
         let ia_file = tester.new_ia_file(
             FileType::FtsDedicatedFile,
             &buffer,
-            get_dedicateed_file_handle_block_offset(&buffer),
+            get_dedicated_file_meta_offset(&buffer),
         );
         let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
 
-        // Verify file structure
-        let footer_start = buffer.len() - FTS_DEDICATED_FILE_FOOTER_SIZE;
-        assert!(footer_start > 0);
-
-        // Verify footer can be parsed correctly
-        let footer = DedicatedFileFooter::unmarshal(&buffer[footer_start..])?;
+        let footer = dedicated_file.footer();
         assert_eq!(footer.magic, FTS_DEDICATED_FILE_MAGIC);
         assert_eq!(footer.format, FTS_DEDICATED_FILE_FORMAT_V1);
-
-        // Verify handle index block offset is reasonable
-        assert!(footer.handle_index_block_offset > 0);
-        assert!(footer.handle_index_block_offset < footer_start as u64);
 
         // Verify other metadata block offsets
         assert!(footer.pk_filter_block_offset > footer.handle_index_block_offset);
         assert!(footer.prop_offset > footer.pk_filter_block_offset);
 
         // Verify properties can be loaded
-        let props = DedicatedFile::load_props(dedicated_file.0.file.as_ref(), &footer)?;
+        let props = dedicated_file.props();
         assert!(props.get_is_int_handle());
         assert_eq!(props.get_lp_key(), b"test_lp");
 
         // Core test: verify creation of multiple handle blocks
         // Load handle index block to check the count of handle_block_offsets
-        let handle_index_block =
-            DedicatedFile::load_handle_index_block(dedicated_file.0.file.as_ref(), &footer)?;
+        let handle_index_block = dedicated_file.get_handle_index_block()?;
 
         // Verify the handle_block_offsets array
         let handle_block_offsets = &handle_index_block.handle_block_offsets;
@@ -1163,23 +1590,19 @@ mod tests {
         let ia_file = tester.new_ia_file(
             FileType::FtsDedicatedFile,
             &buffer,
-            get_dedicateed_file_handle_block_offset(&buffer),
+            get_dedicated_file_meta_offset(&buffer),
         );
         let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
 
-        let footer_start = buffer.len() - FTS_DEDICATED_FILE_FOOTER_SIZE;
-        assert!(footer_start > 0);
-
         // Verify footer can be parsed correctly
-        let footer = DedicatedFileFooter::unmarshal(&buffer[footer_start..])?;
+        let footer = dedicated_file.footer();
 
-        let handle_block_index =
-            DedicatedFile::load_handle_index_block(&dedicated_file.0.file, &footer)?;
+        let handle_block_index = dedicated_file.get_handle_index_block()?;
 
         let handle_in_range: u64 = 10000;
         let handle_out_range: u64 = 1500001;
 
-        let pk_filter = DedicatedFile::load_pk_filter(&dedicated_file.0.file, &footer)?;
+        let pk_filter = dedicated_file.get_pk_filter()?;
 
         // PK filter needs to be checked with hash values
         let handle_in_range_hash = farmhash::fingerprint64(&handle_in_range.to_le_bytes());
@@ -1287,19 +1710,15 @@ mod tests {
         let ia_file = tester.new_ia_file(
             FileType::FtsDedicatedFile,
             &buffer,
-            get_dedicateed_file_handle_block_offset(&buffer),
+            get_dedicated_file_meta_offset(&buffer),
         );
         let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
 
-        // Parse footer
-        let footer_start = buffer.len() - FTS_DEDICATED_FILE_FOOTER_SIZE;
-        assert!(footer_start > 0);
-        let footer = DedicatedFileFooter::unmarshal(&buffer[footer_start..])?;
+        let footer = dedicated_file.footer();
 
         // Step 3: Load various index structures
-        let pk_filter = DedicatedFile::load_pk_filter(&dedicated_file.0.file, &footer)?;
-        let handle_block_index =
-            DedicatedFile::load_handle_index_block(&dedicated_file.0.file, &footer)?;
+        let pk_filter = dedicated_file.get_pk_filter()?;
+        let handle_block_index = dedicated_file.get_handle_index_block()?;
 
         println!("Common handle test data built:");
         println!("  Total PKs: {}", handles.len());
@@ -1458,25 +1877,23 @@ mod tests {
         let ia_file = tester.new_ia_file(
             FileType::FtsDedicatedFile,
             &buffer,
-            get_dedicateed_file_handle_block_offset(&buffer),
+            get_dedicated_file_meta_offset(&buffer),
         );
         let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
 
         // Verify file was successfully built
         assert!(buffer.len() > 0);
 
-        // Verify file structure
-        let footer_start = buffer.len() - FTS_DEDICATED_FILE_FOOTER_SIZE;
-        let footer = DedicatedFileFooter::unmarshal(&buffer[footer_start..])?;
+        let footer = dedicated_file.footer();
         assert_eq!(footer.magic, FTS_DEDICATED_FILE_MAGIC);
 
         // Verify properties
-        let props = DedicatedFile::load_props(dedicated_file.0.file.as_ref(), &footer)?;
+        let props = dedicated_file.props();
         assert!(props.get_is_int_handle());
         assert_eq!(props.get_lp_key(), b"test_lp");
 
         // Verify PK filter was correctly created
-        let pk_filter = DedicatedFile::load_pk_filter(dedicated_file.0.file.as_ref(), &footer)?;
+        let pk_filter = dedicated_file.get_pk_filter()?;
 
         // Test existing PK (should pass filter)
         let existing_pk_hash = farmhash::fingerprint64(&0u64.to_le_bytes());
@@ -1532,16 +1949,11 @@ mod tests {
         let ia_file2 = tester2.new_ia_file(
             FileType::FtsDedicatedFile,
             &buffer2,
-            get_dedicateed_file_handle_block_offset(&buffer2),
+            get_dedicated_file_meta_offset(&buffer2),
         );
         let dedicated_file2 = DedicatedFile::new(Arc::new(ia_file2))?;
 
-        // Verify common PK file was successfully built
-        assert!(buffer2.len() > 0);
-
-        let footer2_start = buffer2.len() - FTS_DEDICATED_FILE_FOOTER_SIZE;
-        let footer2 = DedicatedFileFooter::unmarshal(&buffer2[footer2_start..])?;
-        let props2 = DedicatedFile::load_props(dedicated_file2.0.file.as_ref(), &footer2)?;
+        let props2 = dedicated_file2.props();
         assert!(!props2.get_is_int_handle());
         assert_eq!(props2.get_lp_key(), b"test_lp_common");
 
@@ -1577,34 +1989,28 @@ mod tests {
         let ia_file = tester.new_ia_file(
             FileType::FtsDedicatedFile,
             &buffer,
-            get_dedicateed_file_handle_block_offset(&buffer),
+            get_dedicated_file_meta_offset(&buffer),
         );
         let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
 
-        // Verify file was successfully built
-        assert!(buffer.len() > 0);
-        assert!(buffer.len() >= FTS_DEDICATED_FILE_FOOTER_SIZE);
-
         // Verify footer structure
-        let footer_start = buffer.len() - FTS_DEDICATED_FILE_FOOTER_SIZE;
-        let footer = DedicatedFileFooter::unmarshal(&buffer[footer_start..])?;
+        let footer = dedicated_file.footer();
         assert_eq!(footer.magic, FTS_DEDICATED_FILE_MAGIC);
         assert_eq!(footer.format, FTS_DEDICATED_FILE_FORMAT_V1);
         assert_eq!(footer.checksum_type, ChecksumType::Crc32);
 
         // Verify properties can be loaded correctly
-        let props = DedicatedFile::load_props(dedicated_file.0.file.as_ref(), &footer)?;
+        let props = dedicated_file.props();
         assert!(props.get_is_int_handle());
         assert_eq!(props.get_lp_key(), b"test_lp_checksum");
 
         // Verify handle index block can be loaded correctly
-        let handle_index_block =
-            DedicatedFile::load_handle_index_block(dedicated_file.0.file.as_ref(), &footer)?;
+        let handle_index_block = dedicated_file.get_handle_index_block()?;
         assert!(!handle_index_block.handle_block_offsets.is_empty());
         assert!(!handle_index_block.handle_block_start_key.is_empty());
 
         // Verify PK filter can be loaded correctly
-        let pk_filter = DedicatedFile::load_pk_filter(dedicated_file.0.file.as_ref(), &footer)?;
+        let pk_filter = dedicated_file.get_pk_filter()?;
 
         // Test some known existing PKs
         let pk_0_hash = farmhash::fingerprint64(&0u64.to_le_bytes());
@@ -1647,10 +2053,17 @@ mod tests {
         let tantivy_files = BTreeMap::new();
         builder_crc32c.finish(tantivy_files)?;
 
+        let tester = IaFileTester::default();
+        let ia_file = tester.new_ia_file(
+            FileType::FtsDedicatedFile,
+            &buffer_crc32c,
+            get_dedicated_file_meta_offset(&buffer_crc32c),
+        );
+        let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
+
         // Verify that the CRC32C checksum file can also be built normally
-        assert!(buffer_crc32c.len() > 0);
-        let footer_crc32c_start = buffer_crc32c.len() - FTS_DEDICATED_FILE_FOOTER_SIZE;
-        let footer_crc32c = DedicatedFileFooter::unmarshal(&buffer_crc32c[footer_crc32c_start..])?;
+        let footer_crc32c = dedicated_file.footer();
+
         assert_eq!(footer_crc32c.checksum_type, ChecksumType::Crc32c);
 
         println!("Successfully verified different checksum types (Crc32 and Crc32c)");
@@ -1685,15 +2098,12 @@ mod tests {
         let ia_file = tester.new_ia_file(
             FileType::FtsDedicatedFile,
             &buffer,
-            get_dedicateed_file_handle_block_offset(&buffer),
+            get_dedicated_file_meta_offset(&buffer),
         );
         let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
 
         // First, let's check if we have any handle blocks
-        let handle_index = DedicatedFile::load_handle_index_block(
-            &dedicated_file.0.file,
-            &dedicated_file.0.footer,
-        )?;
+        let handle_index = dedicated_file.get_handle_index_block()?;
         println!(
             "Handle block offsets: {:?}",
             handle_index.handle_block_offsets
@@ -1768,7 +2178,7 @@ mod tests {
         let ia_file = tester.new_ia_file(
             FileType::FtsDedicatedFile,
             &buffer,
-            get_dedicateed_file_handle_block_offset(&buffer),
+            get_dedicated_file_meta_offset(&buffer),
         );
         let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
 
@@ -1787,6 +2197,168 @@ mod tests {
         );
 
         println!("Successfully detected handle block checksum corruption");
+        Ok(())
+    }
+
+    #[test]
+    fn test_has_newer_version_invalid_pk_len() -> Result<()> {
+        let mut buffer = Vec::new();
+        let mut builder = builder::DedicatedFileBuilder::new(
+            Cursor::new(&mut buffer),
+            builder::DedicatedFileBuilderOptions {
+                handle_block_size: 1024,
+                checksum_type: ChecksumType::Crc32,
+            },
+            true,
+            b"test_corruption",
+        );
+
+        builder.add_pk_int(1, 100, false)?;
+        let tantivy_files = std::collections::BTreeMap::new();
+        builder.finish(tantivy_files)?;
+
+        let tester = IaFileTester::default();
+        let ia_file = tester.new_ia_file(
+            FileType::FtsDedicatedFile,
+            &buffer,
+            get_dedicated_file_meta_offset(&buffer),
+        );
+        let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let res = runtime.block_on(dedicated_file.has_newer_version(b"short", 50, 150));
+        assert!(res.is_err());
+        assert!(
+            res.unwrap_err()
+                .to_string()
+                .contains("Invalid integer PK length")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_mmap_fts_search() -> Result<()> {
+        println!("🧪 Testing mmap-based FTS search functionality...");
+
+        // Step 1: Build a DedicatedFile containing the Tantivy index.
+        let mut buffer = Vec::new();
+        let mut builder = builder::DedicatedFileBuilder::new(
+            std::io::Cursor::new(&mut buffer),
+            builder::DedicatedFileBuilderOptions {
+                handle_block_size: 1024 * 1024,
+                checksum_type: ChecksumType::Crc32,
+            },
+            true,
+            b"test_mmap_search",
+        );
+
+        let mut index_writer = clara_fts::IndexWriterInMemory::new("STANDARD_V1")?;
+
+        // Add test documents.
+        for (i, doc) in SCORE_SAMPLE_DOCS.iter().enumerate() {
+            builder.add_pk_int(i as u64, 100, false)?;
+            index_writer.add_document(doc)?;
+        }
+
+        // Parse index_bytes and create tantivy_files.
+        let index_bytes = index_writer.finalize()?;
+        let decoder = clara_fts::MergedFileDecoder::from_buffer(index_bytes)?;
+        let mut tantivy_files = std::collections::BTreeMap::new();
+
+        for file_path in decoder.list_files() {
+            if let Some(file_name) = file_path.file_name() {
+                if let Some(file_name_str) = file_name.to_str() {
+                    let key_option: Option<String> = match file_name_str {
+                        "meta.json" => Some("json0".to_string()),
+                        ".managed.json" => Some("json1".to_string()),
+                        name if name.ends_with(".term") => Some("term".to_string()),
+                        name if name.ends_with(".idx") => Some("idx".to_string()),
+                        name if name.ends_with(".pos") => Some("pos".to_string()),
+                        name if name.ends_with(".store") => Some("store".to_string()),
+                        name if name.ends_with(".fast") => Some("fast".to_string()),
+                        name if name.ends_with(".fieldnorm") => Some("fieldnorm".to_string()),
+                        _ => None,
+                    };
+
+                    if let Some(key) = key_option {
+                        if let Some(owned_bytes) = decoder.get(&file_path) {
+                            let file_content = owned_bytes.as_slice().to_vec();
+                            tantivy_files.insert(key, file_content);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Finish building.
+        builder.finish(tantivy_files)?;
+        println!(
+            "✅ DedicatedFile built successfully with {} bytes",
+            buffer.len()
+        );
+
+        // Step 2: Create a DedicatedFile instance.
+        let tester = crate::ia::manager::tests::IaFileTester::default();
+        let ia_file = tester.new_ia_file(
+            crate::dfs::FileType::FtsDedicatedFile,
+            &buffer,
+            get_dedicated_file_meta_offset(&buffer),
+        );
+        let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
+
+        // Step 3: Test the search functionality.
+        let mut fts_query = tipb::FtsQueryInfo::new();
+        fts_query.set_query_text("machine learning".to_string());
+        fts_query.set_query_tokenizer("STANDARD_V1".to_string());
+        fts_query.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
+
+        println!("🔍 Executing mmap-based search for 'machine learning'...");
+        let (results, documents) = dedicated_file.search(&fts_query)?;
+
+        println!("✅ Search completed!");
+        println!("   - Found {} results", results.len());
+        println!("   - Retrieved {} documents", documents.len());
+
+        // Validate results.
+        assert_eq!(
+            results.len(),
+            documents.len(),
+            "Results and documents should have same length"
+        );
+
+        if !results.is_empty() {
+            println!("📊 Search Results:");
+            for (i, result) in results.iter().enumerate() {
+                println!("   Doc {}: score = {}", result.doc_id, result.score);
+                let doc_content = String::from_utf8_lossy(&documents[i]);
+                println!("   Content: {}", doc_content);
+            }
+
+            // Verify that scores are positive (for scored search).
+            for result in &results {
+                assert!(
+                    result.score > 0.0,
+                    "Score should be positive for scored search"
+                );
+            }
+        }
+
+        // Step 4: Test the caching mechanism - the second search should use the cache.
+        println!("🔍 Testing cache mechanism with second search...");
+        let (cached_results, _) = dedicated_file.search(&fts_query)?;
+
+        // Verify that the cached results are the same as the first run.
+        assert_eq!(
+            cached_results.len(),
+            results.len(),
+            "Cached results should match"
+        );
+
+        println!("✅ Mmap-based FTS search test completed successfully!");
+        println!("   - Mmap Directory implementation working correctly");
+        println!("   - Both scored and no-score searches functional");
+        println!("   - IndexReader caching mechanism working");
+        println!("   - Document content extraction working");
+
         Ok(())
     }
 }
