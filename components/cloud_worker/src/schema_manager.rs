@@ -44,6 +44,7 @@ use security::{SecurityConfig, SecurityManager};
 use tidb_query_datatype::VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC;
 use tikv_client::{BoundRange, Key, KvPair, TransactionOptions, Value};
 use tikv_util::{box_err, config::ReadableDuration, debug, error, info, warn};
+use tokio::sync::Semaphore;
 
 use crate::{
     error::{Error, Error::SchemaError, Result},
@@ -54,6 +55,7 @@ use crate::{
 const DEFAULT_TIMEOUT: ReadableDuration = ReadableDuration::secs(5);
 const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 32 * 1024 * 1024; // 32MB
 const KEYSPACE_REFRESH_INTERVAL: ReadableDuration = ReadableDuration::secs(30);
+const DEFAULT_SCHEMA_UPLOAD_CONCURRENCY: usize = 16;
 
 const META_FILE_MAGIC: u32 = 0x5E9EDFF4;
 const META_FILE_FORMAT_VER: u16 = 1;
@@ -315,6 +317,8 @@ pub struct SchemaManagerConfig {
     pub blacklist_file: PathBuf,
     // The tier of TiKV stores to push schema file. Used for canary release.
     pub tikv_stores_tier: String,
+    // Maximum concurrent schema upload tasks
+    pub schema_upload_concurrency: usize,
 }
 
 impl Default for SchemaManagerConfig {
@@ -326,6 +330,7 @@ impl Default for SchemaManagerConfig {
             enabled: false,
             blacklist_file: PathBuf::new(), // Empty means no blacklist filtering.
             tikv_stores_tier: "".to_string(), // Empty means match all stores.
+            schema_upload_concurrency: DEFAULT_SCHEMA_UPLOAD_CONCURRENCY,
         }
     }
 }
@@ -552,7 +557,7 @@ impl SchemaManager {
     }
 
     /// Processes local schema file and determines current schema version
-    /// Returns (local_schema_file, cur_schema_version, should_continue)
+    /// Returns (local_schema_file, cur_schema_version, handle_next_keyspace)
     async fn process_local_schema_file(
         &self,
         keyspace_id: u32,
@@ -596,7 +601,7 @@ impl SchemaManager {
                     "{}: keyspace is restored, remove local schema files",
                     keyspace_id
                 );
-                return Ok((None, None, false));
+                return Ok((None, None, true));
             }
             if self
                 .check_store_schema_version(
@@ -608,18 +613,18 @@ impl SchemaManager {
                 )
                 .await
             {
-                return Ok((local_schema_file, Some(cur_schema_version), false));
+                return Ok((local_schema_file, Some(cur_schema_version), true));
             }
             Some(cur_schema_version)
         } else {
             get_stats_schema_version(keyspace_shard_stats)
         };
 
-        Ok((local_schema_file, cur_schema_version, true))
+        Ok((local_schema_file, cur_schema_version, false))
     }
 
     /// Synchronizes schema from TiKV and handles up-to-date cases
-    /// Returns (schema_version, table_infos, should_continue)
+    /// Returns (schema_version, table_infos, handle_next_keyspace)
     async fn sync_schema_and_check_updates(
         &self,
         keyspace_id: u32,
@@ -643,19 +648,18 @@ impl SchemaManager {
 
         let kv_scanner = Arc::new(self.clone());
         let kv_getter = Arc::new(self.clone());
-        let (schema_version, table_infos) = match schema::sync_schema(
-            kv_getter,
-            kv_scanner,
-            keyspace_id,
-            sync_from_version,
-        )
-        .await
+
+        // Get schema version without sync schema diff. We can avoid scanning schema
+        // diffs if the schema version not changed.
+        let schema_version = match schema::get_schema_version(kv_getter.clone(), keyspace_id).await
         {
-            Ok(result) => result,
+            Ok(schema_version) => schema_version,
             Err(err) => {
-                // TODO: report metrics and alarm.
-                error!("{}: sync schema failed, skip", keyspace_id; "err" => ?err);
-                return Err(Error::Other(box_err!("sync schema failed: {:?}", err)));
+                error!("{}: get schema version failed, skip", keyspace_id; "err" => ?err);
+                return Err(Error::Other(box_err!(
+                    "get schema version failed: {:?}",
+                    err
+                )));
             }
         };
 
@@ -673,8 +677,24 @@ impl SchemaManager {
             if local_schema_file.is_none() {
                 self.meta_file.add_default_file(keyspace_id, schema_version);
             }
-            return Ok((schema_version, table_infos, false));
+            return Ok((schema_version, vec![], true));
         }
+
+        let (schema_version, table_infos) = match schema::sync_schema(
+            kv_getter,
+            kv_scanner,
+            keyspace_id,
+            sync_from_version,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                // TODO: report metrics and alarm.
+                error!("{}: sync schema failed, skip", keyspace_id; "err" => ?err);
+                return Err(Error::Other(box_err!("sync schema failed: {:?}", err)));
+            }
+        };
 
         info!(
             "{}: sync schema: schema_version: {}, checked_version: {:?}, table_infos: {}",
@@ -685,11 +705,11 @@ impl SchemaManager {
         );
         debug!("{}: sync schema", keyspace_id; "schema_ver" => schema_version, "tables" => ?table_infos);
 
-        Ok((schema_version, table_infos, true))
+        Ok((schema_version, table_infos, false))
     }
 
     /// Checks if schema needs update and prepares schemas for building
-    /// Returns (schemas, should_continue)
+    /// Returns (schemas, handle_next_keyspace)
     fn check_schema_update_requirements(
         &self,
         keyspace_id: u32,
@@ -729,7 +749,7 @@ impl SchemaManager {
                 self.meta_file
                     .add_write_sequence(keyspace_id, write_sequence);
             }
-            return Ok((None, false));
+            return Ok((None, true));
         }
 
         info!("{}: sync schema: rebuild schema", keyspace_id;
@@ -755,7 +775,7 @@ impl SchemaManager {
                 self.meta_file
                     .add_write_sequence(keyspace_id, write_sequence);
             }
-            return Ok((None, false));
+            return Ok((None, true));
         }
 
         // No tables need to build.
@@ -769,10 +789,10 @@ impl SchemaManager {
                 self.meta_file
                     .add_write_sequence(keyspace_id, write_sequence);
             }
-            return Ok((None, false));
+            return Ok((None, true));
         }
 
-        Ok((schemas, true))
+        Ok((schemas, false))
     }
 
     /// Spawns async task to build and upload schema file
@@ -792,7 +812,7 @@ impl SchemaManager {
             .map(|s| s.schema_restore_version)
             .unwrap_or(0);
 
-        // build schema file with the schema restore version from shard stats.
+        // Build schema file with the schema restore version from shard stats.
         let new_schema_file_data = schema_file::build_schema_file(
             keyspace_id,
             schema_version,
@@ -810,8 +830,12 @@ impl SchemaManager {
         let tx_clone = tx.clone();
         let self_clone = self.clone();
         let stores = stores.to_vec();
+        let semaphore = self.schema_upload_semaphore.clone();
 
         runtime.spawn(async move {
+            // Acquire semaphore permit to limit concurrency.
+            let _permit = semaphore.acquire().await.unwrap();
+
             let data = Bytes::from(new_schema_file_data.clone());
             let opts = dfs::Options::default().with_type(dfs::FileType::Schema);
             let res: Result<u64> = dfs
@@ -832,7 +856,7 @@ impl SchemaManager {
                 return;
             }
 
-            // 4. Callback TiKV to update the new schema file to shard meta.
+            // Callback TiKV to update the new schema file to shard meta.
             info!("{}: broadcast schema update to stores", keyspace_id;
                 "file_id" => file_id, "schema_ver" => schema_version);
             if let Err(err) = broadcast_schema_update_to_all_stores(
@@ -903,7 +927,7 @@ impl SchemaManager {
                 };
 
             // 2. Process local schema file
-            let (local_schema_file, cur_schema_version, should_continue) = match self
+            let (local_schema_file, cur_schema_version, handle_next_keyspace) = match self
                 .process_local_schema_file(keyspace_id, keyspace_shard_stats, stores)
                 .await
             {
@@ -913,12 +937,12 @@ impl SchemaManager {
                     continue;
                 }
             };
-            if !should_continue {
+            if handle_next_keyspace {
                 continue;
             }
 
             // 3. Sync schema and check for updates
-            let (schema_version, table_infos, should_continue) = match self
+            let (schema_version, table_infos, handle_next_keyspace) = match self
                 .sync_schema_and_check_updates(
                     keyspace_id,
                     &local_schema_file,
@@ -933,7 +957,7 @@ impl SchemaManager {
                     continue;
                 }
             };
-            if !should_continue {
+            if handle_next_keyspace {
                 continue;
             }
 
@@ -942,7 +966,7 @@ impl SchemaManager {
                 .meta_file
                 .get_checked_version(keyspace_id)
                 .or(cur_schema_version);
-            let (schemas, should_continue) = match self.check_schema_update_requirements(
+            let (schemas, handle_next_keyspace) = match self.check_schema_update_requirements(
                 keyspace_id,
                 &local_schema_file,
                 table_infos,
@@ -956,12 +980,12 @@ impl SchemaManager {
                     continue;
                 }
             };
-            if !should_continue {
+            if handle_next_keyspace {
                 continue;
             }
 
             // 5. Spawn schema upload task
-            let schemas = schemas.unwrap(); // Safe unwrap since should_continue is true
+            let schemas = schemas.unwrap();
             match self.spawn_schema_upload_task(
                 keyspace_id,
                 schema_version,
@@ -1002,9 +1026,9 @@ impl SchemaManager {
             .first()
             .map(|s| s.schema_restore_version)
             .unwrap_or_default();
-        // If the schema_version in local schema file is larger than shard stats, or the
-        // restore_version is inconsistent, it means the keyspace is just restored.
-        if stats_restore_version > cur_restore_version {
+        // If the restored_version in local schema file is not the same as shard stats,
+        // it means the keyspace is just restored.
+        if stats_restore_version != cur_restore_version {
             info!("{}: keyspace restored", keyspace_id;
                 "stats_restore_ver" => stats_restore_version,
                 "cur_restore_ver" => cur_restore_version,
@@ -1328,6 +1352,7 @@ pub struct SchemaManagerCore {
     meta_file: MetaFile,
     id_allocator: Arc<dyn IdAllocator>,
     blacklist_keyspaces: Option<HashSet<u32>>,
+    schema_upload_semaphore: Arc<Semaphore>,
 }
 
 impl SchemaManagerCore {
@@ -1357,6 +1382,13 @@ impl SchemaManagerCore {
             MetaFile::new()
         };
         let id_allocator = Arc::new(PdIdAllocator::new(ctx.pd.clone()));
+        let concurrency = if config.schema_upload_concurrency > 0 {
+            config.schema_upload_concurrency
+        } else {
+            DEFAULT_SCHEMA_UPLOAD_CONCURRENCY
+        };
+        let schema_upload_semaphore = Arc::new(Semaphore::new(concurrency));
+
         let mgr = Self {
             ctx,
             security_mgr,
@@ -1365,6 +1397,7 @@ impl SchemaManagerCore {
             meta_file,
             id_allocator,
             blacklist_keyspaces,
+            schema_upload_semaphore,
         };
 
         if !mgr.config.tikv_stores_tier.is_empty() {
