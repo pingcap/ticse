@@ -1042,6 +1042,7 @@ fn update_peer_state(
     store_id: u64,
     region_id: u64,
 ) {
+    // TODO: Compare and overwrite state only when it's newer.
     if k.starts_with(rfengine::REGION_META_KEY_PREFIX) {
         let mut origin_state = kvproto::raft_serverpb::RegionLocalState::new();
         origin_state.merge_from_bytes(v).unwrap();
@@ -1053,6 +1054,15 @@ fn update_peer_state(
             region_id,
             &rfengine::region_state_key(region_version),
             &data,
+        );
+    } else if k == rfengine::KV_ENGINE_META_KEY {
+        wb.set_state(region_id, region_id, rfengine::KV_ENGINE_META_KEY, v);
+        wb.set_state(region_id, region_id, rfengine::KV_ENGINE_META_DIFF_KEY, b"");
+        wb.set_state(
+            region_id,
+            region_id,
+            rfengine::KV_ENGINE_META_SNAP_DIFF_KEY,
+            b"",
         );
     } else {
         wb.set_state(region_id, region_id, k, v);
