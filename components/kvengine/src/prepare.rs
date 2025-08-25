@@ -336,10 +336,56 @@ impl EngineCore {
         let mut msg_count = 0;
         for (&id, fm) in ids {
             let fs = self.fs.clone();
+<<<<<<< HEAD
             let prepare_type = if self.ia_ctx.is_enabled() {
                 shard_prepare_type.convert_for_prepare_table(fm, self.opts.ia.force_ia)
             } else {
                 FilePrepareType::Local
+=======
+            let use_ia_file =
+                self.ia_ctx.is_enabled() && fm.use_ia(shard_use_ia || self.opts.ia.force_ia);
+            let ia_ctx = if use_ia_file {
+                match self.ia_ctx.clone() {
+                    IaCtx::Disabled => {
+                        unreachable!() // Checked before. It won't happen.
+                    }
+                    IaCtx::Enabled(ia_mgr, data_dir) => {
+                        let meta_file_path =
+                            table_meta_file_local_path(id, fm.file_type, data_dir.deref());
+                        if let Ok(table_meta_file) =
+                            self.open_local_file_with_file_path(id, meta_file_path)
+                        {
+                            if let Ok(ia_file) =
+                                IaFile::open(id, fm.file_type, Arc::new(table_meta_file), ia_mgr)
+                            {
+                                cs.add_file(
+                                    id,
+                                    Arc::new(ia_file),
+                                    fm,
+                                    self.cache.clone(),
+                                    encryption_key.clone(),
+                                )?;
+                                metrics::ENGINE_PREPARE_USE_LOCAL_FILE.inc();
+                                continue;
+                            }
+                        };
+                    }
+                };
+                self.ia_ctx.clone()
+            } else {
+                if let Ok(local_file) = self.open_local_file(id, fm.file_type) {
+                    cs.add_file(
+                        id,
+                        Arc::new(local_file),
+                        fm,
+                        self.cache.clone(),
+                        encryption_key.clone(),
+                    )?;
+                    metrics::ENGINE_PREPARE_USE_LOCAL_FILE.inc();
+                    continue;
+                }
+                IaCtx::Disabled
+>>>>>>> bf3d3d6f0 (native_br: added copy backup API (#3313))
             };
             let tiny_meta = meta_pack_reader
                 .as_ref()
@@ -403,6 +449,7 @@ impl EngineCore {
             // Load from remote.
             let tx = result_tx.clone();
             let fm = fm.clone();
+<<<<<<< HEAD
             join_set.spawn_on(
                 Self::load_file_from_remote(
                     self.dfs_load_limiter.clone(),
@@ -419,6 +466,29 @@ impl EngineCore {
                 runtime,
             );
             if msg_count < self.opts.dfs_load_concurrency_per_request {
+=======
+            let dfs_load_limiter = self.dfs_load_limiter.clone();
+            runtime.spawn(async move {
+                let permit = dfs_load_limiter.acquire_permit().await;
+                let res = match ia_ctx {
+                    IaCtx::Disabled => fs
+                        .read_file(id, opts.with_type(fm.file_type))
+                        .await
+                        .map(|data| (data, None)),
+                    IaCtx::Enabled(ia_mgr, data_dir) => {
+                        let opts = opts
+                            .with_type(fm.file_type)
+                            .with_start_off(fm.table_meta_off as u64);
+                        fs.read_file(id, opts)
+                            .await
+                            .map(|data| (data, Some((ia_mgr, data_dir))))
+                    }
+                };
+                metrics::ENGINE_PREPARE_LOAD_REMOTE_FILE.inc();
+                let _ = tx.send(res.map(|(data, ia_mgr)| (id, fm, data, ia_mgr, permit)));
+            });
+            if msg_count < LOAD_FILE_CONCURRENCY {
+>>>>>>> bf3d3d6f0 (native_br: added copy backup API (#3313))
                 msg_count += 1;
             } else {
                 self.recv_file_data(cs, use_direct_io, &result_rx, encryption_key.clone())?;

@@ -328,9 +328,60 @@ impl S3FsCore {
             runtime: Some(runtime),
             provider,
             virtual_host,
+<<<<<<< HEAD
             opts: options,
             read_only,
             verifier: OperationVerifier::new(1000),
+=======
+        }
+    }
+
+    pub fn rel_file_key(&self, file_id: u64, file_type: FileType) -> String {
+        let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
+        match file_type {
+            FileType::Sst => {
+                format!("{:02x}/{:016x}.sst", idx, file_id)
+            }
+            FileType::Blob => {
+                format!("blob/{:02x}/{:016x}.blob", idx, file_id)
+            }
+            FileType::TxnChunk => {
+                format!("txn/{:02x}/{:016x}.txn", idx, file_id)
+            }
+            FileType::Schema => {
+                format!("schema/{:02x}/{:016x}.schema", idx, file_id)
+            }
+            FileType::Columnar => {
+                format!("col/{:02x}/{:016x}.col", idx, file_id)
+            }
+            FileType::VectorIndex => {
+                format!("vec/{:02x}/{:016x}.vec", idx, file_id)
+            }
+        }
+    }
+
+    pub fn file_key(&self, file_id: u64, file_type: FileType) -> String {
+        let idx = (fingerprint64(file_id.to_le_bytes().as_slice())) as u8;
+        match file_type {
+            FileType::Sst => {
+                format!("{}/{:02x}/{:016x}.sst", self.prefix, idx, file_id)
+            }
+            FileType::Blob => {
+                format!("{}/blob/{:02x}/{:016x}.blob", self.prefix, idx, file_id)
+            }
+            FileType::TxnChunk => {
+                format!("{}/txn/{:02x}/{:016x}.txn", self.prefix, idx, file_id)
+            }
+            FileType::Schema => {
+                format!("{}/schema/{:02x}/{:016x}.schema", self.prefix, idx, file_id)
+            }
+            FileType::Columnar => {
+                format!("{}/col/{:02x}/{:016x}.col", self.prefix, idx, file_id)
+            }
+            FileType::VectorIndex => {
+                format!("{}/vec/{:02x}/{:016x}.vec", self.prefix, idx, file_id)
+            }
+>>>>>>> bf3d3d6f0 (native_br: added copy backup API (#3313))
         }
     }
 
