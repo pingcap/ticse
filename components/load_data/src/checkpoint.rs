@@ -145,21 +145,23 @@ pub struct BuildingWorkerCtx {
 pub struct LoadDataCheckpointCtx {
     // TaskContext
     pub task_id: String,
-    start_ts: u64,
-    commit_ts: u64,
-    first_key: Bytes,
+    pub start_ts: u64,
+    pub commit_ts: u64,
+    pub first_key: Bytes,
 
     // KVPairsWorker & BuildingWorker
     kvpairs_workers_ctx: HashMap<u64 /* worker_id */, KvPairsWorkerCtx>,
     building_workers_ctx: HashMap<u64 /* worker_id */, BuildingWorkerCtx>,
 
     // common
-    compression: u8,
-    state: LoadDataWorkerState,
-    duplicated_entries: Vec<DuplicateEntry>,
-    is_recover: bool,
+    pub compression: u8,
+    pub state: LoadDataWorkerState,
+    pub duplicated_entries: Vec<DuplicateEntry>,
+    pub is_recover: bool,
     pub canceled: bool,
     pub error: String,
+
+    pub new_storage: bool,
 }
 
 impl LoadDataCheckpointCtx {
@@ -183,6 +185,7 @@ impl LoadDataCheckpointCtx {
             error: "".to_string(),
             kvpairs_workers_ctx: HashMap::default(),
             building_workers_ctx: HashMap::default(),
+            new_storage: true,
         }
     }
 

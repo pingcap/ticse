@@ -15,7 +15,8 @@ use serde_derive::{Deserialize, Serialize};
 use tikv_util::{mpsc::Sender, warn};
 
 use crate::{
-    checkpoint::LocalFileCheckpointStorage, kv::DuplicateEntry, metrics::LOAD_DATA_TASK_STATE,
+    checkpoint::LocalFileCheckpointStorage, checkpoint_v2::LocalFileCheckpointStorageV2,
+    kv::DuplicateEntry, metrics::LOAD_DATA_TASK_STATE,
 };
 
 const DEFAULT_MAX_IN_MEM_SIZE: usize = 256 * 1024 * 1024; // 256MB
@@ -162,7 +163,8 @@ pub struct LoadTaskScheduler {
     pub sender: Sender<LoadTaskMsg>,
     pub states: Arc<RwLock<LoadTaskStates>>,
     pub thread_handle: Option<Arc<Mutex<std::thread::JoinHandle<()>>>>,
-    pub checkpoint_store: Arc<Mutex<LocalFileCheckpointStorage>>,
+    pub checkpoint_store: Option<Arc<Mutex<LocalFileCheckpointStorage>>>,
+    pub checkpoint_store_v2: Option<Arc<LocalFileCheckpointStorageV2>>,
     pub io_runtime: Arc<tokio::runtime::Runtime>,
 }
 
@@ -172,20 +174,28 @@ impl LoadTaskScheduler {
         if states.canceled {
             return;
         }
+        let task_id = states.task_id.clone();
         warn!("{} canceled {}", states.task_id, err);
         states.canceled = true;
         states.error = err.clone();
         drop(states);
 
-        let mut checkpoint_guard = self.checkpoint_store.lock().unwrap();
-        checkpoint_guard
-            .update_cancel_and_errmsg(true, err)
-            .unwrap();
-        let task_id = &checkpoint_guard.checkpoint_ctx.task_id;
+        if self.checkpoint_store_v2.is_some() {
+            self.checkpoint_store_v2
+                .as_ref()
+                .unwrap()
+                .update_cancel_and_errmsg(true, err)
+                .unwrap();
+        } else {
+            let mut checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
+            checkpoint_guard
+                .update_cancel_and_errmsg(true, err)
+                .unwrap();
+        }
 
         let ts = Utc::now().timestamp();
         LOAD_DATA_TASK_STATE
-            .with_label_values(&[task_id, "cancel"])
+            .with_label_values(&[&task_id, "cancel"])
             .set(ts as f64);
     }
 

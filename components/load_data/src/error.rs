@@ -46,6 +46,14 @@ pub enum Error {
     MultiErrors(Vec<Error>),
     #[error("other {0}")]
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
+    #[error("JSON error {0}")]
+    JsonError(String),
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(err: serde_json::Error) -> Self {
+        Error::JsonError(format!("JSON error: {}", err))
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
