@@ -82,8 +82,8 @@ impl Dispatcher {
         let mut created_files = 0;
         let mut total_kvs = 0;
 
-        let checkpoint_store_v2 = if checkpoint_ctx.new_storage {
-            let checkpoint_dir = ctx.dir.join(CHECKPOINT_DIR_NAME).join(task_ctx.task_id);
+        let mut checkpoint_store_v2 = if checkpoint_ctx.new_storage {
+            let checkpoint_dir = ctx.dir.join(CHECKPOINT_DIR_NAME).join(task_ctx.task_id.clone());
             Some(Arc::new(
                 LocalFileCheckpointStorageV2::new_from_root_checkpoint_ctx(
                     checkpoint_dir,
@@ -98,8 +98,8 @@ impl Dispatcher {
         // recover `writer2worker` from checkpoint to ensure that the mapping from
         // `writer` to `worker` is consistent across restart.
         for worker_id in 0..kvpairs_worker_nums {
-            let worker_ctx = if checkpoint_ctx.new_storage {
-                checkpoint_store_v2
+            let worker_ctx = if let Some(cs) = checkpoint_store_v2.as_mut() {
+                Arc::get_mut(cs)
                     .unwrap()
                     .get_kvpairs_worker_checkpoint_ctx(worker_id)
             } else {
@@ -112,8 +112,8 @@ impl Dispatcher {
         }
 
         for worker_id in 0..building_worker_nums {
-            let worker_ctx = if checkpoint_ctx.new_storage {
-                checkpoint_store_v2
+            let worker_ctx = if let Some(cs) = checkpoint_store_v2.as_mut() {
+                Arc::get_mut(cs)
                     .unwrap()
                     .get_building_worker_checkpoint_ctx(worker_id)
             } else {
@@ -315,9 +315,13 @@ impl Dispatcher {
 
                     let _ = fs::remove_dir_all(&self.task_dir);
                     if self.checkpoint_store_v2.is_some() {
-                        self.checkpoint_store_v2.unwrap().clean_checkpoint_data();
+                        self.checkpoint_store_v2
+                            .as_ref()
+                            .unwrap()
+                            .clean_checkpoint_data();
                     } else {
                         self.checkpoint_store
+                            .as_ref()
                             .unwrap()
                             .lock()
                             .unwrap()
@@ -401,10 +405,11 @@ impl Dispatcher {
 
         if self.checkpoint_store_v2.is_some() {
             self.checkpoint_store_v2
+                .as_ref()
                 .unwrap()
                 .update_first_key(first_key)
         } else {
-            let mut checkpoint_guard = self.checkpoint_store.unwrap().lock().unwrap();
+            let mut checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
             checkpoint_guard.update_first_key(first_key)
         }
     }
@@ -484,6 +489,7 @@ impl Dispatcher {
         } else {
             self.checkpoint_store.as_ref().unwrap().lock().unwrap().get_state()
         };
+
         if state < LoadDataWorkerState::BuildingSst {
             let result = if self.checkpoint_store_v2.is_some() {
                 self.checkpoint_store_v2
@@ -561,10 +567,11 @@ impl Dispatcher {
 
         let result = if self.checkpoint_store_v2.is_some() {
             self.checkpoint_store_v2
+                .as_ref()
                 .unwrap()
                 .set_ingested(dup_entries.clone())
         } else {
-            let mut checkpoint_guard = self.checkpoint_store.unwrap().lock().unwrap();
+            let mut checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
             checkpoint_guard.set_ingested(dup_entries.clone())
         };
         if let Err(err) = result {

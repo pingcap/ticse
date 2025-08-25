@@ -138,13 +138,13 @@ impl KvPairsWorker {
         receiver: Receiver<KvPairsWorkerMsg>,
         scheduler: LoadTaskScheduler,
         checkpoint: Option<Arc<Mutex<LocalFileCheckpointStorage>>>,
-        checkpoint_v2: Option<Arc<LocalFileCheckpointStorageV2>>,
+        mut checkpoint_v2: Option<Arc<LocalFileCheckpointStorageV2>>,
     ) -> Self {
-        let (worker_ctx, first_key) = if checkpoint_v2.is_some() {
-            let worker_ctx = checkpoint_v2.as_ref()
+        let (worker_ctx, first_key) = if let Some(cs) = &mut checkpoint_v2 {
+            let worker_ctx = Arc::get_mut(cs)
                 .unwrap()
                 .get_kvpairs_worker_checkpoint_ctx(worker_id);
-            let first_key = checkpoint_v2.as_ref().unwrap().get_first_key();
+            let first_key = cs.get_first_key();
             (worker_ctx, first_key)
         } else {
             let mut checkpoint_guard = checkpoint.as_ref().unwrap().lock().unwrap();
@@ -515,7 +515,7 @@ impl KvPairsWorker {
                     last_key_comm_prefix.clone(),
                 )?;
         } else {
-            let mut checkpoint_guard = self.checkpoint_store.unwrap().lock().unwrap();
+            let mut checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
             checkpoint_guard.update_l0_flushed_info(
                 self.worker_id,
                 handled_chunk_ids.clone(),
@@ -813,7 +813,7 @@ impl KvPairsWorker {
                 self.dup_entries.clone(),
             )?;
         } else {
-            let mut checkpoint_guard = self.checkpoint_store.unwrap().lock().unwrap();
+            let mut checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
             checkpoint_guard.update_l1_flushed_info(
                 self.worker_id,
                 self.l1_file_metas.clone(),
@@ -1105,14 +1105,14 @@ impl BuildingWorker {
         receiver: Receiver<BuildingWorkerMsg>,
         scheduler: LoadTaskScheduler,
         checkpoint_store: Option<Arc<Mutex<LocalFileCheckpointStorage>>>,
-        checkpoint_store_v2: Option<Arc<LocalFileCheckpointStorageV2>>,
+        mut checkpoint_store_v2: Option<Arc<LocalFileCheckpointStorageV2>>,
     ) -> Self {
-        let worker_ctx = if checkpoint_store_v2.is_some() {
-            checkpoint_store_v2.as_ref()
+        let worker_ctx = if let Some(cs) = &mut checkpoint_store_v2 {
+            Arc::get_mut(cs)
                 .unwrap()
                 .get_building_worker_checkpoint_ctx(worker_id)
         } else {
-            let mut checkpoint_guard = checkpoint_store.unwrap().lock().unwrap();
+            let mut checkpoint_guard = checkpoint_store.as_ref().unwrap().lock().unwrap();
             checkpoint_guard
                 .checkpoint_ctx
                 .get_building_worker_ctx(worker_id)
@@ -1222,7 +1222,7 @@ impl BuildingWorker {
                     .unwrap()
                     .set_worker_ingested(self.worker_id)?;
             } else {
-                let mut checkpoint_guard = self.checkpoint_store.unwrap().lock().unwrap();
+                let mut checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
                 checkpoint_guard.set_worker_ingested(self.worker_id)?;
             }
             return Ok(());
@@ -1273,7 +1273,7 @@ impl BuildingWorker {
                 .unwrap()
                 .set_worker_ingested(self.worker_id)?;
         } else {
-            let mut checkpoint_guard = self.checkpoint_store.unwrap().lock().unwrap();
+            let mut checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
             checkpoint_guard.set_worker_ingested(self.worker_id)?;
         }
         info!(
@@ -1398,7 +1398,7 @@ impl BuildingWorker {
                 self.dup_entries.clone(),
             )?;
         } else {
-            let mut checkpoint_guard = self.checkpoint_store.unwrap().lock().unwrap();
+            let mut checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
             checkpoint_guard.update_sst_metas(
                 self.worker_id,
                 self.sst_metas.clone(),

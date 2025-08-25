@@ -810,7 +810,8 @@ mod tests {
             sender,
             states: Arc::new(RwLock::new(LoadTaskStates::default())),
             thread_handle: Some(Arc::new(Mutex::new(thread_handle))),
-            checkpoint_store: Arc::new(Mutex::new(checkpoint_store)),
+            checkpoint_store: Some(Arc::new(Mutex::new(checkpoint_store))),
+            checkpoint_store_v2: None,
             io_runtime: Arc::new(tokio::runtime::Runtime::new().unwrap()),
         };
         let mut states = scheduler.states.write().unwrap();

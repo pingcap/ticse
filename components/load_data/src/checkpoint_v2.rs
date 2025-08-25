@@ -54,19 +54,19 @@ impl LocalFileCheckpointStorageV2 {
                 continue;
             }
             // Process KVPairs worker checkpoints
-            if file_name.starts_with(KVPAIRS_WORKER_CHECKPOINT_FILE_NAME_PREFIX) {
-                let worker_id = file_name[KVPAIRS_WORKER_CHECKPOINT_FILE_NAME_PREFIX.len()..]
-                    .parse::<u64>()
-                    .unwrap();
+            if let Some(worker_id_str) =
+                file_name.strip_prefix(KVPAIRS_WORKER_CHECKPOINT_FILE_NAME_PREFIX)
+            {
+                let worker_id = worker_id_str.parse::<u64>().unwrap();
                 let json_str = fs::read_to_string(entry.path())?;
                 let ctx: KvPairsWorkerCtx = serde_json::from_str(&json_str)?;
                 kvpairs_workers_ctx.insert(worker_id, Mutex::new(ctx));
             }
             // Process Building worker checkpoints
-            if file_name.starts_with(BUILDING_WORKER_CHECKPOINT_FILE_NAME_PREFIX) {
-                let worker_id = file_name[BUILDING_WORKER_CHECKPOINT_FILE_NAME_PREFIX.len()..]
-                    .parse::<u64>()
-                    .unwrap();
+            if let Some(worker_id_str) =
+                file_name.strip_prefix(BUILDING_WORKER_CHECKPOINT_FILE_NAME_PREFIX)
+            {
+                let worker_id = worker_id_str.parse::<u64>().unwrap();
                 let json_str = fs::read_to_string(entry.path())?;
                 let ctx: BuildingWorkerCtx = serde_json::from_str(&json_str)?;
                 building_workers_ctx.insert(worker_id, Mutex::new(ctx));
@@ -171,14 +171,14 @@ impl LocalFileCheckpointStorageV2 {
         self.root_checkpoint_ctx.lock().unwrap().clone()
     }
 
-    pub fn get_kvpairs_worker_checkpoint_ctx(&self, worker_id: u64) -> KvPairsWorkerCtx {
+    pub fn get_kvpairs_worker_checkpoint_ctx(&mut self, worker_id: u64) -> KvPairsWorkerCtx {
         let entry = self.kvpairs_workers_ctx.entry(worker_id).or_default();
-        entry.lock().unwrap().clone()
+        entry.get_mut().unwrap().clone()
     }
 
-    pub fn get_building_worker_checkpoint_ctx(&self, worker_id: u64) -> BuildingWorkerCtx {
+    pub fn get_building_worker_checkpoint_ctx(&mut self, worker_id: u64) -> BuildingWorkerCtx {
         let entry = self.building_workers_ctx.entry(worker_id).or_default();
-        entry.lock().unwrap().clone()
+        entry.get_mut().unwrap().clone()
     }
 
     fn write_atomic_file(content: &[u8], file_path: PathBuf) -> Result<()> {

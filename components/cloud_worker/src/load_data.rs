@@ -20,7 +20,7 @@ use load_data::{
         LocalFileCheckpointStorage, CANCELLED_TASK_EXPIRE_SEC, CLEANUP_INTERVAL_SEC,
         FINISHED_TASK_EXPIRE_SEC, IDLE_TASK_EXPIRE_SEC,
     },
-    checkpoint_v2::{LocalFileCheckpointStorageV2, CHECKPOINT_DIR_NAME, ROOT_CHECKPOINT_FILE_NAME},
+    checkpoint_v2::{CHECKPOINT_DIR_NAME, ROOT_CHECKPOINT_FILE_NAME},
     dispatcher::Dispatcher,
     task::{
         FlushResult, FlushStates, LoadDataConfig, LoadDataContext, LoadTaskMsg, LoadTaskScheduler,
@@ -369,7 +369,7 @@ impl LoadDataManager {
         });
 
         // recover tasks from checkpoint files
-        let files = fs::read_dir(checkpoint_dir).unwrap();
+        let files = fs::read_dir(&checkpoint_dir).unwrap();
         let dir_entries: Vec<fs::DirEntry> = files.filter_map(|r| r.ok()).collect();
         for file in dir_entries {
             let file_name = file.file_name();
@@ -390,14 +390,12 @@ impl LoadDataManager {
         let checkpoint_dir_v2 = checkpoint_dir.join(CHECKPOINT_DIR_NAME);
         if checkpoint_dir_v2.exists() {
             if let Ok(subdirs) = fs::read_dir(&checkpoint_dir_v2) {
-                for subdir in subdirs {
-                    if let Ok(subdir) = subdir {
-                        if subdir.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                            let root_checkpoint_path =
-                                subdir.path().join(ROOT_CHECKPOINT_FILE_NAME);
-                            if root_checkpoint_path.exists() {
-                                self.recover_task_by_checkpoint_file(root_checkpoint_path);
-                            }
+                for subdir in subdirs.flatten() {
+                    if subdir.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                        let root_checkpoint_path =
+                            subdir.path().join(ROOT_CHECKPOINT_FILE_NAME);
+                        if root_checkpoint_path.exists() {
+                            self.recover_task_by_checkpoint_file(root_checkpoint_path);
                         }
                     }
                 }
