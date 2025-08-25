@@ -230,6 +230,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "async-channel"
+version = "1.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2114d64672151c0c5eaa5e131ec84a74f06e1e559830dabba01ca30605d66319"
+dependencies = [
+ "concurrent-queue",
+ "event-listener",
+ "futures-core",
+]
+
+[[package]]
 name = "async-compression"
 version = "0.3.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -621,6 +632,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "backup"
+version = "0.0.1"
+dependencies = [
+ "api_version",
+ "async-channel",
+ "aws",
+ "causal_ts",
+ "collections",
+ "concurrency_manager",
+ "crc64fast",
+ "encryption",
+ "engine_rocks",
+ "engine_traits",
+ "error_code",
+ "external_storage",
+ "external_storage_export",
+ "file_system",
+ "futures 0.3.28",
+ "futures-util",
+ "grpcio",
+ "hex 0.4.3",
+ "keys",
+ "kvproto",
+ "lazy_static",
+ "log_wrappers",
+ "online_config",
+ "pd_client",
+ "prometheus",
+ "raft",
+ "raftstore",
+ "rand 0.8.5",
+ "security",
+ "serde",
+ "serde_derive",
+ "slog",
+ "slog-global",
+ "tempfile",
+ "thiserror 1.0.44",
+ "tidb_query_common",
+ "tikv",
+ "tikv_alloc",
+ "tikv_util",
+ "tokio",
+ "tokio-stream",
+ "txn_types",
+ "yatp",
+]
+
+[[package]]
 name = "base64"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -905,6 +965,12 @@ dependencies = [
  "lazy_static",
  "ppv-lite86",
 ]
+
+[[package]]
+name = "cache-padded"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "631ae5198c9be5e753e5cc215e1bd73c2b466a3565173db433f52bb9d3e66dba"
 
 [[package]]
 name = "callgrind"
@@ -1245,6 +1311,7 @@ dependencies = [
  "api_version",
  "async-stream 0.2.0",
  "backtrace",
+ "backup",
  "builtin_dfs",
  "bytes",
  "cdc",
@@ -1470,6 +1537,15 @@ dependencies = [
  "tikv_util",
  "tokio",
  "txn_types",
+]
+
+[[package]]
+name = "concurrent-queue"
+version = "1.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "30ed07550be01594c6026cff2a1d7fe9c8f683caa798e12b68694ac9e88286a3"
+dependencies = [
+ "cache-padded",
 ]
 
 [[package]]
@@ -7865,6 +7941,7 @@ name = "server"
 version = "0.0.1"
 dependencies = [
  "api_version",
+ "backup",
  "causal_ts",
  "cdc",
  "chrono",
@@ -8832,6 +8909,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_backup"
+version = "0.0.1"
+dependencies = [
+ "api_version",
+ "backup",
+ "collections",
+ "concurrency_manager",
+ "crc64fast",
+ "engine_traits",
+ "external_storage_export",
+ "file_system",
+ "futures 0.3.28",
+ "futures-executor",
+ "futures-util",
+ "grpcio",
+ "kvproto",
+ "protobuf",
+ "rand 0.8.5",
+ "tempfile",
+ "test_raftstore",
+ "tidb_query_common",
+ "tikv",
+ "tikv_util",
+ "txn_types",
+]
+
+[[package]]
 name = "test_cloud_server"
 version = "0.1.0"
 dependencies = [
@@ -9144,6 +9248,7 @@ dependencies = [
  "sqlx",
  "sst_importer",
  "tempfile",
+ "test_backup",
  "test_cloud_server",
  "test_coprocessor",
  "test_pd",

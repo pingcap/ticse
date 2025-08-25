@@ -40,7 +40,7 @@ use kvengine::{
     limiter::{LimiterOptions, StoreLimiter},
 };
 use kvproto::{
-    deadlock::create_deadlock, diagnosticspb_grpc::create_diagnostics,
+    brpb::create_backup, deadlock::create_deadlock, diagnosticspb_grpc::create_diagnostics,
     import_sstpb_grpc::create_import_sst, raft_serverpb::StoreIdent,
 };
 use overload_protector::{OverloadProtector, OverloadProtectorWorker};
@@ -843,6 +843,34 @@ impl TikvServer {
                 &self.config.pessimistic_txn,
             )
             .unwrap_or_else(|e| fatal!("failed to start lock manager: {}", e));
+
+        // Backup service.
+        let mut backup_worker = Box::new(self.background_worker.lazy_build("backup-endpoint"));
+        let backup_scheduler = backup_worker.scheduler();
+        let backup_service = backup::Service::<kvengine::Engine>::new(backup_scheduler);
+        if servers
+            .server
+            .register_service(create_backup(backup_service))
+            .is_some()
+        {
+            fatal!("failed to register backup service");
+        }
+
+        let backup_endpoint = backup::Endpoint::new(
+            servers.node.id(),
+            raft_kv.clone(),
+            self.region_info_accessor.clone(),
+            raft_kv.kv_engine().unwrap(),
+            self.config.backup.clone(),
+            self.concurrency_manager.clone(),
+            self.config.storage.api_version(),
+            None,
+        );
+        self.cfg_controller.as_mut().unwrap().register(
+            tikv::config::Module::Backup,
+            Box::new(backup_endpoint.get_config_manager()),
+        );
+        backup_worker.start(backup_endpoint);
 
         let diag_service = DiagnosticsService::new(
             servers.server.get_debug_thread_pool().clone(),

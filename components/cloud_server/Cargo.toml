@@ -29,6 +29,7 @@ nortcheck = ["engine_rocks/nortcheck"]
 api_version = { path = "../api_version" }
 async-stream = "0.2"
 backtrace = "0.3"
+backup = { path = "../backup", default-features = false }
 builtin_dfs = { path = "../builtin_dfs" }
 bytes = "1.0"
 cdc = { path = "../cdc", default-features = false }
