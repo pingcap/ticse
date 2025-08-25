@@ -1814,9 +1814,13 @@ impl Engine {
         total_size += blob_tbls.iter().map(|t| t.size()).sum::<u64>();
         let columnar_config = self.opts.columnar_build_options;
         let estimated_num_files = total_size as usize / columnar_config.max_columnar_table_size;
+        let num_ln_files = ln_tables
+            .iter()
+            .map(|(_, files)| files.len())
+            .sum::<usize>();
         self.set_alloc_ids_for_request(
             &mut req,
-            l0_tbls.len() + ln_tables.len() + blob_tbls.len(),
+            l0_tbls.len() + num_ln_files + blob_tbls.len(),
             estimated_num_files,
         )
         .await;
@@ -1876,7 +1880,7 @@ impl Engine {
             shard.tag(),
             schema_version
         );
-        let mut snap_version = SnapVersion::zero();
+        let mut snap_version = data.col_levels.l2_snap_version;
         let mut total_size = 0;
         let mut all_columnar_ids = vec![];
         let vec_index_version = data
@@ -1911,7 +1915,7 @@ impl Engine {
         let columnar_compaction = ColumnarCompaction {
             level: 2,
             safe_ts: self.get_keyspace_gc_safepoint_v2(shard.keyspace_id),
-            snap_version: snap_version.max(data.col_levels.l2_snap_version),
+            snap_version,
             source_row_files: vec![],
             source_columnar_files: all_columnar_ids,
             schema_file_id,
