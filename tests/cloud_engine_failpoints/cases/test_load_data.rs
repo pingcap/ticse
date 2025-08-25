@@ -30,7 +30,8 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 fn test_load_data() {
     test_util::init_log_for_test();
 
-    let low_space_fp = "engine_is_low_space";
+    // let low_space_fp = "engine_is_low_space";
+    let low_space_fp = "is_store_low_space";
 
     let (temp_dir, _oss, dfs_conf) = prepare_dfs("test");
     let base_dir = temp_dir.path();
