@@ -1120,6 +1120,7 @@ fn update_peer_state(
     store_id: u64,
     region_id: u64,
 ) {
+    // TODO: Compare and overwrite state only when it's newer.
     if k.starts_with(rfengine::REGION_META_KEY_PREFIX) {
         let mut origin_state = kvproto::raft_serverpb::RegionLocalState::new();
         origin_state.merge_from_bytes(v).unwrap();
