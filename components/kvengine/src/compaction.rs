@@ -4949,22 +4949,29 @@ async fn compact_all_columnar_files(
             let tbl_files =
                 load_table_files(tbl_ids, fs.clone(), opts, ctx.local_dir.as_ref(), false).await?;
             let mut tbls = files_to_columnar_tables(tbl_files);
-            for tbl in &tbls {
-                let mut col_delete = pb::ColumnarDelete::default();
-                col_delete.set_id(tbl.get_file().id());
-                col_delete.set_level(level);
-                tbl_changes.mut_columnar_deletes().push(col_delete);
-                if level < 2 && tbl.has_table(table_id) {
-                    let reader = ColumnarTableReader::new(
-                        tbl,
-                        schema.clone(),
-                        None,
-                        ctx.encryption_key.clone(),
-                    );
-                    readers.push(Box::new(reader));
+            if level < 2 {
+                for tbl in &tbls {
+                    let mut col_delete = pb::ColumnarDelete::default();
+                    col_delete.set_id(tbl.get_file().id());
+                    col_delete.set_level(level);
+                    tbl_changes.mut_columnar_deletes().push(col_delete);
+                    if tbl.has_table(table_id) {
+                        let reader = ColumnarTableReader::new(
+                            tbl,
+                            schema.clone(),
+                            None,
+                            ctx.encryption_key.clone(),
+                        );
+                        readers.push(Box::new(reader));
+                    }
                 }
-            }
-            if level == 2 {
+            } else {
+                for tbl in &tbls {
+                    let mut col_delete = pb::ColumnarDelete::default();
+                    col_delete.set_id(tbl.get_file().id());
+                    col_delete.set_level(level);
+                    tbl_changes.mut_columnar_deletes().push(col_delete);
+                }
                 tbls.sort_by(|a, b| a.get_smallest().cmp(&b.get_smallest()));
                 let reader = ColumnarConcatReader::new(
                     &tbls,
