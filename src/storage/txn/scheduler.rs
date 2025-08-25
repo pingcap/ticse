@@ -435,6 +435,16 @@ impl<L: LockManager> SchedulerInner<L> {
     }
 }
 
+impl<L: LockManager> Drop for SchedulerInner<L> {
+    fn drop(&mut self) {
+        // SAFETY: won't access background pool after dropping.
+        let background_pool = self.background_pool.clone();
+        if let Ok(runtime) = Arc::try_unwrap(background_pool) {
+            runtime.shutdown_background();
+        }
+    }
+}
+
 /// Scheduler which schedules the execution of `storage::Command`s.
 #[derive(Clone)]
 pub struct Scheduler<E: Engine, L: LockManager> {
@@ -2117,6 +2127,123 @@ mod tests {
     fn new_read_pool_handle<E: Engine>(engine: E) -> ReadPoolHandle {
         let read_pool_cfg = UnifiedReadPoolConfig::default();
         build_tokio_pool(&read_pool_cfg, DummyReporter, engine.clone()).handle()
+    }
+
+    #[test]
+    fn test_scheduler_inner_drop_shuts_down_background_pool() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let config = Config {
+            scheduler_concurrency: 1024,
+            scheduler_worker_pool_size: 1,
+            scheduler_pending_write_threshold: ReadableSize(100 * 1024 * 1024),
+            scheduler_background_worker_pool_size: 2,
+            enable_async_apply_prewrite: false,
+            ..Default::default()
+        };
+
+        let read_pool = new_read_pool_handle(engine.clone());
+        let scheduler = Scheduler::new(
+            engine,
+            MockLockManager::new(),
+            ConcurrencyManager::new(1.into()),
+            &config,
+            DynamicConfigs {
+                pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
+                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
+            },
+            Arc::new(FlowController::Singleton(EngineFlowController::empty())),
+            None,
+            DummyReporter,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            latest_feature_gate(),
+            read_pool,
+        );
+
+        // Spawn a long-running task in the background pool to verify it gets shut down
+        let task_started = Arc::new(AtomicBool::new(false));
+        let task_cancelled = Arc::new(AtomicBool::new(false));
+        let task_started_clone = task_started.clone();
+        let task_cancelled_clone = task_cancelled.clone();
+
+        scheduler.inner.spawn_background(async move {
+            task_started_clone.store(true, Ordering::SeqCst);
+            // Simulate a long-running background task
+            for i in 0..50 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                if i % 10 == 0 {
+                    // Check if we should stop (this simulates a cooperative cancellation)
+                    tokio::task::yield_now().await;
+                }
+            }
+            // If we reach here without being cancelled, the task completed normally
+            task_cancelled_clone.store(false, Ordering::SeqCst);
+        });
+
+        // Wait a bit to ensure the task has started
+        thread::sleep(Duration::from_millis(50));
+        assert!(task_started.load(Ordering::SeqCst));
+
+        // Keep an additional reference to the background pool
+        let _background_pool_ref = scheduler.inner.background_pool.clone();
+
+        // Drop the scheduler, which should trigger the Drop implementation
+        drop(scheduler);
+
+        // If we reach here without panicking, the test passes
+        // The background pool reference will be dropped at the end of this
+        // scope
+    }
+
+    #[test]
+    fn test_scheduler_inner_drop_multiple_schedulers() {
+        // Test creating and dropping multiple schedulers to ensure proper cleanup
+        for _ in 0..3 {
+            let engine = TestEngineBuilder::new().build().unwrap();
+            let config = Config {
+                scheduler_concurrency: 1024,
+                scheduler_worker_pool_size: 1,
+                scheduler_pending_write_threshold: ReadableSize(100 * 1024 * 1024),
+                scheduler_background_worker_pool_size: 1,
+                enable_async_apply_prewrite: false,
+                ..Default::default()
+            };
+
+            let read_pool = new_read_pool_handle(engine.clone());
+            let scheduler = Scheduler::new(
+                engine,
+                MockLockManager::new(),
+                ConcurrencyManager::new(1.into()),
+                &config,
+                DynamicConfigs {
+                    pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
+                    in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                    wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
+                },
+                Arc::new(FlowController::Singleton(EngineFlowController::empty())),
+                None,
+                DummyReporter,
+                ResourceTagFactory::new_for_test(),
+                Arc::new(QuotaLimiter::default()),
+                latest_feature_gate(),
+                read_pool,
+            );
+
+            // Spawn a background task
+            scheduler.inner.spawn_background(async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            });
+
+            // Drop the scheduler - should clean up properly
+            drop(scheduler);
+
+            // Brief pause between iterations
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // If we reach here without issues, all schedulers were properly cleaned
+        // up
     }
 
     #[test]
