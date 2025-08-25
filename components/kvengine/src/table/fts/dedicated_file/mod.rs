@@ -491,31 +491,51 @@ impl DedicatedFile<()> {
             current_segment_start = data_block_start;
         }
 
-        // 3. For the large data block, we may need to create multiple segments
-        // Calculate data block size (from data block start to first metadata block)
-        let first_meta_offset = [
-            footer.handle_index_block_offset,
-            footer.pk_filter_block_offset,
-            footer.prop_offset,
-        ]
-        .iter()
-        .min()
-        .copied()
-        .unwrap_or(data_block_start);
+        // 3. Create segment boundaries based on individual Tantivy files within the
+        //    data_block
+        // Load props to get Tantivy file information
+        let props = Self::load_props(file, &footer)?;
+        let tantivy_files = props.get_tantivy_files();
 
-        let _data_block_size = first_meta_offset - data_block_start;
+        // Collect boundaries of all Tantivy files
+        let mut tantivy_file_boundaries = Vec::new();
+        let file_types = [
+            ("meta.json", tantivy_files.get_meta()),
+            (".managed.json", tantivy_files.get_managed()),
+            ("segment.term", tantivy_files.get_term()),
+            ("segment.idx", tantivy_files.get_idx()),
+            ("segment.pos", tantivy_files.get_pos()),
+            ("segment.store", tantivy_files.get_store()),
+            ("segment.fast", tantivy_files.get_fast()),
+            ("segment.fieldnorm", tantivy_files.get_fieldnorm()),
+        ];
 
-        // Create additional segments within the data block if it's very large
-        let mut data_offset = data_block_start + segment_size;
-        while data_offset < first_meta_offset {
-            segment_offsets.push(data_offset);
-            data_offset += segment_size;
+        // Calculate absolute offset and end position for each Tantivy file
+        for (name, file_range) in file_types {
+            if file_range.get_size() > 0 {
+                let file_start = data_block_start + file_range.get_offset();
+                let file_end = file_start + file_range.get_size();
+                tantivy_file_boundaries.push((file_start, file_end, name));
+            }
         }
 
-        // 4. Handle metadata blocks - they are usually small, so group them together
-        if first_meta_offset >= current_segment_start + segment_size {
-            segment_offsets.push(first_meta_offset);
+        // Sort by file start position
+        tantivy_file_boundaries.sort_by_key(|&(start, ..)| start);
+
+        // Create segment boundaries for each Tantivy file
+        for &(file_start, _file_end, _name) in &tantivy_file_boundaries {
+            // If the file start is far enough from the current segment start, create a new
+            // segment
+            if file_start > current_segment_start
+                && (file_start >= current_segment_start + segment_size
+                    || segment_offsets.last() != Some(&file_start))
+            {
+                segment_offsets.push(file_start);
+                current_segment_start = file_start;
+            }
         }
+
+        segment_offsets.push(footer.pk_filter_block_offset);
 
         Ok(segment_offsets)
     }
@@ -887,13 +907,21 @@ impl<Info> DedicatedFile<Info> {
         // Step 1: Mmap the entire Data Block.
         let footer = &self.0.footer;
         let props = &self.0.props;
-        let tantivy_files = props.get_tantivy_files();
 
         // Calculate the size of the Data Block.
         // The Data Block starts at data_block_offset and ends at the first metadata
         // block (handle_index_block).
         let data_block_start = footer.data_block_offset;
-        let data_block_end = footer.handle_index_block_offset;
+        // The data block ends where the first metadata block begins.
+        let data_block_end = [
+            footer.handle_index_block_offset,
+            footer.pk_filter_block_offset,
+            footer.prop_offset,
+        ]
+        .iter()
+        .min()
+        .copied()
+        .unwrap_or(data_block_start);
         let data_block_size = data_block_end - data_block_start;
 
         println!(
@@ -903,16 +931,61 @@ impl<Info> DedicatedFile<Info> {
 
         // Use chunked reading to avoid cross-segment read issues.
         let mut data_block_bytes = Vec::new();
-        let chunk_size = self.0.file.mgr.segment_size() as usize; // Ensure no cross-segment reads.
-        let mut offset = data_block_start;
-        let mut remaining = data_block_size as usize;
 
-        while remaining > 0 {
-            let read_size = std::cmp::min(chunk_size, remaining);
-            let chunk = self.0.file.read(offset, read_size)?;
+        // Get Tantivy file info and read each file individually.
+        let tantivy_files = props.get_tantivy_files();
+        let file_types = [
+            ("meta.json", tantivy_files.get_meta()),
+            (".managed.json", tantivy_files.get_managed()),
+            ("segment.term", tantivy_files.get_term()),
+            ("segment.idx", tantivy_files.get_idx()),
+            ("segment.pos", tantivy_files.get_pos()),
+            ("segment.store", tantivy_files.get_store()),
+            ("segment.fast", tantivy_files.get_fast()),
+            ("segment.fieldnorm", tantivy_files.get_fieldnorm()),
+        ];
+
+        // Collect read information for all files and sort by offset.
+        let mut file_reads = Vec::new();
+        for (name, file_range) in file_types {
+            if file_range.get_size() > 0 {
+                let file_offset = data_block_start + file_range.get_offset();
+                let file_size = file_range.get_size();
+                file_reads.push((file_offset, file_size as usize, name));
+            }
+        }
+        file_reads.sort_by_key(|&(offset, ..)| offset);
+
+        // Pre-allocate total space.
+        let total_size: usize = file_reads.iter().map(|(_, size, _)| *size).sum();
+        data_block_bytes.reserve(total_size);
+
+        // Read data file by file, maintaining their relative positions in the data
+        // block.
+        let mut _current_pos = 0;
+        let mut last_end = data_block_start;
+
+        for (file_offset, file_size, _name) in file_reads {
+            // If there's a gap between files, fill it with zeros.
+            if file_offset > last_end {
+                let gap_size = (file_offset - last_end) as usize;
+                data_block_bytes.resize(data_block_bytes.len() + gap_size, 0);
+                _current_pos += gap_size;
+            }
+
+            // Read the file data.
+
+            let chunk = self.0.file.read(file_offset, file_size)?;
             data_block_bytes.extend_from_slice(&chunk);
-            offset += read_size as u64;
-            remaining -= read_size;
+            _current_pos += file_size;
+            last_end = file_offset + file_size as u64;
+        }
+
+        // If there's data after the last file, read it to complete the data block.
+        if last_end < data_block_end {
+            let remaining_size = (data_block_end - last_end) as usize;
+            let remaining_chunk = self.0.file.read(last_end, remaining_size)?;
+            data_block_bytes.extend_from_slice(&remaining_chunk);
         }
 
         let data_block_bytes = Bytes::from(data_block_bytes);

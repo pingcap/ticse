@@ -8,6 +8,7 @@ use std::{
 
 use anyhow::{anyhow, bail, Result};
 use bytes::BufMut;
+use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
 use xorf::BinaryFuse8;
@@ -154,41 +155,8 @@ impl<W: Write> DedicatedFileBuilder<W> {
         if !self.is_int_handle {
             bail!("Expected integer PK, but file is configured for common PK.");
         }
-
         let pk_bytes = pk.to_le_bytes();
-
-        // Integer-specific order checking
-        if !self.last_pk_key.is_empty() {
-            let last_pk_int = u64::from_le_bytes([
-                self.last_pk_key[0],
-                self.last_pk_key[1],
-                self.last_pk_key[2],
-                self.last_pk_key[3],
-                self.last_pk_key[4],
-                self.last_pk_key[5],
-                self.last_pk_key[6],
-                self.last_pk_key[7],
-            ]);
-
-            if pk < last_pk_int {
-                bail!(
-                    "PKs must be added in ascending order. Previous: {}, Current: {}",
-                    last_pk_int,
-                    pk
-                );
-            }
-
-            if pk == last_pk_int && version >= self.this_handle_block.last_version {
-                bail!("Versions for the same PK must be added in descending order.");
-            }
-        }
-
-        // Integer-specific data append
-        let block = &mut self.this_handle_block;
-        block.pks_int.push(pk);
-        block.current_size += 8;
-
-        self.after_add_pk(&pk_bytes, Some(pk), version, is_delete)
+        self.add_pk_internal(&pk_bytes, Some(pk), version, is_delete)
     }
 
     /// Add a common primary key (common PK).
@@ -199,37 +167,57 @@ impl<W: Write> DedicatedFileBuilder<W> {
         if pk.is_empty() {
             bail!("Common PK cannot be empty.");
         }
-
-        // Common PK-specific order checking
-        if !self.last_pk_key.is_empty() {
-            if pk < self.last_pk_key.as_slice() {
-                bail!("PKs must be added in ascending order.");
-            }
-
-            if pk == self.last_pk_key.as_slice() && version >= self.this_handle_block.last_version {
-                bail!("Versions for the same PK must be added in descending order.");
-            }
-        }
-
-        // Common PK-specific data append
-        let block = &mut self.this_handle_block;
-        block.pk_common_data.extend_from_slice(pk);
-        block
-            .pk_common_offsets
-            .push(u32::try_from(block.pk_common_data.len())?);
-        block.current_size += pk.len();
-
-        self.after_add_pk(pk, None, version, is_delete)
+        self.add_pk_internal(pk, None, version, is_delete)
     }
 
-    /// Common logic executed after adding a primary key.
-    fn after_add_pk(
+    /// Internal implementation for adding primary keys.
+    fn add_pk_internal(
         &mut self,
         pk_bytes: &[u8],
         pk_int: Option<u64>,
         version: u64,
         is_delete: bool,
     ) -> Result<()> {
+        if !self.last_pk_key.is_empty() {
+            // For integer PK, use numeric comparison; for common PK, use byte order
+            // comparison
+            let pk_order_violation = if let Some(current_pk_int) = pk_int {
+                // Integer PK: compare numeric values
+                if self.is_int_handle {
+                    let last_pk_int = u64::from_le_bytes([
+                        self.last_pk_key[0],
+                        self.last_pk_key[1],
+                        self.last_pk_key[2],
+                        self.last_pk_key[3],
+                        self.last_pk_key[4],
+                        self.last_pk_key[5],
+                        self.last_pk_key[6],
+                        self.last_pk_key[7],
+                    ]);
+                    current_pk_int < last_pk_int
+                } else {
+                    false // Should not happen
+                }
+            } else {
+                // Common PK: compare byte order
+                pk_bytes < self.last_pk_key.as_slice()
+            };
+
+            if pk_order_violation {
+                bail!(
+                    "PKs must be added in ascending order. Previous: {}, Current: {}",
+                    hex(&self.last_pk_key),
+                    hex(pk_bytes)
+                );
+            }
+
+            if pk_bytes == self.last_pk_key.as_slice()
+                && version >= self.this_handle_block.last_version
+            {
+                bail!("Versions for the same PK must be added in descending order.");
+            }
+        }
+
         // If this is the first PK in the block, record it as start_key
         if self.this_handle_block.pk_count == 0 {
             self.this_handle_block.start_key.extend_from_slice(pk_bytes);
@@ -238,12 +226,20 @@ impl<W: Write> DedicatedFileBuilder<W> {
 
         let block = &mut self.this_handle_block;
 
-        // For common PK, the data has already been added in add_pk_common
-        // No need to add it again here
-
-        // Update common fields
+        // Update Handle Block internal state
+        if let Some(pk_val) = pk_int {
+            block.pks_int.push(pk_val);
+            block.current_size += 8;
+        } else {
+            block.pk_common_data.extend_from_slice(pk_bytes);
+            block
+                .pk_common_offsets
+                .push(u32::try_from(block.pk_common_data.len())?);
+            block.current_size += pk_bytes.len();
+        }
         block.versions.push(version);
         block.delete_marks.push(is_delete as u8);
+        block.current_size += 8 + 1; // version + delete_mark
 
         block.pk_count = block
             .pk_count
