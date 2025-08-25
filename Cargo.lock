@@ -1433,7 +1433,6 @@ dependencies = [
  "prometheus-static-metric",
  "promptly",
  "protobuf",
- "quick_cache",
  "raft",
  "raft_log_engine",
  "raftstore",

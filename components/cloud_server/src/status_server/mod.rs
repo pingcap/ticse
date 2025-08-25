@@ -117,6 +117,8 @@ const SERVER_TCP_KEEPALIVE: Duration = Duration::from_secs(120);
 const BACKUP_TS_WAIT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 const STORES_INFO_CACHE_TTL: Duration = Duration::from_secs(5);
+// Maximum TTL when fail to get stores info from PD.
+const STORES_INFO_CACHE_MAX_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -934,7 +936,9 @@ impl StatusServer {
                 errpb.write_to_bytes().unwrap(),
             ));
         }
-        if let Err(errpb) = check_follower_available_space(ctx, cs.shard_id, cs.shard_ver).await {
+        if let Err(errpb) =
+            check_follower_available_space(ctx, cs.shard_id, cs.shard_ver).await
+        {
             warn!("[{}] reject ingest files, follower low space", tag; "err" => ?errpb);
             return Ok(make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1921,11 +1925,14 @@ impl StatusServer {
                 accept_pb,
             ));
         }
-        if let Err(errpb) = check_follower_available_space(ctx, shard_id, req.cs.shard_ver).await {
+        if let Err(errpb) =
+            check_follower_available_space(ctx, shard_id, req.cs.shard_ver).await
+        {
             warn!("[{}] reject restore shard, follower low space", tag; "err" => ?errpb);
-            return Ok(make_response(
+            return Ok(make_errpb_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                errpb.write_to_bytes().unwrap(),
+                &errpb,
+                accept_pb,
             ));
         }
 
@@ -2331,10 +2338,7 @@ impl StatusServer {
             rfengine: self.rfengine.clone(),
             concurrency_manager: self.concurrency_manager.clone(),
             dfs_file_read_semaphore: Semaphore::new(Self::DFS_FILE_READ_CONCURRENCY),
-            stores_info: Arc::new(StoresInfo::new(
-                self.pd_client.clone(),
-                STORES_INFO_CACHE_TTL,
-            )),
+            stores_info: Arc::new(StoresInfo::new(self.pd_client.clone())),
             thread_pool: self.thread_pool.handle().clone(),
         });
         // Start to serve.
@@ -2872,9 +2876,7 @@ async fn check_follower_available_space(
     ctx: &StatusContext,
     region_id: u64,
     region_ver: u64,
-) -> std::result::Result<(), kvproto::errorpb::Error> {
-    let current_store_id = ctx.kvengine.get_engine_id();
-    let tag = ShardTag::new(current_store_id, IdVer::new(region_id, region_ver));
+) -> std::result::Result<(), errorpb::Error> {
     let (cb, fut) = paired_future_callback();
     ctx.router.send_store_msg(StoreMsg::GetRegionById {
         region_id,
@@ -2895,10 +2897,11 @@ async fn check_follower_available_space(
         return Err(make_errpb_epoch_not_match(region));
     }
 
+    let current_store_id = ctx.kvengine.get_engine_id();
     let followers = region
         .get_peers()
         .iter()
-        .filter(|p| p.store_id != current_store_id && p.role == metapb::PeerRole::Voter);
+        .filter(|p| p.store_id != current_store_id && p.role != metapb::PeerRole::Learner);
     let mut join_set = JoinSet::new();
     for follower in followers {
         let stores_info = ctx.stores_info.clone();
@@ -2927,9 +2930,15 @@ async fn check_follower_available_space(
                 }
             }
             Ok(Err(pd_err)) => {
-                warn!("{} failed to get store stats: {:?}", tag, pd_err);
+                // Return not leader to make caller retry.
+                return Err(make_errpb_not_leader(
+                    region_id,
+                    None,
+                    format!("failed to get store stats: {:?}", pd_err),
+                ));
             }
             Err(e) => {
+                // Return not leader to make caller retry.
                 return Err(make_errpb_not_leader(
                     region_id,
                     None,
@@ -2970,15 +2979,13 @@ type StoresStatsCache =
 
 struct StoresInfo {
     pd_client: Arc<dyn PdClient>,
-    cache_ttl: Duration,
     cache: StoresStatsCache,
 }
 
 impl StoresInfo {
-    fn new(pd_client: Arc<dyn PdClient>, cache_ttl: Duration) -> Self {
+    fn new(pd_client: Arc<dyn PdClient>) -> Self {
         Self {
             pd_client,
-            cache_ttl,
             cache: StoresStatsCache::default(),
         }
     }
@@ -2992,11 +2999,22 @@ impl StoresInfo {
         let mut stats_lite = stats_lite.lock_owned().await;
 
         let now = UnixSecs::now().into_inner();
-        if stats_lite.update_time_secs + self.cache_ttl.as_secs() > now {
+        if stats_lite.update_time_secs + STORES_INFO_CACHE_TTL.as_secs() > now {
             return Ok(*stats_lite);
         }
 
-        let stats = self.pd_client.get_store_stats_async(store_id).await?;
+        let stats = match self.pd_client.get_store_stats_async(store_id).await {
+            Ok(stats) => stats,
+            Err(e) => {
+                if stats_lite.update_time_secs + STORES_INFO_CACHE_MAX_TTL.as_secs() > now {
+                    warn!("get_store_stats failed, use stale cache"; "store" => store_id, "err" => ?e);
+                    return Ok(*stats_lite);
+                } else {
+                    error!("get_store_stats failed"; "store" => store_id, "err" => ?e);
+                    return Err(e);
+                }
+            }
+        };
 
         stats_lite.update_time_secs = now;
         stats_lite.capacity = stats.capacity;
@@ -3045,7 +3063,6 @@ fn tag_from_cs(engine: &kvengine::Engine, cs: &kvenginepb::ChangeSet) -> ShardTa
     )
 }
 
-// Set not leader to let caller retry.
 fn make_errpb_not_leader(
     region_id: u64,
     leader: Option<metapb::Peer>,
