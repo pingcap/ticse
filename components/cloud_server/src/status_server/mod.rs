@@ -936,9 +936,7 @@ impl StatusServer {
                 errpb.write_to_bytes().unwrap(),
             ));
         }
-        if let Err(errpb) =
-            check_follower_available_space(ctx, cs.shard_id, cs.shard_ver).await
-        {
+        if let Err(errpb) = check_follower_available_space(ctx, cs.shard_id, cs.shard_ver).await {
             warn!("[{}] reject ingest files, follower low space", tag; "err" => ?errpb);
             return Ok(make_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1929,9 +1927,7 @@ impl StatusServer {
                 accept_pb,
             ));
         }
-        if let Err(errpb) =
-            check_follower_available_space(ctx, shard_id, req.cs.shard_ver).await
-        {
+        if let Err(errpb) = check_follower_available_space(ctx, shard_id, req.cs.shard_ver).await {
             warn!("[{}] reject restore shard, follower low space", tag; "err" => ?errpb);
             return Ok(make_errpb_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
