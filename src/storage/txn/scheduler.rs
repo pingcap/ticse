@@ -438,8 +438,11 @@ impl<L: LockManager> SchedulerInner<L> {
 impl<L: LockManager> Drop for SchedulerInner<L> {
     fn drop(&mut self) {
         // SAFETY: won't access background pool after dropping.
-        let background_pool = self.background_pool.clone();
-        if let Ok(runtime) = Arc::try_unwrap(background_pool) {
+        let background_pool = self.background_pool.clone(); // reference count ++
+        let ref_cnt = Arc::strong_count(&background_pool);
+        if ref_cnt <= 2
+            && let Ok(runtime) = Arc::try_unwrap(background_pool)
+        {
             runtime.shutdown_background();
         }
     }
