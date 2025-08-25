@@ -424,10 +424,30 @@ impl MergedEngine {
                 region_progress.truncated_index = truncated_index;
                 // merge states
                 let mut batch = rfengine::WriteBatch::new();
+                let mut has_engine_meta_diff = false;
+                let mut has_engine_meta_snap_diff = false;
                 origin.iterate_peer_states(peer_id, false, |k, v| {
                     update_peer_state(&mut batch, k, v, merged_raft.get_engine_id(), region_id);
+                    match k {
+                        rfengine::KV_ENGINE_META_DIFF_KEY => has_engine_meta_diff = true,
+                        rfengine::KV_ENGINE_META_SNAP_DIFF_KEY => has_engine_meta_snap_diff = true,
+                        _ => {}
+                    }
                     true
                 });
+
+                if !has_engine_meta_diff {
+                    batch.set_state(region_id, region_id, rfengine::KV_ENGINE_META_DIFF_KEY, &[]);
+                }
+                if !has_engine_meta_snap_diff {
+                    batch.set_state(
+                        region_id,
+                        region_id,
+                        rfengine::KV_ENGINE_META_SNAP_DIFF_KEY,
+                        &[],
+                    );
+                }
+
                 // merge raft logs
                 let mut entry_buf = Vec::new();
                 let low_idx = merged_commit_index.max(truncated_index) + 1;
@@ -1054,15 +1074,6 @@ fn update_peer_state(
             region_id,
             &rfengine::region_state_key(region_version),
             &data,
-        );
-    } else if k == rfengine::KV_ENGINE_META_KEY {
-        wb.set_state(region_id, region_id, rfengine::KV_ENGINE_META_KEY, v);
-        wb.set_state(region_id, region_id, rfengine::KV_ENGINE_META_DIFF_KEY, b"");
-        wb.set_state(
-            region_id,
-            region_id,
-            rfengine::KV_ENGINE_META_SNAP_DIFF_KEY,
-            b"",
         );
     } else {
         wb.set_state(region_id, region_id, k, v);
