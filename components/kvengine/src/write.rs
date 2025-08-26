@@ -183,6 +183,7 @@ impl Engine {
         u64,   // mem_tbl_size
         usize, // unpersisted_props_size
     )> {
+        let tag = ShardTag::new(self.get_engine_id(), IdVer::new(wb.shard_id, 0));
         let shard = self.get_shard(wb.shard_id).unwrap_or_else(|| {
             let tag = ShardTag::new(self.get_engine_id(), IdVer::new(wb.shard_id, 0));
             panic!("{} unable to get shard", tag);
@@ -254,6 +255,7 @@ impl Engine {
                 }
                 TXN_FILE_REF => {
                     self.write_txn_file_ref(&shard, v.chunk());
+                    info!("{} write_txn_file_ref", tag; "seq" => wb.sequence, "snap_version" => snap_version);
                     need_refresh_shard_states = true;
 
                     data = shard.get_data();

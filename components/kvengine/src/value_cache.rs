@@ -71,6 +71,11 @@ impl ValueCache {
         }
         let val_snap_version = val.valid_snap_version.load();
         if val_snap_version >= snap_access.get_mem_table_snap_version() {
+            info!("{} cache get: cached (shard no change)", snap_access.tag;
+                "val_snap_version" => val_snap_version,
+                "snap.snap_ver" => snap_access.get_mem_table_snap_version(),
+                "snap.write_seq" => snap_access.get_write_sequence(),
+            );
             // The shard is not changed, we can use the cached value.
             ENGINE_VALUE_CACHE_CACHE_HIT.inc();
             return Some(val);

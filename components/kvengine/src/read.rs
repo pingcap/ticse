@@ -333,7 +333,7 @@ impl BoundedDataSet for SnapAccess {
 }
 
 pub struct SnapAccessCore {
-    tag: ShardTag,
+    pub tag: ShardTag,
     managed_ts: u64,
     base_version: u64,
     persisted_snap_version: SnapVersion,
@@ -1799,6 +1799,10 @@ impl SnapAccessCore {
             let cf_tbl = &self.data.mem_tbls[i];
             let mem_tbl_snap_version = cf_tbl.get_snap_version();
             if mem_tbl_snap_version.is_not_zero() && mem_tbl_snap_version < snap_version {
+                info!("{} validate_cached_value: cached (memtbl is old)", self.tag;
+                    "memtbl" => mem_tbl_snap_version,
+                    "snap_version" => snap_version,
+                );
                 return Some(Value::new());
             }
             let tbl = cf_tbl.get_cf(WRITE_CF);
@@ -1811,10 +1815,18 @@ impl SnapAccessCore {
             // If there l0_tables is not empty, the persisted snap version may not be
             // accurate. Because the data is updated before
             // persisted_snap_version.
+            info!("{} validate_cached_value: cached (no l0)", self.tag;
+                "persisted_snap_version" => self.persisted_snap_version,
+                "snap_version" => snap_version,
+            );
             return Some(Value::new());
         }
         for l0 in &self.data.l0_tbls {
             if l0.snap_version() < snap_version {
+                info!("{} validate_cached_value: cached (l0 is old)", self.tag;
+                    "l0" => l0.snap_version(),
+                    "snap_version" => snap_version,
+                );
                 return Some(Value::new());
             }
             if let Some(tbl) = &l0.get_cf(WRITE_CF) {
