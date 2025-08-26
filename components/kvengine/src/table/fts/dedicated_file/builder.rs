@@ -361,7 +361,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
         // length
 
         // --- Write Data Block (containing all Tantivy files) ---
-        let mut tantivy_props = ftspb::TantivyFiles::new();
+        let mut tantivy_props = ftspb::DedicatedFileTantivyFiles::new();
         let data_block_start_offset = self.offset;
 
         // Set data block offset in footer
@@ -380,7 +380,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
         ];
         for name in file_order {
             if let Some(data) = tantivy_files.get(name) {
-                let mut range = ftspb::FileRange::new();
+                let mut range = ftspb::DedicatedFileFileRange::new();
                 range.set_offset(self.offset - data_block_start_offset);
                 range.set_size(data.len() as u64);
 

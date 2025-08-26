@@ -13,7 +13,9 @@
 // limitations under the License.
 
 mod merged;
+mod mmap_directory;
 mod tracked;
 
 pub use merged::*;
+pub use mmap_directory::*;
 pub use tracked::*;

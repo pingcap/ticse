@@ -54,21 +54,21 @@ message PackedFilePropertyBlock {
 // ----------------- DedicatedFile -----------------
 
 // Defines a byte range [offset, offset+size) in a file.
-message FileRange {
+message DedicatedFileFileRange {
   uint64 offset = 1;
   uint64 size = 2;
 }
 
 // Describes the locations of various Tantivy index file components within the Data Block.
-message TantivyFiles {
-  FileRange meta = 1;      // meta.json
-  FileRange managed = 2;      // .managed.json
-  FileRange term = 3;      // .term
-  FileRange idx = 4;       // .idx
-  FileRange pos = 5;       // .pos
-  FileRange store = 6;     // .store
-  FileRange fast = 7;      // .fast
-  FileRange fieldnorm = 8; // .fieldnorm
+message DedicatedFileTantivyFiles {
+  DedicatedFileFileRange meta = 1;      // meta.json
+  DedicatedFileFileRange managed = 2;      // .managed.json
+  DedicatedFileFileRange term = 3;      // .term
+  DedicatedFileFileRange idx = 4;       // .idx
+  DedicatedFileFileRange pos = 5;       // .pos
+  DedicatedFileFileRange store = 6;     // .store
+  DedicatedFileFileRange fast = 7;      // .fast
+  DedicatedFileFileRange fieldnorm = 8; // .fieldnorm
 }
 
 // Handle Index Block
@@ -90,6 +90,6 @@ message DedicatedFilePropertyBlock {
   // Whether the primary key is of integer type (int handle).
   bool is_int_handle = 2;
   // Location information of all Tantivy index files within the Data Block.
-  TantivyFiles tantivy_files = 10;
+  DedicatedFileTantivyFiles tantivy_files = 10;
 }
 // ----------------- DedicatedFile -----------------

@@ -1,11 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::HashMap,
     fmt::Debug,
-    io,
-    ops::Range,
-    path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
 
@@ -15,14 +11,7 @@ use clara_fts::{self, IndexReader as ClaraIndexReader};
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
-use tantivy::{
-    directory::{
-        error::{DeleteError, LockError, OpenReadError, OpenWriteError},
-        Directory, DirectoryLock, FileHandle, FileSlice, Lock, OwnedBytes, WatchCallback,
-        WatchHandle, WritePtr,
-    },
-    Index,
-};
+use tantivy::Index;
 use tipb::FtsQueryInfo;
 use xorf::{BinaryFuse8, Filter};
 
@@ -47,241 +36,6 @@ pub const FTS_DEDICATED_FILE_FORMAT_V1: u8 = 0x1;
 
 /// Size of serialized footer in bytes
 pub const FTS_DEDICATED_FILE_FOOTER_SIZE: usize = 52;
-
-/// MmapDirectory - A custom Tantivy Directory implementation.
-///
-/// This Directory implementation is based on a memory region mmap'd from the
-/// Data Block, and it provides access to various index components for Tantivy
-/// based on the offset information in the Property Block.
-#[derive(Debug, Clone)]
-struct MmapDirectory {
-    /// The entire mmap'd Data Block memory region.
-    data_block: Bytes,
-    /// File mapping: file name -> (offset relative to data_block, size).
-    file_map: HashMap<PathBuf, (u64, u64)>,
-}
-
-impl MmapDirectory {
-    /// Creates a new MmapDirectory.
-    ///
-    /// # Arguments
-    /// * `data_block` - The entire mmap'd Data Block memory region.
-    /// * `tantivy_files` - File information obtained from the Property Block.
-    fn new(data_block: Bytes, tantivy_files: &ftspb::TantivyFiles) -> Self {
-        let mut file_map = HashMap::new();
-
-        // Add file mappings according to the fixed order of Tantivy files.
-        // This order must be consistent with the writing order in builder.rs.
-        let file_mappings = [
-            ("meta.json", tantivy_files.get_meta()),
-            (".managed.json", tantivy_files.get_managed()),
-            ("segment.term", tantivy_files.get_term()),
-            ("segment.idx", tantivy_files.get_idx()),
-            ("segment.pos", tantivy_files.get_pos()),
-            ("segment.store", tantivy_files.get_store()),
-            ("segment.fast", tantivy_files.get_fast()),
-            ("segment.fieldnorm", tantivy_files.get_fieldnorm()),
-        ];
-
-        for (file_name, file_range) in file_mappings {
-            if file_range.get_size() > 0 {
-                file_map.insert(
-                    PathBuf::from(file_name),
-                    (file_range.get_offset(), file_range.get_size()),
-                );
-            }
-        }
-
-        Self {
-            data_block,
-            file_map,
-        }
-    }
-
-    /// Gets the corresponding memory slice for a given file path.
-    /// Supports Tantivy-generated filenames with hash prefixes.
-    fn get_file_slice(&self, path: &Path) -> Result<Bytes, OpenReadError> {
-        // First, try a direct match.
-        if let Some(&(offset, size)) = self.file_map.get(path) {
-            return self.read_slice(offset, size, path);
-        }
-
-        // If direct match fails, try to match by file extension.
-        if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
-            let matched_key = if file_name.ends_with(".term") {
-                Some(PathBuf::from("segment.term"))
-            } else if file_name.ends_with(".idx") {
-                Some(PathBuf::from("segment.idx"))
-            } else if file_name.ends_with(".pos") {
-                Some(PathBuf::from("segment.pos"))
-            } else if file_name.ends_with(".store") {
-                Some(PathBuf::from("segment.store"))
-            } else if file_name.ends_with(".fast") {
-                Some(PathBuf::from("segment.fast"))
-            } else if file_name.ends_with(".fieldnorm") {
-                Some(PathBuf::from("segment.fieldnorm"))
-            } else if file_name == "meta.json" {
-                Some(PathBuf::from("meta.json"))
-            } else if file_name == ".managed.json" {
-                Some(PathBuf::from(".managed.json"))
-            } else {
-                None
-            };
-
-            if let Some(key) = matched_key {
-                if let Some(&(offset, size)) = self.file_map.get(&key) {
-                    return self.read_slice(offset, size, path);
-                }
-            }
-        }
-
-        Err(OpenReadError::FileDoesNotExist(path.to_path_buf()))
-    }
-
-    /// Reads a specified range of data from the data_block.
-    fn read_slice(&self, offset: u64, size: u64, path: &Path) -> Result<Bytes, OpenReadError> {
-        let start = offset as usize;
-        let end = start + size as usize;
-
-        if end > self.data_block.len() {
-            return Err(OpenReadError::wrap_io_error(
-                io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    format!("File {} extends beyond data block", path.display()),
-                ),
-                path.to_path_buf(),
-            ));
-        }
-
-        Ok(self.data_block.slice(start..end))
-    }
-}
-
-/// MmapFileHandle - A FileHandle implementation based on a memory slice.
-#[derive(Debug)]
-struct MmapFileHandle {
-    data: Bytes,
-}
-
-impl std::ops::Deref for MmapFileHandle {
-    type Target = [u8];
-
-    fn deref(&self) -> &Self::Target {
-        &self.data
-    }
-}
-
-impl FileHandle for MmapFileHandle {
-    fn read_bytes(&self, range: Range<usize>) -> Result<OwnedBytes, io::Error> {
-        if range.end > self.data.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "Read beyond file end",
-            ));
-        }
-
-        Ok(OwnedBytes::new(self.data.slice(range).to_vec()))
-    }
-}
-
-/// Dummy lock implementation - no real lock needed as DedicatedFile is
-/// immutable.
-struct DummyLock;
-
-impl Drop for DummyLock {
-    fn drop(&mut self) {
-        // Does nothing.
-    }
-}
-
-impl Directory for MmapDirectory {
-    fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
-        let data = self.get_file_slice(path)?;
-        Ok(Arc::new(MmapFileHandle { data }))
-    }
-
-    fn open_read(&self, path: &Path) -> Result<FileSlice, OpenReadError> {
-        let handle = self.get_file_handle(path)?;
-        Ok(FileSlice::new(handle))
-    }
-
-    fn delete(&self, path: &Path) -> Result<(), DeleteError> {
-        // DedicatedFile is read-only, delete is not supported.
-        Err(DeleteError::FileDoesNotExist(path.to_path_buf()))
-    }
-
-    fn exists(&self, path: &Path) -> Result<bool, OpenReadError> {
-        // First, try a direct match.
-        if self.file_map.contains_key(path) {
-            return Ok(true);
-        }
-
-        // If direct match fails, try to match by file extension.
-        if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
-            let matched_key = if file_name.ends_with(".term") {
-                Some(PathBuf::from("segment.term"))
-            } else if file_name.ends_with(".idx") {
-                Some(PathBuf::from("segment.idx"))
-            } else if file_name.ends_with(".pos") {
-                Some(PathBuf::from("segment.pos"))
-            } else if file_name.ends_with(".store") {
-                Some(PathBuf::from("segment.store"))
-            } else if file_name.ends_with(".fast") {
-                Some(PathBuf::from("segment.fast"))
-            } else if file_name.ends_with(".fieldnorm") {
-                Some(PathBuf::from("segment.fieldnorm"))
-            } else if file_name == "meta.json" {
-                Some(PathBuf::from("meta.json"))
-            } else if file_name == ".managed.json" {
-                Some(PathBuf::from(".managed.json"))
-            } else {
-                None
-            };
-
-            if let Some(key) = matched_key {
-                return Ok(self.file_map.contains_key(&key));
-            }
-        }
-
-        Ok(false)
-    }
-
-    fn open_write(&self, _path: &Path) -> Result<WritePtr, OpenWriteError> {
-        // DedicatedFile is read-only, write is not supported.
-        Err(OpenWriteError::FileAlreadyExists(_path.to_path_buf()))
-    }
-
-    fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
-        let data = self.get_file_slice(path)?;
-        Ok(data.to_vec())
-    }
-
-    fn atomic_write(&self, path: &Path, _data: &[u8]) -> io::Result<()> {
-        // DedicatedFile is read-only, write is not supported.
-        Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "Cannot write to read-only DedicatedFile: {}",
-                path.display()
-            ),
-        ))
-    }
-
-    fn watch(&self, _watch_callback: WatchCallback) -> tantivy::Result<WatchHandle> {
-        // DedicatedFile is immutable, no need to watch.
-        Ok(WatchHandle::empty())
-    }
-
-    fn sync_directory(&self) -> io::Result<()> {
-        // DedicatedFile is read-only, no need to sync.
-        Ok(())
-    }
-
-    fn acquire_lock(&self, _lock: &Lock) -> Result<DirectoryLock, LockError> {
-        // Returns a dummy lock because DedicatedFile is immutable.
-        Ok(DirectoryLock::from(Box::new(DummyLock)))
-    }
-}
 
 /// Footer has a fixed size and is always located at the end of the file.
 /// The footer size cannot be changed.
@@ -996,7 +750,51 @@ impl<Info> DedicatedFile<Info> {
         );
 
         // Step 2: Create the custom MmapDirectory.
-        let directory = MmapDirectory::new(data_block_bytes, tantivy_files);
+        // Build file ranges vector from tantivy_files
+        let file_ranges = vec![
+            (
+                "meta.json",
+                tantivy_files.get_meta().get_offset(),
+                tantivy_files.get_meta().get_size(),
+            ),
+            (
+                ".managed.json",
+                tantivy_files.get_managed().get_offset(),
+                tantivy_files.get_managed().get_size(),
+            ),
+            (
+                "segment.term",
+                tantivy_files.get_term().get_offset(),
+                tantivy_files.get_term().get_size(),
+            ),
+            (
+                "segment.idx",
+                tantivy_files.get_idx().get_offset(),
+                tantivy_files.get_idx().get_size(),
+            ),
+            (
+                "segment.pos",
+                tantivy_files.get_pos().get_offset(),
+                tantivy_files.get_pos().get_size(),
+            ),
+            (
+                "segment.store",
+                tantivy_files.get_store().get_offset(),
+                tantivy_files.get_store().get_size(),
+            ),
+            (
+                "segment.fast",
+                tantivy_files.get_fast().get_offset(),
+                tantivy_files.get_fast().get_size(),
+            ),
+            (
+                "segment.fieldnorm",
+                tantivy_files.get_fieldnorm().get_offset(),
+                tantivy_files.get_fieldnorm().get_size(),
+            ),
+        ];
+
+        let directory = clara_fts::MmapDirectory::new(data_block_bytes, file_ranges);
 
         // Step 3: Initialize the Tantivy Index.
         let mut index = Index::open(directory)?;
@@ -1248,10 +1046,12 @@ impl HandleBlockAccessor {
         // Skip trailing alignment padding (zeros) to find the actual checksum
         let mut search_pos = data_len;
 
-        // Skip trailing zero bytes (alignment padding)
-        while search_pos > 4 && self.data[search_pos - 1] == 0 {
-            search_pos -= 1;
+        // The checksum is stored in the last 4 bytes of the data
+        // We should verify the checksum of all data except the checksum field itself
+        if search_pos < 4 {
+            bail!("Data block too small for checksum verification");
         }
+        search_pos -= 4; // Exclude the 4-byte checksum field
 
         // The checksum should be the last 4 bytes before the padding
         if search_pos < 4 {
@@ -1321,61 +1121,70 @@ impl HandleBlockAccessor {
     }
 
     /// Search for newer versions within this Handle Block.
-    /// Use custom binary search logic to avoid lifetime issues
     fn has_newer_version(&self, pk: &[u8], version: u64, max_version: u64) -> Result<bool> {
+        if self.is_pk_int {
+            self.has_newer_version_int(pk, version, max_version)
+        } else {
+            self.has_newer_version_common(pk, version, max_version)
+        }
+    }
+
+    /// Search for newer versions within this Handle Block for integer PK.
+    fn has_newer_version_int(&self, pk: &[u8], version: u64, max_version: u64) -> Result<bool> {
+        if pk.len() != 8 {
+            bail!(
+                "Invalid int PK length: expected 8 bytes, got {}, PK={}",
+                pk.len(),
+                hex(pk)
+            );
+        }
+        let target_pk_int =
+            u64::from_le_bytes([pk[0], pk[1], pk[2], pk[3], pk[4], pk[5], pk[6], pk[7]]);
+
+        // For integer PK, can directly use helper function
+        has_newer_version(
+            target_pk_int,
+            version,
+            max_version,
+            self.n_pk as usize,
+            |i| self.version_at(i),
+            |i| {
+                let pks = self.pk_data.try_as_slice::<u64>()?;
+                Ok(pks[i])
+            },
+        )
+    }
+
+    /// Search for newer versions within this Handle Block for common PK.
+    fn has_newer_version_common(&self, pk: &[u8], version: u64, max_version: u64) -> Result<bool> {
         use std::cmp::Ordering;
 
-        if self.is_pk_int {
-            if pk.len() != 8 {
-                bail!(
-                    "Invalid int PK length: expected 8 bytes, got {}, PK={}",
-                    pk.len(),
-                    hex(pk)
-                );
+        // For common PK, directly implement binary search logic
+        let n = self.n_pk as usize;
+        let pos = crate::table::try_search::<anyhow::Error>(n, |i| {
+            let pk_at_i = self.pk_at(i)?;
+            match pk_at_i.as_ref().cmp(pk) {
+                Ordering::Less => Ok(false),
+                Ordering::Greater => Ok(true),
+                Ordering::Equal => Ok(self.version_at(i)? <= max_version),
             }
-            let target_pk_int =
-                u64::from_le_bytes([pk[0], pk[1], pk[2], pk[3], pk[4], pk[5], pk[6], pk[7]]);
+        })?;
 
-            // For integer PK, can directly use helper function
-            has_newer_version(
-                target_pk_int,
-                version,
-                max_version,
-                self.n_pk as usize,
-                |i| self.version_at(i),
-                |i| {
-                    let pks = self.pk_data.try_as_slice::<u64>()?;
-                    Ok(pks[i])
-                },
-            )
-        } else {
-            // For common PK, directly implement binary search logic
-            let n = self.n_pk as usize;
-            let pos = crate::table::try_search::<anyhow::Error>(n, |i| {
-                let pk_at_i = self.pk_at(i)?;
-                match pk_at_i.as_ref().cmp(pk) {
-                    Ordering::Less => Ok(false),
-                    Ordering::Greater => Ok(true),
-                    Ordering::Equal => Ok(self.version_at(i)? <= max_version),
-                }
-            })?;
-
-            if pos >= n {
-                return Ok(false);
-            }
-
-            let pk_at_pos = self.pk_at(pos)?;
-            if pk_at_pos.as_ref() == pk {
-                let version_at_pos = self.version_at(pos)?;
-                // We already know version_at_pos <= max_version (from search condition)
-                // Only need to check version_at_pos > version
-                if version_at_pos > version {
-                    return Ok(true);
-                }
-            }
-
-            Ok(false)
+        if pos >= n {
+            return Ok(false);
         }
+
+        let pk_at_pos = self.pk_at(pos)?;
+        if pk_at_pos.as_ref() == pk {
+            let version_at_pos = self.version_at(pos)?;
+            // We already know version_at_pos <= max_version (from search condition)
+            // Only need to check version_at_pos > version
+            if version_at_pos > version {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
     }
 
     // Get the position of handle in this handle block using binary search
