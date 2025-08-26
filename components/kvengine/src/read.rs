@@ -1791,7 +1791,6 @@ impl SnapAccessCore {
         snap_version: SnapVersion,
         out_val_owner: &mut Vec<u8>,
     ) -> Option<table::Value> {
-        let key_hash = farmhash::fingerprint64(inner_key.deref());
         for i in 0..self.data.mem_tbls.len() {
             let cf_tbl = &self.data.mem_tbls[i];
             let mem_tbl_snap_version = cf_tbl.get_snap_version();
@@ -1806,17 +1805,6 @@ impl SnapAccessCore {
         }
         if self.persisted_snap_version < snap_version {
             return Some(Value::new());
-        }
-        for l0 in &self.data.l0_tbls {
-            if l0.snap_version() < snap_version {
-                return Some(Value::new());
-            }
-            if let Some(tbl) = &l0.get_cf(WRITE_CF) {
-                let v = tbl.get(inner_key, u64::MAX, key_hash, out_val_owner, 0);
-                if v.is_valid() {
-                    return Some(v);
-                }
-            }
         }
         None
     }
