@@ -428,6 +428,21 @@ impl MergedEngine {
                     update_peer_state(&mut batch, k, v, merged_raft.get_engine_id(), region_id);
                     true
                 });
+
+                if batch
+                    .get_state(region_id, rfengine::KV_ENGINE_META_KEY)
+                    .is_some()
+                {
+                    for k in [
+                        rfengine::KV_ENGINE_META_DIFF_KEY,
+                        rfengine::KV_ENGINE_META_SNAP_DIFF_KEY,
+                    ] {
+                        if batch.get_state(region_id, k).is_none() {
+                            batch.set_state(region_id, region_id, k, &[]);
+                        }
+                    }
+                }
+
                 // merge raft logs
                 let mut entry_buf = Vec::new();
                 let low_idx = merged_commit_index.max(truncated_index) + 1;
@@ -1042,6 +1057,7 @@ fn update_peer_state(
     store_id: u64,
     region_id: u64,
 ) {
+    // TODO: Compare and overwrite state only when it's newer.
     if k.starts_with(rfengine::REGION_META_KEY_PREFIX) {
         let mut origin_state = kvproto::raft_serverpb::RegionLocalState::new();
         origin_state.merge_from_bytes(v).unwrap();
