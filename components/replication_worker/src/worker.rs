@@ -46,7 +46,7 @@ use rfengine::{assemble_wal_chunks, RfEngine, TRUNCATE_ALL_INDEX};
 use rfstore::store::ApplyContext;
 use security::{HttpClient, SecurityConfig};
 use tikv_util::{
-    codec, debug, error, info,
+    box_err, codec, debug, error, info,
     mpsc::{Receiver, Sender},
     thd_name,
     time::Instant,
@@ -759,7 +759,7 @@ impl ReplicationWorker {
             }
             if !status.is_success() {
                 let err_str = String::from_utf8_lossy(&data);
-                return Err(Error::OtherError(err_str.to_string()));
+                return Err(box_err!("{}", err_str));
             }
             let data_len = data.len();
             self.merged_engine
@@ -924,7 +924,6 @@ impl ReplicationWorker {
         };
         let scheduler = self.scheduler();
         let kv = self.merged_engine.kv.clone();
-        let recover_handler = self.merged_engine.recover_handler.clone();
         let http_client = self.http_client.clone();
         tokio::spawn(tikv_util::init_task_local(async move {
             let start_time = Instant::now_coarse();
@@ -936,40 +935,27 @@ impl ReplicationWorker {
             }
             let cdc_addr = task_service.get_states().cdc_addr.clone();
             let res = get_cdc_status(&http_client, &cdc_addr, DISPATCH_CDC_TIMEOUT).await;
-            if res.is_err() {
-                cb(Err(Error::OtherError("cdc_status failed".into())));
+            if let Err(e) = res {
+                cb(Err(box_err!("cdc_status failed: {:?}", e)));
                 return;
             }
-
-            // Load shard metas.
-            let load_metas_time = Instant::now_coarse();
-            let (metas_cb, fut) = tikv_util::future::paired_future_callback();
-            scheduler.schedule(CdcMsg::LoadKeyspaceShardMetas {
-                keyspace_id,
-                cb: metas_cb,
-            });
-            let metas = match fut.await {
-                Ok(Ok(metas)) => metas,
-                Ok(Err(e)) => {
-                    let msg = format!("load keyspace metas failed: {:?}", e);
-                    cb(Err(Error::OtherError(msg)));
-                    return;
-                }
-                Err(_e) => {
-                    cb(Err(Error::OtherError(
-                        "load keyspace metas canceled".to_string(),
-                    )));
-                    return;
-                }
-            };
 
             // Prepare shards.
             // Note that the rfengine will update at the same time. So during load shards,
             // we will prepare again.
             let prepare_time = Instant::now_coarse();
-            if let Err(e) = kv.prepare_shards(metas, recover_handler) {
-                let msg = format!("prepare keyspace metas failed: {:?}", e);
-                cb(Err(Error::OtherError(msg)));
+            let mut metas = HashMap::default();
+            if let Err(e) =
+                Self::prepare_keyspace_shard_metas(keyspace_id, &scheduler, &kv, &mut metas).await
+            {
+                cb(Err(box_err!("prepare keyspace metas failed: {:?}", e)));
+                return;
+            }
+            // Prepare again in case some shards are changed during last prepare.
+            if let Err(e) =
+                Self::prepare_keyspace_shard_metas(keyspace_id, &scheduler, &kv, &mut metas).await
+            {
+                cb(Err(box_err!("prepare keyspace metas failed: {:?}", e)));
                 return;
             }
 
@@ -979,12 +965,10 @@ impl ReplicationWorker {
                 let end_time = Instant::now_coarse();
                 info!("{} add_keyspace: {:?}", keyspace_id, &res;
                     "takes" => ?end_time.saturating_duration_since(start_time),
-                    "start_svc" => ?load_metas_time.saturating_duration_since(start_time),
-                    "load_metas" => ?prepare_time.saturating_duration_since(load_metas_time),
+                    "start_svc" => ?prepare_time.saturating_duration_since(start_time),
                     "prepare" => ?load_shards_time.saturating_duration_since(prepare_time),
                     "load_shards" => ?end_time.saturating_duration_since(load_shards_time),
                 );
-
                 cb(res);
             };
             scheduler.schedule(CdcMsg::LoadKeyspaceShards {
@@ -993,6 +977,62 @@ impl ReplicationWorker {
                 cb: Box::new(cb_with_log),
             });
         }));
+    }
+
+    async fn upsert_keyspace_shard_metas(
+        keyspace_id: u32,
+        scheduler: &ReplicationScheduler,
+        metas: &mut HashMap<u64 /* region_id */, ShardMeta>,
+    ) -> Result<()> {
+        let (cb, fut) = tikv_util::future::paired_future_callback();
+        scheduler.schedule(CdcMsg::LoadKeyspaceShardMetas { keyspace_id, cb });
+        let new_metas = fut
+            .await
+            .map_err(|_| -> Error { box_err!("load keyspace metas canceled") })?
+            .map_err(|e| -> Error { box_err!("load keyspace metas failed: {:?}", e) })?;
+
+        for (region_id, meta) in new_metas {
+            match metas.entry(region_id) {
+                Entry::Vacant(e) => {
+                    e.insert(meta);
+                }
+                Entry::Occupied(mut e) => {
+                    let exist_meta = e.get_mut();
+                    if exist_meta.seq < meta.seq {
+                        *exist_meta = meta;
+                    } else {
+                        debug_assert_eq!(exist_meta.seq, meta.seq);
+                        e.remove();
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn prepare_keyspace_shard_metas(
+        keyspace_id: u32,
+        scheduler: &ReplicationScheduler,
+        kv: &Engine,
+        metas: &mut HashMap<u64 /* region_id */, ShardMeta>,
+    ) -> Result<()> {
+        let start_time = Instant::now_coarse();
+        Self::upsert_keyspace_shard_metas(keyspace_id, scheduler, metas).await?;
+
+        let prepare_time = Instant::now_coarse();
+        if !metas.is_empty() {
+            kv.prepare_shards(metas)
+                .map_err(|e| -> Error { box_err!("prepare keyspace metas failed: {:?}", e) })?;
+        }
+
+        let end_time = Instant::now_coarse();
+        info!("{} prepare_keyspace_shard_metas", keyspace_id;
+            "count" => metas.len(),
+            "load" => ?prepare_time.saturating_duration_since(start_time),
+            "prepare" => ?end_time.saturating_duration_since(prepare_time),
+        );
+        Ok(())
     }
 
     fn handle_load_keyspace_shards(
@@ -1136,7 +1176,7 @@ impl ReplicationWorker {
             let Some(keyspace_id) = self.get_keyspace_id(region_id) else {
                 let err_msg = format!("handle_applied_admin: region {} not found", region_id);
                 debug_assert!(false, "{}", &err_msg);
-                return Err(Error::OtherError(err_msg));
+                return Err(box_err!("{}", err_msg));
             };
             let task_ctx = self.keyspaces.get(&keyspace_id).unwrap();
             let pd_client = task_ctx.get_pd_client();

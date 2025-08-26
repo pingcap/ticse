@@ -29,8 +29,6 @@ pub enum Error {
     ErrAllocId(String),
     #[error("open error {0}")]
     ErrOpen(String),
-    #[error("fetch raft entries error {0}")]
-    ErrFetchRaftEntries(engine_traits::Error),
     #[error("table error {0}")]
     TableError(table::Error),
     #[error("dfs error {0}")]
@@ -57,8 +55,6 @@ pub enum Error {
     RemoteRead(String),
     #[error("memory limit exceeded for {0} bytes")]
     MemoryLimitExceeded(u64 /* exceeded size */),
-    #[error("shard meta changed")]
-    ShardMetaChanged(crate::ShardMeta),
     #[error("Other error {0}")]
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
 }
