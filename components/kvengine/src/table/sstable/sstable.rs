@@ -916,17 +916,28 @@ impl BlockCache {
         key: BlockCacheKey,
         init: impl FnOnce() -> Result<Bytes>,
     ) -> Result<Bytes> {
+        let mut miss = false;
+
         let init = || {
-            self.report_cache_miss();
+            miss = true;
             init()
         };
-        match self {
+
+        let bytes = match self {
             Self::Moka(cache) => cache
                 .try_get_with(key, init)
                 .map_err(|err| err.as_ref().clone()),
             Self::Quick(cache) => cache.get_or_insert_with(&key, init),
             Self::None => init(),
+        };
+
+        if miss {
+            self.report_cache_miss();
+        } else {
+            self.report_cache_hit();
         }
+
+        bytes
     }
 
     pub fn try_get_with_ext(
@@ -938,6 +949,7 @@ impl BlockCache {
         if fill_cache {
             self.try_get_with(key, init)
         } else if let Some(block) = self.get(&key) {
+            self.report_cache_hit();
             Ok(block)
         } else {
             self.report_cache_miss();
@@ -950,17 +962,27 @@ impl BlockCache {
         key: BlockCacheKey,
         init: impl Future<Output = Result<Bytes>>,
     ) -> Result<Bytes> {
+        let mut miss = false;
         let init = async {
-            self.report_cache_miss();
+            miss = true;
             init.await
         };
-        match self {
+
+        let bytes = match self {
             Self::Moka(_) | Self::None => {
                 // Moka does not support async.
                 init.await
             }
             Self::Quick(cache) => cache.get_or_insert_async(&key, init).await,
+        };
+
+        if miss {
+            self.report_cache_miss();
+        } else {
+            self.report_cache_hit();
         }
+
+        bytes
     }
 
     pub async fn try_get_with_ext_async(
@@ -972,6 +994,7 @@ impl BlockCache {
         if fill_cache {
             self.try_get_with_async(key, init).await
         } else if let Some(block) = self.get(&key) {
+            self.report_cache_hit();
             Ok(block)
         } else {
             self.report_cache_miss();
@@ -990,6 +1013,13 @@ impl BlockCache {
     fn report_cache_miss(&self) {
         match self {
             Self::Moka(_) | Self::Quick(_) => crate::metrics::ENGINE_CACHE_MISS.inc_by(1),
+            Self::None => {}
+        }
+    }
+
+    fn report_cache_hit(&self) {
+        match self {
+            Self::Moka(_) | Self::Quick(_) => crate::metrics::ENGINE_CACHE_HIT.inc_by(1),
             Self::None => {}
         }
     }
