@@ -534,7 +534,7 @@ impl<Info> DedicatedFile<Info> {
     }
 
     /// Get or load Handle index block.
-    fn get_handle_index_block(&self) -> Result<Arc<ftspb::DedicatedFileHandleIndexBlock>> {
+    pub fn get_handle_index_block(&self) -> Result<Arc<ftspb::DedicatedFileHandleIndexBlock>> {
         // ... TtlCache get-or-create implementation ...
         self.0
             .handle_index_block
@@ -542,7 +542,7 @@ impl<Info> DedicatedFile<Info> {
     }
 
     /// Get or load primary key filter.
-    fn get_pk_filter(&self) -> Result<Arc<BinaryFuse8>> {
+    pub fn get_pk_filter(&self) -> Result<Arc<BinaryFuse8>> {
         // ... TtlCache get-or-create implementation ...
         self.0
             .pk_filter
@@ -550,12 +550,12 @@ impl<Info> DedicatedFile<Info> {
     }
 
     /// Get footer.
-    pub fn footer(&self) -> &DedicatedFileFooter {
+    pub fn get_footer(&self) -> &DedicatedFileFooter {
         &self.0.footer
     }
 
     /// Return property block.
-    pub fn props(&self) -> &ftspb::DedicatedFilePropertyBlock {
+    pub fn get_props(&self) -> &ftspb::DedicatedFilePropertyBlock {
         &self.0.props
     }
 
@@ -816,7 +816,7 @@ impl<Info> DedicatedFile<Info> {
         version: u64,
         max_version: u64,
     ) -> Result<bool> {
-        let props = self.props();
+        let props = self.get_props();
         if props.is_int_handle && pk.len() != 8 {
             bail!(
                 "Invalid integer PK length: expected 8 bytes, got {}, PK={}",
@@ -895,14 +895,19 @@ impl<Info> DedicatedFile<Info> {
 
         // For integer PK, we need to compare numeric values, not byte order
         let pos = if self.0.props.get_is_int_handle() && pk.len() == 8 {
-            let target_pk = u64::from_le_bytes([
-                pk[0], pk[1], pk[2], pk[3], pk[4], pk[5], pk[6], pk[7],
-            ]);
+            let target_pk =
+                u64::from_le_bytes([pk[0], pk[1], pk[2], pk[3], pk[4], pk[5], pk[6], pk[7]]);
             crate::table::search(n, |i| {
                 let start_key = &index_block.handle_block_start_key[i];
                 let start_pk = u64::from_le_bytes([
-                    start_key[0], start_key[1], start_key[2], start_key[3],
-                    start_key[4], start_key[5], start_key[6], start_key[7],
+                    start_key[0],
+                    start_key[1],
+                    start_key[2],
+                    start_key[3],
+                    start_key[4],
+                    start_key[5],
+                    start_key[6],
+                    start_key[7],
                 ]);
                 start_pk > target_pk
             })
@@ -1041,37 +1046,62 @@ impl HandleBlockAccessor {
 
     /// Verify the checksum of this Handle Block
     fn verify_checksum(&self, checksum_type: ChecksumType) -> Result<()> {
-        // According to the Handle Block structure in builder.rs:
-        // The checksum (u32) is written after all data fields, then followed by
-        // alignment padding We need to find the checksum by working backwards
-        // from the end, skipping alignment padding
+        // Calculate the exact content length based on the Handle Block structure
+        // as defined in DedicatedFileBuilder::finish_handle_block:
+        //
+        // 1. PK count (u32)
+        // 2. Align to 8 bytes
+        // 3. Versions array [u64] (n_pk items)
+        // 4. Delete marks array [u8] (n_pk items)
+        // 5. Align to 8 bytes
+        // 6. Common PK offsets array [u64] (only for Common Handle, n_pk+1 items)
+        // 7. Align to 8 bytes (only for Common Handle)
+        // 8. PK data bytes
+        // 9. Checksum (u32) - checksum of all above fields
+        // 10. Align to 8 bytes
 
-        let data_len = self.data.len();
-        if data_len < 4 {
-            bail!("Handle block data too short for checksum verification");
+        let mut content_len = 0usize;
+
+        // 1. PK count (u32)
+        content_len += 4;
+
+        // 2. Align to 8 bytes
+        content_len = (content_len + 7) & !7;
+
+        // 3. Versions array [u64] (n_pk items)
+        content_len += (self.n_pk as usize) * 8;
+
+        // 4. Delete marks array [u8] (n_pk items)
+        content_len += self.n_pk as usize;
+
+        // 5. Align to 8 bytes
+        content_len = (content_len + 7) & !7;
+
+        // 6. Common PK offsets array [u64] (only for Common Handle, n_pk+1 items)
+        // 7. Align to 8 bytes (only for Common Handle)
+        if !self.is_pk_int {
+            content_len += ((self.n_pk + 1) as usize) * 8;
+            content_len = (content_len + 7) & !7;
         }
 
-        // Work backwards to find the checksum field
-        // Skip trailing alignment padding (zeros) to find the actual checksum
-        let mut search_pos = data_len;
+        // 8. PK data bytes
+        content_len += self.pk_data.len();
 
-        // The checksum is stored in the last 4 bytes of the data
-        // We should verify the checksum of all data except the checksum field itself
-        if search_pos < 4 {
-            bail!("Data block too small for checksum verification");
-        }
-        search_pos -= 4; // Exclude the 4-byte checksum field
-
-        // The checksum should be the last 4 bytes before the padding
-        if search_pos < 4 {
-            bail!("Could not locate checksum field in Handle block");
+        // Verify we have enough data for content + checksum
+        if self.data.len() < content_len + 4 {
+            bail!(
+                "Handle block data too short: expected at least {} bytes (content {} + checksum 4), got {}",
+                content_len + 4,
+                content_len,
+                self.data.len()
+            );
         }
 
-        let checksum_start = search_pos - 4;
-        let stored_checksum = (&self.data[checksum_start..checksum_start + 4]).get_u32_le();
+        // Extract content and stored checksum
+        let content = &self.data[..content_len];
+        let stored_checksum = (&self.data[content_len..content_len + 4]).get_u32_le();
 
-        // Calculate checksum for all data before the checksum field
-        let content = &self.data[..checksum_start];
+        // Calculate checksum for the content
         let calculated_checksum = checksum_type.checksum(content);
 
         if stored_checksum != calculated_checksum {
@@ -1198,7 +1228,7 @@ impl HandleBlockAccessor {
 
     // Get the position of handle in this handle block using binary search
     // used for testing
-    fn get_handle_idx(&self, handle: &[u8]) -> Result<usize> {
+    pub fn get_handle_idx(&self, handle: &[u8]) -> Result<usize> {
         if self.n_pk == 0 {
             bail!("Handle block is empty");
         }
@@ -1374,7 +1404,7 @@ mod tests {
         );
         let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
 
-        let footer = dedicated_file.footer();
+        let footer = dedicated_file.get_footer();
         assert_eq!(footer.magic, FTS_DEDICATED_FILE_MAGIC);
         assert_eq!(footer.format, FTS_DEDICATED_FILE_FORMAT_V1);
 
@@ -1383,7 +1413,7 @@ mod tests {
         assert!(footer.prop_offset > footer.pk_filter_block_offset);
 
         // Verify properties can be loaded
-        let props = dedicated_file.props();
+        let props = dedicated_file.get_props();
         assert!(props.get_is_int_handle());
         assert_eq!(props.get_lp_key(), b"test_lp");
 
@@ -1430,8 +1460,7 @@ mod tests {
         assert_eq!(
             last_offset, footer.handle_index_block_offset,
             "Last handle block offset {} should equal handle_index_block_offset {} (N+1 offset array)",
-            last_offset,
-            footer.handle_index_block_offset
+            last_offset, footer.handle_index_block_offset
         );
 
         // Verify that the size between each handle block is reasonable
@@ -1487,7 +1516,7 @@ mod tests {
         let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
 
         // Verify footer can be parsed correctly
-        let footer = dedicated_file.footer();
+        let footer = dedicated_file.get_footer();
 
         let handle_block_index = dedicated_file.get_handle_index_block()?;
 
@@ -1606,7 +1635,7 @@ mod tests {
         );
         let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
 
-        let footer = dedicated_file.footer();
+        let footer = dedicated_file.get_footer();
 
         // Step 3: Load various index structures
         let pk_filter = dedicated_file.get_pk_filter()?;
@@ -1743,7 +1772,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pk_not_found() -> Result<()> {
+    fn test_pk_filter() -> Result<()> {
         // Test integer PK construction and PK filter functionality
         let mut buffer = Vec::new();
         let mut builder = builder::DedicatedFileBuilder::new(
@@ -1773,18 +1802,6 @@ mod tests {
         );
         let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
 
-        // Verify file was successfully built
-        assert!(buffer.len() > 0);
-
-        let footer = dedicated_file.footer();
-        assert_eq!(footer.magic, FTS_DEDICATED_FILE_MAGIC);
-
-        // Verify properties
-        let props = dedicated_file.props();
-        assert!(props.get_is_int_handle());
-        assert_eq!(props.get_lp_key(), b"test_lp");
-
-        // Verify PK filter was correctly created
         let pk_filter = dedicated_file.get_pk_filter()?;
 
         // Test existing PK (should pass filter)
@@ -1800,9 +1817,10 @@ mod tests {
             "PK 9990 should exist in filter"
         );
 
-        println!(
-            "Successfully verified PK filter functionality with {} PKs",
-            1000
+        let not_existing_pk_hash = farmhash::fingerprint64(&99900u64.to_le_bytes());
+        assert!(
+            !pk_filter.contains(&not_existing_pk_hash),
+            "PK 99900 should not exist in filter"
         );
 
         // Test common PK construction
@@ -1845,9 +1863,27 @@ mod tests {
         );
         let dedicated_file2 = DedicatedFile::new(Arc::new(ia_file2))?;
 
-        let props2 = dedicated_file2.props();
-        assert!(!props2.get_is_int_handle());
-        assert_eq!(props2.get_lp_key(), b"test_lp_common");
+        // Verify PK filter was correctly created
+        let pk_filter = dedicated_file2.get_pk_filter()?;
+
+        // Test existing PK (should pass filter)
+        let existing_pk_hash = farmhash::fingerprint64(b"apple");
+        assert!(
+            pk_filter.contains(&existing_pk_hash),
+            "PK apple should exist in filter"
+        );
+
+        let existing_pk_hash = farmhash::fingerprint64(b"lemon");
+        assert!(
+            pk_filter.contains(&existing_pk_hash),
+            "PK lemon should exist in filter"
+        );
+
+        let not_existing_pk_hash = farmhash::fingerprint64(b"orange");
+        assert!(
+            !pk_filter.contains(&not_existing_pk_hash),
+            "PK orange should not exist in filter"
+        );
 
         println!("Successfully verified common PK file construction");
 
@@ -1855,16 +1891,17 @@ mod tests {
     }
 
     #[test]
-    fn test_checksum_corruption() -> Result<()> {
+    fn test_handle_block_checksum_corruption() -> Result<()> {
         // This test verifies checksum mechanism and data integrity checks
+        // Build a valid DedicatedFile with checksum enabled
         let mut buffer = Vec::new();
         let mut builder = builder::DedicatedFileBuilder::new(
-            Cursor::new(&mut buffer),
+            &mut buffer,
             builder::DedicatedFileBuilderOptions {
                 handle_block_size: 1024 * 1024, // 1MB block size
                 checksum_type: ChecksumType::Crc32,
             },
-            true,
+            true, // Integer PK
             b"test_lp_checksum",
         );
 
@@ -1876,220 +1913,74 @@ mod tests {
         let tantivy_files = BTreeMap::new();
         builder.finish(tantivy_files)?;
 
-        // Verify that the original file can be opened normally
-        let tester = IaFileTester::default();
-        let ia_file = tester.new_ia_file(
-            FileType::FtsDedicatedFile,
-            &buffer,
-            get_dedicated_file_meta_offset(&buffer),
-        );
-        let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
+        // Test Case 1: Handle Block Corruption
+        {
+            let mut corrupted_buffer = buffer.clone();
 
-        // Verify footer structure
-        let footer = dedicated_file.footer();
-        assert_eq!(footer.magic, FTS_DEDICATED_FILE_MAGIC);
-        assert_eq!(footer.format, FTS_DEDICATED_FILE_FORMAT_V1);
-        assert_eq!(footer.checksum_type, ChecksumType::Crc32);
+            // Corrupt a byte in the handle block area (near the beginning)
+            corrupted_buffer[20] ^= 0xFF;
 
-        // Verify properties can be loaded correctly
-        let props = dedicated_file.props();
-        assert!(props.get_is_int_handle());
-        assert_eq!(props.get_lp_key(), b"test_lp_checksum");
+            // DedicatedFile::new() should succeed because metadata and footer are intact
+            let tester = crate::ia::manager::tests::IaFileTester::default();
+            let ia_file = tester.new_ia_file(
+                crate::dfs::FileType::FtsDedicatedFile,
+                &corrupted_buffer,
+                get_dedicated_file_meta_offset(&corrupted_buffer),
+            );
+            let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
 
-        // Verify handle index block can be loaded correctly
-        let handle_index_block = dedicated_file.get_handle_index_block()?;
-        assert!(!handle_index_block.handle_block_offsets.is_empty());
-        assert!(!handle_index_block.handle_block_start_key.is_empty());
+            // Accessing the corrupted handle block should fail
+            let pk_bytes = 0u64.to_le_bytes();
+            let err =
+                futures::executor::block_on(dedicated_file.has_newer_version(&pk_bytes, 50, 200))
+                    .unwrap_err();
 
-        // Verify PK filter can be loaded correctly
-        let pk_filter = dedicated_file.get_pk_filter()?;
-
-        // Test some known existing PKs
-        let pk_0_hash = farmhash::fingerprint64(&0u64.to_le_bytes());
-        assert!(
-            pk_filter.contains(&pk_0_hash),
-            "PK 0 should exist in filter"
-        );
-
-        let pk_999_hash = farmhash::fingerprint64(&999u64.to_le_bytes());
-        assert!(
-            pk_filter.contains(&pk_999_hash),
-            "PK 999 should exist in filter"
-        );
-
-        // Verify footer size is correct
-        assert_eq!(FTS_DEDICATED_FILE_FOOTER_SIZE, 52); // Based on actual footer structure
-
-        println!(
-            "Successfully verified checksum and data integrity with {} PKs",
-            1000
-        );
-
-        // Test different checksum types
-        let mut buffer_crc32c = Vec::new();
-        let mut builder_crc32c = builder::DedicatedFileBuilder::new(
-            Cursor::new(&mut buffer_crc32c),
-            builder::DedicatedFileBuilderOptions {
-                handle_block_size: 1024 * 1024,
-                checksum_type: ChecksumType::Crc32c, // Use a different checksum type
-            },
-            true,
-            b"test_lp_crc32c",
-        );
-
-        // Add a small amount of data to test different checksum types
-        for i in 0..100 {
-            builder_crc32c.add_pk_int(i, 1000 - i, false)?;
+            assert!(
+                err.to_string()
+                    .contains("FtsDedicatedFile handle block checksum mismatch")
+            );
         }
-
-        let tantivy_files = BTreeMap::new();
-        builder_crc32c.finish(tantivy_files)?;
-
-        let tester = IaFileTester::default();
-        let ia_file = tester.new_ia_file(
-            FileType::FtsDedicatedFile,
-            &buffer_crc32c,
-            get_dedicated_file_meta_offset(&buffer_crc32c),
-        );
-        let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
-
-        // Verify that the CRC32C checksum file can also be built normally
-        let footer_crc32c = dedicated_file.footer();
-
-        assert_eq!(footer_crc32c.checksum_type, ChecksumType::Crc32c);
-
-        println!("Successfully verified different checksum types (Crc32 and Crc32c)");
 
         Ok(())
     }
 
     #[test]
-    fn test_handle_block_checksum_verification() -> Result<()> {
-        // Test the HandleBlockAccessor checksum verification directly
-        let mut buffer = Vec::new();
-        let mut builder = builder::DedicatedFileBuilder::new(
-            Cursor::new(&mut buffer),
-            builder::DedicatedFileBuilderOptions {
-                handle_block_size: 1024 * 1024,
-                checksum_type: ChecksumType::Crc32,
-            },
-            true,
-            b"test_checksum",
-        );
+    fn test_footer_marshal_unmarshal_with_checksum() {
+        let mut f = DedicatedFileFooter::new();
+        f.checksum_type = ChecksumType::Crc32c;
+        f.checksum_other_meta = 0xA1B2_C3D4;
+        f.data_block_offset = 0x10_20_30_40;
+        f.pk_filter_block_offset = 0x20_30_40_50;
+        f.handle_index_block_offset = 0x30_40_50_60;
+        f.prop_offset = 0x40_50_60_70;
 
-        // Add test data
-        for i in 0..10 {
-            builder.add_pk_int(i, 1000 - i, false)?;
-        }
+        let mut buf = Vec::new();
+        f.marshal(&mut buf).unwrap();
 
-        let tantivy_files = std::collections::BTreeMap::new();
-        let _file_size = builder.finish(tantivy_files)?;
+        // Roundtrip test - unmarshal and verify all fields match
+        let f2 = DedicatedFileFooter::unmarshal(&buf).unwrap();
+        assert_eq!(f2.format, f.format);
+        assert_eq!(f2.checksum_type.value(), f.checksum_type.value());
+        assert_eq!(f2.checksum_other_meta, f.checksum_other_meta);
+        assert_eq!(f2.data_block_offset, f.data_block_offset);
+        assert_eq!(f2.pk_filter_block_offset, f.pk_filter_block_offset);
+        assert_eq!(f2.handle_index_block_offset, f.handle_index_block_offset);
+        assert_eq!(f2.prop_offset, f.prop_offset);
+        assert_eq!(f2.magic, f.magic);
 
-        // Create DedicatedFile and test direct handle block access
-        let tester = IaFileTester::default();
-        let ia_file = tester.new_ia_file(
-            FileType::FtsDedicatedFile,
-            &buffer,
-            get_dedicated_file_meta_offset(&buffer),
-        );
-        let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
-
-        // First, let's check if we have any handle blocks
-        let handle_index = dedicated_file.get_handle_index_block()?;
-        println!(
-            "Handle block offsets: {:?}",
-            handle_index.handle_block_offsets
-        );
-        println!(
-            "Handle block start keys: {:?}",
-            handle_index.handle_block_start_key
-        );
-        println!(
-            "Data block offset: {}",
-            dedicated_file.0.footer.data_block_offset
-        );
-        println!(
-            "Handle index block offset: {}",
-            dedicated_file.0.footer.handle_index_block_offset
-        );
-
-        if handle_index.handle_block_offsets.is_empty() {
-            println!("No handle blocks found, skipping checksum test");
-            return Ok(());
-        }
-
-        // Test: Load handle block directly and verify checksum
-        let handle_block_accessor = DedicatedFile::load_handle_block_by_idx(
-            &dedicated_file.0.file,
-            &dedicated_file.0.footer,
-            0, // First handle block
-        )?;
-
-        // Verify checksum manually
-        let checksum_type = ChecksumType::from(dedicated_file.0.footer.checksum_type as u8);
-        let result = handle_block_accessor.verify_checksum(checksum_type);
+        // Modify checksum field should cause checksum mismatch
+        let mut buf2 = buf.clone();
+        buf2[8] ^= 0xFF; // Flip a bit in checksum field
+        let result = DedicatedFileFooter::unmarshal(&buf2);
         assert!(
-            result.is_ok(),
-            "Checksum verification should succeed: {:?}",
-            result
+            result.is_err(),
+            "Expected checksum mismatch when checksum field is corrupted"
         );
-
-        println!("Successfully verified handle block checksum functionality");
-        Ok(())
-    }
-
-    #[test]
-    fn test_handle_block_checksum_corruption() -> Result<()> {
-        // Test checksum corruption detection
-        let mut buffer = Vec::new();
-        let mut builder = builder::DedicatedFileBuilder::new(
-            Cursor::new(&mut buffer),
-            builder::DedicatedFileBuilderOptions {
-                handle_block_size: 1024,
-                checksum_type: ChecksumType::Crc32,
-            },
-            true,
-            b"test_corruption",
-        );
-
-        // Add test data
-        for i in 0..50 {
-            builder.add_pk_int(i, 1000 - i, false)?;
-        }
-
-        let tantivy_files = std::collections::BTreeMap::new();
-        let _file_size = builder.finish(tantivy_files)?;
-
-        // Corrupt the buffer by modifying a byte in the middle (likely in a handle
-        // block)
-        let corruption_pos = buffer.len() / 2;
-        buffer[corruption_pos] ^= 0xFF; // Flip all bits
-
-        // Create DedicatedFile from corrupted buffer
-        let tester = IaFileTester::default();
-        let ia_file = tester.new_ia_file(
-            FileType::FtsDedicatedFile,
-            &buffer,
-            get_dedicated_file_meta_offset(&buffer),
-        );
-        let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
-
-        // Access should detect checksum corruption
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let result =
-            runtime.block_on(dedicated_file.has_newer_version(&25u64.to_le_bytes(), 500, 1000));
-
-        // Should get a checksum mismatch error
-        assert!(result.is_err(), "Should detect checksum corruption");
         let error_msg = result.unwrap_err().to_string();
         assert!(
-            error_msg.contains("checksum mismatch"),
-            "Error should mention checksum mismatch, got: {}",
-            error_msg
+            error_msg.contains("FtsDedicatedFile footer checksum mismatch"),
+            "Error should mention checksum mismatch"
         );
-
-        println!("Successfully detected handle block checksum corruption");
-        Ok(())
     }
 
     #[test]
@@ -2257,7 +2148,8 @@ mod tests {
     #[test]
     fn test_last_int_handle_block_access() -> Result<()> {
         // This test specifically targets the bug where accessing the last handle block
-        // would cause an out-of-bounds error due to incorrect N vs N+1 offset array handling
+        // would cause an out-of-bounds error due to incorrect N vs N+1 offset array
+        // handling
 
         let mut buffer = Vec::new();
         let mut builder = builder::DedicatedFileBuilder::new(
@@ -2291,9 +2183,9 @@ mod tests {
         // Test PKs that should definitely be in the last block
         // We need to test PKs that are >= last_block_start_pk
         let test_cases = vec![
-            990u64.to_le_bytes(),           // First PK in last block
-            995u64.to_le_bytes(),       // Second PK in last block (if exists)
-            999u64.to_le_bytes(),                           // Highest PK we added (should be in last block)
+            990u64.to_le_bytes(), // First PK in last block
+            995u64.to_le_bytes(), // Second PK in last block (if exists)
+            999u64.to_le_bytes(), // Highest PK we added (should be in last block)
         ];
 
         let handle_index = dedicated_file.get_handle_index_block()?;
@@ -2305,15 +2197,13 @@ mod tests {
             assert_eq!(idx, handle_index.handle_block_start_key.len() - 1);
 
             // This call should not panic or cause out-of-bounds errors
-            let result = futures::executor::block_on(
-                dedicated_file.has_newer_version(&pk_bytes, 50, 200)
-            );
+            let result =
+                futures::executor::block_on(dedicated_file.has_newer_version(&pk_bytes, 50, 200));
             assert!(!result.is_err());
             assert!(result.unwrap());
 
-            let result = futures::executor::block_on(
-                dedicated_file.has_newer_version(&pk_bytes, 300, 200)
-            );
+            let result =
+                futures::executor::block_on(dedicated_file.has_newer_version(&pk_bytes, 300, 200));
             assert!(!result.is_err());
             assert!(!result.unwrap());
         }
@@ -2323,12 +2213,13 @@ mod tests {
     #[test]
     fn test_last_common_handle_block_access() -> Result<()> {
         // This test specifically targets the bug where accessing the last handle block
-        // would cause an out-of-bounds error due to incorrect N vs N+1 offset array handling
-        // This version tests common handles (string PKs) instead of integer PKs
+        // would cause an out-of-bounds error due to incorrect N vs N+1 offset array
+        // handling This version tests common handles (string PKs) instead of
+        // integer PKs
 
         let mut buffer = Vec::new();
         let mut builder = builder::DedicatedFileBuilder::new(
-            &mut buffer,  // Use &mut buffer instead of Cursor
+            &mut buffer, // Use &mut buffer instead of Cursor
             builder::DedicatedFileBuilderOptions {
                 handle_block_size: 1024 * 1024, // Use larger block size like existing tests
                 checksum_type: ChecksumType::Crc32,
@@ -2358,12 +2249,13 @@ mod tests {
         let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
 
         // Test PKs that should definitely be in the last block
-        // For common handles, we need to be more careful about which PKs are in the last block
-        // Let's test PKs that are very likely to be in the last few blocks
+        // For common handles, we need to be more careful about which PKs are in the
+        // last block Let's test PKs that are very likely to be in the last few
+        // blocks
         let test_cases = vec![
-            b"handle_00009997".to_vec(),  // Near the end
-            b"handle_00009998".to_vec(),  // Near the end
-            b"handle_00009999".to_vec(),  // Highest PK we added (should be in last block)
+            b"handle_00009997".to_vec(), // Near the end
+            b"handle_00009998".to_vec(), // Near the end
+            b"handle_00009999".to_vec(), // Highest PK we added (should be in last block)
         ];
 
         let handle_index = dedicated_file.get_handle_index_block()?;
@@ -2375,15 +2267,13 @@ mod tests {
             assert_eq!(idx, handle_index.handle_block_start_key.len() - 1);
 
             // This call should not panic or cause out-of-bounds errors
-            let result = futures::executor::block_on(
-                dedicated_file.has_newer_version(&pk_bytes, 50, 200)
-            );
+            let result =
+                futures::executor::block_on(dedicated_file.has_newer_version(&pk_bytes, 50, 200));
             assert!(!result.is_err());
             assert!(result.unwrap());
 
-            let result = futures::executor::block_on(
-                dedicated_file.has_newer_version(&pk_bytes, 300, 200)
-            );
+            let result =
+                futures::executor::block_on(dedicated_file.has_newer_version(&pk_bytes, 300, 200));
             assert!(!result.is_err());
             assert!(!result.unwrap());
         }

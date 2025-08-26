@@ -360,10 +360,13 @@ impl<W: Write> DedicatedFileBuilder<W> {
 
         // Add the final offset to handle_block_offsets to ensure N+1 length
         // This represents the end of the last handle block
-        self.handle_index_block.handle_block_offsets.push(self.offset);
+        self.handle_index_block
+            .handle_block_offsets
+            .push(self.offset);
 
-        // Note: handle_block_offsets should have N+1 elements where N is the number of handle blocks
-        // This allows for proper range calculation: [start_i, start_{i+1}) for each block
+        // Note: handle_block_offsets should have N+1 elements where N is the number of
+        // handle blocks This allows for proper range calculation: [start_i,
+        // start_{i+1}) for each block
 
         // --- Write Data Block (containing all Tantivy files) ---
         let mut tantivy_props = ftspb::DedicatedFileTantivyFiles::new();
