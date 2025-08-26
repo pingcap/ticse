@@ -22,15 +22,15 @@ use crate::{
 };
 
 pub type Result<T> = std::result::Result<T, Error>;
-pub const CHECKPOINT_DIR_NAME: &str = "load-data-checkpoint";
+pub const CHECKPOINT_DIR_NAME: &str = "load_data_checkpoint";
 pub const ROOT_CHECKPOINT_FILE_NAME: &str = "LOAD_DATA_CHECKPOINT";
 pub const KVPAIRS_WORKER_CHECKPOINT_FILE_NAME_PREFIX: &str = "KVPAIRS_WORKER_CHECKPOINT_";
 pub const BUILDING_WORKER_CHECKPOINT_FILE_NAME_PREFIX: &str = "BUILDING_WORKER_CHECKPOINT_";
 
 pub struct LocalFileCheckpointStorageV2 {
     pub checkpoint_dir: PathBuf,
-    pub building_workers_ctx: HashMap<u64, Mutex<BuildingWorkerCtx>>,
-    pub kvpairs_workers_ctx: HashMap<u64, Mutex<KvPairsWorkerCtx>>,
+    pub kvpairs_workers_ctx: Vec<Mutex<KvPairsWorkerCtx>>,
+    pub building_workers_ctx: Vec<Mutex<BuildingWorkerCtx>>,
     pub root_checkpoint_ctx: Mutex<LoadDataCheckpointCtx>,
 }
 
@@ -39,12 +39,15 @@ pub struct LocalFileCheckpointStorageV2 {
 impl LocalFileCheckpointStorageV2 {
     fn load_workers_checkpoint_ctx(
         checkpoint_dir: &PathBuf,
-    ) -> Result<(
-        HashMap<u64, Mutex<KvPairsWorkerCtx>>,
-        HashMap<u64, Mutex<BuildingWorkerCtx>>,
-    )> {
-        let mut kvpairs_workers_ctx = HashMap::new();
-        let mut building_workers_ctx = HashMap::new();
+        kvpairs_worker_num: usize,
+        building_worker_num: usize,
+    ) -> Result<(Vec<Mutex<KvPairsWorkerCtx>>, Vec<Mutex<BuildingWorkerCtx>>)> {
+        let mut kvpairs_workers_ctx: Vec<_> = (0..kvpairs_worker_num)
+            .map(|_| Mutex::new(KvPairsWorkerCtx::default()))
+            .collect();
+        let mut building_workers_ctx: Vec<_> = (0..building_worker_num)
+            .map(|_| Mutex::new(BuildingWorkerCtx::default()))
+            .collect();
 
         for entry in fs::read_dir(checkpoint_dir)? {
             let entry = entry?;
@@ -57,26 +60,35 @@ impl LocalFileCheckpointStorageV2 {
             if let Some(worker_id_str) =
                 file_name.strip_prefix(KVPAIRS_WORKER_CHECKPOINT_FILE_NAME_PREFIX)
             {
-                let worker_id = worker_id_str.parse::<u64>().unwrap();
-                let json_str = fs::read_to_string(entry.path())?;
-                let ctx: KvPairsWorkerCtx = serde_json::from_str(&json_str)?;
-                kvpairs_workers_ctx.insert(worker_id, Mutex::new(ctx));
+                let worker_id = worker_id_str.parse::<u64>().unwrap() as usize;
+                if worker_id < kvpairs_worker_num {
+                    let json_str = fs::read_to_string(entry.path())?;
+                    let ctx: KvPairsWorkerCtx = serde_json::from_str(&json_str)?;
+                    kvpairs_workers_ctx[worker_id] = Mutex::new(ctx);
+                }
             }
             // Process Building worker checkpoints
             if let Some(worker_id_str) =
                 file_name.strip_prefix(BUILDING_WORKER_CHECKPOINT_FILE_NAME_PREFIX)
             {
-                let worker_id = worker_id_str.parse::<u64>().unwrap();
-                let json_str = fs::read_to_string(entry.path())?;
-                let ctx: BuildingWorkerCtx = serde_json::from_str(&json_str)?;
-                building_workers_ctx.insert(worker_id, Mutex::new(ctx));
+                let worker_id = worker_id_str.parse::<u64>().unwrap() as usize;
+                if worker_id < building_worker_num {
+                    let json_str = fs::read_to_string(entry.path())?;
+                    let ctx: BuildingWorkerCtx = serde_json::from_str(&json_str)?;
+                    building_workers_ctx[worker_id] = Mutex::new(ctx);
+                }
             }
         }
 
         Ok((kvpairs_workers_ctx, building_workers_ctx))
     }
 
-    pub fn new(checkpoint_dir: PathBuf, task_ctx: Option<TaskContext>) -> Result<Self> {
+    pub fn new(
+        checkpoint_dir: PathBuf,
+        kvparis_worker_num: usize,
+        building_worker_num: usize,
+        task_ctx: Option<TaskContext>,
+    ) -> Result<Self> {
         if !checkpoint_dir.exists() {
             fs::create_dir_all(&checkpoint_dir)?;
         }
@@ -95,7 +107,15 @@ impl LocalFileCheckpointStorageV2 {
                 let ctx = LoadDataCheckpointCtx::new(task_ctx);
                 let json = serde_json::to_string(&ctx)?;
                 Self::write_atomic_file(json.as_bytes(), file_path)?;
-                (ctx, HashMap::new(), HashMap::new())
+                (
+                    ctx,
+                    (0..kvparis_worker_num)
+                        .map(|_| Mutex::new(KvPairsWorkerCtx::default()))
+                        .collect(),
+                    (0..building_worker_num)
+                        .map(|_| Mutex::new(BuildingWorkerCtx::default()))
+                        .collect(),
+                )
             } else {
                 // Loading existing checkpoint
                 if !file_path.exists() {
@@ -107,21 +127,26 @@ impl LocalFileCheckpointStorageV2 {
 
                 let json_str = fs::read_to_string(&file_path)?;
                 let root_ctx: LoadDataCheckpointCtx = serde_json::from_str(&json_str)?;
-                let (kvpairs_ctx, building_ctx) =
-                    Self::load_workers_checkpoint_ctx(&checkpoint_dir)?;
+                let (kvpairs_ctx, building_ctx) = Self::load_workers_checkpoint_ctx(
+                    &checkpoint_dir,
+                    kvparis_worker_num,
+                    building_worker_num,
+                )?;
                 (root_ctx, kvpairs_ctx, building_ctx)
             };
 
         Ok(Self {
             checkpoint_dir,
             root_checkpoint_ctx: Mutex::new(root_checkpoint_ctx),
-            building_workers_ctx,
             kvpairs_workers_ctx,
+            building_workers_ctx,
         })
     }
 
     pub fn new_from_root_checkpoint_ctx(
         checkpoint_dir: PathBuf,
+        kvparis_worker_num: usize,
+        building_worker_num: usize,
         root_checkpoint_ctx: LoadDataCheckpointCtx,
     ) -> Result<Self> {
         if !checkpoint_dir.exists() {
@@ -136,8 +161,11 @@ impl LocalFileCheckpointStorageV2 {
         }
 
         // Load worker contexts if they exist
-        let (kvpairs_workers_ctx, building_workers_ctx) =
-            Self::load_workers_checkpoint_ctx(&checkpoint_dir)?;
+        let (kvpairs_workers_ctx, building_workers_ctx) = Self::load_workers_checkpoint_ctx(
+            &checkpoint_dir,
+            kvparis_worker_num,
+            building_worker_num,
+        )?;
 
         Ok(Self {
             checkpoint_dir,
@@ -171,14 +199,18 @@ impl LocalFileCheckpointStorageV2 {
         self.root_checkpoint_ctx.lock().unwrap().clone()
     }
 
-    pub fn get_kvpairs_worker_checkpoint_ctx(&mut self, worker_id: u64) -> KvPairsWorkerCtx {
-        let entry = self.kvpairs_workers_ctx.entry(worker_id).or_default();
-        entry.get_mut().unwrap().clone()
+    pub fn get_kvpairs_worker_checkpoint_ctx(&self, worker_id: u64) -> KvPairsWorkerCtx {
+        self.kvpairs_workers_ctx[worker_id as usize]
+            .lock()
+            .unwrap()
+            .clone()
     }
 
-    pub fn get_building_worker_checkpoint_ctx(&mut self, worker_id: u64) -> BuildingWorkerCtx {
-        let entry = self.building_workers_ctx.entry(worker_id).or_default();
-        entry.get_mut().unwrap().clone()
+    pub fn get_building_worker_checkpoint_ctx(&self, worker_id: u64) -> BuildingWorkerCtx {
+        self.building_workers_ctx[worker_id as usize]
+            .lock()
+            .unwrap()
+            .clone()
     }
 
     fn write_atomic_file(content: &[u8], file_path: PathBuf) -> Result<()> {
@@ -216,12 +248,12 @@ impl LocalFileCheckpointStorageV2 {
         ctx.canceled = canceled;
         ctx.error = errmsg;
 
-        self.flush_root_checkpoint_ctx_with_guard(&ctx)
+        self.flush_root_checkpoint_ctx_with_guard(&ctx)?;
+        Ok(())
     }
 
     pub fn get_state(&self) -> LoadDataWorkerState {
-        let ctx = self.root_checkpoint_ctx.lock().unwrap();
-        ctx.state
+        self.root_checkpoint_ctx.lock().unwrap().state
     }
 
     pub fn flush_root_checkpoint_ctx(&self) -> Result<()> {
@@ -232,13 +264,8 @@ impl LocalFileCheckpointStorageV2 {
     }
 
     pub fn flush_kvpairs_worker_checkpoint_ctx(&self, worker_id: u64) -> Result<()> {
-        let ctx = self
-            .kvpairs_workers_ctx
-            .get(&worker_id)
-            .unwrap()
-            .lock()
-            .unwrap();
-        let json = serde_json::to_string(&*ctx)?;
+        let guard = self.kvpairs_workers_ctx[worker_id as usize].lock().unwrap();
+        let json = serde_json::to_string(&*guard)?;
         Self::write_atomic_file(
             json.as_bytes(),
             self.get_kvpairs_worker_checkpoint_file_path(worker_id),
@@ -247,13 +274,10 @@ impl LocalFileCheckpointStorageV2 {
     }
 
     pub fn flush_building_worker_checkpoint_ctx(&self, worker_id: u64) -> Result<()> {
-        let ctx = self
-            .building_workers_ctx
-            .get(&worker_id)
-            .unwrap()
+        let guard = self.building_workers_ctx[worker_id as usize]
             .lock()
             .unwrap();
-        let json = serde_json::to_string(&*ctx)?;
+        let json = serde_json::to_string(&*guard)?;
         Self::write_atomic_file(
             json.as_bytes(),
             self.get_building_worker_checkpoint_file_path(worker_id),
@@ -269,32 +293,6 @@ impl LocalFileCheckpointStorageV2 {
         Self::write_atomic_file(json.as_bytes(), self.get_root_checkpoint_file_path())?;
         Ok(())
     }
-
-    pub fn flush_kvpairs_worker_checkpoint_ctx_with_guard(
-        &self,
-        worker_id: u64,
-        guard: &MutexGuard<'_, KvPairsWorkerCtx>,
-    ) -> Result<()> {
-        let json = serde_json::to_string(&**guard)?;
-        Self::write_atomic_file(
-            json.as_bytes(),
-            self.get_kvpairs_worker_checkpoint_file_path(worker_id),
-        )?;
-        Ok(())
-    }
-
-    pub fn flush_building_worker_checkpoint_ctx_with_guard(
-        &self,
-        worker_id: u64,
-        guard: &MutexGuard<'_, BuildingWorkerCtx>,
-    ) -> Result<()> {
-        let json = serde_json::to_string(&**guard)?;
-        Self::write_atomic_file(
-            json.as_bytes(),
-            self.get_building_worker_checkpoint_file_path(worker_id),
-        )?;
-        Ok(())
-    }
 }
 
 // The following methods are used by KvPairsWorker & BuildingWorker.
@@ -305,13 +303,15 @@ impl LocalFileCheckpointStorageV2 {
         // TODO: add state transition check
         ctx.state = LoadDataWorkerState::BuildingSst;
 
-        self.flush_root_checkpoint_ctx_with_guard(&ctx)
+        self.flush_root_checkpoint_ctx_with_guard(&ctx)?;
+        Ok(())
     }
 
     pub fn update_first_key(&self, first_key: Bytes) -> Result<()> {
         let mut ctx = self.root_checkpoint_ctx.lock().unwrap();
         ctx.first_key = first_key;
-        self.flush_root_checkpoint_ctx_with_guard(&ctx)
+        self.flush_root_checkpoint_ctx_with_guard(&ctx)?;
+        Ok(())
     }
 
     pub fn update_l0_flushed_info(
@@ -321,14 +321,17 @@ impl LocalFileCheckpointStorageV2 {
         mut l0_file_metas: Vec<FileMeta>,
         key_comm_prefix: Vec<u8>,
     ) -> Result<()> {
-        let worker_ctx = self.kvpairs_workers_ctx.get(&worker_id).unwrap();
-        let mut ctx = worker_ctx.lock().unwrap();
+        let mut guard = self.kvpairs_workers_ctx[worker_id as usize].lock().unwrap();
+        guard.flushed_chunk_ids = handled_chunk_ids;
+        guard.key_comm_prefix = key_comm_prefix;
+        guard.l0_file_metas.append(&mut l0_file_metas);
 
-        ctx.flushed_chunk_ids = handled_chunk_ids;
-        ctx.key_comm_prefix = key_comm_prefix;
-        ctx.l0_file_metas.append(&mut l0_file_metas);
-
-        self.flush_kvpairs_worker_checkpoint_ctx_with_guard(worker_id, &ctx)
+        let json = serde_json::to_string(&*guard)?;
+        Self::write_atomic_file(
+            json.as_bytes(),
+            self.get_kvpairs_worker_checkpoint_file_path(worker_id),
+        )?;
+        Ok(())
     }
 
     pub fn update_l1_flushed_info(
@@ -337,13 +340,16 @@ impl LocalFileCheckpointStorageV2 {
         l1_file_metas: Vec<FileMeta>,
         duplicated_entries: Vec<DuplicateEntry>,
     ) -> Result<()> {
-        let worker_ctx = self.kvpairs_workers_ctx.get(&worker_id).unwrap();
-        let mut ctx = worker_ctx.lock().unwrap();
+        let mut guard = self.kvpairs_workers_ctx[worker_id as usize].lock().unwrap();
+        guard.l1_file_metas = l1_file_metas;
+        guard.duplicated_entries = duplicated_entries;
 
-        ctx.l1_file_metas = l1_file_metas;
-        ctx.duplicated_entries = duplicated_entries;
-
-        self.flush_kvpairs_worker_checkpoint_ctx_with_guard(worker_id, &ctx)
+        let json = serde_json::to_string(&*guard)?;
+        Self::write_atomic_file(
+            json.as_bytes(),
+            self.get_kvpairs_worker_checkpoint_file_path(worker_id),
+        )?;
+        Ok(())
     }
 
     pub fn update_sst_metas(
@@ -352,21 +358,32 @@ impl LocalFileCheckpointStorageV2 {
         sst_metas: Vec<SstMeta>,
         duplicated_entries: Vec<DuplicateEntry>,
     ) -> Result<()> {
-        let worker_ctx = self.building_workers_ctx.get(&worker_id).unwrap();
-        let mut ctx = worker_ctx.lock().unwrap();
+        let mut guard = self.building_workers_ctx[worker_id as usize]
+            .lock()
+            .unwrap();
+        guard.sst_metas = sst_metas;
+        guard.duplicated_entries = duplicated_entries;
 
-        ctx.sst_metas = sst_metas;
-        ctx.duplicated_entries = duplicated_entries;
-
-        self.flush_building_worker_checkpoint_ctx_with_guard(worker_id, &ctx)
+        let json = serde_json::to_string(&*guard)?;
+        Self::write_atomic_file(
+            json.as_bytes(),
+            self.get_building_worker_checkpoint_file_path(worker_id),
+        )?;
+        Ok(())
     }
 
     pub fn set_worker_ingested(&self, worker_id: u64) -> Result<()> {
-        let worker_ctx = self.building_workers_ctx.get(&worker_id).unwrap();
-        let mut ctx = worker_ctx.lock().unwrap();
-        ctx.ingested = true;
+        let mut guard = self.building_workers_ctx[worker_id as usize]
+            .lock()
+            .unwrap();
+        guard.ingested = true;
 
-        self.flush_building_worker_checkpoint_ctx_with_guard(worker_id, &ctx)
+        let json = serde_json::to_string(&*guard)?;
+        Self::write_atomic_file(
+            json.as_bytes(),
+            self.get_building_worker_checkpoint_file_path(worker_id),
+        )?;
+        Ok(())
     }
 
     pub fn set_ingested(&self, duplicated_entries: Vec<DuplicateEntry>) -> Result<()> {
@@ -374,7 +391,8 @@ impl LocalFileCheckpointStorageV2 {
         ctx.duplicated_entries = duplicated_entries;
         ctx.state = LoadDataWorkerState::IngestedSst;
 
-        self.flush_root_checkpoint_ctx_with_guard(&ctx)
+        self.flush_root_checkpoint_ctx_with_guard(&ctx)?;
+        Ok(())
     }
 
     pub fn get_first_key(&self) -> Bytes {

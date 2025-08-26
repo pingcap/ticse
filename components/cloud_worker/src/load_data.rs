@@ -392,8 +392,7 @@ impl LoadDataManager {
             if let Ok(subdirs) = fs::read_dir(&checkpoint_dir_v2) {
                 for subdir in subdirs.flatten() {
                     if subdir.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                        let root_checkpoint_path =
-                            subdir.path().join(ROOT_CHECKPOINT_FILE_NAME);
+                        let root_checkpoint_path = subdir.path().join(ROOT_CHECKPOINT_FILE_NAME);
                         if root_checkpoint_path.exists() {
                             self.recover_task_by_checkpoint_file(root_checkpoint_path);
                         }

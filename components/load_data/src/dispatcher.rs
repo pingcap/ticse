@@ -82,11 +82,16 @@ impl Dispatcher {
         let mut created_files = 0;
         let mut total_kvs = 0;
 
-        let mut checkpoint_store_v2 = if checkpoint_ctx.new_storage {
-            let checkpoint_dir = ctx.dir.join(CHECKPOINT_DIR_NAME).join(task_ctx.task_id.clone());
+        let checkpoint_store_v2 = if checkpoint_ctx.new_storage {
+            let checkpoint_dir = ctx
+                .dir
+                .join(CHECKPOINT_DIR_NAME)
+                .join(task_ctx.task_id.clone());
             Some(Arc::new(
                 LocalFileCheckpointStorageV2::new_from_root_checkpoint_ctx(
                     checkpoint_dir,
+                    kvpairs_worker_nums as usize,
+                    building_worker_nums as usize,
                     checkpoint_ctx.clone(),
                 )
                 .unwrap(),
@@ -98,13 +103,10 @@ impl Dispatcher {
         // recover `writer2worker` from checkpoint to ensure that the mapping from
         // `writer` to `worker` is consistent across restart.
         for worker_id in 0..kvpairs_worker_nums {
-            let worker_ctx = if let Some(cs) = checkpoint_store_v2.as_mut() {
-                Arc::get_mut(cs)
-                    .unwrap()
-                    .get_kvpairs_worker_checkpoint_ctx(worker_id)
-            } else {
-                checkpoint_ctx.get_kvpairs_worker_ctx(worker_id).clone()
-            };
+            let worker_ctx = checkpoint_store_v2
+                .as_ref()
+                .map(|cs| cs.get_kvpairs_worker_checkpoint_ctx(worker_id))
+                .unwrap_or_else(|| checkpoint_ctx.get_kvpairs_worker_ctx(worker_id).clone());
             for writer_id in worker_ctx.flushed_chunk_ids.keys() {
                 writer2worker.insert(*writer_id, worker_id);
             }
@@ -112,13 +114,10 @@ impl Dispatcher {
         }
 
         for worker_id in 0..building_worker_nums {
-            let worker_ctx = if let Some(cs) = checkpoint_store_v2.as_mut() {
-                Arc::get_mut(cs)
-                    .unwrap()
-                    .get_building_worker_checkpoint_ctx(worker_id)
-            } else {
-                checkpoint_ctx.get_building_worker_ctx(worker_id).clone()
-            };
+            let worker_ctx = checkpoint_store_v2
+                .as_ref()
+                .map(|cs| cs.get_building_worker_checkpoint_ctx(worker_id))
+                .unwrap_or_else(|| checkpoint_ctx.get_building_worker_ctx(worker_id).clone());
             if worker_ctx.ingested {
                 for sst_meta in &worker_ctx.sst_metas {
                     total_kvs += sst_meta.keys
@@ -143,14 +142,14 @@ impl Dispatcher {
         };
 
         let checkpoint_store = if checkpoint_ctx.new_storage {
+            None
+        } else {
             let mut checkpoint_store =
                 LocalFileCheckpointStorage::new(checkpoint_ctx, ctx.dir.clone()).unwrap();
             if !checkpoint_store.get_is_recover() {
                 checkpoint_store.flush_checkpoint_ctx().unwrap();
             }
             Some(Arc::new(Mutex::new(checkpoint_store)))
-        } else {
-            None
         };
         let raw_io_runtime = tokio::runtime::Builder::new_multi_thread()
             .thread_name("file reader")
@@ -340,12 +339,14 @@ impl Dispatcher {
     }
 
     fn init(&mut self) {
-        let first_key = if self.checkpoint_store_v2.is_some() {
-            self.checkpoint_store_v2.as_ref().unwrap().get_first_key()
-        } else {
-            let checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
-            checkpoint_guard.checkpoint_ctx.get_first_key()
-        };
+        let first_key = self
+            .checkpoint_store_v2
+            .as_ref()
+            .map(|cs| cs.get_first_key())
+            .unwrap_or_else(|| {
+                let checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
+                checkpoint_guard.checkpoint_ctx.get_first_key()
+            });
         if !first_key.is_empty() {
             if let Err(err) = self.set_inner_key_off_and_encryption_key(&first_key) {
                 error!(
@@ -403,15 +404,13 @@ impl Dispatcher {
         let first_key = chunk_data.slice(2..2 + key_len as usize);
         self.set_inner_key_off_and_encryption_key(&first_key)?;
 
-        if self.checkpoint_store_v2.is_some() {
-            self.checkpoint_store_v2
-                .as_ref()
-                .unwrap()
-                .update_first_key(first_key)
-        } else {
-            let mut checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
-            checkpoint_guard.update_first_key(first_key)
-        }
+        self.checkpoint_store_v2
+            .as_ref()
+            .map(|cs| cs.update_first_key(first_key.clone()))
+            .unwrap_or_else(|| {
+                let mut checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
+                checkpoint_guard.update_first_key(first_key)
+            })
     }
 
     fn set_inner_key_off_and_encryption_key(&mut self, first_key: &Bytes) -> Result<()> {
@@ -463,12 +462,14 @@ impl Dispatcher {
 
         let mut file_metas = vec![];
         let mut dup_entries = vec![];
-        let first_key = if self.checkpoint_store_v2.is_some() {
-            self.checkpoint_store_v2.as_ref().unwrap().get_first_key()
-        } else {
-            let checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
-            checkpoint_guard.checkpoint_ctx.get_first_key()
-        };
+        let first_key = self
+            .checkpoint_store_v2
+            .as_ref()
+            .map(|cs| cs.get_first_key())
+            .unwrap_or_else(|| {
+                let checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
+                checkpoint_guard.checkpoint_ctx.get_first_key()
+            });
         let mut key_comm_prefix = first_key
             .slice(self.task_ctx.inner_key_off.unwrap()..)
             .to_vec();
@@ -484,26 +485,32 @@ impl Dispatcher {
     }
 
     fn build(&mut self, compression_type: u8, cb: Box<dyn FnOnce(()) + Send>) {
-        let state = if self.checkpoint_store_v2.is_some() {
-            self.checkpoint_store_v2.as_ref().unwrap().get_state()
-        } else {
-            self.checkpoint_store.as_ref().unwrap().lock().unwrap().get_state()
-        };
-
-        if state < LoadDataWorkerState::BuildingSst {
-            let result = if self.checkpoint_store_v2.is_some() {
-                self.checkpoint_store_v2
-                    .as_ref()
-                    .unwrap()
-                    .update_build_msg(compression_type)
-            } else {
+        let state = self
+            .checkpoint_store_v2
+            .as_ref()
+            .map(|cs| cs.get_state())
+            .unwrap_or_else(|| {
                 self.checkpoint_store
                     .as_ref()
                     .unwrap()
                     .lock()
                     .unwrap()
-                    .update_build_msg(compression_type)
-            };
+                    .get_state()
+            });
+
+        if state < LoadDataWorkerState::BuildingSst {
+            let result = self
+                .checkpoint_store_v2
+                .as_ref()
+                .map(|cs| cs.update_build_msg(compression_type))
+                .unwrap_or_else(|| {
+                    self.checkpoint_store
+                        .as_ref()
+                        .unwrap()
+                        .lock()
+                        .unwrap()
+                        .update_build_msg(compression_type)
+                });
 
             if let Err(err) = result {
                 error!(
@@ -565,15 +572,14 @@ impl Dispatcher {
             dup_entries.push(dup_entry);
         }
 
-        let result = if self.checkpoint_store_v2.is_some() {
-            self.checkpoint_store_v2
-                .as_ref()
-                .unwrap()
-                .set_ingested(dup_entries.clone())
-        } else {
-            let mut checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
-            checkpoint_guard.set_ingested(dup_entries.clone())
-        };
+        let result = self
+            .checkpoint_store_v2
+            .as_ref()
+            .map(|cs| cs.set_ingested(dup_entries.clone()))
+            .unwrap_or_else(|| {
+                let mut checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
+                checkpoint_guard.set_ingested(dup_entries.clone())
+            });
         if let Err(err) = result {
             error!(
                 "{} dispatcher failed to update checkpoint state, error: {:?}",

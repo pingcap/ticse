@@ -137,24 +137,25 @@ impl KvPairsWorker {
         flush_file_concurrency: usize,
         receiver: Receiver<KvPairsWorkerMsg>,
         scheduler: LoadTaskScheduler,
-        checkpoint: Option<Arc<Mutex<LocalFileCheckpointStorage>>>,
-        mut checkpoint_v2: Option<Arc<LocalFileCheckpointStorageV2>>,
+        checkpoint_store: Option<Arc<Mutex<LocalFileCheckpointStorage>>>,
+        checkpoint_store_v2: Option<Arc<LocalFileCheckpointStorageV2>>,
     ) -> Self {
-        let (worker_ctx, first_key) = if let Some(cs) = &mut checkpoint_v2 {
-            let worker_ctx = Arc::get_mut(cs)
-                .unwrap()
-                .get_kvpairs_worker_checkpoint_ctx(worker_id);
-            let first_key = cs.get_first_key();
-            (worker_ctx, first_key)
-        } else {
-            let mut checkpoint_guard = checkpoint.as_ref().unwrap().lock().unwrap();
-            let worker_ctx = checkpoint_guard
-                .checkpoint_ctx
-                .get_kvpairs_worker_ctx(worker_id)
-                .clone();
-            let first_key = checkpoint_guard.checkpoint_ctx.get_first_key();
-            (worker_ctx, first_key)
-        };
+        let (worker_ctx, first_key) = checkpoint_store_v2
+            .as_ref()
+            .map(|cs| {
+                let worker_ctx = cs.get_kvpairs_worker_checkpoint_ctx(worker_id);
+                let first_key = cs.get_first_key();
+                (worker_ctx, first_key)
+            })
+            .unwrap_or_else(|| {
+                let mut checkpoint_guard = checkpoint_store.as_ref().unwrap().lock().unwrap();
+                let worker_ctx = checkpoint_guard
+                    .checkpoint_ctx
+                    .get_kvpairs_worker_ctx(worker_id)
+                    .clone();
+                let first_key = checkpoint_guard.checkpoint_ctx.get_first_key();
+                (worker_ctx, first_key)
+            });
 
         let l0_file_metas = worker_ctx.l0_file_metas.clone();
         let l0_file_idx = l0_file_metas.len();
@@ -195,8 +196,8 @@ impl KvPairsWorker {
             unhandled_flush_files: vec![],
             file_tx,
             file_rx,
-            checkpoint_store: checkpoint,
-            checkpoint_store_v2: checkpoint_v2,
+            checkpoint_store,
+            checkpoint_store_v2,
             key_comm_prefix,
             handled_chunk_ids,
             flushed_chunk_ids,
@@ -505,24 +506,25 @@ impl KvPairsWorker {
         }
         self.scheduler.add_flushed_files(need_handled);
 
-        if self.checkpoint_store_v2.is_some() {
-            self.checkpoint_store_v2.as_ref()
-                .unwrap()
-                .update_l0_flushed_info(
+        self.checkpoint_store_v2
+            .as_ref()
+            .map(|cs| {
+                cs.update_l0_flushed_info(
                     self.worker_id,
                     handled_chunk_ids.clone(),
                     file_metas.clone(),
                     last_key_comm_prefix.clone(),
-                )?;
-        } else {
-            let mut checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
-            checkpoint_guard.update_l0_flushed_info(
-                self.worker_id,
-                handled_chunk_ids.clone(),
-                file_metas.clone(),
-                last_key_comm_prefix.clone(),
-            )?;
-        }
+                )
+            })
+            .unwrap_or_else(|| {
+                let mut checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
+                checkpoint_guard.update_l0_flushed_info(
+                    self.worker_id,
+                    handled_chunk_ids.clone(),
+                    file_metas.clone(),
+                    last_key_comm_prefix.clone(),
+                )
+            })?;
 
         self.flushed_chunk_ids = handled_chunk_ids;
         self.key_comm_prefix = last_key_comm_prefix;
@@ -806,20 +808,24 @@ impl KvPairsWorker {
         }
         self.scheduler.add_flushed_files(self.l1_file_metas.len());
 
-        if self.checkpoint_store_v2.is_some() {
-            self.checkpoint_store_v2.as_ref().unwrap().update_l1_flushed_info(
-                self.worker_id,
-                self.l1_file_metas.clone(),
-                self.dup_entries.clone(),
-            )?;
-        } else {
-            let mut checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
-            checkpoint_guard.update_l1_flushed_info(
-                self.worker_id,
-                self.l1_file_metas.clone(),
-                self.dup_entries.clone(),
-            )?;
-        }
+        self.checkpoint_store_v2
+            .as_ref()
+            .map(|cs| {
+                cs.update_l1_flushed_info(
+                    self.worker_id,
+                    self.l1_file_metas.clone(),
+                    self.dup_entries.clone(),
+                )
+            })
+            .unwrap_or_else(|| {
+                let mut checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
+                checkpoint_guard.update_l1_flushed_info(
+                    self.worker_id,
+                    self.l1_file_metas.clone(),
+                    self.dup_entries.clone(),
+                )
+            })?;
+
         info!(
             "{} worker-{} finish sorting, takes {:?}",
             self.task_ctx.task_id,
@@ -1105,19 +1111,18 @@ impl BuildingWorker {
         receiver: Receiver<BuildingWorkerMsg>,
         scheduler: LoadTaskScheduler,
         checkpoint_store: Option<Arc<Mutex<LocalFileCheckpointStorage>>>,
-        mut checkpoint_store_v2: Option<Arc<LocalFileCheckpointStorageV2>>,
+        checkpoint_store_v2: Option<Arc<LocalFileCheckpointStorageV2>>,
     ) -> Self {
-        let worker_ctx = if let Some(cs) = &mut checkpoint_store_v2 {
-            Arc::get_mut(cs)
-                .unwrap()
-                .get_building_worker_checkpoint_ctx(worker_id)
-        } else {
-            let mut checkpoint_guard = checkpoint_store.as_ref().unwrap().lock().unwrap();
-            checkpoint_guard
-                .checkpoint_ctx
-                .get_building_worker_ctx(worker_id)
-                .clone()
-        };
+        let worker_ctx = checkpoint_store_v2
+            .as_ref()
+            .map(|cs| cs.get_building_worker_checkpoint_ctx(worker_id))
+            .unwrap_or_else(|| {
+                let mut checkpoint_guard = checkpoint_store.as_ref().unwrap().lock().unwrap();
+                checkpoint_guard
+                    .checkpoint_ctx
+                    .get_building_worker_ctx(worker_id)
+                    .clone()
+            });
 
         let sst_metas = worker_ctx.sst_metas.clone();
         let ingested = worker_ctx.ingested;
@@ -1217,14 +1222,14 @@ impl BuildingWorker {
                 "{} worker-{} skip ingesting empty data",
                 self.task_ctx.task_id, self.worker_id
             );
-            if self.checkpoint_store_v2.is_some() {
-                self.checkpoint_store_v2.as_ref()
-                    .unwrap()
-                    .set_worker_ingested(self.worker_id)?;
-            } else {
-                let mut checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
-                checkpoint_guard.set_worker_ingested(self.worker_id)?;
-            }
+            self.checkpoint_store_v2
+                .as_ref()
+                .map(|cs| cs.set_worker_ingested(self.worker_id))
+                .unwrap_or_else(|| {
+                    let mut checkpoint_guard =
+                        self.checkpoint_store.as_ref().unwrap().lock().unwrap();
+                    checkpoint_guard.set_worker_ingested(self.worker_id)
+                })?;
             return Ok(());
         }
 
@@ -1268,14 +1273,13 @@ impl BuildingWorker {
                 .inc_by(wru as u64);
         }
 
-        if self.checkpoint_store_v2.is_some() {
-            self.checkpoint_store_v2.as_ref()
-                .unwrap()
-                .set_worker_ingested(self.worker_id)?;
-        } else {
-            let mut checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
-            checkpoint_guard.set_worker_ingested(self.worker_id)?;
-        }
+        self.checkpoint_store_v2
+            .as_ref()
+            .map(|cs| cs.set_worker_ingested(self.worker_id))
+            .unwrap_or_else(|| {
+                let mut checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
+                checkpoint_guard.set_worker_ingested(self.worker_id)
+            })?;
         info!(
             "{} worker-{} finish ingesting, data size: {}, kvs: {}, ru consumption: {}, keyspace id: {:?}, takes {:?}",
             self.task_ctx.task_id,
@@ -1391,20 +1395,23 @@ impl BuildingWorker {
         }
         self.scheduler.add_created_files(self.sst_metas.len());
 
-        if self.checkpoint_store_v2.is_some() {
-            self.checkpoint_store_v2.as_ref().unwrap().update_sst_metas(
-                self.worker_id,
-                self.sst_metas.clone(),
-                self.dup_entries.clone(),
-            )?;
-        } else {
-            let mut checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
-            checkpoint_guard.update_sst_metas(
-                self.worker_id,
-                self.sst_metas.clone(),
-                self.dup_entries.clone(),
-            )?;
-        }
+        self.checkpoint_store_v2
+            .as_ref()
+            .map(|cs| {
+                cs.update_sst_metas(
+                    self.worker_id,
+                    self.sst_metas.clone(),
+                    self.dup_entries.clone(),
+                )
+            })
+            .unwrap_or_else(|| {
+                let mut checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
+                checkpoint_guard.update_sst_metas(
+                    self.worker_id,
+                    self.sst_metas.clone(),
+                    self.dup_entries.clone(),
+                )
+            })?;
 
         info!(
             "{} worker-{} finish building, sst metas: {}, duplicated entries: {}, takes {:?}",

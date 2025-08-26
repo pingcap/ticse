@@ -180,18 +180,14 @@ impl LoadTaskScheduler {
         states.error = err.clone();
         drop(states);
 
-        if self.checkpoint_store_v2.is_some() {
-            self.checkpoint_store_v2
-                .as_ref()
-                .unwrap()
-                .update_cancel_and_errmsg(true, err)
-                .unwrap();
-        } else {
-            let mut checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
-            checkpoint_guard
-                .update_cancel_and_errmsg(true, err)
-                .unwrap();
-        }
+        self.checkpoint_store_v2
+            .as_ref()
+            .map(|cs| cs.update_cancel_and_errmsg(true, err.clone()))
+            .unwrap_or_else(|| {
+                let mut checkpoint_guard = self.checkpoint_store.as_ref().unwrap().lock().unwrap();
+                checkpoint_guard.update_cancel_and_errmsg(true, err)
+            })
+            .unwrap();
 
         let ts = Utc::now().timestamp();
         LOAD_DATA_TASK_STATE
