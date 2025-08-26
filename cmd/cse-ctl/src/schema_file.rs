@@ -61,10 +61,8 @@ fn get_file_data_from_dfs(id: u64, config: ShowSchemaConfig) -> bytes::Bytes {
 }
 
 fn parse_file_id(path: &Path) -> u64 {
-    let file_name = path.file_name().unwrap().to_str().unwrap();
-    let end_idx = file_name.len() - 7;
-    let hex_id = &file_name[..end_idx];
-    u64::from_str_radix(hex_id, 16).unwrap()
+    let file_prefix = path.file_prefix().unwrap().to_str().unwrap();
+    u64::from_str_radix(file_prefix, 16).unwrap()
 }
 
 pub(crate) fn execute_show_schema(args: ShowSchemaArgs) {
