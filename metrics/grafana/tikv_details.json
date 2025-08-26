@@ -30477,15 +30477,6 @@
               "zindex": 0
             },
             {
-              "alias": "/^miss rate/",
-              "bars": false,
-              "fill": 1,
-              "fillBelowTo": null,
-              "lines": true,
-              "yaxis": 2,
-              "zindex": 0
-            },
-            {
               "alias": "/^hit rate/",
               "bars": false,
               "fill": 1,
@@ -30531,21 +30522,6 @@
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "(sum(rate(\n    kv_engine_cache_miss\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by ($additional_groupby)  / (sum(rate(\n    kv_engine_cache_hit\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by ($additional_groupby)  + sum(rate(\n    kv_engine_cache_miss\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by ($additional_groupby) ))",
-              "format": "time_series",
-              "hide": false,
-              "instant": false,
-              "interval": "",
-              "intervalFactor": 1,
-              "legendFormat": "miss rate {{$additional_groupby}}",
-              "metric": "",
-              "query": "(sum(rate(\n    kv_engine_cache_miss\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by ($additional_groupby)  / (sum(rate(\n    kv_engine_cache_hit\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by ($additional_groupby)  + sum(rate(\n    kv_engine_cache_miss\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by ($additional_groupby) ))",
-              "refId": "",
-              "step": 10,
-              "target": ""
-            },
-            {
-              "datasource": "${DS_TEST-CLUSTER}",
               "expr": "(sum(rate(\n    kv_engine_cache_hit\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by ($additional_groupby)  / (sum(rate(\n    kv_engine_cache_hit\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by ($additional_groupby)  + sum(rate(\n    kv_engine_cache_miss\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$instance\"}\n    [$__rate_interval]\n)) by ($additional_groupby) ))",
               "format": "time_series",
               "hide": false,
@@ -30563,7 +30539,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "Block Cache Miss / Hit",
+          "title": "Block Cache Miss/Hit",
           "tooltip": {
             "msResolution": true,
             "shared": true,

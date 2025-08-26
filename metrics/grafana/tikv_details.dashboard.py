@@ -5217,7 +5217,7 @@ def KvEngine() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Block Cache Miss / Hit",
+                title="Block Cache Miss/Hit",
                 description="The miss count of block cache",
                 yaxes=yaxes(
                     left_format=UNITS.COUNTS_PER_SEC,
@@ -5238,28 +5238,6 @@ def KvEngine() -> RowPanel:
                             by_labels=[],
                         ),
                         legend_format="hit count",
-                        additional_groupby=True,
-                    ),
-                    target(
-                        expr=expr_operator(
-                            expr_sum_rate(
-                                "kv_engine_cache_miss",
-                                by_labels=[],
-                            ),
-                            "/",
-                            expr_operator(
-                                expr_sum_rate(
-                                    "kv_engine_cache_hit",
-                                    by_labels=[],
-                                ),
-                                "+",
-                                expr_sum_rate(
-                                    "kv_engine_cache_miss",
-                                    by_labels=[],
-                                ),
-                            ),
-                        ),
-                        legend_format="miss rate",
                         additional_groupby=True,
                     ),
                     target(
@@ -5289,7 +5267,6 @@ def KvEngine() -> RowPanel:
                     # mapping the series to the correct yaxis
                     series_override(alias="/^hit count/", yaxis=1),
                     series_override(alias="/^miss count/", yaxis=1),
-                    series_override(alias="/^miss rate/", yaxis=2),
                     series_override(alias="/^hit rate/", yaxis=2),
                 ],
             ),
