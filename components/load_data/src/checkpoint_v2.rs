@@ -310,6 +310,8 @@ impl LocalFileCheckpointStorageV2 {
     pub fn update_first_key(&self, first_key: Bytes) -> Result<()> {
         let mut ctx = self.root_checkpoint_ctx.lock().unwrap();
         ctx.first_key = first_key;
+        ctx.state = LoadDataWorkerState::AddingChunks;
+
         self.flush_root_checkpoint_ctx_with_guard(&ctx)?;
         Ok(())
     }
@@ -398,5 +400,119 @@ impl LocalFileCheckpointStorageV2 {
     pub fn get_first_key(&self) -> Bytes {
         let ctx = self.root_checkpoint_ctx.lock().unwrap();
         ctx.first_key.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, path::PathBuf};
+
+    use bytes::Bytes;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::{
+        kv::{DuplicateEntry, SstMeta},
+        task::TaskContext,
+    };
+
+    fn new_task_ctx(task_id: &str) -> TaskContext {
+        TaskContext {
+            task_id: task_id.to_string(),
+            start_ts: 1,
+            commit_ts: 2,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_checkpoint_v2() {
+        let temp_dir = TempDir::new().unwrap();
+        let checkpoint_dir = temp_dir.path().join("task_1");
+        let task_ctx = new_task_ctx("task_1");
+
+        // 1. Create a new checkpoint storage.
+        let storage = LocalFileCheckpointStorageV2::new(
+            checkpoint_dir.clone(),
+            2, // kvpairs_worker_num
+            1, // building_worker_num
+            Some(task_ctx.clone()),
+        )
+        .unwrap();
+
+        // Verify root checkpoint file is created.
+        let root_path = checkpoint_dir.join(ROOT_CHECKPOINT_FILE_NAME);
+        assert!(root_path.exists());
+
+        // Verify initial state.
+        let root_ctx = storage.get_root_checkpoint_ctx();
+        assert_eq!(root_ctx.task_id, "task_1");
+        assert_eq!(root_ctx.state, LoadDataWorkerState::InitTask);
+        let kv_ctx_0 = storage.get_kvpairs_worker_checkpoint_ctx(0);
+        assert!(kv_ctx_0.l0_file_metas.is_empty());
+
+        // 2. Simulate some updates and then drop the storage to test loading.
+        // 2.1 Update first key
+        storage.update_first_key(Bytes::from("first_key")).unwrap();
+        assert_eq!(storage.get_state(), LoadDataWorkerState::AddingChunks);
+        let mut l0_metas = vec![FileMeta::default()];
+        // 2.2 Update l0 flushed files information
+        let mut handled_chunk_ids = HashMap::new();
+        handled_chunk_ids.insert(1, 1);
+        l0_metas[0].file_path = PathBuf::from("/l0/file1");
+        storage
+            .update_l0_flushed_info(0, handled_chunk_ids.clone(), l0_metas, vec![1, 2, 3])
+            .unwrap();
+        // 2.3 Update build msg
+        storage.update_build_msg(1).unwrap();
+        assert_eq!(storage.get_state(), LoadDataWorkerState::BuildingSst);
+        // 2.4 Update sst file metas
+        let mut sst_metas = vec![SstMeta::default()];
+        sst_metas[0].id = 100;
+        storage.update_sst_metas(0, sst_metas, vec![]).unwrap();
+        // 2.5 Set worker ingested
+        storage.set_worker_ingested(0).unwrap();
+        // 2.6 Set task ingested
+        let dup_entries = vec![DuplicateEntry {
+            key: "dup_key".to_string(),
+            values: vec!["v1".to_string()],
+        }];
+        storage.set_ingested(dup_entries.clone()).unwrap();
+        drop(storage);
+
+        // 3. Load the checkpoint from disk.
+        let loaded_storage = LocalFileCheckpointStorageV2::new(
+            checkpoint_dir.clone(),
+            2,    // kvpairs_worker_num
+            1,    // building_worker_num
+            None, // Load from disk
+        )
+        .unwrap();
+
+        // Verify loaded state.
+        let loaded_root_ctx = loaded_storage.get_root_checkpoint_ctx();
+        assert_eq!(loaded_root_ctx.task_id, "task_1");
+        assert_eq!(loaded_root_ctx.first_key, Bytes::from("first_key"));
+        assert_eq!(loaded_root_ctx.compression, 1);
+        assert_eq!(loaded_root_ctx.state, LoadDataWorkerState::IngestedSst);
+        assert_eq!(loaded_root_ctx.duplicated_entries, dup_entries);
+
+        let loaded_kv_ctx_0 = loaded_storage.get_kvpairs_worker_checkpoint_ctx(0);
+        assert_eq!(loaded_kv_ctx_0.flushed_chunk_ids, handled_chunk_ids);
+        assert_eq!(loaded_kv_ctx_0.l0_file_metas.len(), 1);
+        assert_eq!(
+            loaded_kv_ctx_0.l0_file_metas[0].file_path,
+            PathBuf::from("/l0/file1")
+        );
+        assert_eq!(loaded_kv_ctx_0.key_comm_prefix, vec![1, 2, 3]);
+
+        let loaded_building_ctx_0 = loaded_storage.get_building_worker_checkpoint_ctx(0);
+        assert_eq!(loaded_building_ctx_0.sst_metas.len(), 1);
+        assert_eq!(loaded_building_ctx_0.sst_metas[0].id, 100);
+        assert!(loaded_building_ctx_0.ingested);
+
+        // 4. Test cleanup.
+        loaded_storage.clean_checkpoint_data();
+        assert!(!checkpoint_dir.exists());
     }
 }

@@ -313,19 +313,17 @@ impl Dispatcher {
                     }
 
                     let _ = fs::remove_dir_all(&self.task_dir);
-                    if self.checkpoint_store_v2.is_some() {
-                        self.checkpoint_store_v2
-                            .as_ref()
-                            .unwrap()
-                            .clean_checkpoint_data();
-                    } else {
-                        self.checkpoint_store
-                            .as_ref()
-                            .unwrap()
-                            .lock()
-                            .unwrap()
-                            .clean_checkpoint_data();
-                    }
+                    self.checkpoint_store_v2
+                        .as_ref()
+                        .map(|cs| cs.clean_checkpoint_data())
+                        .unwrap_or_else(|| {
+                            self.checkpoint_store
+                                .as_ref()
+                                .unwrap()
+                                .lock()
+                                .unwrap()
+                                .clean_checkpoint_data()
+                        });
 
                     let keyspace_id = self
                         .task_ctx
