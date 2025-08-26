@@ -21,8 +21,10 @@ use util::TxnFileRefExt as _;
 use super::*;
 use crate::{
     dfs::FileType,
-    table::{BoundedDataSet, DataBound, InnerKey},
-    table_id::{get_table_id_from_data_bound, merge_columnar_table_ids},
+    table::{BoundedDataSet, DataBound, InnerKey, SnapVersion},
+    table_id::{
+        get_table_id_from_data_bound, get_table_id_from_ingest_files, merge_columnar_table_ids,
+    },
     util::{TxnFileLocks, TxnFileRefPropertyHelper},
 };
 
@@ -57,7 +59,7 @@ pub struct ShardMeta {
     pub columnar_table_ids: Vec<i64>,
     pub unconverted_l0s: Vec<u64>,
     pub vector_indexes: Vec<kvenginepb::VectorIndex>,
-    pub columnar_l2_snap_version: u64,
+    pub columnar_l2_snap_version: SnapVersion,
 
     /// The following are memory-based field(s).
     ///
@@ -102,7 +104,7 @@ impl ShardMeta {
             max_ts: snap.max_ts,
             columnar_table_ids: snap.columnar_table_ids.clone(),
             unconverted_l0s: snap.unconverted_l0s.clone(),
-            columnar_l2_snap_version: snap.columnar_l2_snap_version,
+            columnar_l2_snap_version: snap.columnar_l2_snap_version.into(),
             txn_file_locks,
             ..Default::default()
         };
@@ -845,6 +847,9 @@ impl ShardMeta {
         for blob_tbl in ingest_files.get_blob_creates() {
             self.add_file(blob_tbl.id, FileMeta::from_blob_table(blob_tbl));
         }
+        if let Some(table_id) = get_table_id_from_ingest_files(ingest_files) {
+            self.columnar_table_ids.retain(|id| *id != table_id);
+        }
     }
 
     fn apply_properties(&mut self, props: &pb::Properties) {
@@ -991,8 +996,9 @@ impl ShardMeta {
 
     pub fn apply_columnar_compaction(&mut self, comp: &pb::ColumnarCompaction) {
         if comp.target_level == 2 {
-            self.columnar_l2_snap_version = comp.snap_version;
+            self.columnar_l2_snap_version = comp.snap_version.into();
         }
+
         let col_change = comp.get_columnar_change();
         for col_create in col_change.get_columnar_creates() {
             self.files.insert(
@@ -1036,6 +1042,9 @@ impl ShardMeta {
             if columnar_table_ids.is_empty() {
                 self.unconverted_l0s.clear();
             }
+        }
+        if comp.get_is_manual_major_compaction() {
+            self.del_property(MANUAL_MAJOR_COMPACTION);
         }
     }
 
@@ -1095,7 +1104,7 @@ impl ShardMeta {
         );
         self.schema.clear(restore_version);
         self.columnar_table_ids.clear();
-        self.columnar_l2_snap_version = 0;
+        self.columnar_l2_snap_version = SnapVersion::zero();
         self.unconverted_l0s.clear();
         self.vector_indexes.clear();
         self.files.retain(|_, fm| {
@@ -1136,7 +1145,7 @@ impl ShardMeta {
         snap.set_data_sequence(self.data_sequence);
         snap.set_max_ts(self.max_ts);
         snap.set_columnar_table_ids(self.columnar_table_ids.clone());
-        snap.set_columnar_l2_snap_version(self.columnar_l2_snap_version);
+        snap.set_columnar_l2_snap_version(self.columnar_l2_snap_version.into_inner());
         self.schema.to_snapshot(&mut snap);
         snap.set_unconverted_l0s(self.unconverted_l0s.clone());
         snap.set_vector_indexes(self.vector_indexes.clone().into());
@@ -1367,6 +1376,12 @@ impl ShardMeta {
                 .iter()
                 .any(|&id| id >= min_table_id && id <= max_table_id)
         });
+        // Source or target shard may has pending columnar major compaction, after merge
+        // the columnar_table_ids will not contains the table. If columnar_table_ids is
+        // empty, we should also clear the unconverted_l0s.
+        if columnar_table_ids.is_empty() {
+            self.unconverted_l0s.clear();
+        }
         self.vector_indexes
             .retain(|vec| columnar_table_ids.contains(&vec.table_id));
     }

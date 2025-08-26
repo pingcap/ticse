@@ -42,18 +42,36 @@ use crate::{
         search,
         sstable::{L0Table, SsTable},
         vector_index::{VectorIndex, VectorIndexes},
-        BoundedDataSet, DataBound, InnerKey, OwnedInnerKey, TxnFile,
+        AtomicSnapVersion, BoundedDataSet, DataBound, InnerKey, OwnedInnerKey, SnapVersion,
+        TxnFile,
     },
     util::{evenly_distribute, TxnFileRefPropertyHelper},
     *,
 };
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum MajorCompactionType {
+    Disable,
+    Enable,
+    EnableColumnar,
+}
+
+impl From<&[u8]> for MajorCompactionType {
+    fn from(s: &[u8]) -> Self {
+        match s {
+            MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR => MajorCompactionType::EnableColumnar,
+            MANUAL_MAJOR_COMPACTION_ENABLE => MajorCompactionType::Enable,
+            _ => MajorCompactionType::Disable,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct ShardPendingOperations {
     pub(crate) del_prefixes: Arc<DeletePrefixes>,
     pub(crate) truncate_ts: Option<u64>,
     pub(crate) trim_over_bound: bool,
-    pub(crate) manual_major_compaction: bool,
+    pub(crate) manual_major_compaction: MajorCompactionType,
     pub(crate) storage_class_spec: StorageClassSpec,
 }
 
@@ -63,7 +81,7 @@ impl ShardPendingOperations {
             del_prefixes: Arc::new(DeletePrefixes::new_with_keyspace_id(keyspace_id)),
             truncate_ts: None,
             trim_over_bound: false,
-            manual_major_compaction: false,
+            manual_major_compaction: MajorCompactionType::Disable,
             storage_class_spec: StorageClassSpec::default(),
         }
     }
@@ -111,12 +129,9 @@ pub struct Shard {
     // write_sequence is the raft log index of the applied write batch.
     pub(crate) write_sequence: AtomicU64,
 
-    // cache_invalidate_sequence is sequence that invalidates all the previous cached values.
-    pub(crate) cache_invalidate_sequence: AtomicU64,
-
-    // snap_version is the latest L0 table's version, equals to:
+    // persisted_snap_version is the latest L0 table's snap version, equals to:
     //     ShardMeta.data_sequence + ShardMeta.base_version
-    pub(crate) snap_version: AtomicU64,
+    pub(crate) persisted_snap_version: AtomicSnapVersion,
 
     pub(crate) compaction_priority: RwLock<Option<CompactionPriority>>,
 
@@ -187,6 +202,7 @@ pub const TRIM_OVER_BOUND_ENABLE: &[u8] = &[1];
 pub const TRIM_OVER_BOUND_DISABLE: &[u8] = b"";
 
 pub const MANUAL_MAJOR_COMPACTION_ENABLE: &[u8] = &[1];
+pub const MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR: &[u8] = &[2];
 pub const MANUAL_MAJOR_COMPACTION_DISABLE: &[u8] = b"";
 
 pub(crate) const INITIAL_UPDATE_COUNTER: u64 = 0;
@@ -247,8 +263,7 @@ impl Shard {
             lv2plus_entries_write_cf: Default::default(),
             meta_seq: Default::default(),
             write_sequence: Default::default(),
-            cache_invalidate_sequence: Default::default(),
-            snap_version: Default::default(),
+            persisted_snap_version: Default::default(),
             compaction_priority: RwLock::new(None),
             encryption_key,
             outdated_schema_ver: Default::default(),
@@ -269,7 +284,7 @@ impl Shard {
             }
             if let Some(val) = get_shard_property(MANUAL_MAJOR_COMPACTION, props) {
                 if !val.is_empty() {
-                    pending_ops.manual_major_compaction = true;
+                    pending_ops.manual_major_compaction = MajorCompactionType::from(val.as_slice());
                 }
             }
             if let Some(val) = get_shard_property(STORAGE_CLASS_KEY, props) {
@@ -304,9 +319,7 @@ impl Shard {
         shard.base_version.store(snap.base_version, Release);
         shard.meta_seq.store(cs.sequence, Release);
         shard.write_sequence.store(snap.data_sequence, Release);
-        shard
-            .snap_version
-            .store(snap.base_version + snap.data_sequence, Release);
+        shard.set_persisted_snap_version(SnapVersion::new(snap.base_version, snap.data_sequence));
         shard
     }
 
@@ -692,12 +705,8 @@ impl Shard {
 
     pub(crate) fn set_manual_major_compaction(&self, val: &[u8]) -> bool {
         let mut pending_ops = self.pending_ops.write().unwrap();
-        if !val.is_empty() {
-            pending_ops.manual_major_compaction = true;
-            return true;
-        }
-        pending_ops.manual_major_compaction = false;
-        false
+        pending_ops.manual_major_compaction = MajorCompactionType::from(val);
+        !val.is_empty()
     }
 
     /// Get suggest key for region split.
@@ -808,7 +817,7 @@ impl Shard {
                     self.properties.remove(MANUAL_MAJOR_COMPACTION);
                 }
                 let mut pending_ops = self.pending_ops.write().unwrap();
-                pending_ops.manual_major_compaction = !val.is_empty();
+                pending_ops.manual_major_compaction = MajorCompactionType::from(val);
             }
             STORAGE_CLASS_KEY => {
                 let mut pending_ops = self.pending_ops.write().unwrap();
@@ -828,8 +837,8 @@ impl Shard {
         self.properties.remove(key);
     }
 
-    pub(crate) fn load_mem_table_version(&self) -> u64 {
-        self.get_base_version() + self.write_sequence.load(Acquire)
+    pub(crate) fn load_mem_table_snap_version(&self) -> SnapVersion {
+        SnapVersion::new(self.get_base_version(), self.get_write_sequence())
     }
 
     pub fn get_all_files(&self) -> Vec<u64> {
@@ -901,19 +910,23 @@ impl Shard {
         self.write_sequence.load(Ordering::Acquire)
     }
 
-    pub fn get_cache_invalidate_sequence(&self) -> u64 {
-        self.cache_invalidate_sequence.load(Ordering::Acquire)
+    pub fn update_write_sequence_on_recover(&self, seq: u64) {
+        self.write_sequence.store(seq, Ordering::Release);
     }
 
-    pub fn get_snap_version(&self) -> u64 {
-        self.snap_version.load(Ordering::Acquire)
+    pub fn get_persisted_snap_version(&self) -> SnapVersion {
+        self.persisted_snap_version.load()
     }
 
-    pub fn get_columnar_snap_version(&self) -> u64 {
+    pub(crate) fn set_persisted_snap_version(&self, snap_version: SnapVersion) {
+        self.persisted_snap_version.store(snap_version)
+    }
+
+    pub fn get_columnar_snap_version(&self) -> SnapVersion {
         self.get_data().get_columnar_snap_version()
     }
 
-    pub fn get_columnar_l2_snap_version(&self) -> u64 {
+    pub fn get_columnar_l2_snap_version(&self) -> SnapVersion {
         self.get_data().col_levels.l2_snap_version
     }
 
@@ -991,6 +1004,22 @@ impl Shard {
         trim_over_bound && !shard_data.has_mem_over_bound_data()
     }
 
+    fn ready_to_manual_major_compaction(comp: MajorCompactionType, shard_data: &ShardData) -> bool {
+        match comp {
+            MajorCompactionType::Disable => false,
+            MajorCompactionType::Enable => !shard_data.has_unconverted_l0s(),
+            MajorCompactionType::EnableColumnar => {
+                shard_data
+                    .schema_file
+                    .as_ref()
+                    .map(|f| !f.tables_with_columnar().is_empty())
+                    .unwrap_or(false)
+                    && !shard_data.columnar_table_ids.is_empty()
+                    && !shard_data.get_all_columnar_files().is_empty()
+            }
+        }
+    }
+
     fn refresh_compaction_priority(&self) {
         let data = self.get_data();
         let pending_ops = self.pending_ops.read().unwrap();
@@ -1004,13 +1033,25 @@ impl Shard {
         } else if Self::ready_to_trim_over_bound(pending_ops.trim_over_bound, &data) {
             *self.compaction_priority.write().unwrap() = Some(CompactionPriority::TrimOverBound);
             return;
-        } else if pending_ops.manual_major_compaction && !data.has_unconverted_l0s() {
+        } else if Self::ready_to_manual_major_compaction(pending_ops.manual_major_compaction, &data)
+        {
             // Set major compaction priority to 2.0 to make it less likely to be picked up
             // when there are other shards waiting to be compacted.
-            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::Major {
-                score: 2.0,
-                is_manual: true,
-            });
+            let is_columnar =
+                pending_ops.manual_major_compaction == MajorCompactionType::EnableColumnar;
+            *self.compaction_priority.write().unwrap() = if !is_columnar {
+                Some(CompactionPriority::Major {
+                    score: 2.0,
+                    is_manual: true,
+                })
+            } else {
+                Some(CompactionPriority::ColumnarMajor {
+                    table_ids_to_add: vec![],
+                    table_ids_to_clear: vec![],
+                    is_manual: true,
+                    schema_version: data.schema_file.as_ref().unwrap().get_version(),
+                })
+            };
             return;
         }
         if !data.blob_tbl_map.is_empty() {
@@ -1213,6 +1254,8 @@ impl Shard {
             return Some(CompactionPriority::ColumnarMajor {
                 table_ids_to_add,
                 table_ids_to_clear,
+                is_manual: false,
+                schema_version: data.schema_file.as_ref().unwrap().get_version(),
             });
         }
 
@@ -1249,7 +1292,7 @@ impl Shard {
     fn maybe_override_by_vector_index(data: &ShardData) -> Option<CompactionPriority> {
         if !data.vector_indexes.is_empty() {
             let first_l1_columnar = data.col_levels.levels[1].files.first().unwrap();
-            let l2_snap_after_compaction = first_l1_columnar.get_l0_version().unwrap();
+            let l2_snap_after_compaction = first_l1_columnar.get_snap_version().unwrap();
             for vec_idx in data.vector_indexes.get_all() {
                 if vec_idx.need_rebuild() {
                     return Some(CompactionPriority::UpdateVectorIndex {
@@ -1326,12 +1369,12 @@ impl Shard {
             }
             vec_idx.snap_version()
         } else {
-            0
+            SnapVersion::zero()
         };
         if !self.need_build_vector_index(data, table_id, vec_idx, snap_version) {
             return (0.0, false);
         }
-        (1.1, snap_version == 0)
+        (1.1, snap_version.is_zero())
     }
 
     fn need_build_vector_index(
@@ -1339,11 +1382,11 @@ impl Shard {
         data: &ShardData,
         table_id: i64,
         vec_idx: &VectorIndexDef,
-        snap_version: u64,
+        snap_version: SnapVersion,
     ) -> bool {
         let mut total_row_count = 0usize;
         for col_level in &data.col_levels.levels {
-            if col_level.level == 2 && snap_version > 0 {
+            if col_level.level == 2 && snap_version.is_not_zero() {
                 // The level 2 columnar files are already included in vector index.
                 continue;
             }
@@ -1351,7 +1394,9 @@ impl Shard {
                 if !file.has_table(table_id) {
                     continue;
                 }
-                if snap_version > 0 && file.get_l0_version().unwrap_or_default() <= snap_version {
+                if snap_version.is_not_zero()
+                    && file.get_snap_version().unwrap_or_default() <= snap_version
+                {
                     continue;
                 }
                 let tbl_meta = file.get_table(table_id);
@@ -1385,6 +1430,7 @@ impl Shard {
         if self.is_compacting()
             || self.get_compaction_priority().is_some()
             || self.pending_ops.read().unwrap().manual_major_compaction
+                != MajorCompactionType::Disable
         {
             return false;
         }
@@ -1472,14 +1518,14 @@ impl Shard {
         return guard.get_writable_mem_table().clone();
     }
 
-    pub fn get_mem_table_max_version(&self) -> u64 {
+    pub fn get_mem_table_max_version(&self) -> SnapVersion {
         let guard = self.data.read().unwrap();
         guard
             .mem_tbls
             .iter()
-            .map(|t| t.get_version())
+            .map(|t| t.get_snap_version())
             .max()
-            .unwrap_or(0)
+            .unwrap_or_default()
     }
 
     pub fn has_over_bound_data(&self) -> bool {
@@ -1496,10 +1542,6 @@ impl Shard {
 
     pub fn get_truncate_ts(&self) -> Option<u64> {
         self.pending_ops.read().unwrap().truncate_ts
-    }
-
-    pub fn get_manual_major_compaction(&self) -> bool {
-        self.pending_ops.read().unwrap().manual_major_compaction
     }
 
     pub fn get_storage_class_spec(&self) -> StorageClassSpec {
@@ -1561,7 +1603,7 @@ impl Shard {
         // columnar files contains the table or the columnar data is too small to
         // build vector index, treat it as ready.
         if data.columnar_table_ids.contains(&table_id)
-            && !self.need_build_vector_index(&data, table_id, vec_idx_def, 0)
+            && !self.need_build_vector_index(&data, table_id, vec_idx_def, SnapVersion::zero())
         {
             return true;
         }
@@ -1609,7 +1651,8 @@ impl Shard {
         let parent_data = parent.get_data();
 
         let mem_tbls = self.split_mem_tables(&parent_data.mem_tbls);
-        let mem_tbl_vers: Vec<u64> = mem_tbls.iter().map(|tbl| tbl.get_version()).collect();
+        let mem_tbl_vers: Vec<SnapVersion> =
+            mem_tbls.iter().map(|tbl| tbl.get_snap_version()).collect();
 
         for prop_key in PROPERTIES_COPY_FROM_PARENT_IN_RECOVERY {
             if let Some(val) = parent.get_property(prop_key) {
@@ -1649,10 +1692,10 @@ impl Shard {
         self.get_estimated_size() == 0
     }
 
-    pub(crate) fn clear_finished_txn_file_refs(&self, version: u64) {
+    pub(crate) fn clear_finished_txn_file_refs(&self, version: SnapVersion) {
         if let Some(val) = self.get_property(TXN_FILE_REF) {
             let mut prop = TxnFileRefPropertyHelper::from_property(Some(val)).unwrap();
-            prop.clear_finished(version);
+            prop.clear_finished_txn_file_lock(version);
             self.set_property(TXN_FILE_REF, &prop.marshall());
             debug!("{} clear finished txn file ref", self.tag(); "prop" => ?prop, "version" => version);
         }
@@ -2180,12 +2223,15 @@ impl ShardDataCore {
         files
     }
 
-    pub(crate) fn get_columnar_snap_version(&self) -> u64 {
-        let mut max_version = 0;
+    pub(crate) fn get_columnar_snap_version(&self) -> SnapVersion {
+        let mut max_version = SnapVersion::zero();
         for cl in self.col_levels.levels.iter() {
             if cl.level < 2 {
                 for f in cl.files.iter() {
-                    max_version = cmp::max(max_version, f.get_l0_version().unwrap_or(0));
+                    max_version = cmp::max(
+                        max_version,
+                        f.get_snap_version().unwrap_or(SnapVersion::zero()),
+                    );
                 }
             } else {
                 max_version = cmp::max(max_version, self.col_levels.l2_snap_version);
