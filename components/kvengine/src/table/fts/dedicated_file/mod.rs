@@ -424,6 +424,7 @@ impl DedicatedFile<()> {
         Ok(handle_index_block)
     }
 
+    // used for testing
     fn load_handle_block_by_idx(
         file: &IaFile,
         footer: &DedicatedFileFooter,
@@ -1188,6 +1189,7 @@ impl HandleBlockAccessor {
     }
 
     // Get the position of handle in this handle block using binary search
+    // used for testing
     fn get_handle_idx(&self, handle: &[u8]) -> Result<usize> {
         if self.n_pk == 0 {
             bail!("Handle block is empty");
@@ -1701,7 +1703,7 @@ mod tests {
         } else {
             // If a potential block is found, need to verify if the index is valid
             let out_block_idx = out_block_idx.unwrap();
-            let max_block_idx = handle_block_index.handle_block_offsets.len() - 2; // Max valid index
+            let max_block_idx = handle_block_index.handle_block_offsets.len() - 1; // Max valid index
 
             if out_block_idx > max_block_idx {
                 println!(
