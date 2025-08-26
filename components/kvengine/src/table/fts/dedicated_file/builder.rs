@@ -48,7 +48,7 @@ struct CurrentHandleBlock {
     pk_common_data: Vec<u8>,
     // Contains n_pk + 1 elements. For an empty Handle Block, it always contains one element 0.
     // Each time a new PK is added, its end offset is appended.
-    pk_common_offsets: Vec<u32>,
+    pk_common_offsets: Vec<u64>,
 
     // Other metadata for each PK
     versions: Vec<u64>,
@@ -234,7 +234,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
             block.pk_common_data.extend_from_slice(pk_bytes);
             block
                 .pk_common_offsets
-                .push(u32::try_from(block.pk_common_data.len())?);
+                .push(u64::try_from(block.pk_common_data.len())?);
             block.current_size += pk_bytes.len();
         }
         block.versions.push(version);
@@ -273,7 +273,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
     /// [u64]  Versions (mmap mapped)
     /// [u8]   Delete Mark (mmap mapped)
     /// ...    Align to 8 bytes
-    /// [u32]  Common Handle Offsets (only exists for Common Handle, mmap
+    /// [u64]  Common Handle Offsets (only exists for Common Handle, mmap
     /// mapped, has n+1 items) ...    Align to 8 bytes
     /// ...    Primary Key Data Bytes (mmap mapped)
     /// u32    Checksum (checksum of all above fields)
@@ -302,7 +302,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
         // 5. Align to 8 bytes
         Self::write_align_padding(buf, 8);
 
-        // 6. Common PK offsets array [u32] (only exists for Common Handle, mmap mapped,
+        // 6. Common PK offsets array [u64] (only exists for Common Handle, mmap mapped,
         //    has n+1 items)
         if !self.is_int_handle {
             buf.put_slice(bytemuck::cast_slice(&block.pk_common_offsets));
@@ -357,8 +357,13 @@ impl<W: Write> DedicatedFileBuilder<W> {
 
         // Flush the last Handle Block (if it has data)
         self.finish_handle_block()?;
-        // Note: handle_block_start_key and handle_block_offsets should have the same
-        // length
+
+        // Add the final offset to handle_block_offsets to ensure N+1 length
+        // This represents the end of the last handle block
+        self.handle_index_block.handle_block_offsets.push(self.offset);
+
+        // Note: handle_block_offsets should have N+1 elements where N is the number of handle blocks
+        // This allows for proper range calculation: [start_i, start_{i+1}) for each block
 
         // --- Write Data Block (containing all Tantivy files) ---
         let mut tantivy_props = ftspb::DedicatedFileTantivyFiles::new();

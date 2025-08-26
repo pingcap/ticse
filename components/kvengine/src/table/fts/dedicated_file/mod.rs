@@ -411,11 +411,11 @@ impl DedicatedFile<()> {
                 "handle_index_block broken: handle_block_start_key and handle_block_offsets must not be empty"
             );
         }
-        if handle_index_block.handle_block_start_key.len()
+        if handle_index_block.handle_block_start_key.len() + 1
             != handle_index_block.handle_block_offsets.len()
         {
             bail!(
-                "handle_index_block broken: data_block_start_keys.len={} but data_block_offsets.len={}",
+                "handle_index_block broken: handle_block_start_key.len={} but handle_block_offsets.len={}, expected N+1 relationship",
                 handle_index_block.handle_block_start_key.len(),
                 handle_index_block.handle_block_offsets.len()
             );
@@ -433,27 +433,22 @@ impl DedicatedFile<()> {
         // 1. First load handle index block to get offset information
         let handle_index_block = Self::load_handle_index_block(file, footer)?;
 
-        // 2. Verify that index is valid
-        if idx >= handle_index_block.handle_block_offsets.len() {
+        // 2. Verify that index is valid (should be less than number of handle blocks)
+        if idx >= handle_index_block.handle_block_start_key.len() {
             bail!(
                 "Handle block index {} out of bounds, max index is {}",
                 idx,
-                handle_index_block.handle_block_offsets.len() - 1
+                handle_index_block.handle_block_start_key.len() - 1
             );
         }
 
         // 3. Calculate offset and size of the idx-th handle block
         let block_start_offset = handle_index_block.handle_block_offsets[idx];
 
-        // For DedicatedFile, we need to calculate the block size differently
-        // since handle_block_offsets has the same length as handle_block_start_key
-        let block_end_offset = if idx + 1 < handle_index_block.handle_block_offsets.len() {
-            // Not the last block, use next block's start offset
-            handle_index_block.handle_block_offsets[idx + 1]
-        } else {
-            // Last block, use data block offset as the end
-            footer.data_block_offset
-        };
+        // For DedicatedFile, handle_block_offsets has N+1 elements for N handle blocks
+        // This allows us to calculate block size as: offsets[i+1] - offsets[i]
+        let block_end_offset = handle_index_block.handle_block_offsets[idx + 1];
+
         let block_size = (block_end_offset - block_start_offset) as usize;
 
         // 4. Read raw data of handle block
@@ -850,12 +845,8 @@ impl<Info> DedicatedFile<Info> {
         }
         let block_offset = handle_index.handle_block_offsets[block_idx];
 
-        // Calculate block end offset
-        let block_end_offset = if block_idx + 1 < handle_index.handle_block_offsets.len() {
-            handle_index.handle_block_offsets[block_idx + 1]
-        } else {
-            self.0.footer.data_block_offset
-        };
+        // Calculate block end offset using N+1 offset array
+        let block_end_offset = handle_index.handle_block_offsets[block_idx + 1];
         let block_len = block_end_offset - block_offset;
 
         let (data, _guard) = self
@@ -901,8 +892,25 @@ impl<Info> DedicatedFile<Info> {
     ) -> Option<usize> {
         // Binary search
         let n = index_block.handle_block_start_key.len();
-        let pos =
-            crate::table::search(n, |i| index_block.handle_block_start_key[i].as_slice() > pk);
+
+        // For integer PK, we need to compare numeric values, not byte order
+        let pos = if self.0.props.get_is_int_handle() && pk.len() == 8 {
+            let target_pk = u64::from_le_bytes([
+                pk[0], pk[1], pk[2], pk[3], pk[4], pk[5], pk[6], pk[7],
+            ]);
+            crate::table::search(n, |i| {
+                let start_key = &index_block.handle_block_start_key[i];
+                let start_pk = u64::from_le_bytes([
+                    start_key[0], start_key[1], start_key[2], start_key[3],
+                    start_key[4], start_key[5], start_key[6], start_key[7],
+                ]);
+                start_pk > target_pk
+            })
+        } else {
+            // For common PK, use byte order comparison
+            crate::table::search(n, |i| index_block.handle_block_start_key[i].as_slice() > pk)
+        };
+
         if pos == 0 {
             return None;
         }
@@ -918,7 +926,7 @@ struct HandleBlockAccessor {
     // Following fields are slices of data, do not own the data
     versions: &'static [u64],
     delete_marks: &'static [u8],
-    pk_common_offsets: &'static [u32],
+    pk_common_offsets: &'static [u64],
     pk_data: Bytes,
 }
 
@@ -978,12 +986,12 @@ impl HandleBlockAccessor {
             current_offset = next_offset;
         }
 
-        // 6. Handle Common Handle Offsets [u32] (only exists for Common Handle, mmap
+        // 6. Handle Common Handle Offsets [u64] (only exists for Common Handle, mmap
         //    mapped, has n+1 items)
         let (pk_common_offsets, pk_data_size) = if !is_pk_int {
-            let offsets_size = ((n_pk + 1) as usize) * 4; // n_pk + 1 u32s
+            let offsets_size = ((n_pk + 1) as usize) * 8; // n_pk + 1 u64s
             let offsets_data = temp_data.try_get_first(offsets_size)?;
-            let offsets = offsets_data.try_as_slice::<u32>()?;
+            let offsets = offsets_data.try_as_slice::<u64>()?;
             current_offset += offsets_size;
 
             // 7. Align to 8 bytes
@@ -1005,7 +1013,7 @@ impl HandleBlockAccessor {
             (offsets_static, pk_data_size)
         } else {
             // For integer PK, no offset array, directly calculate data size
-            (&[] as &[u32], (n_pk as usize) * 8) // Integer PK: u64 * n_pk
+            (&[] as &[u64], (n_pk as usize) * 8) // Integer PK: u64 * n_pk
         };
 
         // 8. Read Primary Key Data Bytes (mmap mapped)
@@ -1416,12 +1424,12 @@ mod tests {
             "First handle block offset should be 0"
         );
 
-        // Verify that the last offset should be less than the start of the handle index
-        // block (because handle blocks come before handle index blocks)
+        // Verify that the last offset should equal the start of the handle index block
+        // (because the N+1 offset marks the end of the last handle block)
         let last_offset = handle_block_offsets[handle_block_offsets.len() - 1];
-        assert!(
-            last_offset < footer.handle_index_block_offset,
-            "Last handle block offset {} should be less than handle_index_block_offset {}",
+        assert_eq!(
+            last_offset, footer.handle_index_block_offset,
+            "Last handle block offset {} should equal handle_index_block_offset {} (N+1 offset array)",
             last_offset,
             footer.handle_index_block_offset
         );
@@ -2243,6 +2251,142 @@ mod tests {
         println!("   - IndexReader caching mechanism working");
         println!("   - Document content extraction working");
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_last_int_handle_block_access() -> Result<()> {
+        // This test specifically targets the bug where accessing the last handle block
+        // would cause an out-of-bounds error due to incorrect N vs N+1 offset array handling
+
+        let mut buffer = Vec::new();
+        let mut builder = builder::DedicatedFileBuilder::new(
+            Cursor::new(&mut buffer),
+            builder::DedicatedFileBuilderOptions {
+                handle_block_size: 1024, // Small block size to force multiple blocks
+                checksum_type: ChecksumType::Crc32,
+            },
+            true, // Integer PK
+            b"test_lp",
+        );
+
+        // Add enough data to create multiple handle blocks
+        // With small block size, this should create several blocks
+        for i in 0..1000 {
+            builder.add_pk_int(i, 200, false)?;
+        }
+
+        let tantivy_files = BTreeMap::new();
+        builder.finish(tantivy_files)?;
+
+        // Create IaFile from buffer using the same pattern as other tests
+        let tester = crate::ia::manager::tests::IaFileTester::default();
+        let ia_file = tester.new_ia_file(
+            crate::dfs::FileType::FtsDedicatedFile,
+            &buffer,
+            get_dedicated_file_meta_offset(&buffer),
+        );
+        let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
+
+        // Test PKs that should definitely be in the last block
+        // We need to test PKs that are >= last_block_start_pk
+        let test_cases = vec![
+            990u64.to_le_bytes(),           // First PK in last block
+            995u64.to_le_bytes(),       // Second PK in last block (if exists)
+            999u64.to_le_bytes(),                           // Highest PK we added (should be in last block)
+        ];
+
+        let handle_index = dedicated_file.get_handle_index_block()?;
+
+        for pk_bytes in test_cases {
+            let Some(idx) = dedicated_file.find_handle_block_index(&handle_index, &pk_bytes) else {
+                bail!("Should find handle block containing PK {:?}", pk_bytes);
+            };
+            assert_eq!(idx, handle_index.handle_block_start_key.len() - 1);
+
+            // This call should not panic or cause out-of-bounds errors
+            let result = futures::executor::block_on(
+                dedicated_file.has_newer_version(&pk_bytes, 50, 200)
+            );
+            assert!(!result.is_err());
+            assert!(result.unwrap());
+
+            let result = futures::executor::block_on(
+                dedicated_file.has_newer_version(&pk_bytes, 300, 200)
+            );
+            assert!(!result.is_err());
+            assert!(!result.unwrap());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_last_common_handle_block_access() -> Result<()> {
+        // This test specifically targets the bug where accessing the last handle block
+        // would cause an out-of-bounds error due to incorrect N vs N+1 offset array handling
+        // This version tests common handles (string PKs) instead of integer PKs
+
+        let mut buffer = Vec::new();
+        let mut builder = builder::DedicatedFileBuilder::new(
+            &mut buffer,  // Use &mut buffer instead of Cursor
+            builder::DedicatedFileBuilderOptions {
+                handle_block_size: 1024 * 1024, // Use larger block size like existing tests
+                checksum_type: ChecksumType::Crc32,
+            },
+            false, // Common Handle (string PK)
+            b"test_lp",
+        );
+
+        // Add enough data to create multiple handle blocks
+        // Use string PKs with consistent format for proper lexicographic ordering
+        // Use fewer PKs but still enough to create multiple blocks
+        for i in 0..10000 {
+            let pk_str = format!("handle_{:08}", i); // e.g., "handle_00000000", "handle_00000001"
+            builder.add_pk_common(pk_str.as_bytes(), 200, false)?;
+        }
+
+        let tantivy_files = BTreeMap::new();
+        builder.finish(tantivy_files)?;
+
+        // Create IaFile from buffer using the same pattern as other tests
+        let tester = crate::ia::manager::tests::IaFileTester::default();
+        let ia_file = tester.new_ia_file(
+            crate::dfs::FileType::FtsDedicatedFile,
+            &buffer,
+            get_dedicated_file_meta_offset(&buffer),
+        );
+        let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
+
+        // Test PKs that should definitely be in the last block
+        // For common handles, we need to be more careful about which PKs are in the last block
+        // Let's test PKs that are very likely to be in the last few blocks
+        let test_cases = vec![
+            b"handle_00009997".to_vec(),  // Near the end
+            b"handle_00009998".to_vec(),  // Near the end
+            b"handle_00009999".to_vec(),  // Highest PK we added (should be in last block)
+        ];
+
+        let handle_index = dedicated_file.get_handle_index_block()?;
+
+        for pk_bytes in test_cases {
+            let Some(idx) = dedicated_file.find_handle_block_index(&handle_index, &pk_bytes) else {
+                bail!("Should find handle block containing PK {:?}", pk_bytes);
+            };
+            assert_eq!(idx, handle_index.handle_block_start_key.len() - 1);
+
+            // This call should not panic or cause out-of-bounds errors
+            let result = futures::executor::block_on(
+                dedicated_file.has_newer_version(&pk_bytes, 50, 200)
+            );
+            assert!(!result.is_err());
+            assert!(result.unwrap());
+
+            let result = futures::executor::block_on(
+                dedicated_file.has_newer_version(&pk_bytes, 300, 200)
+            );
+            assert!(!result.is_err());
+            assert!(!result.unwrap());
+        }
         Ok(())
     }
 }
