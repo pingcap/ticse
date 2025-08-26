@@ -298,11 +298,7 @@ impl Engine {
     }
 
     // This method is used for merged_engine to prepare remote files for recovery.
-    pub fn prepare_shards(
-        &self,
-        metas: HashMap<u64, ShardMeta>,
-        recoverer: impl RecoverHandler + 'static,
-    ) -> Result<()> {
+    pub fn prepare_shards(&self, metas: &collections::HashMap<u64, ShardMeta>) -> Result<()> {
         let concurrency = usize::from_str(&env::var("RECOVERY_CONCURRENCY").unwrap_or_default())
             .unwrap_or_else(|_| std::cmp::min(num_cpus::get() * 4, 64));
         info!("prepare concurrency {}", concurrency);
@@ -310,40 +306,18 @@ impl Engine {
         let runtime = self.fs.get_runtime();
         let mut msg_count = 0;
 
-        let mut prepare_meta = |mut meta: ShardMeta| -> Result<()> {
+        let mut prepare_meta = |meta: &ShardMeta| -> Result<()> {
             let engine = self.clone();
-            let recoverer = recoverer.clone();
             let result_tx = result_tx.clone();
-            let prepare_inner = move || -> Result<()> {
-                tikv_util::set_current_region(meta.id);
-                let mut previous_seq = 0;
-                // Limit times to avoid keep looping when the shard meta change too fast.
-                for idx in 0..3 {
-                    if idx == 0 || previous_seq < meta.seq {
-                        engine.prepare_change_set(
-                            meta.to_change_set(),
-                            false,
-                            FilePrepareType::from_shard_meta(&meta),
-                            None,
-                            None,
-                            None,
-                        )?;
-                    }
-                    match recoverer.prepare_for_recover(&engine, &meta) {
-                        Ok(()) => break,
-                        Err(Error::ShardMetaChanged(new_meta)) => {
-                            previous_seq = meta.seq;
-                            // new_meta.parent is not handled for simplicity.
-                            meta = new_meta;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
+            let cs = meta.to_change_set();
+            let prepare_type = FilePrepareType::from_shard_meta(&meta);
+            let task = move || -> Result<()> {
+                tikv_util::set_current_region(cs.shard_id);
+                engine.prepare_change_set(cs, false, prepare_type, None, None, None)?;
                 Ok(())
             };
-
             runtime.spawn_blocking(move || {
-                let _ = result_tx.send(tikv_util::init_task_local_sync(prepare_inner));
+                let _ = result_tx.send(tikv_util::init_task_local_sync(task));
             });
             if msg_count < concurrency {
                 msg_count += 1;
@@ -353,12 +327,12 @@ impl Engine {
             Ok(())
         };
 
-        let mut parents = HashSet::default();
+        let mut parents = collections::HashSet::default();
         for (_, meta) in metas {
             if let Some(parent) = &meta.parent {
                 let id_ver = IdVer::new(parent.id, parent.ver);
                 if !parents.contains(&id_ver) {
-                    prepare_meta(parent.as_ref().clone())?;
+                    prepare_meta(parent.as_ref())?;
                     parents.insert(id_ver);
                 }
             }

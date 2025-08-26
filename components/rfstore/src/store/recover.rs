@@ -8,7 +8,6 @@ use cloud_encryption::EncryptionKey;
 use collections::HashSet;
 use kvengine::{
     collect_snap_lock_txn_file_refs, table::SnapVersion, Engine, FilePrepareType, Shard, ShardMeta,
-    ENCRYPTION_KEY,
 };
 use kvenginepb::ChangeSet;
 use kvproto::{
@@ -27,8 +26,8 @@ use tikv_util::{debug, warn};
 
 use crate::store::{
     is_change_set_affect_mem_table, is_property_change_set, load_raft_engine_meta,
-    load_raft_truncated_state, load_region_state, parse_raft_cmd, rlog, Applier, ApplyContext,
-    CustomRaftLog, PeerTag, RaftApplyState, RaftState, RegionIdVer, TERM_KEY,
+    load_raft_truncated_state, load_region_state, rlog, Applier, ApplyContext, CustomRaftLog,
+    PeerTag, RaftApplyState, RaftState, RegionIdVer, TERM_KEY,
 };
 
 #[derive(Clone)]
@@ -305,93 +304,6 @@ impl RecoverHandler {
         }
         Ok(())
     }
-
-    fn prepare_for_recover_impl(&self, engine: &Engine, meta: &ShardMeta) -> kvengine::Result<()> {
-        match self.prepare_for_recover_inner(engine, meta) {
-            Ok(()) => Ok(()),
-            Err(
-                e @ kvengine::Error::ErrFetchRaftEntries(engine_traits::Error::EntriesCompacted),
-            ) => {
-                let peer_id = self.get_peer_id(meta.id);
-                let Some(new_meta) =
-                    crate::store::load_engine_meta(&self.rf_engine, self.store_id, peer_id)
-                else {
-                    return Ok(());
-                };
-                debug_assert_eq!(new_meta.id, meta.id);
-                if new_meta.data_sequence > meta.data_sequence {
-                    info!("{} prepare_for_recover: shard meta changed", meta.tag();
-                        "old" => %meta, "new" => %new_meta);
-                    Err(kvengine::Error::ShardMetaChanged(new_meta))
-                } else {
-                    Err(e)
-                }
-            }
-            Err(e) => Err(e),
-        }
-    }
-
-    fn prepare_for_recover_inner(&self, engine: &Engine, meta: &ShardMeta) -> kvengine::Result<()> {
-        let tag = meta.tag();
-        let applied_index = meta.data_sequence;
-        let (_, preprocessed_index) = self.load_region_meta(meta.id, meta.ver);
-        let low_idx = applied_index + 1;
-        let high_idx = preprocessed_index + 1;
-        info!(
-            "{} prepare for recover from applied {} to index {}",
-            tag, applied_index, preprocessed_index,
-        );
-        let mut entries = Vec::with_capacity((high_idx.saturating_sub(low_idx)) as usize);
-        let peer_id = self.get_peer_id(meta.id);
-        self.rf_engine
-            .fetch_raft_entries_to(peer_id, low_idx, high_idx, None, &mut entries)
-            .map_err(|e| {
-                let stats = self.rf_engine.get_peer_stats(peer_id);
-                let truncated_state = load_raft_truncated_state(&self.rf_engine, peer_id);
-                info!(
-                    "{} prepare_for_recover: entries unavailable err: {:?}, stats {:?}, truncated_state: {:?}, low: {}, high {}",
-                    tag,
-                    e,
-                    stats,
-                    truncated_state,
-                    low_idx,
-                    high_idx
-                );
-                kvengine::Error::ErrFetchRaftEntries(e)
-            })?;
-
-        let encryption_key = meta
-            .get_property(ENCRYPTION_KEY)
-            .map(|v| engine.get_master_key().decrypt_encryption_key(&v).unwrap());
-        let mut decryption_buf = vec![];
-
-        let peer_tag = PeerTag::from(tag);
-        for e in &entries {
-            if e.data.is_empty() || e.entry_type != eraftpb::EntryType::EntryNormal {
-                continue;
-            }
-            let req = parse_raft_cmd(peer_tag, e, encryption_key.as_ref(), &mut decryption_buf);
-            if req.get_header().get_region_epoch().version != meta.ver {
-                continue;
-            }
-            if let Some(custom) = rlog::get_custom_log(&req) {
-                if rlog::is_txn_file_ref(custom.data) {
-                    let txn_file_ref = custom.get_txn_file_ref().unwrap();
-                    prepare_txn_file_ref(engine, &txn_file_ref, encryption_key.clone())?;
-                }
-                if rlog::is_engine_meta_log(custom.data) {
-                    prepare_for_recover_change_set(
-                        engine,
-                        e,
-                        meta,
-                        encryption_key.as_ref(),
-                        &custom,
-                    )?;
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 impl kvengine::RecoverHandler for RecoverHandler {
@@ -403,10 +315,6 @@ impl kvengine::RecoverHandler for RecoverHandler {
     ) -> kvengine::Result<()> {
         let mut ctx = ApplyContext::new(engine.clone(), None);
         self.recover_with_apply_ctx(&mut ctx, shard, meta)
-    }
-
-    fn prepare_for_recover(&self, engine: &Engine, meta: &ShardMeta) -> kvengine::Result<()> {
-        self.prepare_for_recover_impl(engine, meta)
     }
 }
 
@@ -447,30 +355,6 @@ fn recover_change_set(
         }
     }
     Ok(cs)
-}
-
-fn prepare_for_recover_change_set(
-    engine: &Engine,
-    e: &eraftpb::Entry,
-    meta: &ShardMeta,
-    encryption_key: Option<&EncryptionKey>,
-    custom: &CustomRaftLog<'_>,
-) -> kvengine::Result<()> {
-    let mut cs = custom.get_change_set().unwrap();
-    if !is_property_change_set(&cs) {
-        cs.sequence = e.get_index();
-        if meta.ver == cs.get_shard_ver() && !meta.is_duplicated_change_set(&mut cs) {
-            engine.prepare_change_set(
-                std::mem::take(&mut cs),
-                false,
-                FilePrepareType::from_shard_meta(meta),
-                None,
-                None,
-                encryption_key.cloned(),
-            )?;
-        }
-    }
-    Ok(())
 }
 
 struct PeerToDestroy {
