@@ -350,14 +350,11 @@ pub struct SnapAccessCore {
 
 impl SnapAccessCore {
     pub fn new(shard: &Shard) -> Self {
-        Self::new_from_shard_data(shard, shard.get_data())
-    }
-
-    pub(crate) fn new_from_shard_data(shard: &Shard, data: ShardData) -> Self {
         let base_version = shard.get_base_version();
         let persisted_snap_version = shard.get_persisted_snap_version();
         let meta_seq = shard.get_meta_sequence();
         let write_sequence = shard.get_write_sequence();
+        let data = shard.get_data();
         let is_sync = data.is_sync();
         Self {
             tag: shard.tag(),
@@ -1807,10 +1804,7 @@ impl SnapAccessCore {
                 return Some(v);
             }
         }
-        if self.data.l0_tbls.is_empty() && self.persisted_snap_version < snap_version {
-            // If there l0_tables is not empty, the persisted snap version may not be
-            // accurate. Because the data is updated before
-            // persisted_snap_version.
+        if self.persisted_snap_version < snap_version {
             return Some(Value::new());
         }
         for l0 in &self.data.l0_tbls {
