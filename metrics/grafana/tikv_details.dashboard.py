@@ -5217,24 +5217,29 @@ def KvEngine() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Block Cache Miss",
+                title="Block Cache Miss / Hit",
                 description="The miss count of block cache",
-                yaxes=yaxes(left_format=UNITS.COUNTS_PER_SEC),
+                yaxes=yaxes(
+                    left_format=UNITS.COUNTS_PER_SEC,
+                    right_format=UNITS.PERCENT_UNIT,
+                ),
                 targets=[
                     target(
                         expr=expr_sum_rate(
                             "kv_engine_cache_miss",
                             by_labels=[],  # override default by instance.
                         ),
+                        legend_format="miss count",
                         additional_groupby=True,
                     ),
-                ],
-            ),
-            graph_panel(
-                title="Block Cache Miss Rate",
-                description="The miss rate of block cache",
-                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
-                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_cache_hit",
+                            by_labels=[],
+                        ),
+                        legend_format="hit count",
+                        additional_groupby=True,
+                    ),
                     target(
                         expr=expr_operator(
                             expr_sum_rate(
@@ -5254,29 +5259,40 @@ def KvEngine() -> RowPanel:
                                 ),
                             ),
                         ),
-                        legend_format="all",
+                        legend_format="miss rate",
                         additional_groupby=True,
                     ),
-                ],
-            ),
-            graph_panel(
-                title="Block Cache Hit",
-                description="The hit count of block cache",
-                yaxes=yaxes(left_format=UNITS.COUNTS_PER_SEC),
-                targets=[
                     target(
-                        expr=expr_sum_rate(
-                            "kv_engine_cache_hit",
-                            by_labels=[],
+                        expr=expr_operator(
+                            expr_sum_rate(
+                                "kv_engine_cache_hit",
+                                by_labels=[],
+                            ),
+                            "/",
+                            expr_operator(
+                                expr_sum_rate(
+                                    "kv_engine_cache_hit",
+                                    by_labels=[],
+                                ),
+                                "+",
+                                expr_sum_rate(
+                                    "kv_engine_cache_miss",
+                                    by_labels=[],
+                                ),
+                            ),
                         ),
+                        legend_format="hit rate",
                         additional_groupby=True,
                     ),
                 ],
+                series_overrides=[
+                    # mapping the series to the correct yaxis
+                    series_override(alias="/^hit count/", yaxis=1),
+                    series_override(alias="/^miss count/", yaxis=1),
+                    series_override(alias="/^miss rate/", yaxis=2),
+                    series_override(alias="/^hit rate/", yaxis=2),
+                ],
             ),
-        ]
-    )
-    layout.row(
-        [
             graph_panel(
                 title="Files Count",
                 description="The number of files in KV Engine",
@@ -5291,6 +5307,10 @@ def KvEngine() -> RowPanel:
                     ),
                 ],
             ),
+        ]
+    )
+    layout.row(
+        [
             graph_panel(
                 title="DFS Throughput",
                 description="The throughput of DFS operations",
