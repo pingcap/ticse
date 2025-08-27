@@ -87,10 +87,12 @@ impl BlobTable {
     pub fn from_bytes(bytes: Bytes) -> Result<Self> {
         let mut footer = BlobFooter::default();
         let size = bytes.len();
+        info!("size: {}", size);
         if size < BLOB_TABLE_FOOTER_SIZE {
             return Err(Error::InvalidFileSize);
         }
         let footer_data = &bytes[size - BLOB_TABLE_FOOTER_SIZE..size];
+        info!("footer_data len: {}", footer_data.len());
         footer.unmarshal(footer_data);
         let offsets_data = &bytes
             [footer.indexes_offset as usize..footer.indexes_offset as usize + footer.indexes_len()];
@@ -514,6 +516,7 @@ mod tests {
     #[case::disable_encryption_no_compression(false, NO_COMPRESSION)]
     #[case::disable_encryption_compression(false, ZSTD_COMPRESSION)]
     fn test_preloaded(#[case] enable_encryption: bool, #[case] compression_type: u8) {
+        test_util::init_log_for_test();
         let encryption_key = if enable_encryption {
             Some(new_test_encryption_key())
         } else {
