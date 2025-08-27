@@ -13,8 +13,8 @@ use std::{
 use tikv_util::info;
 
 use crate::{
-    AtomicDuration, Config, GlobalInstantUsages, Metric, ReadLimiter, ResourceEvent,
-    ResourceSubscriber, ResourceType, ResourceUsage, Scope, TimeUnit, Usages,
+    AtomicDuration, Config, GlobalInstantUsages, Metric, ResourceEvent, ResourceSubscriber,
+    ResourceType, ResourceUsage, Scope, TimeUnit, Usages,
 };
 
 #[async_trait::async_trait]
@@ -30,7 +30,6 @@ pub trait ResourceHub: Send + Sync {
 #[derive(Clone)]
 pub struct EventHub {
     pub(crate) core: Arc<EventHubCore>,
-    pub(crate) read_limiter: Option<ReadLimiter>,
 }
 
 pub struct EventHubCore {
@@ -183,7 +182,6 @@ impl EventHub {
     pub(crate) fn new(config: Config, usage: ResourceUsage) -> Self {
         Self {
             core: Arc::new(EventHubCore::new(config, usage)),
-            read_limiter: None,
         }
     }
 
@@ -217,14 +215,6 @@ impl EventHub {
         data.get_keyspace_usage(resource_type, keyspace_id)
     }
 
-    pub(crate) fn set_read_limiter(&mut self, read_limiter: ReadLimiter) {
-        self.read_limiter = Some(read_limiter)
-    }
-
-    pub(crate) fn get_read_limiter(&mut self) -> Option<ReadLimiter> {
-        self.read_limiter.clone()
-    }
-
     fn update_config(&self, new_config: &Config, data: &mut EventHubData) {
         let mut config = data.config.clone();
         if config.enabled != new_config.enabled {
@@ -246,18 +236,6 @@ impl EventHub {
         if config.stats_interval != new_config.stats_interval {
             config.stats_interval = new_config.stats_interval;
             self.stats_interval.store(config.stats_interval.0);
-        }
-        if config.limiter_timeout != new_config.limiter_timeout {
-            config.limiter_timeout = new_config.limiter_timeout;
-            if let Some(read_limiter) = &self.read_limiter {
-                read_limiter.update_timeout(config.limiter_timeout.0);
-            }
-        }
-        if config.limiter_stats_interval != new_config.limiter_stats_interval {
-            config.limiter_stats_interval = new_config.limiter_stats_interval;
-            if let Some(read_limiter) = &self.read_limiter {
-                read_limiter.update_stats_interval(config.limiter_stats_interval.0);
-            }
         }
         if config.whitelist_keyspace_ids != new_config.whitelist_keyspace_ids {
             config.whitelist_keyspace_ids = new_config.whitelist_keyspace_ids.clone();
@@ -306,12 +284,6 @@ impl EventHub {
         if config.severity_threshold_exhausted != new_config.severity_threshold_exhausted {
             config.severity_threshold_exhausted = new_config.severity_threshold_exhausted;
             data.usage.severity_threshold.exhausted = config.severity_threshold_exhausted;
-        }
-        if config.max_read_wait_time != new_config.max_read_wait_time {
-            config.max_read_wait_time = new_config.max_read_wait_time;
-            if let Some(read_limiter) = &self.read_limiter {
-                read_limiter.update_max_wait_time(config.max_read_wait_time.0);
-            }
         }
         data.config = config;
     }

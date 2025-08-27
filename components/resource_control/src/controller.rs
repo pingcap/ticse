@@ -13,6 +13,7 @@ use crate::{
 pub struct ResourceController {
     pub(crate) publisher: Arc<dyn ResourcePublisher>,
     pub(crate) event_hub: EventHub,
+    pub(crate) read_limiter: Option<ReadLimiter>,
     pub(crate) dir: String,
     pub(crate) for_test: bool,
 }
@@ -30,6 +31,7 @@ impl ResourceController {
         Self {
             publisher,
             event_hub,
+            read_limiter: None,
             dir: String::new(),
             for_test: false,
         }
@@ -48,11 +50,11 @@ impl ResourceController {
     }
 
     pub fn set_read_limiter(&mut self, read_limiter: ReadLimiter) {
-        self.event_hub.set_read_limiter(read_limiter);
+        self.read_limiter = Some(read_limiter)
     }
 
     pub fn get_read_limiter(&mut self) -> Option<ReadLimiter> {
-        self.event_hub.get_read_limiter()
+        self.read_limiter.clone()
     }
 
     pub fn register_subscriber(

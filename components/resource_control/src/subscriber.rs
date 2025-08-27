@@ -42,18 +42,33 @@ impl ReadSubscriberData {
         subscriber
     }
 
-    pub fn update_config(&mut self, config: &Config) {
-        let window_secs = config.window_size.as_secs_f64();
+    pub fn update_config(&mut self, new_config: &Config) {
+        let window_secs = new_config.window_size.as_secs_f64();
         self.max_cpu_time =
-            SysQuota::cpu_cores_quota().max(1.0) * window_secs * config.max_read_cpu_ratio;
-        self.max_read_bytes = (config.max_read_bytes_per_second.0 as f64 * window_secs) as u64;
+            SysQuota::cpu_cores_quota().max(1.0) * window_secs * new_config.max_read_cpu_ratio;
+        self.max_read_bytes = (new_config.max_read_bytes_per_second.0 as f64 * window_secs) as u64;
         let severity_threshold = SeverityThreshold {
-            stressed: config.severity_threshold_stressed,
-            critical: config.severity_threshold_critical,
-            exhausted: config.severity_threshold_exhausted,
+            stressed: new_config.severity_threshold_stressed,
+            critical: new_config.severity_threshold_critical,
+            exhausted: new_config.severity_threshold_exhausted,
         };
         self.severity_threshold = severity_threshold;
-        self.config = config.clone()
+        if self.config.enabled != new_config.enabled {
+            self.read_limiter.update_enabled(new_config.enabled);
+        }
+        if self.config.limiter_timeout != new_config.limiter_timeout {
+            self.read_limiter
+                .update_timeout(new_config.limiter_timeout.0);
+        }
+        if self.config.limiter_stats_interval != new_config.limiter_stats_interval {
+            self.read_limiter
+                .update_stats_interval(new_config.limiter_stats_interval.0);
+        }
+        if self.config.max_read_wait_time != new_config.max_read_wait_time {
+            self.read_limiter
+                .update_max_wait_time(new_config.max_read_wait_time.0);
+        }
+        self.config = new_config.clone()
     }
 
     pub fn on_usages(&mut self, usages: &Usages) {

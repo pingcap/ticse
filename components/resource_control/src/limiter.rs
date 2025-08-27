@@ -2,7 +2,10 @@
 
 use std::{
     ops::{Add, Deref, Sub},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -30,6 +33,7 @@ pub struct ReadLimiter {
 }
 
 pub struct ReadLimiterCore {
+    pub(crate) enabled: AtomicBool,
     pub(crate) timeout: AtomicDuration,
     pub(crate) stats_interval: AtomicDuration,
     pub(crate) max_wait_time: AtomicDuration,
@@ -49,6 +53,7 @@ impl ReadLimiterCore {
         let timeout = config.limiter_timeout.0;
         let stats_interval = config.limiter_stats_interval.0;
         Self {
+            enabled: AtomicBool::from(config.enabled),
             timeout: AtomicDuration::new(timeout, TimeUnit::Millisecond),
             stats_interval: AtomicDuration::new(stats_interval, TimeUnit::Millisecond),
             max_wait_time: AtomicDuration::new(MAX_WAIT_TIME, TimeUnit::Millisecond),
@@ -64,25 +69,51 @@ impl ReadLimiter {
         }
     }
 
-    pub fn update_timeout(&self, timeout: Duration) {
+    pub(crate) fn update_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Relaxed);
+        if !enabled {
+            self.clear_all_limiter();
+        }
+    }
+
+    pub(crate) fn get_enabled(&self) -> bool {
+        self.enabled.load(Relaxed)
+    }
+
+    pub(crate) fn update_timeout(&self, timeout: Duration) {
         self.timeout.store(timeout);
     }
 
-    pub fn update_stats_interval(&self, stats_interval: Duration) {
+    pub(crate) fn update_stats_interval(&self, stats_interval: Duration) {
         self.stats_interval.store(stats_interval);
     }
 
-    pub fn update_max_wait_time(&self, max_wait_time: Duration) {
+    pub(crate) fn update_max_wait_time(&self, max_wait_time: Duration) {
         self.max_wait_time.store(max_wait_time);
     }
 
-    pub fn update_limit(
+    pub(crate) fn clear_all_limiter(&self) {
+        self.keyspace_limiters.iter().for_each(|keyspace_limiter_ref|{
+            let keyspace_id = *keyspace_limiter_ref.key();
+            let keyspace_label = keyspace_id.to_string();
+            let keyspace_str = keyspace_label.as_str();
+            let _ =  ACTIVE_KEYSPACE_READ_BYTES.remove_label_values(&[keyspace_str]).map_err(
+                |err| error!("failed to remove active keyspace read bytes metric"; "keyspace_id" => keyspace_str, "err" => %err),
+            );
+        });
+        self.keyspace_limiters.clear();
+    }
+
+    pub(crate) fn update_limit(
         &self,
         keyspace_id: u32,
         req_speed_limit: Option<f64>,
         bytes_speed_limit: Option<f64>,
         instant: Instant,
     ) {
+        if !self.get_enabled() {
+            return;
+        }
         self.keyspace_limiters
             .entry(keyspace_id)
             .and_modify(|(ts, keyspace_read_limiter)| {
@@ -100,6 +131,9 @@ impl ReadLimiter {
     }
 
     pub fn get_limiter(&self, keyspace_id: u32) -> Option<KeyspaceReadLimiter> {
+        if !self.get_enabled() {
+            return None;
+        }
         let timeout = self.timeout.load();
         if let Some((ts, keyspace_read_limiter)) =
             self.keyspace_limiters.get(&keyspace_id).map(|v| v.clone())
