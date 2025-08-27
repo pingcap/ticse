@@ -475,21 +475,19 @@ impl ReplicationWorker {
         conn_id: ConnId,
         initialized: bool,
     ) -> Result<()> {
+        let request_id = event.get_request_id();
         let region_id = event.get_region_id();
         let Some(delegate) = self.region_delegates.get_mut(&region_id) else {
-            warn!(
-                "{} handle_register_result: region delegate not found",
-                region_id
-            );
+            warn!("{} handle_register_result: region delegate not found", region_id; "conn" => ?conn_id, "request" => request_id);
             return Ok(());
         };
-        let Some(request_info) = delegate.requests.get_mut(&event.get_request_id()) else {
-            warn!("{} handle_register_result: request not found", region_id; "request_id" => event.get_request_id());
+        let Some(request_info) = delegate.requests.get_mut(&request_id) else {
+            warn!("{} handle_register_result: request not found", region_id; "conn" => ?conn_id, "request" => request_id);
             return Ok(());
         };
         request_info.initialized = initialized;
         let Some(conn) = self.conns.get(&conn_id) else {
-            warn!("handle_register_result: conn not found"; "conn_id" => ?conn_id);
+            warn!("{} handle_register_result: conn not found", region_id; "conn" => ?conn_id, "request" => request_id);
             return Ok(());
         };
         debug!("send event {:?}", event);
@@ -498,11 +496,15 @@ impl ReplicationWorker {
             .map_err(|e| cdc::Error::from(e))?;
         if request_info.initialized {
             let pending_events = mem::take(&mut request_info.pending_events);
+            let pending_events_count = pending_events.len();
             for pending_event in pending_events {
-                debug!("send pending event {:?}", pending_event);
+                debug!("{} send pending event", region_id;
+                    "event" => ?pending_event, "conn" => ?conn_id, "request" => request_id);
                 sink.unbounded_send(CdcEvent::Event(pending_event), false)
                     .map_err(|e| cdc::Error::from(e))?;
             }
+            info!("{} handle_register_result: initialized", region_id;
+                "conn" => ?conn_id, "request" => request_id, "pending" => pending_events_count);
         }
         Ok(())
     }

@@ -10,7 +10,7 @@ use pd_client::{PdClient, RpcClient};
 use replication_worker::{KeyspacesResp, LocalProvider};
 use security::{HttpClient, SecurityManager};
 use sqlx::Row;
-use test_cloud_server::{must_wait, oss::prepare_dfs};
+use test_cloud_server::{must_wait, must_wait_result, oss::prepare_dfs};
 use tidb_query_datatype::codec::table::encode_row_key;
 use tikv_util::{
     codec::bytes::encode_bytes,
@@ -168,32 +168,36 @@ fn test_random_replication() {
     dispatch_http(&worker_client, pause_task_url, "POST", "".to_string()).unwrap();
 
     // restart the rep-pd and wait for the rep-pd region has leader.
-    // Uncomment following lines when the changefeed not exists issue is addressed.
-    // local_provider.restart_local_pd().unwrap();
-    // let rep_pd_cli = new_rep_pd_clent(local_provider.pd_client_url());
-    // must_wait(
-    //     || {
-    //         let region = rep_pd_cli.get_region_info(&[]).unwrap();
-    //         info!("rep-pd region: {:?}", region);
-    //         region.leader.is_some()
-    //     },
-    //     10,
-    //     || "wait for rep-pd region leader".into(),
-    // );
-    thread::sleep(Duration::from_secs(3));
+    info!("restart rep-pd");
+    local_provider.restart_local_pd().unwrap();
+    let rep_pd_cli = new_rep_pd_clent(local_provider.pd_client_url());
+    must_wait(
+        || {
+            let region = rep_pd_cli.get_region_info(&[]).unwrap();
+            info!("rep-pd region: {:?}", region);
+            region.leader.is_some()
+        },
+        30,
+        || "wait for rep-pd region leader".into(),
+    );
 
     // resume the changefeed
     info!("resume changefeed");
     let resume_task_url =
         format!("{worker_base_url}/api/v2/changefeeds/{changefeed_id}/resume?keyspace_id=1");
-    dispatch_http(
-        &worker_client,
-        resume_task_url,
-        "POST",
-        // r#"{"overwrite_checkpoint_ts": 0}"#.to_string(),
-        r#"{}"#.to_string(),
-    )
-    .unwrap();
+    must_wait_result(
+        || {
+            dispatch_http(
+                &worker_client,
+                &resume_task_url,
+                "POST",
+                // r#"{"overwrite_checkpoint_ts": 0}"#.to_string(),
+                r#"{}"#.to_string(),
+            )
+        },
+        30,
+        || "wait for resume changefeed".into(),
+    );
 
     let pd_client = cluster.get_pure_pd_client();
     let row_key_5 = encode_pd_table_key(table_id, 5);
@@ -319,15 +323,15 @@ fn new_rep_pd_clent(pd_url: String) -> Arc<dyn PdClient> {
     Arc::new(RpcClient::new(&pd_client::Config::new(vec![pd_url]), None, sec_mgr).unwrap())
 }
 
-fn dispatch_http(
+fn dispatch_http<S: AsRef<str>>(
     client: &HttpClient,
-    url: String,
+    url: S,
     method: &str,
     body: String,
 ) -> std::result::Result<String, String> {
     let req = http::Request::builder()
         .method(method)
-        .uri(url)
+        .uri(url.as_ref())
         .body(body.into())
         .unwrap();
     let resp =

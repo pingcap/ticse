@@ -234,13 +234,16 @@ impl ReplicationService {
 
 static CDC_CHANNEL_CAPACITY: usize = 128;
 
-impl ChangeData for ReplicationService {
-    fn event_feed(
+impl ReplicationService {
+    fn handle_event_feed(
         &mut self,
         ctx: RpcContext<'_>,
         stream: RequestStream<ChangeDataRequest>,
         mut sink: DuplexSink<ChangeDataEvent>,
+        _event_feed_v2: bool,
     ) {
+        // TODO: parse header for event_feed_v2.
+
         let (event_sink, mut event_drain) =
             cdc::channel(CDC_CHANNEL_CAPACITY, self.memory_quota.clone());
         let peer = ctx.peer();
@@ -310,6 +313,26 @@ impl ChangeData for ReplicationService {
             }
         });
         info!("cdc event feed started"; "conn_id" => ?conn_id);
+    }
+}
+
+impl ChangeData for ReplicationService {
+    fn event_feed(
+        &mut self,
+        ctx: RpcContext<'_>,
+        stream: RequestStream<ChangeDataRequest>,
+        mut sink: DuplexSink<ChangeDataEvent>,
+    ) {
+        self.handle_event_feed(ctx, stream, sink, false);
+    }
+
+    fn event_feed_v2(
+        &mut self,
+        ctx: RpcContext<'_>,
+        stream: RequestStream<ChangeDataRequest>,
+        mut sink: DuplexSink<ChangeDataEvent>,
+    ) {
+        self.handle_event_feed(ctx, stream, sink, true);
     }
 }
 
