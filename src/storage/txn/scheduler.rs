@@ -268,7 +268,7 @@ struct SchedulerInner<L: LockManager> {
     worker_pool: ReadPoolHandle,
 
     // background pool, introduced for deadline check tasks
-    background_pool: Arc<tokio::runtime::Runtime>,
+    background_pool: Option<Arc<tokio::runtime::Runtime>>,
 
     // used to control write flow
     running_write_bytes: CachePadded<AtomicUsize>,
@@ -427,10 +427,12 @@ impl<L: LockManager> SchedulerInner<L> {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        self.background_pool.spawn(async move {
-            SCHED_BACKGROUND_POOL_RUNNING_TASKS_GAUGE.inc();
-            f.await;
-            SCHED_BACKGROUND_POOL_RUNNING_TASKS_GAUGE.dec();
+        self.background_pool.as_ref().map(|pool| {
+            pool.spawn(async move {
+                SCHED_BACKGROUND_POOL_RUNNING_TASKS_GAUGE.inc();
+                f.await;
+                SCHED_BACKGROUND_POOL_RUNNING_TASKS_GAUGE.dec();
+            })
         });
     }
 }
@@ -438,11 +440,10 @@ impl<L: LockManager> SchedulerInner<L> {
 impl<L: LockManager> Drop for SchedulerInner<L> {
     fn drop(&mut self) {
         // SAFETY: won't access background pool after dropping.
-        let background_pool = self.background_pool.clone(); // reference count ++
-        let ref_cnt = Arc::strong_count(&background_pool);
-        if ref_cnt <= 2
-            && let Ok(runtime) = Arc::try_unwrap(background_pool)
+        if let Some(pool) = self.background_pool.take()
+            && let Some(runtime) = Arc::into_inner(pool)
         {
+            // The final referee could shutdown all background tasks.
             runtime.shutdown_background();
         }
     }
@@ -485,7 +486,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let background_pool = {
             let engine_for_background = Arc::new(std::sync::Mutex::new(engine.clone()));
             let props = tikv_util::thread_group::current_properties();
-            Arc::new(
+            Some(Arc::new(
                 tokio::runtime::Builder::new_multi_thread()
                     .thread_name_fn(move || {
                         static ATOMIC_ID: AtomicUsize = AtomicUsize::new(0);
@@ -502,7 +503,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     .enable_all()
                     .build()
                     .unwrap(),
-            )
+            ))
         };
 
         let inner = Arc::new(SchedulerInner {
