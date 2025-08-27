@@ -28,7 +28,7 @@ pub struct DedicatedFileBuilderOptions {
 impl Default for DedicatedFileBuilderOptions {
     fn default() -> Self {
         Self {
-            handle_block_size: 1 * 1024 * 1024, // 1 MiB
+            handle_block_size: 16 * 1024 * 1024, // 1 MiB
             checksum_type: ChecksumType::Crc32c,
         }
     }
@@ -420,7 +420,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
         let mut meta_checksum = 0;
 
         // Write Handle Index Block
-        self.footer.handle_index_block_offset = u64::try_from(self.offset)?;
+        self.footer.handle_index_block_offset = self.offset;
         let index_data = self.handle_index_block.write_to_bytes()?;
         self.writer.write_all(&index_data)?;
         self.offset += index_data.len() as u64;
@@ -430,7 +430,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
             .append(meta_checksum, &index_data);
 
         // Write PK Filter Block
-        self.footer.pk_filter_block_offset = u64::try_from(self.offset)?;
+        self.footer.pk_filter_block_offset = self.offset;
         let pk_hashes_vec: Vec<u64> = self.pk_hashes.iter().copied().collect();
         let pk_filter = BinaryFuse8::try_from(&pk_hashes_vec)
             .map_err(|e| anyhow!("Failed to build PK filter: {}", e))?;
@@ -443,7 +443,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
             .append(meta_checksum, &filter_data);
 
         // Write Property Block
-        self.footer.prop_offset = u64::try_from(self.offset)?;
+        self.footer.prop_offset = self.offset;
         let props_data = self.props.write_to_bytes()?;
         self.writer.write_all(&props_data)?;
         self.offset += props_data.len() as u64;

@@ -467,7 +467,7 @@ mod tests {
 
         // Test reading beyond file end
         let beyond_read = handle.read_bytes(0..content.len() + 10);
-        assert!(beyond_read.is_err());
+        beyond_read.unwrap_err();
     }
 
     #[test]
@@ -476,7 +476,7 @@ mod tests {
         let directory = MmapDirectory::new(data_block, file_ranges);
 
         // Test sync_directory (should always succeed for read-only directory)
-        assert!(directory.sync_directory().is_ok());
+        directory.sync_directory().unwrap();
 
         // Test watch (should return empty handle for immutable directory)
         let watch_callback = WatchCallback::new(|| {});

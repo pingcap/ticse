@@ -485,7 +485,7 @@ impl DedicatedFile<()> {
 
     /// Load the PK filter block from the dedicated file.
     fn load_pk_filter(file: &IaFile, footer: &DedicatedFileFooter) -> Result<BinaryFuse8> {
-        let offset = footer.pk_filter_block_offset as u64;
+        let offset = footer.pk_filter_block_offset;
         let length = footer.prop_offset - footer.pk_filter_block_offset;
         let data = file.read_table_meta(offset, length as usize)?;
 
@@ -1539,7 +1539,7 @@ mod tests {
         println!("Found PK {} in handle block {}", handle_in_range, block_idx);
 
         let handle_block_accessor =
-            DedicatedFile::load_handle_block_by_idx(&dedicated_file.0.file, &footer, block_idx)?;
+            DedicatedFile::load_handle_block_by_idx(&dedicated_file.0.file, footer, block_idx)?;
 
         // Step 4: Use binary search to find the PK's index within the handle block
         let handle_idx = handle_block_accessor.get_handle_idx(&handle_in_range.to_le_bytes())?;
@@ -1558,12 +1558,7 @@ mod tests {
             pk
         );
         assert!(ve == 100, "Version mismatch: Expected {}, Got {}", 100, ve);
-        assert!(
-            dm == false,
-            "Delete mark mismatch: Expected {}, Got {}",
-            false,
-            dm
-        );
+        assert!(!dm, "Delete mark mismatch: Expected {}, Got {}", false, dm);
 
         Ok(())
     }
@@ -1676,7 +1671,7 @@ mod tests {
 
         // Step 8: Load handle block accessor
         let handle_block_accessor =
-            DedicatedFile::load_handle_block_by_idx(&dedicated_file.0.file, &footer, block_idx)?;
+            DedicatedFile::load_handle_block_by_idx(&dedicated_file.0.file, footer, block_idx)?;
 
         // Step 9: Use binary search to find the PK's index within the handle block
         let handle_idx = handle_block_accessor.get_handle_idx(handle_in_range_bytes)?;
@@ -1734,7 +1729,7 @@ mod tests {
                 // Index is valid, attempt to search in that block
                 let out_handle_block_accessor = DedicatedFile::load_handle_block_by_idx(
                     &dedicated_file.0.file,
-                    &footer,
+                    footer,
                     out_block_idx,
                 )?;
                 let out_search_result =
@@ -2184,12 +2179,12 @@ mod tests {
             // This call should not panic or cause out-of-bounds errors
             let result =
                 futures::executor::block_on(dedicated_file.has_newer_version(&pk_bytes, 50, 200));
-            assert!(!result.is_err());
+            assert!(result.is_ok());
             assert!(result.unwrap());
 
             let result =
                 futures::executor::block_on(dedicated_file.has_newer_version(&pk_bytes, 300, 200));
-            assert!(!result.is_err());
+            assert!(result.is_ok());
             assert!(!result.unwrap());
         }
         Ok(())
@@ -2254,12 +2249,12 @@ mod tests {
             // This call should not panic or cause out-of-bounds errors
             let result =
                 futures::executor::block_on(dedicated_file.has_newer_version(&pk_bytes, 50, 200));
-            assert!(!result.is_err());
+            assert!(result.is_ok());
             assert!(result.unwrap());
 
             let result =
                 futures::executor::block_on(dedicated_file.has_newer_version(&pk_bytes, 300, 200));
-            assert!(!result.is_err());
+            assert!(result.is_ok());
             assert!(!result.unwrap());
         }
         Ok(())
