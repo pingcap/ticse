@@ -336,7 +336,6 @@ pub struct SnapAccessCore {
     tag: ShardTag,
     managed_ts: u64,
     base_version: u64,
-    persisted_snap_version: SnapVersion,
     meta_seq: u64,
     write_sequence: u64,
     data: ShardData,
@@ -351,7 +350,6 @@ pub struct SnapAccessCore {
 impl SnapAccessCore {
     pub fn new(shard: &Shard) -> Self {
         let base_version = shard.get_base_version();
-        let persisted_snap_version = shard.get_persisted_snap_version();
         let meta_seq = shard.get_meta_sequence();
         let write_sequence = shard.get_write_sequence();
         let data = shard.get_data();
@@ -361,7 +359,6 @@ impl SnapAccessCore {
             write_sequence,
             meta_seq,
             base_version,
-            persisted_snap_version,
             managed_ts: 0,
             data,
             get_hint: Mutex::new(Hint::new()),
@@ -1781,10 +1778,11 @@ impl SnapAccessCore {
 
     // validate_cached_value validate the cached value for the given inner_key and
     // snap_version.
-    // By checking the mem tables and L0 tables with greater snap_version, we ensure
-    // the cached value is still valid.
-    // If there are newer values the newer values is returned.
-    // If there maybe newer values in the level1+ tables, None is returned.
+    // By checking the mem tables with greater snap_version, we ensure the cached
+    // value is still valid.
+    // If there are newer values the newer values is
+    // returned. If there maybe newer values in the level1+ tables, None is
+    // returned.
     pub(crate) fn validate_cached_value(
         &self,
         inner_key: InnerKey<'_>,
@@ -1803,7 +1801,7 @@ impl SnapAccessCore {
                 return Some(v);
             }
         }
-        if self.persisted_snap_version < snap_version {
+        if self.data.persisted_version < snap_version {
             return Some(Value::new());
         }
         None
