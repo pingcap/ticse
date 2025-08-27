@@ -339,6 +339,13 @@ pub struct Config {
 
     /// The percent of kv engine meta diff to rewrite. Default is 50.
     pub kv_engine_meta_diff_rewrite_percent: usize,
+
+    /// The maximum batch size for raft worker.
+    pub raft_worker_max_batch_size: ReadableSize,
+
+    /// The minimum duration for IO worker to write data.
+    /// This is used to avoid too frequent writes to avoid write amplification.
+    pub io_worker_min_write_duration: ReadableDuration,
 }
 
 impl Default for Config {
@@ -456,6 +463,8 @@ impl Default for Config {
             idle_worker_tick_slow: true,
             enable_kv_engine_meta_diff: true,
             kv_engine_meta_diff_rewrite_percent: 20,
+            raft_worker_max_batch_size: ReadableSize::mb(1),
+            io_worker_min_write_duration: ReadableDuration::millis(1),
         }
     }
 }

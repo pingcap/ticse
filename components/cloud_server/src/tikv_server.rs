@@ -950,6 +950,7 @@ impl TikvServer {
                 self.raw_engines.kv.clone(),
                 self.raw_engines.raft.clone(),
                 self.concurrency_manager.clone(),
+                self.pd_client.clone(),
             ) {
                 Ok(status_server) => Box::new(status_server),
                 Err(e) => {
@@ -985,6 +986,7 @@ impl TikvServer {
 
         self.to_stop.into_iter().for_each(|s| s.stop());
         self.raw_engines.raft.stop_worker(force);
+        self.raw_engines.raft.close_writer();
         self.overload_protector.stop();
         self.resource_controller.stop();
         self.background_worker.stop();

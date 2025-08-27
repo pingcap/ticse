@@ -21,8 +21,10 @@ use util::TxnFileRefExt as _;
 use super::*;
 use crate::{
     dfs::FileType,
-    table::{BoundedDataSet, DataBound, InnerKey},
-    table_id::{get_table_id_from_data_bound, merge_columnar_table_ids},
+    table::{BoundedDataSet, DataBound, InnerKey, SnapVersion},
+    table_id::{
+        get_table_id_from_data_bound, get_table_id_from_ingest_files, merge_columnar_table_ids,
+    },
     util::{TxnFileLocks, TxnFileRefPropertyHelper},
 };
 
@@ -57,7 +59,7 @@ pub struct ShardMeta {
     pub columnar_table_ids: Vec<i64>,
     pub unconverted_l0s: Vec<u64>,
     pub vector_indexes: Vec<kvenginepb::VectorIndex>,
-    pub columnar_l2_snap_version: u64,
+    pub columnar_l2_snap_version: SnapVersion,
 
     /// The following are memory-based field(s).
     ///
@@ -102,7 +104,7 @@ impl ShardMeta {
             max_ts: snap.max_ts,
             columnar_table_ids: snap.columnar_table_ids.clone(),
             unconverted_l0s: snap.unconverted_l0s.clone(),
-            columnar_l2_snap_version: snap.columnar_l2_snap_version,
+            columnar_l2_snap_version: snap.columnar_l2_snap_version.into(),
             txn_file_locks,
             ..Default::default()
         };
@@ -354,8 +356,8 @@ impl ShardMeta {
             self.apply_update_vector_index(cs.get_update_vector_index());
             return;
         }
-        if cs.get_clear_columnar() {
-            self.clear_columnar();
+        if cs.get_clear_columnar() || cs.has_clear_columnar_with_restore_version() {
+            self.clear_columnar(cs);
             return;
         }
         // NOTE: Used for shard meta persist by diff.
@@ -559,11 +561,20 @@ impl ShardMeta {
         }
         if cs.has_update_schema_meta() {
             let schema_version = cs.get_update_schema_meta().get_version();
-            if schema_version <= self.schema.file_ver() {
+            let cur_ver = self.schema.file_ver();
+            let valid = self.schema.is_valid();
+            let is_duplicated = if valid {
+                cur_ver >= schema_version
+            } else {
+                cur_ver > schema_version
+            };
+            if is_duplicated {
                 info!(
-                    "{} skip duplicated update schema meta version {}",
+                    "{} skip duplicated update schema meta version {}, cur_ver: {}, valid: {}",
                     self.tag(),
-                    schema_version
+                    schema_version,
+                    cur_ver,
+                    valid
                 );
                 return true;
             }
@@ -836,6 +847,9 @@ impl ShardMeta {
         for blob_tbl in ingest_files.get_blob_creates() {
             self.add_file(blob_tbl.id, FileMeta::from_blob_table(blob_tbl));
         }
+        if let Some(table_id) = get_table_id_from_ingest_files(ingest_files) {
+            self.columnar_table_ids.retain(|id| *id != table_id);
+        }
     }
 
     fn apply_properties(&mut self, props: &pb::Properties) {
@@ -982,8 +996,9 @@ impl ShardMeta {
 
     pub fn apply_columnar_compaction(&mut self, comp: &pb::ColumnarCompaction) {
         if comp.target_level == 2 {
-            self.columnar_l2_snap_version = comp.snap_version;
+            self.columnar_l2_snap_version = comp.snap_version.into();
         }
+
         let col_change = comp.get_columnar_change();
         for col_create in col_change.get_columnar_creates() {
             self.files.insert(
@@ -1011,6 +1026,7 @@ impl ShardMeta {
             self.columnar_table_ids.clear();
             self.unconverted_l0s.clear();
             self.vector_indexes.clear();
+            self.schema.clear(self.schema.restore_ver());
         } else {
             self.columnar_table_ids
                 .extend_from_slice(comp.get_columnar_table_ids());
@@ -1026,6 +1042,9 @@ impl ShardMeta {
             if columnar_table_ids.is_empty() {
                 self.unconverted_l0s.clear();
             }
+        }
+        if comp.get_is_manual_major_compaction() {
+            self.del_property(MANUAL_MAJOR_COMPACTION);
         }
     }
 
@@ -1071,11 +1090,21 @@ impl ShardMeta {
         }
     }
 
-    pub fn clear_columnar(&mut self) {
-        info!("{} shard_meta apply clear_columnar", self.tag());
-        self.schema.clear();
+    pub fn clear_columnar(&mut self, cs: &pb::ChangeSet) {
+        let restore_version = if cs.has_clear_columnar_with_restore_version() {
+            cs.get_clear_columnar_with_restore_version()
+                .get_restore_version()
+        } else {
+            self.schema.restore_ver()
+        };
+        info!(
+            "{} shard_meta apply clear_columnar, restore_version: {:?}",
+            self.tag(),
+            restore_version
+        );
+        self.schema.clear(restore_version);
         self.columnar_table_ids.clear();
-        self.columnar_l2_snap_version = 0;
+        self.columnar_l2_snap_version = SnapVersion::zero();
         self.unconverted_l0s.clear();
         self.vector_indexes.clear();
         self.files.retain(|_, fm| {
@@ -1116,7 +1145,7 @@ impl ShardMeta {
         snap.set_data_sequence(self.data_sequence);
         snap.set_max_ts(self.max_ts);
         snap.set_columnar_table_ids(self.columnar_table_ids.clone());
-        snap.set_columnar_l2_snap_version(self.columnar_l2_snap_version);
+        snap.set_columnar_l2_snap_version(self.columnar_l2_snap_version.into_inner());
         self.schema.to_snapshot(&mut snap);
         snap.set_unconverted_l0s(self.unconverted_l0s.clone());
         snap.set_vector_indexes(self.vector_indexes.clone().into());
@@ -1347,6 +1376,12 @@ impl ShardMeta {
                 .iter()
                 .any(|&id| id >= min_table_id && id <= max_table_id)
         });
+        // Source or target shard may has pending columnar major compaction, after merge
+        // the columnar_table_ids will not contains the table. If columnar_table_ids is
+        // empty, we should also clear the unconverted_l0s.
+        if columnar_table_ids.is_empty() {
+            self.unconverted_l0s.clear();
+        }
         self.vector_indexes
             .retain(|vec| columnar_table_ids.contains(&vec.table_id));
     }
@@ -1735,10 +1770,9 @@ impl SchemaFileMeta {
         self.schema_restore_ver = schema_restore_ver;
     }
 
-    pub fn clear(&mut self) {
+    pub fn clear(&mut self, reset_restore_version: u64) {
         self.schema_file_id = 0;
-        self.schema_file_ver = 0;
-        self.schema_restore_ver = 0;
+        self.schema_restore_ver = reset_restore_version;
     }
 
     pub fn to_snapshot(&self, snap: &mut pb::Snapshot) {

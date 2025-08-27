@@ -3,7 +3,7 @@
 use std::{
     io::Write as _,
     ops::Div,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{atomic::Ordering, Arc},
     time::Duration,
 };
@@ -169,6 +169,7 @@ fn test_random_with_tidb() {
     let running = Running::new_start();
     let async_handles = start_workloads(
         &tc,
+        pd_client.clone(),
         &keyspace_manager,
         &switches,
         &runtime,
@@ -389,6 +390,10 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.rfengine.lightweight_backup = true;
         conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(512);
         conf.rfengine.dfs_worker_memory_limit = (conf.rfengine.target_file_size * 8).into();
+        conf.rfengine.wal_secondary_dir = Path::new(&conf.rfengine.wal_sync_dir)
+            .with_file_name("wal2")
+            .to_string_lossy()
+            .to_string();
 
         conf.kvengine.compaction_tombs_count = 100;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(3));
@@ -662,6 +667,7 @@ pub(crate) async fn collect_tables(
 
 pub(crate) fn start_workloads(
     tc: &TidbCluster,
+    pd_client: Arc<dyn PdClient>,
     keyspace_manager: &KeyspaceManager,
     switches: &Switches,
     runtime: &Runtime,
@@ -705,6 +711,7 @@ pub(crate) fn start_workloads(
     if switches.columnar_switch_on {
         async_handles.push(runtime.spawn(run_columnar_workload(
             tc.clone(),
+            pd_client.clone(),
             keyspace_manager.clone(),
             COLUMNAR_WORKLOAD_KEYSPACE,
             running.clone(),
@@ -1018,12 +1025,11 @@ impl Switches {
 
         let restart_tso_svc = env_switch(RESTART_TSO_SVC_ENV_KEY);
         let async_commit_switch_on = rng.gen_bool(env_param("ASYNC_COMMIT_RATIO", 0.1));
-        // Async commit is not compatible with check backup ts by now.
-        let txn_check_backup_ts = !async_commit_switch_on && env_switch("TXN_CHECK_BACKUP_TS");
+        let txn_check_backup_ts = env_switch("TXN_CHECK_BACKUP_TS");
         let enable_kv_engine_meta_diff = env_switch(ENABLE_KV_ENGINE_META_DIFF_ENV_KEY);
         let ia_table_ratio = env_param("IA_TABLE_RATIO", 0.5);
         let enable_tiflash_write_node = env_switch(ENABLE_TIFLASH_WRITE_NODE_ENV_KEY);
-        let enable_value_cache = env_switch_opt("ENABLE_VALUE_CACHE", 0);
+        let enable_value_cache = env_switch("ENABLE_VALUE_CACHE");
         let tidb_next_gen = env_switch_opt("TIDB_NEXT_GEN", 0);
 
         Self {

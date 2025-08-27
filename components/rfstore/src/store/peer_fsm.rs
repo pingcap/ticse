@@ -19,7 +19,7 @@ use kvengine::{
     ia::ia_auto_file::report_transitions, table::schema_file::SchemaFile,
     table_id::is_table_boundary_key, CheckMergeResult, IdVer, Shard, DEL_PREFIXES_KEY,
     MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE,
-    TERM_KEY,
+    MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR, TERM_KEY,
 };
 use kvproto::{
     import_sstpb::SwitchMode,
@@ -330,14 +330,17 @@ impl<'a> PeerMsgHandler<'a> {
             }
             CasualMessage::MajorCompact {
                 major_compact,
+                columnar,
                 callback,
-            } => self.on_manual_major_compact(major_compact, callback),
+            } => self.on_manual_major_compact(major_compact, columnar, callback),
             CasualMessage::UpdateSchemaFile(schema_file) => self.on_update_schema_file(schema_file),
             CasualMessage::CheckLeader {
                 shard_ver,
                 callback,
             } => self.on_check_leader(shard_ver, callback),
-            CasualMessage::ClearColumnar => self.on_clear_columnar(),
+            CasualMessage::ClearColumnar { restore_version } => {
+                self.on_clear_columnar(restore_version)
+            }
             CasualMessage::TriggerRefreshShardStates => self.on_trigger_refresh_shard_states(),
             CasualMessage::ForceSwitchMemTable {
                 current_size,
@@ -1239,10 +1242,14 @@ impl<'a> PeerMsgHandler<'a> {
             let estimated_size = shard.get_estimated_size();
             let estimated_entries = shard.get_estimated_entries();
             let estimated_kv_size = shard.get_estimated_kv_size();
+            let estimated_columnar_size = shard.get_estimated_columnar_size();
+            let estimated_columnar_kv_size = shard.get_estimated_columnar_kv_size();
             // use 1 for empty size as 0 is for unknown size in PD.
             self.peer.peer_stat.approximate_size = cmp::max(estimated_size, 1);
             self.peer.peer_stat.approximate_keys = estimated_entries;
             self.peer.peer_stat.approximate_kv_size = estimated_kv_size;
+            self.peer.peer_stat.approximate_columnar_size = estimated_columnar_size;
+            self.peer.peer_stat.approximate_columnar_kv_size = estimated_columnar_kv_size;
 
             self.adjust_peer_stat_for_storage_class(shard.as_ref());
 
@@ -1292,7 +1299,7 @@ impl<'a> PeerMsgHandler<'a> {
             raftstore::coprocessor::metrics::REGION_KEYS_HISTOGRAM
                 .observe(estimated_entries as f64);
             if estimated_size >= region_max_size || estimated_entries >= region_max_entries {
-                if let Some(k) = shard.get_suggest_split_key() {
+                if let Some(k) = shard.get_suggest_split_key(self.ctx.cfg.region_bucket_size.0) {
                     info!(
                         "region {} split, estimated size {}, estimated entries {}, max_size {}",
                         self.peer.tag(),
@@ -1558,7 +1565,7 @@ impl<'a> PeerMsgHandler<'a> {
         self.propose_raft_command(cmd, callback, None);
     }
 
-    fn on_manual_major_compact(&mut self, major_compact: bool, callback: Callback) {
+    fn on_manual_major_compact(&mut self, major_compact: bool, columnar: bool, callback: Callback) {
         if !self.peer.is_leader() {
             callback.invoke_with_response(RaftCmdResponse::default());
             return;
@@ -1568,7 +1575,11 @@ impl<'a> PeerMsgHandler<'a> {
         let mut cs = kvengine::new_change_set(id_ver.id(), id_ver.ver());
         cs.set_property_key(MANUAL_MAJOR_COMPACTION.to_string());
         if major_compact {
-            cs.set_property_value(MANUAL_MAJOR_COMPACTION_ENABLE.to_vec());
+            if columnar {
+                cs.set_property_value(MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR.to_vec());
+            } else {
+                cs.set_property_value(MANUAL_MAJOR_COMPACTION_ENABLE.to_vec());
+            }
         } else {
             cs.set_property_value(MANUAL_MAJOR_COMPACTION_DISABLE.to_vec());
         }
@@ -1616,8 +1627,29 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
-        if shard_meta.schema.file_ver() >= schema_file.get_version() {
-            info!("{} skip stale schema file", tag);
+        update_schema_meta.set_restore_version(schema_file.get_restore_version());
+        info!(
+            "{} on_update_schema_file {:?}, file_ver: {}",
+            tag,
+            shard_meta.schema,
+            schema_file.get_version()
+        );
+        let cur_ver = shard_meta.schema.file_ver();
+        let new_ver = schema_file.get_version();
+        let valid = shard_meta.schema.is_valid();
+        // If the schema file is valid, we should skip if the new_ver is not newer.
+        // In `clear_columnar` case, the schema file is invalid and we need to update
+        // the schema file with the same version.
+        let should_skip = if valid {
+            cur_ver >= new_ver
+        } else {
+            cur_ver > new_ver
+        };
+        if should_skip {
+            info!(
+                "{} skip stale schema file (cur_ver={}, new_ver={}, valid={})",
+                tag, cur_ver, new_ver, valid
+            );
             return;
         }
         if !overlap {
@@ -1642,10 +1674,8 @@ impl<'a> PeerMsgHandler<'a> {
             }
         }
         info!(
-            "{} propose update schema file {}",
-            tag,
-            update_schema_meta.get_file_id();
-            "schema_version" => update_schema_meta.get_version(),
+            "{} propose update schema file {:?}",
+            tag, update_schema_meta
         );
         self.propose_change_set(change_set, Callback::None);
     }
@@ -1720,7 +1750,7 @@ impl<'a> PeerMsgHandler<'a> {
         callback.invoke_with_response(resp);
     }
 
-    fn on_clear_columnar(&mut self) {
+    fn on_clear_columnar(&mut self, restore_version: Option<u64>) {
         if !self.peer.is_leader() {
             return;
         }
@@ -1729,7 +1759,12 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         let mut change_set = kvengine::new_change_set(shard_meta.id, shard_meta.ver);
-        change_set.set_clear_columnar(true);
+        let clear_columnar = change_set.mut_clear_columnar_with_restore_version();
+        if let Some(restore_version) = restore_version {
+            clear_columnar.set_restore_version(restore_version);
+        } else {
+            clear_columnar.set_restore_version(shard_meta.schema.restore_ver());
+        }
         info!("{} propose clear_columnar", self.peer.tag());
         self.propose_change_set(change_set, Callback::None);
     }

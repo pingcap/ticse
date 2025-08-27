@@ -1,11 +1,13 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 #![feature(lazy_cell)]
+#![feature(path_file_prefix)]
 
 #[macro_use]
 extern crate serde_derive;
 
 mod archive;
 mod backup;
+mod check_columnar;
 mod check_table;
 mod common;
 mod dfsgc;
@@ -15,6 +17,7 @@ mod recovery;
 mod region;
 mod resolve_lock;
 mod restore;
+mod schema_file;
 mod sst;
 mod stats;
 mod test;
@@ -33,6 +36,7 @@ use slog::Drain;
 use crate::{
     archive::{execute_archive, execute_show_archive, ArchiveArgs, ShowArchiveArgs},
     backup::{execute_backup, execute_show_backup, BackupArgs, ShowBackupArgs},
+    check_columnar::{execute_check_columnar, CheckColumnarArgs},
     check_table::{execute_check_table, CheckTableArgs},
     dfsgc::{execute_dfsgc, DfsGcArgs},
     http::HttpArgs,
@@ -40,6 +44,7 @@ use crate::{
     recovery::{execute_recovery, RecoveryArgs},
     resolve_lock::{execute_resolve_lock, ResolveLockArgs},
     restore::{execute_restore_command, RestoreCommand},
+    schema_file::{execute_show_schema, ShowSchemaArgs},
     sst::{execute_scan_bad_table, execute_show_sst, ScanBadTableFileArgs, ShowSstArgs},
     stats::{execute_stats, StatsArgs},
     test::{execute_test, TestArgs},
@@ -94,6 +99,9 @@ fn main() {
         Region(region_cmd) => {
             execute_region_command(region_cmd);
         }
+        CheckColumnar(args) => {
+            execute_check_columnar(args);
+        }
     }
 }
 
@@ -121,8 +129,14 @@ fn init_logger() {
 }
 
 fn init_logger_impl<W: 'static + io::Write + Send>(writer: W, level: slog::Level) {
-    let decorator = slog_term::PlainDecorator::new(writer);
-    let drain = slog_term::CompactFormat::new(decorator).build();
+    let drain: Box<dyn slog::Drain<Ok = (), Err = std::io::Error> + Send> =
+        if atty::is(atty::Stream::Stdout) {
+            let dec = slog_term::TermDecorator::new().build();
+            Box::new(slog_term::CompactFormat::new(dec).build())
+        } else {
+            let dec = slog_term::PlainDecorator::new(writer);
+            Box::new(slog_term::CompactFormat::new(dec).build())
+        };
     let drain = std::sync::Mutex::new(drain).filter_level(level).fuse();
     let logger = slog::Logger::root(drain, slog::o!());
     slog_global::set_global(logger);
@@ -159,6 +173,8 @@ pub enum Commands {
     ResolveLock(ResolveLockArgs),
     /// CheckTable check data consistency on each table.
     CheckTable(CheckTableArgs),
+    /// CheckColumnar check columnar data consistency.
+    CheckColumnar(CheckColumnarArgs),
     /// Mvcc gets the mvcc information of given keys.
     Mvcc(MvccArgs),
     /// Show some information.
@@ -189,6 +205,7 @@ enum ShowCommands {
     Archive(ShowArchiveArgs),
     TxnChunk(ShowTxnChunkArgs),
     TxnLog(ShowTxnLogArgs),
+    Schema(ShowSchemaArgs),
 }
 
 fn execute_show(args: ShowArgs) {
@@ -212,5 +229,8 @@ fn execute_show(args: ShowArgs) {
             execute_show_txn_chunk(args);
         }
         ShowCommands::TxnLog(args) => execute_show_txn_log(args),
+        ShowCommands::Schema(args) => {
+            execute_show_schema(args);
+        }
     }
 }
