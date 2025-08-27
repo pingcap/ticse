@@ -285,13 +285,15 @@ fn start_server(
     );
 
     let replication_scheduler = if config.replication_worker.enabled {
-        ReplicationWorker::new(
-            pd.clone(),
-            s3fs.clone(),
-            config.data_dir.clone(),
-            config.security.clone(),
-            config.replication_worker.clone(),
-        )
+        tikv_util::init_task_local_sync(|| {
+            ReplicationWorker::new(
+                pd.clone(),
+                s3fs.clone(),
+                config.data_dir.clone(),
+                config.security.clone(),
+                config.replication_worker.clone(),
+            )
+        })
         .map(|mut replication_worker| {
             let scheduler = replication_worker.scheduler();
             thread::spawn(move || tikv_util::init_task_local_sync(|| replication_worker.run()));
