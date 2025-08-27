@@ -136,7 +136,7 @@ impl Default for BlobTableBuildOptions {
             min_blob_size: 4096,
             max_blob_table_size: 64 * 1024 * 1024,
             target_blob_table_size: 2 * 1024 * 1024,
-            segment_size: 1024 * 1024,
+            segment_size: 10 * 1024,
         }
     }
 }
