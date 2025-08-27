@@ -25,8 +25,10 @@ use crate::{
 };
 
 mod builder;
+mod mmap_directory;
 
 pub use builder::*;
+pub use mmap_directory::*;
 
 /// Magic number for FTS DedicatedFile format
 pub const FTS_DEDICATED_FILE_MAGIC: u32 = 0xFE75F11F;
@@ -112,7 +114,7 @@ impl DedicatedFileFooter {
     }
 
     /// Unmarshal footer from bytes
-    pub fn unmarshal(mut data: &[u8]) -> Result<Self> {
+    pub(crate) fn unmarshal(mut data: &[u8]) -> Result<Self> {
         if data.len() != FTS_DEDICATED_FILE_FOOTER_SIZE {
             bail!(
                 "Invalid footer size, expected {:#x}, got {:#x}",
@@ -425,7 +427,8 @@ impl DedicatedFile<()> {
     }
 
     // used for testing
-    fn load_handle_block_by_idx(
+    #[cfg(test)]
+    pub(crate) fn load_handle_block_by_idx(
         file: &IaFile,
         footer: &DedicatedFileFooter,
         idx: usize,
@@ -534,7 +537,7 @@ impl<Info> DedicatedFile<Info> {
     }
 
     /// Get or load Handle index block.
-    pub fn get_handle_index_block(&self) -> Result<Arc<ftspb::DedicatedFileHandleIndexBlock>> {
+    fn get_handle_index_block(&self) -> Result<Arc<ftspb::DedicatedFileHandleIndexBlock>> {
         // ... TtlCache get-or-create implementation ...
         self.0
             .handle_index_block
@@ -542,7 +545,7 @@ impl<Info> DedicatedFile<Info> {
     }
 
     /// Get or load primary key filter.
-    pub fn get_pk_filter(&self) -> Result<Arc<BinaryFuse8>> {
+    pub(crate) fn get_pk_filter(&self) -> Result<Arc<BinaryFuse8>> {
         // ... TtlCache get-or-create implementation ...
         self.0
             .pk_filter
@@ -790,7 +793,7 @@ impl<Info> DedicatedFile<Info> {
             ),
         ];
 
-        let directory = clara_fts::MmapDirectory::new(data_block_bytes, file_ranges);
+        let directory = MmapDirectory::new(data_block_bytes, file_ranges);
 
         // Step 3: Initialize the Tantivy Index.
         let mut index = Index::open(directory)?;
@@ -834,7 +837,7 @@ impl<Info> DedicatedFile<Info> {
 
         // 2. Find Handle Block that might contain this PK in Handle index block
         let handle_index = self.get_handle_index_block()?;
-        let block_idx = match self.find_handle_block_index(&handle_index, pk) {
+        let block_idx = match self.find_handle_block_index(pk)? {
             Some(idx) => idx,
             None => return Ok(false),
         };
@@ -885,12 +888,9 @@ impl<Info> DedicatedFile<Info> {
     }
 
     /// Find the index of Handle Block that might contain the given primary key.
-    fn find_handle_block_index(
-        &self,
-        index_block: &ftspb::DedicatedFileHandleIndexBlock,
-        pk: &[u8],
-    ) -> Option<usize> {
+    pub(crate) fn find_handle_block_index(&self, pk: &[u8]) -> Result<Option<usize>> {
         // Binary search
+        let index_block = self.get_handle_index_block()?;
         let n = index_block.handle_block_start_key.len();
 
         // For integer PK, we need to compare numeric values, not byte order
@@ -917,19 +917,20 @@ impl<Info> DedicatedFile<Info> {
         };
 
         if pos == 0 {
-            return None;
+            return Ok(None);
         }
-        Some(pos - 1)
+        Ok(Some(pos - 1))
     }
 }
 
 /// A zero-copy accessor for reading Handle Block.
-struct HandleBlockAccessor {
+pub(crate) struct HandleBlockAccessor {
     data: Bytes,
     is_pk_int: bool,
     n_pk: u32,
     // Following fields are slices of data, do not own the data
     versions: &'static [u64],
+    #[allow(unused)]
     delete_marks: &'static [u8],
     pk_common_offsets: &'static [u64],
     pk_data: Bytes,
@@ -1116,7 +1117,7 @@ impl HandleBlockAccessor {
         Ok(())
     }
 
-    fn pk_at(&self, i: usize) -> Result<Bytes> {
+    pub(crate) fn pk_at(&self, i: usize) -> Result<Bytes> {
         if i >= self.n_pk as usize {
             bail!("PK index {} out of bounds, n_pk={}", i, self.n_pk);
         }
@@ -1144,14 +1145,15 @@ impl HandleBlockAccessor {
         }
     }
 
-    fn version_at(&self, i: usize) -> Result<u64> {
+    pub(crate) fn version_at(&self, i: usize) -> Result<u64> {
         if i >= self.n_pk as usize {
             bail!("Version index {} out of bounds, n_pk={}", i, self.n_pk);
         }
         Ok(self.versions[i])
     }
 
-    fn delete_mark_at(&self, i: usize) -> Result<bool> {
+    #[allow(unused)]
+    pub(crate) fn delete_mark_at(&self, i: usize) -> Result<bool> {
         if i >= self.n_pk as usize {
             bail!("Delete mark index {} out of bounds, n_pk={}", i, self.n_pk);
         }
@@ -1228,7 +1230,8 @@ impl HandleBlockAccessor {
 
     // Get the position of handle in this handle block using binary search
     // used for testing
-    pub fn get_handle_idx(&self, handle: &[u8]) -> Result<usize> {
+    #[cfg(test)]
+    pub(crate) fn get_handle_idx(&self, handle: &[u8]) -> Result<usize> {
         if self.n_pk == 0 {
             bail!("Handle block is empty");
         }
@@ -1542,8 +1545,7 @@ mod tests {
 
         // Step 1: Use binary search to find the handle block containing handle_in_range
         let handle_in_range_bytes = handle_in_range.to_le_bytes();
-        let block_idx =
-            dedicated_file.find_handle_block_index(&handle_block_index, &handle_in_range_bytes);
+        let block_idx = dedicated_file.find_handle_block_index(&handle_in_range_bytes)?;
 
         assert!(
             block_idx.is_some(),
@@ -1669,8 +1671,7 @@ mod tests {
 
         // Step 6: Use binary search to find the handle block containing handle_in_range
         let handle_in_range_bytes = handle_in_range.as_bytes();
-        let block_idx =
-            dedicated_file.find_handle_block_index(&handle_block_index, handle_in_range_bytes);
+        let block_idx = dedicated_file.find_handle_block_index(handle_in_range_bytes)?;
 
         assert!(
             block_idx.is_some(),
@@ -1730,8 +1731,7 @@ mod tests {
         println!("Verifying non-existing PK {}", handle_out_range);
 
         // Attempt to find a non-existing PK, should return error or None
-        let out_block_idx = dedicated_file
-            .find_handle_block_index(&handle_block_index, handle_out_range.as_bytes());
+        let out_block_idx = dedicated_file.find_handle_block_index(handle_out_range.as_bytes())?;
         if out_block_idx.is_none() {
             println!(
                 "✓ PK {} has no corresponding handle block found (as expected)",
@@ -2191,7 +2191,7 @@ mod tests {
         let handle_index = dedicated_file.get_handle_index_block()?;
 
         for pk_bytes in test_cases {
-            let Some(idx) = dedicated_file.find_handle_block_index(&handle_index, &pk_bytes) else {
+            let Some(idx) = dedicated_file.find_handle_block_index(&pk_bytes)? else {
                 bail!("Should find handle block containing PK {:?}", pk_bytes);
             };
             assert_eq!(idx, handle_index.handle_block_start_key.len() - 1);
@@ -2261,7 +2261,7 @@ mod tests {
         let handle_index = dedicated_file.get_handle_index_block()?;
 
         for pk_bytes in test_cases {
-            let Some(idx) = dedicated_file.find_handle_block_index(&handle_index, &pk_bytes) else {
+            let Some(idx) = dedicated_file.find_handle_block_index(&pk_bytes)? else {
                 bail!("Should find handle block containing PK {:?}", pk_bytes);
             };
             assert_eq!(idx, handle_index.handle_block_start_key.len() - 1);
