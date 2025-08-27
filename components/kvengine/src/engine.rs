@@ -310,7 +310,7 @@ impl Engine {
             let engine = self.clone();
             let result_tx = result_tx.clone();
             let cs = meta.to_change_set();
-            let prepare_type = FilePrepareType::from_shard_meta(&meta);
+            let prepare_type = FilePrepareType::from_shard_meta(meta);
             let task = move || -> Result<()> {
                 tikv_util::set_current_region(cs.shard_id);
                 engine.prepare_change_set(cs, false, prepare_type, None, None, None)?;
@@ -328,7 +328,7 @@ impl Engine {
         };
 
         let mut parents = collections::HashSet::default();
-        for (_, meta) in metas {
+        for meta in metas.values() {
             if let Some(parent) = &meta.parent {
                 let id_ver = IdVer::new(parent.id, parent.ver);
                 if !parents.contains(&id_ver) {
