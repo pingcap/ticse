@@ -189,7 +189,16 @@ pub enum CdcMsg {
         region_version: u64,
         admin: AdminRequest,
     },
-    Deregister(ConnId),
+    DeregisterConn(ConnId),
+    DeregisterRequest {
+        conn_id: ConnId,
+        request_id: u64,
+    },
+    DeregisterRegion {
+        conn_id: ConnId,
+        request_id: u64,
+        region_id: u64,
+    },
     RemoveTask {
         keyspace_id: u32,
         change_feed_id: String,
@@ -264,14 +273,8 @@ impl ReplicationService {
         let scheduler = self.scheduler.clone();
         let recv_req = stream.try_for_each(move |request| {
             info!("got event feed request {:?}", request);
-            let ret = scheduler
-                .send(CdcMsg::Register { request, conn_id })
-                .map_err(|e| {
-                    grpcio::Error::RpcFailure(RpcStatus::with_message(
-                        RpcStatusCode::INVALID_ARGUMENT,
-                        format!("{:?}", e),
-                    ))
-                });
+            let ret = Self::handle_request(&scheduler, request, conn_id)
+                .map_err(|rpc_status| grpcio::Error::RpcFailure(rpc_status));
             future::ready(ret)
         });
 
@@ -280,7 +283,7 @@ impl ReplicationService {
         ctx.spawn(async move {
             let res = recv_req.await;
             // Unregister this downstream only.
-            if let Err(e) = scheduler.send(CdcMsg::Deregister(conn_id)) {
+            if let Err(e) = scheduler.send(CdcMsg::DeregisterConn(conn_id)) {
                 error!("cdc deregister failed"; "error" => ?e, "conn_id" => ?conn_id);
             }
             match res {
@@ -299,7 +302,7 @@ impl ReplicationService {
         ctx.spawn(async move {
             let res = event_drain.forward(&mut sink).await;
             // Unregister this downstream only.
-            if let Err(e) = scheduler.send(CdcMsg::Deregister(conn_id)) {
+            if let Err(e) = scheduler.send(CdcMsg::DeregisterConn(conn_id)) {
                 error!("cdc deregister failed"; "error" => ?e, "conn_id" => ?conn_id);
             }
             match res {
@@ -314,6 +317,47 @@ impl ReplicationService {
         });
         info!("cdc event feed started"; "conn_id" => ?conn_id);
     }
+
+    fn handle_request(
+        scheduler: &tikv_util::mpsc::Sender<CdcMsg>,
+        request: ChangeDataRequest,
+        conn_id: ConnId,
+    ) -> std::result::Result<(), RpcStatus> {
+        match request.request {
+            None | Some(cdcpb::ChangeDataRequest_oneof_request::Register(_)) => scheduler
+                .send(CdcMsg::Register { request, conn_id })
+                .map_err(|e| {
+                    RpcStatus::with_message(
+                        RpcStatusCode::RESOURCE_EXHAUSTED,
+                        format!("replication worker is busy: {:?}", e),
+                    )
+                }),
+            Some(cdcpb::ChangeDataRequest_oneof_request::Deregister(_)) => {
+                let msg = if request.region_id == 0 {
+                    CdcMsg::DeregisterRequest {
+                        conn_id,
+                        request_id: request.request_id,
+                    }
+                } else {
+                    CdcMsg::DeregisterRegion {
+                        conn_id,
+                        request_id: request.request_id,
+                        region_id: request.region_id,
+                    }
+                };
+                scheduler.send(msg).map_err(|e| {
+                    RpcStatus::with_message(
+                        RpcStatusCode::RESOURCE_EXHAUSTED,
+                        format!("replication worker is busy: {:?}", e),
+                    )
+                })
+            }
+            _ => Err(RpcStatus::with_message(
+                RpcStatusCode::INVALID_ARGUMENT,
+                format!("request not supported: {:?}", request),
+            )),
+        }
+    }
 }
 
 impl ChangeData for ReplicationService {
@@ -321,7 +365,7 @@ impl ChangeData for ReplicationService {
         &mut self,
         ctx: RpcContext<'_>,
         stream: RequestStream<ChangeDataRequest>,
-        mut sink: DuplexSink<ChangeDataEvent>,
+        sink: DuplexSink<ChangeDataEvent>,
     ) {
         self.handle_event_feed(ctx, stream, sink, false);
     }
@@ -330,7 +374,7 @@ impl ChangeData for ReplicationService {
         &mut self,
         ctx: RpcContext<'_>,
         stream: RequestStream<ChangeDataRequest>,
-        mut sink: DuplexSink<ChangeDataEvent>,
+        sink: DuplexSink<ChangeDataEvent>,
     ) {
         self.handle_event_feed(ctx, stream, sink, true);
     }

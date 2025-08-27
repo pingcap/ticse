@@ -170,7 +170,7 @@ fn test_random_replication() {
     // restart the rep-pd and wait for the rep-pd region has leader.
     info!("restart rep-pd");
     local_provider.restart_local_pd().unwrap();
-    let rep_pd_cli = new_rep_pd_clent(local_provider.pd_client_url());
+    let rep_pd_cli = new_rep_pd_client(local_provider.pd_client_url());
     must_wait(
         || {
             let region = rep_pd_cli.get_region_info(&[]).unwrap();
@@ -317,8 +317,7 @@ fn test_random_replication() {
     stdout.lock().flush().unwrap();
 }
 
-#[allow(dead_code)]
-fn new_rep_pd_clent(pd_url: String) -> Arc<dyn PdClient> {
+fn new_rep_pd_client(pd_url: String) -> Arc<dyn PdClient> {
     let sec_mgr = Arc::new(SecurityManager::default());
     Arc::new(RpcClient::new(&pd_client::Config::new(vec![pd_url]), None, sec_mgr).unwrap())
 }

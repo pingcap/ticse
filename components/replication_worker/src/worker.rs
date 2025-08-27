@@ -97,6 +97,8 @@ pub struct ReplicationWorker {
     conn_regions: HashMap<ConnId, HashSet<u64 /* region_id */>>,
     region_to_keyspace: HashMap<u64 /* region_id */, u32 /* keyspace_id */>,
 
+    resolved_regions: HashMap<(TimeStamp, ConnId, u64 /* request_id */), Vec<u64 /* region_id */>>,
+
     last_update_time: TimeStamp,
     stop: bool,
 }
@@ -207,6 +209,7 @@ impl ReplicationWorker {
             region_delegates: Default::default(),
             conn_regions: Default::default(),
             region_to_keyspace: Default::default(),
+            resolved_regions: Default::default(),
             last_update_time: backup_ts,
             stop: false,
         };
@@ -334,8 +337,21 @@ impl ReplicationWorker {
                 let res = self.handle_scan_locks_result(region_id, locks);
                 self.handle_result(res, "scan_locks_result");
             }
-            CdcMsg::Deregister(conn_id) => {
-                self.handle_deregister(conn_id);
+            CdcMsg::DeregisterConn(conn_id) => {
+                self.handle_deregister_conn(conn_id);
+            }
+            CdcMsg::DeregisterRequest {
+                conn_id,
+                request_id,
+            } => {
+                self.handle_deregister_request(conn_id, request_id);
+            }
+            CdcMsg::DeregisterRegion {
+                conn_id,
+                request_id,
+                region_id,
+            } => {
+                self.handle_deregister_region(conn_id, request_id, region_id);
             }
             CdcMsg::Applied {
                 region_id,
@@ -575,7 +591,8 @@ impl ReplicationWorker {
         self.send_error_event(conn_id, request, error);
     }
 
-    fn handle_deregister(&mut self, conn_id: ConnId) {
+    fn handle_deregister_conn(&mut self, conn_id: ConnId) {
+        info!("deregister conn"; "conn" => ?conn_id);
         self.conns.remove(&conn_id);
         if let Some(conn_regions) = self.conn_regions.remove(&conn_id) {
             for region_id in conn_regions {
@@ -584,6 +601,41 @@ impl ReplicationWorker {
                     if delegate.requests.is_empty() {
                         self.remove_region(region_id);
                     }
+                }
+            }
+        }
+    }
+
+    fn handle_deregister_request(&mut self, conn_id: ConnId, request_id: u64) {
+        info!("deregister request"; "conn" => ?conn_id, "request" => request_id);
+        let mut remove_regions = vec![];
+        if let Some(conn_regions) = self.conn_regions.get_mut(&conn_id) {
+            for &region_id in conn_regions.iter() {
+                if let Some(delegate) = self.region_delegates.get_mut(&region_id) {
+                    delegate.requests.remove(&request_id);
+                    if delegate.requests.is_empty() {
+                        // To work around mutable borrow limitation.
+                        remove_regions.push(region_id);
+                    }
+                }
+            }
+        }
+        for region_id in remove_regions {
+            self.remove_region(region_id);
+        }
+    }
+
+    fn handle_deregister_region(&mut self, conn_id: ConnId, request_id: u64, region_id: u64) {
+        info!("deregister request"; "conn" => ?conn_id, "request" => request_id, "region" => region_id);
+        if let Some(delegate) = self.region_delegates.get_mut(&region_id) {
+            if delegate
+                .requests
+                .get(&request_id)
+                .is_some_and(|v| v.conn_id == conn_id)
+            {
+                delegate.requests.remove(&request_id);
+                if delegate.requests.is_empty() {
+                    self.remove_region(region_id);
                 }
             }
         }
@@ -610,6 +662,7 @@ impl ReplicationWorker {
 
     fn send_resolved_ts(&mut self) -> Result<()> {
         info!("send_resolved_ts"; "last_update_time" => self.last_update_time);
+        self.resolved_regions.clear();
         for (&region_id, delegate) in &mut self.region_delegates {
             let Some(ts) = delegate
                 .resolver
@@ -621,19 +674,43 @@ impl ReplicationWorker {
             info!("{} resolved ts: {}", region_id, ts);
             for (&request_id, req_info) in delegate.requests.iter_mut() {
                 if req_info.resolved_ts != ts && req_info.initialized {
-                    let mut resolved_ts = ResolvedTs::default();
-                    resolved_ts.set_regions(vec![region_id]);
-                    resolved_ts.set_request_id(request_id);
-                    resolved_ts.set_ts(ts.into_inner());
-                    info!("{} send resolved_ts {}", region_id, ts; "request" => request_id);
-                    let conn = self.conns.get(&req_info.conn_id).unwrap();
-                    conn.get_sink()
-                        .unbounded_send(CdcEvent::ResolvedTs(resolved_ts), false)
-                        .map_err(|e| cdc::Error::from(e))?;
+                    debug_assert!(req_info.resolved_ts < ts);
+                    self.resolved_regions
+                        .entry((ts, req_info.conn_id, request_id))
+                        .or_default()
+                        .push(region_id);
+                }
+            }
+        }
+
+        // TODO: Send small ts with small batch first.
+        // Ref: https://github.com/tikv/tikv/blob/release-7.5/components/cdc/src/endpoint.rs, on_min_ts.
+        for ((ts, conn_id, request_id), regions) in self.resolved_regions.drain() {
+            let Some(conn) = self.conns.get(&conn_id) else {
+                warn!("send_resolved_ts: conn not found"; "conn_id" => ?conn_id);
+                continue;
+            };
+
+            let mut resolved_ts = ResolvedTs::default();
+            resolved_ts.set_regions(regions.clone());
+            resolved_ts.set_request_id(request_id);
+            resolved_ts.set_ts(ts.into_inner());
+            info!("send resolved_ts {:?}", resolved_ts; "conn" => ?conn_id);
+            conn.get_sink()
+                .unbounded_send(CdcEvent::ResolvedTs(resolved_ts), false)
+                .map_err(|e| cdc::Error::from(e))?;
+
+            for region_id in regions {
+                if let Some(req_info) = self
+                    .region_delegates
+                    .get_mut(&region_id)
+                    .and_then(|delegate| delegate.requests.get_mut(&request_id))
+                {
                     req_info.resolved_ts = ts;
                 }
             }
         }
+
         Ok(())
     }
 
