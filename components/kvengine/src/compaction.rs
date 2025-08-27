@@ -2166,8 +2166,7 @@ impl Engine {
                 }
             }
         }
-        req.input_size = total_size;
-        req.compaction_tp = CompactionType::VectorIndex(VectorIndexUpdate {
+        let vector_index_update = VectorIndexUpdate {
             table_id,
             index_id,
             col_id,
@@ -2176,7 +2175,20 @@ impl Engine {
             col_file_ids,
             remove_file_ids,
             vector_index_build_opts: self.opts.vector_index_build_options,
-        });
+        };
+        if vector_index_removed {
+            info!(
+                "{} trigger vector index removed in local, table_id: {}, index_id: {}, col_id: {}",
+                tag, table_id, index_id, col_id
+            );
+            let mut cs = pb::ChangeSet::default();
+            cs.set_shard_id(shard.id);
+            cs.set_shard_ver(shard.ver);
+            cs.set_update_vector_index(vector_index_update.to_pb_without_added());
+            return Some(Ok(cs));
+        }
+        req.compaction_tp = CompactionType::VectorIndex(vector_index_update);
+        req.input_size = total_size;
         info!("{} trigger vector index update", tag; "total_size" => total_size);
         Some(self.comp_client.compact(req).await)
     }
@@ -5050,7 +5062,6 @@ async fn update_vector_index(
     update_vec_idx: &VectorIndexUpdate,
     id_allocator: &mut LocalIdAllocator,
 ) -> Result<pb::UpdateVectorIndex> {
-    let tag = ctx.req.get_tag();
     let fs = &ctx.dfs;
     let schema_file_data = load_table_files(
         &[update_vec_idx.schema_file_id],
@@ -5064,15 +5075,7 @@ async fn update_vector_index(
     .unwrap();
     let schema_file = SchemaFile::open(schema_file_data)?;
     let full_schema = schema_file.get_table(update_vec_idx.table_id).unwrap();
-    let remove_vector_index = update_vec_idx.col_file_ids.is_empty();
     let mut ret = update_vec_idx.to_pb_without_added();
-    if remove_vector_index {
-        info!(
-            "{}: remove vector index, table_id: {}, index_id: {}, col_id: {}",
-            tag, update_vec_idx.table_id, update_vec_idx.index_id, update_vec_idx.col_id
-        );
-        return Ok(ret);
-    }
     let vec_idx_def = full_schema
         .vector_indexes
         .iter()
