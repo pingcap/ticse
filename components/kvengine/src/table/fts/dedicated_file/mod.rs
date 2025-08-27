@@ -578,20 +578,34 @@ impl<Info> DedicatedFile<Info> {
     /// * `Ok((results, documents))` - Search results and corresponding document
     ///   contents.
     /// * `Err(error)` - An error during the search process.
-    pub fn search(
+    pub async fn search(
         &self,
         fts_query: &FtsQueryInfo,
     ) -> Result<(Vec<clara_fts::ScoredResult>, Vec<Vec<u8>>)> {
-        println!(
-            "🔍 Starting FTS search for query: '{}'",
-            fts_query.get_query_text()
-        );
-
         // Step 1: Try to get IndexReader from cache.
-        let index_reader = self
-            .0
-            .tantivy_index_cache
-            .get(|| self.create_index_reader())?;
+        // We need to handle the async create_index_reader call properly
+        let index_reader = {
+            // First try to get from cache without creating
+            let cache_result = self.0.tantivy_index_cache.get(|| {
+                // This will only be called if cache is empty
+                // We'll return a dummy error here and handle creation outside
+                Err(anyhow::anyhow!("Cache miss - need to create reader"))
+            });
+
+            match cache_result {
+                Ok(reader) => reader,
+                Err(_) => {
+                    // Cache miss - create the reader asynchronously
+                    let reader = self.create_index_reader().await?;
+
+                    // Try to insert into cache using the get method with a closure that returns the
+                    // reader
+                    self.0
+                        .tantivy_index_cache
+                        .get(|| -> Result<_, anyhow::Error> { Ok(reader) })?
+                }
+            }
+        };
 
         // Step 2: Execute the query using the IndexReader.
         let mut results = Vec::new();
@@ -602,8 +616,6 @@ impl<Info> DedicatedFile<Info> {
                 let mut doc_ids = Vec::new();
                 index_reader.search_no_score(fts_query.get_query_text(), &filter, &mut doc_ids)?;
 
-                println!("📊 No-score search found {} documents", doc_ids.len());
-
                 // Convert to ScoredResult format (with a score of 0).
                 for doc_id in doc_ids {
                     results.push(clara_fts::ScoredResult { doc_id, score: 0.0 });
@@ -611,11 +623,6 @@ impl<Info> DedicatedFile<Info> {
             }
             tipb::FtsQueryType::FtsQueryTypeWithScore => {
                 index_reader.search_scored(fts_query.get_query_text(), &filter, &mut results)?;
-
-                println!("📊 Scored search found {} documents", results.len());
-                for result in &results {
-                    println!("   Doc {}: score = {}", result.doc_id, result.score);
-                }
             }
             _ => {
                 bail!(
@@ -633,17 +640,12 @@ impl<Info> DedicatedFile<Info> {
                 Ok(()) => {
                     documents.push(doc_content.into_bytes());
                 }
-                Err(e) => {
-                    println!("⚠️  Error reading document {}: {}", result.doc_id, e);
+                Err(_) => {
                     documents.push(Vec::new()); // Return empty content on error.
                 }
             }
         }
 
-        println!(
-            "✅ FTS search completed successfully! Found {} results",
-            results.len()
-        );
         Ok((results, documents))
     }
 
@@ -654,9 +656,7 @@ impl<Info> DedicatedFile<Info> {
     /// 2. Create the custom MmapDirectory.
     /// 3. Initialize the Tantivy Index.
     /// 4. Create a clara_fts::IndexReader.
-    fn create_index_reader(&self) -> Result<ClaraIndexReader> {
-        println!("🔧 Creating new IndexReader (cache miss)");
-
+    async fn create_index_reader(&self) -> Result<ClaraIndexReader> {
         // Step 1: Mmap the entire Data Block.
         let footer = &self.0.footer;
         let props = &self.0.props;
@@ -675,12 +675,6 @@ impl<Info> DedicatedFile<Info> {
         .min()
         .copied()
         .unwrap_or(data_block_start);
-        let data_block_size = data_block_end - data_block_start;
-
-        println!(
-            "📍 Data Block: offset={}, size={}",
-            data_block_start, data_block_size
-        );
 
         // Use chunked reading to avoid cross-segment read issues.
         let mut data_block_bytes = Vec::new();
@@ -713,7 +707,7 @@ impl<Info> DedicatedFile<Info> {
         let total_size: usize = file_reads.iter().map(|(_, size, _)| *size).sum();
         data_block_bytes.reserve(total_size);
 
-        // Read data file by file, maintaining their relative positions in the data
+        // mmap data file by file, maintaining their relative positions in the data
         // block.
         let mut _current_pos = 0;
         let mut last_end = data_block_start;
@@ -726,27 +720,22 @@ impl<Info> DedicatedFile<Info> {
                 _current_pos += gap_size;
             }
 
-            // Read the file data.
-
-            let chunk = self.0.file.read(file_offset, file_size)?;
+            // mmap the file data.
+            let (chunk, _guard) = self.0.file.mmap_range(file_offset, file_size).await?;
             data_block_bytes.extend_from_slice(&chunk);
             _current_pos += file_size;
             last_end = file_offset + file_size as u64;
         }
 
-        // If there's data after the last file, read it to complete the data block.
+        // If there's data after the last file, mmap it to complete the data block.
         if last_end < data_block_end {
             let remaining_size = (data_block_end - last_end) as usize;
-            let remaining_chunk = self.0.file.read(last_end, remaining_size)?;
+            let (remaining_chunk, _guard) =
+                self.0.file.mmap_range(last_end, remaining_size).await?;
             data_block_bytes.extend_from_slice(&remaining_chunk);
         }
 
         let data_block_bytes = Bytes::from(data_block_bytes);
-
-        println!(
-            "✅ Successfully mmap'd Data Block: {} bytes",
-            data_block_bytes.len()
-        );
 
         // Step 2: Create the custom MmapDirectory.
         // Build file ranges vector from tantivy_files
@@ -801,12 +790,8 @@ impl<Info> DedicatedFile<Info> {
         // Set the tokenizer (using the one provided by clara_fts).
         index.set_tokenizers(clara_fts::TOKENIZERS.clone());
 
-        println!("✅ Tantivy Index initialized successfully");
-
         // Step 4: Create a clara_fts::IndexReader.
         let index_reader = ClaraIndexReader::from_tantivy_index(index)?;
-
-        println!("✅ IndexReader created and ready for search");
 
         Ok(index_reader)
     }
@@ -1521,8 +1506,6 @@ mod tests {
         // Verify footer can be parsed correctly
         let footer = dedicated_file.get_footer();
 
-        let handle_block_index = dedicated_file.get_handle_index_block()?;
-
         let handle_in_range: u64 = 10000;
         let handle_out_range: u64 = 1500001;
 
@@ -2088,61 +2071,63 @@ mod tests {
         );
         let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
 
-        // Step 3: Test the search functionality.
-        let mut fts_query = tipb::FtsQueryInfo::new();
-        fts_query.set_query_text("machine learning".to_string());
-        fts_query.set_query_tokenizer("STANDARD_V1".to_string());
-        fts_query.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
+        tester.run_async(async move {
+            // Step 3: Test the search functionality.
+            let mut fts_query = tipb::FtsQueryInfo::new();
+            fts_query.set_query_text("machine learning".to_string());
+            fts_query.set_query_tokenizer("STANDARD_V1".to_string());
+            fts_query.set_query_type(tipb::FtsQueryType::FtsQueryTypeWithScore);
 
-        println!("🔍 Executing mmap-based search for 'machine learning'...");
-        let (results, documents) = dedicated_file.search(&fts_query)?;
+            println!("🔍 Executing mmap-based search for 'machine learning'...");
 
-        println!("✅ Search completed!");
-        println!("   - Found {} results", results.len());
-        println!("   - Retrieved {} documents", documents.len());
+            let (results, documents) = dedicated_file.search(&fts_query).await?;
 
-        // Validate results.
-        assert_eq!(
-            results.len(),
-            documents.len(),
-            "Results and documents should have same length"
-        );
+            println!("✅ Search completed!");
+            println!("   - Found {} results", results.len());
+            println!("   - Retrieved {} documents", documents.len());
 
-        if !results.is_empty() {
-            println!("📊 Search Results:");
-            for (i, result) in results.iter().enumerate() {
-                println!("   Doc {}: score = {}", result.doc_id, result.score);
-                let doc_content = String::from_utf8_lossy(&documents[i]);
-                println!("   Content: {}", doc_content);
+            // Validate results.
+            assert_eq!(
+                results.len(),
+                documents.len(),
+                "Results and documents should have same length"
+            );
+
+            if !results.is_empty() {
+                println!("📊 Search Results:");
+                for (i, result) in results.iter().enumerate() {
+                    println!("   Doc {}: score = {}", result.doc_id, result.score);
+                    let doc_content = String::from_utf8_lossy(&documents[i]);
+                    println!("   Content: {}", doc_content);
+                }
+
+                // Verify that scores are positive (for scored search).
+                for result in &results {
+                    assert!(
+                        result.score > 0.0,
+                        "Score should be positive for scored search"
+                    );
+                }
             }
 
-            // Verify that scores are positive (for scored search).
-            for result in &results {
-                assert!(
-                    result.score > 0.0,
-                    "Score should be positive for scored search"
-                );
-            }
-        }
+            // Step 4: Test the caching mechanism - the second search should use the cache.
+            println!("🔍 Testing cache mechanism with second search...");
+            let (cached_results, _) = dedicated_file.search(&fts_query).await?;
 
-        // Step 4: Test the caching mechanism - the second search should use the cache.
-        println!("🔍 Testing cache mechanism with second search...");
-        let (cached_results, _) = dedicated_file.search(&fts_query)?;
+            // Verify that the cached results are the same as the first run.
+            assert_eq!(
+                cached_results.len(),
+                results.len(),
+                "Cached results should match"
+            );
 
-        // Verify that the cached results are the same as the first run.
-        assert_eq!(
-            cached_results.len(),
-            results.len(),
-            "Cached results should match"
-        );
-
-        println!("✅ Mmap-based FTS search test completed successfully!");
-        println!("   - Mmap Directory implementation working correctly");
-        println!("   - Both scored and no-score searches functional");
-        println!("   - IndexReader caching mechanism working");
-        println!("   - Document content extraction working");
-
-        Ok(())
+            println!("✅ Mmap-based FTS search test completed successfully!");
+            println!("   - Mmap Directory implementation working correctly");
+            println!("   - Both scored and no-score searches functional");
+            println!("   - IndexReader caching mechanism working");
+            println!("   - Document content extraction working");
+            Ok(())
+        })
     }
 
     #[test]
