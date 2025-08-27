@@ -429,6 +429,7 @@ impl RaftWorker {
                 self.router.send_store(StoreMsg::RaftMessage(msg));
             }
             PeerMsg::RaftCommand(cmd) => {
+                warn!("[DEBUG] RaftWorker, region {} is missing", region_id);
                 let mut resp = RaftCmdResponse::default();
                 let mut err = errorpb::Error::default();
                 err.set_message(format!("region {} is missing", region_id));

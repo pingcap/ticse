@@ -18,7 +18,7 @@ use raftstore::store::{
     TxnExt,
 };
 use tikv_util::{
-    debug, error,
+    debug, error, warn,
     lru::LruCache,
     time::{monotonic_raw_now, ThreadReadId},
 };
@@ -319,7 +319,7 @@ impl LocalReader {
             Some(d) => d,
             None => {
                 TLS_LOCAL_READ_METRICS.with(|m| m.borrow_mut().reject_reason.no_region.inc());
-                debug!("rejected by no region"; "region_id" => region_id);
+                warn!("[DEBUG] rejected by no region"; "region_id" => region_id);
                 return Ok(None);
             }
         };
