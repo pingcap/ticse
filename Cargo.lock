@@ -1322,7 +1322,6 @@ name = "clara_fts"
 version = "0.0.1"
 dependencies = [
  "anyhow",
- "bytes",
  "charabia",
  "fastrand 2.3.0",
  "flate2",
@@ -4165,7 +4164,6 @@ dependencies = [
  "memmap2 0.9.5",
  "nix 0.24.3",
  "num_cpus",
- "once_cell",
  "papaya",
  "parking_lot 0.12.0",
  "prometheus",
