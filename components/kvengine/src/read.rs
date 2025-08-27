@@ -1780,9 +1780,8 @@ impl SnapAccessCore {
     // snap_version.
     // By checking the mem tables with greater snap_version, we ensure the cached
     // value is still valid.
-    // If there are newer values the newer values is
-    // returned. If there maybe newer values in the level1+ tables, None is
-    // returned.
+    // If there are newer values the newer values is returned.
+    // If there maybe newer values in the persisted tables, None is returned.
     pub(crate) fn validate_cached_value(
         &self,
         inner_key: InnerKey<'_>,
