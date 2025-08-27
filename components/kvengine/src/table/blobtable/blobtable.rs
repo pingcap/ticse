@@ -520,7 +520,14 @@ mod tests {
             None
         };
 
-        let mut builder = BlobTableBuilder::new(1, compression_type, 0, 0, encryption_key.clone());
+        let mut builder = BlobTableBuilder::new(
+            1,
+            compression_type,
+            0,
+            0,
+            BLOB_SEGMENT_SIZE,
+            encryption_key.clone(),
+        );
 
         // Add test data
         let test_data = b"test_data".to_vec();
