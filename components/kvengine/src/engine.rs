@@ -462,11 +462,10 @@ impl EngineCore {
             prepare_type,
         );
         // schema_file_id may be 0 after the columnar removed.
-        let cs_snap = cs.get_snapshot();
-        let schema_file = (cs_snap.has_schema_meta()
-            && cs_snap.get_schema_meta().get_file_id() != 0)
+        let schema_file = (cs.get_snapshot().has_schema_meta()
+            && cs.get_snapshot().get_schema_meta().get_file_id() != 0)
             .then(|| {
-                let schema_file_id = cs_snap.get_schema_meta().get_file_id();
+                let schema_file_id = cs.get_snapshot().get_schema_meta().get_file_id();
                 let runtime = self.fs.get_runtime();
                 runtime
                     .block_on(self.load_schema_file(schema_file_id))
@@ -477,10 +476,6 @@ impl EngineCore {
             cs.get_restore_version(),
             schema_file,
         );
-        builder.set_persisted_version(SnapVersion::new(
-            cs_snap.get_base_version(),
-            cs_snap.get_data_sequence(),
-        ));
         builder.set_unloaded_tbls(cs.unloaded_tables);
         shard.set_data(builder.build());
         shard

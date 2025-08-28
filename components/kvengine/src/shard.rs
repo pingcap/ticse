@@ -1891,9 +1891,7 @@ impl ShardDataBuilder {
         }
         ShardData::new(
             self.range.take().unwrap_or_else(|| self.old.range.clone()),
-            self.inner_key_off
-                .take()
-                .unwrap_or_else(|| self.old.inner_key_off),
+            self.inner_key_off.take().unwrap_or(self.old.inner_key_off),
             self.mem_tbls
                 .take()
                 .unwrap_or_else(|| self.old.mem_tbls.clone()),
@@ -1924,7 +1922,7 @@ impl ShardDataBuilder {
                 .unwrap_or_else(|| self.old.columnar_table_ids.clone()),
             self.persisted_version
                 .take()
-                .unwrap_or_else(|| self.old.persisted_version),
+                .unwrap_or(self.old.persisted_version),
         )
     }
 }
