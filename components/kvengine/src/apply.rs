@@ -316,6 +316,7 @@ pub(crate) fn create_snapshot_tables(
     builder.set_lock_txn_files(tables.lock_txn_files.clone());
     builder.set_columnar_levels(col_levels);
     builder.set_vector_indexes(vector_indexes);
+    builder.set_persisted_version(SnapVersion::new(snap.base_version, snap.data_sequence));
 }
 
 // Note: keep consistency with `create_snapshot_tables`.
