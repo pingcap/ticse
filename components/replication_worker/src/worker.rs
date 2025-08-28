@@ -671,7 +671,7 @@ impl ReplicationWorker {
             else {
                 continue;
             };
-            info!("{} resolved ts: {}", region_id, ts);
+            info!("{} send_resolved_ts: ts: {}", region_id, ts);
             for (&request_id, req_info) in delegate.requests.iter_mut() {
                 if req_info.resolved_ts != ts && req_info.initialized {
                     debug_assert!(req_info.resolved_ts < ts);
@@ -695,7 +695,7 @@ impl ReplicationWorker {
             resolved_ts.set_regions(regions.clone());
             resolved_ts.set_request_id(request_id);
             resolved_ts.set_ts(ts.into_inner());
-            info!("send resolved_ts {:?}", resolved_ts; "conn" => ?conn_id);
+            info!("send_resolved_ts: msg: {:?}", resolved_ts; "conn" => ?conn_id);
             conn.get_sink()
                 .unbounded_send(CdcEvent::ResolvedTs(resolved_ts), false)
                 .map_err(|e| cdc::Error::from(e))?;
