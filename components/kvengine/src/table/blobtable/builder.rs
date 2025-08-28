@@ -374,7 +374,8 @@ impl BlobTableBuilder {
             buf.put_u32_le(*offset);
         }
         if self.current_segment_size > 0 {
-            buf.put_u32_le(self.current_segment_size);
+            let last_offset = self.offsets.last().cloned().unwrap_or(0);
+            buf.put_u32_le(self.current_segment_size + last_offset);
         }
 
         let properties_offset = buf.len();
@@ -399,13 +400,7 @@ impl BlobTableBuilder {
         footer.compression_lvl = self.compression_lvl;
         footer.min_blob_size = self.min_blob_size;
         footer.magic = BLOB_MAGIC_NUMBER;
-        let footer_offset = buf.len();
         footer.marshal(&mut buf);
-        info!(
-            "marshal bytes len: {}, footer_size: {}",
-            buf.len(),
-            buf.len() - footer_offset
-        );
         buf.freeze()
     }
 

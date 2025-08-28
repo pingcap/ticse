@@ -267,8 +267,7 @@ impl IaFile {
             mgr,
         };
 
-        let table_offsets_data =
-            table_meta_file.read_table_meta(table_meta_off, footer.indexes_len())?;
+        let table_offsets_data = f.read_table_meta(table_meta_off, footer.indexes_len())?;
         let offsets_count = table_offsets_data.len() / std::mem::size_of::<u32>();
         let mut builder = SegmentOffsetsBuilder::new(segment_size);
         for i in 0..offsets_count {

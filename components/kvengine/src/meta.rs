@@ -1527,7 +1527,7 @@ pub struct FileMeta {
     // Available ONLY for SST level 0.
     pub l0_size: u32,
 
-    // Available ONLY for SST (level 1+) & Columnar.
+    // Available ONLY for SST (level 1+) & Columnar & VectorIndex & Blob.
     pub table_meta_off: u32,
 }
 
