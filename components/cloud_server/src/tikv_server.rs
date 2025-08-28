@@ -60,6 +60,7 @@ use raftstore::{
     },
     RegionInfoAccessor,
 };
+use resource_control::{CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType};
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 #[cfg(feature = "testexport")]
 use rfstore::store::Transport;
@@ -180,6 +181,7 @@ pub struct TikvServer {
     io_rate_limiter: Arc<IoRateLimiter>,
     overload_protector: OverloadProtector,
     flow_controller: Arc<FlowController>,
+    resource_controller: ResourceController,
     causal_ts_provider: Option<Arc<CausalTsProviderImpl>>, // used for cdc
 
     #[cfg(feature = "testexport")]
@@ -417,6 +419,7 @@ impl TikvServer {
             info!("Causal timestamp provider startup.");
         }
 
+        let resource_controller = Self::init_resource_controller(&config);
         let mut overload_protector_worker = OverloadProtectorWorker::new(config.overload.clone());
         let overload_protector = overload_protector_worker.get_protector();
         std::thread::Builder::new()
@@ -456,6 +459,7 @@ impl TikvServer {
             io_rate_limiter,
             overload_protector,
             flow_controller: Arc::new(flow_controller),
+            resource_controller,
             causal_ts_provider,
 
             #[cfg(feature = "testexport")]
@@ -488,6 +492,7 @@ impl TikvServer {
         {
             self.run_prometheus_push();
         }
+        self.resource_controller.run();
     }
 
     fn run_prometheus_push(&mut self) {
@@ -802,6 +807,16 @@ impl TikvServer {
         );
 
         let health_controller = HealthController::new();
+
+        let resource_control_cfg_manager = resource_control::ConfigManager::new(
+            self.resource_controller.publisher(),
+            self.config.resource_control.clone(),
+        );
+        cfg_controller.register(
+            tikv::config::Module::ResourceControl,
+            Box::new(resource_control_cfg_manager),
+        );
+
         let storage_read_pool_handle = unified_read_pool.handle();
 
         // Build scheduler pool based on configuration
@@ -912,6 +927,7 @@ impl TikvServer {
         );
         let copr_config_manager = copr.config_manager();
 
+        copr.set_resource_controller(self.resource_controller.clone());
         // Create server
         let server = Server::new(
             node.id(),
@@ -1264,6 +1280,7 @@ impl TikvServer {
         self.to_stop.into_iter().for_each(|s| s.stop());
         self.raw_engines.raft.stop_worker(force);
         self.overload_protector.stop();
+        self.resource_controller.stop();
         self.background_worker.stop();
         self.raw_engines.kv.close();
     }
@@ -1578,6 +1595,22 @@ impl TikvServer {
         let limiter = Arc::new(StoreLimiter::new(options, SCHED_WRITE_FLOW_GAUGE.clone()));
         let flow_controller = FlowController::Cloud(limiter.clone());
         (flow_controller, limiter)
+    }
+
+    fn init_resource_controller(config: &TikvConfig) -> ResourceController {
+        let mut resource_controller = ResourceController::new(config.resource_control.clone());
+        let read_limiter = ReadLimiter::new(config.resource_control.clone());
+        resource_controller.set_read_limiter(read_limiter.clone());
+        let read_subscriber = ReadSubscriber::new(read_limiter, config.resource_control.clone());
+        resource_controller.register_subscriber(
+            ResourceType::Cpu {
+                cpu_type: CpuType::UnifiedReadPool,
+            },
+            Box::new(read_subscriber.clone()),
+        );
+        resource_controller
+            .register_subscriber(ResourceType::Read, Box::new(read_subscriber.clone()));
+        resource_controller
     }
 }
 
