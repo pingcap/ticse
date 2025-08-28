@@ -1,12 +1,12 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::HashMap,
-    fmt,
+    collections::{HashMap, VecDeque},
+    fmt, cmp,
     fmt::{Debug, Display, Formatter},
     sync::{
-        atomic::{AtomicUsize, Ordering::Relaxed},
-        Arc,
+        atomic::{AtomicUsize, AtomicU64, Ordering::Relaxed, Ordering as AtomicOrdering},
+        Arc, Mutex, MutexGuard,
     },
     time::Duration,
 };
@@ -17,20 +17,27 @@ use cloud_encryption::EncryptionKey;
 use futures::executor::block_on;
 use futures_util::compat::Future01CompatExt;
 use kvenginepb::EncryptionMeta;
-use kvproto::{metapb, raft_cmdpb::RaftCmdRequest};
+use kvproto::{
+    metapb::{self, Peer, PeerRole, Region, RegionEpoch},
+    raft_cmdpb::RaftCmdRequest, 
+    kvrpcpb::{self, LeaderInfo},
+};
 use protobuf::Message;
 use raft_proto::eraftpb;
 use slog::{Key, Record, Serializer};
 use tikv_util::{
     box_err,
     codec::bytes::decode_bytes,
-    debug, error,
+    debug, info, error,
+    store::find_peer_by_id,
     sys::thread::Pid,
     time::{Instant, InstantExt},
     timer::GLOBAL_TIMER_HANDLE,
 };
+use tokio::sync::Notify;
 
 use crate::{
+    CoprocessorHost,
     store::{ProposalContext, StoreMsg, SPLIT_FLAG_ENCRYPTION_METAS},
     Error, RaftRouter, Result,
 };
@@ -39,6 +46,8 @@ use crate::{
 /// be changed. The reason is the same as `admin_cmd_epoch_lookup`.
 pub static NORMAL_REQ_CHECK_VER: bool = true;
 pub static NORMAL_REQ_CHECK_CONF_VER: bool = false;
+
+const INVALID_TIMESTAMP: u64 = u64::MAX;
 
 pub fn check_region_epoch(
     req: &RaftCmdRequest,
@@ -116,6 +125,14 @@ pub fn compare_region_epoch(
     }
 
     Ok(())
+}
+
+pub fn is_region_epoch_equal(
+    from_epoch: &metapb::RegionEpoch,
+    current_epoch: &metapb::RegionEpoch,
+) -> bool {
+    from_epoch.get_conf_ver() == current_epoch.get_conf_ver()
+        && from_epoch.get_version() == current_epoch.get_version()
 }
 
 #[inline]

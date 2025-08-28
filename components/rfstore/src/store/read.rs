@@ -5,6 +5,7 @@ use std::sync::{
     Arc,
 };
 
+use crossbeam::atomic::AtomicCell;
 use fail::fail_point;
 use kvproto::{
     kvrpcpb::ExtraOp as TxnExtraOp,
@@ -163,6 +164,8 @@ pub struct ReadDelegate {
     pub tag: String,
     pub txn_ext: Arc<TxnExt>,
     pub bucket_meta: Option<Arc<BucketMeta>>,
+    // TODO: finish txn_extra_op
+    pub txn_extra_op: Arc<AtomicCell<TxnExtraOp>>,
 
     // `track_ver` used to keep the local `ReadDelegate` in `LocalReader`
     // up-to-date with the global `ReadDelegate` stored at `StoreMeta`
@@ -186,6 +189,7 @@ impl ReadDelegate {
             tag: format!("[region {}] {}", region_id, peer_id),
             txn_ext: peer.txn_ext.clone(),
             bucket_meta: peer.buckets.as_ref().map(|b| b.meta.clone()),
+            txn_extra_op: peer.txn_extra_op.clone(),
             track_ver: TrackVer::new(),
         }
     }
@@ -250,7 +254,7 @@ impl ReadExecutor for LocalReader {
     fn get_snapshot(&self, region_id: u64, region_ver: u64) -> Result<RegionSnapshot> {
         if let Some(snap) = self.kv_engine.get_snap_access(region_id) {
             if snap.get_version() == region_ver {
-                return Ok(RegionSnapshot::from_snapshot(snap));
+                return Ok(RegionSnapshot::from_snapshot(snap, None));
             }
         }
         Err(Error::StaleCommand)

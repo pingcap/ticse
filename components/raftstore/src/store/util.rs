@@ -1045,37 +1045,37 @@ impl RegionReadProgressRegistry {
             .insert(region_id, read_progress)
     }
 
-    pub fn remove(&self, region_id: &u64) -> Option<Arc<RegionReadProgress>> {
-        self.registry.lock().unwrap().remove(region_id)
+    pub fn remove(&self, region_id: u64) -> Option<Arc<RegionReadProgress>> {
+        self.registry.lock().unwrap().remove(&region_id)
     }
 
-    pub fn get(&self, region_id: &u64) -> Option<Arc<RegionReadProgress>> {
-        self.registry.lock().unwrap().get(region_id).cloned()
+    pub fn get(&self, region_id: u64) -> Option<Arc<RegionReadProgress>> {
+        self.registry.lock().unwrap().get(&region_id).cloned()
     }
 
-    pub fn get_safe_ts(&self, region_id: &u64) -> Option<u64> {
+    pub fn get_safe_ts(&self, region_id: u64) -> Option<u64> {
         self.registry
             .lock()
             .unwrap()
-            .get(region_id)
+            .get(&region_id)
             .map(|rp| rp.safe_ts())
     }
 
-    pub fn get_tracked_index(&self, region_id: &u64) -> Option<u64> {
+    pub fn get_tracked_index(&self, region_id: u64) -> Option<u64> {
         self.registry
             .lock()
             .unwrap()
-            .get(region_id)
+            .get(&region_id)
             .map(|rp| rp.core.lock().unwrap().read_state.idx)
     }
 
     // NOTICE: this function is an alias of `get_safe_ts` to distinguish the
     // semantics.
-    pub fn get_resolved_ts(&self, region_id: &u64) -> Option<u64> {
+    pub fn get_resolved_ts(&self, region_id: u64) -> Option<u64> {
         self.registry
             .lock()
             .unwrap()
-            .get(region_id)
+            .get(&region_id)
             .map(|rp| rp.resolved_ts())
     }
 

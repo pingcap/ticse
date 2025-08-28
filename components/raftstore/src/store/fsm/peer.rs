@@ -3572,7 +3572,7 @@ where
 
         // Remove `read_progress` and reset the `safe_ts` to zero to reject
         // incoming stale read request
-        meta.region_read_progress.remove(&region_id);
+        meta.region_read_progress.remove(region_id);
         self.fsm.peer.read_progress.pause();
 
         // Destroy read delegates.
@@ -4527,7 +4527,7 @@ where
 
         // After the region commit merged, the region's key range is extended and the
         // region's `safe_ts` should reset to `min(source_safe_ts, target_safe_ts)`
-        let source_read_progress = meta.region_read_progress.remove(&source.get_id()).unwrap();
+        let source_read_progress = meta.region_read_progress.remove(source.get_id()).unwrap();
         self.fsm.peer.read_progress.merge_safe_ts(
             source_read_progress.safe_ts(),
             merge_index,
