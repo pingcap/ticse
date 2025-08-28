@@ -414,6 +414,7 @@ impl MergedEngine {
                     });
                     warn!("recover_from_backup: no peer state for region";
                         "store" => store.store_id, "region" => region_id, "peer" => peer_id, "states" => ?states);
+                    debug_assert!(false);
                     continue;
                 };
                 let keyspace_id =
