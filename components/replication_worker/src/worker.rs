@@ -334,8 +334,21 @@ impl ReplicationWorker {
                 let res = self.handle_scan_locks_result(region_id, locks);
                 self.handle_result(res, "scan_locks_result");
             }
-            CdcMsg::Deregister(conn_id) => {
-                self.handle_deregister(conn_id);
+            CdcMsg::DeregisterConn(conn_id) => {
+                self.handle_deregister_conn(conn_id);
+            }
+            CdcMsg::DeregisterRequest {
+                conn_id,
+                request_id,
+            } => {
+                self.handle_deregister_request(conn_id, request_id);
+            }
+            CdcMsg::DeregisterRegion {
+                conn_id,
+                request_id,
+                region_id,
+            } => {
+                self.handle_deregister_region(conn_id, request_id, region_id);
             }
             CdcMsg::Applied {
                 region_id,
@@ -375,7 +388,7 @@ impl ReplicationWorker {
     ) {
         let tag = format!("{keyspace_id}:new_task");
         let body_string = String::from_utf8_lossy(&body).to_string();
-        info!("{}: body: {}", keyspace_id, body_string,);
+        info!("new task"; "keyspace" => keyspace_id, "req" => &body_string);
         #[allow(clippy::map_entry)]
         if !self.keyspaces.contains_key(&keyspace_id) {
             cb(Err(Error::OtherError("keyspace not found".into())));
@@ -475,21 +488,19 @@ impl ReplicationWorker {
         conn_id: ConnId,
         initialized: bool,
     ) -> Result<()> {
+        let request_id = event.get_request_id();
         let region_id = event.get_region_id();
         let Some(delegate) = self.region_delegates.get_mut(&region_id) else {
-            warn!(
-                "{} handle_register_result: region delegate not found",
-                region_id
-            );
+            warn!("{} handle_register_result: region delegate not found", region_id; "conn" => ?conn_id, "request" => request_id);
             return Ok(());
         };
-        let Some(request_info) = delegate.requests.get_mut(&event.get_request_id()) else {
-            warn!("{} handle_register_result: request not found", region_id; "request_id" => event.get_request_id());
+        let Some(request_info) = delegate.requests.get_mut(&request_id) else {
+            warn!("{} handle_register_result: request not found", region_id; "conn" => ?conn_id, "request" => request_id);
             return Ok(());
         };
         request_info.initialized = initialized;
         let Some(conn) = self.conns.get(&conn_id) else {
-            warn!("handle_register_result: conn not found"; "conn_id" => ?conn_id);
+            warn!("{} handle_register_result: conn not found", region_id; "conn" => ?conn_id, "request" => request_id);
             return Ok(());
         };
         debug!("send event {:?}", event);
@@ -498,11 +509,15 @@ impl ReplicationWorker {
             .map_err(|e| cdc::Error::from(e))?;
         if request_info.initialized {
             let pending_events = mem::take(&mut request_info.pending_events);
+            let pending_events_count = pending_events.len();
             for pending_event in pending_events {
-                debug!("send pending event {:?}", pending_event);
+                debug!("{} send pending event", region_id;
+                    "event" => ?pending_event, "conn" => ?conn_id, "request" => request_id);
                 sink.unbounded_send(CdcEvent::Event(pending_event), false)
                     .map_err(|e| cdc::Error::from(e))?;
             }
+            info!("{} handle_register_result: initialized", region_id;
+                "conn" => ?conn_id, "request" => request_id, "pending" => pending_events_count);
         }
         Ok(())
     }
@@ -573,7 +588,8 @@ impl ReplicationWorker {
         self.send_error_event(conn_id, request, error);
     }
 
-    fn handle_deregister(&mut self, conn_id: ConnId) {
+    fn handle_deregister_conn(&mut self, conn_id: ConnId) {
+        info!("deregister conn"; "conn" => ?conn_id);
         self.conns.remove(&conn_id);
         if let Some(conn_regions) = self.conn_regions.remove(&conn_id) {
             for region_id in conn_regions {
@@ -582,6 +598,41 @@ impl ReplicationWorker {
                     if delegate.requests.is_empty() {
                         self.remove_region(region_id);
                     }
+                }
+            }
+        }
+    }
+
+    fn handle_deregister_request(&mut self, conn_id: ConnId, request_id: u64) {
+        info!("deregister request"; "conn" => ?conn_id, "request" => request_id);
+        let mut remove_regions = vec![];
+        if let Some(conn_regions) = self.conn_regions.get_mut(&conn_id) {
+            for &region_id in conn_regions.iter() {
+                if let Some(delegate) = self.region_delegates.get_mut(&region_id) {
+                    delegate.requests.remove(&request_id);
+                    if delegate.requests.is_empty() {
+                        // To work around mutable borrow limitation.
+                        remove_regions.push(region_id);
+                    }
+                }
+            }
+        }
+        for region_id in remove_regions {
+            self.remove_region(region_id);
+        }
+    }
+
+    fn handle_deregister_region(&mut self, conn_id: ConnId, request_id: u64, region_id: u64) {
+        info!("deregister request"; "conn" => ?conn_id, "request" => request_id, "region" => region_id);
+        if let Some(delegate) = self.region_delegates.get_mut(&region_id) {
+            if delegate
+                .requests
+                .get(&request_id)
+                .is_some_and(|v| v.conn_id == conn_id)
+            {
+                delegate.requests.remove(&request_id);
+                if delegate.requests.is_empty() {
+                    self.remove_region(region_id);
                 }
             }
         }
