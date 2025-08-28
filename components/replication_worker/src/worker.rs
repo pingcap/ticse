@@ -258,28 +258,35 @@ impl ReplicationWorker {
         info!("replication worker started");
         loop {
             let res = self.rx.recv_timeout(Duration::from_millis(100));
-            match res {
+            let has_msg = match res {
                 Ok(msg) => {
                     self.handle_msg(msg);
                     while let Ok(msg) = self.rx.try_recv() {
                         self.handle_msg(msg);
                     }
+                    true
                 }
                 Err(err) => {
                     if err.is_disconnected() {
                         return;
                     }
+                    false
                 }
-            }
+            };
             if self.stop {
                 info!("replication_worker stopped");
                 return;
             }
-            if let Err(err) = self.send_resolved_ts() {
-                error!("send resolved ts error"; "err" => ?err);
+            let should_sync = self.should_sync();
+            if has_msg || should_sync {
+                if let Err(err) = self.send_resolved_ts() {
+                    error!("send resolved ts error"; "err" => ?err);
+                }
             }
-            if let Err(err) = self.maybe_update_merged_engine() {
-                error!("update merged engine error"; "err" => ?err);
+            if should_sync {
+                if let Err(err) = self.maybe_update_merged_engine() {
+                    error!("update merged engine error"; "err" => ?err);
+                }
             }
         }
     }
@@ -715,16 +722,16 @@ impl ReplicationWorker {
     }
 
     fn maybe_update_merged_engine(&mut self) -> Result<()> {
-        if TimeStamp::physical_now().saturating_sub(self.last_update_time.physical())
-            < self.config.sync_interval.as_millis()
-        {
-            return Ok(());
-        }
         let new_timestamp = self.update_stores_with_retry(UPDATE_STORES_TIMEOUT)?;
         self.merged_engine.sync_merged(&mut self.apply_ctx)?;
         self.apply_ctx.flush_observer();
         self.last_update_time = new_timestamp;
         Ok(())
+    }
+
+    fn should_sync(&self) -> bool {
+        TimeStamp::physical_now().saturating_sub(self.last_update_time.physical())
+            >= self.config.sync_interval.as_millis()
     }
 
     async fn report_regions_loop(
