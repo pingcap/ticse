@@ -155,6 +155,7 @@ raftstore = { workspace = true, features = ["engine_rocks"] }
 rand = "0.7.3"
 recovery = { workspace = true }
 regex = "1.3"
+resource_control = { workspace = true }
 resource_metering = { workspace = true }
 rev_lines = "0.2.1"
 rfengine = { path = "components/rfengine" }
@@ -364,6 +365,7 @@ error_code = { path = "components/error_code" }
 external_storage = { path = "components/external_storage" }
 external_storage_export = { path = "components/external_storage/export" }
 file_system = { path = "components/file_system" }
+resource_control = { path = "components/resource_control" }
 gcp = { path = "components/cloud/gcp" }
 health_controller = { path = "components/health_controller" }
 into_other = { path = "components/into_other" }
