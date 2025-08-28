@@ -411,7 +411,7 @@ impl MergedEngine {
                         states.insert(Bytes::copy_from_slice(k), Bytes::copy_from_slice(v));
                         true
                     });
-                    warn!("{}:{} recover_from_backup: no peer state for region"; store.store_id, region_id;
+                    warn!("{}:{} recover_from_backup: no peer state for region", store.store_id, region_id;
                         "peer" => peer_id, "states" => ?states);
                     debug_assert!(false);
                     continue;
