@@ -142,7 +142,7 @@ mod tests {
         config.whitelist_keyspace_ids = "[41,42,43]".to_string();
         config.ignore_keyspace_ids = "[]".to_string();
         config.max_read_cpu_ratio = 0.3;
-        config.max_read_bytes_per_second = ReadableSize::mb(16);
+        config.max_read_bytes_per_core_per_second = ReadableSize::mb(2);
         let mut controller = ResourceController::new(config.clone());
         controller.for_test = true;
         controller.run();

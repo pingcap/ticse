@@ -34,7 +34,8 @@ pub struct Config {
     pub whitelist_keyspace_ids: String,
     pub ignore_keyspace_ids: String,
     pub max_read_cpu_ratio: f64,
-    pub max_read_bytes_per_second: ReadableSize,
+    pub max_read_bytes_factor: f64,
+    pub max_read_bytes_per_core_per_second: ReadableSize,
     pub max_read_wait_time: ReadableDuration,
 }
 
@@ -60,8 +61,9 @@ impl Default for Config {
             severity_threshold_exhausted: severity_threshold.exhausted,
             whitelist_keyspace_ids: "[]".to_string(),
             ignore_keyspace_ids: "[]".to_string(),
-            max_read_cpu_ratio: 0.3,
-            max_read_bytes_per_second: ReadableSize::mb(512),
+            max_read_cpu_ratio: 0.6,
+            max_read_bytes_factor: 1.0,
+            max_read_bytes_per_core_per_second: ReadableSize::mb(64),
             max_read_wait_time: ReadableDuration::millis(MAX_WAIT_TIME.as_millis() as u64),
         }
     }
@@ -109,8 +111,8 @@ impl Config {
         if self.max_read_cpu_ratio <= 0.0 || self.max_read_cpu_ratio >= 1.0 {
             return Err("max-read-cpu-ratio must be a float in the range (0.0, 1.0).".into());
         }
-        if self.max_read_bytes_per_second.0 == 0 {
-            return Err("max-read-bytes-per-second cannot be 0".into());
+        if self.max_read_bytes_per_core_per_second.0 == 0 {
+            return Err("max-read-bytes-per-core-per-second cannot be 0".into());
         }
         if self.max_read_wait_time.0 < Duration::from_millis(1) {
             return Err("max-read-wait-time cannot be less than 1 milliseconds".into());

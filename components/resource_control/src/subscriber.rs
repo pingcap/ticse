@@ -44,9 +44,11 @@ impl ReadSubscriberData {
 
     pub fn update_config(&mut self, new_config: &Config) {
         let window_secs = new_config.window_size.as_secs_f64();
-        self.max_cpu_time =
-            SysQuota::cpu_cores_quota().max(1.0) * window_secs * new_config.max_read_cpu_ratio;
-        self.max_read_bytes = (new_config.max_read_bytes_per_second.0 as f64 * window_secs) as u64;
+        let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
+        self.max_cpu_time = cpu_cores * new_config.max_read_cpu_ratio * window_secs;
+        self.max_read_bytes = (new_config.max_read_bytes_per_core_per_second.0 as f64
+            * cpu_cores
+            * window_secs) as u64;
         let severity_threshold = SeverityThreshold {
             stressed: new_config.severity_threshold_stressed,
             critical: new_config.severity_threshold_critical,
@@ -111,11 +113,10 @@ impl ReadSubscriberData {
                     .collect::<Vec<(u32, u64, usize)>>();
                 keyspace_usages.retain(|(_, bytes, _)| *bytes > heavy_usage);
                 keyspace_usages.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
-                let active_quota_read_bytes = (self.max_read_bytes.max(bytes_usage) as f64
-                    * self.config.active_quota_ratio)
-                    as u64;
-                let min_read_bytes_quota =
-                    (self.max_read_bytes as f64 * self.config.min_quota_ratio) as u64;
+                let max_read_bytes = self.max_read_bytes.max(bytes_usage) as f64;
+                let active_quota_read_bytes =
+                    (max_read_bytes * self.config.active_quota_ratio) as u64;
+                let min_read_bytes_quota = (max_read_bytes * self.config.min_quota_ratio) as u64;
                 let mut active_bytes = 0u64;
                 let mut active_pos = 0usize;
                 for (keyspace_id, bytes, _) in keyspace_usages.iter() {
@@ -133,15 +134,15 @@ impl ReadSubscriberData {
                     active_bytes, active_pos
                 );
                 let now = Instant::now();
-                let factor: f64;
-                let window_secs = self.config.window_size.as_secs_f64();
-                let keyspace_read_bytes_quota: u64;
-                match self.cpu_severity {
+                let factor = match self.cpu_severity {
                     Severity::Normal => {
                         return;
                     }
                     Severity::Stressed => {
-                        factor = 1.1 * self.config.severity_stressed_factor;
+                        let factor = 1.1 * self.config.severity_stressed_factor;
+                        if keyspace_usages.is_empty() {
+                            return;
+                        }
                         let (keyspace_id, _, qps) = keyspace_usages[0];
                         self.read_limiter.update_limit(
                             keyspace_id,
@@ -155,15 +156,11 @@ impl ReadSubscriberData {
                         );
                         return;
                     }
-                    Severity::Critical => {
-                        factor = 0.9 * self.config.severity_critical_factor;
-                        keyspace_read_bytes_quota = active_bytes / active_pos as u64;
-                    }
-                    Severity::Exhausted => {
-                        factor = self.config.severity_critical_factor;
-                        keyspace_read_bytes_quota = min_read_bytes_quota;
-                    }
-                }
+                    Severity::Critical => 0.9 * self.config.severity_critical_factor,
+                    Severity::Exhausted => 0.5 * self.config.severity_exhausted_factor,
+                };
+                let keyspace_read_bytes_quota = active_bytes / active_pos as u64;
+                let window_secs = self.config.window_size.as_secs_f64();
                 for (idx, (keyspace_id, bytes, qps)) in keyspace_usages.iter().enumerate() {
                     if idx > active_pos {
                         break;

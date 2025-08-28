@@ -123,8 +123,11 @@ impl ReadLimiter {
                 keyspace_read_limiter.update_max_wait_time(self.max_wait_time.load());
             })
             .or_insert_with(|| {
-                let keyspace_read_limiter =
-                    KeyspaceReadLimiter::new(self.stats_interval.load(), self.max_wait_time.load());
+                let keyspace_read_limiter = KeyspaceReadLimiter::new(
+                    keyspace_id,
+                    self.stats_interval.load(),
+                    self.max_wait_time.load(),
+                );
                 keyspace_read_limiter.set_speed_limit(req_speed_limit, bytes_speed_limit);
                 (instant, keyspace_read_limiter)
             });
@@ -165,9 +168,10 @@ pub struct KeyspaceReadLimiter {
 }
 
 pub struct KeyspaceReadLimiterCore {
+    keyspace_id: u32,
     req_limiter: tikv_util::time::Limiter,
     bytes_limiter: tikv_util::time::Limiter,
-    allowed_time: AtomicTime,
+    allowed_time: AtomicTime, // Requests after the allowed time do not need to wait.
     last_time: AtomicTime,
     stats_interval: AtomicDuration,
     max_wait_time: AtomicDuration,
@@ -182,11 +186,12 @@ impl Deref for KeyspaceReadLimiter {
 }
 
 impl KeyspaceReadLimiterCore {
-    pub fn new(stats_interval: Duration, max_wait_time: Duration) -> Self {
+    pub fn new(keyspace_id: u32, stats_interval: Duration, max_wait_time: Duration) -> Self {
         let req_limiter = <tikv_util::time::Limiter>::builder(f64::INFINITY).build();
         let bytes_limiter = <tikv_util::time::Limiter>::builder(f64::INFINITY).build();
         let start = Instant::now();
         Self {
+            keyspace_id,
             req_limiter,
             bytes_limiter,
             allowed_time: AtomicTime::new(start, TimeUnit::Microsecond),
@@ -199,14 +204,18 @@ impl KeyspaceReadLimiterCore {
 
 impl Default for KeyspaceReadLimiter {
     fn default() -> Self {
-        Self::new(Duration::from_secs(1), MAX_WAIT_TIME)
+        Self::new(0, Duration::from_secs(1), MAX_WAIT_TIME)
     }
 }
 
 impl KeyspaceReadLimiter {
-    pub fn new(stats_interval: Duration, max_wait_time: Duration) -> Self {
+    pub fn new(keyspace_id: u32, stats_interval: Duration, max_wait_time: Duration) -> Self {
         Self {
-            core: Arc::new(KeyspaceReadLimiterCore::new(stats_interval, max_wait_time)),
+            core: Arc::new(KeyspaceReadLimiterCore::new(
+                keyspace_id,
+                stats_interval,
+                max_wait_time,
+            )),
         }
     }
 
@@ -354,6 +363,7 @@ impl KeyspaceReadLimiter {
         let bytes_rate = total_bytes / dur.as_secs_f64();
         let bytes_per_req = total_bytes / total_requests;
         info!("resource control update_statistics dur {:?}", dur;
+            "keyspace_id" => self.keyspace_id,
             "total_requests" => total_requests,
             "total_bytes" => total_bytes,
             "qps" => qps,

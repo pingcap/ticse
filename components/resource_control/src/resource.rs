@@ -1,5 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
+use tikv_util::error;
+
 #[derive(Debug, Clone, Copy)]
 pub enum ResourceValue {
     Num { value: u64 },
@@ -117,21 +119,42 @@ impl ResourceValue {
             ResourceValue::Num { value } => {
                 let mut new_value = *value;
                 if let ResourceValue::Num { value: rhs_value } = rhs {
-                    new_value /= *rhs_value;
+                    if *rhs_value != 0 {
+                        new_value /= *rhs_value;
+                    } else {
+                        error!(
+                            "resource value Num {}/{} err, division by zero",
+                            new_value, *rhs_value
+                        )
+                    }
                 }
                 ResourceValue::Num { value: new_value }
             }
             ResourceValue::CpuTime { value } => {
                 let mut new_value = *value;
                 if let ResourceValue::CpuTime { value: rhs_value } = rhs {
-                    new_value /= *rhs_value;
+                    if *rhs_value != 0.0 {
+                        new_value /= *rhs_value;
+                    } else {
+                        error!(
+                            "resource value CpuTime {}/{} err, division by zero",
+                            new_value, *rhs_value
+                        )
+                    }
                 }
                 ResourceValue::CpuTime { value: new_value }
             }
             ResourceValue::Bytes { value } => {
                 let mut new_value = *value;
                 if let ResourceValue::Bytes { value: rhs_value } = rhs {
-                    new_value /= *rhs_value;
+                    if *rhs_value != 0 {
+                        new_value /= *rhs_value;
+                    } else {
+                        error!(
+                            "resource value Bytes {}/{} err, division by zero",
+                            new_value, *rhs_value
+                        )
+                    }
                 }
                 ResourceValue::Bytes { value: new_value }
             }
