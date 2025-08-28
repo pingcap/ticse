@@ -1544,6 +1544,8 @@ impl Applier {
             notify_req_region_removed(self.region.get_id(), cmd.cb);
         }
 
+        self.pending_cmds.normals.clear();
+        self.pending_cmds.normals.shrink_to_fit();
         let mut event = TraceEvent::default();
         if let Some(e) = self.trace.reset(ApplyMemoryTrace::default()) {
             event = event + e;

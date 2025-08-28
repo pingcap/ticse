@@ -13,7 +13,7 @@ use tikv_alloc::{
 // At the same time, it may be necessary to add some memory trace metrics.
 lazy_static! {
     pub static ref MEMTRACE_ROOT: Arc<MemoryTrace> = mem_trace!(
-        raftstore, [ applys ]
+        rfstore, [ applys ]
     );
 
     /// Memory usage for apply fsms.
