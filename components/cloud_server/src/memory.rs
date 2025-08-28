@@ -32,6 +32,6 @@ impl MemoryTraceManager {
 
     pub fn register_provider(&mut self, provider: Arc<MemoryTrace>) {
         let p = &mut self.providers;
-        p.push(provider.clone());
+        p.push(provider);
     }
 }
