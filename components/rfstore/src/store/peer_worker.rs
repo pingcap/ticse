@@ -572,7 +572,6 @@ impl ApplyWorker {
                 applier.handle_msg(&mut self.ctx, msg);
             }
 
-            // update apply memory trace.
             applier.update_memory_trace(&mut Default::default());
             batch
                 .applying_cnt

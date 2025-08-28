@@ -24,35 +24,8 @@ lazy_static! {
             raft_entries
         ]
     );
-    /// Memory usage for raft peers fsms.
-    pub static ref MEMTRACE_PEERS: Arc<MemoryTrace> =
-        MEMTRACE_ROOT.sub_trace(Id::Name("peers"));
 
     /// Memory usage for apply fsms.
     pub static ref MEMTRACE_APPLYS: Arc<MemoryTrace> =
         MEMTRACE_ROOT.sub_trace(Id::Name("applys"));
-
-    pub static ref MEMTRACE_ENTRY_CACHE: Arc<MemoryTrace> =
-        MEMTRACE_ROOT.sub_trace(Id::Name("entry_cache"));
-
-    pub static ref MEMTRACE_RAFT_ROUTER_ALIVE: Arc<MemoryTrace> = MEMTRACE_ROOT
-        .sub_trace(Id::Name("raft_router"))
-        .sub_trace(Id::Name("alive"));
-    pub static ref MEMTRACE_RAFT_ROUTER_LEAK: Arc<MemoryTrace> = MEMTRACE_ROOT
-        .sub_trace(Id::Name("raft_router"))
-        .sub_trace(Id::Name("leak"));
-    pub static ref MEMTRACE_APPLY_ROUTER_ALIVE: Arc<MemoryTrace> = MEMTRACE_ROOT
-        .sub_trace(Id::Name("apply_router"))
-        .sub_trace(Id::Name("alive"));
-    pub static ref MEMTRACE_APPLY_ROUTER_LEAK: Arc<MemoryTrace> = MEMTRACE_ROOT
-        .sub_trace(Id::Name("apply_router"))
-        .sub_trace(Id::Name("leak"));
-
-    /// Heap size trace for received raft messages.
-    pub static ref MEMTRACE_RAFT_MESSAGES: Arc<MemoryTrace> =
-        MEMTRACE_ROOT.sub_trace(Id::Name("raft_messages"));
-
-    /// Heap size trace for appended raft entries.
-    pub static ref MEMTRACE_RAFT_ENTRIES: Arc<MemoryTrace> =
-        MEMTRACE_ROOT.sub_trace(Id::Name("raft_entries"));
 }
