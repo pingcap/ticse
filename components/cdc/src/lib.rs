@@ -13,10 +13,11 @@ pub mod metrics;
 mod observer;
 mod old_value;
 mod service;
+mod txn_source;
 
-pub use channel::{channel, recv_timeout, CdcEvent, Drain, MemoryQuota, Sink};
+pub use channel::{channel, CdcEvent, recv_timeout};
 pub use config::CdcConfigManager;
-pub use delegate::{Delegate, Downstream};
+pub use delegate::Delegate;
 pub use endpoint::{CdcTxnExtraScheduler, Endpoint, Task, Validate};
 pub use errors::{Error, Result};
 pub use observer::CdcObserver;

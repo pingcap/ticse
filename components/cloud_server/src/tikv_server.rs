@@ -18,7 +18,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{atomic::AtomicU64, Arc, Once},
+    sync::{atomic::AtomicU64, Arc, Mutex, Once},
     thread, u64,
 };
 
@@ -147,7 +147,7 @@ pub struct TikvServer {
 }
 
 struct TikvEngines {
-    store_meta: Option<StoreMeta>,
+    store_meta: Arc<Mutex<StoreMeta>>,
     engine: RaftKv,
 }
 
@@ -582,7 +582,7 @@ impl TikvServer {
             ),
             self.raw_engines.kv.clone(),
         );
-        let store_meta = Some(store_meta);
+        let store_meta = Arc::new(Mutex::new(store_meta));
         self.engines = Some(TikvEngines { store_meta, engine });
     }
 
@@ -797,7 +797,7 @@ impl TikvServer {
             self.raw_engines.clone(),
             Box::new(server.transport()),
             pd_worker,
-            engines.store_meta.take().unwrap(),
+            engines.store_meta.clone(),
             self.coprocessor_host.clone().unwrap(),
             importer.clone(),
             self.concurrency_manager.clone(),

@@ -25,10 +25,11 @@ use protobuf::Message;
 use raftstore::{
     router::RaftStoreRouter,
     store::{
-        msg::{Callback, SignificantMsg},
+        msg::{Callback as RaftCallback, SignificantMsg},
         util::RegionReadProgressRegistry,
     },
 };
+use rfstore::{router::CdcHandle, store::Callback};
 use security::SecurityManager;
 use tikv_util::{
     info,
@@ -112,7 +113,7 @@ impl AdvanceTsWorker {
                 }
             }
 
-            let regions = leader_resolver.resolve(regions, min_ts).await;
+            let regions = leader_resolver.resolve(regions, min_ts, Some(advance_ts_interval)).await;
             if !regions.is_empty() {
                 if let Err(e) = scheduler.schedule(Task::ResolvedTsAdvanced {
                     regions,
@@ -223,7 +224,7 @@ impl LeadershipResolver {
             let raft_router_clone = raft_router.clone();
             let req = async move {
                 let (tx, rx) = tokio::sync::oneshot::channel();
-                let msg = SignificantMsg::LeaderCallback(Callback::read(Box::new(move |resp| {
+                let msg = SignificantMsg::LeaderCallback(RaftCallback::read(Box::new(move |resp| {
                     let resp = if resp.response.get_header().has_error() {
                         None
                     } else {
@@ -250,7 +251,7 @@ impl LeadershipResolver {
     // This function broadcasts a special message to all stores, gets the leader id
     // of them to confirm whether current peer has a quorum which accepts its
     // leadership.
-    pub async fn resolve(&mut self, _regions: Vec<u64>, min_ts: TimeStamp) -> Vec<u64> {
+    pub async fn resolve(&mut self, _regions: Vec<u64>, min_ts: TimeStamp, timeout: Option<Duration>) -> Vec<u64> {
         // Clear previous result before resolving.
         self.clear();
         // GC when necessary to prevent memory leak.
@@ -431,6 +432,35 @@ impl LeadershipResolver {
         }
         self.valid_regions.drain().collect()
     }
+}
+
+pub async fn resolve_by_raft<T: CdcHandle>(regions: Vec<u64>, min_ts: TimeStamp, cdc_handle: T) -> Vec<u64> {
+    let mut reqs = Vec::with_capacity(regions.len());
+    for region_id in regions {
+        let cdc_handle_clone = cdc_handle.clone();
+        let req = async move {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let callback = Callback::Read(Box::new(move |resp| {
+                let resp = if resp.response.get_header().has_error() {
+                    None
+                } else {
+                    Some(region_id)
+                };
+                if tx.send(resp).is_err() {
+                    error!("cdc send tso response failed"; "region_id" => region_id);
+                }
+            }));
+            if let Err(e) = cdc_handle_clone.check_leadership(region_id, callback) {
+                warn!("cdc send LeaderCallback failed"; "err" => ?e, "min_ts" => min_ts);
+                return None;
+            }
+            rx.await.unwrap_or(None)
+        };
+        reqs.push(req);
+    }
+
+    let resps = futures::future::join_all(reqs).await;
+    resps.into_iter().flatten().collect::<Vec<u64>>()
 }
 
 fn region_has_quorum(peers: &[Peer], stores: &[u64]) -> bool {

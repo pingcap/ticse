@@ -326,7 +326,7 @@ where
         let region_id = region.get_id();
         assert!(self.regions.get(&region_id).is_none());
         let observe_region = {
-            if let Some(read_progress) = self.region_read_progress.get(&region_id) {
+            if let Some(read_progress) = self.region_read_progress.get(region_id) {
                 info!(
                     "register observe region";
                     "region" => ?region

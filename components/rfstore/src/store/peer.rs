@@ -12,6 +12,7 @@ use bitflags::bitflags;
 use bytes::{Buf, BufMut};
 use cloud_encryption::EncryptionKey;
 use collections::{HashMap, HashSet};
+use crossbeam::atomic::AtomicCell;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
@@ -49,7 +50,7 @@ use raftstore::{
         util::{
             admin_cmd_epoch_lookup, is_epoch_stale, is_initial_msg, AdminCmdEpochState,
             ChangePeerI, ConfChangeKind, Lease, LeaseState,
-        },
+        }, RegionReadProgress,
         TxnExt,
     },
 };
@@ -74,6 +75,7 @@ const SHRINK_CACHE_CAPACITY: usize = 64;
 const MAX_COMMITTED_SIZE_PER_READY: u64 = 16 * 1024 * 1024;
 pub(crate) const SPLIT_FLAG_ENCRYPTION_KEYS: u64 = 0x01;
 pub(crate) const PENDING_CONF_CHANGE_ERR_MSG: &str = "pending conf change";
+const REGION_READ_PROGRESS_CAP: usize = 128;
 
 /// The returned states of the peer after checking whether it is stale
 #[derive(Debug, PartialEq, Eq)]
@@ -86,6 +88,13 @@ pub(crate) enum StaleState {
 pub(crate) fn notify_stale_req(term: u64, cb: Callback, reason: &str) {
     info!("notify stale req reason: {}", reason);
     let resp = cmd_resp::err_resp(Error::StaleCommand, term);
+    cb.invoke_with_response(resp);
+}
+
+
+pub fn notify_stale_req_with_msg(term: u64, msg: String, cb: Callback) {
+    let mut resp = cmd_resp::err_resp(Error::StaleCommand, term);
+    resp.mut_header().mut_error().set_message(msg);
     cb.invoke_with_response(resp);
 }
 
@@ -513,6 +522,10 @@ pub(crate) struct Peer {
     pub check_stale_peers: Vec<metapb::Peer>,
     pub(crate) encryption_key: Option<EncryptionKey>,
     pub(crate) encryption_buf: Vec<u8>,
+
+    // TODO: finished the implementation of read_progress
+    pub read_progress: Arc<RegionReadProgress>,
+    pub txn_extra_op: Arc<AtomicCell<TxnExtraOp>>,
 }
 
 impl Peer {
@@ -523,7 +536,8 @@ impl Peer {
         region: &metapb::Region,
         peer: metapb::Peer,
     ) -> Result<Peer> {
-        if peer.get_id() == raft::INVALID_ID {
+        let peer_id = peer.get_id();
+        if peer_id == raft::INVALID_ID {
             return Err(box_err!("invalid peer id"));
         }
 
@@ -608,6 +622,13 @@ impl Peer {
             check_stale_peers: vec![],
             encryption_key,
             encryption_buf: vec![],
+            read_progress: Arc::new(RegionReadProgress::new(
+                region,
+                applied_index,
+                REGION_READ_PROGRESS_CAP,
+                peer_id,
+            )),
+            txn_extra_op: Arc::new(AtomicCell::new(TxnExtraOp::Noop)),
         };
         // If this region has only one peer and I am the one, campaign directly.
         if region.get_peers().len() == 1 && region.get_peers()[0].get_store_id() == store_id {
@@ -769,6 +790,7 @@ impl Peer {
     pub fn set_region(
         &mut self,
         host: &coprocessor::CoprocessorHost<kvengine::Engine>,
+        reader: &mut ReadDelegate,
         region: metapb::Region,
         reason: RegionChangeReason,
     ) {
@@ -783,7 +805,15 @@ impl Peer {
         ) {
             self.mut_store().preprocessed_region = None;
         }
-        self.mut_store().set_region(region);
+        self.mut_store().set_region(region.clone());
+        let progress = ReadProgress::region(region);
+        // Always update read delegate's region to avoid stale region info after a
+        // follower becoming a leader.
+        self.maybe_update_read_progress(reader, progress);
+
+        // Update leader info
+        self.read_progress
+            .update_leader_info(self.leader_id(), self.term(), self.region());
 
         if !self.pending_remove {
             host.on_region_changed(
@@ -3701,6 +3731,7 @@ impl Peer {
             snap.txn_ext = Some(self.txn_ext.clone());
             snap.bucket_meta = self.buckets.as_ref().map(|b| b.meta.clone());
         }
+        resp.txn_extra_op = self.txn_extra_op.load();
         cmd_resp::bind_term(&mut resp.response, self.term());
         resp
     }
@@ -3835,7 +3866,7 @@ impl ReadExecutor for RaftContext {
     fn get_snapshot(&self, region_id: u64, region_ver: u64) -> Result<RegionSnapshot> {
         if let Some(snap) = self.global.engines.kv.get_snap_access(region_id) {
             if snap.get_version() == region_ver {
-                return Ok(RegionSnapshot::from_snapshot(snap));
+                return Ok(RegionSnapshot::from_snapshot(snap, None));
             }
         }
         Err(Error::StaleCommand)
