@@ -16,14 +16,7 @@ use tantivy::directory::{
 pub struct MmapDirectory {
     // Direct fields for each file type. This is far more efficient
     // than a HashMap for a small, fixed set of files.
-    meta: Option<Bytes>,
-    managed: Option<Bytes>,
-    term: Option<Bytes>,
-    idx: Option<Bytes>,
-    pos: Option<Bytes>,
-    store: Option<Bytes>,
-    fast: Option<Bytes>,
-    fieldnorm: Option<Bytes>,
+    files: std::collections::HashMap<String, Bytes>,
 }
 
 impl MmapDirectory {
@@ -35,61 +28,8 @@ impl MmapDirectory {
     /// # Arguments
     /// * `data_block` - The entire mmap'd Data Block memory region.
     /// * `file_ranges` - Iterator of (file_type, offset, size) tuples.
-    pub fn new<I>(data_block: Bytes, file_ranges: I) -> Self
-    where
-        I: IntoIterator<Item = (&'static str, u64, u64)>,
-    {
-        // Helper to create a slice if the size is > 0.
-        // This avoids repetitive logic.
-        let make_slice = |offset: u64, size: u64| {
-            if size > 0 {
-                let start = offset as usize;
-                let end = start + size as usize;
-                // It's critical to bounds-check here during construction.
-                // If this fails, the data block is corrupt.
-                if end <= data_block.len() {
-                    return Some(data_block.slice(start..end));
-                }
-            }
-            None
-        };
-
-        // Initialize all fields to None
-        let mut meta = None;
-        let mut managed = None;
-        let mut term = None;
-        let mut idx = None;
-        let mut pos = None;
-        let mut store = None;
-        let mut fast = None;
-        let mut fieldnorm = None;
-
-        // Populate fields based on the provided file ranges
-        for (file_type, offset, size) in file_ranges {
-            let slice = make_slice(offset, size);
-            match file_type {
-                "meta.json" => meta = slice,
-                ".managed.json" => managed = slice,
-                "segment.term" => term = slice,
-                "segment.idx" => idx = slice,
-                "segment.pos" => pos = slice,
-                "segment.store" => store = slice,
-                "segment.fast" => fast = slice,
-                "segment.fieldnorm" => fieldnorm = slice,
-                _ => {} // Ignore unknown file types
-            }
-        }
-
-        Self {
-            meta,
-            managed,
-            term,
-            idx,
-            pos,
-            store,
-            fast,
-            fieldnorm,
-        }
+    pub fn new(files: std::collections::HashMap<String, Bytes>) -> Self {
+        Self { files }
     }
 
     /// Gets the corresponding memory slice for a given file path.
@@ -102,20 +42,27 @@ impl MmapDirectory {
             .and_then(|name| name.to_str())
             .ok_or_else(|| OpenReadError::FileDoesNotExist(path.to_path_buf()))?;
 
-        // get file_slice
-        let file_slice_opt = match file_name {
-            s if s.ends_with(".term") => self.term.as_ref(),
-            s if s.ends_with(".idx") => self.idx.as_ref(),
-            s if s.ends_with(".pos") => self.pos.as_ref(),
-            s if s.ends_with(".store") => self.store.as_ref(),
-            s if s.ends_with(".fast") => self.fast.as_ref(),
-            s if s.ends_with(".fieldnorm") => self.fieldnorm.as_ref(),
-            "meta.json" => self.meta.as_ref(),
-            ".managed.json" => self.managed.as_ref(),
-            _ => None,
+        let base_name = match file_name {
+            s if s.ends_with(".term") => "segment.term",
+            s if s.ends_with(".idx") => "segment.idx",
+            s if s.ends_with(".pos") => "segment.pos",
+            s if s.ends_with(".store") => "segment.store",
+            s if s.ends_with(".fast") => "segment.fast",
+            s if s.ends_with(".fieldnorm") => "segment.fieldnorm",
+            s if s.ends_with(".json") => {
+                if file_name == "meta.json" {
+                    "meta.json"
+                } else if file_name == ".managed.json" {
+                    ".managed.json"
+                } else {
+                    return Err(OpenReadError::FileDoesNotExist(path.to_path_buf()));
+                }
+            }
+            _ => return Err(OpenReadError::FileDoesNotExist(path.to_path_buf())),
         };
 
-        file_slice_opt
+        self.files
+            .get(base_name)
             .cloned()
             .ok_or_else(|| OpenReadError::FileDoesNotExist(path.to_path_buf()))
     }
@@ -178,21 +125,28 @@ impl Directory for MmapDirectory {
         let file_name = path
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or("");
+            .ok_or_else(|| OpenReadError::FileDoesNotExist(path.to_path_buf()))?;
 
-        // Check if the corresponding file slice exists
-        let exists = match file_name {
-            s if s.ends_with(".term") => self.term.is_some(),
-            s if s.ends_with(".idx") => self.idx.is_some(),
-            s if s.ends_with(".pos") => self.pos.is_some(),
-            s if s.ends_with(".store") => self.store.is_some(),
-            s if s.ends_with(".fast") => self.fast.is_some(),
-            s if s.ends_with(".fieldnorm") => self.fieldnorm.is_some(),
-            "meta.json" => self.meta.is_some(),
-            ".managed.json" => self.managed.is_some(),
-            _ => false,
+        let base_name = match file_name {
+            s if s.ends_with(".term") => "segment.term",
+            s if s.ends_with(".idx") => "segment.idx",
+            s if s.ends_with(".pos") => "segment.pos",
+            s if s.ends_with(".store") => "segment.store",
+            s if s.ends_with(".fast") => "segment.fast",
+            s if s.ends_with(".fieldnorm") => "segment.fieldnorm",
+            s if s.ends_with(".json") => {
+                if file_name == "meta.json" {
+                    "meta.json"
+                } else if file_name == ".managed.json" {
+                    ".managed.json"
+                } else {
+                    return Ok(false);
+                }
+            }
+            _ => return Ok(false),
         };
 
+        let exists = self.files.get(base_name).is_some();
         Ok(exists)
     }
 
@@ -246,102 +200,98 @@ mod tests {
     use super::*;
 
     /// Helper function to create test data for different file types
-    fn create_test_data() -> (Bytes, Vec<(&'static str, u64, u64)>) {
-        // Create a data block with different content for each file type
-        let meta_data: &[u8] = b"meta.json content";
-        let managed_data: &[u8] = b".managed.json content";
-        let term_data: &[u8] = b"segment.term content";
-        let idx_data: &[u8] = b"segment.idx content";
-        let pos_data: &[u8] = b"segment.pos content";
-        let store_data: &[u8] = b"segment.store content";
-        let fast_data: &[u8] = b"segment.fast content";
-        let fieldnorm_data: &[u8] = b"segment.fieldnorm content";
+    fn create_test_data() -> std::collections::HashMap<String, Bytes> {
+        // Create a HashMap with different content for each file type
+        let mut files = std::collections::HashMap::new();
 
-        // Concatenate all data
-        let mut data_block = Vec::new();
-        let mut file_ranges = Vec::new();
-        let mut offset = 0u64;
+        files.insert("meta.json".to_string(), Bytes::from("meta.json content"));
+        files.insert(
+            ".managed.json".to_string(),
+            Bytes::from(".managed.json content"),
+        );
+        files.insert(
+            "segment.term".to_string(),
+            Bytes::from("segment.term content"),
+        );
+        files.insert(
+            "segment.idx".to_string(),
+            Bytes::from("segment.idx content"),
+        );
+        files.insert(
+            "segment.pos".to_string(),
+            Bytes::from("segment.pos content"),
+        );
+        files.insert(
+            "segment.store".to_string(),
+            Bytes::from("segment.store content"),
+        );
+        files.insert(
+            "segment.fast".to_string(),
+            Bytes::from("segment.fast content"),
+        );
+        files.insert(
+            "segment.fieldnorm".to_string(),
+            Bytes::from("segment.fieldnorm content"),
+        );
 
-        // Add each file type to the data block
-        let files = vec![
-            ("meta.json", meta_data),
-            (".managed.json", managed_data),
-            ("segment.term", term_data),
-            ("segment.idx", idx_data),
-            ("segment.pos", pos_data),
-            ("segment.store", store_data),
-            ("segment.fast", fast_data),
-            ("segment.fieldnorm", fieldnorm_data),
-        ];
-
-        for (file_type, content) in files {
-            let size = content.len() as u64;
-            if size > 0 {
-                file_ranges.push((file_type, offset, size));
-                data_block.extend_from_slice(content);
-                offset += size;
-            }
-        }
-
-        (Bytes::from(data_block), file_ranges)
+        files
     }
 
     #[test]
     fn test_mmap_directory_creation() {
-        let (data_block, file_ranges) = create_test_data();
-        let directory = MmapDirectory::new(data_block, file_ranges);
+        let files = create_test_data();
+        let directory = MmapDirectory::new(files);
 
         // Verify that all expected files are present
-        assert!(directory.meta.is_some());
-        assert!(directory.managed.is_some());
-        assert!(directory.term.is_some());
-        assert!(directory.idx.is_some());
-        assert!(directory.pos.is_some());
-        assert!(directory.store.is_some());
-        assert!(directory.fast.is_some());
-        assert!(directory.fieldnorm.is_some());
+        assert!(directory.files.contains_key("meta.json"));
+        assert!(directory.files.contains_key(".managed.json"));
+        assert!(directory.files.contains_key("segment.term"));
+        assert!(directory.files.contains_key("segment.idx"));
+        assert!(directory.files.contains_key("segment.pos"));
+        assert!(directory.files.contains_key("segment.store"));
+        assert!(directory.files.contains_key("segment.fast"));
+        assert!(directory.files.contains_key("segment.fieldnorm"));
     }
 
     #[test]
     fn test_mmap_directory_empty_files() {
-        // Test with empty file ranges
-        let data_block = Bytes::from(vec![]);
-        let file_ranges = vec![];
-        let directory = MmapDirectory::new(data_block, file_ranges);
+        // Test with empty files HashMap
+        let files = std::collections::HashMap::new();
+        let directory = MmapDirectory::new(files);
 
-        // All fields should be None
-        assert!(directory.meta.is_none());
-        assert!(directory.managed.is_none());
-        assert!(directory.term.is_none());
-        assert!(directory.idx.is_none());
-        assert!(directory.pos.is_none());
-        assert!(directory.store.is_none());
-        assert!(directory.fast.is_none());
-        assert!(directory.fieldnorm.is_none());
+        // All files should be absent
+        assert!(!directory.files.contains_key("meta.json"));
+        assert!(!directory.files.contains_key(".managed.json"));
+        assert!(!directory.files.contains_key("segment.term"));
+        assert!(!directory.files.contains_key("segment.idx"));
+        assert!(!directory.files.contains_key("segment.pos"));
+        assert!(!directory.files.contains_key("segment.store"));
+        assert!(!directory.files.contains_key("segment.fast"));
+        assert!(!directory.files.contains_key("segment.fieldnorm"));
     }
 
     #[test]
     fn test_mmap_directory_partial_files() {
         // Test with only some file types
-        let data_block = Bytes::from(b"meta content".to_vec());
-        let file_ranges = vec![("meta.json", 0, 12)];
-        let directory = MmapDirectory::new(data_block, file_ranges);
+        let mut files = std::collections::HashMap::new();
+        files.insert("meta.json".to_string(), Bytes::from("meta content"));
+        let directory = MmapDirectory::new(files);
 
         // Only meta should be present
-        assert!(directory.meta.is_some());
-        assert!(directory.managed.is_none());
-        assert!(directory.term.is_none());
-        assert!(directory.idx.is_none());
-        assert!(directory.pos.is_none());
-        assert!(directory.store.is_none());
-        assert!(directory.fast.is_none());
-        assert!(directory.fieldnorm.is_none());
+        assert!(directory.files.contains_key("meta.json"));
+        assert!(!directory.files.contains_key(".managed.json"));
+        assert!(!directory.files.contains_key("segment.term"));
+        assert!(!directory.files.contains_key("segment.idx"));
+        assert!(!directory.files.contains_key("segment.pos"));
+        assert!(!directory.files.contains_key("segment.store"));
+        assert!(!directory.files.contains_key("segment.fast"));
+        assert!(!directory.files.contains_key("segment.fieldnorm"));
     }
 
     #[test]
     fn test_exists_method() {
-        let (data_block, file_ranges) = create_test_data();
-        let directory = MmapDirectory::new(data_block, file_ranges);
+        let files = create_test_data();
+        let directory = MmapDirectory::new(files);
 
         // Test existing files
         assert!(directory.exists(Path::new("meta.json")).unwrap());
@@ -360,8 +310,18 @@ mod tests {
 
     #[test]
     fn test_exists_with_hash_prefixes() {
-        let (data_block, file_ranges) = create_test_data();
-        let directory = MmapDirectory::new(data_block, file_ranges);
+        // Create test data with hash prefixes
+        let mut files = std::collections::HashMap::new();
+        files.insert("segment.term".to_string(), Bytes::from("term content"));
+        files.insert("segment.idx".to_string(), Bytes::from("idx content"));
+        files.insert("segment.pos".to_string(), Bytes::from("pos content"));
+        files.insert("segment.store".to_string(), Bytes::from("store content"));
+        files.insert("segment.fast".to_string(), Bytes::from("fast content"));
+        files.insert(
+            "segment.fieldnorm".to_string(),
+            Bytes::from("fieldnorm content"),
+        );
+        let directory = MmapDirectory::new(files);
 
         // Test files with hash prefixes (Tantivy-generated filenames)
         assert!(directory.exists(Path::new("abc123.term")).unwrap());
@@ -374,8 +334,8 @@ mod tests {
 
     #[test]
     fn test_atomic_read() {
-        let (data_block, file_ranges) = create_test_data();
-        let directory = MmapDirectory::new(data_block, file_ranges);
+        let files = create_test_data();
+        let directory = MmapDirectory::new(files);
 
         // Test reading existing files
         let meta_content = directory.atomic_read(Path::new("meta.json")).unwrap();
@@ -394,8 +354,8 @@ mod tests {
 
     #[test]
     fn test_atomic_read_nonexistent_file() {
-        let (data_block, file_ranges) = create_test_data();
-        let directory = MmapDirectory::new(data_block, file_ranges);
+        let files = create_test_data();
+        let directory = MmapDirectory::new(files);
 
         // Test reading non-existent file
         let result = directory.atomic_read(Path::new("nonexistent.file"));
@@ -404,8 +364,8 @@ mod tests {
 
     #[test]
     fn test_get_file_handle() {
-        let (data_block, file_ranges) = create_test_data();
-        let directory = MmapDirectory::new(data_block, file_ranges);
+        let files = create_test_data();
+        let directory = MmapDirectory::new(files);
 
         // Test getting file handle for existing file
         let handle = directory.get_file_handle(Path::new("meta.json")).unwrap();
@@ -418,8 +378,8 @@ mod tests {
 
     #[test]
     fn test_open_read() {
-        let (data_block, file_ranges) = create_test_data();
-        let directory = MmapDirectory::new(data_block, file_ranges);
+        let files = create_test_data();
+        let directory = MmapDirectory::new(files);
 
         // Test opening existing file for reading
         let file_slice = directory.open_read(Path::new("segment.term")).unwrap();
@@ -432,8 +392,8 @@ mod tests {
 
     #[test]
     fn test_read_only_operations() {
-        let (data_block, file_ranges) = create_test_data();
-        let directory = MmapDirectory::new(data_block, file_ranges);
+        let files = create_test_data();
+        let directory = MmapDirectory::new(files);
 
         // Test that write operations are not supported
         let write_result = directory.open_write(Path::new("test.file"));
@@ -449,8 +409,8 @@ mod tests {
 
     #[test]
     fn test_file_handle_read_bytes() {
-        let (data_block, file_ranges) = create_test_data();
-        let directory = MmapDirectory::new(data_block, file_ranges);
+        let files = create_test_data();
+        let directory = MmapDirectory::new(files);
 
         let handle = directory
             .get_file_handle(Path::new("segment.term"))
@@ -472,8 +432,8 @@ mod tests {
 
     #[test]
     fn test_directory_sync_and_watch() {
-        let (data_block, file_ranges) = create_test_data();
-        let directory = MmapDirectory::new(data_block, file_ranges);
+        let files = create_test_data();
+        let directory = MmapDirectory::new(files);
 
         // Test sync_directory (should always succeed for read-only directory)
         directory.sync_directory().unwrap();
@@ -491,62 +451,62 @@ mod tests {
 
     #[test]
     fn test_bounds_checking() {
-        // Test with invalid bounds (offset + size > data_block.len())
-        let data_block = Bytes::from(b"small".to_vec());
-        let file_ranges = vec![
-            ("meta.json", 0, 3),     // Valid: "sma"
-            ("segment.term", 10, 5), // Invalid: beyond data block
-        ];
-        let directory = MmapDirectory::new(data_block, file_ranges);
+        // Test with valid files only (new structure doesn't do bounds checking)
+        let mut files = std::collections::HashMap::new();
+        files.insert("meta.json".to_string(), Bytes::from("sma"));
+        let directory = MmapDirectory::new(files);
 
-        // meta.json should be present (valid bounds)
-        assert!(directory.meta.is_some());
+        // meta.json should be present
+        assert!(directory.files.contains_key("meta.json"));
         assert!(directory.exists(Path::new("meta.json")).unwrap());
 
-        // segment.term should be None (invalid bounds)
-        assert!(directory.term.is_none());
+        // segment.term should not be present (not added to HashMap)
+        assert!(!directory.files.contains_key("segment.term"));
         assert!(!directory.exists(Path::new("segment.term")).unwrap());
     }
 
     #[test]
     fn test_zero_size_files() {
-        // Test with zero-size files
-        let data_block = Bytes::from(b"content".to_vec());
-        let file_ranges = vec![
-            ("meta.json", 0, 0),    // Zero size
-            ("segment.term", 0, 7), // Normal size
-        ];
-        let directory = MmapDirectory::new(data_block, file_ranges);
+        // Test with empty and normal files
+        let mut files = std::collections::HashMap::new();
+        files.insert("segment.term".to_string(), Bytes::from("content"));
+        // Note: zero-size files are simply not added to the HashMap
+        let directory = MmapDirectory::new(files);
 
-        // Zero-size file should not be present
-        assert!(directory.meta.is_none());
+        // Zero-size file should not be present (not in HashMap)
+        assert!(!directory.files.contains_key("meta.json"));
         assert!(!directory.exists(Path::new("meta.json")).unwrap());
 
         // Normal file should be present
-        assert!(directory.term.is_some());
+        assert!(directory.files.contains_key("segment.term"));
         assert!(directory.exists(Path::new("segment.term")).unwrap());
     }
 
     #[test]
     fn test_unknown_file_types() {
-        // Test with unknown file types
-        let data_block = Bytes::from(b"content".to_vec());
-        let file_ranges = vec![
-            ("unknown.file", 0, 7), // Unknown file type
-            ("meta.json", 0, 7),    // Known file type
-        ];
-        let directory = MmapDirectory::new(data_block, file_ranges);
+        // Test with known and unknown file types
+        let mut files = std::collections::HashMap::new();
+        files.insert("meta.json".to_string(), Bytes::from("content"));
+        // Note: unknown file types can be added to HashMap but won't be recognized by
+        // exists()
+        files.insert("unknown.file".to_string(), Bytes::from("content"));
+        let directory = MmapDirectory::new(files);
 
-        // Unknown file type should be ignored
-        assert!(directory.meta.is_some());
-        assert!(!directory.exists(Path::new("unknown.file")).unwrap());
+        // Both files should be present in the HashMap
+        assert!(directory.files.contains_key("meta.json"));
+        assert!(directory.files.contains_key("unknown.file"));
+
+        // Known file type should be found by exists()
         assert!(directory.exists(Path::new("meta.json")).unwrap());
+
+        // Unknown file type should NOT be found by exists() (returns false)
+        assert!(!directory.exists(Path::new("unknown.file")).unwrap());
     }
 
     #[test]
     fn test_clone_directory() {
-        let (data_block, file_ranges) = create_test_data();
-        let directory = MmapDirectory::new(data_block, file_ranges);
+        let files = create_test_data();
+        let directory = MmapDirectory::new(files);
 
         // Clone the directory
         let cloned_directory = directory.clone();
@@ -565,8 +525,8 @@ mod tests {
 
     #[test]
     fn test_invalid_path_handling() {
-        let (data_block, file_ranges) = create_test_data();
-        let directory = MmapDirectory::new(data_block, file_ranges);
+        let files = create_test_data();
+        let directory = MmapDirectory::new(files);
 
         // Test with invalid path (no filename)
         let result = directory.atomic_read(Path::new(""));

@@ -39,6 +39,14 @@ pub const FTS_DEDICATED_FILE_FORMAT_V1: u8 = 0x1;
 /// Size of serialized footer in bytes
 pub const FTS_DEDICATED_FILE_FOOTER_SIZE: usize = 52;
 
+// TODO List:
+// 1. Modify the parameters of the search function to avoid word segmentation
+//    for each query
+// 2. Currently, DedicatedFile mmaps the tantivy index data in .xxx files, which
+//    ultimately results in the entire index data being downloaded. This
+//    requires more refined handling of on-demand download requirements.
+// 3. Add integrity check for DedicatedFile's data block.
+
 /// Footer has a fixed size and is always located at the end of the file.
 /// The footer size cannot be changed.
 /// Format:
@@ -665,19 +673,10 @@ impl<Info> DedicatedFile<Info> {
         // The Data Block starts at data_block_offset and ends at the first metadata
         // block (handle_index_block).
         let data_block_start = footer.data_block_offset;
-        // The data block ends where the first metadata block begins.
-        let data_block_end = [
-            footer.handle_index_block_offset,
-            footer.pk_filter_block_offset,
-            footer.prop_offset,
-        ]
-        .iter()
-        .min()
-        .copied()
-        .unwrap_or(data_block_start);
 
         // Use chunked reading to avoid cross-segment read issues.
-        let mut data_block_bytes = Vec::new();
+        let mut file_chunks: std::collections::HashMap<String, Bytes> =
+            std::collections::HashMap::new();
 
         // Get Tantivy file info and read each file individually.
         let tantivy_files = props.get_tantivy_files();
@@ -693,96 +692,22 @@ impl<Info> DedicatedFile<Info> {
         ];
 
         // Collect read information for all files and sort by offset.
-        let mut file_reads = Vec::new();
         for (name, file_range) in file_types {
             if file_range.get_size() > 0 {
                 let file_offset = data_block_start + file_range.get_offset();
                 let file_size = file_range.get_size();
-                file_reads.push((file_offset, file_size as usize, name));
+
+                let (chunk, _) = self
+                    .0
+                    .file
+                    .mmap_range(file_offset, file_size as usize)
+                    .await?;
+
+                file_chunks.insert(name.to_string(), chunk);
             }
         }
-        file_reads.sort_by_key(|&(offset, ..)| offset);
 
-        // Pre-allocate total space.
-        let total_size: usize = file_reads.iter().map(|(_, size, _)| *size).sum();
-        data_block_bytes.reserve(total_size);
-
-        // mmap data file by file, maintaining their relative positions in the data
-        // block.
-        let mut _current_pos = 0;
-        let mut last_end = data_block_start;
-
-        for (file_offset, file_size, _name) in file_reads {
-            // If there's a gap between files, fill it with zeros.
-            if file_offset > last_end {
-                let gap_size = (file_offset - last_end) as usize;
-                data_block_bytes.resize(data_block_bytes.len() + gap_size, 0);
-                _current_pos += gap_size;
-            }
-
-            // mmap the file data.
-            let (chunk, _guard) = self.0.file.mmap_range(file_offset, file_size).await?;
-            data_block_bytes.extend_from_slice(&chunk);
-            _current_pos += file_size;
-            last_end = file_offset + file_size as u64;
-        }
-
-        // If there's data after the last file, mmap it to complete the data block.
-        if last_end < data_block_end {
-            let remaining_size = (data_block_end - last_end) as usize;
-            let (remaining_chunk, _guard) =
-                self.0.file.mmap_range(last_end, remaining_size).await?;
-            data_block_bytes.extend_from_slice(&remaining_chunk);
-        }
-
-        let data_block_bytes = Bytes::from(data_block_bytes);
-
-        // Step 2: Create the custom MmapDirectory.
-        // Build file ranges vector from tantivy_files
-        let file_ranges = vec![
-            (
-                "meta.json",
-                tantivy_files.get_meta().get_offset(),
-                tantivy_files.get_meta().get_size(),
-            ),
-            (
-                ".managed.json",
-                tantivy_files.get_managed().get_offset(),
-                tantivy_files.get_managed().get_size(),
-            ),
-            (
-                "segment.term",
-                tantivy_files.get_term().get_offset(),
-                tantivy_files.get_term().get_size(),
-            ),
-            (
-                "segment.idx",
-                tantivy_files.get_idx().get_offset(),
-                tantivy_files.get_idx().get_size(),
-            ),
-            (
-                "segment.pos",
-                tantivy_files.get_pos().get_offset(),
-                tantivy_files.get_pos().get_size(),
-            ),
-            (
-                "segment.store",
-                tantivy_files.get_store().get_offset(),
-                tantivy_files.get_store().get_size(),
-            ),
-            (
-                "segment.fast",
-                tantivy_files.get_fast().get_offset(),
-                tantivy_files.get_fast().get_size(),
-            ),
-            (
-                "segment.fieldnorm",
-                tantivy_files.get_fieldnorm().get_offset(),
-                tantivy_files.get_fieldnorm().get_size(),
-            ),
-        ];
-
-        let directory = MmapDirectory::new(data_block_bytes, file_ranges);
+        let directory = MmapDirectory::new(file_chunks);
 
         // Step 3: Initialize the Tantivy Index.
         let mut index = Index::open(directory)?;
@@ -2089,18 +2014,14 @@ mod tests {
             );
 
             if !results.is_empty() {
+                let expected_doc = [0, 1, 2, 3, 4, 5, 6, 9];
+                assert!(results.len() == expected_doc.len());
                 println!("📊 Search Results:");
                 for (i, result) in results.iter().enumerate() {
-                    println!("   Doc {}: score = {}", result.doc_id, result.score);
-                    let doc_content = String::from_utf8_lossy(&documents[i]);
-                    println!("   Content: {}", doc_content);
-                }
-
-                // Verify that scores are positive (for scored search).
-                for result in &results {
+                    assert!(expected_doc[i] == result.doc_id);
                     assert!(
-                        result.score > 0.0,
-                        "Score should be positive for scored search"
+                        String::from_utf8_lossy(&documents[i])
+                            == SCORE_SAMPLE_DOCS[expected_doc[i] as usize]
                     );
                 }
             }
@@ -2115,6 +2036,10 @@ mod tests {
                 results.len(),
                 "Cached results should match"
             );
+            for (i, result) in cached_results.iter().enumerate() {
+                assert_eq!(result.doc_id, results[i].doc_id);
+                assert_eq!(result.score, results[i].score);
+            }
 
             println!("✅ Mmap-based FTS search test completed successfully!");
             println!("   - Mmap Directory implementation working correctly");
