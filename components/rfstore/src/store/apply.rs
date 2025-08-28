@@ -23,6 +23,7 @@ use kvengine::{
 };
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use kvproto::{
+    kvrpcpb::ExtraOp as TxnExtraOp,
     metapb,
     metapb::{PeerRole, Region},
     raft_cmdpb::{
@@ -39,12 +40,12 @@ use raft::{
     StateRole,
 };
 use raft_proto::eraftpb;
-use raftstore::store::{
-    fsm::metrics::*,
+use raftstore::{store::{
+    fsm::{metrics::*, ChangeObserver, ObserverType,},
     metrics::*,
     util,
     util::{ChangePeerI, ConfChangeKind},
-};
+}, coprocessor::{ObserveHandle, CmdObserveInfo}};
 use rand::Rng;
 use tikv_util::{
     box_err, debug, error, info, spawn_anonymous_thread_with,
@@ -169,7 +170,7 @@ pub enum ExecResult {
     DeleteRange { ranges: Vec<Range> },
     UnsafeDestroy,
     PrepareMerge { region: Region },
-    CommitMerge { region: Region, source: Region },
+    CommitMerge {index: u64, region: Region, source: Region },
     RollbackMerge { region: Region, commit: u64 },
     RestoreShard { cs: kvenginepb::ChangeSet },
 }
@@ -287,6 +288,10 @@ pub struct Applier {
         u64,  // current term
         bool, // is_active
     )>,
+
+    /// Info about cmd observer.
+    observe_info: CmdObserveInfo,
+
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1229,7 +1234,7 @@ impl Applier {
             .observe(duration_to_sec(star_time.saturating_elapsed()));
         Ok((
             AdminResponse::default(),
-            ApplyResult::Res(ExecResult::CommitMerge { region, source }),
+            ApplyResult::Res(ExecResult::CommitMerge { index: ctx.exec_log_index, region, source }),
         ))
     }
 
@@ -1806,6 +1811,82 @@ impl Applier {
         self.apply_prepared_change_set(ctx);
     }
 
+    fn handle_change(
+        &mut self,
+        ctx: &mut ApplyContext,
+        cmd: ChangeObserver,
+        region_epoch: metapb::RegionEpoch,
+        cb: Callback,
+    ) {
+        let ChangeObserver { region_id, ty } = cmd;
+
+        let is_stale_cmd = match ty {
+            ObserverType::Cdc(ObserveHandle { id, .. }) => {
+                self.observe_info.cdc_id.id > id
+            }
+            ObserverType::Rts(ObserveHandle { id, .. }) => {
+                self.observe_info.rts_id.id > id
+            }
+            ObserverType::Pitr(ObserveHandle { id, .. }) => {
+                self.observe_info.pitr_id.id > id
+            }
+        };
+        if is_stale_cmd {
+            notify_stale_req_with_msg(
+                self.term,
+                format!(
+                    "stale observe id {:?}, current id: {:?}",
+                    ty.handle().id,
+                    self.observe_info.pitr_id.id
+                ),
+                cb,
+            );
+            return;
+        }
+
+        assert_eq!(self.region_id(), region_id);
+        let resp = match compare_region_epoch(
+            &region_epoch,
+            &self.region,
+            false, // check_conf_ver
+            true,  // check_ver
+            true,  // include_region
+        ).and_then(|_| {
+            ctx.engine.get_shard(region_id).map(|s| s.new_snap_access())
+                .ok_or(Error::KvEngineError(kvengine::Error::ShardNotFound))
+        }) {
+            Ok(s) => {
+                ReadResponse {
+                    response: Default::default(),
+                    snapshot: Some(RegionSnapshot::from_snapshot(s, Some(Arc::new(self.region.clone())))),
+                    txn_extra_op: TxnExtraOp::Noop,
+                }
+            }
+            Err(e) => {
+                // Return error if epoch not match
+                cb.invoke_read(ReadResponse {
+                    response: cmd_resp::new_error(e),
+                    snapshot: None,
+                    txn_extra_op: TxnExtraOp::Noop,
+                });
+                return;
+            }
+        };
+
+        match ty {
+            ObserverType::Cdc(id) => {
+                self.observe_info.cdc_id = id;
+            }
+            ObserverType::Rts(id) => {
+                self.observe_info.rts_id = id;
+            }
+            ObserverType::Pitr(id) => {
+                self.observe_info.pitr_id = id;
+            }
+        }
+        cb.invoke_read(resp);
+    }
+
     pub(crate) fn handle_msg(&mut self, ctx: &mut ApplyContext, msg: ApplyMsg) {
         if self.stopped {
             info!("{} skip apply msg {:?}", self.tag(), msg);
@@ -1868,6 +1949,9 @@ impl Applier {
             }
             ApplyMsg::ResumeTxnFile(commit_index) => {
                 self.handle_resume_txn_file(ctx, commit_index);
+            }
+            ApplyMsg::Change { cmd, region_epoch, cb } => {
+                self.handle_change(ctx, cmd, region_epoch, cb);
             }
         }
     }

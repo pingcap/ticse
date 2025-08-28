@@ -15,7 +15,7 @@ use kvproto::{
 };
 use pd_client::{BucketMeta, BucketStat};
 use raft_proto::eraftpb;
-use raftstore::store::util::KeysInfoFormatter;
+use raftstore::store::{util::KeysInfoFormatter, fsm::ChangeObserver};
 use tikv_util::time::Instant;
 
 use super::{Peer, RaftApplyState};
@@ -109,6 +109,11 @@ pub(crate) enum ApplyMsg {
         encryption_key: Option<EncryptionKey>,
     },
     ResumeTxnFile(u64 /* commit index */),
+    Change {
+        cmd: ChangeObserver,
+        region_epoch: metapb::RegionEpoch,
+        cb: Callback,
+    },
 }
 
 pub enum StoreMsg {
@@ -421,6 +426,14 @@ impl fmt::Debug for Callback {
 #[derive(Debug)]
 pub enum SignificantMsg {
     StoreUnreachable { store_id: u64 },
+    /// Capture changes of a region.
+    CaptureChange {
+        cmd: ChangeObserver,
+        region_epoch: metapb::RegionEpoch,
+        callback: Callback,
+        can_apply: bool,
+    },
+    LeaderCallback(Callback),
 }
 
 /// Message that will be sent to a peer.
