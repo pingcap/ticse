@@ -9,11 +9,10 @@ use tikv_alloc::{
 };
 
 // Copy from `components/raftstore/fsm/apply.rs`.
-// todo: It is necessary to figure out what is no longer used in CSE.
-// At the same time, it may be necessary to add some memory trace metrics.
+// todo: we need to add some memory trace metrics.
 lazy_static! {
     pub static ref MEMTRACE_ROOT: Arc<MemoryTrace> = mem_trace!(
-        rfstore, [ applys ]
+        raftstore, [ applys ]
     );
 
     /// Memory usage for apply fsms.
