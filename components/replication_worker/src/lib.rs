@@ -49,6 +49,8 @@ use tikv_util::{config::ReadableDuration, error, info, warn};
 use txn_types::TimeStamp;
 pub use worker::ReplicationWorker;
 
+use crate::delegate::RequestId;
+
 pub(crate) const K8S_SERVICE_HOST: &str = "KUBERNETES_SERVICE_HOST";
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -189,16 +191,7 @@ pub enum CdcMsg {
         region_version: u64,
         admin: AdminRequest,
     },
-    DeregisterConn(ConnId),
-    DeregisterRequest {
-        conn_id: ConnId,
-        request_id: u64,
-    },
-    DeregisterRegion {
-        conn_id: ConnId,
-        request_id: u64,
-        region_id: u64,
-    },
+    Deregister(Deregister),
     RemoveTask {
         keyspace_id: u32,
         change_feed_id: String,
@@ -212,6 +205,19 @@ pub enum CdcMsg {
         cb: Box<dyn FnOnce(Vec<u32>) + Send>,
     },
     Stop,
+}
+
+pub enum Deregister {
+    Conn(ConnId),
+    Request {
+        conn_id: ConnId,
+        request_id: RequestId,
+    },
+    Region {
+        conn_id: ConnId,
+        request_id: RequestId,
+        region_id: u64,
+    },
 }
 
 #[derive(Clone)]
@@ -283,15 +289,15 @@ impl ReplicationService {
         ctx.spawn(async move {
             let res = recv_req.await;
             // Unregister this downstream only.
-            if let Err(e) = scheduler.send(CdcMsg::DeregisterConn(conn_id)) {
-                error!("cdc deregister failed"; "error" => ?e, "conn_id" => ?conn_id);
+            if let Err(e) = scheduler.send(CdcMsg::Deregister(Deregister::Conn(conn_id))) {
+                error!("cdc deregister failed"; "error" => ?e, "conn" => ?conn_id);
             }
             match res {
                 Ok(()) => {
-                    info!("cdc receive closed"; "downstream" => peer, "conn_id" => ?conn_id);
+                    info!("cdc receive closed"; "downstream" => peer, "conn" => ?conn_id);
                 }
                 Err(e) => {
-                    warn!("cdc receive failed"; "error" => ?e, "downstream" => peer, "conn_id" => ?conn_id);
+                    warn!("cdc receive failed"; "error" => ?e, "downstream" => peer, "conn" => ?conn_id);
                 }
             }
         });
@@ -302,20 +308,20 @@ impl ReplicationService {
         ctx.spawn(async move {
             let res = event_drain.forward(&mut sink).await;
             // Unregister this downstream only.
-            if let Err(e) = scheduler.send(CdcMsg::DeregisterConn(conn_id)) {
-                error!("cdc deregister failed"; "error" => ?e, "conn_id" => ?conn_id);
+            if let Err(e) = scheduler.send(CdcMsg::Deregister(Deregister::Conn(conn_id))) {
+                error!("cdc deregister failed"; "error" => ?e, "conn" => ?conn_id);
             }
             match res {
                 Ok(_s) => {
-                    info!("cdc send closed"; "downstream" => peer, "conn_id" => ?conn_id);
+                    info!("cdc send closed"; "downstream" => peer, "conn" => ?conn_id);
                     let _ = sink.close().await;
                 }
                 Err(e) => {
-                    warn!("cdc send failed"; "error" => ?e, "downstream" => peer, "conn_id" => ?conn_id);
+                    warn!("cdc send failed"; "error" => ?e, "downstream" => peer, "conn" => ?conn_id);
                 }
             }
         });
-        info!("cdc event feed started"; "conn_id" => ?conn_id);
+        info!("cdc event feed started"; "conn" => ?conn_id);
     }
 
     fn handle_request(
@@ -333,19 +339,19 @@ impl ReplicationService {
                     )
                 }),
             Some(cdcpb::ChangeDataRequest_oneof_request::Deregister(_)) => {
-                let msg = if request.region_id == 0 {
-                    CdcMsg::DeregisterRequest {
+                let deregister = if request.region_id == 0 {
+                    Deregister::Request {
                         conn_id,
-                        request_id: request.request_id,
+                        request_id: request.request_id.into(),
                     }
                 } else {
-                    CdcMsg::DeregisterRegion {
+                    Deregister::Region {
                         conn_id,
-                        request_id: request.request_id,
+                        request_id: request.request_id.into(),
                         region_id: request.region_id,
                     }
                 };
-                scheduler.send(msg).map_err(|e| {
+                scheduler.send(CdcMsg::Deregister(deregister)).map_err(|e| {
                     RpcStatus::with_message(
                         RpcStatusCode::RESOURCE_EXHAUSTED,
                         format!("replication worker is busy: {:?}", e),

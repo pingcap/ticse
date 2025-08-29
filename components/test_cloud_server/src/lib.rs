@@ -19,9 +19,9 @@ pub mod util;
 pub use cluster::*;
 pub mod tikv_bin;
 
+mod sync_diff_inspector;
 #[cfg(test)]
 mod tests;
-mod sync_diff_inspector;
 
 use std::sync::atomic::{AtomicU16, Ordering};
 

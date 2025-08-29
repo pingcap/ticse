@@ -1,12 +1,11 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
-use crate::tidb::ConnParams;
+use std::{fs, path::PathBuf, process::Command};
 
 use anyhow::Result;
 use serde_derive::Serialize;
+
+use crate::tidb::ConnParams;
 
 /// Wrapper of sync_diff_inspector https://github.com/pingcap/tidb-tools/tree/master/sync_diff_inspector
 pub struct SyncDiffInspector {
@@ -40,15 +39,13 @@ impl SyncDiffInspector {
             data_sources: DataSources {
                 db0: DbConfig::new(db0, use_snapshot),
                 db1: DbConfig::new(db1, use_snapshot),
-            }
+            },
         };
         let toml = toml::to_string(&config).unwrap();
         let config_file = work_dir.join("diff_config.toml");
         fs::write(config_file, toml).unwrap();
 
-        Self {
-            work_dir,
-        }
+        Self { work_dir }
     }
 
     pub fn compare(&self) -> Result<CompareResult> {
@@ -60,42 +57,42 @@ impl SyncDiffInspector {
             let stdout = String::from_utf8_lossy(&output.stdout);
             println!("sync_diff_inspector output: {}", stdout);
             // Parse timestamps from output if needed
-            Ok(CompareResult { db0_ts: None, db1_ts: None }) // Placeholder
+            Ok(CompareResult {
+                db0_ts: None,
+                db1_ts: None,
+            }) // Placeholder
         } else {
             let stderr = String::from_utf8_lossy(&output.stderr);
             eprintln!("sync_diff_inspector error: {}", stderr);
             Err(anyhow::anyhow!("sync_diff_inspector failed"))
         }
-
     }
 }
 
-/**
-check-thread-count = 4
-export-fix-sql = true
-check-struct-only = false
-
-[task]
-    output-dir = "output"
-    source-instances = ["db0"]
-    target-instance = "db1"
-    target-check-tables = ["sbtest.*"]
-
-[data-sources]
-[data-sources.db0]
-    host = "10.2.8.125"
-    port = 4444
-    user = "test8.root"
-    password = ""
-    snapshot = "auto"
-
-[data-sources.db1]
-    host = "10.2.8.125"
-    port = 4455
-    user = "root"
-    password = ""
-    snapshot = "auto"
-*/
+/// check-thread-count = 4
+/// export-fix-sql = true
+/// check-struct-only = false
+///
+/// [task]
+/// output-dir = "output"
+/// source-instances = ["db0"]
+/// target-instance = "db1"
+/// target-check-tables = ["sbtest.*"]
+///
+/// [data-sources]
+/// [data-sources.db0]
+/// host = "10.2.8.125"
+/// port = 4444
+/// user = "test8.root"
+/// password = ""
+/// snapshot = "auto"
+///
+/// [data-sources.db1]
+/// host = "10.2.8.125"
+/// port = 4455
+/// user = "root"
+/// password = ""
+/// snapshot = "auto"
 
 #[derive(Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -140,7 +137,11 @@ impl DbConfig {
             port: params.port,
             user: params.user,
             password: params.password,
-            snapshot: if use_snapshot { "auto".to_string() } else { "".to_string() },
+            snapshot: if use_snapshot {
+                "auto".to_string()
+            } else {
+                "".to_string()
+            },
         }
     }
 }
