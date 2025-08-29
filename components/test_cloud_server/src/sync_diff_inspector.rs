@@ -69,31 +69,35 @@ impl SyncDiffInspector {
     }
 }
 
-/// check-thread-count = 4
-/// export-fix-sql = true
-/// check-struct-only = false
-///
-/// [task]
-/// output-dir = "output"
-/// source-instances = ["db0"]
-/// target-instance = "db1"
-/// target-check-tables = ["sbtest.*"]
-///
-/// [data-sources]
-/// [data-sources.db0]
-/// host = "10.2.8.125"
-/// port = 4444
-/// user = "test8.root"
-/// password = ""
-/// snapshot = "auto"
-///
-/// [data-sources.db1]
-/// host = "10.2.8.125"
-/// port = 4455
-/// user = "root"
-/// password = ""
-/// snapshot = "auto"
+#[rustfmt::skip]
+/*
+# diff Configuration.
 
+check-thread-count = 4
+export-fix-sql = true
+check-struct-only = false
+
+[task]
+    output-dir = "output"
+    source-instances = ["upstream"]
+    target-instance = "downstream"
+    target-check-tables = ["sbtest.*"]
+
+[data-sources]
+[data-sources.upstream]
+    host = "10.2.8.125"
+    port = 4444
+    user = "test8.root"
+    password = ""
+    snapshot = "auto"
+
+[data-sources.downstream]
+    host = "10.2.8.125"
+    port = 4455
+    user = "root"
+    password = ""
+    snapshot = "auto"
+ */
 #[derive(Serialize)]
 #[serde(rename_all = "kebab-case")]
 struct Config {
