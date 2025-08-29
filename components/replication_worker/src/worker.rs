@@ -258,27 +258,27 @@ impl ReplicationWorker {
         info!("replication worker started");
         loop {
             let res = self.rx.recv_timeout(Duration::from_millis(100));
-            let has_msg = match res {
+            let has_msg = res.is_ok();
+            match res {
                 Ok(msg) => {
                     self.handle_msg(msg);
                     while let Ok(msg) = self.rx.try_recv() {
                         self.handle_msg(msg);
                     }
-                    true
                 }
                 Err(err) => {
                     if err.is_disconnected() {
                         return;
                     }
-                    false
                 }
-            };
+            }
             if self.stop {
                 info!("replication_worker stopped");
                 return;
             }
             let should_sync = self.should_sync();
             if has_msg || should_sync {
+                // When has message (e.g. `CdcMsg::Applied`), send resolved_ts in time.
                 if let Err(err) = self.send_resolved_ts() {
                     error!("send resolved ts error"; "err" => ?err);
                 }
@@ -635,6 +635,7 @@ impl ReplicationWorker {
                         .entry((ts, req_info.conn_id, request_id))
                         .or_default()
                         .push(region_id);
+                    req_info.resolved_ts = ts;
                 }
             }
         }
@@ -648,25 +649,15 @@ impl ReplicationWorker {
             };
 
             let mut resolved_ts = ResolvedTs::default();
-            resolved_ts.set_regions(regions.clone());
+            resolved_ts.set_regions(regions);
             resolved_ts.set_request_id(request_id);
             resolved_ts.set_ts(ts.into_inner());
             debug!("send_resolved_ts: msg: {:?}", resolved_ts; "conn" => ?conn_id);
+            // Return error when channel is full. It's OK to drop other left resolved_ts.
             conn.get_sink()
                 .unbounded_send(CdcEvent::ResolvedTs(resolved_ts), false)
                 .map_err(|e| cdc::Error::from(e))?;
-
-            for region_id in regions {
-                if let Some(req_info) = self
-                    .region_delegates
-                    .get_mut(&region_id)
-                    .and_then(|delegate| delegate.requests.get_mut(&request_id))
-                {
-                    req_info.resolved_ts = ts;
-                }
-            }
         }
-
         Ok(())
     }
 
