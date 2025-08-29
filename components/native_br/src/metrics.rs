@@ -8,6 +8,11 @@ lazy_static! {
         register_int_counter!("native_br_backup_success", "Number of success backup").unwrap();
     pub static ref NATIVE_BR_BACKUP_ERROR: IntCounter =
         register_int_counter!("native_br_backup_error", "Number of errors during backup").unwrap();
+    pub static ref NATIVE_BR_BACKUP_MISSING_COMMIT_RECORD: IntCounter = register_int_counter!(
+        "native_br_backup_missing_commit_record",
+        "Number of backup missing commit record"
+    )
+    .unwrap();
     pub static ref NATIVE_BR_RESTORE_ERROR: IntCounterVec = register_int_counter_vec!(
         "native_br_restore_error",
         "Number of errors during restoration",
@@ -20,4 +25,15 @@ lazy_static! {
             "Number of errors that epoch of rfengine WAL is overwritten"
         )
         .unwrap();
+    pub static ref NATIVE_BR_RESTORED_SNAPSHOT_KV_BYTES: IntCounter = register_int_counter!(
+        "native_br_restored_snapshot_bytes",
+        "Total bytes of restored snapshot"
+    )
+    .unwrap();
+    pub static ref NATIVE_BR_RESTORE_SNAPSHOT_REQUEST_SECS: Histogram = register_histogram!(
+        "native_br_restore_snapshot_request_secs",
+        "Duration of snapshot restore requests in seconds",
+        exponential_buckets(0.01, 2.0, 16).unwrap()
+    )
+    .unwrap();
 }
