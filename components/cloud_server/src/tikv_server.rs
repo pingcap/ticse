@@ -67,7 +67,7 @@ use rfstore::{
 use security::SecurityManager;
 use sst_importer::SstImporter;
 use tikv::{
-    config::{ConfigController, TikvConfig},
+    config::{ConfigController, LogConfigManager, TikvConfig},
     coprocessor, coprocessor_v2,
     read_pool::{build_tokio_pool, build_yatp_read_pool},
     server::{
@@ -317,7 +317,8 @@ impl TikvServer {
         if latest_ts.is_none() {
             panic!("failed to get timestamp from PD");
         }
-        let concurrency_manager = ConcurrencyManager::new(latest_ts.unwrap());
+        let concurrency_manager =
+            ConcurrencyManager::new_opt(latest_ts.unwrap(), config.storage.check_backup_ts);
 
         // use different quota for front-end and back-end requests
         let quota_limiter = Arc::new(QuotaLimiter::new(
@@ -598,6 +599,7 @@ impl TikvServer {
                 &self.quota_limiter,
             ))),
         );
+        cfg_controller.register(tikv::config::Module::Log, Box::new(LogConfigManager));
 
         let lock_mgr = LockManager::new(&self.config.pessimistic_txn);
         lock_mgr.register_detector_role_change_observer(self.coprocessor_host.as_mut().unwrap());
@@ -963,6 +965,7 @@ impl TikvServer {
                 self.router.clone(),
                 self.raw_engines.kv.clone(),
                 self.raw_engines.raft.clone(),
+                self.concurrency_manager.clone(),
             ) {
                 Ok(status_server) => Box::new(status_server),
                 Err(e) => {
