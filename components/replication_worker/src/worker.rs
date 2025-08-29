@@ -676,7 +676,7 @@ impl ReplicationWorker {
                 continue;
             };
             debug!("{} resolved ts: {}", region_id, ts);
-            for (&req_key, req_info) in delegate.requests.iter_mut() {
+            for (req_key, req_info) in delegate.requests.iter_mut() {
                 if req_info.resolved_ts != ts && req_info.initialized {
                     let mut resolved_ts = ResolvedTs::default();
                     resolved_ts.set_regions(vec![region_id]);
@@ -1173,9 +1173,14 @@ impl ReplicationWorker {
     }
 
     fn handle_applied(&mut self, region_id: u64, region_events: RegionEvents) -> Result<()> {
+        let tag = self.get_region_tag(region_id);
         if let Some(delegate) = self.region_delegates.get_mut(&region_id) {
-            for (&req_key, req_info) in delegate.requests.iter_mut() {
-                let conn = self.conns.get(&req_key.conn_id).unwrap();
+            for (req_key, req_info) in delegate.requests.iter_mut() {
+                let Some(conn) = self.conns.get(&req_key.conn_id) else {
+                    warn!("{} handle_applied: conn not found, skip", tag;
+                        "conn" => ?req_key.conn_id, "request" => %req_key.request_id);
+                    continue;
+                };
                 for event in &region_events.events {
                     let mut event_to_send = Event::new();
                     event_to_send.set_request_id(req_key.request_id.into_inner());
@@ -1259,14 +1264,16 @@ impl ReplicationWorker {
 
         if let Some(delegate) = self.region_delegates.get_mut(&region_id) {
             let mut requests_to_remove = vec![];
-            for (&req_key, request) in delegate.requests.iter() {
+            for (req_key, request) in delegate.requests.iter() {
                 if request.region_version <= region_version {
-                    requests_to_remove.push(req_key);
+                    requests_to_remove.push(*req_key);
                 }
             }
             for req_key in requests_to_remove {
                 delegate.requests.remove(&req_key).unwrap();
-                let conn = self.conns.get(&req_key.conn_id).unwrap();
+                let Some(conn) = self.conns.get(&req_key.conn_id) else {
+                    continue;
+                };
                 let mut event = Event::new();
                 event.set_region_id(region_id);
                 event.set_request_id(req_key.request_id.into_inner());

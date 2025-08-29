@@ -1,7 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use core::fmt;
-use std::mem;
+use std::{fmt, mem};
 
 use cdc::{CdcEvent, Conn, ConnId, Sink};
 use collections::HashMap;
@@ -15,12 +14,11 @@ use crate::{error::Result, util::build_request_range};
 
 /// An identifier of a ChangeDataRequest.
 ///
-/// - It stands for a changefeed.
-/// - ChangeDataRequest of the same changefeed on different connections or
-///   regions has the same RequestId.
-/// - Different ChangeDataRequest on different TiCDC instances can has the same
+/// - ChangeDataRequest from the same changefeed on different connections or
+///   different regions has the same RequestId.
+/// - Different ChangeDataRequest on different TiCDC instances can have the same
 ///   RequestId.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
 pub struct RequestId(u64);
 
 impl RequestId {
@@ -35,14 +33,20 @@ impl From<u64> for RequestId {
     }
 }
 
-impl fmt::Display for RequestId {
+impl fmt::Debug for RequestId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
     }
 }
 
-// Different connection (from different TiCDC instances) can has the same
-// RequestId.
+impl fmt::Display for RequestId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
+// Different connection (from different TiCDC instances) can have the same
+// RequestId. So use (ConnId, RequestId) to make it unique.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct RequestKey {
     pub conn_id: ConnId,
