@@ -15,11 +15,12 @@ use std::{
 use api_version::{api_v2::is_whole_keyspace_range, ApiV2};
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
+use engine_traits::{CF_WRITE, CF_LOCK};
 use fail::fail_point;
 use kvengine::{
-    encode_extra_txn_status_key, get_shard_property, mvcc, table::InnerKey, util::PropertiesHelper,
+    encode_extra_txn_status_key, get_shard_property, mvcc, table::{InnerKey, memtable::WriteBatchEntry}, util::PropertiesHelper,
     ChangeSet, Engine, SnapAccess, UserMeta, WriteBatch, ENCRYPTION_KEY, EXTRA_CF, LOCK_CF,
-    TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF,
+    TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, WRITE_CF,
 };
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use kvproto::{
@@ -29,6 +30,7 @@ use kvproto::{
     raft_cmdpb::{
         AdminCmdType, AdminRequest, AdminResponse, BatchSplitRequest, BatchSplitResponse,
         ChangePeerRequest, RaftCmdRequest, RaftCmdResponse, RaftRequestHeader, RaftResponseHeader,
+        Request, DeleteRequest, PutRequest, CmdType,
     },
 };
 use log_wrappers::Value;
@@ -40,7 +42,7 @@ use raft::{
     StateRole,
 };
 use raft_proto::eraftpb;
-use raftstore::{store::{
+use raftstore::{coprocessor::{Cmd, CmdBatch, CoprocessorHost, Coprocessor}, store::{
     fsm::{metrics::*, ChangeObserver, ObserverType,},
     metrics::*,
     util,
@@ -55,7 +57,7 @@ use tikv_util::{
     warn,
 };
 use time::Timespec;
-use txn_types::LockType;
+use txn_types::{LockType, Key};
 
 use super::*;
 use crate::{
@@ -694,7 +696,7 @@ impl Applier {
         ctx: &mut ApplyContext,
         cl: &CustomRaftLog<'_>,
         cs: Option<kvenginepb::ChangeSet>,
-    ) -> Result<(RaftCmdResponse, ApplyResult)> {
+    ) -> Result<(RaftCmdResponse, ApplyResult, Vec<Request>)> {
         let mut observer = ctx.observer.take();
         let mut wb_ref = ctx.get_engine_wb(self.region.get_id());
         let wb = &mut wb_ref;
@@ -791,6 +793,11 @@ impl Applier {
         if let Some(observer) = &mut observer {
             observer.on_apply(self.region_id(), log_index, wb);
         }
+        let mut kv_requests = vec![];
+        if self.observe_info.cdc_id.is_observing() {
+            let reqs = wb_to_requests(wb);
+            kv_requests = reqs;
+        }
         drop(wb_ref);
         ctx.observer = observer;
         let mem_states = self.mut_mem_table_state(engine);
@@ -808,7 +815,7 @@ impl Applier {
         let mut resp = RaftCmdResponse::default();
         let header = RaftResponseHeader::default();
         resp.set_header(header);
-        Ok((resp, ApplyResult::None))
+        Ok((resp, ApplyResult::None, kv_requests))
     }
 
     /// Applies raft command.
@@ -823,36 +830,42 @@ impl Applier {
     fn apply_raft_log(
         &mut self,
         ctx: &mut ApplyContext,
-        req: &RaftCmdRequest,
-    ) -> (RaftCmdResponse, ApplyResult) {
-        if let Err(err) = check_region_epoch(req, &self.region, true) {
+        mut req: RaftCmdRequest,
+        index: u64,
+        term: u64,
+    ) -> (Cmd, ApplyResult) {
+        if let Err(err) = check_region_epoch(&req, &self.region, true) {
             let mut check_in_region_worker = false;
-            if let Some(custom) = rlog::get_custom_log(req) {
+            if let Some(custom) = rlog::get_custom_log(&req) {
                 if custom.get_type() == rlog::TYPE_ENGINE_META {
                     check_in_region_worker = true;
                 }
             }
             if !check_in_region_worker {
-                return (err_resp(err, ctx.exec_log_term), ApplyResult::None);
+                return (Cmd::new(index, term, req, err_resp(err, ctx.exec_log_term)), ApplyResult::None);
             }
         }
-        if req.has_admin_request() {
-            return match self.exec_admin_cmd(ctx, req) {
-                Ok((resp, result)) => (resp, result),
-                Err(e) => (err_resp(e, ctx.exec_log_term), ApplyResult::None),
-            };
-        }
-        let custom = rlog::get_custom_log(req).unwrap();
-        match self.exec_custom_log(ctx, &custom, None) {
+        let res = if req.has_admin_request() {
+            self.exec_admin_cmd(ctx, &req)
+        } else {
+            let custom = rlog::get_custom_log(&req).unwrap();
+            self.exec_custom_log(ctx, &custom, None)
+                .map(|(resp, res, requests)| {
+                    req.set_requests(requests.into());
+                    (resp, res)
+                })
+        };
+        let (resp, result) = match res {
             Ok((resp, result)) => (resp, result),
             Err(e) => (err_resp(e, ctx.exec_log_term), ApplyResult::None),
-        }
+        };
+        (Cmd::new(index, term, req, resp), result)
     }
 
     fn handle_apply_result(
         &mut self,
         ctx: &mut ApplyContext,
-        mut resp: RaftCmdResponse,
+        mut cmd: Cmd,
         result: &ApplyResult,
         is_conf_change: bool,
     ) {
@@ -889,11 +902,20 @@ impl Applier {
         }
         // TODO: if we have exec_result, maybe we should return this callback too. Outer
         // store will call it after handing exec result.
-        bind_term(&mut resp, ctx.exec_log_term);
-        if let Some(cmd_cb) =
-            self.find_callback(ctx.exec_log_index, ctx.exec_log_term, is_conf_change)
-        {
-            cmd_cb.invoke_with_response(resp);
+        bind_term(&mut cmd.response, ctx.exec_log_term);
+        let cmd_cb = self.find_callback(ctx.exec_log_index, ctx.exec_log_term, is_conf_change);
+        let mut cmd_batch = CmdBatch::new(&self.observe_info, self.region_id());
+        let response = cmd.response.clone();
+        cmd_batch.push(&self.observe_info, self.region_id(), cmd);
+        if let Some(host) = &ctx.coprocessor_host {
+            host.on_flush_applied_cmd_batch(
+                cmd_batch.level,
+                vec![cmd_batch],
+                &ctx.engine,
+            );
+        }
+        if let Some(cmd_cb) = cmd_cb {
+            cmd_cb.invoke_with_response(response);
         }
     }
 
@@ -957,7 +979,7 @@ impl Applier {
             assert!(index > 0);
             // if pending remove, apply should be aborted already.
             assert!(!self.pending_remove);
-            let (resp, result) = self.apply_raft_log(ctx, &cmd);
+            let (resp, result) = self.apply_raft_log(ctx, cmd, index, term);
             self.handle_apply_result(ctx, resp, &result, false);
             return result;
         }
@@ -1073,8 +1095,9 @@ impl Applier {
         // ApplyResult::Yield
         // });
         let index = entry.get_index();
-        let (cmd, conf_change) = parse_conf_change_cmd(entry, &self.tag());
-        let (resp, result) = self.apply_raft_log(ctx, &cmd);
+        let term = entry.get_term();
+        let (mut cmd, conf_change) = parse_conf_change_cmd(entry, &self.tag());
+        let (resp, result) = self.apply_raft_log(ctx, cmd, index, term);
         self.handle_apply_result(ctx, resp, &result, true);
         match result {
             ApplyResult::None => {
@@ -2476,10 +2499,15 @@ pub struct ApplyContext {
     pub(crate) apply_wait: LocalHistogram,
     pub(crate) apply_time: LocalHistogram,
     pub(crate) observer: Option<Box<dyn ApplyObserver>>,
+    pub(crate) coprocessor_host: Option<CoprocessorHost<kvengine::Engine>>,
 }
 
 impl ApplyContext {
-    pub fn new(engine: kvengine::Engine, router: Option<RaftRouter>) -> Self {
+    pub fn new(
+        engine: kvengine::Engine, 
+        router: Option<RaftRouter>,
+        coprocessor_host: Option<CoprocessorHost<kvengine::Engine>>,
+    ) -> Self {
         Self {
             engine,
             router,
@@ -2489,6 +2517,7 @@ impl ApplyContext {
             apply_wait: APPLY_TASK_WAIT_TIME_HISTOGRAM.local(),
             apply_time: APPLY_TIME_HISTOGRAM.local(),
             observer: None,
+            coprocessor_host,
         }
     }
 
@@ -2663,6 +2692,63 @@ fn change_set_label(cs: &kvenginepb::ChangeSet) -> &'static str {
     } else {
         "other"
     }
+}
+
+fn to_request(cf: &str, entry: &WriteBatchEntry, buf: &[u8]) -> Request {
+    let key = match cf {
+        CF_WRITE => Key::from_raw(entry.key(buf)).append_ts(entry.version.into()).into_encoded(),
+        CF_LOCK => Key::from_raw(entry.key(buf)).into_encoded(),
+        _ => unreachable!(),
+    };
+    let val = entry.value(buf);
+    let mut req = Request::default();
+    if val.is_empty() {
+        let mut del_req = DeleteRequest::default();
+        del_req.set_cf(CF_WRITE.to_string());
+        del_req.set_key(key);
+        req.set_delete(del_req);
+        req.set_cmd_type(CmdType::Delete);
+    } else {
+        let mut put_req = PutRequest::default();
+        put_req.set_cf(CF_WRITE.to_string());
+        put_req.set_key(key);
+        put_req.set_value(val.to_vec());
+        req.set_cmd_type(CmdType::Put);
+        req.set_put(put_req);
+    }
+    req
+}
+
+fn wb_to_requests(wb: &WriteBatch) -> Vec<Request> {
+    let write_cf = wb.get_cf(WRITE_CF);
+    let lock_cf = wb.get_cf(LOCK_CF);
+    let mut requests = Vec::with_capacity(write_cf.len() + lock_cf.len());
+    write_cf.iterate(|entry, buf| {
+        if is_index_key(entry.key(buf)) {
+            // Skip index keys as CDC does not need them.
+            return;
+        }
+        requests.push(to_request(CF_WRITE, entry, buf));
+    });
+    lock_cf.iterate(|entry, buf| {
+        let entry_key = entry.key(buf);
+        if is_index_key(entry_key) {
+            // Skip index keys as CDC does not need them.
+            return;
+        }
+        requests.push(to_request(CF_LOCK, entry, buf));
+    });
+    requests
+}
+
+pub(crate) fn is_index_key(key: &[u8]) -> bool {
+    use tidb_query_datatype::codec::table::{INDEX_PREFIX_SEP, PREFIX_LEN, TABLE_PREFIX};
+    
+    if key.len() < PREFIX_LEN {
+        return false;
+    }
+    let trimmed_key = &key[..PREFIX_LEN];
+    trimmed_key.starts_with(TABLE_PREFIX) && trimmed_key.ends_with(INDEX_PREFIX_SEP)
 }
 
 #[cfg(test)]

@@ -218,7 +218,7 @@ impl ReplicationWorker {
             });
         }
         let mut apply_ctx =
-            ApplyContext::new(merged_engine.get_kv(), Some(merged_engine.get_router()));
+            ApplyContext::new(merged_engine.get_kv(), Some(merged_engine.get_router()), None);
         let (tx, rx) = tikv_util::mpsc::unbounded();
         let apply_observer =
             CdcApplyObserver::new(merged_engine.get_kv(), tx.clone(), runtime.handle().clone());

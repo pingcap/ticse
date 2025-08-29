@@ -238,7 +238,7 @@ impl RaftBatchSystem {
             };
             let props = tikv_util::thread_group::current_properties();
             let mut aw =
-                ApplyWorker::new(ctx.engines.kv.clone(), ctx.router.clone(), apply_receiver);
+                ApplyWorker::new(ctx.engines.kv.clone(), ctx.router.clone(), apply_receiver, Some(ctx.coprocessor_host.clone()));
             let handle = std::thread::Builder::new()
                 .name(thread_name)
                 .spawn_wrapper(move || {
