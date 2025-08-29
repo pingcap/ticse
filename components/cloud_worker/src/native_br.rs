@@ -1733,6 +1733,7 @@ pub mod v1x {
                         s3fs,
                         restore_cfg,
                         pd_cli,
+                        pd_control,
                         &br_cx.runtime,
                         None,
                         reporter,

@@ -278,6 +278,34 @@ impl BucketStat {
     }
 }
 
+// Combines PD HTTP control API and gRPC client into a single context.
+#[derive(Clone)]
+pub struct PdContext {
+    pd_control: pd_control::PdControl,
+    pd_client: Arc<dyn PdClient>,
+}
+
+impl PdContext {
+    pub fn new(pd_control: pd_control::PdControl, pd_client: Arc<dyn PdClient>) -> Self {
+        Self {
+            pd_control,
+            pd_client,
+        }
+    }
+
+    pub fn http_client_ref(&self) -> &pd_control::PdControl {
+        &self.pd_control
+    }
+
+    pub fn grpc_client(&self) -> Arc<dyn PdClient> {
+        self.pd_client.clone()
+    }
+
+    pub fn grpc_client_ref(&self) -> &dyn PdClient {
+        self.pd_client.as_ref()
+    }
+}
+
 pub const INVALID_ID: u64 = 0;
 
 const SPLIT_REGIONS_INIT_RETRY_INTERVAL_MS: u64 = 100;

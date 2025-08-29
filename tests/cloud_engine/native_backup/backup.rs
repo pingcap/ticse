@@ -305,6 +305,7 @@ fn test_periodic_backup() {
         s3fs.clone(),
         RestoreConfig::default(),
         pd_client,
+        cluster.get_pd_control().unwrap(),
         &runtime,
         None,
         reporter,

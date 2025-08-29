@@ -209,6 +209,7 @@ fn test_backup_on_scaling_up() {
             s3fs.clone(),
             restore_config.clone(),
             cluster.get_pd_client(),
+            cluster.get_pd_control().unwrap(),
             &runtime,
             None,
             reporter.clone(),
@@ -290,6 +291,7 @@ fn test_restore_on_disk_full() {
 
     thread::scope(|s| {
         let pd_client = cluster.get_pd_client();
+        let pd_control = cluster.get_pd_control().unwrap();
         let h = s.spawn(move || {
             restore_keyspace::restore_keyspace(
                 KEYSPACE_ID,
@@ -299,6 +301,7 @@ fn test_restore_on_disk_full() {
                 s3fs.clone(),
                 RestoreConfig::default(),
                 pd_client,
+                pd_control,
                 &runtime,
                 None,
                 reporter,
@@ -790,6 +793,7 @@ fn test_backup_pessimistic_lock() {
         s3fs.clone(),
         restore_config.clone(),
         cluster.get_pd_client(),
+        cluster.get_pd_control().unwrap(),
         &runtime,
         None,
         reporter.clone(),
@@ -968,6 +972,7 @@ fn test_check_backup_ts(#[case] write_method: TxnWriteMethod) {
         s3fs,
         RestoreConfig::default(),
         cluster.get_pd_client(),
+        cluster.get_pd_control().unwrap(),
         &runtime,
         None,
         reporter.clone(),
@@ -1147,6 +1152,7 @@ fn test_check_backup_ts_with_async_commit() {
         s3fs,
         RestoreConfig::default(),
         cluster.get_pd_client(),
+        cluster.get_pd_control().unwrap(),
         &runtime,
         None,
         reporter.clone(),

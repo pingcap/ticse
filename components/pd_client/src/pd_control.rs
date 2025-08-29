@@ -31,10 +31,34 @@ const PD_SCHEDULERS_PATH: &str = "pd/api/v1/schedulers";
 const PD_OPERATORS_PATH: &str = "pd/api/v1/operators";
 const PD_STORES_PATH: &str = "pd/api/v1/stores";
 const PD_STORE_PATH: &str = "pd/api/v1/store";
+const PD_REGION_RULE_PATH: &str = "/pd/api/v1/config/region-label/rule";
 
 const EVICT_LEADER_SCHEDULER: &str = "evict-leader-scheduler";
 
 const TIFLASH_GROUP: &str = "tiflash";
+
+#[derive(Serialize)]
+pub struct RegionLabel {
+    pub key: String,
+    pub value: String,
+    pub ttl: String,
+}
+
+#[derive(Serialize)]
+pub struct KeyRangeRule {
+    #[serde(rename = "start_key")]
+    pub start_key_hex: Vec<u8>,
+    #[serde(rename = "end_key")]
+    pub end_key_hex: Vec<u8>,
+}
+
+#[derive(Serialize)]
+pub struct LabelRule {
+    pub id: String,
+    pub labels: Vec<RegionLabel>,
+    pub rule_type: String,
+    pub data: Vec<KeyRangeRule>,
+}
 
 #[derive(Default, Serialize, Deserialize, Debug)]
 #[serde(default)]
@@ -77,6 +101,11 @@ impl PdControl {
     pub fn new(config: Config, security_mgr: Arc<SecurityManager>) -> Result<Self> {
         let client = RestfulClient::new("pd_control", config.endpoints, security_mgr)?;
         Ok(Self { client })
+    }
+
+    pub async fn set_region_label_rule(&self, rule: &LabelRule) -> Result<()> {
+        self.client.post(PD_REGION_RULE_PATH, rule).await?;
+        Ok(())
     }
 
     pub fn set_retry_timeout(&mut self, timeout: Duration) {
