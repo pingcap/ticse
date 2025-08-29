@@ -7,7 +7,8 @@ use engine_traits::KvEngine;
 use fail::fail_point;
 use kvproto::metapb::{Peer, Region};
 use raft::StateRole;
-use raftstore::{Error as RaftStoreError, coprocessor::*, store::RegionSnapshot};
+use raftstore::{Error as RaftStoreError, coprocessor::*};
+use rfstore::store::RegionSnapshot;
 use tikv::storage::Statistics;
 use tikv_util::{error, memory::MemoryQuota, warn, worker::Scheduler};
 
@@ -44,7 +45,7 @@ impl CdcObserver {
         }
     }
 
-    pub fn register_to(&self, coprocessor_host: &mut CoprocessorHost<impl KvEngine>) {
+    pub fn register_to(&self, coprocessor_host: &mut CoprocessorHost<kvengine::Engine>) {
         // use 0 as the priority of the cmd observer. CDC should have a higher priority
         // than the `resolved-ts`'s cmd observer
         coprocessor_host
@@ -95,14 +96,14 @@ impl CdcObserver {
 
 impl Coprocessor for CdcObserver {}
 
-impl<E: KvEngine> CmdObserver<E> for CdcObserver {
+impl CmdObserver<kvengine::Engine> for CdcObserver {
     // `CdcObserver::on_flush_applied_cmd_batch` should only invoke if `cmd_batches`
     // is not empty
     fn on_flush_applied_cmd_batch(
         &self,
         max_level: ObserveLevel,
         cmd_batches: &mut Vec<CmdBatch>,
-        engine: &E,
+        engine: &kvengine::Engine,
     ) {
         assert!(!cmd_batches.is_empty());
         fail_point!("before_cdc_flush_apply");
@@ -118,10 +119,11 @@ impl<E: KvEngine> CmdObserver<E> for CdcObserver {
         if cmd_batches.is_empty() {
             return;
         }
+        let region_id = cmd_batches[0].region_id;
         let mut region = Region::default();
         region.mut_peers().push(Peer::default());
         // Create a snapshot here for preventing the old value was GC-ed.
-        let snapshot = RegionSnapshot::from_snapshot(Arc::new(engine.snapshot()), Arc::new(region));
+        let snapshot = engine.get_shard(region_id).unwrap().new_snap_access();
         let get_old_value = move |key,
                                   query_ts,
                                   old_value_cache: &mut OldValueCache,

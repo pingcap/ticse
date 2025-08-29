@@ -1854,6 +1854,7 @@ dependencies = [
  "backup",
  "builtin_dfs",
  "bytes",
+ "causal_ts",
  "cdc",
  "chrono",
  "clap 2.34.0",
