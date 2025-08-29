@@ -387,6 +387,7 @@ impl LoadDataManager {
             }
         }
 
+        // recover tasks from checkpoint_v2 files
         let checkpoint_dir_v2 = checkpoint_dir.join(CHECKPOINT_DIR_NAME);
         if checkpoint_dir_v2.exists() {
             if let Ok(subdirs) = fs::read_dir(&checkpoint_dir_v2) {

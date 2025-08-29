@@ -161,6 +161,7 @@ pub struct LoadDataCheckpointCtx {
     pub canceled: bool,
     pub error: String,
 
+    // TODO(zeminzhou): remove this field after the upgrade is complete
     pub new_storage: bool,
 }
 

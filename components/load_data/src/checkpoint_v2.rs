@@ -22,6 +22,8 @@ use crate::{
 };
 
 pub type Result<T> = std::result::Result<T, Error>;
+// checkpoint_dir format:
+// `/data-path/${CHECKPOINT_DIR_NAME}/${task_id}/${checkpoint files}`
 pub const CHECKPOINT_DIR_NAME: &str = "load_data_checkpoint";
 pub const ROOT_CHECKPOINT_FILE_NAME: &str = "LOAD_DATA_CHECKPOINT";
 pub const KVPAIRS_WORKER_CHECKPOINT_FILE_NAME_PREFIX: &str = "KVPAIRS_WORKER_CHECKPOINT_";
@@ -34,8 +36,6 @@ pub struct LocalFileCheckpointStorageV2 {
     pub root_checkpoint_ctx: Mutex<LoadDataCheckpointCtx>,
 }
 
-// checkpoint_dir format:
-// /data-path/load-data-checkpoint/${task_id}/${checkpoint files}
 impl LocalFileCheckpointStorageV2 {
     fn load_workers_checkpoint_ctx(
         checkpoint_dir: &PathBuf,
@@ -293,14 +293,10 @@ impl LocalFileCheckpointStorageV2 {
         Self::write_atomic_file(json.as_bytes(), self.get_root_checkpoint_file_path())?;
         Ok(())
     }
-}
 
-// The following methods are used by KvPairsWorker & BuildingWorker.
-impl LocalFileCheckpointStorageV2 {
     pub fn update_build_msg(&self, compression_type: u8) -> Result<()> {
         let mut ctx = self.root_checkpoint_ctx.lock().unwrap();
         ctx.compression = compression_type;
-        // TODO: add state transition check
         ctx.state = LoadDataWorkerState::BuildingSst;
 
         self.flush_root_checkpoint_ctx_with_guard(&ctx)?;
