@@ -4,6 +4,8 @@ use std::ops::{Bound, Deref};
 
 use engine_traits::{CF_DEFAULT, CF_WRITE, ReadOptions};
 use getset::CopyGetters;
+use kvengine::WRITE_CF;
+use rfstore::store::RegionSnapshot;
 use tikv::storage::{
     Cursor, CursorBuilder, ScanMode, Snapshot as EngineSnapshot, Statistics,
     mvcc::near_load_data_by_write,
@@ -106,8 +108,8 @@ impl OldValueCache {
 
 /// Fetch old value for `key`. If it can't be found in `old_value_cache`, seek
 /// and retrieve it with `query_ts` from `snapshot`.
-pub fn get_old_value<S: EngineSnapshot>(
-    snapshot: &S,
+pub fn get_old_value(
+    snapshot: &kvengine::SnapAccess,
     key: Key,
     query_ts: TimeStamp,
     old_value_cache: &mut OldValueCache,
@@ -135,8 +137,7 @@ pub fn get_old_value<S: EngineSnapshot>(
                     OldValue::None => Ok(None),
                     OldValue::Value { value } => Ok(Some(value)),
                     OldValue::ValueTimeStamp { start_ts } => {
-                        let prev_key = key.truncate_ts().unwrap().append_ts(start_ts);
-                        let value = get_value_default(snapshot, &prev_key, statistics);
+                        let value = get_value_from_kvengine(snapshot, key, start_ts.into_inner() - 1, statistics);
                         Ok(value)
                     }
                     // Unspecified and SeekWrite should not be added into cache.
@@ -149,9 +150,7 @@ pub fn get_old_value<S: EngineSnapshot>(
 
     // Cannot get old value from cache, seek for it in engine.
     old_value_cache.miss_count += 1;
-    let key = key.truncate_ts().unwrap().append_ts(query_ts);
-    let mut cursor = new_write_cursor_on_key(snapshot, &key);
-    let value = near_seek_old_value(&key, &mut cursor, Either::Left(snapshot), statistics)?;
+    let value = get_value_from_kvengine(snapshot, key, query_ts.into_inner() - 1, statistics);
     if value.is_none() {
         old_value_cache.miss_none_count += 1;
     }
@@ -205,8 +204,8 @@ pub fn near_seek_old_value<S: EngineSnapshot>(
                             let mut key = key.clone().truncate_ts().unwrap();
                             match load_from_cf_data {
                                 Either::Left(snapshot) => {
-                                    key = key.append_ts(write.start_ts);
-                                    get_value_default(snapshot, &key, statistics)
+                                    todo!()
+                                    //get_value_from_kvengine(snapshot, key, write.start_ts.into_inner() - 1, statistics)
                                 }
                                 Either::Right(cursor) => Some(near_load_data_by_write(
                                     cursor,
@@ -248,29 +247,10 @@ impl<S: Snapshot> OldValueCursors<S> {
     }
 }
 
-// Create a write cursor for fetching an old value for `key`.
-fn new_write_cursor_on_key<S: EngineSnapshot>(snapshot: &S, key: &Key) -> Cursor<S::Iter> {
-    let ts = Key::decode_ts_from(key.as_encoded()).unwrap();
-    let upper = {
-        let user_key = key.clone().truncate_ts().unwrap();
-        Some(user_key.append_ts(TimeStamp::zero()))
-    };
-
-    CursorBuilder::new(snapshot, CF_WRITE)
-        .fill_cache(false)
-        .scan_mode(ScanMode::Mixed)
-        // Set the range explicitly to avoid region boundaries are used incorrectly.
-        .range(Some(key.clone()), upper)
-        // Use bloom filter to speed up seeking on a given prefix.
-        .prefix_seek(true)
-        .hint_max_ts(Some(Bound::Included(ts)))
-        .build()
-        .unwrap()
-}
-
-fn get_value_default<S: EngineSnapshot>(
-    snapshot: &S,
-    key: &Key,
+fn get_value_from_kvengine(
+    snapshot: &kvengine::SnapAccess,
+    key: Key,
+    ts: u64,
     statistics: &mut Statistics,
 ) -> Option<Value> {
     let start = Instant::now();
@@ -279,14 +259,17 @@ fn get_value_default<S: EngineSnapshot>(
             .with_label_values(&["get"])
             .observe(start.saturating_elapsed().as_secs_f64())
     );
-
     statistics.data.get += 1;
-    let mut opts = ReadOptions::new();
-    opts.set_fill_cache(false);
-    snapshot
-        .get_cf_opt(opts, CF_DEFAULT, key)
-        .unwrap()
-        .map(|v| v.deref().to_vec())
+
+    let mut keyspace_key = api_version::ApiV2::get_keyspace_prefix_by_id(snapshot.get_keyspace_id());
+    keyspace_key.extend_from_slice(&key.into_raw().unwrap());
+    let item = snapshot.get(WRITE_CF, &keyspace_key, ts - 1);
+    let val = item.get_value();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_vec())
+    }
 }
 
 #[cfg(test)]

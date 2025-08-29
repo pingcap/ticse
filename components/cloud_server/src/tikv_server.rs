@@ -23,6 +23,7 @@ use std::{
 };
 
 use api_version::{dispatch_api_version, KvFormat};
+use causal_ts::CausalTsProviderImpl;
 use cloud_encryption::MasterKey;
 use concurrency_manager::ConcurrencyManager;
 use engine_rocks::from_rocks_compression_type;
@@ -40,7 +41,7 @@ use kvengine::{
 use kvproto::{
     brpb::create_backup, deadlock::create_deadlock, diagnosticspb_grpc::create_diagnostics,
     import_sstpb_grpc::create_import_sst, raft_serverpb::StoreIdent,
-    resource_usage_agent::create_resource_metering_pub_sub,
+    resource_usage_agent::create_resource_metering_pub_sub, kvrpcpb::ApiVersion,
 };
 use overload_protector::{OverloadProtector, OverloadProtectorWorker};
 use pd_client::{
@@ -58,6 +59,7 @@ use raftstore::{
 };
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 use rfstore::{
+    CdcRaftRouter,
     store::{
         BlackList, Engines, LocalReader, MetaChangeListener, PdIdAllocator, RaftBatchSystem,
         StoreMeta, StoreMsg, PENDING_MSG_CAP,
@@ -86,6 +88,7 @@ use tikv_util::{
     check_environment_variables,
     config::{ensure_dir_exist, ReadableDuration, ReadableSize, VersionTrack},
     get_panic_region_count, mpsc,
+    memory::MemoryQuota,
     quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
     sys::{
         disk::get_disk_capacity,
@@ -144,6 +147,7 @@ pub struct TikvServer {
     io_rate_limiter: Arc<IoRateLimiter>,
     overload_protector: OverloadProtector,
     flow_controller: Arc<FlowController>,
+    causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,  // used for cdc
 }
 
 struct TikvEngines {
@@ -329,6 +333,23 @@ impl TikvServer {
             config.quota.max_delay_duration,
             config.quota.enable_auto_tune,
         ));
+
+        let mut causal_ts_provider = None;
+        if config.storage.api_version() == ApiVersion::V2 {
+            let tso = block_on(causal_ts::BatchTsoProvider::new_opt(
+                pd_client.clone(),
+                config.causal_ts.renew_interval.0,
+                config.causal_ts.alloc_ahead_buffer.0,
+                config.causal_ts.renew_batch_min_size,
+                config.causal_ts.renew_batch_max_size,
+            ));
+            if let Err(e) = tso {
+                fatal!("Causal timestamp provider initialize failed: {:?}", e);
+            }
+            causal_ts_provider = Some(Arc::new(tso.unwrap().into()));
+            info!("Causal timestamp provider startup.");
+        }
+
         let mut overload_protector_worker = OverloadProtectorWorker::new(config.overload.clone());
         let overload_protector = overload_protector_worker.get_protector();
         std::thread::Builder::new()
@@ -364,6 +385,7 @@ impl TikvServer {
             io_rate_limiter,
             overload_protector,
             flow_controller: Arc::new(flow_controller),
+            causal_ts_provider,
         }
     }
 
@@ -603,6 +625,19 @@ impl TikvServer {
 
         let engines = self.engines.as_mut().unwrap();
 
+        // Create cdc.
+        let cdc_memory_quota = Arc::new(MemoryQuota::new(
+            self.config.cdc.sink_memory_quota.0 as _,
+        ));
+        let mut cdc_worker = Box::new(LazyWorker::new("cdc"));
+        let cdc_scheduler = cdc_worker.scheduler();
+        let txn_extra_scheduler =
+            cdc::CdcTxnExtraScheduler::new(cdc_scheduler.clone(), cdc_memory_quota.clone());
+
+        engines
+            .engine
+            .set_txn_extra_scheduler(Arc::new(txn_extra_scheduler));
+
         let pd_worker = LazyWorker::new("pd-worker");
         let pd_sender = pd_worker.scheduler();
         let flow_reporter = rfstore::store::worker::FlowStatsReporter::new(pd_sender.clone());
@@ -725,6 +760,15 @@ impl TikvServer {
             .unwrap_or_else(|e| fatal!("failed to bootstrap node id: {}", e));
         info!("store bootstrapped");
 
+        // Register cdc.
+        let cdc_ob = cdc::CdcObserver::new(cdc_scheduler.clone(), cdc_memory_quota.clone());
+        cdc_ob.register_to(self.coprocessor_host.as_mut().unwrap());
+        // Register cdc config manager.
+        cfg_controller.register(
+            tikv::config::Module::Cdc,
+            Box::new(cdc::CdcConfigManager(cdc_worker.scheduler())),
+        );
+
         let mut copr = coprocessor::Endpoint::new(
             &server_config.value(),
             cop_read_pool_handle,
@@ -805,6 +849,26 @@ impl TikvServer {
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));
 
         initial_metric(&self.config.metric);
+
+        // Start CDC.
+        let cdc_endpoint = cdc::Endpoint::new(
+            self.config.server.cluster_id,
+            &self.config.cdc,
+            &self.config.resolved_ts,
+            self.config.storage.api_version(),
+            self.pd_client.clone(),
+            cdc_scheduler.clone(),
+            CdcRaftRouter(self.router.clone()),
+            cdc_ob,
+            engines.store_meta.clone(),
+            self.concurrency_manager.clone(),
+            server.env(),
+            self.security_mgr.clone(),
+            cdc_memory_quota.clone(),
+            self.causal_ts_provider.clone(),
+        );
+        cdc_worker.start_with_timer(cdc_endpoint);
+        self.to_stop.push(cdc_worker);
 
         self.servers = Some(Servers {
             lock_mgr,
