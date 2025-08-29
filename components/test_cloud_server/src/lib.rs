@@ -21,6 +21,7 @@ pub mod tikv_bin;
 
 #[cfg(test)]
 mod tests;
+mod sync_diff_inspector;
 
 use std::sync::atomic::{AtomicU16, Ordering};
 
