@@ -3,5 +3,8 @@
 mod layer;
 mod packedfile;
 
+#[cfg(test)]
+mod test_util;
+
 pub use layer::*;
 pub use packedfile::*;

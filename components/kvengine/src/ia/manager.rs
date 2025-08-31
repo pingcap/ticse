@@ -857,10 +857,21 @@ pub mod tests {
     /// Test helper for testing with IaFiles.
     pub struct IaFileTester {
         _temp_dir: TempDir, // Keep to make it valid in lifetime
-        runtime: tokio::runtime::Runtime,
-        mgr: IaManager,
         file_id_counter: AtomicU64,
-        dfs: Arc<InMemFs>,
+
+        mgr: Option<IaManager>,
+        dfs: Option<Arc<InMemFs>>,
+    }
+
+    impl Drop for IaFileTester {
+        fn drop(&mut self) {
+            let dfs = self.dfs.take();
+            let mgr = self.mgr.take();
+            tokio::runtime::Handle::current().spawn_blocking(move || {
+                drop(mgr);
+                drop(dfs);
+            });
+        }
     }
 
     impl IaFileTester {
@@ -872,11 +883,6 @@ pub mod tests {
             use tikv_util::config::ReadableSize;
 
             use crate::ia::util::{IaCapacity, IaManagerOptionsBuilder};
-
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
 
             let temp_dir = TempDir::new().unwrap();
             let local_path = temp_dir.path().join("ia-segment");
@@ -895,19 +901,24 @@ pub mod tests {
 
             let dfs = Arc::new(InMemFs::new());
 
-            let mgr = IaManager::new(options, dfs.clone(), None, runtime.handle().clone().into())
-                .unwrap();
+            let mgr = IaManager::new(
+                options,
+                dfs.clone(),
+                None,
+                tokio::runtime::Handle::current().into(),
+            )
+            .unwrap();
 
             Self {
                 _temp_dir: temp_dir,
-                runtime,
-                mgr,
+                // _runtime,
                 file_id_counter: AtomicU64::new(1),
-                dfs,
+                mgr: Some(mgr),
+                dfs: Some(dfs),
             }
         }
 
-        pub fn new_ia_file(
+        pub async fn new_ia_file(
             &self,
             file_type: FileType,
             all_data: &[u8],
@@ -915,35 +926,38 @@ pub mod tests {
         ) -> IaFile {
             let file_id = self.file_id_counter.fetch_add(1, Ordering::SeqCst);
             let all_data_bytes = Bytes::from(all_data.to_vec());
-            self.runtime.block_on(async {
-                // Create file in DFS using the create method
-                let dfs_opts = Options::default().with_type(file_type).with_shard(1, 1);
-                self.dfs
-                    .create(file_id, all_data_bytes.clone(), dfs_opts)
-                    .await
-                    .unwrap();
-                let meta_file =
-                    InMemFile::new(file_id, all_data_bytes.slice(meta_file_offset as usize..));
-                let fm = FileMeta {
-                    cf: 0,
-                    level: 0,
-                    file_type,
-                    smallest: Bytes::new(),
-                    biggest: Bytes::new(),
-                    l0_size: 0,
-                    table_meta_off: meta_file_offset as u32, // Will be calculated from footer
-                };
-                IaFile::open(file_id, &fm, Arc::new(meta_file), self.mgr.clone()).unwrap()
-            })
-        }
 
-        pub fn run_async<T>(&self, fut: impl std::future::Future<Output = T>) -> T {
-            self.runtime.block_on(fut)
+            // Create file in DFS using the create method
+            let dfs_opts = Options::default().with_type(file_type).with_shard(1, 1);
+            self.dfs
+                .as_ref()
+                .unwrap()
+                .create(file_id, all_data_bytes.clone(), dfs_opts)
+                .await
+                .unwrap();
+            let meta_file =
+                InMemFile::new(file_id, all_data_bytes.slice(meta_file_offset as usize..));
+            let fm = FileMeta {
+                cf: 0,
+                level: 0,
+                file_type,
+                smallest: Bytes::new(),
+                biggest: Bytes::new(),
+                l0_size: 0,
+                table_meta_off: meta_file_offset as u32, // Will be calculated from footer
+            };
+            IaFile::open(
+                file_id,
+                &fm,
+                Arc::new(meta_file),
+                self.mgr.as_ref().unwrap().clone(),
+            )
+            .unwrap()
         }
     }
 
-    #[test]
-    fn test_ia_file_tester() {
+    #[tokio::test]
+    async fn test_ia_file_tester() {
         use crate::table::{sstable, ChecksumType, InnerKey, Value, NO_COMPRESSION};
 
         let tester = IaFileTester::new(1024, 1024, 64);
@@ -968,12 +982,12 @@ pub mod tests {
         let all_data = Bytes::from(buf);
         let user_data = all_data.slice(0..res.meta_offset as usize);
 
-        let ia_file = tester.new_ia_file(FileType::Sst, &all_data, res.meta_offset as u64);
+        let ia_file = tester
+            .new_ia_file(FileType::Sst, &all_data, res.meta_offset as u64)
+            .await;
 
         // Now test reading from the ia_file
-        let read_data = tester
-            .runtime
-            .block_on(async { ia_file.multi_read_async(0, user_data.len()).await.unwrap() });
+        let read_data = ia_file.multi_read_async(0, user_data.len()).await.unwrap();
 
         assert_eq!(read_data, user_data);
     }
