@@ -46,7 +46,7 @@ struct CurrentLp {
     unique_pk_hashes: HashSet<u64>,
 
     // PK data stored in efficient flat buffers
-    pks_int: Vec<u64>,
+    pks_int: Vec<i64>,
     pk_common_data: Vec<u8>,
     // n_pk + 1 elements. For a blank LP it always has one element, which is always 0.
     // For each new PK, the end offset is added.
@@ -58,7 +58,7 @@ struct CurrentLp {
     pk_count: u32,
 
     // State for order checking
-    last_pk_int: u64,
+    last_pk_int: i64,
     last_pk_common: Vec<u8>,
     last_version: u64,
 
@@ -201,7 +201,7 @@ impl<W: Write> PackedFileBuilder<W> {
     }
 
     /// Adds a primary key to the current logical partition (for int PK).
-    pub fn add_pk_int(&mut self, pk: u64, version: u64, is_delete: bool) -> Result<()> {
+    pub fn add_pk_int(&mut self, pk: i64, version: u64, is_delete: bool) -> Result<()> {
         if !self.this_lp.is_touched {
             bail!("Must call start_lp() before adding PKs.");
         }
@@ -226,9 +226,7 @@ impl<W: Write> PackedFileBuilder<W> {
         self.this_lp.pks_int.push(pk);
         self.this_lp.versions.push(version);
         self.this_lp.delete_marks.push(is_delete as u8);
-        self.this_lp
-            .unique_pk_hashes
-            .insert(farmhash::fingerprint64(&pk.to_le_bytes()));
+        self.this_lp.unique_pk_hashes.insert(pk as u64);
         self.this_lp.pk_count = self
             .this_lp
             .pk_count

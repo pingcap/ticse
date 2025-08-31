@@ -1156,6 +1156,26 @@ pub(crate) mod test_util {
         SsTable::new(Arc::new(sst_file), new_test_cache(), None).unwrap()
     }
 
+    #[maybe_async::both]
+    #[allow(unused)]
+    pub(crate) async fn build_test_table_with_binary_kvs(kvs: &Vec<(Vec<u8>, Vec<u8>)>) -> SsTable {
+        let sst_fid = TEST_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let mut sst_builder = new_table_builder_for_test(sst_fid);
+        let meta = 0u8;
+
+        for (k, v) in kvs {
+            let value_buf = Value::encode_buf(meta, &[0], 0, v.as_slice());
+            let value = &mut Value::decode(value_buf.as_slice());
+            sst_builder.add(InnerKey::from_inner_buf(k.as_slice()), value, None);
+        }
+
+        let mut buf = Vec::with_capacity(sst_builder.estimated_size());
+        sst_builder.finish(0, &mut buf);
+        let sst_file = file::InMemFile::new(sst_fid, buf.into()).await;
+
+        SsTable::new(Arc::new(sst_file), new_test_cache(), None).unwrap()
+    }
+
     pub(crate) fn new_table_builder_for_test(sst_fid: u64) -> Builder {
         Builder::new(
             sst_fid,
