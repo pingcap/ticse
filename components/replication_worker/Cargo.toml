@@ -51,4 +51,5 @@ tikv = { workspace = true }
 tikv_kv = { workspace = true }
 tikv_util = { workspace = true }
 tokio = { version = "1.12", features = ["full"] }
+toml = "0.5.7"
 txn_types = { workspace = true }

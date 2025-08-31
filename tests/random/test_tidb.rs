@@ -875,23 +875,31 @@ pub(crate) fn spawn_restart_tso_svc(
     tokio::spawn(task)
 }
 
-async fn connect_tidb_impl(
+pub(crate) fn get_tidb_conn_params(
     tc: &TidbCluster,
     keyspace_manager: &KeyspaceManager,
     keyspace_id: u32,
-) -> sqlx::MySqlPool {
+) -> ConnParams {
     let keyspace_name = keyspace_manager
         .get_keyspace_meta(keyspace_id)
         .unwrap()
         .name();
     let tidb_idx = TidbCluster::get_idx_by_keyspace_name(&keyspace_name);
-    let params = tc.tidb.conn_params(tidb_idx);
+    tc.tidb.conn_params(tidb_idx)
+}
+
+async fn connect_tidb_impl(
+    tc: &TidbCluster,
+    keyspace_manager: &KeyspaceManager,
+    keyspace_id: u32,
+) -> sqlx::MySqlPool {
+    let params = get_tidb_conn_params(tc, keyspace_manager, keyspace_id);
     let mut opts = sqlx::mysql::MySqlConnectOptions::new()
         .host(&params.host)
         .port(params.port)
         .username(&params.user)
         .database("test");
-    opts.log_statements(log::LevelFilter::Debug)
+    opts.log_statements(log::LevelFilter::Info)
         .log_slow_statements(log::LevelFilter::Warn, Duration::from_secs(30));
     sqlx::mysql::MySqlPoolOptions::new()
         .max_connections(100)

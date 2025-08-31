@@ -1,8 +1,9 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{io::Write, path::PathBuf, sync::Arc, thread, time::Duration};
+use std::{fs, io::Write, path::PathBuf, sync::Arc, thread, time::Duration};
 
 use api_version::ApiV2;
+use chrono::Utc;
 use cloud_worker::CloudWorker;
 use futures::executor::block_on;
 use native_br::backup;
@@ -10,7 +11,10 @@ use pd_client::{PdClient, RpcClient};
 use replication_worker::{KeyspacesResp, LocalProvider};
 use security::{HttpClient, SecurityManager};
 use sqlx::Row;
-use test_cloud_server::{must_wait, must_wait_result, oss::prepare_dfs};
+use test_cloud_server::{
+    must_wait, must_wait_result, oss::prepare_dfs, sync_diff_inspector::*, ticdc::*,
+    tidb::ConnParams, TryWaiter,
+};
 use tidb_query_datatype::codec::table::encode_row_key;
 use tikv_util::{
     codec::bytes::encode_bytes,
@@ -22,6 +26,7 @@ use tikv_util::{
 use crate::{test_tidb::*, *};
 
 const KEYSPACE_ID: u32 = 1;
+const SYNC_DIFF_COMPARE_INTERVAL: Duration = Duration::from_secs(1);
 
 #[test]
 fn test_random_replication() {
@@ -76,15 +81,20 @@ fn test_random_replication() {
 
     info!("create table");
     let table_name = "rep_table";
-    let create_table =
-        format!("create table {table_name} (id int primary key, col_i int, col_s varchar(1024))");
+    let create_table = format!(
+        "create table `test`.`{table_name}` (id int primary key, col_i int, col_s varchar(1024))"
+    );
     block_on(sqlx::query(&create_table).execute(&pool)).unwrap();
+    let create_dummy_table = "create table `test`.`dummy_table` (id int primary key)";
+    // To work around that sync_diff_inspector will fail if no table in downstream.
+    block_on(sqlx::query(create_dummy_table).execute(&pool)).unwrap();
 
     let select_table_id = format!(
         "select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = '{table_name}'"
     );
     let row = block_on(sqlx::query(&select_table_id).fetch_one(&pool)).unwrap();
     let table_id: i64 = row.get("tidb_table_id");
+    info!("table id of `{}`: {}", table_name, table_id);
     let val_fn = generate_random_string("rep".to_string());
 
     // Prepare workload.
@@ -130,25 +140,74 @@ fn test_random_replication() {
     let add_keyspace_body = format!(r#"{{"pd_url":"{pd_url}","cdc_addr":"{cdc_addr}"}}"#);
     dispatch_http(&worker_client, add_keyspace_url, "POST", add_keyspace_body).unwrap();
 
-    // verify keyspace is added
+    // Verify keyspace is added.
     let get_keyspace_url = format!("{}/keyspace", worker_base_url);
     let res = dispatch_http(&worker_client, get_keyspace_url, "GET", "".to_string()).unwrap();
     let keyspaces: KeyspacesResp = serde_json::from_slice(res.as_bytes()).unwrap();
     assert_eq!(keyspaces.keyspace_ids.len(), 1);
 
+    // Prepare downstream TiDB.
+    let opts_downstream = sqlx::mysql::MySqlConnectOptions::new()
+        .host("127.0.0.1")
+        .port(9001)
+        .username("root")
+        .database("test");
+    let pool_downstream =
+        block_on(sqlx::mysql::MySqlPoolOptions::new().connect_with(opts_downstream)).unwrap();
+    // Insert `tikv_gc_safe_point`. Otherwise, "SET tidb_snapshot" will meet the
+    // error: "can not get 'tikv_gc_safe_point'".
+    // See https://github.com/pingcap/tidb/issues/8887.
+    let insert_tikv_gc_safepoint = format!(
+        "INSERT INTO mysql.tidb values ('tikv_gc_safe_point', '{} +0000', '')",
+        Utc::now().format("%Y%m%d-%H:%M:%S")
+    );
+    runtime
+        .block_on(sqlx::query(&insert_tikv_gc_safepoint).execute(&pool_downstream))
+        .unwrap();
+    // To work around that sync_diff_inspector will fail if no table in downstream.
+    block_on(sqlx::query(create_dummy_table).execute(&pool_downstream)).unwrap();
+
+    // Add task.
     let sink_uri = "mysql://root@127.0.0.1:9001".to_string();
     let start_ts = backup_ts;
     let changefeed_id = "rep-task";
     let add_task_url = format!("{}/api/v2/changefeeds?keyspace_id=1", worker_base_url);
-    let add_task_body = format!(
-        r#"{{"changefeed_id":"{changefeed_id}","sink_uri":"{sink_uri}","start_ts":{start_ts}}}"#
-    );
-    dispatch_http(&worker_client, add_task_url, "POST", add_task_body).unwrap();
+    let task_params = ChangefeedParams {
+        changefeed_id: changefeed_id.into(),
+        sink_uri,
+        start_ts: Some(start_ts),
+        replica_config: ChangefeedReplicaConfig {
+            enable_sync_point: true,
+            sync_point_interval: "30s".into(),
+            ..Default::default()
+        },
+    };
+    let add_task_body = serde_json::to_string(&task_params).unwrap();
+    let resp = dispatch_http(&worker_client, add_task_url, "POST", add_task_body).unwrap();
+    info!("add task resp: {}", resp);
 
-    // get task list has rep-task.
+    // Get task list has rep-task.
     let get_task_list_url = format!("{}/api/v2/changefeeds?keyspace_id=1", worker_base_url);
     let resp = dispatch_http(&worker_client, get_task_list_url, "GET", "".to_string()).unwrap();
+    info!("get task resp: {}", resp);
     assert!(resp.contains(changefeed_id));
+
+    // Start sync_diff_worker.
+    let upstream = get_tidb_conn_params(&tc, &keyspace_manager, KEYSPACE_ID);
+    let downstream = ConnParams {
+        host: "127.0.0.1".into(),
+        port: 9001,
+        user: "root".into(),
+        password: "".into(),
+    };
+    let tables = vec!["test.*".into()];
+    let sync_diff_worker = SyncDiffWorker::new(
+        rep_dir.join("sync_diff"),
+        upstream,
+        downstream,
+        tables,
+        SYNC_DIFF_COMPARE_INTERVAL,
+    );
 
     // Start workload.
     info!("start workload");
@@ -161,13 +220,13 @@ fn test_random_replication() {
         thread::sleep(Duration::from_millis(500));
     }
 
-    // pause the changefeed
+    // Pause the changefeed.
     info!("pause changefeed");
     let pause_task_url =
         format!("{worker_base_url}/api/v2/changefeeds/{changefeed_id}/pause?keyspace_id=1");
     dispatch_http(&worker_client, pause_task_url, "POST", "".to_string()).unwrap();
 
-    // restart the rep-pd and wait for the rep-pd region has leader.
+    // Restart the rep-pd and wait for the rep-pd region has leader.
     info!("restart rep-pd");
     local_provider.restart_local_pd().unwrap();
     let rep_pd_cli = new_rep_pd_client(local_provider.pd_client_url());
@@ -181,7 +240,7 @@ fn test_random_replication() {
         || "wait for rep-pd region leader".into(),
     );
 
-    // resume the changefeed
+    // Resume the changefeed.
     info!("resume changefeed");
     let resume_task_url =
         format!("{worker_base_url}/api/v2/changefeeds/{changefeed_id}/resume?keyspace_id=1");
@@ -237,7 +296,7 @@ fn test_random_replication() {
     info!("shutdown replication worker");
     worker.shutdown();
 
-    // write some data to make the wal rotate more than 4 times.
+    // Write some data to make the wal rotate more than 4 times.
     info!("update workload");
     let update_count = 20;
     for _ in 0..update_count {
@@ -245,7 +304,7 @@ fn test_random_replication() {
         block_on(sqlx::query(&sql).execute(&pool)).unwrap();
     }
 
-    // restart the replication worker.
+    // Restart the replication worker.
     info!("restart replication worker");
     worker = CloudWorker::new(worker_conf.clone(), None, 2, pd_client.clone());
     worker.start();
@@ -255,13 +314,18 @@ fn test_random_replication() {
         thread::sleep(Duration::from_millis(500));
     }
     thread::sleep(Duration::from_secs(5));
-    let opts2 = sqlx::mysql::MySqlConnectOptions::new()
-        .host("127.0.0.1")
-        .port(9001)
-        .username("root")
-        .database("test");
-    let pool_downstream =
-        block_on(sqlx::mysql::MySqlPoolOptions::new().connect_with(opts2)).unwrap();
+
+    // Verify.
+    let verify_ts = client.get_ts().into_inner();
+    TryWaiter::timeout(90).interval(1).must_wait(
+        || {
+            let summary = runtime.block_on(sync_diff_worker.compare());
+            info!("compare result: {:?}", summary; "verify_ts" => verify_ts);
+            assert!(summary.success);
+            summary.upstream_snapshot.unwrap_or_default() >= verify_ts
+        },
+        || "wait for sync timeout".into(),
+    );
     let query2 = format!("select id, col_i from {table_name}");
     let result = block_on(sqlx::query(&query2).fetch_all(&pool_downstream)).unwrap();
     for row in result.iter() {
@@ -271,18 +335,20 @@ fn test_random_replication() {
         assert_eq!(id + 1 + update_count, col_i);
     }
     assert_eq!(result.len(), 5);
+
+    // Remove task.
     let remove_task_url = format!(
         "{}/api/v2/changefeeds/{changefeed_id}?keyspace_id=1",
         worker_base_url
     );
     dispatch_http(&worker_client, remove_task_url, "DELETE", "".to_string()).unwrap();
 
-    // get task list doesn't have rep-task.
+    // Get task list doesn't have rep-task.
     let get_task_list_rul = format!("{}/keyspace?keyspace_id=1", worker_base_url);
     let resp = dispatch_http(&worker_client, get_task_list_rul, "GET", "".to_string()).unwrap();
     assert!(!resp.contains(changefeed_id));
 
-    // remove keyspace
+    // Remove keyspace.
     let remove_keyspace_url = format!("{worker_base_url}/keyspace?keyspace_id=1");
     dispatch_http(
         &worker_client,
@@ -292,12 +358,13 @@ fn test_random_replication() {
     )
     .unwrap();
 
-    // verify keyspace is removed
+    // Verify keyspace is removed.
     let get_keyspace_url = format!("{}/keyspace", worker_base_url);
     let res = dispatch_http(&worker_client, get_keyspace_url, "GET", "".to_string()).unwrap();
     let keyspaces: KeyspacesResp = serde_json::from_slice(res.as_bytes()).unwrap();
     assert!(keyspaces.keyspace_ids.is_empty());
 
+    runtime.block_on(sync_diff_worker.stop());
     worker.shutdown();
     local_provider.destroy().unwrap();
     tc.tidb.stop_all();
@@ -350,4 +417,73 @@ fn encode_pd_table_key(table_id: i64, handle: i64) -> Vec<u8> {
     let table_row_key = encode_row_key(table_id, handle);
     raw_split_key.extend_from_slice(&table_row_key);
     encode_bytes(&raw_split_key)
+}
+
+enum SyncDiffTask {
+    Compare(Box<dyn FnOnce(CompareSummary) + Send>),
+    Stop(Box<dyn FnOnce(()) + Send>),
+}
+
+struct SyncDiffWorker {
+    task_tx: tikv_util::mpsc::Sender<SyncDiffTask>,
+}
+
+impl SyncDiffWorker {
+    fn new(
+        work_dir: PathBuf,
+        upstream: ConnParams,
+        downstream: ConnParams,
+        tables: Vec<String>,
+        compare_interval: Duration,
+    ) -> Self {
+        fs::create_dir_all(&work_dir).unwrap();
+        let (task_tx, task_rx) = tikv_util::mpsc::unbounded();
+        thread::spawn(move || {
+            let use_snapshot = true;
+            // Tolerate the error when the "create table" has not been synced.
+            let skip_non_existing_table = true;
+            let sync_diff_inspector = SyncDiffInspector::new(
+                work_dir,
+                upstream,
+                downstream,
+                tables,
+                use_snapshot,
+                skip_non_existing_table,
+            );
+            loop {
+                if let Ok(task) = task_rx.recv_timeout(compare_interval) {
+                    match task {
+                        SyncDiffTask::Compare(cb) => {
+                            let summary = sync_diff_inspector.compare().unwrap();
+                            cb(summary);
+                        }
+                        SyncDiffTask::Stop(cb) => {
+                            cb(());
+                            return;
+                        }
+                    }
+                } else {
+                    let summary = sync_diff_inspector.compare().unwrap();
+                    info!("sync_diff_inspector compare"; "summary" => ?summary);
+                    assert!(summary.success);
+                }
+            }
+        });
+
+        Self { task_tx }
+    }
+
+    async fn compare(&self) -> CompareSummary {
+        let (cb, fut) = tikv_util::future::paired_future_callback();
+        self.task_tx
+            .send(SyncDiffTask::Compare(Box::new(cb)))
+            .unwrap();
+        fut.await.unwrap()
+    }
+
+    async fn stop(&self) {
+        let (cb, fut) = tikv_util::future::paired_future_callback();
+        self.task_tx.send(SyncDiffTask::Stop(Box::new(cb))).unwrap();
+        fut.await.unwrap();
+    }
 }
