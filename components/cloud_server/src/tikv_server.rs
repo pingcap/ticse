@@ -59,15 +59,15 @@ use raftstore::{
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 use rfstore::{
     store::{
-        BlackList, Engines, LocalReader, MetaChangeListener, PdIdAllocator, RaftBatchSystem,
-        StoreMeta, StoreMsg, PENDING_MSG_CAP,
+        memory::MEMTRACE_ROOT as MEMTRACE_RFSTORE, BlackList, Engines, LocalReader,
+        MetaChangeListener, PdIdAllocator, RaftBatchSystem, StoreMeta, StoreMsg, PENDING_MSG_CAP,
     },
     RaftRouter, ServerRaftStoreRouter,
 };
 use security::SecurityManager;
 use sst_importer::SstImporter;
 use tikv::{
-    config::{ConfigController, TikvConfig},
+    config::{ConfigController, LogConfigManager, TikvConfig},
     coprocessor, coprocessor_v2,
     read_pool::{build_tokio_pool, build_yatp_read_pool},
     server::{
@@ -101,6 +101,7 @@ use tikv_util::{
 use tokio::runtime::Builder;
 
 use crate::{
+    memory::MemoryTraceManager,
     node::*,
     raftkv::*,
     resolve,
@@ -199,12 +200,10 @@ impl TikvServer {
             SecurityManager::new(&config.security)
                 .unwrap_or_else(|e| fatal!("failed to create security manager: {}", e)),
         );
-        let cpu_cores = SysQuota::cpu_cores_quota() as usize;
-        let grpc_concurrency = (cpu_cores / 3).max(1);
         let props = tikv_util::thread_group::current_properties();
         let env = Arc::new(
             EnvBuilder::new()
-                .cq_count(grpc_concurrency)
+                .cq_count(config.server.grpc_concurrency)
                 .name_prefix(thd_name!(GRPC_THREAD_PREFIX))
                 .after_start(move || {
                     tikv_util::thread_group::set_properties(props.clone());
@@ -598,6 +597,7 @@ impl TikvServer {
                 &self.quota_limiter,
             ))),
         );
+        cfg_controller.register(tikv::config::Module::Log, Box::new(LogConfigManager));
 
         let lock_mgr = LockManager::new(&self.config.pessimistic_txn);
         lock_mgr.register_detector_role_change_observer(self.coprocessor_host.as_mut().unwrap());
@@ -926,6 +926,8 @@ impl TikvServer {
 
     fn init_metrics_flusher(&mut self, fetcher: BytesFetcher) {
         let mut io_metrics = IoMetricsManager::new(fetcher);
+        let mut mem_trace_metrics = MemoryTraceManager::default();
+        mem_trace_metrics.register_provider(MEMTRACE_RFSTORE.clone());
         let kv = self.raw_engines.kv.clone();
         let raft = self.raw_engines.raft.clone();
         self.background_worker
@@ -934,6 +936,7 @@ impl TikvServer {
                 KvEngine::flush_metrics(&kv, "kv");
                 RaftEngine::flush_metrics(&raft, "raft");
                 io_metrics.flush(now);
+                mem_trace_metrics.flush(now);
             });
     }
 
