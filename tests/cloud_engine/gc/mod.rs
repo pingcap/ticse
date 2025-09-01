@@ -31,18 +31,16 @@ fn test_local_file_gc() {
     let kv = cluster.get_kvengine(node_id);
     let mut client = cluster.new_client();
     let new_file_id = client.get_ts().into_inner();
-    let new_file_path = new_filename(new_file_id, kv.opts.local_dir.as_path());
+    let new_file_path = new_filename(new_file_id, kv.opts.local_dirs[0].as_path());
     fs::write(&new_file_path, "abc").unwrap();
-    let new_tmp_file_path = kv.opts.local_dir.join(new_tmp_filename(new_file_id, 1));
+    let new_tmp_file_path = kv.opts.local_dirs[0].join(new_tmp_filename(new_file_id, 1));
     fs::write(&new_tmp_file_path, "def").unwrap();
     let new_file_id = client.get_ts().into_inner();
-    let new_schema_file_path = kv.opts.local_dir.join(new_schema_filename(new_file_id));
+    let new_schema_file_path = kv.opts.local_dirs[0].join(new_schema_filename(new_file_id));
     fs::write(&new_schema_file_path, "jkl").unwrap();
     let new_file_id = client.get_ts().into_inner();
-    let new_vector_index_file_path = kv
-        .opts
-        .local_dir
-        .join(new_vector_index_filename(new_file_id));
+    let new_vector_index_file_path =
+        kv.opts.local_dirs[0].join(new_vector_index_filename(new_file_id));
     fs::write(&new_vector_index_file_path, "mno").unwrap();
     cluster.wait_pd_region_count(1);
     client.put_kv(0..1000, gen_key, gen_val);
@@ -62,7 +60,7 @@ fn test_local_file_gc() {
     }
     assert!(!all_files.is_empty());
     for &file_id in &all_files {
-        let file_path = new_filename(file_id, kv.opts.local_dir.as_path());
+        let file_path = new_filename(file_id, kv.opts.local_dirs[0].as_path());
         assert!(file_path.exists());
     }
     for _ in 0..20 {

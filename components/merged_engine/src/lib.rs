@@ -613,7 +613,7 @@ impl MergedEngine {
     ) -> Result<kvengine::Engine> {
         let kv_engine_path = ctx.local_dir.join("db");
         let mut kv_opts = kvengine::Options::default();
-        kv_opts.local_dir = kv_engine_path;
+        kv_opts.local_dirs = vec![kv_engine_path];
         kv_opts.max_mem_table_size = ctx.config.mem_table_size.0;
         kv_opts.max_block_cache_size = ctx.config.block_cache_size.0 as i64;
         kv_opts.for_restore = true;

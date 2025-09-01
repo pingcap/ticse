@@ -56,10 +56,10 @@ fn make_file_meta(file_type: FileType) -> FileMeta {
 }
 
 #[rstest]
-#[case(IaCapacity::MemoryAndDiskCap(300.into(), PathBuf::from("ia"), 3000.into()))]
+#[case(IaCapacity::MemoryAndDiskCap(300.into(), vec![PathBuf::from("ia")], 3000.into()))]
 #[case::memory(IaCapacity::MemoryCap(3000.into()))]
-#[case::big_cap(IaCapacity::MemoryAndDiskCap(1000.into(), PathBuf::from("ia"), 10000.into()))]
-#[case::small_cap(IaCapacity::MemoryAndDiskCap(256.into(), PathBuf::from("ia"), 1024.into()))]
+#[case::big_cap(IaCapacity::MemoryAndDiskCap(1000.into(), vec![PathBuf::from("ia")], 10000.into()))]
+#[case::small_cap(IaCapacity::MemoryAndDiskCap(256.into(), vec![PathBuf::from("ia")], 1024.into()))]
 fn test_read(#[case] mut ia_cap: IaCapacity) {
     init_log_for_test();
 
@@ -171,7 +171,7 @@ fn test_init() {
     let rt = runtime.handle().clone();
     runtime.block_on(async move {
         let local_path = temp_dir.join("ia");
-        let ia_cap = IaCapacity::MemoryAndDiskCap(0.into(), local_path.clone(), 1000.into());
+        let ia_cap = IaCapacity::MemoryAndDiskCap(0.into(), vec![local_path.clone()], 1000.into());
         let options = IaManagerOptionsBuilder::default()
             .capacity(ia_cap)
             .segment_size(SEGMENT_SIZE)
@@ -304,7 +304,8 @@ fn test_abnormal_local_file() {
         .await
         .unwrap();
 
-        let ia_cap = IaCapacity::MemoryAndDiskCap(0.into(), local_path.clone(), 100000.into());
+        let ia_cap =
+            IaCapacity::MemoryAndDiskCap(0.into(), vec![local_path.clone()], 100000.into());
         let options = IaManagerOptionsBuilder::default()
             .capacity(ia_cap)
             .segment_size(SEGMENT_SIZE)
@@ -339,7 +340,7 @@ fn test_abnormal_local_file() {
                 .await
                 .unwrap();
 
-            let main_store = LocalFileStore::new(local_path.clone(), 1_usize);
+            let main_store = LocalFileStore::new(vec![local_path.clone()], 1_usize);
             main_store
                 .remove(
                     file_id,
@@ -403,7 +404,8 @@ fn test_local_gc() {
         fs::create_dir_all(&segment_path).unwrap();
         fs::create_dir_all(&meta_path).unwrap();
 
-        let ia_cap = IaCapacity::MemoryAndDiskCap(0.into(), segment_path.clone(), 1000.into());
+        let ia_cap =
+            IaCapacity::MemoryAndDiskCap(0.into(), vec![segment_path.clone()], 1000.into());
         let options = IaManagerOptionsBuilder::default()
             .capacity(ia_cap)
             .segment_size(SEGMENT_SIZE)
@@ -462,7 +464,8 @@ fn test_local_gc() {
         // No meta is GCed.
         {
             let config = IaGcConfig::default();
-            let mut gc_runner = IaGcRunner::new(config, mgr.clone(), meta_path.clone());
+            let mut gc_runner =
+                IaGcRunner::new(config, mgr.clone(), Arc::new(vec![meta_path.clone()]));
             assert_eq!(gc_runner.meta_file_gc(|_| false).unwrap(), 0);
         }
 
@@ -472,7 +475,8 @@ fn test_local_gc() {
                 meta_lifetime: ReadableDuration::ZERO,
                 ..Default::default()
             };
-            let mut gc_runner = IaGcRunner::new(config, mgr.clone(), meta_path.clone());
+            let mut gc_runner =
+                IaGcRunner::new(config, mgr.clone(), Arc::new(vec![meta_path.clone()]));
             assert_eq!(gc_runner.meta_file_gc(|_| false).unwrap(), file_count);
 
             // Opened IA files are not affected.
@@ -486,7 +490,8 @@ fn test_local_gc() {
                 segment_interval: ReadableDuration::ZERO,
                 ..Default::default()
             };
-            let mut gc_runner = IaGcRunner::new(config, mgr.clone(), meta_path.clone());
+            let mut gc_runner =
+                IaGcRunner::new(config, mgr.clone(), Arc::new(vec![meta_path.clone()]));
             assert_eq!(gc_runner.segment_gc(|_| false).unwrap(), 0);
 
             assert_eq!(ia1.multi_read_async(5, 10).await.unwrap(), data1_5_10);
@@ -500,7 +505,8 @@ fn test_local_gc() {
             // Open IA manager on another path.
             let another_segment_path = local_path.join("seg1");
             fs::create_dir_all(&another_segment_path).unwrap();
-            let ia_cap = IaCapacity::MemoryAndDiskCap(0.into(), another_segment_path, 1000.into());
+            let ia_cap =
+                IaCapacity::MemoryAndDiskCap(0.into(), vec![another_segment_path], 1000.into());
             let options = IaManagerOptionsBuilder::default()
                 .capacity(ia_cap)
                 .build()
@@ -512,8 +518,8 @@ fn test_local_gc() {
                 segment_interval: ReadableDuration::ZERO,
                 ..Default::default()
             };
-            let mut gc_runner = IaGcRunner::new(config, mgr, meta_path.clone());
-            gc_runner.set_segment_path(segment_path.clone()); // Change to original path which has segments.
+            let mut gc_runner = IaGcRunner::new(config, mgr, Arc::new(vec![meta_path.clone()]));
+            gc_runner.set_segment_path(vec![segment_path.clone()]); // Change to original path which has segments.
             assert!(gc_runner.segment_gc(|_| false).unwrap() > 0); // The number of segments is not determined.
 
             assert!(fs::read_dir(&segment_path).unwrap().next().is_none());
@@ -529,8 +535,9 @@ fn test_local_gc() {
 
             {
                 let config = IaGcConfig::default();
-                let mut gc_runner = IaGcRunner::new(config, mgr.clone(), meta_path.clone());
-                gc_runner.set_segment_path(segment_path.clone());
+                let mut gc_runner =
+                    IaGcRunner::new(config, mgr.clone(), Arc::new(vec![meta_path.clone()]));
+                gc_runner.set_segment_path(vec![segment_path.clone()]);
                 assert_eq!(gc_runner.segment_gc(|_| false).unwrap(), 0);
                 assert_eq!(gc_runner.meta_file_gc(|_| false).unwrap(), 0);
             }
@@ -541,8 +548,8 @@ fn test_local_gc() {
                     tmp_lifetime: ReadableDuration::ZERO,
                     ..Default::default()
                 };
-                let mut gc_runner = IaGcRunner::new(config, mgr, meta_path.clone());
-                gc_runner.set_segment_path(segment_path.clone());
+                let mut gc_runner = IaGcRunner::new(config, mgr, Arc::new(vec![meta_path.clone()]));
+                gc_runner.set_segment_path(vec![segment_path.clone()]);
                 assert_eq!(gc_runner.segment_gc(|_| false).unwrap(), 1);
                 assert!(fs::read_dir(&segment_path).unwrap().next().is_none());
 

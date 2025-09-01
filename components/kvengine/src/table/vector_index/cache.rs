@@ -13,7 +13,7 @@ use quick_cache::{
     sync::{Cache, DefaultLifecycle},
     DefaultHashBuilder,
 };
-use tikv_util::config::AbsoluteOrPercentSize;
+use tikv_util::{config::AbsoluteOrPercentSize, sys::disk::get_disks_stats};
 
 use crate::{
     ia::{
@@ -67,10 +67,8 @@ impl VectorIndexCache {
         handle: tokio::runtime::Handle,
         ia_mgr: IaManager,
     ) -> Self {
-        let cache_cap = config
-            .cache_cap
-            .as_disk_size(ia_mgr.main_store_path().unwrap())
-            .unwrap();
+        let (total_space, _) = get_disks_stats(ia_mgr.main_store_paths()).unwrap();
+        let cache_cap = config.cache_cap.absolute(total_space);
         info!(
             "create vector index cache using config: {:?}, calcualted cache_cap: {}",
             config, cache_cap
