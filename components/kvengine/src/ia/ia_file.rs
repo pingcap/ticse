@@ -294,7 +294,7 @@ impl IaFile {
         table_meta_file: Arc<dyn File>,
         mgr: IaManager,
     ) -> Result<Self> {
-        use crate::table::fts::dedicated_file::{DedicatedFile, DedicatedFileFooter};
+        use crate::table::fts::{DedicatedFile, DedicatedFileFooter};
         let footer_size = DedicatedFileFooter::footer_size();
         let footer_data = table_meta_file.read_footer(footer_size)?;
         let footer = DedicatedFileFooter::unmarshal(&footer_data)

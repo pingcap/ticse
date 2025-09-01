@@ -238,10 +238,7 @@ impl S3FsCore {
                 format!("{}/fts/{:02x}/{:016x}.ftspack", self.prefix, idx, file_id)
             }
             FileType::FtsDedicatedFile => {
-                format!(
-                    "{}/fts/{:02x}/{:016x}.ftsdedicated",
-                    self.prefix, idx, file_id
-                )
+                format!("{}/fts/{:02x}/{:016x}.ftsded", self.prefix, idx, file_id)
             }
         }
     }

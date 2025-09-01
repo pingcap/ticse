@@ -180,7 +180,7 @@ impl FileType {
             FileType::Blob => "blob",
             FileType::VectorIndex => "vec",
             FileType::FtsPackedFile => "ftspack",
-            FileType::FtsDedicatedFile => "ftsdedicated",
+            FileType::FtsDedicatedFile => "ftsded",
         }
     }
 
@@ -264,7 +264,7 @@ impl LocalFs {
         PathBuf::from(format!("{:016x}.vec", file_id))
     }
     pub fn ftsdedicated_filename(&self, file_id: u64) -> PathBuf {
-        PathBuf::from(format!("{:016x}.ftsdedicated", file_id))
+        PathBuf::from(format!("{:016x}.ftsded", file_id))
     }
     pub fn ftspack_filename(&self, file_id: u64) -> PathBuf {
         PathBuf::from(format!("{:016x}.ftspack", file_id))

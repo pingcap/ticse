@@ -160,13 +160,16 @@ impl<W: Write> DedicatedFileBuilder<W> {
         let pk_bytes = pk.to_be_bytes();
 
         // Check ordering constraints
-        if self.this_handle_block.last_pk_int.is_some() && self.this_handle_block.last_version.is_some(){
+        if self.this_handle_block.last_pk_int.is_some()
+            && self.this_handle_block.last_version.is_some()
+        {
             let last_pk_int = self.this_handle_block.last_pk_int.unwrap();
 
             if pk < last_pk_int {
                 bail!(
                     "PKs must be added in ascending order. Previous: {}, Current: {}",
-                    last_pk_int, pk
+                    last_pk_int,
+                    pk
                 );
             }
 
@@ -177,7 +180,9 @@ impl<W: Write> DedicatedFileBuilder<W> {
 
         // If this is the first PK in the block, record it as start_key
         if self.this_handle_block.pk_count == 0 {
-            self.this_handle_block.start_key.extend_from_slice(&pk_bytes);
+            self.this_handle_block
+                .start_key
+                .extend_from_slice(&pk_bytes);
         }
 
         let block = &mut self.this_handle_block;
@@ -219,8 +224,15 @@ impl<W: Write> DedicatedFileBuilder<W> {
         }
 
         // Check ordering constraints
-        if self.this_handle_block.last_pk_common.is_some() && self.this_handle_block.last_version.is_some() {
-            let last_pk_common = self.this_handle_block.last_pk_common.as_ref().unwrap().as_slice();
+        if self.this_handle_block.last_pk_common.is_some()
+            && self.this_handle_block.last_version.is_some()
+        {
+            let last_pk_common = self
+                .this_handle_block
+                .last_pk_common
+                .as_ref()
+                .unwrap()
+                .as_slice();
             if pk < last_pk_common {
                 bail!(
                     "PKs must be added in ascending order. Previous: {}, Current: {}",
@@ -623,9 +635,12 @@ mod tests {
         };
         let res = DedicatedFileBuilder::new(writer, options, true, lp_key);
         assert!(res.is_err());
-        
+
         if let Err(err) = res {
-            assert!(err.to_string().contains("Logical partition key cannot be empty"));
+            assert!(
+                err.to_string()
+                    .contains("Logical partition key cannot be empty")
+            );
         }
     }
 }

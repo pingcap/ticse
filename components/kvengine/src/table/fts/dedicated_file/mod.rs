@@ -2,7 +2,7 @@
 
 use std::{
     fmt::Debug,
-    sync::{Arc, RwLock},
+    sync::{Arc, OnceLock, RwLock},
 };
 
 use anyhow::{anyhow, bail, Result};
@@ -122,7 +122,7 @@ impl DedicatedFileFooter {
     }
 
     /// Unmarshal footer from bytes
-    pub(crate) fn unmarshal(mut data: &[u8]) -> Result<Self> {
+    pub fn unmarshal(mut data: &[u8]) -> Result<Self> {
         if data.len() != FTS_DEDICATED_FILE_FOOTER_SIZE {
             bail!(
                 "Invalid footer size, expected {:#x}, got {:#x}",
@@ -210,7 +210,7 @@ struct DedicatedFileCore<Info> {
     handle_block_checked: RwLock<Vec<bool>>, // AtomicBool would be better
 
     // Tantivy index cache - Caches initialized IndexReaders.
-    tantivy_index_cache: TtlCache<ClaraIndexReader>,
+    tantivy_index_cache: OnceLock<ClaraIndexReader>,
 
     additional_info: Info,
 }
@@ -266,12 +266,12 @@ impl DedicatedFile<()> {
         let file_types = [
             ("meta.json", tantivy_files.get_meta()),
             (".managed.json", tantivy_files.get_managed()),
-            ("segment.term", tantivy_files.get_term()),
-            ("segment.idx", tantivy_files.get_idx()),
-            ("segment.pos", tantivy_files.get_pos()),
-            ("segment.store", tantivy_files.get_store()),
-            ("segment.fast", tantivy_files.get_fast()),
-            ("segment.fieldnorm", tantivy_files.get_fieldnorm()),
+            (".term", tantivy_files.get_term()),
+            (".idx", tantivy_files.get_idx()),
+            (".pos", tantivy_files.get_pos()),
+            (".store", tantivy_files.get_store()),
+            (".fast", tantivy_files.get_fast()),
+            (".fieldnorm", tantivy_files.get_fieldnorm()),
         ];
 
         // Calculate absolute offset and end position for each Tantivy file
@@ -359,36 +359,12 @@ impl DedicatedFile<()> {
     fn verify_meta_checksum(file: &IaFile, footer: &DedicatedFileFooter) -> Result<()> {
         let mut meta_checksum = 0u32;
 
-        // 1. Handle Index Block - according to builder order, this is the first
-        //    metadata block written
-        let handle_index_size = footer.pk_filter_block_offset - footer.handle_index_block_offset;
-        if handle_index_size == 0 {
-            bail!("Invalid handle index block size: 0");
-        }
-        let handle_index_data =
-            file.read_table_meta(footer.handle_index_block_offset, handle_index_size as usize)?;
-        meta_checksum = footer
-            .checksum_type
-            .append(meta_checksum, &handle_index_data);
-
-        // 2. PK Filter Block - second metadata block written
-        let pk_filter_size = footer.prop_offset - footer.pk_filter_block_offset;
-        if pk_filter_size == 0 {
-            bail!("Invalid pk filter block size: 0");
-        }
-        let pk_filter_data =
-            file.read_table_meta(footer.pk_filter_block_offset, pk_filter_size as usize)?;
-        meta_checksum = footer.checksum_type.append(meta_checksum, &pk_filter_data);
-
-        // 3. Property Block - last metadata block written
         let file_size = file.size();
         let footer_start = file_size - FTS_DEDICATED_FILE_FOOTER_SIZE as u64;
-        let prop_size = footer_start - footer.prop_offset;
-        if prop_size == 0 {
-            bail!("Invalid property block size: 0");
-        }
-        let prop_data = file.read_table_meta(footer.prop_offset, prop_size as usize)?;
-        meta_checksum = footer.checksum_type.append(meta_checksum, &prop_data);
+        let meta_start = footer.handle_index_block_offset;
+        let meta_len = footer_start - meta_start;
+        let meta_data = file.read_table_meta(meta_start, meta_len as usize)?;
+        meta_checksum = footer.checksum_type.append(meta_checksum, &meta_data);
 
         // Verify accumulated checksum
         if meta_checksum != footer.checksum_other_meta {
@@ -436,7 +412,7 @@ impl DedicatedFile<()> {
 
     // used for testing
     #[cfg(test)]
-    pub(crate) fn load_handle_block_by_idx(
+    fn load_handle_block_by_idx(
         file: &IaFile,
         footer: &DedicatedFileFooter,
         idx: usize,
@@ -467,12 +443,9 @@ impl DedicatedFile<()> {
         // properly aligned
         let block_data = file.read(block_start_offset, block_size)?;
 
-        // If data is not properly aligned, create an aligned copy
+        // If data is not properly aligned, throw an error
         let aligned_data = if block_data.as_ptr() as usize % 8 != 0 {
-            // Data is not 8-byte aligned, create aligned copy
-            let mut aligned_vec = Vec::with_capacity(block_size);
-            aligned_vec.extend_from_slice(&block_data);
-            Bytes::from(aligned_vec)
+            bail!("Handle block data is not 8-byte aligned, cannot load into HandleBlockAccessor");
         } else {
             block_data
         };
@@ -538,14 +511,14 @@ impl<Info> DedicatedFile<Info> {
             handle_block_checked: RwLock::new(vec![]),
 
             // Initialize Tantivy index cache.
-            tantivy_index_cache: TtlCache::default(),
+            tantivy_index_cache: OnceLock::new(),
 
             additional_info,
         })))
     }
 
     /// Get or load Handle index block.
-    fn get_handle_index_block(&self) -> Result<Arc<ftspb::DedicatedFileHandleIndexBlock>> {
+    pub fn get_handle_index_block(&self) -> Result<Arc<ftspb::DedicatedFileHandleIndexBlock>> {
         // ... TtlCache get-or-create implementation ...
         self.0
             .handle_index_block
@@ -553,7 +526,7 @@ impl<Info> DedicatedFile<Info> {
     }
 
     /// Get or load primary key filter.
-    pub(crate) fn get_pk_filter(&self) -> Result<Arc<BinaryFuse8>> {
+    pub fn get_pk_filter(&self) -> Result<Arc<BinaryFuse8>> {
         // ... TtlCache get-or-create implementation ...
         self.0
             .pk_filter
@@ -586,31 +559,20 @@ impl<Info> DedicatedFile<Info> {
     /// * `Ok((results, documents))` - Search results and corresponding document
     ///   contents.
     /// * `Err(error)` - An error during the search process.
-    pub async fn search(
-        &self,
-        fts_query: &FtsQueryInfo,
-    ) -> Result<(Vec<clara_fts::ScoredResult>, Vec<Vec<u8>>)> {
+    pub async fn search(&self, fts_query: &FtsQueryInfo) -> Result<Vec<clara_fts::ScoredResult>> {
         // Step 1: Try to get IndexReader from cache.
-        // We need to handle the async create_index_reader call properly
-        let index_reader = {
-            // First try to get from cache without creating
-            let cache_result = self.0.tantivy_index_cache.get(|| {
-                // This will only be called if cache is empty
-                // We'll return a dummy error here and handle creation outside
-                Err(anyhow::anyhow!("Cache miss - need to create reader"))
-            });
-
-            match cache_result {
-                Ok(reader) => reader,
-                Err(_) => {
-                    // Cache miss - create the reader asynchronously
-                    let reader = self.create_index_reader().await?;
-
-                    // Try to insert into cache using the get method with a closure that returns the
-                    // reader
-                    self.0
-                        .tantivy_index_cache
-                        .get(|| -> Result<_, anyhow::Error> { Ok(reader) })?
+        let index_reader = match self.0.tantivy_index_cache.get() {
+            Some(reader) => reader,
+            None => {
+                let reader = self.create_index_reader().await?;
+                // Try to set the value, but if another thread already set it, use that one
+                match self.0.tantivy_index_cache.set(reader) {
+                    Ok(()) => self.0.tantivy_index_cache.get().unwrap(),
+                    Err(_reader) => {
+                        // Another thread already set the value, use the existing one
+                        // The reader we created is returned in the Err, but we don't need it
+                        self.0.tantivy_index_cache.get().unwrap()
+                    }
                 }
             }
         };
@@ -640,21 +602,7 @@ impl<Info> DedicatedFile<Info> {
             }
         }
 
-        // Step 3: Extract document content.
-        let mut documents = Vec::new();
-        for result in &results {
-            let mut doc_content = String::new();
-            match index_reader.get(result.doc_id, &mut doc_content) {
-                Ok(()) => {
-                    documents.push(doc_content.into_bytes());
-                }
-                Err(_) => {
-                    documents.push(Vec::new()); // Return empty content on error.
-                }
-            }
-        }
-
-        Ok((results, documents))
+        Ok(results)
     }
 
     /// Creates an IndexReader - this method is called on a cache miss.
@@ -683,12 +631,12 @@ impl<Info> DedicatedFile<Info> {
         let file_types = [
             ("meta.json", tantivy_files.get_meta()),
             (".managed.json", tantivy_files.get_managed()),
-            ("segment.term", tantivy_files.get_term()),
-            ("segment.idx", tantivy_files.get_idx()),
-            ("segment.pos", tantivy_files.get_pos()),
-            ("segment.store", tantivy_files.get_store()),
-            ("segment.fast", tantivy_files.get_fast()),
-            ("segment.fieldnorm", tantivy_files.get_fieldnorm()),
+            (".term", tantivy_files.get_term()),
+            (".idx", tantivy_files.get_idx()),
+            (".pos", tantivy_files.get_pos()),
+            (".store", tantivy_files.get_store()),
+            (".fast", tantivy_files.get_fast()),
+            (".fieldnorm", tantivy_files.get_fieldnorm()),
         ];
 
         // Collect read information for all files and sort by offset.
@@ -721,16 +669,10 @@ impl<Info> DedicatedFile<Info> {
         Ok(index_reader)
     }
 
-    /// Check if this file stores the specified PK with version > given_version
-    /// and <= max_version. This is used for MVCC checks.
-    pub async fn has_newer_version(
-        &self,
-        pk: &[u8],
-        version: u64,
-        max_version: u64,
-    ) -> Result<bool> {
-        let props = self.get_props();
-        if props.is_int_handle && pk.len() != 8 {
+    /// Check if this file stores the specified integer PK with version >
+    /// given_version and <= max_version. This is used for MVCC checks.
+    pub fn has_newer_version_int(&self, pk: &[u8], version: u64, max_version: u64) -> Result<bool> {
+        if pk.len() != 8 {
             bail!(
                 "Invalid integer PK length: expected 8 bytes, got {}, PK={}",
                 pk.len(),
@@ -752,8 +694,49 @@ impl<Info> DedicatedFile<Info> {
             None => return Ok(false),
         };
 
-        // 3. Get Handle Block data
-        if block_idx >= handle_index.handle_block_offsets.len() {
+        // 3. Get Handle Block data and verify
+        let block_accessor = self.get_handle_block_accessor(block_idx, &handle_index, true)?;
+
+        block_accessor.has_newer_version(pk, version, max_version)
+    }
+
+    /// Check if this file stores the specified common PK with version >
+    /// given_version and <= max_version. This is used for MVCC checks.
+    pub fn has_newer_version_common(
+        &self,
+        pk: &[u8],
+        version: u64,
+        max_version: u64,
+    ) -> Result<bool> {
+        // 1. First check file-level PK filter
+        let pk_filter = self.get_pk_filter()?;
+        let pk_hash = farmhash::fingerprint64(pk);
+        if !pk_filter.contains(&pk_hash) {
+            return Ok(false);
+        }
+
+        // 2. Find Handle Block that might contain this PK in Handle index block
+        let handle_index = self.get_handle_index_block()?;
+        let block_idx = match self.find_handle_block_index(pk)? {
+            Some(idx) => idx,
+            None => return Ok(false),
+        };
+
+        // 3. Get Handle Block data and verify
+        let block_accessor = self.get_handle_block_accessor(block_idx, &handle_index, false)?;
+
+        block_accessor.has_newer_version(pk, version, max_version)
+    }
+
+    /// Helper method to get a handle block accessor with checksum verification
+    fn get_handle_block_accessor(
+        &self,
+        block_idx: usize,
+        handle_index: &ftspb::DedicatedFileHandleIndexBlock,
+        is_int_handle: bool,
+    ) -> Result<HandleBlockAccessor> {
+        // Get Handle Block data
+        if block_idx + 1 >= handle_index.handle_block_offsets.len() {
             bail!("Handle block index {} out of bounds", block_idx);
         }
         let block_offset = handle_index.handle_block_offsets[block_idx];
@@ -762,16 +745,12 @@ impl<Info> DedicatedFile<Info> {
         let block_end_offset = handle_index.handle_block_offsets[block_idx + 1];
         let block_len = block_end_offset - block_offset;
 
-        let (data, _guard) = self
-            .0
-            .file
-            .mmap_range(block_offset, block_len as usize)
-            .await?;
+        let data = self.0.file.read(block_offset, block_len as usize)?;
 
-        // 4. Use HandleBlockAccessor to search within the block
-        let block_accessor = HandleBlockAccessor::new(data, props.is_int_handle)?;
+        // Use HandleBlockAccessor to search within the block
+        let block_accessor = HandleBlockAccessor::new(data, is_int_handle)?;
 
-        // 5. Verify checksum if not already verified
+        // Verify checksum if not already verified
         let need_checksum = {
             let handle_block_checked = self.0.handle_block_checked.read().unwrap();
             handle_block_checked.is_empty()
@@ -794,37 +773,19 @@ impl<Info> DedicatedFile<Info> {
             }
         }
 
-        block_accessor.has_newer_version(pk, version, max_version)
+        Ok(block_accessor)
     }
 
     /// Find the index of Handle Block that might contain the given primary key.
-    pub(crate) fn find_handle_block_index(&self, pk: &[u8]) -> Result<Option<usize>> {
+    fn find_handle_block_index(&self, pk: &[u8]) -> Result<Option<usize>> {
         // Binary search
         let index_block = self.get_handle_index_block()?;
         let n = index_block.handle_block_start_key.len();
 
-        // For integer PK, we need to compare numeric values, not byte order
-        let pos = if self.0.props.get_is_int_handle() && pk.len() == 8 {
-            let target_pk =
-                u64::from_le_bytes([pk[0], pk[1], pk[2], pk[3], pk[4], pk[5], pk[6], pk[7]]);
-            crate::table::search(n, |i| {
-                let start_key = &index_block.handle_block_start_key[i];
-                let start_pk = u64::from_le_bytes([
-                    start_key[0],
-                    start_key[1],
-                    start_key[2],
-                    start_key[3],
-                    start_key[4],
-                    start_key[5],
-                    start_key[6],
-                    start_key[7],
-                ]);
-                start_pk > target_pk
-            })
-        } else {
-            // For common PK, use byte order comparison
-            crate::table::search(n, |i| index_block.handle_block_start_key[i].as_slice() > pk)
-        };
+        // Use byte order comparison for both integer and common PKs
+        // Integer PKs are now encoded as BigEndian, so byte comparison works correctly
+        let pos =
+            crate::table::search(n, |i| index_block.handle_block_start_key[i].as_slice() > pk);
 
         if pos == 0 {
             return Ok(None);
@@ -834,7 +795,7 @@ impl<Info> DedicatedFile<Info> {
 }
 
 /// A zero-copy accessor for reading Handle Block.
-pub(crate) struct HandleBlockAccessor {
+struct HandleBlockAccessor {
     data: Bytes,
     is_pk_int: bool,
     n_pk: u32,
@@ -1027,7 +988,7 @@ impl HandleBlockAccessor {
         Ok(())
     }
 
-    pub(crate) fn pk_at(&self, i: usize) -> Result<Bytes> {
+    fn pk_at(&self, i: usize) -> Result<Bytes> {
         if i >= self.n_pk as usize {
             bail!("PK index {} out of bounds, n_pk={}", i, self.n_pk);
         }
@@ -1036,7 +997,7 @@ impl HandleBlockAccessor {
             // Integer PK: directly read the i-th u64 from pk_data
             let pks = self.pk_data.try_as_slice::<u64>()?;
             let pk_int = pks[i];
-            Ok(Bytes::copy_from_slice(&pk_int.to_le_bytes()))
+            Ok(Bytes::copy_from_slice(&pk_int.to_be_bytes()))
         } else {
             // Common PK: use offset array to extract data
             let start_offset = self.pk_common_offsets[i] as usize;
@@ -1055,7 +1016,7 @@ impl HandleBlockAccessor {
         }
     }
 
-    pub(crate) fn version_at(&self, i: usize) -> Result<u64> {
+    fn version_at(&self, i: usize) -> Result<u64> {
         if i >= self.n_pk as usize {
             bail!("Version index {} out of bounds, n_pk={}", i, self.n_pk);
         }
@@ -1063,7 +1024,7 @@ impl HandleBlockAccessor {
     }
 
     #[allow(unused)]
-    pub(crate) fn delete_mark_at(&self, i: usize) -> Result<bool> {
+    fn delete_mark_at(&self, i: usize) -> Result<bool> {
         if i >= self.n_pk as usize {
             bail!("Delete mark index {} out of bounds, n_pk={}", i, self.n_pk);
         }
@@ -1090,7 +1051,7 @@ impl HandleBlockAccessor {
             );
         }
         let target_pk_int =
-            u64::from_le_bytes([pk[0], pk[1], pk[2], pk[3], pk[4], pk[5], pk[6], pk[7]]);
+            u64::from_be_bytes([pk[0], pk[1], pk[2], pk[3], pk[4], pk[5], pk[6], pk[7]]);
 
         // For integer PK, can directly use helper function
         has_newer_version(
@@ -1141,7 +1102,7 @@ impl HandleBlockAccessor {
     // Get the position of handle in this handle block using binary search
     // used for testing
     #[cfg(test)]
-    pub(crate) fn get_handle_idx(&self, handle: &[u8]) -> Result<usize> {
+    fn get_handle_idx(&self, handle: &[u8]) -> Result<usize> {
         if self.n_pk == 0 {
             bail!("Handle block is empty");
         }
@@ -1149,7 +1110,7 @@ impl HandleBlockAccessor {
         // Optimization for integer PK: if data is contiguous, can directly use PK value
         // as index
         if self.is_pk_int && handle.len() == 8 {
-            let target_pk = u64::from_le_bytes([
+            let target_pk = u64::from_be_bytes([
                 handle[0], handle[1], handle[2], handle[3], handle[4], handle[5], handle[6],
                 handle[7],
             ]);
@@ -1296,7 +1257,7 @@ mod tests {
             },
             true,
             b"test_lp",
-        );
+        )?;
 
         // Add enough data to trigger handle block flushing
         // Each integer PK requires approximately 8 + 8 + 1 = 17 bytes (PK + version +
@@ -1407,7 +1368,7 @@ mod tests {
             },
             true,
             b"test_lp",
-        );
+        )?;
 
         // Add enough data to create multiple handle blocks
         // Each integer PK approximately requires 8 + 8 + 1 = 17 bytes (PK + version +
@@ -1437,8 +1398,8 @@ mod tests {
         let pk_filter = dedicated_file.get_pk_filter()?;
 
         // PK filter needs to be checked with hash values
-        let handle_in_range_hash = farmhash::fingerprint64(&handle_in_range.to_le_bytes());
-        let handle_out_range_hash = farmhash::fingerprint64(&handle_out_range.to_le_bytes());
+        let handle_in_range_hash = farmhash::fingerprint64(&handle_in_range.to_be_bytes());
+        let handle_out_range_hash = farmhash::fingerprint64(&handle_out_range.to_be_bytes());
 
         assert!(
             pk_filter.contains(&handle_in_range_hash),
@@ -1452,7 +1413,7 @@ mod tests {
         );
 
         // Step 1: Use binary search to find the handle block containing handle_in_range
-        let handle_in_range_bytes = handle_in_range.to_le_bytes();
+        let handle_in_range_bytes = handle_in_range.to_be_bytes();
         let block_idx = dedicated_file.find_handle_block_index(&handle_in_range_bytes)?;
 
         assert!(
@@ -1467,12 +1428,22 @@ mod tests {
             DedicatedFile::load_handle_block_by_idx(&dedicated_file.0.file, footer, block_idx)?;
 
         // Step 4: Use binary search to find the PK's index within the handle block
-        let handle_idx = handle_block_accessor.get_handle_idx(&handle_in_range.to_le_bytes())?;
+        let handle_idx = handle_block_accessor.get_handle_idx(&handle_in_range.to_be_bytes())?;
         println!(
             "Found index {} for PK {} in handle block {}",
             handle_idx, handle_in_range, block_idx
         );
-        let pk = handle_block_accessor.pk_at(handle_idx)?.get_u64_le();
+        let pk_bytes = handle_block_accessor.pk_at(handle_idx)?;
+        let pk = u64::from_be_bytes([
+            pk_bytes[0],
+            pk_bytes[1],
+            pk_bytes[2],
+            pk_bytes[3],
+            pk_bytes[4],
+            pk_bytes[5],
+            pk_bytes[6],
+            pk_bytes[7],
+        ]);
         let ve = handle_block_accessor.version_at(handle_idx)?;
         let dm = handle_block_accessor.delete_mark_at(handle_idx)?;
 
@@ -1501,7 +1472,7 @@ mod tests {
             },
             false, // is_int_handle = false for common handle
             b"test_lp",
-        );
+        )?;
 
         // Generate common handles sorted in byte order
         // Use formatted strings to ensure correct byte order
@@ -1686,12 +1657,12 @@ mod tests {
             },
             true,
             b"test_lp",
-        );
+        )?;
 
         // Add some test data, ensure enough data to test PK filter
         for i in (0..10000).step_by(10) {
             // Add 1000 PKs: 0, 10, 20, 30, ..., 9990
-            builder.add_pk_int(i, 50000 - i, i % 100 == 0)?;
+            builder.add_pk_int(i, 50000 - i as u64, i % 100 == 0)?;
         }
 
         let tantivy_files = BTreeMap::new();
@@ -1708,19 +1679,19 @@ mod tests {
         let pk_filter = dedicated_file.get_pk_filter()?;
 
         // Test existing PK (should pass filter)
-        let existing_pk_hash = farmhash::fingerprint64(&0u64.to_le_bytes());
+        let existing_pk_hash = farmhash::fingerprint64(&0u64.to_be_bytes());
         assert!(
             pk_filter.contains(&existing_pk_hash),
             "PK 0 should exist in filter"
         );
 
-        let existing_pk_hash = farmhash::fingerprint64(&9990u64.to_le_bytes());
+        let existing_pk_hash = farmhash::fingerprint64(&9990u64.to_be_bytes());
         assert!(
             pk_filter.contains(&existing_pk_hash),
             "PK 9990 should exist in filter"
         );
 
-        let not_existing_pk_hash = farmhash::fingerprint64(&99900u64.to_le_bytes());
+        let not_existing_pk_hash = farmhash::fingerprint64(&99900u64.to_be_bytes());
         assert!(
             !pk_filter.contains(&not_existing_pk_hash),
             "PK 99900 should not exist in filter"
@@ -1736,7 +1707,7 @@ mod tests {
             },
             false,
             b"test_lp_common",
-        );
+        )?;
 
         // Add some common PK test data
         let test_keys: Vec<&[u8]> = vec![
@@ -1806,11 +1777,11 @@ mod tests {
             },
             true, // Integer PK
             b"test_lp_checksum",
-        );
+        )?;
 
         // Add some test data
         for i in 0..1000 {
-            builder.add_pk_int(i, 10000 - i, i % 50 == 0)?;
+            builder.add_pk_int(i, 10000 - i as u64, i % 50 == 0)?;
         }
 
         let tantivy_files = BTreeMap::new();
@@ -1833,10 +1804,10 @@ mod tests {
             let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
 
             // Accessing the corrupted handle block should fail
-            let pk_bytes = 0u64.to_le_bytes();
-            let err =
-                futures::executor::block_on(dedicated_file.has_newer_version(&pk_bytes, 50, 200))
-                    .unwrap_err();
+            let pk_bytes = 0u64.to_be_bytes();
+            let err = dedicated_file
+                .has_newer_version_int(&pk_bytes, 50, 200)
+                .unwrap_err();
 
             assert!(
                 err.to_string()
@@ -1897,7 +1868,7 @@ mod tests {
             },
             true,
             b"test_corruption",
-        );
+        )?;
 
         builder.add_pk_int(1, 100, false)?;
         let tantivy_files = std::collections::BTreeMap::new();
@@ -1910,8 +1881,7 @@ mod tests {
             get_dedicated_file_meta_offset(&buffer),
         );
         let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let res = runtime.block_on(dedicated_file.has_newer_version(b"short", 50, 150));
+        let res = dedicated_file.has_newer_version_int(b"short", 50, 150);
         assert!(res.is_err());
         assert!(
             res.unwrap_err()
@@ -1935,13 +1905,13 @@ mod tests {
             },
             true,
             b"test_mmap_search",
-        );
+        )?;
 
         let mut index_writer = clara_fts::IndexWriterInMemory::new("STANDARD_V1")?;
 
         // Add test documents.
         for (i, doc) in SCORE_SAMPLE_DOCS.iter().enumerate() {
-            builder.add_pk_int(i as u64, 100, false)?;
+            builder.add_pk_int(i as i64, 100, false)?;
             index_writer.add_document(doc)?;
         }
 
@@ -2000,18 +1970,10 @@ mod tests {
 
             println!("🔍 Executing mmap-based search for 'machine learning'...");
 
-            let (results, documents) = dedicated_file.search(&fts_query).await?;
+            let results = dedicated_file.search(&fts_query).await?;
 
             println!("✅ Search completed!");
             println!("   - Found {} results", results.len());
-            println!("   - Retrieved {} documents", documents.len());
-
-            // Validate results.
-            assert_eq!(
-                results.len(),
-                documents.len(),
-                "Results and documents should have same length"
-            );
 
             if !results.is_empty() {
                 let expected_doc = [0, 1, 2, 3, 4, 5, 6, 9];
@@ -2019,16 +1981,12 @@ mod tests {
                 println!("📊 Search Results:");
                 for (i, result) in results.iter().enumerate() {
                     assert!(expected_doc[i] == result.doc_id);
-                    assert!(
-                        String::from_utf8_lossy(&documents[i])
-                            == SCORE_SAMPLE_DOCS[expected_doc[i] as usize]
-                    );
                 }
             }
 
             // Step 4: Test the caching mechanism - the second search should use the cache.
             println!("🔍 Testing cache mechanism with second search...");
-            let (cached_results, _) = dedicated_file.search(&fts_query).await?;
+            let cached_results = dedicated_file.search(&fts_query).await?;
 
             // Verify that the cached results are the same as the first run.
             assert_eq!(
@@ -2065,7 +2023,7 @@ mod tests {
             },
             true, // Integer PK
             b"test_lp",
-        );
+        )?;
 
         // Add enough data to create multiple handle blocks
         // With small block size, this should create several blocks
@@ -2088,9 +2046,9 @@ mod tests {
         // Test PKs that should definitely be in the last block
         // We need to test PKs that are >= last_block_start_pk
         let test_cases = vec![
-            990u64.to_le_bytes(), // First PK in last block
-            995u64.to_le_bytes(), // Second PK in last block (if exists)
-            999u64.to_le_bytes(), // Highest PK we added (should be in last block)
+            990u64.to_be_bytes(), // First PK in last block
+            995u64.to_be_bytes(), // Second PK in last block (if exists)
+            999u64.to_be_bytes(), // Highest PK we added (should be in last block)
         ];
 
         let handle_index = dedicated_file.get_handle_index_block()?;
@@ -2102,13 +2060,11 @@ mod tests {
             assert_eq!(idx, handle_index.handle_block_start_key.len() - 1);
 
             // This call should not panic or cause out-of-bounds errors
-            let result =
-                futures::executor::block_on(dedicated_file.has_newer_version(&pk_bytes, 50, 200));
+            let result = dedicated_file.has_newer_version_int(&pk_bytes, 50, 200);
             assert!(result.is_ok());
             assert!(result.unwrap());
 
-            let result =
-                futures::executor::block_on(dedicated_file.has_newer_version(&pk_bytes, 300, 200));
+            let result = dedicated_file.has_newer_version_int(&pk_bytes, 300, 200);
             assert!(result.is_ok());
             assert!(!result.unwrap());
         }
@@ -2131,7 +2087,7 @@ mod tests {
             },
             false, // Common Handle (string PK)
             b"test_lp",
-        );
+        )?;
 
         // Add enough data to create multiple handle blocks
         // Use string PKs with consistent format for proper lexicographic ordering
@@ -2172,13 +2128,11 @@ mod tests {
             assert_eq!(idx, handle_index.handle_block_start_key.len() - 1);
 
             // This call should not panic or cause out-of-bounds errors
-            let result =
-                futures::executor::block_on(dedicated_file.has_newer_version(&pk_bytes, 50, 200));
+            let result = dedicated_file.has_newer_version_common(&pk_bytes, 50, 200);
             assert!(result.is_ok());
             assert!(result.unwrap());
 
-            let result =
-                futures::executor::block_on(dedicated_file.has_newer_version(&pk_bytes, 300, 200));
+            let result = dedicated_file.has_newer_version_common(&pk_bytes, 300, 200);
             assert!(result.is_ok());
             assert!(!result.unwrap());
         }
