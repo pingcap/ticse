@@ -47,7 +47,7 @@ pub enum Error {
     #[error("other {0}")]
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
     #[error("JSON error {0}")]
-    JsonError(String),
+    JsonError(#[from] serde_json::Error),
 }
 
 impl From<serde_json::Error> for Error {
