@@ -28,7 +28,7 @@ pub struct DedicatedFileBuilderOptions {
 impl Default for DedicatedFileBuilderOptions {
     fn default() -> Self {
         Self {
-            handle_block_size: 16 * 1024 * 1024, // 1 MiB
+            handle_block_size: 16 * 1024 * 1024, // 16 MiB
             checksum_type: ChecksumType::Crc32c,
         }
     }
@@ -44,7 +44,7 @@ struct CurrentHandleBlock {
     current_size: usize,
 
     // Flattened buffers for efficient PK data storage
-    pks_int: Vec<u64>,
+    pks_int: Vec<i64>,
     pk_common_data: Vec<u8>,
     // Contains n_pk + 1 elements. For an empty Handle Block, it always contains one element 0.
     // Each time a new PK is added, its end offset is appended.
@@ -56,9 +56,9 @@ struct CurrentHandleBlock {
     pk_count: u32,
 
     // State for checking order
-    last_pk_int: u64,
-    last_pk_common: Vec<u8>,
-    last_version: u64,
+    last_pk_int: Option<i64>,
+    last_pk_common: Option<Vec<u8>>,
+    last_version: Option<u64>,
 
     // Buffer for serializing the current Handle Block.
     serialized_buf: Vec<u8>,
@@ -75,9 +75,9 @@ impl CurrentHandleBlock {
         self.versions.clear();
         self.delete_marks.clear();
         self.pk_count = 0;
-        self.last_pk_int = 0;
-        self.last_pk_common.clear();
-        self.last_version = 0;
+        self.last_pk_int = None;
+        self.last_pk_common = None;
+        self.last_version = None;
         self.serialized_buf.clear();
     }
 }
@@ -114,9 +114,6 @@ pub struct DedicatedFileBuilder<W: Write> {
     pk_hashes: HashSet<u64>, // For building the final PK filter (deduplicated)
     props: ftspb::DedicatedFilePropertyBlock,
 
-    // For checking PK order
-    last_pk_key: Vec<u8>,
-
     // State of the currently building Handle Block
     this_handle_block: CurrentHandleBlock,
 }
@@ -128,7 +125,12 @@ impl<W: Write> DedicatedFileBuilder<W> {
         options: DedicatedFileBuilderOptions,
         is_int_handle: bool,
         lp_key: &[u8],
-    ) -> Self {
+    ) -> Result<Self> {
+        // Check if LP key is empty as soon as it's provided
+        if lp_key.is_empty() {
+            bail!("Logical partition key cannot be empty");
+        }
+
         let mut footer = DedicatedFileFooter::new();
         footer.checksum_type = options.checksum_type;
 
@@ -136,7 +138,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
         props.set_is_int_handle(is_int_handle);
         props.set_lp_key(lp_key.to_vec());
 
-        Self {
+        Ok(Self {
             writer,
             options,
             is_int_handle,
@@ -145,98 +147,44 @@ impl<W: Write> DedicatedFileBuilder<W> {
             handle_index_block: ftspb::DedicatedFileHandleIndexBlock::new(),
             pk_hashes: HashSet::new(),
             props,
-            last_pk_key: Vec::new(),
             this_handle_block: CurrentHandleBlock::default(),
-        }
+        })
     }
 
     /// Add an integer primary key (int PK).
-    pub fn add_pk_int(&mut self, pk: u64, version: u64, is_delete: bool) -> Result<()> {
+    pub fn add_pk_int(&mut self, pk: i64, version: u64, is_delete: bool) -> Result<()> {
         if !self.is_int_handle {
             bail!("Expected integer PK, but file is configured for common PK.");
         }
-        let pk_bytes = pk.to_le_bytes();
-        self.add_pk_internal(&pk_bytes, Some(pk), version, is_delete)
-    }
 
-    /// Add a common primary key (common PK).
-    pub fn add_pk_common(&mut self, pk: &[u8], version: u64, is_delete: bool) -> Result<()> {
-        if self.is_int_handle {
-            bail!("Expected common PK, but file is configured for integer PK.");
-        }
-        if pk.is_empty() {
-            bail!("Common PK cannot be empty.");
-        }
-        self.add_pk_internal(pk, None, version, is_delete)
-    }
+        let pk_bytes = pk.to_be_bytes();
 
-    /// Internal implementation for adding primary keys.
-    fn add_pk_internal(
-        &mut self,
-        pk_bytes: &[u8],
-        pk_int: Option<u64>,
-        version: u64,
-        is_delete: bool,
-    ) -> Result<()> {
-        if !self.last_pk_key.is_empty() {
-            // For integer PK, use numeric comparison; for common PK, use byte order
-            // comparison
-            let pk_order_violation = if let Some(current_pk_int) = pk_int {
-                // Integer PK: compare numeric values
-                if self.is_int_handle {
-                    let last_pk_int = u64::from_le_bytes([
-                        self.last_pk_key[0],
-                        self.last_pk_key[1],
-                        self.last_pk_key[2],
-                        self.last_pk_key[3],
-                        self.last_pk_key[4],
-                        self.last_pk_key[5],
-                        self.last_pk_key[6],
-                        self.last_pk_key[7],
-                    ]);
-                    current_pk_int < last_pk_int
-                } else {
-                    false // Should not happen
-                }
-            } else {
-                // Common PK: compare byte order
-                pk_bytes < self.last_pk_key.as_slice()
-            };
+        // Check ordering constraints
+        if self.this_handle_block.last_pk_int.is_some() && self.this_handle_block.last_version.is_some(){
+            let last_pk_int = self.this_handle_block.last_pk_int.unwrap();
 
-            if pk_order_violation {
+            if pk < last_pk_int {
                 bail!(
                     "PKs must be added in ascending order. Previous: {}, Current: {}",
-                    hex(&self.last_pk_key),
-                    hex(pk_bytes)
+                    last_pk_int, pk
                 );
             }
 
-            if pk_bytes == self.last_pk_key.as_slice()
-                && version >= self.this_handle_block.last_version
-            {
+            if pk == last_pk_int && version >= self.this_handle_block.last_version.unwrap() {
                 bail!("Versions for the same PK must be added in descending order.");
             }
         }
 
         // If this is the first PK in the block, record it as start_key
         if self.this_handle_block.pk_count == 0 {
-            self.this_handle_block.start_key.extend_from_slice(pk_bytes);
-            self.this_handle_block.pk_common_offsets.push(0); // First offset is always 0
+            self.this_handle_block.start_key.extend_from_slice(&pk_bytes);
         }
 
         let block = &mut self.this_handle_block;
 
-        // Update Handle Block internal state
-        if let Some(pk_val) = pk_int {
-            block.pks_int.push(pk_val);
-            block.current_size += 8;
-        } else {
-            block.pk_common_data.extend_from_slice(pk_bytes);
-            block
-                .pk_common_offsets
-                .push(u64::try_from(block.pk_common_data.len())?);
-            block.current_size += pk_bytes.len();
-        }
+        // Update Handle Block internal state for integer PK
+        block.pks_int.push(pk);
+        block.current_size += 8;
         block.versions.push(version);
         block.delete_marks.push(is_delete as u8);
         block.current_size += 8 + 1; // version + delete_mark
@@ -247,16 +195,74 @@ impl<W: Write> DedicatedFileBuilder<W> {
             .ok_or_else(|| anyhow!("Too many PKs in a single Handle Block"))?;
 
         // Update state for order checking
-        block.last_pk_int = pk_int.unwrap_or_default();
-        block.last_pk_common.clear();
-        block.last_pk_common.extend_from_slice(pk_bytes);
-        block.last_version = version;
-
-        self.last_pk_key.clear();
-        self.last_pk_key.extend_from_slice(pk_bytes);
+        block.last_pk_int = Some(pk);
+        block.last_version = Some(version);
 
         // Collect hashes for file-level PK filter (automatically deduplicated)
-        self.pk_hashes.insert(farmhash::fingerprint64(pk_bytes));
+        self.pk_hashes.insert(farmhash::fingerprint64(&pk_bytes));
+
+        // If the block becomes large enough, flush it
+        if block.current_size >= self.options.handle_block_size {
+            self.finish_handle_block()?;
+        }
+
+        Ok(())
+    }
+
+    /// Add a common primary key (common PK).
+    pub fn add_pk_common(&mut self, pk: &[u8], version: u64, is_delete: bool) -> Result<()> {
+        if self.is_int_handle {
+            bail!("Expected common PK, but file is configured for integer PK.");
+        }
+        if pk.is_empty() {
+            bail!("Common PK cannot be empty.");
+        }
+
+        // Check ordering constraints
+        if self.this_handle_block.last_pk_common.is_some() && self.this_handle_block.last_version.is_some() {
+            let last_pk_common = self.this_handle_block.last_pk_common.as_ref().unwrap().as_slice();
+            if pk < last_pk_common {
+                bail!(
+                    "PKs must be added in ascending order. Previous: {}, Current: {}",
+                    hex(&last_pk_common),
+                    hex(pk)
+                );
+            }
+
+            if pk == last_pk_common && version >= self.this_handle_block.last_version.unwrap() {
+                bail!("Versions for the same PK must be added in descending order.");
+            }
+        }
+
+        // If this is the first PK in the block, record it as start_key
+        if self.this_handle_block.pk_count == 0 {
+            self.this_handle_block.start_key.extend_from_slice(pk);
+            self.this_handle_block.pk_common_offsets.push(0); // First offset is always 0
+        }
+
+        let block = &mut self.this_handle_block;
+
+        // Update Handle Block internal state for common PK
+        block.pk_common_data.extend_from_slice(pk);
+        block
+            .pk_common_offsets
+            .push(u64::try_from(block.pk_common_data.len())?);
+        block.current_size += pk.len() + block.pk_common_offsets.len() * 8;
+        block.versions.push(version);
+        block.delete_marks.push(is_delete as u8);
+        block.current_size += 8 + 1; // version + delete_mark
+
+        block.pk_count = block
+            .pk_count
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("Too many PKs in a single Handle Block"))?;
+
+        // Update state for order checking
+        block.last_pk_common = Some(pk.to_vec());
+        block.last_version = Some(version);
+
+        // Collect hashes for file-level PK filter (automatically deduplicated)
+        self.pk_hashes.insert(farmhash::fingerprint64(pk));
 
         // If the block becomes large enough, flush it
         if block.current_size >= self.options.handle_block_size {
@@ -348,11 +354,6 @@ impl<W: Write> DedicatedFileBuilder<W> {
         // Check if there's at least one PK
         if self.pk_hashes.is_empty() {
             bail!("At least one primary key is required to build DedicatedFile");
-        }
-
-        // Check if LP key is empty
-        if self.props.get_lp_key().is_empty() {
-            bail!("Logical partition key cannot be empty");
         }
 
         // Flush the last Handle Block (if it has data)
@@ -487,7 +488,7 @@ mod tests {
             handle_block_size: 1024 * 1024, // 1 MiB
             checksum_type: ChecksumType::Crc32,
         };
-        DedicatedFileBuilder::new(writer, options, is_int_handle, lp_key.as_bytes())
+        DedicatedFileBuilder::new(writer, options, is_int_handle, lp_key.as_bytes()).unwrap()
     }
 
     /// Finish building and return result size
@@ -620,17 +621,11 @@ mod tests {
             handle_block_size: 1024 * 1024,
             checksum_type: ChecksumType::Crc32,
         };
-        let mut builder = DedicatedFileBuilder::new(writer, options, true, lp_key);
-        builder.add_pk_int(100, 10, false).unwrap();
-
-        // Empty LP key should be detected during build
-        let result = finish_builder(builder);
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("Logical partition key cannot be empty")
-        );
+        let res = DedicatedFileBuilder::new(writer, options, true, lp_key);
+        assert!(res.is_err());
+        
+        if let Err(err) = res {
+            assert!(err.to_string().contains("Logical partition key cannot be empty"));
+        }
     }
 }
