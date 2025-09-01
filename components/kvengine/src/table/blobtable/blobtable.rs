@@ -87,12 +87,10 @@ impl BlobTable {
     pub fn from_bytes(bytes: Bytes) -> Result<Self> {
         let mut footer = BlobFooter::default();
         let size = bytes.len();
-        info!("size: {}", size);
         if size < BLOB_TABLE_FOOTER_SIZE {
             return Err(Error::InvalidFileSize);
         }
         let footer_data = &bytes[size - BLOB_TABLE_FOOTER_SIZE..size];
-        info!("footer_data len: {}", footer_data.len());
         footer.unmarshal(footer_data);
         let offsets_data = &bytes
             [footer.indexes_offset as usize..footer.indexes_offset as usize + footer.indexes_len()];

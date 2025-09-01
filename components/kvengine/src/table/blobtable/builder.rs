@@ -63,22 +63,12 @@ pub struct BlobFooter {
     pub checksum_type: u8,
 }
 
-pub const BLOB_TABLE_FOOTER_SIZE: usize = BlobFooter::ACTUAL_SIZE;
+pub const BLOB_TABLE_FOOTER_SIZE: usize = mem::size_of::<BlobFooter>();
 pub const BLOB_ENTRY_META_SIZE: usize = mem::size_of::<Checksum>() + mem::size_of::<ValueLength>();
 pub const BLOB_ENTRY_LENGTH_OFFSET: usize = mem::size_of::<Checksum>();
 pub const BLOB_ENTRY_VALUE_OFFSET: usize = BLOB_ENTRY_META_SIZE;
 
 impl BlobFooter {
-    // NOTE: use mem::size_of::<BlobFooter>() has padding, so we use ACTUAL_SIZE.
-    pub const ACTUAL_SIZE: usize = mem::size_of::<u32>() +  // total_blob_size  
-        mem::size_of::<u32>() +  // indexes_offset
-        mem::size_of::<u32>() +  // properties_offset
-        mem::size_of::<u32>() +  // min_blob_size
-        mem::size_of::<u32>() +  // magic
-        mem::size_of::<u16>() +  // blob_format_version
-        mem::size_of::<u8>() +   // compression_type
-        mem::size_of::<u8>(); // checksum_type
-
     pub fn properties_len(&self, table_size: usize) -> usize {
         table_size - BLOB_TABLE_FOOTER_SIZE - self.properties_offset as usize
     }
@@ -88,25 +78,25 @@ impl BlobFooter {
     }
 
     pub fn unmarshal(&mut self, mut data: &[u8]) {
+        self.total_blob_size = data.get_u32_le();
         self.indexes_offset = data.get_u32_le();
         self.properties_offset = data.get_u32_le();
-        self.total_blob_size = data.get_u32_le();
-        self.compression_type = data.get_u8();
-        self.checksum_type = data.get_u8();
-        self.blob_format_version = data.get_u16_le();
         self.min_blob_size = data.get_u32_le();
         self.magic = data.get_u32_le();
+        self.blob_format_version = data.get_u16_le();
+        self.compression_type = data.get_u8();
+        self.checksum_type = data.get_u8();
     }
 
     pub fn marshal(&self, buf: &mut BytesMut) {
+        buf.put_u32_le(self.total_blob_size);
         buf.put_u32_le(self.indexes_offset);
         buf.put_u32_le(self.properties_offset);
-        buf.put_u32_le(self.total_blob_size);
-        buf.put_u8(self.compression_type);
-        buf.put_u8(self.checksum_type);
-        buf.put_u16_le(self.blob_format_version);
         buf.put_u32_le(self.min_blob_size);
         buf.put_u32_le(self.magic);
+        buf.put_u16_le(self.blob_format_version);
+        buf.put_u8(self.compression_type);
+        buf.put_u8(self.checksum_type);
     }
 
     pub fn is_match(&self) -> bool {
