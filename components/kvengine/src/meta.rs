@@ -1229,11 +1229,16 @@ impl ShardMeta {
             .get_all_chunk_ids()
     }
 
-    pub(crate) fn get_blob_files(&self) -> Vec<(u64, Vec<u8>, Vec<u8>)> {
+    pub(crate) fn get_blob_files(&self) -> Vec<(u64, Vec<u8>, Vec<u8>, u32)> {
         let mut blob_files = vec![];
         for (id, file) in &self.files {
             if file.file_type == FileType::Blob {
-                blob_files.push((*id, file.smallest.to_vec(), file.biggest.to_vec()));
+                blob_files.push((
+                    *id,
+                    file.smallest.to_vec(),
+                    file.biggest.to_vec(),
+                    file.table_meta_off,
+                ));
             }
         }
         blob_files
