@@ -27,6 +27,9 @@ use crate::{test_tidb::*, *};
 
 const KEYSPACE_ID: u32 = 1;
 const SYNC_DIFF_COMPARE_INTERVAL: Duration = Duration::from_secs(1);
+// The minimum value TiCDC `sync_point_interval` is `30s`, so use `90s` for wait
+// sync timeout. TODO: shorten the `sync_point_interval` for test purpose.
+const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[test]
 fn test_random_replication() {
@@ -201,7 +204,7 @@ fn test_random_replication() {
         password: "".into(),
     };
     let tables = vec!["test.*".into()];
-    let sync_diff_worker = SyncDiffWorker::new(
+    let sync_differ = SyncDiffer::new(
         rep_dir.join("sync_diff"),
         upstream,
         downstream,
@@ -242,6 +245,8 @@ fn test_random_replication() {
 
     // Resume the changefeed.
     info!("resume changefeed");
+    let resume_ts = client.get_ts().into_inner();
+    runtime.block_on(sync_differ.skip_until(resume_ts));
     let resume_task_url =
         format!("{worker_base_url}/api/v2/changefeeds/{changefeed_id}/resume?keyspace_id=1");
     must_wait_result(
@@ -308,6 +313,8 @@ fn test_random_replication() {
     info!("restart replication worker");
     worker = CloudWorker::new(worker_conf.clone(), None, 2, pd_client.clone());
     worker.start();
+
+    info!("delete workload");
     for i in 4..=8 {
         let sql = format!("delete from `{table_name}` where id = {i}");
         block_on(sqlx::query(&sql).execute(&pool)).unwrap();
@@ -317,15 +324,19 @@ fn test_random_replication() {
 
     // Verify.
     let verify_ts = client.get_ts().into_inner();
-    TryWaiter::timeout(90).interval(1).must_wait(
-        || {
-            let summary = runtime.block_on(sync_diff_worker.compare());
-            info!("compare result: {:?}", summary; "verify_ts" => verify_ts);
-            assert!(summary.success);
-            summary.upstream_snapshot.unwrap_or_default() >= verify_ts
-        },
-        || "wait for sync timeout".into(),
-    );
+    TryWaiter::timeout_dur(WAIT_SYNC_TIMEOUT)
+        .interval(1)
+        .must_wait(
+            || {
+                let Some(summary) = runtime.block_on(sync_differ.compare()) else {
+                    return false;
+                };
+                info!("compare result: {:?}", summary; "verify_ts" => verify_ts);
+                assert!(summary.success);
+                summary.upstream_snapshot.unwrap_or_default() >= verify_ts
+            },
+            || "wait for sync timeout".into(),
+        );
     let query2 = format!("select id, col_i from {table_name}");
     let result = block_on(sqlx::query(&query2).fetch_all(&pool_downstream)).unwrap();
     for row in result.iter() {
@@ -364,7 +375,7 @@ fn test_random_replication() {
     let keyspaces: KeyspacesResp = serde_json::from_slice(res.as_bytes()).unwrap();
     assert!(keyspaces.keyspace_ids.is_empty());
 
-    runtime.block_on(sync_diff_worker.stop());
+    runtime.block_on(sync_differ.stop());
     worker.shutdown();
     local_provider.destroy().unwrap();
     tc.tidb.stop_all();
@@ -420,15 +431,27 @@ fn encode_pd_table_key(table_id: i64, handle: i64) -> Vec<u8> {
 }
 
 enum SyncDiffTask {
-    Compare(Box<dyn FnOnce(CompareSummary) + Send>),
+    Compare(Box<dyn FnOnce(Option<CompareSummary>) + Send>),
     Stop(Box<dyn FnOnce(()) + Send>),
+
+    /// To skip the assertion of compare result UNTIL the
+    /// `CompareSummary.upstream_snapshot` >= `SkipUntil.snapshot`.
+    ///
+    /// When changefeed is paused & resumed, TiCDC will sync from the latest
+    /// checkpoint. In this case, changes will be replayed from the checkpoint
+    /// to last actual sync point, and the upstream & downstream will not be
+    /// identical during this process.
+    SkipUntil {
+        snapshot: u64,
+        cb: Box<dyn FnOnce(()) + Send>,
+    },
 }
 
-struct SyncDiffWorker {
+struct SyncDiffer {
     task_tx: tikv_util::mpsc::Sender<SyncDiffTask>,
 }
 
-impl SyncDiffWorker {
+impl SyncDiffer {
     fn new(
         work_dir: PathBuf,
         upstream: ConnParams,
@@ -450,30 +473,20 @@ impl SyncDiffWorker {
                 use_snapshot,
                 skip_non_existing_table,
             );
-            loop {
-                if let Ok(task) = task_rx.recv_timeout(compare_interval) {
-                    match task {
-                        SyncDiffTask::Compare(cb) => {
-                            let summary = sync_diff_inspector.compare().unwrap();
-                            cb(summary);
-                        }
-                        SyncDiffTask::Stop(cb) => {
-                            cb(());
-                            return;
-                        }
-                    }
-                } else {
-                    let summary = sync_diff_inspector.compare().unwrap();
-                    info!("sync_diff_inspector compare"; "summary" => ?summary);
-                    assert!(summary.success);
-                }
-            }
+
+            let mut runner = SyncDiffRunner {
+                sync_diff_inspector,
+                task_rx,
+                compare_interval,
+                skip_until_snapshot: None,
+            };
+            runner.run();
         });
 
         Self { task_tx }
     }
 
-    async fn compare(&self) -> CompareSummary {
+    async fn compare(&self) -> Option<CompareSummary> {
         let (cb, fut) = tikv_util::future::paired_future_callback();
         self.task_tx
             .send(SyncDiffTask::Compare(Box::new(cb)))
@@ -485,5 +498,68 @@ impl SyncDiffWorker {
         let (cb, fut) = tikv_util::future::paired_future_callback();
         self.task_tx.send(SyncDiffTask::Stop(Box::new(cb))).unwrap();
         fut.await.unwrap();
+    }
+
+    async fn skip_until(&self, snapshot: u64) {
+        let (cb, fut) = tikv_util::future::paired_future_callback();
+        self.task_tx
+            .send(SyncDiffTask::SkipUntil {
+                snapshot,
+                cb: Box::new(cb),
+            })
+            .unwrap();
+        fut.await.unwrap();
+    }
+}
+
+struct SyncDiffRunner {
+    sync_diff_inspector: SyncDiffInspector,
+    task_rx: tikv_util::mpsc::Receiver<SyncDiffTask>,
+    compare_interval: Duration,
+    skip_until_snapshot: Option<u64>,
+}
+
+impl SyncDiffRunner {
+    fn run(&mut self) {
+        loop {
+            if let Ok(task) = self.task_rx.recv_timeout(self.compare_interval) {
+                match task {
+                    SyncDiffTask::Compare(cb) => {
+                        let summary = self.compare();
+                        cb(summary);
+                    }
+                    SyncDiffTask::Stop(cb) => {
+                        cb(());
+                        return;
+                    }
+                    SyncDiffTask::SkipUntil { snapshot, cb } => {
+                        info!("sync_diff_inspector: pause until {}", snapshot);
+                        self.skip_until_snapshot = Some(snapshot);
+                        cb(());
+                    }
+                }
+            } else {
+                if let Some(summary) = self.compare() {
+                    info!("sync_diff_inspector compare"; "summary" => ?summary);
+                    assert!(summary.success);
+                }
+            }
+        }
+    }
+
+    /// Return `None` when the snapshot of compare result is skipped.
+    fn compare(&mut self) -> Option<CompareSummary> {
+        let summary = self.sync_diff_inspector.compare().unwrap();
+        if let (Some(skip_until), Some(upstream_snapshot)) =
+            (self.skip_until_snapshot, summary.upstream_snapshot)
+        {
+            if upstream_snapshot <= skip_until {
+                info!("sync_diff_inspector compare skipped"; "summary" => ?summary, "skip_until" => skip_until);
+                return None;
+            } else {
+                self.skip_until_snapshot = None;
+            }
+        }
+        Some(summary)
     }
 }
