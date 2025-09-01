@@ -50,7 +50,7 @@ use serde_derive::{Deserialize, Serialize};
 use tikv::config::TikvConfig;
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
-    error, info, mpsc, warn,
+    debug, error, info, mpsc, trace, warn,
 };
 
 use crate::{
@@ -134,7 +134,7 @@ impl RegionProgress {
                     if existing_op.counter() >= QUORUM_SIZE && existing_op.index > self.commit_index
                     {
                         self.commit_index = existing_op.index;
-                        info!("upsert_entry: advance commit index: {}", self.commit_index; "region" => self.region_id);
+                        debug!("upsert_entry: advance commit index: {}", self.commit_index; "region" => self.region_id);
                     }
                     return;
                 }
@@ -447,7 +447,7 @@ impl MergedEngine {
                         );
                     }
                     for entry in entry_buf.iter() {
-                        info!(
+                        debug!(
                             "{} recover from backup: insert log index {}",
                             tag, entry.index
                         );
@@ -476,16 +476,8 @@ impl MergedEngine {
                 // merge states
                 let mut batch = rfengine::WriteBatch::new();
                 origin.iterate_peer_states(peer_id, false, |k, v| {
-                    let mut meta = kvenginepb::ChangeSet::default();
-                    let mut meta_diff = kvenginepb::ChangeSets::default();
-                    if k == rfengine::KV_ENGINE_META_KEY {
-                        let _ = meta.merge_from_bytes(v);
-                    } else if k == rfengine::KV_ENGINE_META_DIFF_KEY {
-                        let _ = meta_diff.merge_from_bytes(v);
-                    }
-                    info!("{} recover_from_backup", tag;
+                    trace!("{} recover_from_backup", tag;
                         "k" => LogValue::key(k), "v" => LogValue::value(v),
-                        "meta" => ?meta, "meta_diff" => ?meta_diff,
                         "peer_id" => peer_id,
                     );
 
@@ -752,7 +744,7 @@ impl MergedEngine {
                     }
                 };
                 if progress.truncated_index == TRUNCATE_ALL_INDEX {
-                    info!("{} update_wal: truncate all", tag);
+                    debug!("{} update_wal: truncate all", tag);
                     continue;
                 }
                 if let Some(truncated_idx) = origin_wb.get_truncated_idx(peer_id) {
@@ -765,7 +757,7 @@ impl MergedEngine {
                 if let Some(raft_state) = load_last_raft_state_from_wb(&origin_wb, peer_id) {
                     if raft_state.get_commit() > progress.commit_index {
                         progress.commit_index = raft_state.get_commit();
-                        info!(
+                        debug!(
                             "{} update_wal: advance commit index {}",
                             tag, progress.commit_index
                         );
@@ -773,7 +765,7 @@ impl MergedEngine {
                 }
                 origin_wb.read_peer_logs(peer_id, |logs| {
                     for log_op in logs {
-                        info!("{} update_wal: insert log index {}", tag, log_op.index);
+                        debug!("{} update_wal: insert log index {}", tag, log_op.index);
                         progress.upsert_entry(log_op.index, log_op.term, || log_op.clone().into());
                     }
                 });
@@ -1054,7 +1046,7 @@ impl MergedEngine {
             let commit_index = progress.commit_index;
             progress.synced_index = commit_index;
             // We need to keep the uncommitted index for the next round.
-            info!(
+            debug!(
                 "{} update_progress_and_truncate: truncate <= {}",
                 tag, commit_index
             );

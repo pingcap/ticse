@@ -26,7 +26,7 @@ use protobuf::Message;
 use raft_proto::{eraftpb, eraftpb::Entry};
 use rfenginepb::{ClusterBackupMeta, KeySpaceBackupMeta, StoreBackupMeta, StoreRaftLogBackupMeta};
 use tikv_util::{
-    error,
+    debug, error,
     errors::Context as _,
     info,
     mpsc::{SendError, Sender},
@@ -364,7 +364,7 @@ impl RfEngineCore {
                 epoch_id: epoch_id - 1,
             });
         }
-        info!("{} rf.persist", self.get_engine_id(); "epoch_id" => epoch_id, "file_off" => writer.get_file_off());
+        debug!("{} rf.persist", self.get_engine_id(); "epoch_id" => epoch_id, "file_off" => writer.get_file_off());
         if self.is_async_wal_enabled() {
             self.try_send_task(ServiceTask::Write { wb });
         }

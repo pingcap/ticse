@@ -16,17 +16,14 @@ use test_cloud_server::{
     tidb::ConnParams, TryWaiter,
 };
 use tidb_query_datatype::codec::table::encode_row_key;
-use tikv_util::{
-    codec::bytes::encode_bytes,
-    config::{ReadableDuration, ReadableSize},
-    info,
-    time::Instant,
-};
+use tikv_util::{codec::bytes::encode_bytes, config::ReadableDuration, info, time::Instant};
 
 use crate::{test_tidb::*, *};
 
+const TEST_DURATION: Duration = Duration::from_secs(120);
+
 const KEYSPACE_ID: u32 = 1;
-const SYNC_DIFF_COMPARE_INTERVAL: Duration = Duration::from_secs(1);
+const SYNC_DIFF_COMPARE_INTERVAL: Duration = Duration::from_secs(3);
 // The minimum value TiCDC `sync_point_interval` is `30s`, so use `90s` for wait
 // sync timeout. TODO: shorten the `sync_point_interval` for test purpose.
 const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(90);
@@ -61,7 +58,6 @@ fn test_random_replication() {
 
     let tikv_worker_addr = cluster.tikv_worker_endpoints().pop().unwrap();
     start_components(&tc, tikv_worker_addr, &switches, &dfs_conf, &runtime);
-    prepare_workloads(&tc, &keyspace_manager, &switches, &runtime);
 
     let backup_config = backup::BackupConfig {
         dfs: dfs_conf.clone(),
@@ -80,9 +76,14 @@ fn test_random_replication() {
     )
     .expect("backup::backup_cluster");
 
-    let pool = runtime.block_on(connect_tidb(&tc, &keyspace_manager, KEYSPACE_ID));
+    // Prepare workloads.
+    info!("prepare workloads");
+    prepare_workloads(&tc, &keyspace_manager, &switches, &runtime);
+    let tables = block_on(collect_tables(&tc, &keyspace_manager, &switches));
+    let db_names = collect_db_names(&switches);
 
     info!("create table");
+    let pool = runtime.block_on(connect_tidb(&tc, &keyspace_manager, KEYSPACE_ID));
     let table_name = "rep_table";
     let create_table = format!(
         "create table `test`.`{table_name}` (id int primary key, col_i int, col_s varchar(1024))"
@@ -100,7 +101,6 @@ fn test_random_replication() {
     info!("table id of `{}`: {}", table_name, table_id);
     let val_fn = generate_random_string("rep".to_string());
 
-    // Prepare workload.
     info!("prepare table");
     for i in 1..=5 {
         let val = String::from_utf8(val_fn(1000)).unwrap();
@@ -108,6 +108,8 @@ fn test_random_replication() {
         block_on(sqlx::query(&sql).execute(&pool)).unwrap();
     }
 
+    // Start replication worker.
+    info!("start replication worker");
     let rep_dir = tempfile::Builder::new().prefix("rep_").tempdir().unwrap();
     let rep_dir = rep_dir.path();
 
@@ -123,7 +125,7 @@ fn test_random_replication() {
     rep_config.grpc_addr = "127.0.0.1:5999".to_string();
     rep_config.advertise_addr = "127.0.0.1:5999".to_string();
     rep_config.report_region_interval = ReadableDuration::secs(3);
-    rep_config.merged_engine.mem_table_size = ReadableSize::kb(16);
+    rep_config.merged_engine.mem_table_size = cluster.get_mem_table_size();
 
     let pd_client = cluster.get_pure_pd_client();
     let mut worker = CloudWorker::new(worker_conf.clone(), None, 2, pd_client.clone());
@@ -203,18 +205,30 @@ fn test_random_replication() {
         user: "root".into(),
         password: "".into(),
     };
-    let tables = vec!["test.*".into()];
+    let mut check_tables = vec!["test.*".into()];
+    check_tables.extend(db_names.iter().map(|db| format!("{db}.*")));
+    info!("check tables: {:?}", check_tables);
     let sync_differ = SyncDiffer::new(
         rep_dir.join("sync_diff"),
         upstream,
         downstream,
-        tables,
+        check_tables,
         SYNC_DIFF_COMPARE_INTERVAL,
     );
 
     // Start workload.
-    info!("start workload");
+    info!("start workloads");
     let start_time = Instant::now();
+    let running = Running::new_start();
+    let async_handles = start_workloads(
+        &tc,
+        pd_client.clone(),
+        &keyspace_manager,
+        &switches,
+        &runtime,
+        &tables,
+        running.clone(),
+    );
 
     for i in 6..=10 {
         let val = String::from_utf8(val_fn(1000)).unwrap();
@@ -263,19 +277,12 @@ fn test_random_replication() {
         || "wait for resume changefeed".into(),
     );
 
-    let pd_client = cluster.get_pure_pd_client();
+    let pd_client = cluster.get_pd_client_ext();
+    let pd_ctl = Arc::new(cluster.get_pd_control().unwrap());
     let row_key_5 = encode_pd_table_key(table_id, 5);
     let origin_region_id = pd_client.get_region(&row_key_5).unwrap().id;
-    block_on(pd_client.split_regions(vec![row_key_5.clone()])).unwrap();
-    let pd_ctl = cluster.get_pd_control().unwrap();
-    must_wait(
-        || {
-            let region_count = block_on(pd_ctl.get_regions_number()).unwrap();
-            region_count == 5
-        },
-        10,
-        || "wait for region split".into(),
-    );
+    block_on(pd_client.split_regions_with_retry(vec![row_key_5.clone()], Duration::from_secs(30)))
+        .unwrap();
     let row_key_1 = encode_pd_table_key(table_id, 1);
     let new_region_id = pd_client.get_region(&row_key_1).unwrap().id;
     for i in 1..=10 {
@@ -290,11 +297,14 @@ fn test_random_replication() {
     block_on(pd_ctl.merge_regions(origin_region_id, new_region_id)).unwrap();
     must_wait(
         || {
-            let region_count = block_on(pd_ctl.get_regions_number()).unwrap();
-            info!("region count {} after merge", region_count);
-            region_count == 4
+            let merged_region = pd_client.get_region(&row_key_5).unwrap();
+            let ok = merged_region.start_key < row_key_5;
+            if !ok {
+                info!("merged region: {:?}", merged_region);
+            }
+            ok
         },
-        10,
+        30,
         || "wait for region merge".into(),
     );
 
@@ -321,6 +331,22 @@ fn test_random_replication() {
         thread::sleep(Duration::from_millis(500));
     }
     thread::sleep(Duration::from_secs(5));
+
+    if !async_handles.is_empty() {
+        while start_time.saturating_elapsed() < TEST_DURATION {
+            // Restart nodes.
+            random_node_restart(&mut cluster, |_, _| {}, false);
+        }
+
+        // Finish workloads.
+        runtime.block_on(async {
+            info!("test finished, stopping all workers");
+            running.stop();
+            for handle in async_handles {
+                handle.await.unwrap();
+            }
+        });
+    }
 
     // Verify.
     let verify_ts = client.get_ts().into_inner();
@@ -375,21 +401,34 @@ fn test_random_replication() {
     let keyspaces: KeyspacesResp = serde_json::from_slice(res.as_bytes()).unwrap();
     assert!(keyspaces.keyspace_ids.is_empty());
 
-    runtime.block_on(sync_differ.stop());
-    worker.shutdown();
-    local_provider.destroy().unwrap();
-    tc.tidb.stop_all();
+    runtime.block_on(async {
+        sync_differ.stop().await;
+
+        info!("stop components");
+        worker.shutdown();
+        local_provider.destroy().unwrap();
+        check_and_stop_components(&tc).await;
+        stop_schedulers(pd_ctl).await;
+
+        info!("verify cluster");
+        verify_cluster(&mut cluster, &switches, &tables).await;
+    });
+
     cluster.stop();
+    let region_number = pd_client.get_regions_number();
     tc.pd.stop_all();
 
     // Statistics.
+    let stats = WorkloadStats::collect();
     let stdout = std::io::stdout();
     writeln!(
         stdout.lock(),
-        "{} TEST SUCCEED: elapsed {:?},{:?}",
+        "{} TEST SUCCEED: elapsed {:?},{:?}, region_number {}, {:?}",
         test_id(),
         prepare_time.saturating_elapsed(),
         start_time.saturating_elapsed(),
+        region_number,
+        stats,
     )
     .unwrap();
     stdout.lock().flush().unwrap();

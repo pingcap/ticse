@@ -667,7 +667,9 @@ impl ApplyWorker {
         receiver: Receiver<Option<ApplyBatch>>,
     ) -> Self {
         let mut ctx = ApplyContext::new(engine, Some(router));
-        ctx.set_apply_observer(Box::new(ApplyLogger {}));
+        if tikv_util::log::is_debug_enabled() {
+            ctx.set_apply_observer(Box::new(ApplyLogger {}));
+        }
         Self { ctx, receiver }
     }
 
@@ -1054,7 +1056,7 @@ impl ApplyObserver for ApplyLogger {
         write_cf.iterate(|entry, buf| {
             let entry_key = entry.key(buf);
             let user_meta = UserMeta::from_slice(entry.user_meta(buf));
-            info!("add_row";
+            debug!("add_row";
                 "key" => LogValue::key(entry_key),
                 "version" => entry.version,
                 "start_ts" => user_meta.start_ts,
@@ -1068,7 +1070,7 @@ impl ApplyObserver for ApplyLogger {
             let entry_key = entry.key(buf);
 
             if entry.value(buf).is_empty() {
-                info!("add_lock (untrack)";
+                debug!("add_lock (untrack)";
                     "key" => LogValue::key(entry_key),
                     "version" => entry.version,
                     "region" => region_id,
@@ -1078,7 +1080,7 @@ impl ApplyObserver for ApplyLogger {
             }
 
             let lock = Lock::parse(entry.value(buf)).unwrap();
-            info!("add_lock";
+            debug!("add_lock";
                 "key" => LogValue::key(entry_key),
                 "version" => entry.version,
                 "lock.ts" => lock.ts,
@@ -1101,7 +1103,7 @@ impl ApplyObserver for ApplyLogger {
             || admin.has_commit_merge()
             || admin.has_rollback_merge()
         {
-            info!(
+            debug!(
                 "{}:{} on apply admin {:?}",
                 region_id, region_version, admin
             );

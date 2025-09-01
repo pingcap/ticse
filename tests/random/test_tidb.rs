@@ -176,6 +176,7 @@ fn test_random_with_tidb() {
         &tables,
         running.clone(),
     );
+    assert!(!async_handles.is_empty(), "no workload to run");
 
     // Main loop.
     let start_time = Instant::now();
@@ -665,6 +666,22 @@ pub(crate) async fn collect_tables(
     tables.into_iter().map(|t| Arc::new(t)).collect()
 }
 
+pub(crate) fn collect_db_names(switches: &Switches) -> Vec<String> {
+    let mut db_names = vec![];
+    if switches.tpc_switch_on {
+        for tpc_idx in 0..TPCC_WORKLOAD_CONCURRENCY {
+            db_names.push(db_name_by_tpc_idx(tpc_idx));
+        }
+    }
+    if switches.jepsen_switch_on {
+        db_names.push(BANK_DB_NAME.into());
+    }
+    if switches.unique_workload_switch_on {
+        db_names.push(UNIQUE_DB_NAME.into());
+    }
+    db_names
+}
+
 pub(crate) fn start_workloads(
     tc: &TidbCluster,
     pd_client: Arc<dyn PdClient>,
@@ -729,7 +746,6 @@ pub(crate) fn start_workloads(
         )));
     }
 
-    assert!(!async_handles.is_empty(), "no workload to run");
     if switches.restart_tso_svc {
         async_handles.push(spawn_restart_tso_svc(
             tc.clone(),

@@ -10,7 +10,7 @@ use kvproto::{cdcpb, cdcpb::Event, raft_cmdpb::AdminRequest};
 use log_wrappers::Value as LogValue;
 use rfstore::store::ApplyObserver;
 use tidb_query_datatype::codec::table::{INDEX_PREFIX_SEP, PREFIX_LEN, TABLE_PREFIX};
-use tikv_util::{error, info};
+use tikv_util::{debug, error, info};
 use txn_types::{Lock, LockType};
 
 use crate::CdcMsg;
@@ -168,7 +168,7 @@ impl EventBuilder {
         event_row.set_type(cdcpb::EventLogType::Committed);
         self.rows.mut_entries().push(event_row);
 
-        info!("{} add_row", self.snap_access.get_tag();
+        debug!("{} add_row", self.snap_access.get_tag();
             "key" => LogValue::key(entry_key),
             "version" => entry.version,
             "start_ts" => user_meta.start_ts,
@@ -186,7 +186,7 @@ impl EventBuilder {
         if entry.value(buf).is_empty() {
             self.tracked_locks.push((entry_key.to_vec(), 0));
 
-            info!("{} add_lock (untrack)", self.snap_access.get_tag();
+            debug!("{} add_lock (untrack)", self.snap_access.get_tag();
                 "key" => LogValue::key(entry_key),
                 "version" => entry.version,
                 "log_index" => self.index,
@@ -196,7 +196,7 @@ impl EventBuilder {
         let lock = Lock::parse(entry.value(buf)).unwrap();
         self.tracked_locks
             .push((entry.key(buf).to_vec(), lock.ts.into_inner()));
-        info!("{} add_lock", self.snap_access.get_tag();
+        debug!("{} add_lock", self.snap_access.get_tag();
             "key" => LogValue::key(entry_key),
             "version" => entry.version,
             "lock.ts" => lock.ts,

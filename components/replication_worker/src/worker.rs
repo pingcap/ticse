@@ -50,7 +50,7 @@ use tikv_util::{
     mpsc::{Receiver, Sender},
     thd_name,
     time::Instant,
-    warn,
+    trace, warn,
 };
 use txn_types::{LockType, TimeStamp};
 
@@ -508,7 +508,7 @@ impl ReplicationWorker {
             warn!("{} handle_register_result: conn not found", tag; "conn" => ?conn_id, "request" => %request_id);
             return Ok(());
         };
-        debug!("{} handle_register_result: send event {:?}", tag, event);
+        trace!("{} handle_register_result: send event {:?}", tag, event);
         let sink = conn.get_sink();
         sink.unbounded_send(CdcEvent::Event(event), false)
             .map_err(|e| cdc::Error::from(e))?;
@@ -516,9 +516,10 @@ impl ReplicationWorker {
             let pending_events = mem::take(&mut request_info.pending_events);
             let pending_events_count = pending_events.len();
             for pending_event in pending_events {
-                debug!(
+                trace!(
                     "{} handle_register_result: send pending event {:?}",
-                    tag, pending_event
+                    tag,
+                    pending_event
                 );
                 sink.unbounded_send(CdcEvent::Event(pending_event), false)
                     .map_err(|e| cdc::Error::from(e))?;
@@ -686,7 +687,7 @@ impl ReplicationWorker {
             else {
                 continue;
             };
-            info!("{} send_resolved_ts: ts: {}", region_id, ts);
+            debug!("{} send_resolved_ts: ts: {}", region_id, ts);
             for (req_key, req_info) in delegate.requests.iter_mut() {
                 if req_info.resolved_ts != ts && req_info.initialized {
                     debug_assert!(req_info.resolved_ts < ts);
@@ -711,7 +712,7 @@ impl ReplicationWorker {
             resolved_ts.set_regions(regions);
             resolved_ts.set_request_id(req_key.request_id.into_inner());
             resolved_ts.set_ts(ts.into_inner());
-            info!("send_resolved_ts: msg: {:?}", resolved_ts; "conn" => ?req_key.conn_id);
+            trace!("send_resolved_ts: msg: {:?}", resolved_ts; "conn" => ?req_key.conn_id);
             // Return error when channel is full. It's OK to drop other left resolved_ts.
             conn.get_sink()
                 .unbounded_send(CdcEvent::ResolvedTs(resolved_ts), false)
@@ -1218,7 +1219,7 @@ impl ReplicationWorker {
                             if req_info.in_range(entry.get_key()) {
                                 entries_to_send.push(entry.clone());
 
-                                info!("send event";
+                                debug!("send event";
                                     "key" => LogValue::key(entry.get_key()),
                                     "commit_ts" => entry.get_commit_ts(),
                                     "region" => region_id,
@@ -1447,7 +1448,7 @@ impl RegisterHandler {
             }
             event_row.set_type(EventLogType::Committed);
             entries_bytes += event_row.get_key().len() + event_row.get_value().len();
-            debug!("delta add event row {:?}", event_row);
+            trace!("delta add event row {:?}", event_row);
             self.event_rows.push(event_row);
             if entries_bytes > MAX_INITIALIZE_SCAN_BATCH_BYTES {
                 self.send_rows();
@@ -1469,7 +1470,7 @@ impl RegisterHandler {
         new_event.set_request_id(self.request_id.into_inner());
         new_event.mut_entries().set_entries(event_rows.into());
 
-        debug!("send event {:?}", new_event);
+        trace!("send event {:?}", new_event);
         let _ = self.sender.send(CdcMsg::RegisterResult {
             event: new_event,
             conn_id: self.conn_id,
