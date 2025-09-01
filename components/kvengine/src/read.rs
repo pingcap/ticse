@@ -450,6 +450,23 @@ impl SnapAccessCore {
         }
     }
 
+    pub fn new_delta_iterator(&self, reversed: bool, since_ts: u64) -> Iterator {
+        let data = self.data.clone();
+        let mut key = BytesMut::new();
+        key.extend_from_slice(data.keyspace_prefix());
+        Iterator {
+            all_versions: true,
+            reversed,
+            read_ts: self.get_read_ts(WRITE_CF, None),
+            key,
+            val: table::Value::new(),
+            inner: self.new_delta_write_iterator(since_ts),
+            blob_prefetcher: None,
+            data,
+            range: None,
+        }
+    }
+
     fn get_read_ts(&self, cf: usize, read_ts: Option<u64>) -> u64 {
         if let Some(ts) = read_ts {
             ts
