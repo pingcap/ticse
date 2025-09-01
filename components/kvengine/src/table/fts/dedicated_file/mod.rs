@@ -1,6 +1,7 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::{HashMap, VecDeque},
     fmt::Debug,
     sync::{Arc, OnceLock, RwLock},
 };
@@ -205,6 +206,7 @@ struct DedicatedFileCore<Info> {
 
     handle_index_block: TtlCache<ftspb::DedicatedFileHandleIndexBlock>,
     pk_filter: TtlCache<BinaryFuse8>,
+    handle_block_cache: RwLock<HandleBlockFifoCache>,
     props: ftspb::DedicatedFilePropertyBlock,
     footer: DedicatedFileFooter,
     handle_block_checked: RwLock<Vec<bool>>, // AtomicBool would be better
@@ -410,6 +412,17 @@ impl DedicatedFile<()> {
         Ok(handle_index_block)
     }
 
+    /// Load the PK filter block from the dedicated file.
+    fn load_pk_filter(file: &IaFile, footer: &DedicatedFileFooter) -> Result<BinaryFuse8> {
+        let offset = footer.pk_filter_block_offset;
+        let length = footer.prop_offset - footer.pk_filter_block_offset;
+        let data = file.read_table_meta(offset, length as usize)?;
+
+        let filter =
+            BinaryFuse8::try_from_bytes(&data).map_err(|e| anyhow!("Bad pk filter: {}", e))?;
+        Ok(filter)
+    }
+
     // used for testing
     #[cfg(test)]
     fn load_handle_block_by_idx(
@@ -463,17 +476,6 @@ impl DedicatedFile<()> {
 
         Ok(block_accessor)
     }
-
-    /// Load the PK filter block from the dedicated file.
-    fn load_pk_filter(file: &IaFile, footer: &DedicatedFileFooter) -> Result<BinaryFuse8> {
-        let offset = footer.pk_filter_block_offset;
-        let length = footer.prop_offset - footer.pk_filter_block_offset;
-        let data = file.read_table_meta(offset, length as usize)?;
-
-        let filter =
-            BinaryFuse8::try_from_bytes(&data).map_err(|e| anyhow!("Bad pk filter: {}", e))?;
-        Ok(filter)
-    }
 }
 
 impl<Info: Debug> Debug for DedicatedFile<Info> {
@@ -506,6 +508,7 @@ impl<Info> DedicatedFile<Info> {
             file,
             handle_index_block: TtlCache::default(),
             pk_filter: TtlCache::default(),
+            handle_block_cache: RwLock::new(HandleBlockFifoCache::new()),
             props,
             footer,
             handle_block_checked: RwLock::new(vec![]),
@@ -729,7 +732,37 @@ impl<Info> DedicatedFile<Info> {
     }
 
     /// Helper method to get a handle block accessor with checksum verification
+    /// and FIFO caching
     fn get_handle_block_accessor(
+        &self,
+        block_idx: usize,
+        handle_index: &ftspb::DedicatedFileHandleIndexBlock,
+        is_int_handle: bool,
+    ) -> Result<Arc<HandleBlockAccessor>> {
+        // Try to get from cache first
+        {
+            let cache = self.0.handle_block_cache.read().unwrap();
+            if let Some(cached_accessor) = cache.get(&block_idx) {
+                return Ok(cached_accessor.clone()); // Clone the Arc (cheap pointer clone)
+            }
+        }
+
+        // Cache miss, load from disk
+        let block_accessor =
+            self.load_handle_block_from_disk(block_idx, handle_index, is_int_handle)?;
+        let arc_accessor = Arc::new(block_accessor);
+
+        // Cache the accessor for future use
+        {
+            let mut cache = self.0.handle_block_cache.write().unwrap();
+            cache.insert(block_idx, arc_accessor.clone());
+        }
+
+        Ok(arc_accessor)
+    }
+
+    /// Load handle block from disk with checksum verification
+    fn load_handle_block_from_disk(
         &self,
         block_idx: usize,
         handle_index: &ftspb::DedicatedFileHandleIndexBlock,
@@ -776,6 +809,18 @@ impl<Info> DedicatedFile<Info> {
         Ok(block_accessor)
     }
 
+    /// Clear the handle block cache to free memory
+    pub fn clear_handle_block_cache(&self) {
+        let mut cache = self.0.handle_block_cache.write().unwrap();
+        cache.clear();
+    }
+
+    /// Get the current size of the handle block cache
+    pub fn handle_block_cache_size(&self) -> usize {
+        let cache = self.0.handle_block_cache.read().unwrap();
+        cache.len()
+    }
+
     /// Find the index of Handle Block that might contain the given primary key.
     fn find_handle_block_index(&self, pk: &[u8]) -> Result<Option<usize>> {
         // Binary search
@@ -794,7 +839,67 @@ impl<Info> DedicatedFile<Info> {
     }
 }
 
+/// FIFO cache for Handle Block accessors with a maximum capacity of 10
+struct HandleBlockFifoCache {
+    cache: HashMap<usize, Arc<HandleBlockAccessor>>,
+    queue: VecDeque<usize>,
+    capacity: usize,
+}
+
+impl HandleBlockFifoCache {
+    const DEFAULT_CAPACITY: usize = 10;
+
+    fn new() -> Self {
+        Self {
+            cache: HashMap::new(),
+            queue: VecDeque::new(),
+            capacity: Self::DEFAULT_CAPACITY,
+        }
+    }
+
+    fn get(&self, block_idx: &usize) -> Option<&Arc<HandleBlockAccessor>> {
+        self.cache.get(block_idx)
+    }
+
+    fn insert(&mut self, block_idx: usize, accessor: Arc<HandleBlockAccessor>) {
+        // If already exists, remove from queue and re-add to end
+        if self.cache.contains_key(&block_idx) {
+            // Remove from queue (find and remove)
+            if let Some(pos) = self.queue.iter().position(|&x| x == block_idx) {
+                self.queue.remove(pos);
+            }
+        } else {
+            // If at capacity, remove oldest entry
+            if self.cache.len() >= self.capacity {
+                if let Some(oldest_idx) = self.queue.pop_front() {
+                    self.cache.remove(&oldest_idx);
+                }
+            }
+        }
+
+        // Insert/update the entry
+        self.cache.insert(block_idx, accessor);
+        self.queue.push_back(block_idx);
+    }
+
+    fn clear(&mut self) {
+        self.cache.clear();
+        self.queue.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.cache.len()
+    }
+}
+
+impl Default for HandleBlockFifoCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// A zero-copy accessor for reading Handle Block.
+#[derive(Clone)]
 struct HandleBlockAccessor {
     data: Bytes,
     is_pk_int: bool,
@@ -2046,9 +2151,9 @@ mod tests {
         // Test PKs that should definitely be in the last block
         // We need to test PKs that are >= last_block_start_pk
         let test_cases = vec![
-            990u64.to_be_bytes(), // First PK in last block
-            995u64.to_be_bytes(), // Second PK in last block (if exists)
-            999u64.to_be_bytes(), // Highest PK we added (should be in last block)
+            990i64.to_be_bytes(), // First PK in last block
+            995i64.to_be_bytes(), // Second PK in last block (if exists)
+            999i64.to_be_bytes(), // Highest PK we added (should be in last block)
         ];
 
         let handle_index = dedicated_file.get_handle_index_block()?;
@@ -2136,6 +2241,85 @@ mod tests {
             assert!(result.is_ok());
             assert!(!result.unwrap());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_handle_block_fifo_cache() -> Result<()> {
+        // Create a DedicatedFile with many handle blocks to test FIFO cache behavior
+        let mut buffer = Vec::new();
+        let mut builder = builder::DedicatedFileBuilder::new(
+            Cursor::new(&mut buffer),
+            builder::DedicatedFileBuilderOptions {
+                handle_block_size: 256, // Small block size to force multiple blocks
+                checksum_type: ChecksumType::Crc32,
+            },
+            true, // Use integer handles for simplicity
+            b"test_lp_key",
+        )?;
+
+        // Add enough entries to create more than 10 handle blocks
+        // Each handle block typically contains multiple entries, so we need many
+        // entries
+        for i in 0..10000 {
+            let pk = i as i64; // Use i64 for integer PKs
+            let version = 100 + i as u64;
+            builder.add_pk_int(pk, version, false)?; // false = not deleted
+        }
+
+        let tantivy_files = BTreeMap::new();
+        builder.finish(tantivy_files)?;
+
+        // Create IaFile and DedicatedFile
+        let tester = crate::ia::manager::tests::IaFileTester::default();
+        let ia_file = tester.new_ia_file(
+            crate::dfs::FileType::FtsDedicatedFile,
+            &buffer,
+            get_dedicated_file_meta_offset(&buffer),
+        );
+        let dedicated_file = DedicatedFile::new(Arc::new(ia_file))?;
+
+        // Initially cache should be empty
+        assert_eq!(dedicated_file.handle_block_cache_size(), 0);
+
+        // Access handle blocks by searching for different PKs
+        // This should trigger loading of different handle blocks
+        let test_pks = vec![
+            10i64, 500i64, 1000i64, 1500i64, 2000i64, 3000i64, 4000i64, 5000i64, 6000i64, 7000i64,
+        ];
+        let mut pks_block_idx = Vec::new();
+
+        for &pk_val in &test_pks {
+            let pk = pk_val.to_be_bytes();
+            let idx = dedicated_file.find_handle_block_index(&pk)?.unwrap();
+            pks_block_idx.push(idx);
+            // This should trigger handle block loading and caching
+            let _result = dedicated_file.has_newer_version_int(&pk, 50, 200)?;
+        }
+        assert_eq!(dedicated_file.handle_block_cache_size(), 10);
+
+        let _result = dedicated_file.has_newer_version_int(&9000i64.to_be_bytes(), 50, 200)?;
+        let idx = dedicated_file
+            .find_handle_block_index(&9000i64.to_be_bytes())?
+            .unwrap();
+
+        assert_eq!(dedicated_file.handle_block_cache_size(), 10);
+        assert!(pks_block_idx[9] != idx);
+
+        {
+            let cache = dedicated_file.0.handle_block_cache.read().unwrap();
+            let res = cache.get(&pks_block_idx[0]);
+            assert!(res.is_none());
+        }
+
+        // Test cache clearing
+        dedicated_file.clear_handle_block_cache();
+        assert_eq!(
+            dedicated_file.handle_block_cache_size(),
+            0,
+            "Cache should be empty after clearing"
+        );
+
         Ok(())
     }
 }
