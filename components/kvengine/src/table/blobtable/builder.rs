@@ -51,7 +51,7 @@ pub const PROP_KEY_SMALLEST: &[u8] = b"smallest_key";
 // +---------------------------------+
 
 #[repr(C)]
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Default, Clone, Copy)]
 pub struct BlobFooter {
     pub total_blob_size: u32,
     pub indexes_offset: u32,
