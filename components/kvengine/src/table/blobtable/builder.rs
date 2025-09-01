@@ -54,12 +54,10 @@ pub const PROP_KEY_SMALLEST: &[u8] = b"smallest_key";
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct BlobFooter {
-    pub version: u64,
     pub total_blob_size: u64,
     pub indexes_offset: u32,
     pub properties_offset: u32,
     pub padding: u32,
-    pub compression_lvl: i32,
     pub min_blob_size: u32,
     pub magic: u32,
     pub blob_format_version: u16,
@@ -74,12 +72,10 @@ pub const BLOB_ENTRY_VALUE_OFFSET: usize = BLOB_ENTRY_META_SIZE;
 
 impl BlobFooter {
     // NOTE: use mem::size_of::<BlobFooter>() has padding, so we use ACTUAL_SIZE.
-    pub const ACTUAL_SIZE: usize = mem::size_of::<u64>() +  // version
-        mem::size_of::<u64>() +  // total_blob_size  
+    pub const ACTUAL_SIZE: usize = mem::size_of::<u64>() +  // total_blob_size  
         mem::size_of::<u32>() +  // indexes_offset
         mem::size_of::<u32>() +  // properties_offset
         mem::size_of::<u32>() +  // padding
-        mem::size_of::<i32>() +  // compression_lvl
         mem::size_of::<u32>() +  // min_blob_size
         mem::size_of::<u32>() +  // magic
         mem::size_of::<u16>() +  // blob_format_version
@@ -98,12 +94,10 @@ impl BlobFooter {
         self.indexes_offset = data.get_u32_le();
         self.properties_offset = data.get_u32_le();
         self.padding = data.get_u32_le();
-        self.version = data.get_u64_le();
         self.total_blob_size = data.get_u64_le();
         self.compression_type = data.get_u8();
         self.checksum_type = data.get_u8();
         self.blob_format_version = data.get_u16_le();
-        self.compression_lvl = data.get_i32_le();
         self.min_blob_size = data.get_u32_le();
         self.magic = data.get_u32_le();
     }
@@ -112,12 +106,10 @@ impl BlobFooter {
         buf.put_u32_le(self.indexes_offset);
         buf.put_u32_le(self.properties_offset);
         buf.put_u32_le(self.padding);
-        buf.put_u64_le(self.version);
         buf.put_u64_le(self.total_blob_size);
         buf.put_u8(self.compression_type);
         buf.put_u8(self.checksum_type);
         buf.put_u16_le(self.blob_format_version);
-        buf.put_i32_le(self.compression_lvl);
         buf.put_u32_le(self.min_blob_size);
         buf.put_u32_le(self.magic);
     }
@@ -146,7 +138,7 @@ impl Default for BlobTableBuildOptions {
             min_blob_size: 4096,
             max_blob_table_size: 64 * 1024 * 1024,
             target_blob_table_size: 2 * 1024 * 1024,
-            segment_size: 10 * 1024,
+            segment_size: 4 * 1024,
         }
     }
 }
@@ -392,12 +384,10 @@ impl BlobTableBuilder {
         let mut footer = BlobFooter::default();
         footer.indexes_offset = index_offset as u32;
         footer.properties_offset = properties_offset as u32;
-        footer.version = BLOB_FORMAT_V1 as u64;
         footer.total_blob_size = self.total_blob_size;
         footer.compression_type = self.compression_tp;
         footer.checksum_type = self.checksum_tp;
         footer.blob_format_version = BLOB_FORMAT_V1;
-        footer.compression_lvl = self.compression_lvl;
         footer.min_blob_size = self.min_blob_size;
         footer.magic = BLOB_MAGIC_NUMBER;
         footer.marshal(&mut buf);

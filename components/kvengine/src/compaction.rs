@@ -3740,7 +3740,6 @@ async fn compact_for_cf(
                         false
                     };
                     if blob_table.compression_tp() != bt_config.compression_type
-                        || blob_table.compression_lvl() != compression_lvl
                         || blob_table.min_blob_size() != bt_config.min_blob_size
                     {
                         need_recompress_blob = true;

@@ -267,8 +267,8 @@ impl BlobTable {
             .id()
     }
 
-    pub fn version(&self) -> u64 {
-        self.footer.version
+    pub fn version(&self) -> u16 {
+        self.footer.blob_format_version
     }
 
     pub fn smallest_key(&self) -> InnerKey<'_> {
@@ -295,10 +295,6 @@ impl BlobTable {
 
     pub fn compression_tp(&self) -> u8 {
         self.footer.compression_type
-    }
-
-    pub fn compression_lvl(&self) -> i32 {
-        self.footer.compression_lvl
     }
 
     pub fn min_blob_size(&self) -> u32 {
@@ -872,7 +868,7 @@ mod tests {
         assert_eq!(table.id(), 42, "id() should return correct file id");
         assert_eq!(
             table.version(),
-            BLOB_FORMAT_V1 as u64,
+            BLOB_FORMAT_V1,
             "version() should return correct version"
         );
         assert!(table.size() > 0, "size() should return non-zero value");
@@ -884,11 +880,6 @@ mod tests {
             table.compression_tp(),
             ZSTD_COMPRESSION,
             "compression_tp() should return correct type"
-        );
-        assert_eq!(
-            table.compression_lvl(),
-            3,
-            "compression_lvl() should return correct level"
         );
         assert_eq!(
             table.min_blob_size(),
