@@ -16,7 +16,6 @@ pub type ValueLength = u32; // Max value length is 4GB
 pub type BlobOffset = u32; // Max blob file size is 4GB
 pub type Checksum = u32;
 
-pub const BLOB_SEGMENT_SIZE: u32 = 10 * 1024;
 pub const BLOB_FORMAT_V1: u16 = 1;
 pub const BLOB_MAGIC_NUMBER: u32 = 0xdeadbeef;
 pub const CRC32C: u8 = 1;
@@ -143,7 +142,7 @@ impl Default for BlobTableBuildOptions {
 pub struct BlobTableBuilder {
     fid: u64,
     buf: Vec<u8>,
-    offsets: Vec<u32>,
+    block_offsets: Vec<u32>,
     current_block_size: u32,
     block_size: u32,
     checksum_tp: u8,
@@ -169,7 +168,7 @@ impl BlobTableBuilder {
         Self {
             fid,
             buf: vec![],
-            offsets: vec![],
+            block_offsets: vec![],
             current_block_size: 0,
             block_size,
             // TODO(xxx): Enabling checksum is recommended in the future, as it is a crucial data
@@ -200,7 +199,7 @@ impl BlobTableBuilder {
         Self {
             fid,
             buf: vec![],
-            offsets: vec![],
+            block_offsets: vec![],
             current_block_size: 0,
             checksum_tp: checksum_type as u8,
             compression_tp,
@@ -218,7 +217,7 @@ impl BlobTableBuilder {
     pub fn reset(&mut self, fid: u64) {
         self.fid = fid;
         self.buf.clear();
-        self.offsets.clear();
+        self.block_offsets.clear();
         self.current_block_size = 0;
         self.total_blob_size = 0;
         self.smallest_key.clear();
@@ -248,7 +247,7 @@ impl BlobTableBuilder {
         self.total_blob_size += blob.len() as u64;
         self.current_block_size += blob.len() as u32;
         if self.current_block_size >= self.block_size {
-            self.offsets.push(self.buf.len() as u32);
+            self.block_offsets.push(self.buf.len() as u32);
             self.current_block_size = 0;
         }
 
@@ -358,11 +357,11 @@ impl BlobTableBuilder {
     pub fn finish(&self) -> Bytes {
         let mut buf = BytesMut::from(&self.buf[..]);
         let index_offset = buf.len();
-        for offset in &self.offsets {
+        for offset in &self.block_offsets {
             buf.put_u32_le(*offset);
         }
         if self.current_block_size > 0 {
-            let last_offset = self.offsets.last().cloned().unwrap_or(0);
+            let last_offset = self.block_offsets.last().cloned().unwrap_or(0);
             buf.put_u32_le(self.current_block_size + last_offset);
         }
 

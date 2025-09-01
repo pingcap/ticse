@@ -33,7 +33,7 @@ fn verify_blob_checksum(checksum_type: u8, meta_slice: &[u8], data_slice: &[u8])
 pub struct BlobTable {
     file: Option<Arc<dyn File>>,
     preloaded_data: Option<Bytes>,
-    offsets: Vec<u32>,
+    block_offsets: Vec<u32>,
     footer: BlobFooter,
     smallest_key: Bytes,
     biggest_key: Bytes,
@@ -48,9 +48,9 @@ impl BlobTable {
         footer.unmarshal(&footer_data);
         let offsets_data = file.read(footer.indexes_offset as u64, footer.indexes_len())?;
         let offsets_len = footer.indexes_len() / std::mem::size_of::<u32>();
-        let mut offsets = Vec::with_capacity(offsets_len);
+        let mut block_offsets = Vec::with_capacity(offsets_len);
         for i in 0..offsets_len {
-            offsets.push(LittleEndian::read_u32(
+            block_offsets.push(LittleEndian::read_u32(
                 &offsets_data[i * std::mem::size_of::<u32>()..],
             ));
         }
@@ -76,7 +76,7 @@ impl BlobTable {
         Ok(Self {
             file: Some(file),
             preloaded_data: None,
-            offsets,
+            block_offsets,
             footer,
             smallest_key,
             biggest_key,
@@ -97,9 +97,9 @@ impl BlobTable {
         let offsets_data = &bytes
             [footer.indexes_offset as usize..footer.indexes_offset as usize + footer.indexes_len()];
         let offsets_len = footer.indexes_len() / std::mem::size_of::<u32>();
-        let mut offsets = Vec::with_capacity(offsets_len);
+        let mut block_offsets = Vec::with_capacity(offsets_len);
         for i in 0..offsets_len {
-            offsets.push(LittleEndian::read_u32(
+            block_offsets.push(LittleEndian::read_u32(
                 &offsets_data[i * std::mem::size_of::<u32>()..],
             ));
         }
@@ -122,7 +122,7 @@ impl BlobTable {
         Ok(Self {
             file: None,
             preloaded_data: Some(bytes),
-            offsets,
+            block_offsets,
             footer,
             smallest_key,
             biggest_key,
@@ -301,8 +301,8 @@ impl BlobTable {
         self.footer.min_blob_size
     }
 
-    pub fn meta_offset(&self) -> Vec<u32> {
-        self.offsets.clone()
+    pub fn block_offsets(&self) -> Vec<u32> {
+        self.block_offsets.clone()
     }
 
     pub const fn footer_size() -> usize {
@@ -441,6 +441,8 @@ mod tests {
         Error, InnerKey, Value, LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION,
     };
 
+    const BLOB_BLOCK_SIZE: u32 = 32 * 1024;
+
     fn get_blob_text(max_len: usize, rng: &mut ThreadRng) -> String {
         let len = rng.gen_range(1..max_len);
         rng.sample_iter(&Alphanumeric)
@@ -470,7 +472,7 @@ mod tests {
             NO_COMPRESSION,
             0,
             0,
-            BLOB_SEGMENT_SIZE,
+            BLOB_BLOCK_SIZE,
             encryption_key.clone(),
         );
         let mut test_data = Vec::new();
@@ -524,7 +526,7 @@ mod tests {
             compression_type,
             0,
             0,
-            BLOB_SEGMENT_SIZE,
+            BLOB_BLOCK_SIZE,
             encryption_key.clone(),
         );
 
@@ -593,7 +595,7 @@ mod tests {
             NO_COMPRESSION,
             0,
             0,
-            BLOB_SEGMENT_SIZE,
+            BLOB_BLOCK_SIZE,
             encryption_key.clone(),
         );
         let mut offsets = Vec::new();
@@ -644,7 +646,7 @@ mod tests {
                 compression_type,
                 compression_level,
                 0,
-                BLOB_SEGMENT_SIZE,
+                BLOB_BLOCK_SIZE,
                 None,
             );
             let blob_ref = builder.add(InnerKey::from_inner_buf(b"test_key"), &value);
@@ -737,7 +739,7 @@ mod tests {
             compression_type,
             0,
             0,
-            BLOB_SEGMENT_SIZE,
+            BLOB_BLOCK_SIZE,
             encryption_key.clone(),
             ChecksumType::Crc32,
         );
@@ -807,7 +809,7 @@ mod tests {
     #[test]
     fn test_blob_table_boundary_keys() {
         // Create a blob table with multiple entries in specific order
-        let mut builder = BlobTableBuilder::new(1, 0, 0, 0, BLOB_SEGMENT_SIZE, None);
+        let mut builder = BlobTableBuilder::new(1, 0, 0, 0, BLOB_BLOCK_SIZE, None);
 
         // Adding keys in non-sorted order to test the boundary keys
         let small_key = InnerKey::from_inner_buf(b"aaa_small_key");
@@ -846,11 +848,11 @@ mod tests {
     fn test_blob_table_getters() {
         // Create a blob table with specific properties
         let mut builder = BlobTableBuilder::new_with_checksum_type(
-            42,                // specific id
-            ZSTD_COMPRESSION,  // specific compression type
-            3,                 // compression level
-            1024,              // min blob size
-            BLOB_SEGMENT_SIZE, // segment size
+            42,               // specific id
+            ZSTD_COMPRESSION, // specific compression type
+            3,                // compression level
+            1024,             // min blob size
+            BLOB_BLOCK_SIZE,  // block size
             None,
             ChecksumType::Crc32,
         );
