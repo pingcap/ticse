@@ -23,7 +23,7 @@ use hyper::{http, Body, StatusCode};
 use kvengine::{
     dfs::{Dfs, S3Fs},
     table::InnerKey,
-    Engine, ShardMeta, SnapAccess, UserMeta, LOCK_CF, WRITE_CF,
+    Engine, IdVer, ShardMeta, ShardTag, SnapAccess, UserMeta, LOCK_CF, WRITE_CF,
 };
 use kvproto::{
     cdcpb,
@@ -56,7 +56,7 @@ use txn_types::{LockType, TimeStamp};
 
 use crate::{
     apply_observer::{is_index_key, CdcApplyObserver, RegionEvents},
-    delegate::{RegionDelegate, RegionResolver},
+    delegate::{RegionDelegate, RegionResolver, RequestId, RequestKey},
     kube::{KeyspaceKubeService, KubeApi},
     provisioned::KeyspaceProvisionedService,
     scheduler::get_cdc_status,
@@ -64,7 +64,7 @@ use crate::{
     util::{
         build_request_range_for_keyspace, keyspace_prefix_len, post_to_ticdc, DISPATCH_CDC_TIMEOUT,
     },
-    CdcMsg, Error,
+    CdcMsg, Deregister, Error,
     Error::StoreTimeout,
     KeyspaceService, KeyspaceStates, ReplicationScheduler, ReplicationService,
     ReplicationWorkerConfig, Result,
@@ -96,6 +96,8 @@ pub struct ReplicationWorker {
     region_delegates: HashMap<u64 /* region_id */, RegionDelegate>,
     conn_regions: HashMap<ConnId, HashSet<u64 /* region_id */>>,
     region_to_keyspace: HashMap<u64 /* region_id */, u32 /* keyspace_id */>,
+
+    resolved_regions: HashMap<(TimeStamp, RequestKey), Vec<u64 /* region_id */>>,
 
     last_update_time: TimeStamp,
     stop: bool,
@@ -207,6 +209,7 @@ impl ReplicationWorker {
             region_delegates: Default::default(),
             conn_regions: Default::default(),
             region_to_keyspace: Default::default(),
+            resolved_regions: Default::default(),
             last_update_time: backup_ts,
             stop: false,
         };
@@ -242,6 +245,10 @@ impl ReplicationWorker {
         Ok(worker)
     }
 
+    fn get_region_tag(&self, region_id: u64) -> ShardTag {
+        ShardTag::new(self.ctx.config.merged_store_id, IdVer::new(region_id, 0))
+    }
+
     pub fn scheduler(&self) -> ReplicationScheduler {
         ReplicationScheduler::new(
             self.tx.clone(),
@@ -255,6 +262,7 @@ impl ReplicationWorker {
         info!("replication worker started");
         loop {
             let res = self.rx.recv_timeout(Duration::from_millis(100));
+            let has_msg = res.is_ok();
             match res {
                 Ok(msg) => {
                     self.handle_msg(msg);
@@ -272,11 +280,17 @@ impl ReplicationWorker {
                 info!("replication_worker stopped");
                 return;
             }
-            if let Err(err) = self.send_resolved_ts() {
-                error!("send resolved ts error"; "err" => ?err);
+            let should_sync = self.should_sync();
+            if has_msg || should_sync {
+                // When has message (e.g. `CdcMsg::Applied`), send resolved_ts in time.
+                if let Err(err) = self.send_resolved_ts() {
+                    error!("send resolved ts error"; "err" => ?err);
+                }
             }
-            if let Err(err) = self.maybe_update_merged_engine() {
-                error!("update merged engine error"; "err" => ?err);
+            if should_sync {
+                if let Err(err) = self.maybe_update_merged_engine() {
+                    error!("update merged engine error"; "err" => ?err);
+                }
             }
         }
     }
@@ -334,8 +348,8 @@ impl ReplicationWorker {
                 let res = self.handle_scan_locks_result(region_id, locks);
                 self.handle_result(res, "scan_locks_result");
             }
-            CdcMsg::Deregister(conn_id) => {
-                self.handle_deregister(conn_id);
+            CdcMsg::Deregister(deregister) => {
+                self.handle_deregister(deregister);
             }
             CdcMsg::Applied {
                 region_id,
@@ -375,7 +389,7 @@ impl ReplicationWorker {
     ) {
         let tag = format!("{keyspace_id}:new_task");
         let body_string = String::from_utf8_lossy(&body).to_string();
-        info!("{}: body: {}", keyspace_id, body_string,);
+        info!("handle_new_task"; "keyspace" => keyspace_id, "req" => &body_string);
         #[allow(clippy::map_entry)]
         if !self.keyspaces.contains_key(&keyspace_id) {
             cb(Err(Error::OtherError("keyspace not found".into())));
@@ -475,34 +489,42 @@ impl ReplicationWorker {
         conn_id: ConnId,
         initialized: bool,
     ) -> Result<()> {
+        let request_id: RequestId = event.get_request_id().into();
         let region_id = event.get_region_id();
+        let tag = self.get_region_tag(region_id);
         let Some(delegate) = self.region_delegates.get_mut(&region_id) else {
-            warn!(
-                "{} handle_register_result: region delegate not found",
-                region_id
-            );
+            warn!("{} handle_register_result: region delegate not found", tag; "conn" => ?conn_id, "request" => %request_id);
             return Ok(());
         };
-        let Some(request_info) = delegate.requests.get_mut(&event.get_request_id()) else {
-            warn!("{} handle_register_result: request not found", region_id; "request_id" => event.get_request_id());
+        let Some(request_info) = delegate
+            .requests
+            .get_mut(&RequestKey::new(conn_id, request_id))
+        else {
+            warn!("{} handle_register_result: request not found", tag; "conn" => ?conn_id, "request" => %request_id);
             return Ok(());
         };
         request_info.initialized = initialized;
         let Some(conn) = self.conns.get(&conn_id) else {
-            warn!("handle_register_result: conn not found"; "conn_id" => ?conn_id);
+            warn!("{} handle_register_result: conn not found", tag; "conn" => ?conn_id, "request" => %request_id);
             return Ok(());
         };
-        debug!("send event {:?}", event);
+        debug!("{} handle_register_result: send event {:?}", tag, event);
         let sink = conn.get_sink();
         sink.unbounded_send(CdcEvent::Event(event), false)
             .map_err(|e| cdc::Error::from(e))?;
         if request_info.initialized {
             let pending_events = mem::take(&mut request_info.pending_events);
+            let pending_events_count = pending_events.len();
             for pending_event in pending_events {
-                debug!("send pending event {:?}", pending_event);
+                debug!(
+                    "{} handle_register_result: send pending event {:?}",
+                    tag, pending_event
+                );
                 sink.unbounded_send(CdcEvent::Event(pending_event), false)
                     .map_err(|e| cdc::Error::from(e))?;
             }
+            info!("{} handle_register_result: initialized, pending_events: {}", tag, pending_events_count;
+                 "conn" => ?conn_id, "request" => %request_id);
         }
         Ok(())
     }
@@ -541,7 +563,7 @@ impl ReplicationWorker {
 
     fn send_error_event(&self, conn_id: ConnId, request: &ChangeDataRequest, error: cdcpb::Error) {
         let Some(conn) = self.conns.get(&conn_id) else {
-            warn!("send_error_event: conn not found"; "conn_id" => ?conn_id);
+            warn!("send_error_event: conn not found"; "conn" => ?conn_id);
             return;
         };
 
@@ -550,7 +572,7 @@ impl ReplicationWorker {
         event.set_request_id(request.request_id);
         event.set_error(error);
         if let Err(err) = conn.get_sink().unbounded_send(CdcEvent::Event(event), true) {
-            warn!("send_error_event: failed"; "conn_id" => ?conn_id, "err" => ?err);
+            warn!("send_error_event: failed"; "conn" => ?conn_id, "err" => ?err);
         }
     }
 
@@ -573,16 +595,63 @@ impl ReplicationWorker {
         self.send_error_event(conn_id, request, error);
     }
 
-    fn handle_deregister(&mut self, conn_id: ConnId) {
+    fn handle_deregister(&mut self, deregister: Deregister) {
+        match deregister {
+            Deregister::Conn(conn_id) => self.handle_deregister_conn(conn_id),
+            Deregister::Request {
+                conn_id,
+                request_id,
+            } => self.handle_deregister_request(conn_id, request_id),
+            Deregister::Region {
+                conn_id,
+                request_id,
+                region_id,
+            } => self.handle_deregister_region(conn_id, request_id, region_id),
+        }
+    }
+
+    fn handle_deregister_conn(&mut self, conn_id: ConnId) {
+        info!("deregister conn"; "conn" => ?conn_id);
         self.conns.remove(&conn_id);
         if let Some(conn_regions) = self.conn_regions.remove(&conn_id) {
             for region_id in conn_regions {
                 if let Some(delegate) = self.region_delegates.get_mut(&region_id) {
-                    delegate.requests.retain(|_, v| v.conn_id != conn_id);
+                    delegate.requests.retain(|k, _| k.conn_id != conn_id);
                     if delegate.requests.is_empty() {
                         self.remove_region(region_id);
                     }
                 }
+            }
+        }
+    }
+
+    fn handle_deregister_request(&mut self, conn_id: ConnId, request_id: RequestId) {
+        info!("deregister request"; "conn" => ?conn_id, "request" => %request_id);
+        let mut remove_regions = vec![];
+        if let Some(conn_regions) = self.conn_regions.get_mut(&conn_id) {
+            let sink = self.conns.get(&conn_id).map(|c| c.get_sink());
+            for &region_id in conn_regions.iter() {
+                if let Some(delegate) = self.region_delegates.get_mut(&region_id) {
+                    delegate.unsubscribe(conn_id, request_id, sink);
+                    if delegate.requests.is_empty() {
+                        // To work around mutable borrow limitation.
+                        remove_regions.push(region_id);
+                    }
+                }
+            }
+        }
+        for region_id in remove_regions {
+            self.remove_region(region_id);
+        }
+    }
+
+    fn handle_deregister_region(&mut self, conn_id: ConnId, request_id: RequestId, region_id: u64) {
+        info!("deregister request"; "conn" => ?conn_id, "request" => %request_id, "region" => region_id);
+        if let Some(delegate) = self.region_delegates.get_mut(&region_id) {
+            let sink = self.conns.get(&conn_id).map(|c| c.get_sink());
+            delegate.unsubscribe(conn_id, request_id, sink);
+            if delegate.requests.is_empty() {
+                self.remove_region(region_id);
             }
         }
     }
@@ -608,6 +677,7 @@ impl ReplicationWorker {
 
     fn send_resolved_ts(&mut self) -> Result<()> {
         info!("send_resolved_ts"; "last_update_time" => self.last_update_time);
+        self.resolved_regions.clear();
         for (&region_id, delegate) in &mut self.region_delegates {
             let Some(ts) = delegate
                 .resolver
@@ -616,36 +686,51 @@ impl ReplicationWorker {
             else {
                 continue;
             };
-            debug!("{} resolved ts: {}", region_id, ts);
-            for (&request_id, req_info) in delegate.requests.iter_mut() {
+            debug!("{} send_resolved_ts: ts: {}", region_id, ts);
+            for (req_key, req_info) in delegate.requests.iter_mut() {
                 if req_info.resolved_ts != ts && req_info.initialized {
-                    let mut resolved_ts = ResolvedTs::default();
-                    resolved_ts.set_regions(vec![region_id]);
-                    resolved_ts.set_request_id(request_id);
-                    resolved_ts.set_ts(ts.into_inner());
-                    debug!("{} send resolved_ts {}", region_id, ts; "request" => request_id);
-                    let conn = self.conns.get(&req_info.conn_id).unwrap();
-                    conn.get_sink()
-                        .unbounded_send(CdcEvent::ResolvedTs(resolved_ts), false)
-                        .map_err(|e| cdc::Error::from(e))?;
+                    debug_assert!(req_info.resolved_ts < ts);
+                    self.resolved_regions
+                        .entry((ts, *req_key))
+                        .or_default()
+                        .push(region_id);
                     req_info.resolved_ts = ts;
                 }
             }
+        }
+
+        // TODO: Send small ts with small batch first.
+        // Ref: https://github.com/tikv/tikv/blob/release-7.5/components/cdc/src/endpoint.rs, on_min_ts.
+        for ((ts, req_key), regions) in self.resolved_regions.drain() {
+            let Some(conn) = self.conns.get(&req_key.conn_id) else {
+                warn!("send_resolved_ts: conn not found"; "conn_id" => ?req_key.conn_id);
+                continue;
+            };
+
+            let mut resolved_ts = ResolvedTs::default();
+            resolved_ts.set_regions(regions);
+            resolved_ts.set_request_id(req_key.request_id.into_inner());
+            resolved_ts.set_ts(ts.into_inner());
+            debug!("send_resolved_ts: msg: {:?}", resolved_ts; "conn" => ?req_key.conn_id);
+            // Return error when channel is full. It's OK to drop other left resolved_ts.
+            conn.get_sink()
+                .unbounded_send(CdcEvent::ResolvedTs(resolved_ts), false)
+                .map_err(|e| cdc::Error::from(e))?;
         }
         Ok(())
     }
 
     fn maybe_update_merged_engine(&mut self) -> Result<()> {
-        if TimeStamp::physical_now().saturating_sub(self.last_update_time.physical())
-            < self.config.sync_interval.as_millis()
-        {
-            return Ok(());
-        }
         let new_timestamp = self.update_stores_with_retry(UPDATE_STORES_TIMEOUT)?;
         self.merged_engine.sync_merged(&mut self.apply_ctx)?;
         self.apply_ctx.flush_observer();
         self.last_update_time = new_timestamp;
         Ok(())
+    }
+
+    fn should_sync(&self) -> bool {
+        TimeStamp::physical_now().saturating_sub(self.last_update_time.physical())
+            >= self.config.sync_interval.as_millis()
     }
 
     async fn report_regions_loop(
@@ -1114,12 +1199,17 @@ impl ReplicationWorker {
     }
 
     fn handle_applied(&mut self, region_id: u64, region_events: RegionEvents) -> Result<()> {
+        let tag = self.get_region_tag(region_id);
         if let Some(delegate) = self.region_delegates.get_mut(&region_id) {
-            for (&request_id, req_info) in delegate.requests.iter_mut() {
-                let conn = self.conns.get(&req_info.conn_id).unwrap();
+            for (req_key, req_info) in delegate.requests.iter_mut() {
+                let Some(conn) = self.conns.get(&req_key.conn_id) else {
+                    warn!("{} handle_applied: conn not found, skip", tag;
+                        "conn" => ?req_key.conn_id, "request" => %req_key.request_id);
+                    continue;
+                };
                 for event in &region_events.events {
                     let mut event_to_send = Event::new();
-                    event_to_send.set_request_id(request_id);
+                    event_to_send.set_request_id(req_key.request_id.into_inner());
                     event_to_send.set_region_id(region_id);
                     event_to_send.set_index(event.get_index());
                     if event.has_entries() {
@@ -1132,7 +1222,7 @@ impl ReplicationWorker {
                                     "key" => LogValue::key(entry.get_key()),
                                     "commit_ts" => entry.get_commit_ts(),
                                     "region" => region_id,
-                                    "request" => request_id,
+                                    "request" => %req_key.request_id,
                                     "r_type" => ?entry.r_type,
                                     "op_type" => ?entry.op_type);
                             }
@@ -1200,17 +1290,19 @@ impl ReplicationWorker {
 
         if let Some(delegate) = self.region_delegates.get_mut(&region_id) {
             let mut requests_to_remove = vec![];
-            for (&request_id, request) in delegate.requests.iter() {
+            for (req_key, request) in delegate.requests.iter() {
                 if request.region_version <= region_version {
-                    requests_to_remove.push(request_id);
+                    requests_to_remove.push(*req_key);
                 }
             }
-            for request_id in requests_to_remove {
-                let request = delegate.requests.remove(&request_id).unwrap();
-                let conn = self.conns.get(&request.conn_id).unwrap();
+            for req_key in requests_to_remove {
+                delegate.requests.remove(&req_key).unwrap();
+                let Some(conn) = self.conns.get(&req_key.conn_id) else {
+                    continue;
+                };
                 let mut event = Event::new();
                 event.set_region_id(region_id);
-                event.set_request_id(request_id);
+                event.set_request_id(req_key.request_id.into_inner());
                 event.set_error(error.clone());
                 info!(
                     "{} handle_applied_admin: send error event {:?}",
@@ -1235,7 +1327,7 @@ impl ReplicationWorker {
 
 struct RegisterHandler {
     conn_id: ConnId,
-    request_id: u64,
+    request_id: RequestId,
     snap_access: SnapAccess,
     sender: Sender<CdcMsg>,
     start_key: Bytes,
@@ -1253,7 +1345,7 @@ impl RegisterHandler {
         sender: Sender<CdcMsg>,
     ) -> Self {
         let keyspace_id = snap_access.get_keyspace_id();
-        let request_id = request.get_request_id();
+        let request_id = request.get_request_id().into();
         let (start_key, end_key) = build_request_range_for_keyspace(keyspace_id, request);
         let checkpoint_ts = request.get_checkpoint_ts();
         Self {
@@ -1271,7 +1363,7 @@ impl RegisterHandler {
 
     async fn handle_register(&mut self) {
         let region_id = self.snap_access.get_id();
-        info!("{} cdc register", region_id; "request" => self.request_id, "conn" => ?self.conn_id);
+        info!("{} cdc register", region_id; "request" => %self.request_id, "conn" => ?self.conn_id);
         let mut entries_bytes = 0;
         let keyspace_id = self.snap_access.get_keyspace_id();
         let keyspace_prefix_len = keyspace_prefix_len(keyspace_id);
@@ -1312,7 +1404,7 @@ impl RegisterHandler {
             lock_iter.next();
         }
 
-        info!("{} start incremental scan", region_id; "request" => self.request_id, "checkpoint_ts" => self.checkpoint_ts);
+        info!("{} start incremental scan", region_id; "request" => %self.request_id, "checkpoint_ts" => self.checkpoint_ts);
         // scan incremental write after checkpoint ts;
         let mut write_iter = self
             .snap_access
@@ -1374,7 +1466,7 @@ impl RegisterHandler {
         let event_rows = mem::take(&mut self.event_rows);
         let mut new_event = Event::new();
         new_event.set_region_id(self.snap_access.get_id());
-        new_event.set_request_id(self.request_id);
+        new_event.set_request_id(self.request_id.into_inner());
         new_event.mut_entries().set_entries(event_rows.into());
 
         debug!("send event {:?}", new_event);
