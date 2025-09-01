@@ -1,5 +1,5 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
-use std::{cmp, collections::HashMap, sync::Arc};
+use std::{cmp, collections::HashMap, ops::Deref, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
@@ -9,6 +9,7 @@ use kvenginepb::BlobCreate;
 use super::{builder::*, BlobRef};
 use crate::{
     error::IoContext,
+    ia::types::FileSegmentIdent,
     table::{
         file::File, sstable::PROP_KEY_ENCRYPTION_VER, BoundedDataSet, ChecksumType, DataBound,
         Error, InnerKey, Result, LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION,
@@ -33,7 +34,7 @@ fn verify_blob_checksum(checksum_type: u8, meta_slice: &[u8], data_slice: &[u8])
 pub struct BlobTable {
     file: Option<Arc<dyn File>>,
     preloaded_data: Option<Bytes>,
-    block_offsets: Vec<u32>,
+    block_indexes: Vec<BlobTableIndex>,
     footer: BlobFooter,
     smallest_key: Bytes,
     biggest_key: Bytes,
@@ -46,13 +47,12 @@ impl BlobTable {
         let size = file.size();
         let footer_data = file.read_footer(Self::footer_size())?;
         footer.unmarshal(&footer_data);
-        let offsets_data = file.read(footer.indexes_offset as u64, footer.indexes_len())?;
-        let offsets_len = footer.indexes_len() / std::mem::size_of::<u32>();
-        let mut block_offsets = Vec::with_capacity(offsets_len);
-        for i in 0..offsets_len {
-            block_offsets.push(LittleEndian::read_u32(
-                &offsets_data[i * std::mem::size_of::<u32>()..],
-            ));
+        let mut offsets_data = file.read(footer.indexes_offset as u64, footer.indexes_len())?;
+        let mut block_indexes = vec![];
+        while !offsets_data.is_empty() {
+            let mut index = BlobTableIndex::default();
+            index.unmarshal(&mut offsets_data);
+            block_indexes.push(index);
         }
         let props_data = file.read(
             footer.properties_offset as u64,
@@ -76,7 +76,7 @@ impl BlobTable {
         Ok(Self {
             file: Some(file),
             preloaded_data: None,
-            block_offsets,
+            block_indexes,
             footer,
             smallest_key,
             biggest_key,
@@ -92,14 +92,14 @@ impl BlobTable {
         }
         let footer_data = &bytes[size - BLOB_TABLE_FOOTER_SIZE..size];
         footer.unmarshal(footer_data);
-        let offsets_data = &bytes
-            [footer.indexes_offset as usize..footer.indexes_offset as usize + footer.indexes_len()];
-        let offsets_len = footer.indexes_len() / std::mem::size_of::<u32>();
-        let mut block_offsets = Vec::with_capacity(offsets_len);
-        for i in 0..offsets_len {
-            block_offsets.push(LittleEndian::read_u32(
-                &offsets_data[i * std::mem::size_of::<u32>()..],
-            ));
+        let mut offsets_data = bytes.slice(
+            footer.indexes_offset as usize..footer.indexes_offset as usize + footer.indexes_len(),
+        );
+        let mut block_indexes = vec![];
+        while !offsets_data.is_empty() {
+            let mut index = BlobTableIndex::default();
+            index.unmarshal(&mut offsets_data);
+            block_indexes.push(index);
         }
         let mut props_data = &bytes[footer.properties_offset as usize
             ..footer.properties_offset as usize + footer.properties_len(size)];
@@ -120,7 +120,7 @@ impl BlobTable {
         Ok(Self {
             file: None,
             preloaded_data: Some(bytes),
-            block_offsets,
+            block_indexes,
             footer,
             smallest_key,
             biggest_key,
@@ -299,12 +299,12 @@ impl BlobTable {
         self.footer.min_blob_size
     }
 
-    pub fn block_offsets(&self) -> Vec<u32> {
-        self.block_offsets.clone()
-    }
-
     pub const fn footer_size() -> usize {
         BLOB_TABLE_FOOTER_SIZE
+    }
+
+    pub fn meta_offset(&self) -> u32 {
+        self.footer.indexes_offset
     }
 
     pub fn to_blob_create(&self) -> BlobCreate {
@@ -314,6 +314,46 @@ impl BlobTable {
         blob_create.set_biggest(self.biggest_key().to_vec());
         blob_create.set_meta_offset(self.footer.indexes_offset);
         blob_create
+    }
+
+    pub fn is_sync(&self) -> bool {
+        if let Some(file) = &self.file {
+            file.is_sync()
+        } else {
+            true
+        }
+    }
+
+    pub fn get_remote_segments(
+        &self,
+        data_bound: DataBound<'_>,
+    ) -> Result<(Vec<FileSegmentIdent>, usize /* total_segments */)> {
+        if self.is_sync() {
+            return Ok((vec![], 0));
+        }
+        let Some(file) = &self.file else {
+            return Ok((vec![], 0));
+        };
+        // Calculate the start and end offsets of the remote segments
+        let mut start_off = None;
+        let mut end_off = None;
+        let mut last_offset = 0u32;
+        for index in &self.block_indexes {
+            if index.key.as_slice() > data_bound.lower_bound.deref() && start_off.is_none() {
+                start_off = Some(last_offset);
+            }
+            // NOTE: data_bound is exclusive upper bound.
+            if index.key.as_slice() >= data_bound.upper_bound.deref() {
+                end_off = Some(index.block_offset);
+                break;
+            }
+            last_offset = index.block_offset;
+        }
+
+        file.get_remote_segments(&[(
+            start_off.unwrap_or(0) as u64,
+            end_off.unwrap_or_else(|| self.meta_offset()) as u64,
+        )])
     }
 }
 

@@ -3,7 +3,7 @@
 use std::{mem, ops::Deref};
 
 use byteorder::{ByteOrder, LittleEndian};
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::EncryptionKey;
 
 use super::BlobRef;
@@ -88,7 +88,7 @@ impl BlobFooter {
         self.checksum_type = data.get_u8();
     }
 
-    pub fn marshal(&self, buf: &mut BytesMut) {
+    pub fn marshal(&self, buf: &mut Vec<u8>) {
         buf.put_u32_le(self.total_blob_size);
         buf.put_u32_le(self.indexes_offset);
         buf.put_u32_le(self.properties_offset);
@@ -100,7 +100,39 @@ impl BlobFooter {
     }
 
     pub fn is_match(&self) -> bool {
-        self.magic == BLOB_MAGIC_NUMBER
+        self.magic == BLOB_MAGIC_NUMBER && self.blob_format_version == BLOB_FORMAT_V1
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct BlobTableIndex {
+    pub block_offset: u32,
+    pub key_len: u32,
+    pub key: Vec<u8>,
+}
+
+impl BlobTableIndex {
+    pub fn new(block_offset: u32, key_len: u32, key: Vec<u8>) -> Self {
+        Self {
+            block_offset,
+            key_len,
+            key,
+        }
+    }
+}
+
+impl BlobTableIndex {
+    pub fn marshal(&self, buf: &mut Vec<u8>) {
+        buf.put_u32_le(self.block_offset);
+        buf.put_u32_le(self.key_len);
+        buf.put_slice(&self.key);
+    }
+
+    pub fn unmarshal(&mut self, buf: &mut Bytes) {
+        self.block_offset = buf.get_u32_le();
+        self.key_len = buf.get_u32_le();
+        self.key = buf[..self.key_len as usize].to_vec();
+        buf.advance(self.key_len as usize);
     }
 }
 
@@ -132,7 +164,7 @@ impl Default for BlobTableBuildOptions {
 pub struct BlobTableBuilder {
     fid: u64,
     buf: Vec<u8>,
-    block_offsets: Vec<u32>,
+    block_indexes: Vec<BlobTableIndex>,
     current_block_size: u32,
     block_size: u32,
     checksum_tp: u8,
@@ -144,6 +176,7 @@ pub struct BlobTableBuilder {
     biggest_key: Vec<u8>,
     encryption_key: Option<EncryptionKey>,
     compressed_buf: Vec<u8>,
+    table_meta_off: u32,
 }
 
 impl BlobTableBuilder {
@@ -158,7 +191,7 @@ impl BlobTableBuilder {
         Self {
             fid,
             buf: vec![],
-            block_offsets: vec![],
+            block_indexes: vec![],
             current_block_size: 0,
             block_size,
             // TODO(xxx): Enabling checksum is recommended in the future, as it is a crucial data
@@ -174,6 +207,7 @@ impl BlobTableBuilder {
             biggest_key: vec![],
             encryption_key,
             compressed_buf: vec![],
+            table_meta_off: 0,
         }
     }
 
@@ -189,7 +223,7 @@ impl BlobTableBuilder {
         Self {
             fid,
             buf: vec![],
-            block_offsets: vec![],
+            block_indexes: vec![],
             current_block_size: 0,
             checksum_tp: checksum_type as u8,
             compression_tp,
@@ -201,19 +235,21 @@ impl BlobTableBuilder {
             block_size,
             encryption_key,
             compressed_buf: vec![],
+            table_meta_off: 0,
         }
     }
 
     pub fn reset(&mut self, fid: u64) {
         self.fid = fid;
         self.buf.clear();
-        self.block_offsets.clear();
+        self.block_indexes.clear();
         self.current_block_size = 0;
         self.total_blob_size = 0;
         self.smallest_key.clear();
         self.biggest_key.clear();
         self.smallest_key.clear();
         self.compressed_buf.clear();
+        self.table_meta_off = 0;
     }
 
     pub fn add_blob(
@@ -237,7 +273,11 @@ impl BlobTableBuilder {
         self.total_blob_size += blob.len() as u64;
         self.current_block_size += blob.len() as u32;
         if self.current_block_size >= self.block_size {
-            self.block_offsets.push(self.buf.len() as u32);
+            self.block_indexes.push(BlobTableIndex::new(
+                self.buf.len() as u32,
+                key.len() as u32,
+                key.to_vec(),
+            ));
             self.current_block_size = 0;
         }
 
@@ -336,31 +376,44 @@ impl BlobTableBuilder {
         }
     }
 
-    fn add_property(buf: &mut BytesMut, key: &[u8], val: &[u8]) {
+    fn add_property(buf: &mut Vec<u8>, key: &[u8], val: &[u8]) {
         buf.put_u16_le(key.len() as u16);
         buf.put_slice(key);
         buf.put_u32_le(val.len() as u32);
         buf.put_slice(val);
     }
 
+    fn set_table_meta_off(&mut self, table_meta_off: u32) {
+        self.table_meta_off = table_meta_off;
+    }
+
     // Smallest and biggest key are used to indicate the key range of the blob file.
-    pub fn finish(&self) -> Bytes {
-        let mut buf = BytesMut::from(&self.buf[..]);
-        let index_offset = buf.len();
-        for offset in &self.block_offsets {
-            buf.put_u32_le(*offset);
+    pub fn finish(&mut self) -> Bytes {
+        let index_offset = self.buf.len();
+        self.set_table_meta_off(index_offset as u32);
+        for index in &self.block_indexes {
+            index.marshal(&mut self.buf);
         }
         if self.current_block_size > 0 {
-            let last_offset = self.block_offsets.last().cloned().unwrap_or(0);
-            buf.put_u32_le(self.current_block_size + last_offset);
+            let last_offset = self
+                .block_indexes
+                .last()
+                .map(|index| index.block_offset)
+                .unwrap_or(0);
+            let index = BlobTableIndex::new(
+                last_offset,
+                self.biggest_key.len() as u32,
+                self.biggest_key.clone(),
+            );
+            index.marshal(&mut self.buf);
         }
 
-        let properties_offset = buf.len();
-        BlobTableBuilder::add_property(&mut buf, PROP_KEY_SMALLEST, &self.smallest_key);
-        BlobTableBuilder::add_property(&mut buf, PROP_KEY_BIGGEST, &self.biggest_key);
+        let properties_offset = self.buf.len();
+        BlobTableBuilder::add_property(&mut self.buf, PROP_KEY_SMALLEST, &self.smallest_key);
+        BlobTableBuilder::add_property(&mut self.buf, PROP_KEY_BIGGEST, &self.biggest_key);
         if let Some(encryption_key) = &self.encryption_key {
             BlobTableBuilder::add_property(
-                &mut buf,
+                &mut self.buf,
                 PROP_KEY_ENCRYPTION_VER,
                 &encryption_key.current_ver.to_le_bytes(),
             )
@@ -375,12 +428,12 @@ impl BlobTableBuilder {
         footer.blob_format_version = BLOB_FORMAT_V1;
         footer.min_blob_size = self.min_blob_size;
         footer.magic = BLOB_MAGIC_NUMBER;
-        footer.marshal(&mut buf);
-        buf.freeze()
+        footer.marshal(&mut self.buf);
+        mem::take(&mut self.buf).into()
     }
 
     pub fn meta_offset(&self) -> usize {
-        self.buf.len()
+        self.table_meta_off as usize
     }
 
     pub fn is_empty(&self) -> bool {

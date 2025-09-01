@@ -13,7 +13,6 @@ use std::{
 };
 
 use async_trait::async_trait;
-use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Bytes, BytesMut};
 use log_wrappers::Value as LogValue;
 use schema::schema::StorageClass;
@@ -28,7 +27,7 @@ use crate::{
     metrics::ENGINE_IA_SYNC_READ_COUNTER,
     new_columnar_filename, new_sst_filename, new_vector_index_filename,
     table::{
-        blobtable::{self, blobtable::BlobTable},
+        blobtable::{self, blobtable::BlobTable, builder::BlobTableIndex},
         columnar::{ColumnarFileFooter, TableMeta, TableOffsets},
         file::{File, InMemFile, MmapData},
         search, sstable,
@@ -267,15 +266,14 @@ impl IaFile {
             mgr,
         };
 
-        let table_offsets_data = f.read_table_meta(table_meta_off, footer.indexes_len())?;
-        let offsets_count = table_offsets_data.len() / std::mem::size_of::<u32>();
+        let mut table_offsets_data = f.read_table_meta(table_meta_off, footer.indexes_len())?;
         let mut builder = SegmentOffsetsBuilder::new(segment_size);
-        for i in 0..offsets_count {
-            let offset =
-                LittleEndian::read_u32(&table_offsets_data[i * std::mem::size_of::<u32>()..]);
-            builder.push_block_off(offset as u64);
+        while !table_offsets_data.is_empty() {
+            let mut index = BlobTableIndex::default();
+            index.unmarshal(&mut table_offsets_data);
+            builder.push_block_off(index.block_offset as u64);
         }
-        builder.push_boundary(footer.indexes_offset as u64);
+        builder.push_boundary(table_meta_off);
         f.segment_offsets = builder.finish();
 
         Ok(f)
