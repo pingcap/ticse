@@ -3623,7 +3623,7 @@ async fn compact_for_cf(
                 config.compression_type,
                 compression_lvl,
                 config.min_blob_size,
-                config.segment_size,
+                config.block_size,
                 ctx.encryption_key.clone(),
             ),
         ))

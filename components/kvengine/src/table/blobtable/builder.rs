@@ -54,10 +54,9 @@ pub const PROP_KEY_SMALLEST: &[u8] = b"smallest_key";
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct BlobFooter {
-    pub total_blob_size: u64,
+    pub total_blob_size: u32,
     pub indexes_offset: u32,
     pub properties_offset: u32,
-    pub padding: u32,
     pub min_blob_size: u32,
     pub magic: u32,
     pub blob_format_version: u16,
@@ -72,10 +71,9 @@ pub const BLOB_ENTRY_VALUE_OFFSET: usize = BLOB_ENTRY_META_SIZE;
 
 impl BlobFooter {
     // NOTE: use mem::size_of::<BlobFooter>() has padding, so we use ACTUAL_SIZE.
-    pub const ACTUAL_SIZE: usize = mem::size_of::<u64>() +  // total_blob_size  
+    pub const ACTUAL_SIZE: usize = mem::size_of::<u32>() +  // total_blob_size  
         mem::size_of::<u32>() +  // indexes_offset
         mem::size_of::<u32>() +  // properties_offset
-        mem::size_of::<u32>() +  // padding
         mem::size_of::<u32>() +  // min_blob_size
         mem::size_of::<u32>() +  // magic
         mem::size_of::<u16>() +  // blob_format_version
@@ -93,8 +91,7 @@ impl BlobFooter {
     pub fn unmarshal(&mut self, mut data: &[u8]) {
         self.indexes_offset = data.get_u32_le();
         self.properties_offset = data.get_u32_le();
-        self.padding = data.get_u32_le();
-        self.total_blob_size = data.get_u64_le();
+        self.total_blob_size = data.get_u32_le();
         self.compression_type = data.get_u8();
         self.checksum_type = data.get_u8();
         self.blob_format_version = data.get_u16_le();
@@ -105,8 +102,7 @@ impl BlobFooter {
     pub fn marshal(&self, buf: &mut BytesMut) {
         buf.put_u32_le(self.indexes_offset);
         buf.put_u32_le(self.properties_offset);
-        buf.put_u32_le(self.padding);
-        buf.put_u64_le(self.total_blob_size);
+        buf.put_u32_le(self.total_blob_size);
         buf.put_u8(self.compression_type);
         buf.put_u8(self.checksum_type);
         buf.put_u16_le(self.blob_format_version);
@@ -128,7 +124,7 @@ pub struct BlobTableBuildOptions {
     pub max_blob_table_size: usize,
     // Do not bother creating a blob table if the target blob table size is not reached.
     pub target_blob_table_size: usize,
-    pub segment_size: u32,
+    pub block_size: u32,
 }
 
 impl Default for BlobTableBuildOptions {
@@ -138,7 +134,7 @@ impl Default for BlobTableBuildOptions {
             min_blob_size: 4096,
             max_blob_table_size: 64 * 1024 * 1024,
             target_blob_table_size: 2 * 1024 * 1024,
-            segment_size: 4 * 1024,
+            block_size: 32 * 1024,
         }
     }
 }
@@ -148,8 +144,8 @@ pub struct BlobTableBuilder {
     fid: u64,
     buf: Vec<u8>,
     offsets: Vec<u32>,
-    current_segment_size: u32,
-    segment_size: u32,
+    current_block_size: u32,
+    block_size: u32,
     checksum_tp: u8,
     compression_tp: u8,
     compression_lvl: i32,
@@ -167,15 +163,15 @@ impl BlobTableBuilder {
         compression_tp: u8,
         compression_lvl: i32,
         min_blob_size: u32,
-        segment_size: u32,
+        block_size: u32,
         encryption_key: Option<EncryptionKey>,
     ) -> Self {
         Self {
             fid,
             buf: vec![],
             offsets: vec![],
-            current_segment_size: 0,
-            segment_size,
+            current_block_size: 0,
+            block_size,
             // TODO(xxx): Enabling checksum is recommended in the future, as it is a crucial data
             // integrity feature that must be adopted by the storage format.
             // The likely reason it is currently disabled is the lack of blob cache, which could
@@ -197,7 +193,7 @@ impl BlobTableBuilder {
         compression_tp: u8,
         compression_lvl: i32,
         min_blob_size: u32,
-        segment_size: u32,
+        block_size: u32,
         encryption_key: Option<EncryptionKey>,
         checksum_type: ChecksumType,
     ) -> Self {
@@ -205,7 +201,7 @@ impl BlobTableBuilder {
             fid,
             buf: vec![],
             offsets: vec![],
-            current_segment_size: 0,
+            current_block_size: 0,
             checksum_tp: checksum_type as u8,
             compression_tp,
             compression_lvl,
@@ -213,7 +209,7 @@ impl BlobTableBuilder {
             total_blob_size: 0,
             smallest_key: vec![],
             biggest_key: vec![],
-            segment_size,
+            block_size,
             encryption_key,
             compressed_buf: vec![],
         }
@@ -223,7 +219,7 @@ impl BlobTableBuilder {
         self.fid = fid;
         self.buf.clear();
         self.offsets.clear();
-        self.current_segment_size = 0;
+        self.current_block_size = 0;
         self.total_blob_size = 0;
         self.smallest_key.clear();
         self.biggest_key.clear();
@@ -250,10 +246,10 @@ impl BlobTableBuilder {
             self.biggest_key.extend_from_slice(key);
         }
         self.total_blob_size += blob.len() as u64;
-        self.current_segment_size += blob.len() as u32;
-        if self.current_segment_size >= self.segment_size {
+        self.current_block_size += blob.len() as u32;
+        if self.current_block_size >= self.block_size {
             self.offsets.push(self.buf.len() as u32);
-            self.current_segment_size = 0;
+            self.current_block_size = 0;
         }
 
         let begin_off = self.buf.len();
@@ -365,9 +361,9 @@ impl BlobTableBuilder {
         for offset in &self.offsets {
             buf.put_u32_le(*offset);
         }
-        if self.current_segment_size > 0 {
+        if self.current_block_size > 0 {
             let last_offset = self.offsets.last().cloned().unwrap_or(0);
-            buf.put_u32_le(self.current_segment_size + last_offset);
+            buf.put_u32_le(self.current_block_size + last_offset);
         }
 
         let properties_offset = buf.len();
@@ -384,7 +380,7 @@ impl BlobTableBuilder {
         let mut footer = BlobFooter::default();
         footer.indexes_offset = index_offset as u32;
         footer.properties_offset = properties_offset as u32;
-        footer.total_blob_size = self.total_blob_size;
+        footer.total_blob_size = self.total_blob_size as u32;
         footer.compression_type = self.compression_tp;
         footer.checksum_type = self.checksum_tp;
         footer.blob_format_version = BLOB_FORMAT_V1;

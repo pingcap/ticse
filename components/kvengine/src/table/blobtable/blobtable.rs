@@ -289,7 +289,7 @@ impl BlobTable {
         (self.smallest_key(), self.biggest_key())
     }
 
-    pub fn total_blob_size(&self) -> u64 {
+    pub fn total_blob_size(&self) -> u32 {
         self.footer.total_blob_size
     }
 
