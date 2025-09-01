@@ -4,6 +4,9 @@ mod dedicated_file;
 mod layer;
 mod packedfile;
 
-pub use dedicated_file::*;
+#[cfg(test)]
+mod test_util;
+
 pub use layer::*;
 pub use packedfile::*;
+pub use dedicated_file::*;
