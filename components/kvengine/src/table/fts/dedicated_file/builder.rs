@@ -56,9 +56,9 @@ struct CurrentHandleBlock {
     pk_count: u32,
 
     // State for checking order
-    last_pk_int: Vec<i64>,
+    last_pk_int: i64,
     last_pk_common: Vec<u8>,
-    last_version: Vec<u64>,
+    last_version: u64,
 
     // Buffer for serializing the current Handle Block.
     serialized_buf: Vec<u8>,
@@ -75,9 +75,9 @@ impl CurrentHandleBlock {
         self.versions.clear();
         self.delete_marks.clear();
         self.pk_count = 0;
-        self.last_pk_int.clear();
+        self.last_pk_int = 0;
         self.last_pk_common.clear(); // Reuse buffer instead of setting to None
-        self.last_version.clear();
+        self.last_version = 0;
         self.serialized_buf.clear();
     }
 }
@@ -161,7 +161,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
 
         // Check ordering constraints
         if self.this_handle_block.pk_count > 0 {
-            let last_pk_int = self.this_handle_block.last_pk_int[0];
+            let last_pk_int = self.this_handle_block.last_pk_int;
 
             if pk < last_pk_int {
                 bail!(
@@ -171,13 +171,11 @@ impl<W: Write> DedicatedFileBuilder<W> {
                 );
             }
 
-            if pk == last_pk_int && version >= self.this_handle_block.last_version[0] {
+            if pk == last_pk_int && version >= self.this_handle_block.last_version {
                 bail!("Versions for the same PK must be added in descending order.");
             }
-        }
-
-        // If this is the first PK in the block, record it as start_key
-        if self.this_handle_block.pk_count == 0 {
+        } else {
+            // this is the first PK in the block, record it as start_key
             self.this_handle_block
                 .start_key
                 .extend_from_slice(&pk_bytes);
@@ -198,10 +196,8 @@ impl<W: Write> DedicatedFileBuilder<W> {
             .ok_or_else(|| anyhow!("Too many PKs in a single Handle Block"))?;
 
         // Update state for order checking
-        block.last_pk_int.clear();
-        block.last_pk_int.push(pk);
-        block.last_version.clear();
-        block.last_version.push(version);
+        block.last_pk_int = pk;
+        block.last_version = version;
 
         // Collect hashes for file-level PK filter (automatically deduplicated)
         self.pk_hashes.insert(farmhash::fingerprint64(&pk_bytes));
@@ -234,13 +230,11 @@ impl<W: Write> DedicatedFileBuilder<W> {
                 );
             }
 
-            if pk == last_pk_common && version >= self.this_handle_block.last_version[0] {
+            if pk == last_pk_common && version >= self.this_handle_block.last_version {
                 bail!("Versions for the same PK must be added in descending order.");
             }
-        }
-
-        // If this is the first PK in the block, record it as start_key
-        if self.this_handle_block.pk_count == 0 {
+        } else {
+            // this is the first PK in the block, record it as start_key
             self.this_handle_block.start_key.extend_from_slice(pk);
             self.this_handle_block.pk_common_offsets.push(0); // First offset is always 0
         }
@@ -265,8 +259,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
         // Update state for order checking - reuse buffer instead of allocating new Vec
         block.last_pk_common.clear();
         block.last_pk_common.extend_from_slice(pk);
-        block.last_version.clear();
-        block.last_version.push(version);
+        block.last_version = version;
 
         // Collect hashes for file-level PK filter (automatically deduplicated)
         self.pk_hashes.insert(farmhash::fingerprint64(pk));
