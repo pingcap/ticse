@@ -4246,6 +4246,7 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
+ "tantivy",
  "tempfile",
  "test_util",
  "thiserror 1.0.44",
