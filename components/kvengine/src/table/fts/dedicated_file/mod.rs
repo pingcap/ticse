@@ -2,8 +2,8 @@
 use std::fmt::Debug;
 
 use anyhow::{bail, Result};
-use hexhex::hex;
 use bytes::Buf;
+use hexhex::hex;
 
 use crate::table::ChecksumType;
 
