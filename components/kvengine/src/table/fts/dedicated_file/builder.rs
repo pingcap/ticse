@@ -28,7 +28,7 @@ pub struct DedicatedFileBuilderOptions {
 impl Default for DedicatedFileBuilderOptions {
     fn default() -> Self {
         Self {
-            handle_block_size: 1 * 1024 * 1024, // 1 MiB
+            handle_block_size: 1024 * 1024, // 1 MiB
             checksum_type: ChecksumType::Crc32c,
         }
     }
@@ -556,10 +556,10 @@ mod tests {
         let mut builder = create_test_builder(true);
 
         let result = builder.add_pk_int(-100, 100, false);
-        assert!(result.is_ok());
+        result.unwrap();
 
         let result = builder.add_pk_int(100, 100, false);
-        assert!(result.is_ok());
+        result.unwrap();
     }
 
     #[test]
