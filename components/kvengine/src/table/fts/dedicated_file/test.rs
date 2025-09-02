@@ -66,7 +66,7 @@ impl HandleBlockAccessor {
             // Check if within range
             if target_pk < self.n_pk as u64 {
                 // Verify if PK at this index matches
-                let pk_at_target = self.pk_at(target_pk as usize)?;
+                let pk_at_target = self.common_pk_at(target_pk as usize)?;
                 if pk_at_target.as_ref() == handle {
                     return Ok(target_pk as usize);
                 }
@@ -75,13 +75,13 @@ impl HandleBlockAccessor {
 
         let n = self.n_pk as usize;
         let pos = crate::table::try_search::<anyhow::Error>(n, |i| {
-            let pk_at_i = self.pk_at(i)?;
+            let pk_at_i = self.common_pk_at(i)?;
             Ok(pk_at_i.as_ref() >= handle)
         })?;
 
         // Check if we found an exact match
         if pos < n {
-            let pk_at_pos = self.pk_at(pos)?;
+            let pk_at_pos = self.common_pk_at(pos)?;
             if pk_at_pos.as_ref() == handle {
                 return Ok(pos);
             }
@@ -99,14 +99,14 @@ impl HandleBlockAccessor {
 
         let n = self.n_pk as usize;
         let pos = crate::table::try_search::<anyhow::Error>(n, |i| {
-            let mut pk_at_i = self.pk_at(i)?;
+            let mut pk_at_i = self.int_pk_at(i)?;
             let pk_int = pk_at_i.get_i64();
             Ok(pk_int >= handle)
         })?;
 
         // Check if we found an exact match
         if pos < n {
-            let mut pk_at_pos = self.pk_at(pos)?;
+            let mut pk_at_pos = self.int_pk_at(pos)?;
             let pk_int = pk_at_pos.get_i64();
             if pk_int == handle {
                 return Ok(pos);
@@ -295,7 +295,7 @@ async fn test_multi_block_int_handle_search() -> Result<()> {
         "Found index {} for PK {} in handle block {}",
         handle_idx, handle_in_range, block_idx
     );
-    let mut pk_bytes = handle_block_accessor.pk_at(handle_idx)?;
+    let mut pk_bytes = handle_block_accessor.int_pk_at(handle_idx)?;
     let pk = pk_bytes.get_i64();
     let ve = handle_block_accessor.version_at(handle_idx)?;
     let dm = handle_block_accessor.delete_mark_at(handle_idx)?;
@@ -390,7 +390,7 @@ async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<(
         );
 
         // Verify the PK data
-        let mut pk_bytes = handle_block_accessor.pk_at(handle_idx)?;
+        let mut pk_bytes = handle_block_accessor.int_pk_at(handle_idx)?;
         let pk = pk_bytes.get_i64();
         let version = handle_block_accessor.version_at(handle_idx)?;
         let delete_mark = handle_block_accessor.delete_mark_at(handle_idx)?;

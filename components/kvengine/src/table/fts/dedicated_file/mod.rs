@@ -1060,32 +1060,35 @@ impl HandleBlockAccessor {
         Ok(())
     }
 
-    fn pk_at(&self, i: usize) -> Result<Bytes> {
+    fn int_pk_at(&self, i: usize) -> Result<Bytes> {
         if i >= self.n_pk as usize {
             bail!("PK index {} out of bounds, n_pk={}", i, self.n_pk);
         }
 
-        if self.is_pk_int {
-            // Integer PK: directly read the i-th i64 from pk_data
-            let pks = self.pk_data.try_as_slice::<i64>()?;
-            let pk_int = pks[i];
-            Ok(Bytes::copy_from_slice(&pk_int.to_be_bytes()))
-        } else {
-            // Common PK: use offset array to extract data
-            let start_offset = self.pk_common_offsets[i] as usize;
-            let end_offset = self.pk_common_offsets[i + 1] as usize;
+        // Integer PK: directly read the i-th i64 from pk_data
+        let pks = self.pk_data.try_as_slice::<i64>()?;
+        let pk_int = pks[i];
+        Ok(Bytes::copy_from_slice(&pk_int.to_be_bytes()))
+    }
 
-            if start_offset > end_offset || end_offset > self.pk_data.len() {
-                bail!(
-                    "Invalid PK offsets: start={}, end={}, pk_data_len={}",
-                    start_offset,
-                    end_offset,
-                    self.pk_data.len()
-                );
-            }
-
-            Ok(self.pk_data.slice(start_offset..end_offset))
+    fn common_pk_at(&self, i: usize) -> Result<Bytes> {
+        if i >= self.n_pk as usize {
+            bail!("PK index {} out of bounds, n_pk={}", i, self.n_pk);
         }
+        // Common PK: use offset array to extract data
+        let start_offset = self.pk_common_offsets[i] as usize;
+        let end_offset = self.pk_common_offsets[i + 1] as usize;
+
+        if start_offset > end_offset || end_offset > self.pk_data.len() {
+            bail!(
+                "Invalid PK offsets: start={}, end={}, pk_data_len={}",
+                start_offset,
+                end_offset,
+                self.pk_data.len()
+            );
+        }
+
+        Ok(self.pk_data.slice(start_offset..end_offset))
     }
 
     fn version_at(&self, i: usize) -> Result<u64> {
@@ -1121,7 +1124,7 @@ impl HandleBlockAccessor {
         // For common PK, directly implement binary search logic
         let n = self.n_pk as usize;
         let pos = crate::table::try_search::<anyhow::Error>(n, |i| {
-            let pk_at_i = self.pk_at(i)?;
+            let pk_at_i = self.common_pk_at(i)?;
             match pk_at_i.as_ref().cmp(pk) {
                 Ordering::Less => Ok(false),
                 Ordering::Greater => Ok(true),
@@ -1133,7 +1136,7 @@ impl HandleBlockAccessor {
             return Ok(false);
         }
 
-        let pk_at_pos = self.pk_at(pos)?;
+        let pk_at_pos = self.common_pk_at(pos)?;
         if pk_at_pos.as_ref() == pk {
             let version_at_pos = self.version_at(pos)?;
             // We already know version_at_pos <= max_version (from search condition)
