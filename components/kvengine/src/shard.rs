@@ -1211,6 +1211,10 @@ impl Shard {
         None
     }
 
+    pub fn table_ids_need_columnar_major_compaction(&self) -> (Vec<i64>, Vec<i64>) {
+        self.get_table_ids_need_columnar_major_compaction(&self.get_data())
+    }
+
     fn get_table_ids_need_columnar_major_compaction(
         &self,
         data: &ShardData,
@@ -1627,6 +1631,10 @@ impl Shard {
 
     pub fn has_vector_index(&self) -> bool {
         !self.get_data().vector_indexes.is_empty()
+    }
+
+    pub fn get_vector_indexes(&self) -> Vec<VectorIndex> {
+        self.get_data().vector_indexes.get_all().to_vec()
     }
 
     pub fn get_vector_index(

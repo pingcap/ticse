@@ -590,6 +590,8 @@ pub struct BackupCluster {
     shards_need_flush: HashSet<u64>,
     // Set<shard_id>.
     shards_need_truncate: HashSet<u64>,
+    // Set<shard_id>.
+    shards_need_columnar_major_compaction: HashSet<u64>,
 
     meta_applier: Option<Arc<MetaApplier>>,
 
@@ -638,12 +640,14 @@ impl BackupCluster {
         self.shards.clear();
         self.shards_need_flush.clear();
         self.shards_need_truncate.clear();
+        self.shards_need_columnar_major_compaction.clear();
         self.tolerated_err = 0;
         self.txn_chunk_ids_in_wal = None;
         self.load_shards()?;
         self.collect_txn_chunks_in_wal()?;
 
-        self.check_all_shard_files()?;
+        let not_found_files = self.check_all_shard_files()?;
+        self.collect_shards_need_columnar_major_compaction(not_found_files);
 
         for store_id in self.get_all_stores_id() {
             self.setup_kv_engine(store_id)?;
@@ -695,6 +699,7 @@ impl BackupCluster {
             sorted_shards: Default::default(),
             shards_need_flush: Default::default(),
             shards_need_truncate: Default::default(),
+            shards_need_columnar_major_compaction: Default::default(),
             meta_applier: None,
             meta_sender: None,
             tolerated_err: 0,
@@ -828,7 +833,8 @@ impl BackupCluster {
         if archiving {
             return Ok(cluster);
         }
-        cluster.check_all_shard_files()?;
+        let not_found_files = cluster.check_all_shard_files()?;
+        cluster.collect_shards_need_columnar_major_compaction(not_found_files);
 
         for store_id in cluster.get_all_stores_id() {
             cluster.setup_kv_engine(store_id)?;
@@ -1016,12 +1022,27 @@ impl BackupCluster {
         if !store_shards.is_empty() {
             let mut meta_iter =
                 MetaIterator::new(kv_engine.get_engine_id(), store_shards, raw_metas);
-            let (metas, _) = kvengine::EngineCore::read_meta(&mut meta_iter)?;
+            let (mut metas, _) = kvengine::EngineCore::read_meta(&mut meta_iter)?;
             info!(
                 "Keyspace {} kv_engine load {} shards in restore keyspace",
                 self.keyspace_id,
                 metas.len()
             );
+
+            // Clear columnar related meta in metas if the shard need columnar major
+            // compaction.
+            for meta in metas.values_mut() {
+                if self
+                    .shards_need_columnar_major_compaction
+                    .contains(&meta.id)
+                {
+                    meta.clear_columnar_related_meta();
+                    info!(
+                        "Keyspace {} shard {} clear columnar related meta",
+                        self.keyspace_id, meta.id
+                    );
+                }
+            }
 
             let table_filter: Option<LoadTableFilterFn> = if self.load_all_tables {
                 None
@@ -1030,16 +1051,147 @@ impl BackupCluster {
                 // 1. Tables of shards need truncate, to get the `max_ts`.
                 // 2. Tables has locks (L0 or LOCK_CF) to replay commit requests.
                 let shard_need_truncate = self.shards_need_truncate.clone();
+                let shard_need_columnar_major_compaction =
+                    self.shards_need_columnar_major_compaction.clone();
                 let table_filter = move |shard_id: u64, tb: &kvengine::FileMeta| -> bool {
-                    shard_need_truncate.contains(&shard_id) || tb.has_locks()
+                    shard_need_truncate.contains(&shard_id)
+                        || shard_need_columnar_major_compaction.contains(&shard_id)
+                        || tb.has_locks()
                 };
                 Some(Arc::new(table_filter))
             };
             tikv_util::init_task_local_sync(|| {
                 kv_engine.load_shards(metas, recoverer, table_filter)
             })?;
+
+            self.trigger_compaction();
         }
         Ok(())
+    }
+
+    fn trigger_compaction(&self) {
+        self.trigger_columnar_major_compaction();
+        self.trigger_vector_index_compaction();
+    }
+
+    fn trigger_columnar_major_compaction(&self) {
+        let Some(kv_engine) = self.kv_engine.as_ref() else {
+            return;
+        };
+        let runtime = self.dfs.get_runtime();
+        let (tx, rx) = tikv_util::mpsc::unbounded();
+        let mut compaction_count = 0;
+        let keyspace_id = self.keyspace_id;
+        for &shard_id in self.shards_need_columnar_major_compaction.iter() {
+            if let Some(shard) = kv_engine.get_shard(shard_id) {
+                let Some(schema_file) = shard.get_schema_file() else {
+                    continue;
+                };
+                let table_ids = shard.table_ids_need_columnar_major_compaction();
+                let kv_engine = kv_engine.clone();
+                let tx = tx.clone();
+                compaction_count += 1;
+                runtime.spawn(async move {
+                    if let Some(Ok(cs)) = kv_engine
+                        .trigger_columnar_major_compaction_from_sst(
+                            &shard,
+                            table_ids,
+                            schema_file.get_version(),
+                        )
+                        .await
+                    {
+                        tx.send(Ok(cs)).unwrap();
+                    } else {
+                        tx.send(Err(Error::Other(box_err!(
+                            "Keyspace {} shard {} trigger columnar major compaction failed",
+                            keyspace_id,
+                            shard_id
+                        ))))
+                        .unwrap();
+                    }
+                });
+            }
+        }
+        for _ in 0..compaction_count {
+            match rx.recv() {
+                Ok(Ok(cs)) => kv_engine.handle_compact_response(cs),
+                Ok(Err(e)) => warn!("{}", e),
+                Err(e) => panic!("{}", e),
+            }
+        }
+    }
+
+    fn wait_shard_columnar_major_compaction_applied(&self, shard_id: u64) {
+        let Some(kv_engine) = self.kv_engine.as_ref() else {
+            return;
+        };
+        loop {
+            if let Some(shard) = kv_engine.get_shard(shard_id) {
+                if !shard.get_columnar_table_ids().is_empty() {
+                    return;
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn trigger_vector_index_compaction(&self) {
+        let Some(kv_engine) = self.kv_engine.as_ref() else {
+            return;
+        };
+        let runtime = self.dfs.get_runtime();
+        let (tx, rx) = tikv_util::mpsc::unbounded();
+        let mut compaction_count = 0;
+        let keyspace_id = self.keyspace_id;
+        for &shard_id in self.shards_need_columnar_major_compaction.iter() {
+            self.wait_shard_columnar_major_compaction_applied(shard_id);
+            if let Some(shard) = kv_engine.get_shard(shard_id) {
+                let indexes = shard.get_vector_indexes();
+                let Some(schema_file) = shard.get_schema_file() else {
+                    continue;
+                };
+                for vec_idx in indexes {
+                    if let Some(schema) = schema_file.get_table(vec_idx.table_id) {
+                        if !schema.vector_indexes.iter().any(|idx| {
+                            idx.index_id == vec_idx.index_id && idx.col_id == vec_idx.col_id
+                        }) {
+                            let kv_engine = kv_engine.clone();
+                            let tx = tx.clone();
+                            let shard = shard.clone();
+                            compaction_count += 1;
+                            runtime.spawn(async move {
+                                if let Some(Ok(cs)) = kv_engine
+                                    .trigger_vector_index_update(
+                                        &shard,
+                                        vec_idx.table_id,
+                                        vec_idx.index_id,
+                                        vec_idx.col_id,
+                                        true,
+                                    )
+                                    .await
+                                {
+                                    tx.send(Ok(cs)).unwrap();
+                                } else {
+                                    tx.send(Err(Error::Other(box_err!(
+                                        "Keyspace {} shard {} trigger vector index update failed",
+                                        keyspace_id,
+                                        shard_id
+                                    ))))
+                                    .unwrap();
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        for _ in 0..compaction_count {
+            match rx.recv() {
+                Ok(Ok(cs)) => kv_engine.handle_compact_response(cs),
+                Ok(Err(e)) => warn!("{}", e),
+                Err(e) => panic!("{}", e),
+            }
+        }
     }
 
     fn stop_engines(&mut self) {
@@ -1365,6 +1517,7 @@ impl BackupCluster {
             files.extend(shard.meta.all_files().iter().map(|(&id, fm)| TableFile {
                 id,
                 ftype: fm.file_type,
+                shard_id: shard.region_id,
             }));
             files.extend(
                 shard
@@ -1374,12 +1527,14 @@ impl BackupCluster {
                     .map(|id| TableFile {
                         id,
                         ftype: FileType::TxnChunk,
+                        shard_id: shard.region_id,
                     }),
             );
             if shard.meta.schema.is_valid() {
                 files.push(TableFile {
                     id: shard.meta.schema.file_id(),
                     ftype: FileType::Schema,
+                    shard_id: shard.region_id,
                 });
             }
             for vec_idx in &shard.meta.vector_indexes {
@@ -1387,6 +1542,7 @@ impl BackupCluster {
                     files.push(TableFile {
                         id: idx_file.get_id(),
                         ftype: FileType::VectorIndex,
+                        shard_id: shard.region_id,
                     });
                 }
             }
@@ -1399,19 +1555,31 @@ impl BackupCluster {
                 .map(|&id| TableFile {
                     id,
                     ftype: FileType::TxnChunk,
+                    shard_id: 0,
                 }),
         );
         files
     }
 
     // Should be called after load_shard and before setup_kv_engine.
-    pub fn check_all_shard_files(&self) -> Result<()> {
+    pub fn check_all_shard_files(&self) -> Result<Vec<TableFile> /* not_found_files */> {
+        let files = self.get_all_shard_files(None, None);
+        let not_found_files = get_not_found_files(&self.dfs, files)?;
         if let Some(archive_reader) = &self.archive_reader {
-            let files = self.get_all_shard_files(None, None);
-            let not_found_files = get_not_found_files(&self.dfs, files)?;
-            archive_reader.restore_files(not_found_files)?;
+            // TODO: Skip restore files for columnar and vector index files. Trigger
+            // columnar major compaction after setup_kv_engine.
+            archive_reader.restore_files(not_found_files.clone())?;
         }
-        Ok(())
+        Ok(not_found_files)
+    }
+
+    fn collect_shards_need_columnar_major_compaction(&mut self, not_found_files: Vec<TableFile>) {
+        for file in not_found_files {
+            if file.ftype == FileType::Columnar || file.ftype == FileType::VectorIndex {
+                self.shards_need_columnar_major_compaction
+                    .insert(file.shard_id);
+            }
+        }
     }
 
     fn get_leader_shards_and_preprocess(
