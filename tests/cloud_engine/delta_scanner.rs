@@ -14,7 +14,7 @@ use test_cloud_server::{
     util::Mutation,
     ServerCluster,
 };
-use tikv::storage::txn::{DeltaScanner, TxnEntry, TxnEntryScanner};
+use tikv::storage::txn::{CloudDeltaScanner, TxnEntry, TxnEntryScanner};
 use tikv_util::config::ReadableSize;
 use txn_types::{Key, Lock};
 
@@ -190,7 +190,7 @@ fn delta_scanner_multi_versions_same_key() {
     let upper = Key::from_raw(&upper_raw);
 
     // Scan delta from 0 to include all versions
-    let mut scanner = DeltaScanner::new(snap, 0, Some(lower.clone()), Some(upper));
+    let mut scanner = CloudDeltaScanner::new(snap, 0, Some(lower.clone()), Some(upper));
     scanner.init().unwrap();
 
     let mut actual: HashMap<Vec<u8>, EntryAgg> = HashMap::new();
@@ -241,7 +241,7 @@ fn delta_scanner_versions_and_lock_on_same_key() {
     let lower = Key::from_raw(&k);
     let upper = Key::from_raw(&upper_raw);
 
-    let mut scanner = DeltaScanner::new(snap, 0, Some(lower.clone()), Some(upper));
+    let mut scanner = CloudDeltaScanner::new(snap, 0, Some(lower.clone()), Some(upper));
     scanner.init().unwrap();
 
     let mut actual: HashMap<Vec<u8>, EntryAgg> = HashMap::new();
@@ -297,7 +297,7 @@ fn delta_scanner_mixed_keys_committed_and_uncommitted() {
     let lower = Key::from_raw(&k1);
     let upper = Key::from_raw(&upper_raw);
 
-    let mut scanner = DeltaScanner::new(snap, 0, Some(lower), Some(upper));
+    let mut scanner = CloudDeltaScanner::new(snap, 0, Some(lower), Some(upper));
     scanner.init().unwrap();
 
     let mut actual: HashMap<Vec<u8>, EntryAgg> = HashMap::new();
@@ -350,7 +350,7 @@ fn delta_scanner_filtered_by_start_ts() {
     let upper = Key::from_raw(&upper_raw);
 
     // Use from_ts == barrier_ts to filter out the first two commits.
-    let mut scanner = DeltaScanner::new(
+    let mut scanner = CloudDeltaScanner::new(
         snap,
         barrier_ts.into_inner(),
         Some(lower.clone()),
@@ -447,7 +447,7 @@ fn randomized_writes_and_verify(key_space: usize) {
 
     let lower = Key::from_raw(&min_key);
     let upper = Key::from_raw(&upper_raw);
-    let mut scanner = DeltaScanner::new(snap, 0, Some(lower), Some(upper));
+    let mut scanner = CloudDeltaScanner::new(snap, 0, Some(lower), Some(upper));
     scanner.init().unwrap();
 
     let mut actual: HashMap<Vec<u8>, EntryAgg> = HashMap::new();

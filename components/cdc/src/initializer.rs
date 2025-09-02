@@ -2,18 +2,18 @@
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc,
         atomic::{AtomicBool, Ordering},
+        Arc,
     },
     time::Duration,
 };
 
 use api_version::ApiV2;
 use crossbeam::atomic::AtomicCell;
-use engine_rocks::{PROP_MAX_TS, ReadPerfContext, ReadPerfInstant};
+use engine_rocks::{ReadPerfContext, ReadPerfInstant, PROP_MAX_TS};
 use engine_traits::{
-    CF_DEFAULT, CF_WRITE, DATA_KEY_PREFIX_LEN, IterOptions, KvEngine, Range,
-    Snapshot as EngineSnapshot,
+    IterOptions, KvEngine, Range, Snapshot as EngineSnapshot, CF_DEFAULT, CF_WRITE,
+    DATA_KEY_PREFIX_LEN,
 };
 use fail::fail_point;
 use keys::{data_end_key, data_key};
@@ -23,46 +23,44 @@ use kvproto::{
     kvrpcpb::ExtraOp as TxnExtraOp,
     metapb::{Region, RegionEpoch},
 };
-use raftstore::{
-    coprocessor::ObserveHandle,
-    store::{
-        fsm::ChangeObserver,
-    },
-};
+use raftstore::{coprocessor::ObserveHandle, store::fsm::ChangeObserver};
 use rfstore::{
     router::CdcHandle,
-    store::{msg::{Callback, ReadResponse}, RegionSnapshot},
-    
+    store::{
+        msg::{Callback, ReadResponse},
+        RegionSnapshot,
+    },
 };
 use tikv::storage::{
-    Statistics,
     kv::Snapshot,
-    mvcc::{DeltaScanner, ScannerBuilder, CloudReader},
-    txn::{TxnEntry, TxnEntryScanner},
+    mvcc::{CloudReader, DeltaScanner, ScannerBuilder},
+    txn::{CloudDeltaScanner, TxnEntry, TxnEntryScanner},
+    Statistics,
 };
 use tikv_kv::{Iterator, ScanMode};
 use tikv_util::{
-    Either, box_err,
+    box_err,
     codec::number,
     debug, defer, error, info,
-    sys::inspector::{ThreadInspector, self_thread_inspector},
-    time::{Instant, Limiter, duration_to_sec},
+    sys::inspector::{self_thread_inspector, ThreadInspector},
+    time::{duration_to_sec, Instant, Limiter},
     warn,
     worker::Scheduler,
+    Either,
 };
 use tokio::sync::Semaphore;
 use txn_types::{Key, KvPair, LockType, OldValue, TimeStamp};
 
 use crate::{
-    Error, Result, Task,
     channel::CdcEvent,
     delegate::{
-        Delegate, DownstreamId, DownstreamState, MiniLock, ObservedRange, post_init_downstream,
+        post_init_downstream, Delegate, DownstreamId, DownstreamState, MiniLock, ObservedRange,
     },
     endpoint::Deregister,
     metrics::*,
-    old_value::{OldValueCursors, near_seek_old_value},
+    old_value::{near_seek_old_value, OldValueCursors},
     service::{ConnId, RequestId},
+    Error, Result, Task,
 };
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -77,6 +75,23 @@ pub(crate) struct ScanStat {
 
 pub(crate) enum Scanner<S: Snapshot> {
     TxnKvScanner(DeltaScanner<S>),
+    CloudTxnKvScanner(CloudDeltaScanner),
+}
+
+impl<S: Snapshot> TxnEntryScanner for Scanner<S> {
+    fn next_entry(&mut self) -> tikv::storage::txn::Result<Option<TxnEntry>> {
+        match self {
+            Scanner::TxnKvScanner(scanner) => scanner.next_entry(),
+            Scanner::CloudTxnKvScanner(scanner) => scanner.next_entry(),
+        }
+    }
+
+    fn take_statistics(&mut self) -> Statistics {
+        match self {
+            Scanner::TxnKvScanner(scanner) => scanner.take_statistics(),
+            Scanner::CloudTxnKvScanner(scanner) => scanner.take_statistics(),
+        }
+    }
 }
 
 pub(crate) struct Initializer {
@@ -188,10 +203,7 @@ impl Initializer {
         }
     }
 
-    pub(crate) async fn on_change_cmd_response(
-        &mut self,
-        mut resp: ReadResponse,
-    ) -> Result<()> {
+    pub(crate) async fn on_change_cmd_response(&mut self, mut resp: ReadResponse) -> Result<()> {
         if let Some(region_snapshot) = resp.snapshot {
             let region = region_snapshot.region.as_deref().unwrap().clone();
             assert_eq!(self.region_id, region.get_id());
@@ -213,8 +225,7 @@ impl Initializer {
         &mut self,
         snap: RegionSnapshot,
         region: Region,
-    ) -> Result<ScanStat>
-    {
+    ) -> Result<ScanStat> {
         CDC_SCAN_TASKS.with_label_values(&["ongoing"]).inc();
         defer!(CDC_SCAN_TASKS.with_label_values(&["ongoing"]).dec());
 
@@ -270,12 +281,8 @@ impl Initializer {
             // Scan and collect locks if build_resolver is true. The range
             // should be the whole region span instead of subscribed span,
             // because those locks will be shared between multiple Downstreams.
-            let mut reader = CloudReader::new(
-                snap.get_kvengine_snap().unwrap().clone(),
-                false,
-            );
-            let (key_locks, has_remain) =
-                reader.scan_locks(None, None, |_| true, 0)?;
+            let mut reader = CloudReader::new(snap.get_kvengine_snap().unwrap().clone(), false);
+            let (key_locks, has_remain) = reader.scan_locks(None, None, |_| true, 0)?;
             assert!(!has_remain);
             let mut locks = BTreeMap::<Key, MiniLock>::new();
             for (key, lock) in key_locks {
@@ -302,14 +309,22 @@ impl Initializer {
             };
 
             // Time range: (checkpoint_ts, max]
-            let txnkv_scanner = ScannerBuilder::new(snap, TimeStamp::max())
-                .fill_cache(false)
-                .range(Some(start_key), upper_boundary)
-                .hint_min_ts(hint_min_ts)
-                .build_delta_scanner(self.checkpoint_ts, TxnExtraOp::ReadOldValue)
-                .unwrap();
-
-            Scanner::TxnKvScanner(txnkv_scanner)
+            match snap.get_kvengine_snap() {
+                None => Scanner::TxnKvScanner(
+                    ScannerBuilder::new(snap, TimeStamp::max())
+                        .fill_cache(false)
+                        .range(Some(start_key), upper_boundary)
+                        .hint_min_ts(hint_min_ts)
+                        .build_delta_scanner(self.checkpoint_ts, TxnExtraOp::ReadOldValue)
+                        .unwrap(),
+                ),
+                Some(snapacc) => Scanner::CloudTxnKvScanner(CloudDeltaScanner::new(
+                    snapacc.clone(),
+                    self.checkpoint_ts.into_inner(),
+                    Some(start_key),
+                    upper_boundary,
+                )),
+            }
         };
 
         fail_point!("cdc_incremental_scan_start");
@@ -415,17 +430,15 @@ impl Initializer {
         let mut stats = Statistics::default();
         while total_bytes <= self.max_scan_batch_bytes && total_size < self.max_scan_batch_size {
             total_size += 1;
-            match scanner {
-                Scanner::TxnKvScanner(scanner) => match scanner.next_entry()? {
-                    Some(mut entry) => {
-                        read_old_value(entry.old_value(), &mut stats)?;
-                        total_bytes += entry.size();
-                        entries.push(Some(entry));
-                    }
-                    None => {
-                        entries.push(None);
-                        break;
-                    }
+            match scanner.next_entry()? {
+                Some(mut entry) => {
+                    read_old_value(entry.old_value(), &mut stats)?;
+                    total_bytes += entry.size();
+                    entries.push(Some(entry));
+                }
+                None => {
+                    entries.push(None);
+                    break;
                 }
             }
         }
@@ -568,8 +581,8 @@ impl Initializer {
         //     Some(t) => t,
         //     None => return false,
         // };
-        // let collection = match tablet.table_properties_collection(CF_WRITE, &[range]) {
-        //     Ok(collection) => collection,
+        // let collection = match tablet.table_properties_collection(CF_WRITE,
+        // &[range]) {     Ok(collection) => collection,
         //     Err(_) => return false,
         // };
 
@@ -578,7 +591,8 @@ impl Initializer {
         // collection.iter_table_properties(|table_prop| {
         //     let prop = table_prop.get_user_collected_properties();
         //     tables += 1;
-        //     if let Some((_, keys)) = prop.approximate_size_and_keys(&start_key, &end_key) {
+        //     if let Some((_, keys)) =
+        // prop.approximate_size_and_keys(&start_key, &end_key) {
         //         total_count += keys;
 
         //         if prop
@@ -593,10 +607,10 @@ impl Initializer {
         // });
 
         // let valid_count = total_count - filtered_count;
-        // let use_ts_filter = valid_count as f64 <= total_count as f64 * self.ts_filter_ratio;
-        // info!("cdc incremental scan uses ts filter: {}", use_ts_filter;
-        //     "region_id" => self.region_id,
-        //     "hint_min_ts" => hint_min_ts,
+        // let use_ts_filter = valid_count as f64 <= total_count as f64 *
+        // self.ts_filter_ratio; info!("cdc incremental scan uses ts
+        // filter: {}", use_ts_filter;     "region_id" =>
+        // self.region_id,     "hint_min_ts" => hint_min_ts,
         //     "mvcc_versions" => total_count,
         //     "filtered_versions" => filtered_count,
         //     "tables" => tables);
@@ -610,31 +624,32 @@ mod tests {
         collections::BTreeMap,
         fmt::Display,
         sync::{
-            Arc,
             atomic::AtomicBool,
-            mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel},
+            mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender},
+            Arc,
         },
         time::Duration,
     };
 
     use engine_rocks::{BlobRunMode, RocksEngine};
-    use engine_traits::{CF_WRITE, MiscExt};
-    use futures::{StreamExt, executor::block_on};
+    use engine_traits::{MiscExt, CF_WRITE};
+    use futures::{executor::block_on, StreamExt};
     use kvproto::{
-        cdcpb::{Event_oneof_event, EventLogType},
+        cdcpb::{EventLogType, Event_oneof_event},
         errorpb::Error as ErrorHeader,
     };
-    use raftstore::{coprocessor::ObserveHandle, router::CdcRaftRouter};
+    use raftstore::coprocessor::ObserveHandle;
+    use rfstore::CdcRaftRouter;
     use test_raftstore::MockRaftStoreRouter;
     use tikv::{
         config::DbConfig,
         storage::{
-            TestEngineBuilder,
             kv::Engine,
             txn::tests::{
                 must_acquire_pessimistic_lock, must_commit, must_prewrite_delete,
                 must_prewrite_put, must_prewrite_put_with_txn_soucre,
             },
+            TestEngineBuilder,
         },
     };
     use tikv_util::{
@@ -672,13 +687,13 @@ mod tests {
         scan_limit: usize,
         fetch_limit: usize,
         buffer: usize,
-        engine: Option<RocksEngine>,
+        _engine: Option<RocksEngine>,
         kv_api: ChangeDataRequestKvApi,
         filter_loop: bool,
     ) -> (
         LazyWorker<Task>,
         Runtime,
-        Initializer<RocksEngine>,
+        Initializer,
         Receiver<Task>,
         crate::channel::Drain,
     ) {
@@ -707,12 +722,6 @@ mod tests {
             downstream_state,
             scan_truncated: Arc::new(Default::default()),
 
-            tablet: engine.or_else(|| {
-                TestEngineBuilder::new()
-                    .build_without_cache()
-                    .unwrap()
-                    .kv_engine()
-            }),
             sched: receiver_worker.scheduler(),
             sink,
             concurrency_semaphore: Arc::new(Semaphore::new(1)),

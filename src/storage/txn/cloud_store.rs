@@ -366,7 +366,7 @@ fn range_error(
 /// - committed versions (from Write CF) as `TxnEntry::Commit` (including
 ///   deletes),
 /// - uncommitted prewrite locks (from Lock CF) as `TxnEntry::Prewrite`.
-pub struct DeltaScanner {
+pub struct CloudDeltaScanner {
     lock_iter: kvengine::read::Iterator,
     iter: kvengine::read::Iterator,
     start_ts: u64,
@@ -450,7 +450,7 @@ impl DeltaEntry {
     }
 }
 
-impl DeltaScanner {
+impl CloudDeltaScanner {
     #[maybe_async::both]
     pub async fn new(
         snap: SnapAccess,
@@ -572,7 +572,7 @@ impl DeltaScanner {
     }
 }
 
-impl super::TxnEntryScanner for DeltaScanner {
+impl super::TxnEntryScanner for CloudDeltaScanner {
     fn next_entry(&mut self) -> Result<Option<TxnEntry>> {
         Ok(self.next_inner()?.map(DeltaEntry::into_txn_entry))
     }
