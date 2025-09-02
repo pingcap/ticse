@@ -1,3 +1,5 @@
+// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+
 use std::{io, ops::Range, path::Path, sync::Arc};
 
 use bytes::Bytes;
@@ -16,35 +18,35 @@ use tantivy::directory::{
 pub struct MmapDirectory {
     // Direct fields for each file type. This is far more efficient
     // than a HashMap for a small, fixed set of files.
-    meta: Option<Bytes>,
-    managed: Option<Bytes>,
-    term: Option<Bytes>,
-    idx: Option<Bytes>,
-    pos: Option<Bytes>,
-    store: Option<Bytes>,
-    fast: Option<Bytes>,
-    fieldnorm: Option<Bytes>,
+    meta: Bytes,
+    managed: Bytes,
+    term: Bytes,
+    idx: Bytes,
+    pos: Bytes,
+    store: Bytes,
+    fast: Bytes,
+    fieldnorm: Bytes,
 }
 
 impl MmapDirectory {
     /// Creates a new MmapDirectory.
     ///
-    /// It slices the main data_block immediately to populate the fields
+    /// It takes ownership of file data from the map to populate the fields
     /// for each required Tantivy file.
     ///
     /// # Arguments
-    /// * `data_block` - The entire mmap'd Data Block memory region.
-    /// * `file_ranges` - Iterator of (file_type, offset, size) tuples.
-    pub fn new(files: std::collections::HashMap<String, Bytes>) -> Self {
+    /// * `files` - A map where keys are canonical file names (e.g.,
+    ///   "meta.json", ".term") and values are the file content as `Bytes`.
+    pub fn new(mut files: std::collections::HashMap<String, Bytes>) -> Self {
         Self {
-            meta: files.get("meta.json").cloned(),
-            managed: files.get(".managed.json").cloned(),
-            term: files.get(".term").cloned(),
-            idx: files.get(".idx").cloned(),
-            pos: files.get(".pos").cloned(),
-            store: files.get(".store").cloned(),
-            fast: files.get(".fast").cloned(),
-            fieldnorm: files.get(".fieldnorm").cloned(),
+            meta: files.remove("meta.json").unwrap_or_default(),
+            managed: files.remove(".managed.json").unwrap_or_default(),
+            term: files.remove(".term").unwrap_or_default(),
+            idx: files.remove(".idx").unwrap_or_default(),
+            pos: files.remove(".pos").unwrap_or_default(),
+            store: files.remove(".store").unwrap_or_default(),
+            fast: files.remove(".fast").unwrap_or_default(),
+            fieldnorm: files.remove(".fieldnorm").unwrap_or_default(),
         }
     }
 
@@ -56,25 +58,25 @@ impl MmapDirectory {
         let file_name = path.file_name()?.to_str()?;
 
         let bytes = match file_name {
-            s if s.ends_with(".term") => self.term.as_ref(),
-            s if s.ends_with(".idx") => self.idx.as_ref(),
-            s if s.ends_with(".pos") => self.pos.as_ref(),
-            s if s.ends_with(".store") => self.store.as_ref(),
-            s if s.ends_with(".fast") => self.fast.as_ref(),
-            s if s.ends_with(".fieldnorm") => self.fieldnorm.as_ref(),
+            s if s.ends_with(".term") => &self.term,
+            s if s.ends_with(".idx") => &self.idx,
+            s if s.ends_with(".pos") => &self.pos,
+            s if s.ends_with(".store") => &self.store,
+            s if s.ends_with(".fast") => &self.fast,
+            s if s.ends_with(".fieldnorm") => &self.fieldnorm,
             s if s.ends_with(".json") => {
                 if file_name == "meta.json" {
-                    self.meta.as_ref()
+                    &self.meta
                 } else if file_name == ".managed.json" {
-                    self.managed.as_ref()
+                    &self.managed
                 } else {
-                    None
+                    return None;
                 }
             }
-            _ => None,
+            _ => return None,
         };
 
-        bytes
+        if bytes.is_empty() { None } else { Some(bytes) }
     }
 }
 
@@ -199,28 +201,13 @@ mod tests {
             ".managed.json".to_string(),
             Bytes::from(".managed.json content"),
         );
+        files.insert(".term".to_string(), Bytes::from("segment.term content"));
+        files.insert(".idx".to_string(), Bytes::from("segment.idx content"));
+        files.insert(".pos".to_string(), Bytes::from("segment.pos content"));
+        files.insert(".store".to_string(), Bytes::from("segment.store content"));
+        files.insert(".fast".to_string(), Bytes::from("segment.fast content"));
         files.insert(
-            "segment.term".to_string(),
-            Bytes::from("segment.term content"),
-        );
-        files.insert(
-            "segment.idx".to_string(),
-            Bytes::from("segment.idx content"),
-        );
-        files.insert(
-            "segment.pos".to_string(),
-            Bytes::from("segment.pos content"),
-        );
-        files.insert(
-            "segment.store".to_string(),
-            Bytes::from("segment.store content"),
-        );
-        files.insert(
-            "segment.fast".to_string(),
-            Bytes::from("segment.fast content"),
-        );
-        files.insert(
-            "segment.fieldnorm".to_string(),
+            ".fieldnorm".to_string(),
             Bytes::from("segment.fieldnorm content"),
         );
 
@@ -233,14 +220,14 @@ mod tests {
         let directory = MmapDirectory::new(files);
 
         // Verify that all expected files are present
-        assert!(directory.meta.is_some());
-        assert!(directory.managed.is_some());
-        assert!(directory.term.is_some());
-        assert!(directory.idx.is_some());
-        assert!(directory.pos.is_some());
-        assert!(directory.store.is_some());
-        assert!(directory.fast.is_some());
-        assert!(directory.fieldnorm.is_some());
+        assert!(!directory.meta.is_empty());
+        assert!(!directory.managed.is_empty());
+        assert!(!directory.term.is_empty());
+        assert!(!directory.idx.is_empty());
+        assert!(!directory.pos.is_empty());
+        assert!(!directory.store.is_empty());
+        assert!(!directory.fast.is_empty());
+        assert!(!directory.fieldnorm.is_empty());
     }
 
     #[test]
@@ -249,15 +236,15 @@ mod tests {
         let files = std::collections::HashMap::new();
         let directory = MmapDirectory::new(files);
 
-        // All files should be absent
-        assert!(directory.meta.is_none());
-        assert!(directory.managed.is_none());
-        assert!(directory.term.is_none());
-        assert!(directory.idx.is_none());
-        assert!(directory.pos.is_none());
-        assert!(directory.store.is_none());
-        assert!(directory.fast.is_none());
-        assert!(directory.fieldnorm.is_none());
+        // All files should be absent (represented by empty Bytes)
+        assert!(directory.meta.is_empty());
+        assert!(directory.managed.is_empty());
+        assert!(directory.term.is_empty());
+        assert!(directory.idx.is_empty());
+        assert!(directory.pos.is_empty());
+        assert!(directory.store.is_empty());
+        assert!(directory.fast.is_empty());
+        assert!(directory.fieldnorm.is_empty());
     }
 
     #[test]
@@ -268,14 +255,14 @@ mod tests {
         let directory = MmapDirectory::new(files);
 
         // Only meta should be present
-        assert!(directory.meta.is_some());
-        assert!(directory.managed.is_none());
-        assert!(directory.term.is_none());
-        assert!(directory.idx.is_none());
-        assert!(directory.pos.is_none());
-        assert!(directory.store.is_none());
-        assert!(directory.fast.is_none());
-        assert!(directory.fieldnorm.is_none());
+        assert!(!directory.meta.is_empty());
+        assert!(directory.managed.is_empty());
+        assert!(directory.term.is_empty());
+        assert!(directory.idx.is_empty());
+        assert!(directory.pos.is_empty());
+        assert!(directory.store.is_empty());
+        assert!(directory.fast.is_empty());
+        assert!(directory.fieldnorm.is_empty());
     }
 
     #[test]
@@ -302,15 +289,12 @@ mod tests {
     fn test_exists_with_hash_prefixes() {
         // Create test data with hash prefixes
         let mut files = std::collections::HashMap::new();
-        files.insert("segment.term".to_string(), Bytes::from("term content"));
-        files.insert("segment.idx".to_string(), Bytes::from("idx content"));
-        files.insert("segment.pos".to_string(), Bytes::from("pos content"));
-        files.insert("segment.store".to_string(), Bytes::from("store content"));
-        files.insert("segment.fast".to_string(), Bytes::from("fast content"));
-        files.insert(
-            "segment.fieldnorm".to_string(),
-            Bytes::from("fieldnorm content"),
-        );
+        files.insert(".term".to_string(), Bytes::from("term content"));
+        files.insert(".idx".to_string(), Bytes::from("idx content"));
+        files.insert(".pos".to_string(), Bytes::from("pos content"));
+        files.insert(".store".to_string(), Bytes::from("store content"));
+        files.insert(".fast".to_string(), Bytes::from("fast content"));
+        files.insert(".fieldnorm".to_string(), Bytes::from("fieldnorm content"));
         let directory = MmapDirectory::new(files);
 
         // Test files with hash prefixes (Tantivy-generated filenames)
@@ -441,7 +425,7 @@ mod tests {
 
     #[test]
     fn test_bounds_checking() {
-        // Test with valid files only (new structure doesn't do bounds checking)
+        // Test with valid files only
         let mut files = std::collections::HashMap::new();
         files.insert("meta.json".to_string(), Bytes::from("sma"));
         let directory = MmapDirectory::new(files);
@@ -457,11 +441,13 @@ mod tests {
     fn test_zero_size_files() {
         // Test with empty and normal files
         let mut files = std::collections::HashMap::new();
-        files.insert("segment.term".to_string(), Bytes::from("content"));
-        // Note: zero-size files are simply not added to the HashMap
+        files.insert(".term".to_string(), Bytes::from("content"));
+        // Note: zero-size files are represented by not being in the map.
+        // MmapDirectory::new will create an empty Bytes for them.
         let directory = MmapDirectory::new(files);
 
-        // Zero-size file should not be present (not in HashMap)
+        // A file not in the original map should exist as an empty Bytes,
+        // but get_file_bytes will return None, so exists() is false.
         assert!(!directory.exists(Path::new("meta.json")).unwrap());
 
         // Normal file should be present

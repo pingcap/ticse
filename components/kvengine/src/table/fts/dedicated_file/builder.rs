@@ -28,7 +28,7 @@ pub struct DedicatedFileBuilderOptions {
 impl Default for DedicatedFileBuilderOptions {
     fn default() -> Self {
         Self {
-            handle_block_size: 16 * 1024 * 1024, // 16 MiB
+            handle_block_size: 1 * 1024 * 1024, // 1 MiB
             checksum_type: ChecksumType::Crc32c,
         }
     }
@@ -56,9 +56,9 @@ struct CurrentHandleBlock {
     pk_count: u32,
 
     // State for checking order
-    last_pk_int: Option<i64>,
-    last_pk_common: Option<Vec<u8>>,
-    last_version: Option<u64>,
+    last_pk_int: Vec<i64>,
+    last_pk_common: Vec<u8>,
+    last_version: Vec<u64>,
 
     // Buffer for serializing the current Handle Block.
     serialized_buf: Vec<u8>,
@@ -75,9 +75,9 @@ impl CurrentHandleBlock {
         self.versions.clear();
         self.delete_marks.clear();
         self.pk_count = 0;
-        self.last_pk_int = None;
-        self.last_pk_common = None;
-        self.last_version = None;
+        self.last_pk_int.clear();
+        self.last_pk_common.clear(); // Reuse buffer instead of setting to None
+        self.last_version.clear();
         self.serialized_buf.clear();
     }
 }
@@ -160,10 +160,8 @@ impl<W: Write> DedicatedFileBuilder<W> {
         let pk_bytes = pk.to_be_bytes();
 
         // Check ordering constraints
-        if self.this_handle_block.last_pk_int.is_some()
-            && self.this_handle_block.last_version.is_some()
-        {
-            let last_pk_int = self.this_handle_block.last_pk_int.unwrap();
+        if self.this_handle_block.pk_count > 0 {
+            let last_pk_int = self.this_handle_block.last_pk_int[0];
 
             if pk < last_pk_int {
                 bail!(
@@ -173,7 +171,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
                 );
             }
 
-            if pk == last_pk_int && version >= self.this_handle_block.last_version.unwrap() {
+            if pk == last_pk_int && version >= self.this_handle_block.last_version[0] {
                 bail!("Versions for the same PK must be added in descending order.");
             }
         }
@@ -200,8 +198,10 @@ impl<W: Write> DedicatedFileBuilder<W> {
             .ok_or_else(|| anyhow!("Too many PKs in a single Handle Block"))?;
 
         // Update state for order checking
-        block.last_pk_int = Some(pk);
-        block.last_version = Some(version);
+        block.last_pk_int.clear();
+        block.last_pk_int.push(pk);
+        block.last_version.clear();
+        block.last_version.push(version);
 
         // Collect hashes for file-level PK filter (automatically deduplicated)
         self.pk_hashes.insert(farmhash::fingerprint64(&pk_bytes));
@@ -224,15 +224,8 @@ impl<W: Write> DedicatedFileBuilder<W> {
         }
 
         // Check ordering constraints
-        if self.this_handle_block.last_pk_common.is_some()
-            && self.this_handle_block.last_version.is_some()
-        {
-            let last_pk_common = self
-                .this_handle_block
-                .last_pk_common
-                .as_ref()
-                .unwrap()
-                .as_slice();
+        if self.this_handle_block.pk_count > 0 {
+            let last_pk_common = self.this_handle_block.last_pk_common.as_slice();
             if pk < last_pk_common {
                 bail!(
                     "PKs must be added in ascending order. Previous: {}, Current: {}",
@@ -241,7 +234,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
                 );
             }
 
-            if pk == last_pk_common && version >= self.this_handle_block.last_version.unwrap() {
+            if pk == last_pk_common && version >= self.this_handle_block.last_version[0] {
                 bail!("Versions for the same PK must be added in descending order.");
             }
         }
@@ -259,7 +252,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
         block
             .pk_common_offsets
             .push(u64::try_from(block.pk_common_data.len())?);
-        block.current_size += pk.len() + block.pk_common_offsets.len() * 8;
+        block.current_size += pk.len() + 8; // pk data + one u64 offset
         block.versions.push(version);
         block.delete_marks.push(is_delete as u8);
         block.current_size += 8 + 1; // version + delete_mark
@@ -269,9 +262,11 @@ impl<W: Write> DedicatedFileBuilder<W> {
             .checked_add(1)
             .ok_or_else(|| anyhow!("Too many PKs in a single Handle Block"))?;
 
-        // Update state for order checking
-        block.last_pk_common = Some(pk.to_vec());
-        block.last_version = Some(version);
+        // Update state for order checking - reuse buffer instead of allocating new Vec
+        block.last_pk_common.clear();
+        block.last_pk_common.extend_from_slice(pk);
+        block.last_version.clear();
+        block.last_version.push(version);
 
         // Collect hashes for file-level PK filter (automatically deduplicated)
         self.pk_hashes.insert(farmhash::fingerprint64(pk));
@@ -554,6 +549,17 @@ mod tests {
                 .to_string()
                 .contains("Common PK cannot be empty")
         );
+    }
+
+    #[test]
+    fn test_builder_add_int_pk() {
+        let mut builder = create_test_builder(true);
+
+        let result = builder.add_pk_int(-100, 100, false);
+        assert!(result.is_ok());
+
+        let result = builder.add_pk_int(100, 100, false);
+        assert!(result.is_ok());
     }
 
     #[test]
