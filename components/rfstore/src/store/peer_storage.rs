@@ -860,10 +860,10 @@ pub fn load_engine_meta(
     let mut change_set = kvenginepb::ChangeSet::default();
     change_set.merge_from_bytes(&shard_meta_bin).unwrap();
     let mut shard_meta = ShardMeta::new(store_id, &change_set);
-    debug!("{} load_engine_meta", shard_meta.tag(); "cs" => ?change_set);
+    info!("{} load_engine_meta", shard_meta.tag(); "cs" => ?change_set);
     let meta_diffs = get_engine_meta_diffs(raft, None, peer_id);
     for cs in meta_diffs.change_sets.iter() {
-        debug!("{} load_engine_meta diff", shard_meta.tag(); "diff_cs" => ?cs);
+        info!("{} load_engine_meta diff", shard_meta.tag(); "diff_cs" => ?cs);
         shard_meta.apply_change_set(cs);
     }
     Some(shard_meta)

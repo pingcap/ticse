@@ -297,6 +297,10 @@ impl MergedEngine {
         })
     }
 
+    fn merged_store_id(&self) -> u64 {
+        self.ctx.config.merged_store_id
+    }
+
     pub fn set_keyspace_states(&mut self, keyspace_id: u32, states: Bytes) -> Result<()> {
         let old = self
             .manifest
@@ -807,7 +811,7 @@ impl MergedEngine {
         let raft_engine = self.raft.clone();
         let router = self.router.clone();
         let mut ctx = PreprocessContext {
-            store_id: self.ctx.config.merged_store_id,
+            store_id: self.merged_store_id(),
             kv: None,
             raft: &raft_engine,
             raft_wb: &mut raft_wb,
@@ -827,7 +831,13 @@ impl MergedEngine {
             &mut destroyed_regions,
             &mut prepared_msgs,
         )?;
-        self.handle_prepared_msgs(&mut ctx, prepared_msgs, apply_ctx);
+        self.handle_prepared_msgs(
+            PeerTag::new(self.merged_store_id(), RegionIdVer::new(0, 0)),
+            &mut ctx,
+            prepared_msgs,
+            apply_ctx,
+        );
+        self.check_dropped_apply_msgs(&apply_msgs);
         self.update_progress_and_truncate(&updated_regions, &mut raft_wb);
         self.destroy_regions(destroyed_regions, &mut raft_wb);
         if !raft_wb.is_empty() {
@@ -847,7 +857,7 @@ impl MergedEngine {
         destroyed_regions: &mut HashSet<u64>,
         prepared_msgs: &mut HashMap<u64, Vec<(u64, Box<PeerMsg>)>>,
     ) -> Result<()> {
-        let merged_store_id = self.ctx.config.merged_store_id;
+        let merged_store_id = self.merged_store_id();
         info!("sync merged for regions {:?}", updated_regions; "store" => merged_store_id);
         let mut update_queue = VecDeque::from(updated_regions.to_vec());
         let mut merged_wb = rfengine::WriteBatch::new();
@@ -859,6 +869,7 @@ impl MergedEngine {
             let progress = self.region_progresses.get_mut(&updated_region).unwrap();
             let low = progress.synced_index.max(RAFT_INIT_LOG_INDEX) + 1;
             let high: u64 = progress.commit_index + 1;
+            info!("{} sync_merged: {} -> {}", tag, low, high);
             if low >= high {
                 finished_regions.insert(updated_region);
                 continue;
@@ -974,6 +985,8 @@ impl MergedEngine {
             let shard = self.kv.get_shard(updated_region);
             if shard.is_none() {
                 // shard is not in the keyspace range, skip apply.
+                info!("{} sync_merged_for_regions: skip apply", tag);
+                preprocessor.sync_region();
                 continue;
             }
             let shard = shard.unwrap();
@@ -983,7 +996,7 @@ impl MergedEngine {
                 .entry(updated_region)
                 .or_insert_with(|| Self::new_applier(&shard, preprocessor_ref, low - 1));
             ctx.build_apply_msg_for_replication(entries);
-            ctx.handle_apply_msgs_for_replication(applier, apply_ctx);
+            ctx.handle_apply_msgs_for_replication(tag, applier, apply_ctx);
             // We keep waiting for paused region because later region may depend on it.
             while applier.is_paused() {
                 let msgs = if let Some(msgs) = prepared_msgs.remove(&updated_region) {
@@ -1008,8 +1021,9 @@ impl MergedEngine {
                     }
                     vec![(id, peer_msg)]
                 };
-                Self::apply_prepared_msgs(ctx, applier, msgs, apply_ctx);
+                Self::apply_prepared_msgs(tag, ctx, applier, msgs, apply_ctx);
             }
+            ctx.handle_apply_msgs_for_replication(tag, applier, apply_ctx);
             preprocessor.sync_region();
         }
         if !merged_wb.is_empty() {
@@ -1020,6 +1034,7 @@ impl MergedEngine {
 
     fn handle_prepared_msgs(
         &mut self,
+        tag: PeerTag,
         ctx: &mut PreprocessContext<'_>,
         mut prepared_msgs: HashMap<u64, Vec<(u64, Box<PeerMsg>)>>,
         apply_ctx: &mut ApplyContext,
@@ -1034,14 +1049,14 @@ impl MergedEngine {
             let Some(applier) = self.appliers.get_mut(&region_id) else {
                 continue;
             };
-            Self::apply_prepared_msgs(ctx, applier, msgs, apply_ctx);
+            Self::apply_prepared_msgs(tag, ctx, applier, msgs, apply_ctx);
         }
     }
 
     fn update_progress_and_truncate(&mut self, regions: &[u64], raft_wb: &mut WriteBatch) {
         for &region_id in regions {
             tikv_util::set_current_region(region_id);
-            let tag = ShardTag::new(self.ctx.config.merged_store_id, IdVer::new(region_id, 0));
+            let tag = ShardTag::new(self.merged_store_id(), IdVer::new(region_id, 0));
             let progress = self.region_progresses.get_mut(&region_id).unwrap();
             let commit_index = progress.commit_index;
             progress.synced_index = commit_index;
@@ -1104,6 +1119,7 @@ impl MergedEngine {
     }
 
     fn apply_prepared_msgs(
+        tag: PeerTag,
         ctx: &mut PreprocessContext<'_>,
         applier: &mut Applier,
         msgs: Vec<(u64, Box<PeerMsg>)>,
@@ -1112,7 +1128,20 @@ impl MergedEngine {
         for (_, msg) in msgs {
             ctx.build_prepared_msg_for_replication(msg);
         }
-        ctx.handle_apply_msgs_for_replication(applier, apply_ctx);
+        ctx.handle_apply_msgs_for_replication(tag, applier, apply_ctx);
+    }
+
+    fn check_dropped_apply_msgs(&self, apply_msgs: &ApplyMsgs) {
+        for msg in apply_msgs.msgs() {
+            if let Some(region_id) = msg.region_id() {
+                if let Some(shard) = self.kv.get_shard(region_id) {
+                    warn!("{} apply msg dropped: {:?}", shard.tag(), msg);
+                    debug_assert!(false);
+                    continue;
+                }
+            }
+            warn!("apply msg dropped: {:?}", msg; "store" => self.merged_store_id());
+        }
     }
 }
 

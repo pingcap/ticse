@@ -192,6 +192,7 @@ impl Engine {
         let mut data = shard.get_data();
         let snap = shard.new_snap_access();
         let mut mem_tbl = data.get_writable_mem_table();
+        let mem_tbl_old_size = mem_tbl.size();
         for cf in 0..NUM_CFS {
             mem_tbl
                 .get_cf(cf)
@@ -279,6 +280,7 @@ impl Engine {
         if !self.opts.for_restore {
             debug::trace_write_mem_table(&shard, &mem_tbl, size, wb.sequence, _custom_log);
         }
+        debug!("{} write", shard.tag(); "old" => mem_tbl_old_size, "new" => size, "seq" => wb.sequence);
 
         if wb.switch_mem_table || size > self.opts.max_mem_table_size {
             self.switch_mem_table(&shard, snap_version, false, wb.sequence);

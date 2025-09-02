@@ -4204,10 +4204,12 @@ impl<'a> PreprocessContext<'a> {
 
     pub fn handle_apply_msgs_for_replication(
         &mut self,
+        tag: PeerTag,
         applier: &mut Applier,
         apply_ctx: &mut ApplyContext,
     ) {
         for msg in self.apply_msgs.msgs.drain(..) {
+            debug!("{} handle apply msg: {:?}", tag, msg);
             applier.handle_msg(apply_ctx, msg);
         }
     }

@@ -173,6 +173,7 @@ pub enum ExecResult {
     RestoreShard { cs: kvenginepb::ChangeSet },
 }
 
+#[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum ApplyResult {
     None,
@@ -193,7 +194,7 @@ pub(crate) struct Proposal {
     pub must_pass_epoch_check: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct ApplyMsgs {
     pub(crate) msgs: Vec<ApplyMsg>,
 }
@@ -207,6 +208,10 @@ impl ApplyMsgs {
             ApplyMsg::PrepareChangeSet { cs, .. } => Some(cs.clone()),
             _ => None,
         }
+    }
+
+    pub fn msgs(&self) -> &[ApplyMsg] {
+        &self.msgs
     }
 }
 
@@ -941,6 +946,12 @@ impl Applier {
             // if pending remove, apply should be aborted already.
             assert!(!self.pending_remove);
             let (resp, result) = self.apply_raft_log(ctx, &cmd);
+            debug!("{} handle_raft_entry_normal", self.tag();
+                "cmd" => ?cmd, "resp" => ?resp, "result" => ?result, "index" => index, "term" => term);
+            if resp.has_header() && resp.get_header().has_error() {
+                warn!("{} handle_raft_entry_normal error: {:?}", self.tag(), resp.get_header().get_error();
+                    "index" => index, "term" => term);
+            }
             self.handle_apply_result(ctx, resp, &result, false);
             return result;
         }

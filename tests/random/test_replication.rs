@@ -249,7 +249,14 @@ fn test_random_replication() {
     let rep_pd_cli = new_rep_pd_client(local_provider.pd_client_url());
     must_wait(
         || {
-            let region = rep_pd_cli.get_region_info(&[]).unwrap();
+            let region = match rep_pd_cli.get_region_info(&[]) {
+                Ok(region) => region,
+                Err(e) => {
+                    // Should be caused by region role during split.
+                    warn!("rep-pd get region failed: {:?}", e);
+                    return false;
+                }
+            };
             info!("rep-pd region: {:?}", region);
             region.leader.is_some()
         },
@@ -401,12 +408,11 @@ fn test_random_replication() {
     let keyspaces: KeyspacesResp = serde_json::from_slice(res.as_bytes()).unwrap();
     assert!(keyspaces.keyspace_ids.is_empty());
 
+    info!("stop components");
+    runtime.block_on(sync_differ.stop());
+    worker.shutdown();
+    local_provider.destroy().unwrap();
     runtime.block_on(async {
-        sync_differ.stop().await;
-
-        info!("stop components");
-        worker.shutdown();
-        local_provider.destroy().unwrap();
         check_and_stop_components(&tc).await;
         stop_schedulers(pd_ctl).await;
 

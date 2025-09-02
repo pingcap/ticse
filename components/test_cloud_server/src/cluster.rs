@@ -304,7 +304,7 @@ impl ServerCluster {
         self.get_any_node_config()
             .unwrap()
             .rocksdb
-            .defaultcf
+            .writecf
             .write_buffer_size
     }
 
