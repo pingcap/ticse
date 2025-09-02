@@ -28,6 +28,7 @@ const DEFAULT_SST_FILE_SIZE: usize = 48 * 1024 * 1024; // 48MB
 const DEFAULT_REGION_SIZE: usize = 750 * 1024 * 1024; // 750MB
 const DEFAULT_COARSE_SPLIT_SIZE: usize = 32 * 1024 * 1024 * 1024; // 32GB
 const DEFAULT_ENABLE_CHECKPOINT: bool = false;
+const DEFAULT_ENABLE_CHECKPOINT_V2: bool = true;
 
 pub enum LoadTaskMsg {
     AddChunk {
@@ -100,6 +101,7 @@ pub struct LoadDataConfig {
     pub region_size: usize,
     pub coarse_split_size: usize,
     pub enable_checkpoint: bool,
+    pub enable_checkpoint_v2: bool,
     pub rg_config: Option<ResourceGroupConfig>,
     pub checksum_type: ChecksumType,
 }
@@ -116,6 +118,7 @@ impl Default for LoadDataConfig {
             region_size: DEFAULT_REGION_SIZE,
             coarse_split_size: DEFAULT_COARSE_SPLIT_SIZE,
             enable_checkpoint: DEFAULT_ENABLE_CHECKPOINT,
+            enable_checkpoint_v2: DEFAULT_ENABLE_CHECKPOINT_V2,
             rg_config: None,
             checksum_type: ChecksumType::Crc32,
         }

@@ -104,7 +104,7 @@ impl LocalFileCheckpointStorageV2 {
                     )));
                 }
 
-                let ctx = LoadDataCheckpointCtx::new(task_ctx);
+                let ctx = LoadDataCheckpointCtx::new(task_ctx, true);
                 let json = serde_json::to_string(&ctx)?;
                 Self::write_atomic_file(json.as_bytes(), file_path)?;
                 (

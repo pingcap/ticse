@@ -162,11 +162,11 @@ pub struct LoadDataCheckpointCtx {
     pub error: String,
 
     // TODO(zeminzhou): remove this field after the upgrade is complete
-    pub new_storage: bool,
+    pub enable_checkpoint_v2: bool,
 }
 
 impl LoadDataCheckpointCtx {
-    pub fn new(task_ctx: TaskContext) -> Self {
+    pub fn new(task_ctx: TaskContext, enable_checkpoint_v2: bool) -> Self {
         let now = Utc::now();
         let millis = now.timestamp_millis();
         LOAD_DATA_TASK_STATE
@@ -186,7 +186,7 @@ impl LoadDataCheckpointCtx {
             error: "".to_string(),
             kvpairs_workers_ctx: HashMap::default(),
             building_workers_ctx: HashMap::default(),
-            new_storage: true,
+            enable_checkpoint_v2,
         }
     }
 
@@ -596,7 +596,7 @@ mod tests {
             encryption_key: None,
             keyspace_id: None,
         };
-        let checkpoint_ctx = LoadDataCheckpointCtx::new(task_ctx);
+        let checkpoint_ctx = LoadDataCheckpointCtx::new(task_ctx, false);
         let checkpoint_dir = TempDir::new().unwrap();
 
         let mut store =
@@ -835,7 +835,7 @@ mod tests {
             keyspace_id: None,
         };
 
-        let checkpoint = LoadDataCheckpointCtx::new(task_ctx);
+        let checkpoint = LoadDataCheckpointCtx::new(task_ctx, false);
         let mut store = LocalFileCheckpointStorage::new(checkpoint, checkpoint_dir).unwrap();
         store.flush_checkpoint_ctx().unwrap();
         store

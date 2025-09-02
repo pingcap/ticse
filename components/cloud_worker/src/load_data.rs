@@ -453,12 +453,14 @@ impl LoadDataManager {
 
     pub(crate) fn init_task(&self, task_ctx: TaskContext) {
         let task_id = task_ctx.task_id.clone();
+        let enable_checkpoint_v2 = self.config.enable_checkpoint_v2;
         match self.running_tasks.entry(task_id.clone()) {
             Entry::Occupied(_) => {
                 info!("task {} already exists", task_id);
             }
             Entry::Vacant(entry) => {
-                let checkpoint_ctx = LoadDataCheckpointCtx::new(task_ctx.clone());
+                let checkpoint_ctx =
+                    LoadDataCheckpointCtx::new(task_ctx.clone(), enable_checkpoint_v2);
                 let mut dispatcher = Dispatcher::new(
                     self.config.clone(),
                     self.ctx.clone(),

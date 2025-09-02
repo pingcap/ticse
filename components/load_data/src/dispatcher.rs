@@ -82,7 +82,7 @@ impl Dispatcher {
         let mut created_files = 0;
         let mut total_kvs = 0;
 
-        let checkpoint_store_v2 = if checkpoint_ctx.new_storage {
+        let checkpoint_store_v2 = if checkpoint_ctx.enable_checkpoint_v2 {
             let checkpoint_dir = ctx
                 .dir
                 .join(CHECKPOINT_DIR_NAME)
@@ -141,7 +141,7 @@ impl Dispatcher {
             duplicated_entries,
         };
 
-        let checkpoint_store = if checkpoint_ctx.new_storage {
+        let checkpoint_store = if checkpoint_ctx.enable_checkpoint_v2 {
             None
         } else {
             let mut checkpoint_store =
