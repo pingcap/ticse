@@ -451,6 +451,11 @@ impl SnapAccessCore {
     }
 
     pub fn new_delta_iterator(&self, reversed: bool, since_ts: u64) -> Iterator {
+        let blob_prefetcher = Some(BlobPrefetcher::new(
+            self.data.blob_tbl_map.clone(),
+            self.blob_table_prefetch_size,
+            self.encryption_key.clone(),
+        ));
         let data = self.data.clone();
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
@@ -461,7 +466,7 @@ impl SnapAccessCore {
             key,
             val: table::Value::new(),
             inner: self.new_delta_write_iterator(since_ts),
-            blob_prefetcher: None,
+            blob_prefetcher,
             data,
             range: None,
         }
