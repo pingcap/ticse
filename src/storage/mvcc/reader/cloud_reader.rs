@@ -133,7 +133,7 @@ impl CloudReader {
         let item = self.snapshot.get(EXTRA_CF, &extra_key, 0);
 
         // Check if key exists: non-existent keys return items with user_meta_len == 0
-        if item.user_meta_len() == 0 {
+        if !item.exists() {
             return Ok(None);
         }
 
@@ -169,7 +169,7 @@ impl CloudReader {
                 // Note: Self-rollback does not necessarily precede newer writes,
                 // when there are multiple keys in a transaction.
                 if let Some(target_start_ts) = start_ts
-                    && um.commit_ts == 0
+                    && um.is_rollback()
                     && record_start_ts == target_start_ts
                 {
                     EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
@@ -180,7 +180,7 @@ impl CloudReader {
 
                 // Priority 2: Check for newer conflicts (only Lock records, not Rollbacks)
                 if let Some(threshold) = min_allowed_write {
-                    if um.commit_ts > 0 && um.commit_ts > threshold.into_inner() {
+                    if !um.is_rollback() && um.commit_ts > threshold.into_inner() {
                         EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
                         // Cache iterator for potential reuse
                         self.cached_extra_cf_iter = Some(extra_iter);
@@ -202,11 +202,11 @@ impl CloudReader {
         let raw_key = key.to_raw().unwrap();
         let extra_key = kvengine::encode_extra_txn_status_key(&raw_key, start_ts.into_inner());
         let item = self.snapshot.get(EXTRA_CF, &extra_key, 0);
-        if item.user_meta_len() == 0 {
+        if !item.exists() {
             return None;
         }
         let user_meta = UserMeta::from_slice(item.user_meta());
-        Some(if user_meta.commit_ts == 0 {
+        Some(if user_meta.is_rollback() {
             (start_ts, Write::new(WriteType::Rollback, start_ts, None))
         } else {
             (
@@ -455,7 +455,7 @@ impl CloudReader {
             }
             if extra_iter.key().len() == raw_key.len() + 8 {
                 let um = UserMeta::from_slice(extra_iter.user_meta());
-                let (ts, write_type) = if um.commit_ts == 0 {
+                let (ts, write_type) = if um.is_rollback() {
                     (um.start_ts, WriteType::Rollback)
                 } else {
                     (um.commit_ts, WriteType::Lock)

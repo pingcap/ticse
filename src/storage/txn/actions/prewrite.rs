@@ -917,7 +917,7 @@ async fn amend_pessimistic_lock<S: Snapshot>(
             Some(mutation.txn_props.start_ts),
             Some(mutation.txn_props.start_ts), // Any LOCK > start_ts is a conflict
         )? {
-            if user_meta.commit_ts == 0 {
+            if user_meta.is_rollback() {
                 warn!(
                     "prewrite failed (pessimistic lock not found): transaction has been rolled back";
                     "start_ts" => mutation.txn_props.start_ts,
@@ -1008,7 +1008,7 @@ fn check_extra_cf_conflicts_for_prewrite(
     if let Some(user_meta) =
         cloud_reader.check_extra_cf_conflict(key, Some(start_ts), newer_than_ts)?
     {
-        if user_meta.commit_ts == 0 {
+        if user_meta.is_rollback() {
             // Self-rollback
             MVCC_CONFLICT_COUNTER.rolled_back.inc();
             let conflict_start_ts = user_meta.start_ts.into();

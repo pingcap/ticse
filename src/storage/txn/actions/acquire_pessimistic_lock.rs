@@ -222,7 +222,7 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
             Some(reader.start_ts),
             Some(for_update_ts),
         )? {
-            if user_meta.commit_ts == 0 {
+            if user_meta.is_rollback() {
                 // Transaction was rolled back
                 return Err(ErrorInner::PessimisticLockRolledBack {
                     start_ts: user_meta.start_ts.into(),
