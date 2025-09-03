@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use super::BlobRef;
 use crate::table::{
-    sstable::PROP_KEY_ENCRYPTION_VER, ChecksumType, InnerKey, Value, LZ4_COMPRESSION,
-    NO_COMPRESSION, ZSTD_COMPRESSION,
+    search,
+    sstable::{key_diff_idx, PROP_KEY_ENCRYPTION_VER},
+    ChecksumType, InnerKey, Value, LZ4_COMPRESSION, NO_COMPRESSION, ZSTD_COMPRESSION,
 };
 
 pub type ValueLength = u32; // Max value length is 4GB
@@ -196,7 +197,7 @@ impl BlobIndex {
             std::cmp::Ordering::Less => 0,
             std::cmp::Ordering::Equal => {
                 let diff_key = &key[common_prefix.len()..];
-                binary_search(self.num_blocks(), |i| self.block_diff_key(i) > diff_key)
+                search(self.num_blocks(), |i| self.block_diff_key(i) > diff_key)
             }
             std::cmp::Ordering::Greater => self.num_blocks(),
         }
@@ -209,34 +210,6 @@ impl BlobIndex {
         buf.extend_from_slice(diff_key);
         buf
     }
-}
-
-fn binary_search<F>(n: usize, mut f: F) -> usize
-where
-    F: FnMut(usize) -> bool,
-{
-    let mut left = 0;
-    let mut right = n;
-    while left < right {
-        let mid = left + (right - left) / 2;
-        if f(mid) {
-            right = mid;
-        } else {
-            left = mid + 1;
-        }
-    }
-    left
-}
-
-fn key_diff_idx(k1: &[u8], k2: &[u8]) -> usize {
-    let mut i: usize = 0;
-    while i < k1.len() && i < k2.len() {
-        if k1[i] != k2[i] {
-            break;
-        }
-        i += 1;
-    }
-    i
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
