@@ -538,8 +538,6 @@ impl EngineCore {
                 file.sync_data()
                     .table_ctx(id, "write_local_file.sync_tmp")?;
             }
-            file.sync_data()
-                .table_ctx(id, "write_local_file.sync_tmp")?;
         }
         let rename_time = Instant::now_coarse();
         std::fs::rename(tmp_file_name, file_path).table_ctx(id, "write_local_file.rename")?;

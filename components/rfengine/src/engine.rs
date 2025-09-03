@@ -375,13 +375,14 @@ impl RfEngineCore {
         let timer = Instant::now();
         let mut writer = self.writer.lock().unwrap();
         let old_file_off = writer.file_off;
-        let (epoch_id, file_off, rotated) = writer.write_batch(&wb)?;
+        let epoch_id = writer.epoch_id;
+        let (_, file_off, rotated) = writer.write_batch(&wb)?;
         if rotated {
             self.current_epoch_id
                 .store(writer.epoch_id, Ordering::SeqCst);
             self.task_sender
                 .send(ServiceTask::Rotate {
-                    epoch_id,
+                    epoch_id, // the epoch of the old raft log
                     cache_wb_for_compact: true,
                 })
                 .unwrap();
