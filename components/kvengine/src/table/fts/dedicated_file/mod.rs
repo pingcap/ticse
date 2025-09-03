@@ -8,10 +8,8 @@ use hexhex::hex;
 use crate::table::ChecksumType;
 
 mod builder;
-mod mmap_directory;
 
 pub use builder::*;
-pub use mmap_directory::*;
 
 /// Magic number for FTS DedicatedFile format
 pub const FTS_DEDICATED_FILE_MAGIC: u32 = 0xFEE74B2F;
