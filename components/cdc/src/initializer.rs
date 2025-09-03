@@ -31,10 +31,9 @@ use tikv::storage::{
     mvcc::CloudReader,
     txn::{CloudDeltaScanner, TxnEntry, TxnEntryScanner},
 };
-use tikv_kv::{Iterator};
+use tikv_kv::Iterator;
 use tikv_util::{
-    box_err,
-    debug, defer, error, info,
+    box_err, debug, defer, error, info,
     sys::inspector::{self_thread_inspector, ThreadInspector},
     time::{duration_to_sec, Instant, Limiter},
     warn,
@@ -312,9 +311,7 @@ impl Initializer {
             if self.downstream_state.load() == DownstreamState::Stopped {
                 return on_cancel();
             }
-            let entries = self
-                .scan_batch(&mut scanner, &mut scan_stat)
-                .await?;
+            let entries = self.scan_batch(&mut scanner, &mut scan_stat).await?;
             if let Some(None) = entries.last() {
                 // If the last element is None, it means scanning is finished.
                 done = true;

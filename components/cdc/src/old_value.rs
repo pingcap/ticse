@@ -2,18 +2,17 @@
 
 use getset::CopyGetters;
 use kvengine::WRITE_CF;
-use tikv::storage::{Statistics,
-    Cursor, CursorBuilder, ScanMode, Snapshot as EngineSnapshot};
+use tikv::storage::{Cursor, CursorBuilder, ScanMode, Snapshot as EngineSnapshot, Statistics};
 use tikv_kv::Snapshot;
 use tikv_util::{
-    Either,
     config::ReadableSize,
     lru::{LruCache, SizePolicy},
     time::Instant,
+    Either,
 };
 use txn_types::{Key, MutationType, OldValue, TimeStamp, Value};
 
-use crate::{Result, metrics::*};
+use crate::{metrics::*, Result};
 
 pub(crate) type OldValueCallback = Box<
     dyn Fn(Key, TimeStamp, &mut OldValueCache, &mut Statistics) -> Result<Option<Vec<u8>>> + Send,
@@ -131,7 +130,12 @@ pub fn get_old_value(
                     OldValue::None => Ok(None),
                     OldValue::Value { value } => Ok(Some(value)),
                     OldValue::ValueTimeStamp { start_ts } => {
-                        let value = get_value_from_kvengine(snapshot, key, start_ts.into_inner() - 1, statistics);
+                        let value = get_value_from_kvengine(
+                            snapshot,
+                            key,
+                            start_ts.into_inner() - 1,
+                            statistics,
+                        );
                         Ok(value)
                     }
                     // Unspecified and SeekWrite should not be added into cache.
@@ -165,7 +169,8 @@ fn get_value_from_kvengine(
     );
     statistics.data.get += 1;
 
-    let mut keyspace_key = api_version::ApiV2::get_keyspace_prefix_by_id(snapshot.get_keyspace_id());
+    let mut keyspace_key =
+        api_version::ApiV2::get_keyspace_prefix_by_id(snapshot.get_keyspace_id());
     keyspace_key.extend_from_slice(&key.into_raw().unwrap());
     let item = snapshot.get(WRITE_CF, &keyspace_key, ts - 1);
     let val = item.get_value();
