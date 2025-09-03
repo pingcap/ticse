@@ -5,6 +5,7 @@ use std::{mem, ops::Deref};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::EncryptionKey;
+use serde::{Deserialize, Serialize};
 
 use super::BlobRef;
 use crate::table::{
@@ -18,6 +19,7 @@ pub type Checksum = u32;
 
 pub const BLOB_FORMAT_V1: u16 = 1;
 pub const BLOB_MAGIC_NUMBER: u32 = 0xdeadbeef;
+pub const BLOB_INDEX_FORMAT_V1: u32 = 1;
 pub const CRC32C: u8 = 1;
 pub const PROP_KEY_BIGGEST: &[u8] = b"biggest_key";
 pub const PROP_KEY_SMALLEST: &[u8] = b"smallest_key";
@@ -33,7 +35,7 @@ pub const PROP_KEY_SMALLEST: &[u8] = b"smallest_key";
 // +---------------------------------+
 // |          blob record n          |
 // +---------------------------------+
-// |          blob indexes           |
+// |           blob index            |
 // +---------------------------------+
 // |         blob properties         |
 // +---------------------------------+
@@ -54,7 +56,7 @@ pub const PROP_KEY_SMALLEST: &[u8] = b"smallest_key";
 #[derive(Default, Clone, Copy)]
 pub struct BlobFooter {
     pub total_blob_size: u32,
-    pub indexes_offset: u32,
+    pub index_offset: u32,
     pub properties_offset: u32,
     pub min_blob_size: u32,
     pub magic: u32,
@@ -73,13 +75,13 @@ impl BlobFooter {
         table_size - BLOB_TABLE_FOOTER_SIZE - self.properties_offset as usize
     }
 
-    pub fn indexes_len(&self) -> usize {
-        self.properties_offset as usize - self.indexes_offset as usize
+    pub fn index_len(&self) -> usize {
+        self.properties_offset as usize - self.index_offset as usize
     }
 
     pub fn unmarshal(&mut self, mut data: &[u8]) {
         self.total_blob_size = data.get_u32_le();
-        self.indexes_offset = data.get_u32_le();
+        self.index_offset = data.get_u32_le();
         self.properties_offset = data.get_u32_le();
         self.min_blob_size = data.get_u32_le();
         self.magic = data.get_u32_le();
@@ -90,7 +92,7 @@ impl BlobFooter {
 
     pub fn marshal(&self, buf: &mut Vec<u8>) {
         buf.put_u32_le(self.total_blob_size);
-        buf.put_u32_le(self.indexes_offset);
+        buf.put_u32_le(self.index_offset);
         buf.put_u32_le(self.properties_offset);
         buf.put_u32_le(self.min_blob_size);
         buf.put_u32_le(self.magic);
@@ -104,36 +106,137 @@ impl BlobFooter {
     }
 }
 
+/// Blob index structure inspired by SSTable index
+#[derive(Clone)]
+pub struct BlobIndex {
+    /// Common prefix shared by all block keys
+    common_prefix: Bytes,
+    /// Offsets of block keys in the compressed keys section
+    block_key_offs: Bytes,
+    /// Block offsets in the data section
+    block_offsets: Bytes,
+    /// Compressed block keys (with common prefix removed)
+    block_keys: Bytes,
+}
+
 #[derive(Default, Clone)]
-pub struct BlobTableIndex {
+struct BlobTableIndexEntry {
     pub block_offset: u32,
-    pub key_len: u32,
     pub key: Vec<u8>,
 }
 
-impl BlobTableIndex {
-    pub fn new(block_offset: u32, key_len: u32, key: Vec<u8>) -> Self {
-        Self {
-            block_offset,
-            key_len,
-            key,
+impl BlobIndex {
+    pub fn new(mut data: Bytes) -> crate::table::Result<Self> {
+        let _checksum = data.get_u32_le();
+        let format_version = data.get_u32_le();
+        if format_version != BLOB_INDEX_FORMAT_V1 {
+            return Err(crate::table::Error::Other(format!(
+                "unsupported blob index format version: {}",
+                format_version
+            )));
         }
+
+        let num_blocks = data.get_u32_le() as usize;
+        let block_key_offs = data.slice(..num_blocks * 4);
+        data.advance(block_key_offs.len());
+        let block_offsets = data.slice(..num_blocks * 4);
+        data.advance(block_offsets.len());
+        let common_prefix_len = data.get_u16_le() as usize;
+        let common_prefix = data.slice(..common_prefix_len);
+        data.advance(common_prefix.len());
+        let block_key_len = data.get_u32_le() as usize;
+        let block_keys = data.slice(..block_key_len);
+        Ok(Self {
+            common_prefix,
+            block_key_offs,
+            block_offsets,
+            block_keys,
+        })
+    }
+
+    pub fn num_blocks(&self) -> usize {
+        self.block_key_offs.len() / 4
+    }
+
+    pub fn get_block_offset(&self, pos: usize) -> u32 {
+        let off = pos * 4;
+        LittleEndian::read_u32(&self.block_offsets[off..off + 4])
+    }
+
+    fn get_common_prefix(&self) -> InnerKey<'_> {
+        InnerKey::from_inner_buf(self.common_prefix.chunk())
+    }
+
+    fn block_diff_key(&self, i: usize) -> &[u8] {
+        let off = self.get_block_key_off(i);
+        let end_off = if i + 1 < self.num_blocks() {
+            self.get_block_key_off(i + 1)
+        } else {
+            self.block_keys.len()
+        };
+        &self.block_keys[off..end_off]
+    }
+
+    fn get_block_key_off(&self, i: usize) -> usize {
+        let off = i * 4;
+        LittleEndian::read_u32(&self.block_key_offs[off..off + 4]) as usize
+    }
+
+    pub fn seek_block(&self, key: InnerKey<'_>) -> usize {
+        let common_prefix = self.get_common_prefix();
+        if key.len() <= common_prefix.len() {
+            if key <= common_prefix {
+                return 0;
+            }
+            return self.num_blocks();
+        }
+
+        let cmp = key.slice(0, common_prefix.len()).cmp(&common_prefix);
+        match cmp {
+            std::cmp::Ordering::Less => 0,
+            std::cmp::Ordering::Equal => {
+                let diff_key = &key[common_prefix.len()..];
+                binary_search(self.num_blocks(), |i| self.block_diff_key(i) > diff_key)
+            }
+            std::cmp::Ordering::Greater => self.num_blocks(),
+        }
+    }
+
+    pub fn clone_block_key(&self, i: usize) -> Vec<u8> {
+        let diff_key = self.block_diff_key(i);
+        let mut buf = Vec::with_capacity(self.common_prefix.len() + diff_key.len());
+        buf.extend_from_slice(self.common_prefix.chunk());
+        buf.extend_from_slice(diff_key);
+        buf
     }
 }
 
-impl BlobTableIndex {
-    pub fn marshal(&self, buf: &mut Vec<u8>) {
-        buf.put_u32_le(self.block_offset);
-        buf.put_u32_le(self.key_len);
-        buf.put_slice(&self.key);
+fn binary_search<F>(n: usize, mut f: F) -> usize
+where
+    F: FnMut(usize) -> bool,
+{
+    let mut left = 0;
+    let mut right = n;
+    while left < right {
+        let mid = left + (right - left) / 2;
+        if f(mid) {
+            right = mid;
+        } else {
+            left = mid + 1;
+        }
     }
+    left
+}
 
-    pub fn unmarshal(&mut self, buf: &mut Bytes) {
-        self.block_offset = buf.get_u32_le();
-        self.key_len = buf.get_u32_le();
-        self.key = buf[..self.key_len as usize].to_vec();
-        buf.advance(self.key_len as usize);
+fn key_diff_idx(k1: &[u8], k2: &[u8]) -> usize {
+    let mut i: usize = 0;
+    while i < k1.len() && i < k2.len() {
+        if k1[i] != k2[i] {
+            break;
+        }
+        i += 1;
     }
+    i
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
@@ -164,7 +267,7 @@ impl Default for BlobTableBuildOptions {
 pub struct BlobTableBuilder {
     fid: u64,
     buf: Vec<u8>,
-    block_indexes: Vec<BlobTableIndex>,
+    block_indexes: Vec<BlobTableIndexEntry>,
     current_block_size: u32,
     block_size: u32,
     checksum_tp: u8,
@@ -273,11 +376,10 @@ impl BlobTableBuilder {
         self.total_blob_size += blob.len() as u64;
         self.current_block_size += blob.len() as u32;
         if self.current_block_size >= self.block_size {
-            self.block_indexes.push(BlobTableIndex::new(
-                self.buf.len() as u32,
-                key.len() as u32,
-                key.to_vec(),
-            ));
+            self.block_indexes.push(BlobTableIndexEntry {
+                block_offset: self.buf.len() as u32,
+                key: key.to_vec(),
+            });
             self.current_block_size = 0;
         }
 
@@ -391,22 +493,25 @@ impl BlobTableBuilder {
     pub fn finish(&mut self) -> Bytes {
         let index_offset = self.buf.len();
         self.set_table_meta_off(index_offset as u32);
-        for index in &self.block_indexes {
-            index.marshal(&mut self.buf);
-        }
+
+        // Add final block index if there's remaining data
         if self.current_block_size > 0 {
             let last_offset = self
                 .block_indexes
                 .last()
                 .map(|index| index.block_offset)
                 .unwrap_or(0);
-            let index = BlobTableIndex::new(
-                last_offset,
-                self.biggest_key.len() as u32,
-                self.biggest_key.clone(),
-            );
-            index.marshal(&mut self.buf);
+            self.block_indexes.push(BlobTableIndexEntry {
+                block_offset: last_offset,
+                key: self.biggest_key.clone(),
+            });
         }
+
+        Self::build_index_static(
+            &self.block_indexes,
+            &mut self.buf,
+            ChecksumType::from(self.checksum_tp),
+        );
 
         let properties_offset = self.buf.len();
         BlobTableBuilder::add_property(&mut self.buf, PROP_KEY_SMALLEST, &self.smallest_key);
@@ -420,7 +525,7 @@ impl BlobTableBuilder {
         }
 
         let mut footer = BlobFooter::default();
-        footer.indexes_offset = index_offset as u32;
+        footer.index_offset = index_offset as u32;
         footer.properties_offset = properties_offset as u32;
         footer.total_blob_size = self.total_blob_size as u32;
         footer.compression_type = self.compression_tp;
@@ -451,12 +556,98 @@ impl BlobTableBuilder {
     pub fn total_blob_size(&self) -> u64 {
         self.total_blob_size
     }
+
+    fn build_index_static(
+        block_indexes: &[BlobTableIndexEntry],
+        buf: &mut Vec<u8>,
+        checksum_type: ChecksumType,
+    ) {
+        let num_blocks = block_indexes.len();
+        if num_blocks == 0 {
+            return;
+        }
+
+        let first_key = &block_indexes[0].key;
+        let last_key = &block_indexes[num_blocks - 1].key;
+        let common_prefix_len = key_diff_idx(first_key, last_key);
+        let start_pos = buf.len();
+        buf.put_u32_le(0);
+        buf.put_u32_le(BLOB_INDEX_FORMAT_V1);
+        buf.put_u32_le(num_blocks as u32);
+
+        let mut key_offset = 0u32;
+        for index in block_indexes {
+            buf.put_u32_le(key_offset);
+            key_offset += (index.key.len() - common_prefix_len) as u32;
+        }
+
+        for index in block_indexes {
+            buf.put_u32_le(index.block_offset);
+        }
+
+        buf.put_u16_le(common_prefix_len as u16);
+        if common_prefix_len > 0 {
+            buf.extend_from_slice(&first_key[..common_prefix_len]);
+        }
+
+        let compressed_keys_len = block_indexes
+            .iter()
+            .map(|idx| idx.key.len() - common_prefix_len)
+            .sum::<usize>();
+        buf.put_u32_le(compressed_keys_len as u32);
+
+        for index in block_indexes {
+            buf.extend_from_slice(&index.key[common_prefix_len..]);
+        }
+
+        let checksum = checksum_type.checksum(&buf[start_pos + 4..]);
+        LittleEndian::write_u32(&mut buf[start_pos..], checksum);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::table::Value;
+    use crate::table::{blobtable::blobtable::BlobTable, Value};
+
+    #[test]
+    fn test_blob_index() {
+        let mut builder = BlobTableBuilder::new(1, NO_COMPRESSION, 0, 0, 1024, None);
+        let keys = [
+            "prefix_key_001",
+            "prefix_key_002",
+            "prefix_key_003",
+            "prefix_different_004",
+        ];
+
+        for (i, key) in keys.iter().enumerate() {
+            let value_data = format!("value_{}", i);
+            let encoded = Value::encode_buf(0, &[0], 0, value_data.as_bytes());
+            let value = Value::decode(encoded.as_slice());
+            builder.add(InnerKey::from_inner_buf(key.as_bytes()), &value);
+            // Force generate a new block
+            builder.current_block_size = builder.block_size;
+        }
+
+        let table_data = builder.finish();
+
+        // Verify the format can be parsed
+        let table = BlobTable::from_bytes(table_data).unwrap();
+        assert_eq!(table.version(), BLOB_FORMAT_V1);
+        assert_eq!(table.index().num_blocks(), keys.len());
+
+        // Test key lookup
+        for (i, key) in keys.iter().enumerate() {
+            let block_idx = table
+                .index()
+                .seek_block(InnerKey::from_inner_buf(key.as_bytes()));
+            assert!(
+                block_idx <= i,
+                "Block index should be reasonable for key: {}",
+                key
+            );
+        }
+    }
 
     #[test]
     fn test_blob_table_builder_getters_and_reset() {

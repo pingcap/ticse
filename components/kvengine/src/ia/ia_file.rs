@@ -27,7 +27,7 @@ use crate::{
     metrics::ENGINE_IA_SYNC_READ_COUNTER,
     new_columnar_filename, new_sst_filename, new_vector_index_filename,
     table::{
-        blobtable::{self, blobtable::BlobTable, builder::BlobTableIndex},
+        blobtable::{self, blobtable::BlobTable, builder::BlobIndex},
         columnar::{ColumnarFileFooter, TableMeta, TableOffsets},
         file::{File, InMemFile, MmapData},
         search, sstable,
@@ -254,7 +254,7 @@ impl IaFile {
         }
 
         let meta_size = table_meta_file.size();
-        let table_meta_off = footer.indexes_offset as u64;
+        let table_meta_off = footer.index_offset as u64;
         let segment_size = mgr.segment_size() as u64;
         let mut f = Self {
             id,
@@ -266,12 +266,11 @@ impl IaFile {
             mgr,
         };
 
-        let mut table_offsets_data = f.read_table_meta(table_meta_off, footer.indexes_len())?;
+        let table_offsets_data = f.read_table_meta(table_meta_off, footer.index_len())?;
         let mut builder = SegmentOffsetsBuilder::new(segment_size);
-        while !table_offsets_data.is_empty() {
-            let mut index = BlobTableIndex::default();
-            index.unmarshal(&mut table_offsets_data);
-            builder.push_block_off(index.block_offset as u64);
+        let index = BlobIndex::new(table_offsets_data)?;
+        for pos in 0..index.num_blocks() {
+            builder.push_block_off(index.get_block_offset(pos) as u64);
         }
         builder.push_boundary(table_meta_off);
         f.segment_offsets = builder.finish();
