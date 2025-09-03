@@ -25,7 +25,7 @@ use crate::{
         types::{FileSegmentIdent, TABLE_META_LOCAL_FILE_SUFFIX},
     },
     metrics::ENGINE_IA_SYNC_READ_COUNTER,
-    new_columnar_filename, new_sst_filename, new_vector_index_filename,
+    new_blob_filename, new_columnar_filename, new_sst_filename, new_vector_index_filename,
     table::{
         blobtable::{self, blobtable::BlobTable, builder::BlobIndex},
         columnar::{ColumnarFileFooter, TableMeta, TableOffsets},
@@ -622,7 +622,7 @@ fn align_to_segment(
 
 pub fn table_meta_file_local_path(file_id: u64, file_type: FileType, data_dir: &Path) -> PathBuf {
     match file_type {
-        FileType::Sst | FileType::Blob => data_dir.join(format!(
+        FileType::Sst => data_dir.join(format!(
             "{}.{}",
             new_sst_filename(file_id).display(),
             TABLE_META_LOCAL_FILE_SUFFIX
@@ -635,6 +635,11 @@ pub fn table_meta_file_local_path(file_id: u64, file_type: FileType, data_dir: &
         FileType::VectorIndex => data_dir.join(format!(
             "{}.{}",
             new_vector_index_filename(file_id).display(),
+            TABLE_META_LOCAL_FILE_SUFFIX
+        )),
+        FileType::Blob => data_dir.join(format!(
+            "{}.{}",
+            new_blob_filename(file_id).display(),
             TABLE_META_LOCAL_FILE_SUFFIX
         )),
         _ => unimplemented!("file type not supported: {:?}", file_type),

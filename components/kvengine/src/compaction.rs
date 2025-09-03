@@ -3674,7 +3674,7 @@ async fn compact_for_cf(
                             bt_builder,
                             tx.clone(),
                             fs.clone(),
-                            opts,
+                            opts.with_type(FileType::Blob),
                         );
                         cur_blob_table_id = id_allocator.alloc_id().await;
                         bt_builder.reset(cur_blob_table_id);
@@ -3805,7 +3805,13 @@ async fn compact_for_cf(
     if let Some((_, bt_builder)) = &mut blob_table_builder {
         if !bt_builder.is_empty() {
             cnt += 1;
-            persist_blob_table(cur_blob_table_id, bt_builder, tx, fs.clone(), opts);
+            persist_blob_table(
+                cur_blob_table_id,
+                bt_builder,
+                tx,
+                fs.clone(),
+                opts.with_type(FileType::Blob),
+            );
         }
     }
     let mut errors = vec![];

@@ -1132,7 +1132,7 @@ pub fn new_tmp_filename(file_id: u64, tmp_id: u64) -> PathBuf {
 }
 
 pub fn new_blob_filename(file_id: u64) -> PathBuf {
-    PathBuf::from(format!("{:016x}.sst", file_id))
+    PathBuf::from(format!("{:016x}.blob", file_id))
 }
 
 pub fn new_schema_filename(file_id: u64) -> PathBuf {
