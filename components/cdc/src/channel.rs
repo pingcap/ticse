@@ -3,20 +3,19 @@
 use std::{
     fmt,
     sync::{
-        Arc,
         atomic::{AtomicBool, Ordering},
+        Arc,
     },
     time::Duration,
 };
 
 use futures::{
-    SinkExt, Stream, StreamExt,
     channel::mpsc::{
-        Receiver, SendError as FuturesSendError, Sender, TrySendError, UnboundedReceiver,
-        UnboundedSender, channel as bounded, unbounded,
+        channel as bounded, unbounded, Receiver, SendError as FuturesSendError, Sender,
+        TrySendError, UnboundedReceiver, UnboundedSender,
     },
     executor::block_on,
-    stream,
+    stream, SinkExt, Stream, StreamExt,
 };
 use grpcio::WriteFlags;
 use kvproto::cdcpb::{ChangeDataEvent, Event, ResolvedTs};
@@ -43,8 +42,8 @@ const CDC_EVENT_MAX_COUNT: usize = 64;
 /// The maximum bytes of in-memory incremental scan events is about 6MB
 /// per-connection (EventFeed RPC).
 ///
-/// 6MB = (CDC_CHANNLE_CAPACITY + CDC_EVENT_MAX_COUNT) * CDC_EVENT_MAX_BYTES.
-pub const CDC_CHANNLE_CAPACITY: usize = 128;
+/// 6MB = (CDC_CHANNEL_CAPACITY + CDC_EVENT_MAX_COUNT) * CDC_EVENT_MAX_BYTES.
+pub const CDC_CHANNEL_CAPACITY: usize = 128;
 
 /// The maximum bytes of ChangeDataEvent, 6MB.
 const CDC_RESP_MAX_BYTES: u32 = 6 * 1024 * 1024;
@@ -83,8 +82,8 @@ impl CdcEvent {
 
                 // Bytes of an array of region id.
                 r.regions.len() as u32 * (tag_bytes + approximate_region_id_bytes)
-                // Bytes of a TSO.
-                + (tag_bytes + approximate_tso_bytes)
+                    // Bytes of a TSO.
+                    + (tag_bytes + approximate_tso_bytes)
             }
             CdcEvent::Event(ref e) => e.compute_size(),
             CdcEvent::Barrier(_) => 0,
@@ -486,13 +485,13 @@ where
 mod tests {
     use std::{
         assert_matches::assert_matches,
-        sync::{Arc, mpsc},
+        sync::{mpsc, Arc},
         time::Duration,
     };
 
     use futures::executor::block_on;
     use kvproto::cdcpb::{
-        ChangeDataEvent, Event, Event_oneof_event, EventEntries, EventRow, ResolvedTs,
+        ChangeDataEvent, Event, EventEntries, EventRow, Event_oneof_event, ResolvedTs,
     };
 
     use super::*;

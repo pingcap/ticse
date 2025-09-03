@@ -2,8 +2,8 @@
 
 use std::{
     sync::{
-        Arc,
         atomic::{AtomicUsize, Ordering},
+        Arc,
     },
     time::{Duration, Instant},
 };
@@ -17,15 +17,15 @@ use futures::{
 use grpcio::{DuplexSink, RequestStream, RpcContext, RpcStatus, RpcStatusCode};
 use kvproto::{
     cdcpb::{
-        ChangeData, ChangeDataEvent, ChangeDataRequest, ChangeDataRequest_oneof_request,
-        ChangeDataRequestKvApi,
+        ChangeData, ChangeDataEvent, ChangeDataRequest, ChangeDataRequestKvApi,
+        ChangeDataRequest_oneof_request,
     },
     kvrpcpb::ApiVersion,
 };
 use tikv_util::{error, info, memory::MemoryQuota, timer::GLOBAL_TIMER_HANDLE, warn, worker::*};
 
 use crate::{
-    channel::{CDC_CHANNLE_CAPACITY, Sink, channel},
+    channel::{channel, Sink, CDC_CHANNEL_CAPACITY},
     delegate::{Downstream, DownstreamId, DownstreamState, ObservedRange},
     endpoint::{Deregister, Task},
     metrics::CDC_ABORTED_CONNECTIONS,
@@ -63,44 +63,11 @@ impl Default for ConnId {
     }
 }
 
-// FeatureGate checks whether a feature is enabled or not on client versions.
-//
-// NOTE: default features can't be disabled by clients. Clients can only enable
-// features by specifying GRPC headers. See `EventFeedHeaders`.
-bitflags::bitflags! {
-    pub struct FeatureGate: u8 {
-        const BATCH_RESOLVED_TS = 0b00000001;
-        const VALIDATE_CLUSTER_ID = 0b00000010;
-        const STREAM_MULTIPLEXING = 0b00000100;
-    }
-}
-
-impl FeatureGate {
-    fn default_features(version: &semver::Version) -> FeatureGate {
-        let mut features = FeatureGate::empty();
-        if *version >= semver::Version::new(4, 0, 8) {
-            features.set(FeatureGate::BATCH_RESOLVED_TS, true);
-        }
-        if *version >= semver::Version::new(5, 3, 0) {
-            features.set(FeatureGate::VALIDATE_CLUSTER_ID, true);
-        }
-        features
-    }
-
-    /// Returns the first version (v4.0.8) that supports batch resolved ts.
-    pub fn batch_resolved_ts() -> semver::Version {
-        semver::Version::new(4, 0, 8)
-    }
-}
-
 pub struct Conn {
     id: ConnId,
     sink: Sink,
     downstreams: HashMap<DownstreamKey, DownstreamValue>,
     peer: String,
-
-    // Set when the connection established, or the first request received.
-    version: Option<(semver::Version, FeatureGate)>,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -122,29 +89,7 @@ impl Conn {
             sink,
             downstreams: HashMap::default(),
             peer,
-            version: None,
         }
-    }
-
-    pub fn check_version_and_set_feature(
-        &mut self,
-        version: semver::Version,
-        explicit_features: Vec<&'static str>,
-    ) {
-        let mut features = FeatureGate::default_features(&version);
-        if explicit_features.contains(&EventFeedHeaders::STREAM_MULTIPLEXING) {
-            features.set(FeatureGate::STREAM_MULTIPLEXING, true);
-        } else {
-            // NOTE: we can handle more explicit features here.
-        }
-
-        if self.version.replace((version, features)).is_some() {
-            panic!("should never be some");
-        }
-    }
-
-    pub fn features(&self) -> &FeatureGate {
-        self.version.as_ref().map(|(_, f)| f).unwrap()
     }
 
     pub fn get_peer(&self) -> &str {
@@ -280,49 +225,6 @@ impl Service {
         }
     }
 
-    // Parse HTTP/2 headers.
-    fn parse_headers(ctx: &RpcContext<'_>) -> Result<EventFeedHeaders, String> {
-        let mut header = EventFeedHeaders::default();
-        let metadata = ctx.request_headers();
-        for i in 0..metadata.len() {
-            let (key, value) = metadata.get(i).unwrap();
-            if key == EventFeedHeaders::FEATURES_KEY {
-                header.features = EventFeedHeaders::parse_features(value)?;
-            }
-        }
-        Ok(header)
-    }
-
-    fn parse_version_from_request_header(
-        request: &ChangeDataRequest,
-        peer: &str,
-    ) -> semver::Version {
-        let version_field = request.get_header().get_ticdc_version();
-        semver::Version::parse(version_field).unwrap_or_else(|e| {
-            warn!(
-                "empty or invalid TiCDC version, please upgrading TiCDC";
-                "version" => version_field,
-                "downstream" => ?peer, "region_id" => request.region_id,
-                "error" => ?e,
-            );
-            semver::Version::new(0, 0, 0)
-        })
-    }
-
-    fn set_conn_version(
-        scheduler: &Scheduler<Task>,
-        conn_id: ConnId,
-        version: semver::Version,
-        explicit_features: Vec<&'static str>,
-    ) -> Result<(), String> {
-        let task = Task::SetConnVersion {
-            conn_id,
-            version,
-            explicit_features,
-        };
-        scheduler.schedule(task).map_err(|e| format!("{:?}", e))
-    }
-
     // ### Command types:
     // * Register registers a region. 1) both `request_id` and `region_id` must be
     //   specified; 2) `request_id` can be 0 but `region_id` can not.
@@ -411,27 +313,8 @@ impl Service {
         sink.enhance_batch(true);
         let conn_id = ConnId::new();
         let (event_sink, mut event_drain) =
-            channel(conn_id, CDC_CHANNLE_CAPACITY, self.memory_quota.clone());
+            channel(conn_id, CDC_CHANNEL_CAPACITY, self.memory_quota.clone());
         let conn = Conn::new(conn_id, event_sink, ctx.peer());
-        let mut explicit_features = vec![];
-
-        let headers = match Self::parse_headers(&ctx) {
-            Ok(headers) => headers,
-            Err(e) => {
-                let peer = ctx.peer();
-                error!("cdc connection with bad headers"; "downstream" => ?peer, "headers" => &e);
-                ctx.spawn(async move {
-                    let status = RpcStatus::with_message(RpcStatusCode::UNIMPLEMENTED, e);
-                    if let Err(e) = sink.fail(status).await {
-                        error!("cdc failed to send error"; "downstream" => ?peer, "error" => ?e);
-                    }
-                });
-                return;
-            }
-        };
-        explicit_features = headers.features;
-
-        info!("cdc connection created"; "downstream" => ctx.peer(), "conn_id" => ?conn_id);
 
         if let Err(e) = self.scheduler.schedule(Task::OpenConn { conn }) {
             let peer = ctx.peer();
@@ -445,23 +328,19 @@ impl Service {
             return;
         }
 
+        info!("cdc connection created"; "downstream" => ctx.peer(), "conn_id" => ?conn_id);
+
         let peer = ctx.peer();
         let scheduler = self.scheduler.clone();
         let recv_req = async move {
             let mut stream = stream.map_err(|e| format!("{:?}", e));
-            if let Some(request) = stream.try_next().await? {
-                // Get version from the first request in the stream.
-                let version = Self::parse_version_from_request_header(&request, &peer);
-                Self::set_conn_version(&scheduler, conn_id, version, explicit_features)?;
-                Self::handle_request(&scheduler, &peer, request, conn_id)?;
-            }
             while let Some(request) = stream.try_next().await? {
                 Self::handle_request(&scheduler, &peer, request, conn_id)?;
             }
             Ok::<(), String>(())
         };
 
-        let scheduler_dereg = self.scheduler.clone();
+        let scheduler = self.scheduler.clone();
         let peer = ctx.peer();
         ctx.spawn(async move {
             if let Err(e) = recv_req.await {
@@ -469,9 +348,8 @@ impl Service {
             } else {
                 info!("cdc receive closed"; "downstream" => peer, "conn_id" => ?conn_id);
             }
-
             let deregister = Deregister::Conn(conn_id);
-            if let Err(e) = scheduler_dereg.schedule(Task::Deregister(deregister)) {
+            if let Err(e) = scheduler.schedule(Task::Deregister(deregister)) {
                 error!("cdc deregister failed"; "error" => ?e, "conn_id" => ?conn_id);
             }
         });
@@ -639,13 +517,13 @@ async fn sleep_before_drain_change_event() {
 mod tests {
     use std::{sync::Arc, time::Duration};
 
-    use futures::{SinkExt, executor::block_on};
+    use futures::{executor::block_on, SinkExt};
     use grpcio::{self, ChannelBuilder, EnvBuilder, Server, ServerBuilder, WriteFlags};
-    use kvproto::cdcpb::{ChangeDataClient, ResolvedTs, create_change_data};
+    use kvproto::cdcpb::{create_change_data, ChangeDataClient, ResolvedTs};
     use tikv_util::future::block_on_timeout;
 
     use super::*;
-    use crate::channel::{CdcEvent, recv_timeout};
+    use crate::channel::{recv_timeout, CdcEvent};
 
     fn new_rpc_suite(capacity: usize) -> (Server, ChangeDataClient, ReceiverWrapper<Task>) {
         let memory_quota = Arc::new(MemoryQuota::new(capacity));

@@ -7,15 +7,15 @@ use engine_traits::KvEngine;
 use fail::fail_point;
 use kvproto::metapb::{Peer, Region};
 use raft::StateRole;
-use raftstore::{Error as RaftStoreError, coprocessor::*};
+use raftstore::{coprocessor::*, Error as RaftStoreError};
 use rfstore::store::RegionSnapshot;
 use tikv::storage::Statistics;
 use tikv_util::{error, memory::MemoryQuota, warn, worker::Scheduler};
 
 use crate::{
-    Error as CdcError,
     endpoint::{Deregister, Task},
     old_value::{self, OldValueCache},
+    Error as CdcError,
 };
 
 /// An Observer for CDC.
