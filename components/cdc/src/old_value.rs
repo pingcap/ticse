@@ -1,15 +1,9 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::ops::{Bound, Deref};
-
-use engine_traits::{CF_DEFAULT, CF_WRITE, ReadOptions};
 use getset::CopyGetters;
 use kvengine::WRITE_CF;
-use rfstore::store::RegionSnapshot;
-use tikv::storage::{
-    Cursor, CursorBuilder, ScanMode, Snapshot as EngineSnapshot, Statistics,
-    mvcc::near_load_data_by_write,
-};
+use tikv::storage::{Statistics,
+    Cursor, CursorBuilder, ScanMode, Snapshot as EngineSnapshot};
 use tikv_kv::Snapshot;
 use tikv_util::{
     Either,
@@ -17,7 +11,7 @@ use tikv_util::{
     lru::{LruCache, SizePolicy},
     time::Instant,
 };
-use txn_types::{Key, MutationType, OldValue, TimeStamp, Value, WriteRef, WriteType};
+use txn_types::{Key, MutationType, OldValue, TimeStamp, Value};
 
 use crate::{Result, metrics::*};
 
@@ -155,96 +149,6 @@ pub fn get_old_value(
         old_value_cache.miss_none_count += 1;
     }
     Ok(value)
-}
-
-pub fn new_old_value_cursor<S: EngineSnapshot>(snapshot: &S, cf: &'static str) -> Cursor<S::Iter> {
-    let lower = snapshot.lower_bound().map(Key::from_encoded_slice);
-    let upper = snapshot.upper_bound().map(Key::from_encoded_slice);
-    CursorBuilder::new(snapshot, cf)
-        .fill_cache(false)
-        .scan_mode(ScanMode::Mixed)
-        .range(lower, upper)
-        .build()
-        .unwrap()
-}
-
-/// Gets the latest value to the key with an older or equal version.
-///
-/// The key passed in should be a key with a timestamp. This function will
-/// returns the latest value of the entry if the user key is the same to the
-/// given key and the timestamp is older than or equal to the timestamp in the
-/// given key.
-///
-/// `load_from_cf_data` indicates how to get value from `CF_DEFAULT`.
-pub fn near_seek_old_value<S: EngineSnapshot>(
-    key: &Key,
-    write_cursor: &mut Cursor<S::Iter>,
-    load_from_cf_data: Either<&S, &mut Cursor<S::Iter>>,
-    statistics: &mut Statistics,
-) -> Result<Option<Value>> {
-    let start = Instant::now();
-    tikv_util::defer!(
-        CDC_OLD_VALUE_DURATION_HISTOGRAM
-            .with_label_values(&["seek"])
-            .observe(start.saturating_elapsed().as_secs_f64())
-    );
-
-    let (user_key, seek_ts) = Key::split_on_ts_for(key.as_encoded()).unwrap();
-    if write_cursor.near_seek(key, &mut statistics.write)?
-        && Key::is_user_key_eq(write_cursor.key(&mut statistics.write), user_key)
-    {
-        let mut old_value = None;
-        while Key::is_user_key_eq(write_cursor.key(&mut statistics.write), user_key) {
-            let write = WriteRef::parse(write_cursor.value(&mut statistics.write)).unwrap();
-            old_value = match write.write_type {
-                WriteType::Put if write.check_gc_fence_as_latest_version(seek_ts) => {
-                    match write.short_value {
-                        Some(short_value) => Some(short_value.to_vec()),
-                        None => {
-                            let mut key = key.clone().truncate_ts().unwrap();
-                            match load_from_cf_data {
-                                Either::Left(snapshot) => {
-                                    todo!()
-                                    //get_value_from_kvengine(snapshot, key, write.start_ts.into_inner() - 1, statistics)
-                                }
-                                Either::Right(cursor) => Some(near_load_data_by_write(
-                                    cursor,
-                                    &key,
-                                    write.start_ts,
-                                    statistics,
-                                )?),
-                            }
-                        }
-                    }
-                }
-                WriteType::Delete | WriteType::Put => None,
-                WriteType::Rollback | WriteType::Lock => {
-                    if !write_cursor.next(&mut statistics.write) {
-                        None
-                    } else {
-                        continue;
-                    }
-                }
-            };
-            break;
-        }
-        Ok(old_value)
-    } else {
-        Ok(None)
-    }
-}
-
-pub struct OldValueCursors<S: Snapshot> {
-    pub write: Cursor<S::Iter>,
-    pub default: Cursor<S::Iter>,
-}
-
-impl<S: Snapshot> OldValueCursors<S> {
-    pub fn new(snapshot: &S) -> Self {
-        let write = new_old_value_cursor(snapshot, CF_WRITE);
-        let default = new_old_value_cursor(snapshot, CF_DEFAULT);
-        OldValueCursors { write, default }
-    }
 }
 
 fn get_value_from_kvengine(
