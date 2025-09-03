@@ -8,16 +8,11 @@ use std::{
     time::Duration,
 };
 
-use api_version::ApiV2;
 use crossbeam::atomic::AtomicCell;
 use engine_rocks::{ReadPerfContext, ReadPerfInstant, PROP_MAX_TS};
-use engine_traits::{
-    IterOptions, KvEngine, Range, Snapshot as EngineSnapshot, CF_DEFAULT, CF_WRITE,
-    DATA_KEY_PREFIX_LEN,
-};
+use engine_traits::KvEngine;
 use fail::fail_point;
 use keys::{data_end_key, data_key};
-use kvengine::SnapAccess;
 use kvproto::{
     cdcpb::ChangeDataRequestKvApi,
     kvrpcpb::ExtraOp as TxnExtraOp,
@@ -33,23 +28,20 @@ use rfstore::{
 };
 use tikv::storage::{
     kv::Snapshot,
-    mvcc::{CloudReader, DeltaScanner, ScannerBuilder},
+    mvcc::CloudReader,
     txn::{CloudDeltaScanner, TxnEntry, TxnEntryScanner},
-    Statistics,
 };
-use tikv_kv::{Iterator, ScanMode};
+use tikv_kv::{Iterator};
 use tikv_util::{
     box_err,
-    codec::number,
     debug, defer, error, info,
     sys::inspector::{self_thread_inspector, ThreadInspector},
     time::{duration_to_sec, Instant, Limiter},
     warn,
     worker::Scheduler,
-    Either,
 };
 use tokio::sync::Semaphore;
-use txn_types::{Key, KvPair, LockType, OldValue, TimeStamp};
+use txn_types::{Key, LockType, OldValue, TimeStamp};
 
 use crate::{
     channel::CdcEvent,
@@ -58,7 +50,6 @@ use crate::{
     },
     endpoint::Deregister,
     metrics::*,
-    old_value::{near_seek_old_value, OldValueCursors},
     service::{ConnId, RequestId},
     Error, Result, Task,
 };
@@ -71,27 +62,6 @@ pub(crate) struct ScanStat {
     disk_read: Option<usize>,
     // Perf delta for RocksDB.
     perf_delta: ReadPerfContext,
-}
-
-pub(crate) enum Scanner<S: Snapshot> {
-    TxnKvScanner(DeltaScanner<S>),
-    CloudTxnKvScanner(CloudDeltaScanner),
-}
-
-impl<S: Snapshot> TxnEntryScanner for Scanner<S> {
-    fn next_entry(&mut self) -> tikv::storage::txn::Result<Option<TxnEntry>> {
-        match self {
-            Scanner::TxnKvScanner(scanner) => scanner.next_entry(),
-            Scanner::CloudTxnKvScanner(scanner) => scanner.next_entry(),
-        }
-    }
-
-    fn take_statistics(&mut self) -> Statistics {
-        match self {
-            Scanner::TxnKvScanner(scanner) => scanner.take_statistics(),
-            Scanner::CloudTxnKvScanner(scanner) => scanner.take_statistics(),
-        }
-    }
 }
 
 pub(crate) struct Initializer {
@@ -295,43 +265,24 @@ impl Initializer {
             self.finish_scan_locks(region, locks);
         };
 
-        let (mut hint_min_ts, mut old_value_cursors) = (None, None);
-        let mut scanner = {
-            if self.ts_filter_is_helpful(&start_key, &end_key) {
-                hint_min_ts = Some(self.checkpoint_ts);
-                old_value_cursors = Some(OldValueCursors::new(&snap));
-            }
-            let upper_boundary = if end_key.as_encoded().is_empty() {
-                // Region upper boundary could be an empty slice.
-                None
-            } else {
-                Some(end_key)
-            };
-
-            // Time range: (checkpoint_ts, max]
-            match snap.get_kvengine_snap() {
-                None => Scanner::TxnKvScanner(
-                    ScannerBuilder::new(snap, TimeStamp::max())
-                        .fill_cache(false)
-                        .range(Some(start_key), upper_boundary)
-                        .hint_min_ts(hint_min_ts)
-                        .build_delta_scanner(self.checkpoint_ts, TxnExtraOp::ReadOldValue)
-                        .unwrap(),
-                ),
-                Some(snapacc) => Scanner::CloudTxnKvScanner(CloudDeltaScanner::new(
-                    snapacc.clone(),
-                    self.checkpoint_ts.into_inner(),
-                    Some(start_key),
-                    upper_boundary,
-                )),
-            }
+        let upper_boundary = if end_key.as_encoded().is_empty() {
+            // Region upper boundary could be an empty slice.
+            None
+        } else {
+            Some(end_key)
         };
+        // Time range: (checkpoint_ts, max]
+        let mut scanner = CloudDeltaScanner::new(
+            snap.snap.clone(),
+            self.checkpoint_ts.into_inner(),
+            Some(start_key),
+            upper_boundary,
+        );
 
         fail_point!("cdc_incremental_scan_start");
         let mut done = false;
         let start = Instant::now_coarse();
         let mut sink_time = Duration::default();
-
         let curr_state = self.downstream_state.load();
         assert!(matches!(
             curr_state,
@@ -361,9 +312,8 @@ impl Initializer {
             if self.downstream_state.load() == DownstreamState::Stopped {
                 return on_cancel();
             }
-            let cursors = old_value_cursors.as_mut();
             let entries = self
-                .scan_batch(&mut scanner, cursors, &mut scan_stat)
+                .scan_batch(&mut scanner, &mut scan_stat)
                 .await?;
             if let Some(None) = entries.last() {
                 // If the last element is None, it means scanning is finished.
@@ -397,42 +347,22 @@ impl Initializer {
     // It's extracted from `Initializer::scan_batch` to avoid becoming an
     // asynchronous block, so that we can limit scan speed based on the thread
     // disk I/O or RocksDB block read bytes.
-    fn do_scan<S: Snapshot>(
+    fn do_scan(
         &self,
-        scanner: &mut Scanner<S>,
-        mut old_value_cursors: Option<&mut OldValueCursors<S>>,
+        scanner: &mut CloudDeltaScanner,
         entries: &mut Vec<Option<TxnEntry>>,
     ) -> Result<ScanStat> {
-        let mut read_old_value = |v: &mut OldValue, stats: &mut Statistics| -> Result<()> {
-            let Some(cursors) = old_value_cursors.as_mut() else {
-                return Ok(());
-            };
-            if let OldValue::SeekWrite(ref key) = v {
-                match near_seek_old_value(
-                    key,
-                    &mut cursors.write,
-                    Either::<&S, _>::Right(&mut cursors.default),
-                    stats,
-                )? {
-                    Some(x) => *v = OldValue::value(x),
-                    None => *v = OldValue::None,
-                }
-            }
-            Ok(())
-        };
-
         // This code block shouldn't be switched to other threads.
         let mut total_bytes = 0;
         let mut total_size = 0;
         let perf_instant = ReadPerfInstant::new();
         let inspector = self_thread_inspector().ok();
         let old_io_stat = inspector.as_ref().and_then(|x| x.io_stat().unwrap_or(None));
-        let mut stats = Statistics::default();
         while total_bytes <= self.max_scan_batch_bytes && total_size < self.max_scan_batch_size {
             total_size += 1;
             match scanner.next_entry()? {
                 Some(mut entry) => {
-                    read_old_value(entry.old_value(), &mut stats)?;
+                    assert!(*entry.old_value() != OldValue::Unspecified);
                     total_bytes += entry.size();
                     entries.push(Some(entry));
                 }
@@ -442,7 +372,7 @@ impl Initializer {
                 }
             }
         }
-        flush_oldvalue_stats(&stats, TAG_INCREMENTAL_SCAN);
+
         let new_io_stat = inspector.as_ref().and_then(|x| x.io_stat().unwrap_or(None));
         let disk_read = match (old_io_stat, new_io_stat) {
             (Some(s1), Some(s2)) => Some((s2.read - s1.read) as usize),
@@ -457,14 +387,13 @@ impl Initializer {
         })
     }
 
-    async fn scan_batch<S: Snapshot>(
+    async fn scan_batch(
         &self,
-        scanner: &mut Scanner<S>,
-        old_value_cursors: Option<&mut OldValueCursors<S>>,
+        scanner: &mut CloudDeltaScanner,
         scan_stat: &mut ScanStat,
     ) -> Result<Vec<Option<TxnEntry>>> {
         let mut entries = Vec::with_capacity(self.max_scan_batch_size);
-        let delta = self.do_scan(scanner, old_value_cursors, &mut entries)?;
+        let delta = self.do_scan(scanner, &mut entries)?;
         scan_stat.emit += delta.emit;
         scan_stat.perf_delta += delta.perf_delta;
         if let Some(disk_read) = delta.disk_read {
@@ -564,57 +493,6 @@ impl Initializer {
         if let Err(e) = self.sched.schedule(Task::Deregister(deregister)) {
             error!("cdc schedule cdc task failed"; "error" => ?e);
         }
-    }
-
-    fn ts_filter_is_helpful(&self, start_key: &Key, end_key: &Key) -> bool {
-        // TODO: do we still need this?
-        false
-
-        // if self.ts_filter_ratio < f64::EPSILON {
-        //     return false;
-        // }
-        // let start_key = data_key(start_key.as_encoded());
-        // let end_key = data_end_key(end_key.as_encoded());
-
-        // let range = Range::new(&start_key, &end_key);
-        // let tablet = match self.tablet.as_ref() {
-        //     Some(t) => t,
-        //     None => return false,
-        // };
-        // let collection = match tablet.table_properties_collection(CF_WRITE,
-        // &[range]) {     Ok(collection) => collection,
-        //     Err(_) => return false,
-        // };
-
-        // let hint_min_ts = self.checkpoint_ts.into_inner();
-        // let (mut total_count, mut filtered_count, mut tables) = (0, 0, 0);
-        // collection.iter_table_properties(|table_prop| {
-        //     let prop = table_prop.get_user_collected_properties();
-        //     tables += 1;
-        //     if let Some((_, keys)) =
-        // prop.approximate_size_and_keys(&start_key, &end_key) {
-        //         total_count += keys;
-
-        //         if prop
-        //             .get(PROP_MAX_TS.as_bytes())
-        //             .and_then(|mut x| number::decode_u64(&mut x).ok())
-        //             .is_some_and(|max_ts| max_ts < hint_min_ts)
-        //         {
-        //             filtered_count += keys;
-        //         }
-        //     }
-        //     true
-        // });
-
-        // let valid_count = total_count - filtered_count;
-        // let use_ts_filter = valid_count as f64 <= total_count as f64 *
-        // self.ts_filter_ratio; info!("cdc incremental scan uses ts
-        // filter: {}", use_ts_filter;     "region_id" =>
-        // self.region_id,     "hint_min_ts" => hint_min_ts,
-        //     "mvcc_versions" => total_count,
-        //     "filtered_versions" => filtered_count,
-        //     "tables" => tables);
-        // use_ts_filter
     }
 }
 

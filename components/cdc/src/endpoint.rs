@@ -5,8 +5,8 @@ use std::{
     collections::{BTreeMap, BinaryHeap},
     fmt,
     sync::{
-        Arc, Mutex as StdMutex,
         atomic::{AtomicBool, AtomicIsize, Ordering},
+        Arc, Mutex as StdMutex,
     },
     time::Duration,
 };
@@ -30,18 +30,13 @@ use kvproto::{
 };
 use online_config::{ConfigChange, OnlineConfig};
 use pd_client::{Feature, PdClient};
-use raftstore::{
-    coprocessor::{CmdBatch, ObserveId},
-};
-use rfstore::{
-    router::CdcHandle,
-    store::StoreRegionMeta,
-};
-use resolved_ts::{LeadershipResolver, resolve_by_raft};
+use raftstore::coprocessor::{CmdBatch, ObserveId};
+use resolved_ts::{resolve_by_raft, LeadershipResolver};
+use rfstore::{router::CdcHandle, store::StoreRegionMeta};
 use security::SecurityManager;
 use tikv::{
     config::{CdcConfig, ResolvedTsConfig},
-    storage::{Statistics},
+    storage::Statistics,
 };
 use tikv_util::{
     debug, defer, error, impl_display_as_debug, info,
@@ -61,13 +56,13 @@ use tokio::{
 use txn_types::{Key, TimeStamp, TxnExtra, TxnExtraScheduler};
 
 use crate::{
-    CdcObserver, Error,
     channel::{CdcEvent, SendError},
-    delegate::{Delegate, Downstream, DownstreamId, DownstreamState, MiniLock, on_init_downstream},
+    delegate::{on_init_downstream, Delegate, Downstream, DownstreamId, DownstreamState, MiniLock},
     initializer::Initializer,
     metrics::*,
     old_value::{OldValueCache, OldValueCallback},
-    service::{Conn, ConnId, FeatureGate, RequestId, validate_kv_api},
+    service::{validate_kv_api, Conn, ConnId, FeatureGate, RequestId},
+    CdcObserver, Error,
 };
 
 const FEATURE_RESOLVED_TS_STORE: Feature = Feature::require(5, 0, 0);
@@ -1203,9 +1198,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
     }
 }
 
-impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> Runnable
-    for Endpoint<T, S>
-{
+impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> Runnable for Endpoint<T, S> {
     type Task = Task;
 
     fn run(&mut self, task: Task) {
@@ -1305,9 +1298,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> Runnable
     }
 }
 
-impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> RunnableWithTimer
-    for Endpoint<T, S>
-{
+impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> RunnableWithTimer for Endpoint<T, S> {
     fn on_timeout(&mut self) {
         CDC_ENDPOINT_PENDING_TASKS.set(self.scheduler.pending_tasks() as _);
         CDC_CAPTURED_REGION_COUNT.set(self.capture_regions.len() as i64);
@@ -1386,26 +1377,25 @@ mod tests {
         cdcpb::{ChangeDataRequestKvApi, Header},
         errorpb::Error as ErrorHeader,
     };
-    use raftstore::{
-        errors::{DiscardReason, Error as RaftStoreError},
-        router::{CdcRaftRouter, RaftStoreRouter},
-        store::{PeerMsg, ReadDelegate, fsm::StoreMeta, msg::CasualMessage},
+    use rfstore::{
+        errors::Error as RfStoreError,
+        router::{CdcRaftRouter, RaftRouter, RaftStoreRouter},
+        store::{msg::CasualMessage, PeerMsg, ReadDelegate, StoreMeta, StoreMsg},
     };
     use test_pd_client::TestPdClient;
-    use test_raftstore::MockRaftStoreRouter;
     use tikv::{
         server::DEFAULT_CLUSTER_ID,
-        storage::{TestEngineBuilder, kv::Engine},
+        storage::{kv::Engine, TestEngineBuilder},
     };
     use tikv_util::{
         config::{ReadableDuration, ReadableSize},
-        worker::{ReceiverWrapper, dummy_scheduler},
+        worker::{dummy_scheduler, ReceiverWrapper},
     };
 
     use super::*;
     use crate::{
         channel,
-        delegate::{ObservedRange, post_init_downstream},
+        delegate::{post_init_downstream, ObservedRange},
         recv_timeout,
     };
 
@@ -1419,10 +1409,11 @@ mod tests {
 
     struct TestEndpointSuite {
         // The order must ensure `endpoint` be dropped before other fields.
-        endpoint: Endpoint<CdcRaftRouter<MockRaftStoreRouter>, RocksEngine, StoreMeta>,
-        cdc_handle: CdcRaftRouter<MockRaftStoreRouter>,
+        endpoint: Endpoint<CdcRaftRouter<RaftRouter>, StoreMeta>,
+        cdc_handle: CdcRaftRouter<RaftRouter>,
         task_rx: ReceiverWrapper<Task>,
-        raft_rxs: HashMap<u64, tikv_util::mpsc::Receiver<PeerMsg<RocksEngine>>>,
+        raft_rx: tikv_util::mpsc::Receiver<(u64, Box<PeerMsg>)>,
+        store_rx: tikv_util::mpsc::Receiver<StoreMsg>,
         leader_resolver: Option<LeadershipResolver>,
     }
 
@@ -1430,8 +1421,8 @@ mod tests {
         // It's important to matain raft receivers in `raft_rxs`, otherwise all cases
         // need to drop `endpoint` and `rx` in order manually.
         fn add_region(&mut self, region_id: u64, cap: usize) {
-            let rx = self.cdc_handle.add_region(region_id, cap);
-            self.raft_rxs.insert(region_id, rx);
+            // let rx = self.cdc_handle.add_region(region_id, cap);
+            // self.raft_rxs.insert(region_id, rx);
             self.add_local_reader(region_id);
         }
 
@@ -1453,14 +1444,10 @@ mod tests {
                 }
             }
         }
-
-        fn raft_rx(&self, region_id: u64) -> &tikv_util::mpsc::Receiver<PeerMsg<RocksEngine>> {
-            self.raft_rxs.get(&region_id).unwrap()
-        }
     }
 
     impl Deref for TestEndpointSuite {
-        type Target = Endpoint<CdcRaftRouter<MockRaftStoreRouter>, RocksEngine, StoreMeta>;
+        type Target = Endpoint<CdcRaftRouter<RaftRouter>, StoreMeta>;
         fn deref(&self) -> &Self::Target {
             &self.endpoint
         }
@@ -1487,40 +1474,36 @@ mod tests {
         causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
     ) -> TestEndpointSuite {
         let (task_sched, task_rx) = dummy_scheduler();
-        let cdc_handle = CdcRaftRouter(MockRaftStoreRouter::new());
+        let (raft_tx, raft_rx) = tikv_util::mpsc::unbounded();
+        let (store_tx, store_rx) = tikv_util::mpsc::unbounded();
+        let raft_router = RaftRouter::new(raft_tx, store_tx);
+        let cdc_handle = CdcRaftRouter(raft_router.clone());
         let mut store_meta = StoreMeta::new(0);
         store_meta.store_id = Some(1);
-        let region_read_progress = store_meta.region_read_progress.clone();
+
         let pd_client = Arc::new(TestPdClient::new(0, true));
         let env = Arc::new(Environment::new(1));
-        let security_mgr = Arc::new(SecurityManager::default());
-        let store_resolver_gc_interval = Duration::from_secs(60);
-        let leader_resolver = LeadershipResolver::new(
-            1,
-            pd_client.clone(),
-            env.clone(),
-            security_mgr.clone(),
-            region_read_progress,
-            store_resolver_gc_interval,
-        );
+        // let region_read_progress = store_meta.region_read_progress.clone();
+        // let security_mgr = Arc::new(SecurityManager::default());
+        // let store_resolver_gc_interval = Duration::from_secs(60);
+        // let leader_resolver = LeadershipResolver::new(
+        //     1,
+        //     pd_client.clone(),
+        //     env.clone(),
+        //     security_mgr.clone(),
+        //     region_read_progress,
+        //     store_resolver_gc_interval,
+        // );
 
         let memory_quota = Arc::new(MemoryQuota::new(usize::MAX));
         let ep = Endpoint::new(
             DEFAULT_CLUSTER_ID,
             cfg,
             &ResolvedTsConfig::default(),
-            false,
             api_version,
             pd_client,
             task_sched.clone(),
             cdc_handle.clone(),
-            LocalTablets::Singleton(engine.unwrap_or_else(|| {
-                TestEngineBuilder::new()
-                    .build_without_cache()
-                    .unwrap()
-                    .kv_engine()
-                    .unwrap()
-            })),
             CdcObserver::new(task_sched, memory_quota.clone()),
             Arc::new(StdMutex::new(store_meta)),
             ConcurrencyManager::new_for_test(1.into()),
@@ -1534,8 +1517,8 @@ mod tests {
             endpoint: ep,
             cdc_handle,
             task_rx,
-            raft_rxs: HashMap::default(),
-            leader_resolver: Some(leader_resolver),
+            raft_rx,
+            store_rx,
         }
     }
 
@@ -1826,6 +1809,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "currently, the router is unbounded, so it can't be filled"]
     fn test_raftstore_is_busy() {
         let quota = Arc::new(MemoryQuota::new(usize::MAX));
         let (tx, _rx) = channel::channel(ConnId::default(), 1, quota);
@@ -1833,7 +1817,7 @@ mod tests {
 
         // Fill the channel.
         suite.add_region(1 /* region id */, 1 /* cap */);
-        suite.fill_raft_rx(1);
+        // suite.fill_raft_rx(1);
 
         let conn = Conn::new(ConnId::default(), tx, String::new());
         let conn_id = conn.get_id();
@@ -2012,7 +1996,7 @@ mod tests {
         });
         // Drop CaptureChange message, it should cause scan task failure.
         let timeout = Duration::from_millis(100);
-        let _ = suite.raft_rx(101).recv_timeout(timeout).unwrap();
+        let _ = suite.raft_rx.recv_timeout(timeout).unwrap();
         assert_eq!(suite.endpoint.capture_regions.len(), 3);
         let task = suite.task_rx.recv_timeout(timeout).unwrap();
         match task.unwrap() {
