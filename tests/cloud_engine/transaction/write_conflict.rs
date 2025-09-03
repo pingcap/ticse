@@ -35,9 +35,7 @@
 //! - WRITE_CF checking was pre-existing; recent commits added EXTRA_CF checking
 //! - Self-rollback always checked first (priority 1) before newer conflicts
 
-use kvproto::kvrpcpb::{Assertion, Op};
-
-use super::util::*;
+use super::util::{PessimisticAction, *};
 
 #[test]
 fn test_optimistic_prewrite_conflicts() {
@@ -119,7 +117,7 @@ fn test_pessimistic_action() {
     // Following the pattern from test_optimistic_skip_constraint_check.
 
     let cases = vec![
-        // Test 1: DoPessimisticCheck should detect conflicts - should fail
+        // DoPessimisticCheck should detect conflicts - should fail
         case!(
             prewrite!(10),
             commit!(10, 20),
@@ -127,20 +125,29 @@ fn test_pessimistic_action() {
                 .pessimistic_action(kvproto::kvrpcpb::PrewriteRequestPessimisticAction::DoPessimisticCheck);
             fail!()
         ),
-        // Test 2: SkipPessimisticCheck should skip conflict check - should succeed
+        // SkipPessimisticCheck should NOT skip conflict check - whatever is_retry is
         case!(
             prewrite!(10),
             commit!(10, 20),
             pessimistic_prewrite!(12, 15)
-                .pessimistic_action(kvproto::kvrpcpb::PrewriteRequestPessimisticAction::SkipPessimisticCheck);
-            ok!()
+                .pessimistic_action(kvproto::kvrpcpb::PrewriteRequestPessimisticAction::SkipPessimisticCheck)
+                .is_retry(false);
+            fail!()
         ),
-        // Test 3: DoConstraintCheck should detect conflicts - should fail
         case!(
             prewrite!(10),
             commit!(10, 20),
             pessimistic_prewrite!(12, 15)
-                .pessimistic_action(kvproto::kvrpcpb::PrewriteRequestPessimisticAction::DoConstraintCheck);
+                .pessimistic_action(kvproto::kvrpcpb::PrewriteRequestPessimisticAction::SkipPessimisticCheck)
+                .is_retry(true);
+            fail!()
+        ),
+        // DoConstraintCheck should detect conflicts - should fail
+        case!(
+            prewrite!(10),
+            commit!(10, 20),
+            pessimistic_prewrite!(12, 15)
+                .pessimistic_action(PessimisticAction::DoConstraintCheck);
             fail!()
         ),
     ];

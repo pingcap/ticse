@@ -781,7 +781,7 @@ impl<'a> PrewriteMutation<'a> {
                             "kind" => ?self.txn_props.kind,
                             "key" => ?self.key,
                         );
-                        true
+                        false
                     }
                     // For keys that postpones constraint check to prewrite, do not skip constraint
                     // check.

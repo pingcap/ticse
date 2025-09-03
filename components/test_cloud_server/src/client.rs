@@ -76,6 +76,7 @@ pub struct PrewriteOptions {
     pub skip_constraint_check: bool,
     // pessimistic_action applies to all keys. Change it to a vec when needed
     pub pessimistic_action: PrewriteRequestPessimisticAction,
+    pub is_retry: bool,
     // Future parameters can be added here without breaking the API
 }
 
@@ -86,7 +87,8 @@ impl Default for PrewriteOptions {
             ttl: 3000,
             for_update_ts: TimeStamp::zero(),
             skip_constraint_check: false,
-            pessimistic_action: PrewriteRequestPessimisticAction::DoConstraintCheck,
+            pessimistic_action: PrewriteRequestPessimisticAction::DoPessimisticCheck,
+            is_retry: false,
         }
     }
 }
@@ -730,7 +732,8 @@ impl ClusterClient {
                     options,
                 );
             }
-            let ctx = ctx.unwrap();
+            let mut ctx = ctx.unwrap();
+            ctx.set_is_retry_request(options.is_retry);
             let tag = Self::tag_from_ctx(&ctx);
             let store_id = ctx.get_peer().get_store_id();
             let kv_client = self.get_kv_client(store_id);
