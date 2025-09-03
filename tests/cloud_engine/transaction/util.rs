@@ -2,7 +2,7 @@
 
 use std::{sync::mpsc, thread, time::Duration};
 
-use kvproto::kvrpcpb::{Assertion, Op};
+use kvproto::kvrpcpb::{Assertion, Op, PrewriteRequestPessimisticAction};
 use test_cloud_server::{
     client::{ClusterClient, TxnMutations},
     ServerCluster,
@@ -47,6 +47,8 @@ pub(crate) enum TestOperation {
         value: Option<Vec<u8>>,
         assertion: Assertion,
         op_type: Op,
+        skip_constraint_check: bool,
+        pessimistic_action: PrewriteRequestPessimisticAction,
     },
     Commit {
         start_ts: TimeStamp,
@@ -114,6 +116,28 @@ impl TestOperation {
         }
         self
     }
+
+    pub fn skip_constraint_check(mut self) -> Self {
+        match self {
+            TestOperation::Prewrite {
+                ref mut skip_constraint_check,
+                ..
+            } => *skip_constraint_check = true,
+            _ => unreachable!("skip_constraint_check can only be set for prewrite"),
+        }
+        self
+    }
+
+    pub fn pessimistic_action(mut self, action: PrewriteRequestPessimisticAction) -> Self {
+        match self {
+            TestOperation::Prewrite {
+                ref mut pessimistic_action,
+                ..
+            } => *pessimistic_action = action,
+            _ => unreachable!("pessimistic_action can only be set for prewrite"),
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -165,6 +189,9 @@ macro_rules! prewrite {
             value: None,
             assertion: Assertion::None,
             op_type: Op::Put,
+            skip_constraint_check: false,
+            pessimistic_action:
+                kvproto::kvrpcpb::PrewriteRequestPessimisticAction::DoConstraintCheck,
         }
     };
     ($start_ts:expr, $key:expr,expire) => {
@@ -176,6 +203,9 @@ macro_rules! prewrite {
             value: None,
             assertion: Assertion::None,
             op_type: Op::Put,
+            skip_constraint_check: false,
+            pessimistic_action:
+                kvproto::kvrpcpb::PrewriteRequestPessimisticAction::DoConstraintCheck,
         }
     };
     ($start_ts:expr) => {
@@ -187,6 +217,9 @@ macro_rules! prewrite {
             value: None,
             assertion: Assertion::None,
             op_type: Op::Put,
+            skip_constraint_check: false,
+            pessimistic_action:
+                kvproto::kvrpcpb::PrewriteRequestPessimisticAction::DoConstraintCheck,
         }
     };
     ($start_ts:expr, $key:expr) => {
@@ -198,6 +231,9 @@ macro_rules! prewrite {
             value: None,
             assertion: Assertion::None,
             op_type: Op::Put,
+            skip_constraint_check: false,
+            pessimistic_action:
+                kvproto::kvrpcpb::PrewriteRequestPessimisticAction::DoConstraintCheck,
         }
     };
     ($start_ts:expr, $op_type:expr) => {
@@ -209,6 +245,9 @@ macro_rules! prewrite {
             value: None,
             assertion: Assertion::None,
             op_type: $op_type,
+            skip_constraint_check: false,
+            pessimistic_action:
+                kvproto::kvrpcpb::PrewriteRequestPessimisticAction::DoConstraintCheck,
         }
     };
 }
@@ -223,6 +262,9 @@ macro_rules! pessimistic_prewrite {
             value: None,
             assertion: Assertion::None,
             op_type: Op::Put,
+            skip_constraint_check: false,
+            pessimistic_action:
+                kvproto::kvrpcpb::PrewriteRequestPessimisticAction::DoConstraintCheck,
         }
     };
     ($start_ts:expr, $for_update_ts:expr, $key:expr,expire) => {
@@ -234,6 +276,9 @@ macro_rules! pessimistic_prewrite {
             value: None,
             assertion: Assertion::None,
             op_type: Op::Put,
+            skip_constraint_check: false,
+            pessimistic_action:
+                kvproto::kvrpcpb::PrewriteRequestPessimisticAction::DoConstraintCheck,
         }
     };
     ($start_ts:expr, $for_update_ts:expr) => {
@@ -245,6 +290,9 @@ macro_rules! pessimistic_prewrite {
             value: None,
             assertion: Assertion::None,
             op_type: Op::Put,
+            skip_constraint_check: false,
+            pessimistic_action:
+                kvproto::kvrpcpb::PrewriteRequestPessimisticAction::DoConstraintCheck,
         }
     };
     ($start_ts:expr, $for_update_ts:expr, $key:expr) => {
@@ -256,6 +304,9 @@ macro_rules! pessimistic_prewrite {
             value: None,
             assertion: Assertion::None,
             op_type: Op::Put,
+            skip_constraint_check: false,
+            pessimistic_action:
+                kvproto::kvrpcpb::PrewriteRequestPessimisticAction::DoConstraintCheck,
         }
     };
 }
@@ -581,6 +632,8 @@ fn execute_single_operation(
             value,
             assertion,
             op_type,
+            skip_constraint_check,
+            pessimistic_action,
         } => {
             let target_key = key.as_deref().unwrap_or(default_key);
             let default_val = i_to_val(2);
@@ -601,15 +654,20 @@ fn execute_single_operation(
 
             let txn_muts = TxnMutations::from_normal(vec![mutation]);
             let ttl = if *expired { 1 } else { 20000 };
-            match client.kv_prewrite_with_retry_opt(
+            let result = client.kv_prewrite_with_retry_opt_with_options(
                 target_key.to_vec().into(),
                 None,
                 txn_muts,
                 *start_ts,
-                false,
-                ttl,
-                for_update_ts.unwrap_or(TimeStamp::zero()),
-            ) {
+                test_cloud_server::client::PrewriteOptions {
+                    ttl,
+                    skip_constraint_check: *skip_constraint_check,
+                    for_update_ts: (*for_update_ts).unwrap_or_default(),
+                    pessimistic_action: *pessimistic_action,
+                    ..Default::default()
+                },
+            );
+            match result {
                 Ok(_) => ExpectedResult::Success,
                 Err(e) => {
                     info!("prewrite failed: {:?}", e);
@@ -730,6 +788,14 @@ pub(crate) fn run_test_cases(cases: Vec<TestCase>) {
         );
         let last_op = &case.operations[case.operations.len() - 1];
         let actual = execute_operation(&mut client, &default_key, last_op);
+
+        info!(
+            "Test case {} result: operation={:?}, expected={:?}, actual={:?}",
+            i + 1,
+            last_op,
+            case.expected,
+            actual
+        );
 
         assert_eq!(
             actual,

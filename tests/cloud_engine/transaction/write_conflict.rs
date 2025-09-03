@@ -100,3 +100,49 @@ fn test_amend_pessimistic_lock_conflicts() {
     ];
     run_test_cases(cases);
 }
+
+#[test]
+fn test_optimistic_skip_constraint_check() {
+    let cases = vec![
+        // Test 1: Basic conflict detection - should fail
+        case!(prewrite!(10), commit!(10, 15), prewrite!(12); fail!()),
+        // Test 2: With skip_constraint_check, conflict check is skipped
+        case!(prewrite!(10), commit!(10, 15), prewrite!(12).skip_constraint_check(); ok!()),
+    ];
+    run_test_cases(cases);
+}
+
+#[test]
+fn test_pessimistic_action() {
+    // This test verifies the key change in PR 3252: pessimistic transactions
+    // use PessimisticAction to control constraint checking behavior.
+    // Following the pattern from test_optimistic_skip_constraint_check.
+
+    let cases = vec![
+        // Test 1: DoPessimisticCheck should detect conflicts - should fail
+        case!(
+            prewrite!(10),
+            commit!(10, 20),
+            pessimistic_prewrite!(12, 15)
+                .pessimistic_action(kvproto::kvrpcpb::PrewriteRequestPessimisticAction::DoPessimisticCheck);
+            fail!()
+        ),
+        // Test 2: SkipPessimisticCheck should skip conflict check - should succeed
+        case!(
+            prewrite!(10),
+            commit!(10, 20),
+            pessimistic_prewrite!(12, 15)
+                .pessimistic_action(kvproto::kvrpcpb::PrewriteRequestPessimisticAction::SkipPessimisticCheck);
+            ok!()
+        ),
+        // Test 3: DoConstraintCheck should detect conflicts - should fail
+        case!(
+            prewrite!(10),
+            commit!(10, 20),
+            pessimistic_prewrite!(12, 15)
+                .pessimistic_action(kvproto::kvrpcpb::PrewriteRequestPessimisticAction::DoConstraintCheck);
+            fail!()
+        ),
+    ];
+    run_test_cases(cases);
+}
