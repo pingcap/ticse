@@ -545,7 +545,7 @@ impl HandleKey for i64 {
     fn is_gt_by(&self, start_key_bytes: &[u8]) -> bool {
         let mut key_slice = start_key_bytes;
         // Note: The start keys are encoded as big-endian i64.
-        key_slice.get_i64() > *self
+        key_slice.get_i64_le() > *self
     }
 }
 
@@ -737,7 +737,7 @@ impl<Info> DedicatedFile<Info> {
         max_version: u64,
     ) -> Result<bool> {
         // 1. First check file-level PK filter
-        let pk_bytes = pk.to_be_bytes();
+        let pk_bytes = pk.to_le_bytes();
         let pk_filter = self.get_pk_filter()?;
         let pk_hash = farmhash::fingerprint64(pk_bytes.as_slice());
         if !pk_filter.contains(&pk_hash) {
@@ -1027,8 +1027,8 @@ impl HandleBlockAccessor {
         }
 
         // Integer PK: directly read the i-th i64 from pk_data
-        let pks = self.pk_data.try_as_slice::<i64>()?;
-        let pk_int = pks[i];
+        let mut pk_bytes = &self.pk_data[i * 8..i * 8 + 8];
+        let pk_int = pk_bytes.try_get_i64_le()?;
         Ok(pk_int)
     }
 
@@ -1053,11 +1053,17 @@ impl HandleBlockAccessor {
     }
 
     fn version_at(&self, i: usize) -> Result<u64> {
+        if i >= self.n_pk as usize {
+            bail!("PK index {} out of bounds, n_pk={}", i, self.n_pk);
+        }
         Ok(self.versions[i])
     }
 
     #[allow(unused)]
     fn delete_mark_at(&self, i: usize) -> Result<bool> {
+        if i >= self.n_pk as usize {
+            bail!("Version index {} out of bounds, n_pk={}", i, self.n_pk);
+        }
         // In delete_marks array, 0 means not deleted, non-0 means deleted
         Ok(self.delete_marks[i] != 0)
     }

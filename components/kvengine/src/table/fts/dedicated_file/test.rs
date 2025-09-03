@@ -314,8 +314,8 @@ async fn test_multi_block_int_handle_search() -> Result<()> {
     let pk_filter = dedicated_file.get_pk_filter()?;
 
     // PK filter needs to be checked with hash values
-    let handle_in_range_hash = farmhash::fingerprint64(&handle_in_range.to_be_bytes());
-    let handle_out_range_hash = farmhash::fingerprint64(&handle_out_range.to_be_bytes());
+    let handle_in_range_hash = farmhash::fingerprint64(&handle_in_range.to_le_bytes());
+    let handle_out_range_hash = farmhash::fingerprint64(&handle_out_range.to_le_bytes());
 
     assert!(
         pk_filter.contains(&handle_in_range_hash),
@@ -406,7 +406,7 @@ async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<(
         println!("Testing {} handle: {}", description, handle_value);
 
         // Test PK filter
-        let handle_hash = farmhash::fingerprint64(&handle_value.to_be_bytes());
+        let handle_hash = farmhash::fingerprint64(&handle_value.to_le_bytes());
         assert!(
             pk_filter.contains(&handle_hash),
             "PK {} ({}) should be in the filter",
@@ -501,7 +501,7 @@ async fn test_multi_block_int_handle_search_with_negative_positive() -> Result<(
             description, handle_value
         );
 
-        let handle_hash = farmhash::fingerprint64(&handle_value.to_be_bytes());
+        let handle_hash = farmhash::fingerprint64(&handle_value.to_le_bytes());
         assert!(
             !pk_filter.contains(&handle_hash),
             "Out-of-range PK {} ({}) should not be in the filter",
@@ -727,19 +727,19 @@ async fn test_pk_filter() -> Result<()> {
     let pk_filter = dedicated_file.get_pk_filter()?;
 
     // Test existing PK (should pass filter)
-    let existing_pk_hash = farmhash::fingerprint64(&0u64.to_be_bytes());
+    let existing_pk_hash = farmhash::fingerprint64(&0u64.to_le_bytes());
     assert!(
         pk_filter.contains(&existing_pk_hash),
         "PK 0 should exist in filter"
     );
 
-    let existing_pk_hash = farmhash::fingerprint64(&9990u64.to_be_bytes());
+    let existing_pk_hash = farmhash::fingerprint64(&9990u64.to_le_bytes());
     assert!(
         pk_filter.contains(&existing_pk_hash),
         "PK 9990 should exist in filter"
     );
 
-    let not_existing_pk_hash = farmhash::fingerprint64(&99900u64.to_be_bytes());
+    let not_existing_pk_hash = farmhash::fingerprint64(&99900u64.to_le_bytes());
     assert!(
         !pk_filter.contains(&not_existing_pk_hash),
         "PK 99900 should not exist in filter"

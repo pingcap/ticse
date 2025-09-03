@@ -157,7 +157,7 @@ impl<W: Write> DedicatedFileBuilder<W> {
             bail!("Expected integer PK, but file is configured for common PK.");
         }
 
-        let pk_bytes = pk.to_be_bytes();
+        let pk_bytes = pk.to_le_bytes();
 
         // Check ordering constraints
         if self.this_handle_block.pk_count > 0 {
@@ -289,6 +289,16 @@ impl<W: Write> DedicatedFileBuilder<W> {
     /// u32    Checksum (checksum of all above fields)
     /// ...    Align to 8 bytes
     fn finish_handle_block(&mut self) -> Result<()> {
+        // warning:
+        // bytemuck::cast_slice converts the data based on the platform's default
+        // big-endian and small-endian order. DedicatedFile is read in
+        // little-endian order, so we need to ensure that the system defaults to
+        // little-endian storage.
+        assert!(
+            cfg!(target_endian = "little"),
+            "DedicatedFile builder assumes little-endian platform"
+        );
+
         if self.this_handle_block.pk_count == 0 {
             return Ok(()); // No data, no need to write
         }
