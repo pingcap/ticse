@@ -8,6 +8,7 @@ use std::{
     marker::PhantomData,
     ops::Deref,
     sync::{atomic::Ordering, Arc, Mutex},
+    time::Duration,
 };
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -20,6 +21,7 @@ use tikv_util::{
     box_try,
     codec::number::{U32_SIZE, U64_SIZE},
     memory::{MemoryLimiter, MemoryLimiterGuard},
+    time::Instant,
 };
 use tipb::{AnnQueryInfo, ColumnInfo, FtsQueryInfo};
 use txn_types::Lock;
@@ -207,9 +209,9 @@ impl SnapAccess {
         if mem_table_data.is_empty() {
             return Ok(vec![]);
         }
-
+        let start = Instant::now_coarse();
         let format_version = mem_table_data.get_u32_le();
-        if format_version == MEM_DATA_FORMAT_V1 {
+        let res = if format_version == MEM_DATA_FORMAT_V1 {
             let mut mem_tbl = CfTable::new();
             Self::construct_skip_list(mem_table_data, &mut mem_tbl)?;
             Ok(vec![mem_tbl])
@@ -227,7 +229,17 @@ impl SnapAccess {
                 "unsupported mem data format {}",
                 format_version
             )))
+        };
+        let duration = start.saturating_elapsed();
+        if duration > Duration::from_millis(100) {
+            info!(
+                ":{}:{} construct mem_tables takes too long: {:?}",
+                shard_id,
+                shard_ver,
+                start.saturating_elapsed()
+            );
         }
+        res
     }
 
     fn construct_skip_list(skl_data: &[u8], mem_tbl: &mut CfTable) -> Result<()> {

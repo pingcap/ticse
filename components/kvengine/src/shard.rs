@@ -361,6 +361,8 @@ impl Shard {
         mut mem_tbls: Vec<CfTable>,
         write_cf_only: bool,
     ) -> Result<Self> {
+        let start_time = Instant::now_coarse();
+        let mut steps = vec![];
         let mut cs = ChangeSet::new(change_set);
         let mut ids = HashMap::new();
         let mut lock_txn_file_refs: Vec<TxnFileRef> = vec![];
@@ -381,6 +383,7 @@ impl Shard {
         } else {
             None
         };
+        steps.push((Instant::now_coarse(), "collect_ids"));
         if let IaCtx::Enabled(ia_mgr, _) = &ctx.ia_ctx {
             let mut added_files = HashSet::new();
             // For cached files, we prepare with the meta data directly to reduce latency.
@@ -417,6 +420,7 @@ impl Shard {
             }
             ids.retain(|id, _| !added_files.contains(id));
         }
+        steps.push((Instant::now_coarse(), "spawn_prepare_file"));
         let (result_tx, mut result_rx) = tokio::sync::mpsc::unbounded_channel();
         let runtime = ctx.dfs.get_runtime();
         let opts = dfs::Options::default().with_shard(cs.shard_id, cs.shard_ver);
@@ -477,6 +481,7 @@ impl Shard {
         if !errors.is_empty() {
             return Err(box_err!("errors is not empty: {:?}", errors));
         }
+        steps.push((Instant::now_coarse(), "recv_prepare_file"));
 
         // Load lock_txn_files:
         if !lock_txn_file_refs.is_empty() {
@@ -519,6 +524,20 @@ impl Shard {
         );
         shard.id = cs.shard_id;
         shard.set_data(builder.build());
+        let finish_time = Instant::now_coarse();
+        steps.push((finish_time, "finish"));
+        if finish_time.saturating_duration_since(start_time) > Duration::from_millis(300) {
+            let mut desc = String::new();
+            for (t, s) in steps {
+                let d = t.saturating_duration_since(start_time);
+                desc.push_str(&format!("{}: {:?}, ", s, d));
+            }
+            info!(
+                "{} Shard::from_change_set slow, steps: {}",
+                shard.tag(),
+                desc
+            );
+        }
         Ok(shard)
     }
 
