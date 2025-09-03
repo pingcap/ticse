@@ -280,7 +280,7 @@ impl Service {
         }
     }
 
-    // Parse HTTP/2 headers. Only for `Self::event_feed_v2`.
+    // Parse HTTP/2 headers.
     fn parse_headers(ctx: &RpcContext<'_>) -> Result<EventFeedHeaders, String> {
         let mut header = EventFeedHeaders::default();
         let metadata = ctx.request_headers();
@@ -402,26 +402,11 @@ impl Service {
         scheduler.schedule(task).map_err(|e| format!("{:?}", e))
     }
 
-    // Differences between `Self::event_feed` and `Self::event_feed_v2`:
-    //
-    // ### Why `v2`
-    // `v2` is expected to resolve this problem: clients version is higher than
-    // server, In which case, `v1` compatibility check mechanism doesn't work.
-    //
-    // ### How `v2`
-    // In `v2`, clients tells requested features to connected servers. If a
-    // server finds a client requires unavailable features, it can fail the
-    // connection with an UNIMPLEMENTED status code.
-    //
-    // ### Details about `v2` features
-    // * stream-multiplexing: a region can be subscribed multiple times in one
-    //   `Conn` with different `request_id`.
     fn handle_event_feed(
         &mut self,
         ctx: RpcContext<'_>,
         stream: RequestStream<ChangeDataRequest>,
         mut sink: DuplexSink<ChangeDataEvent>,
-        event_feed_v2: bool,
     ) {
         sink.enhance_batch(true);
         let conn_id = ConnId::new();
@@ -430,25 +415,23 @@ impl Service {
         let conn = Conn::new(conn_id, event_sink, ctx.peer());
         let mut explicit_features = vec![];
 
-        if event_feed_v2 {
-            let headers = match Self::parse_headers(&ctx) {
-                Ok(headers) => headers,
-                Err(e) => {
-                    let peer = ctx.peer();
-                    error!("cdc connection with bad headers"; "downstream" => ?peer, "headers" => &e);
-                    ctx.spawn(async move {
-                        let status = RpcStatus::with_message(RpcStatusCode::UNIMPLEMENTED, e);
-                        if let Err(e) = sink.fail(status).await {
-                            error!("cdc failed to send error"; "downstream" => ?peer, "error" => ?e);
-                        }
-                    });
-                    return;
-                }
-            };
-            explicit_features = headers.features;
-        }
-        info!("cdc connection created"; "downstream" => ctx.peer(),
-         "conn_id" => ?conn_id,"features" => ?explicit_features);
+        let headers = match Self::parse_headers(&ctx) {
+            Ok(headers) => headers,
+            Err(e) => {
+                let peer = ctx.peer();
+                error!("cdc connection with bad headers"; "downstream" => ?peer, "headers" => &e);
+                ctx.spawn(async move {
+                    let status = RpcStatus::with_message(RpcStatusCode::UNIMPLEMENTED, e);
+                    if let Err(e) = sink.fail(status).await {
+                        error!("cdc failed to send error"; "downstream" => ?peer, "error" => ?e);
+                    }
+                });
+                return;
+            }
+        };
+        explicit_features = headers.features;
+
+        info!("cdc connection created"; "downstream" => ctx.peer(), "conn_id" => ?conn_id);
 
         if let Err(e) = self.scheduler.schedule(Task::OpenConn { conn }) {
             let peer = ctx.peer();
@@ -614,22 +597,25 @@ impl Service {
 }
 
 impl ChangeData for Service {
-    fn event_feed(
-        &mut self,
-        ctx: RpcContext<'_>,
-        stream: RequestStream<ChangeDataRequest>,
-        sink: DuplexSink<ChangeDataEvent>,
-    ) {
-        self.handle_event_feed(ctx, stream, sink, false);
-    }
-
+    // ### Why `v2`
+    // `v2` is expected to resolve this problem: clients version is higher than
+    // server, In which case, `v1` compatibility check mechanism doesn't work.
+    //
+    // ### How `v2`
+    // In `v2`, clients tells requested features to connected servers. If a
+    // server finds a client requires unavailable features, it can fail the
+    // connection with an UNIMPLEMENTED status code.
+    //
+    // ### Details about `v2` features
+    // * stream-multiplexing: a region can be subscribed multiple times in one
+    //   `Conn` with different `request_id`.
     fn event_feed_v2(
         &mut self,
         ctx: RpcContext<'_>,
         stream: RequestStream<ChangeDataRequest>,
         sink: DuplexSink<ChangeDataEvent>,
     ) {
-        self.handle_event_feed(ctx, stream, sink, true);
+        self.handle_event_feed(ctx, stream, sink);
     }
 }
 
